@@ -163,8 +163,8 @@ class GroupedAggregateEmitter final {
       const BoundCollationId collation = input_.program.group_by[index].collation;
       assert(collation.value() < input_.collation_symbols.size());
       if (auto compared = Append(CompareInstruction{
-              .comparison = SqlComparison::kIs,
-              .affinity = TypeAffinity::kNone,
+              .comparison = SqlComparison::Is,
+              .affinity = TypeAffinity::None,
               .collation = input_.collation_symbols[collation.value()],
               .left = PreviousGroup(index),
               .right = CurrentGroup(index),
@@ -173,7 +173,7 @@ class GroupedAggregateEmitter final {
           !compared.has_value()) {
         return compared;
       }
-      if (auto jumped = EmitJumpIf(input_.comparison_register, JumpCondition::kIfFalse, changed);
+      if (auto jumped = EmitJumpIf(input_.comparison_register, JumpCondition::IfFalse, changed);
           !jumped.has_value()) {
         return jumped;
       }
@@ -213,8 +213,8 @@ class GroupedAggregateEmitter final {
       return std::unexpected(std::move(keep.error()));
     }
     if (auto compared = Append(CompareInstruction{
-            .comparison = SqlComparison::kEqual,
-            .affinity = TypeAffinity::kNone,
+            .comparison = SqlComparison::Equal,
+            .affinity = TypeAffinity::None,
             .collation = input_.binary_collation,
             .left = input_.representative_controller->effect_register,
             .right = input_.representative_controller->replace_register,
@@ -223,7 +223,7 @@ class GroupedAggregateEmitter final {
         !compared.has_value()) {
       return compared;
     }
-    if (auto jumped = EmitJumpIf(input_.comparison_register, JumpCondition::kIfFalse, *keep);
+    if (auto jumped = EmitJumpIf(input_.comparison_register, JumpCondition::IfFalse, *keep);
         !jumped.has_value()) {
       return jumped;
     }
@@ -289,7 +289,7 @@ class GroupedAggregateEmitter final {
       stopped = *label;
     }
 
-    if (auto jumped = EmitJumpIf(input_.has_group_register, JumpCondition::kIfFalse, *first);
+    if (auto jumped = EmitJumpIf(input_.has_group_register, JumpCondition::IfFalse, *first);
         !jumped.has_value()) {
       return jumped;
     }
@@ -425,7 +425,7 @@ class GroupedAggregateEmitter final {
       stopped = *label;
     }
 
-    if (auto jumped = EmitJumpIf(input_.has_group_register, JumpCondition::kIfFalse, *no_group);
+    if (auto jumped = EmitJumpIf(input_.has_group_register, JumpCondition::IfFalse, *no_group);
         !jumped.has_value()) {
       return jumped;
     }

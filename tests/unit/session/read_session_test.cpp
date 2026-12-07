@@ -172,11 +172,11 @@ class UnlockFailingFile final : public File {
   Result<ByteCount> DoReadAt(MutableByteView destination, FileOffset offset) override {
     ++state_->delegated_calls;
     if (state_->fail_reads) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected read failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected read failure"));
     }
     if (state_->successful_reads_before_failure.has_value()) {
       if (*state_->successful_reads_before_failure == 0U) {
-        return std::unexpected(Error::Create(ErrorCode::kIo, "injected retry read failure"));
+        return std::unexpected(Error::Create(ErrorCode::Io, "injected retry read failure"));
       }
       --*state_->successful_reads_before_failure;
     }
@@ -217,7 +217,7 @@ class UnlockFailingFile final : public File {
     ++state_->attempts;
     if (state_->failures_remaining > 0) {
       --state_->failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected unlock failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected unlock failure"));
     }
     return delegate_->Unlock(lock);
   }
@@ -363,7 +363,7 @@ class TemporaryTrackingFile final : public File {
     if (!temporary_ && state_->main_read_failure_offset == offset) {
       state_->main_read_failure_offset.reset();
       ++state_->main_read_failures;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected source cursor read failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected source cursor read failure"));
     }
     auto read = delegate_->ReadAt(destination, offset);
     if (!read.has_value()) {
@@ -376,7 +376,7 @@ class TemporaryTrackingFile final : public File {
     if (temporary_ && state_->writes_until_failure.has_value()) {
       if (*state_->writes_until_failure == 0U) {
         state_->writes_until_failure.reset();
-        return std::unexpected(Error::Create(ErrorCode::kIo, "injected temporary write failure"));
+        return std::unexpected(Error::Create(ErrorCode::Io, "injected temporary write failure"));
       }
       --*state_->writes_until_failure;
     }
@@ -514,17 +514,17 @@ TEST(ReadSession, UsesExtractedDefaultsOnlyForPhysicallyMissingFields) {
       session,
       "SELECT real_text,minimum_text,wrapped_minimum,ordinary_any FROM spelling ORDER BY a");
   for (std::size_t execution = 0; execution < 2U; ++execution) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(4U, statement.row().size());
     EXPECT_EQ("5.00", TextValue(statement.row()[0]));
     EXPECT_EQ("-0009223372036854775808", TextValue(statement.row()[1]));
     EXPECT_EQ(std::numeric_limits<std::int64_t>::min(), IntegerValue(statement.row()[2]));
     EXPECT_EQ(5, IntegerValue(statement.row()[3]));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     for (const SqlValue& value : statement.row()) {
-      EXPECT_EQ(SqlValueType::kNull, value.type());
+      EXPECT_EQ(SqlValueType::Null, value.type());
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
 }
@@ -553,7 +553,7 @@ void ExpectIntegratedAggregateMetadata(const ReadStatement& statement) {
   for (std::size_t index = 0; index < kNames.size(); ++index) {
     EXPECT_EQ(kNames[index], statement.result_columns()[index].name);
     EXPECT_EQ(std::nullopt, statement.result_columns()[index].declared_type);
-    EXPECT_EQ(TypeAffinity::kNone, statement.result_columns()[index].affinity);
+    EXPECT_EQ(TypeAffinity::None, statement.result_columns()[index].affinity);
   }
 }
 
@@ -561,7 +561,7 @@ void ExpectIntegratedAggregateFirstExecution(ReadStatement& statement) {
   RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(0)));
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(5U, statement.row().size());
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
   EXPECT_EQ(21, IntegerValue(statement.row()[1]));
@@ -572,13 +572,13 @@ void ExpectIntegratedAggregateFirstExecution(ReadStatement& statement) {
       TextValue(statement.row()[3]));
   EXPECT_EQ(2, IntegerValue(statement.row()[4]));
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(11, IntegerValue(statement.row()[1]));
   EXPECT_EQ("row-01", TextValue(statement.row()[2]));
   EXPECT_EQ("row-31,row-28,row-25,row-22,row-19,row-16,row-13", TextValue(statement.row()[3]));
   EXPECT_EQ(2, IntegerValue(statement.row()[4]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 void ExpectIntegratedAggregateReboundExecution(ReadStatement& statement) {
@@ -586,14 +586,14 @@ void ExpectIntegratedAggregateReboundExecution(ReadStatement& statement) {
   RequireStatus(statement.Bind(1, SqlValue::Integer(40)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(15)));
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(5U, statement.row().size());
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
   EXPECT_EQ(21, IntegerValue(statement.row()[1]));
   EXPECT_EQ("row-02", TextValue(statement.row()[2]));
   EXPECT_EQ("row-32,row-30,row-29,row-27", TextValue(statement.row()[3]));
   EXPECT_EQ(2, IntegerValue(statement.row()[4]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 void ExerciseIntegratedAggregate(ReadStatement& statement) {
@@ -606,57 +606,57 @@ void ExerciseIntegratedAggregate(ReadStatement& statement) {
 TEST(ReadSession, OpensLazilyAndReportsMissingCorruptAndEmptyDatabases) {
   const auto null_vfs = ReadSession::Open(std::unique_ptr<Vfs>{}, "unused.db");
   ASSERT_FALSE(null_vfs.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, null_vfs.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, null_vfs.error().code());
 
   const std::filesystem::path missing = UniquePath("missing");
   const auto missing_open = ReadSession::Open(missing.string());
   ASSERT_FALSE(missing_open.has_value());
-  EXPECT_EQ(ErrorCode::kCannotOpen, missing_open.error().code());
+  EXPECT_EQ(ErrorCode::CannotOpen, missing_open.error().code());
 
   const TemporaryFile corrupt{"corrupt", TemporaryFile::Contents{"not a database"}};
   ReadSession corrupt_session = TakeValue(ReadSession::Open(corrupt.path().string()));
   const auto corrupt_prepare = corrupt_session.Prepare(Utf8View{"SELECT 1"});
   ASSERT_FALSE(corrupt_prepare.has_value());
-  EXPECT_EQ(ErrorCode::kNotDatabase, corrupt_prepare.error().code());
+  EXPECT_EQ(ErrorCode::NotDatabase, corrupt_prepare.error().code());
 
   const TemporaryFile empty{"empty", TemporaryFile::Contents{}};
   ReadSession empty_session = TakeValue(ReadSession::Open(empty.path().string()));
   ReadStatement constant = PrepareStatement(empty_session, "SELECT 1");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(constant.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(constant.Step()));
   EXPECT_EQ(1, IntegerValue(constant.row().front()));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(constant.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(constant.Step()));
 
   ReadStatement schema = PrepareStatement(empty_session, "SELECT name FROM sqlite_schema");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(schema.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(schema.Step()));
 }
 
 TEST(ReadSession, AcceptsTemporaryStorageOptionsOnPathAndVfsOverloads) {
   const ReadSessionOptions memory_options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
               .sorter_memory_threshold = ByteCount{4096},
           },
   };
   ReadSession path_session = TakeValue(ReadSession::Open(FixturePath().string(), memory_options));
   ReadStatement path_statement = PrepareStatement(
       path_session, "SELECT id, name FROM items ORDER BY name DESC LIMIT 2 OFFSET 1");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(path_statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(path_statement.Step()));
   EXPECT_EQ(2, IntegerValue(path_statement.row()[0]));
   EXPECT_EQ("beta", TextValue(path_statement.row()[1]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(path_statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(path_statement.Step()));
   EXPECT_EQ(1, IntegerValue(path_statement.row()[0]));
   EXPECT_EQ("alpha", TextValue(path_statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(path_statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(path_statement.Step()));
   RequireStatus(path_statement.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(path_statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(path_statement.Step()));
   EXPECT_EQ(2, IntegerValue(path_statement.row()[0]));
   RequireStatus(path_statement.Finalize());
 
   const ReadSessionOptions file_options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = ByteCount{256},
           },
   };
@@ -664,15 +664,15 @@ TEST(ReadSession, AcceptsTemporaryStorageOptionsOnPathAndVfsOverloads) {
       ReadSession::Open(std::make_unique<NativeVfs>(), FixturePath().string(), file_options));
   ReadStatement vfs_statement =
       PrepareStatement(vfs_session, "SELECT id, name FROM items ORDER BY name LIMIT 2");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(vfs_statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(vfs_statement.Step()));
   EXPECT_EQ(1, IntegerValue(vfs_statement.row()[0]));
   EXPECT_EQ("alpha", TextValue(vfs_statement.row()[1]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(vfs_statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(vfs_statement.Step()));
   EXPECT_EQ(2, IntegerValue(vfs_statement.row()[0]));
   EXPECT_EQ("beta", TextValue(vfs_statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(vfs_statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(vfs_statement.Step()));
   RequireStatus(vfs_statement.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(vfs_statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(vfs_statement.Step()));
   EXPECT_EQ(1, IntegerValue(vfs_statement.row()[0]));
   RequireStatus(vfs_statement.Finalize());
 
@@ -681,16 +681,16 @@ TEST(ReadSession, AcceptsTemporaryStorageOptionsOnPathAndVfsOverloads) {
   invalid.temporary_storage.mode = static_cast<TemporaryStoreMode>(2);
   const auto rejected = ReadSession::Open(FixturePath().string(), invalid);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
 }
 
 TEST(ReadSession, ConstructsNativeFalseAndWithoutMembershipContext) {
   auto session = TakeValue(ReadSession::Open(MembershipFixturePath().string()));
   auto statement = PrepareStatement(session, "SELECT missing_name AND 0");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(1U, statement.row().size());
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, PreservesOrdinaryConstructorDeletionAcrossQueryBoundaries) {
@@ -714,12 +714,12 @@ TEST(ReadSession, PreservesOrdinaryConstructorDeletionAcrossQueryBoundaries) {
   for (const auto& test : cases) {
     SCOPED_TRACE(test.sql);
     auto statement = PrepareStatement(session, test.sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(1U, statement.row().size());
     EXPECT_EQ(test.value, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(test.value, IntegerValue(statement.row()[0]));
     RequireStatus(statement.Finalize());
   }
@@ -742,10 +742,10 @@ TEST(ReadSession, RetainsDeletedConstructorParametersAcrossMovesAndRebinding) {
   EXPECT_EQ("parameter_zero", statement.result_columns()[1].name);
   for (const std::int64_t value : {0, 1, -1}) {
     RequireStatus(statement.Bind(9, SqlValue::Integer(value)));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(0, IntegerValue(statement.row()[0]));
     EXPECT_EQ(0, IntegerValue(statement.row()[1]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
   RequireStatus(statement.Finalize());
@@ -768,17 +768,17 @@ TEST(ReadSession, RetainsNativeConstructorFlagsFunctionsAndEagerValuesErrors) {
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   }
 }
 
 TEST(ReadSession, OmitsNativeUnusedLiteralMaterializationForExists) {
   auto session = TakeValue(ReadSession::Open(MembershipFixturePath().string()));
   auto statement = PrepareStatement(session, "SELECT EXISTS(SELECT 0x10000000000000000)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(1U, statement.row().size());
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, PreservesNativeLiteralDemandAcrossIgnoredQueryConsumers) {
@@ -808,12 +808,12 @@ TEST(ReadSession, PreservesNativeLiteralDemandAcrossIgnoredQueryConsumers) {
   for (const auto& test : cases) {
     SCOPED_TRACE(test.sql);
     auto statement = PrepareStatement(session, test.sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(1U, statement.row().size());
     EXPECT_EQ(test.value, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(test.value, IntegerValue(statement.row()[0]));
     RequireStatus(statement.Finalize());
   }
@@ -836,9 +836,9 @@ TEST(ReadSession, RetainsUnusedLiteralParametersAcrossResetAndRebinding) {
   for (const std::int64_t allowed : {0, 1, 0, 1}) {
     RequireStatus(statement.Bind(1, SqlValue::Integer(allowed)));
     RequireStatus(statement.Bind(9, SqlValue::Text("ignored value")));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(allowed, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
   RequireStatus(statement.Finalize());
@@ -864,7 +864,7 @@ TEST(ReadSession, RetainsNativeRequiredLiteralAndConstructorDiagnostics) {
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     EXPECT_NE(std::string::npos, rejected.error().ToString().find("hex literal too big"));
   }
   for (const std::string_view sql : {
@@ -875,11 +875,11 @@ TEST(ReadSession, RetainsNativeRequiredLiteralAndConstructorDiagnostics) {
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     EXPECT_NE(std::string::npos, rejected.error().ToString().find("ORDER BY term out of range"));
   }
   auto ordinal = PrepareStatement(session, "SELECT 9 ORDER BY 0_1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(ordinal.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(ordinal.Step()));
   EXPECT_EQ(9, IntegerValue(ordinal.row()[0]));
   const auto missing =
       session.Prepare(Utf8View{"SELECT EXISTS(SELECT 0x10000000000000000,missing_name)"});
@@ -890,10 +890,10 @@ TEST(ReadSession, RetainsNativeRequiredLiteralAndConstructorDiagnostics) {
 TEST(ReadSession, PreservesNativeMultirowValuesConstructorBooleanRewrites) {
   auto session = TakeValue(ReadSession::Open(MembershipFixturePath().string()));
   auto statement = PrepareStatement(session, "SELECT (VALUES(TRUE),(2)) FROM booleans");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(1U, statement.row().size());
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, DistinguishesRawIsFromNativeValuesConstructorNullTests) {
@@ -915,9 +915,9 @@ TEST(ReadSession, DistinguishesRawIsFromNativeValuesConstructorNullTests) {
   for (const auto& test : cases) {
     SCOPED_TRACE(test.sql);
     auto statement = PrepareStatement(session, test.sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(test.expected, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -932,7 +932,7 @@ TEST(ReadSession, PreservesNativeValuesConstructorDiagnosticPhases) {
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   }
   for (const std::string_view sql : {
            "SELECT (VALUES(1),(abs())) IN ()",
@@ -940,9 +940,9 @@ TEST(ReadSession, PreservesNativeValuesConstructorDiagnosticPhases) {
        }) {
     SCOPED_TRACE(sql);
     auto statement = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(0, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -951,7 +951,7 @@ TEST(ReadSession, RejectsMissingValuesSourceCollationDuringPreparation) {
   const auto rejected =
       session.Prepare(Utf8View{"SELECT (VALUES('a' COLLATE missing_collation),('b'))"});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   EXPECT_NE(std::string::npos,
             rejected.error().ToString().find("no such collation sequence: missing_collation"));
 }
@@ -968,7 +968,7 @@ TEST(ReadSession, RetainsValuesSourceTypesWithoutRequiringDeletedOrIncomingSourc
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     EXPECT_NE(std::string::npos,
               rejected.error().ToString().find("no such collation sequence: missing_collation"));
   }
@@ -986,21 +986,21 @@ TEST(ReadSession, RetainsValuesSourceTypesWithoutRequiringDeletedOrIncomingSourc
        }) {
     SCOPED_TRACE(test.sql);
     auto statement = PrepareStatement(session, test.sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(test.expected, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   auto reusable = PrepareStatement(session, "SELECT (VALUES(?1 COLLATE NOCASE),(?2))='same'");
   RequireStatus(reusable.Bind(1, SqlValue::Text("same")));
   RequireStatus(reusable.Bind(2, SqlValue::Text("ignored")));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(reusable.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(reusable.Step()));
   EXPECT_EQ(1, IntegerValue(reusable.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(reusable.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(reusable.Step()));
   RequireStatus(reusable.Reset());
   RequireStatus(reusable.Bind(1, SqlValue::Text("different")));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(reusable.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(reusable.Step()));
   EXPECT_EQ(0, IntegerValue(reusable.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(reusable.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(reusable.Step()));
 }
 
 TEST(ReadSession, PreservesValuesSourceTypeErrorOrderAcrossClausesChunksAndReferences) {
@@ -1086,7 +1086,7 @@ TEST(ReadSession, PreservesValuesSourceTypeErrorOrderAcrossClausesChunksAndRefer
     SCOPED_TRACE(test.sql);
     const auto rejected = session.Prepare(Utf8View{test.sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     EXPECT_NE(std::string::npos, rejected.error().ToString().find("no such collation sequence: " +
                                                                   std::string{test.collation}));
   }
@@ -1125,15 +1125,15 @@ TEST(ReadSession, PreservesNativeMixedValuesProducerChunksBeforeConsumerOffset) 
     auto statement = PrepareStatement(session, sql);
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   }
   auto filtered =
       PrepareStatement(session,
                        "SELECT (VALUES(1),(2),(iif(x=1,abs(-9223372036854775808),x)),(4),(5) "
                        "UNION ALL SELECT 99 LIMIT 1 OFFSET 3) FROM t WHERE x=1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(filtered.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(filtered.Step()));
   EXPECT_EQ(4, IntegerValue(filtered.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(filtered.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(filtered.Step()));
 }
 
 TEST(ReadSession, KeepsSingleValuesRowsConsumerFilteredBeforeOffset) {
@@ -1141,9 +1141,9 @@ TEST(ReadSession, KeepsSingleValuesRowsConsumerFilteredBeforeOffset) {
   auto statement = PrepareStatement(session,
                                     "SELECT (VALUES(abs(-9223372036854775808)) "
                                     "UNION ALL SELECT 2 LIMIT 1 OFFSET 1)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(2, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, PreservesNativeValuesProducerEvaluationForExists) {
@@ -1155,19 +1155,19 @@ TEST(ReadSession, PreservesNativeValuesProducerEvaluationForExists) {
        }) {
     SCOPED_TRACE(sql);
     auto statement = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   auto eager = PrepareStatement(session, "SELECT EXISTS(VALUES(abs(-9223372036854775808)),(2))");
   for (int execution = 0; execution < 2; ++execution) {
     SCOPED_TRACE(execution);
     const auto failed = eager.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     const auto reset = eager.Reset();
     ASSERT_FALSE(reset.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, reset.error().code());
+    EXPECT_EQ(ErrorCode::Generic, reset.error().code());
   }
 }
 
@@ -1192,9 +1192,9 @@ TEST(ReadSession, KeepsInvalidValuesFunctionAritiesInNativeFallbackRows) {
     SCOPED_TRACE(function);
     auto statement =
         PrepareStatement(session, "SELECT (VALUES(1),(" + std::string{function} + ")) IN ()");
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(0, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -1208,10 +1208,10 @@ TEST(ReadSession, PreservesNativeIncomingValuesCodeWithoutLateResolution) {
     SCOPED_TRACE(sql);
     auto statement = PrepareStatement(session, sql);
     for (int row = 0; row < 2; ++row) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(1, IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   for (const std::string_view sql : {
            "VALUES(likelihood(1,2)),(2)",
@@ -1222,7 +1222,7 @@ TEST(ReadSession, PreservesNativeIncomingValuesCodeWithoutLateResolution) {
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   }
 }
 
@@ -1238,15 +1238,15 @@ TEST(ReadSession, KeepsNativeValuesConstantWalksWithinTheExpressionDepthLimit) {
         first_row ? "VALUES(" + expression + "),(0)" : "VALUES(0),(" + expression + ")";
     auto statement = PrepareStatement(session, sql);
     for (int row = 0; row < 2; ++row) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ((first_row == (row == 0)) ? kMaximumExpressionConstructionDepth : 0U,
                 IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   const auto rejected = session.Prepare(Utf8View{"VALUES(0),(" + expression + "+1)"});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
 }
 
 TEST(ReadSession, KeepsIncomingValuesLikelihoodCollationsWithoutBindingTheUnusedValue) {
@@ -1259,32 +1259,32 @@ TEST(ReadSession, KeepsIncomingValuesLikelihoodCollationsWithoutBindingTheUnused
     SCOPED_TRACE(sql);
     auto statement = PrepareStatement(session, sql);
     for (std::int64_t expected = 0; expected < 2; ++expected) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   const auto rejected =
       session.Prepare(Utf8View{"VALUES(0),(likelihood('a','ignored' COLLATE missing)='A')"});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
 }
 
 TEST(ReadSession, ExecutesDistinctValuesAndCompoundsThroughThePublicApi) {
   const ReadSessionOptions memory_options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
           },
   };
   ReadSession memory = TakeValue(ReadSession::Open(FixturePath().string(), memory_options));
   ReadStatement set = PrepareStatement(
       memory, "VALUES(3),(1),(2) UNION SELECT DISTINCT id FROM items ORDER BY 1 LIMIT 4");
   for (std::int64_t expected = 1; expected <= 3; ++expected) {
-    EXPECT_EQ(ReadStep::kRow, TakeValue(set.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(set.Step()));
     EXPECT_EQ(expected, IntegerValue(set.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(set.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(set.Step()));
 
   ReadStatement rebound =
       PrepareStatement(memory, "VALUES(?1),(?2) UNION ALL SELECT ?3 ORDER BY 1 LIMIT 2 OFFSET 1");
@@ -1292,11 +1292,11 @@ TEST(ReadSession, ExecutesDistinctValuesAndCompoundsThroughThePublicApi) {
     RequireStatus(rebound.Bind(1, SqlValue::Integer(first)));
     RequireStatus(rebound.Bind(2, SqlValue::Integer(second)));
     RequireStatus(rebound.Bind(3, SqlValue::Integer(third)));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(rebound.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(rebound.Step()));
     EXPECT_EQ(second, IntegerValue(rebound.row()[0]));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(rebound.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(rebound.Step()));
     EXPECT_EQ(third, IntegerValue(rebound.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(rebound.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(rebound.Step()));
   };
   run(1, 2, 3);
   RequireStatus(rebound.Reset());
@@ -1305,7 +1305,7 @@ TEST(ReadSession, ExecutesDistinctValuesAndCompoundsThroughThePublicApi) {
   const ReadSessionOptions file_options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = ByteCount{256},
           },
   };
@@ -1315,11 +1315,11 @@ TEST(ReadSession, ExecutesDistinctValuesAndCompoundsThroughThePublicApi) {
                                            "UNION SELECT 'B' "
                                            "UNION SELECT 'a' "
                                            "ORDER BY 1 COLLATE BINARY");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(ordered.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(ordered.Step()));
   EXPECT_EQ("B", TextValue(ordered.row()[0]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(ordered.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(ordered.Step()));
   EXPECT_EQ("a", TextValue(ordered.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(ordered.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(ordered.Step()));
 }
 
 TEST(ReadSession, PreparesOneStatementAndPublishesTheTailOffset) {
@@ -1329,7 +1329,7 @@ TEST(ReadSession, PreparesOneStatementAndPublishesTheTailOffset) {
   ReadPrepareOutput first = TakeValue(session.Prepare(Utf8View{sql}));
   ASSERT_TRUE(first.statement.has_value());
   EXPECT_EQ(26U, first.next_offset.value());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(first.statement->Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(first.statement->Step()));
   EXPECT_EQ(1, IntegerValue(first.statement->row().front()));
 
   constexpr std::string_view empty = " ; -- only empty\n ; ";
@@ -1339,13 +1339,13 @@ TEST(ReadSession, PreparesOneStatementAndPublishesTheTailOffset) {
 
   const auto syntax = session.Prepare(Utf8View{"SELECT )"});
   ASSERT_FALSE(syntax.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, syntax.error().code());
+  EXPECT_EQ(ErrorCode::Generic, syntax.error().code());
 
   ReadStatement order_by =
       PrepareStatement(session, "SELECT Name FROM Items ORDER BY Name LIMIT 1");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(order_by.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(order_by.Step()));
   EXPECT_EQ("alpha", TextValue(order_by.row().front()));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(order_by.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(order_by.Step()));
 }
 
 TEST(ReadSession, ExecutesInnerLeftOnAndWhereWithoutFakeUnmatchedRows) {
@@ -1354,30 +1354,30 @@ TEST(ReadSession, ExecutesInnerLeftOnAndWhereWithoutFakeUnmatchedRows) {
       PrepareStatement(session,
                        "SELECT a.id,b.id FROM Items a INNER JOIN Items b ON a.id=b.id AND b.id<2 "
                        "ORDER BY a.id");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(inner.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(inner.Step()));
   EXPECT_EQ(1, IntegerValue(inner.row()[0]));
   EXPECT_EQ(1, IntegerValue(inner.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(inner.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(inner.Step()));
   ReadStatement left = PrepareStatement(session,
                                         "SELECT a.id,b.id,b._rowid_ FROM Items a LEFT JOIN Items b "
                                         "ON a.id=b.id AND b.id<2 ORDER BY a.id");
   for (std::int64_t id = 1; id <= 3; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(left.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(left.Step()));
     EXPECT_EQ(id, IntegerValue(left.row()[0]));
     if (id == 1) {
       EXPECT_EQ(1, IntegerValue(left.row()[1]));
       EXPECT_EQ(1, IntegerValue(left.row()[2]));
     } else {
-      EXPECT_EQ(SqlValueType::kNull, left.row()[1].type());
-      EXPECT_EQ(SqlValueType::kNull, left.row()[2].type());
+      EXPECT_EQ(SqlValueType::Null, left.row()[1].type());
+      EXPECT_EQ(SqlValueType::Null, left.row()[2].type());
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(left.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(left.Step()));
   ReadStatement filtered =
       PrepareStatement(session,
                        "SELECT a.id FROM Items a LEFT JOIN Items b ON a.id=b.id "
                        "WHERE b.id IS NULL");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(filtered.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(filtered.Step()));
 }
 
 TEST(ReadSession, DistinguishesWholeAliasOnTermsFromPreservedOuterOnTerms) {
@@ -1386,7 +1386,7 @@ TEST(ReadSession, DistinguishesWholeAliasOnTermsFromPreservedOuterOnTerms) {
     SCOPED_TRACE(join);
     ReadStatement copied = PrepareStatement(
         session, "SELECT 0 AS no FROM Items a " + std::string{join} + " Items b ON no");
-    EXPECT_EQ(ReadStep::kDone, TakeValue(copied.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(copied.Step()));
     for (const std::string_view condition : {"0", "+no"}) {
       SCOPED_TRACE(condition);
       ReadStatement preserved =
@@ -1394,10 +1394,10 @@ TEST(ReadSession, DistinguishesWholeAliasOnTermsFromPreservedOuterOnTerms) {
                                         " Items b ON " + std::string{condition});
       const std::size_t rows = join == "FULL JOIN" ? 6U : 3U;
       for (std::size_t index = 0; index < rows; ++index) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(preserved.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(preserved.Step()));
         EXPECT_EQ(0, IntegerValue(preserved.row()[0]));
       }
-      EXPECT_EQ(ReadStep::kDone, TakeValue(preserved.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(preserved.Step()));
     }
   }
 }
@@ -1416,7 +1416,7 @@ TEST(ReadSession, ObservesNativeTruthOnlyAfterEffectiveOuterOnRetirement) {
     ReadStatement statement = PrepareStatement(session, sql);
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
   }
   for (const std::string_view sql : {
@@ -1427,9 +1427,9 @@ TEST(ReadSession, ObservesNativeTruthOnlyAfterEffectiveOuterOnRetirement) {
        }) {
     SCOPED_TRACE(sql);
     ReadStatement statement = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -1467,13 +1467,13 @@ TEST(ReadSession, RetainsUnvisitedNativeOuterOnFlagsInReducedJoinInLists) {
       const auto step = statement.Step();
       if (condition.overflow) {
         ASSERT_FALSE(step.has_value());
-        EXPECT_EQ(ErrorCode::kGeneric, step.error().code());
+        EXPECT_EQ(ErrorCode::Generic, step.error().code());
         EXPECT_NE(std::string_view::npos, step.error().message().find("integer overflow"));
       } else {
         ASSERT_TRUE(step.has_value()) << step.error().ToString();
-        ASSERT_EQ(ReadStep::kRow, *step);
+        ASSERT_EQ(ReadStep::Row, *step);
         EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       }
     }
   }
@@ -1497,14 +1497,14 @@ TEST(ReadSession, RunsFlagFreeOnGuardsBeforeEvenEmptyPreservingInputs) {
       const auto step = copied.Step();
       if (test.bypasses_empty_inputs) {
         ASSERT_FALSE(step.has_value());
-        EXPECT_EQ(ErrorCode::kGeneric, step.error().code());
+        EXPECT_EQ(ErrorCode::Generic, step.error().code());
         EXPECT_NE(std::string_view::npos, step.error().message().find("integer overflow"));
       } else {
         ASSERT_TRUE(step.has_value()) << step.error().ToString();
-        EXPECT_EQ(ReadStep::kDone, *step);
+        EXPECT_EQ(ReadStep::Done, *step);
       }
       ReadStatement raw = PrepareStatement(session, prefix + std::string{test.definition});
-      EXPECT_EQ(ReadStep::kDone, TakeValue(raw.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(raw.Step()));
     }
   }
 }
@@ -1516,12 +1516,12 @@ TEST(ReadSession, AppliesCopiedOnTermsAtTheirForwardSourceWithoutChangingTheirOw
                        "SELECT c.id=2 AS later FROM Items a LEFT JOIN Items b ON later "
                        "CROSS JOIN Items c ORDER BY a.id,b.id");
   for (int row = 0; row < 9; ++row) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   RequireStatus(statement.Finalize());
 }
@@ -1538,9 +1538,9 @@ TEST(ReadSession, AppliesFlagFreeOnTermsInsideNullExtensionAndRightReplayBodies)
        }) {
     SCOPED_TRACE(sql);
     ReadStatement statement = PrepareStatement(session, sql);
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -1551,28 +1551,28 @@ TEST(ReadSession, ExecutesMergedUsingAndNaturalOutputWithoutLosingQualifiedRight
                        "SELECT id,a.id,b.id FROM model_rows a LEFT JOIN items b USING(id) "
                        "WHERE a.id<=5 ORDER BY id");
   for (std::int64_t id = 1; id <= 5; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(using_columns.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(using_columns.Step()));
     EXPECT_EQ(id, IntegerValue(using_columns.row()[0]));
     EXPECT_EQ(id, IntegerValue(using_columns.row()[1]));
     if (id == 5) {
-      EXPECT_EQ(SqlValueType::kNull, using_columns.row()[2].type());
+      EXPECT_EQ(SqlValueType::Null, using_columns.row()[2].type());
     } else {
       EXPECT_EQ(id, IntegerValue(using_columns.row()[2]));
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(using_columns.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(using_columns.Step()));
   ReadStatement natural = PrepareStatement(
       session, "SELECT a.id,b.id FROM items a NATURAL LEFT JOIN items b ORDER BY a.id");
   for (std::int64_t id = 1; id <= 4; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(natural.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(natural.Step()));
     EXPECT_EQ(id, IntegerValue(natural.row()[0]));
     if (id == 3) {
-      EXPECT_EQ(SqlValueType::kNull, natural.row()[1].type());
+      EXPECT_EQ(SqlValueType::Null, natural.row()[1].type());
     } else {
       EXPECT_EQ(id, IntegerValue(natural.row()[1]));
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(natural.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(natural.Step()));
 }
 
 TEST(ReadSession, PreservesUnmatchedRightRowsAndNeverReplaysWhereRejectedMatches) {
@@ -1582,47 +1582,47 @@ TEST(ReadSession, PreservesUnmatchedRightRowsAndNeverReplaysWhereRejectedMatches
                        "SELECT a.id,b.id FROM items a RIGHT JOIN model_rows b ON a.id=b.id "
                        "WHERE b.id<=5 ORDER BY b.id");
   for (std::int64_t id = 1; id <= 5; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(id, IntegerValue(statement.row()[1]));
     if (id == 5) {
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[0].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[0].type());
     } else {
       EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   ReadStatement rejected =
       PrepareStatement(session,
                        "SELECT a.id,b.id FROM items a RIGHT JOIN items b ON a.id=b.id "
                        "WHERE a.id IS NULL");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(rejected.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(rejected.Step()));
 }
 
 TEST(ReadSession, PreservesBothFullJoinSidesAndPublishesMergedKeys) {
   ReadSession session = TakeValue(ReadSession::Open(ReadCompatibilityFixturePath().string()));
   ReadStatement disjoint = PrepareStatement(
       session, "SELECT count(),count(a.id),count(b.id) FROM items a FULL JOIN items b ON 0");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(disjoint.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(disjoint.Step()));
   EXPECT_EQ(8, IntegerValue(disjoint.row()[0]));
   EXPECT_EQ(4, IntegerValue(disjoint.row()[1]));
   EXPECT_EQ(4, IntegerValue(disjoint.row()[2]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(disjoint.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(disjoint.Step()));
   ReadStatement merged =
       PrepareStatement(session,
                        "SELECT id,a.id,b.id FROM items a FULL JOIN model_rows b USING(id) "
                        "WHERE id<=5 ORDER BY id");
   EXPECT_EQ(std::nullopt, merged.result_columns()[0].declared_type);
   for (std::int64_t id = 1; id <= 5; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(merged.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(merged.Step()));
     EXPECT_EQ(id, IntegerValue(merged.row()[0]));
     EXPECT_EQ(id, IntegerValue(merged.row()[2]));
     if (id == 5) {
-      EXPECT_EQ(SqlValueType::kNull, merged.row()[1].type());
+      EXPECT_EQ(SqlValueType::Null, merged.row()[1].type());
     } else {
       EXPECT_EQ(id, IntegerValue(merged.row()[1]));
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(merged.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(merged.Step()));
 }
 
 TEST(ReadSession, ExecutesNativeScalarInExpressionLists) {
@@ -1631,13 +1631,13 @@ TEST(ReadSession, ExecutesNativeScalarInExpressionLists) {
       session, "SELECT 2 IN (1,2,3),4 NOT IN (1,2,NULL),NULL IN (),NULL NOT IN ()");
   ASSERT_EQ(4U, statement.result_columns().size());
   for (std::size_t execution = 0; execution < 2U; ++execution) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(4U, statement.row().size());
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(SqlValueType::kNull, statement.row()[1].type());
+    EXPECT_EQ(SqlValueType::Null, statement.row()[1].type());
     EXPECT_EQ(0, IntegerValue(statement.row()[2]));
     EXPECT_EQ(1, IntegerValue(statement.row()[3]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
 }
@@ -1685,16 +1685,16 @@ TEST(ReadSession, PreservesNativeInParserRewritesCollationsAndBooleanNameResolut
   for (const auto& test_case : cases) {
     SCOPED_TRACE(test_case.sql);
     auto statement = PrepareStatement(session, test_case.sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(test_case.expected.size(), statement.row().size());
     for (std::size_t index = 0; index < test_case.expected.size(); ++index) {
       if (test_case.expected[index].has_value()) {
         EXPECT_EQ(*test_case.expected[index], IntegerValue(statement.row()[index]));
       } else {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[index].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[index].type());
       }
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -1712,10 +1712,10 @@ TEST(ReadSession, RejectsNormalizedInConstructionOverflowBeforeAnEmptyListCanDel
   EXPECT_FALSE(rejected.has_value());
   auto admitted =
       PrepareStatement(session, query(kMaximumExpressionConstructionDepth - 2U) + " IN ()");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(admitted.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(admitted.Step()));
   EXPECT_EQ(0, IntegerValue(admitted.row()[0]));
   auto discarded = PrepareStatement(session, "SELECT absent_column IN (1) IN ()");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(discarded.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(discarded.Step()));
   EXPECT_EQ(0, IntegerValue(discarded.row()[0]));
   EXPECT_FALSE(session
                    .Prepare(Utf8View{"SELECT (" + query(kMaximumExpressionConstructionDepth - 2U) +
@@ -1729,7 +1729,7 @@ TEST(ReadSession, RejectsNormalizedInConstructionOverflowBeforeAnEmptyListCanDel
     folded += " IN (1)";
   }
   auto unary = PrepareStatement(session, folded + " IN ()");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(unary.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(unary.Step()));
   EXPECT_EQ(0, IntegerValue(unary.row()[0]));
 }
 
@@ -1745,11 +1745,11 @@ TEST(ReadSession, PreservesNativeCollateConstructionHeightAfterValidatingItsOper
     return "SELECT (NOT ((" + value + ") COLLATE BINARY)) IN ()";
   };
   auto admitted = PrepareStatement(session, collate(operand));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(admitted.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(admitted.Step()));
   EXPECT_EQ(0, IntegerValue(admitted.row()[0]));
   const auto rejected = session.Prepare(Utf8View{collate(operand + " IN (1)")});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
 }
 
 TEST(ReadSession, PreservesNativeFunctionAttachmentConstructionHeights) {
@@ -1763,7 +1763,7 @@ TEST(ReadSession, PreservesNativeFunctionAttachmentConstructionHeights) {
   for (const std::string& sql : {"SELECT sum(1) FILTER (WHERE " + operand + ") IN ()",
                                  "SELECT sum(1 ORDER BY " + operand + ") IN ()"}) {
     auto statement = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(0, IntegerValue(statement.row()[0]));
   }
 }
@@ -1771,14 +1771,14 @@ TEST(ReadSession, PreservesNativeFunctionAttachmentConstructionHeights) {
 TEST(ReadSession, PreservesNativeCollateFunctionAndAggregatePresence) {
   auto session = TakeValue(ReadSession::Open(MembershipFixturePath().string()));
   auto scalar = PrepareStatement(session, "SELECT missing_function() COLLATE BINARY IN ()");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(scalar.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(scalar.Step()));
   EXPECT_EQ(0, IntegerValue(scalar.row()[0]));
   auto aggregate = PrepareStatement(session, "SELECT sum(x) COLLATE BINARY IN () FROM t");
   for (std::size_t row = 0; row < 3U; ++row) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(aggregate.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(aggregate.Step()));
     EXPECT_EQ(0, IntegerValue(aggregate.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(aggregate.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(aggregate.Step()));
 }
 
 TEST(ReadSession, PreservesNativeInInducedAndDeletionAndIntegerConstantIdentity) {
@@ -1790,14 +1790,14 @@ TEST(ReadSession, PreservesNativeInInducedAndDeletionAndIntegerConstantIdentity)
                        "'abc' IS ((1 IN ()) AND absent_column),1 IN ((1 IN ()) AND absent_column),"
                        "(1 IN ()) AND (SELECT missing_function()),"
                        "(1 IN ()) AND (missing_function() COLLATE BINARY)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(7U, statement.row().size());
   for (const auto& value : statement.row()) {
     EXPECT_EQ(0, IntegerValue(value));
   }
   auto parameters = PrepareStatement(session, "SELECT ?9 AND (1 IN ())");
   EXPECT_EQ(9U, parameters.parameter_count());
-  ASSERT_EQ(ReadStep::kRow, TakeValue(parameters.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(parameters.Step()));
   EXPECT_EQ(0, IntegerValue(parameters.row()[0]));
   for (const std::string_view sql : {
            "SELECT (1 IN ()) AND missing_function()",
@@ -1820,7 +1820,7 @@ TEST(ReadSession, PreservesNativeIntegerZeroFlagsBeforeInClassification) {
     auto statement = std::move(*prepared->statement);
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   }
   for (const std::string_view operand :
        {"0_0", "0_1", "0x0_0", "0.0", "0e0", "+0", "-0", "0 COLLATE BINARY"}) {
@@ -1832,14 +1832,14 @@ TEST(ReadSession, PreservesNativeIntegerZeroFlagsBeforeInClassification) {
     ASSERT_TRUE(prepared->statement.has_value());
     auto statement = std::move(*prepared->statement);
     for (std::size_t row = 0; row < 3U; ++row) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(1, IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   auto deleted =
       PrepareStatement(session, "SELECT 1 IN (0 AND absent_column),(0x10000000000000000) IN ()");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(deleted.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(deleted.Step()));
   EXPECT_EQ(0, IntegerValue(deleted.row()[0]));
   EXPECT_EQ(0, IntegerValue(deleted.row()[1]));
 }
@@ -1853,7 +1853,7 @@ TEST(ReadSession, PreservesNativeNullTestFoldedConstructionHeights) {
     sql += " IN (1)";
   }
   auto statement = PrepareStatement(session, sql + " IN ()");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
 }
 
@@ -1869,9 +1869,9 @@ TEST(ReadSession, RetainsNativeFunctionConstructorLimitsBeforeInDeletion) {
   constexpr std::size_t kMaximumArguments = BindOptions{}.maximum_function_arguments;
   const auto rejected = session.Prepare(Utf8View{query(kMaximumArguments + 1U)});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   auto admitted = PrepareStatement(session, query(kMaximumArguments));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(admitted.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(admitted.Step()));
   EXPECT_EQ(0, IntegerValue(admitted.row()[0]));
 }
 
@@ -1879,27 +1879,27 @@ TEST(ReadSession, KeepsInConstructorNullTestsSeparateFromQuotedColumnResolution)
   auto session = TakeValue(ReadSession::Open(MembershipFixturePath().string()));
   auto statement = PrepareStatement(session, "SELECT \"x\" IS NULL,x IN (1,2,3) FROM t");
   for (std::size_t row = 0; row < 3U; ++row) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(row == 2U ? 1 : 0, IntegerValue(statement.row()[0]));
     if (row == 2U) {
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[1].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[1].type());
     } else {
       EXPECT_EQ(1, IntegerValue(statement.row()[1]));
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   auto filtered = PrepareStatement(
       session, "SELECT x FROM t WHERE \"x\" IS NULL AND (x IN (1,2,NULL)) IS NULL");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(filtered.Step()));
-  EXPECT_EQ(SqlValueType::kNull, filtered.row()[0].type());
-  EXPECT_EQ(ReadStep::kDone, TakeValue(filtered.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(filtered.Step()));
+  EXPECT_EQ(SqlValueType::Null, filtered.row()[0].type());
+  EXPECT_EQ(ReadStep::Done, TakeValue(filtered.Step()));
 }
 
 TEST(ReadSession, DoesNotRewriteInBooleansInsideFilteredAggregateArguments) {
   auto session = TakeValue(ReadSession::Open(MembershipFixturePath().string()));
   auto statement = PrepareStatement(
       session, "SELECT 1 IN (sum(TRUE) FILTER(WHERE TRUE>=0)),1 IN (sum(TRUE)) FROM booleans");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
 }
@@ -1909,40 +1909,40 @@ TEST(ReadSession, RetainsNativeInAggregateGroupingAndCorrelatedProducerSemantics
   for (const std::string_view sql : {"SELECT sum(x) IN (),sum(x) NOT IN () FROM t",
                                      "SELECT sum(x) IN (),sum(x) NOT IN () FROM empty"}) {
     auto statement = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(0, IntegerValue(statement.row()[0]));
     EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   auto correlated = PrepareStatement(session, "SELECT x,(SELECT x IN (1,2,3)) FROM t");
   for (const std::optional<std::int64_t> x :
        {std::optional<std::int64_t>{1}, std::optional<std::int64_t>{2},
         std::optional<std::int64_t>{}}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(correlated.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(correlated.Step()));
     if (x.has_value()) {
       EXPECT_EQ(*x, IntegerValue(correlated.row()[0]));
       EXPECT_EQ(1, IntegerValue(correlated.row()[1]));
     } else {
-      EXPECT_EQ(SqlValueType::kNull, correlated.row()[1].type());
+      EXPECT_EQ(SqlValueType::Null, correlated.row()[1].type());
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(correlated.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(correlated.Step()));
   auto grouped =
       PrepareStatement(session, "SELECT x IN (1,2,3),count() FROM t GROUP BY 1 ORDER BY 1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(grouped.Step()));
-  EXPECT_EQ(SqlValueType::kNull, grouped.row()[0].type());
+  ASSERT_EQ(ReadStep::Row, TakeValue(grouped.Step()));
+  EXPECT_EQ(SqlValueType::Null, grouped.row()[0].type());
   EXPECT_EQ(1, IntegerValue(grouped.row()[1]));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(grouped.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(grouped.Step()));
   EXPECT_EQ(1, IntegerValue(grouped.row()[0]));
   EXPECT_EQ(2, IntegerValue(grouped.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(grouped.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(grouped.Step()));
   auto joined = PrepareStatement(session, "SELECT count() FROM t a JOIN t b ON a.x IN (b.x,99)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(joined.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(joined.Step()));
   EXPECT_EQ(2, IntegerValue(joined.row()[0]));
 }
 
 TEST(ReadSession, RebuildsNativeInParameterSetsOnResetInBothTemporaryModes) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     auto session = TakeValue(ReadSession::Open(
         MembershipFixturePath().string(),
         ReadSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}));
@@ -1954,15 +1954,15 @@ TEST(ReadSession, RebuildsNativeInParameterSetsOnResetInBothTemporaryModes) {
       for (std::size_t index = 0; index < values.size(); ++index) {
         RequireStatus(statement.Bind(index + 2U, values[index]));
       }
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       if (expected.has_value()) {
         EXPECT_EQ(*expected, IntegerValue(statement.row()[0]));
         EXPECT_EQ(1 - *expected, IntegerValue(statement.row()[1]));
       } else {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[0].type());
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[1].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[0].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[1].type());
       }
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Reset());
     };
     execute(SqlValue::Integer(3),
@@ -1991,7 +1991,7 @@ TEST(ReadSession, PreservesNativeInPrepareAndLateErrorBoundaries) {
   }
   {
     auto stmt = PrepareStatement(session, "SELECT 1 IN empty, 1 NOT IN empty, NULL IN empty");
-    ASSERT_EQ(ReadStep::kRow, TakeValue(stmt.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(stmt.Step()));
     EXPECT_EQ(0, IntegerValue(stmt.row()[0]));
     EXPECT_EQ(1, IntegerValue(stmt.row()[1]));
     EXPECT_EQ(0, IntegerValue(stmt.row()[2]));
@@ -2005,7 +2005,7 @@ TEST(ReadSession, PreservesNativeInPrepareAndLateErrorBoundaries) {
     auto statement = PrepareStatement(session, sql);
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   }
 }
 
@@ -2017,12 +2017,12 @@ TEST(ReadSession, ExecutesScalarAndExistsQueriesThroughPrivateReadCalls) {
   ASSERT_EQ(2U, statement.result_columns().size());
   EXPECT_EQ("INTEGER", statement.result_columns()[0].declared_type);
   EXPECT_EQ(std::nullopt, statement.result_columns()[1].declared_type);
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(4, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(4, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
 }
@@ -2042,19 +2042,19 @@ TEST(ReadSession, ExecutesSourceCorrelatedScalarAndExistsPerOuterRow) {
     RequireStatus(statement.Reset());
     RequireStatus(statement.Bind(1, SqlValue::Integer(threshold)));
     for (std::int64_t id = 1; id <= 4; ++id) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       ASSERT_EQ(5U, statement.row().size());
       EXPECT_EQ(id, IntegerValue(statement.row()[0]));
       EXPECT_EQ(statement.row()[1].type(), statement.row()[2].type());
-      if (statement.row()[1].type() == SqlValueType::kText) {
+      if (statement.row()[1].type() == SqlValueType::Text) {
         EXPECT_EQ(TextValue(statement.row()[1]), TextValue(statement.row()[2]));
       } else {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[2].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[2].type());
       }
       EXPECT_EQ(id, IntegerValue(statement.row()[3]));
       EXPECT_EQ(id > threshold ? 1 : 0, IntegerValue(statement.row()[4]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -2066,11 +2066,11 @@ TEST(ReadSession, ExecutesOuterExpressionAliasesInNestedConsumers) {
   RequireStatus(statement.Bind(1, SqlValue::Integer(10)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(12)));
   for (const std::int64_t value : {13, 14}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(1U, statement.row().size());
     EXPECT_EQ(value, IntegerValue(statement.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, RequiresOnlyExecutedOuterAliasComparisonsToResolveCollations) {
@@ -2078,26 +2078,26 @@ TEST(ReadSession, RequiresOnlyExecutedOuterAliasComparisonsToResolveCollations) 
   const auto live = session.Prepare(
       Utf8View{"SELECT EXISTS(SELECT (1 COLLATE missing)=2 AS x WHERE (SELECT x)=0)"});
   ASSERT_FALSE(live.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, live.error().code());
+  EXPECT_EQ(ErrorCode::Generic, live.error().code());
 
   ReadStatement ignored =
       PrepareStatement(session,
                        "SELECT EXISTS(SELECT (1 COLLATE missing)=2 AS x WHERE EXISTS(SELECT x)),"
                        "EXISTS(SELECT 1 COLLATE missing AS x WHERE (SELECT x)=1)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(ignored.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(ignored.Step()));
   ASSERT_EQ(2U, ignored.row().size());
   EXPECT_EQ(1, IntegerValue(ignored.row()[0]));
   EXPECT_EQ(1, IntegerValue(ignored.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(ignored.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(ignored.Step()));
 
   ReadStatement inherited =
       PrepareStatement(session, "SELECT name AS x FROM items WHERE (SELECT x='ALPHA')");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(inherited.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(inherited.Step()));
   EXPECT_EQ("alpha", TextValue(inherited.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(inherited.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(inherited.Step()));
   ReadStatement scalar =
       PrepareStatement(session, "SELECT name AS x FROM items WHERE (SELECT x)='ALPHA'");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(scalar.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(scalar.Step()));
 }
 
 TEST(ReadSession, CapturesMergedAndQualifiedFullJoinValuesIncludingNullRows) {
@@ -2110,15 +2110,15 @@ TEST(ReadSession, CapturesMergedAndQualifiedFullJoinValuesIncludingNullRows) {
   bool saw_left_only = false;
   bool saw_right_only = false;
   std::size_t rows = 0;
-  while (TakeValue(statement.Step()) == ReadStep::kRow) {
+  while (TakeValue(statement.Step()) == ReadStep::Row) {
     ++rows;
-    saw_right_only = saw_right_only || statement.row()[0].type() == SqlValueType::kNull;
-    saw_left_only = saw_left_only || statement.row()[1].type() == SqlValueType::kNull;
+    saw_right_only = saw_right_only || statement.row()[0].type() == SqlValueType::Null;
+    saw_left_only = saw_left_only || statement.row()[1].type() == SqlValueType::Null;
     for (const std::size_t field : {2U, 4U, 6U}) {
       const SqlValue& direct = statement.row()[field];
       const SqlValue& captured = statement.row()[field + 1U];
       EXPECT_EQ(direct.type(), captured.type());
-      if (direct.type() != SqlValueType::kNull) {
+      if (direct.type() != SqlValueType::Null) {
         EXPECT_EQ(direct.real_value(), captured.real_value());
       }
     }
@@ -2134,10 +2134,10 @@ TEST(ReadSession, IgnoresExistsDistinctProjectionWithoutIgnoringBinding) {
       PrepareStatement(session,
                        "SELECT EXISTS(SELECT DISTINCT abs(-9223372036854775808) FROM items),"
                        "EXISTS(SELECT DISTINCT 1 COLLATE missing FROM items)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   EXPECT_FALSE(session.Prepare(Utf8View{"SELECT EXISTS(SELECT missing FROM items)"}).has_value());
 }
 
@@ -2148,11 +2148,11 @@ TEST(ReadSession, BindsButDoesNotExecuteIgnoredExistsOrdering) {
                        "SELECT EXISTS(SELECT 1 FROM items ORDER BY abs(-9223372036854775808)),"
                        "EXISTS(SELECT 1 FROM items WHERE 0 ORDER BY sum(9223372036854775807)),"
                        "EXISTS(SELECT 1 ORDER BY 1 COLLATE missing)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(0, IntegerValue(statement.row()[1]));
   EXPECT_EQ(1, IntegerValue(statement.row()[2]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   EXPECT_FALSE(session.Prepare(Utf8View{"SELECT EXISTS(SELECT 1 ORDER BY missing)"}).has_value());
 }
 
@@ -2166,12 +2166,12 @@ TEST(ReadSession, OnlyNameBindsDiscardedNestedExistsExpressions) {
                        "EXISTS(SELECT 1 ORDER BY (SELECT 1,2)),"
                        "EXISTS(SELECT 1 FROM items ORDER BY sum((SELECT 1,2))),"
                        "EXISTS(SELECT (1 COLLATE missing)=2)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(6U, statement.row().size());
   for (const SqlValue& value : statement.row()) {
     EXPECT_EQ(1, IntegerValue(value));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   for (const std::string_view sql : {
            "SELECT EXISTS(SELECT (SELECT missing))",
            "SELECT EXISTS(SELECT sum((SELECT 1,2)) FROM items)",
@@ -2180,7 +2180,7 @@ TEST(ReadSession, OnlyNameBindsDiscardedNestedExistsExpressions) {
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   }
 }
 
@@ -2191,7 +2191,7 @@ TEST(ReadSession, ResetsDeferredAggregateReplayAfterStatementMoves) {
   ReadStatement statement = PrepareStatement(session, sql);
   sql.assign(sql.size(), 'x');
   RequireStatus(statement.Bind(1, SqlValue::Integer(7)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
 
   ReadStatement moved = std::move(statement);
@@ -2199,16 +2199,16 @@ TEST(ReadSession, ResetsDeferredAggregateReplayAfterStatementMoves) {
   RequireStatus(moved.Bind(1, SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   const auto failed = moved.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
   const auto reset = moved.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, reset.error().code());
+  EXPECT_EQ(ErrorCode::Generic, reset.error().code());
 
   RequireStatus(moved.Bind(1, SqlValue::Integer(3)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(moved.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(moved.Step()));
   EXPECT_EQ(1, IntegerValue(moved.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(moved.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(moved.Step()));
   RequireStatus(moved.Finalize());
 }
 
@@ -2223,9 +2223,9 @@ TEST(ReadSession, KeepsReplayTemplateNamesOutsideDiscardedConsumers) {
     SCOPED_TRACE(sql);
     ReadStatement statement = PrepareStatement(session, sql);
     for (int execution = 0; execution < 2; ++execution) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(10, IntegerValue(statement.row()[0]));
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Reset());
     }
     RequireStatus(statement.Finalize());
@@ -2243,16 +2243,16 @@ TEST(ReadSession, PreservesScalarEmptyGroupingSetLimitAndOffsetSemantics) {
                        "(SELECT id FROM model_rows ORDER BY id DESC LIMIT 2 OFFSET 1),"
                        "(SELECT 1 UNION SELECT 2 ORDER BY 1 DESC),"
                        "(SELECT 8 LIMIT 0),(VALUES((SELECT id FROM items)))");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-  EXPECT_EQ(SqlValueType::kNull, statement.row()[0].type());
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+  EXPECT_EQ(SqlValueType::Null, statement.row()[0].type());
   EXPECT_EQ(0, IntegerValue(statement.row()[1]));
   EXPECT_EQ(1, IntegerValue(statement.row()[2]));
   EXPECT_EQ(0, IntegerValue(statement.row()[3]));
   EXPECT_EQ(31, IntegerValue(statement.row()[4]));
   EXPECT_EQ(2, IntegerValue(statement.row()[5]));
-  EXPECT_EQ(SqlValueType::kNull, statement.row()[6].type());
+  EXPECT_EQ(SqlValueType::Null, statement.row()[6].type());
   EXPECT_EQ(1, IntegerValue(statement.row()[7]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, KeepsUnreachedSubqueryCallsLazyAndResetsBoundValues) {
@@ -2260,24 +2260,24 @@ TEST(ReadSession, KeepsUnreachedSubqueryCallsLazyAndResetsBoundValues) {
   ReadStatement lazy =
       PrepareStatement(session, "SELECT coalesce(5,(SELECT abs(-9223372036854775808))) FROM items");
   for (std::size_t row = 0; row < 4U; ++row) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(lazy.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(lazy.Step()));
     EXPECT_EQ(5, IntegerValue(lazy.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(lazy.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(lazy.Step()));
   ReadStatement empty = PrepareStatement(
       session, "SELECT id FROM items WHERE 0 AND (SELECT abs(-9223372036854775808))");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(empty.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(empty.Step()));
   ReadStatement bound = PrepareStatement(session, "SELECT (SELECT ?1) FROM items");
   RequireStatus(bound.Bind(1, SqlValue::Integer(9)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(bound.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(bound.Step()));
   EXPECT_EQ(9, IntegerValue(bound.row()[0]));
   RequireStatus(bound.Reset());
   RequireStatus(bound.Bind(1, SqlValue::Integer(17)));
   for (std::size_t row = 0; row < 4U; ++row) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(bound.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(bound.Step()));
     EXPECT_EQ(17, IntegerValue(bound.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(bound.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(bound.Step()));
 }
 
 TEST(ReadSession, PreservesNativeConstructionTimeSubqueryFlags) {
@@ -2286,7 +2286,7 @@ TEST(ReadSession, PreservesNativeConstructionTimeSubqueryFlags) {
       session, "SELECT 7 WHERE ((SELECT abs(-9223372036854775808)) COLLATE BINARY) OR abs(1)");
   const auto failed = statement.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
 }
 
@@ -2294,7 +2294,7 @@ TEST(ReadSession, PreservesNativeSingletonMembershipQueryFlags) {
   ReadSession session = TakeValue(ReadSession::Open(ReadCompatibilityFixturePath().string()));
   ReadStatement statement =
       PrepareStatement(session, "SELECT 7 WHERE (SELECT abs(-9223372036854775808)) IN (NULL)");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   for (const std::string_view operation : {" IN ", " NOT IN "}) {
     for (const std::string_view rhs : {"NULL", "NULL COLLATE BINARY", "?1"}) {
       SCOPED_TRACE(operation);
@@ -2305,13 +2305,13 @@ TEST(ReadSession, PreservesNativeSingletonMembershipQueryFlags) {
       if (rhs == "?1") {
         RequireStatus(nullable.Bind(1, SqlValue{}));
       }
-      EXPECT_EQ(ReadStep::kDone, TakeValue(nullable.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(nullable.Step()));
       if (rhs == "?1") {
         RequireStatus(nullable.Reset());
         RequireStatus(nullable.Bind(1, SqlValue::Integer(1)));
         const auto failed = nullable.Step();
         ASSERT_FALSE(failed.has_value());
-        EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+        EXPECT_EQ(ErrorCode::Generic, failed.error().code());
         EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
       }
     }
@@ -2360,9 +2360,9 @@ TEST(ReadSession, SimplifiesNestedNativeLogicalTruthBeforeValueEvaluation) {
   for (const Case& test : cases) {
     SCOPED_TRACE(test.sql);
     ReadStatement statement = PrepareStatement(session, test.sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(test.expected, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -2383,7 +2383,7 @@ TEST(ReadSession, RetainsNativeRecursiveTruthBarriersAndUnvisitedOnFlags) {
     ReadStatement statement = PrepareStatement(session, sql);
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
     EXPECT_TRUE(statement.row().empty());
   }
@@ -2400,19 +2400,19 @@ TEST(ReadSession, PreservesTheNativeRecursiveLogicalDepthOnTheDefaultStack) {
     ReadStatement statement = PrepareStatement(session, sql);
     for (const std::int64_t value : {0, 2}) {
       RequireStatus(statement.Bind(1, SqlValue::Integer(value)));
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(value == 0 ? 0 : 1, IntegerValue(statement.row()[0]));
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Reset());
     }
     RequireStatus(statement.Bind(1, SqlValue{}));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-    EXPECT_EQ(SqlValueType::kNull, statement.row()[0].type());
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+    EXPECT_EQ(SqlValueType::Null, statement.row()[0].type());
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     sql += " OR ?1";
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   }
 }
 
@@ -2442,35 +2442,35 @@ TEST(ReadSession, RetainsNativeLikelihoodAndCollationValueBarriers) {
     SCOPED_TRACE(test.sql);
     ReadStatement statement = PrepareStatement(session, test.sql);
     if (test.incoming) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(0, IntegerValue(statement.row()[0]));
     }
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
     EXPECT_TRUE(statement.row().empty());
   }
   ReadStatement plain =
       PrepareStatement(session, "SELECT iif(NULL AND abs(-9223372036854775808),7,8)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(plain.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(plain.Step()));
   EXPECT_EQ(8, IntegerValue(plain.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(plain.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(plain.Step()));
   for (const std::string_view sql : {
            "SELECT 8 WHERE likely(NULL AND abs(-9223372036854775808))",
            "SELECT 8 WHERE (NULL AND abs(-9223372036854775808)) COLLATE BINARY",
        }) {
     SCOPED_TRACE(sql);
     ReadStatement statement = PrepareStatement(session, sql);
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   ReadStatement omitted =
       PrepareStatement(session, "VALUES(0),(likely(abs(-9223372036854775808)) OR (0 OR 1))");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(omitted.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(omitted.Step()));
   EXPECT_EQ(0, IntegerValue(omitted.row()[0]));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(omitted.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(omitted.Step()));
   EXPECT_EQ(1, IntegerValue(omitted.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(omitted.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(omitted.Step()));
 }
 
 TEST(ReadSession, PreservesTheExistingWrapperValueDepthOnTheDefaultStack) {
@@ -2508,20 +2508,20 @@ TEST(ReadSession, PreservesTheExistingWrapperValueDepthOnTheDefaultStack) {
       for (const auto& value : {SqlValue::Integer(0), SqlValue::Integer(2), SqlValue{}}) {
         RequireStatus(statement.Bind(1, value));
         if (incoming) {
-          ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+          ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
           EXPECT_EQ(0, IntegerValue(statement.row()[0]));
         }
-        ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-        EXPECT_EQ(value.type() == SqlValueType::kInteger && value.integer_value() != 0 ? 7 : 8,
+        ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+        EXPECT_EQ(value.type() == SqlValueType::Integer && value.integer_value() != 0 ? 7 : 8,
                   IntegerValue(statement.row()[0]));
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
         RequireStatus(statement.Reset());
       }
       for (const std::size_t rejected_depth : {wrapper_depth + 1U, std::size_t{830}}) {
         SCOPED_TRACE(rejected_depth);
         const auto rejected = session.Prepare(Utf8View{make_sql(rejected_depth)});
         ASSERT_FALSE(rejected.has_value());
-        EXPECT_EQ(ErrorCode::kTooLarge, rejected.error().code());
+        EXPECT_EQ(ErrorCode::TooLarge, rejected.error().code());
       }
     }
   }
@@ -2543,10 +2543,10 @@ TEST(ReadSession, PreservesMixedConditionalAndArithmeticDepthOnTheDefaultStack) 
   ReadStatement statement = PrepareStatement(session, sql);
   for (const auto& value : {SqlValue::Integer(0), SqlValue::Integer(2), SqlValue{}}) {
     RequireStatus(statement.Bind(1, value));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-    EXPECT_EQ(value.type() == SqlValueType::kInteger && value.integer_value() != 0 ? 1 : 0,
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+    EXPECT_EQ(value.type() == SqlValueType::Integer && value.integer_value() != 0 ? 1 : 0,
               IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
 }
@@ -2566,16 +2566,16 @@ TEST(ReadSession, PreservesMixedOrderedAggregateDepthOnTheDefaultStack) {
   ReadStatement statement = PrepareStatement(session, "SELECT " + aggregate + ',' + aggregate);
   for (const auto& value : {SqlValue::Integer(0), SqlValue::Integer(2), SqlValue{}}) {
     RequireStatus(statement.Bind(1, value));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(2U, statement.row().size());
     for (const auto& result : statement.row()) {
-      if (value.type() == SqlValueType::kNull) {
-        EXPECT_EQ(SqlValueType::kNull, result.type());
+      if (value.type() == SqlValueType::Null) {
+        EXPECT_EQ(SqlValueType::Null, result.type());
       } else {
         EXPECT_EQ(value.integer_value() == 0 ? "0" : "2", TextValue(result));
       }
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
 }
@@ -2584,9 +2584,9 @@ TEST(ReadSession, ShortCircuitsNativeQueryLogicalValues) {
   ReadSession session = TakeValue(ReadSession::Open(ReadCompatibilityFixturePath().string()));
   ReadStatement statement =
       PrepareStatement(session, "SELECT (SELECT abs(-9223372036854775808)) OR abs(1)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   for (const std::string_view sql : {
            "SELECT abs(1) OR (SELECT abs(-9223372036854775808))",
            "SELECT (SELECT 1) OR (SELECT abs(-9223372036854775808))",
@@ -2596,9 +2596,9 @@ TEST(ReadSession, ShortCircuitsNativeQueryLogicalValues) {
        }) {
     SCOPED_TRACE(sql);
     ReadStatement skipped = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(skipped.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(skipped.Step()));
     EXPECT_EQ(1, IntegerValue(skipped.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(skipped.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(skipped.Step()));
   }
   for (const std::string_view sql : {
            "SELECT (SELECT abs(-9223372036854775808)) AND abs(0)",
@@ -2607,20 +2607,20 @@ TEST(ReadSession, ShortCircuitsNativeQueryLogicalValues) {
        }) {
     SCOPED_TRACE(sql);
     ReadStatement skipped = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(skipped.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(skipped.Step()));
     EXPECT_EQ(0, IntegerValue(skipped.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(skipped.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(skipped.Step()));
   }
   ReadStatement nullable =
       PrepareStatement(session,
                        "SELECT NULL OR (SELECT 0),NULL AND (SELECT 1),"
                        "(SELECT NULL) AND (SELECT 0),(SELECT NULL) OR (SELECT 1)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(nullable.Step()));
-  EXPECT_EQ(SqlValueType::kNull, nullable.row()[0].type());
-  EXPECT_EQ(SqlValueType::kNull, nullable.row()[1].type());
+  ASSERT_EQ(ReadStep::Row, TakeValue(nullable.Step()));
+  EXPECT_EQ(SqlValueType::Null, nullable.row()[0].type());
+  EXPECT_EQ(SqlValueType::Null, nullable.row()[1].type());
   EXPECT_EQ(0, IntegerValue(nullable.row()[2]));
   EXPECT_EQ(1, IntegerValue(nullable.row()[3]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(nullable.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(nullable.Step()));
 }
 
 TEST(ReadSession, RetainsNativeLogicalQueryValueErrorsAndWrapperBarriers) {
@@ -2637,7 +2637,7 @@ TEST(ReadSession, RetainsNativeLogicalQueryValueErrorsAndWrapperBarriers) {
     ReadStatement required = PrepareStatement(session, sql);
     const auto failed = required.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
     EXPECT_TRUE(required.row().empty());
   }
@@ -2649,7 +2649,7 @@ TEST(ReadSession, RetainsNativeLogicalQueryValueErrorsAndWrapperBarriers) {
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   }
 }
 
@@ -2660,22 +2660,22 @@ TEST(ReadSession, ResetsSkippedLogicalQueriesAfterSourceAndStatementMoves) {
   sql.assign(sql.size(), 'x');
   RequireStatus(statement.Bind(1, SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   ReadStatement moved = std::move(statement);
   RequireStatus(moved.Reset());
   RequireStatus(moved.Bind(1, SqlValue::Integer(0)));
   RequireStatus(moved.Bind(2, SqlValue::Integer(0)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(moved.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(moved.Step()));
   EXPECT_EQ(0, IntegerValue(moved.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(moved.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(moved.Step()));
   RequireStatus(moved.Reset());
   RequireStatus(moved.Bind(1, SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   RequireStatus(moved.Bind(2, SqlValue::Integer(1)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(moved.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(moved.Step()));
   EXPECT_EQ(1, IntegerValue(moved.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(moved.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(moved.Step()));
 }
 
 TEST(ReadSession, PreservesTheNativeQueryLogicalValueDepthBoundary) {
@@ -2687,15 +2687,15 @@ TEST(ReadSession, PreservesTheNativeQueryLogicalValueDepthBoundary) {
   ReadStatement statement = PrepareStatement(session, sql);
   for (const std::int64_t value : {1, 0}) {
     RequireStatus(statement.Bind(1, SqlValue::Integer(value)));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
   sql.append(" OR ?1");
   const auto rejected = session.Prepare(Utf8View{sql});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
 }
 
 TEST(ReadSession, PreservesNativeHavingConstructionShape) {
@@ -2704,7 +2704,7 @@ TEST(ReadSession, PreservesNativeHavingConstructionShape) {
       PrepareStatement(session,
                        "SELECT id FROM items GROUP BY id "
                        "HAVING (SELECT abs(-9223372036854775808)) AND count() AND count()=0");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   for (const std::string_view sql : {
            "SELECT id FROM items GROUP BY id "
            "HAVING (SELECT abs(-9223372036854775808)) AND (count() AND count()=0)",
@@ -2715,7 +2715,7 @@ TEST(ReadSession, PreservesNativeHavingConstructionShape) {
        }) {
     SCOPED_TRACE(sql);
     ReadStatement skipped = PrepareStatement(session, sql);
-    EXPECT_EQ(ReadStep::kDone, TakeValue(skipped.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(skipped.Step()));
   }
   for (const std::string_view sql : {
            "SELECT id,(SELECT abs(-9223372036854775808)) AS q FROM items GROUP BY id "
@@ -2729,7 +2729,7 @@ TEST(ReadSession, PreservesNativeHavingConstructionShape) {
     ReadStatement required = PrepareStatement(session, sql);
     const auto failed = required.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
   }
 }
@@ -2744,10 +2744,10 @@ TEST(ReadSession, PreservesNativeHavingAtTheExpressionDepthBoundary) {
     }
     ReadStatement statement = PrepareStatement(session, sql);
     for (std::int64_t id = 1; id <= 4; ++id) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -2768,7 +2768,7 @@ TEST(ReadSession, PreservesNativeAliasQueryFlagsAndResetStateAfterStatementMoves
                      std::string{predicate} + ") LIMIT 1 OFFSET 1");
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
     EXPECT_TRUE(statement.row().empty());
   }
@@ -2776,20 +2776,20 @@ TEST(ReadSession, PreservesNativeAliasQueryFlagsAndResetStateAfterStatementMoves
       PrepareStatement(session,
                        "SELECT (SELECT abs(-9223372036854775808)) AS q FROM items "
                        "WHERE id=1 AND (q OR id) LIMIT 1 OFFSET 1");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(direct.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(direct.Step()));
   ReadStatement reusable =
       PrepareStatement(session, "SELECT ?1 WHERE ((SELECT abs(?2)) COLLATE BINARY) OR abs(1)");
   RequireStatus(reusable.Bind(1, SqlValue::Integer(7)));
   RequireStatus(reusable.Bind(2, SqlValue::Integer(0)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(reusable.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(reusable.Step()));
   EXPECT_EQ(7, IntegerValue(reusable.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(reusable.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(reusable.Step()));
   ReadStatement moved = std::move(reusable);
   RequireStatus(moved.Reset());
   RequireStatus(moved.Bind(2, SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   const auto failed = moved.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
   EXPECT_TRUE(moved.row().empty());
 }
@@ -2799,18 +2799,18 @@ TEST(ReadSession, KeepsParentAndChildAggregateCursorScopesDisjoint) {
   ReadStatement statement = PrepareStatement(session,
                                              "SELECT sum((SELECT id FROM items WHERE id=2)),"
                                              "(SELECT sum(id) FROM items),count() FROM model_rows");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(64, IntegerValue(statement.row()[0]));
   EXPECT_EQ(10, IntegerValue(statement.row()[1]));
   EXPECT_EQ(32, IntegerValue(statement.row()[2]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   ReadStatement grouped =
       PrepareStatement(session, "SELECT (SELECT count() FROM items) FROM model_rows GROUP BY id%3");
   for (std::size_t group = 0; group < 3U; ++group) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(grouped.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(grouped.Step()));
     EXPECT_EQ(4, IntegerValue(grouped.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(grouped.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(grouped.Step()));
 }
 
 TEST(ReadSession, UsesThePinnedScalarCompoundMetadataExpression) {
@@ -2819,9 +2819,9 @@ TEST(ReadSession, UsesThePinnedScalarCompoundMetadataExpression) {
       session, "SELECT (SELECT id FROM items UNION ALL SELECT abs(-9223372036854775808))");
   ASSERT_EQ(1U, statement.result_columns().size());
   EXPECT_EQ(std::nullopt, statement.result_columns()[0].declared_type);
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, DoesNotRequireUnusedScalarUnionComparisonCollations) {
@@ -2829,10 +2829,10 @@ TEST(ReadSession, DoesNotRequireUnusedScalarUnionComparisonCollations) {
   ReadStatement statement = PrepareStatement(session,
                                              "SELECT (SELECT 1 COLLATE missing UNION SELECT 2),"
                                              "EXISTS(SELECT 1 COLLATE missing UNION SELECT 2)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, ExecutesTheAcceptedNestedJoinExpressionDepthBoundary) {
@@ -2844,13 +2844,13 @@ TEST(ReadSession, ExecutesTheAcceptedNestedJoinExpressionDepthBoundary) {
   }
   sql.push_back(')');
   ReadStatement statement = PrepareStatement(session, sql);
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   sql.insert(sql.size() - 1U, " AND 1");
   const auto rejected = session.Prepare(Utf8View{sql});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
 }
 
 TEST(ReadSession, MatchesIndependentScalarAndExistsRangeModelsAcrossRebindings) {
@@ -2874,14 +2874,14 @@ TEST(ReadSession, MatchesIndependentScalarAndExistsRangeModelsAcrossRebindings) 
           const std::int64_t count = first <= 32 ? 33 - first : 0;
           const std::int64_t skipped = offset > 0 ? offset : 0;
           const bool produces = limit != 0 && skipped < count;
-          ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+          ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
           if (produces) {
             EXPECT_EQ(reverse ? 32 - skipped : first + skipped, IntegerValue(statement.row()[0]));
           } else {
-            EXPECT_EQ(SqlValueType::kNull, statement.row()[0].type());
+            EXPECT_EQ(SqlValueType::Null, statement.row()[0].type());
           }
           EXPECT_EQ(produces ? 1 : 0, IntegerValue(statement.row()[1]));
-          EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+          EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
         }
       }
     }
@@ -2894,20 +2894,20 @@ TEST(ReadSession, PreservesFullMergedAffinityCollationAndPhysicalSubgroups) {
       PrepareStatement(session,
                        "SELECT id='5',coalesce(a.id,b.id)='5',typeof(id) FROM items a "
                        "FULL JOIN model_rows b USING(id) WHERE id=5");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(affinity.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(affinity.Step()));
   EXPECT_EQ(1, IntegerValue(affinity.row()[0]));
   EXPECT_EQ(0, IntegerValue(affinity.row()[1]));
   EXPECT_EQ("integer", TextValue(affinity.row()[2]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(affinity.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(affinity.Step()));
   for (const bool reverse : {false, true}) {
     ReadStatement collation = PrepareStatement(
         session, reverse ? "SELECT count() FROM sqlite_schema a FULL JOIN items b USING(name) "
                            "WHERE name='ALPHA'"
                          : "SELECT count() FROM items a FULL JOIN sqlite_schema b USING(name) "
                            "WHERE name='ALPHA'");
-    ASSERT_EQ(ReadStep::kRow, TakeValue(collation.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(collation.Step()));
     EXPECT_EQ(reverse ? 0 : 1, IntegerValue(collation.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(collation.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(collation.Step()));
   }
   ReadStatement subgroup =
       PrepareStatement(session,
@@ -2915,10 +2915,10 @@ TEST(ReadSession, PreservesFullMergedAffinityCollationAndPhysicalSubgroups) {
                        "FULL JOIN model_rows c USING(id) WHERE id=5");
   EXPECT_EQ("q.id", subgroup.result_columns()[0].name);
   EXPECT_EQ(std::nullopt, subgroup.result_columns()[0].declared_type);
-  ASSERT_EQ(ReadStep::kRow, TakeValue(subgroup.Step()));
-  EXPECT_EQ(SqlValueType::kNull, subgroup.row()[0].type());
+  ASSERT_EQ(ReadStep::Row, TakeValue(subgroup.Step()));
+  EXPECT_EQ(SqlValueType::Null, subgroup.row()[0].type());
   EXPECT_EQ(5, IntegerValue(subgroup.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(subgroup.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(subgroup.Step()));
 }
 
 TEST(ReadSession, RebindsFullMatchesAndSuppressesDefaultsOnBothMissingSides) {
@@ -2932,12 +2932,12 @@ TEST(ReadSession, RebindsFullMatchesAndSuppressesDefaultsOnBothMissingSides) {
   RequireStatus(statement.Bind(2, SqlValue::Integer(-1)));
   for (const auto& expected : std::array{std::array{0, 1}, std::array{1, 2}, std::array{2, 3},
                                          std::array{3, 4}, std::array{4, 0}}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     for (std::size_t side = 0; side < expected.size(); ++side) {
       const int id = expected[side];
       if (id == 0) {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[side].type());
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[side + 4U].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[side].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[side + 4U].type());
       } else {
         EXPECT_EQ(id, IntegerValue(statement.row()[side]));
         EXPECT_EQ(id, IntegerValue(statement.row()[side + 4U]));
@@ -2947,30 +2947,30 @@ TEST(ReadSession, RebindsFullMatchesAndSuppressesDefaultsOnBothMissingSides) {
       } else if (id == 3) {
         EXPECT_EQ("stored", TextValue(statement.row()[side + 2U]));
       } else {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[side + 2U].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[side + 2U].type());
       }
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   RequireStatus(statement.Bind(2, SqlValue::Integer(0)));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(-1)));
   for (std::int64_t id = 1; id <= 4; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     EXPECT_EQ(id, IntegerValue(statement.row()[1]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, RebindsExactJoinedRowidKeysWithoutRestrictingFullReplay) {
@@ -2996,11 +2996,11 @@ TEST(ReadSession, RebindsExactJoinedRowidKeysWithoutRestrictingFullReplay) {
       session, "SELECT count(),count(a.id),count(b.id) FROM items a FULL JOIN items b ON b.id=?1");
   for (const Case& test_case : cases) {
     RequireStatus(statement.Bind(1, test_case.key));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(test_case.matches ? 7 : 8, IntegerValue(statement.row()[0]));
     EXPECT_EQ(4, IntegerValue(statement.row()[1]));
     EXPECT_EQ(test_case.matches ? 7 : 4, IntegerValue(statement.row()[2]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
 }
@@ -3029,7 +3029,7 @@ TEST(ReadSession, RebindsComputedJoinedRowidKeysAcrossPreservedSources) {
     const ReadSessionOptions options{
         .temporary_storage =
             TemporaryStorageOptions{
-                .mode = file_backed ? TemporaryStoreMode::kFile : TemporaryStoreMode::kMemory,
+                .mode = file_backed ? TemporaryStoreMode::File : TemporaryStoreMode::Memory,
                 .sorter_memory_threshold = ByteCount{32U * 1024U},
             },
     };
@@ -3041,7 +3041,7 @@ TEST(ReadSession, RebindsComputedJoinedRowidKeysAcrossPreservedSources) {
                                         std::string{join} + " items b ON b.id=a.id+?1");
       for (const auto& test_case : cases) {
         RequireStatus(statement.Bind(1, test_case.offset));
-        ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
         const auto matches = test_case.matches;
         const auto rows = join == "JOIN" ? matches : join == "FULL JOIN" ? 8 - matches : 4;
         EXPECT_EQ(rows, IntegerValue(statement.row()[0]));
@@ -3049,7 +3049,7 @@ TEST(ReadSession, RebindsComputedJoinedRowidKeysAcrossPreservedSources) {
                   IntegerValue(statement.row()[1]));
         EXPECT_EQ(join == "JOIN" || join == "LEFT JOIN" ? matches : 4,
                   IntegerValue(statement.row()[2]));
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
         RequireStatus(statement.Reset());
       }
     }
@@ -3065,7 +3065,7 @@ TEST(ReadSession, ResetsRightReplayAndKeepsNullPrefixDefaultsOutOfOutput) {
   RequireStatus(statement.Bind(1, SqlValue::Integer(5)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(-1)));
   for (std::int64_t id = 1; id <= 5; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     EXPECT_EQ(id, IntegerValue(statement.row()[3]));
     if (id <= 2) {
@@ -3073,23 +3073,23 @@ TEST(ReadSession, ResetsRightReplayAndKeepsNullPrefixDefaultsOutOfOutput) {
     } else if (id == 3) {
       EXPECT_EQ("stored", TextValue(statement.row()[2]));
     } else {
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[2].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[2].type());
     }
     if (id == 5) {
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[1].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[1].type());
     } else {
       EXPECT_EQ(id, IntegerValue(statement.row()[1]));
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(32)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(2, SqlValue::Integer(0)));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 void ExercisePreservedRightMatchFailure(std::string_view sql, std::int64_t expected) {
@@ -3097,7 +3097,7 @@ void ExercisePreservedRightMatchFailure(std::string_view sql, std::int64_t expec
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = ByteCount{32U << 10U},
           },
   };
@@ -3107,16 +3107,16 @@ void ExercisePreservedRightMatchFailure(std::string_view sql, std::int64_t expec
   state->writes_until_failure = 0U;
   const auto failed = statement.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_GT(state->open_count, 0U);
   EXPECT_EQ(0U, state->live_count);
   const auto reset = statement.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kIo, reset.error().code());
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ErrorCode::Io, reset.error().code());
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
   EXPECT_EQ(expected, IntegerValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   EXPECT_EQ(0U, state->live_count);
   RequireStatus(statement.Finalize());
 }
@@ -3166,7 +3166,7 @@ TEST(ReadSession, CleansAndRecoversNoncoveringRangeMatchRelationsAfterTemporaryW
 }
 
 TEST(ReadSession, PreservesBothFullSidesAcrossExternalOrderAndPmaFailureRecovery) {
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<int>(mode));
     const auto state = std::make_shared<TemporaryFileState>();
     const ReadSessionOptions options{
@@ -3174,7 +3174,7 @@ TEST(ReadSession, PreservesBothFullSidesAcrossExternalOrderAndPmaFailureRecovery
             TemporaryStorageOptions{
                 .mode = mode,
                 .sorter_memory_threshold =
-                    ByteCount{mode == TemporaryStoreMode::kFile ? 32U << 10U : 1U << 20U},
+                    ByteCount{mode == TemporaryStoreMode::File ? 32U << 10U : 1U << 20U},
             },
     };
     ReadSession session =
@@ -3184,16 +3184,16 @@ TEST(ReadSession, PreservesBothFullSidesAcrossExternalOrderAndPmaFailureRecovery
         PrepareStatement(session,
                          "SELECT coalesce(a.id,b.id) FROM model_rows a FULL JOIN model_rows b ON 0 "
                          "CROSS JOIN model_rows c ORDER BY 1 DESC,a.id,b.id,c.id");
-    if (mode == TemporaryStoreMode::kFile) {
+    if (mode == TemporaryStoreMode::File) {
       state->writes_until_failure = 0U;
       const auto failed = statement.Step();
       ASSERT_FALSE(failed.has_value());
-      EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+      EXPECT_EQ(ErrorCode::Io, failed.error().code());
       EXPECT_GT(state->open_count, 0U);
       EXPECT_EQ(0U, state->live_count);
       const auto reset = statement.Reset();
       ASSERT_FALSE(reset.has_value());
-      EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+      EXPECT_EQ(ErrorCode::Io, reset.error().code());
     }
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
     instrumentation::ProbeCounterCollection work{
@@ -3201,25 +3201,25 @@ TEST(ReadSession, PreservesBothFullSidesAcrossExternalOrderAndPmaFailureRecovery
     const instrumentation::ScopedProbeCounterCollection scope{work};
 #endif
     for (std::size_t row = 0; row < 2048U; ++row) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(static_cast<std::int64_t>(32U - row / 64U), IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ(0U, state->live_count);
     EXPECT_LE(state->peak_live_count, 3U);
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
-    EXPECT_EQ(mode == TemporaryStoreMode::kFile,
+    EXPECT_EQ(mode == TemporaryStoreMode::File,
               work.Value(instrumentation::AggregateWorkMetric::SorterSpillWrites) > 0U);
 #endif
     RequireStatus(statement.Reset());
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     RequireStatus(statement.Finalize());
     EXPECT_EQ(0U, state->live_count);
   }
 }
 
 TEST(ReadSession, PreservesRightMatchedSetsAcrossMemoryAndGenuineExternalOrderSpill) {
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<int>(mode));
     const auto state = std::make_shared<TemporaryFileState>();
     const ReadSessionOptions options{
@@ -3227,7 +3227,7 @@ TEST(ReadSession, PreservesRightMatchedSetsAcrossMemoryAndGenuineExternalOrderSp
             TemporaryStorageOptions{
                 .mode = mode,
                 .sorter_memory_threshold =
-                    ByteCount{mode == TemporaryStoreMode::kFile ? 64U << 10U : 1U << 20U},
+                    ByteCount{mode == TemporaryStoreMode::File ? 64U << 10U : 1U << 20U},
             },
     };
     ReadSession session =
@@ -3244,19 +3244,19 @@ TEST(ReadSession, PreservesRightMatchedSetsAcrossMemoryAndGenuineExternalOrderSp
     const instrumentation::ScopedProbeCounterCollection scope{work};
 #endif
     for (std::size_t row = 0; row < 8192U; ++row) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(static_cast<std::int64_t>(32U - row / 256U), IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
-    EXPECT_EQ(mode == TemporaryStoreMode::kFile, state->open_count > 0U);
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
+    EXPECT_EQ(mode == TemporaryStoreMode::File, state->open_count > 0U);
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
-    EXPECT_EQ(mode == TemporaryStoreMode::kFile,
+    EXPECT_EQ(mode == TemporaryStoreMode::File,
               work.Value(instrumentation::AggregateWorkMetric::SorterSpillWrites) > 0U);
 #endif
     EXPECT_LE(state->peak_live_count, 3U);
     EXPECT_EQ(0U, state->live_count);
     RequireStatus(statement.Reset());
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     RequireStatus(statement.Finalize());
     EXPECT_EQ(0U, state->live_count);
   }
@@ -3272,7 +3272,7 @@ TEST(ReadSession, RebindsMergedGroupingAcrossEarlyAndZeroLimits) {
   RequireStatus(statement.Bind(1, SqlValue::Integer(5)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(-1)));
   for (std::int64_t id = 1; id <= 5; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     EXPECT_EQ(id <= 4 ? 1 : 0, IntegerValue(statement.row()[1]));
     if (id <= 2) {
@@ -3280,19 +3280,19 @@ TEST(ReadSession, RebindsMergedGroupingAcrossEarlyAndZeroLimits) {
     } else if (id == 3) {
       EXPECT_EQ("stored", TextValue(statement.row()[2]));
     } else {
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[2].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[2].type());
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(32)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Text("not reached")));
   RequireStatus(statement.Bind(2, SqlValue::Integer(0)));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, ExecutesOwnedCommaAndCrossJoinRowsWithResetAndLimit) {
@@ -3309,16 +3309,16 @@ TEST(ReadSession, ExecutesOwnedCommaAndCrossJoinRowsWithResetAndLimit) {
     RequireStatus(statement.Bind(1, SqlValue::Integer(2)));
     RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
     for (const auto& expected : std::array{std::array{1, 2}, std::array{2, 1}}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       ASSERT_EQ(2U, statement.row().size());
       EXPECT_EQ(expected[0], IntegerValue(statement.row()[0]));
       EXPECT_EQ(expected[1], IntegerValue(statement.row()[1]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
     RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
     RequireStatus(statement.Bind(2, SqlValue::Text("not evaluated")));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -3332,7 +3332,7 @@ TEST(ReadSession, RebindsLeftMatchesAndSuppressesDefaultsOnlyForNullExtension) {
   RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(-1)));
   for (std::int64_t id = 1; id <= 4; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     if (id == 1) {
       EXPECT_EQ(2, IntegerValue(statement.row()[1]));
@@ -3345,27 +3345,27 @@ TEST(ReadSession, RebindsLeftMatchesAndSuppressesDefaultsOnlyForNullExtension) {
       EXPECT_EQ("stored", TextValue(statement.row()[2]));
     } else {
       for (std::size_t column = id == 3 ? 2U : 1U; column < 5U; ++column) {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[column].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[column].type());
       }
       if (id == 3) {
         EXPECT_EQ(4, IntegerValue(statement.row()[1]));
         EXPECT_EQ(4, IntegerValue(statement.row()[5]));
       } else {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[5].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[5].type());
       }
     }
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
   EXPECT_EQ("fallback", TextValue(statement.row()[2]));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   RequireStatus(statement.Bind(2, SqlValue::Integer(0)));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, RecoversJoinedCursorReadFailureAndCleansOwnedState) {
@@ -3417,18 +3417,18 @@ TEST(ReadSession, RecoversJoinedCursorReadFailureAndCleansOwnedState) {
     state->main_read_failure_offset = FileOffset{1024};
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_EQ(1U, state->main_read_failures);
     EXPECT_EQ(0U, state->live_count);
     const auto reset = statement.Reset();
     ASSERT_FALSE(reset.has_value());
-    EXPECT_EQ(ErrorCode::kIo, reset.error().code());
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ErrorCode::Io, reset.error().code());
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(test_case.first, IntegerValue(statement.row()[0]));
     if (test_case.second.has_value()) {
       EXPECT_EQ(*test_case.second, IntegerValue(statement.row()[1]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Finalize());
   }
 }
@@ -3472,7 +3472,7 @@ TEST(ReadSession, ExecutesJoinDestinationsInMemoryAndFileModes) {
                .descending = true},
       JoinCase{.sql = wildcard_sql, .rows = 32, .descending = true, .exercise_write_failure = true},
   };
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<int>(mode));
     const auto state = std::make_shared<TemporaryFileState>();
     auto vfs = std::make_unique<TemporaryTrackingVfs>(state);
@@ -3481,7 +3481,7 @@ TEST(ReadSession, ExecutesJoinDestinationsInMemoryAndFileModes) {
             TemporaryStorageOptions{
                 .mode = mode,
                 .sorter_memory_threshold =
-                    ByteCount{mode == TemporaryStoreMode::kFile ? 32U << 10U : 1U << 20U},
+                    ByteCount{mode == TemporaryStoreMode::File ? 32U << 10U : 1U << 20U},
             },
     };
     ReadSession session = TakeValue(
@@ -3490,22 +3490,22 @@ TEST(ReadSession, ExecutesJoinDestinationsInMemoryAndFileModes) {
       SCOPED_TRACE(test_case.sql);
       const std::size_t opens_before = state->open_count;
       ReadStatement statement = PrepareStatement(session, test_case.sql);
-      if (mode == TemporaryStoreMode::kFile && test_case.exercise_write_failure) {
+      if (mode == TemporaryStoreMode::File && test_case.exercise_write_failure) {
         state->writes_until_failure = 0U;
         const auto failed = statement.Step();
         ASSERT_FALSE(failed.has_value());
-        EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+        EXPECT_EQ(ErrorCode::Io, failed.error().code());
         EXPECT_GT(state->open_count, opens_before);
         EXPECT_EQ(0U, state->live_count);
         const auto reset = statement.Reset();
         ASSERT_FALSE(reset.has_value());
-        EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+        EXPECT_EQ(ErrorCode::Io, reset.error().code());
       }
       std::size_t rows = 0;
       while (true) {
         const auto stepped = statement.Step();
         ASSERT_TRUE(stepped.has_value()) << stepped.error().ToString();
-        if (*stepped == ReadStep::kDone) {
+        if (*stepped == ReadStep::Done) {
           break;
         }
         ASSERT_TRUE(statement.row()[0].integer_value().has_value());
@@ -3517,17 +3517,17 @@ TEST(ReadSession, ExecutesJoinDestinationsInMemoryAndFileModes) {
         ++rows;
       }
       EXPECT_EQ(test_case.rows, rows);
-      if (mode == TemporaryStoreMode::kFile && test_case.copies > 1U) {
+      if (mode == TemporaryStoreMode::File && test_case.copies > 1U) {
         EXPECT_GT(state->open_count, opens_before);
       }
       EXPECT_EQ(0U, state->live_count);
       EXPECT_LE(state->peak_live_count, 2U);
       RequireStatus(statement.Reset());
-      EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       RequireStatus(statement.Finalize());
       EXPECT_EQ(0U, state->live_count);
     }
-    EXPECT_EQ(mode == TemporaryStoreMode::kFile, state->open_count > 0U);
+    EXPECT_EQ(mode == TemporaryStoreMode::File, state->open_count > 0U);
   }
 }
 
@@ -3538,7 +3538,7 @@ TEST(ReadSession, StreamsJoinedCompoundsWithinTheExistingWorkingSetWithoutLeakin
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = ByteCount{kSorterWorkingSetBytes},
           },
   };
@@ -3549,22 +3549,22 @@ TEST(ReadSession, StreamsJoinedCompoundsWithinTheExistingWorkingSetWithoutLeakin
                        "SELECT b.id FROM model_rows a CROSS JOIN model_rows b WHERE a.id=1 "
                        "UNION SELECT 99 ORDER BY 1");
   for (std::int64_t expected = 1; expected <= 32; ++expected) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(streaming.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(streaming.Step()));
     EXPECT_EQ(expected, IntegerValue(streaming.row()[0]));
   }
-  ASSERT_EQ(ReadStep::kRow, TakeValue(streaming.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(streaming.Step()));
   EXPECT_EQ(99, IntegerValue(streaming.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(streaming.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(streaming.Step()));
   EXPECT_EQ(0U, state->open_count);
   RequireStatus(streaming.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(streaming.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(streaming.Step()));
   EXPECT_EQ(1, IntegerValue(streaming.row()[0]));
   RequireStatus(streaming.Finalize());
   EXPECT_EQ(0U, state->live_count);
 }
 
 TEST(ReadSession, GroupsPhysicalAndNullExtendedRowsThroughSharedSpillStorage) {
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<int>(mode));
     const auto state = std::make_shared<TemporaryFileState>();
     const ReadSessionOptions options{
@@ -3572,7 +3572,7 @@ TEST(ReadSession, GroupsPhysicalAndNullExtendedRowsThroughSharedSpillStorage) {
             TemporaryStorageOptions{
                 .mode = mode,
                 .sorter_memory_threshold =
-                    ByteCount{mode == TemporaryStoreMode::kFile ? 32U << 10U : 1U << 20U},
+                    ByteCount{mode == TemporaryStoreMode::File ? 32U << 10U : 1U << 20U},
             },
     };
     ReadSession session =
@@ -3591,22 +3591,22 @@ TEST(ReadSession, GroupsPhysicalAndNullExtendedRowsThroughSharedSpillStorage) {
       expected_ids += std::to_string(id);
     }
     for (std::int64_t id = 1; id <= 32; ++id) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(id, IntegerValue(statement.row()[0]));
       EXPECT_EQ(id == 32 ? 1 : 32, IntegerValue(statement.row()[1]));
       EXPECT_EQ(id == 32 ? 0 : 32, IntegerValue(statement.row()[2]));
       if (id == 32) {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[3].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[3].type());
       } else {
         EXPECT_EQ(expected_ids, TextValue(statement.row()[3]));
       }
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
-    EXPECT_EQ(mode == TemporaryStoreMode::kFile, state->open_count > 0U);
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
+    EXPECT_EQ(mode == TemporaryStoreMode::File, state->open_count > 0U);
     EXPECT_LE(state->peak_live_count, 2U);
     EXPECT_EQ(0U, state->live_count);
     RequireStatus(statement.Reset());
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     RequireStatus(statement.Finalize());
     EXPECT_EQ(0U, state->live_count);
   }
@@ -3640,7 +3640,7 @@ TEST(ReadSession, BypassesAllSixtyFourSourcesForZeroLimit) {
     }
     sql += " LIMIT 0";
     ReadStatement statement = PrepareStatement(session, sql);
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -3651,10 +3651,10 @@ TEST(ReadSession, StopsInputOrderedRowsBeforeLaterPredicateError) {
                        "SELECT id FROM items "
                        "WHERE id<=4 AND iif(id=4,abs(-9223372036854775808),1) ORDER BY id LIMIT 2");
   for (const std::int64_t expected : {1, 2}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, StreamsNonDefaultNullOrderBeforeSkippedPartitionErrors) {
@@ -3664,9 +3664,9 @@ TEST(ReadSession, StreamsNonDefaultNullOrderBeforeSkippedPartitionErrors) {
                        "SELECT id FROM key_rows "
                        "WHERE iif(numeric_key IS NULL,abs(-9223372036854775808),1) "
                        "ORDER BY numeric_key NULLS LAST LIMIT 1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(3, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, ResetsBothNullPartitionsWithoutOpeningTemporaryFiles) {
@@ -3687,7 +3687,7 @@ TEST(ReadSession, ResetsBothNullPartitionsWithoutOpeningTemporaryFiles) {
            {5, 4}},
       Case{"SELECT id FROM key_rows WHERE text_key='missing' ORDER BY numeric_key NULLS LAST", {}},
   };
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     const auto state = std::make_shared<TemporaryFileState>();
     const ReadSessionOptions options{
         .temporary_storage = TemporaryStorageOptions{.mode = mode},
@@ -3698,16 +3698,16 @@ TEST(ReadSession, ResetsBothNullPartitionsWithoutOpeningTemporaryFiles) {
       SCOPED_TRACE(test.sql);
       ReadStatement statement = PrepareStatement(session, test.sql);
       if (!test.ids.empty()) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
         EXPECT_EQ(test.ids.front(), IntegerValue(statement.row()[0]));
         RequireStatus(statement.Reset());
       }
       for (int execution = 0; execution < 2; ++execution) {
         for (const std::int64_t id : test.ids) {
-          ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+          ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
           EXPECT_EQ(id, IntegerValue(statement.row()[0]));
         }
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
         RequireStatus(statement.Reset());
       }
       RequireStatus(statement.Finalize());
@@ -3730,25 +3730,25 @@ TEST(ReadSession, RebindsNullOrderEqualityPrefixesAndRetainsLaterErrors) {
     SCOPED_TRACE(test.prefix);
     RequireStatus(statement.Bind(1, SqlValue::Text(std::string{test.prefix})));
     for (const std::int64_t id : test.ids) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
   RequireStatus(statement.Bind(1, SqlValue{}));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Finalize());
 
   ReadStatement error = PrepareStatement(session,
                                          "SELECT id FROM key_rows WHERE text_key='beta' "
                                          "AND iif(numeric_key IS NULL,abs(-9223372036854775808),1) "
                                          "ORDER BY numeric_key NULLS LAST LIMIT 2");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(error.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(error.Step()));
   EXPECT_EQ(9, IntegerValue(error.row()[0]));
   const auto failed = error.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
 }
 
@@ -3788,10 +3788,10 @@ TEST(ReadSession, ReusesTwoPassNullOrderingInScalarJoinedAndCompoundProducers) {
     ReadStatement statement = PrepareStatement(session, test.sql);
     for (int execution = 0; execution < 2; ++execution) {
       for (const std::int64_t id : test.ids) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
         EXPECT_EQ(id, IntegerValue(statement.row()[0]));
       }
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Reset());
     }
     RequireStatus(statement.Finalize());
@@ -3814,19 +3814,19 @@ TEST(ReadSession, ReusesNullPassStateAcrossVirtualRowsAndCapturedKeys) {
     RequireStatus(scalar.Bind(1, SqlValue::Integer(probe)));
     if (probe == 6) {
       for (const std::int64_t id : {1, 2, 3, 4, 5, 7, 9, 10, 11, 6, 8, 12}) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(joined.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(joined.Step()));
         EXPECT_EQ(id, IntegerValue(joined.row()[0]));
       }
-      ASSERT_EQ(ReadStep::kRow, TakeValue(scalar.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(scalar.Step()));
       EXPECT_EQ(1, IntegerValue(scalar.row()[0]));
     } else {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(joined.Step()));
-      EXPECT_EQ(SqlValueType::kNull, joined.row()[0].type());
-      ASSERT_EQ(ReadStep::kRow, TakeValue(scalar.Step()));
-      EXPECT_EQ(SqlValueType::kNull, scalar.row()[0].type());
+      ASSERT_EQ(ReadStep::Row, TakeValue(joined.Step()));
+      EXPECT_EQ(SqlValueType::Null, joined.row()[0].type());
+      ASSERT_EQ(ReadStep::Row, TakeValue(scalar.Step()));
+      EXPECT_EQ(SqlValueType::Null, scalar.row()[0].type());
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(joined.Step()));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(scalar.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(joined.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(scalar.Step()));
     RequireStatus(joined.Reset());
     RequireStatus(scalar.Reset());
   }
@@ -3841,7 +3841,7 @@ TEST(ReadSession, RecoversEitherTwoPassNullOrderCursorAfterAReadFailure) {
                                                       JoinedIndexFixturePath().string()));
     ReadStatement root = PrepareStatement(
         session, "SELECT rootpage FROM sqlite_schema WHERE name='" + std::string{object} + "'");
-    ASSERT_EQ(ReadStep::kRow, TakeValue(root.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(root.Step()));
     const auto page = IntegerValue(root.row()[0]);
     ASSERT_GT(page, 0);
     RequireStatus(root.Finalize());
@@ -3852,22 +3852,22 @@ TEST(ReadSession, RecoversEitherTwoPassNullOrderCursorAfterAReadFailure) {
     RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
     state->main_read_failure_offset =
         FileOffset{(static_cast<std::uint64_t>(page) - 1U) * kFixturePageBytes};
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ(0U, state->main_read_failures);
     RequireStatus(statement.Reset());
     RequireStatus(statement.Bind(1, SqlValue::Integer(2)));
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_EQ(1U, state->main_read_failures);
     const auto reset = statement.Reset();
     ASSERT_FALSE(reset.has_value());
-    EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+    EXPECT_EQ(ErrorCode::Io, reset.error().code());
     for (const std::int64_t id : {1, 2}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Finalize());
     EXPECT_EQ(0U, state->open_count);
     EXPECT_EQ(0U, state->live_count);
@@ -3882,10 +3882,10 @@ TEST(ReadSession, StreamsNativeCompoundRowsBeforeLaterArmErrors) {
                        "WHERE id<=4 AND iif(id=4,abs(-9223372036854775808),1) "
                        "UNION SELECT id FROM items WHERE id<=3 LIMIT 2");
   for (const std::int64_t expected : {1, 2}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, ResetsEmptyGroupedAndCapturedNativeCompoundSources) {
@@ -3913,10 +3913,10 @@ TEST(ReadSession, ResetsEmptyGroupedAndCapturedNativeCompoundSources) {
     ReadStatement statement = PrepareStatement(session, test_case.sql);
     for (int execution = 0; execution < 2; ++execution) {
       for (const std::int64_t expected : test_case.rows) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
         EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
       }
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Reset());
     }
     RequireStatus(statement.Finalize());
@@ -3930,17 +3930,17 @@ TEST(ReadSession, ResetsSuspendedBalancedCompoundsWithRepeatedCompleteKeys) {
                        "SELECT 2,'b' UNION SELECT 1,'a' UNION SELECT 2,'b' UNION SELECT 3,'c' "
                        "UNION ALL SELECT 4,'d' UNION ALL SELECT 5,'e' UNION ALL SELECT 6,'f' "
                        "UNION ALL SELECT 7,'g' ORDER BY 2,1,2,1 LIMIT 2 OFFSET 1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(2, IntegerValue(statement.row()[0]));
   EXPECT_EQ("b", TextValue(statement.row()[1]));
   RequireStatus(statement.Reset());
   for (const auto& [id, text] :
        {std::pair{2, std::string_view{"b"}}, std::pair{3, std::string_view{"c"}}}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     EXPECT_EQ(text, TextValue(statement.row()[1]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Finalize());
 }
 
@@ -3974,15 +3974,15 @@ TEST(ReadSession, PreservesNativeCompoundGroupingCollationBarriers) {
     if (test_case.reports_error) {
       EXPECT_FALSE(first.has_value());
       if (!first.has_value()) {
-        EXPECT_EQ(ErrorCode::kGeneric, first.error().code());
+        EXPECT_EQ(ErrorCode::Generic, first.error().code());
         EXPECT_NE(std::string_view::npos, first.error().message().find("integer overflow"));
       }
     } else {
       ASSERT_TRUE(first.has_value()) << first.error().message();
-      EXPECT_EQ(ReadStep::kRow, *first);
+      EXPECT_EQ(ReadStep::Row, *first);
       EXPECT_EQ(1, IntegerValue(statement.row()[0]));
       EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     }
   }
 }
@@ -3995,15 +3995,15 @@ TEST(ReadSession, KeepsCompoundDuplicateCollationsLocalWithoutInheritedOrdering)
         PrepareStatement(session, "SELECT 'a' UNION SELECT 'A' UNION ALL SELECT 'b' COLLATE " +
                                       std::string{collation});
     for (const std::string_view expected : {"A", "a", "b"}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(expected, TextValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
 TEST(ReadSession, StopsJoinedInputOrderedRowsBeforeLaterPredicateError) {
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<int>(mode));
     const auto state = std::make_shared<TemporaryFileState>();
     const ReadSessionOptions options{
@@ -4018,10 +4018,10 @@ TEST(ReadSession, StopsJoinedInputOrderedRowsBeforeLaterPredicateError) {
         "SELECT a.id FROM items a JOIN model_rows b ON b.id=a.id "
         "WHERE a.id<=4 AND iif(a.id=4,abs(-9223372036854775808),1) ORDER BY a.id LIMIT 2");
     for (const std::int64_t expected : {1, 2}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ(0U, state->open_count);
     EXPECT_EQ(0U, state->live_count);
   }
@@ -4036,21 +4036,21 @@ TEST(ReadSession, StopsMixedDirectionJoinedRowsBeforeInnerPredicateErrors) {
                          "WHERE a.id<=2 AND iif(b.id=3,abs(-9223372036854775808),1) "
                          "ORDER BY a.id DESC,b.id ASC LIMIT 2");
     for (const std::int64_t inner : {1, 2}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(2, IntegerValue(statement.row()[0]));
       EXPECT_EQ(inner, IntegerValue(statement.row()[1]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   ReadStatement reversed =
       PrepareStatement(session,
                        "SELECT a.id,b.id FROM items a CROSS JOIN items b "
                        "WHERE a.id<=2 AND b.id<=2 AND iif(b.id=1,abs(-9223372036854775808),1) "
                        "ORDER BY a.id ASC,b.id DESC LIMIT 1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(reversed.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(reversed.Step()));
   EXPECT_EQ(1, IntegerValue(reversed.row()[0]));
   EXPECT_EQ(2, IntegerValue(reversed.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(reversed.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(reversed.Step()));
 }
 
 TEST(ReadSession, ReusesReverseJoinedStoredIndexPositioningAndRangePhases) {
@@ -4062,12 +4062,12 @@ TEST(ReadSession, ReusesReverseJoinedStoredIndexPositioningAndRangePhases) {
                          "WHERE a.id=1 AND iif(b.id=4,abs(-9223372036854775808),1) "
                          "ORDER BY b.score ASC LIMIT 2");
     for (const std::int64_t expected : {4096, 3840}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(1, IntegerValue(statement.row()[0]));
       EXPECT_EQ(expected, IntegerValue(statement.row()[1]));
-      EXPECT_NE(SqlValueType::kNull, statement.row()[2].type());
+      EXPECT_NE(SqlValueType::Null, statement.row()[2].type());
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   ReadStatement bounded =
       PrepareStatement(session,
@@ -4075,11 +4075,11 @@ TEST(ReadSession, ReusesReverseJoinedStoredIndexPositioningAndRangePhases) {
                        "WHERE a.id=1 AND b.score>=1 AND b.score<=4 "
                        "AND iif(b.id=4,abs(-9223372036854775808),1) ORDER BY b.score ASC LIMIT 2");
   for (const std::int64_t expected : {3841, 3585}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(bounded.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(bounded.Step()));
     EXPECT_EQ(1, IntegerValue(bounded.row()[0]));
     EXPECT_EQ(expected, IntegerValue(bounded.row()[1]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(bounded.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(bounded.Step()));
 }
 
 TEST(ReadSession, RetainsRightReplayAndCapturedOnlyJoinedOrderingErrors) {
@@ -4094,16 +4094,16 @@ TEST(ReadSession, RetainsRightReplayAndCapturedOnlyJoinedOrderingErrors) {
     ReadStatement statement = PrepareStatement(session, sql);
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
   }
   ReadStatement local =
       PrepareStatement(session,
                        "SELECT (SELECT a.id FROM items a CROSS JOIN items b ORDER BY a.id,b.id,"
                        "iif(a.id=o.id,abs(-9223372036854775808),0) LIMIT 1) FROM items o LIMIT 1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(local.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(local.Step()));
   EXPECT_EQ(1, IntegerValue(local.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(local.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(local.Step()));
 }
 
 TEST(ReadSession, AppliesNativeJoinedOrderMaskBoundaryBeforePublication) {
@@ -4120,13 +4120,13 @@ TEST(ReadSession, AppliesNativeJoinedOrderMaskBoundaryBeforePublication) {
     const auto first = statement.Step();
     if (terms > kNativeOrderMaskTerms) {
       ASSERT_FALSE(first.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, first.error().code());
+      EXPECT_EQ(ErrorCode::Generic, first.error().code());
       EXPECT_NE(std::string_view::npos, first.error().message().find("integer overflow"));
     } else {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(first));
+      ASSERT_EQ(ReadStep::Row, TakeValue(first));
       EXPECT_EQ(1, IntegerValue(statement.row()[0]));
       EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     }
   }
 }
@@ -4144,9 +4144,9 @@ TEST(ReadSession, ReversesTheSixtyFourthJoinedLoop) {
   sql += " ORDER BY t" + std::to_string(last) + ".id DESC LIMIT 1";
   ReadSession session = TakeValue(ReadSession::Open(ReadCompatibilityFixturePath().string()));
   ReadStatement statement = PrepareStatement(session, sql);
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(32, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, PublishesInputOrderedBlocksBeforeLaterPredicateError) {
@@ -4156,11 +4156,11 @@ TEST(ReadSession, PublishesInputOrderedBlocksBeforeLaterPredicateError) {
       "SELECT category,score FROM items "
       "WHERE iif(id=4096,abs(-9223372036854775808),1) ORDER BY category,score+0 LIMIT 2");
   for (const std::int64_t expected : {1, 2}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ("category-000" + std::to_string(expected), TextValue(statement.row()[0]));
     EXPECT_EQ(expected, IntegerValue(statement.row()[1]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, RetainsNextBlockPredicateErrorBeforePriorBlockRows) {
@@ -4171,7 +4171,7 @@ TEST(ReadSession, RetainsNextBlockPredicateErrorBeforePriorBlockRows) {
       "WHERE iif(id=2,abs(-9223372036854775808),1) ORDER BY category,score+0 LIMIT 1");
   const auto failed = statement.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
 }
 
@@ -4184,19 +4184,19 @@ TEST(ReadSession, ReusesTheBlockProducerForJoinedRowsAndScalarDemand) {
                          "WHERE a.id=1 AND iif(b.id=4096,abs(-9223372036854775808),1) "
                          "ORDER BY b.category,b.score+0 LIMIT 2");
     for (const std::int64_t expected : {1, 2}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ("category-000" + std::to_string(expected), TextValue(statement.row()[0]));
       EXPECT_EQ(expected, IntegerValue(statement.row()[1]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   ReadStatement scalar = PrepareStatement(
       session,
       "SELECT (SELECT score FROM items WHERE iif(id=4096,abs(-9223372036854775808),1) "
       "ORDER BY category,score+0 LIMIT 2)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(scalar.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(scalar.Step()));
   EXPECT_EQ(1, IntegerValue(scalar.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(scalar.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(scalar.Step()));
 }
 
 TEST(ReadSession, EvaluatesTheNextBlockPayloadBeforePublishingThePreviousBlock) {
@@ -4207,13 +4207,13 @@ TEST(ReadSession, EvaluatesTheNextBlockPayloadBeforePublishingThePreviousBlock) 
                        "ORDER BY category,score+0 LIMIT 1");
   const auto failed = statement.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
 }
 
 TEST(ReadSession, SpillsAndResetsOrderedBlocksWithoutLosingPendingRows) {
   const std::string padding(256, 'x');
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<int>(mode));
     const auto state = std::make_shared<TemporaryFileState>();
     const ReadSessionOptions options{
@@ -4221,7 +4221,7 @@ TEST(ReadSession, SpillsAndResetsOrderedBlocksWithoutLosingPendingRows) {
             TemporaryStorageOptions{
                 .mode = mode,
                 .sorter_memory_threshold =
-                    ByteCount{mode == TemporaryStoreMode::kFile ? 32U : 1U << 20U},
+                    ByteCount{mode == TemporaryStoreMode::File ? 32U : 1U << 20U},
             },
     };
     ReadSession session = TakeValue(ReadSession::Open(std::make_unique<TemporaryTrackingVfs>(state),
@@ -4232,15 +4232,15 @@ TEST(ReadSession, SpillsAndResetsOrderedBlocksWithoutLosingPendingRows) {
                                         "' FROM items WHERE category<='category-0004' "
                                         "ORDER BY category,score+0");
       for (const std::int64_t expected : {1, 2, 3, 4}) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
         EXPECT_EQ(expected, IntegerValue(statement.row()[1]));
         EXPECT_GE(TextValue(statement.row()[2]).size(), padding.size());
       }
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       EXPECT_EQ(0U, state->live_count);
-      EXPECT_EQ(mode == TemporaryStoreMode::kFile, state->open_count > 0U);
+      EXPECT_EQ(mode == TemporaryStoreMode::File, state->open_count > 0U);
       RequireStatus(statement.Reset());
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(1, IntegerValue(statement.row()[1]));
       RequireStatus(statement.Reset());
       EXPECT_EQ(0U, state->live_count);
@@ -4253,17 +4253,17 @@ TEST(ReadSession, SpillsAndResetsOrderedBlocksWithoutLosingPendingRows) {
       RequireStatus(bounded.Bind(1, SqlValue::Integer(2)));
       RequireStatus(bounded.Bind(2, SqlValue::Integer(offset)));
       for (std::int64_t expected = offset + 1; expected <= offset + 2; ++expected) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(bounded.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(bounded.Step()));
         EXPECT_EQ(expected, IntegerValue(bounded.row()[1]));
       }
-      EXPECT_EQ(ReadStep::kDone, TakeValue(bounded.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(bounded.Step()));
       RequireStatus(bounded.Reset());
       EXPECT_EQ(0U, state->live_count);
     }
     const std::size_t opens = state->open_count;
     RequireStatus(bounded.Bind(1, SqlValue::Integer(0)));
     RequireStatus(bounded.Bind(2, SqlValue::Text("not evaluated")));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(bounded.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(bounded.Step()));
     EXPECT_EQ(opens, state->open_count);
     EXPECT_EQ(0U, state->live_count);
   }
@@ -4275,12 +4275,12 @@ TEST(ReadSession, RetainsNullableCollatedAndGrowingPrefixesAcrossBlockYields) {
                                              "SELECT id,text_key FROM key_rows "
                                              "ORDER BY text_key COLLATE NOCASE,numeric_key+0,id");
   for (const std::int64_t expected : {6, 12, 7, 3, 2, 1, 4, 5, 8, 9, 10, 11}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
     EXPECT_EQ(expected == 6 || expected == 12 || expected == 7,
-              statement.row()[1].type() == SqlValueType::kNull);
+              statement.row()[1].type() == SqlValueType::Null);
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, StopsAnOrderedInnerLoopAfterTopNRejectsItsNextRow) {
@@ -4289,10 +4289,10 @@ TEST(ReadSession, StopsAnOrderedInnerLoopAfterTopNRejectsItsNextRow) {
       session,
       "SELECT a.id,b.id FROM items a CROSS JOIN items b "
       "WHERE a.id<=2 AND iif(b.id=3,abs(-9223372036854775808),1) ORDER BY b.id LIMIT 1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, KeepsOrderedInnerPredicateAndReplayFailuresBeforeCutoff) {
@@ -4311,7 +4311,7 @@ TEST(ReadSession, KeepsOrderedInnerPredicateAndReplayFailuresBeforeCutoff) {
     ReadStatement statement = PrepareStatement(session, sql);
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
   }
 }
@@ -4342,25 +4342,25 @@ TEST(ReadSession, PreservesRejectedPayloadOffsetAndOuterReplayOrder) {
        }) {
     SCOPED_TRACE(test.sql);
     ReadStatement statement = PrepareStatement(session, test.sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(test.first, IntegerValue(statement.row()[0]));
     EXPECT_EQ(test.second, IntegerValue(statement.row()[1]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   ReadStatement null_row = PrepareStatement(session,
                                             "SELECT a.id,b.id FROM items a LEFT JOIN items b ON 0 "
                                             "WHERE a.id<=2 ORDER BY b.id LIMIT 1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(null_row.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(null_row.Step()));
   EXPECT_EQ(1, IntegerValue(null_row.row()[0]));
-  EXPECT_EQ(SqlValueType::kNull, null_row.row()[1].type());
-  EXPECT_EQ(ReadStep::kDone, TakeValue(null_row.Step()));
+  EXPECT_EQ(SqlValueType::Null, null_row.row()[1].type());
+  EXPECT_EQ(ReadStep::Done, TakeValue(null_row.Step()));
   ReadStatement exists = PrepareStatement(
       session,
       "SELECT EXISTS(SELECT a.id FROM items a CROSS JOIN model_rows b "
       "WHERE a.id<=2 AND iif(b.id=32,abs(-9223372036854775808),1) ORDER BY b.id DESC)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(exists.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(exists.Step()));
   EXPECT_EQ(1, IntegerValue(exists.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(exists.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(exists.Step()));
 }
 
 TEST(ReadSession, RetiresNoncoveringOrderedInnerIndexRangesInEitherDirection) {
@@ -4373,12 +4373,12 @@ TEST(ReadSession, RetiresNoncoveringOrderedInnerIndexRangesInEitherDirection) {
                          "WHERE a.id<=2 AND b.score>=a.id AND b.score<=4 "
                          "AND iif(b.id=3,abs(-9223372036854775808),1) ORDER BY b.score " +
                              std::string{descending ? "DESC" : "ASC"} + " LIMIT 1");
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
     EXPECT_EQ(descending ? 4 : 3841, IntegerValue(statement.row()[1]));
-    EXPECT_NE(SqlValueType::kNull, statement.row()[2].type());
-    EXPECT_NE(SqlValueType::kNull, statement.row()[3].type());
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_NE(SqlValueType::Null, statement.row()[2].type());
+    EXPECT_NE(SqlValueType::Null, statement.row()[3].type());
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -4390,10 +4390,10 @@ TEST(ReadSession, KeepsNativeOuterRowIdRangeTraversalBeforeInnerCutoff) {
                        "WHERE a.id<=2 AND b.score>=a.id AND b.score<=4 "
                        "AND iif(b.id=3,abs(-9223372036854775808),1) "
                        "ORDER BY b.score DESC LIMIT 1");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(4, IntegerValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, RebindsJoinedRowIdRangesAcrossDirectionsAndNumericKeyClasses) {
@@ -4424,11 +4424,11 @@ TEST(ReadSession, RebindsJoinedRowIdRangesAcrossDirectionsAndNumericKeyClasses) 
       RequireStatus(statement.Bind(1, test.lower));
       RequireStatus(statement.Bind(2, test.upper));
       for (std::size_t index = 0; index < test.ids.size(); ++index) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
         EXPECT_EQ(test.ids[reverse ? test.ids.size() - index - 1U : index],
                   IntegerValue(statement.row()[0]));
       }
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Reset());
     }
   }
@@ -4440,9 +4440,9 @@ TEST(ReadSession, PreservesJoinedRowIdRangeEndTimingAndCompleteOuterReplay) {
     ReadStatement statement = PrepareStatement(
         session, "SELECT count(*) FROM items a CROSS JOIN items b WHERE a.id=1 AND " +
                      std::string{start} + " AND b.id<abs(-9223372036854775808)");
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(0, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   ReadStatement failed =
       PrepareStatement(session,
@@ -4450,11 +4450,11 @@ TEST(ReadSession, PreservesJoinedRowIdRangeEndTimingAndCompleteOuterReplay) {
                        "WHERE a.id=1 AND b.id>0 AND b.id<abs(-9223372036854775808)");
   const auto error = failed.Step();
   ASSERT_FALSE(error.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, error.error().code());
+  EXPECT_EQ(ErrorCode::Generic, error.error().code());
   EXPECT_NE(std::string_view::npos, error.error().message().find("integer overflow"));
   const Status finalized = failed.Finalize();
   ASSERT_FALSE(finalized.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, finalized.error().code());
+  EXPECT_EQ(ErrorCode::Generic, finalized.error().code());
   for (const std::string_view join : {"RIGHT", "FULL"}) {
     SCOPED_TRACE(join);
     ReadStatement statement = PrepareStatement(
@@ -4462,15 +4462,15 @@ TEST(ReadSession, PreservesJoinedRowIdRangeEndTimingAndCompleteOuterReplay) {
                      " JOIN model_rows b ON a.id=1 AND b.id>=a.id AND b.id<=a.id+1 "
                      "WHERE b.id<=4 ORDER BY b.id");
     for (const std::int64_t id : {1, 2, 3, 4}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       if (id <= 2) {
         EXPECT_EQ(1, IntegerValue(statement.row()[0]));
       } else {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[0].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[0].type());
       }
       EXPECT_EQ(id, IntegerValue(statement.row()[1]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -4480,22 +4480,22 @@ TEST(ReadSession, PreservesNativeLeadingAndOrderDistinctHiddenKeyErrors) {
       session, "SELECT id FROM items ORDER BY abs(-9223372036854775808),id LIMIT 2");
   const auto failed = leading.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
 
   ReadStatement trailing = PrepareStatement(
       session, "SELECT id FROM items ORDER BY id,abs(-9223372036854775808) LIMIT 2");
   for (const std::int64_t expected : {1, 2}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(trailing.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(trailing.Step()));
     EXPECT_EQ(expected, IntegerValue(trailing.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(trailing.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(trailing.Step()));
 
   ReadStatement single = PrepareStatement(
       session, "SELECT id FROM items WHERE id=1 ORDER BY abs(-9223372036854775808) LIMIT 2");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(single.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(single.Step()));
   EXPECT_EQ(1, IntegerValue(single.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(single.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(single.Step()));
 }
 
 TEST(ReadSession, AppliesNativeOrderMaskBoundaryBeforeOneRowShortcut) {
@@ -4518,14 +4518,14 @@ TEST(ReadSession, AppliesNativeOrderMaskBoundaryBeforeOneRowShortcut) {
       if (terms > kNativeOrderMaskTerms) {
         const auto failed = statement.Step();
         ASSERT_FALSE(failed.has_value());
-        EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+        EXPECT_EQ(ErrorCode::Generic, failed.error().code());
         EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
       } else {
         for (std::int64_t expected = 1; expected <= (one_row ? 1 : 2); ++expected) {
-          ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+          ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
           EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
         }
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       }
     }
   }
@@ -4541,15 +4541,15 @@ TEST(ReadSession, RebindsInputOrderedLimitAndOffsetWithoutVisitingLaterErrors) {
     RequireStatus(statement.Bind(1, SqlValue::Integer(2)));
     RequireStatus(statement.Bind(2, SqlValue::Integer(offset)));
     for (std::int64_t expected = offset + 1; expected <= offset + 2; ++expected) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
   RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
   RequireStatus(statement.Bind(2, SqlValue::Text("not evaluated")));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, ReusesInputOrderedRowsForScalarDemand) {
@@ -4558,9 +4558,9 @@ TEST(ReadSession, ReusesInputOrderedRowsForScalarDemand) {
       session,
       "SELECT (SELECT id FROM items "
       "WHERE id<=4 AND iif(id=4,abs(-9223372036854775808),1) ORDER BY id LIMIT 2)");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, RetainsCapturedOnlyHiddenOrderingErrors) {
@@ -4572,7 +4572,7 @@ TEST(ReadSession, RetainsCapturedOnlyHiddenOrderingErrors) {
         "iif(o.id=o.id,abs(-9223372036854775808),0) LIMIT 1) FROM items AS o LIMIT 1");
     const auto failed = captured.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
   }
   for (const std::string_view sql : {
@@ -4582,9 +4582,9 @@ TEST(ReadSession, RetainsCapturedOnlyHiddenOrderingErrors) {
            "iif(o.id=o.id,abs(-9223372036854775808),0) LIMIT 1) FROM items AS o LIMIT 1",
        }) {
     ReadStatement safe = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(safe.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(safe.Step()));
     EXPECT_EQ(1, IntegerValue(safe.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(safe.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(safe.Step()));
   }
 }
 
@@ -4595,40 +4595,40 @@ TEST(ReadSession, RebindsOrderedLimitBetweenTopNAndExternalSorterStrategies) {
 
   RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(2, IntegerValue(statement.row()[0]));
   EXPECT_EQ("beta", TextValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(-1)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ("beta", TextValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ("gamma", TextValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(std::numeric_limits<std::int64_t>::max())));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ("beta", TextValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ("gamma", TextValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
   ReadStatement invalid =
       PrepareStatement(session, "SELECT name FROM items ORDER BY name||'' LIMIT ?1");
   RequireStatus(invalid.Bind(1, SqlValue::Text("invalid")));
   const auto rejected = invalid.Step();
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, rejected.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, rejected.error().code());
 
   ReadStatement zero =
       PrepareStatement(session, "SELECT name FROM items ORDER BY name||'' LIMIT 0 OFFSET ?1");
   RequireStatus(zero.Bind(1, SqlValue::Text("not evaluated")));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(zero.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(zero.Step()));
 }
 
 TEST(ReadSession, RejectsNonSelectStatementsAtTheReadOnlyBoundary) {
@@ -4644,7 +4644,7 @@ TEST(ReadSession, RejectsNonSelectStatementsAtTheReadOnlyBoundary) {
        }) {
     const auto prepared = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(prepared.has_value()) << sql;
-    EXPECT_EQ(ErrorCode::kGeneric, prepared.error().code()) << sql;
+    EXPECT_EQ(ErrorCode::Generic, prepared.error().code()) << sql;
     EXPECT_NE(std::string_view::npos,
               prepared.error().message().find("only supports SELECT statements"))
         << sql;
@@ -4657,26 +4657,26 @@ TEST(ReadSession, AccumulatesJoinedAggregateRowsAndRetainsEachSourceOwner) {
       PrepareStatement(session,
                        "SELECT count(),sum(a.id),sum(b.id),sum(a._rowid_),sum(b._rowid_) "
                        "FROM Items a CROSS JOIN Items b WHERE a.id<=2");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(global.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(global.Step()));
   const std::array<std::int64_t, 5> expected{6, 9, 12, 9, 12};
   ASSERT_EQ(expected.size(), global.row().size());
   for (std::size_t index = 0; index < expected.size(); ++index) {
     EXPECT_EQ(expected[index], IntegerValue(global.row()[index]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(global.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(global.Step()));
   ReadStatement grouped =
       PrepareStatement(session,
                        "SELECT b.id,count(),sum(a.id),min(a._rowid_),max(b.oid) "
                        "FROM Items a,Items b WHERE a.id<=2 GROUP BY b.id ORDER BY b.id");
   for (std::int64_t id = 1; id <= 3; ++id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(grouped.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(grouped.Step()));
     EXPECT_EQ(id, IntegerValue(grouped.row()[0]));
     EXPECT_EQ(2, IntegerValue(grouped.row()[1]));
     EXPECT_EQ(3, IntegerValue(grouped.row()[2]));
     EXPECT_EQ(1, IntegerValue(grouped.row()[3]));
     EXPECT_EQ(id, IntegerValue(grouped.row()[4]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(grouped.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(grouped.Step()));
 }
 
 TEST(ReadSession, RebindsJoinedGroupingThroughCompletedRowLimits) {
@@ -4687,19 +4687,19 @@ TEST(ReadSession, RebindsJoinedGroupingThroughCompletedRowLimits) {
                        "GROUP BY b.id ORDER BY b.id DESC LIMIT ?2");
   RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(1)));
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(3, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
   RequireStatus(statement.Bind(1, SqlValue::Integer(2)));
   RequireStatus(statement.Bind(2, SqlValue::Integer(-1)));
   for (std::int64_t id = 3; id > 0; --id) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(id, IntegerValue(statement.row()[0]));
     EXPECT_EQ(3, IntegerValue(statement.row()[1]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, ExecutesAndResetsGroupedAggregates) {
@@ -4708,19 +4708,19 @@ TEST(ReadSession, ExecutesAndResetsGroupedAggregates) {
                                              "SELECT score IS NULL,count(),min(id) FROM items "
                                              "GROUP BY score IS NULL ORDER BY 1");
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(3U, statement.row().size());
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
   EXPECT_EQ(2, IntegerValue(statement.row()[1]));
   EXPECT_EQ(1, IntegerValue(statement.row()[2]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
   EXPECT_EQ(3, IntegerValue(statement.row()[2]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
   RequireStatus(statement.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
 }
 
@@ -4733,23 +4733,23 @@ TEST(ReadSession, ExecutesAndResetsAggregateModifiers) {
                        "count(DISTINCT category) "
                        "FROM items GROUP BY score IS NULL ORDER BY 1");
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(3U, statement.row().size());
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
   EXPECT_EQ("beta", TextValue(statement.row()[1]));
   EXPECT_EQ(2, IntegerValue(statement.row()[2]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ("gamma", TextValue(statement.row()[1]));
   EXPECT_EQ(0, IntegerValue(statement.row()[2]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
   RequireStatus(statement.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
   EXPECT_EQ("beta", TextValue(statement.row()[1]));
   RequireStatus(statement.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
 }
 
@@ -4759,13 +4759,13 @@ TEST(ReadSession, ExecutesAndResetsAggregateDistinctAndCompoundCores) {
       session, "SELECT DISTINCT count() AS row_count FROM items GROUP BY score IS NULL ORDER BY 1");
   ASSERT_EQ(1U, distinct.result_columns().size());
   EXPECT_EQ("row_count", distinct.result_columns()[0].name);
-  EXPECT_EQ(ReadStep::kRow, TakeValue(distinct.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(distinct.Step()));
   EXPECT_EQ(1, IntegerValue(distinct.row()[0]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(distinct.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(distinct.Step()));
   EXPECT_EQ(2, IntegerValue(distinct.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(distinct.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(distinct.Step()));
   RequireStatus(distinct.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(distinct.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(distinct.Step()));
   EXPECT_EQ(1, IntegerValue(distinct.row()[0]));
 
   ReadStatement compound =
@@ -4776,11 +4776,11 @@ TEST(ReadSession, ExecutesAndResetsAggregateDistinctAndCompoundCores) {
                            std::int64_t expected_second) {
     RequireStatus(compound.Bind(1, SqlValue::Integer(first)));
     RequireStatus(compound.Bind(2, SqlValue::Integer(second)));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(compound.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(compound.Step()));
     EXPECT_EQ(expected_first, IntegerValue(compound.row()[0]));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(compound.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(compound.Step()));
     EXPECT_EQ(expected_second, IntegerValue(compound.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(compound.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(compound.Step()));
   };
   execute(2, 2, 2, 5);
   RequireStatus(compound.Reset());
@@ -4793,7 +4793,7 @@ TEST(ReadSession, IntegratesAggregateMetadataRebindingAndTemporaryModes) {
   const ReadSessionOptions memory_options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
               .sorter_memory_threshold = kMemoryBudget,
           },
   };
@@ -4806,7 +4806,7 @@ TEST(ReadSession, IntegratesAggregateMetadataRebindingAndTemporaryModes) {
   const ReadSessionOptions file_options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = kFileBudget,
           },
   };
@@ -4826,7 +4826,7 @@ TEST(ReadSession, CleansAggregateTemporaryFilesAfterInjectedFailure) {
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = kFileBudget,
           },
   };
@@ -4840,17 +4840,17 @@ TEST(ReadSession, CleansAggregateTemporaryFilesAfterInjectedFailure) {
 
   const Result<ReadStep> failed = statement.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_GT(state->open_count, 0U);
   EXPECT_LE(state->peak_live_count, 2U);
   EXPECT_EQ(0U, state->live_count);
 
   const Status reset = statement.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kIo, reset.error().code());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ErrorCode::Io, reset.error().code());
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(0, IntegerValue(statement.row()[0]));
-  while (TakeValue(statement.Step()) == ReadStep::kRow) {
+  while (TakeValue(statement.Step()) == ReadStep::Row) {
   }
   EXPECT_EQ(0U, state->live_count);
   RequireStatus(statement.Finalize());
@@ -4881,7 +4881,7 @@ TEST(ReadSession, CleansJoinedAggregateStateAfterPmaFlushFailure) {
     const ReadSessionOptions options{
         .temporary_storage =
             TemporaryStorageOptions{
-                .mode = TemporaryStoreMode::kFile,
+                .mode = TemporaryStoreMode::File,
                 .sorter_memory_threshold = ByteCount{32U << 10U},
             },
     };
@@ -4892,18 +4892,18 @@ TEST(ReadSession, CleansJoinedAggregateStateAfterPmaFlushFailure) {
     state->writes_until_failure = 0U;
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_GT(state->open_count, 0U);
     EXPECT_LE(state->peak_live_count, 2U);
     EXPECT_EQ(0U, state->live_count);
     const auto reset = statement.Reset();
     ASSERT_FALSE(reset.has_value());
-    EXPECT_EQ(ErrorCode::kIo, reset.error().code());
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ErrorCode::Io, reset.error().code());
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
     EXPECT_EQ(test_case.first_count, IntegerValue(statement.row()[1]));
     std::size_t rows = 1;
-    while (TakeValue(statement.Step()) == ReadStep::kRow) {
+    while (TakeValue(statement.Step()) == ReadStep::Row) {
       ++rows;
     }
     EXPECT_EQ(32U, rows);
@@ -4919,10 +4919,10 @@ TEST(ReadSession, PreservesNumericComparisonAgainstIndexedTextSpellings) {
       "SELECT id FROM key_rows "
       "WHERE text_key=(SELECT numeric_key FROM probe_rows WHERE id=1) ORDER BY id");
   for (const std::int64_t expected : {1, 2, 3}) {
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(expected, IntegerValue(statement.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, RebindsTypedJoinedIndexKeysAfterSuspensionAndCompletion) {
@@ -4952,20 +4952,20 @@ TEST(ReadSession, RebindsTypedJoinedIndexKeysAfterSuspensionAndCompletion) {
       for (const Case& test_case : cases) {
         RequireStatus(statement.Bind(1, test_case.key));
         for (const std::int64_t id : test_case.ids) {
-          ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+          ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
           EXPECT_EQ(id, IntegerValue(statement.row()[0]));
           if (noncovering) {
             ASSERT_EQ(4U, statement.row().size());
-            EXPECT_EQ(SqlValueType::kText, statement.row()[1].type());
+            EXPECT_EQ(SqlValueType::Text, statement.row()[1].type());
             EXPECT_EQ("fallback", TextValue(statement.row()[2]));
-            EXPECT_EQ(SqlValueType::kReal, statement.row()[3].type());
+            EXPECT_EQ(SqlValueType::Real, statement.row()[3].type());
           }
           if (!complete) {
             break;
           }
         }
         if (complete || test_case.ids.empty()) {
-          EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+          EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
         }
         RequireStatus(statement.Reset());
       }
@@ -4980,14 +4980,14 @@ TEST(ReadSession, PublishesPreservedUsingKeysForQualifiedWildcards) {
                                              "FULL JOIN key_rows b USING(id) WHERE b.id=12");
   ASSERT_EQ(7U, statement.result_columns().size());
   EXPECT_EQ(std::nullopt, statement.result_columns()[0].declared_type);
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(7U, statement.row().size());
   EXPECT_EQ(12, statement.row()[0].integer_value());
   for (std::size_t index = 1; index <= 5; ++index) {
-    EXPECT_EQ(SqlValueType::kNull, statement.row()[index].type());
+    EXPECT_EQ(SqlValueType::Null, statement.row()[index].type());
   }
   EXPECT_EQ(12, statement.row()[6].integer_value());
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, KeepsWildcardOwnerNamesSeparateFromPreservedValueMetadata) {
@@ -5123,11 +5123,11 @@ TEST(ReadSession, MatchesIndependentJoinedIndexNullAndPreservationModels) {
             RequireStatus(statement.Bind(1, SqlValue::Integer(floor)));
             RequireStatus(statement.Bind(2, SqlValue::Integer(cutoff)));
             for (const Pair& row : expected) {
-              ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+              ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
               ASSERT_EQ(noncovering ? 3U : 2U, statement.row().size());
-              EXPECT_EQ(row.first.has_value() ? SqlValueType::kInteger : SqlValueType::kNull,
+              EXPECT_EQ(row.first.has_value() ? SqlValueType::Integer : SqlValueType::Null,
                         statement.row()[0].type());
-              EXPECT_EQ(row.second.has_value() ? SqlValueType::kInteger : SqlValueType::kNull,
+              EXPECT_EQ(row.second.has_value() ? SqlValueType::Integer : SqlValueType::Null,
                         statement.row()[1].type());
               EXPECT_EQ(row.first, statement.row()[0].integer_value());
               EXPECT_EQ(row.second, statement.row()[1].integer_value());
@@ -5136,11 +5136,11 @@ TEST(ReadSession, MatchesIndependentJoinedIndexNullAndPreservationModels) {
                   EXPECT_EQ(kPayloads[static_cast<std::size_t>(*row.second - 1)],
                             TextValue(statement.row()[2]));
                 } else {
-                  EXPECT_EQ(SqlValueType::kNull, statement.row()[2].type());
+                  EXPECT_EQ(SqlValueType::Null, statement.row()[2].type());
                 }
               }
             }
-            EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+            EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
             RequireStatus(statement.Reset());
           }
         }
@@ -5153,10 +5153,10 @@ TEST(ReadSession, RejectsNullKeysFromUpperOnlyIndexRanges) {
   ReadSession session = TakeValue(ReadSession::Open(JoinedIndexFixturePath().string()));
   ReadStatement statement =
       PrepareStatement(session, "SELECT count(*) FROM key_rows WHERE numeric_key<3");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(1U, statement.row().size());
   EXPECT_EQ(4, statement.row()[0].integer_value());
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, RebindsUpperOnlyRangesAcrossNullablePrefixesAndSuspension) {
@@ -5204,18 +5204,18 @@ TEST(ReadSession, RebindsUpperOnlyRangesAcrossNullablePrefixesAndSuspension) {
           }
           RequireStatus(statement.Bind(1, key.value));
           for (const std::int64_t id : expected) {
-            ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+            ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
             EXPECT_EQ(id, IntegerValue(statement.row()[0]));
             if (noncovering) {
               ASSERT_EQ(2U, statement.row().size());
-              EXPECT_EQ(SqlValueType::kText, statement.row()[1].type());
+              EXPECT_EQ(SqlValueType::Text, statement.row()[1].type());
             }
             if (!complete) {
               break;
             }
           }
           if (complete || expected.empty()) {
-            EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+            EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
           }
           RequireStatus(statement.Reset());
         }
@@ -5233,13 +5233,13 @@ TEST(ReadSession, ExcludesRangeNullsFromGroupedHavingAndIndexedExtrema) {
         "HAVING numeric_key<3 ORDER BY numeric_key"}) {
     SCOPED_TRACE(sql);
     ReadStatement grouped = PrepareStatement(session, sql);
-    ASSERT_EQ(ReadStep::kRow, TakeValue(grouped.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(grouped.Step()));
     EXPECT_EQ(1, IntegerValue(grouped.row()[0]));
     EXPECT_EQ(3, IntegerValue(grouped.row()[1]));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(grouped.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(grouped.Step()));
     EXPECT_EQ(2, IntegerValue(grouped.row()[0]));
     EXPECT_EQ(1, IntegerValue(grouped.row()[1]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(grouped.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(grouped.Step()));
   }
   for (const std::string_view prefix : {"", "default_text='fallback' AND "}) {
     for (const bool maximum : {false, true}) {
@@ -5248,19 +5248,19 @@ TEST(ReadSession, ExcludesRangeNullsFromGroupedHavingAndIndexedExtrema) {
                               "numeric_key<3";
       SCOPED_TRACE(sql);
       ReadStatement extremum = PrepareStatement(session, sql);
-      ASSERT_EQ(ReadStep::kRow, TakeValue(extremum.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(extremum.Step()));
       EXPECT_EQ(maximum ? 2 : 1, IntegerValue(extremum.row()[0]));
-      EXPECT_EQ(ReadStep::kDone, TakeValue(extremum.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(extremum.Step()));
     }
   }
   ReadStatement empty = PrepareStatement(session,
                                          "SELECT min(numeric_key),payload FROM key_rows "
                                          "WHERE numeric_key<0");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(empty.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(empty.Step()));
   ASSERT_EQ(2U, empty.row().size());
-  EXPECT_EQ(SqlValueType::kNull, empty.row()[0].type());
-  EXPECT_EQ(SqlValueType::kNull, empty.row()[1].type());
-  EXPECT_EQ(ReadStep::kDone, TakeValue(empty.Step()));
+  EXPECT_EQ(SqlValueType::Null, empty.row()[0].type());
+  EXPECT_EQ(SqlValueType::Null, empty.row()[1].type());
+  EXPECT_EQ(ReadStep::Done, TakeValue(empty.Step()));
 }
 
 TEST(ReadSession, RebindsJoinedRangesAcrossNullContradictoryAndTypedKeys) {
@@ -5289,23 +5289,23 @@ TEST(ReadSession, RebindsJoinedRangesAcrossNullContradictoryAndTypedKeys) {
     RequireStatus(statement.Bind(1, test_case.lower));
     RequireStatus(statement.Bind(2, test_case.upper));
     if (test_case.ids.empty()) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       ASSERT_EQ(4U, statement.row().size());
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[0].type());
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[1].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[0].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[1].type());
       EXPECT_EQ("null", TextValue(statement.row()[2]));
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[3].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[3].type());
     } else {
       for (const std::int64_t id : test_case.ids) {
-        ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
         ASSERT_EQ(4U, statement.row().size());
         EXPECT_EQ(id, IntegerValue(statement.row()[0]));
-        EXPECT_EQ(SqlValueType::kText, statement.row()[1].type());
+        EXPECT_EQ(SqlValueType::Text, statement.row()[1].type());
         EXPECT_EQ("real", TextValue(statement.row()[2]));
-        EXPECT_EQ(SqlValueType::kReal, statement.row()[3].type());
+        EXPECT_EQ(SqlValueType::Real, statement.row()[3].type());
       }
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
 }
@@ -5320,7 +5320,7 @@ TEST(ReadSession, DefersJoinedIndexReadsForZeroLimitAndRecoversTypedReadFailure)
                                                       JoinedIndexFixturePath().string()));
     ReadStatement root =
         PrepareStatement(session, "SELECT rootpage FROM sqlite_schema WHERE name='keys_text_num'");
-    ASSERT_EQ(ReadStep::kRow, TakeValue(root.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(root.Step()));
     const auto page = IntegerValue(root.row()[0]);
     ASSERT_GT(page, 0);
     RequireStatus(root.Finalize());
@@ -5329,28 +5329,28 @@ TEST(ReadSession, DefersJoinedIndexReadsForZeroLimitAndRecoversTypedReadFailure)
                      " WHERE p.id=2 ORDER BY b.id+0 LIMIT ?1");
     RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
     state->main_read_failure_offset = FileOffset{(static_cast<std::uint64_t>(page) - 1U) * 512U};
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ(0U, state->main_read_failures);
     ASSERT_TRUE(state->main_read_failure_offset.has_value());
     RequireStatus(statement.Reset());
     RequireStatus(statement.Bind(1, SqlValue::Integer(-1)));
     const auto failed = statement.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_EQ(1U, state->main_read_failures);
     EXPECT_EQ(0U, state->live_count);
     const auto reset = statement.Reset();
     ASSERT_FALSE(reset.has_value());
-    EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+    EXPECT_EQ(ErrorCode::Io, reset.error().code());
     for (const std::int64_t id : {4, 5}) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(2, IntegerValue(statement.row()[0]));
       EXPECT_EQ(id, IntegerValue(statement.row()[1]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
     RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(4, IntegerValue(statement.row()[1]));
     RequireStatus(statement.Finalize());
     EXPECT_EQ(0U, state->live_count);
@@ -5368,7 +5368,7 @@ TEST(ReadSession, BypassesBothNoncoveringRootsForZeroLimitAndRecoversEitherReadF
             std::make_unique<TemporaryTrackingVfs>(state), JoinedIndexFixturePath().string()));
         ReadStatement root = PrepareStatement(
             session, "SELECT rootpage FROM sqlite_schema WHERE name='" + std::string{object} + "'");
-        ASSERT_EQ(ReadStep::kRow, TakeValue(root.Step()));
+        ASSERT_EQ(ReadStep::Row, TakeValue(root.Step()));
         const auto page = IntegerValue(root.row()[0]);
         ASSERT_GT(page, 0);
         RequireStatus(root.Finalize());
@@ -5380,39 +5380,39 @@ TEST(ReadSession, BypassesBothNoncoveringRootsForZeroLimitAndRecoversEitherReadF
         RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
         state->main_read_failure_offset =
             FileOffset{(static_cast<std::uint64_t>(page) - 1U) * 512U};
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
         EXPECT_EQ(0U, state->main_read_failures);
         ASSERT_TRUE(state->main_read_failure_offset.has_value());
         RequireStatus(statement.Reset());
         RequireStatus(statement.Bind(1, SqlValue::Integer(-1)));
         const auto failed = statement.Step();
         ASSERT_FALSE(failed.has_value());
-        EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+        EXPECT_EQ(ErrorCode::Io, failed.error().code());
         EXPECT_EQ(1U, state->main_read_failures);
         EXPECT_EQ(0U, state->live_count);
         const auto reset = statement.Reset();
         ASSERT_FALSE(reset.has_value());
-        EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+        EXPECT_EQ(ErrorCode::Io, reset.error().code());
         if (probe == 2) {
           for (const std::int64_t id : {4, 5}) {
-            ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+            ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
             ASSERT_EQ(5U, statement.row().size());
             EXPECT_EQ(2, IntegerValue(statement.row()[0]));
             EXPECT_EQ(id, IntegerValue(statement.row()[1]));
             EXPECT_EQ(id == 4 ? "alpha" : "upper-alpha", TextValue(statement.row()[2]));
             EXPECT_EQ("fallback", TextValue(statement.row()[3]));
-            EXPECT_EQ(SqlValueType::kReal, statement.row()[4].type());
+            EXPECT_EQ(SqlValueType::Real, statement.row()[4].type());
             EXPECT_EQ(id == 4 ? 2.5 : 3.5, statement.row()[4].real_value());
           }
         }
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
         RequireStatus(statement.Reset());
         RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
         if (probe == 2) {
-          ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+          ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
           EXPECT_EQ(4, IntegerValue(statement.row()[1]));
         } else {
-          EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+          EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
         }
         RequireStatus(statement.Finalize());
         EXPECT_EQ(0U, state->live_count);
@@ -5425,7 +5425,7 @@ TEST(ReadSession, RetainsJoinedScanWhenMemoryTemporaryBudgetIsOneByte) {
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
               .sorter_memory_threshold = ByteCount{1},
           },
   };
@@ -5433,9 +5433,9 @@ TEST(ReadSession, RetainsJoinedScanWhenMemoryTemporaryBudgetIsOneByte) {
   ReadStatement statement = PrepareStatement(session,
                                              "SELECT count(b.id) FROM items a JOIN items b "
                                              "ON b.payload=a.payload WHERE a.id<=32");
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(32, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, ExecutesSixtyFourJoinedCoveringPrefixesInOneSourcePipeline) {
@@ -5447,11 +5447,11 @@ TEST(ReadSession, ExecutesSixtyFourJoinedCoveringPrefixesInOneSourcePipeline) {
   }
   sql += " WHERE t0.id=1";
   ReadStatement statement = PrepareStatement(session, sql);
-  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(2U, statement.row().size());
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ(1, IntegerValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
@@ -5471,21 +5471,21 @@ TEST(ReadSession, RecordsOuterExpressionAliasFixedWorkBaseline) {
       {
         const instrumentation::ScopedCounterCollection scope{work};
         for (std::int64_t id = 1; id <= outer_rows; ++id) {
-          ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+          ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
           ASSERT_EQ(1U, statement.row().size());
           EXPECT_EQ(source_value ? id + 1 : 1, IntegerValue(statement.row()[0]));
         }
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       }
       const std::string prefix =
           std::string{source_value ? "source_" : "constant_"} + std::to_string(outer_rows) + "_";
       for (const auto counter :
-           {instrumentation::Counter::kVmInstructions, instrumentation::Counter::kPagesRead,
-            instrumentation::Counter::kBytesCopied}) {
+           {instrumentation::Counter::VmInstructions, instrumentation::Counter::PagesRead,
+            instrumentation::Counter::BytesCopied}) {
         RecordProperty(prefix + std::string{instrumentation::CounterName(counter)},
                        std::to_string(work.Value(counter)));
       }
-      EXPECT_GT(work.Value(instrumentation::Counter::kVmInstructions), 0U);
+      EXPECT_GT(work.Value(instrumentation::Counter::VmInstructions), 0U);
     }
   }
 }
@@ -5518,24 +5518,24 @@ TEST(ReadSession, RecordsSourceCorrelatedScalarAndExistsFixedWorkBaseline) {
       {
         const instrumentation::ScopedCounterCollection scope{work};
         for (std::int64_t id = 1; id <= outer_rows; ++id) {
-          ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+          ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
           ASSERT_EQ(3U, statement.row().size());
           EXPECT_EQ(id, IntegerValue(statement.row()[0]));
           EXPECT_EQ(test_case.grouped ? (id + 1) * (id + 1) / 4 : id,
                     IntegerValue(statement.row()[1]));
           EXPECT_EQ(test_case.grouped && id == 32 ? 0 : 1, IntegerValue(statement.row()[2]));
         }
-        EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+        EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
       }
       const std::string prefix =
           std::string{test_case.name} + "_" + std::to_string(outer_rows) + "_";
       for (const auto counter :
-           {instrumentation::Counter::kVmInstructions, instrumentation::Counter::kPagesRead,
-            instrumentation::Counter::kBytesCopied}) {
+           {instrumentation::Counter::VmInstructions, instrumentation::Counter::PagesRead,
+            instrumentation::Counter::BytesCopied}) {
         RecordProperty(prefix + std::string{instrumentation::CounterName(counter)},
                        std::to_string(work.Value(counter)));
       }
-      EXPECT_GT(work.Value(instrumentation::Counter::kVmInstructions), 0U);
+      EXPECT_GT(work.Value(instrumentation::Counter::VmInstructions), 0U);
     }
   }
 }
@@ -5547,11 +5547,11 @@ TEST(ReadSession, BoundsJoinedCoveringEqualityWorkByIndexedPrefixes) {
   instrumentation::CounterCollection work;
   {
     const instrumentation::ScopedCounterCollection scope{work};
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const std::uint64_t instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const std::uint64_t instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 256U);
 }
@@ -5564,11 +5564,11 @@ TEST(ReadSession, BoundsJoinedNoncoveringEqualityWorkByIndexedPrefixes) {
   instrumentation::CounterCollection work;
   {
     const instrumentation::ScopedCounterCollection scope{work};
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const std::uint64_t instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const std::uint64_t instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 256U);
 }
@@ -5582,11 +5582,11 @@ TEST(ReadSession, BoundsJoinedCoveringRangeWorkByIndexedIntervals) {
   instrumentation::CounterCollection work;
   {
     const instrumentation::ScopedCounterCollection scope{work};
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const std::uint64_t instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const std::uint64_t instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 256U);
 }
@@ -5600,11 +5600,11 @@ TEST(ReadSession, BoundsJoinedNoncoveringRangeWorkByIndexedIntervals) {
   instrumentation::CounterCollection work;
   {
     const instrumentation::ScopedCounterCollection scope{work};
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const std::uint64_t instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const std::uint64_t instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 256U);
 }
@@ -5618,11 +5618,11 @@ TEST(ReadSession, BoundsJoinedRowIdWorkByItsParameterizedInterval) {
   instrumentation::CounterCollection work;
   {
     const instrumentation::ScopedCounterCollection scope{work};
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(2, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const auto instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const auto instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 256U);
 }
@@ -5634,11 +5634,11 @@ TEST(ReadSession, BoundsJoinedEqualityWorkByPointPositionedPrefixes) {
   instrumentation::CounterCollection work;
   {
     const instrumentation::ScopedCounterCollection scope{work};
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(32, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const std::uint64_t instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const std::uint64_t instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 1024U);
 }
@@ -5650,11 +5650,11 @@ TEST(ReadSession, BoundsDeterministicFunctionJoinedRowidWorkByPointPrefixes) {
   instrumentation::CounterCollection work;
   {
     const instrumentation::ScopedCounterCollection scope{work};
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(0, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const std::uint64_t instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const std::uint64_t instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 1024U);
 }
@@ -5686,18 +5686,18 @@ TEST(ReadSession, BoundsComputedFullJoinWorkByPointPositionedPrefixes) {
   {
     const instrumentation::ScopedCounterCollection scope{work};
     for (const auto& expected : kExpected) {
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       ASSERT_EQ(expected.size(), statement.row().size());
       for (std::size_t field = 0; field < expected.size(); ++field) {
         EXPECT_EQ(expected[field], statement.row()[field].integer_value());
         if (!expected[field].has_value()) {
-          EXPECT_EQ(SqlValueType::kNull, statement.row()[field].type());
+          EXPECT_EQ(SqlValueType::Null, statement.row()[field].type());
         }
       }
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const auto instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const auto instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 4096U);
 }
@@ -5715,12 +5715,12 @@ TEST(ReadSession, RecordsUnindexedJoinedEqualityScalingBaseline) {
     instrumentation::CounterCollection work;
     {
       const instrumentation::ScopedCounterCollection scope{work};
-      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(outer_rows, IntegerValue(statement.row()[0]));
-      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     }
     RecordProperty("vm_instructions_" + std::to_string(outer_rows),
-                   std::to_string(work.Value(instrumentation::Counter::kVmInstructions)));
+                   std::to_string(work.Value(instrumentation::Counter::VmInstructions)));
   }
 }
 
@@ -5732,11 +5732,11 @@ TEST(ReadSession, BoundsAutomaticJoinedEqualityWorkByOneMaterialization) {
   instrumentation::CounterCollection work;
   {
     const instrumentation::ScopedCounterCollection scope{work};
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(32, IntegerValue(statement.row()[0]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
-  const std::uint64_t instructions = work.Value(instrumentation::Counter::kVmInstructions);
+  const std::uint64_t instructions = work.Value(instrumentation::Counter::VmInstructions);
   RecordProperty("vm_instructions", std::to_string(instructions));
   EXPECT_LT(instructions, 100000U);
 }
@@ -5750,7 +5750,7 @@ TEST(ReadSession, CapturesAggregateLifecycleAndSharedTemporaryPeaks) {
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
               .sorter_memory_threshold = kBudget,
           },
   };
@@ -5763,9 +5763,9 @@ TEST(ReadSession, CapturesAggregateLifecycleAndSharedTemporaryPeaks) {
   ProbeCounterCollection work{ProbeCollectionKind::AggregateWork};
   {
     const ScopedProbeCounterCollection scope{work};
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   EXPECT_EQ(3U, work.Value(AggregateWorkMetric::Open));
   EXPECT_EQ(68U, work.Value(AggregateWorkMetric::Step));
@@ -5786,7 +5786,7 @@ TEST(ReadSession, CapturesActualSharedSorterSpillWrites) {
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = ByteCount{2048},
           },
   };
@@ -5796,8 +5796,8 @@ TEST(ReadSession, CapturesActualSharedSorterSpillWrites) {
   ProbeCounterCollection work{ProbeCollectionKind::AggregateWork};
   {
     const ScopedProbeCounterCollection scope{work};
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
   EXPECT_GT(work.Value(AggregateWorkMetric::SorterSpillWrites), 0U);
   EXPECT_GT(work.Value(AggregateWorkMetric::LiveFilesPeak), 0U);
@@ -5811,7 +5811,7 @@ TEST(ReadSession, CleansSpilledAggregateCompoundFilesOnEarlyStop) {
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = kFileBudget,
           },
   };
@@ -5820,16 +5820,16 @@ TEST(ReadSession, CleansSpilledAggregateCompoundFilesOnEarlyStop) {
                                   ReadCompatibilityFixturePath().string(), options));
   ReadStatement statement = PrepareStatement(session, kSpillingAggregateCompoundSql);
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(21, IntegerValue(statement.row()[0]));
   EXPECT_GT(state->open_count, 0U);
   EXPECT_LE(state->peak_live_count, 2U);
   RequireStatus(statement.Reset());
   EXPECT_EQ(0U, state->live_count);
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(21, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   EXPECT_EQ(0U, state->live_count);
   RequireStatus(statement.Finalize());
 }
@@ -5840,7 +5840,7 @@ TEST(ReadSession, RecoversAggregateCompoundAfterInjectedSpillFailure) {
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kFile,
+              .mode = TemporaryStoreMode::File,
               .sorter_memory_threshold = kFileBudget,
           },
   };
@@ -5852,17 +5852,17 @@ TEST(ReadSession, RecoversAggregateCompoundAfterInjectedSpillFailure) {
 
   const auto failed = statement.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_GT(state->open_count, 0U);
   EXPECT_LE(state->peak_live_count, 2U);
   EXPECT_EQ(0U, state->live_count);
 
   const Status reset = statement.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kIo, reset.error().code());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ErrorCode::Io, reset.error().code());
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(21, IntegerValue(statement.row()[0]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   EXPECT_EQ(0U, state->live_count);
   RequireStatus(statement.Finalize());
 }
@@ -5880,24 +5880,24 @@ TEST(ReadSession, RebindsNumericTextAggregatesWithoutChangingInputTypes) {
   };
   const std::array cases{
       Case{.bytes = std::string_view{"1\0e2", 4},
-           .type = SqlValueType::kInteger,
+           .type = SqlValueType::Integer,
            .integer = 1,
            .real = 1.0},
       Case{.bytes = std::string_view{"9007199254740992\0x", 18},
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = 9007199254740992.0},
       Case{.bytes = std::string_view{"-2251799813685248\0x", 19},
-           .type = SqlValueType::kInteger,
+           .type = SqlValueType::Integer,
            .integer = -2251799813685248,
            .real = -2251799813685248.0},
       Case{.bytes = std::string_view{"2251799813685248\0x", 18},
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = 2251799813685248.0},
-      Case{.bytes = std::string_view{"1.0\0x", 5}, .type = SqlValueType::kReal, .real = 1.0},
-      Case{.bytes = std::string_view{"1e\0x", 4}, .type = SqlValueType::kReal, .real = 1.0},
-      Case{.bytes = {}, .type = SqlValueType::kReal},
+      Case{.bytes = std::string_view{"1.0\0x", 5}, .type = SqlValueType::Real, .real = 1.0},
+      Case{.bytes = std::string_view{"1e\0x", 4}, .type = SqlValueType::Real, .real = 1.0},
+      Case{.bytes = {}, .type = SqlValueType::Real},
       Case{.bytes = std::string_view{"1\0e2", 4},
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = 1.0,
            .blob = true},
   };
@@ -5906,10 +5906,10 @@ TEST(ReadSession, RebindsNumericTextAggregatesWithoutChangingInputTypes) {
     RequireStatus(statement.Bind(1, test.blob
                                         ? SqlValue::Blob(ByteBuffer::CopyOf(AsBytes(test.bytes)))
                                         : SqlValue::Text(std::string{test.bytes})));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(5U, statement.row().size());
     EXPECT_EQ(test.type, statement.row()[0].type());
-    if (test.type == SqlValueType::kInteger) {
+    if (test.type == SqlValueType::Integer) {
       EXPECT_EQ(test.integer, statement.row()[0].integer_value());
     } else {
       EXPECT_EQ(test.real, statement.row()[0].real_value());
@@ -5923,10 +5923,10 @@ TEST(ReadSession, RebindsNumericTextAggregatesWithoutChangingInputTypes) {
     } else {
       EXPECT_EQ(test.bytes, TextValue(statement.row()[4]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Reset());
   }
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1.0, statement.row()[0].real_value());
   RequireStatus(statement.Finalize());
 }
@@ -5935,13 +5935,13 @@ TEST(ReadSession, ExecutesAndResetsGlobalCount) {
   ReadSession session = TakeValue(ReadSession::Open(FixturePath().string()));
   ReadStatement statement = PrepareStatement(session, "SELECT count() FROM items");
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(1U, statement.row().size());
   EXPECT_EQ(3, IntegerValue(statement.row().front()));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
   RequireStatus(statement.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(3, IntegerValue(statement.row().front()));
 }
 
@@ -5949,7 +5949,7 @@ TEST(ReadSession, ExecutesGlobalAggregateFunctionsEmptyHavingAndSkipping) {
   ReadSession session = TakeValue(ReadSession::Open(FixturePath().string()));
   ReadStatement functions = PrepareStatement(
       session, "SELECT count(),sum(id),total(id),avg(id),min(name),max(name) FROM items");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(functions.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(functions.Step()));
   ASSERT_EQ(6U, functions.row().size());
   EXPECT_EQ(3, IntegerValue(functions.row()[0]));
   EXPECT_EQ(6, IntegerValue(functions.row()[1]));
@@ -5957,90 +5957,90 @@ TEST(ReadSession, ExecutesGlobalAggregateFunctionsEmptyHavingAndSkipping) {
   EXPECT_EQ(2.0, functions.row()[3].real_value());
   EXPECT_EQ("alpha", TextValue(functions.row()[4]));
   EXPECT_EQ("gamma", TextValue(functions.row()[5]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(functions.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(functions.Step()));
 
   ReadStatement empty = PrepareStatement(
       session, "SELECT count(),sum(id),total(id),avg(id),min(name) FROM items WHERE 0");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(empty.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(empty.Step()));
   ASSERT_EQ(5U, empty.row().size());
   EXPECT_EQ(0, IntegerValue(empty.row()[0]));
-  EXPECT_EQ(SqlValueType::kNull, empty.row()[1].type());
+  EXPECT_EQ(SqlValueType::Null, empty.row()[1].type());
   EXPECT_EQ(0.0, empty.row()[2].real_value());
-  EXPECT_EQ(SqlValueType::kNull, empty.row()[3].type());
-  EXPECT_EQ(SqlValueType::kNull, empty.row()[4].type());
+  EXPECT_EQ(SqlValueType::Null, empty.row()[3].type());
+  EXPECT_EQ(SqlValueType::Null, empty.row()[4].type());
 
   ReadStatement representative =
       PrepareStatement(session, "SELECT id,min(score),max(score) FROM items");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(representative.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(representative.Step()));
   EXPECT_EQ(2, IntegerValue(representative.row()[0]));
   EXPECT_EQ(1.5, representative.row()[1].real_value());
   EXPECT_EQ(3.0, representative.row()[2].real_value());
 
   ReadStatement source_free = PrepareStatement(session, "SELECT count(),sum(2)");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(source_free.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(source_free.Step()));
   EXPECT_EQ(1, IntegerValue(source_free.row()[0]));
   EXPECT_EQ(2, IntegerValue(source_free.row()[1]));
 
   ReadStatement having = PrepareStatement(session, "SELECT count() FROM items HAVING count()>2");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(having.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(having.Step()));
   EXPECT_EQ(3, IntegerValue(having.row().front()));
   ReadStatement rejected = PrepareStatement(session, "SELECT count() FROM items HAVING count()>3");
-  EXPECT_EQ(ReadStep::kDone, TakeValue(rejected.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(rejected.Step()));
 
   ReadStatement zero = PrepareStatement(session, "SELECT count() FROM items LIMIT 0 OFFSET ?1");
   RequireStatus(zero.Bind(1, SqlValue::Text("not evaluated")));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(zero.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(zero.Step()));
 
   ReadStatement ignored_order =
       PrepareStatement(session, "SELECT count() FROM items ORDER BY abs(-9223372036854775808)");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(ignored_order.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(ignored_order.Step()));
   EXPECT_EQ(3, IntegerValue(ignored_order.row().front()));
 
   ReadStatement order_only_leaf =
       PrepareStatement(session, "SELECT count() FROM items ORDER BY name");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(order_only_leaf.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(order_only_leaf.Step()));
   EXPECT_EQ(3, IntegerValue(order_only_leaf.row().front()));
 
   ReadStatement rowid = PrepareStatement(session, "SELECT count() FROM items WHERE rowid=?1");
   RequireStatus(rowid.Bind(1, SqlValue::Integer(2)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(rowid.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(rowid.Step()));
   EXPECT_EQ(1, IntegerValue(rowid.row().front()));
 
   ReadStatement covering = PrepareStatement(session, "SELECT sum(id) FROM items WHERE name=?1");
   RequireStatus(covering.Bind(1, SqlValue::Text("beta")));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(covering.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(covering.Step()));
   EXPECT_EQ(2, IntegerValue(covering.row().front()));
 
   ReadStatement noncovering =
       PrepareStatement(session, "SELECT sum(score) FROM items WHERE name=?1");
   RequireStatus(noncovering.Bind(1, SqlValue::Text("beta")));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(noncovering.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(noncovering.Step()));
   EXPECT_EQ(3.0, noncovering.row().front().real_value().value_or(-1.0));
 
   ReadStatement rowid_min = PrepareStatement(session, "SELECT min(id) FROM items");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(rowid_min.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(rowid_min.Step()));
   EXPECT_EQ(1, IntegerValue(rowid_min.row().front()));
   ReadStatement rowid_max = PrepareStatement(session, "SELECT max(_rowid_) FROM items");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(rowid_max.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(rowid_max.Step()));
   EXPECT_EQ(3, IntegerValue(rowid_max.row().front()));
 
   ReadStatement name_min = PrepareStatement(session, "SELECT min(name) FROM items");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(name_min.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(name_min.Step()));
   EXPECT_EQ("alpha", TextValue(name_min.row().front()));
   ReadStatement name_max = PrepareStatement(session, "SELECT max(name) FROM items");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(name_max.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(name_max.Step()));
   EXPECT_EQ("gamma", TextValue(name_max.row().front()));
 
   ReadStatement category_min = PrepareStatement(session, "SELECT min(category) FROM items");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(category_min.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(category_min.Step()));
   EXPECT_EQ("one", TextValue(category_min.row().front()));
   ReadStatement category_max = PrepareStatement(session, "SELECT max(category) FROM items");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(category_max.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(category_max.Step()));
   EXPECT_EQ("two", TextValue(category_max.row().front()));
   ReadStatement null_category =
       PrepareStatement(session, "SELECT min(category) FROM items WHERE category IS NULL");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(null_category.Step()));
-  EXPECT_EQ(SqlValueType::kNull, null_category.row().front().type());
+  EXPECT_EQ(ReadStep::Row, TakeValue(null_category.Step()));
+  EXPECT_EQ(SqlValueType::Null, null_category.row().front().type());
 }
 
 TEST(ReadSession, ExecutesIndexedMinMaxRangesResidualsAndNullFallback) {
@@ -6048,59 +6048,59 @@ TEST(ReadSession, ExecutesIndexedMinMaxRangesResidualsAndNullFallback) {
 
   ReadStatement rowid_min = PrepareStatement(session, "SELECT min(id) FROM items WHERE score>?1");
   RequireStatus(rowid_min.Bind(1, SqlValue::Integer(2)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(rowid_min.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(rowid_min.Step()));
   EXPECT_EQ(2, IntegerValue(rowid_min.row().front()));
 
   ReadStatement rowid_max = PrepareStatement(session, "SELECT max(id) FROM items WHERE score<?1");
   RequireStatus(rowid_max.Bind(1, SqlValue::Integer(2)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(rowid_max.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(rowid_max.Step()));
   EXPECT_EQ(1, IntegerValue(rowid_max.row().front()));
 
   ReadStatement noncovering =
       PrepareStatement(session, "SELECT min(category) FROM items WHERE score>?1");
   RequireStatus(noncovering.Bind(1, SqlValue::Integer(2)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(noncovering.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(noncovering.Step()));
   EXPECT_EQ("two", TextValue(noncovering.row().front()));
 
   ReadStatement residual_null =
       PrepareStatement(session, "SELECT min(category) FROM items WHERE score IS NULL");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(residual_null.Step()));
-  EXPECT_EQ(SqlValueType::kNull, residual_null.row().front().type());
+  EXPECT_EQ(ReadStep::Row, TakeValue(residual_null.Step()));
+  EXPECT_EQ(SqlValueType::Null, residual_null.row().front().type());
 
   ReadStatement ranged = PrepareStatement(
       session, "SELECT min(category) FROM items WHERE category>=?1 AND category<?2");
   RequireStatus(ranged.Bind(1, SqlValue::Text("one")));
   RequireStatus(ranged.Bind(2, SqlValue::Text("zzz")));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(ranged.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(ranged.Step()));
   EXPECT_EQ("one", TextValue(ranged.row().front()));
 
   ReadStatement reverse_range =
       PrepareStatement(session, "SELECT max(category) FROM items WHERE category>?1");
   RequireStatus(reverse_range.Bind(1, SqlValue::Text("one")));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(reverse_range.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(reverse_range.Step()));
   EXPECT_EQ("two", TextValue(reverse_range.row().front()));
 
   ReadStatement fixed =
       PrepareStatement(session, "SELECT min(category) FROM items WHERE category=?1");
   RequireStatus(fixed.Bind(1, SqlValue::Text("two")));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(fixed.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(fixed.Step()));
   EXPECT_EQ("two", TextValue(fixed.row().front()));
 
   ReadStatement rejected_null =
       PrepareStatement(session, "SELECT min(category) FROM items WHERE category=?1");
   RequireStatus(rejected_null.Bind(1, SqlValue{}));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(rejected_null.Step()));
-  EXPECT_EQ(SqlValueType::kNull, rejected_null.row().front().type());
+  EXPECT_EQ(ReadStep::Row, TakeValue(rejected_null.Step()));
+  EXPECT_EQ(SqlValueType::Null, rejected_null.row().front().type());
 
   ReadStatement runtime_is =
       PrepareStatement(session, "SELECT min(category) FROM items WHERE category IS ?1");
   RequireStatus(runtime_is.Bind(1, SqlValue::Text("two")));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(runtime_is.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(runtime_is.Step()));
   EXPECT_EQ("two", TextValue(runtime_is.row().front()));
   RequireStatus(runtime_is.Reset());
   RequireStatus(runtime_is.Bind(1, SqlValue{}));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(runtime_is.Step()));
-  EXPECT_EQ(SqlValueType::kNull, runtime_is.row().front().type());
+  EXPECT_EQ(ReadStep::Row, TakeValue(runtime_is.Step()));
+  EXPECT_EQ(SqlValueType::Null, runtime_is.row().front().type());
 }
 
 TEST(ReadSession, ExecutesPrivateIndexedMinMaxIsKeysAcrossRebinding) {
@@ -6111,21 +6111,21 @@ TEST(ReadSession, ExecutesPrivateIndexedMinMaxIsKeysAcrossRebinding) {
         PrepareStatement(session, "SELECT (SELECT " + std::string{function} +
                                       "(category) FROM items WHERE category IS ?1)");
     RequireStatus(statement.Bind(1, SqlValue::Text("two")));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ("two", TextValue(statement.row().front()));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
     RequireStatus(statement.Reset());
     RequireStatus(statement.Bind(1, SqlValue{}));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-    EXPECT_EQ(SqlValueType::kNull, statement.row().front().type());
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+    EXPECT_EQ(SqlValueType::Null, statement.row().front().type());
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
     RequireStatus(statement.Reset());
     RequireStatus(statement.Bind(1, SqlValue::Text("missing")));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
-    EXPECT_EQ(SqlValueType::kNull, statement.row().front().type());
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
+    EXPECT_EQ(SqlValueType::Null, statement.row().front().type());
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   }
 }
 
@@ -6137,11 +6137,11 @@ TEST(ReadSession, ExecutesConstantsAfterThePublicSessionHandleIsDestroyed) {
 
   EXPECT_TRUE(statement.valid());
   ASSERT_EQ(2U, statement.result_columns().size());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(2U, statement.row().size());
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ("constant", TextValue(statement.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, PublishesCompoundMetadataAcrossSetThenOrder) {
@@ -6155,8 +6155,8 @@ TEST(ReadSession, PublishesCompoundMetadataAcrossSetThenOrder) {
   EXPECT_EQ("'left'", ordinary.result_columns()[1].name);
   EXPECT_EQ(std::optional<std::string>{"INTEGER"}, ordinary.result_columns()[0].declared_type);
   EXPECT_EQ(std::nullopt, ordinary.result_columns()[1].declared_type);
-  EXPECT_EQ(TypeAffinity::kInteger, ordinary.result_columns()[0].affinity);
-  EXPECT_EQ(TypeAffinity::kNone, ordinary.result_columns()[1].affinity);
+  EXPECT_EQ(TypeAffinity::Integer, ordinary.result_columns()[0].affinity);
+  EXPECT_EQ(TypeAffinity::None, ordinary.result_columns()[1].affinity);
 
   const ReadStatement set_then_order = PrepareStatement(session,
                                                         "SELECT id,'left' FROM Items "
@@ -6167,8 +6167,8 @@ TEST(ReadSession, PublishesCompoundMetadataAcrossSetThenOrder) {
   EXPECT_EQ("'left'", set_then_order.result_columns()[1].name);
   EXPECT_EQ(std::optional<std::string>{"REAL"}, set_then_order.result_columns()[0].declared_type);
   EXPECT_EQ(std::optional<std::string>{"TEXT"}, set_then_order.result_columns()[1].declared_type);
-  EXPECT_EQ(TypeAffinity::kReal, set_then_order.result_columns()[0].affinity);
-  EXPECT_EQ(TypeAffinity::kText, set_then_order.result_columns()[1].affinity);
+  EXPECT_EQ(TypeAffinity::Real, set_then_order.result_columns()[0].affinity);
+  EXPECT_EQ(TypeAffinity::Text, set_then_order.result_columns()[1].affinity);
 }
 
 TEST(ReadSession, UsesOneBasedBindingsAndPreservesThemAcrossResetAndAutomaticReset) {
@@ -6187,28 +6187,28 @@ TEST(ReadSession, UsesOneBasedBindingsAndPreservesThemAcrossResetAndAutomaticRes
 
   const Status zero = statement.Bind(0, SqlValue::Integer(1));
   ASSERT_FALSE(zero.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, zero.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, zero.error().code());
   RequireStatus(statement.Bind(1, SqlValue::Integer(73)));
   RequireStatus(statement.Bind(2, SqlValue::Text("named")));
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(5U, statement.row().size());
   EXPECT_EQ(73, IntegerValue(statement.row()[0]));
   EXPECT_EQ(73, IntegerValue(statement.row()[1]));
   EXPECT_EQ("named", TextValue(statement.row()[2]));
   EXPECT_EQ("named", TextValue(statement.row()[3]));
-  EXPECT_EQ(SqlValueType::kNull, statement.row()[4].type());
+  EXPECT_EQ(SqlValueType::Null, statement.row()[4].type());
 
   const Status active_bind = statement.Bind(1, SqlValue::Integer(99));
   ASSERT_FALSE(active_bind.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, active_bind.error().code());
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ErrorCode::Misuse, active_bind.error().code());
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(73, IntegerValue(statement.row()[0]));
   RequireStatus(statement.Reset());
   EXPECT_TRUE(statement.row().empty());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(73, IntegerValue(statement.row()[0]));
 }
 
@@ -6218,7 +6218,7 @@ TEST(ReadSession, ExecutesScansLimitsAndSimultaneouslyActiveStatements) {
       PrepareStatement(session, "SELECT id, name, score FROM items LIMIT ?1 OFFSET ?2");
   RequireStatus(first.Bind(1, SqlValue::Integer(1)));
   RequireStatus(first.Bind(2, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(first.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(first.Step()));
   ASSERT_EQ(3U, first.row().size());
   EXPECT_EQ(2, IntegerValue(first.row()[0]));
   EXPECT_EQ("beta", TextValue(first.row()[1]));
@@ -6226,11 +6226,11 @@ TEST(ReadSession, ExecutesScansLimitsAndSimultaneouslyActiveStatements) {
 
   ReadStatement second = PrepareStatement(session, "SELECT name FROM items WHERE rowid=?1");
   RequireStatus(second.Bind(1, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(second.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(second.Step()));
   EXPECT_EQ("alpha", TextValue(second.row().front()));
 
-  EXPECT_EQ(ReadStep::kDone, TakeValue(first.Step()));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(second.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(first.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(second.Step()));
 }
 
 TEST(ReadSession, WarmPrepareUsesTheInitializedCatalogAndDefersReadFailureToStep) {
@@ -6250,15 +6250,15 @@ TEST(ReadSession, WarmPrepareUsesTheInitializedCatalogAndDefersReadFailureToStep
 
   const auto step = prepared->statement->Step();
   ASSERT_FALSE(step.has_value());
-  EXPECT_EQ(ErrorCode::kIo, step.error().code());
+  EXPECT_EQ(ErrorCode::Io, step.error().code());
   EXPECT_GT(state->delegated_calls, 0U);
 
   state->fail_reads = false;
   const Status reset = prepared->statement->Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+  EXPECT_EQ(ErrorCode::Io, reset.error().code());
   RequireStatus(prepared->statement->Bind(1, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(prepared->statement->Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(prepared->statement->Step()));
   EXPECT_EQ(1, IntegerValue(prepared->statement->row().front()));
   RequireStatus(prepared->statement->Finalize());
 }
@@ -6273,7 +6273,7 @@ TEST(ReadSession, CachedWildcardMetadataChangesOnlyWhenTheStatementEntersItsSnap
   ReadStatement statement = PrepareStatement(session, "SELECT * FROM items WHERE id=?1");
   ASSERT_EQ(2U, statement.result_columns().size());
   RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(3U, statement.result_columns().size());
   EXPECT_EQ("added", statement.result_columns()[2].name);
   EXPECT_EQ("added", TextValue(statement.row()[2]));
@@ -6290,7 +6290,7 @@ TEST(ReadSession, ReloadsCachedSchemaForANewNameAndPreservesTheRetryMetadata) {
   ASSERT_EQ(1U, statement.result_columns().size());
   EXPECT_EQ("added", statement.result_columns().front().name);
   RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ("added", TextValue(statement.row().front()));
 }
 
@@ -6306,7 +6306,7 @@ TEST(ReadSession, PreservesSchemaRetryRequestsFromDiscardedCompoundOrderBinding)
       PrepareStatement(session, "SELECT * FROM items UNION ALL SELECT * FROM items ORDER BY added");
   ASSERT_EQ(3U, statement.result_columns().size());
   EXPECT_EQ("added", statement.result_columns()[2].name);
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ("added", TextValue(statement.row()[2]));
 }
 
@@ -6339,7 +6339,7 @@ TEST(ReadSession, WarmSemanticErrorsProbeOnlyNativeSchemaLookupFailures) {
     state->delegated_calls = 0;
     const auto result = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, result.error().code());
+    EXPECT_EQ(ErrorCode::Generic, result.error().code());
     EXPECT_EQ(0U, state->delegated_calls);
   }
   for (const std::string_view sql :
@@ -6354,7 +6354,7 @@ TEST(ReadSession, WarmSemanticErrorsProbeOnlyNativeSchemaLookupFailures) {
     state->delegated_calls = 0;
     const auto result = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, result.error().code());
+    EXPECT_EQ(ErrorCode::Generic, result.error().code());
     EXPECT_GT(state->delegated_calls, 0U);
     EXPECT_NE(std::string_view::npos, result.error().message().find("schema validation"));
     EXPECT_NE(std::string_view::npos, result.error().message().find("io"));
@@ -6384,15 +6384,15 @@ TEST(ReadSession, PreservesCompoundAliasBindingsAcrossResetAndFinalize) {
     SCOPED_TRACE(reverse);
     RequireStatus(statement.Bind(1, SqlValue::Integer(reverse ? 12 : 7)));
     RequireStatus(statement.Bind(2, SqlValue::Integer(reverse ? 3 : 2)));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(2U, statement.row().size());
     EXPECT_EQ(reverse ? 3 : 7, IntegerValue(statement.row()[0]));
     EXPECT_EQ(reverse ? 9 : 7, IntegerValue(statement.row()[1]));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(2U, statement.row().size());
     EXPECT_EQ(reverse ? 12 : 2, IntegerValue(statement.row()[0]));
     EXPECT_EQ(reverse ? 12 : 9, IntegerValue(statement.row()[1]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ("?1", parameter_name);
     EXPECT_EQ("x", statement.result_columns()[0].name);
     RequireStatus(statement.Reset());
@@ -6403,7 +6403,7 @@ TEST(ReadSession, PreservesCompoundAliasBindingsAcrossResetAndFinalize) {
   ASSERT_FALSE(rejected.has_value());
   ReadStatement recovered =
       PrepareStatement(session, "SELECT 7 AS x,7+0 UNION ALL SELECT 2,9 ORDER BY x+0");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(recovered.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(recovered.Step()));
   EXPECT_EQ(7, IntegerValue(recovered.row()[0]));
   RequireStatus(recovered.Finalize());
 }
@@ -6422,15 +6422,15 @@ TEST(ReadSession, PreservesInterleavedCompoundKeysAcrossResetAndRecovery) {
     RequireStatus(statement.Bind(2, SqlValue::Integer(tied ? 8 : 9)));
     RequireStatus(statement.Bind(3, SqlValue::Integer(2)));
     RequireStatus(statement.Bind(4, SqlValue::Integer(8)));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(2U, statement.row().size());
     EXPECT_EQ(tied ? 1 : 2, IntegerValue(statement.row()[0]));
     EXPECT_EQ(8, IntegerValue(statement.row()[1]));
-    EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     ASSERT_EQ(2U, statement.row().size());
     EXPECT_EQ(tied ? 2 : 1, IntegerValue(statement.row()[0]));
     EXPECT_EQ(tied ? 8 : 9, IntegerValue(statement.row()[1]));
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ("?1", parameter_name);
     EXPECT_EQ("x", statement.result_columns()[0].name);
     RequireStatus(statement.Reset());
@@ -6443,13 +6443,13 @@ TEST(ReadSession, PreservesInterleavedCompoundKeysAcrossResetAndRecovery) {
             rejected.error().message().find("2 ORDER BY term out of range"));
   ReadStatement recovered =
       PrepareStatement(session, "SELECT 1 AS x,9 UNION ALL SELECT 2,8 AS y ORDER BY y,x");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(recovered.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(recovered.Step()));
   EXPECT_EQ(2, IntegerValue(recovered.row()[0]));
   EXPECT_EQ(8, IntegerValue(recovered.row()[1]));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(recovered.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(recovered.Step()));
   EXPECT_EQ(1, IntegerValue(recovered.row()[0]));
   EXPECT_EQ(9, IntegerValue(recovered.row()[1]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(recovered.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(recovered.Step()));
   RequireStatus(recovered.Finalize());
 }
 
@@ -6474,12 +6474,12 @@ TEST(ReadSession, PreservesEagerSourceNamesAcrossResetAndRecovery) {
         std::array<std::int64_t, 2>{2, 40},
     };
     for (const auto& row : expected) {
-      EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       ASSERT_EQ(2U, statement.row().size());
       EXPECT_EQ(row[0], IntegerValue(statement.row()[0]));
       EXPECT_EQ(row[1], IntegerValue(statement.row()[1]));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ("?1", parameter_name);
     EXPECT_EQ("column1", statement.result_columns()[0].name);
     RequireStatus(statement.Reset());
@@ -6491,10 +6491,10 @@ TEST(ReadSession, PreservesEagerSourceNamesAcrossResetAndRecovery) {
   ReadStatement recovered = PrepareStatement(
       session, "VALUES(7),(8) UNION ALL SELECT 9 ORDER BY \"2-ROW VALUES CLAUSE\".column1");
   for (const std::int64_t value : {7, 8, 9}) {
-    EXPECT_EQ(ReadStep::kRow, TakeValue(recovered.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(recovered.Step()));
     EXPECT_EQ(value, IntegerValue(recovered.row()[0]));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(recovered.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(recovered.Step()));
   RequireStatus(recovered.Finalize());
 }
 
@@ -6511,11 +6511,11 @@ TEST(ReadSession, PreservesNormalizedOrdinalsAcrossResetAndRecovery) {
     RequireStatus(statement.Bind(3, SqlValue::Integer(reverse ? 3 : 9)));
     const std::array<std::int64_t, 3> expected{reverse ? 3 : 2, 7, reverse ? 12 : 9};
     for (const std::int64_t value : expected) {
-      EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
       ASSERT_EQ(1U, statement.row().size());
       EXPECT_EQ(value, IntegerValue(statement.row().front()));
     }
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ("?1", parameter_name);
     RequireStatus(statement.Reset());
   }
@@ -6528,10 +6528,10 @@ TEST(ReadSession, PreservesNormalizedOrdinalsAcrossResetAndRecovery) {
   ReadStatement recovered =
       PrepareStatement(session, "SELECT 3 UNION ALL SELECT 2 ORDER BY 1 IS NOT NULL");
   for (const std::int64_t value : {2, 3}) {
-    EXPECT_EQ(ReadStep::kRow, TakeValue(recovered.Step()));
+    EXPECT_EQ(ReadStep::Row, TakeValue(recovered.Step()));
     EXPECT_EQ(value, IntegerValue(recovered.row().front()));
   }
-  EXPECT_EQ(ReadStep::kDone, TakeValue(recovered.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(recovered.Step()));
   RequireStatus(recovered.Finalize());
 }
 
@@ -6547,7 +6547,7 @@ TEST(ReadSession, AFailedKnownSchemaReplacementCannotReauthorizeTheOldCatalog) {
   state->successful_reads_before_failure = 1U;
   const auto replacement = session.Prepare(Utf8View{"SELECT added FROM items"});
   ASSERT_FALSE(replacement.has_value());
-  EXPECT_EQ(ErrorCode::kIo, replacement.error().code());
+  EXPECT_EQ(ErrorCode::Io, replacement.error().code());
 
   state->successful_reads_before_failure.reset();
   state->delegated_calls = 0;
@@ -6562,19 +6562,19 @@ TEST(ReadSession, WarmPrepareStillHonorsRetainedReadCleanupBeforeCompilation) {
   ReadSession session = TakeValue(
       ReadSession::Open(std::make_unique<UnlockFailingVfs>(state), FixturePath().string()));
   ReadStatement storage = PrepareStatement(session, "SELECT id FROM items WHERE id=1");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(storage.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(storage.Step()));
   state->failures_remaining = 2;
   const auto done = storage.Step();
   ASSERT_FALSE(done.has_value());
-  EXPECT_EQ(ErrorCode::kIo, done.error().code());
+  EXPECT_EQ(ErrorCode::Io, done.error().code());
 
   const auto prepared = session.Prepare(Utf8View{"SELECT id FROM items"});
   ASSERT_FALSE(prepared.has_value());
-  EXPECT_EQ(ErrorCode::kIo, prepared.error().code());
+  EXPECT_EQ(ErrorCode::Io, prepared.error().code());
   const std::size_t attempts = state->attempts;
   ReadStatement next = PrepareStatement(session, "SELECT id FROM items");
   EXPECT_GT(state->attempts, attempts);
-  EXPECT_EQ(ReadStep::kRow, TakeValue(next.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(next.Step()));
 }
 
 TEST(ReadSession, RepreparesAfterSchemaChangeAndPreservesBindingsAndMetadataViews) {
@@ -6589,7 +6589,7 @@ TEST(ReadSession, RepreparesAfterSchemaChangeAndPreservesBindingsAndMetadataView
   ASSERT_EQ("?1", parameter_name);
 
   database.RewriteFrom(SessionFixturePath("sqlite-3.54.0-session-v2.db"));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
 
   ASSERT_EQ(3U, statement.result_columns().size());
   EXPECT_EQ("added", statement.result_columns()[2].name);
@@ -6598,9 +6598,9 @@ TEST(ReadSession, RepreparesAfterSchemaChangeAndPreservesBindingsAndMetadataView
   EXPECT_EQ("one", TextValue(statement.row()[1]));
   EXPECT_EQ("added", TextValue(statement.row()[2]));
   EXPECT_EQ("?1", parameter_name);
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
   RequireStatus(statement.Reset());
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
 }
 
@@ -6619,7 +6619,7 @@ TEST(ReadSession, RetainsSchemaFailureUntilOldReadCleanupCompletes) {
   const auto blocked = statement.Step();
 
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, blocked.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, blocked.error().code());
   EXPECT_NE(std::string_view::npos, blocked.error().message().find("read transaction cleanup"));
   EXPECT_EQ(attempts_before + 1U, failure->attempts);
   EXPECT_EQ(2U, statement.result_columns().size());
@@ -6628,13 +6628,13 @@ TEST(ReadSession, RetainsSchemaFailureUntilOldReadCleanupCompletes) {
   ASSERT_FALSE(reset.has_value());
   EXPECT_EQ(blocked.error().ToString(), reset.error().ToString());
   RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
   ASSERT_EQ(3U, statement.result_columns().size());
   ASSERT_EQ(3U, statement.row().size());
   EXPECT_EQ(1, IntegerValue(statement.row()[0]));
   EXPECT_EQ("one", TextValue(statement.row()[1]));
   EXPECT_EQ("added", TextValue(statement.row()[2]));
-  EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, SnapshotFreeStepDrainsAFailedEndReadCleanup) {
@@ -6643,20 +6643,20 @@ TEST(ReadSession, SnapshotFreeStepDrainsAFailedEndReadCleanup) {
       ReadSession::Open(std::make_unique<UnlockFailingVfs>(failure), FixturePath().string()));
   ReadStatement constant = PrepareStatement(session, "SELECT 1");
   ReadStatement storage = PrepareStatement(session, "SELECT name FROM items WHERE rowid=1");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(storage.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(storage.Step()));
   failure->failures_remaining = 1;
 
   const auto failed_done = storage.Step();
   ASSERT_FALSE(failed_done.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed_done.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed_done.error().code());
   const std::size_t attempts_after_failure = failure->attempts;
 
-  EXPECT_EQ(ReadStep::kRow, TakeValue(constant.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(constant.Step()));
   EXPECT_EQ(1, IntegerValue(constant.row().front()));
   EXPECT_GT(failure->attempts, attempts_after_failure);
   const Status reset = storage.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+  EXPECT_EQ(ErrorCode::Io, reset.error().code());
 }
 
 TEST(ReadSession, SuspendedSnapshotFreeStepHonorsTheCleanupBarrier) {
@@ -6665,24 +6665,24 @@ TEST(ReadSession, SuspendedSnapshotFreeStepHonorsTheCleanupBarrier) {
       ReadSession::Open(std::make_unique<UnlockFailingVfs>(failure), FixturePath().string()));
   ReadStatement constant = PrepareStatement(session, "SELECT 1");
   ReadStatement storage = PrepareStatement(session, "SELECT name FROM items WHERE rowid=1");
-  EXPECT_EQ(ReadStep::kRow, TakeValue(constant.Step()));
-  EXPECT_EQ(ReadStep::kRow, TakeValue(storage.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(constant.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(storage.Step()));
   failure->failures_remaining = 2;
 
   const auto failed_storage_done = storage.Step();
   ASSERT_FALSE(failed_storage_done.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed_storage_done.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed_storage_done.error().code());
   const std::size_t attempts_after_storage = failure->attempts;
 
   const auto failed_constant_done = constant.Step();
   ASSERT_FALSE(failed_constant_done.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed_constant_done.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed_constant_done.error().code());
   EXPECT_GT(failure->attempts, attempts_after_storage);
 
-  EXPECT_EQ(ReadStep::kDone, TakeValue(constant.Step()));
+  EXPECT_EQ(ReadStep::Done, TakeValue(constant.Step()));
   const Status reset = storage.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+  EXPECT_EQ(ErrorCode::Io, reset.error().code());
 }
 
 TEST(ReadSession, PrepareDrainsARetainedLockAfterFailedBeginCleanup) {
@@ -6694,14 +6694,14 @@ TEST(ReadSession, PrepareDrainsARetainedLockAfterFailedBeginCleanup) {
 
   const auto failed = session.Prepare(Utf8View{"SELECT 1"});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("not_database"));
   const std::size_t attempts_after_failure = failure->attempts;
 
   database.RewriteFrom(FixturePath());
   ReadStatement statement = PrepareStatement(session, "SELECT 1");
   EXPECT_GT(failure->attempts, attempts_after_failure);
-  EXPECT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(statement.Step()));
 }
 
 TEST(ReadSession, ResetAndFinalizeReturnThePriorExecutionError) {
@@ -6709,10 +6709,10 @@ TEST(ReadSession, ResetAndFinalizeReturnThePriorExecutionError) {
   ReadStatement reset = PrepareStatement(session, "SELECT abs(-9223372036854775808)");
   const auto reset_step = reset.Step();
   ASSERT_FALSE(reset_step.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, reset_step.error().code());
+  EXPECT_EQ(ErrorCode::Generic, reset_step.error().code());
   const Status reset_status = reset.Reset();
   ASSERT_FALSE(reset_status.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, reset_status.error().code());
+  EXPECT_EQ(ErrorCode::Generic, reset_status.error().code());
   EXPECT_TRUE(reset.valid());
 
   ReadStatement automatic = PrepareStatement(session, "SELECT abs(-9223372036854775808)");
@@ -6720,17 +6720,17 @@ TEST(ReadSession, ResetAndFinalizeReturnThePriorExecutionError) {
   ASSERT_FALSE(first_automatic.has_value());
   const auto second_automatic = automatic.Step();
   ASSERT_FALSE(second_automatic.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, second_automatic.error().code());
+  EXPECT_EQ(ErrorCode::Generic, second_automatic.error().code());
   const Status automatic_reset = automatic.Reset();
   ASSERT_FALSE(automatic_reset.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, automatic_reset.error().code());
+  EXPECT_EQ(ErrorCode::Generic, automatic_reset.error().code());
 
   ReadStatement finalize = PrepareStatement(session, "SELECT abs(-9223372036854775808)");
   const auto finalize_step = finalize.Step();
   ASSERT_FALSE(finalize_step.has_value());
   const Status finalized = finalize.Finalize();
   ASSERT_FALSE(finalized.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, finalized.error().code());
+  EXPECT_EQ(ErrorCode::Generic, finalized.error().code());
   EXPECT_FALSE(finalize.valid());
   EXPECT_TRUE(finalize.Finalize().has_value());
 }
@@ -6746,7 +6746,7 @@ TEST(ReadSession, MoveAssignmentFinalizesTheReplacedStatement) {
   EXPECT_FALSE(source.valid());
   EXPECT_TRUE(source.Finalize().has_value());
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
-  EXPECT_EQ(ReadStep::kRow, TakeValue(destination.Step()));
+  EXPECT_EQ(ReadStep::Row, TakeValue(destination.Step()));
   EXPECT_EQ(1, IntegerValue(destination.row().front()));
 }
 
@@ -6757,7 +6757,7 @@ TEST(ReadSessionInternal, ChecksCatalogGenerationOverflowDeterministically) {
   EXPECT_EQ(1U, *NextCatalogGeneration(0));
   const auto overflow = NextCatalogGeneration(std::numeric_limits<std::uint64_t>::max());
   ASSERT_FALSE(overflow.has_value());
-  EXPECT_EQ(CatalogGenerationError::kOverflow, overflow.error());
+  EXPECT_EQ(CatalogGenerationError::Overflow, overflow.error());
 }
 
 TEST(ReadSessionInternal, BoundsRuntimeReplacementAndStopsAfterPreparationFailure) {
@@ -6771,9 +6771,9 @@ TEST(ReadSessionInternal, BoundsRuntimeReplacementAndStopsAfterPreparationFailur
       ++executions;
       if (schema_failures != 0U) {
         --schema_failures;
-        return std::unexpected(Error::Create(ErrorCode::kSchemaChanged, "schema changed"));
+        return std::unexpected(Error::Create(ErrorCode::SchemaChanged, "schema changed"));
       }
-      return ReadStep::kRow;
+      return ReadStep::Row;
     }
 
     [[nodiscard]] Status ReprepareAfterSchemaError(const Error&) {
@@ -6786,14 +6786,14 @@ TEST(ReadSessionInternal, BoundsRuntimeReplacementAndStopsAfterPreparationFailur
   };
 
   Statement last_success{.schema_failures = 50U, .failed_preparation = std::nullopt};
-  EXPECT_EQ(ReadStep::kRow, TakeValue(session_detail::StepDataStatement(last_success)));
+  EXPECT_EQ(ReadStep::Row, TakeValue(session_detail::StepDataStatement(last_success)));
   EXPECT_EQ(51U, last_success.executions);
   EXPECT_EQ(50U, last_success.preparations);
 
   Statement exhausted{.schema_failures = 51U, .failed_preparation = std::nullopt};
   const auto failed = session_detail::StepDataStatement(exhausted);
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, failed.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, failed.error().code());
   EXPECT_EQ(51U, exhausted.executions);
   EXPECT_EQ(50U, exhausted.preparations);
 
@@ -6801,14 +6801,14 @@ TEST(ReadSessionInternal, BoundsRuntimeReplacementAndStopsAfterPreparationFailur
       .schema_failures = 50U, .preparations = 1U, .failed_preparation = std::nullopt};
   const auto still_stale = session_detail::StepDataStatement(already_expired, true);
   ASSERT_FALSE(still_stale.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, still_stale.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, still_stale.error().code());
   EXPECT_EQ(50U, already_expired.executions);
   EXPECT_EQ(50U, already_expired.preparations);
 
   Statement preparation_error{.schema_failures = 5U, .failed_preparation = 3U};
   const auto unprepared = session_detail::StepDataStatement(preparation_error);
   ASSERT_FALSE(unprepared.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfMemory, unprepared.error().code());
+  EXPECT_EQ(ErrorCode::OutOfMemory, unprepared.error().code());
   EXPECT_EQ(3U, preparation_error.executions);
   EXPECT_EQ(3U, preparation_error.preparations);
 }
@@ -6825,20 +6825,20 @@ TEST(ReadSessionInstrumentation, RecordsIntegratedReadPathWork) {
     ReadSession session = TakeValue(ReadSession::Open(FixturePath().string()));
     ReadStatement statement = PrepareStatement(session, "SELECT name FROM items WHERE rowid=?1");
     RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
-    ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(ReadStep::Row, TakeValue(statement.Step()));
     EXPECT_FALSE(TextValue(statement.row().front()).empty());
-    EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(ReadStep::Done, TakeValue(statement.Step()));
     RequireStatus(statement.Finalize());
   }
 
-  EXPECT_GT(counters.Value(Counter::kVfsCalls), 0U);
-  EXPECT_GT(counters.Value(Counter::kPagesRead), 0U);
-  EXPECT_GT(counters.Value(Counter::kCacheMisses), 0U);
-  EXPECT_GT(counters.Value(Counter::kBytesCopied), 0U);
-  EXPECT_GT(counters.Value(Counter::kBtreeComparisons), 0U);
-  EXPECT_GT(counters.Value(Counter::kVmInstructions), 0U);
-  EXPECT_GT(counters.Value(Counter::kPlannerWork), 0U);
-  EXPECT_EQ(0U, counters.Value(Counter::kPagesWritten));
+  EXPECT_GT(counters.Value(Counter::VfsCalls), 0U);
+  EXPECT_GT(counters.Value(Counter::PagesRead), 0U);
+  EXPECT_GT(counters.Value(Counter::CacheMisses), 0U);
+  EXPECT_GT(counters.Value(Counter::BytesCopied), 0U);
+  EXPECT_GT(counters.Value(Counter::BtreeComparisons), 0U);
+  EXPECT_GT(counters.Value(Counter::VmInstructions), 0U);
+  EXPECT_GT(counters.Value(Counter::PlannerWork), 0U);
+  EXPECT_EQ(0U, counters.Value(Counter::PagesWritten));
 }
 #endif
 

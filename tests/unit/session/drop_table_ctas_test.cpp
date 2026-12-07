@@ -57,7 +57,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   ASSERT_TRUE(prepared.statement.has_value());
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -81,7 +81,7 @@ Status TryExec(WriteSession& session, std::string_view sql) {
       static_cast<void>(prepared->statement->Finalize());
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -90,13 +90,13 @@ Status TryExec(WriteSession& session, std::string_view sql) {
 
 std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger: {
+    case SqlValueType::Integer: {
       const auto v = value.integer_value();
       return v.has_value() ? std::to_string(*v) : "?";
     }
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const auto v = value.real_value();
       if (!v.has_value()) {
         return "?";
@@ -107,11 +107,11 @@ std::string FormatValue(const SqlValue& value) {
       }
       return s;
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const auto v = value.text_value();
       return v.has_value() ? std::string{v->bytes()} : "?";
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const auto v = value.blob_value();
       return v.has_value() ? ("BLOB(" + std::to_string(v->size()) + ")") : "?";
     }
@@ -124,7 +124,7 @@ std::vector<std::string> QueryRows(WriteSession& session, std::string_view sql) 
   std::vector<std::string> rows;
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::string line;
@@ -279,10 +279,10 @@ TEST(DropTableAndIndex, TriggersStatsAutoincrementRollbackAndErrors) {
   Exec(session, "INSERT INTO locked_t VALUES (1), (2)");
   {
     auto open_stmt = Must(session.Prepare(Utf8View{"SELECT id FROM locked_t"}));
-    ASSERT_EQ(Must(open_stmt.statement->Step()), WriteStep::kRow);
+    ASSERT_EQ(Must(open_stmt.statement->Step()), WriteStep::Row);
     const auto drop_res = TryExec(session, "DROP TABLE locked_t");
     ASSERT_FALSE(drop_res.has_value());
-    EXPECT_EQ(drop_res.error().code(), ErrorCode::kBusy);
+    EXPECT_EQ(drop_res.error().code(), ErrorCode::Busy);
     EXPECT_TRUE(open_stmt.statement->Finalize().has_value());
   }
   Exec(session, "DROP TABLE locked_t");
@@ -303,7 +303,7 @@ TEST(DropTableAndIndex, ForeignKeysEnforcementAndDeferredCounters) {
   // RESTRICT blocks DROP TABLE and leaves table intact.
   const auto res_err = TryExec(session, "DROP TABLE p_res");
   ASSERT_FALSE(res_err.has_value());
-  EXPECT_EQ(res_err.error().code(), ErrorCode::kConstraint);
+  EXPECT_EQ(res_err.error().code(), ErrorCode::Constraint);
   EXPECT_EQ(QueryRows(session, "SELECT id FROM p_res ORDER BY id"),
             (std::vector<std::string>{"1", "2"}));
 
@@ -424,7 +424,7 @@ TEST(CreateTableAsSelect, AffinitiesNamingParametersAtomicityAndWal) {
       EXPECT_EQ(prep.statement->parameter_index(":v"), 2U);
       ASSERT_TRUE(prep.statement->Bind(1U, SqlValue::Integer(77)).has_value());
       ASSERT_TRUE(prep.statement->Bind(2U, SqlValue::Text("hello")).has_value());
-      EXPECT_EQ(Must(prep.statement->Step()), WriteStep::kDone);
+      EXPECT_EQ(Must(prep.statement->Step()), WriteStep::Done);
       EXPECT_TRUE(prep.statement->row().empty());
       ASSERT_TRUE(prep.statement->Finalize().has_value());
     }
@@ -483,7 +483,7 @@ TEST(DropTableAndIndex, AdversarialReviewRegressions) {
     EXPECT_EQ(QueryRows(session, "SELECT b FROM t2"), (std::vector<std::string>{"42"}));
     const auto step = stale_drop.statement->Step();
     ASSERT_FALSE(step.has_value());
-    EXPECT_EQ(step.error().code(), ErrorCode::kGeneric);
+    EXPECT_EQ(step.error().code(), ErrorCode::Generic);
     EXPECT_FALSE(stale_drop.statement->Finalize().has_value());
     // t2 MUST remain completely intact!
     EXPECT_EQ(QueryRows(session, "SELECT b FROM t2"), (std::vector<std::string>{"42"}));
@@ -501,7 +501,7 @@ TEST(DropTableAndIndex, AdversarialReviewRegressions) {
     EXPECT_EQ(QueryRows(session, "SELECT 1"), (std::vector<std::string>{"1"}));
     const auto step = stale_drop.statement->Step();
     ASSERT_FALSE(step.has_value());
-    EXPECT_EQ(step.error().code(), ErrorCode::kGeneric);
+    EXPECT_EQ(step.error().code(), ErrorCode::Generic);
     EXPECT_FALSE(stale_drop.statement->Finalize().has_value());
   }
 
@@ -516,7 +516,7 @@ TEST(DropTableAndIndex, AdversarialReviewRegressions) {
     EXPECT_FALSE(TryExec(session, "DROP TABLE IF EXISTS SQLITE_SCHEMA").has_value());
     const auto auto_err = TryExec(session, "DROP INDEX sqlite_autoindex_u_1");
     ASSERT_FALSE(auto_err.has_value());
-    EXPECT_EQ(auto_err.error().code(), ErrorCode::kGeneric);
+    EXPECT_EQ(auto_err.error().code(), ErrorCode::Generic);
   }
 
   // C4 & H6: Dropping parent then child clears deferred FK violations; second broken FK after
@@ -554,18 +554,18 @@ TEST(DropTableAndIndex, AdversarialReviewRegressions) {
     ASSERT_TRUE(prep.statement.has_value());
     EXPECT_EQ(prep.statement->parameter_count(), 1U);
     ASSERT_TRUE(prep.statement->Bind(1U, SqlValue::Integer(99)).has_value());
-    EXPECT_EQ(Must(prep.statement->Step()), WriteStep::kDone);
+    EXPECT_EQ(Must(prep.statement->Step()), WriteStep::Done);
     ASSERT_TRUE(prep.statement->Reset().has_value());
 
     // Now drop `existing` and re-step: must transition no_op -> non-no_op keeping bound value 99!
     Exec(session, "DROP TABLE existing");
-    EXPECT_EQ(Must(prep.statement->Step()), WriteStep::kDone);
+    EXPECT_EQ(Must(prep.statement->Step()), WriteStep::Done);
     ASSERT_TRUE(prep.statement->Reset().has_value());
     EXPECT_EQ(QueryRows(session, "SELECT v FROM existing"), (std::vector<std::string>{"99"}));
 
     // Re-step again while `existing` exists: transitions non-no_op -> no_op and Bind() still works!
     ASSERT_TRUE(prep.statement->Bind(1U, SqlValue::Integer(123)).has_value());
-    EXPECT_EQ(Must(prep.statement->Step()), WriteStep::kDone);
+    EXPECT_EQ(Must(prep.statement->Step()), WriteStep::Done);
     ASSERT_TRUE(prep.statement->Finalize().has_value());
   }
 
@@ -636,7 +636,7 @@ TEST(DropTableAndIndex, AdversarialReviewRegressions) {
 
     auto reader = Must(ReadSession::Open(db.path().string()));
     auto read_stmt = Must(reader.Prepare(Utf8View{"SELECT id FROM keep"}));
-    ASSERT_EQ(Must(read_stmt.statement->Step()), ReadStep::kRow);
+    ASSERT_EQ(Must(read_stmt.statement->Step()), ReadStep::Row);
 
     // While reader holds SHARED lock, no-op DROP IF EXISTS and CTAS IF NOT EXISTS must succeed!
     EXPECT_TRUE(TryExec(s1, "DROP TABLE IF EXISTS nonexistent_tbl").has_value());

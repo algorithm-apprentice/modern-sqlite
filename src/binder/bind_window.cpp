@@ -24,15 +24,15 @@ namespace {
 [[nodiscard]] bool IsSupportedFrameBoundOrder(const WindowFrameSpec& frame) noexcept {
   const WindowFrameBoundKind start = frame.start.kind;
   const WindowFrameBoundKind end = frame.end.kind;
-  if (start == WindowFrameBoundKind::kUnboundedFollowing ||
-      end == WindowFrameBoundKind::kUnboundedPreceding) {
+  if (start == WindowFrameBoundKind::UnboundedFollowing ||
+      end == WindowFrameBoundKind::UnboundedPreceding) {
     return false;
   }
-  if (start == WindowFrameBoundKind::kCurrentRow && end == WindowFrameBoundKind::kPreceding) {
+  if (start == WindowFrameBoundKind::CurrentRow && end == WindowFrameBoundKind::Preceding) {
     return false;
   }
-  if (start == WindowFrameBoundKind::kFollowing &&
-      (end == WindowFrameBoundKind::kPreceding || end == WindowFrameBoundKind::kCurrentRow)) {
+  if (start == WindowFrameBoundKind::Following &&
+      (end == WindowFrameBoundKind::Preceding || end == WindowFrameBoundKind::CurrentRow)) {
     return false;
   }
   return true;
@@ -67,9 +67,9 @@ struct PassThroughSlot {
         [&](const auto& payload) -> bool {
           using Payload = std::decay_t<decltype(payload)>;
           if constexpr (std::is_same_v<Payload, LiteralExpression>) {
-            return payload.kind != LiteralKind::kCurrentDate &&
-                   payload.kind != LiteralKind::kCurrentTime &&
-                   payload.kind != LiteralKind::kCurrentTimestamp;
+            return payload.kind != LiteralKind::CurrentDate &&
+                   payload.kind != LiteralKind::CurrentTime &&
+                   payload.kind != LiteralKind::CurrentTimestamp;
           } else if constexpr (std::is_same_v<Payload, VariableExpression>) {
             return true;
           } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
@@ -128,37 +128,37 @@ struct PassThroughSlot {
 std::optional<BoundWindowFunctionKind> StatementBinder::LookupBuiltinWindowFunction(
     std::string_view name) noexcept {
   if (NamesEqual(name, "row_number")) {
-    return BoundWindowFunctionKind::kRowNumber;
+    return BoundWindowFunctionKind::RowNumber;
   }
   if (NamesEqual(name, "rank")) {
-    return BoundWindowFunctionKind::kRank;
+    return BoundWindowFunctionKind::Rank;
   }
   if (NamesEqual(name, "dense_rank")) {
-    return BoundWindowFunctionKind::kDenseRank;
+    return BoundWindowFunctionKind::DenseRank;
   }
   if (NamesEqual(name, "percent_rank")) {
-    return BoundWindowFunctionKind::kPercentRank;
+    return BoundWindowFunctionKind::PercentRank;
   }
   if (NamesEqual(name, "cume_dist")) {
-    return BoundWindowFunctionKind::kCumeDist;
+    return BoundWindowFunctionKind::CumeDist;
   }
   if (NamesEqual(name, "ntile")) {
-    return BoundWindowFunctionKind::kNtile;
+    return BoundWindowFunctionKind::Ntile;
   }
   if (NamesEqual(name, "first_value")) {
-    return BoundWindowFunctionKind::kFirstValue;
+    return BoundWindowFunctionKind::FirstValue;
   }
   if (NamesEqual(name, "last_value")) {
-    return BoundWindowFunctionKind::kLastValue;
+    return BoundWindowFunctionKind::LastValue;
   }
   if (NamesEqual(name, "nth_value")) {
-    return BoundWindowFunctionKind::kNthValue;
+    return BoundWindowFunctionKind::NthValue;
   }
   if (NamesEqual(name, "lag")) {
-    return BoundWindowFunctionKind::kLag;
+    return BoundWindowFunctionKind::Lag;
   }
   if (NamesEqual(name, "lead")) {
-    return BoundWindowFunctionKind::kLead;
+    return BoundWindowFunctionKind::Lead;
   }
   return std::nullopt;
 }
@@ -166,22 +166,22 @@ std::optional<BoundWindowFunctionKind> StatementBinder::LookupBuiltinWindowFunct
 bool StatementBinder::BuiltinWindowFunctionAcceptsArity(BoundWindowFunctionKind kind,
                                                         std::size_t arity) noexcept {
   switch (kind) {
-    case BoundWindowFunctionKind::kRowNumber:
-    case BoundWindowFunctionKind::kRank:
-    case BoundWindowFunctionKind::kDenseRank:
-    case BoundWindowFunctionKind::kPercentRank:
-    case BoundWindowFunctionKind::kCumeDist:
+    case BoundWindowFunctionKind::RowNumber:
+    case BoundWindowFunctionKind::Rank:
+    case BoundWindowFunctionKind::DenseRank:
+    case BoundWindowFunctionKind::PercentRank:
+    case BoundWindowFunctionKind::CumeDist:
       return arity == 0U;
-    case BoundWindowFunctionKind::kNtile:
-    case BoundWindowFunctionKind::kFirstValue:
-    case BoundWindowFunctionKind::kLastValue:
+    case BoundWindowFunctionKind::Ntile:
+    case BoundWindowFunctionKind::FirstValue:
+    case BoundWindowFunctionKind::LastValue:
       return arity == 1U;
-    case BoundWindowFunctionKind::kNthValue:
+    case BoundWindowFunctionKind::NthValue:
       return arity == 2U;
-    case BoundWindowFunctionKind::kLag:
-    case BoundWindowFunctionKind::kLead:
+    case BoundWindowFunctionKind::Lag:
+    case BoundWindowFunctionKind::Lead:
       return arity >= 1U && arity <= 3U;
-    case BoundWindowFunctionKind::kAggregate:
+    case BoundWindowFunctionKind::Aggregate:
       return false;
   }
   return false;
@@ -197,7 +197,7 @@ BindExpected<void> StatementBinder::PrepareNamedWindows(const SelectCore& core) 
     }
     const WindowSpecification& spec = def.specification;
     if (spec.frame.has_value() && !IsSupportedFrameBoundOrder(*spec.frame)) {
-      return std::unexpected(BinderError(BindErrorCode::kAggregateMisuse, spec.frame->span,
+      return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, spec.frame->span,
                                          "unsupported frame specification"));
     }
     ResolvedNamedWindow resolved{
@@ -214,22 +214,22 @@ BindExpected<void> StatementBinder::PrepareNamedWindows(const SelectCore& core) 
       }
       const ResolvedNamedWindow* base = FindResolvedWindow(active_named_windows_, *base_name);
       if (base == nullptr) {
-        return std::unexpected(BinderError(BindErrorCode::kAggregateMisuse, *spec.base_name,
+        return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, *spec.base_name,
                                            "no such window: " + *base_name));
       }
       if (!resolved.partition_by.empty()) {
         return std::unexpected(
-            BinderError(BindErrorCode::kAggregateMisuse, spec.span,
+            BinderError(BindErrorCode::AggregateMisuse, spec.span,
                         "cannot override PARTITION clause of window: " + *base_name));
       }
       if (!base->order_by.empty() && !resolved.order_by.empty()) {
         return std::unexpected(
-            BinderError(BindErrorCode::kAggregateMisuse, spec.span,
+            BinderError(BindErrorCode::AggregateMisuse, spec.span,
                         "cannot override ORDER BY clause of window: " + *base_name));
       }
       if (base->has_explicit_frame) {
         return std::unexpected(
-            BinderError(BindErrorCode::kAggregateMisuse, spec.span,
+            BinderError(BindErrorCode::AggregateMisuse, spec.span,
                         "cannot override frame specification of window: " + *base_name));
       }
       resolved.partition_by = base->partition_by;
@@ -255,36 +255,36 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     return std::unexpected(std::move(admitted.error()));
   }
   if (call.distinct) {
-    return RejectExpression(BindErrorCode::kAggregateMisuse, span,
+    return RejectExpression(BindErrorCode::AggregateMisuse, span,
                             "DISTINCT is not supported for window functions");
   }
   if (!call.order_by.empty() && argument_count != 0U) {
     return RejectExpression(
-        BindErrorCode::kAggregateMisuse, span,
+        BindErrorCode::AggregateMisuse, span,
         "ORDER BY may not be used with non-aggregate " + std::string{name} + "()");
   }
 
-  BoundWindowFunctionKind kind = BoundWindowFunctionKind::kAggregate;
+  BoundWindowFunctionKind kind = BoundWindowFunctionKind::Aggregate;
   const AggregateFunction* aggregate_fn = nullptr;
   if (const auto builtin = LookupBuiltinWindowFunction(name); builtin.has_value()) {
     if (!BuiltinWindowFunctionAcceptsArity(*builtin, argument_count)) {
       return WrongArity(call.name.span, name);
     }
     if (call.filter.has_value()) {
-      return RejectExpression(BindErrorCode::kAggregateMisuse, span,
+      return RejectExpression(BindErrorCode::AggregateMisuse, span,
                               "FILTER clause may only be used with aggregate window functions");
     }
     kind = *builtin;
   } else if (const AggregateFunction* resolved_agg = FindRegisteredAggregate(name, argument_count);
              resolved_agg != nullptr) {
     if (!resolved_agg->supports_window()) {
-      return RejectExpression(BindErrorCode::kAggregateMisuse, span,
+      return RejectExpression(BindErrorCode::AggregateMisuse, span,
                               std::string{name} + "() may not be used as a window function");
     }
     aggregate_fn = resolved_agg;
   } else if (FindRegisteredScalar(name, argument_count) != nullptr ||
              SpecialScalarAcceptsArgumentCount(SelectSpecialScalar(name), name, argument_count)) {
-    return RejectExpression(BindErrorCode::kAggregateMisuse, span,
+    return RejectExpression(BindErrorCode::AggregateMisuse, span,
                             std::string{name} + "() may not be used as a window function");
   } else if (AggregateFunctionNameExists(name) || FunctionNameExists(name) ||
              SelectSpecialScalar(name) != SpecialScalarKind::None) {
@@ -293,30 +293,30 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     return NoSuchFunction(call.name.span, name);
   }
 
-  if (scope.windows != WindowPermission::kAllowed) {
-    return RejectExpression(BindErrorCode::kAggregateMisuse, span,
+  if (scope.windows != WindowPermission::Allowed) {
+    return RejectExpression(BindErrorCode::AggregateMisuse, span,
                             "misuse of window function " + std::string{name} + "()");
   }
 
   // Resolve OVER specification (and optional base window chaining).
   if (!call.over.has_value()) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInternalInvariant, span, "window call missing OVER clause"));
+        BinderError(BindErrorCode::InternalInvariant, span, "window call missing OVER clause"));
   }
   const WindowSpecification& over = *call.over;
   std::vector<ExpressionId> partition_syntax;
   std::vector<OrderingTerm> order_syntax;
-  WindowFrameUnits frame_units = WindowFrameUnits::kRange;
-  WindowFrameBoundKind start_kind = WindowFrameBoundKind::kUnboundedPreceding;
+  WindowFrameUnits frame_units = WindowFrameUnits::Range;
+  WindowFrameBoundKind start_kind = WindowFrameBoundKind::UnboundedPreceding;
   std::optional<ExpressionId> start_offset_syntax{};
-  WindowFrameBoundKind end_kind = WindowFrameBoundKind::kCurrentRow;
+  WindowFrameBoundKind end_kind = WindowFrameBoundKind::CurrentRow;
   std::optional<ExpressionId> end_offset_syntax{};
-  WindowFrameExclude exclude = WindowFrameExclude::kNoOthers;
+  WindowFrameExclude exclude = WindowFrameExclude::NoOthers;
 
   if (over.bare_name) {
     if (!over.base_name.has_value()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kInternalInvariant, span, "bare OVER missing window name"));
+          BinderError(BindErrorCode::InternalInvariant, span, "bare OVER missing window name"));
     }
     const SourceSpan base_span = *over.base_name;
     auto win_name = Dequote(base_span);
@@ -325,7 +325,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     }
     const ResolvedNamedWindow* found = FindResolvedWindow(active_named_windows_, *win_name);
     if (found == nullptr) {
-      return RejectExpression(BindErrorCode::kAggregateMisuse, base_span,
+      return RejectExpression(BindErrorCode::AggregateMisuse, base_span,
                               "no such window: " + *win_name);
     }
     partition_syntax = found->partition_by;
@@ -340,7 +340,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     }
   } else {
     if (over.frame.has_value() && !IsSupportedFrameBoundOrder(*over.frame)) {
-      return RejectExpression(BindErrorCode::kAggregateMisuse, over.frame->span,
+      return RejectExpression(BindErrorCode::AggregateMisuse, over.frame->span,
                               "unsupported frame specification");
     }
     partition_syntax = over.partition_by;
@@ -352,19 +352,19 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
       }
       const ResolvedNamedWindow* base = FindResolvedWindow(active_named_windows_, *base_name);
       if (base == nullptr) {
-        return RejectExpression(BindErrorCode::kAggregateMisuse, *over.base_name,
+        return RejectExpression(BindErrorCode::AggregateMisuse, *over.base_name,
                                 "no such window: " + *base_name);
       }
       if (!partition_syntax.empty()) {
-        return RejectExpression(BindErrorCode::kAggregateMisuse, over.span,
+        return RejectExpression(BindErrorCode::AggregateMisuse, over.span,
                                 "cannot override PARTITION clause of window: " + *base_name);
       }
       if (!base->order_by.empty() && !order_syntax.empty()) {
-        return RejectExpression(BindErrorCode::kAggregateMisuse, over.span,
+        return RejectExpression(BindErrorCode::AggregateMisuse, over.span,
                                 "cannot override ORDER BY clause of window: " + *base_name);
       }
       if (base->has_explicit_frame) {
-        return RejectExpression(BindErrorCode::kAggregateMisuse, over.span,
+        return RejectExpression(BindErrorCode::AggregateMisuse, over.span,
                                 "cannot override frame specification of window: " + *base_name);
       }
       partition_syntax = base->partition_by;
@@ -382,33 +382,32 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     }
   }
 
-  if (frame_units == WindowFrameUnits::kRange &&
+  if (frame_units == WindowFrameUnits::Range &&
       (start_offset_syntax.has_value() || end_offset_syntax.has_value()) &&
       order_syntax.size() != 1U) {
     return RejectExpression(
-        BindErrorCode::kAggregateMisuse, over.span,
+        BindErrorCode::AggregateMisuse, over.span,
         "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression");
   }
 
   // Coerce frame specification for ranking/navigation built-in window functions (SQLite window.c).
   const bool coerce_frame =
-      kind == BoundWindowFunctionKind::kRowNumber || kind == BoundWindowFunctionKind::kRank ||
-      kind == BoundWindowFunctionKind::kDenseRank ||
-      kind == BoundWindowFunctionKind::kPercentRank || kind == BoundWindowFunctionKind::kCumeDist ||
-      kind == BoundWindowFunctionKind::kNtile || kind == BoundWindowFunctionKind::kLag ||
-      kind == BoundWindowFunctionKind::kLead;
+      kind == BoundWindowFunctionKind::RowNumber || kind == BoundWindowFunctionKind::Rank ||
+      kind == BoundWindowFunctionKind::DenseRank || kind == BoundWindowFunctionKind::PercentRank ||
+      kind == BoundWindowFunctionKind::CumeDist || kind == BoundWindowFunctionKind::Ntile ||
+      kind == BoundWindowFunctionKind::Lag || kind == BoundWindowFunctionKind::Lead;
   if (coerce_frame) {
     start_offset_syntax.reset();
     end_offset_syntax.reset();
-    exclude = WindowFrameExclude::kNoOthers;
-    frame_units = WindowFrameUnits::kRows;
-    start_kind = WindowFrameBoundKind::kUnboundedPreceding;
-    end_kind = WindowFrameBoundKind::kUnboundedFollowing;
+    exclude = WindowFrameExclude::NoOthers;
+    frame_units = WindowFrameUnits::Rows;
+    start_kind = WindowFrameBoundKind::UnboundedPreceding;
+    end_kind = WindowFrameBoundKind::UnboundedFollowing;
   }
 
   // Bind inner expressions: aggregates allowed, nested windows prohibited.
   BindScope inner_scope = scope;
-  inner_scope.windows = WindowPermission::kProhibited;
+  inner_scope.windows = WindowPermission::Prohibited;
 
   bool contains_aggregate = false;
   bool references_aggregate = false;
@@ -493,12 +492,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
       return std::unexpected(std::move(required.error()));
     }
     const SortOrder effective_order =
-        term.order == SortOrder::kDescending ? SortOrder::kDescending : SortOrder::kAscending;
+        term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending;
     const BoundNullPlacement null_placement =
-        term.null_order == NullOrder::kFirst        ? BoundNullPlacement::kFirst
-        : term.null_order == NullOrder::kLast       ? BoundNullPlacement::kLast
-        : effective_order == SortOrder::kDescending ? BoundNullPlacement::kLast
-                                                    : BoundNullPlacement::kFirst;
+        term.null_order == NullOrder::First        ? BoundNullPlacement::First
+        : term.null_order == NullOrder::Last       ? BoundNullPlacement::Last
+        : effective_order == SortOrder::Descending ? BoundNullPlacement::Last
+                                                   : BoundNullPlacement::First;
     bound_order.push_back(PendingWindowOrderTerm{
         .expression = *bound,
         .collation = *collation,
@@ -540,8 +539,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
         .source_columns = false,
         .result_aliases = false,
         .outer_names = false,
-        .aggregates = AggregatePermission::kProhibited,
-        .windows = WindowPermission::kProhibited,
+        .aggregates = AggregatePermission::Prohibited,
+        .windows = WindowPermission::Prohibited,
         .requires_value = scope.requires_value,
     };
     auto bound = BindExpression(*offset_syntax, offset_scope);
@@ -562,7 +561,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
 
   if (active_windows_.size() >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInternalInvariant, span, "window invocation count overflow"));
+        BinderError(BindErrorCode::InternalInvariant, span, "window invocation count overflow"));
   }
   const auto window_index = static_cast<std::uint32_t>(active_windows_.size());
   ExpressionProperties properties = PropagatedExplicitProperties(bound_arguments);
@@ -597,13 +596,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
 BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     SelectQuantifier quantifier, std::optional<BoundExpressionId> pre_having_where,
     std::optional<BoundAggregateProgram> aggregate) {
-  if (ActiveQuery().destination == BoundQueryDestination::kExists && !binding_only_ &&
+  if (ActiveQuery().destination == BoundQueryDestination::Exists && !binding_only_ &&
       active_query_has_set_compound_) {
     const NameScopeView names = CurrentNameScope(BindScope{
         .source_columns = true,
         .result_aliases = false,
-        .aggregates = AggregatePermission::kAllowed,
-        .windows = WindowPermission::kAllowed,
+        .aggregates = AggregatePermission::Allowed,
+        .windows = WindowPermission::Allowed,
         .requires_value = true,
     });
     if (auto validated = ValidateResultDefinitionsInSyntaxOrder(names); !validated.has_value()) {
@@ -621,19 +620,19 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
 
   if (impl_->nested_queries.size() + 2U >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInternalInvariant, {}, "bound query identity overflow"));
+        BinderError(BindErrorCode::InternalInvariant, {}, "bound query identity overflow"));
   }
   const BoundQueryId window_query_id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
   impl_->nested_queries.push_back(BoundQuery{
       .id = window_query_id,
       .parent = outer_query_id,
-      .destination = BoundQueryDestination::kMaterialized,
+      .destination = BoundQueryDestination::Materialized,
   });
   const BoundQueryId input_query_id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
   impl_->nested_queries.push_back(BoundQuery{
       .id = input_query_id,
       .parent = window_query_id,
-      .destination = BoundQueryDestination::kMaterialized,
+      .destination = BoundQueryDestination::Materialized,
   });
 
   const std::size_t input_core_index = impl_->query_cores.size();
@@ -694,7 +693,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       expr_id = *created;
     } else {
       ExpressionProperties rowid_props{};
-      rowid_props.affinity = TypeAffinity::kInteger;
+      rowid_props.affinity = TypeAffinity::Integer;
       auto created = AppendExpression({}, BoundRowIdExpression{.source = identity.source},
                                       rowid_props, ExpressionFlagSource::ExplicitProperties);
       if (!created.has_value()) {
@@ -983,8 +982,8 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       inv.partition_by.push_back(BoundWindowColumnKey{
           .field_index = append_input_column(part.expression),
           .collation = part.collation,
-          .order = SortOrder::kAscending,
-          .null_placement = BoundNullPlacement::kFirst,
+          .order = SortOrder::Ascending,
+          .null_placement = BoundNullPlacement::First,
       });
     }
     inv.order_by.reserve(pending.order_by.size());
@@ -1008,7 +1007,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
 
   if (input_columns.empty()) {
     ExpressionProperties zero_props{};
-    zero_props.affinity = TypeAffinity::kInteger;
+    zero_props.affinity = TypeAffinity::Integer;
     auto zero = AppendExpression({}, BoundLiteralExpression{.value = SqlValue::Integer(0)},
                                  zero_props, ExpressionFlagSource::ExplicitProperties);
     if (!zero.has_value()) {
@@ -1042,7 +1041,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       .source_column_count = input_col_count,
   };
   impl_->query_cores[input_core_index] = BoundSelectCore{
-      .quantifier = SelectQuantifier::kDefault,
+      .quantifier = SelectQuantifier::Default,
       .table_sources = std::move(source_scope_.table_sources),
       .source_column_begin = input_col_begin,
       .source_column_count = input_col_count,
@@ -1285,14 +1284,14 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
         .rowid_alias = false,
         .name = {},
         .declared_type = std::nullopt,
-        .affinity = TypeAffinity::kNone,
+        .affinity = TypeAffinity::None,
         .collation_name = "BINARY",
     });
     window_output_columns.push_back(BoundResultColumn{
         .expression = input_columns.front().expression,
         .name = {},
         .declared_type = std::nullopt,
-        .affinity = TypeAffinity::kNone,
+        .affinity = TypeAffinity::None,
     });
   }
 
@@ -1361,7 +1360,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
         identity.has_value() && owns_input_source(identity->source)) {
       const auto col_id = find_passthrough_col(identity, std::nullopt);
       if (!col_id.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, expr_span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expr_span,
                                            "window pass-through source leaf is missing"));
       }
       return make_window_col(*col_id, orig_props);
@@ -1371,7 +1370,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
         agg_call != nullptr && local_aggregates.contains(agg_call->invocation.value())) {
       const auto col_id = find_passthrough_col(std::nullopt, agg_call->invocation);
       if (!col_id.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, expr_span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expr_span,
                                            "window pass-through aggregate is missing"));
       }
       return make_window_col(*col_id, orig_props);
@@ -1758,11 +1757,11 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
   std::vector<BoundTableSource> outer_table_sources;
   outer_table_sources.push_back(BoundTableSource{
       .id = window_source_id,
-      .kind = BoundSourceKind::kSubquery,
+      .kind = BoundSourceKind::Subquery,
       .table = std::nullopt,
       .subquery = window_query_id,
       .span = {},
-      .join = SourceJoinKind::kFirst,
+      .join = SourceJoinKind::First,
       .source_column_begin = win_col_begin,
       .source_column_count = output_width,
       .on = std::nullopt,
@@ -1775,8 +1774,8 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       .result_definitions = std::move(impl_->result_definitions),
   };
   impl_->query_cores[outer_core_index] = BoundSelectCore{
-      .quantifier = ActiveQuery().destination == BoundQueryDestination::kExists
-                        ? SelectQuantifier::kDefault
+      .quantifier = ActiveQuery().destination == BoundQueryDestination::Exists
+                        ? SelectQuantifier::Default
                         : quantifier,
       .table_sources = std::move(outer_table_sources),
       .source_column_begin = win_col_begin,

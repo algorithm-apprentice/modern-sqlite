@@ -78,8 +78,8 @@ BindExpected<void> StatementBinder::NormalizeAggregateContextCaptures() {
     };
     std::optional<bool> selected_anchored = source_anchored(selected->expression);
     if (!selected_anchored.has_value()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
-                                         "aggregate context has no invocation"));
+      return std::unexpected(
+          BinderError(BindErrorCode::InternalInvariant, {}, "aggregate context has no invocation"));
     }
     for (std::size_t candidate_index = index + 1U; candidate_index < captures.size();) {
       const auto* candidate = std::get_if<BoundAggregateContextCapture>(&captures[candidate_index]);
@@ -89,7 +89,7 @@ BindExpected<void> StatementBinder::NormalizeAggregateContextCaptures() {
       }
       const std::optional<bool> candidate_anchored = source_anchored(candidate->expression);
       if (!candidate_anchored.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                            "aggregate context has no invocation"));
       }
       if (!*selected_anchored && *candidate_anchored) {
@@ -131,8 +131,8 @@ BindExpected<void> StatementBinder::RecordQueryCaptures(BoundExpressionId id) {
     return true;
   };
   if (!VisitQueryDependencies(impl_->expressions, impl_->source_columns, id, CaptureLookup(),
-                              BoundSourceDependency::kBinding, visitor)) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+                              BoundSourceDependency::Binding, visitor)) {
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "captured expression has invalid query dependencies"));
   }
   return {};
@@ -179,8 +179,8 @@ BindExpected<void> StatementBinder::RecordOwnerAggregateCaptures(BoundExpression
     return true;
   };
   if (!VisitQueryDependencies(impl_->expressions, impl_->source_columns, id, CaptureLookup(),
-                              BoundSourceDependency::kBinding, visitor)) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+                              BoundSourceDependency::Binding, visitor)) {
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "outer aggregate has invalid query dependencies"));
   }
   return {};
@@ -201,7 +201,7 @@ BindExpected<void> StatementBinder::ReparentExpressionQueries(BoundExpressionId 
         subquery != nullptr) {
       BoundQuery& query = Query(subquery->query);
       if (query.parent != previous && query.parent != owner) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, expression.span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expression.span,
                                            "aggregate query has an invalid lexical parent"));
       }
       query.parent = owner;
@@ -209,7 +209,7 @@ BindExpected<void> StatementBinder::ReparentExpressionQueries(BoundExpressionId 
                membership != nullptr && membership->query.has_value()) {
       BoundQuery& query = Query(*membership->query);
       if (query.parent != previous && query.parent != owner) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, expression.span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expression.span,
                                            "aggregate query has an invalid lexical parent"));
       }
       query.parent = owner;
@@ -235,7 +235,7 @@ BindExpected<void> StatementBinder::PrepareOuterAggregateInvocation(
     return {};
   }
   if (active_query_ != pending.owner_query || active_core_ != pending.owner_core) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "outer aggregate finalized under the wrong owner"));
   }
   const auto prepare = [&](BoundExpressionId id) -> BindExpected<void> {
@@ -286,7 +286,7 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
   bool valid = true;
   const auto consume = [&](BoundExpressionId id) {
     valid = valid && VisitSourceLeaves(impl_->expressions, impl_->source_columns, id,
-                                       CaptureLookup(), BoundSourceDependency::kValue, visitor);
+                                       CaptureLookup(), BoundSourceDependency::Value, visitor);
   };
   const BoundQuery& query = ActiveQuery();
   if (query.recursive != nullptr) {
@@ -310,7 +310,7 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
       }
     }
     if (!valid) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                          "query value has invalid capture ownership"));
     }
     return {};
@@ -332,7 +332,7 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
       }
     }
     if (!valid) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                          "window query has invalid capture ownership"));
     }
     return {};
@@ -383,7 +383,7 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
             consume(*invocation.filter);
           }
           if (impl_->aggregate_functions[invocation.function.value()].extremum ==
-              BoundAggregateExtremumKind::kNone) {
+              BoundAggregateExtremumKind::None) {
             for (const BoundOrderingTerm& term : invocation.order_by) {
               consume(term.expression);
             }
@@ -419,7 +419,7 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
     }
   }
   if (!valid) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "query value has invalid capture ownership"));
   }
   return {};
@@ -447,7 +447,7 @@ BindExpected<void> StatementBinder::RecordValuesTypeInfoSource(std::size_t const
     return {};
   }
   if (values_type_info_work_.size() == values_type_info_work_.max_size()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "VALUES source type work count overflow"));
   }
   const std::size_t index = values_type_info_work_.size();
@@ -480,8 +480,8 @@ BindExpected<void> StatementBinder::ReplayValuesTypeInfo(ValuesTypeInfoRange sou
   const std::size_t original_size = values_type_info_work_.size();
   std::size_t index = source.first;
   if (source.last >= original_size) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
-                                       "result source type range is invalid"));
+    return std::unexpected(
+        BinderError(BindErrorCode::InternalInvariant, span, "result source type range is invalid"));
   }
   for (std::size_t visited = 0; visited < original_size; ++visited) {
     if (index >= original_size) {
@@ -497,7 +497,7 @@ BindExpected<void> StatementBinder::ReplayValuesTypeInfo(ValuesTypeInfoRange sou
     }
     index = work.next;
   }
-  return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+  return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                      "result source type range does not reach its tail"));
 }
 
@@ -509,34 +509,34 @@ BindExpected<void> StatementBinder::RequireValuesSourceTypes(ValuesTypeInfoRange
   while (index != kNoValuesTypeInfoWork) {
     if (index >= values_type_info_work_.size() || visited++ >= values_type_info_work_.size()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kInternalInvariant, {}, "VALUES source type work is invalid"));
+          BinderError(BindErrorCode::InternalInvariant, {}, "VALUES source type work is invalid"));
     }
     const ValuesTypeInfoWork& work = values_type_info_work_[index];
     if (work.construction >= values_constructions_.size()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
-                                         "VALUES source type owner is invalid"));
+      return std::unexpected(
+          BinderError(BindErrorCode::InternalInvariant, {}, "VALUES source type owner is invalid"));
     }
     const NativeValuesConstruction& construction = values_constructions_[work.construction];
     if (construction.syntax == nullptr || work.chunk >= construction.chunks.size()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
-                                         "VALUES source type chunk is invalid"));
+      return std::unexpected(
+          BinderError(BindErrorCode::InternalInvariant, {}, "VALUES source type chunk is invalid"));
     }
     const BoundValuesChunk& chunk = construction.chunks[work.chunk];
-    if (chunk.schedule != BoundValuesEvaluationSchedule::kProducerEager ||
+    if (chunk.schedule != BoundValuesEvaluationSchedule::ProducerEager ||
         chunk.row_begin >= construction.syntax->rows.size()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
                                          construction.syntax->span,
                                          "VALUES source type row is invalid"));
     }
     for (const ExpressionId syntax : construction.syntax->rows[chunk.row_begin]) {
       if (syntax.value >= syntax_normalization_.size()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
                                            construction.syntax->span,
                                            "VALUES source type syntax is invalid"));
       }
       const auto cached = syntax_normalization_[syntax.value].construction_binding;
       if (!cached.has_value() || cached->value() >= impl_->expressions.size()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
                                            construction.syntax->span,
                                            "VALUES source type binding is invalid"));
       }
@@ -545,7 +545,7 @@ BindExpected<void> StatementBinder::RequireValuesSourceTypes(ValuesTypeInfoRange
         auto required =
             RequireRegisteredCollation(*expression.properties.collation, expression.span);
         if (!required.has_value()) {
-          if (required.error().code != BindErrorCode::kNoSuchCollation) {
+          if (required.error().code != BindErrorCode::NoSuchCollation) {
             return required;
           }
           last_error = std::move(required.error());
@@ -556,7 +556,7 @@ BindExpected<void> StatementBinder::RequireValuesSourceTypes(ValuesTypeInfoRange
     index = work.next;
   }
   if (last != range.last) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "VALUES source type range does not reach its tail"));
   }
   return last_error.has_value() ? BindExpected<void>{std::unexpected(std::move(*last_error))}
@@ -566,7 +566,7 @@ BindExpected<void> StatementBinder::RequireValuesSourceTypes(ValuesTypeInfoRange
 BindExpected<void> StatementBinder::BindQueryWithWithClause(const SelectStatement& select,
                                                             PreparedQuerySources& prepared) {
   if (!select.with_clause.has_value()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, select.span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, select.span,
                                        "expected WITH clause on query"));
   }
   const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
@@ -648,7 +648,7 @@ BindExpected<void> StatementBinder::BindQuery(const SelectStatement& select,
   ActiveQuery().compound_operators.reserve(select.compounds.size());
   active_query_has_set_compound_ = std::ranges::any_of(
       select.compounds,
-      [](const CompoundTerm& term) { return term.operation != CompoundOperator::kUnionAll; });
+      [](const CompoundTerm& term) { return term.operation != CompoundOperator::UnionAll; });
   impl_->query_cores.resize(begin + count);
   core_metadata_.resize(begin + count);
   active_core_ = begin;
@@ -679,8 +679,8 @@ BindExpected<void> StatementBinder::BindQuery(const SelectStatement& select,
     if (auto group = BindGroupBy(core); !group.has_value()) {
       return group;
     }
-    if (core.quantifier == SelectQuantifier::kDistinct &&
-        ActiveQuery().destination != BoundQueryDestination::kExists) {
+    if (core.quantifier == SelectQuantifier::Distinct &&
+        ActiveQuery().destination != BoundQueryDestination::Exists) {
       if (auto distinct = RequireResultCollations(core.span, impl_->result_columns);
           !distinct.has_value()) {
         return distinct;
@@ -727,8 +727,8 @@ BindExpected<void> StatementBinder::BindQuery(const SelectStatement& select,
       return limit;
     }
   }
-  if (ActiveQuery().destination == BoundQueryDestination::kScalar ||
-      ActiveQuery().destination == BoundQueryDestination::kExists) {
+  if (ActiveQuery().destination == BoundQueryDestination::Scalar ||
+      ActiveQuery().destination == BoundQueryDestination::Exists) {
     if (auto demand = BindSingleRowDemand(select.span); !demand.has_value()) {
       return demand;
     }
@@ -753,7 +753,7 @@ BindExpected<void> StatementBinder::BindQueryAfterNameError(const SelectStatemen
   if (!bound.has_value()) {
     return bound;
   }
-  return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, select.span,
+  return std::unexpected(BinderError(BindErrorCode::InternalInvariant, select.span,
                                      "query completed names after an inherited error"));
 }
 
@@ -771,13 +771,13 @@ BindExpected<void> StatementBinder::BindSingleRowDemand(SourceSpan span) {
   const BoundExpressionId limit = bound_limit->limit;
   const auto* literal =
       std::get_if<BoundLiteralExpression>(&impl_->expressions[limit.value()].payload);
-  if (literal != nullptr && literal->value.type() == SqlValueType::kInteger &&
+  if (literal != nullptr && literal->value.type() == SqlValueType::Integer &&
       (literal->value.integer_value() == 0 || literal->value.integer_value() == 1)) {
     return {};
   }
   if (const auto* token =
           std::get_if<BoundLiteralTokenExpression>(&impl_->expressions[limit.value()].payload);
-      token != nullptr && token->kind == LiteralKind::kInteger) {
+      token != nullptr && token->kind == LiteralKind::Integer) {
     const auto value = NonnegativeIntegerLiteralValue(token->token.bytes());
     if (value == 0 || value == 1) {
       return {};
@@ -794,8 +794,8 @@ BindExpected<void> StatementBinder::BindSingleRowDemand(SourceSpan span) {
   }
   auto nonzero = AppendExpression(span,
                                   BoundComparisonExpression{
-                                      .comparison = SqlComparison::kNotEqual,
-                                      .affinity = TypeAffinity::kNumeric,
+                                      .comparison = SqlComparison::NotEqual,
+                                      .affinity = TypeAffinity::Numeric,
                                       .collation = *binary,
                                       .left = limit,
                                       .right = *zero,
@@ -883,7 +883,7 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
   values_type_info_scope_.clause = ValuesTypeInfoClause::Order;
   const bool source_free_singleton =
       !compound && source_scope_.table_sources.empty() && !active_core_is_aggregate_;
-  if (ActiveQuery().destination != BoundQueryDestination::kExists && source_free_singleton) {
+  if (ActiveQuery().destination != BoundQueryDestination::Exists && source_free_singleton) {
     discarded_order_bindings_.push_back(DiscardedOrderBinding{
         .query = active_query_,
         .rolls_back = false,
@@ -892,7 +892,7 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
     discarded_order_bindings_.pop_back();
     return bound;
   }
-  if (ActiveQuery().destination != BoundQueryDestination::kExists) {
+  if (ActiveQuery().destination != BoundQueryDestination::Exists) {
     return compound ? BindCompoundOrderBy(select) : BindOrderBy(select);
   }
   const bool owns_deferred_replay =
@@ -932,7 +932,7 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
     for (std::size_t index = replay_begin; index < deferred_aggregate_replays_.size(); ++index) {
       const DeferredAggregateReplay replay = deferred_aggregate_replays_[index];
       if (replay.consumer_query != active_query_) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                            "discarded aggregate consumer is invalid"));
       }
       const SourceSpan replay_span = tree_.expression(replay.syntax).span;
@@ -953,7 +953,7 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
                    pending.owner_core == replay.owner_core && pending.phase == replay.owner_phase;
           });
       if (!registered) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, replay_span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, replay_span,
                                            "discarded aggregate replay was not registered"));
       }
     }
@@ -1106,34 +1106,34 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBindSubquery(BoundQueryId
                                                                     bool mutation_query,
                                                                     bool binding_only) {
   const BoundQuery& query = Query(query_id);
-  if ((query.destination == BoundQueryDestination::kScalar ||
-       query.destination == BoundQueryDestination::kMembership) &&
+  if ((query.destination == BoundQueryDestination::Scalar ||
+       query.destination == BoundQueryDestination::Membership) &&
       query.output_columns.size() != 1U && scope.requires_scalar_width && !binding_only) {
-    return std::unexpected(ValueBinderError(BindErrorCode::kColumnCountMismatch, span,
+    return std::unexpected(ValueBinderError(BindErrorCode::ColumnCountMismatch, span,
                                             "sub-select returns " +
                                                 std::to_string(query.output_columns.size()) +
                                                 " columns - expected 1"));
   }
   const BoundAggregateContextCapture* aggregate =
       FindAggregateContextCapture(query.captures, active_query_);
-  if (aggregate != nullptr && (scope.aggregates == AggregatePermission::kProhibited ||
-                               scope.aggregates == AggregatePermission::kOuterOnly)) {
+  if (aggregate != nullptr && (scope.aggregates == AggregatePermission::Prohibited ||
+                               scope.aggregates == AggregatePermission::OuterOnly)) {
     const auto* call = std::get_if<BoundAggregateCallExpression>(
         &impl_->expressions[aggregate->expression.value()].payload);
     const BoundAggregateInvocation* invocation =
         call == nullptr ? nullptr : AggregateInvocationForExpression(aggregate->expression, *call);
     if (invocation == nullptr ||
         invocation->function.value() >= impl_->aggregate_functions.size()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
-                                         "aggregate context has no function"));
+      return std::unexpected(
+          BinderError(BindErrorCode::InternalInvariant, span, "aggregate context has no function"));
     }
     return std::unexpected(
-        BinderError(BindErrorCode::kAggregateMisuse, span,
+        BinderError(BindErrorCode::AggregateMisuse, span,
                     "misuse of aggregate function " +
                         impl_->aggregate_functions[invocation->function.value()].name + "()"));
   }
   if (mutation_query && !query.captures.empty()) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, span,
                                        "mutation-target correlated subqueries are not supported"));
   }
   const bool contains_owner_aggregate = aggregate != nullptr;
@@ -1141,12 +1141,12 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBindSubquery(BoundQueryId
       std::ranges::any_of(query.captures, [](const BoundQueryCapture& capture) {
         return std::holds_alternative<BoundAggregateContextCapture>(capture);
       });
-  TypeAffinity result_affinity = TypeAffinity::kNone;
+  TypeAffinity result_affinity = TypeAffinity::None;
   std::optional<BoundCollationId> result_collation;
   bool result_explicit_collation = false;
-  if (query.destination == BoundQueryDestination::kScalar && !query.output_columns.empty()) {
+  if (query.destination == BoundQueryDestination::Scalar && !query.output_columns.empty()) {
     result_affinity = Properties(ScalarResultExpression(query_id)).affinity;
-  } else if (query.destination == BoundQueryDestination::kMembership &&
+  } else if (query.destination == BoundQueryDestination::Membership &&
              !query.output_columns.empty()) {
     const BoundQueryCore& last = impl_->query_cores[query.core_begin + query.core_count - 1U];
     if (const auto* select = std::get_if<BoundSelectCore>(&last); select != nullptr) {
@@ -1161,10 +1161,10 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBindSubquery(BoundQueryId
           values.chunks.empty() ? values.schedule : values.chunks.back().schedule;
       const std::size_t chunk_row_begin =
           values.chunks.empty() ? 0U : values.chunks.back().row_begin;
-      if (final_schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+      if (final_schedule == BoundValuesEvaluationSchedule::ProducerEager) {
         const ExpressionProperties row_properties =
             Properties(values.rows[chunk_row_begin].front());
-        result_affinity = TypeAffinity::kNone;
+        result_affinity = TypeAffinity::None;
         result_collation = row_properties.collation;
         result_explicit_collation = row_properties.explicit_collation;
       } else {
@@ -1201,20 +1201,20 @@ BindExpected<BoundExpressionId> StatementBinder::BindSubquery(const SubqueryExpr
   if (syntax.query.value >= tree_.select_queries().size() ||
       query_binding_base_ > query_bindings_.size() ||
       syntax.query.value >= query_bindings_.size() - query_binding_base_) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "query binding cache index is invalid"));
   }
   const std::size_t binding_index = query_binding_base_ + syntax.query.value;
   if (!query_bindings_[binding_index].has_value()) {
     if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kInternalInvariant, span, "bound query identity overflow"));
+          BinderError(BindErrorCode::InternalInvariant, span, "bound query identity overflow"));
     }
     const BoundQueryId id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
     const BoundQueryDestination destination =
-        syntax.kind == SubqueryKind::kScalar       ? BoundQueryDestination::kScalar
-        : syntax.kind == SubqueryKind::kMembership ? BoundQueryDestination::kMembership
-                                                   : BoundQueryDestination::kExists;
+        syntax.kind == SubqueryKind::Scalar       ? BoundQueryDestination::Scalar
+        : syntax.kind == SubqueryKind::Membership ? BoundQueryDestination::Membership
+                                                  : BoundQueryDestination::Exists;
     impl_->nested_queries.push_back(BoundQuery{
         .id = id,
         .parent = active_query_,
@@ -1249,7 +1249,7 @@ std::optional<std::string> StatementBinder::ExpressionDeclaredType(BoundExpressi
     }
     if (const auto* subquery = std::get_if<BoundSubqueryExpression>(&expression.payload);
         subquery != nullptr &&
-        Query(subquery->query).destination == BoundQueryDestination::kScalar) {
+        Query(subquery->query).destination == BoundQueryDestination::Scalar) {
       id = ScalarResultExpression(subquery->query);
       continue;
     }
@@ -1295,7 +1295,7 @@ void StatementBinder::BeginQueryCore() {
   source_scope_.column_begin = impl_->source_columns.size();
   source_scope_.column_count = 0;
   source_scope_.condition_height = 0;
-  active_aggregate_phase_ = AggregateOccurrencePhase::kResult;
+  active_aggregate_phase_ = AggregateOccurrencePhase::Result;
   active_core_is_aggregate_ = false;
   active_group_by_.clear();
   active_having_.reset();
@@ -1343,7 +1343,7 @@ BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quant
     if (!active_core_is_aggregate_ &&
         (aggregate->has_value() || order_has_aggregate || discarded_order_saw_aggregate_)) {
       return std::unexpected(
-          BinderError(BindErrorCode::kAggregateMisuse, {}, "misuse of aggregate function"));
+          BinderError(BindErrorCode::AggregateMisuse, {}, "misuse of aggregate function"));
     }
     return RewriteWindowSelectCore(quantifier, pre_having_where, std::move(*aggregate));
   }
@@ -1366,8 +1366,8 @@ BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quant
       .result_definitions = std::move(impl_->result_definitions),
   };
   impl_->query_cores[active_core_] = BoundSelectCore{
-      .quantifier = ActiveQuery().destination == BoundQueryDestination::kExists
-                        ? SelectQuantifier::kDefault
+      .quantifier = ActiveQuery().destination == BoundQueryDestination::Exists
+                        ? SelectQuantifier::Default
                         : quantifier,
       .table_sources = std::move(source_scope_.table_sources),
       .source_column_begin = source_scope_.column_begin,
@@ -1391,7 +1391,7 @@ bool StatementBinder::CheckNativeOnScope(BoundExpressionId id, bool has_right, S
     }
     const auto ordinal = origin->source_ordinal();
     if (ordinal == 0U || ordinal >= source_scope_.table_sources.size()) {
-      error = BinderError(BindErrorCode::kInternalInvariant, span,
+      error = BinderError(BindErrorCode::InternalInvariant, span,
                           "ON condition has an invalid source owner");
       return Control::Abort;
     }
@@ -1403,12 +1403,12 @@ bool StatementBinder::CheckNativeOnScope(BoundExpressionId id, bool has_right, S
       };
       if (!VisitSourceOwners(impl_->expressions, impl_->source_columns, expression_id,
                              CaptureLookup(), visitor)) {
-        error = BinderError(BindErrorCode::kInternalInvariant, span,
+        error = BinderError(BindErrorCode::InternalInvariant, span,
                             "ON condition has invalid source dependencies");
         return Control::Abort;
       }
       if (forward) {
-        error = BinderError(BindErrorCode::kJoinConditionScope, span,
+        error = BinderError(BindErrorCode::JoinConditionScope, span,
                             "ON clause references tables to its right");
         return Control::Abort;
       }
@@ -1419,9 +1419,9 @@ bool StatementBinder::CheckNativeOnScope(BoundExpressionId id, bool has_right, S
   auto capture = [](const BoundQueryCapture&) { return true; };
   const bool valid = binder_detail::VisitQueryDependencies(
       impl_->expressions, impl_->source_columns, id, CaptureLookup(),
-      BoundSourceDependency::kBinding, capture, check);
+      BoundSourceDependency::Binding, capture, check);
   if (!valid && !error.has_value()) {
-    error = BinderError(BindErrorCode::kInternalInvariant, span,
+    error = BinderError(BindErrorCode::InternalInvariant, span,
                         "ON condition has invalid expression children");
   }
   return valid;
@@ -1451,7 +1451,7 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
       }
     }
     if (from_src.function_arguments.size() > hidden_indices.size()) {
-      return std::unexpected(BinderError(BindErrorCode::kWrongFunctionArity, from_src.name.span,
+      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, from_src.name.span,
                                          "too many arguments on table-valued function"));
     }
     const bool allow_prefix_sources = !SourceJoinPreservesRight(from_src.join);
@@ -1517,7 +1517,7 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
       if (scope_error.has_value()) {
         return std::unexpected(std::move(*scope_error));
       }
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
                                          tree_.expression(*on).span,
                                          "ON scope validation failed without an error"));
     }
@@ -1530,16 +1530,16 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
   if (core.having.has_value()) {
     values_type_info_scope_.clause = ValuesTypeInfoClause::Having;
     if (!active_core_is_aggregate_) {
-      return std::unexpected(BinderError(BindErrorCode::kHavingWithoutAggregate,
+      return std::unexpected(BinderError(BindErrorCode::HavingWithoutAggregate,
                                          tree_.expression(*core.having).span,
                                          "HAVING clause on a non-aggregate query"));
     }
-    active_aggregate_phase_ = AggregateOccurrencePhase::kHaving;
+    active_aggregate_phase_ = AggregateOccurrencePhase::Having;
     BindExpected<BoundExpressionId> having =
         BindExpression(*core.having, BindScope{
                                          .source_columns = true,
                                          .result_aliases = true,
-                                         .aggregates = AggregatePermission::kAllowed,
+                                         .aggregates = AggregatePermission::Allowed,
                                      });
     if (!having.has_value()) {
       return std::unexpected(std::move(having.error()));
@@ -1556,7 +1556,7 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
     }
     impl_->where = *where;
   }
-  active_aggregate_phase_ = AggregateOccurrencePhase::kResult;
+  active_aggregate_phase_ = AggregateOccurrencePhase::Result;
   return {};
 }
 
@@ -1583,7 +1583,7 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
   BeginQueryCore();
   const std::size_t column_count = core.rows.front().size();
   if (column_count > options_.maximum_result_columns) {
-    return std::unexpected(BinderError(BindErrorCode::kResultColumnLimitExceeded, core.span,
+    return std::unexpected(BinderError(BindErrorCode::ResultColumnLimitExceeded, core.span,
                                        "too many columns in result set"));
   }
   std::optional<std::size_t> construction_index;
@@ -1592,7 +1592,7 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
         values_constructions_,
         [&](const NativeValuesConstruction& value) { return value.syntax == &core; });
     if (construction == values_constructions_.end() || construction->chunks.empty()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, core.span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, core.span,
                                          "VALUES construction schedule is missing"));
     }
     construction_index = static_cast<std::size_t>(construction - values_constructions_.begin());
@@ -1606,17 +1606,17 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
   }
   const bool first_only = BoundValuesGenerateOnlyFirstRow(
       ActiveQuery(),
-      construction_chunks.empty() ? BoundValuesEvaluationSchedule::kConsumerFiltered
+      construction_chunks.empty() ? BoundValuesEvaluationSchedule::ConsumerFiltered
                                   : construction_chunks.front().schedule,
       construction_chunks);
-  const bool requires_value = ActiveQuery().destination != BoundQueryDestination::kExists;
+  const bool requires_value = ActiveQuery().destination != BoundQueryDestination::Exists;
   std::vector<std::vector<BoundExpressionId>> rows;
   rows.reserve(core.rows.size());
   impl_->result_definitions.reserve(column_count);
   std::size_t chunk_index = 0;
   for (const std::vector<ExpressionId>& syntax_row : core.rows) {
     if (syntax_row.size() != column_count) {
-      return std::unexpected(BinderError(BindErrorCode::kValuesColumnCount, core.span,
+      return std::unexpected(BinderError(BindErrorCode::ValuesColumnCount, core.span,
                                          "all VALUES must have the same number of terms"));
     }
     const ValuesTypeInfoRange previous_rows = std::exchange(ActiveValuesTypeInfoRange(), {});
@@ -1625,7 +1625,7 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
     const BindScope empty_scope{
         .source_columns = true,
         .result_aliases = false,
-        .aggregates = AggregatePermission::kOuterOnly,
+        .aggregates = AggregatePermission::OuterOnly,
         .requires_value = requires_value && (!first_only || rows.empty()),
     };
     for (std::size_t index = 0; index < syntax_row.size(); ++index) {
@@ -1659,7 +1659,7 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
       }
       const BoundValuesChunk& chunk = construction.chunks[chunk_index];
       if (chunk.row_begin == rows.size() &&
-          chunk.schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+          chunk.schedule == BoundValuesEvaluationSchedule::ProducerEager) {
         if (auto recorded = RecordValuesTypeInfoSource(*construction_index, chunk_index, core.span);
             !recorded.has_value()) {
           return recorded;
@@ -1682,14 +1682,14 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
     });
   }
 
-  auto schedule = BoundValuesEvaluationSchedule::kConsumerFiltered;
+  auto schedule = BoundValuesEvaluationSchedule::ConsumerFiltered;
   std::vector<BoundValuesChunk> chunks;
   if (construction_index.has_value()) {
     const NativeValuesConstruction& construction = values_constructions_[*construction_index];
     schedule = construction.chunks.front().schedule;
     if (construction.chunks.size() > 1U &&
         std::ranges::any_of(construction.chunks, [](const BoundValuesChunk& chunk) {
-          return chunk.schedule == BoundValuesEvaluationSchedule::kProducerEager;
+          return chunk.schedule == BoundValuesEvaluationSchedule::ProducerEager;
         })) {
       chunks = construction.chunks;
     }
@@ -1711,11 +1711,11 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
 BindExpected<void> StatementBinder::BindValuesAfterNameError(
     const ValuesCore& core, std::span<const BoundValuesChunk> chunks) {
   if (ordinary_names_ == nullptr || !ordinary_names_->error.has_value()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, core.span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, core.span,
                                        "VALUES missing inherited name error"));
   }
   const BindError inherited_error = *ordinary_names_->error;
-  if (!chunks.empty() && chunks.back().schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+  if (!chunks.empty() && chunks.back().schedule == BoundValuesEvaluationSchedule::ProducerEager) {
     ordinary_names_->aborted = true;
     return std::unexpected(inherited_error);
   }
@@ -1724,13 +1724,13 @@ BindExpected<void> StatementBinder::BindValuesAfterNameError(
       BindExpression(core.rows[row].front(), BindScope{
                                                  .source_columns = true,
                                                  .result_aliases = false,
-                                                 .aggregates = AggregatePermission::kOuterOnly,
+                                                 .aggregates = AggregatePermission::OuterOnly,
                                                  .requires_value = false,
                                              });
   if (!first.has_value()) {
     return std::unexpected(std::move(first.error()));
   }
-  return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, core.span,
+  return std::unexpected(BinderError(BindErrorCode::InternalInvariant, core.span,
                                      "VALUES completed names after an inherited error"));
 }
 
@@ -1759,7 +1759,7 @@ void StatementBinder::PublishResultColumns() {
   ActiveQuery().output_columns.assign(leftmost.begin(), leftmost.end());
   const bool has_set_operator = std::ranges::any_of(
       ActiveQuery().compound_operators,
-      [](CompoundOperator operation) { return operation != CompoundOperator::kUnionAll; });
+      [](CompoundOperator operation) { return operation != CompoundOperator::UnionAll; });
   const bool has_explicit_order_collation =
       std::ranges::any_of(ActiveQuery().order_by,
                           [](const BoundOrderingTerm& term) { return term.explicit_collation; });
@@ -1778,13 +1778,13 @@ void StatementBinder::PublishResultColumns() {
 
 std::string_view StatementBinder::CompoundName(CompoundOperator operation) noexcept {
   switch (operation) {
-    case CompoundOperator::kUnion:
+    case CompoundOperator::Union:
       return "UNION";
-    case CompoundOperator::kUnionAll:
+    case CompoundOperator::UnionAll:
       return "UNION ALL";
-    case CompoundOperator::kIntersect:
+    case CompoundOperator::Intersect:
       return "INTERSECT";
-    case CompoundOperator::kExcept:
+    case CompoundOperator::Except:
       return "EXCEPT";
   }
   return "UNION";
@@ -1814,7 +1814,7 @@ BindExpected<void> StatementBinder::ValidateSyntacticCompoundWidths(
     const std::optional<std::size_t> left_width = SyntacticCoreWidth(*left);
     const std::optional<std::size_t> right_width = SyntacticCoreWidth(term.core);
     if (left_width.has_value() && right_width.has_value() && *left_width != *right_width) {
-      return std::unexpected(BinderError(BindErrorCode::kCompoundColumnCount, term.span,
+      return std::unexpected(BinderError(BindErrorCode::CompoundColumnCount, term.span,
                                          "SELECTs to the left and right of " +
                                              std::string{CompoundName(term.operation)} +
                                              " do not have the same number of result columns"));
@@ -1831,7 +1831,7 @@ BindExpected<void> StatementBinder::ValidateCompoundWidths(const SelectStatement
     if (BoundCoreResultColumns(cores[index]).size() != expected) {
       const CompoundOperator operation = ActiveQuery().compound_operators[index - 1U];
       return std::unexpected(
-          BinderError(BindErrorCode::kCompoundColumnCount, select.compounds[index - 1U].span,
+          BinderError(BindErrorCode::CompoundColumnCount, select.compounds[index - 1U].span,
                       "SELECTs to the left and right of " + std::string{CompoundName(operation)} +
                           " do not have the same number of result columns"));
     }
@@ -1876,13 +1876,13 @@ BindExpected<void> StatementBinder::RequireResultCollations(
 
 BindExpected<void> StatementBinder::RequireCompoundDistinctCollations(
     const SelectStatement& select) {
-  if (ActiveQuery().destination == BoundQueryDestination::kExists) {
+  if (ActiveQuery().destination == BoundQueryDestination::Exists) {
     return {};
   }
   const auto cores = ActiveCores();
   for (std::size_t index = 0; index < cores.size(); ++index) {
     const auto* core = std::get_if<BoundSelectCore>(&cores[index]);
-    if (core == nullptr || core->quantifier != SelectQuantifier::kDistinct) {
+    if (core == nullptr || core->quantifier != SelectQuantifier::Distinct) {
       continue;
     }
     const SourceSpan span = index == 0U
@@ -1920,7 +1920,7 @@ BindExpected<void> StatementBinder::RequireSetCompoundCollations(SourceSpan span
     if (current.first < current.last) {
       const CompoundOperator operation = query.compound_operators[current.last - 1U];
       const bool merge = BoundCompoundRequiresMerge(operation, current.ordered, current.limit_one);
-      if (merge && operation != CompoundOperator::kUnionAll) {
+      if (merge && operation != CompoundOperator::UnionAll) {
         const auto local = cores.subspan(current.first, current.last - current.first + 1U);
         for (std::size_t column = 0; column < BoundCoreResultColumns(local.front()).size();
              ++column) {
@@ -1982,7 +1982,7 @@ BindExpected<void> StatementBinder::BindLimit(const std::optional<LimitClause>& 
       *syntax, [this](ExpressionId id) { return ExpressionSyntaxHeight(id); });
   BindExpected<BoundExpressionId> limit = BindExpression(syntax->limit, empty_scope, height);
   if (!limit.has_value() && (ordinary_names_ == nullptr || ordinary_names_->aborted ||
-                             limit.error().code == BindErrorCode::kInternalInvariant)) {
+                             limit.error().code == BindErrorCode::InternalInvariant)) {
     return std::unexpected(std::move(limit.error()));
   }
   std::optional<BoundExpressionId> offset;

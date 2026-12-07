@@ -114,7 +114,7 @@ struct FakeFileState {
   std::vector<ReadRequest> reads;
   std::vector<DatabaseLock> lock_requests;
   std::vector<DatabaseLock> unlock_requests;
-  DatabaseLock current_lock = DatabaseLock::kNone;
+  DatabaseLock current_lock = DatabaseLock::None;
   bool reserved_lock = false;
   std::optional<std::uint64_t> failing_read_offset;
   int read_failures_remaining = 0;
@@ -134,7 +134,7 @@ class FakeFile final : public File {
     if (state_->read_failures_remaining > 0 && state_->failing_read_offset.has_value() &&
         *state_->failing_read_offset == offset.value()) {
       --state_->read_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected read failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected read failure"));
     }
 
     const std::uint64_t logical_size =
@@ -155,11 +155,11 @@ class FakeFile final : public File {
   }
 
   Status DoWriteAt(ByteView, FileOffset) override {
-    return std::unexpected(Error::Create(ErrorCode::kReadOnly, "fake file is read-only"));
+    return std::unexpected(Error::Create(ErrorCode::ReadOnly, "fake file is read-only"));
   }
 
   Status DoTruncate(FileSize) override {
-    return std::unexpected(Error::Create(ErrorCode::kReadOnly, "fake file is read-only"));
+    return std::unexpected(Error::Create(ErrorCode::ReadOnly, "fake file is read-only"));
   }
 
   Status DoSync(SyncOptions) override { return {}; }
@@ -167,7 +167,7 @@ class FakeFile final : public File {
   Result<FileSize> DoSize() override {
     if (state_->size_failures_remaining > 0) {
       --state_->size_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected size failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected size failure"));
     }
     return FileSize{
         state_->size_override.value_or(static_cast<std::uint64_t>(state_->bytes.size()))};
@@ -177,7 +177,7 @@ class FakeFile final : public File {
     state_->lock_requests.push_back(lock);
     if (state_->lock_failures_remaining > 0) {
       --state_->lock_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kBusy, "injected lock conflict"));
+      return std::unexpected(Error::Create(ErrorCode::Busy, "injected lock conflict"));
     }
     state_->current_lock = lock;
     return {};
@@ -187,7 +187,7 @@ class FakeFile final : public File {
     state_->unlock_requests.push_back(lock);
     if (state_->unlock_failures_remaining > 0) {
       --state_->unlock_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected unlock failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected unlock failure"));
     }
     state_->current_lock = lock;
     return {};
@@ -196,7 +196,7 @@ class FakeFile final : public File {
   Result<bool> DoHasReservedLock() override {
     if (state_->reserved_check_failures_remaining > 0) {
       --state_->reserved_check_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected reserved-lock failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected reserved-lock failure"));
     }
     return state_->reserved_lock;
   }
@@ -257,16 +257,16 @@ class FakeVfs final : public Vfs {
     });
     const auto iterator = state_->files.find(owned_path);
     if (iterator == state_->files.end()) {
-      return std::unexpected(Error::Create(ErrorCode::kCannotOpen, "fake path is missing"));
+      return std::unexpected(Error::Create(ErrorCode::CannotOpen, "fake path is missing"));
     }
     return OpenedFile{
         .file = std::make_unique<FakeFile>(iterator->second),
-        .access = FileAccessMode::kReadOnly,
+        .access = FileAccessMode::ReadOnly,
     };
   }
 
   Status DoDelete(std::string_view, DirectorySync) override {
-    return std::unexpected(Error::Create(ErrorCode::kReadOnly, "fake VFS is read-only"));
+    return std::unexpected(Error::Create(ErrorCode::ReadOnly, "fake VFS is read-only"));
   }
 
   Result<bool> DoAccess(std::string_view path, FileAccessQuery query) override {
@@ -365,7 +365,7 @@ TEST(DatabaseHeader, RejectsMalformedStructuralFields) {
   const auto expect_not_database = [](std::vector<std::byte> bytes) {
     const auto header = ParseDatabaseHeader(bytes);
     ASSERT_FALSE(header.has_value());
-    EXPECT_EQ(ErrorCode::kNotDatabase, header.error().code());
+    EXPECT_EQ(ErrorCode::NotDatabase, header.error().code());
   };
 
   std::vector<std::byte> truncated = MakeDatabaseImage();
@@ -408,7 +408,7 @@ TEST(Pager, ValidatesOptionsBeforeUsingTheVfs) {
                                  });
 
   ASSERT_FALSE(pager.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, pager.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, pager.error().code());
   EXPECT_TRUE(environment.state->full_path_requests.empty());
   EXPECT_TRUE(environment.state->open_requests.empty());
 }
@@ -424,8 +424,8 @@ TEST(Pager, ResolvesAndOpensTheMainDatabaseReadOnlyWithoutReading) {
   EXPECT_EQ(kInputPath, environment.state->full_path_requests.front());
   ASSERT_EQ(1U, environment.state->open_requests.size());
   EXPECT_EQ(kCanonicalPath, environment.state->open_requests.front().path);
-  EXPECT_EQ(FileKind::kMainDatabase, environment.state->open_requests.front().options.kind);
-  EXPECT_EQ(FileAccessMode::kReadOnly, environment.state->open_requests.front().options.access);
+  EXPECT_EQ(FileKind::MainDatabase, environment.state->open_requests.front().options.kind);
+  EXPECT_EQ(FileAccessMode::ReadOnly, environment.state->open_requests.front().options.access);
   EXPECT_FALSE(environment.state->open_requests.front().options.create);
   EXPECT_TRUE(environment.main_file->reads.empty());
   EXPECT_TRUE(environment.main_file->lock_requests.empty());
@@ -444,14 +444,14 @@ TEST(Pager, ReadsAnEmptyDatabaseTransaction) {
   EXPECT_EQ(0U, pager->page_count());
   const auto page = pager->ReadPage(PageNumber{1});
   ASSERT_FALSE(page.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, page.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, page.error().code());
   EXPECT_TRUE(pager->EndRead().has_value());
   EXPECT_FALSE(pager->in_read_transaction());
   EXPECT_EQ(nullptr, pager->header());
   ASSERT_EQ(1U, environment.main_file->lock_requests.size());
-  EXPECT_EQ(DatabaseLock::kShared, environment.main_file->lock_requests.front());
+  EXPECT_EQ(DatabaseLock::Shared, environment.main_file->lock_requests.front());
   ASSERT_EQ(1U, environment.main_file->unlock_requests.size());
-  EXPECT_EQ(DatabaseLock::kNone, environment.main_file->unlock_requests.front());
+  EXPECT_EQ(DatabaseLock::None, environment.main_file->unlock_requests.front());
 }
 
 TEST(Pager, RejectsOperationsOutsideTheirTransactionState) {
@@ -463,13 +463,13 @@ TEST(Pager, RejectsOperationsOutsideTheirTransactionState) {
   const auto end_before_begin = (*opened)->EndRead();
   ASSERT_FALSE(page_before_begin.has_value());
   ASSERT_FALSE(end_before_begin.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, page_before_begin.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, end_before_begin.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, page_before_begin.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, end_before_begin.error().code());
 
   ASSERT_TRUE((*opened)->BeginRead().has_value());
   const auto nested_begin = (*opened)->BeginRead();
   ASSERT_FALSE(nested_begin.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, nested_begin.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, nested_begin.error().code());
   EXPECT_TRUE((*opened)->EndRead().has_value());
 }
 
@@ -482,21 +482,21 @@ TEST(Pager, ValidatesDirectOverflowReadsBeforeFileAccess) {
   std::ranges::fill(output, std::byte{0x5a});
   const auto inactive = pager.ReadOverflowDirect(PageNumber{2}, output);
   ASSERT_FALSE(inactive.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, inactive.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, inactive.error().code());
   EXPECT_TRUE(environment.main_file->reads.empty());
   ASSERT_TRUE(pager.BeginRead().has_value());
   const auto reads = environment.main_file->reads.size();
   for (const PageNumber page : {PageNumber{}, PageNumber{3}}) {
     const auto result = pager.ReadOverflowDirect(page, output);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, result.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, result.error().code());
   }
   ByteBuffer oversized{ByteCount{pager.page_size().value() + 1U}};
   for (const auto bytes : {MutableByteView{}, MutableByteView{output}.first(sizeof(std::uint32_t)),
                            oversized.mutable_view()}) {
     const auto result = pager.ReadOverflowDirect(PageNumber{2}, bytes);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, result.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, result.error().code());
   }
   const auto ineligible = pager.ReadOverflowDirect(PageNumber{2}, output);
   ASSERT_TRUE(ineligible.has_value());
@@ -545,9 +545,9 @@ TEST(Pager, RejectsTrustedPageCountBeyondThePhysicalFile) {
   const auto begun = (*opened)->BeginRead();
 
   ASSERT_FALSE(begun.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, begun.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, begun.error().code());
   EXPECT_FALSE((*opened)->in_read_transaction());
-  EXPECT_EQ(DatabaseLock::kNone, environment.main_file->current_lock);
+  EXPECT_EQ(DatabaseLock::None, environment.main_file->current_lock);
 }
 
 TEST(Pager, RejectsPhysicalPageCountsBeyondThePageNumberRange) {
@@ -565,8 +565,8 @@ TEST(Pager, RejectsPhysicalPageCountsBeyondThePageNumberRange) {
   const auto begun = (*opened)->BeginRead();
 
   ASSERT_FALSE(begun.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, begun.error().code());
-  EXPECT_EQ(DatabaseLock::kNone, environment.main_file->current_lock);
+  EXPECT_EQ(ErrorCode::TooLarge, begun.error().code());
+  EXPECT_EQ(DatabaseLock::None, environment.main_file->current_lock);
 }
 
 TEST(Pager, PropagatesSharedLockContentionWithoutReading) {
@@ -578,7 +578,7 @@ TEST(Pager, PropagatesSharedLockContentionWithoutReading) {
   const auto begun = (*opened)->BeginRead();
 
   ASSERT_FALSE(begun.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, begun.error().code());
+  EXPECT_EQ(ErrorCode::Busy, begun.error().code());
   EXPECT_TRUE(environment.main_file->reads.empty());
   EXPECT_TRUE(environment.main_file->unlock_requests.empty());
 }
@@ -601,7 +601,7 @@ TEST(Pager, CachesPageReadsAndRequiresPinsToEndTheTransaction) {
   }
   const auto busy = pager->EndRead();
   ASSERT_FALSE(busy.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy.error().code());
   first_pin.reset();
   EXPECT_TRUE(pager->EndRead().has_value());
 
@@ -668,12 +668,12 @@ TEST(Pager, RejectsInvalidAndLockingPageNumbers) {
   ASSERT_FALSE(invalid_zero.has_value());
   ASSERT_FALSE(invalid_large.has_value());
   ASSERT_FALSE(invalid_locking.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, zero.error().code());
-  EXPECT_EQ(ErrorCode::kCorruption, too_large.error().code());
-  EXPECT_EQ(ErrorCode::kCorruption, locking.error().code());
-  EXPECT_EQ(ErrorCode::kCorruption, invalid_zero.error().code());
-  EXPECT_EQ(ErrorCode::kCorruption, invalid_large.error().code());
-  EXPECT_EQ(ErrorCode::kCorruption, invalid_locking.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, zero.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, too_large.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, locking.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, invalid_zero.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, invalid_large.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, invalid_locking.error().code());
   EXPECT_EQ(0U, CountReads(*environment.main_file,
                            static_cast<std::uint64_t>(locking_page - 1U) * kPageSize, kPageSize));
   EXPECT_TRUE((*opened)->EndRead().has_value());
@@ -690,7 +690,7 @@ TEST(Pager, DoesNotCacheFailedPageReads) {
 
   const auto failed = (*opened)->ReadPage(PageNumber{2});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   {
     auto retried = (*opened)->ReadPage(PageNumber{2});
     ASSERT_TRUE(retried.has_value());
@@ -833,7 +833,7 @@ TEST(Pager, LeavesTheTransactionActiveWhenUnlockFailsSoItCanBeRetried) {
   const auto first_end = (*opened)->EndRead();
 
   ASSERT_FALSE(first_end.has_value());
-  EXPECT_EQ(ErrorCode::kIo, first_end.error().code());
+  EXPECT_EQ(ErrorCode::Io, first_end.error().code());
   EXPECT_TRUE((*opened)->in_read_transaction());
   EXPECT_NE(nullptr, (*opened)->header());
   EXPECT_TRUE((*opened)->CleanupReadState().has_value());
@@ -852,7 +852,7 @@ TEST(Pager, RetriesRetainedLockCleanupBeforeTheNextTransaction) {
   const auto failed = (*opened)->BeginRead();
 
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_NE(std::string_view::npos, failed.error().message().find("not_database"));
   EXPECT_FALSE((*opened)->in_read_transaction());
   environment.main_file->bytes[0] = std::byte{0x53};
@@ -881,7 +881,7 @@ TEST(Pager, RejectsHotJournalsButAllowsActiveAndZeroHeaderJournals) {
     ASSERT_TRUE(opened.has_value());
     const auto begun = (*opened)->BeginRead();
     ASSERT_FALSE(begun.has_value());
-    EXPECT_EQ(ErrorCode::kProtocol, begun.error().code());
+    EXPECT_EQ(ErrorCode::Protocol, begun.error().code());
   }
 
   {
@@ -913,7 +913,7 @@ TEST(Pager, RejectsWalSnapshotsButIgnoresAnEmptyWalSidecar) {
     ASSERT_TRUE(opened.has_value());
     const auto begun = (*opened)->BeginRead();
     ASSERT_FALSE(begun.has_value());
-    EXPECT_EQ(ErrorCode::kProtocol, begun.error().code());
+    EXPECT_EQ(ErrorCode::Protocol, begun.error().code());
   }
 
   {
@@ -923,7 +923,7 @@ TEST(Pager, RejectsWalSnapshotsButIgnoresAnEmptyWalSidecar) {
     ASSERT_TRUE(opened.has_value());
     const auto begun = (*opened)->BeginRead();
     ASSERT_FALSE(begun.has_value());
-    EXPECT_EQ(ErrorCode::kProtocol, begun.error().code());
+    EXPECT_EQ(ErrorCode::Protocol, begun.error().code());
   }
 
   {
@@ -942,7 +942,7 @@ TEST(Pager, RejectsWalSnapshotsButIgnoresAnEmptyWalSidecar) {
     ASSERT_TRUE(opened.has_value());
     const auto begun = (*opened)->BeginRead();
     ASSERT_FALSE(begun.has_value());
-    EXPECT_EQ(ErrorCode::kProtocol, begun.error().code());
+    EXPECT_EQ(ErrorCode::Protocol, begun.error().code());
   }
 }
 

@@ -47,25 +47,25 @@ constexpr std::size_t kMaxPeekDepth = 20U;
 constexpr std::size_t kMaxTrackedJoinRegs = 64U;
 
 [[nodiscard]] bool IsFastBuiltinAggregate(BuiltinAggregateKind kind) noexcept {
-  return kind != BuiltinAggregateKind::kOther;
+  return kind != BuiltinAggregateKind::Other;
 }
 
 [[nodiscard]] bool IsIntPreservingAffinity(TypeAffinity affinity) noexcept {
-  return affinity == TypeAffinity::kNone || affinity == TypeAffinity::kInteger ||
-         affinity == TypeAffinity::kNumeric;
+  return affinity == TypeAffinity::None || affinity == TypeAffinity::Integer ||
+         affinity == TypeAffinity::Numeric;
 }
 
 [[nodiscard]] bool IsSupportedIntBinaryOp(BinaryOperation op) noexcept {
   switch (op) {
-    case BinaryOperation::kAdd:
-    case BinaryOperation::kSubtract:
-    case BinaryOperation::kMultiply:
-    case BinaryOperation::kBitwiseAnd:
-    case BinaryOperation::kBitwiseOr:
-    case BinaryOperation::kShiftLeft:
-    case BinaryOperation::kShiftRight:
-    case BinaryOperation::kRemainder:
-    case BinaryOperation::kDivide:
+    case BinaryOperation::Add:
+    case BinaryOperation::Subtract:
+    case BinaryOperation::Multiply:
+    case BinaryOperation::BitwiseAnd:
+    case BinaryOperation::BitwiseOr:
+    case BinaryOperation::ShiftLeft:
+    case BinaryOperation::ShiftRight:
+    case BinaryOperation::Remainder:
+    case BinaryOperation::Divide:
       return true;
     default:
       return false;
@@ -75,43 +75,43 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
 [[nodiscard]] inline bool ApplyFastIntBinaryOp(BinaryOperation op, std::int64_t lhs,
                                                std::int64_t rhs, std::int64_t& out) noexcept {
   switch (op) {
-    case BinaryOperation::kBitwiseAnd:
+    case BinaryOperation::BitwiseAnd:
       out = BitwiseAnd(lhs, rhs);
       return true;
-    case BinaryOperation::kBitwiseOr:
+    case BinaryOperation::BitwiseOr:
       out = BitwiseOr(lhs, rhs);
       return true;
-    case BinaryOperation::kAdd:
+    case BinaryOperation::Add:
       if (const auto r = CheckedAdd(lhs, rhs); r.has_value()) {
         out = *r;
         return true;
       }
       return false;
-    case BinaryOperation::kSubtract:
+    case BinaryOperation::Subtract:
       if (const auto r = CheckedSubtract(lhs, rhs); r.has_value()) {
         out = *r;
         return true;
       }
       return false;
-    case BinaryOperation::kMultiply:
+    case BinaryOperation::Multiply:
       if (const auto r = CheckedMultiply(lhs, rhs); r.has_value()) {
         out = *r;
         return true;
       }
       return false;
-    case BinaryOperation::kShiftLeft:
+    case BinaryOperation::ShiftLeft:
       out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, true);
       return true;
-    case BinaryOperation::kShiftRight:
+    case BinaryOperation::ShiftRight:
       out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, false);
       return true;
-    case BinaryOperation::kDivide:
+    case BinaryOperation::Divide:
       if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
         return false;
       }
       out = lhs / rhs;
       return true;
-    case BinaryOperation::kRemainder:
+    case BinaryOperation::Remainder:
       if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
         return false;
       }
@@ -132,27 +132,26 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
     }
     const ReadCursorDescriptor& desc = program.cursor(cursor);
     const CursorFieldSource& src = desc.fields[rf->field.value()];
-    if (src.kind == CursorFieldSourceKind::kRecordField &&
+    if (src.kind == CursorFieldSourceKind::RecordField &&
         src.record_field <= kMaxInlineFieldIndex) {
       out_reg = rf->output;
       return FastReadColumn{
-          .kind = FastReadSourceKind::kRecordField,
+          .kind = FastReadSourceKind::RecordField,
           .record_field = src.record_field,
       };
     }
-    if (src.kind == CursorFieldSourceKind::kRowId &&
-        desc.storage == CursorStorageKind::kRowIdTable) {
+    if (src.kind == CursorFieldSourceKind::RowId && desc.storage == CursorStorageKind::RowIdTable) {
       out_reg = rf->output;
-      return FastReadColumn{.kind = FastReadSourceKind::kRowId, .record_field = 0U};
+      return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
     }
     return std::nullopt;
   }
   if (const auto* rr = std::get_if<ReadRowIdInstruction>(&ins); rr != nullptr) {
-    if (rr->cursor != cursor || program.cursor(cursor).storage != CursorStorageKind::kRowIdTable) {
+    if (rr->cursor != cursor || program.cursor(cursor).storage != CursorStorageKind::RowIdTable) {
       return std::nullopt;
     }
     out_reg = rr->output;
-    return FastReadColumn{.kind = FastReadSourceKind::kRowId, .record_field = 0U};
+    return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
   }
   return std::nullopt;
 }
@@ -185,12 +184,12 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
 [[nodiscard]] inline FastRecordScalar ReadFastColumn(ByteView payload, std::int64_t rowid,
                                                      bool has_rowid, const FastReadColumn& col,
                                                      bool allow_format4) noexcept {
-  if (col.kind == FastReadSourceKind::kRowId) {
+  if (col.kind == FastReadSourceKind::RowId) {
     if (!has_rowid) {
       return {};
     }
     return FastRecordScalar{
-        .kind = FastRecordScalarKind::kInteger,
+        .kind = FastRecordScalarKind::Integer,
         .integer_value = rowid,
     };
   }
@@ -200,17 +199,17 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
 [[nodiscard]] inline bool StoreFastScalar(SqlValue& dst, const FastRecordScalar& scalar,
                                           std::size_t max_value_bytes) noexcept {
   switch (scalar.kind) {
-    case FastRecordScalarKind::kNull:
-    case FastRecordScalarKind::kMissing:
+    case FastRecordScalarKind::Null:
+    case FastRecordScalarKind::Missing:
       SqlValueAccess::SetNull(dst);
       return true;
-    case FastRecordScalarKind::kInteger:
+    case FastRecordScalarKind::Integer:
       SqlValueAccess::SetInteger(dst, scalar.integer_value);
       return true;
-    case FastRecordScalarKind::kReal:
+    case FastRecordScalarKind::Real:
       SqlValueAccess::SetReal(dst, scalar.real_value);
       return true;
-    case FastRecordScalarKind::kText:
+    case FastRecordScalarKind::Text:
       if (scalar.bytes_value.size() > max_value_bytes) {
         return false;
       }
@@ -219,12 +218,12 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
                  Utf8View{std::string_view{reinterpret_cast<const char*>(scalar.bytes_value.data()),
                                            scalar.bytes_value.size()}})
           .has_value();
-    case FastRecordScalarKind::kBlob:
+    case FastRecordScalarKind::Blob:
       if (scalar.bytes_value.size() > max_value_bytes) {
         return false;
       }
       return SqlValueAccess::CopyBlob(dst, scalar.bytes_value).has_value();
-    case FastRecordScalarKind::kFallback:
+    case FastRecordScalarKind::Fallback:
       return false;
   }
   return false;
@@ -233,15 +232,15 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
 [[nodiscard]] inline bool IsStorableFastScalar(const FastRecordScalar& scalar,
                                                std::size_t max_value_bytes) noexcept {
   switch (scalar.kind) {
-    case FastRecordScalarKind::kNull:
-    case FastRecordScalarKind::kMissing:
-    case FastRecordScalarKind::kInteger:
-    case FastRecordScalarKind::kReal:
+    case FastRecordScalarKind::Null:
+    case FastRecordScalarKind::Missing:
+    case FastRecordScalarKind::Integer:
+    case FastRecordScalarKind::Real:
       return true;
-    case FastRecordScalarKind::kText:
-    case FastRecordScalarKind::kBlob:
+    case FastRecordScalarKind::Text:
+    case FastRecordScalarKind::Blob:
       return scalar.bytes_value.size() <= max_value_bytes;
-    case FastRecordScalarKind::kFallback:
+    case FastRecordScalarKind::Fallback:
       return false;
   }
   return false;
@@ -252,7 +251,7 @@ struct TwoIntRangeBounds {
   std::int64_t b1 = 0;
   bool desc0 = false;
   bool desc1 = false;
-  IndexRangeEndMode mode = IndexRangeEndMode::kInclusive;
+  IndexRangeEndMode mode = IndexRangeEndMode::Inclusive;
 };
 
 [[nodiscard]] inline bool CheckTwoInt64RangeEnded(std::int64_t k0, std::int64_t k1,
@@ -263,15 +262,15 @@ struct TwoIntRangeBounds {
   } else if (k1 != bounds.b1) {
     cmp = (k1 < bounds.b1) ? (bounds.desc1 ? 1 : -1) : (bounds.desc1 ? -1 : 1);
   }
-  return bounds.mode == IndexRangeEndMode::kInclusive ? (cmp > 0) : (cmp >= 0);
+  return bounds.mode == IndexRangeEndMode::Inclusive ? (cmp > 0) : (cmp >= 0);
 }
 
 [[nodiscard]] inline bool CheckInt64RangeEnded(std::int64_t key, std::int64_t bound,
                                                bool descending, IndexRangeEndMode mode) noexcept {
   if (!descending) {
-    return mode == IndexRangeEndMode::kInclusive ? (key > bound) : (key >= bound);
+    return mode == IndexRangeEndMode::Inclusive ? (key > bound) : (key >= bound);
   }
-  return mode == IndexRangeEndMode::kInclusive ? (key < bound) : (key <= bound);
+  return mode == IndexRangeEndMode::Inclusive ? (key < bound) : (key <= bound);
 }
 
 [[nodiscard]] inline bool TryMakePagerGeometry(const Pager& pager,
@@ -449,9 +448,9 @@ struct TwoIntRangeBounds {
 }
 
 enum class PeekTableSeekStatus : std::uint8_t {
-  kFallback = 0,
-  kNotFound = 1,
-  kFound = 2,
+  Fallback = 0,
+  NotFound = 1,
+  Found = 2,
 };
 
 struct LastTableLeafCache {
@@ -471,24 +470,24 @@ struct LastTableLeafCache {
     Pager* mutable_pager_for_miss = nullptr, std::optional<ReadPagePin>* miss_pin = nullptr,
     std::optional<Error>* load_error = nullptr) noexcept {
   if (!root_page.is_table()) {
-    return PeekTableSeekStatus::kFallback;
+    return PeekTableSeekStatus::Fallback;
   }
   if (root_page.cell_count() == 0U) {
-    return root_page.is_leaf() ? PeekTableSeekStatus::kNotFound : PeekTableSeekStatus::kFallback;
+    return root_page.is_leaf() ? PeekTableSeekStatus::NotFound : PeekTableSeekStatus::Fallback;
   }
   BtreePageView cur = root_page;
   std::size_t depth = 0U;
   while (true) {
     BtreePageSearchResult search{};
     if (!cur.TrySearchRowid(target, search)) {
-      return PeekTableSeekStatus::kFallback;
+      return PeekTableSeekStatus::Fallback;
     }
     if (cur.is_leaf()) {
       if (search.comparison != 0) {
-        return PeekTableSeekStatus::kNotFound;
+        return PeekTableSeekStatus::NotFound;
       }
       if (!cur.TryDecodeLeafLocalCell(search.cell_index, local_payload_out)) {
-        return PeekTableSeekStatus::kFallback;
+        return PeekTableSeekStatus::Fallback;
       }
       if (leaf_out != nullptr) {
         leaf_out->emplace(cur);
@@ -496,15 +495,15 @@ struct LastTableLeafCache {
       if (cell_index_out != nullptr) {
         *cell_index_out = search.cell_index;
       }
-      return PeekTableSeekStatus::kFound;
+      return PeekTableSeekStatus::Found;
     }
     ++depth;
     if (depth >= kMaxPeekDepth) [[unlikely]] {
-      return PeekTableSeekStatus::kFallback;
+      return PeekTableSeekStatus::Fallback;
     }
     PageNumber child{};
     if (!cur.TryReadInteriorChild(search.insertion_index, child)) {
-      return PeekTableSeekStatus::kFallback;
+      return PeekTableSeekStatus::Fallback;
     }
     BtreePageView next_page = cur;
     const bool loaded =
@@ -513,7 +512,7 @@ struct LastTableLeafCache {
                                     *load_error)
             : TryPeekPageView(pager, child, geometry, next_page);
     if (!loaded || !next_page.is_table()) {
-      return PeekTableSeekStatus::kFallback;
+      return PeekTableSeekStatus::Fallback;
     }
     cur = next_page;
   }
@@ -531,20 +530,20 @@ struct LastTableLeafCache {
           next_rid == target) {
         cache.last_index = next_idx;
         cache.last_rowid = target;
-        return PeekTableSeekStatus::kFound;
+        return PeekTableSeekStatus::Found;
       }
     }
     BtreePageSearchResult search{};
     if (leaf.TrySearchRowid(target, search)) {
       if (search.comparison != 0) {
-        return PeekTableSeekStatus::kNotFound;
+        return PeekTableSeekStatus::NotFound;
       }
       if (leaf.TryDecodeLeafLocalCell(search.cell_index, local_payload_out)) {
         cache.last_index = search.cell_index;
         cache.last_rowid = target;
-        return PeekTableSeekStatus::kFound;
+        return PeekTableSeekStatus::Found;
       }
-      return PeekTableSeekStatus::kFallback;
+      return PeekTableSeekStatus::Fallback;
     }
   }
   // Only pay leaf-range capture when consecutive probes show rowid locality (e.g. clustered joins).
@@ -563,8 +562,7 @@ struct LastTableLeafCache {
   std::size_t found_idx = 0U;
   const PeekTableSeekStatus st = PeekTableSeekRowidFromRoot(
       pager, geometry, root_page, target, local_payload_out, &found_leaf, &found_idx);
-  if (st == PeekTableSeekStatus::kFound && found_leaf.has_value() &&
-      found_leaf->cell_count() > 0U) {
+  if (st == PeekTableSeekStatus::Found && found_leaf.has_value() && found_leaf->cell_count() > 0U) {
     ByteView dummy{};
     std::int64_t min_r = 0;
     std::int64_t max_r = 0;
@@ -583,9 +581,9 @@ struct LastTableLeafCache {
 }
 
 enum class PeekIndexStatus : std::uint8_t {
-  kFallback = 0,
-  kEof = 1,
-  kOk = 2,
+  Fallback = 0,
+  Eof = 1,
+  Ok = 2,
 };
 
 class PeekIndexScanner final {
@@ -597,10 +595,10 @@ class PeekIndexScanner final {
     geometry_ = geometry;
     depth_ = 0U;
     if (root_page.is_table()) {
-      return PeekIndexStatus::kFallback;
+      return PeekIndexStatus::Fallback;
     }
     if (root_page.cell_count() == 0U) {
-      return root_page.is_leaf() ? PeekIndexStatus::kEof : PeekIndexStatus::kFallback;
+      return root_page.is_leaf() ? PeekIndexStatus::Eof : PeekIndexStatus::Fallback;
     }
     const IndexInt64ProbeOptions probe{
         .target = target,
@@ -613,34 +611,34 @@ class PeekIndexScanner final {
       const BtreePageView& cur = PageAt(depth_);
       BtreePageSearchResult search{};
       if (!cur.TrySearchIndexInt64(probe, search)) {
-        return PeekIndexStatus::kFallback;
+        return PeekIndexStatus::Fallback;
       }
       if (cur.is_leaf()) {
         if (search.insertion_index < cur.cell_count()) {
           indices_[depth_] = search.insertion_index;
-          return PeekIndexStatus::kOk;
+          return PeekIndexStatus::Ok;
         }
         // Past end of leaf: climb to nearest ancestor with a pending separator cell.
         while (depth_ > 0U) {
           --depth_;
           if (indices_[depth_] < PageAt(depth_).cell_count()) {
-            return PeekIndexStatus::kOk;
+            return PeekIndexStatus::Ok;
           }
         }
-        return PeekIndexStatus::kEof;
+        return PeekIndexStatus::Eof;
       }
       if (depth_ + 1U >= kMaxPeekDepth) {
-        return PeekIndexStatus::kFallback;
+        return PeekIndexStatus::Fallback;
       }
       indices_[depth_] = search.insertion_index;
       PageNumber child{};
       if (!cur.TryReadInteriorChild(search.insertion_index, child)) {
-        return PeekIndexStatus::kFallback;
+        return PeekIndexStatus::Fallback;
       }
       BtreePageView child_view = cur;
       if (!TryPeekPageView(*pager_, child, geometry_, child_view) || child_view.is_table() ||
           child_view.cell_count() == 0U) {
-        return PeekIndexStatus::kFallback;
+        return PeekIndexStatus::Fallback;
       }
       ++depth_;
       pages_[depth_].emplace(child_view);
@@ -662,37 +660,37 @@ class PeekIndexScanner final {
       const std::size_t next_idx = indices_[depth_] + 1U;
       if (next_idx < cur.cell_count()) [[likely]] {
         indices_[depth_] = next_idx;
-        return PeekIndexStatus::kOk;
+        return PeekIndexStatus::Ok;
       }
       while (depth_ > 0U) {
         --depth_;
         if (indices_[depth_] < PageAt(depth_).cell_count()) {
-          return PeekIndexStatus::kOk;
+          return PeekIndexStatus::Ok;
         }
       }
-      return PeekIndexStatus::kEof;
+      return PeekIndexStatus::Eof;
     }
     // Currently positioned on an interior separator cell; descend leftmost into its right child.
     ++indices_[depth_];
     while (true) {
       if (depth_ + 1U >= kMaxPeekDepth) {
-        return PeekIndexStatus::kFallback;
+        return PeekIndexStatus::Fallback;
       }
       const BtreePageView& parent = PageAt(depth_);
       PageNumber child{};
       if (!parent.TryReadInteriorChild(indices_[depth_], child)) {
-        return PeekIndexStatus::kFallback;
+        return PeekIndexStatus::Fallback;
       }
       BtreePageView child_view = parent;
       if (!TryPeekPageView(*pager_, child, geometry_, child_view) || child_view.is_table() ||
           child_view.cell_count() == 0U) {
-        return PeekIndexStatus::kFallback;
+        return PeekIndexStatus::Fallback;
       }
       ++depth_;
       pages_[depth_].emplace(child_view);
       indices_[depth_] = 0U;
       if (child_view.is_leaf()) {
-        return PeekIndexStatus::kOk;
+        return PeekIndexStatus::Ok;
       }
     }
   }
@@ -725,10 +723,10 @@ class PeekIndexScanner final {
   if (open == nullptr || load_param == nullptr || seek == nullptr) {
     return false;
   }
-  if (program.cursor(open->cursor).storage != CursorStorageKind::kRowIdTable) {
+  if (program.cursor(open->cursor).storage != CursorStorageKind::RowIdTable) {
     return false;
   }
-  if (seek->cursor != open->cursor || seek->mode != RowIdSeekMode::kEqual ||
+  if (seek->cursor != open->cursor || seek->mode != RowIdSeekMode::Equal ||
       seek->key != load_param->output ||
       !EndsWithCloseAndHalt(insns, seek->missing_target.value())) {
     return false;
@@ -778,7 +776,7 @@ class PeekIndexScanner final {
     filled[slot] = true;
     plan.output_cols[slot] = reads[i].col;
   }
-  out.kind = FastKernelKind::kPeekTablePointLookup;
+  out.kind = FastKernelKind::PeekTablePointLookup;
   out.entry_pc = 0U;
   out.peek_table_point = plan;
   return true;
@@ -793,13 +791,13 @@ class PeekIndexScanner final {
   const auto* load_param = std::get_if<LoadParameterInstruction>(&insns[0]);
   const auto* jump_null = std::get_if<JumpIfInstruction>(&insns[1]);
   if (load_param == nullptr || jump_null == nullptr ||
-      jump_null->condition != JumpCondition::kIfNull || jump_null->input != load_param->output ||
+      jump_null->condition != JumpCondition::IfNull || jump_null->input != load_param->output ||
       !EndsWithCloseAndHalt(insns, jump_null->target.value())) {
     return false;
   }
   std::size_t pos = 2U;
   RegisterId key_reg = load_param->output;
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   if (const auto* cp = std::get_if<CopyInstruction>(&insns[pos]);
       cp != nullptr && cp->input == key_reg) {
     key_reg = cp->output;
@@ -808,7 +806,7 @@ class PeekIndexScanner final {
   if (pos < insns.size()) {
     if (const auto* aff = std::get_if<ApplyAffinityInstruction>(&insns[pos]);
         aff != nullptr && aff->input == key_reg && aff->output == key_reg) {
-      if (!IsIntPreservingAffinity(aff->affinity) && aff->affinity != TypeAffinity::kText) {
+      if (!IsIntPreservingAffinity(aff->affinity) && aff->affinity != TypeAffinity::Text) {
         return false;
       }
       affinity = aff->affinity;
@@ -823,13 +821,13 @@ class PeekIndexScanner final {
     return false;
   }
   const ReadCursorDescriptor& idx_desc = program.cursor(open_idx->cursor);
-  if (idx_desc.storage != CursorStorageKind::kIndex || idx_desc.index_columns.empty()) {
+  if (idx_desc.storage != CursorStorageKind::Index || idx_desc.index_columns.empty()) {
     return false;
   }
   ++pos;
   const auto* seek_idx = std::get_if<SeekIndexInstruction>(&insns[pos]);
   if (seek_idx == nullptr || seek_idx->cursor != open_idx->cursor ||
-      seek_idx->mode != IndexSeekMode::kGreaterOrEqual || seek_idx->key_count != 1U ||
+      seek_idx->mode != IndexSeekMode::GreaterOrEqual || seek_idx->key_count != 1U ||
       seek_idx->first_key != key_reg ||
       !EndsWithCloseAndHalt(insns, seek_idx->missing_target.value())) {
     return false;
@@ -838,7 +836,7 @@ class PeekIndexScanner final {
   const std::size_t first_check_pc = pos;
   const auto* check1 = std::get_if<CheckIndexRangeInstruction>(&insns[pos]);
   if (check1 == nullptr || check1->cursor != open_idx->cursor ||
-      check1->mode != IndexRangeEndMode::kInclusive || check1->key_count != 1U ||
+      check1->mode != IndexRangeEndMode::Inclusive || check1->key_count != 1U ||
       check1->first_key != key_reg || !EndsWithCloseAndHalt(insns, check1->end_target.value())) {
     return false;
   }
@@ -848,10 +846,10 @@ class PeekIndexScanner final {
   plan.index_cursor = open_idx->cursor;
   plan.param = load_param->parameter;
   plan.affinity = affinity;
-  plan.index_descending = idx_desc.index_columns[0].order == BytecodeSortOrder::kDescending;
+  plan.index_descending = idx_desc.index_columns[0].order == BytecodeSortOrder::Descending;
   plan.key_collation_is_binary =
       program.symbol(idx_desc.index_columns[0].collation) == BinaryCollation().name();
-  if (affinity == TypeAffinity::kText && !plan.key_collation_is_binary) {
+  if (affinity == TypeAffinity::Text && !plan.key_collation_is_binary) {
     return false;
   }
 
@@ -876,15 +874,15 @@ class PeekIndexScanner final {
     if (rf_rid1 != nullptr && open_tbl != nullptr && seek_tbl1 != nullptr && jmp_body != nullptr &&
         check2 != nullptr && rf_rid2 != nullptr && seek_tbl2 != nullptr &&
         rf_rid1->cursor == open_idx->cursor && open_tbl->cursor != open_idx->cursor &&
-        program.cursor(open_tbl->cursor).storage == CursorStorageKind::kRowIdTable &&
+        program.cursor(open_tbl->cursor).storage == CursorStorageKind::RowIdTable &&
         seek_tbl1->cursor == open_tbl->cursor && seek_tbl1->key == rf_rid1->output &&
         jmp_body->target.value() == pos + 7U && check2->cursor == open_idx->cursor &&
-        check2->mode == IndexRangeEndMode::kInclusive && check2->key_count == 1U &&
+        check2->mode == IndexRangeEndMode::Inclusive && check2->key_count == 1U &&
         check2->first_key == key_reg && EndsWithCloseAndHalt(insns, check2->end_target.value()) &&
         rf_rid2->cursor == open_idx->cursor && rf_rid2->field == rf_rid1->field &&
         seek_tbl2->cursor == open_tbl->cursor && seek_tbl2->key == rf_rid2->output) {
       const CursorFieldSource& rid_src = idx_desc.fields[rf_rid1->field.value()];
-      if (rid_src.kind != CursorFieldSourceKind::kRecordField ||
+      if (rid_src.kind != CursorFieldSourceKind::RecordField ||
           rid_src.record_field > kMaxInlineFieldIndex) {
         return false;
       }
@@ -949,7 +947,7 @@ class PeekIndexScanner final {
     plan.output_cols[slot] = reads[i].col;
     plan.output_from_index[slot] = reads[i].from_index;
   }
-  out.kind = FastKernelKind::kPeekIndexPointLookup;
+  out.kind = FastKernelKind::PeekIndexPointLookup;
   out.entry_pc = 0U;
   out.peek_index_point = plan;
   return true;
@@ -972,7 +970,7 @@ class PeekIndexScanner final {
       continue;
     }
     const ReadCursorDescriptor& idx_desc = program.cursor(next->cursor);
-    if (idx_desc.storage != CursorStorageKind::kIndex || idx_desc.index_columns.empty()) {
+    if (idx_desc.storage != CursorStorageKind::Index || idx_desc.index_columns.empty()) {
       continue;
     }
     const auto* rng = std::get_if<CheckIndexRangeInstruction>(&insns[loop_pc]);
@@ -984,12 +982,12 @@ class PeekIndexScanner final {
     if (rng->cursor != next->cursor || (rng->key_count != 1U && rng->key_count != 2U) ||
         idx_desc.index_columns.size() < rng->key_count || rf_rid->cursor != next->cursor ||
         seek_tbl->cursor == next->cursor ||
-        program.cursor(seek_tbl->cursor).storage != CursorStorageKind::kRowIdTable ||
+        program.cursor(seek_tbl->cursor).storage != CursorStorageKind::RowIdTable ||
         seek_tbl->key != rf_rid->output) {
       continue;
     }
     const CursorFieldSource& rid_src = idx_desc.fields[rf_rid->field.value()];
-    if (rid_src.kind != CursorFieldSourceKind::kRecordField ||
+    if (rid_src.kind != CursorFieldSourceKind::RecordField ||
         rid_src.record_field > kMaxInlineFieldIndex) {
       continue;
     }
@@ -1003,9 +1001,9 @@ class PeekIndexScanner final {
     plan.range_key_reg = rng->first_key;
     plan.range_key_count = static_cast<std::uint8_t>(rng->key_count);
     plan.range_exit_pc = rng->end_target.value();
-    plan.index_descending = idx_desc.index_columns[0].order == BytecodeSortOrder::kDescending;
+    plan.index_descending = idx_desc.index_columns[0].order == BytecodeSortOrder::Descending;
     if (rng->key_count == 2U) {
-      plan.index_descending2 = idx_desc.index_columns[1].order == BytecodeSortOrder::kDescending;
+      plan.index_descending2 = idx_desc.index_columns[1].order == BytecodeSortOrder::Descending;
     }
     plan.index_rowid_field = rid_src.record_field;
 
@@ -1081,7 +1079,7 @@ class PeekIndexScanner final {
     if (!ok || plan.agg_count == 0U) {
       continue;
     }
-    out.kind = FastKernelKind::kPeekIndexRangeTableAgg;
+    out.kind = FastKernelKind::PeekIndexRangeTableAgg;
     out.entry_pc = plan.loop_pc;
     out.peek_range_table_agg = plan;
     return true;
@@ -1091,14 +1089,14 @@ class PeekIndexScanner final {
 
 struct JoinRegOrigin {
   enum class Kind : std::uint8_t {
-    kNone = 0,
-    kCol = 1,
-    kBinary = 2,
+    None = 0,
+    Col = 1,
+    Binary = 2,
   };
-  Kind kind = Kind::kNone;
+  Kind kind = Kind::None;
   bool lhs_is_outer = false;
   bool rhs_is_outer = false;
-  BinaryOperation binary_op = BinaryOperation::kAdd;
+  BinaryOperation binary_op = BinaryOperation::Add;
   FastReadColumn lhs_col{};
   FastReadColumn rhs_col{};
 };
@@ -1120,7 +1118,7 @@ struct JoinRegOrigin {
       continue;
     }
     const CursorId outer_cursor = outer_next->cursor;
-    if (program.cursor(outer_cursor).storage != CursorStorageKind::kRowIdTable) {
+    if (program.cursor(outer_cursor).storage != CursorStorageKind::RowIdTable) {
       continue;
     }
 
@@ -1134,13 +1132,13 @@ struct JoinRegOrigin {
     }
     ++pos;
     const auto* jump_null = std::get_if<JumpIfInstruction>(&insns[pos]);
-    if (jump_null == nullptr || jump_null->condition != JumpCondition::kIfNull ||
+    if (jump_null == nullptr || jump_null->condition != JumpCondition::IfNull ||
         jump_null->input != outer_key_reg || jump_null->target.value() != outer_next_idx) {
       continue;
     }
     ++pos;
     RegisterId key_reg = outer_key_reg;
-    TypeAffinity key_affinity = TypeAffinity::kNone;
+    TypeAffinity key_affinity = TypeAffinity::None;
     if (pos < outer_next_idx) {
       if (const auto* cp = std::get_if<CopyInstruction>(&insns[pos]);
           cp != nullptr && cp->input == key_reg) {
@@ -1163,20 +1161,20 @@ struct JoinRegOrigin {
     }
     const auto* seek_idx = std::get_if<SeekIndexInstruction>(&insns[pos]);
     if (seek_idx == nullptr || seek_idx->cursor == outer_cursor ||
-        seek_idx->mode != IndexSeekMode::kGreaterOrEqual || seek_idx->key_count != 1U ||
+        seek_idx->mode != IndexSeekMode::GreaterOrEqual || seek_idx->key_count != 1U ||
         seek_idx->first_key != key_reg || seek_idx->missing_target.value() != outer_next_idx) {
       continue;
     }
     const CursorId index_cursor = seek_idx->cursor;
     const ReadCursorDescriptor& idx_desc = program.cursor(index_cursor);
-    if (idx_desc.storage != CursorStorageKind::kIndex || idx_desc.index_columns.empty()) {
+    if (idx_desc.storage != CursorStorageKind::Index || idx_desc.index_columns.empty()) {
       continue;
     }
     ++pos;
     const std::size_t inner_loop_pc = pos;
     const auto* check_rng = std::get_if<CheckIndexRangeInstruction>(&insns[pos]);
     if (check_rng == nullptr || check_rng->cursor != index_cursor ||
-        check_rng->mode != IndexRangeEndMode::kInclusive || check_rng->key_count != 1U ||
+        check_rng->mode != IndexRangeEndMode::Inclusive || check_rng->key_count != 1U ||
         check_rng->first_key != key_reg) {
       continue;
     }
@@ -1195,12 +1193,12 @@ struct JoinRegOrigin {
     const auto* seek_tbl = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 1U]);
     if (rf_rid == nullptr || seek_tbl == nullptr || rf_rid->cursor != index_cursor ||
         seek_tbl->cursor == outer_cursor || seek_tbl->cursor == index_cursor ||
-        program.cursor(seek_tbl->cursor).storage != CursorStorageKind::kRowIdTable ||
+        program.cursor(seek_tbl->cursor).storage != CursorStorageKind::RowIdTable ||
         seek_tbl->key != rf_rid->output) {
       continue;
     }
     const CursorFieldSource& rid_src = idx_desc.fields[rf_rid->field.value()];
-    if (rid_src.kind != CursorFieldSourceKind::kRecordField ||
+    if (rid_src.kind != CursorFieldSourceKind::RecordField ||
         rid_src.record_field > kMaxInlineFieldIndex) {
       continue;
     }
@@ -1247,7 +1245,7 @@ struct JoinRegOrigin {
     plan.outer_next_pc = static_cast<std::uint32_t>(outer_next_idx);
     plan.outer_key_col = *outer_key_col;
     plan.key_affinity = key_affinity;
-    plan.index_descending = idx_desc.index_columns[0].order == BytecodeSortOrder::kDescending;
+    plan.index_descending = idx_desc.index_columns[0].order == BytecodeSortOrder::Descending;
     plan.index_rowid_field = rid_src.record_field;
 
     std::array<JoinRegOrigin, kMaxTrackedJoinRegs> origins{};
@@ -1261,7 +1259,7 @@ struct JoinRegOrigin {
           break;
         }
         origins[out_reg.value()] = JoinRegOrigin{
-            .kind = JoinRegOrigin::Kind::kCol,
+            .kind = JoinRegOrigin::Kind::Col,
             .lhs_is_outer = true,
             .lhs_col = *src,
         };
@@ -1274,7 +1272,7 @@ struct JoinRegOrigin {
           break;
         }
         origins[out_reg.value()] = JoinRegOrigin{
-            .kind = JoinRegOrigin::Kind::kCol,
+            .kind = JoinRegOrigin::Kind::Col,
             .lhs_is_outer = false,
             .lhs_col = *src,
         };
@@ -1289,12 +1287,12 @@ struct JoinRegOrigin {
         }
         const JoinRegOrigin& lo = origins[bin->left.value()];
         const JoinRegOrigin& ro = origins[bin->right.value()];
-        if (lo.kind != JoinRegOrigin::Kind::kCol || ro.kind != JoinRegOrigin::Kind::kCol) {
+        if (lo.kind != JoinRegOrigin::Kind::Col || ro.kind != JoinRegOrigin::Kind::Col) {
           body_ok = false;
           break;
         }
         origins[bin->output.value()] = JoinRegOrigin{
-            .kind = JoinRegOrigin::Kind::kBinary,
+            .kind = JoinRegOrigin::Kind::Binary,
             .lhs_is_outer = lo.lhs_is_outer,
             .rhs_is_outer = ro.lhs_is_outer,
             .binary_op = bin->operation,
@@ -1325,11 +1323,11 @@ struct JoinRegOrigin {
             break;
           }
           const JoinRegOrigin& src = origins[sa->first_argument.value()];
-          if (src.kind == JoinRegOrigin::Kind::kCol) {
+          if (src.kind == JoinRegOrigin::Kind::Col) {
             term.is_binary = false;
             term.lhs_is_outer = src.lhs_is_outer;
             term.lhs_col = src.lhs_col;
-          } else if (src.kind == JoinRegOrigin::Kind::kBinary) {
+          } else if (src.kind == JoinRegOrigin::Kind::Binary) {
             term.is_binary = true;
             term.binary_op = src.binary_op;
             term.lhs_is_outer = src.lhs_is_outer;
@@ -1354,7 +1352,7 @@ struct JoinRegOrigin {
     if (!body_ok || plan.agg_count == 0U) {
       continue;
     }
-    out.kind = FastKernelKind::kPeekIndexNestedLoopJoinAgg;
+    out.kind = FastKernelKind::PeekIndexNestedLoopJoinAgg;
     out.entry_pc = plan.loop_pc;
     out.peek_join_agg = plan;
     return true;
@@ -1366,8 +1364,8 @@ struct JoinRegOrigin {
                                            FastRecordScalarKind val_kind, std::int64_t val,
                                            FastAggregateAccum& acc) noexcept {
   switch (kind) {
-    case BuiltinAggregateKind::kCount:
-      if (!has_argument || val_kind != FastRecordScalarKind::kNull) {
+    case BuiltinAggregateKind::Count:
+      if (!has_argument || val_kind != FastRecordScalarKind::Null) {
         if (acc.count == std::numeric_limits<std::int64_t>::max()) {
           return false;
         }
@@ -1375,14 +1373,14 @@ struct JoinRegOrigin {
       }
       acc.active = true;
       return true;
-    case BuiltinAggregateKind::kSum:
-    case BuiltinAggregateKind::kTotal:
-    case BuiltinAggregateKind::kAverage:
+    case BuiltinAggregateKind::Sum:
+    case BuiltinAggregateKind::Total:
+    case BuiltinAggregateKind::Average:
       acc.active = true;
-      if (val_kind == FastRecordScalarKind::kNull) {
+      if (val_kind == FastRecordScalarKind::Null) {
         return true;
       }
-      if (val_kind != FastRecordScalarKind::kInteger ||
+      if (val_kind != FastRecordScalarKind::Integer ||
           acc.count == std::numeric_limits<std::int64_t>::max()) {
         return false;
       }
@@ -1392,12 +1390,12 @@ struct JoinRegOrigin {
         return true;
       }
       return false;
-    case BuiltinAggregateKind::kMinimum:
+    case BuiltinAggregateKind::Minimum:
       acc.active = true;
-      if (val_kind == FastRecordScalarKind::kNull) {
+      if (val_kind == FastRecordScalarKind::Null) {
         return true;
       }
-      if (val_kind != FastRecordScalarKind::kInteger) {
+      if (val_kind != FastRecordScalarKind::Integer) {
         return false;
       }
       if (!acc.has_value || val < acc.value) {
@@ -1405,12 +1403,12 @@ struct JoinRegOrigin {
         acc.has_value = true;
       }
       return true;
-    case BuiltinAggregateKind::kMaximum:
+    case BuiltinAggregateKind::Maximum:
       acc.active = true;
-      if (val_kind == FastRecordScalarKind::kNull) {
+      if (val_kind == FastRecordScalarKind::Null) {
         return true;
       }
-      if (val_kind != FastRecordScalarKind::kInteger) {
+      if (val_kind != FastRecordScalarKind::Integer) {
         return false;
       }
       if (!acc.has_value || val > acc.value) {
@@ -1418,16 +1416,16 @@ struct JoinRegOrigin {
         acc.has_value = true;
       }
       return true;
-    case BuiltinAggregateKind::kOther:
+    case BuiltinAggregateKind::Other:
       return false;
   }
   return false;
 }
 
 enum class IndexPointMatchStatus : std::uint8_t {
-  kFallback = 0,
-  kNotFound = 1,
-  kFoundUnique = 2,
+  Fallback = 0,
+  NotFound = 1,
+  FoundUnique = 2,
 };
 
 [[nodiscard]] IndexPointMatchStatus TrySeekIndexPointBoundary(
@@ -1436,37 +1434,37 @@ enum class IndexPointMatchStatus : std::uint8_t {
   PeekIndexScanner scanner{};
   const PeekIndexStatus seek_st =
       scanner.SeekGeFromRoot(pager, geom, idx_root, target, descending, allow_format4);
-  if (seek_st == PeekIndexStatus::kFallback) {
-    return IndexPointMatchStatus::kFallback;
+  if (seek_st == PeekIndexStatus::Fallback) {
+    return IndexPointMatchStatus::Fallback;
   }
-  if (seek_st == PeekIndexStatus::kEof) {
-    return IndexPointMatchStatus::kNotFound;
+  if (seek_st == PeekIndexStatus::Eof) {
+    return IndexPointMatchStatus::NotFound;
   }
   if (!scanner.TryDecodeCurrentPayload(idx_payload_out)) {
-    return IndexPointMatchStatus::kFallback;
+    return IndexPointMatchStatus::Fallback;
   }
   const FastRecordScalar key0 = TryReadInlineRecordField(idx_payload_out, 0U, allow_format4);
-  if (key0.kind != FastRecordScalarKind::kInteger) {
-    return IndexPointMatchStatus::kFallback;
+  if (key0.kind != FastRecordScalarKind::Integer) {
+    return IndexPointMatchStatus::Fallback;
   }
   if (key0.integer_value != target) {
-    return IndexPointMatchStatus::kNotFound;
+    return IndexPointMatchStatus::NotFound;
   }
   const PeekIndexStatus next_st = scanner.Next();
-  if (next_st == PeekIndexStatus::kFallback) {
-    return IndexPointMatchStatus::kFallback;
+  if (next_st == PeekIndexStatus::Fallback) {
+    return IndexPointMatchStatus::Fallback;
   }
-  if (next_st == PeekIndexStatus::kOk) {
+  if (next_st == PeekIndexStatus::Ok) {
     ByteView next_payload{};
     if (!scanner.TryDecodeCurrentPayload(next_payload)) {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     const FastRecordScalar next_key = TryReadInlineRecordField(next_payload, 0U, allow_format4);
-    if (next_key.kind != FastRecordScalarKind::kInteger || next_key.integer_value == target) {
-      return IndexPointMatchStatus::kFallback;
+    if (next_key.kind != FastRecordScalarKind::Integer || next_key.integer_value == target) {
+      return IndexPointMatchStatus::Fallback;
     }
   }
-  return IndexPointMatchStatus::kFoundUnique;
+  return IndexPointMatchStatus::FoundUnique;
 }
 
 [[nodiscard]] IndexPointMatchStatus TrySeekIndexPointDirect(
@@ -1486,51 +1484,51 @@ enum class IndexPointMatchStatus : std::uint8_t {
   while (true) {
     BtreePageSearchResult search{};
     if (!TrySearchIndexWithPivotHint(cur_frame, cur, probe, search)) {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     if (cur.is_leaf()) {
       const std::size_t leaf_idx = search.insertion_index;
       if (leaf_idx >= cur.cell_count()) [[unlikely]] {
         if (miss_pin != nullptr && miss_pin->has_value()) {
-          return IndexPointMatchStatus::kFallback;
+          return IndexPointMatchStatus::Fallback;
         }
         return TrySeekIndexPointBoundary(pager, geom, idx_root, target, descending, allow_format4,
                                          idx_payload_out);
       }
       if (!cur.TryDecodeLeafLocalCell(leaf_idx, idx_payload_out)) {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
       const FastRecordScalar key0 = TryReadInlineRecordField(idx_payload_out, 0U, allow_format4);
-      if (key0.kind != FastRecordScalarKind::kInteger) {
-        return IndexPointMatchStatus::kFallback;
+      if (key0.kind != FastRecordScalarKind::Integer) {
+        return IndexPointMatchStatus::Fallback;
       }
       if (key0.integer_value != target) {
-        return IndexPointMatchStatus::kNotFound;
+        return IndexPointMatchStatus::NotFound;
       }
       if (leaf_idx + 1U < cur.cell_count()) [[likely]] {
         ByteView next_payload{};
         if (!cur.TryDecodeLeafLocalCell(leaf_idx + 1U, next_payload)) {
-          return IndexPointMatchStatus::kFallback;
+          return IndexPointMatchStatus::Fallback;
         }
         const FastRecordScalar next_key = TryReadInlineRecordField(next_payload, 0U, allow_format4);
-        if (next_key.kind != FastRecordScalarKind::kInteger || next_key.integer_value == target) {
-          return IndexPointMatchStatus::kFallback;
+        if (next_key.kind != FastRecordScalarKind::Integer || next_key.integer_value == target) {
+          return IndexPointMatchStatus::Fallback;
         }
-        return IndexPointMatchStatus::kFoundUnique;
+        return IndexPointMatchStatus::FoundUnique;
       }
       if (miss_pin != nullptr && miss_pin->has_value()) {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
       return TrySeekIndexPointBoundary(pager, geom, idx_root, target, descending, allow_format4,
                                        idx_payload_out);
     }
     ++depth;
     if (depth >= kMaxPeekDepth) [[unlikely]] {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     PageNumber child{};
     if (!cur.TryReadInteriorChild(search.insertion_index, child)) {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     BtreePageView child_view = cur;
     const PageFrame* child_frame = nullptr;
@@ -1539,7 +1537,7 @@ enum class IndexPointMatchStatus : std::uint8_t {
                                                     *load_error, &child_frame)
                             : TryPeekPageView(pager, child, geom, child_view, &child_frame);
     if (!loaded || child_view.is_table() || child_view.cell_count() == 0U) {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     cur = child_view;
     cur_frame = child_frame;
@@ -1708,15 +1706,15 @@ enum class IndexPointMatchStatus : std::uint8_t {
   while (true) {
     BtreePageSearchResult search{};
     if (!TrySearchIndexTextWithPivotHint(cur_frame, cur, probe, search)) {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     if (cur.is_leaf()) {
       const std::size_t leaf_idx = search.insertion_index;
       if (leaf_idx >= cur.cell_count()) [[unlikely]] {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
       if (!cur.TryDecodeLeafLocalCell(leaf_idx, idx_payload_out)) {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
       const auto extract_key0 = [&](ByteView payload, std::string_view& sv_out,
                                     bool& is_text) noexcept -> bool {
@@ -1736,10 +1734,10 @@ enum class IndexPointMatchStatus : std::uint8_t {
           }
         }
         const FastRecordScalar k0 = TryReadInlineRecordField(payload, 0U, allow_format4);
-        if (k0.kind == FastRecordScalarKind::kFallback) {
+        if (k0.kind == FastRecordScalarKind::Fallback) {
           return false;
         }
-        if (k0.kind != FastRecordScalarKind::kText) {
+        if (k0.kind != FastRecordScalarKind::Text) {
           is_text = false;
           return true;
         }
@@ -1751,35 +1749,35 @@ enum class IndexPointMatchStatus : std::uint8_t {
       std::string_view key0_sv{};
       bool key0_is_text = false;
       if (!extract_key0(idx_payload_out, key0_sv, key0_is_text)) {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
       if (!key0_is_text || !FastTextEqual(key0_sv, target)) {
-        return IndexPointMatchStatus::kNotFound;
+        return IndexPointMatchStatus::NotFound;
       }
       if (leaf_idx + 1U >= cur.cell_count()) [[unlikely]] {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
       ByteView next_payload{};
       if (!cur.TryDecodeLeafLocalCell(leaf_idx + 1U, next_payload)) {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
       std::string_view next_sv{};
       bool next_is_text = false;
       if (!extract_key0(next_payload, next_sv, next_is_text)) {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
       if (next_is_text && FastTextEqual(next_sv, target)) {
-        return IndexPointMatchStatus::kFallback;
+        return IndexPointMatchStatus::Fallback;
       }
-      return IndexPointMatchStatus::kFoundUnique;
+      return IndexPointMatchStatus::FoundUnique;
     }
     ++depth;
     if (depth >= kMaxPeekDepth) [[unlikely]] {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     PageNumber child{};
     if (!cur.TryReadInteriorChild(search.insertion_index, child)) {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     BtreePageView child_view = cur;
     const PageFrame* child_frame = nullptr;
@@ -1788,7 +1786,7 @@ enum class IndexPointMatchStatus : std::uint8_t {
                                                     *load_error, &child_frame)
                             : TryPeekPageView(pager, child, geom, child_view, &child_frame);
     if (!loaded || child_view.is_table() || child_view.cell_count() == 0U) {
-      return IndexPointMatchStatus::kFallback;
+      return IndexPointMatchStatus::Fallback;
     }
     cur = child_view;
     cur_frame = child_frame;
@@ -1833,25 +1831,25 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
     cached_geom_usable_size_ = us;
   }
   const BtreePageGeometry geom = cached_geom_;
-  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::kFour;
+  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
 
-  if (fast_kernels_.kind == FastKernelKind::kPeekTablePointLookup) {
+  if (fast_kernels_.kind == FastKernelKind::PeekTablePointLookup) {
     const PeekTablePointLookupPlan& plan = fast_kernels_.peek_table_point;
     const SqlValue& param = parameters_[plan.param.value()];
-    if (param.type() == SqlValueType::kNull) {
+    if (param.type() == SqlValueType::Null) {
       executed_instruction_count_ += 4U;
       execution_data_version_.reset();
       execution_dirty_ = false;
-      state_ = VmState::kDone;
-      step_out = VmStep::kDone;
+      state_ = VmState::Done;
+      step_out = VmStep::Done;
       return true;
     }
-    if (param.type() != SqlValueType::kInteger) {
+    if (param.type() != SqlValueType::Integer) {
       return false;
     }
     const PageNumber root_pg{program_->cursor(plan.cursor).root_page.value()};
     BtreePageView root_view = BtreePageView::FromCachedHeader(
-        {}, root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafTable), 0U);
+        {}, root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafTable), 0U);
     std::optional<ReadPagePin> miss_pin;
     std::optional<Error> load_error;
     if (!TryPeekOrLoadPageView(*pager_, root_pg, geom, root_view, miss_pin, load_error)) {
@@ -1864,18 +1862,18 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
     ByteView payload{};
     const PeekTableSeekStatus seek_status = PeekTableSeekRowidFromRoot(
         *pager_, geom, root_view, rowid, payload, nullptr, nullptr, pager_, &miss_pin, &load_error);
-    if (seek_status == PeekTableSeekStatus::kFallback) {
+    if (seek_status == PeekTableSeekStatus::Fallback) {
       if (load_error.has_value()) {
         return FailFast(std::move(*load_error));
       }
       return false;
     }
-    if (seek_status == PeekTableSeekStatus::kNotFound) {
+    if (seek_status == PeekTableSeekStatus::NotFound) {
       executed_instruction_count_ += 4U;
       execution_data_version_.reset();
       execution_dirty_ = false;
-      state_ = VmState::kDone;
-      step_out = VmStep::kDone;
+      state_ = VmState::Done;
+      step_out = VmStep::Done;
       return true;
     }
     std::array<FastRecordScalar, kMaxFastReadCols> decoded{};
@@ -1894,37 +1892,37 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
     executed_instruction_count_ += 5U + plan.output_count;
     row_first_ = first;
     row_count_ = plan.output_count;
-    fast_stream_.kind = FastStreamKind::kSingleRowDone;
+    fast_stream_.kind = FastStreamKind::SingleRowDone;
     fast_stream_.single_row_first = first;
     fast_stream_.single_row_count = plan.output_count;
     execution_dirty_ = false;
-    state_ = VmState::kRow;
-    step_out = VmStep::kRow;
+    state_ = VmState::Row;
+    step_out = VmStep::Row;
     return true;
   }
 
-  if (fast_kernels_.kind == FastKernelKind::kPeekIndexPointLookup) {
+  if (fast_kernels_.kind == FastKernelKind::PeekIndexPointLookup) {
     const PeekIndexPointLookupPlan& plan = fast_kernels_.peek_index_point;
     const SqlValue& param = parameters_[plan.param.value()];
-    if (param.type() == SqlValueType::kNull) {
+    if (param.type() == SqlValueType::Null) {
       executed_instruction_count_ += 3U;
       execution_data_version_.reset();
       execution_dirty_ = false;
-      state_ = VmState::kDone;
-      step_out = VmStep::kDone;
+      state_ = VmState::Done;
+      step_out = VmStep::Done;
       return true;
     }
     const bool is_int_lookup =
-        param.type() == SqlValueType::kInteger && IsIntPreservingAffinity(plan.affinity);
+        param.type() == SqlValueType::Integer && IsIntPreservingAffinity(plan.affinity);
     const bool is_text_lookup =
-        param.type() == SqlValueType::kText && plan.key_collation_is_binary &&
-        (plan.affinity == TypeAffinity::kText || plan.affinity == TypeAffinity::kNone);
+        param.type() == SqlValueType::Text && plan.key_collation_is_binary &&
+        (plan.affinity == TypeAffinity::Text || plan.affinity == TypeAffinity::None);
     if (!is_int_lookup && !is_text_lookup) {
       return false;
     }
     const PageNumber idx_root_pg{program_->cursor(plan.index_cursor).root_page.value()};
     BtreePageView idx_root = BtreePageView::FromCachedHeader(
-        {}, idx_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafIndex), 0U);
+        {}, idx_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafIndex), 0U);
     const PageFrame* idx_root_frame = nullptr;
     std::optional<ReadPagePin> idx_miss_pin;
     std::optional<Error> load_error;
@@ -1943,8 +1941,8 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
       executed_instruction_count_ += 7U;
       execution_data_version_.reset();
       execution_dirty_ = false;
-      state_ = VmState::kDone;
-      step_out = VmStep::kDone;
+      state_ = VmState::Done;
+      step_out = VmStep::Done;
       return true;
     }
     ByteView idx_payload{};
@@ -1956,18 +1954,18 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
             : TrySeekIndexTextPointDirect(
                   *pager_, geom, idx_root, idx_root_frame, SqlValueAccess::Text(param).bytes(),
                   plan.index_descending, allow_format4, idx_payload, &idx_miss_pin, &load_error);
-    if (match_st == IndexPointMatchStatus::kFallback) {
+    if (match_st == IndexPointMatchStatus::Fallback) {
       if (load_error.has_value()) {
         return FailFast(std::move(*load_error));
       }
       return false;
     }
-    if (match_st == IndexPointMatchStatus::kNotFound) {
+    if (match_st == IndexPointMatchStatus::NotFound) {
       executed_instruction_count_ += 8U;
       execution_data_version_.reset();
       execution_dirty_ = false;
-      state_ = VmState::kDone;
-      step_out = VmStep::kDone;
+      state_ = VmState::Done;
+      step_out = VmStep::Done;
       return true;
     }
 
@@ -1986,14 +1984,14 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
     if (plan.has_table_cursor) {
       const FastRecordScalar rid =
           TryReadInlineRecordField(idx_payload, plan.index_rowid_field, allow_format4);
-      if (rid.kind != FastRecordScalarKind::kInteger) {
+      if (rid.kind != FastRecordScalarKind::Integer) {
         return false;
       }
       rowid = rid.integer_value;
       idx_miss_pin.reset();
       const PageNumber tbl_root_pg{program_->cursor(plan.table_cursor).root_page.value()};
       BtreePageView tbl_root = BtreePageView::FromCachedHeader(
-          {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafTable), 0U);
+          {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafTable), 0U);
       if (!TryPeekOrLoadPageView(*pager_, tbl_root_pg, geom, tbl_root, tbl_miss_pin, load_error)) {
         if (load_error.has_value()) {
           return FailFast(std::move(*load_error));
@@ -2003,7 +2001,7 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
       ByteView tbl_payload{};
       if (PeekTableSeekRowidFromRoot(*pager_, geom, tbl_root, rowid, tbl_payload, nullptr, nullptr,
                                      pager_, &tbl_miss_pin,
-                                     &load_error) != PeekTableSeekStatus::kFound) {
+                                     &load_error) != PeekTableSeekStatus::Found) {
         if (load_error.has_value()) {
           return FailFast(std::move(*load_error));
         }
@@ -2027,12 +2025,12 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
     executed_instruction_count_ += 10U + plan.output_count;
     row_first_ = first;
     row_count_ = plan.output_count;
-    fast_stream_.kind = FastStreamKind::kSingleRowDone;
+    fast_stream_.kind = FastStreamKind::SingleRowDone;
     fast_stream_.single_row_first = first;
     fast_stream_.single_row_count = plan.output_count;
     execution_dirty_ = false;
-    state_ = VmState::kRow;
-    step_out = VmStep::kRow;
+    state_ = VmState::Row;
+    step_out = VmStep::Row;
     return true;
   }
 
@@ -2041,46 +2039,46 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
 
 Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
     std::uint64_t& step_instruction_count) {
-  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::kFour;
+  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
 
   switch (fast_kernels_.kind) {
-    case FastKernelKind::kPeekIndexRangeTableAgg: {
+    case FastKernelKind::PeekIndexRangeTableAgg: {
       const PeekIndexRangeTableAggPlan& plan = fast_kernels_.peek_range_table_agg;
       if (pager_ == nullptr) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                  .disable_fast_entry = true};
       }
       RuntimeCursor& idx_rt = cursors_[plan.index_cursor.value()];
       if (idx_rt.row_state != RuntimeCursor::RowState::Ordinary) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
       auto* idx_cursor = std::get_if<IndexBtreeCursor>(&idx_rt.storage);
       if (idx_cursor == nullptr || !idx_cursor->valid()) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
       const SqlValue& bound_val = registers_[plan.range_key_reg.value()];
-      if (bound_val.type() != SqlValueType::kInteger) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+      if (bound_val.type() != SqlValueType::Integer) {
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
       const std::int64_t range_bound = SqlValueAccess::Integer(bound_val);
       std::int64_t range_bound2 = 0;
       if (plan.range_key_count == 2U) {
         const SqlValue& bound_val2 = registers_[plan.range_key_reg.value() + 1U];
-        if (bound_val2.type() != SqlValueType::kInteger) {
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        if (bound_val2.type() != SqlValueType::Integer) {
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
         }
         range_bound2 = SqlValueAccess::Integer(bound_val2);
       }
 
       BtreePageGeometry geom = BtreePageGeometry::Default4096();
       if (!TryMakePagerGeometry(*pager_, geom)) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
       const PageNumber tbl_root_pg{program_->cursor(plan.table_cursor).root_page.value()};
       BtreePageView tbl_root = BtreePageView::FromCachedHeader(
-          {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafTable), 0U);
+          {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafTable), 0U);
       if (!TryPeekPageView(*pager_, tbl_root_pg, geom, tbl_root)) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
 
       std::array<FastAggregateAccum, kMaxFastAggregates> acc{};
@@ -2088,7 +2086,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         RuntimeAggregate& agg_rt = aggregates_[plan.aggs[a].aggregate_index];
         if (!agg_rt.state.has_value() ||
             !agg_rt.function->TryReadFastAccum(*agg_rt.state, acc[a])) {
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
         }
       }
       const auto commit_aggs = [&]() noexcept {
@@ -2105,7 +2103,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
 
       const auto process_index_payload = [&](ByteView idx_payload, bool& range_ended) noexcept {
         const FastRecordScalar key0 = TryReadInlineRecordField(idx_payload, 0U, allow_format4);
-        if (key0.kind != FastRecordScalarKind::kInteger) {
+        if (key0.kind != FastRecordScalarKind::Integer) {
           return false;
         }
         if (plan.range_key_count == 1U) {
@@ -2116,7 +2114,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
           }
         } else {
           const FastRecordScalar key1 = TryReadInlineRecordField(idx_payload, 1U, allow_format4);
-          if (key1.kind != FastRecordScalarKind::kInteger) {
+          if (key1.kind != FastRecordScalarKind::Integer) {
             return false;
           }
           if (CheckTwoInt64RangeEnded(key0.integer_value, key1.integer_value,
@@ -2133,19 +2131,19 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         }
         const FastRecordScalar rid =
             TryReadInlineRecordField(idx_payload, plan.index_rowid_field, allow_format4);
-        if (rid.kind != FastRecordScalarKind::kInteger) {
+        if (rid.kind != FastRecordScalarKind::Integer) {
           return false;
         }
         ByteView tbl_payload{};
         if (PeekTableSeekRowidCached(*pager_, geom, tbl_root, rid.integer_value, leaf_cache,
-                                     tbl_payload) != PeekTableSeekStatus::kFound) {
+                                     tbl_payload) != PeekTableSeekStatus::Found) {
           return false;
         }
         for (std::uint8_t c = 0U; c < plan.read_col_count; ++c) {
           decoded[c] = ReadFastColumn(tbl_payload, rid.integer_value, true, plan.read_cols[c],
                                       allow_format4);
-          if (decoded[c].kind != FastRecordScalarKind::kInteger &&
-              decoded[c].kind != FastRecordScalarKind::kNull) {
+          if (decoded[c].kind != FastRecordScalarKind::Integer &&
+              decoded[c].kind != FastRecordScalarKind::Null) {
             return false;
           }
         }
@@ -2165,7 +2163,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
           idx_rt.ClearRecordCache();
           commit_aggs();
-          return std::unexpected(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+          return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
         }
         BtreeLeafBatch batch{};
         if (!idx_cursor->TryBorrowLeafBatch(batch)) {
@@ -2175,12 +2173,12 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
             if (!process_index_payload(interior_payload, range_ended)) {
               idx_rt.ClearRecordCache();
               commit_aggs();
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
             }
             if (range_ended) {
               idx_rt.ClearRecordCache();
               commit_aggs();
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kJumpToPc,
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::JumpToPc,
                                        .next_pc = plan.range_exit_pc};
             }
             step_instruction_count += insns_per_row;
@@ -2193,14 +2191,14 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
             if (!*next_res) {
               idx_rt.ClearRecordCache();
               commit_aggs();
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kJumpToPc,
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::JumpToPc,
                                        .next_pc = plan.next_pc + 1U};
             }
             continue;
           }
           idx_rt.ClearRecordCache();
           commit_aggs();
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
         }
 
         std::uint64_t rows_done = 0U;
@@ -2213,14 +2211,14 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
             idx_rt.ClearRecordCache();
             step_instruction_count += rows_done * insns_per_row;
             commit_aggs();
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
           }
           if (range_ended) {
             idx_cursor->CommitLeafIndex(idx);
             idx_rt.ClearRecordCache();
             step_instruction_count += rows_done * insns_per_row;
             commit_aggs();
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kJumpToPc,
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::JumpToPc,
                                      .next_pc = plan.range_exit_pc};
           }
           ++rows_done;
@@ -2236,41 +2234,41 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         if (!*next_res) {
           idx_rt.ClearRecordCache();
           commit_aggs();
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kJumpToPc,
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::JumpToPc,
                                    .next_pc = plan.next_pc + 1U};
         }
       }
     }
 
-    case FastKernelKind::kPeekIndexNestedLoopJoinAgg: {
+    case FastKernelKind::PeekIndexNestedLoopJoinAgg: {
       const PeekIndexNestedLoopJoinAggPlan& plan = fast_kernels_.peek_join_agg;
       if (pager_ == nullptr) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                  .disable_fast_entry = true};
       }
       RuntimeCursor& outer_rt = cursors_[plan.outer_cursor.value()];
       if (outer_rt.row_state != RuntimeCursor::RowState::Ordinary) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
       auto* outer_cursor = std::get_if<TableBtreeCursor>(&outer_rt.storage);
       if (outer_cursor == nullptr || !outer_cursor->valid()) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
 
       BtreePageGeometry geom = BtreePageGeometry::Default4096();
       if (!TryMakePagerGeometry(*pager_, geom)) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
       const PageNumber idx_root_pg{program_->cursor(plan.index_cursor).root_page.value()};
       const PageNumber tbl_root_pg{program_->cursor(plan.table_cursor).root_page.value()};
       BtreePageView idx_root = BtreePageView::FromCachedHeader(
-          {}, idx_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafIndex), 0U);
+          {}, idx_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafIndex), 0U);
       BtreePageView tbl_root = BtreePageView::FromCachedHeader(
-          {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafTable), 0U);
+          {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafTable), 0U);
       const PageFrame* idx_root_frame = nullptr;
       if (!TryPeekPageView(*pager_, idx_root_pg, geom, idx_root, &idx_root_frame) ||
           !TryPeekPageView(*pager_, tbl_root_pg, geom, tbl_root)) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
 
       std::array<FastAggregateAccum, kMaxFastAggregates> acc{};
@@ -2278,7 +2276,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         RuntimeAggregate& agg_rt = aggregates_[plan.aggs[a].aggregate_index];
         if (!agg_rt.state.has_value() ||
             !agg_rt.function->TryReadFastAccum(*agg_rt.state, acc[a])) {
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
         }
       }
       const auto commit_aggs = [&]() noexcept {
@@ -2296,18 +2294,18 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
               std::array<FastAggregateAccum, kMaxFastAggregates>& row_acc) noexcept -> bool {
         const FastRecordScalar rid =
             TryReadInlineRecordField(idx_payload, plan.index_rowid_field, allow_format4);
-        if (rid.kind != FastRecordScalarKind::kInteger) {
+        if (rid.kind != FastRecordScalarKind::Integer) {
           return false;
         }
         ByteView inner_payload{};
         if (PeekTableSeekRowidCached(*pager_, geom, tbl_root, rid.integer_value, leaf_cache,
-                                     inner_payload) != PeekTableSeekStatus::kFound) {
+                                     inner_payload) != PeekTableSeekStatus::Found) {
           return false;
         }
         for (std::uint8_t a = 0U; a < plan.agg_count; ++a) {
           const JoinAggTerm& term = plan.aggs[a];
           if (!term.has_argument) {
-            if (!StepFastAggValue(term.kind, false, FastRecordScalarKind::kNull, 0, row_acc[a])) {
+            if (!StepFastAggValue(term.kind, false, FastRecordScalarKind::Null, 0, row_acc[a])) {
               return false;
             }
             continue;
@@ -2328,14 +2326,14 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
                   ? ReadFastColumn(outer_payload, outer_rowid, true, term.rhs_col, allow_format4)
                   : ReadFastColumn(inner_payload, rid.integer_value, true, term.rhs_col,
                                    allow_format4);
-          if (lhs.kind == FastRecordScalarKind::kNull || rhs.kind == FastRecordScalarKind::kNull) {
-            if (!StepFastAggValue(term.kind, true, FastRecordScalarKind::kNull, 0, row_acc[a])) {
+          if (lhs.kind == FastRecordScalarKind::Null || rhs.kind == FastRecordScalarKind::Null) {
+            if (!StepFastAggValue(term.kind, true, FastRecordScalarKind::Null, 0, row_acc[a])) {
               return false;
             }
             continue;
           }
-          if (lhs.kind != FastRecordScalarKind::kInteger ||
-              rhs.kind != FastRecordScalarKind::kInteger) {
+          if (lhs.kind != FastRecordScalarKind::Integer ||
+              rhs.kind != FastRecordScalarKind::Integer) {
             return false;
           }
           std::int64_t combined = 0;
@@ -2343,7 +2341,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
                                     combined)) {
             return false;
           }
-          if (!StepFastAggValue(term.kind, true, FastRecordScalarKind::kInteger, combined,
+          if (!StepFastAggValue(term.kind, true, FastRecordScalarKind::Integer, combined,
                                 row_acc[a])) {
             return false;
           }
@@ -2355,10 +2353,10 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
                                          std::uint64_t& inner_matches_out) noexcept -> bool {
         const FastRecordScalar okey =
             ReadFastColumn(outer_payload, outer_rowid, true, plan.outer_key_col, allow_format4);
-        if (okey.kind == FastRecordScalarKind::kNull) {
+        if (okey.kind == FastRecordScalarKind::Null) {
           return true;
         }
-        if (okey.kind != FastRecordScalarKind::kInteger) {
+        if (okey.kind != FastRecordScalarKind::Integer) {
           return false;
         }
         const std::int64_t target = okey.integer_value;
@@ -2368,10 +2366,10 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         const IndexPointMatchStatus direct_st =
             TrySeekIndexPointDirect(*pager_, geom, idx_root, idx_root_frame, target,
                                     plan.index_descending, allow_format4, single_payload);
-        if (direct_st == IndexPointMatchStatus::kNotFound) {
+        if (direct_st == IndexPointMatchStatus::NotFound) {
           return true;
         }
-        if (direct_st == IndexPointMatchStatus::kFoundUnique) [[likely]] {
+        if (direct_st == IndexPointMatchStatus::FoundUnique) [[likely]] {
           std::array<FastAggregateAccum, kMaxFastAggregates> row_acc = acc;
           if (!step_join_match(outer_payload, outer_rowid, single_payload, row_acc)) {
             return false;
@@ -2383,20 +2381,20 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         // Multi-match or boundary case: use full in-order PeekIndexScanner.
         PeekIndexStatus scan_st = scanner.SeekGeFromRoot(*pager_, geom, idx_root, target,
                                                          plan.index_descending, allow_format4);
-        if (scan_st == PeekIndexStatus::kFallback) {
+        if (scan_st == PeekIndexStatus::Fallback) {
           return false;
         }
-        if (scan_st == PeekIndexStatus::kEof) {
+        if (scan_st == PeekIndexStatus::Eof) {
           return true;
         }
         std::array<FastAggregateAccum, kMaxFastAggregates> row_acc = acc;
-        while (scan_st == PeekIndexStatus::kOk) {
+        while (scan_st == PeekIndexStatus::Ok) {
           ByteView idx_payload{};
           if (!scanner.TryDecodeCurrentPayload(idx_payload)) {
             return false;
           }
           const FastRecordScalar ikey = TryReadInlineRecordField(idx_payload, 0U, allow_format4);
-          if (ikey.kind != FastRecordScalarKind::kInteger) {
+          if (ikey.kind != FastRecordScalarKind::Integer) {
             return false;
           }
           if (ikey.integer_value != target) {
@@ -2407,7 +2405,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
           }
           ++inner_matches_out;
           scan_st = scanner.Next();
-          if (scan_st == PeekIndexStatus::kFallback) {
+          if (scan_st == PeekIndexStatus::Fallback) {
             return false;
           }
         }
@@ -2421,13 +2419,13 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
           outer_rt.ClearRecordCache();
           commit_aggs();
-          return std::unexpected(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+          return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
         }
         BtreeLeafBatch batch{};
         if (!outer_cursor->TryBorrowLeafBatch(batch)) {
           outer_rt.ClearRecordCache();
           commit_aggs();
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
         }
         std::uint64_t outer_rows = 0U;
         std::uint64_t inner_matches = 0U;
@@ -2440,7 +2438,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
             outer_rt.ClearRecordCache();
             step_instruction_count += outer_rows * outer_insns + inner_matches * inner_insns;
             commit_aggs();
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
           }
           ++outer_rows;
         }
@@ -2455,14 +2453,14 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
         if (!*next_res) {
           outer_rt.ClearRecordCache();
           commit_aggs();
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kJumpToPc,
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::JumpToPc,
                                    .next_pc = plan.outer_next_pc + 1U};
         }
       }
     }
 
     default:
-      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
   }
 }
 

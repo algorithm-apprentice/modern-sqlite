@@ -95,11 +95,11 @@ struct OverflowFixture {
   {
     BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
     RequireStatus(session.InitializeDatabase());
-    if (type == BtreePageType::kLeafTable) {
+    if (type == BtreePageType::LeafTable) {
       TableBtreeWriter table = TakeValue(session.CreateTableBtree());
       root = table.root_page();
       RequireStatus(table.Insert(7, record.view()));
-    } else if (type == BtreePageType::kLeafIndex) {
+    } else if (type == BtreePageType::LeafIndex) {
       IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
           session, columns,
           modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
@@ -163,11 +163,11 @@ struct OverflowFixture {
 }
 
 enum class CrashOperation : std::uint8_t {
-  kInsert,
-  kOverflowInsert,
-  kAppendSeven,
-  kDelete,
-  kClear,
+  Insert,
+  OverflowInsert,
+  AppendSeven,
+  Delete,
+  Clear,
 };
 
 struct CrashFixture {
@@ -246,35 +246,35 @@ struct RecoveredCrashState {
   }
   Status mutation;
   switch (operation) {
-    case CrashOperation::kInsert: {
+    case CrashOperation::Insert: {
       ByteBuffer payload{ByteCount{380}};
       std::ranges::fill(payload.mutable_view(), std::byte{0x02});
       mutation = table->Insert(2, payload.view());
       break;
     }
-    case CrashOperation::kOverflowInsert: {
+    case CrashOperation::OverflowInsert: {
       ByteBuffer payload{ByteCount{2'000}};
       std::ranges::fill(payload.mutable_view(), std::byte{0x02});
       mutation = table->Insert(2, payload.view());
       break;
     }
-    case CrashOperation::kAppendSeven: {
+    case CrashOperation::AppendSeven: {
       ByteBuffer payload{ByteCount{380}};
       std::ranges::fill(payload.mutable_view(), std::byte{0x07});
       mutation = table->Insert(7, payload.view());
       break;
     }
-    case CrashOperation::kDelete: {
+    case CrashOperation::Delete: {
       auto deleted = table->Delete(2);
       mutation = deleted.has_value() && *deleted
                      ? Status{}
                      : Status{std::unexpected(
                            deleted.has_value()
-                               ? Error::Create(ErrorCode::kNotFound, "crash delete row is absent")
+                               ? Error::Create(ErrorCode::NotFound, "crash delete row is absent")
                                : std::move(deleted.error()))};
       break;
     }
-    case CrashOperation::kClear: {
+    case CrashOperation::Clear: {
       auto cleared = table->Clear();
       mutation =
           cleared.has_value() ? Status{} : Status{std::unexpected(std::move(cleared.error()))};
@@ -416,7 +416,7 @@ TEST(BtreeWriter, MutatesAndReadsAnEphemeralPagerWithoutDurabilityState) {
 
   EXPECT_GT(vfs.total_subjournal_writes(), 0U);
   EXPECT_FALSE(vfs.journal_present());
-  EXPECT_EQ(DatabaseLock::kNone, vfs.database_lock());
+  EXPECT_EQ(DatabaseLock::None, vfs.database_lock());
   ASSERT_TRUE(vfs.pathless_file_present());
   pager_database.reset();
   EXPECT_FALSE(vfs.pathless_file_present());
@@ -436,10 +436,9 @@ TEST(BtreeWriter, StoresEncodedPayloadSuffixOutsideTheComparisonPrefix) {
   RequireStatus(pager->BeginWrite());
 
   const std::array<IndexColumnOrder, 2> columns{
-      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kLast},
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                       IndexNullPlacement::First},
   };
   struct RecordSpec {
     std::optional<std::string_view> text;
@@ -469,10 +468,10 @@ TEST(BtreeWriter, StoresEncodedPayloadSuffixOutsideTheComparisonPrefix) {
     const ByteBuffer incomplete = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}));
     const auto incomplete_insert = index.InsertEncoded(incomplete.view());
     ASSERT_FALSE(incomplete_insert.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, incomplete_insert.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, incomplete_insert.error().code());
     const auto incomplete_delete = index.DeleteEncoded(incomplete.view());
     ASSERT_FALSE(incomplete_delete.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, incomplete_delete.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, incomplete_delete.error().code());
     const std::array records{
         make_record(
             RecordSpec{.text = "beta", .number = 2, .payload_size = 12U, .fill = std::byte{0x22}}),
@@ -491,7 +490,7 @@ TEST(BtreeWriter, StoresEncodedPayloadSuffixOutsideTheComparisonPrefix) {
         RecordSpec{.text = "ALPHA", .number = 3, .payload_size = 1U, .fill = std::byte{0x7f}});
     const auto rejected = index.InsertEncoded(duplicate.view());
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, rejected.error().code());
 
     const ByteBuffer removed = make_record(
         RecordSpec{.text = "aLpHa", .number = 3, .payload_size = 0U, .fill = std::byte{}});
@@ -509,7 +508,7 @@ TEST(BtreeWriter, StoresEncodedPayloadSuffixOutsideTheComparisonPrefix) {
     const std::vector<SqlValue> fields = TakeValue(DecodeRecord(encoded.view()));
     ASSERT_EQ(3U, fields.size());
     std::optional<std::string> text;
-    if (fields[0].type() != SqlValueType::kNull) {
+    if (fields[0].type() != SqlValueType::Null) {
       const std::optional<Utf8View> value = fields[0].text_value();
       ASSERT_TRUE(value.has_value());
       text = std::string{value->bytes()};
@@ -621,10 +620,10 @@ TEST(BtreeWriter, PublishesEncodedUpsertOutcomesAndRetainsLegacyContracts) {
   EXPECT_FALSE(TakeValue(index.InsertOrReplaceEncoded(replacement.view())));
   const auto duplicate = index.InsertEncoded(original.view());
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
   const auto absent = index.ReplaceEncoded(missing.view());
   ASSERT_FALSE(absent.has_value());
-  EXPECT_EQ(ErrorCode::kNotFound, absent.error().code());
+  EXPECT_EQ(ErrorCode::NotFound, absent.error().code());
   EXPECT_TRUE(TakeValue(index.InsertOrReplaceEncoded(missing.view())));
   const ByteBuffer additional = record("gamma", 4);
   EXPECT_TRUE(TakeValue(index.InsertIfAbsentEncoded(additional.view())));
@@ -662,13 +661,13 @@ TEST(BtreeWriter, RejectsMalformedEncodedUpsertsAndObsoleteOwners) {
   for (const auto operation : operations) {
     const auto malformed_result = (index.*operation)(malformed);
     ASSERT_FALSE(malformed_result.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, malformed_result.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, malformed_result.error().code());
     const auto incomplete_result = (index.*operation)(incomplete.view());
     ASSERT_FALSE(incomplete_result.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, incomplete_result.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, incomplete_result.error().code());
     const auto excessive_result = (index.*operation)(excessive.view());
     ASSERT_FALSE(excessive_result.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, excessive_result.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, excessive_result.error().code());
   }
   EXPECT_FALSE(session.requires_rollback());
   const ByteBuffer valid =
@@ -677,7 +676,7 @@ TEST(BtreeWriter, RejectsMalformedEncodedUpsertsAndObsoleteOwners) {
   for (const auto operation : operations) {
     const auto moved_result = (index.*operation)(valid.view());
     ASSERT_FALSE(moved_result.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, moved_result.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, moved_result.error().code());
   }
   EXPECT_TRUE(TakeValue(moved.InsertOrReplaceEncoded(valid.view())));
   EXPECT_FALSE(TakeValue(moved.InsertIfAbsentEncoded(valid.view())));
@@ -686,7 +685,7 @@ TEST(BtreeWriter, RejectsMalformedEncodedUpsertsAndObsoleteOwners) {
   for (const auto operation : operations) {
     const auto stale_result = (moved.*operation)(valid.view());
     ASSERT_FALSE(stale_result.has_value());
-    EXPECT_EQ(ErrorCode::kSchemaChanged, stale_result.error().code());
+    EXPECT_EQ(ErrorCode::SchemaChanged, stale_result.error().code());
   }
   RequireStatus(pager.Rollback());
 }
@@ -877,17 +876,17 @@ TEST(BtreeWriter, ValidatesAppendShapeMovesAndEmptyRootAdmission) {
     auto cursor = TakeValue(index.OpenAppendCursor());
     const auto rejected = cursor.AppendSorted(TakeValue(RecordView::Parse(invalid.view())));
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
     EXPECT_FALSE(index.requires_rollback());
     auto moved = std::move(cursor);
     const auto moved_from = cursor.AppendSorted(TakeValue(RecordView::Parse(valid.view())));
     ASSERT_FALSE(moved_from.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, moved_from.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, moved_from.error().code());
     RequireStatus(moved.AppendSorted(TakeValue(RecordView::Parse(valid.view()))));
   }
   const auto nonempty = index.OpenAppendCursor();
   ASSERT_FALSE(nonempty.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, nonempty.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, nonempty.error().code());
 }
 
 TEST(BtreeWriter, RetainsAppendOwnershipUntilReleasedForCommit) {
@@ -912,7 +911,7 @@ TEST(BtreeWriter, RetainsAppendOwnershipUntilReleasedForCommit) {
   RequireStatus(cursor->AppendSorted(TakeValue(RecordView::Parse(encoded.view()))));
   const auto pinned = pager->Commit();
   ASSERT_FALSE(pinned.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, pinned.error().code());
+  EXPECT_EQ(ErrorCode::Busy, pinned.error().code());
   cursor.reset();
   RequireStatus(pager->Commit());
 }
@@ -968,7 +967,7 @@ TEST(BtreeWriter, AppendsBorrowedOverflowRecordsWithBoundedRetainedPins) {
 
 TEST(BtreeWriter, IgnoresInvalidUnusedOverflowLinksInEncodedLookup) {
   for (const std::size_t size : {200U, 1'400U}) {
-    const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::kLeafIndex, size);
+    const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::LeafIndex, size);
     ASSERT_EQ(size == 200U, fixture.overflow_pages.size() == 1U);
     for (const std::uint32_t next : UnusedOverflowLinks(fixture)) {
       SCOPED_TRACE(size);
@@ -1003,7 +1002,7 @@ TEST(BtreeWriter, IgnoresInvalidUnusedOverflowLinksInEncodedLookup) {
         EXPECT_FALSE(index.requires_rollback());
         const auto duplicate = index.InsertEncoded(fixture.record.view());
         ASSERT_FALSE(duplicate.has_value());
-        EXPECT_EQ(ErrorCode::kConstraint, duplicate.error().code());
+        EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
         EXPECT_FALSE(index.requires_rollback());
         RequireStatus(index.ReplaceEncoded(fixture.record.view()));
         EXPECT_EQ(std::optional<std::int64_t>{7}, TakeValue(index.FindPrefixRowId(key)));
@@ -1021,7 +1020,7 @@ TEST(BtreeWriter, IgnoresInvalidUnusedOverflowLinksInEncodedLookup) {
 
 TEST(BtreeWriter, ReadsAndMutatesRowsWithoutConsumingUnusedFinalOverflowLinks) {
   for (const std::size_t size : {600U, 1'400U}) {
-    const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::kLeafTable, size);
+    const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::LeafTable, size);
     ASSERT_EQ(size == 600U, fixture.overflow_pages.size() == 1U);
     for (const std::uint32_t next : UnusedOverflowLinks(fixture)) {
       SCOPED_TRACE(next);
@@ -1061,7 +1060,7 @@ TEST(BtreeWriter, ReadsAndMutatesRowsWithoutConsumingUnusedFinalOverflowLinks) {
 }
 
 TEST(BtreeWriter, RejectsConsumedInvalidOverflowLinksWithoutPoisoningTheTransaction) {
-  for (const BtreePageType type : {BtreePageType::kLeafIndex, BtreePageType::kLeafTable}) {
+  for (const BtreePageType type : {BtreePageType::LeafIndex, BtreePageType::LeafTable}) {
     const OverflowFixture fixture = MakeOverflowFixture(type, 1'400U);
     ASSERT_GT(fixture.overflow_pages.size(), 1U);
     const std::array<std::uint32_t, 4> invalid{
@@ -1085,7 +1084,7 @@ TEST(BtreeWriter, RejectsConsumedInvalidOverflowLinksWithoutPoisoningTheTransact
       RequireStatus(pager->BeginWrite());
       {
         BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
-        if (type == BtreePageType::kLeafIndex) {
+        if (type == BtreePageType::LeafIndex) {
           const std::array<IndexColumnOrder, 2> columns{
               IndexColumnOrder{BinaryCollation()},
               IndexColumnOrder{BinaryCollation()},
@@ -1096,14 +1095,14 @@ TEST(BtreeWriter, RejectsConsumedInvalidOverflowLinksWithoutPoisoningTheTransact
                                            .all_field_count = (columns).size()}));
           const auto found = index.ContainsEncoded(fixture.record.view());
           ASSERT_FALSE(found.has_value());
-          EXPECT_EQ(ErrorCode::kCorruption, found.error().code());
+          EXPECT_EQ(ErrorCode::Corruption, found.error().code());
         } else {
           TableBtreeWriter table = TakeValue(session.OpenTableBtree(fixture.root_page));
           TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
           ASSERT_TRUE(TakeValue(cursor.First()));
           const auto row = cursor.row();
           ASSERT_FALSE(row.has_value());
-          EXPECT_EQ(ErrorCode::kCorruption, row.error().code());
+          EXPECT_EQ(ErrorCode::Corruption, row.error().code());
           EXPECT_FALSE(cursor.valid());
         }
         EXPECT_FALSE(session.requires_rollback());
@@ -1116,7 +1115,7 @@ TEST(BtreeWriter, RejectsConsumedInvalidOverflowLinksWithoutPoisoningTheTransact
 }
 
 TEST(BtreeWriter, ReturnsLateOverflowIoFailureAndReleasesPinsForRetry) {
-  const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::kLeafIndex, 1'400U);
+  const OverflowFixture fixture = MakeOverflowFixture(BtreePageType::LeafIndex, 1'400U);
   ASSERT_GT(fixture.overflow_pages.size(), 1U);
   const ByteBuffer image = WithOverflowLink(fixture, fixture.overflow_pages.back(), 0xffffffffU);
   test::WritePagerFixedVfs vfs{false};
@@ -1137,10 +1136,10 @@ TEST(BtreeWriter, ReturnsLateOverflowIoFailureAndReleasesPinsForRetry) {
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()}));
     static_cast<void>(TakeValue(pager->ReadPage(fixture.root_page)));
-    vfs.FailDatabaseReadAfter(fixture.overflow_pages.size() - 1U, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(fixture.overflow_pages.size() - 1U, ErrorCode::Io);
     const auto failed = index.ContainsEncoded(fixture.record.view());
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_FALSE(index.requires_rollback());
     EXPECT_TRUE(TakeValue(index.ContainsEncoded(fixture.record.view())));
   }
@@ -1237,11 +1236,11 @@ TEST(BtreeWriter, InitializesDatabaseAndCoordinatesTypedWriters) {
   BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
   const auto duplicate_session = BtreeWriteSession::Open(*pager_database);
   ASSERT_FALSE(duplicate_session.has_value());
-  EXPECT_EQ(ErrorCode::kLocked, duplicate_session.error().code());
+  EXPECT_EQ(ErrorCode::Locked, duplicate_session.error().code());
   RequireStatus(session.InitializeDatabase(BtreeDatabaseOptions{
       .reserved_bytes = ByteCount{8},
-      .schema_format = DatabaseSchemaFormat::kFour,
-      .text_encoding = DatabaseTextEncoding::kUtf8,
+      .schema_format = DatabaseSchemaFormat::Four,
+      .text_encoding = DatabaseTextEncoding::Utf8,
   }));
 
   {
@@ -1254,7 +1253,7 @@ TEST(BtreeWriter, InitializesDatabaseAndCoordinatesTypedWriters) {
     const BtreePageGeometry geometry =
         TakeValue(BtreePageGeometry::Create(ByteCount{512}, ByteCount{504}));
     const BtreePageView root = TakeValue(BtreePageView::Parse(bytes, PageNumber{1}, geometry));
-    EXPECT_EQ(BtreePageType::kLeafTable, root.type());
+    EXPECT_EQ(BtreePageType::LeafTable, root.type());
   }
 
   TableBtreeWriter table = TakeValue(session.CreateTableBtree());
@@ -1268,7 +1267,7 @@ TEST(BtreeWriter, InitializesDatabaseAndCoordinatesTypedWriters) {
           .key_field_count = (std::span<const IndexColumnOrder>{}).size(),
           .all_field_count = (std::span<const IndexColumnOrder>{}).size()});
   ASSERT_FALSE(invalid_index.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_index.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_index.error().code());
   EXPECT_EQ(pages_before_invalid_metadata, pager->page_count());
   IndexBtreeWriter index = TakeValue(modern_sqlite::test::CreateIndexBtree(
       session, columns,
@@ -1290,7 +1289,7 @@ TEST(BtreeWriter, InitializesDatabaseAndCoordinatesTypedWriters) {
   RequireStatus(index.Insert(key_one));
   const auto duplicate = index.Insert(key_one);
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
   EXPECT_TRUE(TakeValue(index.Delete(key_two)));
   EXPECT_FALSE(TakeValue(index.Delete(key_two)));
 
@@ -1311,8 +1310,8 @@ TEST(BtreeWriter, InitializesDatabaseAndCoordinatesTypedWriters) {
   const auto stale_index_clear = stale_index.Clear();
   ASSERT_FALSE(stale_table_clear.has_value());
   ASSERT_FALSE(stale_index_clear.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, stale_table_clear.error().code());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, stale_index_clear.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, stale_table_clear.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, stale_index_clear.error().code());
 
   RequireStatus(pager->Rollback());
 }
@@ -1352,7 +1351,7 @@ TEST(BtreeWriter, FindsIndexPrefixRowidsAndRejectsMalformedSuffixes) {
   std::array<SqlValue, 1> bad{SqlValue::Text("bad")};
   const auto invalid = index.FindPrefixRowId(bad);
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, invalid.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, invalid.error().code());
 }
 
 TEST(BtreeWriter, ReadsMutationPayloadRangesWithoutAssemblingCompleteRows) {
@@ -1394,10 +1393,10 @@ TEST(BtreeWriter, ReadsMutationPayloadRangesWithoutAssemblingCompleteRows) {
     const auto reads = vfs.total_database_reads();
     const auto pins = database->pager().cache_pin_count();
     std::array<std::byte, 1> output{};
-    vfs.FailDatabaseReadAfter(0U, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
     const auto failed = cursor.ReadPayload(ByteOffset{payload.local_bytes().size()}, output);
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_TRUE(cursor.valid());
     EXPECT_EQ(reads + 1U, vfs.total_database_reads());
     EXPECT_EQ(pins, database->pager().cache_pin_count());
@@ -1405,7 +1404,7 @@ TEST(BtreeWriter, ReadsMutationPayloadRangesWithoutAssemblingCompleteRows) {
     EXPECT_EQ(std::byte{0x5a}, output.front());
     const auto outside = cursor.ReadPayload(ByteOffset{bytes.size().value()}, output);
     ASSERT_FALSE(outside.has_value());
-    EXPECT_EQ(ErrorCode::kOutOfRange, outside.error().code());
+    EXPECT_EQ(ErrorCode::OutOfRange, outside.error().code());
     EXPECT_TRUE(cursor.valid());
     EXPECT_EQ(7, TakeValue(cursor.rowid()));
   }
@@ -1439,7 +1438,7 @@ TEST(BtreeWriter, OnePassCursorDeletesCurrentRowsWithoutSkippingSuccessors) {
     const auto moved_from = opened.First();
     // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
     ASSERT_FALSE(moved_from.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, moved_from.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, moved_from.error().code());
     ASSERT_TRUE(TakeValue(cursor.First()));
     while (cursor.valid()) {
       const TableBtreeMutationRow row = TakeValue(cursor.row());
@@ -1460,8 +1459,8 @@ TEST(BtreeWriter, OnePassCursorDeletesCurrentRowsWithoutSkippingSuccessors) {
     const auto deleted_empty = empty.DeleteAndNext();
     ASSERT_FALSE(row.has_value());
     ASSERT_FALSE(deleted_empty.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, row.error().code());
-    EXPECT_EQ(ErrorCode::kMisuse, deleted_empty.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, row.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, deleted_empty.error().code());
   }
   EXPECT_EQ(0U, TakeValue(table.Clear()));
   RequireStatus(pager->Rollback());
@@ -1599,7 +1598,7 @@ TEST(BtreeWriter, RestoresDeletedTablePeersWithNativeDirectionalAndRepeatedSkips
       }
       {
         TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*database, table.root_page()));
-        ASSERT_TRUE(TakeValue(cursor.Seek(deletion.rowid, BtreeSeekMode::kEqual)));
+        ASSERT_TRUE(TakeValue(cursor.Seek(deletion.rowid, BtreeSeekMode::Equal)));
         std::optional<TableBtreeMutationCursor> writable;
         if (!reverse) {
           writable.emplace(TakeValue(table.OpenMutationCursor()));
@@ -1664,11 +1663,11 @@ TEST(BtreeWriter, RestoresSavedPageOneBeforeRetainedMutationHeaderSnapshot) {
     EXPECT_GT(pager.cache_pin_count(), 0U);
     const auto root_drop = table.Drop();
     ASSERT_FALSE(root_drop.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, root_drop.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, root_drop.error().code());
     EXPECT_FALSE(table.requires_rollback());
     const auto pinned = pager.Commit();
     ASSERT_FALSE(pinned.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, pinned.error().code());
+    EXPECT_EQ(ErrorCode::Busy, pinned.error().code());
   }
   RequireStatus(pager.Rollback());
 }
@@ -1692,7 +1691,7 @@ TEST(BtreeWriter, DoesNotReplaceTheNeighborOfADeletedSavedRow) {
     ASSERT_TRUE(TakeValue(table.Delete(1)));
     const auto replaced = cursor.ReplaceCurrent(record.view());
     ASSERT_FALSE(replaced.has_value());
-    EXPECT_EQ(ErrorCode::kNotFound, replaced.error().code());
+    EXPECT_EQ(ErrorCode::NotFound, replaced.error().code());
     ASSERT_TRUE(TakeValue(cursor.Next()));
     EXPECT_EQ(3, TakeValue(cursor.row()).rowid);
   }
@@ -1760,7 +1759,7 @@ TEST(BtreeWriter, RestoresDeletedSignedExtremaAndEndsAnEmptySavedScan) {
     RequireStatus(table.Insert(kMaximum, record.view()));
     {
       TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*database, table.root_page()));
-      ASSERT_TRUE(TakeValue(cursor.Seek(reverse ? kMaximum : kMinimum, BtreeSeekMode::kEqual)));
+      ASSERT_TRUE(TakeValue(cursor.Seek(reverse ? kMaximum : kMinimum, BtreeSeekMode::Equal)));
       ASSERT_TRUE(TakeValue(table.Delete(reverse ? kMaximum : kMinimum)));
       ASSERT_TRUE(TakeValue(reverse ? cursor.Previous() : cursor.Next()));
       EXPECT_EQ(0, TakeValue(cursor.rowid()));
@@ -1804,7 +1803,7 @@ TEST(BtreeWriter, ExplicitPositioningDiscardsSavedTableWork) {
           EXPECT_EQ(3, TakeValue(cursor.rowid()));
           break;
         case Position::Seek:
-          ASSERT_TRUE(TakeValue(cursor.Seek(2, BtreeSeekMode::kEqual)));
+          ASSERT_TRUE(TakeValue(cursor.Seek(2, BtreeSeekMode::Equal)));
           EXPECT_EQ(2, TakeValue(cursor.rowid()));
           break;
         case Position::Clear: {
@@ -1812,7 +1811,7 @@ TEST(BtreeWriter, ExplicitPositioningDiscardsSavedTableWork) {
           EXPECT_FALSE(TakeValue(cursor.RestorePosition()));
           const auto invalid = cursor.Next();
           ASSERT_FALSE(invalid.has_value());
-          EXPECT_EQ(ErrorCode::kMisuse, invalid.error().code());
+          EXPECT_EQ(ErrorCode::Misuse, invalid.error().code());
           break;
         }
       }
@@ -1885,7 +1884,7 @@ TEST(BtreeWriter, RejectsRootDestructionWhileASavedPeerHasNoPins) {
       const auto rejected = table.Drop();
 
       ASSERT_FALSE(rejected.has_value());
-      EXPECT_EQ(ErrorCode::kBusy, rejected.error().code());
+      EXPECT_EQ(ErrorCode::Busy, rejected.error().code());
       EXPECT_FALSE(table.requires_rollback());
       ASSERT_TRUE(TakeValue(writable_peer ? writer->Next() : reader->Next()));
       EXPECT_EQ(3, writable_peer ? TakeValue(writer->row()).rowid : TakeValue(reader->rowid()));
@@ -2006,7 +2005,7 @@ TEST(BtreeWriter, SavesIndexReadPeersAndResumesAtTheInsertedSuccessor) {
     EXPECT_EQ(0U, pager.cache_pin_count());
     const auto dropped = index.Drop();
     ASSERT_FALSE(dropped.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, dropped.error().code());
+    EXPECT_EQ(ErrorCode::Busy, dropped.error().code());
     const ByteBuffer original =
         TakeValue(EncodeRecord(std::array{SqlValue::Integer(2), SqlValue::Integer(1)}));
     const auto saved_cursors = BtreeDatabaseTestPeer::Cursors(*database);
@@ -2066,8 +2065,8 @@ TEST(BtreeWriter, RestoresDeletedIndexGapsWithNativeDirectionalSkips) {
     {
       auto reader =
           TakeValue(IndexBtreeCursor::Open(*database, index.root_page(), index.comparison_info()));
-      ASSERT_TRUE(TakeValue(
-          reader.Seek(std::array{SqlValue::Integer(item.target)}, BtreeSeekMode::kEqual)));
+      ASSERT_TRUE(
+          TakeValue(reader.Seek(std::array{SqlValue::Integer(item.target)}, BtreeSeekMode::Equal)));
       EXPECT_TRUE(TakeValue(index.Delete(
           std::array{SqlValue::Integer(item.target), SqlValue::Integer(item.target / 2)})));
       EXPECT_TRUE(reader.HasMoved());
@@ -2075,7 +2074,7 @@ TEST(BtreeWriter, RestoresDeletedIndexGapsWithNativeDirectionalSkips) {
       EXPECT_TRUE(reader.HasPosition());
       const auto current = reader.CopyPayload();
       ASSERT_FALSE(current.has_value());
-      EXPECT_EQ(ErrorCode::kNotFound, current.error().code());
+      EXPECT_EQ(ErrorCode::NotFound, current.error().code());
       const bool moved = TakeValue(item.forward ? reader.Next() : reader.Previous());
       ASSERT_EQ(item.next.has_value(), moved);
       if (item.next.has_value()) {
@@ -2105,7 +2104,7 @@ TEST(BtreeWriter, PreservesIndexSkipAcrossAnotherPeerSaveAndEndsAfterClear) {
   {
     auto reader =
         TakeValue(IndexBtreeCursor::Open(*database, index.root_page(), index.comparison_info()));
-    ASSERT_TRUE(TakeValue(reader.Seek(std::array{SqlValue::Integer(4)}, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(reader.Seek(std::array{SqlValue::Integer(4)}, BtreeSeekMode::Equal)));
     EXPECT_TRUE(TakeValue(index.Delete(std::array{SqlValue::Integer(4), SqlValue::Integer(2)})));
     EXPECT_FALSE(TakeValue(reader.RestorePosition()));
     RequireStatus(index.Insert(std::array{SqlValue::Integer(5), SqlValue::Integer(4)}));
@@ -2245,7 +2244,7 @@ TEST(BtreeWriter, ReleasesInteriorOverflowIndexPathsWithoutMovingAnUnrelatedRoot
     }
     ASSERT_TRUE(interior_key.has_value());
     auto reader = TakeValue(IndexBtreeCursor::Open(*database, index.root_page(), info));
-    ASSERT_TRUE(TakeValue(reader.Seek(key(*interior_key), BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(reader.Seek(key(*interior_key), BtreeSeekMode::Equal)));
     EXPECT_FALSE(TakeValue(reader.payload()).is_fully_local());
     RequireStatus(index.Insert(key(kEntryCount)));
     EXPECT_EQ(unrelated_pins, pager.cache_pin_count());
@@ -2292,8 +2291,8 @@ TEST(BtreeWriter, RestoresCollatedDescendingAndNullIndexKeysThroughTheSameCompar
     auto session = TakeValue(BtreeWriteSession::Open(*database));
     RequireStatus(session.InitializeDatabase());
     const std::array orders{
-        IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                         IndexNullPlacement::kLast},
+        IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending,
+                         IndexNullPlacement::Last},
         IndexColumnOrder{},
     };
     auto index =
@@ -2307,7 +2306,7 @@ TEST(BtreeWriter, RestoresCollatedDescendingAndNullIndexKeysThroughTheSameCompar
       const std::array key{
           item.text.has_value() ? SqlValue::Text(std::string{*item.text}) : SqlValue{},
           SqlValue::Integer(item.rowid)};
-      ASSERT_TRUE(TakeValue(reader.Seek(key, BtreeSeekMode::kEqual)));
+      ASSERT_TRUE(TakeValue(reader.Seek(key, BtreeSeekMode::Equal)));
       RequireStatus(index.Insert(std::array{SqlValue::Text("gamma"), SqlValue::Integer(4)}));
       EXPECT_TRUE(TakeValue(reader.RestorePosition()));
       EXPECT_TRUE(TakeValue(index.Delete(key)));
@@ -2348,10 +2347,10 @@ TEST(BtreeWriter, KeepsTheOriginalIndexPathWhenSavingAnOverflowKeyFails) {
     ASSERT_TRUE(TakeValue(reader.First()));
     ASSERT_FALSE(TakeValue(reader.payload()).is_fully_local());
     const std::size_t reads = vfs.total_database_reads();
-    vfs.FailDatabaseReadAfter(0U, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
     const auto saved = BtreeDatabaseTestPeer::SaveCursors(*database, root);
     ASSERT_FALSE(saved.has_value());
-    EXPECT_EQ(ErrorCode::kIo, saved.error().code());
+    EXPECT_EQ(ErrorCode::Io, saved.error().code());
     EXPECT_TRUE(reader.valid());
     EXPECT_EQ(1U, pager.cache_pin_count());
     EXPECT_EQ(reads + 1U, vfs.total_database_reads());
@@ -2391,7 +2390,7 @@ TEST(BtreeWriter, RejectsAnEncodedRecordThatCannotBeRestoredWithItsOpenedMetadat
         TakeValue(EncodeRecord(std::array{SqlValue::Integer(1), SqlValue::Integer(2)}));
     const auto rejected = index.InsertEncoded(record.view());
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
     EXPECT_FALSE(index.requires_rollback());
     EXPECT_EQ(pins, pager.cache_pin_count());
     EXPECT_EQ(0U, TakeValue(reader.CountEntries()));
@@ -2515,7 +2514,7 @@ TEST(BtreeWriter, KeepsAHeaderReferenceThatBelongsToTheCursorPath) {
     EXPECT_GT(pager.cache_pin_count(), 0U);
     const auto pinned = pager.Commit();
     ASSERT_FALSE(pinned.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, pinned.error().code());
+    EXPECT_EQ(ErrorCode::Busy, pinned.error().code());
   }
   RequireStatus(pager.Rollback());
 }
@@ -2642,14 +2641,14 @@ TEST(BtreeWriter, OpensExistingRootsAndRejectsFreelistRootsOrWrongKinds) {
       modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                    .all_field_count = (columns).size()});
   ASSERT_FALSE(wrong_kind.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, wrong_kind.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, wrong_kind.error().code());
 
   TableBtreeWriter dropped = TakeValue(session.CreateTableBtree());
   const PageNumber dropped_root = dropped.root_page();
   RequireStatus(dropped.Drop());
   const auto freelist_root = session.OpenTableBtree(dropped_root);
   ASSERT_FALSE(freelist_root.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, freelist_root.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, freelist_root.error().code());
 
   RequireStatus(pager->Rollback());
 }
@@ -2698,19 +2697,19 @@ TEST(BtreeWriter, ReportsRollbackRequiredAndRejectsStaleTransactionHandles) {
 
   BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*pager_database));
   TableBtreeWriter table = TakeValue(session.OpenTableBtree(PageNumber{1}));
-  pager->ReportWriteCoordinatorFailure(ErrorCode::kIo);
+  pager->ReportWriteCoordinatorFailure(ErrorCode::Io);
   EXPECT_TRUE(session.requires_rollback());
   EXPECT_TRUE(table.requires_rollback());
   const std::array payload{std::byte{0x51}};
   const auto blocked = table.Insert(1, payload);
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kIo, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Io, blocked.error().code());
 
   RequireStatus(pager->Rollback());
   RequireStatus(pager->BeginWrite());
   const auto stale = table.Insert(1, payload);
   ASSERT_FALSE(stale.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, stale.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, stale.error().code());
   RequireStatus(pager->Rollback());
 }
 
@@ -2733,13 +2732,13 @@ TEST(BtreeWriter, RejectsRetainedHandlesAfterThePagerScratchOwnerIsDestroyed) {
   const std::array payload{std::byte{0x51}};
   const auto inserted = table.Insert(1, payload);
   ASSERT_FALSE(inserted.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, inserted.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, inserted.error().code());
   const auto deleted = table.Delete(1);
   ASSERT_FALSE(deleted.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, deleted.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, deleted.error().code());
   const auto created = session.CreateTableBtree();
   ASSERT_FALSE(created.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, created.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, created.error().code());
 }
 
 TEST(BtreeWriter, RejectsUnsupportedOrMalformedDatabaseFormatsBeforeClaiming) {
@@ -2760,7 +2759,7 @@ TEST(BtreeWriter, RejectsUnsupportedOrMalformedDatabaseFormatsBeforeClaiming) {
     RequireStatus(pager->BeginWrite());
     const auto session = BtreeWriteSession::Open(*pager_database);
     ASSERT_FALSE(session.has_value());
-    EXPECT_EQ(ErrorCode::kProtocol, session.error().code());
+    EXPECT_EQ(ErrorCode::Protocol, session.error().code());
     RequireStatus(pager->ClaimWriteCoordinator());
     RequireStatus(pager->Rollback());
   }
@@ -2781,7 +2780,7 @@ TEST(BtreeWriter, RejectsUnsupportedOrMalformedDatabaseFormatsBeforeClaiming) {
     RequireStatus(pager->BeginWrite());
     const auto session = BtreeWriteSession::Open(*pager_database);
     ASSERT_FALSE(session.has_value());
-    EXPECT_EQ(ErrorCode::kProtocol, session.error().code());
+    EXPECT_EQ(ErrorCode::Protocol, session.error().code());
     RequireStatus(pager->ClaimWriteCoordinator());
     RequireStatus(pager->Rollback());
   }
@@ -2796,13 +2795,13 @@ TEST(BtreeWriter, RejectsUnsupportedOrMalformedDatabaseFormatsBeforeClaiming) {
     RequireStatus(test::InitializeEmptyBtreeImage(*pager));
     {
       auto page_one = TakeValue(pager->WritePage(PageNumber{1}));
-      page_one.mutable_bytes().value()[100] = static_cast<std::byte>(BtreePageType::kLeafIndex);
+      page_one.mutable_bytes().value()[100] = static_cast<std::byte>(BtreePageType::LeafIndex);
     }
     RequireStatus(pager->Commit());
     RequireStatus(pager->BeginWrite());
     const auto session = BtreeWriteSession::Open(*pager_database);
     ASSERT_FALSE(session.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, session.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, session.error().code());
     RequireStatus(pager->ClaimWriteCoordinator());
     RequireStatus(pager->Rollback());
   }
@@ -2816,7 +2815,7 @@ TEST(BtreeWriterCrash, EveryStructuralInsertCutRecoversOldOrCommittedRows) {
       .payload_size = 380U,
       .fill = std::byte{0x02},
   });
-  VerifyCrashCuts(fixture, CrashOperation::kInsert, committed);
+  VerifyCrashCuts(fixture, CrashOperation::Insert, committed);
 }
 
 TEST(BtreeWriterCrash, EveryOverflowInsertCutRecoversOldOrCommittedRows) {
@@ -2827,7 +2826,7 @@ TEST(BtreeWriterCrash, EveryOverflowInsertCutRecoversOldOrCommittedRows) {
       .payload_size = 2'000U,
       .fill = std::byte{0x02},
   });
-  VerifyCrashCuts(fixture, CrashOperation::kOverflowInsert, committed);
+  VerifyCrashCuts(fixture, CrashOperation::OverflowInsert, committed);
 }
 
 TEST(BtreeWriterCrash, EveryQuickBalanceCutRecoversOldOrCommittedRows) {
@@ -2838,17 +2837,17 @@ TEST(BtreeWriterCrash, EveryQuickBalanceCutRecoversOldOrCommittedRows) {
       .payload_size = 380U,
       .fill = std::byte{0x07},
   });
-  VerifyCrashCuts(fixture, CrashOperation::kAppendSeven, committed);
+  VerifyCrashCuts(fixture, CrashOperation::AppendSeven, committed);
 }
 
 TEST(BtreeWriterCrash, EveryDeleteCutRecoversOldOrCommittedRows) {
   const CrashFixture fixture = MakeCrashFixture(2U);
-  VerifyCrashCuts(fixture, CrashOperation::kDelete, {fixture.rows.front()});
+  VerifyCrashCuts(fixture, CrashOperation::Delete, {fixture.rows.front()});
 }
 
 TEST(BtreeWriterCrash, EveryClearCutRecoversOldOrCommittedRows) {
   const CrashFixture fixture = MakeCrashFixture(3U);
-  VerifyCrashCuts(fixture, CrashOperation::kClear, {});
+  VerifyCrashCuts(fixture, CrashOperation::Clear, {});
 }
 
 TEST(BtreeWriterModel, MixedTableAndIndexOperationsMatchReferenceContainers) {
@@ -2880,15 +2879,15 @@ TEST(BtreeWriterModel, MixedTableAndIndexOperationsMatchReferenceContainers) {
     const std::array payload{value, value, value, value, value, value, value, value};
     switch (step % 4U) {
       case 0U:
-        RequireStatus(table.Insert(key, payload, BtreeInsertMode::kReplace));
+        RequireStatus(table.Insert(key, payload, BtreeInsertMode::Replace));
         table_model.insert_or_assign(key, value);
         break;
       case 1U: {
-        const auto inserted = table.Insert(key, payload, BtreeInsertMode::kInsertOnly);
+        const auto inserted = table.Insert(key, payload, BtreeInsertMode::InsertOnly);
         const bool exists = table_model.contains(key);
         EXPECT_EQ(!exists, inserted.has_value());
         if (exists) {
-          EXPECT_EQ(ErrorCode::kConstraint, inserted.error().code());
+          EXPECT_EQ(ErrorCode::Constraint, inserted.error().code());
         } else {
           table_model.emplace(key, value);
         }
@@ -2898,7 +2897,7 @@ TEST(BtreeWriterModel, MixedTableAndIndexOperationsMatchReferenceContainers) {
         EXPECT_EQ(table_model.erase(key) != 0U, TakeValue(table.Delete(key)));
         break;
       case 3U:
-        RequireStatus(table.Insert(key, payload, BtreeInsertMode::kReplace));
+        RequireStatus(table.Insert(key, payload, BtreeInsertMode::Replace));
         table_model.insert_or_assign(key, value);
         break;
       default:
@@ -2911,7 +2910,7 @@ TEST(BtreeWriterModel, MixedTableAndIndexOperationsMatchReferenceContainers) {
       const bool exists = index_model.contains(key);
       EXPECT_EQ(!exists, inserted.has_value());
       if (exists) {
-        EXPECT_EQ(ErrorCode::kConstraint, inserted.error().code());
+        EXPECT_EQ(ErrorCode::Constraint, inserted.error().code());
       } else {
         index_model.insert(key);
       }

@@ -20,10 +20,10 @@
 namespace modern_sqlite::syntax_detail {
 
 enum class NameClass : std::uint8_t {
-  kId,
-  kIds,
-  kIdj,
-  kNm,
+  Id,
+  Ids,
+  Idj,
+  Nm,
 };
 
 struct ExpressionOptions {
@@ -31,7 +31,7 @@ struct ExpressionOptions {
 };
 
 struct InfixOperator {
-  BinaryOperator op = BinaryOperator::kAdd;
+  BinaryOperator op = BinaryOperator::Add;
   int binding = 0;
   std::size_t token_count = 1;
   bool adds_negation_level = false;
@@ -55,7 +55,7 @@ struct ParsedQueryCore {
 };
 
 struct ParsedCompoundOperator {
-  CompoundOperator operation = CompoundOperator::kUnion;
+  CompoundOperator operation = CompoundOperator::Union;
   SourceSpan span{};
 };
 
@@ -101,79 +101,79 @@ using CompoundOperatorResult = std::expected<ParsedCompoundOperator, ParseError>
 
 [[nodiscard]] inline bool IsFallbackToIdentifier(TokenKind kind) noexcept {
   switch (kind) {
-    case TokenKind::kAbort:
-    case TokenKind::kAction:
-    case TokenKind::kAfter:
-    case TokenKind::kAnalyze:
-    case TokenKind::kAsc:
-    case TokenKind::kAttach:
-    case TokenKind::kBefore:
-    case TokenKind::kBegin:
-    case TokenKind::kBy:
-    case TokenKind::kCascade:
-    case TokenKind::kCast:
-    case TokenKind::kColumnKeyword:
-    case TokenKind::kConflict:
-    case TokenKind::kDatabase:
-    case TokenKind::kDeferred:
-    case TokenKind::kDesc:
-    case TokenKind::kDetach:
-    case TokenKind::kDo:
-    case TokenKind::kEach:
-    case TokenKind::kEnd:
-    case TokenKind::kExclusive:
-    case TokenKind::kExplain:
-    case TokenKind::kFail:
-    case TokenKind::kFor:
-    case TokenKind::kIgnore:
-    case TokenKind::kImmediate:
-    case TokenKind::kInitially:
-    case TokenKind::kInstead:
-    case TokenKind::kLikeKeyword:
-    case TokenKind::kMatch:
-    case TokenKind::kNo:
-    case TokenKind::kPlan:
-    case TokenKind::kQuery:
-    case TokenKind::kKey:
-    case TokenKind::kOf:
-    case TokenKind::kOffset:
-    case TokenKind::kPragma:
-    case TokenKind::kRaise:
-    case TokenKind::kRecursive:
-    case TokenKind::kRelease:
-    case TokenKind::kReplace:
-    case TokenKind::kRestrict:
-    case TokenKind::kRow:
-    case TokenKind::kRows:
-    case TokenKind::kRollback:
-    case TokenKind::kSavepoint:
-    case TokenKind::kTemp:
-    case TokenKind::kTrigger:
-    case TokenKind::kVacuum:
-    case TokenKind::kView:
-    case TokenKind::kVirtual:
-    case TokenKind::kWith:
-    case TokenKind::kWithout:
-    case TokenKind::kNulls:
-    case TokenKind::kFirst:
-    case TokenKind::kLast:
-    case TokenKind::kCurrent:
-    case TokenKind::kFollowing:
-    case TokenKind::kPartition:
-    case TokenKind::kPreceding:
-    case TokenKind::kRange:
-    case TokenKind::kUnbounded:
-    case TokenKind::kExclude:
-    case TokenKind::kGroups:
-    case TokenKind::kOthers:
-    case TokenKind::kTies:
-    case TokenKind::kGenerated:
-    case TokenKind::kAlways:
-    case TokenKind::kMaterialized:
-    case TokenKind::kReindex:
-    case TokenKind::kRename:
-    case TokenKind::kCurrentTimeKeyword:
-    case TokenKind::kIf:
+    case TokenKind::Abort:
+    case TokenKind::Action:
+    case TokenKind::After:
+    case TokenKind::Analyze:
+    case TokenKind::Asc:
+    case TokenKind::Attach:
+    case TokenKind::Before:
+    case TokenKind::Begin:
+    case TokenKind::By:
+    case TokenKind::Cascade:
+    case TokenKind::Cast:
+    case TokenKind::ColumnKeyword:
+    case TokenKind::Conflict:
+    case TokenKind::Database:
+    case TokenKind::Deferred:
+    case TokenKind::Desc:
+    case TokenKind::Detach:
+    case TokenKind::Do:
+    case TokenKind::Each:
+    case TokenKind::End:
+    case TokenKind::Exclusive:
+    case TokenKind::Explain:
+    case TokenKind::Fail:
+    case TokenKind::For:
+    case TokenKind::Ignore:
+    case TokenKind::Immediate:
+    case TokenKind::Initially:
+    case TokenKind::Instead:
+    case TokenKind::LikeKeyword:
+    case TokenKind::Match:
+    case TokenKind::No:
+    case TokenKind::Plan:
+    case TokenKind::Query:
+    case TokenKind::Key:
+    case TokenKind::Of:
+    case TokenKind::Offset:
+    case TokenKind::Pragma:
+    case TokenKind::Raise:
+    case TokenKind::Recursive:
+    case TokenKind::Release:
+    case TokenKind::Replace:
+    case TokenKind::Restrict:
+    case TokenKind::Row:
+    case TokenKind::Rows:
+    case TokenKind::Rollback:
+    case TokenKind::Savepoint:
+    case TokenKind::Temp:
+    case TokenKind::Trigger:
+    case TokenKind::Vacuum:
+    case TokenKind::View:
+    case TokenKind::Virtual:
+    case TokenKind::With:
+    case TokenKind::Without:
+    case TokenKind::Nulls:
+    case TokenKind::First:
+    case TokenKind::Last:
+    case TokenKind::Current:
+    case TokenKind::Following:
+    case TokenKind::Partition:
+    case TokenKind::Preceding:
+    case TokenKind::Range:
+    case TokenKind::Unbounded:
+    case TokenKind::Exclude:
+    case TokenKind::Groups:
+    case TokenKind::Others:
+    case TokenKind::Ties:
+    case TokenKind::Generated:
+    case TokenKind::Always:
+    case TokenKind::Materialized:
+    case TokenKind::Reindex:
+    case TokenKind::Rename:
+    case TokenKind::CurrentTimeKeyword:
+    case TokenKind::If:
       return true;
     default:
       return false;
@@ -181,27 +181,27 @@ using CompoundOperatorResult = std::expected<ParsedCompoundOperator, ParseError>
 }
 
 [[nodiscard]] inline bool IsNameToken(TokenKind kind, NameClass name_class) noexcept {
-  if (kind == TokenKind::kIdentifier || IsFallbackToIdentifier(kind)) {
+  if (kind == TokenKind::Identifier || IsFallbackToIdentifier(kind)) {
     return true;
   }
   switch (name_class) {
-    case NameClass::kId:
-      return kind == TokenKind::kIndexed;
-    case NameClass::kIds:
-      return kind == TokenKind::kString;
-    case NameClass::kIdj:
-      return kind == TokenKind::kIndexed || kind == TokenKind::kJoinKeyword;
-    case NameClass::kNm:
-      return kind == TokenKind::kIndexed || kind == TokenKind::kJoinKeyword ||
-             kind == TokenKind::kString;
+    case NameClass::Id:
+      return kind == TokenKind::Indexed;
+    case NameClass::Ids:
+      return kind == TokenKind::String;
+    case NameClass::Idj:
+      return kind == TokenKind::Indexed || kind == TokenKind::JoinKeyword;
+    case NameClass::Nm:
+      return kind == TokenKind::Indexed || kind == TokenKind::JoinKeyword ||
+             kind == TokenKind::String;
   }
   return false;
 }
 
 [[nodiscard]] inline bool IsContextLookaheadIdentifier(TokenKind kind) noexcept {
-  return kind == TokenKind::kIdentifier || kind == TokenKind::kString ||
-         kind == TokenKind::kJoinKeyword || kind == TokenKind::kWindow ||
-         kind == TokenKind::kOver || IsFallbackToIdentifier(kind);
+  return kind == TokenKind::Identifier || kind == TokenKind::String ||
+         kind == TokenKind::JoinKeyword || kind == TokenKind::Window || kind == TokenKind::Over ||
+         IsFallbackToIdentifier(kind);
 }
 
 [[nodiscard]] inline Token ReadRawSignificant(Lexer& lexer) noexcept {
@@ -290,7 +290,7 @@ class Parser final {
   [[nodiscard]] std::expected<std::vector<NamedWindowDefinition>, ParseError> ParseWindowClause();
   [[nodiscard]] ExpressionResult ParserDepthFailure(const Token& token) const;
   [[nodiscard]] static constexpr bool IsQueryStart(TokenKind kind) noexcept {
-    return kind == TokenKind::kSelect || kind == TokenKind::kValues || kind == TokenKind::kWith;
+    return kind == TokenKind::Select || kind == TokenKind::Values || kind == TokenKind::With;
   }
   [[nodiscard]] ExpressionResult ParseParenthesized(std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult FinishParenthesized(const Token& left_parenthesis,

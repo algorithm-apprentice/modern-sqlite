@@ -16,7 +16,7 @@ struct TempSchemaEntry {
   std::string object_type{};
   std::string object_name{};
   std::string target_name{};
-  SchemaScope target_scope = SchemaScope::kMain;
+  SchemaScope target_scope = SchemaScope::Main;
   std::string sql{};
 
   [[nodiscard]] bool operator==(const TempSchemaEntry&) const noexcept = default;

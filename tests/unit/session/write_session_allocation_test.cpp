@@ -86,7 +86,7 @@ int main() try {
     return 1;
   }
   auto created = create->statement->Step();
-  if (!created.has_value() || *created != WriteStep::kDone) {
+  if (!created.has_value() || *created != WriteStep::Done) {
     return 1;
   }
 

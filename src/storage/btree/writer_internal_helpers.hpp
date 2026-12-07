@@ -39,35 +39,35 @@ inline constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
 }
 
 [[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return MakeError(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kCorruption, message);
+  return MakeError(ErrorCode::Corruption, message);
 }
 
 [[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kTooLarge, message);
+  return MakeError(ErrorCode::TooLarge, message);
 }
 
 [[nodiscard]] inline Error Constraint(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kConstraint, message);
+  return MakeError(ErrorCode::Constraint, message);
 }
 
 [[nodiscard]] inline Error NotFound(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kNotFound, message);
+  return MakeError(ErrorCode::NotFound, message);
 }
 
 [[nodiscard]] inline Error Busy(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kBusy, message);
+  return MakeError(ErrorCode::Busy, message);
 }
 
 [[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kInternal, message);
+  return MakeError(ErrorCode::Internal, message);
 }
 
 [[nodiscard]] inline Error SchemaChanged(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kSchemaChanged, message);
+  return MakeError(ErrorCode::SchemaChanged, message);
 }
 
 [[nodiscard]] inline std::uint16_t Load16(ByteView bytes, std::size_t offset) noexcept {
@@ -103,7 +103,7 @@ inline void Store32(MutableByteView bytes, std::size_t offset, std::uint32_t val
 
 [[nodiscard]] inline std::size_t LocalPayloadSize(BtreePageGeometry geometry, BtreePageType type,
                                                   std::size_t payload_size) noexcept {
-  const std::size_t maximum = type == BtreePageType::kLeafTable
+  const std::size_t maximum = type == BtreePageType::LeafTable
                                   ? geometry.maximum_table_leaf_local_payload().value()
                                   : geometry.maximum_index_local_payload().value();
   if (payload_size <= maximum) {
@@ -121,7 +121,7 @@ inline void Store32(MutableByteView bytes, std::size_t offset, std::uint32_t val
   if (!payload.has_value() || payload->value > kMaximumPayloadSize) {
     return std::unexpected(Corruption("index leaf payload header is invalid"));
   }
-  const std::size_t local = LocalPayloadSize(geometry, BtreePageType::kLeafIndex, payload->value);
+  const std::size_t local = LocalPayloadSize(geometry, BtreePageType::LeafIndex, payload->value);
   const std::size_t size = payload->bytes_consumed.value() + local +
                            (local < payload->value ? sizeof(std::uint32_t) : 0U);
   if (size > cell.size() || std::max<std::size_t>(4U, size) != cell.size()) {

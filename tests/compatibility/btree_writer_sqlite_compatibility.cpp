@@ -519,7 +519,7 @@ void MutateSqliteDatabaseWithModernSqlite(const std::filesystem::path& path, Btr
     DeleteIndexRecord(index, "beta", 2);
     InsertIndexRecord(index, "beta-modern", 2);
     RequireStatus(table.Insert(2, TableRecord("beta-modern").view(),
-                               modern_sqlite::BtreeInsertMode::kReplace));
+                               modern_sqlite::BtreeInsertMode::Replace));
 
     DeleteIndexRecord(index, "alpha", 1);
     if (!TakeValue(table.Delete(1))) {

@@ -91,18 +91,18 @@ constexpr double kBm25B = 0.75;
 
 [[nodiscard]] std::string SqlValueToText(const SqlValue& val) {
   switch (val.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return {};
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return val.text_value().has_value() ? std::string{val.text_value()->bytes()} : std::string{};
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(val.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       std::array<char, 64> buf{};
       const int n = std::snprintf(buf.data(), buf.size(), "%.15g", val.real_value().value_or(0.0));
       return n > 0 ? std::string{buf.data(), static_cast<std::size_t>(n)} : std::string{};
     }
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       if (const auto bv = val.blob_value(); bv.has_value() && !bv->empty()) {
         return {reinterpret_cast<const char*>(bv->data()), bv->size()};
       }
@@ -205,56 +205,56 @@ struct DecodedMatchDescriptor {
 
 [[nodiscard]] Result<DecodedMatchDescriptor> DecodeMatchDescriptor(const SqlValue& arg) {
   const auto blob_opt = arg.blob_value();
-  if (arg.type() != SqlValueType::kBlob || !blob_opt.has_value()) {
+  if (arg.type() != SqlValueType::Blob || !blob_opt.has_value()) {
     return std::unexpected(
-        Fts5Error(ErrorCode::kGeneric, "unable to use function in the requested context"));
+        Fts5Error(ErrorCode::Generic, "unable to use function in the requested context"));
   }
   const ByteView view = *blob_opt;
   if (view.size() < kMatchDescMagic.size() ||
       std::memcmp(view.data(), kMatchDescMagic.data(), kMatchDescMagic.size()) != 0) {
     return std::unexpected(
-        Fts5Error(ErrorCode::kGeneric, "unable to use function in the requested context"));
+        Fts5Error(ErrorCode::Generic, "unable to use function in the requested context"));
   }
   ByteReader r{.data = view, .pos = kMatchDescMagic.size()};
   DecodedMatchDescriptor desc{};
   std::uint32_t num_phrases = 0U;
   if (!r.ReadU32(desc.num_cols) || !r.ReadU32(desc.doc_token_len) ||
       !r.ReadDouble(desc.avg_doc_len) || !r.ReadU64(desc.total_docs) || !r.ReadU32(num_phrases)) {
-    return std::unexpected(Fts5Error(ErrorCode::kCorruption, "corrupt fts5 match descriptor"));
+    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   desc.phrase_dfs.resize(num_phrases);
   for (std::uint32_t p = 0U; p < num_phrases; ++p) {
     if (!r.ReadU64(desc.phrase_dfs[p])) {
-      return std::unexpected(Fts5Error(ErrorCode::kCorruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
   }
   desc.col_texts.resize(desc.num_cols);
   desc.col_tokens.resize(desc.num_cols);
   for (std::uint32_t c = 0U; c < desc.num_cols; ++c) {
     if (!r.ReadString(desc.col_texts[c])) {
-      return std::unexpected(Fts5Error(ErrorCode::kCorruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
     std::uint32_t tok_count = 0U;
     if (!r.ReadU32(tok_count)) {
-      return std::unexpected(Fts5Error(ErrorCode::kCorruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
     desc.col_tokens[c].resize(tok_count);
     for (std::uint32_t t = 0U; t < tok_count; ++t) {
       if (!r.ReadU32(desc.col_tokens[c][t].byte_start) ||
           !r.ReadU32(desc.col_tokens[c][t].byte_end)) {
-        return std::unexpected(Fts5Error(ErrorCode::kCorruption, "corrupt fts5 match descriptor"));
+        return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
       }
     }
   }
   std::uint32_t hit_count = 0U;
   if (!r.ReadU32(hit_count)) {
-    return std::unexpected(Fts5Error(ErrorCode::kCorruption, "corrupt fts5 match descriptor"));
+    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   desc.hits.resize(hit_count);
   for (std::uint32_t h = 0U; h < hit_count; ++h) {
     if (!r.ReadU32(desc.hits[h].col_index) || !r.ReadU32(desc.hits[h].pos_start) ||
         !r.ReadU32(desc.hits[h].pos_end) || !r.ReadU32(desc.hits[h].phrase_id)) {
-      return std::unexpected(Fts5Error(ErrorCode::kCorruption, "corrupt fts5 match descriptor"));
+      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
   }
   return desc;
@@ -540,16 +540,16 @@ class Fts5Table final : public VirtualTable {
       if (!c.usable) {
         continue;
       }
-      if (c.op == VirtualTableConstraintOp::kMatch && c.column >= 0 && c.column <= hidden_tbl_col) {
+      if (c.op == VirtualTableConstraintOp::Match && c.column >= 0 && c.column <= hidden_tbl_col) {
         match_idx = static_cast<int>(i);
         match_col = (c.column == hidden_tbl_col) ? -1 : c.column;
         break;
       }
-      if (c.op == VirtualTableConstraintOp::kEq && c.column == hidden_tbl_col && match_idx < 0) {
+      if (c.op == VirtualTableConstraintOp::Eq && c.column == hidden_tbl_col && match_idx < 0) {
         match_idx = static_cast<int>(i);
         match_col = -1;
       }
-      if (c.op == VirtualTableConstraintOp::kEq && c.column == -1 && rowid_eq_idx < 0) {
+      if (c.op == VirtualTableConstraintOp::Eq && c.column == -1 && rowid_eq_idx < 0) {
         rowid_eq_idx = static_cast<int>(i);
       }
     }
@@ -596,13 +596,13 @@ class Fts5Table final : public VirtualTable {
     const std::size_t num_user_cols = col_names_.size();
     const std::size_t hidden_tbl_col = num_user_cols;
 
-    if (req.kind == VirtualTableUpdateRequest::Kind::kDelete) {
+    if (req.kind == VirtualTableUpdateRequest::Kind::Delete) {
       if (!req.old_rowid.has_value()) {
-        return std::unexpected(Fts5Error(ErrorCode::kGeneric, "DELETE requires rowid"));
+        return std::unexpected(Fts5Error(ErrorCode::Generic, "DELETE requires rowid"));
       }
       RemoveDocument(*req.old_rowid);
       shadow_ops_.push_back(VirtualTableShadowWriteOp{
-          .kind = VirtualTableShadowWriteOp::Kind::kDelete,
+          .kind = VirtualTableShadowWriteOp::Kind::Delete,
           .rowid = *req.old_rowid,
           .columns = {},
       });
@@ -610,9 +610,9 @@ class Fts5Table final : public VirtualTable {
     }
 
     // Check for special FTS5 command: INSERT INTO t(t) VALUES('rebuild'|'delete-all'|...)
-    if (req.kind == VirtualTableUpdateRequest::Kind::kInsert &&
+    if (req.kind == VirtualTableUpdateRequest::Kind::Insert &&
         req.column_values.size() > hidden_tbl_col &&
-        req.column_values[hidden_tbl_col].type() != SqlValueType::kNull) {
+        req.column_values[hidden_tbl_col].type() != SqlValueType::Null) {
       const std::string cmd = SqlValueToText(req.column_values[hidden_tbl_col]);
       if (AsciiEqualNoCase(cmd, "rebuild")) {
         RebuildIndex();
@@ -627,33 +627,33 @@ class Fts5Table final : public VirtualTable {
         data_.index.clear();
         data_.total_token_count = 0U;
         shadow_ops_.push_back(VirtualTableShadowWriteOp{
-            .kind = VirtualTableShadowWriteOp::Kind::kDeleteAll,
+            .kind = VirtualTableShadowWriteOp::Kind::DeleteAll,
             .rowid = 0,
             .columns = {},
         });
         return 0;
       }
       return std::unexpected(
-          Fts5Error(ErrorCode::kGeneric, "SQL logic error: unknown fts5 command: " + cmd));
+          Fts5Error(ErrorCode::Generic, "SQL logic error: unknown fts5 command: " + cmd));
     }
 
     std::int64_t target_rowid = 0;
-    if (req.kind == VirtualTableUpdateRequest::Kind::kUpdate) {
+    if (req.kind == VirtualTableUpdateRequest::Kind::Update) {
       if (!req.old_rowid.has_value()) {
-        return std::unexpected(Fts5Error(ErrorCode::kGeneric, "UPDATE requires old rowid"));
+        return std::unexpected(Fts5Error(ErrorCode::Generic, "UPDATE requires old rowid"));
       }
       target_rowid = req.new_rowid.value_or(*req.old_rowid);
       if (target_rowid != *req.old_rowid && data_.docs.contains(target_rowid)) {
-        if (req.on_conflict == VirtualTableConflictAction::kIgnore) {
+        if (req.on_conflict == VirtualTableConflictAction::Ignore) {
           return *req.old_rowid;
         }
-        if (req.on_conflict != VirtualTableConflictAction::kReplace) {
+        if (req.on_conflict != VirtualTableConflictAction::Replace) {
           return std::unexpected(
-              Fts5Error(ErrorCode::kConstraint, "UNIQUE constraint failed: rowid"));
+              Fts5Error(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
         }
         RemoveDocument(target_rowid);
         shadow_ops_.push_back(VirtualTableShadowWriteOp{
-            .kind = VirtualTableShadowWriteOp::Kind::kDelete,
+            .kind = VirtualTableShadowWriteOp::Kind::Delete,
             .rowid = target_rowid,
             .columns = {},
         });
@@ -661,7 +661,7 @@ class Fts5Table final : public VirtualTable {
       RemoveDocument(*req.old_rowid);
       if (target_rowid != *req.old_rowid) {
         shadow_ops_.push_back(VirtualTableShadowWriteOp{
-            .kind = VirtualTableShadowWriteOp::Kind::kDelete,
+            .kind = VirtualTableShadowWriteOp::Kind::Delete,
             .rowid = *req.old_rowid,
             .columns = {},
         });
@@ -670,12 +670,12 @@ class Fts5Table final : public VirtualTable {
       if (req.new_rowid.has_value()) {
         target_rowid = *req.new_rowid;
         if (data_.docs.contains(target_rowid)) {
-          if (req.on_conflict == VirtualTableConflictAction::kIgnore) {
+          if (req.on_conflict == VirtualTableConflictAction::Ignore) {
             return target_rowid;
           }
-          if (req.on_conflict != VirtualTableConflictAction::kReplace) {
+          if (req.on_conflict != VirtualTableConflictAction::Replace) {
             return std::unexpected(
-                Fts5Error(ErrorCode::kConstraint, "UNIQUE constraint failed: rowid"));
+                Fts5Error(ErrorCode::Constraint, "UNIQUE constraint failed: rowid"));
           }
           RemoveDocument(target_rowid);
         }
@@ -705,7 +705,7 @@ class Fts5Table final : public VirtualTable {
     }
     IndexDocument(target_rowid, std::move(user_vals));
     shadow_ops_.push_back(VirtualTableShadowWriteOp{
-        .kind = VirtualTableShadowWriteOp::Kind::kUpsert,
+        .kind = VirtualTableShadowWriteOp::Kind::Upsert,
         .rowid = target_rowid,
         .columns = std::move(persisted_vals),
     });
@@ -832,7 +832,7 @@ class Fts5Cursor final : public VirtualTableCursor {
 
     const auto flags = static_cast<std::uint32_t>(idx_num);
     if ((flags & kFts5ScanMatch) != 0U) {
-      if (args.empty() || args[0].type() == SqlValueType::kNull) {
+      if (args.empty() || args[0].type() == SqlValueType::Null) {
         return {};
       }
       int default_col = -1;
@@ -875,7 +875,7 @@ class Fts5Cursor final : public VirtualTableCursor {
     }
 
     if ((flags & kFts5ScanRowidEq) != 0U) {
-      if (!args.empty() && args[0].type() == SqlValueType::kInteger) {
+      if (!args.empty() && args[0].type() == SqlValueType::Integer) {
         if (const auto rid_opt = args[0].integer_value();
             rid_opt.has_value() && d.docs.contains(*rid_opt)) {
           rows_.push_back(ResultRow{.rowid = *rid_opt, .rank = 0.0, .hits = {}});
@@ -1038,7 +1038,7 @@ Result<std::unique_ptr<VirtualTableCursor>> Fts5Table::OpenCursor() {
         // Accepted standard FTS5 configuration directives.
       } else {
         return std::unexpected(
-            Fts5Error(ErrorCode::kGeneric, "unrecognized option: \"" + std::string{key} + "\""));
+            Fts5Error(ErrorCode::Generic, "unrecognized option: \"" + std::string{key} + "\""));
       }
       continue;
     }
@@ -1070,16 +1070,15 @@ Result<std::unique_ptr<VirtualTableCursor>> Fts5Table::OpenCursor() {
       col_name = std::string{trimmed.substr(start, i - start)};
     }
     if (col_name.empty()) {
-      return std::unexpected(Fts5Error(ErrorCode::kGeneric, "empty fts5 column name"));
+      return std::unexpected(Fts5Error(ErrorCode::Generic, "empty fts5 column name"));
     }
     if (AsciiEqualNoCase(col_name, "rank") || AsciiEqualNoCase(col_name, table_name)) {
       return std::unexpected(
-          Fts5Error(ErrorCode::kGeneric, "reserved fts5 column name: " + col_name));
+          Fts5Error(ErrorCode::Generic, "reserved fts5 column name: " + col_name));
     }
     for (const std::string& existing : col_names) {
       if (AsciiEqualNoCase(existing, col_name)) {
-        return std::unexpected(
-            Fts5Error(ErrorCode::kGeneric, "duplicate column name: " + col_name));
+        return std::unexpected(Fts5Error(ErrorCode::Generic, "duplicate column name: " + col_name));
       }
     }
     const std::string_view rest = TrimAscii(trimmed.substr(i));
@@ -1089,7 +1088,7 @@ Result<std::unique_ptr<VirtualTableCursor>> Fts5Table::OpenCursor() {
         is_unindexed = true;
       } else {
         return std::unexpected(
-            Fts5Error(ErrorCode::kGeneric, "unrecognized column option: " + std::string{rest}));
+            Fts5Error(ErrorCode::Generic, "unrecognized column option: " + std::string{rest}));
       }
     }
     col_names.push_back(std::move(col_name));
@@ -1098,7 +1097,7 @@ Result<std::unique_ptr<VirtualTableCursor>> Fts5Table::OpenCursor() {
 
   if (col_names.empty()) {
     return std::unexpected(
-        Fts5Error(ErrorCode::kGeneric, "fts5 table requires at least one column"));
+        Fts5Error(ErrorCode::Generic, "fts5 table requires at least one column"));
   }
   return std::make_shared<Fts5Table>(std::string{table_name}, std::move(col_names),
                                      std::move(unindexed), std::move(tokenizer));
@@ -1132,14 +1131,14 @@ std::shared_ptr<VirtualTableModule> CreateFts5Module() { return std::make_shared
 Result<SqlValue> Fts5MatchFallbackFunction(const ScalarFunctionContext&,
                                            std::span<const SqlValue>) {
   return std::unexpected(
-      Fts5Error(ErrorCode::kGeneric, "unable to use function MATCH in the requested context"));
+      Fts5Error(ErrorCode::Generic, "unable to use function MATCH in the requested context"));
 }
 
 Result<SqlValue> Fts5Bm25Function(const ScalarFunctionContext&,
                                   std::span<const SqlValue> args) try {
   if (args.empty()) {
     return std::unexpected(
-        Fts5Error(ErrorCode::kGeneric, "wrong number of arguments to function bm25()"));
+        Fts5Error(ErrorCode::Generic, "wrong number of arguments to function bm25()"));
   }
   auto desc = DecodeMatchDescriptor(args[0]);
   if (!desc.has_value()) {
@@ -1149,15 +1148,15 @@ Result<SqlValue> Fts5Bm25Function(const ScalarFunctionContext&,
   if (args.size() > 1U) {
     if (args.size() - 1U > desc->num_cols) {
       return std::unexpected(
-          Fts5Error(ErrorCode::kGeneric, "wrong number of arguments to function bm25()"));
+          Fts5Error(ErrorCode::Generic, "wrong number of arguments to function bm25()"));
     }
     weights.reserve(args.size() - 1U);
     for (std::size_t i = 1U; i < args.size(); ++i) {
       if (const auto rv = args[i].real_value();
-          args[i].type() == SqlValueType::kReal && rv.has_value()) {
+          args[i].type() == SqlValueType::Real && rv.has_value()) {
         weights.push_back(*rv);
       } else if (const auto iv = args[i].integer_value();
-                 args[i].type() == SqlValueType::kInteger && iv.has_value()) {
+                 args[i].type() == SqlValueType::Integer && iv.has_value()) {
         weights.push_back(static_cast<double>(*iv));
       } else {
         weights.push_back(0.0);
@@ -1173,16 +1172,16 @@ Result<SqlValue> Fts5HighlightFunction(const ScalarFunctionContext&,
                                        std::span<const SqlValue> args) try {
   if (args.size() != 4U) {
     return std::unexpected(
-        Fts5Error(ErrorCode::kGeneric, "wrong number of arguments to function highlight()"));
+        Fts5Error(ErrorCode::Generic, "wrong number of arguments to function highlight()"));
   }
   auto desc = DecodeMatchDescriptor(args[0]);
   if (!desc.has_value()) {
     return std::unexpected(std::move(desc.error()));
   }
   const std::int64_t col_i64 =
-      args[1].type() == SqlValueType::kInteger ? args[1].integer_value().value_or(-1) : -1;
+      args[1].type() == SqlValueType::Integer ? args[1].integer_value().value_or(-1) : -1;
   if (col_i64 < 0 || std::cmp_greater_equal(col_i64, desc->num_cols)) {
-    return std::unexpected(Fts5Error(ErrorCode::kOutOfRange, "column index out of range"));
+    return std::unexpected(Fts5Error(ErrorCode::OutOfRange, "column index out of range"));
   }
   const auto col_idx = static_cast<std::uint32_t>(col_i64);
   const std::string open_tag = SqlValueToText(args[2]);
@@ -1199,24 +1198,24 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
                                      std::span<const SqlValue> args) try {
   if (args.size() != 6U) {
     return std::unexpected(
-        Fts5Error(ErrorCode::kGeneric, "wrong number of arguments to function snippet()"));
+        Fts5Error(ErrorCode::Generic, "wrong number of arguments to function snippet()"));
   }
   auto desc = DecodeMatchDescriptor(args[0]);
   if (!desc.has_value()) {
     return std::unexpected(std::move(desc.error()));
   }
   const std::int64_t req_col =
-      args[1].type() == SqlValueType::kInteger ? args[1].integer_value().value_or(-1) : -1;
+      args[1].type() == SqlValueType::Integer ? args[1].integer_value().value_or(-1) : -1;
   if (req_col < -1 || (req_col >= 0 && std::cmp_greater_equal(req_col, desc->num_cols))) {
-    return std::unexpected(Fts5Error(ErrorCode::kOutOfRange, "column index out of range"));
+    return std::unexpected(Fts5Error(ErrorCode::OutOfRange, "column index out of range"));
   }
   const std::string open_tag = SqlValueToText(args[2]);
   const std::string close_tag = SqlValueToText(args[3]);
   const std::string ellipsis = SqlValueToText(args[4]);
   const std::int64_t max_tok_i64 =
-      args[5].type() == SqlValueType::kInteger ? args[5].integer_value().value_or(0) : 0;
+      args[5].type() == SqlValueType::Integer ? args[5].integer_value().value_or(0) : 0;
   if (max_tok_i64 <= 0 || max_tok_i64 > 64) {
-    return std::unexpected(Fts5Error(ErrorCode::kOutOfRange, "snippet token limit out of range"));
+    return std::unexpected(Fts5Error(ErrorCode::OutOfRange, "snippet token limit out of range"));
   }
   const auto max_toks = static_cast<std::uint32_t>(max_tok_i64);
 

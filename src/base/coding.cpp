@@ -15,7 +15,7 @@ constexpr std::size_t kMaximumWalChecksumBytes = 65536;
 [[nodiscard]] std::uint32_t LoadWalWord(std::span<const std::byte, sizeof(std::uint32_t)> input,
                                         WalChecksumByteOrder byte_order) noexcept {
   const auto big_endian = LoadBigEndian<std::uint32_t>(input);
-  if (byte_order == WalChecksumByteOrder::kBigEndian) {
+  if (byte_order == WalChecksumByteOrder::BigEndian) {
     return big_endian;
   }
   return std::byteswap(big_endian);
@@ -25,7 +25,7 @@ constexpr std::size_t kMaximumWalChecksumBytes = 65536;
 
 CodingResult<DecodedVarint> DecodeSqliteVarint(ByteView input) noexcept {
   if (input.empty()) {
-    return std::unexpected(CodingError::kInputTooShort);
+    return std::unexpected(CodingError::InputTooShort);
   }
 
   const std::uint8_t first = ToUint8(input.front());
@@ -36,7 +36,7 @@ CodingResult<DecodedVarint> DecodeSqliteVarint(ByteView input) noexcept {
   std::uint64_t value = first & 0x7fU;
   for (std::size_t index = 1; index < 8; ++index) {
     if (index >= input.size()) {
-      return std::unexpected(CodingError::kInputTooShort);
+      return std::unexpected(CodingError::InputTooShort);
     }
 
     const std::uint8_t byte = ToUint8(input[index]);
@@ -50,7 +50,7 @@ CodingResult<DecodedVarint> DecodeSqliteVarint(ByteView input) noexcept {
   }
 
   if (input.size() < 9) {
-    return std::unexpected(CodingError::kInputTooShort);
+    return std::unexpected(CodingError::InputTooShort);
   }
 
   value = (value << 8U) | ToUint8(input[8]);
@@ -60,7 +60,7 @@ CodingResult<DecodedVarint> DecodeSqliteVarint(ByteView input) noexcept {
 CodingResult<ByteCount> EncodeSqliteVarint(std::uint64_t value, MutableByteView output) noexcept {
   const ByteCount encoded_size = SqliteVarintLength(value);
   if (output.size() < encoded_size.value()) {
-    return std::unexpected(CodingError::kOutputTooSmall);
+    return std::unexpected(CodingError::OutputTooSmall);
   }
 
   if (encoded_size.value() == 9) {
@@ -88,7 +88,7 @@ CodingResult<std::int64_t> CheckedAdd(std::int64_t lhs, std::int64_t rhs) noexce
   constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
   constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
   if ((rhs > 0 && lhs > kMax - rhs) || (rhs < 0 && lhs < kMin - rhs)) {
-    return std::unexpected(CodingError::kOverflow);
+    return std::unexpected(CodingError::Overflow);
   }
   return lhs + rhs;
 }
@@ -97,7 +97,7 @@ CodingResult<std::int64_t> CheckedSubtract(std::int64_t lhs, std::int64_t rhs) n
   constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
   constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
   if ((rhs > 0 && lhs < kMin + rhs) || (rhs < 0 && lhs > kMax + rhs)) {
-    return std::unexpected(CodingError::kOverflow);
+    return std::unexpected(CodingError::Overflow);
   }
   return lhs - rhs;
 }
@@ -110,14 +110,14 @@ CodingResult<std::int64_t> CheckedMultiply(std::int64_t lhs, std::int64_t rhs) n
     return 0;
   }
   if ((lhs == -1 && rhs == kMin) || (rhs == -1 && lhs == kMin)) {
-    return std::unexpected(CodingError::kOverflow);
+    return std::unexpected(CodingError::Overflow);
   }
   if (lhs > 0) {
     if ((rhs > 0 && lhs > kMax / rhs) || (rhs < 0 && rhs < kMin / lhs)) {
-      return std::unexpected(CodingError::kOverflow);
+      return std::unexpected(CodingError::Overflow);
     }
   } else if ((rhs > 0 && lhs < kMin / rhs) || (rhs < 0 && lhs < kMax / rhs)) {
-    return std::unexpected(CodingError::kOverflow);
+    return std::unexpected(CodingError::Overflow);
   }
   return lhs * rhs;
 }
@@ -141,7 +141,7 @@ std::uint32_t ComputeRollbackJournalChecksum(ByteView page, std::uint32_t seed) 
 CodingResult<WalChecksum> ComputeWalChecksum(ByteView input, WalChecksumByteOrder byte_order,
                                              WalChecksum initial) noexcept {
   if (input.empty() || input.size() > kMaximumWalChecksumBytes || input.size() % 8 != 0) {
-    return std::unexpected(CodingError::kInvalidChecksumLength);
+    return std::unexpected(CodingError::InvalidChecksumLength);
   }
 
   for (std::size_t offset = 0; offset < input.size(); offset += 8) {

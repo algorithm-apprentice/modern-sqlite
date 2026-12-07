@@ -97,26 +97,26 @@ AggregateStepEffect StepTwo(const AggregateFunction& function, AggregateState& s
 
 void ExpectNull(const Result<SqlValue>& result) {
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(SqlValueType::kNull, result->type());
+  EXPECT_EQ(SqlValueType::Null, result->type());
 }
 
 void ExpectInteger(const Result<SqlValue>& result, std::int64_t expected) {
   ASSERT_TRUE(result.has_value());
-  ASSERT_EQ(SqlValueType::kInteger, result->type());
+  ASSERT_EQ(SqlValueType::Integer, result->type());
   ASSERT_TRUE(result->integer_value().has_value());
   EXPECT_EQ(expected, *result->integer_value());
 }
 
 void ExpectReal(const Result<SqlValue>& result, double expected) {
   ASSERT_TRUE(result.has_value());
-  ASSERT_EQ(SqlValueType::kReal, result->type());
+  ASSERT_EQ(SqlValueType::Real, result->type());
   ASSERT_TRUE(result->real_value().has_value());
   EXPECT_EQ(expected, *result->real_value());
 }
 
 void ExpectText(const Result<SqlValue>& result, std::string_view expected) {
   ASSERT_TRUE(result.has_value());
-  ASSERT_EQ(SqlValueType::kText, result->type());
+  ASSERT_EQ(SqlValueType::Text, result->type());
   ASSERT_TRUE(result->text_value().has_value());
   EXPECT_EQ(expected, result->text_value()->bytes());
 }
@@ -143,9 +143,9 @@ TEST(FunctionRegistryTest, UsesResolvedCoreMetadataInsteadOfFunctionNames) {
   EXPECT_EQ(ColumnArgumentUse::StorageType, (*type)->column_argument_use());
   EXPECT_EQ(ColumnArgumentUse::BlobLength, (*length)->column_argument_use());
   const std::array expected{
-      std::pair{SqlValueType::kNull, "null"}, std::pair{SqlValueType::kInteger, "integer"},
-      std::pair{SqlValueType::kReal, "real"}, std::pair{SqlValueType::kText, "text"},
-      std::pair{SqlValueType::kBlob, "blob"},
+      std::pair{SqlValueType::Null, "null"}, std::pair{SqlValueType::Integer, "integer"},
+      std::pair{SqlValueType::Real, "real"}, std::pair{SqlValueType::Text, "text"},
+      std::pair{SqlValueType::Blob, "blob"},
   };
   for (const auto& [storage, name] : expected) {
     auto result = (*type)->InvokeColumnMetadata(storage, ByteCount{2'000U});
@@ -155,16 +155,16 @@ TEST(FunctionRegistryTest, UsesResolvedCoreMetadataInsteadOfFunctionNames) {
     EXPECT_EQ(name, (**result).text_value()->bytes());
     auto count = (*length)->InvokeColumnMetadata(storage, ByteCount{2'000U});
     ASSERT_TRUE(count.has_value());
-    EXPECT_EQ(storage == SqlValueType::kBlob, count->has_value());
+    EXPECT_EQ(storage == SqlValueType::Blob, count->has_value());
     if (count->has_value()) {
       EXPECT_EQ(2'000, (**count).integer_value());
     }
   }
   for (const std::string_view name : {"typeof", "length"}) {
-    const ScalarFunction custom{name, FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                                FunctionCollationUse::kNone, ReturnExact};
+    const ScalarFunction custom{name, FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                                FunctionCollationUse::None, ReturnExact};
     EXPECT_EQ(ColumnArgumentUse::FullValue, custom.column_argument_use());
-    const auto metadata = custom.InvokeColumnMetadata(SqlValueType::kBlob, ByteCount{2'000U});
+    const auto metadata = custom.InvokeColumnMetadata(SqlValueType::Blob, ByteCount{2'000U});
     ASSERT_TRUE(metadata.has_value());
     EXPECT_FALSE(metadata->has_value());
   }
@@ -172,10 +172,10 @@ TEST(FunctionRegistryTest, UsesResolvedCoreMetadataInsteadOfFunctionNames) {
 
 TEST(FunctionRegistryTest, ResolvesNamesAndPrefersExactArity) {
   const std::array functions{
-      ScalarFunction{"mixed", FunctionArity::AtLeast(1), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnArgumentCount},
-      ScalarFunction{"mixed", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnExact},
+      ScalarFunction{"mixed", FunctionArity::AtLeast(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnArgumentCount},
+      ScalarFunction{"mixed", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnExact},
   };
   const FunctionRegistry registry{std::span<const ScalarFunction>{functions}};
 
@@ -199,21 +199,21 @@ TEST(FunctionRegistryTest, FoldsOnlyAsciiBytesInFunctionNames) {
   const std::string folded_ascii_name = TextFromBytes({0x66, 0xc0});
   const std::string different_high_byte = TextFromBytes({0x66, 0xe0});
   const std::array functions{
-      ScalarFunction{registered_name, FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnNull},
+      ScalarFunction{registered_name, FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnNull},
   };
   const FunctionRegistry registry{std::span<const ScalarFunction>{functions}};
 
   EXPECT_TRUE(registry.Resolve(folded_ascii_name, 0).has_value());
   const auto different = registry.Resolve(different_high_byte, 0);
   ASSERT_FALSE(different.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, different.error().code());
+  EXPECT_EQ(ErrorCode::Generic, different.error().code());
 }
 
 TEST(FunctionRegistryTest, ReportsUnknownNamesWrongArityAndDirectMisuse) {
   const std::array functions{
-      ScalarFunction{"known", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnNull},
+      ScalarFunction{"known", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnNull},
   };
   const FunctionRegistry registry{std::span<const ScalarFunction>{functions}};
 
@@ -222,17 +222,17 @@ TEST(FunctionRegistryTest, ReportsUnknownNamesWrongArityAndDirectMisuse) {
   const auto known = registry.Resolve("known", 1);
 
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, missing.error().code());
+  EXPECT_EQ(ErrorCode::Generic, missing.error().code());
   EXPECT_EQ("no such function: absent", missing.error().message());
   ASSERT_FALSE(wrong_arity.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, wrong_arity.error().code());
+  EXPECT_EQ(ErrorCode::Generic, wrong_arity.error().code());
   EXPECT_EQ("wrong number of arguments to function KNOWN()", wrong_arity.error().message());
   ASSERT_TRUE(known.has_value());
 
   const auto misuse =
       (*known)->Invoke(ScalarFunctionContext{BinaryCollation()}, std::span<const SqlValue>{});
   ASSERT_FALSE(misuse.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, misuse.error().code());
+  EXPECT_EQ(ErrorCode::Generic, misuse.error().code());
   EXPECT_EQ("wrong number of arguments to function known()", misuse.error().message());
 }
 
@@ -312,8 +312,8 @@ TEST(FunctionRegistryTest, ExposesDeterminismCollationAndArityMetadata) {
   }
 
   const std::array functions{
-      ScalarFunction{"volatile", FunctionArity::Exact(0), FunctionDeterminism::kNonDeterministic,
-                     FunctionCollationUse::kNone, ReturnNull},
+      ScalarFunction{"volatile", FunctionArity::Exact(0), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, ReturnNull},
   };
   const FunctionRegistry registry{std::span<const ScalarFunction>{functions}};
   const auto volatile_function = registry.Resolve("volatile", 0);
@@ -327,7 +327,7 @@ TEST(FunctionRegistryTest, KeepsLazySpecialFormsOutOfEagerScalarDispatch) {
     SCOPED_TRACE(name);
     const auto function = CoreFunctionRegistry().Resolve(name, 2);
     ASSERT_FALSE(function.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, function.error().code());
+    EXPECT_EQ(ErrorCode::Generic, function.error().code());
     EXPECT_EQ("no such function: " + std::string{name}, function.error().message());
   }
 }
@@ -336,7 +336,7 @@ TEST(FunctionRegistryTest, KeepsInstrumentationProbeOutOfOrdinaryRegistry) {
   const auto function = CoreFunctionRegistry().Resolve("modern_sqlite_probe", 2);
 
   ASSERT_FALSE(function.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, function.error().code());
+  EXPECT_EQ(ErrorCode::Generic, function.error().code());
   EXPECT_EQ("no such function: modern_sqlite_probe", function.error().message());
 }
 
@@ -346,7 +346,7 @@ TEST(AggregateFunctionRegistryTest, ResolvesCountAndOwnsLazyState) {
   EXPECT_EQ("count", (*function)->name());
   EXPECT_TRUE((*function)->is_deterministic());
   EXPECT_FALSE((*function)->uses_collation());
-  EXPECT_EQ(AggregateExtremumKind::kNone, (*function)->extremum_kind());
+  EXPECT_EQ(AggregateExtremumKind::None, (*function)->extremum_kind());
 
   AggregateState state = (*function)->CreateState();
   EXPECT_TRUE(state.valid());
@@ -357,7 +357,7 @@ TEST(AggregateFunctionRegistryTest, ResolvesCountAndOwnsLazyState) {
       (*function)->Step(state, AggregateFunctionContext{BinaryCollation(), ByteCount{1024}},
                         std::span<const SqlValue>{});
   ASSERT_TRUE(stepped.has_value());
-  EXPECT_EQ(AggregateStepEffect::kNoRepresentativePreference, *stepped);
+  EXPECT_EQ(AggregateStepEffect::NoRepresentativePreference, *stepped);
   EXPECT_TRUE(state.initialized());
 
   ExpectInteger((*function)->Finalize(state), 1);
@@ -378,51 +378,51 @@ TEST(AggregateFunctionRegistryTest, PublishesCoreMetadataAndSeparateScalarResolu
       ExpectedAggregate{.name = "count",
                         .argument_count = 0,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "count",
                         .argument_count = 1,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "sum",
                         .argument_count = 1,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "total",
                         .argument_count = 1,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "avg",
                         .argument_count = 1,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "min",
                         .argument_count = 1,
                         .uses_collation = true,
-                        .extremum = AggregateExtremumKind::kMinimum},
+                        .extremum = AggregateExtremumKind::Minimum},
       ExpectedAggregate{.name = "max",
                         .argument_count = 1,
                         .uses_collation = true,
-                        .extremum = AggregateExtremumKind::kMaximum},
+                        .extremum = AggregateExtremumKind::Maximum},
       ExpectedAggregate{.name = "group_concat",
                         .argument_count = 1,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "group_concat",
                         .argument_count = 2,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "string_agg",
                         .argument_count = 2,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "json_group_array",
                         .argument_count = 1,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
       ExpectedAggregate{.name = "json_group_object",
                         .argument_count = 2,
                         .uses_collation = false,
-                        .extremum = AggregateExtremumKind::kNone},
+                        .extremum = AggregateExtremumKind::None},
   };
 
   EXPECT_EQ(expected.size(), CoreFunctionRegistry().aggregate_functions().size());
@@ -465,15 +465,15 @@ TEST(AggregateFunctionStateTest, EnforcesMoveDescriptorAndFinalizationLifecycle)
                  std::span<const SqlValue>{});
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(invalid_step.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_step.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_step.error().code());
 
   const std::array one{SqlValue::Integer(1)};
   const auto wrong_function =
       sum.Step(moved, AggregateFunctionContext{BinaryCollation(), ByteCount{1024}}, one);
   ASSERT_FALSE(wrong_function.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, wrong_function.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, wrong_function.error().code());
 
-  EXPECT_EQ(AggregateStepEffect::kNoRepresentativePreference,
+  EXPECT_EQ(AggregateStepEffect::NoRepresentativePreference,
             StepAggregate(count, moved, std::span<const SqlValue>{}));
   ExpectInteger(count.Finalize(moved), 1);
   const auto finalized_step =
@@ -482,8 +482,8 @@ TEST(AggregateFunctionStateTest, EnforcesMoveDescriptorAndFinalizationLifecycle)
   const auto finalized_again = count.Finalize(moved);
   ASSERT_FALSE(finalized_step.has_value());
   ASSERT_FALSE(finalized_again.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, finalized_step.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, finalized_again.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, finalized_step.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, finalized_again.error().code());
 
   moved.Reset();
   EXPECT_FALSE(moved.initialized());
@@ -494,7 +494,7 @@ TEST(AggregateFunctionStateTest, EnforcesMoveDescriptorAndFinalizationLifecycle)
   const auto wrong_arity = count.Step(
       wrong_arity_state, AggregateFunctionContext{BinaryCollation(), ByteCount{1024}}, one);
   ASSERT_FALSE(wrong_arity.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, wrong_arity.error().code());
+  EXPECT_EQ(ErrorCode::Generic, wrong_arity.error().code());
 }
 
 TEST(CoreAggregateTest, CountHandlesEmptyNullAndZeroArgumentInputs) {
@@ -545,7 +545,7 @@ TEST(CoreAggregateTest, NumericTextClassificationPreservesAndClearsOverflowLatch
     const auto overflow = sum.Finalize(retained);
     EXPECT_FALSE(overflow.has_value());
     if (!overflow.has_value()) {
-      EXPECT_EQ(ErrorCode::kGeneric, overflow.error().code());
+      EXPECT_EQ(ErrorCode::Generic, overflow.error().code());
       EXPECT_EQ("integer overflow", overflow.error().message());
     }
     EXPECT_TRUE(retained.finalized());
@@ -603,7 +603,7 @@ TEST(CoreAggregateTest, NumericAggregatesMatchSQLiteTypesOverflowAndCompensation
   StepOne(sum, overflow, SqlValue::Integer(1));
   const auto overflow_result = sum.Finalize(overflow);
   ASSERT_FALSE(overflow_result.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, overflow_result.error().code());
+  EXPECT_EQ(ErrorCode::Generic, overflow_result.error().code());
   EXPECT_EQ("integer overflow", overflow_result.error().message());
   EXPECT_TRUE(overflow.finalized());
   EXPECT_FALSE(overflow.initialized());
@@ -624,7 +624,7 @@ TEST(CoreAggregateTest, NumericAggregatesMatchSQLiteTypesOverflowAndCompensation
   StepOne(sum, text_cleared, TextValue("1e0"));
   const auto text_cleared_result = sum.Finalize(text_cleared);
   ASSERT_TRUE(text_cleared_result.has_value());
-  EXPECT_EQ(SqlValueType::kReal, text_cleared_result->type());
+  EXPECT_EQ(SqlValueType::Real, text_cleared_result->type());
 
   AggregateState total_overflow = total.CreateState();
   AggregateState average_overflow = average.CreateState();
@@ -659,26 +659,26 @@ TEST(CoreAggregateTest, MinMaxPreserveFirstTiesCollationAndRepresentativeEffects
   const AggregateFunction& maximum = ResolveAggregate("max", 1);
 
   AggregateState all_null = minimum.CreateState();
-  EXPECT_EQ(AggregateStepEffect::kReplaceRepresentative, StepOne(minimum, all_null, SqlValue{}));
+  EXPECT_EQ(AggregateStepEffect::ReplaceRepresentative, StepOne(minimum, all_null, SqlValue{}));
   EXPECT_TRUE(all_null.initialized());
-  EXPECT_EQ(AggregateStepEffect::kReplaceRepresentative, StepOne(minimum, all_null, SqlValue{}));
+  EXPECT_EQ(AggregateStepEffect::ReplaceRepresentative, StepOne(minimum, all_null, SqlValue{}));
   ExpectNull(minimum.Finalize(all_null));
 
   AggregateState text_minimum = minimum.CreateState();
-  EXPECT_EQ(AggregateStepEffect::kReplaceRepresentative,
+  EXPECT_EQ(AggregateStepEffect::ReplaceRepresentative,
             StepOne(minimum, text_minimum, TextValue("b"), NoCaseCollation()));
-  EXPECT_EQ(AggregateStepEffect::kKeepRepresentative,
+  EXPECT_EQ(AggregateStepEffect::KeepRepresentative,
             StepOne(minimum, text_minimum, TextValue("B"), NoCaseCollation()));
-  EXPECT_EQ(AggregateStepEffect::kReplaceRepresentative,
+  EXPECT_EQ(AggregateStepEffect::ReplaceRepresentative,
             StepOne(minimum, text_minimum, TextValue("a"), NoCaseCollation()));
-  EXPECT_EQ(AggregateStepEffect::kKeepRepresentative,
+  EXPECT_EQ(AggregateStepEffect::KeepRepresentative,
             StepOne(minimum, text_minimum, SqlValue{}, NoCaseCollation()));
   ExpectText(minimum.Finalize(text_minimum), "a");
 
   AggregateState numeric_tie = maximum.CreateState();
-  EXPECT_EQ(AggregateStepEffect::kReplaceRepresentative,
+  EXPECT_EQ(AggregateStepEffect::ReplaceRepresentative,
             StepOne(maximum, numeric_tie, SqlValue::Integer(1)));
-  EXPECT_EQ(AggregateStepEffect::kKeepRepresentative,
+  EXPECT_EQ(AggregateStepEffect::KeepRepresentative,
             StepOne(maximum, numeric_tie, SqlValue::Real(1.0)));
   ExpectInteger(maximum.Finalize(numeric_tie), 1);
 
@@ -749,13 +749,13 @@ TEST(CoreAggregateTest, GroupConcatMatchesSQLiteSeparatorsTypesLimitsAndLazyStat
   ExpectText(one_argument.Finalize(empty_at_zero_limit), "");
 
   AggregateState exceeded = one_argument.CreateState();
-  EXPECT_EQ(AggregateStepEffect::kNoRepresentativePreference,
+  EXPECT_EQ(AggregateStepEffect::NoRepresentativePreference,
             StepOne(one_argument, exceeded, TextValue("a"), BinaryCollation(), ByteCount{2}));
-  EXPECT_EQ(AggregateStepEffect::kNoRepresentativePreference,
+  EXPECT_EQ(AggregateStepEffect::NoRepresentativePreference,
             StepOne(one_argument, exceeded, TextValue("b"), BinaryCollation(), ByteCount{2}));
   const auto too_large = one_argument.Finalize(exceeded);
   ASSERT_FALSE(too_large.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, too_large.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, too_large.error().code());
   EXPECT_EQ("string or blob too big", too_large.error().message());
 }
 
@@ -821,7 +821,7 @@ TEST(CoreFunctionTest, AbsPropagatesNullConvertsInputsAndReportsOverflow) {
 
   const auto overflow = InvokeCore("abs", overflow_argument);
   ASSERT_FALSE(overflow.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, overflow.error().code());
+  EXPECT_EQ(ErrorCode::Generic, overflow.error().code());
   EXPECT_EQ("integer overflow", overflow.error().message());
 }
 
@@ -933,7 +933,7 @@ TEST(CoreFunctionTest, SubstrAndSubstringMatchSQLiteTextUtf8AndBlobRules) {
       InvokeCore("substr", std::array{BlobValue(std::string{"\x01\x02\x03\x04", 4}),
                                       SqlValue::Integer(2), SqlValue::Integer(2)});
   ASSERT_TRUE(blob_slice.has_value());
-  ASSERT_EQ(SqlValueType::kBlob, blob_slice->type());
+  ASSERT_EQ(SqlValueType::Blob, blob_slice->type());
   EXPECT_EQ((std::string{"\x02\x03", 2}), AsStringView(*blob_slice->blob_value()));
   ExpectNull(InvokeCore("substr", std::array{TextValue("abc"), SqlValue{}, SqlValue::Integer(1)}));
 }
@@ -998,11 +998,11 @@ TEST(CoreFunctionTest, RoundHexQuoteZeroblobUnicodeCharAndOctetLength) {
 
   const auto zeros = InvokeCore("zeroblob", std::array{SqlValue::Integer(3)});
   ASSERT_TRUE(zeros.has_value());
-  ASSERT_EQ(SqlValueType::kBlob, zeros->type());
+  ASSERT_EQ(SqlValueType::Blob, zeros->type());
   EXPECT_EQ((std::string{"\0\0\0", 3}), AsStringView(*zeros->blob_value()));
   const auto empty_zeros = InvokeCore("zeroblob", std::array{SqlValue::Integer(-5)});
   ASSERT_TRUE(empty_zeros.has_value());
-  ASSERT_EQ(SqlValueType::kBlob, empty_zeros->type());
+  ASSERT_EQ(SqlValueType::Blob, empty_zeros->type());
   EXPECT_TRUE(empty_zeros->blob_value()->empty());
 
   ExpectInteger(InvokeCore("unicode", std::array{TextValue("A")}), 65);
@@ -1080,7 +1080,7 @@ TEST(CoreFunctionTest, ReviewRegressionsRoundNulUtf8InstrGlobAndLike) {
   // Oversized limits return typed errors cleanly.
   const auto huge_zero = InvokeCore("zeroblob", std::array{SqlValue::Integer(2'000'000'000)});
   ASSERT_FALSE(huge_zero.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, huge_zero.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, huge_zero.error().code());
   const auto huge_like =
       InvokeCore("like", std::array{TextValue(std::string(50'001U, 'a')), TextValue("a")});
   ASSERT_FALSE(huge_like.has_value());

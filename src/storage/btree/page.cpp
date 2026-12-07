@@ -40,15 +40,15 @@ constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
 }
 
 [[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return MakeError(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kCorruption, message);
+  return MakeError(ErrorCode::Corruption, message);
 }
 
 [[nodiscard]] Error OutOfRange(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kOutOfRange, message);
+  return MakeError(ErrorCode::OutOfRange, message);
 }
 
 [[nodiscard]] std::uint16_t Load16(ByteView bytes, std::size_t offset) noexcept {
@@ -91,7 +91,7 @@ constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
 
 [[nodiscard]] std::size_t LocalPayloadSize(BtreePageGeometry geometry, BtreePageType type,
                                            std::size_t payload_size) noexcept {
-  const std::size_t maximum = type == BtreePageType::kLeafTable
+  const std::size_t maximum = type == BtreePageType::LeafTable
                                   ? geometry.maximum_table_leaf_local_payload().value()
                                   : geometry.maximum_index_local_payload().value();
   if (payload_size <= maximum) {
@@ -106,14 +106,14 @@ constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
 
 [[nodiscard]] Result<BtreePageType> DecodePageType(std::byte value) {
   switch (std::to_integer<std::uint8_t>(value)) {
-    case static_cast<std::uint8_t>(BtreePageType::kInteriorIndex):
-      return BtreePageType::kInteriorIndex;
-    case static_cast<std::uint8_t>(BtreePageType::kInteriorTable):
-      return BtreePageType::kInteriorTable;
-    case static_cast<std::uint8_t>(BtreePageType::kLeafIndex):
-      return BtreePageType::kLeafIndex;
-    case static_cast<std::uint8_t>(BtreePageType::kLeafTable):
-      return BtreePageType::kLeafTable;
+    case static_cast<std::uint8_t>(BtreePageType::InteriorIndex):
+      return BtreePageType::InteriorIndex;
+    case static_cast<std::uint8_t>(BtreePageType::InteriorTable):
+      return BtreePageType::InteriorTable;
+    case static_cast<std::uint8_t>(BtreePageType::LeafIndex):
+      return BtreePageType::LeafIndex;
+    case static_cast<std::uint8_t>(BtreePageType::LeafTable):
+      return BtreePageType::LeafTable;
     default:
       return std::unexpected(Corruption("B-tree page has an invalid type"));
   }
@@ -189,8 +189,8 @@ Result<BtreePageView> BtreePageView::Parse(ByteView page, PageNumber page_number
     return std::unexpected(std::move(decoded_type.error()));
   }
   const BtreePageType type = *decoded_type;
-  const bool is_leaf = type == BtreePageType::kLeafIndex || type == BtreePageType::kLeafTable;
-  const bool is_table = type == BtreePageType::kInteriorTable || type == BtreePageType::kLeafTable;
+  const bool is_leaf = type == BtreePageType::LeafIndex || type == BtreePageType::LeafTable;
+  const bool is_table = type == BtreePageType::InteriorTable || type == BtreePageType::LeafTable;
   if (page_number == PageNumber{1} && !is_table) {
     return std::unexpected(Corruption("database page one must contain a table B-tree"));
   }
@@ -523,7 +523,7 @@ template <bool kLeaf>
     }
     ++probes;
     if (key == rowid) {
-      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
       for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
         MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
       }
@@ -538,7 +538,7 @@ template <bool kLeaf>
     lower = lt ? (index + 1) : lower;
     upper = lt ? upper : (index - 1);
     if (lower > upper) {
-      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
       for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
         MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
       }
@@ -623,7 +623,7 @@ template <bool kLeaf>
       }
       key = std::bit_cast<std::int64_t>(decoded_rowid->value);
     }
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, 1);
     if (key == rowid) {
       return BtreePageSearchResult{
           .cell_index = idx,
@@ -662,7 +662,7 @@ Result<BtreePageSearchResult> BtreePageView::SearchRowid(std::int64_t rowid) con
       .cell_content_offset = cell_content_offset_,
   };
   BtreePageSearchResult fast{};
-  if (type_ == BtreePageType::kLeafTable) {
+  if (type_ == BtreePageType::LeafTable) {
     if (TrySearchRowidFast<true>(ctx, rowid, fast)) {
       return fast;
     }
@@ -686,7 +686,7 @@ bool BtreePageView::TrySearchRowid(std::int64_t rowid,
       .cell_count = cell_count_,
       .cell_content_offset = cell_content_offset_,
   };
-  if (type_ == BtreePageType::kLeafTable) {
+  if (type_ == BtreePageType::LeafTable) {
     return TrySearchRowidFast<true>(ctx, rowid, result);
   }
   return TrySearchRowidFast<false>(ctx, rowid, result);
@@ -718,7 +718,7 @@ bool BtreePageView::TryDecodeLeafLocalCellSlow(std::size_t index, ByteView& loca
     payload_size = static_cast<std::size_t>(decoded->value);
     cursor = decoded->bytes_consumed.value();
   }
-  if (type_ == BtreePageType::kLeafTable) {
+  if (type_ == BtreePageType::LeafTable) {
     if (cursor >= avail) {
       return false;
     }
@@ -757,7 +757,7 @@ bool BtreePageView::TryDecodeIndexLocalCell(std::size_t index,
     return false;
   }
   const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const bool leaf = type_ == BtreePageType::LeafIndex;
   const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + index * 2U);
   if (offset < cell_content_offset_ || offset > usable_size - (leaf ? 4U : 5U)) {
     return false;
@@ -1110,7 +1110,7 @@ template <bool kLeaf, bool kDesc, bool kPositiveBias>
       last_index = index;
       last_go_right = go_right;
     }
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
     for (std::uint32_t p_i = 0U; p_i < probes; ++p_i) {
       MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
     }
@@ -1154,7 +1154,7 @@ bool BtreePageView::TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
     return true;
   }
   const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
       .geometry = geometry_,
@@ -1230,7 +1230,7 @@ bool BtreePageView::TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
       upper = index;
       comparison = 1;
     } else {
-      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
       for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
         MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
       }
@@ -1239,7 +1239,7 @@ bool BtreePageView::TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
       return true;
     }
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
   for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
     MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
   }
@@ -1268,7 +1268,7 @@ bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options,
     return false;
   }
   const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const bool leaf = type_ == BtreePageType::LeafIndex;
   const std::size_t max_offset = usable_size - (leaf ? 4U : 5U);
   const std::size_t max_local = geometry_.maximum_index_local_payload().value();
   const std::byte* const base_page = page_.data();
@@ -1464,7 +1464,7 @@ bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options,
       upper = index;
       comparison = 1;
     } else {
-      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
       for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
         MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
       }
@@ -1473,7 +1473,7 @@ bool BtreePageView::TrySearchIndexTextBinaryRange(IndexTextProbeOptions options,
       return true;
     }
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
   for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
     MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
   }
@@ -1488,7 +1488,7 @@ bool BtreePageView::TryBuildIndexTextPivots(bool allow_const_ints, bool descendi
     return false;
   }
   const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const bool leaf = type_ == BtreePageType::LeafIndex;
   const std::size_t max_offset = usable_size - (leaf ? 4U : 5U);
   const std::size_t max_local = geometry_.maximum_index_local_payload().value();
   const std::byte* const base_page = page_.data();
@@ -1641,7 +1641,7 @@ bool BtreePageView::TrySearchIndexInt64(IndexInt64ProbeOptions options,
     return true;
   }
   const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
       .geometry = geometry_,
@@ -1686,7 +1686,7 @@ bool BtreePageView::TrySearchIndexInt64(IndexInt64ProbeOptions options,
       upper = index;
       comparison = 1;
     } else {
-      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
       for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
         MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
       }
@@ -1695,7 +1695,7 @@ bool BtreePageView::TrySearchIndexInt64(IndexInt64ProbeOptions options,
       return true;
     }
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, probes);
   for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
     MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
   }
@@ -1715,7 +1715,7 @@ bool BtreePageView::TrySearchIndexInt64Range(IndexInt64ProbeOptions options, std
     return true;
   }
   const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
       .geometry = geometry_,
@@ -1742,7 +1742,7 @@ bool BtreePageView::TryBuildIndexInt64Pivots(
     return false;
   }
   const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
       .geometry = geometry_,
@@ -1794,7 +1794,7 @@ bool BtreePageView::TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeO
     return false;
   }
   const std::size_t usable_size = geometry_.usable_size().value();
-  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const bool leaf = type_ == BtreePageType::LeafIndex;
   const IndexCellDecodeContext ctx{
       .page = page_,
       .geometry = geometry_,
@@ -1854,7 +1854,7 @@ Result<BtreeCellSpan> BtreePageView::cell_span(std::size_t index) const {
     }
     cursor = 4U;
   }
-  if (type_ == BtreePageType::kInteriorTable) {
+  if (type_ == BtreePageType::InteriorTable) {
     const auto decoded_rowid = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
     if (!decoded_rowid.has_value()) {
       return std::unexpected(Corruption("B-tree cell varint is truncated"));
@@ -1871,7 +1871,7 @@ Result<BtreeCellSpan> BtreePageView::cell_span(std::size_t index) const {
   }
   cursor += decoded_payload_size->bytes_consumed.value();
   const auto payload_size = static_cast<std::size_t>(decoded_payload_size->value);
-  if (type_ == BtreePageType::kLeafTable) {
+  if (type_ == BtreePageType::LeafTable) {
     if (cursor >= cell_bytes.size()) {
       return std::unexpected(Corruption("B-tree cell varint is truncated"));
     }
@@ -1881,7 +1881,7 @@ Result<BtreeCellSpan> BtreePageView::cell_span(std::size_t index) const {
     }
     cursor += decoded_rowid->bytes_consumed.value();
   }
-  const std::size_t max_local = type_ == BtreePageType::kLeafTable
+  const std::size_t max_local = type_ == BtreePageType::LeafTable
                                     ? geometry_.maximum_table_leaf_local_payload().value()
                                     : geometry_.maximum_index_local_payload().value();
   if (payload_size <= max_local) {
@@ -1937,7 +1937,7 @@ Result<BtreeCellView> BtreePageView::cell(std::size_t index) const {
     cursor = 4;
   }
 
-  if (type_ == BtreePageType::kInteriorTable) {
+  if (type_ == BtreePageType::InteriorTable) {
     const auto decoded_rowid = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
     if (!decoded_rowid.has_value()) {
       return std::unexpected(Corruption("B-tree cell varint is truncated"));
@@ -1960,7 +1960,7 @@ Result<BtreeCellView> BtreePageView::cell(std::size_t index) const {
   cursor += decoded_payload_size->bytes_consumed.value();
   const auto payload_size = static_cast<std::size_t>(decoded_payload_size->value);
 
-  if (type_ == BtreePageType::kLeafTable) {
+  if (type_ == BtreePageType::LeafTable) {
     if (cursor >= cell_bytes.size()) {
       return std::unexpected(Corruption("B-tree cell varint is truncated"));
     }
@@ -1972,7 +1972,7 @@ Result<BtreeCellView> BtreePageView::cell(std::size_t index) const {
     cursor += decoded_rowid->bytes_consumed.value();
   }
 
-  const std::size_t max_local = type_ == BtreePageType::kLeafTable
+  const std::size_t max_local = type_ == BtreePageType::LeafTable
                                     ? geometry_.maximum_table_leaf_local_payload().value()
                                     : geometry_.maximum_index_local_payload().value();
   if (payload_size <= max_local) {
@@ -2188,8 +2188,8 @@ Result<PointerMapEntry> PointerMapView::raw_entry(PageNumber target) const {
   }
   const auto offset = static_cast<std::size_t>(raw_offset);
   const auto raw_type = std::to_integer<std::uint8_t>(page_[offset]);
-  if (raw_type < static_cast<std::uint8_t>(PointerMapType::kRootPage) ||
-      raw_type > static_cast<std::uint8_t>(PointerMapType::kBtreeChild)) {
+  if (raw_type < static_cast<std::uint8_t>(PointerMapType::RootPage) ||
+      raw_type > static_cast<std::uint8_t>(PointerMapType::BtreeChild)) {
     return std::unexpected(Corruption("pointer-map entry has an invalid type"));
   }
 
@@ -2208,7 +2208,7 @@ Result<PointerMapEntry> PointerMapView::entry(PageNumber target) const {
   }
   const auto type = decoded->type;
   const auto raw_parent = decoded->parent.value_or(PageNumber{}).value();
-  if (type == PointerMapType::kRootPage || type == PointerMapType::kFreePage) {
+  if (type == PointerMapType::RootPage || type == PointerMapType::FreePage) {
     if (raw_parent != 0) {
       return std::unexpected(Corruption("root and free pointer-map entries must have parent zero"));
     }

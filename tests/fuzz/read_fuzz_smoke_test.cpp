@@ -116,7 +116,7 @@ namespace {
     if (!stepped.has_value()) {
       return false;
     }
-    if (*stepped == modern_sqlite::ReadStep::kDone) {
+    if (*stepped == modern_sqlite::ReadStep::Done) {
       return statement.Finalize().has_value();
     }
   }

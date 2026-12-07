@@ -17,24 +17,24 @@
 namespace modern_sqlite {
 
 enum class FunctionArityKind : std::uint8_t {
-  kExact,
-  kAtLeast,
+  Exact,
+  AtLeast,
 };
 
 class FunctionArity final {
  public:
   [[nodiscard]] static constexpr FunctionArity Exact(std::size_t argument_count) noexcept {
-    return FunctionArity{FunctionArityKind::kExact, argument_count};
+    return FunctionArity{FunctionArityKind::Exact, argument_count};
   }
 
   [[nodiscard]] static constexpr FunctionArity AtLeast(
       std::size_t minimum_argument_count) noexcept {
-    return FunctionArity{FunctionArityKind::kAtLeast, minimum_argument_count};
+    return FunctionArity{FunctionArityKind::AtLeast, minimum_argument_count};
   }
 
   [[nodiscard]] constexpr FunctionArityKind kind() const noexcept { return kind_; }
   [[nodiscard]] constexpr bool is_exact() const noexcept {
-    return kind_ == FunctionArityKind::kExact;
+    return kind_ == FunctionArityKind::Exact;
   }
   [[nodiscard]] constexpr std::size_t minimum_argument_count() const noexcept {
     return minimum_argument_count_;
@@ -53,13 +53,13 @@ class FunctionArity final {
 };
 
 enum class FunctionDeterminism : std::uint8_t {
-  kDeterministic,
-  kNonDeterministic,
+  Deterministic,
+  NonDeterministic,
 };
 
 enum class FunctionCollationUse : std::uint8_t {
-  kNone,
-  kRequired,
+  None,
+  Required,
 };
 
 enum class ColumnArgumentUse : std::uint8_t {
@@ -110,10 +110,10 @@ class ScalarFunction final {
   [[nodiscard]] constexpr std::string_view name() const noexcept { return name_; }
   [[nodiscard]] constexpr FunctionArity arity() const noexcept { return arity_; }
   [[nodiscard]] constexpr bool is_deterministic() const noexcept {
-    return determinism_ == FunctionDeterminism::kDeterministic;
+    return determinism_ == FunctionDeterminism::Deterministic;
   }
   [[nodiscard]] constexpr bool uses_collation() const noexcept {
-    return collation_use_ == FunctionCollationUse::kRequired;
+    return collation_use_ == FunctionCollationUse::Required;
   }
   [[nodiscard]] ColumnArgumentUse column_argument_use() const noexcept;
 
@@ -133,25 +133,25 @@ class ScalarFunction final {
 };
 
 enum class AggregateExtremumKind : std::uint8_t {
-  kNone,
-  kMinimum,
-  kMaximum,
+  None,
+  Minimum,
+  Maximum,
 };
 
 enum class AggregateStepEffect : std::uint8_t {
-  kNoRepresentativePreference,
-  kKeepRepresentative,
-  kReplaceRepresentative,
+  NoRepresentativePreference,
+  KeepRepresentative,
+  ReplaceRepresentative,
 };
 
 enum class BuiltinAggregateKind : std::uint8_t {
-  kOther = 0,
-  kCount,
-  kSum,
-  kTotal,
-  kAverage,
-  kMinimum,
-  kMaximum,
+  Other = 0,
+  Count,
+  Sum,
+  Total,
+  Average,
+  Minimum,
+  Maximum,
 };
 
 class AggregateFunctionContext final {
@@ -233,37 +233,37 @@ class AggregateFunction final {
   [[nodiscard]] constexpr std::string_view name() const noexcept { return name_; }
   [[nodiscard]] constexpr FunctionArity arity() const noexcept { return arity_; }
   [[nodiscard]] constexpr bool is_deterministic() const noexcept {
-    return determinism_ == FunctionDeterminism::kDeterministic;
+    return determinism_ == FunctionDeterminism::Deterministic;
   }
   [[nodiscard]] constexpr bool uses_collation() const noexcept {
-    return collation_use_ == FunctionCollationUse::kRequired;
+    return collation_use_ == FunctionCollationUse::Required;
   }
   [[nodiscard]] constexpr AggregateExtremumKind extremum_kind() const noexcept {
     return extremum_kind_;
   }
   [[nodiscard]] constexpr bool supports_window() const noexcept {
-    return kind_ != Kind::kCustom || custom_hooks_.value != nullptr;
+    return kind_ != Kind::Custom || custom_hooks_.value != nullptr;
   }
   [[nodiscard]] constexpr bool has_inverse() const noexcept {
-    return kind_ == Kind::kCustom && custom_hooks_.inverse != nullptr;
+    return kind_ == Kind::Custom && custom_hooks_.inverse != nullptr;
   }
-  [[nodiscard]] constexpr bool is_custom() const noexcept { return kind_ == Kind::kCustom; }
+  [[nodiscard]] constexpr bool is_custom() const noexcept { return kind_ == Kind::Custom; }
   [[nodiscard]] constexpr BuiltinAggregateKind builtin_kind() const noexcept {
     switch (kind_) {
-      case Kind::kCount:
-        return BuiltinAggregateKind::kCount;
-      case Kind::kSum:
-        return BuiltinAggregateKind::kSum;
-      case Kind::kTotal:
-        return BuiltinAggregateKind::kTotal;
-      case Kind::kAverage:
-        return BuiltinAggregateKind::kAverage;
-      case Kind::kMinimum:
-        return BuiltinAggregateKind::kMinimum;
-      case Kind::kMaximum:
-        return BuiltinAggregateKind::kMaximum;
+      case Kind::Count:
+        return BuiltinAggregateKind::Count;
+      case Kind::Sum:
+        return BuiltinAggregateKind::Sum;
+      case Kind::Total:
+        return BuiltinAggregateKind::Total;
+      case Kind::Average:
+        return BuiltinAggregateKind::Average;
+      case Kind::Minimum:
+        return BuiltinAggregateKind::Minimum;
+      case Kind::Maximum:
+        return BuiltinAggregateKind::Maximum;
       default:
-        return BuiltinAggregateKind::kOther;
+        return BuiltinAggregateKind::Other;
     }
   }
   [[nodiscard]] bool TryReadFastAccum(const AggregateState& state,
@@ -299,10 +299,10 @@ class AggregateFunction final {
       return false;
     }
     switch (kind_) {
-      case Kind::kCount:
-        if (!arguments.empty() && arguments.front().type() == SqlValueType::kNull) {
+      case Kind::Count:
+        if (!arguments.empty() && arguments.front().type() == SqlValueType::Null) {
           state.fast_.active = true;
-          effect_out = AggregateStepEffect::kNoRepresentativePreference;
+          effect_out = AggregateStepEffect::NoRepresentativePreference;
           return true;
         }
         if (state.fast_.count == std::numeric_limits<std::int64_t>::max()) {
@@ -310,16 +310,16 @@ class AggregateFunction final {
         }
         state.fast_.active = true;
         ++state.fast_.count;
-        effect_out = AggregateStepEffect::kNoRepresentativePreference;
+        effect_out = AggregateStepEffect::NoRepresentativePreference;
         return true;
-      case Kind::kSum:
-      case Kind::kTotal:
-      case Kind::kAverage: {
+      case Kind::Sum:
+      case Kind::Total:
+      case Kind::Average: {
         const SqlValue& arg = arguments.front();
         const SqlValueType arg_type = arg.type();
-        if (arg_type == SqlValueType::kNull) {
+        if (arg_type == SqlValueType::Null) {
           state.fast_.active = true;
-          effect_out = AggregateStepEffect::kNoRepresentativePreference;
+          effect_out = AggregateStepEffect::NoRepresentativePreference;
           return true;
         }
         const auto rhs_opt = arg.integer_value();
@@ -335,17 +335,17 @@ class AggregateFunction final {
         state.fast_.active = true;
         ++state.fast_.count;
         state.fast_.value = lhs + rhs;
-        effect_out = AggregateStepEffect::kNoRepresentativePreference;
+        effect_out = AggregateStepEffect::NoRepresentativePreference;
         return true;
       }
-      case Kind::kMinimum:
-      case Kind::kMaximum: {
+      case Kind::Minimum:
+      case Kind::Maximum: {
         const SqlValue& arg = arguments.front();
         const SqlValueType arg_type = arg.type();
-        if (arg_type == SqlValueType::kNull) {
+        if (arg_type == SqlValueType::Null) {
           state.fast_.active = true;
-          effect_out = state.fast_.has_value ? AggregateStepEffect::kKeepRepresentative
-                                             : AggregateStepEffect::kReplaceRepresentative;
+          effect_out = state.fast_.has_value ? AggregateStepEffect::KeepRepresentative
+                                             : AggregateStepEffect::ReplaceRepresentative;
           return true;
         }
         const auto rhs_opt = arg.integer_value();
@@ -357,16 +357,16 @@ class AggregateFunction final {
         if (!state.fast_.has_value) {
           state.fast_.has_value = true;
           state.fast_.value = rhs;
-          effect_out = AggregateStepEffect::kReplaceRepresentative;
+          effect_out = AggregateStepEffect::ReplaceRepresentative;
           return true;
         }
         const bool replace =
-            (kind_ == Kind::kMinimum) ? (rhs < state.fast_.value) : (rhs > state.fast_.value);
+            (kind_ == Kind::Minimum) ? (rhs < state.fast_.value) : (rhs > state.fast_.value);
         if (replace) {
           state.fast_.value = rhs;
-          effect_out = AggregateStepEffect::kReplaceRepresentative;
+          effect_out = AggregateStepEffect::ReplaceRepresentative;
         } else {
-          effect_out = AggregateStepEffect::kKeepRepresentative;
+          effect_out = AggregateStepEffect::KeepRepresentative;
         }
         return true;
       }
@@ -386,16 +386,16 @@ class AggregateFunction final {
   friend const FunctionRegistry& CoreFunctionRegistry() noexcept;
 
   enum class Kind : std::uint8_t {
-    kCount,
-    kSum,
-    kTotal,
-    kAverage,
-    kMinimum,
-    kMaximum,
-    kGroupConcat,
-    kJsonGroupArray,
-    kJsonGroupObject,
-    kCustom,
+    Count,
+    Sum,
+    Total,
+    Average,
+    Minimum,
+    Maximum,
+    GroupConcat,
+    JsonGroupArray,
+    JsonGroupObject,
+    Custom,
   };
 
   constexpr AggregateFunction(std::string_view name, FunctionArity arity,
@@ -413,9 +413,9 @@ class AggregateFunction final {
       : name_(name),
         arity_(arity),
         determinism_(determinism),
-        collation_use_(FunctionCollationUse::kNone),
-        extremum_kind_(AggregateExtremumKind::kNone),
-        kind_(Kind::kCustom),
+        collation_use_(FunctionCollationUse::None),
+        extremum_kind_(AggregateExtremumKind::None),
+        kind_(Kind::Custom),
         custom_hooks_(hooks) {}
 
   std::string_view name_;

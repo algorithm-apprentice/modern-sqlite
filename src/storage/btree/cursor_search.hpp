@@ -34,11 +34,11 @@ namespace modern_sqlite::btree_internal {
 
 [[nodiscard]] inline bool IsValidSeekMode(BtreeSeekMode mode) noexcept {
   switch (mode) {
-    case BtreeSeekMode::kEqual:
-    case BtreeSeekMode::kGreaterOrEqual:
-    case BtreeSeekMode::kGreater:
-    case BtreeSeekMode::kLessOrEqual:
-    case BtreeSeekMode::kLess:
+    case BtreeSeekMode::Equal:
+    case BtreeSeekMode::GreaterOrEqual:
+    case BtreeSeekMode::Greater:
+    case BtreeSeekMode::LessOrEqual:
+    case BtreeSeekMode::Less:
       return true;
   }
   return false;
@@ -53,25 +53,25 @@ namespace modern_sqlite::btree_internal {
   if (!text_encoding.has_value()) {
     return std::unexpected(std::move(text_encoding.error()));
   }
-  if (*text_encoding != DatabaseTextEncoding::kUtf8) {
+  if (*text_encoding != DatabaseTextEncoding::Utf8) {
     return std::unexpected(
-        MakeCursorError(ErrorCode::kProtocol, "UTF-16 index comparison is not implemented"));
+        MakeCursorError(ErrorCode::Protocol, "UTF-16 index comparison is not implemented"));
   }
   return RecordCodecOptions{.schema_format = *schema_format};
 }
 
 [[nodiscard]] inline EqualPrefixResult PrefixResultFor(BtreeSeekMode mode) noexcept {
   switch (mode) {
-    case BtreeSeekMode::kEqual:
-      return EqualPrefixResult::kEquivalent;
-    case BtreeSeekMode::kGreaterOrEqual:
-    case BtreeSeekMode::kLess:
-      return EqualPrefixResult::kGreater;
-    case BtreeSeekMode::kGreater:
-    case BtreeSeekMode::kLessOrEqual:
-      return EqualPrefixResult::kLess;
+    case BtreeSeekMode::Equal:
+      return EqualPrefixResult::Equivalent;
+    case BtreeSeekMode::GreaterOrEqual:
+    case BtreeSeekMode::Less:
+      return EqualPrefixResult::Greater;
+    case BtreeSeekMode::Greater:
+    case BtreeSeekMode::LessOrEqual:
+      return EqualPrefixResult::Less;
   }
-  return EqualPrefixResult::kEquivalent;
+  return EqualPrefixResult::Equivalent;
 }
 
 [[nodiscard]] inline std::optional<BtreePageView> TryParseCachedPage(
@@ -130,7 +130,7 @@ template <typename CompareCell>
   int comparison = 0;
   while (lower < upper) {
     index = lower + (upper - lower - 1U) / 2U;
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, 1);
     auto ordering = compare_cell(index);
     if (!ordering.has_value()) {
       return std::unexpected(std::move(ordering.error()));
@@ -173,11 +173,11 @@ struct LoadedBtreeRoot {
   }
   if (page->is_table() != table) {
     return std::unexpected(
-        MakeCursorError(ErrorCode::kCorruption, "B-tree root has the wrong tree kind"));
+        MakeCursorError(ErrorCode::Corruption, "B-tree root has the wrong tree kind"));
   }
   if (page->cell_count() == 0 && !page->is_leaf() && root_page != PageNumber{1}) {
     return std::unexpected(MakeCursorError(
-        ErrorCode::kCorruption, "only page one may contain an empty interior B-tree root"));
+        ErrorCode::Corruption, "only page one may contain an empty interior B-tree root"));
   }
   return LoadedBtreeRoot{.pin = std::move(*pin), .view = *page};
 }
@@ -201,7 +201,7 @@ template <typename CursorCoreT>
       const auto cells = static_cast<std::uint64_t>((*page)->cell_count());
       if (cells > std::numeric_limits<std::uint64_t>::max() - entries) {
         return std::unexpected(
-            MakeCursorError(ErrorCode::kCorruption, "B-tree entry count is out of range"));
+            MakeCursorError(ErrorCode::Corruption, "B-tree entry count is out of range"));
       }
       entries += cells;
     }

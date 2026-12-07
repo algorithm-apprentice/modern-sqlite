@@ -33,12 +33,12 @@ constexpr int kReadOnlyFlags = SQLITE_OPEN_READONLY + SQLITE_OPEN_NOMUTEX;
 constexpr int kCreateFlags = SQLITE_OPEN_READWRITE + SQLITE_OPEN_CREATE + SQLITE_OPEN_NOMUTEX;
 
 enum class CrashOperation : std::uint8_t {
-  kImplicitCommit,
-  kExplicitCommit,
-  kStatementRollback,
-  kNamedRollback,
-  kTransactionSavepoint,
-  kFullRollback,
+  ImplicitCommit,
+  ExplicitCommit,
+  StatementRollback,
+  NamedRollback,
+  TransactionSavepoint,
+  FullRollback,
 };
 
 struct Row {
@@ -78,17 +78,17 @@ void RequireStatus(modern_sqlite::Status status) {
 
 [[nodiscard]] std::string_view OperationName(CrashOperation operation) noexcept {
   switch (operation) {
-    case CrashOperation::kImplicitCommit:
+    case CrashOperation::ImplicitCommit:
       return "implicit-commit";
-    case CrashOperation::kExplicitCommit:
+    case CrashOperation::ExplicitCommit:
       return "explicit-commit";
-    case CrashOperation::kStatementRollback:
+    case CrashOperation::StatementRollback:
       return "statement-rollback";
-    case CrashOperation::kNamedRollback:
+    case CrashOperation::NamedRollback:
       return "named-rollback";
-    case CrashOperation::kTransactionSavepoint:
+    case CrashOperation::TransactionSavepoint:
       return "transaction-savepoint";
-    case CrashOperation::kFullRollback:
+    case CrashOperation::FullRollback:
       return "full-rollback";
   }
   return "unknown";
@@ -276,9 +276,9 @@ void WriteImage(const std::filesystem::path& path, modern_sqlite::ByteView image
 [[nodiscard]] bool InsertRow(modern_sqlite::TransactionCoordinator& coordinator,
                              modern_sqlite::PageNumber root_page, Row row,
                              modern_sqlite::StatementRollbackMode rollback =
-                                 modern_sqlite::StatementRollbackMode::kStatement) {
+                                 modern_sqlite::StatementRollbackMode::StatementScope) {
   auto statement = coordinator.BeginStatement(modern_sqlite::TransactionStatementOptions{
-      .access = modern_sqlite::StatementAccess::kWrite,
+      .access = modern_sqlite::StatementAccess::Write,
       .rollback = rollback,
   });
   if (!statement.has_value() || statement->writer() == nullptr) {
@@ -296,7 +296,7 @@ void WriteImage(const std::filesystem::path& path, modern_sqlite::ByteView image
                                       const modern_sqlite::test::WritePagerFixedVfs& vfs,
                                       modern_sqlite::PageNumber root_page, Row row) {
   auto statement = coordinator.BeginStatement(modern_sqlite::TransactionStatementOptions{
-      .access = modern_sqlite::StatementAccess::kWrite,
+      .access = modern_sqlite::StatementAccess::Write,
   });
   if (!statement.has_value() || statement->writer() == nullptr) {
     return false;
@@ -324,24 +324,24 @@ void WriteImage(const std::filesystem::path& path, modern_sqlite::ByteView image
   modern_sqlite::TransactionCoordinator coordinator = std::move(*opened);
 
   switch (operation) {
-    case CrashOperation::kImplicitCommit:
+    case CrashOperation::ImplicitCommit:
       return InsertRow(coordinator, root_page,
                        Row{.rowid = 2, .payload_size = 380U, .fill = std::byte{0x02}});
-    case CrashOperation::kExplicitCommit:
+    case CrashOperation::ExplicitCommit:
       return coordinator.Begin().has_value() &&
              InsertRow(coordinator, root_page,
                        Row{.rowid = 2, .payload_size = 8U, .fill = std::byte{0x02}}) &&
              InsertRow(coordinator, root_page,
                        Row{.rowid = 3, .payload_size = 2'000U, .fill = std::byte{0x03}}) &&
              coordinator.Commit().has_value();
-    case CrashOperation::kStatementRollback: {
+    case CrashOperation::StatementRollback: {
       if (!coordinator.Begin().has_value() ||
           !InsertRow(coordinator, root_page,
                      Row{.rowid = 2, .payload_size = 8U, .fill = std::byte{0x02}})) {
         return false;
       }
       auto statement = coordinator.BeginStatement(modern_sqlite::TransactionStatementOptions{
-          .access = modern_sqlite::StatementAccess::kWrite,
+          .access = modern_sqlite::StatementAccess::Write,
       });
       if (!statement.has_value() || statement->writer() == nullptr) {
         return false;
@@ -355,7 +355,7 @@ void WriteImage(const std::filesystem::path& path, modern_sqlite::ByteView image
       }
       return coordinator.Commit().has_value();
     }
-    case CrashOperation::kNamedRollback:
+    case CrashOperation::NamedRollback:
       return coordinator.Begin().has_value() &&
              coordinator.Savepoint(modern_sqlite::Utf8View{"s"}).has_value() &&
              InsertRowWithSpill(coordinator, vfs, root_page,
@@ -364,18 +364,18 @@ void WriteImage(const std::filesystem::path& path, modern_sqlite::ByteView image
              InsertRow(coordinator, root_page,
                        Row{.rowid = 3, .payload_size = 8U, .fill = std::byte{0x03}}) &&
              coordinator.Commit().has_value();
-    case CrashOperation::kTransactionSavepoint:
+    case CrashOperation::TransactionSavepoint:
       return coordinator.Savepoint(modern_sqlite::Utf8View{"outer"}).has_value() &&
              InsertRow(coordinator, root_page,
                        Row{.rowid = 2, .payload_size = 380U, .fill = std::byte{0x02}}) &&
              coordinator.Release(modern_sqlite::Utf8View{"outer"}).has_value();
-    case CrashOperation::kFullRollback: {
+    case CrashOperation::FullRollback: {
       if (!coordinator.Begin().has_value()) {
         return false;
       }
       auto statement = coordinator.BeginStatement(modern_sqlite::TransactionStatementOptions{
-          .access = modern_sqlite::StatementAccess::kWrite,
-          .rollback = modern_sqlite::StatementRollbackMode::kTransaction,
+          .access = modern_sqlite::StatementAccess::Write,
+          .rollback = modern_sqlite::StatementRollbackMode::TransactionScope,
       });
       if (!statement.has_value() || statement->writer() == nullptr) {
         return false;
@@ -385,13 +385,13 @@ void WriteImage(const std::filesystem::path& path, modern_sqlite::ByteView image
       if (!table.has_value()) {
         return false;
       }
-      vfs.FailDatabaseWriteAfter(1U, modern_sqlite::ErrorCode::kIo);
+      vfs.FailDatabaseWriteAfter(1U, modern_sqlite::ErrorCode::Io);
       const auto inserted = table->Insert(2, payload.view());
       if (inserted.has_value() || vfs.database_write_count() == 0U) {
         return false;
       }
       const auto finished = statement->Succeed();
-      return !finished.has_value() && finished.error().code() == modern_sqlite::ErrorCode::kIo &&
+      return !finished.has_value() && finished.error().code() == modern_sqlite::ErrorCode::Io &&
              coordinator.autocommit();
     }
   }
@@ -401,27 +401,27 @@ void WriteImage(const std::filesystem::path& path, modern_sqlite::ByteView image
 [[nodiscard]] ExpectedState TerminalState(const CrashFixture& fixture, CrashOperation operation) {
   std::vector<Row> rows = fixture.rows;
   switch (operation) {
-    case CrashOperation::kImplicitCommit:
-    case CrashOperation::kTransactionSavepoint:
+    case CrashOperation::ImplicitCommit:
+    case CrashOperation::TransactionSavepoint:
       rows.push_back(Row{.rowid = 2, .payload_size = 380U, .fill = std::byte{0x02}});
       break;
-    case CrashOperation::kExplicitCommit:
+    case CrashOperation::ExplicitCommit:
       rows.push_back(Row{.rowid = 2, .payload_size = 8U, .fill = std::byte{0x02}});
       rows.push_back(Row{.rowid = 3, .payload_size = 2'000U, .fill = std::byte{0x03}});
       break;
-    case CrashOperation::kStatementRollback:
+    case CrashOperation::StatementRollback:
       rows.push_back(Row{.rowid = 2, .payload_size = 8U, .fill = std::byte{0x02}});
       break;
-    case CrashOperation::kNamedRollback:
+    case CrashOperation::NamedRollback:
       rows.push_back(Row{.rowid = 3, .payload_size = 8U, .fill = std::byte{0x03}});
       break;
-    case CrashOperation::kFullRollback:
+    case CrashOperation::FullRollback:
       break;
   }
   return ExpectedState{
       .rows = std::move(rows),
       .freelist_count = 0U,
-      .rollback_only = operation == CrashOperation::kFullRollback,
+      .rollback_only = operation == CrashOperation::FullRollback,
   };
 }
 
@@ -595,9 +595,9 @@ int main() try {
   const TemporaryDirectory directory;
   const CrashFixture fixture = CreateFixture(directory);
   for (const CrashOperation operation :
-       {CrashOperation::kImplicitCommit, CrashOperation::kExplicitCommit,
-        CrashOperation::kStatementRollback, CrashOperation::kNamedRollback,
-        CrashOperation::kTransactionSavepoint, CrashOperation::kFullRollback}) {
+       {CrashOperation::ImplicitCommit, CrashOperation::ExplicitCommit,
+        CrashOperation::StatementRollback, CrashOperation::NamedRollback,
+        CrashOperation::TransactionSavepoint, CrashOperation::FullRollback}) {
     VerifyCrashCuts(directory, fixture, operation);
   }
   return 0;

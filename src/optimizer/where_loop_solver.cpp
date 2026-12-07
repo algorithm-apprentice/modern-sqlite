@@ -63,7 +63,7 @@ template <typename OrderEvaluator, typename SortCost>
         const ReadAccessCandidate& loop = plan.loops[choice];
         const SourceMask self = SourceBit(loop.source_position);
         if ((loop.prerequisites & ~prefix.visited) != 0U || (self & prefix.visited) != 0U ||
-            (loop.published.kind == PhysicalAccessKind::kAutomaticIndex && prefix.rows < 3)) {
+            (loop.published.kind == PhysicalAccessKind::AutomaticIndex && prefix.rows < 3)) {
           continue;
         }
         const auto& loop_cost = loop.published.cost;
@@ -163,7 +163,7 @@ class WhereLoopBuilder final {
             .terms = bound.order_by(),
             .syntax_limit = bound.limit(),
             .block_producer = bound.query_cores().size() == 1U &&
-                              core_.quantifier != SelectQuantifier::kDistinct &&
+                              core_.quantifier != SelectQuantifier::Distinct &&
                               !core_.aggregate.has_value(),
         })),
         order_terms_(!core_.aggregate.has_value() &&
@@ -208,7 +208,7 @@ class WhereLoopBuilder final {
       const auto join = joins[position];
       const bool left_of_right = SourceIsLeftOfRightJoin(joins, position);
       if (first_past_right || left_of_right || IsJoinBarrier(join)) {
-        right_or_cross = right_or_cross || left_of_right || join == SourceJoinKind::kCross;
+        right_or_cross = right_or_cross || left_of_right || join == SourceJoinKind::Cross;
         prerequisites |= prior;
         first_past_right = SourceJoinPreservesRight(join);
       } else if (!right_or_cross) {
@@ -263,19 +263,19 @@ class WhereLoopBuilder final {
     for (std::size_t level = 0; level < plan_.level_count; ++level) {
       auto& loop = plan_.loops[plan_.selected[level]];
       loop.direction = (plan_.reverse_mask & SourceBit(level)) != 0U
-                           ? PhysicalScanDirection::kReverse
-                           : PhysicalScanDirection::kForward;
+                           ? PhysicalScanDirection::Reverse
+                           : PhysicalScanDirection::Forward;
       if (auto* index = std::get_if<IndexCandidatePlan>(&loop.payload); index != nullptr) {
         index->node.two_pass_null_order =
             (plan_.null_order_mask & SourceBit(level)) != 0U && !index->node.range.has_value() &&
             !index->node.like_blob_fallback && !IndexHasInSource(index->node);
       }
-      if (loop.published.kind == PhysicalAccessKind::kAutomaticIndex) {
+      if (loop.published.kind == PhysicalAccessKind::AutomaticIndex) {
         if (auto finalized = CompleteAutomatic(loop, ready); !finalized.has_value()) {
           return std::unexpected(std::move(finalized.error()));
         }
       }
-      if (core_.table_sources[loop.source_position].kind == BoundSourceKind::kVirtualTable) {
+      if (core_.table_sources[loop.source_position].kind == BoundSourceKind::VirtualTable) {
         if (auto finalized = CompleteVirtualTable(loop, ready); !finalized.has_value()) {
           return std::unexpected(std::move(finalized.error()));
         }
@@ -307,7 +307,7 @@ class WhereLoopBuilder final {
     for (const bool replacements : {false, true}) {
       for (const IndexId id : std::views::reverse(indexes)) {
         const auto& index = bound_.catalog()->index(id);
-        if ((index.conflict_action == ConflictAction::kReplace) == replacements && !visitor(id)) {
+        if ((index.conflict_action == ConflictAction::Replace) == replacements && !visitor(id)) {
           return false;
         }
       }
@@ -362,23 +362,23 @@ class WhereLoopBuilder final {
     const auto operation =
         commuted ? ReverseComparison(comparison.comparison) : comparison.comparison;
     switch (operation) {
-      case SqlComparison::kEqual:
+      case SqlComparison::Equal:
         break;
-      case SqlComparison::kIs:
+      case SqlComparison::Is:
         match.constraint.reject_null = false;
         break;
-      case SqlComparison::kGreater:
-      case SqlComparison::kGreaterEqual:
-        match.constraint.kind = IndexConstraintKind::kLower;
-        match.constraint.inclusive = operation == SqlComparison::kGreaterEqual;
+      case SqlComparison::Greater:
+      case SqlComparison::GreaterEqual:
+        match.constraint.kind = IndexConstraintKind::Lower;
+        match.constraint.inclusive = operation == SqlComparison::GreaterEqual;
         break;
-      case SqlComparison::kLess:
-      case SqlComparison::kLessEqual:
-        match.constraint.kind = IndexConstraintKind::kUpper;
-        match.constraint.inclusive = operation == SqlComparison::kLessEqual;
+      case SqlComparison::Less:
+      case SqlComparison::LessEqual:
+        match.constraint.kind = IndexConstraintKind::Upper;
+        match.constraint.inclusive = operation == SqlComparison::LessEqual;
         break;
-      case SqlComparison::kNotEqual:
-      case SqlComparison::kIsNot:
+      case SqlComparison::NotEqual:
+      case SqlComparison::IsNot:
         return std::nullopt;
     }
     return match;
@@ -420,7 +420,7 @@ class WhereLoopBuilder final {
           const auto* index_column = std::get_if<ColumnId>(&index_term->target);
           const TypeAffinity affinity = index_column != nullptr
                                             ? table.columns[index_column->value].affinity
-                                            : TypeAffinity::kInteger;
+                                            : TypeAffinity::Integer;
           if (!IndexAffinityMatches(comparison.affinity, affinity) ||
               !CatalogNamesEqual(bound_.collations()[comparison.collation.value()].name,
                                  index_term->collation_name)) {
@@ -455,7 +455,7 @@ class WhereLoopBuilder final {
           const auto* index_column = std::get_if<ColumnId>(&index_term->target);
           const TypeAffinity affinity = index_column != nullptr
                                             ? table.columns[index_column->value].affinity
-                                            : TypeAffinity::kInteger;
+                                            : TypeAffinity::Integer;
           if (!IndexAffinityMatches(between.low_affinity, affinity) ||
               !IndexAffinityMatches(between.high_affinity, affinity) ||
               !CatalogNamesEqual(bound_.collations()[between.low_collation.value()].name,
@@ -468,7 +468,7 @@ class WhereLoopBuilder final {
         const Match match{
             .constraint =
                 IndexConstraintMatch{
-                    .kind = IndexConstraintKind::kBetween,
+                    .kind = IndexConstraintKind::Between,
                     .key = between.low,
                     .upper_key = between.high,
                     .predicate = term.predicate,
@@ -488,7 +488,7 @@ class WhereLoopBuilder final {
             bound_.catalog()->table(*core_.table_sources[target.source_position].table);
         const auto* index_column = std::get_if<ColumnId>(&index_term->target);
         if (index_column != nullptr &&
-            table.columns[index_column->value].affinity == TypeAffinity::kText) {
+            table.columns[index_column->value].affinity == TypeAffinity::Text) {
           for (std::size_t term_index = 0; term_index < terms_.size(); ++term_index) {
             const auto& term = terms_[term_index];
             if (!term.like_prefix.has_value() || term.like_prefix->column != equivalent[current] ||
@@ -509,13 +509,13 @@ class WhereLoopBuilder final {
             if (!CatalogNamesEqual(index_term->collation_name, required_collation)) {
               continue;
             }
-            if (!table.strict && index_term->order != SortOrder::kAscending) {
+            if (!table.strict && index_term->order != SortOrder::Ascending) {
               continue;
             }
             const Match match{
                 .constraint =
                     IndexConstraintMatch{
-                        .kind = IndexConstraintKind::kLikePrefix,
+                        .kind = IndexConstraintKind::LikePrefix,
                         .predicate = term.predicate,
                         .conjunct_position = term.conjunct_position,
                         .inclusive = true,
@@ -561,18 +561,18 @@ class WhereLoopBuilder final {
           const auto* index_column = std::get_if<ColumnId>(&index_term->target);
           const TypeAffinity affinity = index_column != nullptr
                                             ? table.columns[index_column->value].affinity
-                                            : TypeAffinity::kInteger;
+                                            : TypeAffinity::Integer;
           if (!IndexAffinityMatches(in.affinity, affinity) ||
               !CatalogNamesEqual(coll_name, index_term->collation_name)) {
             continue;
           }
-        } else if (!IndexAffinityMatches(in.affinity, TypeAffinity::kInteger)) {
+        } else if (!IndexAffinityMatches(in.affinity, TypeAffinity::Integer)) {
           continue;
         }
         const Match match{
             .constraint =
                 IndexConstraintMatch{
-                    .kind = IndexConstraintKind::kInList,
+                    .kind = IndexConstraintKind::InList,
                     .predicate = term.predicate,
                     .conjunct_position = term.conjunct_position,
                     .reject_null = true,
@@ -615,8 +615,8 @@ class WhereLoopBuilder final {
     };
   }
 
-  [[nodiscard]] PhysicalRangeBound RangeBound(
-      const Match& match, TypeAffinity affinity = TypeAffinity::kNumeric) const {
+  [[nodiscard]] PhysicalRangeBound RangeBound(const Match& match,
+                                              TypeAffinity affinity = TypeAffinity::Numeric) const {
     return PhysicalRangeBound{
         .key = match.constraint.key,
         .predicate = match.constraint.predicate,
@@ -662,12 +662,12 @@ class WhereLoopBuilder final {
       ScanConstraints(
           LoopColumnReference{}, nullptr,
           [&](const Match& match) {
-            if (match.constraint.kind != IndexConstraintKind::kEquality ||
+            if (match.constraint.kind != IndexConstraintKind::Equality ||
                 (!match.constraint.reject_null && IsNullLiteral(bound_, match.constraint.key))) {
               return true;
             }
             plan_.loops.push_back(ReadAccessCandidate{
-                .published = AccessPathCandidate{.kind = PhysicalAccessKind::kRowIdLookup,
+                .published = AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
                                                  .cost = RowIdCost(source.estimated_rows, true)},
                 .payload = RowIdCandidatePlan{.key = match.constraint.key,
                                               .selected_term = match.term,
@@ -699,7 +699,7 @@ class WhereLoopBuilder final {
         ScanConstraints(
             IndexColumn(0U, index.terms[column]), &index.terms[column],
             [&](const Match& match) {
-              if (match.constraint.kind != IndexConstraintKind::kEquality ||
+              if (match.constraint.kind != IndexConstraintKind::Equality ||
                   (!match.constraint.reject_null &&
                    (!index.unique_not_null || IsNullLiteral(bound_, match.constraint.key)))) {
                 return true;
@@ -749,14 +749,14 @@ class WhereLoopBuilder final {
             bound_.expression(TransparentPredicateId(bound_, predicate.predicate)).payload;
         if (const auto* comparison = std::get_if<BoundComparisonExpression>(&pred_payload);
             comparison != nullptr) {
-          if (comparison->comparison == SqlComparison::kEqual ||
-              comparison->comparison == SqlComparison::kIs) {
+          if (comparison->comparison == SqlComparison::Equal ||
+              comparison->comparison == SqlComparison::Is) {
             reduction =
                 std::max<LogEst>(reduction, IsSmallIntegerKey(bound_, comparison->right) ? 10 : 20);
-          } else if (comparison->comparison == SqlComparison::kLess ||
-                     comparison->comparison == SqlComparison::kLessEqual ||
-                     comparison->comparison == SqlComparison::kGreater ||
-                     comparison->comparison == SqlComparison::kGreaterEqual) {
+          } else if (comparison->comparison == SqlComparison::Less ||
+                     comparison->comparison == SqlComparison::LessEqual ||
+                     comparison->comparison == SqlComparison::Greater ||
+                     comparison->comparison == SqlComparison::GreaterEqual) {
             reduction = std::max<LogEst>(reduction, kRangeReduction / 2);
           }
         } else if (predicate.like_prefix.has_value() ||
@@ -830,7 +830,7 @@ class WhereLoopBuilder final {
     ScanConstraints(
         *column, nullptr,
         [&](const Match& match) {
-          if (match.constraint.kind != IndexConstraintKind::kEquality) {
+          if (match.constraint.kind != IndexConstraintKind::Equality) {
             return true;
           }
           const auto& comparison = std::get<BoundComparisonExpression>(
@@ -843,7 +843,7 @@ class WhereLoopBuilder final {
           if (column->column.has_value() && !null_test &&
               (!CatalogNamesEqual(bound_.collations()[comparison.collation.value()].name,
                                   bound_.collations()[order.collation.value()].name) ||
-               (operand != TypeAffinity::kNone && operand != indexed))) {
+               (operand != TypeAffinity::None && operand != indexed))) {
             return true;
           }
           fixed = true;
@@ -888,7 +888,7 @@ class WhereLoopBuilder final {
             ResolveTableSource(bound_, core_.table_sources[loop.source_position]);
         const CatalogIndex* index =
             index_plan != nullptr ? &bound_.catalog()->index(index_plan->node.index) : nullptr;
-        if (loop.published.kind == PhysicalAccessKind::kAutomaticIndex ||
+        if (loop.published.kind == PhysicalAccessKind::AutomaticIndex ||
             (index == nullptr && !source.rowid_eligible) ||
             (index != nullptr && index->statistics.unordered)) {
           result.prefix = std::uint8_t{0};
@@ -936,8 +936,8 @@ class WhereLoopBuilder final {
             }
             if (match) {
               const bool backwards =
-                  (index != nullptr && index->terms[position].order == SortOrder::kDescending) !=
-                  (order.order == SortOrder::kDescending);
+                  (index != nullptr && index->terms[position].order == SortOrder::Descending) !=
+                  (order.order == SortOrder::Descending);
               if (backwards && index_plan != nullptr && index_plan->node.like_blob_fallback) {
                 match = false;
               } else if (reverse.has_value()) {
@@ -950,9 +950,8 @@ class WhereLoopBuilder final {
               }
             }
             if (match && index != nullptr) {
-              const auto natural = order.order == SortOrder::kDescending
-                                       ? BoundNullPlacement::kLast
-                                       : BoundNullPlacement::kFirst;
+              const auto natural = order.order == SortOrder::Descending ? BoundNullPlacement::Last
+                                                                        : BoundNullPlacement::First;
               if (order.null_placement != natural) {
                 match = position == equalities && !index_plan->node.like_blob_fallback &&
                         !IndexHasInSource(index_plan->node);
@@ -1044,14 +1043,14 @@ class WhereLoopBuilder final {
   void ProtectSelectedSearches() {
     for (std::size_t level = 0; level < plan_.level_count; ++level) {
       const auto& selected = plan_.loops[plan_.selected[level]];
-      if (selected.published.kind != PhysicalAccessKind::kRowIdLookup &&
-          !(selected.published.kind == PhysicalAccessKind::kIndexScan &&
+      if (selected.published.kind != PhysicalAccessKind::RowIdLookup &&
+          !(selected.published.kind == PhysicalAccessKind::IndexScan &&
             selected.published.equality_term_count != 0U)) {
         break;
       }
       for (auto& loop : plan_.loops) {
         if (loop.source_position == selected.source_position &&
-            loop.published.kind != PhysicalAccessKind::kAutomaticIndex &&
+            loop.published.kind != PhysicalAccessKind::AutomaticIndex &&
             LoopTermCount(loop) == 0U) {
           loop.prerequisites = std::numeric_limits<SourceMask>::max();
         }
@@ -1070,13 +1069,13 @@ class WhereLoopBuilder final {
     return ScanConstraints(
         IndexColumn(loop.source_position, index.terms[column]), &index.terms[column],
         [&](const Match& match) {
-          const bool equality = match.constraint.kind == IndexConstraintKind::kEquality;
-          const bool in_list = match.constraint.kind == IndexConstraintKind::kInList;
-          const bool between = match.constraint.kind == IndexConstraintKind::kBetween;
-          const bool like_prefix = match.constraint.kind == IndexConstraintKind::kLikePrefix;
+          const bool equality = match.constraint.kind == IndexConstraintKind::Equality;
+          const bool in_list = match.constraint.kind == IndexConstraintKind::InList;
+          const bool between = match.constraint.kind == IndexConstraintKind::Between;
+          const bool like_prefix = match.constraint.kind == IndexConstraintKind::LikePrefix;
           if ((candidate.node.range.has_value() &&
                (equality || in_list || like_prefix ||
-                match.constraint.kind != IndexConstraintKind::kUpper)) ||
+                match.constraint.kind != IndexConstraintKind::Upper)) ||
               ((!equality && !in_list) && index.statistics.unordered) ||
               (in_list &&
                (IndexHasInSource(candidate.node) || !match.constraint.in_source.has_value())) ||
@@ -1133,9 +1132,9 @@ class WhereLoopBuilder final {
             }
             if (between) {
               Match lower_match = match;
-              lower_match.constraint.kind = IndexConstraintKind::kLower;
+              lower_match.constraint.kind = IndexConstraintKind::Lower;
               Match upper_match = match;
-              upper_match.constraint.kind = IndexConstraintKind::kUpper;
+              upper_match.constraint.kind = IndexConstraintKind::Upper;
               upper_match.constraint.key = match.constraint.upper_key;
               candidate.node.range->lower = RangeBound(lower_match, candidate.node.range->affinity);
               candidate.node.range->upper = RangeBound(upper_match, candidate.node.range->affinity);
@@ -1146,7 +1145,7 @@ class WhereLoopBuilder final {
                   .conjunct_position = match.constraint.conjunct_position,
                   .origin = terms_[match.term].origin,
                   .inclusive = true,
-                  .probe_affinity = TypeAffinity::kText,
+                  .probe_affinity = TypeAffinity::Text,
                   .synthetic_text_key = match.constraint.lower_text,
               };
               candidate.node.range->upper = PhysicalRangeBound{
@@ -1155,13 +1154,13 @@ class WhereLoopBuilder final {
                   .conjunct_position = match.constraint.conjunct_position,
                   .origin = terms_[match.term].origin,
                   .inclusive = false,
-                  .probe_affinity = TypeAffinity::kText,
+                  .probe_affinity = TypeAffinity::Text,
                   .synthetic_text_key = match.constraint.upper_text,
               };
               candidate.node.like_blob_fallback = !bound_.catalog()->table(*source.table).strict;
             } else {
-              (match.constraint.kind == IndexConstraintKind::kLower ? candidate.node.range->lower
-                                                                    : candidate.node.range->upper) =
+              (match.constraint.kind == IndexConstraintKind::Lower ? candidate.node.range->lower
+                                                                   : candidate.node.range->upper) =
                   RangeBound(match, candidate.node.range->affinity);
             }
             output = RangeEstimate(input, candidate.node.range->lower, candidate.node.range->upper);
@@ -1176,7 +1175,7 @@ class WhereLoopBuilder final {
           if (equality || in_list) {
             candidate.node.equalities.pop_back();
           } else if (!between && !like_prefix &&
-                     match.constraint.kind == IndexConstraintKind::kUpper &&
+                     match.constraint.kind == IndexConstraintKind::Upper &&
                      candidate.node.range->lower.has_value()) {
             candidate.node.range->upper.reset();
           } else {
@@ -1196,15 +1195,15 @@ class WhereLoopBuilder final {
     return ScanConstraints(
         LoopColumnReference{.source_position = position}, nullptr,
         [&](const Match& match) {
-          if (match.constraint.kind == IndexConstraintKind::kBetween) {
+          if (match.constraint.kind == IndexConstraintKind::Between) {
             Match lower_match = match;
-            lower_match.constraint.kind = IndexConstraintKind::kLower;
+            lower_match.constraint.kind = IndexConstraintKind::Lower;
             Match upper_match = match;
-            upper_match.constraint.kind = IndexConstraintKind::kUpper;
+            upper_match.constraint.kind = IndexConstraintKind::Upper;
             upper_match.constraint.key = match.constraint.upper_key;
             return AddRowIdRange(position, source, prerequisites, lower_match, upper_match);
           }
-          if (match.constraint.kind == IndexConstraintKind::kInList) {
+          if (match.constraint.kind == IndexConstraintKind::InList) {
             if (!match.constraint.in_source.has_value()) {
               return true;
             }
@@ -1213,7 +1212,7 @@ class WhereLoopBuilder final {
             ReadAccessCandidate loop{
                 .published =
                     AccessPathCandidate{
-                        .kind = PhysicalAccessKind::kRowIdLookup,
+                        .kind = PhysicalAccessKind::RowIdLookup,
                         .cost =
                             AccessPathCost{
                                 .setup_log_est = n_keys + kLogEstScale,
@@ -1236,17 +1235,17 @@ class WhereLoopBuilder final {
             AdjustOutput(loop, ToLogEst(source.estimated_rows));
             return InsertWhereLoop(plan_, loop, budget_);
           }
-          if (match.constraint.kind != IndexConstraintKind::kEquality) {
+          if (match.constraint.kind != IndexConstraintKind::Equality) {
             if (!AddRowIdRange(position, source, prerequisites, match, std::nullopt)) {
               return false;
             }
-            if (match.constraint.kind != IndexConstraintKind::kLower) {
+            if (match.constraint.kind != IndexConstraintKind::Lower) {
               return true;
             }
             return ScanConstraints(
                 LoopColumnReference{.source_position = position}, nullptr,
                 [&](const Match& upper) {
-                  return upper.constraint.kind != IndexConstraintKind::kUpper ||
+                  return upper.constraint.kind != IndexConstraintKind::Upper ||
                          AddRowIdRange(position, source, prerequisites, match, upper);
                 },
                 available);
@@ -1255,7 +1254,7 @@ class WhereLoopBuilder final {
             return true;
           }
           ReadAccessCandidate loop{
-              .published = AccessPathCandidate{.kind = PhysicalAccessKind::kRowIdLookup,
+              .published = AccessPathCandidate{.kind = PhysicalAccessKind::RowIdLookup,
                                                .cost = RowIdCost(source.estimated_rows)},
               .payload = RowIdCandidatePlan{.key = match.constraint.key,
                                             .selected_term = match.term,
@@ -1285,7 +1284,7 @@ class WhereLoopBuilder final {
         .selected_terms = std::vector<bool>(terms_.size(), false),
     };
     const auto add = [&](const Match& match) {
-      (match.constraint.kind == IndexConstraintKind::kLower ? range.node.lower : range.node.upper) =
+      (match.constraint.kind == IndexConstraintKind::Lower ? range.node.lower : range.node.upper) =
           RangeBound(match);
       range.selected_terms[match.term] = true;
     };
@@ -1298,7 +1297,7 @@ class WhereLoopBuilder final {
     ReadAccessCandidate loop{
         .published =
             AccessPathCandidate{
-                .kind = PhysicalAccessKind::kRowIdRange,
+                .kind = PhysicalAccessKind::RowIdRange,
                 .cost =
                     AccessPathCost{
                         .run_log_est =
@@ -1348,7 +1347,7 @@ class WhereLoopBuilder final {
         return true;
       }
       auto match = ComparisonMatch(term_index, commuted);
-      if (!match.has_value() || match->constraint.kind != IndexConstraintKind::kEquality ||
+      if (!match.has_value() || match->constraint.kind != IndexConstraintKind::Equality ||
           (match->prerequisites & ~ready) != 0U ||
           (!match->constraint.reject_null && IsNullLiteral(bound_, match->constraint.key)) ||
           !IndexAffinityMatches(term.comparison->affinity,
@@ -1395,7 +1394,7 @@ class WhereLoopBuilder final {
           ReadAccessCandidate loop{
               .published =
                   AccessPathCandidate{
-                      .kind = PhysicalAccessKind::kAutomaticIndex,
+                      .kind = PhysicalAccessKind::AutomaticIndex,
                       .cost =
                           AccessPathCost{
                               .setup_log_est = std::max<LogEst>(
@@ -1422,10 +1421,10 @@ class WhereLoopBuilder final {
       return false;
     }
     SourceMask scan_prereqs = prerequisites;
-    if (declaration.kind == BoundSourceKind::kVirtualTable) {
+    if (declaration.kind == BoundSourceKind::VirtualTable) {
       const auto joins = plan_.JoinKinds(core_.table_sources.size());
       if (SourceJoinPreservesRight(joins[position]) && declaration.virtual_without_rowid) {
-        error_ = OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+        error_ = OptimizerFailure(OptimizerErrorCode::InvalidInput,
                                   "RIGHT JOIN is not supported on WITHOUT ROWID virtual tables");
         return false;
       }
@@ -1469,7 +1468,7 @@ class WhereLoopBuilder final {
       for (const SourceMask cand_prereqs : candidate_masks) {
         auto probed = ProbeVirtualTable(cand_prereqs, false, position);
         if (!probed.has_value()) {
-          if (probed.error().code == OptimizerErrorCode::kInvalidInput) {
+          if (probed.error().code == OptimizerErrorCode::InvalidInput) {
             last_vtab_err = probed.error();
             continue;
           }
@@ -1485,7 +1484,7 @@ class WhereLoopBuilder final {
                                     : LogEst{0};
         ReadAccessCandidate vcand{
             .published =
-                AccessPathCandidate{.kind = PhysicalAccessKind::kTableScan,
+                AccessPathCandidate{.kind = PhysicalAccessKind::TableScan,
                                     .cost = AccessPathCost{.setup_log_est = 0,
                                                            .run_log_est = run_cost,
                                                            .output_log_est = ToLogEst(est_rows)}},
@@ -1501,7 +1500,7 @@ class WhereLoopBuilder final {
       }
       if (!inserted_any) {
         error_ = last_vtab_err.value_or(OptimizerFailure(
-            OptimizerErrorCode::kInvalidInput, "virtual table BestIndex found no usable plan"));
+            OptimizerErrorCode::InvalidInput, "virtual table BestIndex found no usable plan"));
         return false;
       }
       return true;
@@ -1511,7 +1510,7 @@ class WhereLoopBuilder final {
       if (!source.rowid_eligible || !source.table.has_value()) {
         const auto& index = bound_.catalog()->index(*decl.indexed_by);
         error_ =
-            OptimizerFailure(OptimizerErrorCode::kInvalidInput, "cannot use index: " + index.name);
+            OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + index.name);
         return false;
       }
       const auto& table = bound_.catalog()->table(*source.table);
@@ -1519,7 +1518,7 @@ class WhereLoopBuilder final {
       const auto& index = bound_.catalog()->index(id);
       if (!IsSupportedIndexShape(bound_, table, index)) {
         error_ =
-            OptimizerFailure(OptimizerErrorCode::kInvalidInput, "cannot use index: " + index.name);
+            OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + index.name);
         return false;
       }
       ReadAccessCandidate loop{
@@ -1539,7 +1538,7 @@ class WhereLoopBuilder final {
       return AddIndexTerms(loop, source, PrefixEstimate(index, source, 0U));
     }
     ReadAccessCandidate scan{
-        .published = AccessPathCandidate{.kind = PhysicalAccessKind::kTableScan,
+        .published = AccessPathCandidate{.kind = PhysicalAccessKind::TableScan,
                                          .cost = ScanCost(source.estimated_rows)},
         .source_position = position,
         .prerequisites = scan_prereqs,
@@ -1599,7 +1598,7 @@ class WhereLoopBuilder final {
                                : reg->FindConnectedTable(decl.virtual_table_name);
     if (vtab == nullptr) {
       return std::unexpected(
-          OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+          OptimizerFailure(OptimizerErrorCode::InvalidInput,
                            "virtual table instance is unavailable during planning"));
     }
 
@@ -1646,7 +1645,7 @@ class WhereLoopBuilder final {
     for (const BoundVirtualArgument& arg : decl.virtual_arguments) {
       info.constraints.push_back(VirtualTableConstraint{
           .column = static_cast<int>(arg.column_index),
-          .op = VirtualTableConstraintOp::kEq,
+          .op = VirtualTableConstraintOp::Eq,
           .usable = expr_usable(arg.expression),
           .collation_name = "BINARY",
       });
@@ -1655,22 +1654,22 @@ class WhereLoopBuilder final {
 
     const auto map_comp = [](SqlComparison cmp) -> std::optional<VirtualTableConstraintOp> {
       switch (cmp) {
-        case SqlComparison::kEqual:
-          return VirtualTableConstraintOp::kEq;
-        case SqlComparison::kNotEqual:
-          return VirtualTableConstraintOp::kNe;
-        case SqlComparison::kLess:
-          return VirtualTableConstraintOp::kLt;
-        case SqlComparison::kLessEqual:
-          return VirtualTableConstraintOp::kLe;
-        case SqlComparison::kGreater:
-          return VirtualTableConstraintOp::kGt;
-        case SqlComparison::kGreaterEqual:
-          return VirtualTableConstraintOp::kGe;
-        case SqlComparison::kIs:
-          return VirtualTableConstraintOp::kIs;
-        case SqlComparison::kIsNot:
-          return VirtualTableConstraintOp::kIsNot;
+        case SqlComparison::Equal:
+          return VirtualTableConstraintOp::Eq;
+        case SqlComparison::NotEqual:
+          return VirtualTableConstraintOp::Ne;
+        case SqlComparison::Less:
+          return VirtualTableConstraintOp::Lt;
+        case SqlComparison::LessEqual:
+          return VirtualTableConstraintOp::Le;
+        case SqlComparison::Greater:
+          return VirtualTableConstraintOp::Gt;
+        case SqlComparison::GreaterEqual:
+          return VirtualTableConstraintOp::Ge;
+        case SqlComparison::Is:
+          return VirtualTableConstraintOp::Is;
+        case SqlComparison::IsNot:
+          return VirtualTableConstraintOp::IsNot;
       }
       return std::nullopt;
     };
@@ -1698,11 +1697,10 @@ class WhereLoopBuilder final {
         const auto right_col = extract_vtab_col(cmp->right);
         if (left_col.has_value() && !right_col.has_value()) {
           std::optional<VirtualTableConstraintOp> op = map_comp(cmp->comparison);
-          if (cmp->comparison == SqlComparison::kIs && IsNullLiteral(bound_, cmp->right)) {
-            op = VirtualTableConstraintOp::kIsNull;
-          } else if (cmp->comparison == SqlComparison::kIsNot &&
-                     IsNullLiteral(bound_, cmp->right)) {
-            op = VirtualTableConstraintOp::kIsNotNull;
+          if (cmp->comparison == SqlComparison::Is && IsNullLiteral(bound_, cmp->right)) {
+            op = VirtualTableConstraintOp::IsNull;
+          } else if (cmp->comparison == SqlComparison::IsNot && IsNullLiteral(bound_, cmp->right)) {
+            op = VirtualTableConstraintOp::IsNotNull;
           }
           if (op.has_value()) {
             info.constraints.push_back(VirtualTableConstraint{
@@ -1715,10 +1713,10 @@ class WhereLoopBuilder final {
           }
         } else if (right_col.has_value() && !left_col.has_value()) {
           std::optional<VirtualTableConstraintOp> op = map_comp(ReverseComparison(cmp->comparison));
-          if (cmp->comparison == SqlComparison::kIs && IsNullLiteral(bound_, cmp->left)) {
-            op = VirtualTableConstraintOp::kIsNull;
-          } else if (cmp->comparison == SqlComparison::kIsNot && IsNullLiteral(bound_, cmp->left)) {
-            op = VirtualTableConstraintOp::kIsNotNull;
+          if (cmp->comparison == SqlComparison::Is && IsNullLiteral(bound_, cmp->left)) {
+            op = VirtualTableConstraintOp::IsNull;
+          } else if (cmp->comparison == SqlComparison::IsNot && IsNullLiteral(bound_, cmp->left)) {
+            op = VirtualTableConstraintOp::IsNotNull;
           }
           if (op.has_value()) {
             info.constraints.push_back(VirtualTableConstraint{
@@ -1739,7 +1737,7 @@ class WhereLoopBuilder final {
         if (target_col.has_value() && *target_col >= 0) {
           info.constraints.push_back(VirtualTableConstraint{
               .column = *target_col,
-              .op = VirtualTableConstraintOp::kMatch,
+              .op = VirtualTableConstraintOp::Match,
               .usable = expr_usable(call->arguments[0]),
               .collation_name = "BINARY",
           });
@@ -1754,10 +1752,10 @@ class WhereLoopBuilder final {
       bool eligible = true;
       for (const BoundOrderingTerm& oterm : order_terms_) {
         const auto col = extract_vtab_col(oterm.expression);
-        const bool default_nulls = (oterm.order == SortOrder::kDescending &&
-                                    oterm.null_placement == BoundNullPlacement::kLast) ||
-                                   (oterm.order != SortOrder::kDescending &&
-                                    oterm.null_placement == BoundNullPlacement::kFirst);
+        const bool default_nulls = (oterm.order == SortOrder::Descending &&
+                                    oterm.null_placement == BoundNullPlacement::Last) ||
+                                   (oterm.order != SortOrder::Descending &&
+                                    oterm.null_placement == BoundNullPlacement::First);
         const bool binary_coll =
             oterm.collation.value() < bound_.collations().size() &&
             CatalogNamesEqual(bound_.collations()[oterm.collation.value()].name, "BINARY");
@@ -1767,7 +1765,7 @@ class WhereLoopBuilder final {
         }
         vorder.push_back(VirtualTableOrderBy{
             .column = *col,
-            .desc = oterm.order == SortOrder::kDescending,
+            .desc = oterm.order == SortOrder::Descending,
         });
       }
       if (eligible) {
@@ -1778,7 +1776,7 @@ class WhereLoopBuilder final {
     info.constraint_usage.resize(info.constraints.size());
     if (auto st = vtab->BestIndex(info); !st.has_value()) {
       return std::unexpected(
-          OptimizerFailure(OptimizerErrorCode::kInvalidInput, st.error().message()));
+          OptimizerFailure(OptimizerErrorCode::InvalidInput, st.error().message()));
     }
 
     int max_argv = 0;
@@ -1787,7 +1785,7 @@ class WhereLoopBuilder final {
       const int argv_idx = info.constraint_usage[i].argv_index;
       if (argv_idx < 0 || argv_idx > max_allowed) {
         return std::unexpected(
-            OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+            OptimizerFailure(OptimizerErrorCode::InvalidInput,
                              "virtual table BestIndex returned out-of-range argvIndex"));
       }
       if (argv_idx > max_argv) {
@@ -1804,13 +1802,13 @@ class WhereLoopBuilder final {
         const auto& bound_expr = bindings[i].expr;
         if (!info.constraints[i].usable || !bound_expr.has_value()) {
           return std::unexpected(
-              OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+              OptimizerFailure(OptimizerErrorCode::InvalidInput,
                                "virtual table BestIndex selected an unusable constraint"));
         }
         const auto slot = static_cast<std::size_t>(usage.argv_index - 1);
         if (assigned[slot]) {
           return std::unexpected(
-              OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+              OptimizerFailure(OptimizerErrorCode::InvalidInput,
                                "virtual table BestIndex assigned duplicate argvIndex slots"));
         }
         filter_args[slot] = *bound_expr;
@@ -1826,7 +1824,7 @@ class WhereLoopBuilder final {
     for (const bool ok : assigned) {
       if (!ok) {
         return std::unexpected(
-            OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+            OptimizerFailure(OptimizerErrorCode::InvalidInput,
                              "virtual table BestIndex produced non-contiguous argvIndex slots"));
       }
     }
@@ -1912,7 +1910,7 @@ class WhereLoopBuilder final {
     }
     if (automatic.node.equalities.size() + automatic.node.covering_columns.size() + 1U >
         kMaximumRecordFieldCount) {
-      return std::unexpected(OptimizerFailure(OptimizerErrorCode::kUnsupportedFeature,
+      return std::unexpected(OptimizerFailure(OptimizerErrorCode::UnsupportedFeature,
                                               "automatic index exceeds record field limit"));
     }
     loop.published.equality_term_count =
@@ -2032,7 +2030,7 @@ std::expected<NonjoinedCoreAccessAnalysis, OptimizerError> AnalyzeNonjoinedCoreA
     analysis.access_candidates.push_back(ReadAccessCandidate{
         .published =
             AccessPathCandidate{
-                .kind = PhysicalAccessKind::kSingleRow,
+                .kind = PhysicalAccessKind::SingleRow,
                 .cost = AccessPathCost{},
             },
     });
@@ -2221,7 +2219,7 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
       automatic != nullptr) {
     return automatic->node;
   }
-  if (selected.published.kind != PhysicalAccessKind::kTableScan) {
+  if (selected.published.kind != PhysicalAccessKind::TableScan) {
     return std::unexpected(InvariantFailure("joined selected access has an unsupported payload"));
   }
   return PhysicalTableScanNode{
@@ -2257,7 +2255,7 @@ std::expected<PhysicalFilterNode, OptimizerError> PublishJoinedFilter(
     const JoinedCoreAccessAnalysis& analysis, const BoundQueryView& bound, PhysicalNodeId input) {
   PhysicalFilterNode filter{.input = input};
   for (const ReadPredicateTerm& term : analysis.terms) {
-    if (term.origin != PhysicalPredicateOrigin::kWhere) {
+    if (term.origin != PhysicalPredicateOrigin::Where) {
       continue;
     }
     if (IsStatementGuard(bound, term.predicate)) {

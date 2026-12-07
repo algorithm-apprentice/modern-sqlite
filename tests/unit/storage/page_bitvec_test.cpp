@@ -37,8 +37,8 @@ TEST(PageBitvec, StoresSmallBitmapBitsAndRejectsInvalidPages) {
   const auto beyond = bits.Set(PageNumber{129});
   ASSERT_FALSE(zero.has_value());
   ASSERT_FALSE(beyond.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, zero.error().code());
-  EXPECT_EQ(ErrorCode::kOutOfRange, beyond.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, zero.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, beyond.error().code());
 }
 
 TEST(PageBitvec, SubdividesSparseHashNodesWithoutLosingBits) {

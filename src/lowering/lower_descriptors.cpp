@@ -61,10 +61,10 @@ LoweringResult<void> PlanLowerer::AddGlobalAggregateDescriptors() {
       aggregate_descriptors_.size() != aggregate_invocations_.size()) {
     return std::unexpected(InternalFailure("global aggregate descriptors are unavailable"));
   }
-  if (aggregate_ != nullptr && aggregate_->strategy == PhysicalAggregateStrategy::kIndexedMinMax &&
+  if (aggregate_ != nullptr && aggregate_->strategy == PhysicalAggregateStrategy::IndexedMinMax &&
       aggregate_->min_max.has_value() &&
       aggregate_->min_max->null_strategy ==
-          PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback &&
+          PhysicalMinMaxNullStrategy::NonNullFirstWithSingleNullFallback &&
       index_scan_ != nullptr) {
     auto constant = AddConstant(SqlValue{});
     if (!constant.has_value()) {
@@ -112,8 +112,8 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildAggregateDistinctDesc
   };
   descriptor.key_columns.push_back(OrderingColumnMetadata{
       .collation = collation_symbols_[invocation.collation.value()],
-      .order = BytecodeSortOrder::kAscending,
-      .null_placement = BytecodeNullPlacement::kFirst,
+      .order = BytecodeSortOrder::Ascending,
+      .null_placement = BytecodeNullPlacement::First,
   });
   return descriptor;
 }
@@ -136,11 +136,11 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildAggregateOrderDescrip
     }
     descriptor.key_columns.push_back(OrderingColumnMetadata{
         .collation = collation_symbols_[term.collation.value()],
-        .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                      : BytecodeSortOrder::kAscending,
-        .null_placement = term.null_placement == BoundNullPlacement::kLast
-                              ? BytecodeNullPlacement::kLast
-                              : BytecodeNullPlacement::kFirst,
+        .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                     : BytecodeSortOrder::Ascending,
+        .null_placement = term.null_placement == BoundNullPlacement::Last
+                              ? BytecodeNullPlacement::Last
+                              : BytecodeNullPlacement::First,
     });
   }
   return descriptor;
@@ -247,13 +247,13 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
   if (aggregate_program_ == nullptr || aggregate_ == nullptr) {
     return std::unexpected(InternalFailure("grouped aggregate descriptors are unavailable"));
   }
-  if (aggregate_->strategy == PhysicalAggregateStrategy::kSortedGroup) {
+  if (aggregate_->strategy == PhysicalAggregateStrategy::SortedGroup) {
     const std::size_t field_count =
         aggregate_program_->group_by.size() + grouped_retained_leaves_.size();
     if (field_count > std::numeric_limits<std::uint32_t>::max() ||
         aggregate_program_->group_by.size() > std::numeric_limits<std::uint32_t>::max()) {
       return std::unexpected(
-          ProgramFailure(ProgramError{.code = ProgramErrorCode::kOwnedBytesLimitExceeded},
+          ProgramFailure(ProgramError{.code = ProgramErrorCode::OwnedBytesLimitExceeded},
                          "group sorter descriptor exceeds bytecode field identities"));
     }
     OrderingRecordDescriptor descriptor{
@@ -276,11 +276,11 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
       }
       descriptor.key_columns.push_back(OrderingColumnMetadata{
           .collation = collation_symbols_[term.collation.value()],
-          .order = delivered->order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                              : BytecodeSortOrder::kAscending,
-          .null_placement = delivered->null_placement == BoundNullPlacement::kLast
-                                ? BytecodeNullPlacement::kLast
-                                : BytecodeNullPlacement::kFirst,
+          .order = delivered->order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                             : BytecodeSortOrder::Ascending,
+          .null_placement = delivered->null_placement == BoundNullPlacement::Last
+                                ? BytecodeNullPlacement::Last
+                                : BytecodeNullPlacement::First,
       });
     }
     auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(descriptor)),
@@ -314,10 +314,10 @@ LoweringResult<OrderingColumnMetadata> PlanLowerer::OrderingColumnFor(
   }
   return OrderingColumnMetadata{
       .collation = collation_symbols_[collation.value()],
-      .order = order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                               : BytecodeSortOrder::kAscending,
-      .null_placement = nulls == BoundNullPlacement::kLast ? BytecodeNullPlacement::kLast
-                                                           : BytecodeNullPlacement::kFirst,
+      .order = order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                              : BytecodeSortOrder::Ascending,
+      .null_placement = nulls == BoundNullPlacement::Last ? BytecodeNullPlacement::Last
+                                                          : BytecodeNullPlacement::First,
   };
 }
 
@@ -327,7 +327,7 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildOrderKeyDescriptor(
   if (field_count > std::numeric_limits<std::uint32_t>::max() ||
       terms.size() > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kOwnedBytesLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::OwnedBytesLimitExceeded},
                        "sorter descriptor exceeds bytecode field identities"));
   }
   OrderingRecordDescriptor descriptor{
@@ -368,7 +368,7 @@ LoweringResult<void> PlanLowerer::AddOrderBlockComparison() {
   const auto terms = RequestedOrderTerms().first(OrderedPrefix());
   if (terms.size() > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kOwnedBytesLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::OwnedBytesLimitExceeded},
                        "ordered-prefix comparison exceeds bytecode field identities"));
   }
   RecordComparisonDescriptor descriptor{
@@ -407,7 +407,7 @@ LoweringResult<void> PlanLowerer::AddOrderingDescriptors() {
   const auto strategy = active_core_order_ != nullptr ? active_core_order_->strategy
                         : sort_ != nullptr            ? sort_->strategy
                                                       : advanced_order_->final_strategy;
-  if (strategy == PhysicalSortStrategy::kRuntimeLimit) {
+  if (strategy == PhysicalSortStrategy::RuntimeLimit) {
     auto top_n_descriptor = BuildOrderingDescriptor();
     if (!top_n_descriptor.has_value()) {
       return std::unexpected(std::move(top_n_descriptor.error()));
@@ -467,8 +467,8 @@ LoweringResult<void> PlanLowerer::AddNativeReadDescriptors() {
           for (std::size_t key = 0; key < count; ++key) {
             std::size_t field = key;
             BoundCollationId collation{0};
-            SortOrder order = SortOrder::kAscending;
-            BoundNullPlacement nulls = BoundNullPlacement::kFirst;
+            SortOrder order = SortOrder::Ascending;
+            BoundNullPlacement nulls = BoundNullPlacement::First;
             if (duplicate) {
               collation = merge.collations[key];
             } else {
@@ -500,7 +500,7 @@ LoweringResult<void> PlanLowerer::AddNativeReadDescriptors() {
           return std::unexpected(std::move(merge_comparison.error()));
         }
         read_registers_->ordered_comparison = *merge_comparison;
-        if (merge.operation != CompoundOperator::kUnionAll) {
+        if (merge.operation != CompoundOperator::UnionAll) {
           auto duplicate = comparison(true);
           if (!duplicate.has_value()) {
             return std::unexpected(std::move(duplicate.error()));
@@ -549,11 +549,11 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
   }
   if (bound_select_->result_columns().size() > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kOwnedBytesLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::OwnedBytesLimitExceeded},
                        "DISTINCT descriptor exceeds bytecode field identities"));
   }
 
-  if (distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream) {
+  if (distinct_->strategy == PhysicalDistinctStrategy::OrderedStream) {
     RecordComparisonDescriptor comparison_descriptor{
         .field_count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
         .key_columns = {},
@@ -569,8 +569,8 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
           .ordering =
               OrderingColumnMetadata{
                   .collation = collation_symbols_[collation.value()],
-                  .order = BytecodeSortOrder::kAscending,
-                  .null_placement = BytecodeNullPlacement::kFirst,
+                  .order = BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
               },
       });
     }
@@ -594,8 +594,8 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
       }
       relation_descriptor.key_columns.push_back(OrderingColumnMetadata{
           .collation = collation_symbols_[collation.value()],
-          .order = BytecodeSortOrder::kAscending,
-          .null_placement = BytecodeNullPlacement::kFirst,
+          .order = BytecodeSortOrder::Ascending,
+          .null_placement = BytecodeNullPlacement::First,
       });
     }
     auto relation =
@@ -615,7 +615,7 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
   if (field_count > std::numeric_limits<std::uint32_t>::max() ||
       advanced_order_->terms.size() > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kOwnedBytesLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::OwnedBytesLimitExceeded},
                        "DISTINCT ordering descriptor exceeds bytecode field identities"));
   }
   OrderingRecordDescriptor sorter_descriptor{
@@ -630,11 +630,11 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
     }
     sorter_descriptor.key_columns.push_back(OrderingColumnMetadata{
         .collation = collation_symbols_[term.collation.value()],
-        .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                      : BytecodeSortOrder::kAscending,
-        .null_placement = term.null_placement == BoundNullPlacement::kLast
-                              ? BytecodeNullPlacement::kLast
-                              : BytecodeNullPlacement::kFirst,
+        .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                     : BytecodeSortOrder::Ascending,
+        .null_placement = term.null_placement == BoundNullPlacement::Last
+                              ? BytecodeNullPlacement::Last
+                              : BytecodeNullPlacement::First,
     });
   }
   auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(sorter_descriptor)),
@@ -697,10 +697,10 @@ LoweringResult<void> PlanLowerer::AddRightJoinDescriptor(JoinedSourcePlan& sourc
     }
     descriptor.key_columns.push_back(OrderingColumnMetadata{
         .collation = *collation,
-        .order = primary != nullptr && primary->terms[index].order == SortOrder::kDescending
-                     ? BytecodeSortOrder::kDescending
-                     : BytecodeSortOrder::kAscending,
-        .null_placement = BytecodeNullPlacement::kFirst,
+        .order = primary != nullptr && primary->terms[index].order == SortOrder::Descending
+                     ? BytecodeSortOrder::Descending
+                     : BytecodeSortOrder::Ascending,
+        .null_placement = BytecodeNullPlacement::First,
     });
   }
   auto relation = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(descriptor)),
@@ -781,8 +781,8 @@ LoweringResult<void> PlanLowerer::AddStreamingDescriptors() {
           }
           descriptor.key_columns.push_back(OrderingColumnMetadata{
               .collation = collation_symbols_[collation.value()],
-              .order = BytecodeSortOrder::kAscending,
-              .null_placement = BytecodeNullPlacement::kFirst,
+              .order = BytecodeSortOrder::Ascending,
+              .null_placement = BytecodeNullPlacement::First,
           });
         }
         auto relation =
@@ -866,21 +866,21 @@ LoweringResult<SymbolId> PlanLowerer::SymbolForName(std::string_view name) {
 LoweringResult<CursorFieldSource> PlanLowerer::CatalogFieldSource(const CatalogColumn& column,
                                                                   std::uint32_t record_field) {
   CursorFieldSource source{
-      .kind = CursorFieldSourceKind::kRecordField,
+      .kind = CursorFieldSourceKind::RecordField,
       .record_field = record_field,
   };
   if (!column.default_expression.has_value()) {
     return source;
   }
   if (column.missing_record_value == nullptr) {
-    source.missing_value_kind = MissingFieldValueKind::kUnsupported;
+    source.missing_value_kind = MissingFieldValueKind::Unsupported;
     return source;
   }
   auto constant = AddConstant(column.missing_record_value->Clone());
   if (!constant.has_value()) {
     return std::unexpected(std::move(constant.error()));
   }
-  source.missing_value_kind = MissingFieldValueKind::kConstant;
+  source.missing_value_kind = MissingFieldValueKind::Constant;
   source.missing_value = *constant;
   return source;
 }
@@ -892,11 +892,11 @@ LoweringResult<CursorFieldSource> PlanLowerer::CatalogFieldSource(const CatalogT
     return std::unexpected(InternalFailure("table cursor column is invalid"));
   }
   if (table.rowid_alias.has_value() && *table.rowid_alias == column) {
-    return CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0};
+    return CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0};
   }
   const CatalogColumn& col = table.columns[column.value];
   if (col.is_virtual() || !col.storage_index.has_value()) {
-    return CursorFieldSource{.kind = CursorFieldSourceKind::kNull, .record_field = 0};
+    return CursorFieldSource{.kind = CursorFieldSourceKind::Null, .record_field = 0};
   }
   return CatalogFieldSource(col, *col.storage_index);
 }
@@ -928,7 +928,7 @@ LoweringResult<void> PlanLowerer::MapCoveringSourceFields(
     source_cursor_fields_[source_index] =
         field.has_value() ? std::optional{CursorFieldId{*field}} : std::nullopt;
     source_field_real_affinity_[source_index] =
-        field.has_value() && column.affinity == TypeAffinity::kReal;
+        field.has_value() && column.affinity == TypeAffinity::Real;
   }
   return {};
 }
@@ -950,7 +950,7 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
   }
   ReadCursorDescriptor construction{
       .root_page = RootPageNumber(table.root_page.value),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
@@ -960,11 +960,11 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
       .field_count = static_cast<std::uint32_t>(field_count),
       .key_field_count = static_cast<std::uint32_t>(field_count),
       .key_columns = {},
-      .relation_purpose = RelationPurpose::kLookup,
+      .relation_purpose = RelationPurpose::Lookup,
   };
   ReadCursorDescriptor view{
       .root_page = RootPageNumber(0),
-      .storage = CursorStorageKind::kEphemeralIndex,
+      .storage = CursorStorageKind::EphemeralIndex,
       .record_field_count = static_cast<std::uint32_t>(field_count),
       .fields = {},
       .index_columns = {},
@@ -981,7 +981,7 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
     const auto position = static_cast<std::uint32_t>(construction.fields.size());
     construction.fields.push_back(*field);
     view.fields.push_back(
-        CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = position});
+        CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = position});
     relation.key_columns.push_back(OrderingColumnMetadata{.collation = collation});
     if (!field_by_column[column.value].has_value()) {
       field_by_column[column.value] = position;
@@ -1008,8 +1008,8 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
   }
   const CursorFieldId rowid_field{static_cast<std::uint32_t>(field_count - 1U)};
   construction.fields.push_back(
-      CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0});
-  view.fields.push_back(CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+      CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
+  view.fields.push_back(CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                           .record_field = rowid_field.value()});
   relation.key_columns.push_back(OrderingColumnMetadata{.collation = *binary});
   auto owner = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation)),
@@ -1052,11 +1052,11 @@ LoweringResult<RelationId> PlanLowerer::AddInKeyRelationDescriptor(
               OrderingColumnMetadata{
                   .collation = *collation,
                   .order =
-                      descending ? BytecodeSortOrder::kDescending : BytecodeSortOrder::kAscending,
-                  .null_placement = BytecodeNullPlacement::kFirst,
+                      descending ? BytecodeSortOrder::Descending : BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
               },
           },
-      .relation_purpose = RelationPurpose::kMembership,
+      .relation_purpose = RelationPurpose::Membership,
   };
   return ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(descriptor)),
                               "unable to add IN-list key relation descriptor");
@@ -1069,7 +1069,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
   read_registers_->in_relation.reset();
   if (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value()) {
     auto rel = AddInKeyRelationDescriptor(
-        *rowid_lookup_->in_source, rowid_lookup_->direction == PhysicalScanDirection::kReverse);
+        *rowid_lookup_->in_source, rowid_lookup_->direction == PhysicalScanDirection::Reverse);
     if (!rel.has_value()) {
       return std::unexpected(std::move(rel.error()));
     }
@@ -1077,8 +1077,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
   } else if (index_scan_ != nullptr) {
     for (const PhysicalIndexEquality& equality : index_scan_->equalities) {
       if (equality.in_source.has_value()) {
-        const bool descending = (index_scan_->direction == PhysicalScanDirection::kReverse) !=
-                                (equality.order == SortOrder::kDescending);
+        const bool descending = (index_scan_->direction == PhysicalScanDirection::Reverse) !=
+                                (equality.order == SortOrder::Descending);
         auto rel = AddInKeyRelationDescriptor(*equality.in_source, descending);
         if (!rel.has_value()) {
           return std::unexpected(std::move(rel.error()));
@@ -1136,7 +1136,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
 
     ReadCursorDescriptor descriptor{
         .root_page = RootPageNumber(index.root_page.value),
-        .storage = CursorStorageKind::kIndex,
+        .storage = CursorStorageKind::Index,
         .record_field_count = static_cast<std::uint32_t>(index.terms.size()),
         .fields = {},
         .index_columns = {},
@@ -1154,7 +1154,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       const auto field = static_cast<std::uint32_t>(term_index);
       if (index_scan_->covering) {
         descriptor.fields.push_back(CursorFieldSource{
-            .kind = CursorFieldSourceKind::kRecordField,
+            .kind = CursorFieldSourceKind::RecordField,
             .record_field = field,
         });
       }
@@ -1164,8 +1164,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       }
       descriptor.index_columns.push_back(IndexColumnMetadata{
           .collation = *collation,
-          .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                        : BytecodeSortOrder::kAscending,
+          .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                       : BytecodeSortOrder::Ascending,
       });
       if (index_scan_->covering) {
         if (const auto* column = std::get_if<ColumnId>(&term.target);
@@ -1178,7 +1178,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       }
       if (!index_scan_->covering) {
         descriptor.fields.push_back(CursorFieldSource{
-            .kind = CursorFieldSourceKind::kRecordField,
+            .kind = CursorFieldSourceKind::RecordField,
             .record_field = static_cast<std::uint32_t>(index.terms.size() - 1U),
         });
       }
@@ -1202,7 +1202,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     }
   }
 
-  BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
   std::optional<TableId> access_table;
   std::optional<BoundQueryId> access_subquery;
   std::uint32_t root_page = 0;
@@ -1220,7 +1220,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     access_table = rowid_range_->table;
     root_page = rowid_range_->root_page.value;
   } else if (index_scan_ != nullptr && !index_scan_->covering) {
-    source_kind = BoundSourceKind::kCatalogTable;
+    source_kind = BoundSourceKind::CatalogTable;
     access_table = index_scan_->table;
     root_page = index_scan_->table_root_page.value;
   } else {
@@ -1229,16 +1229,16 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
 
   ReadCursorDescriptor descriptor{
       .root_page = RootPageNumber(root_page),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 0,
       .fields = {},
       .index_columns = {},
-      .database_index = (source_kind == BoundSourceKind::kCatalogTable && access_table.has_value())
+      .database_index = (source_kind == BoundSourceKind::CatalogTable && access_table.has_value())
                             ? bound_select_->catalog()->table(*access_table).database_index
                             : kMainDatabaseIndex,
   };
   std::optional<RelationId> materialized_relation;
-  if (source_kind == BoundSourceKind::kSubquery) {
+  if (source_kind == BoundSourceKind::Subquery) {
     if (!access_subquery.has_value() || active_columns.empty() ||
         active_columns.size() >= kMaximumRecordFieldCount) {
       return std::unexpected(InternalFailure("derived table cursor shape is invalid"));
@@ -1251,7 +1251,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         .field_count = static_cast<std::uint32_t>(active_columns.size()),
         .key_field_count = 1U,
         .key_columns = {OrderingColumnMetadata{.collation = *binary}},
-        .relation_purpose = RelationPurpose::kMaterialized,
+        .relation_purpose = RelationPurpose::Materialized,
     };
     auto relation =
         ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_desc)),
@@ -1261,41 +1261,41 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     }
     materialized_relation = *relation;
     descriptor.root_page = RootPageNumber(0);
-    descriptor.storage = CursorStorageKind::kEphemeralTable;
+    descriptor.storage = CursorStorageKind::EphemeralTable;
     descriptor.relation = *relation;
     descriptor.record_field_count = static_cast<std::uint32_t>(active_columns.size() + 1U);
     descriptor.fields.reserve(active_columns.size());
     for (std::size_t index = 0; index < active_columns.size(); ++index) {
       descriptor.fields.push_back(CursorFieldSource{
-          .kind = CursorFieldSourceKind::kRecordField,
+          .kind = CursorFieldSourceKind::RecordField,
           .record_field = static_cast<std::uint32_t>(index + 1U),
       });
       source_field_real_affinity_[active_source_column_begin_ + index] =
-          active_columns[index].affinity == TypeAffinity::kReal;
+          active_columns[index].affinity == TypeAffinity::Real;
       source_cursor_fields_[active_source_column_begin_ + index] =
           CursorFieldId{static_cast<std::uint32_t>(index)};
     }
-  } else if (source_kind == BoundSourceKind::kRecursiveWorkingTable) {
+  } else if (source_kind == BoundSourceKind::RecursiveWorkingTable) {
     if (!recursive_working_relation_.has_value() || active_columns.empty() ||
         active_columns.size() >= kMaximumRecordFieldCount) {
       return std::unexpected(InternalFailure("recursive working table cursor shape is invalid"));
     }
     descriptor.root_page = RootPageNumber(0);
-    descriptor.storage = CursorStorageKind::kEphemeralTable;
+    descriptor.storage = CursorStorageKind::EphemeralTable;
     descriptor.relation = *recursive_working_relation_;
     descriptor.record_field_count = static_cast<std::uint32_t>(active_columns.size() + 1U);
     descriptor.fields.reserve(active_columns.size());
     for (std::size_t index = 0; index < active_columns.size(); ++index) {
       descriptor.fields.push_back(CursorFieldSource{
-          .kind = CursorFieldSourceKind::kRecordField,
+          .kind = CursorFieldSourceKind::RecordField,
           .record_field = static_cast<std::uint32_t>(index + 1U),
       });
       source_field_real_affinity_[active_source_column_begin_ + index] =
-          active_columns[index].affinity == TypeAffinity::kReal;
+          active_columns[index].affinity == TypeAffinity::Real;
       source_cursor_fields_[active_source_column_begin_ + index] =
           CursorFieldId{static_cast<std::uint32_t>(index)};
     }
-  } else if (source_kind == BoundSourceKind::kVirtualTable) {
+  } else if (source_kind == BoundSourceKind::VirtualTable) {
     if (table_scan_ == nullptr || !table_scan_->virtual_table.has_value() ||
         active_columns.empty() || active_columns.size() > kMaximumRecordFieldCount) {
       return std::unexpected(InternalFailure("virtual table cursor shape is invalid"));
@@ -1310,7 +1310,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       return std::unexpected(std::move(mod_sym.error()));
     }
     descriptor.root_page = RootPageNumber(0);
-    descriptor.storage = CursorStorageKind::kVirtualTable;
+    descriptor.storage = CursorStorageKind::VirtualTable;
     descriptor.virtual_table = VirtualTableCursorInfo{
         .table_name = *table_sym,
         .module_name = *mod_sym,
@@ -1320,15 +1320,15 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     descriptor.fields.reserve(active_columns.size());
     for (std::size_t index = 0; index < active_columns.size(); ++index) {
       descriptor.fields.push_back(CursorFieldSource{
-          .kind = CursorFieldSourceKind::kRecordField,
+          .kind = CursorFieldSourceKind::RecordField,
           .record_field = static_cast<std::uint32_t>(index),
       });
       source_field_real_affinity_[active_source_column_begin_ + index] =
-          active_columns[index].affinity == TypeAffinity::kReal;
+          active_columns[index].affinity == TypeAffinity::Real;
       source_cursor_fields_[active_source_column_begin_ + index] =
           CursorFieldId{static_cast<std::uint32_t>(index)};
     }
-  } else if (source_kind == BoundSourceKind::kSchemaTable) {
+  } else if (source_kind == BoundSourceKind::SchemaTable) {
     constexpr std::uint32_t kSchemaFieldCount = 5;
     if (active_columns.size() != kSchemaFieldCount) {
       return std::unexpected(InternalFailure("sqlite_schema source column count is invalid"));
@@ -1337,7 +1337,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     descriptor.fields.reserve(kSchemaFieldCount);
     for (std::uint32_t index = 0; index < kSchemaFieldCount; ++index) {
       descriptor.fields.push_back(CursorFieldSource{
-          .kind = CursorFieldSourceKind::kRecordField,
+          .kind = CursorFieldSourceKind::RecordField,
           .record_field = index,
       });
       source_cursor_fields_[active_source_column_begin_ + index] = CursorFieldId{index};
@@ -1368,12 +1368,12 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
           return std::unexpected(std::move(field.error()));
         }
         descriptor.fields.push_back(*field);
-        source_field_real_affinity_[source_index] = source_column.affinity == TypeAffinity::kReal;
+        source_field_real_affinity_[source_index] = source_column.affinity == TypeAffinity::Real;
         source_cursor_fields_[source_index] =
             CursorFieldId{static_cast<std::uint32_t>(descriptor.fields.size() - 1U)};
       }
     } else {
-      descriptor.storage = CursorStorageKind::kIndex;
+      descriptor.storage = CursorStorageKind::Index;
       const std::optional<IndexId> primary_id = catalog.primary_key_index(table_id);
       if (!primary_id.has_value()) {
         return std::unexpected(InternalFailure("WITHOUT ROWID table has no primary index"));
@@ -1402,8 +1402,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         }
         descriptor.index_columns.push_back(IndexColumnMetadata{
             .collation = *collation,
-            .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                          : BytecodeSortOrder::kAscending,
+            .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                         : BytecodeSortOrder::Ascending,
         });
       }
       descriptor.fields.reserve(active_columns.size());
@@ -1418,7 +1418,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         const ColumnId column_id = *source_column.catalog_column;
         if (table.columns[column_id.value].is_virtual()) {
           descriptor.fields.push_back(
-              CursorFieldSource{.kind = CursorFieldSourceKind::kNull, .record_field = 0});
+              CursorFieldSource{.kind = CursorFieldSourceKind::Null, .record_field = 0});
           source_cursor_fields_[source_index] =
               CursorFieldId{static_cast<std::uint32_t>(descriptor.fields.size() - 1U)};
           source_field_real_affinity_[source_index] = false;
@@ -1436,7 +1436,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         descriptor.fields.push_back(*field);
         source_cursor_fields_[source_index] =
             CursorFieldId{static_cast<std::uint32_t>(descriptor.fields.size() - 1U)};
-        source_field_real_affinity_[source_index] = source_column.affinity == TypeAffinity::kReal;
+        source_field_real_affinity_[source_index] = source_column.affinity == TypeAffinity::Real;
       }
     }
   }
@@ -1502,7 +1502,7 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
 
   ReadCursorDescriptor descriptor{
       .root_page = RootPageNumber(target.root_page.value),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
@@ -1522,7 +1522,7 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
       return std::unexpected(std::move(field.error()));
     }
     descriptor.fields.push_back(*field);
-    source_field_real_affinity_[index] = source_column.affinity == TypeAffinity::kReal;
+    source_field_real_affinity_[index] = source_column.affinity == TypeAffinity::Real;
   }
 
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
@@ -1548,7 +1548,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
       .database_index = target.database_index,
   };
   descriptor.columns.reserve(target.columns.size());
@@ -1560,7 +1560,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
     const BoundMutationColumn& column = target.columns[index];
     const bool check_not_null =
         column.not_null && (bound_update_ == nullptr || column.rowid_alias ||
-                            column.generated_kind != GeneratedColumnKind::kNone ||
+                            column.generated_kind != GeneratedColumnKind::None ||
                             std::ranges::any_of(bound_update_->assignments(),
                                                 [&](const BoundUpdateAssignment& assignment) {
                                                   return assignment.effective &&
@@ -1573,8 +1573,8 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
                                                : bound_update_->conflict_action();
       const ConflictAction effective_nn =
           EffectiveConflictAction(stmt_conflict, column.not_null_conflict);
-      if (effective_nn == ConflictAction::kAbort ||
-          (effective_nn == ConflictAction::kReplace && !column.has_default)) {
+      if (effective_nn == ConflictAction::Abort ||
+          (effective_nn == ConflictAction::Replace && !column.has_default)) {
         auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
                                            "unable to mark NOT NULL failure");
         if (!marked.has_value()) {
@@ -1602,7 +1602,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
         .affinity = column.affinity,
         .not_null = check_not_null,
         .rowid_alias = column.rowid_alias,
-        .is_virtual = column.generated_kind == GeneratedColumnKind::kVirtual,
+        .is_virtual = column.generated_kind == GeneratedColumnKind::Virtual,
         .storage_index = column.storage_index,
         .default_value = default_value,
     });
@@ -1659,7 +1659,7 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
         .key_term_count = index.key_term_count,
         .unique = index.unique,
         .unique_not_null = index.unique_not_null,
-        .storage = WriteCursorStorageKind::kIndex,
+        .storage = WriteCursorStorageKind::Index,
         .database_index = target.database_index,
     };
     descriptor.index_columns.reserve(index.terms.size());
@@ -1670,8 +1670,8 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
       }
       descriptor.index_columns.push_back(IndexColumnMetadata{
           .collation = *collation,
-          .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                        : BytecodeSortOrder::kAscending,
+          .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                       : BytecodeSortOrder::Ascending,
       });
     }
     auto cursor = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(descriptor)),
@@ -1701,23 +1701,23 @@ LoweringResult<WriteCursorId> PlanLowerer::AddSchemaWriteCursorDescriptor(
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = true,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = true,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = true,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = true,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = false,
               },
           },
@@ -1727,7 +1727,7 @@ LoweringResult<WriteCursorId> PlanLowerer::AddSchemaWriteCursorDescriptor(
       .unique = false,
       .unique_not_null = false,
       .pending_root = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
       .database_index = database_index,
   };
   return ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(descriptor)),
@@ -1749,7 +1749,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
 
   ReadCursorDescriptor read_descriptor{
       .root_page = RootPageNumber(table.root_page.value),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
@@ -1775,7 +1775,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
           return std::unexpected(InternalFailure("CREATE INDEX rowid term metadata is invalid"));
         }
         read_descriptor.fields.push_back(CursorFieldSource{
-            .kind = CursorFieldSourceKind::kRowId,
+            .kind = CursorFieldSourceKind::RowId,
             .record_field = 0,
         });
       } else {
@@ -1810,7 +1810,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       .unique = bound_create_index_->unique(),
       .unique_not_null = bound_create_index_->unique_not_null(),
       .pending_root = true,
-      .storage = WriteCursorStorageKind::kIndex,
+      .storage = WriteCursorStorageKind::Index,
       .database_index = bound_create_index_->database_index(),
   };
   OrderingRecordDescriptor sorter_descriptor{
@@ -1827,15 +1827,15 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
     }
     index_descriptor.index_columns.push_back(IndexColumnMetadata{
         .collation = *collation,
-        .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                      : BytecodeSortOrder::kAscending,
+        .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                     : BytecodeSortOrder::Ascending,
     });
     sorter_descriptor.key_columns.push_back(OrderingColumnMetadata{
         .collation = *collation,
-        .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                      : BytecodeSortOrder::kAscending,
-        .null_placement = term.order == SortOrder::kDescending ? BytecodeNullPlacement::kLast
-                                                               : BytecodeNullPlacement::kFirst,
+        .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                     : BytecodeSortOrder::Ascending,
+        .null_placement = term.order == SortOrder::Descending ? BytecodeNullPlacement::Last
+                                                              : BytecodeNullPlacement::First,
     });
   }
   auto binary = SymbolForName("BINARY");
@@ -1844,7 +1844,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
   }
   index_descriptor.index_columns.push_back(IndexColumnMetadata{
       .collation = *binary,
-      .order = BytecodeSortOrder::kAscending,
+      .order = BytecodeSortOrder::Ascending,
   });
   auto index_cursor =
       ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(index_descriptor)),
@@ -1877,13 +1877,13 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kBlob,
+                  .affinity = TypeAffinity::Blob,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kBlob,
+                  .affinity = TypeAffinity::Blob,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kBlob,
+                  .affinity = TypeAffinity::Blob,
               },
           },
       .rowid_alias = std::nullopt,
@@ -1892,7 +1892,7 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
       .unique = false,
       .unique_not_null = false,
       .pending_root = analyze.creates_stat1,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   };
   auto stat1_cursor =
       ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(stat1_descriptor)),
@@ -1918,7 +1918,7 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
     }
     ReadCursorDescriptor descriptor{
         .root_page = RootPageNumber(index.root_page.value),
-        .storage = CursorStorageKind::kIndex,
+        .storage = CursorStorageKind::Index,
         .record_field_count = static_cast<std::uint32_t>(index.columns.size()),
         .fields = {},
         .index_columns = {},
@@ -1934,8 +1934,8 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
       }
       descriptor.index_columns.push_back(IndexColumnMetadata{
           .collation = *collation,
-          .order = column.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                          : BytecodeSortOrder::kAscending,
+          .order = column.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                         : BytecodeSortOrder::Ascending,
       });
     }
     auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
@@ -1953,7 +1953,7 @@ LoweringResult<void> PlanLowerer::AddAnalyzeDescriptors(const PhysicalAnalyzeMut
     }
     ReadCursorDescriptor descriptor{
         .root_page = RootPageNumber(table.root_page.value),
-        .storage = CursorStorageKind::kRowIdTable,
+        .storage = CursorStorageKind::RowIdTable,
         .record_field_count = table.record_field_count,
         .fields = {},
         .index_columns = {},
@@ -2002,7 +2002,7 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
       return std::unexpected(
           InternalFailure("bound index maintenance term targets an unknown column"));
     }
-    if (target.columns[*target_col_idx].generated_kind != GeneratedColumnKind::kNone) {
+    if (target.columns[*target_col_idx].generated_kind != GeneratedColumnKind::None) {
       return true;
     }
     for (const BoundUpdateAssignment& assignment : update.assignments()) {

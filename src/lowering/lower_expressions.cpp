@@ -135,7 +135,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginReachedOnceEmission(EmissionFr
           return std::unexpected(std::move(last.error()));
         }
         auto subroutine = ConvertProgramResult(
-            AssumeValue(builder_).AddSubroutine(*entry, *last, SubroutineKind::kRead),
+            AssumeValue(builder_).AddSubroutine(*entry, *last, SubroutineKind::Read),
             "unable to register an original VALUES once definition");
         if (!subroutine.has_value()) {
           return std::unexpected(std::move(subroutine.error()));
@@ -274,7 +274,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
         return DescendPreferred(*raise->message);
       }
       return CompleteValueEmission(output, Append(RaiseInstruction{
-                                               .action = BytecodeConflictAction::kIgnore,
+                                               .action = BytecodeConflictAction::Ignore,
                                                .output = output,
                                                .message = std::nullopt,
                                            }));
@@ -307,7 +307,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
       return DescendValue(case_expr->base, frame.first_argument, ValueDestination::Fixed);
     }
     if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload); unary != nullptr) {
-      if (unary->operation == BoundUnaryOperation::kNegative) {
+      if (unary->operation == BoundUnaryOperation::Negative) {
         if (const auto operand = NumericLiteralOperand(unary->operand); operand.has_value()) {
           return CompleteValueEmission(output, EmitNegativeNumericLiteral(frame.request, *operand));
         }
@@ -329,7 +329,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
       }
       frame.phase = EmissionPhase::UnaryOperand;
       return DescendValue(unary->operand, output,
-                          unary->operation == BoundUnaryOperation::kPositive
+                          unary->operation == BoundUnaryOperation::Positive
                               ? frame.request.destination
                               : ValueDestination::Preferred);
     }
@@ -343,8 +343,8 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
         return DescendValue(**selected, output, ValueDestination::Preferred);
       }
       const bool query_logical =
-          (binary->operation == BoundBinaryOperation::kLogicalAnd ||
-           binary->operation == BoundBinaryOperation::kLogicalOr) &&
+          (binary->operation == BoundBinaryOperation::LogicalAnd ||
+           binary->operation == BoundBinaryOperation::LogicalOr) &&
           (ExpressionHasSubqueryFlag(binary->left) || ExpressionHasSubqueryFlag(binary->right));
       if (query_logical) {
         auto skipped = CreateLabel();
@@ -549,7 +549,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::NextConditionalEmission(
     frame.next = *next;
     frame.phase = EmissionPhase::ConditionalTest;
     return DescendBranch(conditional.arguments[frame.next_argument * 2U], *next,
-                         ConditionalBranch::kFalse, true);
+                         ConditionalBranch::False, true);
   }
   if (conditional.arguments.size() % 2U != 0U) {
     frame.phase = EmissionPhase::ConditionalDefault;
@@ -572,8 +572,8 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginBranchEmission(EmissionFrame& 
     }
     const auto& payload = Expression(id).payload;
     if (const auto* binary = std::get_if<BoundBinaryExpression>(&payload);
-        binary != nullptr && (binary->operation == BoundBinaryOperation::kLogicalAnd ||
-                              binary->operation == BoundBinaryOperation::kLogicalOr)) {
+        binary != nullptr && (binary->operation == BoundBinaryOperation::LogicalAnd ||
+                              binary->operation == BoundBinaryOperation::LogicalOr)) {
       auto selected = SimplifiedLogicalOperand(*binary);
       if (!selected.has_value()) {
         return CompleteEmission(NativeOriginFailure(selected.error()));
@@ -588,9 +588,9 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginBranchEmission(EmissionFrame& 
         std::swap(first, second);
       }
       frame.other = second;
-      const bool is_and = binary->operation == BoundBinaryOperation::kLogicalAnd;
-      if ((frame.request.branch == ConditionalBranch::kFalse && is_and) ||
-          (frame.request.branch == ConditionalBranch::kTrue && !is_and)) {
+      const bool is_and = binary->operation == BoundBinaryOperation::LogicalAnd;
+      if ((frame.request.branch == ConditionalBranch::False && is_and) ||
+          (frame.request.branch == ConditionalBranch::True && !is_and)) {
         frame.phase = EmissionPhase::BranchSecond;
         return DescendBranch(first, AssumeValue(frame.request.target), frame.request.branch,
                              frame.request.jump_on_null);
@@ -602,26 +602,26 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginBranchEmission(EmissionFrame& 
       frame.local = *other;
       frame.phase = EmissionPhase::BranchOpposite;
       return DescendBranch(first, *other,
-                           frame.request.branch == ConditionalBranch::kTrue
-                               ? ConditionalBranch::kFalse
-                               : ConditionalBranch::kTrue,
+                           frame.request.branch == ConditionalBranch::True
+                               ? ConditionalBranch::False
+                               : ConditionalBranch::True,
                            !frame.request.jump_on_null);
     }
     if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload);
-        unary != nullptr && unary->operation == BoundUnaryOperation::kLogicalNot) {
+        unary != nullptr && unary->operation == BoundUnaryOperation::LogicalNot) {
       frame.request.expression = unary->operand;
-      frame.request.branch = frame.request.branch == ConditionalBranch::kTrue
-                                 ? ConditionalBranch::kFalse
-                                 : ConditionalBranch::kTrue;
+      frame.request.branch = frame.request.branch == ConditionalBranch::True
+                                 ? ConditionalBranch::False
+                                 : ConditionalBranch::True;
       continue;
     }
     if (const auto* truth = std::get_if<BoundTruthTestExpression>(&payload); truth != nullptr) {
       const bool operand_matches =
-          (frame.request.branch == ConditionalBranch::kTrue) != truth->negated;
-      const bool operand_true = operand_matches ? truth->expected == BoundTruthValue::kTrue
-                                                : truth->expected != BoundTruthValue::kTrue;
+          (frame.request.branch == ConditionalBranch::True) != truth->negated;
+      const bool operand_true = operand_matches ? truth->expected == BoundTruthValue::True
+                                                : truth->expected != BoundTruthValue::True;
       frame.request.expression = truth->operand;
-      frame.request.branch = operand_true ? ConditionalBranch::kTrue : ConditionalBranch::kFalse;
+      frame.request.branch = operand_true ? ConditionalBranch::True : ConditionalBranch::False;
       frame.request.jump_on_null = !operand_matches;
       continue;
     }
@@ -643,10 +643,10 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginBranchEmission(EmissionFrame& 
       frame.phase = EmissionPhase::MembershipBranchResult;
       return DescendMembership(
           id,
-          frame.request.branch == ConditionalBranch::kTrue ? AssumeValue(frame.request.target)
+          frame.request.branch == ConditionalBranch::True ? AssumeValue(frame.request.target)
+                                                          : *after,
+          frame.request.branch == ConditionalBranch::False ? AssumeValue(frame.request.target)
                                                            : *after,
-          frame.request.branch == ConditionalBranch::kFalse ? AssumeValue(frame.request.target)
-                                                            : *after,
           frame.request.jump_on_null ? AssumeValue(frame.request.target) : *after);
     }
     if (emitter != &PlanLowerer::EmitExpressionLoop) {
@@ -815,7 +815,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::NextLinearMembership(
   }
   const auto& targets = AssumeValue(frame.request.membership);
   if (targets.missing != targets.unknown) {
-    if (auto absent = EmitJumpIf(frame.null_register, JumpCondition::kIfNull, targets.unknown);
+    if (auto absent = EmitJumpIf(frame.null_register, JumpCondition::IfNull, targets.unknown);
         !absent.has_value()) {
       return std::unexpected(std::move(absent.error()));
     }
@@ -845,7 +845,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginComparisonBranchEmission(
   }
   frame.request.output = *output;
   const bool null_equal =
-      comparison.comparison == SqlComparison::kIs || comparison.comparison == SqlComparison::kIsNot;
+      comparison.comparison == SqlComparison::Is || comparison.comparison == SqlComparison::IsNot;
   const bool left_query = ExpressionHasSubqueryFlag(comparison.left);
   const bool right_query = ExpressionHasSubqueryFlag(comparison.right);
   if (null_equal || !ExpressionHasSubqueryFlag(id) || (!left_query && !right_query)) {
@@ -884,7 +884,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
     }
     case EmissionPhase::UnaryOperand: {
       const auto& unary = std::get<BoundUnaryExpression>(payload);
-      return unary.operation == BoundUnaryOperation::kPositive
+      return unary.operation == BoundUnaryOperation::Positive
                  ? CompleteValueEmission(AssumeValue(child_value))
                  : CompleteValueEmission(output, Append(UnaryInstruction{
                                                      .operation = ToUnaryOperation(unary.operation),
@@ -893,7 +893,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
     }
     case EmissionPhase::GeneralUnaryOperand: {
       return CompleteValueEmission(
-          output, EmitBinaryResult(BinaryOperation::kSubtract,
+          output, EmitBinaryResult(BinaryOperation::Subtract,
                                    {frame.first_argument, AssumeValue(child_value)}, output));
     }
     case EmissionPhase::CastOperand: {
@@ -907,13 +907,13 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
     case EmissionPhase::AffinityOperand: {
       const auto& aff = std::get<BoundAffinityExpression>(payload);
       const RegisterId src = AssumeValue(child_value);
-      if (aff.affinity == TypeAffinity::kReal) {
+      if (aff.affinity == TypeAffinity::Real) {
         if (const auto applied =
                 Append(RealStorageAffinityInstruction{.input = src, .output = output});
             !applied.has_value()) {
           return CompleteValueEmission(output, applied);
         }
-      } else if (aff.affinity != TypeAffinity::kNone && aff.affinity != TypeAffinity::kBlob) {
+      } else if (aff.affinity != TypeAffinity::None && aff.affinity != TypeAffinity::Blob) {
         if (const auto applied = Append(
                 ApplyAffinityInstruction{.input = src, .affinity = aff.affinity, .output = output});
             !applied.has_value()) {
@@ -940,17 +940,17 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
             const CatalogColumn& col = tbl.columns[aff.catalog_column.value];
             if (col.declared_type.has_value()) {
               const std::string_view type_name = *col.declared_type;
-              StrictColumnType strict_type = StrictColumnType::kAny;
+              StrictColumnType strict_type = StrictColumnType::Any;
               if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
-                strict_type = StrictColumnType::kInt;
+                strict_type = StrictColumnType::Int;
               } else if (CatalogNamesEqual(type_name, "REAL")) {
-                strict_type = StrictColumnType::kReal;
+                strict_type = StrictColumnType::Real;
               } else if (CatalogNamesEqual(type_name, "TEXT")) {
-                strict_type = StrictColumnType::kText;
+                strict_type = StrictColumnType::Text;
               } else if (CatalogNamesEqual(type_name, "BLOB")) {
-                strict_type = StrictColumnType::kBlob;
+                strict_type = StrictColumnType::Blob;
               }
-              if (strict_type != StrictColumnType::kAny) {
+              if (strict_type != StrictColumnType::Any) {
                 auto msg_const =
                     AddConstant(SqlValue::Text("cannot store value in " + std::string{type_name} +
                                                " column " + tbl.name + "." + col.name));
@@ -982,13 +982,13 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
     }
     case EmissionPhase::RaiseMessage: {
       const auto& raise = std::get<BoundRaiseExpression>(payload);
-      BytecodeConflictAction action = BytecodeConflictAction::kAbort;
-      if (raise.action == RaiseAction::kRollback) {
-        action = BytecodeConflictAction::kRollback;
-      } else if (raise.action == RaiseAction::kFail) {
-        action = BytecodeConflictAction::kFail;
-      } else if (raise.action == RaiseAction::kIgnore) {
-        action = BytecodeConflictAction::kIgnore;
+      BytecodeConflictAction action = BytecodeConflictAction::Abort;
+      if (raise.action == RaiseAction::Rollback) {
+        action = BytecodeConflictAction::Rollback;
+      } else if (raise.action == RaiseAction::Fail) {
+        action = BytecodeConflictAction::Fail;
+      } else if (raise.action == RaiseAction::Ignore) {
+        action = BytecodeConflictAction::Ignore;
       }
       return CompleteValueEmission(output, Append(RaiseInstruction{
                                                .action = action,
@@ -1008,7 +1008,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
         return std::unexpected(std::move(low_collation.error()));
       }
       if (auto emitted = Append(CompareInstruction{
-              .comparison = SqlComparison::kGreaterEqual,
+              .comparison = SqlComparison::GreaterEqual,
               .affinity = between.low_affinity,
               .collation = *low_collation,
               .left = frame.first_argument,
@@ -1028,7 +1028,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
         return std::unexpected(std::move(high_collation.error()));
       }
       if (auto emitted = Append(CompareInstruction{
-              .comparison = SqlComparison::kLessEqual,
+              .comparison = SqlComparison::LessEqual,
               .affinity = between.high_affinity,
               .collation = *high_collation,
               .left = frame.first_argument,
@@ -1038,14 +1038,14 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
           !emitted.has_value()) {
         return std::unexpected(std::move(emitted.error()));
       }
-      if (auto combined = EmitBinaryResult(BinaryOperation::kLogicalAnd,
+      if (auto combined = EmitBinaryResult(BinaryOperation::LogicalAnd,
                                            {frame.value_register, frame.null_register}, output);
           !combined.has_value()) {
         return std::unexpected(std::move(combined.error()));
       }
       if (between.negated) {
         if (auto inverted = Append(UnaryInstruction{
-                .operation = UnaryOperation::kLogicalNot,
+                .operation = UnaryOperation::LogicalNot,
                 .input = output,
                 .output = output,
             });
@@ -1066,7 +1066,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
         return std::unexpected(std::move(collation.error()));
       }
       if (auto compared = Append(CompareInstruction{
-              .comparison = SqlComparison::kEqual,
+              .comparison = SqlComparison::Equal,
               .affinity = branch.affinity,
               .collation = *collation,
               .left = frame.first_argument,
@@ -1077,7 +1077,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
         return std::unexpected(std::move(compared.error()));
       }
       if (auto branched = EmitRegisterBranch(frame.value_register, AssumeValue(frame.next),
-                                             ConditionalBranch::kFalse, true);
+                                             ConditionalBranch::False, true);
           !branched.has_value()) {
         return std::unexpected(std::move(branched.error()));
       }
@@ -1113,9 +1113,9 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       const auto& binary = std::get<BoundBinaryExpression>(payload);
       const auto second = frame.right_first ? binary.left : binary.right;
       frame.first_argument = AssumeValue(child_value);
-      const auto condition = binary.operation == BoundBinaryOperation::kLogicalOr
-                                 ? JumpCondition::kIfTrue
-                                 : JumpCondition::kIfFalse;
+      const auto condition = binary.operation == BoundBinaryOperation::LogicalOr
+                                 ? JumpCondition::IfTrue
+                                 : JumpCondition::IfFalse;
       if (auto jumped = EmitJumpIf(frame.first_argument, condition, AssumeValue(frame.skipped));
           !jumped.has_value()) {
         return std::unexpected(std::move(jumped.error()));
@@ -1134,7 +1134,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       if (frame.next_argument == coalesce.arguments.size()) {
         return CompleteValueEmission(AssumeValue(child_value), BindLabel(AssumeValue(frame.end)));
       }
-      if (auto jumped = EmitJumpIf(AssumeValue(child_value), JumpCondition::kIfNotNull,
+      if (auto jumped = EmitJumpIf(AssumeValue(child_value), JumpCondition::IfNotNull,
                                    AssumeValue(frame.end));
           !jumped.has_value()) {
         return std::unexpected(std::move(jumped.error()));
@@ -1197,7 +1197,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       frame.first_argument = AssumeValue(child_value);
       if (frame.first_null_edge) {
         if (frame.request.jump_on_null) {
-          if (auto skipped = EmitJumpIf(frame.first_argument, JumpCondition::kIfNull,
+          if (auto skipped = EmitJumpIf(frame.first_argument, JumpCondition::IfNull,
                                         AssumeValue(frame.request.target));
               !skipped.has_value()) {
             return std::unexpected(std::move(skipped.error()));
@@ -1208,7 +1208,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
             return std::unexpected(std::move(fallthrough.error()));
           }
           frame.local = *fallthrough;
-          if (auto skipped = EmitJumpIf(frame.first_argument, JumpCondition::kIfNull, *fallthrough);
+          if (auto skipped = EmitJumpIf(frame.first_argument, JumpCondition::IfNull, *fallthrough);
               !skipped.has_value()) {
             return std::unexpected(std::move(skipped.error()));
           }
@@ -1237,8 +1237,8 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       const auto& membership = std::get<BoundInExpression>(payload);
       const RegisterId value = AssumeValue(child_value);
       const auto affinity =
-          membership.affinity == TypeAffinity::kReal ? TypeAffinity::kNumeric : membership.affinity;
-      if (affinity != TypeAffinity::kNone && affinity != TypeAffinity::kBlob) {
+          membership.affinity == TypeAffinity::Real ? TypeAffinity::Numeric : membership.affinity;
+      if (affinity != TypeAffinity::None && affinity != TypeAffinity::Blob) {
         if (auto applied = Append(
                 ApplyAffinityInstruction{.input = value, .affinity = affinity, .output = value});
             !applied.has_value()) {
@@ -1251,7 +1251,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       }
       auto insertion = ConvertProgramResult(
           AssumeValue(builder_).EmitInsertRelation(AssumeValue(frame.relation), value, 1,
-                                                   RelationInsertMode::kKeepExisting, *inserted),
+                                                   RelationInsertMode::KeepExisting, *inserted),
           "unable to emit membership key insertion");
       if (!insertion.has_value()) {
         return std::unexpected(std::move(insertion.error()));
@@ -1268,8 +1268,8 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       const auto& targets = AssumeValue(frame.request.membership);
       if (frame.relation.has_value()) {
         if (membership.query.has_value()) {
-          if (membership.affinity != TypeAffinity::kNone &&
-              membership.affinity != TypeAffinity::kBlob) {
+          if (membership.affinity != TypeAffinity::None &&
+              membership.affinity != TypeAffinity::Blob) {
             if (auto applied = Append(ApplyAffinityInstruction{
                     .input = frame.first_argument,
                     .affinity = membership.affinity,
@@ -1338,7 +1338,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
         return CompleteEmission();
       }
       if (targets.missing != targets.unknown) {
-        if (auto initialized = Append(BinaryInstruction{.operation = BinaryOperation::kBitwiseAnd,
+        if (auto initialized = Append(BinaryInstruction{.operation = BinaryOperation::BitwiseAnd,
                                                         .left = frame.first_argument,
                                                         .right = frame.first_argument,
                                                         .output = frame.null_register});
@@ -1354,7 +1354,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
       const auto& targets = AssumeValue(frame.request.membership);
       const RegisterId value = AssumeValue(child_value);
       if (targets.missing != targets.unknown) {
-        if (auto accumulated = Append(BinaryInstruction{.operation = BinaryOperation::kBitwiseAnd,
+        if (auto accumulated = Append(BinaryInstruction{.operation = BinaryOperation::BitwiseAnd,
                                                         .left = frame.null_register,
                                                         .right = value,
                                                         .output = frame.null_register});
@@ -1362,7 +1362,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
           return std::unexpected(std::move(accumulated.error()));
         }
       }
-      if (auto compared = Append(CompareInstruction{.comparison = SqlComparison::kEqual,
+      if (auto compared = Append(CompareInstruction{.comparison = SqlComparison::Equal,
                                                     .affinity = membership.affinity,
                                                     .collation = frame.collation,
                                                     .left = frame.first_argument,
@@ -1371,7 +1371,7 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
           !compared.has_value()) {
         return std::unexpected(std::move(compared.error()));
       }
-      if (auto found = EmitJumpIf(output, JumpCondition::kIfTrue, targets.matched);
+      if (auto found = EmitJumpIf(output, JumpCondition::IfTrue, targets.matched);
           !found.has_value()) {
         return std::unexpected(std::move(found.error()));
       }
@@ -1467,8 +1467,8 @@ PlanLowerer::ExpressionEmitter PlanLowerer::SelectExpressionEmitter(BoundExpress
   }
   if (const auto* binary = std::get_if<BoundBinaryExpression>(&expression.payload);
       binary != nullptr &&
-      (binary->operation == BoundBinaryOperation::kLogicalAnd ||
-       binary->operation == BoundBinaryOperation::kLogicalOr) &&
+      (binary->operation == BoundBinaryOperation::LogicalAnd ||
+       binary->operation == BoundBinaryOperation::LogicalOr) &&
       (ExpressionHasSubqueryFlag(binary->left) || ExpressionHasSubqueryFlag(binary->right))) {
     return &PlanLowerer::EmitExpressionLoop;
   }

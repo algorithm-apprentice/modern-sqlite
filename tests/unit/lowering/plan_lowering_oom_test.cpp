@@ -90,19 +90,19 @@ using allocation_fault::unregistered_allocation;
         .name = "items_name",
         .table = TableId{0},
         .root_page = RootPageId{3},
-        .origin = IndexOrigin::kCreateIndex,
+        .origin = IndexOrigin::CreateIndex,
         .key_term_count = 1,
         .terms =
             {
                 CatalogIndexTerm{
                     .target = ColumnId{1},
                     .collation_name = "BINARY",
-                    .order = SortOrder::kAscending,
+                    .order = SortOrder::Ascending,
                 },
                 CatalogIndexTerm{
                     .target = RowIdIndexTerm{},
                     .collation_name = "BINARY",
-                    .order = SortOrder::kAscending,
+                    .order = SortOrder::Ascending,
                 },
             },
     });
@@ -122,8 +122,8 @@ using allocation_fault::unregistered_allocation;
 [[nodiscard]] modern_sqlite::BindEnvironment TestEnvironment() {
   using namespace modern_sqlite;
   static const std::array<ScalarFunction, 1> functions{{
-      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnOne},
+      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnOne},
   }};
   static const FunctionRegistry registry{functions};
   static const std::array<const Collation*, 1> collations{
@@ -205,7 +205,7 @@ using allocation_fault::unregistered_allocation;
   }
   OptimizeLogicalPlanResult physical = OptimizeLogicalPlan(std::move(*logical));
   if (!physical.has_value() || physical->selected_candidate() == nullptr ||
-      physical->selected_candidate()->kind != PhysicalAccessKind::kIndexScan) {
+      physical->selected_candidate()->kind != PhysicalAccessKind::IndexScan) {
     throw std::runtime_error{"failed to optimize covering index lowering OOM fixture"};
   }
   return std::move(*physical);
@@ -376,7 +376,7 @@ struct CaseWork {
     }
     const auto* cause = result.error().bind_error();
     return result.error().code == modern_sqlite::PlanLoweringErrorCode::LiteralMaterialization &&
-           cause != nullptr && cause->code == modern_sqlite::BindErrorCode::kInvalidLiteral &&
+           cause != nullptr && cause->code == modern_sqlite::BindErrorCode::InvalidLiteral &&
            cause->value_requirement;
   };
   allocation_index.store(0, std::memory_order_relaxed);
@@ -391,7 +391,7 @@ struct CaseWork {
       (!baseline.has_value() ||
        !std::ranges::any_of(
            baseline->relations(), [](const modern_sqlite::OrderingRecordDescriptor& relation) {
-             return relation.relation_purpose == modern_sqlite::RelationPurpose::kLookup;
+             return relation.relation_purpose == modern_sqlite::RelationPurpose::Lookup;
            }))) {
     std::fprintf(stderr, "lowering OOM required lookup relation was not published\n");
     return false;

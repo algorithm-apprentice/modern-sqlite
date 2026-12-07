@@ -446,7 +446,7 @@ int RunAggregateCommand(int argc, char** argv) {
         modern_sqlite::instrumentation::ProbeCollectionKind::AggregateWork};
     DiagnosticRun run;
     std::vector<std::uint64_t> observed;
-    if (engine == EngineKind::kModern) {
+    if (engine == EngineKind::Modern) {
       run = RunAggregateModernDiagnostic(path, diagnostic, permutation, aggregate);
       observed = ValidateAggregateProbes(
           selected, [&aggregate](std::size_t tag) { return aggregate.Value(tag); });
@@ -457,14 +457,14 @@ int RunAggregateCommand(int argc, char** argv) {
     }
     ValidateNoSidecars(path);
     PrintAggregateDiagnostic(engine, selected, run, observed,
-                             engine == EngineKind::kModern ? &aggregate : nullptr);
+                             engine == EngineKind::Modern ? &aggregate : nullptr);
 #else
     const std::string_view mode{argv[5]};
     if (mode != "baseline" && mode != "smoke") {
       throw HarnessFailure{"aggregate timing binary requires baseline or smoke mode"};
     }
     TimingRun run;
-    if (engine == EngineKind::kModern) {
+    if (engine == EngineKind::Modern) {
       ModernEngine instance = ModernEngine::Open(path, definition);
       run = RunTiming(instance, definition, mode == "smoke", permutation);
     } else {
@@ -483,7 +483,7 @@ int RunAggregateCommand(int argc, char** argv) {
     const std::uint64_t iterations = ParseIterations(argv[5]);
     WorkResult work;
     Completion completion;
-    if (engine == EngineKind::kModern) {
+    if (engine == EngineKind::Modern) {
       ModernEngine instance = ModernEngine::Open(path, definition);
       std::tie(work, completion) = RunProfile(instance, definition, iterations, permutation);
     } else {

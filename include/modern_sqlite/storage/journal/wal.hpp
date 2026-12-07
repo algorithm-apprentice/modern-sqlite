@@ -123,7 +123,7 @@ class Wal final {
     Wal* wal_ = nullptr;
     std::uint8_t first_slot_ = 0;
     std::uint8_t count_ = 0;
-    SharedMemoryLockMode mode_ = SharedMemoryLockMode::kExclusive;
+    SharedMemoryLockMode mode_ = SharedMemoryLockMode::Exclusive;
   };
 
   [[nodiscard]] Status EnsureWalFileOpen(bool create_if_missing);

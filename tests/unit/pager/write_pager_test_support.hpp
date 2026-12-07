@@ -41,7 +41,7 @@ struct WritePagerFileState {
   bool present = false;
   bool durable_present = false;
   bool writes_are_durable = false;
-  DatabaseLock lock = DatabaseLock::kNone;
+  DatabaseLock lock = DatabaseLock::None;
   std::optional<FileSize> reported_size;
   DeviceCharacteristics device_characteristics{};
   std::optional<std::pair<DatabaseLock, ErrorCode>> lock_failure;
@@ -104,7 +104,7 @@ class WritePagerMemoryFile final : public File {
         database_file_(database_file) {}
 
   ~WritePagerMemoryFile() override {
-    state_->lock = DatabaseLock::kNone;
+    state_->lock = DatabaseLock::None;
     if (delete_on_close_) {
       state_->present = false;
       state_->size = 0;
@@ -127,7 +127,7 @@ class WritePagerMemoryFile final : public File {
       --state_->read_failure->first;
     }
     if (offset.value() > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "fixed-file offset is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "fixed-file offset is too large"));
     }
     const std::size_t start = static_cast<std::size_t>(offset.value());
     if (start >= state_->size) {
@@ -149,7 +149,7 @@ class WritePagerMemoryFile final : public File {
 
   [[nodiscard]] Status DoWriteAt(ByteView source, FileOffset offset) override {
     if (crash_->frozen()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "fixed VFS is crash-frozen"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "fixed VFS is crash-frozen"));
     }
     if (state_->write_failure.has_value()) {
       if (state_->write_failure->first == 0U) {
@@ -160,11 +160,11 @@ class WritePagerMemoryFile final : public File {
       --state_->write_failure->first;
     }
     if (offset.value() > Capacity) {
-      return std::unexpected(Error::Create(ErrorCode::kFull, "fixed-file capacity exceeded"));
+      return std::unexpected(Error::Create(ErrorCode::Full, "fixed-file capacity exceeded"));
     }
     const std::size_t start = static_cast<std::size_t>(offset.value());
     if (source.size() > Capacity - start) {
-      return std::unexpected(Error::Create(ErrorCode::kFull, "fixed-file capacity exceeded"));
+      return std::unexpected(Error::Create(ErrorCode::Full, "fixed-file capacity exceeded"));
     }
     const std::size_t end = start + source.size();
     if (end > state_->size) {
@@ -185,17 +185,17 @@ class WritePagerMemoryFile final : public File {
       ++crash_->database_write_count;
     }
     if (crash_->CutAfterMutation()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected crash after fixed write"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected crash after fixed write"));
     }
     return {};
   }
 
   [[nodiscard]] Status DoTruncate(FileSize size) override {
     if (crash_->frozen()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "fixed VFS is crash-frozen"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "fixed VFS is crash-frozen"));
     }
     if (size.value() > Capacity) {
-      return std::unexpected(Error::Create(ErrorCode::kFull, "fixed-file capacity exceeded"));
+      return std::unexpected(Error::Create(ErrorCode::Full, "fixed-file capacity exceeded"));
     }
     const std::size_t next_size = static_cast<std::size_t>(size.value());
     if (next_size > state_->size) {
@@ -211,21 +211,21 @@ class WritePagerMemoryFile final : public File {
       state_->durable_present = true;
     }
     if (crash_->CutAfterMutation()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected crash after fixed truncate"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected crash after fixed truncate"));
     }
     return {};
   }
 
   [[nodiscard]] Status DoSync(SyncOptions) override {
     if (crash_->frozen()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "fixed VFS is crash-frozen"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "fixed VFS is crash-frozen"));
     }
     std::ranges::copy(state_->bytes, state_->durable_bytes.begin());
     state_->durable_size = state_->size;
     state_->durable_present = state_->present;
     ++state_->sync_count;
     if (crash_->CutAfterMutation()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected crash after fixed sync"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected crash after fixed sync"));
     }
     return {};
   }
@@ -258,7 +258,7 @@ class WritePagerMemoryFile final : public File {
   }
 
   [[nodiscard]] Result<bool> DoHasReservedLock() override {
-    return state_->lock >= DatabaseLock::kReserved;
+    return state_->lock >= DatabaseLock::Reserved;
   }
 
   [[nodiscard]] FileProperties DoProperties() const noexcept override {
@@ -511,7 +511,7 @@ class WritePagerMemoryVfs final : public Vfs {
     state.bytes = state.durable_bytes;
     state.size = state.durable_size;
     state.present = state.durable_present;
-    state.lock = DatabaseLock::kNone;
+    state.lock = DatabaseLock::None;
   }
 
   [[nodiscard]] static WritePagerDurableFileSnapshot<Capacity> SnapshotFile(
@@ -547,7 +547,7 @@ class WritePagerMemoryVfs final : public Vfs {
   [[nodiscard]] Result<OpenedFile> DoOpen(std::optional<std::string_view> path,
                                           FileOpenOptions options) override {
     if (crash_.frozen() && options.create) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "fixed VFS is crash-frozen"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "fixed VFS is crash-frozen"));
     }
     WritePagerFileState<Capacity>* state = nullptr;
     if (!path.has_value()) {
@@ -566,10 +566,10 @@ class WritePagerMemoryVfs final : public Vfs {
     } else if (*path == kWritePagerWalPath) {
       state = &files_->wal;
     } else {
-      return std::unexpected(Error::Create(ErrorCode::kNotFound, "fixed VFS path is absent"));
+      return std::unexpected(Error::Create(ErrorCode::NotFound, "fixed VFS path is absent"));
     }
     if (!state->present && !options.create) {
-      return std::unexpected(Error::Create(ErrorCode::kNotFound, "fixed VFS file is absent"));
+      return std::unexpected(Error::Create(ErrorCode::NotFound, "fixed VFS file is absent"));
     }
     if (options.create) {
       state->present = true;
@@ -593,10 +593,10 @@ class WritePagerMemoryVfs final : public Vfs {
 
   [[nodiscard]] Status DoDelete(std::string_view path, DirectorySync) override {
     if (crash_.frozen()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "fixed VFS is crash-frozen"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "fixed VFS is crash-frozen"));
     }
     if (path != kWritePagerJournalPath || !files_->journal.present) {
-      return std::unexpected(Error::Create(ErrorCode::kNotFound, "fixed VFS file is absent"));
+      return std::unexpected(Error::Create(ErrorCode::NotFound, "fixed VFS file is absent"));
     }
     files_->journal.present = false;
     files_->journal.size = 0;
@@ -604,7 +604,7 @@ class WritePagerMemoryVfs final : public Vfs {
     files_->journal.durable_size = 0;
     ++journal_delete_count_;
     if (crash_.CutAfterMutation()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected crash after fixed delete"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected crash after fixed delete"));
     }
     return {};
   }
@@ -621,7 +621,7 @@ class WritePagerMemoryVfs final : public Vfs {
 
   [[nodiscard]] Result<std::string> DoFullPath(std::string_view path) override {
     if (path != kWritePagerInputPath && path != kWritePagerDatabasePath) {
-      return std::unexpected(Error::Create(ErrorCode::kNotFound, "fixed VFS path is absent"));
+      return std::unexpected(Error::Create(ErrorCode::NotFound, "fixed VFS path is absent"));
     }
     try {
       return std::string{kWritePagerDatabasePath};
@@ -666,8 +666,7 @@ using WritePagerFixedVfs = WritePagerMemoryVfs<kWritePagerFileCapacity>;
 
 [[nodiscard]] inline Status InitializeEmptyBtreeImage(Pager& pager) {
   if (!pager.in_write_transaction() || pager.page_count() != 0U) {
-    return std::unexpected(
-        Error::Create(ErrorCode::kMisuse, "test image requires an empty writer"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "test image requires an empty writer"));
   }
   auto page = pager.AllocatePage();
   if (!page.has_value()) {

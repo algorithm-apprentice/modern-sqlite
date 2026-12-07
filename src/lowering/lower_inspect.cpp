@@ -29,7 +29,7 @@ LoweringResult<bool> PlanLowerer::InspectJoinedAccess(const PhysicalNode& access
 LoweringResult<void> PlanLowerer::EmitProjectionValue(BoundExpressionId expression,
                                                       RegisterId destination,
                                                       SelectOutputMode mode) {
-  if (bound_select_->query().destination == BoundQueryDestination::kExists &&
+  if (bound_select_->query().destination == BoundQueryDestination::Exists &&
       !read_registers_->row_destination.has_value() && mode == SelectOutputMode::Streaming) {
     return {};
   }
@@ -129,9 +129,9 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
         core.table_scan = scan;
       }
       node_cores[index] = scan->core_index;
-      if (scan->source_kind != BoundSourceKind::kSubquery &&
-          scan->source_kind != BoundSourceKind::kRecursiveWorkingTable &&
-          scan->source_kind != BoundSourceKind::kVirtualTable) {
+      if (scan->source_kind != BoundSourceKind::Subquery &&
+          scan->source_kind != BoundSourceKind::RecursiveWorkingTable &&
+          scan->source_kind != BoundSourceKind::VirtualTable) {
         streaming_requires_snapshot_ = true;
       }
     } else if (const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&physical.payload);
@@ -272,7 +272,7 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
           !node_cores[distinct->input.value()].has_value() ||
           AssumeValue(node_cores[distinct->input.value()]) != distinct->core_index ||
           streaming_cores_[distinct->core_index].distinct != nullptr ||
-          distinct->strategy != PhysicalDistinctStrategy::kEphemeralMembership) {
+          distinct->strategy != PhysicalDistinctStrategy::EphemeralMembership) {
         return std::unexpected(InternalFailure("streaming DISTINCT core is invalid"));
       }
       streaming_cores_[distinct->core_index].distinct = distinct;
@@ -280,10 +280,10 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
     } else if (const auto* compound = std::get_if<PhysicalCompoundNode>(&physical.payload);
                compound != nullptr) {
       if (!native_compound_root_.has_value()) {
-        const bool concatenate = compound->operation == CompoundOperator::kUnionAll &&
-                                 compound->strategy == PhysicalCompoundStrategy::kConcatenate;
-        const bool one = compound->operation == CompoundOperator::kUnion &&
-                         compound->strategy == PhysicalCompoundStrategy::kUnionLimitOne;
+        const bool concatenate = compound->operation == CompoundOperator::UnionAll &&
+                                 compound->strategy == PhysicalCompoundStrategy::Concatenate;
+        const bool one = compound->operation == CompoundOperator::Union &&
+                         compound->strategy == PhysicalCompoundStrategy::UnionLimitOne;
         if (ordered || (!concatenate && !one)) {
           return std::unexpected(
               UnsupportedFailure("ordered compound SELECT lowering is not supported"));
@@ -381,7 +381,7 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
     }
     const auto& select = std::get<BoundSelectCore>(*core.bound);
     const bool distinct_matches =
-        (select.quantifier == SelectQuantifier::kDistinct) == (core.distinct != nullptr);
+        (select.quantifier == SelectQuantifier::Distinct) == (core.distinct != nullptr);
     if (core.values != nullptr || core.projection == nullptr || !distinct_matches) {
       return std::unexpected(InternalFailure("streaming SELECT core shape is invalid"));
     }
@@ -415,10 +415,10 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
       return std::unexpected(InternalFailure("streaming aggregate shape is incomplete"));
     }
     const bool grouped = !select.aggregate->group_by.empty();
-    if (grouped != (core.aggregate->strategy == PhysicalAggregateStrategy::kOrderedGroup ||
-                    core.aggregate->strategy == PhysicalAggregateStrategy::kSortedGroup) ||
-        (!grouped && core.aggregate->strategy != PhysicalAggregateStrategy::kGlobal &&
-         core.aggregate->strategy != PhysicalAggregateStrategy::kIndexedMinMax) ||
+    if (grouped != (core.aggregate->strategy == PhysicalAggregateStrategy::OrderedGroup ||
+                    core.aggregate->strategy == PhysicalAggregateStrategy::SortedGroup) ||
+        (!grouped && core.aggregate->strategy != PhysicalAggregateStrategy::Global &&
+         core.aggregate->strategy != PhysicalAggregateStrategy::IndexedMinMax) ||
         (!grouped && !core.aggregate->at_most_one_row)) {
       return std::unexpected(InternalFailure("streaming aggregate strategy is invalid"));
     }
@@ -438,7 +438,7 @@ LoweringResult<void> PlanLowerer::InspectDistinctPlan() {
     return std::unexpected(InternalFailure("simple DISTINCT plan shape is invalid"));
   }
   const auto* core = std::get_if<BoundSelectCore>(&bound_select_->query_cores().front());
-  if (core == nullptr || core->quantifier != SelectQuantifier::kDistinct) {
+  if (core == nullptr || core->quantifier != SelectQuantifier::Distinct) {
     return std::unexpected(InternalFailure("simple DISTINCT bound core is invalid"));
   }
 
@@ -478,8 +478,8 @@ LoweringResult<void> PlanLowerer::InspectDistinctPlan() {
       if (advanced_order_ != nullptr || distinct_ == nullptr || order->set_then_order ||
           read_plan_->core_order_plans().size() != 1U ||
           read_plan_->core_order_plans()[0].layout.core_index != 0U ||
-          read_plan_->core_order_plans()[0].strategy != PhysicalSortStrategy::kExternal ||
-          order->final_strategy != PhysicalSortStrategy::kExternal) {
+          read_plan_->core_order_plans()[0].strategy != PhysicalSortStrategy::External ||
+          order->final_strategy != PhysicalSortStrategy::External) {
         return std::unexpected(InternalFailure("DISTINCT ordering metadata is invalid"));
       }
       advanced_order_ = order;
@@ -537,7 +537,7 @@ LoweringResult<void> PlanLowerer::InspectGlobalAggregatePlan() {
         UnsupportedFailure("global aggregate statement shape is not implemented"));
   }
   aggregate_core_ = std::get_if<BoundSelectCore>(&bound_select_->query_cores().front());
-  if (aggregate_core_ == nullptr || aggregate_core_->quantifier == SelectQuantifier::kDistinct ||
+  if (aggregate_core_ == nullptr || aggregate_core_->quantifier == SelectQuantifier::Distinct ||
       !aggregate_core_->aggregate.has_value() || !aggregate_core_->aggregate->group_by.empty()) {
     return std::unexpected(
         UnsupportedFailure("grouped or DISTINCT aggregate lowering is not implemented"));
@@ -604,12 +604,12 @@ LoweringResult<void> PlanLowerer::InspectGlobalAggregatePlan() {
   }
   if (aggregate_ == nullptr || (sort_ == nullptr) != (output_ == nullptr) ||
       (sort_ == nullptr) != (projection_ != nullptr) ||
-      (aggregate_->strategy != PhysicalAggregateStrategy::kGlobal &&
-       aggregate_->strategy != PhysicalAggregateStrategy::kIndexedMinMax)) {
+      (aggregate_->strategy != PhysicalAggregateStrategy::Global &&
+       aggregate_->strategy != PhysicalAggregateStrategy::IndexedMinMax)) {
     return std::unexpected(
         UnsupportedFailure("grouped or malformed aggregate lowering is not implemented"));
   }
-  if (aggregate_->strategy == PhysicalAggregateStrategy::kIndexedMinMax) {
+  if (aggregate_->strategy == PhysicalAggregateStrategy::IndexedMinMax) {
     if (!aggregate_->min_max.has_value() || having_ != nullptr ||
         aggregate_program_->invocations.size() != 1U ||
         aggregate_->min_max->invocation != aggregate_program_->invocations.front()) {
@@ -622,7 +622,7 @@ LoweringResult<void> PlanLowerer::InspectGlobalAggregatePlan() {
       return std::unexpected(InternalFailure("indexed MIN/MAX invocation is invalid"));
     }
     const BoundAggregateFunction& function = aggregate_functions_[invocation.function.value()];
-    if (function.extremum == BoundAggregateExtremumKind::kNone) {
+    if (function.extremum == BoundAggregateExtremumKind::None) {
       return std::unexpected(InternalFailure("indexed MIN/MAX function is invalid"));
     }
   }
@@ -643,7 +643,7 @@ LoweringResult<void> PlanLowerer::InspectGroupedAggregatePlan() {
         UnsupportedFailure("grouped aggregate statement shape is not implemented"));
   }
   aggregate_core_ = std::get_if<BoundSelectCore>(&bound_select_->query_cores().front());
-  if (aggregate_core_ == nullptr || aggregate_core_->quantifier == SelectQuantifier::kDistinct ||
+  if (aggregate_core_ == nullptr || aggregate_core_->quantifier == SelectQuantifier::Distinct ||
       !aggregate_core_->aggregate.has_value() || aggregate_core_->aggregate->group_by.empty()) {
     return std::unexpected(
         UnsupportedFailure("grouped or DISTINCT aggregate lowering is not implemented"));
@@ -670,8 +670,8 @@ LoweringResult<void> PlanLowerer::InspectGroupedAggregatePlan() {
     } else if (const auto* aggregate = std::get_if<PhysicalAggregateNode>(&node.payload);
                aggregate != nullptr) {
       if (aggregate_ != nullptr || aggregate->core_index != 0U ||
-          (aggregate->strategy != PhysicalAggregateStrategy::kOrderedGroup &&
-           aggregate->strategy != PhysicalAggregateStrategy::kSortedGroup) ||
+          (aggregate->strategy != PhysicalAggregateStrategy::OrderedGroup &&
+           aggregate->strategy != PhysicalAggregateStrategy::SortedGroup) ||
           aggregate->min_max.has_value()) {
         return std::unexpected(InternalFailure("grouped aggregate node is invalid"));
       }
@@ -715,13 +715,13 @@ LoweringResult<void> PlanLowerer::InspectGroupedAggregatePlan() {
     return std::unexpected(InternalFailure("grouped aggregate plan is incomplete"));
   }
   if (sort_ != nullptr && !sort_->input_order_satisfied() &&
-      sort_->strategy == PhysicalSortStrategy::kExternal &&
-      (sort_->schedule != OrderEvaluationSchedule::kPayloadThenKeys || limit_ != nullptr)) {
+      sort_->strategy == PhysicalSortStrategy::External &&
+      (sort_->schedule != OrderEvaluationSchedule::PayloadThenKeys || limit_ != nullptr)) {
     return std::unexpected(InternalFailure("grouped external ORDER BY plan shape is invalid"));
   }
   if (sort_ != nullptr && !sort_->input_order_satisfied() &&
-      sort_->strategy == PhysicalSortStrategy::kRuntimeLimit &&
-      (sort_->schedule != OrderEvaluationSchedule::kKeysThenAdmissionThenPayload ||
+      sort_->strategy == PhysicalSortStrategy::RuntimeLimit &&
+      (sort_->schedule != OrderEvaluationSchedule::KeysThenAdmissionThenPayload ||
        limit_ == nullptr)) {
     return std::unexpected(InternalFailure("grouped runtime LIMIT ORDER BY plan shape is invalid"));
   }
@@ -811,12 +811,12 @@ LoweringResult<void> PlanLowerer::InspectPlan() {
       (sort_ == nullptr) != (projection_ != nullptr)) {
     return std::unexpected(InternalFailure("physical output shape is inconsistent"));
   }
-  if (sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::kExternal &&
-      (sort_->schedule != OrderEvaluationSchedule::kPayloadThenKeys || limit_ != nullptr)) {
+  if (sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::External &&
+      (sort_->schedule != OrderEvaluationSchedule::PayloadThenKeys || limit_ != nullptr)) {
     return std::unexpected(InternalFailure("external ORDER BY plan shape is invalid"));
   }
-  if (sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::kRuntimeLimit &&
-      (sort_->schedule != OrderEvaluationSchedule::kKeysThenAdmissionThenPayload ||
+  if (sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::RuntimeLimit &&
+      (sort_->schedule != OrderEvaluationSchedule::KeysThenAdmissionThenPayload ||
        limit_ == nullptr)) {
     return std::unexpected(InternalFailure("runtime LIMIT ORDER BY plan shape is invalid"));
   }

@@ -201,28 +201,28 @@ TEST(CollationTest, PreservesSqlNullAndIdentitySemantics) {
   const SqlValue right = SqlValue::Text("VALUE");
   const SqlValue null;
 
-  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::kEqual, NoCaseCollation()),
-            SqlTruthValue::kTrue);
-  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::kNotEqual, NoCaseCollation()),
-            SqlTruthValue::kFalse);
-  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::kLess, NoCaseCollation()),
-            SqlTruthValue::kFalse);
-  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::kLessEqual, NoCaseCollation()),
-            SqlTruthValue::kTrue);
-  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::kGreater, NoCaseCollation()),
-            SqlTruthValue::kFalse);
-  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::kGreaterEqual, NoCaseCollation()),
-            SqlTruthValue::kTrue);
-  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::kIs, NoCaseCollation()),
-            SqlTruthValue::kTrue);
-  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::kIsNot, NoCaseCollation()),
-            SqlTruthValue::kFalse);
-  EXPECT_EQ(EvaluateSqlComparison(left, null, SqlComparison::kEqual, NoCaseCollation()),
-            SqlTruthValue::kNull);
-  EXPECT_EQ(EvaluateSqlComparison(left, null, SqlComparison::kIs, NoCaseCollation()),
-            SqlTruthValue::kFalse);
-  EXPECT_EQ(EvaluateSqlComparison(null, null, SqlComparison::kIs, NoCaseCollation()),
-            SqlTruthValue::kTrue);
+  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::Equal, NoCaseCollation()),
+            SqlTruthValue::True);
+  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::NotEqual, NoCaseCollation()),
+            SqlTruthValue::False);
+  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::Less, NoCaseCollation()),
+            SqlTruthValue::False);
+  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::LessEqual, NoCaseCollation()),
+            SqlTruthValue::True);
+  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::Greater, NoCaseCollation()),
+            SqlTruthValue::False);
+  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::GreaterEqual, NoCaseCollation()),
+            SqlTruthValue::True);
+  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::Is, NoCaseCollation()),
+            SqlTruthValue::True);
+  EXPECT_EQ(EvaluateSqlComparison(left, right, SqlComparison::IsNot, NoCaseCollation()),
+            SqlTruthValue::False);
+  EXPECT_EQ(EvaluateSqlComparison(left, null, SqlComparison::Equal, NoCaseCollation()),
+            SqlTruthValue::Null);
+  EXPECT_EQ(EvaluateSqlComparison(left, null, SqlComparison::Is, NoCaseCollation()),
+            SqlTruthValue::False);
+  EXPECT_EQ(EvaluateSqlComparison(null, null, SqlComparison::Is, NoCaseCollation()),
+            SqlTruthValue::True);
 }
 
 }  // namespace

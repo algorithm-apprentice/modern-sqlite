@@ -46,7 +46,7 @@ LoweringResult<void> PlanLowerer::CloseGroupedAggregateInvocations() {
 }
 
 LoweringResult<void> PlanLowerer::EmitPredicate(BoundExpressionId predicate, Label false_target) {
-  return EmitConditionalBranch(predicate, false_target, ConditionalBranch::kFalse, true);
+  return EmitConditionalBranch(predicate, false_target, ConditionalBranch::False, true);
 }
 
 LoweringResult<void> PlanLowerer::EmitReadConstantInitialization() {
@@ -107,8 +107,8 @@ LoweringResult<void> PlanLowerer::EmitLimitInitialization(std::optional<Label> c
       return converted;
     }
   }
-  if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->limit_register),
-                               JumpCondition::kIfFalse, *completion);
+  if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->limit_register), JumpCondition::IfFalse,
+                               *completion);
       !jumped.has_value()) {
     return jumped;
   }
@@ -145,8 +145,8 @@ LoweringResult<void> PlanLowerer::EmitLimitInitialization(std::optional<Label> c
       return std::unexpected(std::move(binary.error()));
     }
     if (auto compared = Append(CompareInstruction{
-            .comparison = SqlComparison::kLess,
-            .affinity = TypeAffinity::kNumeric,
+            .comparison = SqlComparison::Less,
+            .affinity = TypeAffinity::Numeric,
             .collation = *binary,
             .left = AssumeValue(read_registers_->offset_register),
             .right = AssumeValue(read_registers_->zero_register),
@@ -160,7 +160,7 @@ LoweringResult<void> PlanLowerer::EmitLimitInitialization(std::optional<Label> c
       return std::unexpected(std::move(nonnegative.error()));
     }
     if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->comparison_register),
-                                 JumpCondition::kIfFalse, *nonnegative);
+                                 JumpCondition::IfFalse, *nonnegative);
         !jumped.has_value()) {
       return jumped;
     }
@@ -185,8 +185,8 @@ LoweringResult<void> PlanLowerer::EmitLimitInitialization(std::optional<Label> c
       return std::unexpected(std::move(binary.error()));
     }
     if (auto compared = Append(CompareInstruction{
-            .comparison = SqlComparison::kLess,
-            .affinity = TypeAffinity::kNumeric,
+            .comparison = SqlComparison::Less,
+            .affinity = TypeAffinity::Numeric,
             .collation = *binary,
             .left = AssumeValue(read_registers_->limit_register),
             .right = AssumeValue(read_registers_->zero_register),
@@ -272,7 +272,7 @@ LoweringResult<void> PlanLowerer::InitializeGlobalRepresentatives() {
     }
     if (!global_representative_replace_constant_.has_value()) {
       auto replacement = AddConstant(SqlValue::Integer(
-          static_cast<std::int64_t>(BytecodeAggregateStepEffect::kReplaceRepresentative)));
+          static_cast<std::int64_t>(BytecodeAggregateStepEffect::ReplaceRepresentative)));
       if (!replacement.has_value()) {
         return std::unexpected(std::move(replacement.error()));
       }
@@ -353,7 +353,7 @@ LoweringResult<void> PlanLowerer::StepIndexedMinMaxAggregate(
   const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
   if (invocation.function.value() >= aggregate_functions_.size() ||
       aggregate_functions_[invocation.function.value()].extremum ==
-          BoundAggregateExtremumKind::kNone) {
+          BoundAggregateExtremumKind::None) {
     return std::unexpected(InternalFailure("indexed MIN/MAX step function is invalid"));
   }
   if (auto stepped = Append(StepAggregateInstruction{
@@ -389,8 +389,8 @@ LoweringResult<void> PlanLowerer::UpdateGlobalRepresentative() {
       return std::unexpected(std::move(binary.error()));
     }
     if (auto compared = Append(CompareInstruction{
-            .comparison = SqlComparison::kEqual,
-            .affinity = TypeAffinity::kNone,
+            .comparison = SqlComparison::Equal,
+            .affinity = TypeAffinity::None,
             .collation = *binary,
             .left = AssumeValue(read_registers_->global_representative_effect_register),
             .right = AssumeValue(read_registers_->global_representative_replace_register),
@@ -401,7 +401,7 @@ LoweringResult<void> PlanLowerer::UpdateGlobalRepresentative() {
     }
     if (auto jumped =
             EmitJumpIf(AssumeValue(read_registers_->global_representative_comparison_register),
-                       JumpCondition::kIfFalse, *keep);
+                       JumpCondition::IfFalse, *keep);
         !jumped.has_value()) {
       return jumped;
     }
@@ -411,7 +411,7 @@ LoweringResult<void> PlanLowerer::UpdateGlobalRepresentative() {
     }
     if (auto jumped =
             EmitJumpIf(AssumeValue(read_registers_->global_has_representative_row_register),
-                       JumpCondition::kIfTrue, *keep);
+                       JumpCondition::IfTrue, *keep);
         !jumped.has_value()) {
       return jumped;
     }
@@ -459,12 +459,12 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregateOffset(Label rejected) {
     return std::unexpected(std::move(project.error()));
   }
   if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->offset_register),
-                               JumpCondition::kIfFalse, *project);
+                               JumpCondition::IfFalse, *project);
       !jumped.has_value()) {
     return jumped;
   }
   if (auto decremented = Append(BinaryInstruction{
-          .operation = BinaryOperation::kSubtract,
+          .operation = BinaryOperation::Subtract,
           .left = AssumeValue(read_registers_->offset_register),
           .right = AssumeValue(read_registers_->one_register),
           .output = AssumeValue(read_registers_->offset_register),
@@ -708,7 +708,7 @@ LoweringResult<void> PlanLowerer::EmitGroupedOutputCompletion() {
 
 LoweringResult<void> PlanLowerer::EmitGroupedEarlyStopCompletion(bool source_row_active) {
   if (source_row_active && (read_registers_->active_aggregate_output.has_value() ||
-                            bound_select_->query().destination != BoundQueryDestination::kClient)) {
+                            bound_select_->query().destination != BoundQueryDestination::Client)) {
     if (auto closed = EmitCloseReadCursors(read_registers_->cursor, read_registers_->index_cursor);
         !closed.has_value()) {
       return closed;
@@ -753,12 +753,12 @@ LoweringResult<void> PlanLowerer::EmitOffset(Label skipped, bool ordered_drain) 
     return std::unexpected(std::move(project.error()));
   }
   if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->offset_register),
-                               JumpCondition::kIfFalse, *project);
+                               JumpCondition::IfFalse, *project);
       !jumped.has_value()) {
     return jumped;
   }
   if (auto decremented = Append(BinaryInstruction{
-          .operation = BinaryOperation::kSubtract,
+          .operation = BinaryOperation::Subtract,
           .left = AssumeValue(read_registers_->offset_register),
           .right = AssumeValue(read_registers_->one_register),
           .output = AssumeValue(read_registers_->offset_register),
@@ -778,12 +778,12 @@ LoweringResult<void> PlanLowerer::EmitLimitCountdown(LimitCountdownTargets targe
     return std::unexpected(InternalFailure("LIMIT countdown has no loop registers"));
   }
   if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                               JumpCondition::kIfTrue, targets.continue_target);
+                               JumpCondition::IfTrue, targets.continue_target);
       !jumped.has_value()) {
     return jumped;
   }
   if (auto decremented = Append(BinaryInstruction{
-          .operation = BinaryOperation::kSubtract,
+          .operation = BinaryOperation::Subtract,
           .left = AssumeValue(read_registers_->limit_register),
           .right = AssumeValue(read_registers_->one_register),
           .output = AssumeValue(read_registers_->limit_register),
@@ -791,7 +791,7 @@ LoweringResult<void> PlanLowerer::EmitLimitCountdown(LimitCountdownTargets targe
       !decremented.has_value()) {
     return decremented;
   }
-  return EmitJumpIf(AssumeValue(read_registers_->limit_register), JumpCondition::kIfFalse,
+  return EmitJumpIf(AssumeValue(read_registers_->limit_register), JumpCondition::IfFalse,
                     targets.exhausted_target);
 }
 
@@ -824,7 +824,7 @@ LoweringResult<void> PlanLowerer::InitializeOrderBlock() {
 }
 
 LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
-  if (!HasBlockOrdering() || read_registers_->ordering_runtime == OrderingRuntime::kNone) {
+  if (!HasBlockOrdering() || read_registers_->ordering_runtime == OrderingRuntime::None) {
     return std::unexpected(InternalFailure("ordered block has no active sorting capability"));
   }
   auto empty = CreateLabel();
@@ -840,7 +840,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
     return std::unexpected(std::move(advance.error()));
   }
   auto rewound =
-      ConvertProgramResult(read_registers_->ordering_runtime == OrderingRuntime::kSorter
+      ConvertProgramResult(read_registers_->ordering_runtime == OrderingRuntime::Sorter
                                ? AssumeValue(builder_).EmitRewindSorter(BlockSorter(), *empty)
                                : AssumeValue(builder_).EmitRewindTopN(BlockTopN(), *empty),
                            "unable to rewind ordered block");
@@ -860,10 +860,10 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
   for (std::size_t column = 0; column < fields.size(); ++column) {
     const auto& field = fields[column];
     const std::uint32_t position =
-        field.kind == SortOutputFieldKind::kKey ? field.field_index : key_count + field.field_index;
+        field.kind == SortOutputFieldKind::Key ? field.field_index : key_count + field.field_index;
     const RegisterId output{read_registers_->result_block_first.value() +
                             static_cast<std::uint32_t>(column)};
-    const Instruction read = read_registers_->ordering_runtime == OrderingRuntime::kSorter
+    const Instruction read = read_registers_->ordering_runtime == OrderingRuntime::Sorter
                                  ? Instruction{ReadSorterFieldInstruction{
                                        .sorter = BlockSorter(),
                                        .field = position,
@@ -887,12 +887,12 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
   }
   if (HasLimit()) {
     if (auto unbounded = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                    JumpCondition::kIfTrue, *advance);
+                                    JumpCondition::IfTrue, *advance);
         !unbounded.has_value()) {
       return unbounded;
     }
     if (auto decremented = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
+            .operation = BinaryOperation::Subtract,
             .left = AssumeValue(read_registers_->limit_register),
             .right = AssumeValue(read_registers_->one_register),
             .output = AssumeValue(read_registers_->limit_register),
@@ -904,7 +904,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
   if (auto bound = BindLabel(*advance); !bound.has_value()) {
     return bound;
   }
-  auto next = ConvertProgramResult(read_registers_->ordering_runtime == OrderingRuntime::kSorter
+  auto next = ConvertProgramResult(read_registers_->ordering_runtime == OrderingRuntime::Sorter
                                        ? AssumeValue(builder_).EmitNextSorter(BlockSorter(), *row)
                                        : AssumeValue(builder_).EmitNextTopN(BlockTopN(), *row),
                                    "unable to advance ordered block");
@@ -915,7 +915,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockDrain() {
 }
 
 LoweringResult<void> PlanLowerer::CloseOrderBlock() {
-  return read_registers_->ordering_runtime == OrderingRuntime::kSorter
+  return read_registers_->ordering_runtime == OrderingRuntime::Sorter
              ? Append(CloseSorterInstruction{.sorter = BlockSorter()})
              : Append(CloseTopNInstruction{.top_n = BlockTopN()});
 }
@@ -932,13 +932,13 @@ LoweringResult<void> PlanLowerer::CloseOrderBlockSources() {
 }
 
 LoweringResult<void> PlanLowerer::ResetOrderBlock() {
-  if (read_registers_->ordering_runtime == OrderingRuntime::kSorter) {
+  if (read_registers_->ordering_runtime == OrderingRuntime::Sorter) {
     return Append(ResetSorterInstruction{.sorter = BlockSorter()});
   }
   const RegisterId bound = AssumeValue(read_registers_->top_n_bound_register);
   if (read_registers_->offset_register.has_value()) {
     if (auto added = Append(BinaryInstruction{
-            .operation = BinaryOperation::kAdd,
+            .operation = BinaryOperation::Add,
             .left = AssumeValue(read_registers_->limit_register),
             .right = *read_registers_->offset_register,
             .output = bound,
@@ -966,11 +966,11 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockLimitCheck() {
     return std::unexpected(std::move(remaining.error()));
   }
   if (auto unlimited = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                  JumpCondition::kIfTrue, *remaining);
+                                  JumpCondition::IfTrue, *remaining);
       !unlimited.has_value()) {
     return unlimited;
   }
-  if (auto more = EmitJumpIf(AssumeValue(read_registers_->limit_register), JumpCondition::kIfTrue,
+  if (auto more = EmitJumpIf(AssumeValue(read_registers_->limit_register), JumpCondition::IfTrue,
                              *remaining);
       !more.has_value()) {
     return more;
@@ -990,7 +990,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockLimitCheck() {
 LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_first,
                                                           std::uint32_t value_count,
                                                           Label rejected) {
-  if (!HasBlockOrdering() || read_registers_->ordering_runtime == OrderingRuntime::kNone) {
+  if (!HasBlockOrdering() || read_registers_->ordering_runtime == OrderingRuntime::None) {
     return std::unexpected(InternalFailure("ordered block candidate has no active capability"));
   }
   const OrderBlockRegisters& block_regs = AssumeValue(read_registers_->order_block_registers);
@@ -1012,7 +1012,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
   if (!admit.has_value()) {
     return std::unexpected(std::move(admit.error()));
   }
-  if (auto first = EmitJumpIf(block_regs.prefix_present, JumpCondition::kIfFalse, *install);
+  if (auto first = EmitJumpIf(block_regs.prefix_present, JumpCondition::IfFalse, *install);
       !first.has_value()) {
     return first;
   }
@@ -1025,7 +1025,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
       !compared.has_value()) {
     return compared;
   }
-  if (auto same = EmitJumpIf(block_regs.prefix_comparison, JumpCondition::kIfFalse, *admit);
+  if (auto same = EmitJumpIf(block_regs.prefix_comparison, JumpCondition::IfFalse, *admit);
       !same.has_value()) {
     return same;
   }
@@ -1063,7 +1063,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
   if (auto bound = BindLabel(*admit); !bound.has_value()) {
     return bound;
   }
-  if (read_registers_->ordering_runtime == OrderingRuntime::kTopN) {
+  if (read_registers_->ordering_runtime == OrderingRuntime::TopN) {
     const auto key_count = static_cast<std::uint32_t>(RequestedOrderTerms().size()) - prefix;
     auto checked = ConvertProgramResult(
         AssumeValue(builder_).EmitCheckTopN(BlockTopN(), stored_first, key_count, rejected),
@@ -1138,7 +1138,7 @@ LoweringResult<void> PlanLowerer::EmitOrderedCandidate(Label rejected) {
       static_cast<std::uint32_t>(sort_->terms.size() + sort_->payload_expressions.size());
 
   if (HasBlockOrdering()) {
-    if (sort_->schedule == OrderEvaluationSchedule::kPayloadThenKeys) {
+    if (sort_->schedule == OrderEvaluationSchedule::PayloadThenKeys) {
       if (auto payload = EmitOrderingPayload(); !payload.has_value()) {
         return payload;
       }
@@ -1156,7 +1156,7 @@ LoweringResult<void> PlanLowerer::EmitOrderedCandidate(Label rejected) {
     return EmitOrderBlockCandidate(record_first, value_count, rejected);
   }
 
-  if (sort_->schedule == OrderEvaluationSchedule::kPayloadThenKeys) {
+  if (sort_->schedule == OrderEvaluationSchedule::PayloadThenKeys) {
     if (auto payload = EmitOrderingPayload(); !payload.has_value()) {
       return payload;
     }
@@ -1167,7 +1167,7 @@ LoweringResult<void> PlanLowerer::EmitOrderedCandidate(Label rejected) {
     if (auto keys = EmitOrderingKeys(); !keys.has_value()) {
       return keys;
     }
-    if (read_registers_->ordering_runtime == OrderingRuntime::kTopN) {
+    if (read_registers_->ordering_runtime == OrderingRuntime::TopN) {
       if (!read_registers_->top_n.has_value()) {
         return std::unexpected(InternalFailure("top-N candidate has no descriptor"));
       }
@@ -1184,14 +1184,14 @@ LoweringResult<void> PlanLowerer::EmitOrderedCandidate(Label rejected) {
     }
   }
 
-  if (read_registers_->ordering_runtime == OrderingRuntime::kTopN) {
+  if (read_registers_->ordering_runtime == OrderingRuntime::TopN) {
     return Append(InsertTopNInstruction{
         .top_n = AssumeValue(read_registers_->top_n),
         .first_value = record_first,
         .value_count = value_count,
     });
   }
-  if (read_registers_->ordering_runtime != OrderingRuntime::kSorter ||
+  if (read_registers_->ordering_runtime != OrderingRuntime::Sorter ||
       !read_registers_->sorter.has_value()) {
     return std::unexpected(InternalFailure("ordered candidate has no active capability"));
   }
@@ -1220,7 +1220,7 @@ LoweringResult<void> PlanLowerer::EmitCloseReadCursors(std::optional<CursorId> c
 LoweringResult<void> PlanLowerer::EmitReadCompletion(std::optional<CursorId> cursor,
                                                      std::optional<CursorId> index_cursor) {
   if ((grouped_aggregate_query_ && read_registers_->active_aggregate_output.has_value()) ||
-      bound_select_->query().destination != BoundQueryDestination::kClient) {
+      bound_select_->query().destination != BoundQueryDestination::Client) {
     if (auto closed = EmitCloseReadCursors(cursor, index_cursor); !closed.has_value()) {
       return closed;
     }
@@ -1247,7 +1247,7 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
   const auto output_fields = BlockOutputFields();
   if ((active_core_order_ == nullptr && wrapper_order_layout_ == nullptr && output_ == nullptr) ||
       output_fields.size() != bound_select_->result_columns().size() ||
-      read_registers_->ordering_runtime == OrderingRuntime::kNone) {
+      read_registers_->ordering_runtime == OrderingRuntime::None) {
     return std::unexpected(InternalFailure("ordered completion has invalid output metadata"));
   }
 
@@ -1272,7 +1272,7 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
     positioned_completion = *label;
   }
   const ProgramResult<InstructionAddress> rewind_result =
-      read_registers_->ordering_runtime == OrderingRuntime::kSorter
+      read_registers_->ordering_runtime == OrderingRuntime::Sorter
           ? AssumeValue(builder_).EmitRewindSorter(AssumeValue(read_registers_->sorter), *empty)
           : AssumeValue(builder_).EmitRewindTopN(AssumeValue(read_registers_->top_n), *empty);
   auto rewound = ConvertProgramResult(rewind_result, "unable to emit ordering rewind");
@@ -1290,11 +1290,11 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
   for (std::size_t index = 0; index < output_fields.size(); ++index) {
     const SortOutputField& output = output_fields[index];
     const std::uint32_t field =
-        output.kind == SortOutputFieldKind::kKey
+        output.kind == SortOutputFieldKind::Key
             ? output.field_index
             : static_cast<std::uint32_t>(RequestedOrderTerms().size()) + output.field_index;
     const Instruction read =
-        read_registers_->ordering_runtime == OrderingRuntime::kSorter
+        read_registers_->ordering_runtime == OrderingRuntime::Sorter
             ? Instruction{ReadSorterFieldInstruction{
                   .sorter = AssumeValue(read_registers_->sorter),
                   .field = field,
@@ -1329,7 +1329,7 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
     return bound;
   }
   const ProgramResult<InstructionAddress> next_result =
-      read_registers_->ordering_runtime == OrderingRuntime::kSorter
+      read_registers_->ordering_runtime == OrderingRuntime::Sorter
           ? AssumeValue(builder_).EmitNextSorter(AssumeValue(read_registers_->sorter), *row)
           : AssumeValue(builder_).EmitNextTopN(AssumeValue(read_registers_->top_n), *row);
   auto next = ConvertProgramResult(next_result, "unable to emit ordering advance");
@@ -1340,7 +1340,7 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
     return bound;
   }
   const Instruction close =
-      read_registers_->ordering_runtime == OrderingRuntime::kSorter
+      read_registers_->ordering_runtime == OrderingRuntime::Sorter
           ? Instruction{CloseSorterInstruction{.sorter = AssumeValue(read_registers_->sorter)}}
           : Instruction{CloseTopNInstruction{.top_n = AssumeValue(read_registers_->top_n)}};
   if (auto closed = Append(close); !closed.has_value()) {
@@ -1354,7 +1354,7 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
       return bound;
     }
     const Instruction positioned_close =
-        read_registers_->ordering_runtime == OrderingRuntime::kSorter
+        read_registers_->ordering_runtime == OrderingRuntime::Sorter
             ? Instruction{CloseSorterInstruction{.sorter = AssumeValue(read_registers_->sorter)}}
             : Instruction{CloseTopNInstruction{.top_n = AssumeValue(read_registers_->top_n)}};
     if (auto closed = Append(positioned_close); !closed.has_value()) {

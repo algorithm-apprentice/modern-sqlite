@@ -106,7 +106,7 @@ ProgramResult<void> ProgramAnalyzer::RequireInitialized(RegisterId id, bool reco
       if (invalidation_words != 0U &&
           BitIsSet(state.subspan(invalidation_offset, invalidation_words), id.value())) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kUninitializedRegister, instruction_index, id.value()));
+            ErrorAt(ProgramErrorCode::UninitializedRegister, instruction_index, id.value()));
       }
       // Callee bits track definite writes; other reads become caller requirements.
       SetBit(std::span<std::uint64_t>{subroutines.inputs}.subspan(
@@ -115,7 +115,7 @@ ProgramResult<void> ProgramAnalyzer::RequireInitialized(RegisterId id, bool reco
       return {};
     }
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kUninitializedRegister, instruction_index, id.value()));
+        ErrorAt(ProgramErrorCode::UninitializedRegister, instruction_index, id.value()));
   }
   return {};
 }
@@ -143,9 +143,9 @@ ProgramResult<void> ProgramAnalyzer::RequireStoppedCoroutines() const {
 ProgramResult<void> ProgramAnalyzer::RequirePrivateResources(bool closing) const {
   if (closing) {
     for (std::size_t cursor = 0; cursor < state_cursor_count; ++cursor) {
-      if (GetCursorState(state, register_words, cursor) != CursorState::kClosed) {
+      if (GetCursorState(state, register_words, cursor) != CursorState::Closed) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kCursorStateConflict, instruction_index, cursor));
+            ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index, cursor));
       }
     }
   }
@@ -159,7 +159,7 @@ ProgramResult<void> ProgramAnalyzer::RequirePrivateResources(bool closing) const
     }
     if (state[index] != 0U && (closing || reusable)) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kCapabilityStateConflict, instruction_index, capability));
+          ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index, capability));
     }
   }
   return {};
@@ -245,15 +245,15 @@ void ProgramAnalyzer::SetAggregateState(AggregateId aggregate,
 
 ProgramResult<void> ProgramAnalyzer::Fallthrough() {
   if (instruction_index + 1 >= instruction_count) {
-    return std::unexpected(ErrorAt(ProgramErrorCode::kFallthroughPastEnd, instruction_index));
+    return std::unexpected(ErrorAt(ProgramErrorCode::FallthroughPastEnd, instruction_index));
   }
   return MergeState(instruction_index + 1, state, true);
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireOpen(CursorId cursor) const {
-  if (CursorStateOf(cursor) == CursorState::kClosed) {
+  if (CursorStateOf(cursor) == CursorState::Closed) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCursorNotOpen, instruction_index, cursor.value()));
+        ErrorAt(ProgramErrorCode::CursorNotOpen, instruction_index, cursor.value()));
   }
   return {};
 }
@@ -268,9 +268,9 @@ ProgramResult<void> ProgramAnalyzer::RequirePositioned(CursorId cursor) {
       return {};
     }
   }
-  if (CursorStateOf(cursor) != CursorState::kPositioned) {
+  if (CursorStateOf(cursor) != CursorState::Positioned) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCursorNotPositioned, instruction_index, cursor.value()));
+        ErrorAt(ProgramErrorCode::CursorNotPositioned, instruction_index, cursor.value()));
   }
   return {};
 }
@@ -281,13 +281,13 @@ ProgramResult<void> ProgramAnalyzer::RequireCursorInputs(std::size_t producer) {
   for (std::size_t word = 0; word < cursor_input_words; ++word) {
     if (!ChargeAnalysisWork()) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, instruction_index));
+          ErrorAt(ProgramErrorCode::AnalysisWorkLimitExceeded, instruction_index));
     }
     auto required = inputs[word];
     while (required != 0U) {
       if (!ChargeAnalysisWork()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, instruction_index));
+            ErrorAt(ProgramErrorCode::AnalysisWorkLimitExceeded, instruction_index));
       }
       const auto bit = static_cast<std::size_t>(std::countr_zero(required));
       if (auto checked =
@@ -302,102 +302,102 @@ ProgramResult<void> ProgramAnalyzer::RequireCursorInputs(std::size_t producer) {
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireWriteOpen(WriteCursorId cursor) const {
-  if (WriteCursorStateOf(cursor) == CursorState::kClosed) {
+  if (WriteCursorStateOf(cursor) == CursorState::Closed) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCursorNotOpen, instruction_index, cursor.value()));
+        ErrorAt(ProgramErrorCode::CursorNotOpen, instruction_index, cursor.value()));
   }
-  if (WriteCursorStateOf(cursor) != CursorState::kUnpositioned) {
+  if (WriteCursorStateOf(cursor) != CursorState::Unpositioned) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCursorStateConflict, instruction_index, cursor.value()));
+        ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index, cursor.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireRowIdListOpen() const {
-  if (!has_rowid_list || RowIdListState() == CursorState::kClosed) {
-    return std::unexpected(ErrorAt(ProgramErrorCode::kCursorNotOpen, instruction_index,
+  if (!has_rowid_list || RowIdListState() == CursorState::Closed) {
+    return std::unexpected(ErrorAt(ProgramErrorCode::CursorNotOpen, instruction_index,
                                    static_cast<std::uint64_t>(rowid_list_state_index)));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireRowIdListPositioned() const {
-  if (!has_rowid_list || RowIdListState() != CursorState::kPositioned) {
-    return std::unexpected(ErrorAt(ProgramErrorCode::kCursorNotPositioned, instruction_index,
+  if (!has_rowid_list || RowIdListState() != CursorState::Positioned) {
+    return std::unexpected(ErrorAt(ProgramErrorCode::CursorNotPositioned, instruction_index,
                                    static_cast<std::uint64_t>(rowid_list_state_index)));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireSorterOpen(SorterId sorter) const {
-  if (SorterState(sorter) == CapabilityState::kClosed) {
+  if (SorterState(sorter) == CapabilityState::Closed) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotOpen, instruction_index, sorter.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotOpen, instruction_index, sorter.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireSorterWriting(SorterId sorter) const {
-  if (SorterState(sorter) != CapabilityState::kWriting) {
+  if (SorterState(sorter) != CapabilityState::Writing) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotWriting, instruction_index, sorter.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotWriting, instruction_index, sorter.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireSorterPositioned(SorterId sorter) const {
-  if (SorterState(sorter) != CapabilityState::kPositioned) {
+  if (SorterState(sorter) != CapabilityState::Positioned) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotPositioned, instruction_index, sorter.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotPositioned, instruction_index, sorter.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireTopNOpen(TopNId top_n) const {
-  if (TopNState(top_n) == CapabilityState::kClosed) {
+  if (TopNState(top_n) == CapabilityState::Closed) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotOpen, instruction_index, top_n.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotOpen, instruction_index, top_n.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireTopNWriting(TopNId top_n) const {
-  if (TopNState(top_n) != CapabilityState::kWriting) {
+  if (TopNState(top_n) != CapabilityState::Writing) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotWriting, instruction_index, top_n.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotWriting, instruction_index, top_n.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireTopNPositioned(TopNId top_n) const {
-  if (TopNState(top_n) != CapabilityState::kPositioned) {
+  if (TopNState(top_n) != CapabilityState::Positioned) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotPositioned, instruction_index, top_n.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotPositioned, instruction_index, top_n.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireRelationOpen(RelationId relation) const {
-  if (RelationState(relation) == CapabilityState::kClosed ||
+  if (RelationState(relation) == CapabilityState::Closed ||
       RelationState(relation) == CapabilityState::MembershipMaybeReady) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotOpen, instruction_index, relation.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotOpen, instruction_index, relation.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireRelationWriting(RelationId relation) const {
-  if (RelationState(relation) != CapabilityState::kWriting) {
+  if (RelationState(relation) != CapabilityState::Writing) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotWriting, instruction_index, relation.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotWriting, instruction_index, relation.value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireRelationPositioned(RelationId relation) const {
-  if (RelationState(relation) != CapabilityState::kPositioned) {
+  if (RelationState(relation) != CapabilityState::Positioned) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotPositioned, instruction_index, relation.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotPositioned, instruction_index, relation.value()));
   }
   return {};
 }
@@ -406,9 +406,9 @@ ProgramResult<void> ProgramAnalyzer::RequireRelationLookupReady(RelationId relat
   if (auto result = RequireRelationOpen(relation); !result) {
     return result;
   }
-  if (RelationState(relation) != CapabilityState::kLookupReady) {
+  if (RelationState(relation) != CapabilityState::LookupReady) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityStateConflict, instruction_index, relation.value()));
+        ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index, relation.value()));
   }
   return {};
 }
@@ -423,17 +423,17 @@ ProgramResult<void> ProgramAnalyzer::RequireRelationBorrower(RelationId relation
     return {};
   }
   const CursorState actual = CursorStateOf(*borrower);
-  if (closed ? actual != CursorState::kClosed : actual == CursorState::kPositioned) {
+  if (closed ? actual != CursorState::Closed : actual == CursorState::Positioned) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCursorStateConflict, instruction_index, borrower->value()));
+        ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index, borrower->value()));
   }
   return {};
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireAggregateOpen(AggregateId aggregate) const {
-  if (AggregateState(aggregate) == AggregateCapabilityState::kClosed) {
+  if (AggregateState(aggregate) == AggregateCapabilityState::Closed) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityNotOpen, instruction_index, aggregate.value()));
+        ErrorAt(ProgramErrorCode::CapabilityNotOpen, instruction_index, aggregate.value()));
   }
   return {};
 }
@@ -442,9 +442,9 @@ ProgramResult<void> ProgramAnalyzer::RequireAggregateAccumulating(AggregateId ag
   if (auto result = RequireAggregateOpen(aggregate); !result) {
     return result;
   }
-  if (AggregateState(aggregate) != AggregateCapabilityState::kAccumulating) {
+  if (AggregateState(aggregate) != AggregateCapabilityState::Accumulating) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityStateConflict, instruction_index, aggregate.value()));
+        ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index, aggregate.value()));
   }
   return {};
 }
@@ -453,9 +453,9 @@ ProgramResult<void> ProgramAnalyzer::RequireAggregateFinalized(AggregateId aggre
   if (auto result = RequireAggregateOpen(aggregate); !result) {
     return result;
   }
-  if (AggregateState(aggregate) != AggregateCapabilityState::kFinalized) {
+  if (AggregateState(aggregate) != AggregateCapabilityState::Finalized) {
     return std::unexpected(
-        ErrorAt(ProgramErrorCode::kCapabilityStateConflict, instruction_index, aggregate.value()));
+        ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index, aggregate.value()));
   }
   return {};
 }
@@ -463,11 +463,11 @@ ProgramResult<void> ProgramAnalyzer::RequireAggregateFinalized(AggregateId aggre
 template <typename Operation>
 ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& operation) {
   if constexpr (std::is_same_v<Operation, OpenSorterInstruction>) {
-    if (SorterState(operation.sorter) != CapabilityState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityAlreadyOpen, instruction_index,
+    if (SorterState(operation.sorter) != CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyOpen, instruction_index,
                                      operation.sorter.value()));
     }
-    SetSorterState(operation.sorter, CapabilityState::kWriting);
+    SetSorterState(operation.sorter, CapabilityState::Writing);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, InsertSorterInstruction>) {
     if (auto result = RequireSorterWriting(operation.sorter); !result) {
@@ -496,11 +496,11 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
       }
       SetWriteCursorStateOf(*target, CursorState::IndexAppend);
     }
-    SetSorterState(operation.sorter, CapabilityState::kPositioned);
+    SetSorterState(operation.sorter, CapabilityState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetSorterState(operation.sorter, CapabilityState::kExhausted);
+    SetSorterState(operation.sorter, CapabilityState::Exhausted);
     return MergeState(operation.empty_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, InsertSorterIndexInstruction>) {
     if (auto result = RequireSorterPositioned(operation.sorter); !result) {
@@ -509,11 +509,11 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
     const auto target = input.sorters[operation.sorter.value()].index_refill_cursor;
     if (!target.has_value()) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidSorter, instruction_index, operation.sorter.value()));
+          ErrorAt(ProgramErrorCode::InvalidSorter, instruction_index, operation.sorter.value()));
     }
     if (WriteCursorStateOf(*target) != CursorState::IndexAppend) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kCursorStateConflict, instruction_index, target->value()));
+          ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index, target->value()));
     }
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, ReadSorterFieldInstruction>) {
@@ -529,7 +529,7 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
     if (auto result = MergeState(operation.next_target.value(), state); !result) {
       return result;
     }
-    SetSorterState(operation.sorter, CapabilityState::kExhausted);
+    SetSorterState(operation.sorter, CapabilityState::Exhausted);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, ResetSorterInstruction>) {
     if (auto result = RequireSorterOpen(operation.sorter); !result) {
@@ -538,30 +538,30 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
     const auto target = input.sorters[operation.sorter.value()].index_refill_cursor;
     if (target.has_value() && WriteCursorStateOf(*target) == CursorState::IndexAppend) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kCursorStateConflict, instruction_index, target->value()));
+          ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index, target->value()));
     }
-    SetSorterState(operation.sorter, CapabilityState::kWriting);
+    SetSorterState(operation.sorter, CapabilityState::Writing);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CloseSorterInstruction>) {
-    if (SorterState(operation.sorter) == CapabilityState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityAlreadyClosed, instruction_index,
+    if (SorterState(operation.sorter) == CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyClosed, instruction_index,
                                      operation.sorter.value()));
     }
-    SetSorterState(operation.sorter, CapabilityState::kClosed);
+    SetSorterState(operation.sorter, CapabilityState::Closed);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, OpenTopNInstruction>) {
-    if (TopNState(operation.top_n) != CapabilityState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityAlreadyOpen, instruction_index,
+    if (TopNState(operation.top_n) != CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyOpen, instruction_index,
                                      operation.top_n.value()));
     }
     if (auto result = RequireInitialized(operation.bound); !result) {
       return result;
     }
-    SetTopNState(operation.top_n, CapabilityState::kWriting);
+    SetTopNState(operation.top_n, CapabilityState::Writing);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CheckTopNInstruction>) {
-    if (TopNState(operation.top_n) == CapabilityState::kCandidatePending) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kTopNCandidatePending, instruction_index,
+    if (TopNState(operation.top_n) == CapabilityState::CandidatePending) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::TopNCandidatePending, instruction_index,
                                      operation.top_n.value()));
     }
     if (auto result = RequireTopNWriting(operation.top_n); !result) {
@@ -570,41 +570,41 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
     if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
       return result;
     }
-    SetTopNState(operation.top_n, CapabilityState::kCandidatePending);
+    SetTopNState(operation.top_n, CapabilityState::CandidatePending);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetTopNState(operation.top_n, CapabilityState::kWriting);
+    SetTopNState(operation.top_n, CapabilityState::Writing);
     return MergeState(operation.rejected_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, InsertTopNInstruction>) {
-    if (TopNState(operation.top_n) != CapabilityState::kCandidatePending) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kTopNCandidateRequired, instruction_index,
+    if (TopNState(operation.top_n) != CapabilityState::CandidatePending) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::TopNCandidateRequired, instruction_index,
                                      operation.top_n.value()));
     }
     if (auto result = RequireRange(operation.first_value, operation.value_count); !result) {
       return result;
     }
-    SetTopNState(operation.top_n, CapabilityState::kWriting);
+    SetTopNState(operation.top_n, CapabilityState::Writing);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, InsertEncodedTopNInstruction>) {
-    if (TopNState(operation.top_n) != CapabilityState::kCandidatePending) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kTopNCandidateRequired, instruction_index,
+    if (TopNState(operation.top_n) != CapabilityState::CandidatePending) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::TopNCandidateRequired, instruction_index,
                                      operation.top_n.value()));
     }
     if (auto result = RequireInitialized(operation.record); !result) {
       return result;
     }
-    SetTopNState(operation.top_n, CapabilityState::kWriting);
+    SetTopNState(operation.top_n, CapabilityState::Writing);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, RewindTopNInstruction>) {
     if (auto result = RequireTopNWriting(operation.top_n); !result) {
       return result;
     }
-    SetTopNState(operation.top_n, CapabilityState::kPositioned);
+    SetTopNState(operation.top_n, CapabilityState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetTopNState(operation.top_n, CapabilityState::kExhausted);
+    SetTopNState(operation.top_n, CapabilityState::Exhausted);
     return MergeState(operation.empty_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, ReadTopNFieldInstruction>) {
     if (auto result = RequireTopNPositioned(operation.top_n); !result) {
@@ -619,7 +619,7 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
     if (auto result = MergeState(operation.next_target.value(), state); !result) {
       return result;
     }
-    SetTopNState(operation.top_n, CapabilityState::kExhausted);
+    SetTopNState(operation.top_n, CapabilityState::Exhausted);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, ResetTopNInstruction>) {
     if (auto result = RequireTopNOpen(operation.top_n); !result) {
@@ -630,14 +630,14 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
         return result;
       }
     }
-    SetTopNState(operation.top_n, CapabilityState::kWriting);
+    SetTopNState(operation.top_n, CapabilityState::Writing);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CloseTopNInstruction>) {
-    if (TopNState(operation.top_n) == CapabilityState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityAlreadyClosed, instruction_index,
+    if (TopNState(operation.top_n) == CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyClosed, instruction_index,
                                      operation.top_n.value()));
     }
-    SetTopNState(operation.top_n, CapabilityState::kClosed);
+    SetTopNState(operation.top_n, CapabilityState::Closed);
     return Fallthrough();
   } else {
     static_assert(std::is_same_v<Operation, void>);
@@ -646,11 +646,11 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
 template <typename Operation>
 ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation& operation) {
   if constexpr (std::is_same_v<Operation, OpenRelationInstruction>) {
-    if (RelationState(operation.relation) != CapabilityState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityAlreadyOpen, instruction_index,
+    if (RelationState(operation.relation) != CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyOpen, instruction_index,
                                      operation.relation.value()));
     }
-    SetRelationState(operation.relation, CapabilityState::kWriting);
+    SetRelationState(operation.relation, CapabilityState::Writing);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, InsertRelationInstruction>) {
     if (auto result = RequireRelationWriting(operation.relation); !result) {
@@ -689,11 +689,11 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     if (auto result = RequireRelationWriting(operation.relation); !result) {
       return result;
     }
-    SetRelationState(operation.relation, CapabilityState::kPositioned);
+    SetRelationState(operation.relation, CapabilityState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetRelationState(operation.relation, CapabilityState::kExhausted);
+    SetRelationState(operation.relation, CapabilityState::Exhausted);
     return MergeState(operation.empty_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, ReadRelationFieldInstruction>) {
     if (auto result = RequireRelationPositioned(operation.relation); !result) {
@@ -708,7 +708,7 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     if (auto result = MergeState(operation.next_target.value(), state); !result) {
       return result;
     }
-    SetRelationState(operation.relation, CapabilityState::kExhausted);
+    SetRelationState(operation.relation, CapabilityState::Exhausted);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, PopRelationInstruction>) {
     if (auto result = RequireRelationWriting(operation.relation); !result) {
@@ -735,11 +735,11 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     if (auto result = RequireRelationBorrower(operation.relation, true); !result) {
       return result;
     }
-    SetRelationState(operation.relation, CapabilityState::kWriting);
+    SetRelationState(operation.relation, CapabilityState::Writing);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CloseRelationInstruction>) {
-    if (RelationState(operation.relation) == CapabilityState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityAlreadyClosed, instruction_index,
+    if (RelationState(operation.relation) == CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyClosed, instruction_index,
                                      operation.relation.value()));
     }
     if (auto result = RequireRelationOpen(operation.relation); !result) {
@@ -748,7 +748,7 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     if (auto result = RequireRelationBorrower(operation.relation, true); !result) {
       return result;
     }
-    SetRelationState(operation.relation, CapabilityState::kClosed);
+    SetRelationState(operation.relation, CapabilityState::Closed);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CheckRelationLookupInstruction>) {
     if (auto result = RequireRelationOpen(operation.relation); !result) {
@@ -756,11 +756,11 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     }
     const CapabilityState readiness = RelationState(operation.relation);
     if (!IsLookupReadinessState(readiness)) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityStateConflict, instruction_index,
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index,
                                      operation.relation.value()));
     }
-    if (readiness != CapabilityState::kWriting) {
-      SetRelationState(operation.relation, CapabilityState::kLookupReady);
+    if (readiness != CapabilityState::Writing) {
+      SetRelationState(operation.relation, CapabilityState::LookupReady);
       if (auto result = MergeState(operation.ready_target.value(), state); !result) {
         return result;
       }
@@ -768,8 +768,8 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
         return result;
       }
     }
-    if (readiness != CapabilityState::kLookupReady) {
-      SetRelationState(operation.relation, CapabilityState::kWriting);
+    if (readiness != CapabilityState::LookupReady) {
+      SetRelationState(operation.relation, CapabilityState::Writing);
       return Fallthrough();
     }
     return {};
@@ -780,7 +780,7 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     if (auto result = RequireRelationBorrower(operation.relation, false); !result) {
       return result;
     }
-    SetRelationState(operation.relation, CapabilityState::kLookupReady);
+    SetRelationState(operation.relation, CapabilityState::LookupReady);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, EvaluateWindowInstruction>) {
     if (auto result = RequireRelationLookupReady(operation.input_relation); !result) {
@@ -804,17 +804,17 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
   } else if constexpr (std::is_same_v<Operation, CheckRelationMembershipInstruction>) {
     const CapabilityState readiness = RelationState(operation.relation);
     if (!IsMembershipReadinessState(readiness)) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityStateConflict, instruction_index,
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index,
                                      operation.relation.value()));
     }
-    if (readiness != CapabilityState::kClosed) {
-      SetRelationState(operation.relation, CapabilityState::kLookupReady);
+    if (readiness != CapabilityState::Closed) {
+      SetRelationState(operation.relation, CapabilityState::LookupReady);
       if (auto result = MergeState(operation.ready_target.value(), state); !result) {
         return result;
       }
     }
-    if (readiness != CapabilityState::kLookupReady) {
-      SetRelationState(operation.relation, CapabilityState::kWriting);
+    if (readiness != CapabilityState::LookupReady) {
+      SetRelationState(operation.relation, CapabilityState::Writing);
       return Fallthrough();
     }
     return {};
@@ -833,11 +833,11 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     }
     return {};
   } else if constexpr (std::is_same_v<Operation, OpenAggregateInstruction>) {
-    if (AggregateState(operation.aggregate) != AggregateCapabilityState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityAlreadyOpen, instruction_index,
+    if (AggregateState(operation.aggregate) != AggregateCapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyOpen, instruction_index,
                                      operation.aggregate.value()));
     }
-    SetAggregateState(operation.aggregate, AggregateCapabilityState::kAccumulating);
+    SetAggregateState(operation.aggregate, AggregateCapabilityState::Accumulating);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, StepAggregateInstruction>) {
     if (auto result = RequireAggregateAccumulating(operation.aggregate); !result) {
@@ -856,30 +856,30 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
       return result;
     }
     InitializeRegister(operation.output);
-    SetAggregateState(operation.aggregate, AggregateCapabilityState::kFinalized);
+    SetAggregateState(operation.aggregate, AggregateCapabilityState::Finalized);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, ResetAggregateInstruction>) {
     if (auto result = RequireAggregateFinalized(operation.aggregate); !result) {
       return result;
     }
-    SetAggregateState(operation.aggregate, AggregateCapabilityState::kAccumulating);
+    SetAggregateState(operation.aggregate, AggregateCapabilityState::Accumulating);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CloseAggregateInstruction>) {
-    if (AggregateState(operation.aggregate) == AggregateCapabilityState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCapabilityAlreadyClosed, instruction_index,
+    if (AggregateState(operation.aggregate) == AggregateCapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyClosed, instruction_index,
                                      operation.aggregate.value()));
     }
     if (auto result = RequireAggregateFinalized(operation.aggregate); !result) {
       return result;
     }
-    SetAggregateState(operation.aggregate, AggregateCapabilityState::kClosed);
+    SetAggregateState(operation.aggregate, AggregateCapabilityState::Closed);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CompareRecordsInstruction>) {
     for (const RecordComparisonColumnMetadata& key :
          input.record_comparisons[operation.comparison.value()].key_columns) {
       if (!ChargeAnalysisWork()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, instruction_index));
+            ErrorAt(ProgramErrorCode::AnalysisWorkLimitExceeded, instruction_index));
       }
       if (auto result =
               RequireInitialized(RegisterId{operation.left_first.value() + key.field_index});
@@ -902,8 +902,8 @@ template <typename Operation>
 ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation) {
   if constexpr (std::is_same_v<Operation, OpenReadCursorInstruction> ||
                 std::is_same_v<Operation, OpenMutationCursorInstruction>) {
-    if (CursorStateOf(operation.cursor) != CursorState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCursorAlreadyOpen, instruction_index,
+    if (CursorStateOf(operation.cursor) != CursorState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CursorAlreadyOpen, instruction_index,
                                      operation.cursor.value()));
     }
     if (const auto relation = input.cursors[operation.cursor.value()].relation;
@@ -912,35 +912,35 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
         return result;
       }
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, OpenWriteCursorInstruction>) {
-    if (WriteCursorStateOf(operation.cursor) != CursorState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCursorAlreadyOpen, instruction_index,
+    if (WriteCursorStateOf(operation.cursor) != CursorState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CursorAlreadyOpen, instruction_index,
                                      operation.cursor.value()));
     }
-    SetWriteCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetWriteCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CloseCursorInstruction>) {
-    if (CursorStateOf(operation.cursor) == CursorState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCursorAlreadyClosed, instruction_index,
+    if (CursorStateOf(operation.cursor) == CursorState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CursorAlreadyClosed, instruction_index,
                                      operation.cursor.value()));
     }
-    SetCursorStateOf(operation.cursor, CursorState::kClosed);
+    SetCursorStateOf(operation.cursor, CursorState::Closed);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CloseWriteCursorInstruction>) {
-    if (WriteCursorStateOf(operation.cursor) == CursorState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCursorAlreadyClosed, instruction_index,
+    if (WriteCursorStateOf(operation.cursor) == CursorState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CursorAlreadyClosed, instruction_index,
                                      operation.cursor.value()));
     }
-    SetWriteCursorStateOf(operation.cursor, CursorState::kClosed);
+    SetWriteCursorStateOf(operation.cursor, CursorState::Closed);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, NullRowInstruction>) {
     if (auto result = RequireOpen(operation.cursor); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor,
-                     operation.enabled ? CursorState::kPositioned : CursorState::kUnpositioned);
+                     operation.enabled ? CursorState::Positioned : CursorState::Unpositioned);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, FilterVirtualCursorInstruction>) {
     if (auto result = RequireOpen(operation.cursor); !result) {
@@ -952,17 +952,17 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
         return result;
       }
     }
-    SetCursorStateOf(operation.cursor, CursorState::kPositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return MergeState(operation.empty_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, RewindInstruction>) {
     if (auto result = RequireOpen(operation.cursor); !result) {
       return result;
     }
-    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralTable) {
+    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralTable) {
       if (const auto relation = input.cursors[operation.cursor.value()].relation;
           relation.has_value()) {
         if (auto result = RequireRelationLookupReady(*relation); !result) {
@@ -970,17 +970,17 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
         }
       }
     }
-    SetCursorStateOf(operation.cursor, CursorState::kPositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return MergeState(operation.empty_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, NextInstruction>) {
     if (auto result = RequirePositioned(operation.cursor); !result) {
       return result;
     }
-    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralTable) {
+    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralTable) {
       if (const auto relation = input.cursors[operation.cursor.value()].relation;
           relation.has_value()) {
         if (auto result = RequireRelationLookupReady(*relation); !result) {
@@ -991,13 +991,13 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = MergeState(operation.next_target.value(), state); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, LastInstruction>) {
     if (auto result = RequireOpen(operation.cursor); !result) {
       return result;
     }
-    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralTable) {
+    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralTable) {
       if (const auto relation = input.cursors[operation.cursor.value()].relation;
           relation.has_value()) {
         if (auto result = RequireRelationLookupReady(*relation); !result) {
@@ -1005,17 +1005,17 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
         }
       }
     }
-    SetCursorStateOf(operation.cursor, CursorState::kPositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return MergeState(operation.empty_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, PreviousInstruction>) {
     if (auto result = RequirePositioned(operation.cursor); !result) {
       return result;
     }
-    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralTable) {
+    if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralTable) {
       if (const auto relation = input.cursors[operation.cursor.value()].relation;
           relation.has_value()) {
         if (auto result = RequireRelationLookupReady(*relation); !result) {
@@ -1026,21 +1026,21 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = MergeState(operation.previous_target.value(), state); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, ClearRowIdListInstruction>) {
-    if (RowIdListState() != CursorState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCursorAlreadyOpen, instruction_index,
+    if (RowIdListState() != CursorState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CursorAlreadyOpen, instruction_index,
                                      static_cast<std::uint64_t>(rowid_list_state_index)));
     }
-    SetRowIdListState(CursorState::kUnpositioned);
+    SetRowIdListState(CursorState::Unpositioned);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, AppendRowIdListInstruction>) {
     if (auto result = RequireRowIdListOpen(); !result) {
       return result;
     }
-    if (RowIdListState() != CursorState::kUnpositioned) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCursorStateConflict, instruction_index,
+    if (RowIdListState() != CursorState::Unpositioned) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index,
                                      static_cast<std::uint64_t>(rowid_list_state_index)));
     }
     if (auto result = RequireInitialized(operation.input); !result) {
@@ -1051,19 +1051,19 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequireRowIdListOpen(); !result) {
       return result;
     }
-    if (RowIdListState() != CursorState::kUnpositioned) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCursorStateConflict, instruction_index,
+    if (RowIdListState() != CursorState::Unpositioned) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index,
                                      static_cast<std::uint64_t>(rowid_list_state_index)));
     }
     const bool output_was_initialized =
         BitIsSet(state.first(register_words), operation.output.value());
     InitializeRegister(operation.output);
-    SetRowIdListState(CursorState::kPositioned);
+    SetRowIdListState(CursorState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
     SetRegisterDefined(operation.output, output_was_initialized);
-    SetRowIdListState(CursorState::kUnpositioned);
+    SetRowIdListState(CursorState::Unpositioned);
     return MergeState(operation.empty_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, NextRowIdListInstruction>) {
     if (auto result = RequireRowIdListPositioned(); !result) {
@@ -1076,7 +1076,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = MergeState(operation.next_target.value(), state); !result) {
       return result;
     }
-    SetRowIdListState(CursorState::kUnpositioned);
+    SetRowIdListState(CursorState::Unpositioned);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, SeekRowIdInstruction>) {
     if (auto result = RequireOpen(operation.cursor); !result) {
@@ -1085,11 +1085,11 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequireInitialized(operation.key); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kPositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return MergeState(operation.missing_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, SeekTableRowIdInstruction>) {
     if (auto result = RequireOpen(operation.cursor); !result) {
@@ -1098,13 +1098,13 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequireInitialized(operation.key); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kPositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Positioned);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, SeekRelationPrefixInstruction> ||
                        std::is_same_v<Operation, NextRelationPrefixInstruction>) {
     const auto relation = input.cursors[operation.cursor.value()].relation;
     if (!relation.has_value()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, instruction_index,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, instruction_index,
                                      operation.cursor.value()));
     }
     if (auto result = RequireRelationLookupReady(*relation); !result) {
@@ -1122,18 +1122,18 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kPositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Positioned);
     if constexpr (std::is_same_v<Operation, SeekRelationPrefixInstruction>) {
       if (auto result = Fallthrough(); !result) {
         return result;
       }
-      SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+      SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
       return MergeState(operation.missing_target.value(), state);
     } else {
       if (auto result = MergeState(operation.next_target.value(), state); !result) {
         return result;
       }
-      SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+      SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
       return Fallthrough();
     }
   } else if constexpr (std::is_same_v<Operation, SeekIndexInstruction>) {
@@ -1143,11 +1143,11 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kPositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Positioned);
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return MergeState(operation.missing_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, CheckIndexRangeInstruction>) {
     if (auto result = RequirePositioned(operation.cursor); !result) {
@@ -1159,7 +1159,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return MergeState(operation.end_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, ReadFieldInstruction> ||
                        std::is_same_v<Operation, ReadRowIdInstruction> ||
@@ -1180,20 +1180,20 @@ template <typename Operation>
 ProgramResult<void> ProgramAnalyzer::TransferMutationOrSchemaOp(const Operation& operation) {
   if constexpr (std::is_same_v<Operation, CreateTableRootInstruction>) {
     if (operation.cursor.has_value()) {
-      if (WriteCursorStateOf(*operation.cursor) != CursorState::kClosed) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kCursorAlreadyOpen, instruction_index,
+      if (WriteCursorStateOf(*operation.cursor) != CursorState::Closed) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::CursorAlreadyOpen, instruction_index,
                                        operation.cursor->value()));
       }
-      SetWriteCursorStateOf(*operation.cursor, CursorState::kUnpositioned);
+      SetWriteCursorStateOf(*operation.cursor, CursorState::Unpositioned);
     }
     InitializeRegister(operation.output);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CreateIndexRootInstruction>) {
-    if (WriteCursorStateOf(operation.cursor) != CursorState::kClosed) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kCursorAlreadyOpen, instruction_index,
+    if (WriteCursorStateOf(operation.cursor) != CursorState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CursorAlreadyOpen, instruction_index,
                                      operation.cursor.value()));
     }
-    SetWriteCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetWriteCursorStateOf(operation.cursor, CursorState::Unpositioned);
     InitializeRegister(operation.output);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, ClearStat1Instruction>) {
@@ -1371,7 +1371,7 @@ ProgramResult<void> ProgramAnalyzer::TransferMutationOrSchemaOp(const Operation&
     if (auto result = Fallthrough(); !result) {
       return result;
     }
-    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
     return MergeState(operation.exhausted_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, UpdateCurrentTableInstruction>) {
     if (auto result = RequirePositioned(operation.cursor); !result) {
@@ -1407,9 +1407,9 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
                 std::is_same_v<Operation, HaltConstraintInstruction>) {
     for (std::size_t aggregate = 0; aggregate < input.aggregates.size(); ++aggregate) {
       if (AggregateState(AggregateId(static_cast<std::uint32_t>(aggregate))) ==
-          AggregateCapabilityState::kAccumulating) {
+          AggregateCapabilityState::Accumulating) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kCapabilityStateConflict, instruction_index, aggregate));
+            ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index, aggregate));
       }
     }
     return {};
@@ -1533,7 +1533,7 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
       for (std::uint32_t child = 0; child < input.coroutines.size(); ++child) {
         if (!ChargeAnalysisWork()) {
           return std::unexpected(
-              ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, instruction_index));
+              ErrorAt(ProgramErrorCode::AnalysisWorkLimitExceeded, instruction_index));
         }
         if (!CoroutineContains(input, subroutines.coroutine_ownership, operation.coroutine,
                                CoroutineId{child})) {
@@ -1608,7 +1608,7 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
       const std::uint32_t output = descriptor.first_output.value() + index;
       if (!BitIsSet(state.first(register_words), output)) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kUninitializedRegister, instruction_index, output));
+            ErrorAt(ProgramErrorCode::UninitializedRegister, instruction_index, output));
       }
     }
     SetBit(subroutines.yielded, operation.coroutine.value(), true);
@@ -1625,7 +1625,7 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
     SetBit(subroutines.returned, active_scope, true);
     return {};
   } else if constexpr (std::is_same_v<Operation, ReturnSubroutineInstruction>) {
-    if (input.subroutines[operation.subroutine.value()].kind == SubroutineKind::kRead) {
+    if (input.subroutines[operation.subroutine.value()].kind == SubroutineKind::Read) {
       if (auto closed = RequirePrivateResources(true); !closed) {
         return closed;
       }
@@ -1710,7 +1710,7 @@ ProgramResult<void> ProgramAnalyzer::RunWorklist() {
     }
     if (worklist.empty()) {
       if (active_scope != main_scope && !BitIsSet(subroutines.returned, active_scope)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidSubroutineControl,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidSubroutineControl,
                                        PrivateRegionEntry(input, active_scope).value()));
       }
       if (next_scope < scope_count) {

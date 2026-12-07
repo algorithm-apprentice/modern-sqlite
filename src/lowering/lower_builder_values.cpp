@@ -178,23 +178,23 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
     }
   }
   if (bound_select_ != nullptr &&
-      bound_select_->query().destination != BoundQueryDestination::kClient) {
+      bound_select_->query().destination != BoundQueryDestination::Client) {
     if (const auto* row = std::get_if<ResultRowInstruction>(&instruction); row != nullptr) {
       const SubqueryCallBinding& call =
           statement_.subqueries[bound_select_->query().id.value() - 1U];
-      if (bound_select_->query().destination == BoundQueryDestination::kScalar) {
+      if (bound_select_->query().destination == BoundQueryDestination::Scalar) {
         if (row->count != 1U) {
           return std::unexpected(InternalFailure("scalar result destination has invalid width"));
         }
         instruction = CopyInstruction{.input = row->first, .output = call.result};
-      } else if (bound_select_->query().destination == BoundQueryDestination::kMembership) {
+      } else if (bound_select_->query().destination == BoundQueryDestination::Membership) {
         if (row->count != 1U || !membership_target_.has_value()) {
           return std::unexpected(
               InternalFailure("membership result destination has invalid width or target"));
         }
         const MembershipTarget target = *membership_target_;
         RegisterId key_reg = row->first;
-        if (target.affinity != TypeAffinity::kNone && target.affinity != TypeAffinity::kBlob) {
+        if (target.affinity != TypeAffinity::None && target.affinity != TypeAffinity::Blob) {
           auto applied = ConvertProgramResult(
               AssumeValue(builder_).Append(ApplyAffinityInstruction{
                   .input = row->first, .affinity = target.affinity, .output = call.result}),
@@ -210,13 +210,13 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
         }
         auto insertion = ConvertProgramResult(
             AssumeValue(builder_).EmitInsertRelation(target.relation, key_reg, 1,
-                                                     RelationInsertMode::kKeepExisting, *inserted),
+                                                     RelationInsertMode::KeepExisting, *inserted),
             "unable to emit membership subquery key insertion");
         if (!insertion.has_value()) {
           return std::unexpected(std::move(insertion.error()));
         }
         return BindLabel(*inserted);
-      } else if (bound_select_->query().destination == BoundQueryDestination::kMaterialized) {
+      } else if (bound_select_->query().destination == BoundQueryDestination::Materialized) {
         if (row->count != bound_select_->query().output_columns.size()) {
           return std::unexpected(
               InternalFailure("materialized result destination has invalid width"));
@@ -233,7 +233,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
             auto inserted =
                 ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
                                          *target.seen_relation, row->first, row->count,
-                                         RelationInsertMode::kKeepExisting, *skip),
+                                         RelationInsertMode::KeepExisting, *skip),
                                      "unable to emit recursive deduplication insertion");
             if (!inserted.has_value()) {
               return std::unexpected(std::move(inserted.error()));
@@ -280,7 +280,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
           auto enqueued =
               ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
                                        target.queue_relation, insert_first, insert_count,
-                                       RelationInsertMode::kKeepExisting, *enq_done),
+                                       RelationInsertMode::KeepExisting, *enq_done),
                                    "unable to emit recursive queue insertion");
           if (!enqueued.has_value()) {
             return std::unexpected(std::move(enqueued.error()));
@@ -304,7 +304,7 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
         }
         auto insertion = ConvertProgramResult(
             AssumeValue(builder_).EmitInsertRelation(target, row->first, row->count,
-                                                     RelationInsertMode::kKeepExisting, *inserted),
+                                                     RelationInsertMode::KeepExisting, *inserted),
             "unable to emit materialized derived-table row insertion");
         if (!insertion.has_value()) {
           return std::unexpected(std::move(insertion.error()));
@@ -447,7 +447,7 @@ LoweringResult<RegisterId> PlanLowerer::ExpressionRegister(BoundExpressionId id,
   if (bindings.empty()) {
     if (expressions_.size() > bindings.max_size()) {
       return std::unexpected(
-          ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+          ProgramFailure(ProgramError{.code = ProgramErrorCode::RegisterLimitExceeded},
                          "private expression register bindings exceed the container limit"));
     }
     bindings.resize(expressions_.size());
@@ -481,12 +481,12 @@ LoweringResult<void> PlanLowerer::EmitSubqueryValue(BoundQueryId query, Register
     return std::unexpected(InternalFailure("subquery has no statement query owner"));
   }
   const BoundQuery& target = owner->query(query);
-  if (target.destination == BoundQueryDestination::kMembership ||
-      target.destination == BoundQueryDestination::kMaterialized) {
+  if (target.destination == BoundQueryDestination::Membership ||
+      target.destination == BoundQueryDestination::Materialized) {
     return std::unexpected(
         InternalFailure("non-expression subquery cannot be lowered as an expression value"));
   }
-  if (target.destination == BoundQueryDestination::kScalar && target.output_columns.size() != 1U) {
+  if (target.destination == BoundQueryDestination::Scalar && target.output_columns.size() != 1U) {
     return std::unexpected(UnsupportedFailure("sub-select returns " +
                                               std::to_string(target.output_columns.size()) +
                                               " columns - expected 1"));
@@ -515,7 +515,7 @@ LoweringResult<void> PlanLowerer::EmitSubqueryValue(BoundQueryId query, Register
       return std::unexpected(std::move(last.error()));
     }
     auto subroutine = ConvertProgramResult(
-        AssumeValue(builder_).AddSubroutine(*entry, *last, SubroutineKind::kRead),
+        AssumeValue(builder_).AddSubroutine(*entry, *last, SubroutineKind::Read),
         "unable to register a private query subroutine");
     if (!subroutine.has_value()) {
       return std::unexpected(std::move(subroutine.error()));
@@ -567,46 +567,46 @@ LoweringResult<SymbolId> PlanLowerer::FunctionSymbol(BoundFunctionId id) const {
 
 UnaryOperation PlanLowerer::ToUnaryOperation(BoundUnaryOperation operation) {
   switch (operation) {
-    case BoundUnaryOperation::kNegative:
-      return UnaryOperation::kNegate;
-    case BoundUnaryOperation::kBitwiseNot:
-      return UnaryOperation::kBitwiseNot;
-    case BoundUnaryOperation::kLogicalNot:
-      return UnaryOperation::kLogicalNot;
-    case BoundUnaryOperation::kPositive:
+    case BoundUnaryOperation::Negative:
+      return UnaryOperation::Negate;
+    case BoundUnaryOperation::BitwiseNot:
+      return UnaryOperation::BitwiseNot;
+    case BoundUnaryOperation::LogicalNot:
+      return UnaryOperation::LogicalNot;
+    case BoundUnaryOperation::Positive:
       break;
   }
-  return UnaryOperation::kNegate;
+  return UnaryOperation::Negate;
 }
 
 BinaryOperation PlanLowerer::ToBinaryOperation(BoundBinaryOperation operation) {
   switch (operation) {
-    case BoundBinaryOperation::kAdd:
-      return BinaryOperation::kAdd;
-    case BoundBinaryOperation::kSubtract:
-      return BinaryOperation::kSubtract;
-    case BoundBinaryOperation::kMultiply:
-      return BinaryOperation::kMultiply;
-    case BoundBinaryOperation::kDivide:
-      return BinaryOperation::kDivide;
-    case BoundBinaryOperation::kRemainder:
-      return BinaryOperation::kRemainder;
-    case BoundBinaryOperation::kShiftLeft:
-      return BinaryOperation::kShiftLeft;
-    case BoundBinaryOperation::kShiftRight:
-      return BinaryOperation::kShiftRight;
-    case BoundBinaryOperation::kBitwiseAnd:
-      return BinaryOperation::kBitwiseAnd;
-    case BoundBinaryOperation::kBitwiseOr:
-      return BinaryOperation::kBitwiseOr;
-    case BoundBinaryOperation::kConcatenate:
-      return BinaryOperation::kConcatenate;
-    case BoundBinaryOperation::kLogicalAnd:
-      return BinaryOperation::kLogicalAnd;
-    case BoundBinaryOperation::kLogicalOr:
-      return BinaryOperation::kLogicalOr;
+    case BoundBinaryOperation::Add:
+      return BinaryOperation::Add;
+    case BoundBinaryOperation::Subtract:
+      return BinaryOperation::Subtract;
+    case BoundBinaryOperation::Multiply:
+      return BinaryOperation::Multiply;
+    case BoundBinaryOperation::Divide:
+      return BinaryOperation::Divide;
+    case BoundBinaryOperation::Remainder:
+      return BinaryOperation::Remainder;
+    case BoundBinaryOperation::ShiftLeft:
+      return BinaryOperation::ShiftLeft;
+    case BoundBinaryOperation::ShiftRight:
+      return BinaryOperation::ShiftRight;
+    case BoundBinaryOperation::BitwiseAnd:
+      return BinaryOperation::BitwiseAnd;
+    case BoundBinaryOperation::BitwiseOr:
+      return BinaryOperation::BitwiseOr;
+    case BoundBinaryOperation::Concatenate:
+      return BinaryOperation::Concatenate;
+    case BoundBinaryOperation::LogicalAnd:
+      return BinaryOperation::LogicalAnd;
+    case BoundBinaryOperation::LogicalOr:
+      return BinaryOperation::LogicalOr;
   }
-  return BinaryOperation::kAdd;
+  return BinaryOperation::Add;
 }
 
 std::expected<bool, PlanLoweringErrorCode> PlanLowerer::HasEffectiveOuterOnOrigin(
@@ -618,11 +618,11 @@ std::expected<bool, PlanLoweringErrorCode> PlanLowerer::HasEffectiveOuterOnOrigi
   const auto ordinal = properties.on_origin->source_ordinal();
   if (ordinal == 0U || ordinal >= kMaximumSelectSources || active_streaming_core_ == nullptr ||
       active_streaming_core_->access_plan == nullptr || active_streaming_core_->bound == nullptr) {
-    return std::unexpected(PlanLoweringErrorCode::kInternalInvariant);
+    return std::unexpected(PlanLoweringErrorCode::InternalInvariant);
   }
   const auto* select = std::get_if<BoundSelectCore>(active_streaming_core_->bound);
   if (select == nullptr || ordinal >= select->table_sources.size()) {
-    return std::unexpected(PlanLoweringErrorCode::kInternalInvariant);
+    return std::unexpected(PlanLoweringErrorCode::InternalInvariant);
   }
   const auto declared = select->table_sources[ordinal].join;
   const bool effective_outer =
@@ -637,7 +637,7 @@ std::expected<BoundTruthHint, PlanLoweringErrorCode> PlanLowerer::NativeTruthHin
   if (!outer.has_value()) {
     return std::unexpected(outer.error());
   }
-  return *outer ? BoundTruthHint::kNone : Expression(id).properties.truth_hint;
+  return *outer ? BoundTruthHint::None : Expression(id).properties.truth_hint;
 }
 
 std::expected<bool, PlanLoweringErrorCode> PlanLowerer::IsConstantNotJoin(
@@ -679,7 +679,7 @@ std::optional<BoundExpressionId> PlanLowerer::NumericLiteralOperand(BoundExpress
   const auto root = binder_detail::UnaliasedExpressionId(expressions_, id);
   const auto& payload = Expression(root).payload;
   if (const auto* token = std::get_if<BoundLiteralTokenExpression>(&payload); token != nullptr) {
-    return token->kind == LiteralKind::kInteger || token->kind == LiteralKind::kReal
+    return token->kind == LiteralKind::Integer || token->kind == LiteralKind::Real
                ? std::optional{root}
                : std::nullopt;
   }
@@ -688,8 +688,8 @@ std::optional<BoundExpressionId> PlanLowerer::NumericLiteralOperand(BoundExpress
     return std::nullopt;
   }
   if (literal->numeric_token_kind.has_value()) {
-    assert(*literal->numeric_token_kind == LiteralKind::kInteger ||
-           *literal->numeric_token_kind == LiteralKind::kReal);
+    assert(*literal->numeric_token_kind == LiteralKind::Integer ||
+           *literal->numeric_token_kind == LiteralKind::Real);
     return root;
   }
   return BoundExpressionIntegerLiteralValue(expressions_, root).has_value() ? std::optional{root}
@@ -744,8 +744,8 @@ bool PlanLowerer::ExpressionMayBeNull(BoundExpressionId id) const noexcept {
   while (true) {
     const BoundExpression& expression = Expression(id);
     const auto* unary = std::get_if<BoundUnaryExpression>(&expression.payload);
-    if (unary == nullptr || (unary->operation != BoundUnaryOperation::kPositive &&
-                             unary->operation != BoundUnaryOperation::kNegative)) {
+    if (unary == nullptr || (unary->operation != BoundUnaryOperation::Positive &&
+                             unary->operation != BoundUnaryOperation::Negative)) {
       break;
     }
     id = unary->operand;
@@ -757,7 +757,7 @@ bool PlanLowerer::ExpressionMayBeNull(BoundExpressionId id) const noexcept {
   }
   if (const auto* literal = std::get_if<BoundLiteralExpression>(&expression.payload);
       literal != nullptr) {
-    return literal->value.type() == SqlValueType::kNull;
+    return literal->value.type() == SqlValueType::Null;
   }
   if (const auto* rowid = std::get_if<BoundRowIdExpression>(&expression.payload);
       rowid != nullptr) {
@@ -790,9 +790,9 @@ bool PlanLowerer::ExpressionMayBeNull(BoundExpressionId id) const noexcept {
 LoweringResult<void> PlanLowerer::EmitRegisterBranch(RegisterId value, Label target,
                                                      ConditionalBranch branch, bool jump_on_null) {
   const JumpCondition condition =
-      branch == ConditionalBranch::kTrue
-          ? (jump_on_null ? JumpCondition::kIfTrueOrNull : JumpCondition::kIfTrue)
-          : (jump_on_null ? JumpCondition::kIfFalseOrNull : JumpCondition::kIfFalse);
+      branch == ConditionalBranch::True
+          ? (jump_on_null ? JumpCondition::IfTrueOrNull : JumpCondition::IfTrue)
+          : (jump_on_null ? JumpCondition::IfFalseOrNull : JumpCondition::IfFalse);
   return EmitJumpIf(value, condition, target);
 }
 
@@ -834,9 +834,8 @@ LoweringResult<void> PlanLowerer::FinishTruthTest(RegisterId operand,
       !loaded.has_value()) {
     return loaded;
   }
-  const JumpCondition condition = truth_test.expected == BoundTruthValue::kTrue
-                                      ? JumpCondition::kIfTrue
-                                      : JumpCondition::kIfFalse;
+  const JumpCondition condition =
+      truth_test.expected == BoundTruthValue::True ? JumpCondition::IfTrue : JumpCondition::IfFalse;
   if (auto jumped = EmitJumpIf(operand, condition, *match); !jumped.has_value()) {
     return jumped;
   }
@@ -1126,7 +1125,7 @@ LoweringResult<void> PlanLowerer::EmitAggregateResult(const BoundAggregateCallEx
 
 LoweringResult<void> PlanLowerer::EmitLogicalCoercion(RegisterId input, RegisterId destination) {
   return Append(BinaryInstruction{
-      .operation = BinaryOperation::kLogicalOr,
+      .operation = BinaryOperation::LogicalOr,
       .left = input,
       .right = input,
       .output = destination,

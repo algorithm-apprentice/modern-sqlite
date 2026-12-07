@@ -69,7 +69,7 @@ void AppendVarint(std::vector<std::byte>& output, std::uint64_t value) {
 
 [[nodiscard]] std::size_t LocalPayloadSize(BtreePageGeometry geometry, BtreePageType type,
                                            std::size_t payload_size) {
-  const std::size_t maximum = type == BtreePageType::kLeafTable
+  const std::size_t maximum = type == BtreePageType::LeafTable
                                   ? geometry.maximum_table_leaf_local_payload().value()
                                   : geometry.maximum_index_local_payload().value();
   if (payload_size <= maximum) {
@@ -98,8 +98,8 @@ struct PayloadCellSpec {
 [[nodiscard]] std::vector<std::byte> PayloadCell(BtreePageGeometry geometry, BtreePageType type,
                                                  const PayloadCellSpec& spec) {
   std::vector<std::byte> cell;
-  const bool interior = type == BtreePageType::kInteriorIndex;
-  const bool table_leaf = type == BtreePageType::kLeafTable;
+  const bool interior = type == BtreePageType::InteriorIndex;
+  const bool table_leaf = type == BtreePageType::LeafTable;
   if (interior) {
     cell.resize(4);
     Write32(cell, 0, spec.left_child.value());
@@ -130,7 +130,7 @@ struct PayloadCellSpec {
     PageNumber rightmost_child = PageNumber{4}) {
   std::vector<std::byte> page(geometry.page_size().value());
   const std::size_t header_offset = HeaderOffset(page_number);
-  const bool leaf = type == BtreePageType::kLeafIndex || type == BtreePageType::kLeafTable;
+  const bool leaf = type == BtreePageType::LeafIndex || type == BtreePageType::LeafTable;
   const std::size_t header_size = leaf ? 8 : 12;
   page[header_offset] = static_cast<std::byte>(type);
   Write16(page, header_offset + 1, 0);
@@ -211,7 +211,7 @@ TEST(BtreePageGeometry, ComputesSQLitePayloadThresholdsAndLockingPage) {
   ASSERT_TRUE(maximum_reserved.has_value());
   const auto excessive_reserved = BtreePageGeometry::Create(ByteCount{1024}, ByteCount{768});
   ASSERT_FALSE(excessive_reserved.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, excessive_reserved.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, excessive_reserved.error().code());
 }
 
 TEST(BtreePageGeometry, RejectsInvalidPageAndUsableSizes) {
@@ -228,7 +228,7 @@ TEST(BtreePageGeometry, RejectsInvalidPageAndUsableSizes) {
     SCOPED_TRACE(usable_size);
     const auto geometry = BtreePageGeometry::Create(ByteCount{page_size}, ByteCount{usable_size});
     ASSERT_FALSE(geometry.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, geometry.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, geometry.error().code());
   }
 }
 
@@ -236,11 +236,11 @@ TEST(BtreePage, DecodesAllFourPageAndCellKinds) {
   const BtreePageGeometry geometry = Geometry();
 
   const auto interior_table_bytes =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kInteriorTable,
+      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::InteriorTable,
                     {TableInteriorCell(PageNumber{7}, -9)}, PageNumber{8});
   const auto interior_table = BtreePageView::Parse(interior_table_bytes, PageNumber{2}, geometry);
   ASSERT_TRUE(interior_table.has_value());
-  EXPECT_EQ(BtreePageType::kInteriorTable, interior_table->type());
+  EXPECT_EQ(BtreePageType::InteriorTable, interior_table->type());
   EXPECT_FALSE(interior_table->is_leaf());
   EXPECT_TRUE(interior_table->is_table());
   EXPECT_EQ(PageNumber{8}, interior_table->rightmost_child());
@@ -253,8 +253,8 @@ TEST(BtreePage, DecodesAllFourPageAndCellKinds) {
   EXPECT_FALSE(table_separator->first_overflow_page().has_value());
 
   const auto leaf_table_bytes = MakeBtreePage(
-      geometry, PageNumber{3}, BtreePageType::kLeafTable,
-      {PayloadCell(geometry, BtreePageType::kLeafTable, {.payload_size = 3, .rowid = -1})});
+      geometry, PageNumber{3}, BtreePageType::LeafTable,
+      {PayloadCell(geometry, BtreePageType::LeafTable, {.payload_size = 3, .rowid = -1})});
   const auto leaf_table = BtreePageView::Parse(leaf_table_bytes, PageNumber{3}, geometry);
   ASSERT_TRUE(leaf_table.has_value());
   EXPECT_TRUE(leaf_table->is_leaf());
@@ -267,8 +267,8 @@ TEST(BtreePage, DecodesAllFourPageAndCellKinds) {
   EXPECT_EQ(ByteCount{13}, table_row->encoded_size());
 
   const auto interior_index_bytes =
-      MakeBtreePage(geometry, PageNumber{4}, BtreePageType::kInteriorIndex,
-                    {PayloadCell(geometry, BtreePageType::kInteriorIndex,
+      MakeBtreePage(geometry, PageNumber{4}, BtreePageType::InteriorIndex,
+                    {PayloadCell(geometry, BtreePageType::InteriorIndex,
                                  {.payload_size = 12, .left_child = PageNumber{9}})},
                     PageNumber{10});
   const auto interior_index = BtreePageView::Parse(interior_index_bytes, PageNumber{4}, geometry);
@@ -282,8 +282,8 @@ TEST(BtreePage, DecodesAllFourPageAndCellKinds) {
   EXPECT_EQ(ByteCount{12}, index_separator->payload_size());
 
   const auto leaf_index_bytes =
-      MakeBtreePage(geometry, PageNumber{5}, BtreePageType::kLeafIndex,
-                    {PayloadCell(geometry, BtreePageType::kLeafIndex, {.payload_size = 2})});
+      MakeBtreePage(geometry, PageNumber{5}, BtreePageType::LeafIndex,
+                    {PayloadCell(geometry, BtreePageType::LeafIndex, {.payload_size = 2})});
   const auto leaf_index = BtreePageView::Parse(leaf_index_bytes, PageNumber{5}, geometry);
   ASSERT_TRUE(leaf_index.has_value());
   EXPECT_TRUE(leaf_index->is_leaf());
@@ -313,9 +313,9 @@ TEST(BtreePage, SearchesNativeNearestCellsAndIndependentInsertionSlots) {
       Case{7, 2, 3, -1},
       Case{std::numeric_limits<std::int64_t>::max(), 2, 3, -1},
   };
-  for (const BtreePageType type : {BtreePageType::kLeafTable, BtreePageType::kInteriorTable}) {
+  for (const BtreePageType type : {BtreePageType::LeafTable, BtreePageType::InteriorTable}) {
     const ByteBuffer bytes =
-        type == BtreePageType::kLeafTable
+        type == BtreePageType::LeafTable
             ? ByteBuffer::CopyOf(
                   MakeBtreePage(geometry, PageNumber{2}, type,
                                 {PayloadCell(geometry, type, {.payload_size = 0, .rowid = 2}),
@@ -342,11 +342,11 @@ TEST(BtreePage, SearchesNativeNearestCellsAndIndependentInsertionSlots) {
 TEST(BtreePage, SearchesSignedRowidExtremaWithoutSubtractingKeys) {
   const BtreePageGeometry geometry = Geometry();
   const ByteBuffer bytes = ByteBuffer::CopyOf(MakeBtreePage(
-      geometry, PageNumber{2}, BtreePageType::kLeafTable,
-      {PayloadCell(geometry, BtreePageType::kLeafTable,
+      geometry, PageNumber{2}, BtreePageType::LeafTable,
+      {PayloadCell(geometry, BtreePageType::LeafTable,
                    {.payload_size = 0, .rowid = std::numeric_limits<std::int64_t>::min()}),
-       PayloadCell(geometry, BtreePageType::kLeafTable, {.payload_size = 0, .rowid = 0}),
-       PayloadCell(geometry, BtreePageType::kLeafTable,
+       PayloadCell(geometry, BtreePageType::LeafTable, {.payload_size = 0, .rowid = 0}),
+       PayloadCell(geometry, BtreePageType::LeafTable,
                    {.payload_size = 0, .rowid = std::numeric_limits<std::int64_t>::max()})}));
   const auto page = BtreePageView::Parse(bytes.view(), PageNumber{2}, geometry);
   ASSERT_TRUE(page.has_value());
@@ -364,7 +364,7 @@ TEST(BtreePage, SearchesSignedRowidExtremaWithoutSubtractingKeys) {
 TEST(BtreePage, RejectsWrongSearchKindsAndMalformedKeysWithoutLosingEmptyTables) {
   const BtreePageGeometry geometry = Geometry();
   const ByteBuffer empty =
-      ByteBuffer::CopyOf(MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafTable));
+      ByteBuffer::CopyOf(MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafTable));
   const auto table = BtreePageView::Parse(empty.view(), PageNumber{2}, geometry);
   ASSERT_TRUE(table.has_value());
   const auto missing = table->SearchRowid(1);
@@ -374,43 +374,43 @@ TEST(BtreePage, RejectsWrongSearchKindsAndMalformedKeysWithoutLosingEmptyTables)
   EXPECT_EQ(-1, missing->comparison);
 
   const ByteBuffer index_bytes =
-      ByteBuffer::CopyOf(MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafIndex));
+      ByteBuffer::CopyOf(MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafIndex));
   const auto index = BtreePageView::Parse(index_bytes.view(), PageNumber{2}, geometry);
   ASSERT_TRUE(index.has_value());
   const auto wrong_kind = index->SearchRowid(1);
   ASSERT_FALSE(wrong_kind.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, wrong_kind.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, wrong_kind.error().code());
 
   ByteBuffer malformed = ByteBuffer::CopyOf(MakeBtreePage(
-      geometry, PageNumber{2}, BtreePageType::kLeafTable,
-      {PayloadCell(geometry, BtreePageType::kLeafTable, {.payload_size = 0, .rowid = 1})}));
+      geometry, PageNumber{2}, BtreePageType::LeafTable,
+      {PayloadCell(geometry, BtreePageType::LeafTable, {.payload_size = 0, .rowid = 1})}));
   const std::size_t cell_offset = malformed.size().value() - 4U;
   std::ranges::fill(malformed.mutable_view().subspan(cell_offset + 1U), std::byte{0x80});
   const auto corrupt_page = BtreePageView::Parse(malformed.view(), PageNumber{2}, geometry);
   ASSERT_TRUE(corrupt_page.has_value());
   const auto corrupt_key = corrupt_page->SearchRowid(1);
   ASSERT_FALSE(corrupt_key.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, corrupt_key.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, corrupt_key.error().code());
 }
 
 TEST(BtreePage, HandlesPageOneAndThe65536ContentOffsetEncoding) {
   const BtreePageGeometry ordinary_geometry = Geometry();
   const auto page_one_bytes =
-      MakeBtreePage(ordinary_geometry, PageNumber{1}, BtreePageType::kLeafTable);
+      MakeBtreePage(ordinary_geometry, PageNumber{1}, BtreePageType::LeafTable);
   const auto page_one = BtreePageView::Parse(page_one_bytes, PageNumber{1}, ordinary_geometry);
   ASSERT_TRUE(page_one.has_value());
   EXPECT_EQ(ByteCount{512}, page_one->cell_content_offset());
 
   const auto invalid_page_one_bytes =
-      MakeBtreePage(ordinary_geometry, PageNumber{1}, BtreePageType::kLeafIndex);
+      MakeBtreePage(ordinary_geometry, PageNumber{1}, BtreePageType::LeafIndex);
   const auto invalid_page_one =
       BtreePageView::Parse(invalid_page_one_bytes, PageNumber{1}, ordinary_geometry);
   ASSERT_FALSE(invalid_page_one.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, invalid_page_one.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, invalid_page_one.error().code());
 
   const BtreePageGeometry large_geometry = Geometry(65536, 65536);
   const auto large_page_bytes =
-      MakeBtreePage(large_geometry, PageNumber{2}, BtreePageType::kLeafTable);
+      MakeBtreePage(large_geometry, PageNumber{2}, BtreePageType::LeafTable);
   const auto large_page = BtreePageView::Parse(large_page_bytes, PageNumber{2}, large_geometry);
   ASSERT_TRUE(large_page.has_value());
   EXPECT_EQ(ByteCount{65536}, large_page->cell_content_offset());
@@ -418,8 +418,7 @@ TEST(BtreePage, HandlesPageOneAndThe65536ContentOffsetEncoding) {
 
 TEST(BtreePage, EnforcesCellCountPointerExtentFragmentsAndPageReferences) {
   const BtreePageGeometry geometry = Geometry();
-  std::vector<std::byte> maximum =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafTable);
+  std::vector<std::byte> maximum = MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafTable);
   constexpr std::size_t kMaximumCells = (kDefaultPageSize - 8) / 6;
   Write16(maximum, 3, static_cast<std::uint16_t>(kMaximumCells));
   SetContentOffset(maximum, PageNumber{2}, 8 + kMaximumCells * 2);
@@ -429,33 +428,33 @@ TEST(BtreePage, EnforcesCellCountPointerExtentFragmentsAndPageReferences) {
   Write16(too_many, 3, static_cast<std::uint16_t>(kMaximumCells + 1));
   const auto count_error = BtreePageView::Parse(too_many, PageNumber{2}, geometry);
   ASSERT_FALSE(count_error.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, count_error.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, count_error.error().code());
 
   std::vector<std::byte> crossed = maximum;
   SetContentOffset(crossed, PageNumber{2}, 8 + kMaximumCells * 2 - 1);
   EXPECT_FALSE(BtreePageView::Parse(crossed, PageNumber{2}, geometry).has_value());
 
   std::vector<std::byte> fragmented =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafTable);
+      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafTable);
   SetFragments(fragmented, PageNumber{2}, 61);
   EXPECT_FALSE(BtreePageView::Parse(fragmented, PageNumber{2}, geometry).has_value());
 
   const auto zero_page = BtreePageView::Parse(maximum, PageNumber{0}, geometry);
   ASSERT_FALSE(zero_page.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, zero_page.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, zero_page.error().code());
   const auto locking_page = BtreePageView::Parse(maximum, geometry.locking_page(), geometry);
   ASSERT_FALSE(locking_page.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, locking_page.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, locking_page.error().code());
   const auto oversized_page = BtreePageView::Parse(
       maximum, PageNumber{std::numeric_limits<std::uint32_t>::max()}, geometry);
   ASSERT_FALSE(oversized_page.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, oversized_page.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, oversized_page.error().code());
 }
 
 TEST(BtreePage, AcceptsHeaderBoundariesAndRejectsInvalidHeaderValues) {
   const BtreePageGeometry geometry = Geometry();
   std::vector<std::byte> page_bytes =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafTable);
+      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafTable);
   SetFragments(page_bytes, PageNumber{2}, 60);
   EXPECT_TRUE(BtreePageView::Parse(page_bytes, PageNumber{2}, geometry).has_value());
 
@@ -468,12 +467,12 @@ TEST(BtreePage, AcceptsHeaderBoundariesAndRejectsInvalidHeaderValues) {
   EXPECT_FALSE(BtreePageView::Parse(invalid_type, PageNumber{2}, geometry).has_value());
 
   std::vector<std::byte> invalid_rightmost =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kInteriorTable);
+      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::InteriorTable);
   Write32(invalid_rightmost, 8, 0);
   EXPECT_FALSE(BtreePageView::Parse(invalid_rightmost, PageNumber{2}, geometry).has_value());
 
   const std::vector<std::byte> page_one =
-      MakeBtreePage(geometry, PageNumber{1}, BtreePageType::kInteriorTable, {}, PageNumber{3});
+      MakeBtreePage(geometry, PageNumber{1}, BtreePageType::InteriorTable, {}, PageNumber{3});
   EXPECT_TRUE(BtreePageView::Parse(page_one, PageNumber{1}, geometry).has_value());
 }
 
@@ -485,16 +484,16 @@ TEST(BtreeCell, MatchesSQLiteLocalPayloadBoundaryFormula) {
     std::size_t local_size;
   };
   constexpr std::array<Case, 10> kCases{{
-      {.type = BtreePageType::kLeafIndex, .payload_size = 102, .local_size = 102},
-      {.type = BtreePageType::kLeafIndex, .payload_size = 103, .local_size = 39},
-      {.type = BtreePageType::kLeafIndex, .payload_size = 609, .local_size = 101},
-      {.type = BtreePageType::kLeafIndex, .payload_size = 610, .local_size = 102},
-      {.type = BtreePageType::kLeafIndex, .payload_size = 611, .local_size = 39},
-      {.type = BtreePageType::kLeafTable, .payload_size = 477, .local_size = 477},
-      {.type = BtreePageType::kLeafTable, .payload_size = 478, .local_size = 39},
-      {.type = BtreePageType::kLeafTable, .payload_size = 984, .local_size = 476},
-      {.type = BtreePageType::kLeafTable, .payload_size = 985, .local_size = 477},
-      {.type = BtreePageType::kLeafTable, .payload_size = 986, .local_size = 39},
+      {.type = BtreePageType::LeafIndex, .payload_size = 102, .local_size = 102},
+      {.type = BtreePageType::LeafIndex, .payload_size = 103, .local_size = 39},
+      {.type = BtreePageType::LeafIndex, .payload_size = 609, .local_size = 101},
+      {.type = BtreePageType::LeafIndex, .payload_size = 610, .local_size = 102},
+      {.type = BtreePageType::LeafIndex, .payload_size = 611, .local_size = 39},
+      {.type = BtreePageType::LeafTable, .payload_size = 477, .local_size = 477},
+      {.type = BtreePageType::LeafTable, .payload_size = 478, .local_size = 39},
+      {.type = BtreePageType::LeafTable, .payload_size = 984, .local_size = 476},
+      {.type = BtreePageType::LeafTable, .payload_size = 985, .local_size = 477},
+      {.type = BtreePageType::LeafTable, .payload_size = 986, .local_size = 39},
   }};
 
   for (const Case& test : kCases) {
@@ -519,7 +518,7 @@ TEST(BtreeCell, AcceptsSQLiteCompatibleOverlongVarintsAndMaximumPayload) {
   overlong_rowid.push_back(std::byte{0x80});
   overlong_rowid.push_back(std::byte{0x01});
   const auto rowid_page_bytes =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kInteriorTable, {overlong_rowid});
+      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::InteriorTable, {overlong_rowid});
   const auto rowid_page = BtreePageView::Parse(rowid_page_bytes, PageNumber{2}, geometry);
   ASSERT_TRUE(rowid_page.has_value());
   const auto rowid_cell = rowid_page->cell(0);
@@ -529,8 +528,8 @@ TEST(BtreeCell, AcceptsSQLiteCompatibleOverlongVarintsAndMaximumPayload) {
 
   constexpr std::size_t kMaximumPayload = 0x7fffffffU;
   const auto payload_page_bytes = MakeBtreePage(
-      geometry, PageNumber{2}, BtreePageType::kLeafIndex,
-      {PayloadCell(geometry, BtreePageType::kLeafIndex, {.payload_size = kMaximumPayload})});
+      geometry, PageNumber{2}, BtreePageType::LeafIndex,
+      {PayloadCell(geometry, BtreePageType::LeafIndex, {.payload_size = kMaximumPayload})});
   const auto payload_page = BtreePageView::Parse(payload_page_bytes, PageNumber{2}, geometry);
   ASSERT_TRUE(payload_page.has_value());
   const auto payload_cell = payload_page->cell(0);
@@ -542,8 +541,8 @@ TEST(BtreeCell, AcceptsSQLiteCompatibleOverlongVarintsAndMaximumPayload) {
 TEST(BtreeCell, RejectsMalformedOffsetsVarintsPayloadsAndReferences) {
   const BtreePageGeometry geometry = Geometry();
   std::vector<std::byte> page_bytes =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafIndex,
-                    {PayloadCell(geometry, BtreePageType::kLeafIndex, {.payload_size = 3})});
+      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafIndex,
+                    {PayloadCell(geometry, BtreePageType::LeafIndex, {.payload_size = 3})});
   const std::size_t pointer_offset = 8;
 
   std::vector<std::byte> before_pointer_array = page_bytes;
@@ -566,12 +565,12 @@ TEST(BtreeCell, RejectsMalformedOffsetsVarintsPayloadsAndReferences) {
   EXPECT_FALSE(page->cell(0).has_value());
 
   std::vector<std::byte> excessive_payload =
-      PayloadCell(geometry, BtreePageType::kLeafIndex, {.payload_size = 1});
+      PayloadCell(geometry, BtreePageType::LeafIndex, {.payload_size = 1});
   excessive_payload.clear();
   AppendVarint(excessive_payload, std::uint64_t{1} << 31U);
   excessive_payload.resize(9);
   page_bytes =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafIndex, {excessive_payload});
+      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafIndex, {excessive_payload});
   page = BtreePageView::Parse(page_bytes, PageNumber{2}, geometry);
   ASSERT_TRUE(page.has_value());
   EXPECT_FALSE(page->cell(0).has_value());
@@ -579,38 +578,37 @@ TEST(BtreeCell, RejectsMalformedOffsetsVarintsPayloadsAndReferences) {
   std::vector<std::byte> missing_overflow;
   AppendVarint(missing_overflow, 103);
   missing_overflow.resize(missing_overflow.size() + 39);
-  page_bytes =
-      MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafIndex, {missing_overflow});
+  page_bytes = MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafIndex, {missing_overflow});
   page = BtreePageView::Parse(page_bytes, PageNumber{2}, geometry);
   ASSERT_TRUE(page.has_value());
   EXPECT_FALSE(page->cell(0).has_value());
 
-  page_bytes = MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafIndex,
-                             {PayloadCell(geometry, BtreePageType::kLeafIndex,
+  page_bytes = MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafIndex,
+                             {PayloadCell(geometry, BtreePageType::LeafIndex,
                                           {.payload_size = 103, .first_overflow = PageNumber{0}})});
   page = BtreePageView::Parse(page_bytes, PageNumber{2}, geometry);
   ASSERT_TRUE(page.has_value());
   EXPECT_FALSE(page->cell(0).has_value());
 
-  page_bytes = MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kInteriorTable,
+  page_bytes = MakeBtreePage(geometry, PageNumber{2}, BtreePageType::InteriorTable,
                              {TableInteriorCell(PageNumber{0}, 1)});
   page = BtreePageView::Parse(page_bytes, PageNumber{2}, geometry);
   ASSERT_TRUE(page.has_value());
   EXPECT_FALSE(page->cell(0).has_value());
 
-  const auto valid_page_bytes = MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafTable);
+  const auto valid_page_bytes = MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafTable);
   const auto valid_page = BtreePageView::Parse(valid_page_bytes, PageNumber{2}, geometry);
   ASSERT_TRUE(valid_page.has_value());
   const auto missing_cell = valid_page->cell(0);
   ASSERT_FALSE(missing_cell.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, missing_cell.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, missing_cell.error().code());
 }
 
 TEST(BtreeFreeSpace, ValidatesAndIteratesFreeblocksLazily) {
   const BtreePageGeometry geometry = Geometry();
   std::vector<std::byte> page_bytes = MakeBtreePage(
-      geometry, PageNumber{2}, BtreePageType::kLeafTable,
-      {PayloadCell(geometry, BtreePageType::kLeafTable, {.payload_size = 0, .rowid = 1})});
+      geometry, PageNumber{2}, BtreePageType::LeafTable,
+      {PayloadCell(geometry, BtreePageType::LeafTable, {.payload_size = 0, .rowid = 1})});
   SetContentOffset(page_bytes, PageNumber{2}, 400);
   SetFirstFreeblock(page_bytes, PageNumber{2}, 420);
   SetFragments(page_bytes, PageNumber{2}, 3);
@@ -639,8 +637,8 @@ TEST(BtreeFreeSpace, RejectsMalformedFreeblockChainsAndTotals) {
   const BtreePageGeometry geometry = Geometry();
   const auto make_page = [&] {
     auto page = MakeBtreePage(
-        geometry, PageNumber{2}, BtreePageType::kLeafTable,
-        {PayloadCell(geometry, BtreePageType::kLeafTable, {.payload_size = 0, .rowid = 1})});
+        geometry, PageNumber{2}, BtreePageType::LeafTable,
+        {PayloadCell(geometry, BtreePageType::LeafTable, {.payload_size = 0, .rowid = 1})});
     SetContentOffset(page, PageNumber{2}, 400);
     return page;
   };
@@ -649,7 +647,7 @@ TEST(BtreeFreeSpace, RejectsMalformedFreeblockChainsAndTotals) {
     ASSERT_TRUE(page.has_value());
     const auto space = page->AnalyzeFreeSpace();
     ASSERT_FALSE(space.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, space.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, space.error().code());
   };
 
   std::vector<std::byte> before_content = make_page();
@@ -725,7 +723,7 @@ TEST(FreelistTrunk, DecodesMaximumOccupancyAndRejectsMalformedEntries) {
   EXPECT_EQ(PageNumber{225}, trunk->leaf_page(kMaximumLeaves - 1));
   const auto out_of_range = trunk->leaf_page(kMaximumLeaves);
   ASSERT_FALSE(out_of_range.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, out_of_range.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, out_of_range.error().code());
 
   Write32(bytes, 4, static_cast<std::uint32_t>(kMaximumLeaves + 1));
   EXPECT_FALSE(FreelistTrunkView::Parse(bytes, geometry).has_value());
@@ -760,15 +758,15 @@ TEST(PointerMap, SharesRawEntryDecodingWithoutWeakeningStrictParentRules) {
   ASSERT_TRUE(map.has_value());
   for (const auto parent :
        {0U, geometry.locking_page().value(), std::numeric_limits<std::uint32_t>::max()}) {
-    bytes.mutable_view()[0] = static_cast<std::byte>(PointerMapType::kLaterOverflow);
+    bytes.mutable_view()[0] = static_cast<std::byte>(PointerMapType::LaterOverflow);
     Write32(bytes.mutable_view(), 1U, parent);
     const auto raw = map->raw_entry(PageNumber{3});
     ASSERT_TRUE(raw.has_value());
-    EXPECT_EQ(PointerMapType::kLaterOverflow, raw->type);
+    EXPECT_EQ(PointerMapType::LaterOverflow, raw->type);
     EXPECT_EQ(parent, raw->parent.value_or(PageNumber{}).value());
     EXPECT_FALSE(map->entry(PageNumber{3}).has_value());
   }
-  bytes.mutable_view()[0] = static_cast<std::byte>(PointerMapType::kRootPage);
+  bytes.mutable_view()[0] = static_cast<std::byte>(PointerMapType::RootPage);
   Write32(bytes.mutable_view(), 1U, 3U);
   EXPECT_TRUE(map->raw_entry(PageNumber{3}).has_value());
   EXPECT_FALSE(map->entry(PageNumber{3}).has_value());
@@ -806,15 +804,15 @@ TEST(PointerMap, DecodesAllEntryTypesAndParentRules) {
   ASSERT_TRUE(first_overflow.has_value());
   ASSERT_TRUE(later_overflow.has_value());
   ASSERT_TRUE(child.has_value());
-  EXPECT_EQ(PointerMapType::kRootPage, root->type);
+  EXPECT_EQ(PointerMapType::RootPage, root->type);
   EXPECT_FALSE(root->parent.has_value());
-  EXPECT_EQ(PointerMapType::kFreePage, free->type);
+  EXPECT_EQ(PointerMapType::FreePage, free->type);
   EXPECT_FALSE(free->parent.has_value());
-  EXPECT_EQ(PointerMapType::kFirstOverflow, first_overflow->type);
+  EXPECT_EQ(PointerMapType::FirstOverflow, first_overflow->type);
   EXPECT_EQ(PageNumber{17}, first_overflow->parent);
-  EXPECT_EQ(PointerMapType::kLaterOverflow, later_overflow->type);
+  EXPECT_EQ(PointerMapType::LaterOverflow, later_overflow->type);
   EXPECT_EQ(PageNumber{5}, later_overflow->parent);
-  EXPECT_EQ(PointerMapType::kBtreeChild, child->type);
+  EXPECT_EQ(PointerMapType::BtreeChild, child->type);
   EXPECT_EQ(PageNumber{3}, child->parent);
 
   write_entry(PageNumber{3}, std::byte{0}, PageNumber{0});
@@ -834,13 +832,13 @@ TEST(PointerMap, DecodesAllEntryTypesAndParentRules) {
 
   const auto page_one = map->entry(PageNumber{1});
   ASSERT_FALSE(page_one.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, page_one.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, page_one.error().code());
   const auto map_itself = map->entry(PageNumber{2});
   ASSERT_FALSE(map_itself.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, map_itself.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, map_itself.error().code());
   const auto other_map = map->entry(PageNumber{106});
   ASSERT_FALSE(other_map.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, other_map.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, other_map.error().code());
 }
 
 TEST(BtreePage, RejectsIncorrectBufferSizesAcrossPageKinds) {
@@ -856,10 +854,10 @@ TEST(BtreePage, RejectsIncorrectBufferSizesAcrossPageKinds) {
   ASSERT_FALSE(overflow.has_value());
   ASSERT_FALSE(freelist.has_value());
   ASSERT_FALSE(pointer_map.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, btree.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, overflow.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, freelist.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, pointer_map.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, btree.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, overflow.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, freelist.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, pointer_map.error().code());
 }
 
 TEST(BtreePage, ReadsPinnedSQLite354CompatibilityFixtures) {
@@ -886,11 +884,11 @@ TEST(BtreePage, ReadsPinnedSQLite354CompatibilityFixtures) {
   ASSERT_TRUE(index_interior.has_value());
   ASSERT_TRUE(table_leaf.has_value());
   ASSERT_TRUE(index_leaf.has_value());
-  EXPECT_EQ(BtreePageType::kLeafTable, schema->type());
-  EXPECT_EQ(BtreePageType::kInteriorTable, table_interior->type());
-  EXPECT_EQ(BtreePageType::kInteriorIndex, index_interior->type());
-  EXPECT_EQ(BtreePageType::kLeafTable, table_leaf->type());
-  EXPECT_EQ(BtreePageType::kLeafIndex, index_leaf->type());
+  EXPECT_EQ(BtreePageType::LeafTable, schema->type());
+  EXPECT_EQ(BtreePageType::InteriorTable, table_interior->type());
+  EXPECT_EQ(BtreePageType::InteriorIndex, index_interior->type());
+  EXPECT_EQ(BtreePageType::LeafTable, table_leaf->type());
+  EXPECT_EQ(BtreePageType::LeafIndex, index_leaf->type());
 
   const auto overflow_leaf =
       BtreePageView::Parse(PageAt(btree_database, 512, PageNumber{59}), PageNumber{59}, geometry);
@@ -923,10 +921,10 @@ TEST(BtreePage, ReadsPinnedSQLite354CompatibilityFixtures) {
   ASSERT_TRUE(root_entry.has_value());
   ASSERT_TRUE(child_entry.has_value());
   ASSERT_TRUE(overflow_entry.has_value());
-  EXPECT_EQ(PointerMapType::kRootPage, root_entry->type);
-  EXPECT_EQ(PointerMapType::kBtreeChild, child_entry->type);
+  EXPECT_EQ(PointerMapType::RootPage, root_entry->type);
+  EXPECT_EQ(PointerMapType::BtreeChild, child_entry->type);
   EXPECT_EQ(PageNumber{3}, child_entry->parent);
-  EXPECT_EQ(PointerMapType::kFirstOverflow, overflow_entry->type);
+  EXPECT_EQ(PointerMapType::FirstOverflow, overflow_entry->type);
   EXPECT_EQ(PageNumber{59}, overflow_entry->parent);
 
   const std::vector<std::byte> freelist_database =
@@ -952,8 +950,8 @@ TEST(BtreePage, ReadsPinnedSQLite354CompatibilityFixtures) {
 TEST(BtreePage, DeterministicMutationSmokeCoversEveryDecoder) {
   const BtreePageGeometry geometry = Geometry();
   const std::vector<std::byte> base = MakeBtreePage(
-      geometry, PageNumber{2}, BtreePageType::kLeafTable,
-      {PayloadCell(geometry, BtreePageType::kLeafTable, {.payload_size = 80, .rowid = 7})});
+      geometry, PageNumber{2}, BtreePageType::LeafTable,
+      {PayloadCell(geometry, BtreePageType::LeafTable, {.payload_size = 80, .rowid = 7})});
   std::uint32_t state = 0x9e3779b9U;
   for (std::size_t iteration = 0; iteration < 2000; ++iteration) {
     state = state * 1'664'525U + 1'013'904'223U;
@@ -986,10 +984,10 @@ TEST(BtreePage, TrySearchRowidMatchesSearchRowidAcrossDenseSparseAndSkewedLeaves
     cells.reserve(keys.size());
     for (const std::int64_t key : keys) {
       cells.push_back(
-          PayloadCell(geometry, BtreePageType::kLeafTable, {.payload_size = 8, .rowid = key}));
+          PayloadCell(geometry, BtreePageType::LeafTable, {.payload_size = 8, .rowid = key}));
     }
     const std::vector<std::byte> page_bytes =
-        MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafTable, cells);
+        MakeBtreePage(geometry, PageNumber{2}, BtreePageType::LeafTable, cells);
     const auto page = BtreePageView::Parse(page_bytes, PageNumber{2}, geometry);
     ASSERT_TRUE(page.has_value());
     for (const std::int64_t target : probes) {
@@ -1063,7 +1061,7 @@ TEST(BtreePage, TryBuildIndexInt64PivotsAndRangeSearchMatchFullSearch) {
       cells.push_back(make_int_index_cell(key, i + 1));
     }
     const std::vector<std::byte> page_bytes =
-        MakeBtreePage(geometry, PageNumber{3}, BtreePageType::kLeafIndex, cells);
+        MakeBtreePage(geometry, PageNumber{3}, BtreePageType::LeafIndex, cells);
     const auto page = BtreePageView::Parse(page_bytes, PageNumber{3}, geometry);
     ASSERT_TRUE(page.has_value());
 

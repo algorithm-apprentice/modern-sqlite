@@ -103,25 +103,25 @@ class RTrimCollationImplementation final : public Collation {
 };
 
 [[nodiscard]] SqlTruthValue ToTruthValue(bool value) noexcept {
-  return value ? SqlTruthValue::kTrue : SqlTruthValue::kFalse;
+  return value ? SqlTruthValue::True : SqlTruthValue::False;
 }
 
 [[nodiscard]] SqlTruthValue EvaluateOrdering(std::weak_ordering ordering,
                                              SqlComparison comparison) noexcept {
   switch (comparison) {
-    case SqlComparison::kEqual:
-    case SqlComparison::kIs:
+    case SqlComparison::Equal:
+    case SqlComparison::Is:
       return ToTruthValue(ordering == std::weak_ordering::equivalent);
-    case SqlComparison::kNotEqual:
-    case SqlComparison::kIsNot:
+    case SqlComparison::NotEqual:
+    case SqlComparison::IsNot:
       return ToTruthValue(ordering != std::weak_ordering::equivalent);
-    case SqlComparison::kLess:
+    case SqlComparison::Less:
       return ToTruthValue(ordering == std::weak_ordering::less);
-    case SqlComparison::kLessEqual:
+    case SqlComparison::LessEqual:
       return ToTruthValue(ordering != std::weak_ordering::greater);
-    case SqlComparison::kGreater:
+    case SqlComparison::Greater:
       return ToTruthValue(ordering == std::weak_ordering::greater);
-    case SqlComparison::kGreaterEqual:
+    case SqlComparison::GreaterEqual:
       return ToTruthValue(ordering != std::weak_ordering::less);
   }
   std::terminate();
@@ -146,7 +146,7 @@ const Collation& RTrimCollation() noexcept {
 
 std::weak_ordering CompareSqlValues(const SqlValue& left, const SqlValue& right,
                                     const Collation& collation) noexcept {
-  if (left.type() == SqlValueType::kText && right.type() == SqlValueType::kText) {
+  if (left.type() == SqlValueType::Text && right.type() == SqlValueType::Text) {
     const auto left_text = left.text_value();
     const auto right_text = right.text_value();
     if (!left_text.has_value() || !right_text.has_value()) {
@@ -159,7 +159,7 @@ std::weak_ordering CompareSqlValues(const SqlValue& left, const SqlValue& right,
 
 SqlTruthValue EvaluateSqlComparison(const SqlValue& left, const SqlValue& right,
                                     SqlComparison comparison, const Collation& collation) noexcept {
-  if (left.type() == SqlValueType::kText && right.type() == SqlValueType::kText) {
+  if (left.type() == SqlValueType::Text && right.type() == SqlValueType::Text) {
     return EvaluateOrdering(CompareSqlValues(left, right, collation), comparison);
   }
   return EvaluateSqlComparison(left, right, comparison);

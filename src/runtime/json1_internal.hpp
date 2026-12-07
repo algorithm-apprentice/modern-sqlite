@@ -24,14 +24,14 @@ inline constexpr std::uint32_t kParseAllowJson5 = 0x02U;
 inline constexpr std::uint32_t kParseDefault = kParseAllowRfc8259 | kParseAllowJson5;
 
 enum class JsonNodeKind : std::uint8_t {
-  kNull = 0,
-  kFalse = 1,
-  kTrue = 2,
-  kInteger = 3,
-  kReal = 4,
-  kString = 5,
-  kArray = 6,
-  kObject = 7,
+  Null = 0,
+  False = 1,
+  True = 2,
+  Integer = 3,
+  Real = 4,
+  String = 5,
+  Array = 6,
+  Object = 7,
 };
 
 struct JsonObjectMember {
@@ -40,7 +40,7 @@ struct JsonObjectMember {
 };
 
 struct JsonNode {
-  JsonNodeKind kind = JsonNodeKind::kNull;
+  JsonNodeKind kind = JsonNodeKind::Null;
   std::int64_t integer_value = 0;
   bool integer_overflow = false;
   double real_value = 0.0;
@@ -65,14 +65,14 @@ struct JsonParseFailure {
 };
 
 enum class JsonPathStepKind : std::uint8_t {
-  kObjectKey = 0,
-  kArrayIndex = 1,
-  kArrayAppend = 2,
-  kArrayFromEnd = 3,
+  ObjectKey = 0,
+  ArrayIndex = 1,
+  ArrayAppend = 2,
+  ArrayFromEnd = 3,
 };
 
 struct JsonPathStep {
-  JsonPathStepKind kind = JsonPathStepKind::kObjectKey;
+  JsonPathStepKind kind = JsonPathStepKind::ObjectKey;
   std::string key{};
   std::size_t index = 0U;
 };
@@ -82,10 +82,10 @@ struct JsonPath {
 };
 
 enum class JsonMutationMode : std::uint8_t {
-  kInsert = 0,
-  kReplace = 1,
-  kSet = 2,
-  kArrayInsert = 3,
+  Insert = 0,
+  Replace = 1,
+  Set = 2,
+  ArrayInsert = 3,
 };
 
 [[nodiscard]] inline SqlValue MakeJsonTextValue(std::string text) {

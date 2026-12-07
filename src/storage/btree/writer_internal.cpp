@@ -66,7 +66,7 @@ MutationPageOwner::MutationPageOwner(Pager& pager) noexcept
 
 Status MutationPageOwner::CheckActive() const {
   if (pager_ == nullptr || !pager_->in_write_transaction() ||
-      pager_->state() == PagerState::kWriterFinished ||
+      pager_->state() == PagerState::WriterFinished ||
       pager_->write_transaction_generation() != generation_) {
     return std::unexpected(
         SchemaChanged("mutation page owner belongs to an obsolete write transaction"));
@@ -701,7 +701,7 @@ Result<PageNumber> CreateBtreeRoot(MutationPageOwner& owner, BtreePageGeometry g
   }
   auto root =
       MutableBtreePage::Initialize(owner, allocated->owner_slot, geometry,
-                                   table ? BtreePageType::kLeafTable : BtreePageType::kLeafIndex);
+                                   table ? BtreePageType::LeafTable : BtreePageType::LeafIndex);
   if (!root.has_value()) {
     owner.Release(allocated->owner_slot);
     return fail(std::move(root.error()));
@@ -727,7 +727,7 @@ Result<FormattedCell> FillTableLeafCell(MutationPageOwner& owner, BtreePageGeome
     return std::unexpected(Misuse("table rowid cannot be encoded"));
   }
 
-  const std::size_t local = LocalPayloadSize(geometry, BtreePageType::kLeafTable, payload.size());
+  const std::size_t local = LocalPayloadSize(geometry, BtreePageType::LeafTable, payload.size());
   const bool overflow = local < payload.size();
   const std::size_t unpadded_size = payload_size->value() + encoded_rowid->value() + local +
                                     (overflow ? sizeof(std::uint32_t) : 0U);
@@ -766,8 +766,8 @@ Result<FormattedCell> FillTableLeafCell(MutationPageOwner& owner, BtreePageGeome
 Result<FormattedCell> FillIndexCell(MutationPageOwner& owner, BtreePageGeometry geometry,
                                     BtreeWriteWorkspace& workspace, ByteView payload,
                                     BtreePageType type, std::optional<PageNumber> left_child) {
-  const bool interior = type == BtreePageType::kInteriorIndex;
-  if ((type != BtreePageType::kLeafIndex && !interior) || interior != left_child.has_value()) {
+  const bool interior = type == BtreePageType::InteriorIndex;
+  if ((type != BtreePageType::LeafIndex && !interior) || interior != left_child.has_value()) {
     return std::unexpected(Misuse("index cell kind and child metadata do not match"));
   }
   if (left_child.has_value() && !IsValidPageReference(*left_child, geometry)) {
@@ -978,7 +978,7 @@ namespace {
       return std::unexpected(std::move(root.error()));
     }
     auto zeroed =
-        root->Zero(page->is_table() ? BtreePageType::kLeafTable : BtreePageType::kLeafIndex);
+        root->Zero(page->is_table() ? BtreePageType::LeafTable : BtreePageType::LeafIndex);
     if (!zeroed.has_value()) {
       return std::unexpected(std::move(zeroed.error()));
     }
@@ -1114,12 +1114,12 @@ Result<MutableBtreePage> MutableBtreePage::Initialize(MutationPageOwner& owner,
   if (frame->get().bytes().size() != geometry.page_size().value()) {
     return std::unexpected(Misuse("mutable B-tree page has the wrong page size"));
   }
-  if (frame->get().page_number() == PageNumber{1} && type != BtreePageType::kLeafTable &&
-      type != BtreePageType::kInteriorTable) {
+  if (frame->get().page_number() == PageNumber{1} && type != BtreePageType::LeafTable &&
+      type != BtreePageType::InteriorTable) {
     return std::unexpected(Corruption("database page one must contain a table B-tree"));
   }
   const std::size_t header_offset = frame->get().page_number() == PageNumber{1} ? 100U : 0U;
-  const bool leaf = type == BtreePageType::kLeafIndex || type == BtreePageType::kLeafTable;
+  const bool leaf = type == BtreePageType::LeafIndex || type == BtreePageType::LeafTable;
   MutableBtreePage page{
       owner,
       owner_slot,
@@ -1141,11 +1141,11 @@ Result<MutableBtreePage> MutableBtreePage::Initialize(MutationPageOwner& owner,
 }
 
 Status MutableBtreePage::Zero(BtreePageType type) {
-  if (page_number_ == PageNumber{1} && type != BtreePageType::kLeafTable &&
-      type != BtreePageType::kInteriorTable) {
+  if (page_number_ == PageNumber{1} && type != BtreePageType::LeafTable &&
+      type != BtreePageType::InteriorTable) {
     return std::unexpected(Corruption("database page one must contain a table B-tree"));
   }
-  const bool leaf = type == BtreePageType::kLeafIndex || type == BtreePageType::kLeafTable;
+  const bool leaf = type == BtreePageType::LeafIndex || type == BtreePageType::LeafTable;
   auto bytes = Bytes();
   if (!bytes.has_value()) {
     return std::unexpected(std::move(bytes.error()));
@@ -1544,7 +1544,7 @@ Status MutableBtreePage::OverwritePayload(std::size_t index, ByteView payload,
     return std::unexpected(Corruption("B-tree payload size metadata is inconsistent"));
   }
   payload_offset += encoded_payload_size->bytes_consumed.value();
-  if (type_ == BtreePageType::kLeafTable) {
+  if (type_ == BtreePageType::LeafTable) {
     const auto rowid = DecodeSqliteVarint(bytes->subspan(payload_offset));
     if (!rowid.has_value()) {
       return std::unexpected(Corruption("table leaf rowid is truncated"));

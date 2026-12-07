@@ -467,12 +467,12 @@ int main() try {
     }
   }
   if (!full_sweep("SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.id+(SELECT 1,2)))) FROM Items o",
-                  BindErrorCode::kColumnCountMismatch, true) ||
+                  BindErrorCode::ColumnCountMismatch, true) ||
       !full_sweep("SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.id)),missing_order) FROM Items o",
-                  BindErrorCode::kNoSuchColumn) ||
+                  BindErrorCode::NoSuchColumn) ||
       !full_sweep("SELECT EXISTS(SELECT 1 ORDER BY "
                   "(SELECT 2 AS x ORDER BY sum(o.id+x))) FROM Items o",
-                  BindErrorCode::kUnsupportedFeature)) {
+                  BindErrorCode::UnsupportedFeature)) {
     return 1;
   }
   for (const std::string_view sql : {
@@ -482,7 +482,7 @@ int main() try {
            "SELECT wrong.* FROM Items a,Items b RIGHT JOIN Items c USING(id)",
            "VALUES(abs(1 ORDER BY (SELECT 1 FROM absent_order))),(2)",
        }) {
-    if (!full_sweep(sql, BindErrorCode::kNoSuchTable)) {
+    if (!full_sweep(sql, BindErrorCode::NoSuchTable)) {
       return 1;
     }
   }
@@ -493,85 +493,85 @@ int main() try {
            "SELECT sum(id) AS x FROM Items UNION ALL SELECT sum(id) AS x FROM Items "
            "ORDER BY group_concat(x,missing_late ORDER BY missing_order)",
        }) {
-    if (!full_sweep(sql, BindErrorCode::kCompoundOrderByTerm)) {
+    if (!full_sweep(sql, BindErrorCode::CompoundOrderByTerm)) {
       return 1;
     }
   }
-  if (!full_sweep("SELECT absent_result() LIMIT missing_limit", BindErrorCode::kNoSuchColumn) ||
-      !full_sweep("SELECT 7 LIMIT 0x10000000000000000", BindErrorCode::kInvalidLiteral, true) ||
-      !full_sweep("SELECT 7 LIMIT (SELECT 1,2)", BindErrorCode::kColumnCountMismatch, true) ||
+  if (!full_sweep("SELECT absent_result() LIMIT missing_limit", BindErrorCode::NoSuchColumn) ||
+      !full_sweep("SELECT 7 LIMIT 0x10000000000000000", BindErrorCode::InvalidLiteral, true) ||
+      !full_sweep("SELECT 7 LIMIT (SELECT 1,2)", BindErrorCode::ColumnCountMismatch, true) ||
       !full_sweep("SELECT (VALUES(1 COLLATE missing_result),(2)) "
                   "LIMIT (VALUES(1 COLLATE missing_limit),(2))",
-                  BindErrorCode::kNoSuchCollation)) {
+                  BindErrorCode::NoSuchCollation)) {
     return 1;
   }
   if (!full_sweep("SELECT missing_result LIMIT sum(0x10000000000000000+missing_limit)",
-                  BindErrorCode::kAggregateMisuse) ||
+                  BindErrorCode::AggregateMisuse) ||
       !full_sweep("SELECT missing_result LIMIT coalesce(sum(0x10000000000000000),missing_limit)",
-                  BindErrorCode::kNoSuchColumn) ||
+                  BindErrorCode::NoSuchColumn) ||
       !full_sweep("SELECT missing_result LIMIT absent_function() OFFSET missing_offset",
-                  BindErrorCode::kNoSuchColumn) ||
+                  BindErrorCode::NoSuchColumn) ||
       !full_sweep("SELECT missing_result LIMIT absent_function()+(SELECT missing_limit)",
-                  BindErrorCode::kNoSuchColumn) ||
+                  BindErrorCode::NoSuchColumn) ||
       !full_sweep("SELECT missing_result LIMIT absent_function()+(SELECT 1 LIMIT missing_limit)",
-                  BindErrorCode::kNoSuchFunction)) {
+                  BindErrorCode::NoSuchFunction)) {
     return 1;
   }
   if (!full_sweep("SELECT 1 LIMIT absent_function()+(SELECT 1 UNION ALL SELECT missing_right)",
-                  BindErrorCode::kNoSuchColumn) ||
+                  BindErrorCode::NoSuchColumn) ||
       !full_sweep("SELECT 1 LIMIT absent_function()+(VALUES(1),(missing_right))",
-                  BindErrorCode::kNoSuchColumn) ||
+                  BindErrorCode::NoSuchColumn) ||
       !full_sweep("SELECT 1 LIMIT absent_function()+(SELECT * FROM Items WHERE missing_where)",
-                  BindErrorCode::kNoSuchFunction)) {
+                  BindErrorCode::NoSuchFunction)) {
     return 1;
   }
   if (!full_sweep("SELECT 1 LIMIT absent_function()+(0) OFFSET missing_offset",
-                  BindErrorCode::kNoSuchFunction) ||
+                  BindErrorCode::NoSuchFunction) ||
       !full_sweep("SELECT missing_order LIMIT "
                   "(SELECT sum(absent_function() ORDER BY missing_order))",
-                  BindErrorCode::kNoSuchColumn)) {
+                  BindErrorCode::NoSuchColumn)) {
     return 1;
   }
   if (!full_sweep("SELECT missing_result LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)",
-                  BindErrorCode::kNoSuchColumn) ||
+                  BindErrorCode::NoSuchColumn) ||
       !full_sweep("SELECT 1 LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)",
-                  BindErrorCode::kWrongFunctionArity, true) ||
+                  BindErrorCode::WrongFunctionArity, true) ||
       !full_sweep("SELECT EXISTS(SELECT (SELECT group_concat(DISTINCT Name,',') FROM Items))") ||
       !full_sweep("UPDATE Items SET Name=(SELECT group_concat(DISTINCT Name,',') FROM Items),"
                   "Name='kept'") ||
       !full_sweep("UPDATE Items SET Name=(SELECT group_concat(DISTINCT Name,',') FROM Items),"
                   "Score=missing_value",
-                  BindErrorCode::kNoSuchColumn)) {
+                  BindErrorCode::NoSuchColumn)) {
     return 1;
   }
   if (!full_sweep("SELECT count(*) FILTER(WHERE 1) AND (VALUES(1),(2))", std::nullopt, false,
                   BindOptions{.maximum_function_arguments = 0}) ||
-      !full_sweep("SELECT abs(*) AND 1", BindErrorCode::kWrongFunctionArity, false,
+      !full_sweep("SELECT abs(*) AND 1", BindErrorCode::WrongFunctionArity, false,
                   BindOptions{.maximum_function_arguments = 0})) {
     return 1;
   }
-  if (!full_sweep("SELECT coalesce(1,2,3),?0", BindErrorCode::kFunctionArgumentLimitExceeded, false,
+  if (!full_sweep("SELECT coalesce(1,2,3),?0", BindErrorCode::FunctionArgumentLimitExceeded, false,
                   BindOptions{.maximum_function_arguments = 2}) ||
       !full_sweep("UPDATE Items SET Name=coalesce(1,2,3),Name=?0",
-                  BindErrorCode::kFunctionArgumentLimitExceeded, false,
+                  BindErrorCode::FunctionArgumentLimitExceeded, false,
                   BindOptions{.maximum_function_arguments = 2})) {
     return 1;
   }
   if (!full_sweep("SELECT 7 AS x UNION ALL SELECT 8 ORDER BY x+1,3",
-                  BindErrorCode::kOrderByTermOutOfRange) ||
+                  BindErrorCode::OrderByTermOutOfRange) ||
       !full_sweep("SELECT 1 UNION ALL SELECT 2 ORDER BY 1 COLLATE missing_collation,missing",
-                  BindErrorCode::kCompoundOrderByTerm)) {
+                  BindErrorCode::CompoundOrderByTerm)) {
     return 1;
   }
   if (!full_sweep("VALUES(7),(8) UNION ALL SELECT 9 "
                   "ORDER BY (SELECT \"2-ROW VALUES CLAUSE\".column1)",
-                  BindErrorCode::kCompoundOrderByTerm)) {
+                  BindErrorCode::CompoundOrderByTerm)) {
     return 1;
   }
   if (!full_sweep("SELECT Name FROM Items ORDER BY 0 AND missing",
-                  BindErrorCode::kOrderByTermOutOfRange) ||
+                  BindErrorCode::OrderByTermOutOfRange) ||
       !full_sweep("SELECT Name,count(*) FROM Items GROUP BY 1 IS NULL",
-                  BindErrorCode::kGroupByTermOutOfRange)) {
+                  BindErrorCode::GroupByTermOutOfRange)) {
     return 1;
   }
   for (const std::string_view sql : {
@@ -579,11 +579,11 @@ int main() try {
            "SELECT EXISTS(VALUES('a' COLLATE first_missing),('b')) AS v FROM Items "
            "ORDER BY EXISTS(VALUES('c' COLLATE second_missing),('d')),v,1",
        }) {
-    if (!full_sweep(sql, BindErrorCode::kNoSuchCollation)) {
+    if (!full_sweep(sql, BindErrorCode::NoSuchCollation)) {
       return 1;
     }
   }
-  if (!full_sweep("INSERT INTO InvalidDefaults DEFAULT VALUES", BindErrorCode::kInvalidLiteral,
+  if (!full_sweep("INSERT INTO InvalidDefaults DEFAULT VALUES", BindErrorCode::InvalidLiteral,
                   true)) {
     return 1;
   }
@@ -592,7 +592,7 @@ int main() try {
     return 1;
   }
   if (!full_sweep("INSERT INTO InvalidNegativeDefaults DEFAULT VALUES",
-                  BindErrorCode::kInvalidLiteral, true)) {
+                  BindErrorCode::InvalidLiteral, true)) {
     return 1;
   }
 

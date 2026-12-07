@@ -27,21 +27,21 @@ using RowSet = std::vector<Row>;
 
 [[nodiscard]] std::string CanonicalCell(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "N";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return "I:" + std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const double d = value.real_value().value_or(0.0);
       std::array<char, 64> buf{};
       std::snprintf(buf.data(), buf.size(), "R:%.15g", d == 0.0 ? 0.0 : d);
       return std::string{buf.data()};
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const auto tv = value.text_value();
       return "T:" + (tv.has_value() ? std::string{tv->bytes()} : std::string{});
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       static constexpr std::string_view kHex = "0123456789abcdef";
       std::string out = "B:";
       if (const auto bv = value.blob_value(); bv.has_value()) {
@@ -64,7 +64,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   while (true) {
     auto step = prepared->statement->Step();
     ASSERT_TRUE(step.has_value()) << sql << " -> " << step.error().message();
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -84,7 +84,7 @@ void Exec(WriteSession& session, std::string_view sql) {
       ADD_FAILURE() << "Step failed for [" << sql << "]: " << step.error().message();
       return rows;
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
     Row row;
@@ -461,7 +461,7 @@ TEST(FormalMetamorphicQueries, Json1RoundTripAndMutationAlgebraicLaws) {
 
 // ============================================================================
 // Theorem 6: Ordered-Stream DISTINCT Metamorphic Equivalence
-// Proves that PhysicalDistinctStrategy::kOrderedStream yields exact same sets,
+// Proves that PhysicalDistinctStrategy::OrderedStream yields exact same sets,
 // representatives, NULL/numeric equivalence, collation behavior, LIMIT/OFFSET,
 // and ordering as forced kEphemeralMembership (NOT INDEXED) and GROUP BY.
 // ============================================================================
@@ -814,15 +814,13 @@ TEST(FormalMetamorphicQueries, BetweenRangePushdownAndInPlaceUpdateRefineReferen
       .key_term_count = 2,
       .terms =
           {
-              CatalogIndexTerm{.target = ColumnId{1},
-                               .collation_name = "BINARY",
-                               .order = SortOrder::kAscending},
-              CatalogIndexTerm{.target = ColumnId{2},
-                               .collation_name = "BINARY",
-                               .order = SortOrder::kAscending},
+              CatalogIndexTerm{
+                  .target = ColumnId{1}, .collation_name = "BINARY", .order = SortOrder::Ascending},
+              CatalogIndexTerm{
+                  .target = ColumnId{2}, .collation_name = "BINARY", .order = SortOrder::Ascending},
               CatalogIndexTerm{.target = RowIdIndexTerm{},
                                .collation_name = "BINARY",
-                               .order = SortOrder::kAscending},
+                               .order = SortOrder::Ascending},
           },
   });
   auto catalog = CatalogSnapshot::Create(std::move(cat_input));
@@ -840,7 +838,7 @@ TEST(FormalMetamorphicQueries, BetweenRangePushdownAndInPlaceUpdateRefineReferen
 
   const PhysicalPlan composite =
       optimize("SELECT Category, Score FROM Items WHERE Category=?1 AND Score BETWEEN ?2 AND ?3");
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, composite.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, composite.selected_candidate()->kind);
   EXPECT_EQ(1U, composite.selected_candidate()->equality_term_count);
   EXPECT_EQ(2U, composite.selected_candidate()->range_bound_count);
   EXPECT_TRUE(composite.selected_candidate()->covering);
@@ -853,7 +851,7 @@ TEST(FormalMetamorphicQueries, BetweenRangePushdownAndInPlaceUpdateRefineReferen
       ExplainPhysicalPlan(composite));
 
   const PhysicalPlan pk_between = optimize("SELECT Category FROM Items WHERE id BETWEEN ?1 AND ?2");
-  EXPECT_EQ(PhysicalAccessKind::kRowIdRange, pk_between.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdRange, pk_between.selected_candidate()->kind);
   EXPECT_EQ(2U, pk_between.selected_candidate()->range_bound_count);
   EXPECT_FALSE(std::ranges::any_of(pk_between.nodes(), [](const PhysicalNode& node) {
     return std::holds_alternative<PhysicalFilterNode>(node.payload);
@@ -863,7 +861,7 @@ TEST(FormalMetamorphicQueries, BetweenRangePushdownAndInPlaceUpdateRefineReferen
 
   const PhysicalPlan not_between =
       optimize("SELECT Category FROM Items WHERE id NOT BETWEEN ?1 AND ?2");
-  EXPECT_NE(PhysicalAccessKind::kRowIdRange, not_between.selected_candidate()->kind);
+  EXPECT_NE(PhysicalAccessKind::RowIdRange, not_between.selected_candidate()->kind);
   EXPECT_TRUE(std::ranges::any_of(not_between.nodes(), [](const PhysicalNode& node) {
     return std::holds_alternative<PhysicalFilterNode>(node.payload);
   }));

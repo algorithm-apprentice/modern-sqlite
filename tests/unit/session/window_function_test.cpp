@@ -63,7 +63,7 @@ template <typename T>
 void Exec(WriteSession& session, std::string_view sql) {
   auto prepared = Must(session.Prepare(Utf8View{sql}));
   ASSERT_TRUE(prepared.statement.has_value());
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
   }
   ASSERT_TRUE(prepared.statement->Finalize().has_value());
 }
@@ -75,7 +75,7 @@ void Exec(WriteSession& session, std::string_view sql) {
     throw std::runtime_error("expected statement");
   }
   std::vector<std::vector<SqlValue>> rows;
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
     std::vector<SqlValue> row;
     row.reserve(prepared.statement->row().size());
     for (const SqlValue& cell : prepared.statement->row()) {
@@ -96,7 +96,7 @@ void Exec(WriteSession& session, std::string_view sql) {
     return std::unexpected(std::move(prepared.error()));
   }
   if (!prepared->statement.has_value()) {
-    return std::unexpected(Error::Create(ErrorCode::kInternal, "expected statement"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "expected statement"));
   }
   std::vector<std::vector<SqlValue>> rows;
   while (true) {
@@ -106,7 +106,7 @@ void Exec(WriteSession& session, std::string_view sql) {
       static_cast<void>(ignored_fin);
       return std::unexpected(std::move(step.error()));
     }
-    if (*step != WriteStep::kRow) {
+    if (*step != WriteStep::Row) {
       break;
     }
     std::vector<SqlValue> row;
@@ -125,21 +125,21 @@ void Exec(WriteSession& session, std::string_view sql) {
 
 [[nodiscard]] std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return "I:" + std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       std::array<char, 64> buf{};
       static_cast<void>(
           std::snprintf(buf.data(), buf.size(), "R:%.6g", value.real_value().value_or(0.0)));
       return std::string{buf.data()};
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const auto text = value.text_value();
       return "T:" + std::string{text.has_value() ? text->bytes() : std::string_view{}};
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const auto blob = value.blob_value();
       return "B:" + std::to_string(blob.has_value() ? blob->size_bytes() : std::size_t{0});
     }
@@ -353,7 +353,7 @@ TEST(WindowFunctionTest, RangeWithDescNullsOrderingMixedTypesAndParameters) {
   ASSERT_TRUE(prepared.statement->Bind(1U, SqlValue::Integer(1)).has_value());
   ASSERT_TRUE(prepared.statement->Bind(2U, SqlValue::Integer(0)).has_value());
   std::vector<std::vector<SqlValue>> param_rows;
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
     std::vector<SqlValue> row;
     for (const SqlValue& c : prepared.statement->row()) {
       row.push_back(c.Clone());
@@ -576,8 +576,8 @@ TEST(WindowFunctionTest, BytecodeVerifierRejectsInvalidWindowDescriptorAndInstru
   const auto make_input = [](bool sealed) {
     ProgramInput input;
     input.schema_version = SchemaVersionRequirement{.schema_cookie = 1, .generation = 1};
-    input.statement_kind = ProgramStatementKind::kSelect;
-    input.transaction_access = ProgramTransactionAccess::kRead;
+    input.statement_kind = ProgramStatementKind::Select;
+    input.transaction_access = ProgramTransactionAccess::Read;
     input.register_count = 1;
     input.symbols = {"BINARY"};
     input.relations = {
@@ -585,13 +585,13 @@ TEST(WindowFunctionTest, BytecodeVerifierRejectsInvalidWindowDescriptorAndInstru
             .field_count = 1,
             .key_field_count = 1,
             .key_columns = {OrderingColumnMetadata{.collation = SymbolId{0}}},
-            .relation_purpose = RelationPurpose::kMaterialized,
+            .relation_purpose = RelationPurpose::Materialized,
         },
         OrderingRecordDescriptor{
             .field_count = 1,
             .key_field_count = 1,
             .key_columns = {OrderingColumnMetadata{.collation = SymbolId{0}}},
-            .relation_purpose = RelationPurpose::kMaterialized,
+            .relation_purpose = RelationPurpose::Materialized,
         },
     };
     input.windows = {
@@ -602,7 +602,7 @@ TEST(WindowFunctionTest, BytecodeVerifierRejectsInvalidWindowDescriptorAndInstru
             .invocations =
                 {
                     WindowInvocationDescriptor{
-                        .kind = BytecodeWindowFunctionKind::kRowNumber,
+                        .kind = BytecodeWindowFunctionKind::RowNumber,
                         .aggregate_collation = SymbolId{0},
                     },
                 },
@@ -635,25 +635,25 @@ TEST(WindowFunctionTest, BytecodeVerifierRejectsInvalidWindowDescriptorAndInstru
   // and non-aggregate invocations with aggregate_function/filter_field.
   {
     ProgramInput bad_arity = make_input(true);
-    bad_arity.windows[0].invocations[0].kind = BytecodeWindowFunctionKind::kNthValue;
+    bad_arity.windows[0].invocations[0].kind = BytecodeWindowFunctionKind::NthValue;
     bad_arity.windows[0].invocations[0].argument_fields = {};
     EXPECT_FALSE(VerifyProgram(bad_arity).has_value());
   }
   {
     ProgramInput bad_slot = make_input(true);
-    bad_slot.windows[0].invocations[0].kind = BytecodeWindowFunctionKind::kFirstValue;
+    bad_slot.windows[0].invocations[0].kind = BytecodeWindowFunctionKind::FirstValue;
     bad_slot.windows[0].invocations[0].argument_fields = {0};
-    bad_slot.windows[0].invocations[0].start_kind = BytecodeWindowFrameBoundKind::kPreceding;
+    bad_slot.windows[0].invocations[0].start_kind = BytecodeWindowFrameBoundKind::Preceding;
     bad_slot.windows[0].invocations[0].start_bound_slot = std::nullopt;
     EXPECT_FALSE(VerifyProgram(bad_slot).has_value());
   }
   {
     ProgramInput bad_range = make_input(true);
     bad_range.windows[0].bound_count = 1;
-    bad_range.windows[0].invocations[0].kind = BytecodeWindowFunctionKind::kFirstValue;
+    bad_range.windows[0].invocations[0].kind = BytecodeWindowFunctionKind::FirstValue;
     bad_range.windows[0].invocations[0].argument_fields = {0};
-    bad_range.windows[0].invocations[0].frame_units = BytecodeWindowFrameUnits::kRange;
-    bad_range.windows[0].invocations[0].start_kind = BytecodeWindowFrameBoundKind::kPreceding;
+    bad_range.windows[0].invocations[0].frame_units = BytecodeWindowFrameUnits::Range;
+    bad_range.windows[0].invocations[0].start_kind = BytecodeWindowFrameBoundKind::Preceding;
     bad_range.windows[0].invocations[0].start_bound_slot = 0;
     bad_range.windows[0].invocations[0].order_by = {};
     EXPECT_FALSE(VerifyProgram(bad_range).has_value());
@@ -721,7 +721,7 @@ TEST(WindowFunctionTest, ReadSessionResetRebindNestedWindowsJoinsAndDmlSubquerie
       EXPECT_TRUE(stmt.statement->Bind(1U, SqlValue::Integer(lo)).has_value());
       EXPECT_TRUE(stmt.statement->Bind(2U, SqlValue::Integer(hi)).has_value());
       std::vector<std::vector<SqlValue>> out;
-      while (Must(stmt.statement->Step()) == WriteStep::kRow) {
+      while (Must(stmt.statement->Step()) == WriteStep::Row) {
         std::vector<SqlValue> row;
         for (const SqlValue& c : stmt.statement->row()) {
           row.push_back(c.Clone());
@@ -752,7 +752,7 @@ TEST(WindowFunctionTest, ReadSessionResetRebindNestedWindowsJoinsAndDmlSubquerie
       Must(reader.Prepare(Utf8View{"SELECT id, SUM(v) OVER (ORDER BY id) FROM a ORDER BY id"}));
   ASSERT_TRUE(prepared.statement.has_value());
   std::vector<std::vector<SqlValue>> read_rows;
-  while (Must(prepared.statement->Step()) == ReadStep::kRow) {
+  while (Must(prepared.statement->Step()) == ReadStep::Row) {
     std::vector<SqlValue> row;
     for (const SqlValue& c : prepared.statement->row()) {
       row.push_back(c.Clone());

@@ -106,40 +106,40 @@ static_assert(!std::is_convertible_v<BoundExpressionId, LogicalNodeId>);
 }
 
 TEST(LogicalPlanApi, ExposesStableKindsErrorsAndOwnership) {
-  EXPECT_EQ("single_row", LogicalNodeKindName(LogicalNodeKind::kSingleRow));
-  EXPECT_EQ("scan", LogicalNodeKindName(LogicalNodeKind::kScan));
-  EXPECT_EQ("filter", LogicalNodeKindName(LogicalNodeKind::kFilter));
-  EXPECT_EQ("limit", LogicalNodeKindName(LogicalNodeKind::kLimit));
-  EXPECT_EQ("projection", LogicalNodeKindName(LogicalNodeKind::kProjection));
-  EXPECT_EQ("order", LogicalNodeKindName(LogicalNodeKind::kOrder));
-  EXPECT_EQ("output", LogicalNodeKindName(LogicalNodeKind::kOutput));
-  EXPECT_EQ("values", LogicalNodeKindName(LogicalNodeKind::kValues));
-  EXPECT_EQ("distinct", LogicalNodeKindName(LogicalNodeKind::kDistinct));
-  EXPECT_EQ("compound", LogicalNodeKindName(LogicalNodeKind::kCompound));
-  EXPECT_EQ("advanced_order", LogicalNodeKindName(LogicalNodeKind::kAdvancedOrder));
-  EXPECT_EQ("aggregate", LogicalNodeKindName(LogicalNodeKind::kAggregate));
-  EXPECT_EQ("having", LogicalNodeKindName(LogicalNodeKind::kHaving));
+  EXPECT_EQ("single_row", LogicalNodeKindName(LogicalNodeKind::SingleRow));
+  EXPECT_EQ("scan", LogicalNodeKindName(LogicalNodeKind::Scan));
+  EXPECT_EQ("filter", LogicalNodeKindName(LogicalNodeKind::Filter));
+  EXPECT_EQ("limit", LogicalNodeKindName(LogicalNodeKind::Limit));
+  EXPECT_EQ("projection", LogicalNodeKindName(LogicalNodeKind::Projection));
+  EXPECT_EQ("order", LogicalNodeKindName(LogicalNodeKind::Order));
+  EXPECT_EQ("output", LogicalNodeKindName(LogicalNodeKind::Output));
+  EXPECT_EQ("values", LogicalNodeKindName(LogicalNodeKind::Values));
+  EXPECT_EQ("distinct", LogicalNodeKindName(LogicalNodeKind::Distinct));
+  EXPECT_EQ("compound", LogicalNodeKindName(LogicalNodeKind::Compound));
+  EXPECT_EQ("advanced_order", LogicalNodeKindName(LogicalNodeKind::AdvancedOrder));
+  EXPECT_EQ("aggregate", LogicalNodeKindName(LogicalNodeKind::Aggregate));
+  EXPECT_EQ("having", LogicalNodeKindName(LogicalNodeKind::Having));
   EXPECT_EQ("unknown",
             LogicalNodeKindName(static_cast<LogicalNodeKind>(255)));  // NOLINT
-  EXPECT_EQ("insert", LogicalMutationKindName(LogicalMutationKind::kInsert));
-  EXPECT_EQ("create_table", LogicalMutationKindName(LogicalMutationKind::kCreateTable));
-  EXPECT_EQ("create_index", LogicalMutationKindName(LogicalMutationKind::kCreateIndex));
-  EXPECT_EQ("analyze", LogicalMutationKindName(LogicalMutationKind::kAnalyze));
+  EXPECT_EQ("insert", LogicalMutationKindName(LogicalMutationKind::Insert));
+  EXPECT_EQ("create_table", LogicalMutationKindName(LogicalMutationKind::CreateTable));
+  EXPECT_EQ("create_index", LogicalMutationKindName(LogicalMutationKind::CreateIndex));
+  EXPECT_EQ("analyze", LogicalMutationKindName(LogicalMutationKind::Analyze));
   EXPECT_EQ("unknown",
             LogicalMutationKindName(static_cast<LogicalMutationKind>(255)));  // NOLINT
 
-  EXPECT_EQ("invalid_input", LogicalPlanErrorCodeName(LogicalPlanErrorCode::kInvalidInput));
+  EXPECT_EQ("invalid_input", LogicalPlanErrorCodeName(LogicalPlanErrorCode::InvalidInput));
   EXPECT_EQ("unsupported_feature",
-            LogicalPlanErrorCodeName(LogicalPlanErrorCode::kUnsupportedFeature));
+            LogicalPlanErrorCodeName(LogicalPlanErrorCode::UnsupportedFeature));
   EXPECT_EQ("internal_invariant",
-            LogicalPlanErrorCodeName(LogicalPlanErrorCode::kInternalInvariant));
+            LogicalPlanErrorCodeName(LogicalPlanErrorCode::InternalInvariant));
   EXPECT_EQ("unknown",
             LogicalPlanErrorCodeName(static_cast<LogicalPlanErrorCode>(255)));  // NOLINT
 
-  EXPECT_EQ(ErrorCode::kMisuse,
-            LogicalPlanError{.code = LogicalPlanErrorCode::kInvalidInput}.base_error_code());
-  EXPECT_EQ(ErrorCode::kInternal,
-            LogicalPlanError{.code = LogicalPlanErrorCode::kInternalInvariant}.base_error_code());
+  EXPECT_EQ(ErrorCode::Misuse,
+            LogicalPlanError{.code = LogicalPlanErrorCode::InvalidInput}.base_error_code());
+  EXPECT_EQ(ErrorCode::Internal,
+            LogicalPlanError{.code = LogicalPlanErrorCode::InternalInvariant}.base_error_code());
 }
 
 TEST(LogicalPlan, MapsUnsatisfiedKeysAndPrefixPayloadsThroughOneFieldContract) {
@@ -148,17 +148,17 @@ TEST(LogicalPlan, MapsUnsatisfiedKeysAndPrefixPayloadsThroughOneFieldContract) {
   auto fields = planner_detail::BuildSortOutputFields(bound.order_by(), 1U, bound.result_columns());
   ASSERT_TRUE(fields.has_value());
   ASSERT_EQ(2U, fields->size());
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 1}), (*fields)[0]);
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 0}), (*fields)[1]);
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 1}), (*fields)[0]);
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 0}), (*fields)[1]);
   fields = planner_detail::BuildSortOutputFields(bound.order_by(), 2U, bound.result_columns());
   ASSERT_TRUE(fields.has_value());
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 0}), (*fields)[0]);
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kPayload, .field_index = 0}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 0}), (*fields)[0]);
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Payload, .field_index = 0}),
             (*fields)[1]);
   const auto oversized =
       planner_detail::BuildSortOutputFields(bound.order_by(), 4U, bound.result_columns());
   ASSERT_FALSE(oversized.has_value());
-  EXPECT_EQ(LogicalPlanErrorCode::kInternalInvariant, oversized.error().code);
+  EXPECT_EQ(LogicalPlanErrorCode::InternalInvariant, oversized.error().code);
 }
 
 TEST(LogicalPlan, PublishesFlatQueryPlansThroughOneBoundStatementOwner) {
@@ -190,12 +190,12 @@ TEST(LogicalPlan, BuildsAggregateQueries) {
 
   ASSERT_TRUE(plan.has_value()) << plan.error().detail;
   ASSERT_EQ(6U, plan->nodes().size());
-  EXPECT_EQ(LogicalNodeKind::kScan, LogicalNodeKindOf(plan->nodes()[0]));
-  EXPECT_EQ(LogicalNodeKind::kFilter, LogicalNodeKindOf(plan->nodes()[1]));
-  EXPECT_EQ(LogicalNodeKind::kAggregate, LogicalNodeKindOf(plan->nodes()[2]));
-  EXPECT_EQ(LogicalNodeKind::kHaving, LogicalNodeKindOf(plan->nodes()[3]));
-  EXPECT_EQ(LogicalNodeKind::kLimit, LogicalNodeKindOf(plan->nodes()[4]));
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(plan->nodes()[5]));
+  EXPECT_EQ(LogicalNodeKind::Scan, LogicalNodeKindOf(plan->nodes()[0]));
+  EXPECT_EQ(LogicalNodeKind::Filter, LogicalNodeKindOf(plan->nodes()[1]));
+  EXPECT_EQ(LogicalNodeKind::Aggregate, LogicalNodeKindOf(plan->nodes()[2]));
+  EXPECT_EQ(LogicalNodeKind::Having, LogicalNodeKindOf(plan->nodes()[3]));
+  EXPECT_EQ(LogicalNodeKind::Limit, LogicalNodeKindOf(plan->nodes()[4]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(plan->nodes()[5]));
   const auto& aggregate = std::get<LogicalAggregateNode>(plan->nodes()[2].payload);
   EXPECT_EQ(LogicalNodeId{1}, aggregate.input);
   EXPECT_EQ(0U, aggregate.core_index);
@@ -210,34 +210,34 @@ TEST(LogicalPlan, BuildsAggregateQueries) {
   const LogicalPlan ordered =
       PlanOrThrow("SELECT count() FROM Items ORDER BY abs(?) NULLS LAST LIMIT 0", catalog);
   ASSERT_EQ(5U, ordered.nodes().size());
-  EXPECT_EQ(LogicalNodeKind::kScan, LogicalNodeKindOf(ordered.nodes()[0]));
-  EXPECT_EQ(LogicalNodeKind::kAggregate, LogicalNodeKindOf(ordered.nodes()[1]));
-  EXPECT_EQ(LogicalNodeKind::kOrder, LogicalNodeKindOf(ordered.nodes()[2]));
-  EXPECT_EQ(LogicalNodeKind::kLimit, LogicalNodeKindOf(ordered.nodes()[3]));
-  EXPECT_EQ(LogicalNodeKind::kOutput, LogicalNodeKindOf(ordered.nodes()[4]));
+  EXPECT_EQ(LogicalNodeKind::Scan, LogicalNodeKindOf(ordered.nodes()[0]));
+  EXPECT_EQ(LogicalNodeKind::Aggregate, LogicalNodeKindOf(ordered.nodes()[1]));
+  EXPECT_EQ(LogicalNodeKind::Order, LogicalNodeKindOf(ordered.nodes()[2]));
+  EXPECT_EQ(LogicalNodeKind::Limit, LogicalNodeKindOf(ordered.nodes()[3]));
+  EXPECT_EQ(LogicalNodeKind::Output, LogicalNodeKindOf(ordered.nodes()[4]));
 }
 
 TEST(LogicalPlan, BuildsAggregateDistinctAndCompoundCorePhases) {
   const CatalogSnapshotPtr catalog = TestCatalog();
   const LogicalPlan distinct = PlanOrThrow("SELECT DISTINCT count() FROM Items", catalog);
   ASSERT_EQ(4U, distinct.nodes().size());
-  EXPECT_EQ(LogicalNodeKind::kScan, LogicalNodeKindOf(distinct.nodes()[0]));
-  EXPECT_EQ(LogicalNodeKind::kAggregate, LogicalNodeKindOf(distinct.nodes()[1]));
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(distinct.nodes()[2]));
-  EXPECT_EQ(LogicalNodeKind::kDistinct, LogicalNodeKindOf(distinct.nodes()[3]));
+  EXPECT_EQ(LogicalNodeKind::Scan, LogicalNodeKindOf(distinct.nodes()[0]));
+  EXPECT_EQ(LogicalNodeKind::Aggregate, LogicalNodeKindOf(distinct.nodes()[1]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(distinct.nodes()[2]));
+  EXPECT_EQ(LogicalNodeKind::Distinct, LogicalNodeKindOf(distinct.nodes()[3]));
 
   const LogicalPlan compound = PlanOrThrow(
       "SELECT count() FROM Items "
       "UNION ALL SELECT count() FROM Items GROUP BY Name ORDER BY 1",
       catalog);
   ASSERT_EQ(9U, compound.nodes().size());
-  EXPECT_EQ(LogicalNodeKind::kAggregate, LogicalNodeKindOf(compound.nodes()[1]));
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(compound.nodes()[2]));
-  EXPECT_EQ(LogicalNodeKind::kAggregate, LogicalNodeKindOf(compound.nodes()[4]));
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(compound.nodes()[5]));
-  EXPECT_EQ(LogicalNodeKind::kCompound, LogicalNodeKindOf(compound.nodes()[6]));
-  EXPECT_EQ(LogicalNodeKind::kAdvancedOrder, LogicalNodeKindOf(compound.nodes()[7]));
-  EXPECT_EQ(LogicalNodeKind::kOutput, LogicalNodeKindOf(compound.nodes()[8]));
+  EXPECT_EQ(LogicalNodeKind::Aggregate, LogicalNodeKindOf(compound.nodes()[1]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(compound.nodes()[2]));
+  EXPECT_EQ(LogicalNodeKind::Aggregate, LogicalNodeKindOf(compound.nodes()[4]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(compound.nodes()[5]));
+  EXPECT_EQ(LogicalNodeKind::Compound, LogicalNodeKindOf(compound.nodes()[6]));
+  EXPECT_EQ(LogicalNodeKind::AdvancedOrder, LogicalNodeKindOf(compound.nodes()[7]));
+  EXPECT_EQ(LogicalNodeKind::Output, LogicalNodeKindOf(compound.nodes()[8]));
 }
 
 TEST(LogicalStatementPlan, BuildsTypedMutationAndTransactionPayloads) {
@@ -246,7 +246,7 @@ TEST(LogicalStatementPlan, BuildsTypedMutationAndTransactionPayloads) {
   LogicalStatementPlan insert_statement =
       StatementPlanOrThrow("INSERT INTO Items(Name,id) VALUES(?1,?2)", catalog);
   const auto& insert_plan = std::get<LogicalMutationPlan>(insert_statement);
-  EXPECT_EQ(LogicalMutationKind::kInsert, LogicalMutationKindOf(insert_plan.payload()));
+  EXPECT_EQ(LogicalMutationKind::Insert, LogicalMutationKindOf(insert_plan.payload()));
   EXPECT_TRUE(std::holds_alternative<LogicalInsertMutation>(insert_plan.payload()));
   EXPECT_TRUE(std::holds_alternative<BoundInsert>(insert_plan.bound_statement()));
 
@@ -302,7 +302,7 @@ TEST(LogicalStatementPlan, BorrowsMutationChildPlansFromTheCanonicalQueryOwner) 
   EXPECT_EQ(BoundQueryId{1}, child.bound_select().query().id);
   EXPECT_FALSE(child.nodes().empty());
   const LogicalQueryView existence{*owner, plan.query_plan(BoundQueryId{2})};
-  EXPECT_EQ(BoundQueryDestination::kExists, existence.bound_select().query().destination);
+  EXPECT_EQ(BoundQueryDestination::Exists, existence.bound_select().query().destination);
   auto moved = std::move(plan);
   EXPECT_FALSE(plan.valid());
   EXPECT_EQ(nullptr, plan.query_owner());
@@ -356,7 +356,7 @@ TEST(LogicalStatementPlan, RetainsSelectAndRejectsMovedFromMutationInput) {
   BuildLogicalStatementPlanResult rejected = BuildLogicalStatementPlan(std::move(retained));
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(LogicalPlanErrorCode::kInvalidInput, rejected.error().code);
+  EXPECT_EQ(LogicalPlanErrorCode::InvalidInput, rejected.error().code);
 
   const BuildLogicalStatementPlanResult recovered = BuildLogicalStatementPlan(std::move(moved));
   EXPECT_TRUE(recovered.has_value());
@@ -371,10 +371,10 @@ TEST(LogicalPlan, BuildsSingleRowProjectionAndRetainsBoundState) {
   ASSERT_TRUE(plan.valid());
   ASSERT_EQ(2U, plan.nodes().size());
   EXPECT_EQ(LogicalNodeId{1}, plan.root());
-  EXPECT_EQ(LogicalNodeKind::kSingleRow, LogicalNodeKindOf(plan.nodes()[0]));
+  EXPECT_EQ(LogicalNodeKind::SingleRow, LogicalNodeKindOf(plan.nodes()[0]));
   EXPECT_TRUE(std::holds_alternative<LogicalSingleRowNode>(plan.nodes()[0].payload));
 
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(plan.nodes()[1]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(plan.nodes()[1]));
   const auto& projection = std::get<LogicalProjectionNode>(plan.nodes()[1].payload);
   EXPECT_EQ(LogicalNodeId{0}, projection.input);
   ASSERT_EQ(2U, projection.expressions.size());
@@ -416,15 +416,15 @@ TEST(LogicalPlan, BuildsValuesAndDistinctCoreSubgraphs) {
   const LogicalPlan values = PlanOrThrow("VALUES(1),(2)", catalog);
   ASSERT_EQ(1U, values.nodes().size());
   EXPECT_EQ(LogicalNodeId{0}, values.root());
-  EXPECT_EQ(LogicalNodeKind::kValues, LogicalNodeKindOf(values.nodes()[0]));
+  EXPECT_EQ(LogicalNodeKind::Values, LogicalNodeKindOf(values.nodes()[0]));
   EXPECT_EQ(0U, std::get<LogicalValuesNode>(values.nodes()[0].payload).core_index);
 
   const LogicalPlan distinct = PlanOrThrow("SELECT DISTINCT Name FROM Items WHERE id>0", catalog);
   ASSERT_EQ(4U, distinct.nodes().size());
-  EXPECT_EQ(LogicalNodeKind::kScan, LogicalNodeKindOf(distinct.nodes()[0]));
+  EXPECT_EQ(LogicalNodeKind::Scan, LogicalNodeKindOf(distinct.nodes()[0]));
   EXPECT_EQ(0U, std::get<LogicalScanNode>(distinct.nodes()[0].payload).core_index);
-  EXPECT_EQ(LogicalNodeKind::kFilter, LogicalNodeKindOf(distinct.nodes()[1]));
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(distinct.nodes()[2]));
+  EXPECT_EQ(LogicalNodeKind::Filter, LogicalNodeKindOf(distinct.nodes()[1]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(distinct.nodes()[2]));
   const auto& projection = std::get<LogicalProjectionNode>(distinct.nodes()[2].payload);
   EXPECT_EQ(0U, projection.core_index);
   EXPECT_EQ(LogicalNodeId{1}, projection.input);
@@ -444,35 +444,35 @@ TEST(LogicalPlan, PreservesLeftAssociatedCompoundsAndOuterClauses) {
       catalog);
 
   ASSERT_EQ(11U, plan.nodes().size());
-  EXPECT_EQ(LogicalNodeKind::kValues, LogicalNodeKindOf(plan.nodes()[0]));
-  EXPECT_EQ(LogicalNodeKind::kScan, LogicalNodeKindOf(plan.nodes()[1]));
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(plan.nodes()[2]));
-  EXPECT_EQ(LogicalNodeKind::kDistinct, LogicalNodeKindOf(plan.nodes()[3]));
-  EXPECT_EQ(LogicalNodeKind::kSingleRow, LogicalNodeKindOf(plan.nodes()[4]));
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(plan.nodes()[5]));
+  EXPECT_EQ(LogicalNodeKind::Values, LogicalNodeKindOf(plan.nodes()[0]));
+  EXPECT_EQ(LogicalNodeKind::Scan, LogicalNodeKindOf(plan.nodes()[1]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(plan.nodes()[2]));
+  EXPECT_EQ(LogicalNodeKind::Distinct, LogicalNodeKindOf(plan.nodes()[3]));
+  EXPECT_EQ(LogicalNodeKind::SingleRow, LogicalNodeKindOf(plan.nodes()[4]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(plan.nodes()[5]));
 
   const auto& union_all = std::get<LogicalCompoundNode>(plan.nodes()[6].payload);
   EXPECT_EQ(LogicalNodeId{0}, union_all.left);
   EXPECT_EQ(LogicalNodeId{3}, union_all.right);
-  EXPECT_EQ(CompoundOperator::kUnionAll, union_all.operation);
+  EXPECT_EQ(CompoundOperator::UnionAll, union_all.operation);
 
   const auto& except = std::get<LogicalCompoundNode>(plan.nodes()[7].payload);
   EXPECT_EQ(LogicalNodeId{6}, except.left);
   EXPECT_EQ(LogicalNodeId{5}, except.right);
-  EXPECT_EQ(CompoundOperator::kExcept, except.operation);
+  EXPECT_EQ(CompoundOperator::Except, except.operation);
   ASSERT_EQ(1U, except.collations.size());
 
   const auto& order = std::get<LogicalAdvancedOrderNode>(plan.nodes()[8].payload);
   EXPECT_EQ(LogicalNodeId{7}, order.input);
   ASSERT_EQ(3U, order.core_layouts.size());
   for (const LogicalCoreOrderLayout& layout : order.core_layouts) {
-    EXPECT_EQ(OrderEvaluationSchedule::kPayloadThenKeys, layout.schedule);
+    EXPECT_EQ(OrderEvaluationSchedule::PayloadThenKeys, layout.schedule);
     ASSERT_EQ(1U, layout.key_values.size());
-    EXPECT_EQ(LogicalOrderValueKind::kInputField, layout.key_values[0].kind);
+    EXPECT_EQ(LogicalOrderValueKind::InputField, layout.key_values[0].kind);
   }
   EXPECT_FALSE(order.set_then_order);
-  EXPECT_EQ(LogicalNodeKind::kLimit, LogicalNodeKindOf(plan.nodes()[9]));
-  EXPECT_EQ(LogicalNodeKind::kOutput, LogicalNodeKindOf(plan.nodes()[10]));
+  EXPECT_EQ(LogicalNodeKind::Limit, LogicalNodeKindOf(plan.nodes()[9]));
+  EXPECT_EQ(LogicalNodeKind::Output, LogicalNodeKindOf(plan.nodes()[10]));
   EXPECT_EQ(LogicalNodeId{10}, plan.root());
 }
 
@@ -487,8 +487,8 @@ TEST(LogicalPlan, UsesKeyFirstOrderOnlyForPureUnionAll) {
   const auto& union_order = std::get<LogicalAdvancedOrderNode>(order_iterator->payload);
   ASSERT_EQ(2U, union_order.core_layouts.size());
   for (const LogicalCoreOrderLayout& layout : union_order.core_layouts) {
-    EXPECT_EQ(OrderEvaluationSchedule::kKeysThenAdmissionThenPayload, layout.schedule);
-    EXPECT_EQ(LogicalOrderValueKind::kExpression, layout.key_values[0].kind);
+    EXPECT_EQ(OrderEvaluationSchedule::KeysThenAdmissionThenPayload, layout.schedule);
+    EXPECT_EQ(LogicalOrderValueKind::Expression, layout.key_values[0].kind);
   }
 
   const LogicalPlan distinct =
@@ -499,8 +499,8 @@ TEST(LogicalPlan, UsesKeyFirstOrderOnlyForPureUnionAll) {
   ASSERT_NE(distinct.nodes().end(), distinct_order);
   const auto& distinct_layout =
       std::get<LogicalAdvancedOrderNode>(distinct_order->payload).core_layouts[0];
-  EXPECT_EQ(OrderEvaluationSchedule::kPayloadThenKeys, distinct_layout.schedule);
-  EXPECT_EQ(LogicalOrderValueKind::kInputField, distinct_layout.key_values[0].kind);
+  EXPECT_EQ(OrderEvaluationSchedule::PayloadThenKeys, distinct_layout.schedule);
+  EXPECT_EQ(LogicalOrderValueKind::InputField, distinct_layout.key_values[0].kind);
 
   const LogicalPlan hidden =
       PlanOrThrow("SELECT DISTINCT Name FROM Items ORDER BY id LIMIT 1", catalog);
@@ -510,8 +510,8 @@ TEST(LogicalPlan, UsesKeyFirstOrderOnlyForPureUnionAll) {
   ASSERT_NE(hidden.nodes().end(), hidden_order);
   const auto& hidden_layout =
       std::get<LogicalAdvancedOrderNode>(hidden_order->payload).core_layouts[0];
-  EXPECT_EQ(LogicalOrderValueKind::kExpression, hidden_layout.key_values[0].kind);
-  EXPECT_EQ(LogicalOrderValueKind::kInputField, hidden_layout.payload_values[0].kind);
+  EXPECT_EQ(LogicalOrderValueKind::Expression, hidden_layout.key_values[0].kind);
+  EXPECT_EQ(LogicalOrderValueKind::InputField, hidden_layout.payload_values[0].kind);
 }
 
 TEST(LogicalPlan, PublishesArmLocalOrderSchedulesAndSetThenOrder) {
@@ -526,12 +526,12 @@ TEST(LogicalPlan, PublishesArmLocalOrderSchedulesAndSetThenOrder) {
   ASSERT_NE(mixed.nodes().end(), mixed_order);
   const auto& layouts = std::get<LogicalAdvancedOrderNode>(mixed_order->payload).core_layouts;
   ASSERT_EQ(2U, layouts.size());
-  EXPECT_EQ(OrderEvaluationSchedule::kPayloadThenKeys, layouts[0].schedule);
-  EXPECT_EQ(LogicalOrderValueKind::kInputField, layouts[0].key_values[0].kind);
-  EXPECT_EQ(LogicalOrderValueKind::kInputField, layouts[0].payload_values[0].kind);
-  EXPECT_EQ(OrderEvaluationSchedule::kKeysThenAdmissionThenPayload, layouts[1].schedule);
-  EXPECT_EQ(LogicalOrderValueKind::kExpression, layouts[1].key_values[0].kind);
-  EXPECT_EQ(LogicalOrderValueKind::kExpression, layouts[1].payload_values[0].kind);
+  EXPECT_EQ(OrderEvaluationSchedule::PayloadThenKeys, layouts[0].schedule);
+  EXPECT_EQ(LogicalOrderValueKind::InputField, layouts[0].key_values[0].kind);
+  EXPECT_EQ(LogicalOrderValueKind::InputField, layouts[0].payload_values[0].kind);
+  EXPECT_EQ(OrderEvaluationSchedule::KeysThenAdmissionThenPayload, layouts[1].schedule);
+  EXPECT_EQ(LogicalOrderValueKind::Expression, layouts[1].key_values[0].kind);
+  EXPECT_EQ(LogicalOrderValueKind::Expression, layouts[1].payload_values[0].kind);
 
   const LogicalPlan collated = PlanOrThrow(
       "SELECT Name FROM Items UNION SELECT Name FROM Items "
@@ -545,8 +545,8 @@ TEST(LogicalPlan, PublishesArmLocalOrderSchedulesAndSetThenOrder) {
   EXPECT_TRUE(order.set_then_order);
   EXPECT_TRUE(order.terms[0].explicit_collation);
   for (const LogicalCoreOrderLayout& layout : order.core_layouts) {
-    EXPECT_EQ(OrderEvaluationSchedule::kPayloadThenKeys, layout.schedule);
-    EXPECT_EQ(LogicalOrderValueKind::kInputField, layout.key_values[0].kind);
+    EXPECT_EQ(OrderEvaluationSchedule::PayloadThenKeys, layout.schedule);
+    EXPECT_EQ(LogicalOrderValueKind::InputField, layout.key_values[0].kind);
   }
 }
 
@@ -558,9 +558,9 @@ TEST(LogicalPlan, BuildsExactScanFilterLimitProjectionChain) {
   ASSERT_EQ(4U, plan.nodes().size());
   EXPECT_EQ(LogicalNodeId{3}, plan.root());
 
-  EXPECT_EQ(LogicalNodeKind::kScan, LogicalNodeKindOf(plan.nodes()[0]));
+  EXPECT_EQ(LogicalNodeKind::Scan, LogicalNodeKindOf(plan.nodes()[0]));
   const auto& scan = std::get<LogicalScanNode>(plan.nodes()[0].payload);
-  EXPECT_EQ(BoundSourceKind::kCatalogTable, scan.source_kind);
+  EXPECT_EQ(BoundSourceKind::CatalogTable, scan.source_kind);
   EXPECT_EQ(TableId{0}, scan.table);
 
   const BoundSelect& bound = plan.bound_select();
@@ -568,20 +568,20 @@ TEST(LogicalPlan, BuildsExactScanFilterLimitProjectionChain) {
   EXPECT_EQ(bound.table_sources().front().kind, scan.source_kind);
   EXPECT_EQ(bound.table_sources().front().table, scan.table);
 
-  EXPECT_EQ(LogicalNodeKind::kFilter, LogicalNodeKindOf(plan.nodes()[1]));
+  EXPECT_EQ(LogicalNodeKind::Filter, LogicalNodeKindOf(plan.nodes()[1]));
   const auto& filter = std::get<LogicalFilterNode>(plan.nodes()[1].payload);
   EXPECT_EQ(LogicalNodeId{0}, filter.input);
   ASSERT_TRUE(bound.where_expression().has_value());
   EXPECT_EQ(*bound.where_expression(), filter.predicate);
 
-  EXPECT_EQ(LogicalNodeKind::kLimit, LogicalNodeKindOf(plan.nodes()[2]));
+  EXPECT_EQ(LogicalNodeKind::Limit, LogicalNodeKindOf(plan.nodes()[2]));
   const auto& limit = std::get<LogicalLimitNode>(plan.nodes()[2].payload);
   EXPECT_EQ(LogicalNodeId{1}, limit.input);
   ASSERT_NE(nullptr, bound.limit());
   EXPECT_EQ(bound.limit()->limit, limit.limit);
   EXPECT_EQ(bound.limit()->offset, limit.offset);
 
-  EXPECT_EQ(LogicalNodeKind::kProjection, LogicalNodeKindOf(plan.nodes()[3]));
+  EXPECT_EQ(LogicalNodeKind::Projection, LogicalNodeKindOf(plan.nodes()[3]));
   const auto& projection = std::get<LogicalProjectionNode>(plan.nodes()[3].payload);
   EXPECT_EQ(LogicalNodeId{2}, projection.input);
   ASSERT_EQ(bound.result_columns().size(), projection.expressions.size());
@@ -601,7 +601,7 @@ TEST(LogicalPlan, PreservesSchemaSourceAndOptionalOperators) {
 
   ASSERT_EQ(3U, schema.nodes().size());
   const auto& schema_scan = std::get<LogicalScanNode>(schema.nodes()[0].payload);
-  EXPECT_EQ(BoundSourceKind::kSchemaTable, schema_scan.source_kind);
+  EXPECT_EQ(BoundSourceKind::SchemaTable, schema_scan.source_kind);
   EXPECT_FALSE(schema_scan.table.has_value());
   EXPECT_TRUE(std::holds_alternative<LogicalFilterNode>(schema.nodes()[1].payload));
   EXPECT_TRUE(std::holds_alternative<LogicalProjectionNode>(schema.nodes()[2].payload));
@@ -643,8 +643,8 @@ TEST(LogicalPlan, PreservesAliasIdentityAndRejectsMovedFromInput) {
   BuildLogicalPlanResult rejected = BuildLogicalPlan(std::move(source));
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(LogicalPlanErrorCode::kInvalidInput, rejected.error().code);
-  EXPECT_EQ(ErrorCode::kMisuse, rejected.error().base_error_code());
+  EXPECT_EQ(LogicalPlanErrorCode::InvalidInput, rejected.error().code);
+  EXPECT_EQ(ErrorCode::Misuse, rejected.error().base_error_code());
   EXPECT_EQ("bound select is invalid", rejected.error().detail);
 
   const BuildLogicalPlanResult recovered = BuildLogicalPlan(std::move(retained));
@@ -664,7 +664,7 @@ TEST(LogicalPlan, BuildsOrderedOutputMappingsAndPayloadFirstSchedule) {
 
   const auto& order = std::get<LogicalOrderNode>(plan.nodes()[2].payload);
   EXPECT_EQ(LogicalNodeId{1}, order.input);
-  EXPECT_EQ(OrderEvaluationSchedule::kPayloadThenKeys, order.schedule);
+  EXPECT_EQ(OrderEvaluationSchedule::PayloadThenKeys, order.schedule);
   ASSERT_EQ(3U, order.terms.size());
   ASSERT_EQ(1U, order.payload_expressions.size());
   ASSERT_EQ(3U, order.output_fields.size());
@@ -678,11 +678,11 @@ TEST(LogicalPlan, BuildsOrderedOutputMappingsAndPayloadFirstSchedule) {
   EXPECT_EQ(1U, order.terms[1].result_column);
   EXPECT_EQ(0U, order.terms[2].result_column);
   EXPECT_EQ(bound.result_columns()[2].expression, order.payload_expressions[0]);
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 2}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 2}),
             order.output_fields[0]);
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 1}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 1}),
             order.output_fields[1]);
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kPayload, .field_index = 0}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Payload, .field_index = 0}),
             order.output_fields[2]);
 
   const auto& output = std::get<LogicalOutputNode>(plan.nodes()[3].payload);
@@ -700,13 +700,13 @@ TEST(LogicalPlan, PlacesOrderedLimitAfterOrderAndUsesKeyFirstSchedule) {
   ASSERT_EQ(5U, plan.nodes().size());
   const auto& order = std::get<LogicalOrderNode>(plan.nodes()[2].payload);
   EXPECT_EQ(LogicalNodeId{1}, order.input);
-  EXPECT_EQ(OrderEvaluationSchedule::kKeysThenAdmissionThenPayload, order.schedule);
+  EXPECT_EQ(OrderEvaluationSchedule::KeysThenAdmissionThenPayload, order.schedule);
   ASSERT_EQ(1U, order.payload_expressions.size());
   EXPECT_EQ(plan.bound_select().result_columns()[1].expression, order.payload_expressions[0]);
   ASSERT_EQ(2U, order.output_fields.size());
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 0}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 0}),
             order.output_fields[0]);
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kPayload, .field_index = 0}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Payload, .field_index = 0}),
             order.output_fields[1]);
 
   const auto& limit = std::get<LogicalLimitNode>(plan.nodes()[3].payload);
@@ -726,9 +726,9 @@ TEST(LogicalPlan, OrdersSourceFreeQueriesWithoutPayloadDuplication) {
   EXPECT_EQ(LogicalNodeId{0}, order.input);
   EXPECT_TRUE(order.payload_expressions.empty());
   ASSERT_EQ(2U, order.output_fields.size());
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 0}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 0}),
             order.output_fields[0]);
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 1}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 1}),
             order.output_fields[1]);
   EXPECT_TRUE(std::holds_alternative<LogicalLimitNode>(plan.nodes()[2].payload));
   EXPECT_TRUE(std::holds_alternative<LogicalOutputNode>(plan.nodes()[3].payload));

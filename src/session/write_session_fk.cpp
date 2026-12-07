@@ -40,11 +40,11 @@ struct ResolvedForeignKey {
   if (!parent_id.has_value()) {
     if (const auto view_id = catalog.FindView(fk.parent_table); view_id.has_value()) {
       return std::unexpected(TriggerError(
-          ErrorCode::kGeneric, "foreign key mismatch - \"" + child.name + "\" referencing \"" +
-                                   catalog.view(*view_id).name + "\""));
+          ErrorCode::Generic, "foreign key mismatch - \"" + child.name + "\" referencing \"" +
+                                  catalog.view(*view_id).name + "\""));
     }
     return std::unexpected(TriggerError(
-        ErrorCode::kGeneric,
+        ErrorCode::Generic,
         "no such table: " + std::string{catalog.schema_name()} + "." + fk.parent_table));
   }
   const CatalogTable& parent = catalog.table(*parent_id);
@@ -71,7 +71,7 @@ struct ResolvedForeignKey {
       continue;
     }
     if (fk.parent_columns.empty()) {
-      if (idx.origin != IndexOrigin::kPrimaryKey) {
+      if (idx.origin != IndexOrigin::PrimaryKey) {
         continue;
       }
       std::vector<ColumnId> mapped;
@@ -148,14 +148,14 @@ struct ResolvedForeignKey {
   }
 
   return std::unexpected(TriggerError(
-      ErrorCode::kGeneric,
+      ErrorCode::Generic,
       "foreign key mismatch - \"" + child.name + "\" referencing \"" + parent.name + "\""));
 }
 
 [[nodiscard]] bool KeyContainsNull(std::span<const SqlValue> row_vals,
                                    std::span<const ColumnId> key_cols) noexcept {
   for (const ColumnId col : key_cols) {
-    if (col.value >= row_vals.size() || row_vals[col.value].type() == SqlValueType::kNull) {
+    if (col.value >= row_vals.size() || row_vals[col.value].type() == SqlValueType::Null) {
       return true;
     }
   }
@@ -205,7 +205,7 @@ struct ResolvedForeignKey {
   }
   for (const IndexId idx_id : catalog.table_indexes(parent_id)) {
     const CatalogIndex& idx = catalog.index(idx_id);
-    if (idx.origin != IndexOrigin::kPrimaryKey) {
+    if (idx.origin != IndexOrigin::PrimaryKey) {
       continue;
     }
     for (std::size_t i = 0; i < idx.key_term_count; ++i) {
@@ -230,10 +230,10 @@ struct ResolvedForeignKey {
     const ColumnId col = resolved.parent_columns[i];
     const SqlValue& old_v = old_row.values[col.value];
     const SqlValue& new_v = new_row.values[col.value];
-    if (old_v.type() == SqlValueType::kNull && new_v.type() == SqlValueType::kNull) {
+    if (old_v.type() == SqlValueType::Null && new_v.type() == SqlValueType::Null) {
       continue;
     }
-    if (old_v.type() == SqlValueType::kNull || new_v.type() == SqlValueType::kNull) {
+    if (old_v.type() == SqlValueType::Null || new_v.type() == SqlValueType::Null) {
       return false;
     }
     const Collation& coll =
@@ -291,7 +291,7 @@ struct ResolvedForeignKey {
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
-        TriggerError(ErrorCode::kGeneric, "unable to parse foreign_key_check query"));
+        TriggerError(ErrorCode::Generic, "unable to parse foreign_key_check query"));
   }
   auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!bound.has_value()) {
@@ -313,7 +313,7 @@ struct ResolvedForeignKey {
   }
   const auto* read_plan = std::get_if<PhysicalPlan>(&*physical);
   if (read_plan == nullptr) {
-    return std::unexpected(TriggerError(ErrorCode::kInternal, "expected read plan"));
+    return std::unexpected(TriggerError(ErrorCode::Internal, "expected read plan"));
   }
   auto lowered = LowerPlan(*read_plan);
   if (!lowered.has_value()) {
@@ -352,7 +352,7 @@ struct ResolvedForeignKey {
       }
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == VmStep::kDone) {
+    if (*step == VmStep::Done) {
       break;
     }
     out.rows.push_back(CloneValues(vm->row()));
@@ -407,7 +407,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ValidateForeignK
 
   // Child-side FKs (matches compile-time parent resolution even when 0 rows are affected).
   for (const CatalogForeignKey& fk : table.foreign_keys) {
-    if (event == TriggerEvent::kUpdate && !updated_cols.empty() &&
+    if (event == TriggerEvent::Update && !updated_cols.empty() &&
         !ChildColumnsModified(table, fk, updated_cols) &&
         !(CatalogNamesEqual(table.name, fk.parent_table) &&
           ParentColumnsMightBeModified(*ctx_.catalog, table_id, table, fk, updated_cols))) {
@@ -430,12 +430,12 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ValidateForeignK
       if (!CatalogNamesEqual(fk.parent_table, table.name)) {
         continue;
       }
-      if (event == TriggerEvent::kUpdate && !updated_cols.empty() &&
+      if (event == TriggerEvent::Update && !updated_cols.empty() &&
           !ParentColumnsMightBeModified(*ctx_.catalog, table_id, table, fk, updated_cols)) {
         continue;
       }
-      const bool is_deferred = fk.deferrable == ForeignKeyDeferrable::kDeferrableInitiallyDeferred;
-      if (event == TriggerEvent::kInsert && is_single_row_top_level_insert && !is_deferred &&
+      const bool is_deferred = fk.deferrable == ForeignKeyDeferrable::DeferrableInitiallyDeferred;
+      if (event == TriggerEvent::Insert && is_single_row_top_level_insert && !is_deferred &&
           !ctx_.defer_foreign_keys) {
         continue;
       }
@@ -516,7 +516,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
     const TriggerBindContext bind_ctx{
         .old_row = &parent_row,
         .new_row = nullptr,
-        .conflict_override = ConflictAction::kAbort,
+        .conflict_override = ConflictAction::Abort,
     };
     const std::string pred = BuildChildMatchPredicate(parent, child, fk, resolved, "__fk_child");
     if (!exclude_rowid.has_value()) {
@@ -579,7 +579,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
           const CatalogColumn& pcol = parent.columns[resolved.parent_columns[i].value];
           const SqlValue& pv = parent_vals[resolved.parent_columns[i].value];
           const SqlValue& cv = (*row_vals)[fk.child_columns[i].value];
-          if (cv.type() == SqlValueType::kNull) {
+          if (cv.type() == SqlValueType::Null) {
             match = false;
             break;
           }
@@ -613,8 +613,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
     auto resolved = ResolveForeignKeyParent(*ctx_.catalog, table, fk);
     if (!resolved.has_value()) {
       if (ctx_.suppress_top_level_triggers && depth_ == 0U) {
-        const bool is_deferred =
-            fk.deferrable == ForeignKeyDeferrable::kDeferrableInitiallyDeferred;
+        const bool is_deferred = fk.deferrable == ForeignKeyDeferrable::DeferrableInitiallyDeferred;
         if (!ctx_.catalog->FindTable(fk.parent_table).has_value() && old_vals != nullptr &&
             !IsFkCounterZero(is_deferred) && !KeyContainsNull(*old_vals, fk.child_columns)) {
           AdjustFkCounter(is_deferred, -1);
@@ -624,7 +623,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       return std::unexpected(MakeFailure(std::move(resolved.error())));
     }
     const CatalogTable& parent = ctx_.catalog->table(resolved->parent_table_id);
-    const bool is_deferred = fk.deferrable == ForeignKeyDeferrable::kDeferrableInitiallyDeferred;
+    const bool is_deferred = fk.deferrable == ForeignKeyDeferrable::DeferrableInitiallyDeferred;
 
     if (old_vals != nullptr) {
       if (!IsFkCounterZero(is_deferred) && !KeyContainsNull(*old_vals, fk.child_columns)) {
@@ -662,7 +661,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
           !ParentColumnsMightBeModified(*ctx_.catalog, table_id, table, fk, updated_cols)) {
         continue;
       }
-      const bool is_deferred = fk.deferrable == ForeignKeyDeferrable::kDeferrableInitiallyDeferred;
+      const bool is_deferred = fk.deferrable == ForeignKeyDeferrable::DeferrableInitiallyDeferred;
       if (skip_immediate_parent_check && !is_deferred && !ctx_.defer_foreign_keys) {
         continue;
       }
@@ -723,8 +722,8 @@ void TriggerExecutor::PushFkActions(TableId parent_table_id, TriggerEvent event,
       if (!CatalogNamesEqual(fk.parent_table, parent.name)) {
         continue;
       }
-      const ForeignKeyAction act = (event == TriggerEvent::kUpdate) ? fk.on_update : fk.on_delete;
-      if (act != ForeignKeyAction::kNoAction) {
+      const ForeignKeyAction act = (event == TriggerEvent::Update) ? fk.on_update : fk.on_delete;
+      if (act != ForeignKeyAction::NoAction) {
         any_action = true;
         break;
       }
@@ -764,15 +763,14 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     if (!CatalogNamesEqual(fk.parent_table, parent.name)) {
       continue;
     }
-    const ForeignKeyAction action =
-        (f.event == TriggerEvent::kUpdate) ? fk.on_update : fk.on_delete;
-    if (action == ForeignKeyAction::kNoAction) {
+    const ForeignKeyAction action = (f.event == TriggerEvent::Update) ? fk.on_update : fk.on_delete;
+    if (action == ForeignKeyAction::NoAction) {
       continue;
     }
-    if (action == ForeignKeyAction::kRestrict && ctx_.defer_foreign_keys) {
+    if (action == ForeignKeyAction::Restrict && ctx_.defer_foreign_keys) {
       continue;
     }
-    if (f.event == TriggerEvent::kUpdate &&
+    if (f.event == TriggerEvent::Update &&
         !ParentColumnsMightBeModified(*ctx_.catalog, f.parent_table_id, parent, fk,
                                       f.updated_cols)) {
       continue;
@@ -788,7 +786,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     if (!f.old_row.has_value() || KeyContainsNull(f.old_row->values, resolved->parent_columns)) {
       continue;
     }
-    if (f.event == TriggerEvent::kUpdate) {
+    if (f.event == TriggerEvent::Update) {
       if (!f.new_row.has_value() ||
           ParentKeyUnchanged(*resolved, *f.old_row, *f.new_row, ctx_.registrations)) {
         continue;
@@ -800,7 +798,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     const TriggerBindContext check_ctx{
         .old_row = &*f.old_row,
         .new_row = f.new_row.has_value() ? &*f.new_row : nullptr,
-        .conflict_override = ConflictAction::kAbort,
+        .conflict_override = ConflictAction::Abort,
     };
     const std::string check_where =
         BuildChildMatchPredicate(parent, child, fk, *resolved, "__fk_child");
@@ -817,16 +815,16 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     if (!f.depth_entered) {
       if (depth_ >= kMaxTriggerDepth) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::kGeneric, "too many levels of trigger recursion")));
+            MakeFailure(TriggerError(ErrorCode::Generic, "too many levels of trigger recursion")));
       }
       ++depth_;
       f.depth_entered = true;
     }
 
-    if (action == ForeignKeyAction::kRestrict) {
+    if (action == ForeignKeyAction::Restrict) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"),
-                      VmFailureAction::kAbort));
+          MakeFailure(TriggerError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"),
+                      VmFailureAction::Abort));
     }
 
     const bool child_shadows_old_new =
@@ -840,7 +838,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
       const auto child_rowid_ref = RowIdReferenceForTable(child);
       if (!child_rowid_ref.has_value()) {
         return std::unexpected(
-            MakeFailure(TriggerError(ErrorCode::kGeneric,
+            MakeFailure(TriggerError(ErrorCode::Generic,
                                      "FK action on table named OLD/NEW shadowing rowid, _rowid_, "
                                      "and oid is not supported")));
       }
@@ -850,7 +848,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     }
 
     std::string dml_sql;
-    if (f.event == TriggerEvent::kDelete && action == ForeignKeyAction::kCascade) {
+    if (f.event == TriggerEvent::Delete && action == ForeignKeyAction::Cascade) {
       dml_sql = "DELETE FROM " + QuoteIdent(child.name) + " WHERE " + dml_where;
     } else {
       dml_sql = "UPDATE " + QuoteIdent(child.name) + " SET ";
@@ -861,7 +859,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
         const CatalogColumn& ccol = child.columns[fk.child_columns[i].value];
         dml_sql.append(QuoteIdent(ccol.name));
         dml_sql.append(" = ");
-        if (action == ForeignKeyAction::kCascade) {
+        if (action == ForeignKeyAction::Cascade) {
           const ColumnId pcol = resolved->parent_columns[i];
           if (!child_shadows_old_new) {
             dml_sql.append("NEW.");
@@ -872,9 +870,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
           } else {
             dml_sql.append("NULL");
           }
-        } else if (action == ForeignKeyAction::kSetNull) {
+        } else if (action == ForeignKeyAction::SetNull) {
           dml_sql.append("NULL");
-        } else if (action == ForeignKeyAction::kSetDefault) {
+        } else if (action == ForeignKeyAction::SetDefault) {
           if (ccol.missing_record_value != nullptr) {
             bound_params.push_back(ccol.missing_record_value->Clone());
             dml_sql.append("?" + std::to_string(bound_params.size()));
@@ -898,7 +896,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     auto parsed = ParseOne(Utf8View{dml_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
       return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::kInternal, "unable to parse FK action DML")));
+          MakeFailure(TriggerError(ErrorCode::Internal, "unable to parse FK action DML")));
     }
     if (!bound_params.empty()) {
       for (const Expression& expr : parsed->tree->expressions()) {
@@ -953,7 +951,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
       if (catalog->FindView(*target_table).has_value()) {
         return violations;
       }
-      return std::unexpected(TriggerError(ErrorCode::kGeneric, "no such table: " + *target_table));
+      return std::unexpected(TriggerError(ErrorCode::Generic, "no such table: " + *target_table));
     }
     tables_to_check.push_back(*found);
   } else {
@@ -1054,7 +1052,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
           } else if (!col.is_virtual() && col.storage_index.has_value() &&
                      *col.storage_index < decoded->size()) {
             SqlValue val = (*decoded)[*col.storage_index].Clone();
-            if (col.affinity == TypeAffinity::kReal && val.type() == SqlValueType::kInteger) {
+            if (col.affinity == TypeAffinity::Real && val.type() == SqlValueType::Integer) {
               if (const auto iv = val.integer_value(); iv.has_value()) {
                 val = SqlValue::Real(static_cast<double>(*iv));
               }

@@ -23,8 +23,8 @@
 namespace modern_sqlite {
 
 enum class WriteStep : std::uint8_t {
-  kRow,
-  kDone,
+  Row,
+  Done,
 };
 
 class WriteSession;
@@ -92,17 +92,17 @@ struct WriteSessionOptions {
 class WriteSession final {
  public:
   enum class TransactionState : std::uint8_t {
-    kNone = 0,
-    kRead = 1,
-    kWrite = 2,
+    None = 0,
+    Read = 1,
+    Write = 2,
   };
 
   enum class CheckpointMode : std::uint8_t {
-    kPassive = 0,
-    kFull = 1,
-    kRestart = 2,
-    kTruncate = 3,
-    kNoOp = 4,
+    Passive = 0,
+    Full = 1,
+    Restart = 2,
+    Truncate = 3,
+    NoOp = 4,
   };
 
   struct CheckpointResult {
@@ -114,18 +114,18 @@ class WriteSession final {
   };
 
   enum class LimitId : int {
-    kLength = 0,
-    kSqlLength = 1,
-    kColumn = 2,
-    kExprDepth = 3,
-    kCompoundSelect = 4,
-    kVdbeOp = 5,
-    kFunctionArg = 6,
-    kAttached = 7,
-    kLikePatternLength = 8,
-    kVariableNumber = 9,
-    kTriggerDepth = 10,
-    kWorkerThreads = 11,
+    Length = 0,
+    SqlLength = 1,
+    Column = 2,
+    ExprDepth = 3,
+    CompoundSelect = 4,
+    VdbeOp = 5,
+    FunctionArg = 6,
+    Attached = 7,
+    LikePatternLength = 8,
+    VariableNumber = 9,
+    TriggerDepth = 10,
+    WorkerThreads = 11,
   };
 
   using AuthorizerCallback = int (*)(void* user_data, int action_code, const char* arg1,
@@ -197,7 +197,7 @@ class WriteSession final {
   [[nodiscard]] bool wal_mode() const noexcept;
   [[nodiscard]] Result<bool> SetWalMode(bool enabled);
   [[nodiscard]] Result<CheckpointResult> CheckpointWal(
-      CheckpointMode mode = CheckpointMode::kPassive);
+      CheckpointMode mode = CheckpointMode::Passive);
   void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept;
   [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
   void SetRecursiveTriggers(bool enabled) noexcept;

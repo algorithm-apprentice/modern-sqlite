@@ -7,32 +7,32 @@ StatementResult Parser::ParseCreateView(Token create_keyword, bool temporary) {
   if (!if_not_exists.has_value()) {
     return std::unexpected(if_not_exists.error());
   }
-  auto name = ParseQualifiedName(2U, NameClass::kNm);
+  auto name = ParseQualifiedName(2U, NameClass::Nm);
   if (!name.has_value()) {
     return std::unexpected(name.error());
   }
   std::vector<SourceSpan> columns;
-  if (ConsumeIf(TokenKind::kLeftParenthesis)) {
+  if (ConsumeIf(TokenKind::LeftParenthesis)) {
     while (true) {
       if (columns.size() >= options_.maximum_columns) {
         return std::unexpected(ResourceLimit(Peek()));
       }
-      TokenResult column = ParseNameToken(NameClass::kNm);
+      TokenResult column = ParseNameToken(NameClass::Nm);
       if (!column.has_value()) {
         return std::unexpected(column.error());
       }
       columns.push_back(column->span);
-      if (ConsumeIf(TokenKind::kComma)) {
+      if (ConsumeIf(TokenKind::Comma)) {
         continue;
       }
-      TokenResult right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+      TokenResult right = Expect(TokenKind::RightParenthesis, ParseExpectation::RightParenthesis);
       if (!right.has_value()) {
         return std::unexpected(right.error());
       }
       break;
     }
   }
-  TokenResult as_keyword = Expect(TokenKind::kAs, ParseExpectation::kStatement);
+  TokenResult as_keyword = Expect(TokenKind::As, ParseExpectation::SqlStatement);
   if (!as_keyword.has_value()) {
     return std::unexpected(as_keyword.error());
   }
@@ -58,88 +58,88 @@ StatementResult Parser::ParseCreateTrigger(Token create_keyword, bool temporary)
   if (!if_not_exists.has_value()) {
     return std::unexpected(if_not_exists.error());
   }
-  auto name = ParseQualifiedName(2U, NameClass::kNm);
+  auto name = ParseQualifiedName(2U, NameClass::Nm);
   if (!name.has_value()) {
     return std::unexpected(name.error());
   }
-  TriggerTiming timing = TriggerTiming::kBefore;
-  if (ConsumeIf(TokenKind::kBefore)) {
-    timing = TriggerTiming::kBefore;
-  } else if (ConsumeIf(TokenKind::kAfter)) {
-    timing = TriggerTiming::kAfter;
-  } else if (ConsumeIf(TokenKind::kInstead)) {
-    TokenResult of_keyword = Expect(TokenKind::kOf, ParseExpectation::kStatement);
+  TriggerTiming timing = TriggerTiming::Before;
+  if (ConsumeIf(TokenKind::Before)) {
+    timing = TriggerTiming::Before;
+  } else if (ConsumeIf(TokenKind::After)) {
+    timing = TriggerTiming::After;
+  } else if (ConsumeIf(TokenKind::Instead)) {
+    TokenResult of_keyword = Expect(TokenKind::Of, ParseExpectation::SqlStatement);
     if (!of_keyword.has_value()) {
       return std::unexpected(of_keyword.error());
     }
-    timing = TriggerTiming::kInsteadOf;
+    timing = TriggerTiming::InsteadOf;
   }
-  TriggerEvent event = TriggerEvent::kInsert;
+  TriggerEvent event = TriggerEvent::Insert;
   std::vector<SourceSpan> update_columns;
-  if (ConsumeIf(TokenKind::kInsert)) {
-    event = TriggerEvent::kInsert;
-  } else if (ConsumeIf(TokenKind::kDelete)) {
-    event = TriggerEvent::kDelete;
-  } else if (ConsumeIf(TokenKind::kUpdate)) {
-    event = TriggerEvent::kUpdate;
-    if (ConsumeIf(TokenKind::kOf)) {
+  if (ConsumeIf(TokenKind::Insert)) {
+    event = TriggerEvent::Insert;
+  } else if (ConsumeIf(TokenKind::Delete)) {
+    event = TriggerEvent::Delete;
+  } else if (ConsumeIf(TokenKind::Update)) {
+    event = TriggerEvent::Update;
+    if (ConsumeIf(TokenKind::Of)) {
       while (true) {
         if (update_columns.size() >= options_.maximum_columns) {
           return std::unexpected(ResourceLimit(Peek()));
         }
-        TokenResult column = ParseNameToken(NameClass::kNm);
+        TokenResult column = ParseNameToken(NameClass::Nm);
         if (!column.has_value()) {
           return std::unexpected(column.error());
         }
         update_columns.push_back(column->span);
-        if (!ConsumeIf(TokenKind::kComma)) {
+        if (!ConsumeIf(TokenKind::Comma)) {
           break;
         }
       }
     }
   } else {
-    return std::unexpected(Unexpected(Peek(), ParseExpectation::kStatement));
+    return std::unexpected(Unexpected(Peek(), ParseExpectation::SqlStatement));
   }
-  TokenResult on_keyword = Expect(TokenKind::kOn, ParseExpectation::kStatement);
+  TokenResult on_keyword = Expect(TokenKind::On, ParseExpectation::SqlStatement);
   if (!on_keyword.has_value()) {
     return std::unexpected(on_keyword.error());
   }
-  auto target = ParseQualifiedName(2U, NameClass::kNm);
+  auto target = ParseQualifiedName(2U, NameClass::Nm);
   if (!target.has_value()) {
     return std::unexpected(target.error());
   }
   bool for_each_row = false;
-  if (ConsumeIf(TokenKind::kFor)) {
-    TokenResult each_keyword = Expect(TokenKind::kEach, ParseExpectation::kStatement);
+  if (ConsumeIf(TokenKind::For)) {
+    TokenResult each_keyword = Expect(TokenKind::Each, ParseExpectation::SqlStatement);
     if (!each_keyword.has_value()) {
       return std::unexpected(each_keyword.error());
     }
-    TokenResult row_keyword = Expect(TokenKind::kRow, ParseExpectation::kStatement);
+    TokenResult row_keyword = Expect(TokenKind::Row, ParseExpectation::SqlStatement);
     if (!row_keyword.has_value()) {
       return std::unexpected(row_keyword.error());
     }
     for_each_row = true;
   }
   std::optional<ExpressionId> when_expr;
-  if (ConsumeIf(TokenKind::kWhen)) {
+  if (ConsumeIf(TokenKind::When)) {
     ExpressionResult parsed_when = ParseGeneralExpression();
     if (!parsed_when.has_value()) {
       return std::unexpected(parsed_when.error());
     }
     when_expr = *parsed_when;
   }
-  TokenResult begin_keyword = Expect(TokenKind::kBegin, ParseExpectation::kStatement);
+  TokenResult begin_keyword = Expect(TokenKind::Begin, ParseExpectation::SqlStatement);
   if (!begin_keyword.has_value()) {
     return std::unexpected(begin_keyword.error());
   }
   std::vector<TriggerBodyStatement> body;
-  while (Peek().kind != TokenKind::kEnd) {
+  while (Peek().kind != TokenKind::End) {
     const Token stmt_token = Peek();
-    if (stmt_token.kind == TokenKind::kIllegal) {
+    if (stmt_token.kind == TokenKind::Illegal) {
       return std::unexpected(IllegalToken(stmt_token));
     }
     std::optional<WithClause> with_clause;
-    if (stmt_token.kind == TokenKind::kWith) {
+    if (stmt_token.kind == TokenKind::With) {
       auto parsed_with = ParseWithClause();
       if (!parsed_with.has_value()) {
         return std::unexpected(parsed_with.error());
@@ -147,7 +147,7 @@ StatementResult Parser::ParseCreateTrigger(Token create_keyword, bool temporary)
       with_clause = std::move(*parsed_with);
     }
     const Token next = Peek();
-    if (next.kind == TokenKind::kSelect || next.kind == TokenKind::kValues) {
+    if (next.kind == TokenKind::Select || next.kind == TokenKind::Values) {
       SelectQueryResult query = with_clause.has_value()
                                     ? ParseSelectQueryWithClause(std::move(*with_clause))
                                     : ParseSelectQuery(false);
@@ -157,36 +157,36 @@ StatementResult Parser::ParseCreateTrigger(Token create_keyword, bool temporary)
       const SelectQueryId query_id{select_queries_.size()};
       select_queries_.push_back(std::move(*query));
       body.emplace_back(query_id);
-    } else if (next.kind == TokenKind::kInsert || next.kind == TokenKind::kReplace) {
+    } else if (next.kind == TokenKind::Insert || next.kind == TokenKind::Replace) {
       StatementResult stmt = ParseInsert(std::move(with_clause));
       if (!stmt.has_value()) {
         return std::unexpected(stmt.error());
       }
       body.emplace_back(std::get<InsertStatement>(std::move(*stmt)));
-    } else if (next.kind == TokenKind::kUpdate) {
+    } else if (next.kind == TokenKind::Update) {
       StatementResult stmt = ParseUpdate(std::move(with_clause));
       if (!stmt.has_value()) {
         return std::unexpected(stmt.error());
       }
       body.emplace_back(std::get<UpdateStatement>(std::move(*stmt)));
-    } else if (next.kind == TokenKind::kDelete) {
+    } else if (next.kind == TokenKind::Delete) {
       StatementResult stmt = ParseDelete(std::move(with_clause));
       if (!stmt.has_value()) {
         return std::unexpected(stmt.error());
       }
       body.emplace_back(std::get<DeleteStatement>(std::move(*stmt)));
     } else {
-      return std::unexpected(Unexpected(next, ParseExpectation::kStatement));
+      return std::unexpected(Unexpected(next, ParseExpectation::SqlStatement));
     }
-    TokenResult semi = Expect(TokenKind::kSemicolon, ParseExpectation::kStatement);
+    TokenResult semi = Expect(TokenKind::Semicolon, ParseExpectation::SqlStatement);
     if (!semi.has_value()) {
       return std::unexpected(semi.error());
     }
   }
   if (body.empty()) {
-    return std::unexpected(Unexpected(Peek(), ParseExpectation::kStatement));
+    return std::unexpected(Unexpected(Peek(), ParseExpectation::SqlStatement));
   }
-  TokenResult end_keyword = Expect(TokenKind::kEnd, ParseExpectation::kStatement);
+  TokenResult end_keyword = Expect(TokenKind::End, ParseExpectation::SqlStatement);
   if (!end_keyword.has_value()) {
     return std::unexpected(end_keyword.error());
   }
@@ -206,10 +206,10 @@ StatementResult Parser::ParseCreateTrigger(Token create_keyword, bool temporary)
 }
 
 std::expected<bool, ParseError> Parser::ParseIfExists() {
-  if (!ConsumeIf(TokenKind::kIf)) {
+  if (!ConsumeIf(TokenKind::If)) {
     return false;
   }
-  TokenResult exists = Expect(TokenKind::kExists, ParseExpectation::kStatement);
+  TokenResult exists = Expect(TokenKind::Exists, ParseExpectation::SqlStatement);
   if (!exists.has_value()) {
     return std::unexpected(exists.error());
   }
@@ -219,27 +219,27 @@ std::expected<bool, ParseError> Parser::ParseIfExists() {
 StatementResult Parser::ParseDrop() {
   const Token drop_keyword = Consume();
   const Token kind_token = Peek();
-  DropObjectKind kind = DropObjectKind::kView;
-  if (kind_token.kind == TokenKind::kTable) {
+  DropObjectKind kind = DropObjectKind::View;
+  if (kind_token.kind == TokenKind::Table) {
     static_cast<void>(Consume());
-    kind = DropObjectKind::kTable;
-  } else if (kind_token.kind == TokenKind::kIndex) {
+    kind = DropObjectKind::Table;
+  } else if (kind_token.kind == TokenKind::Index) {
     static_cast<void>(Consume());
-    kind = DropObjectKind::kIndex;
-  } else if (kind_token.kind == TokenKind::kView) {
+    kind = DropObjectKind::Index;
+  } else if (kind_token.kind == TokenKind::View) {
     static_cast<void>(Consume());
-    kind = DropObjectKind::kView;
-  } else if (kind_token.kind == TokenKind::kTrigger) {
+    kind = DropObjectKind::View;
+  } else if (kind_token.kind == TokenKind::Trigger) {
     static_cast<void>(Consume());
-    kind = DropObjectKind::kTrigger;
+    kind = DropObjectKind::Trigger;
   } else {
-    return std::unexpected(Unexpected(kind_token, ParseExpectation::kStatement));
+    return std::unexpected(Unexpected(kind_token, ParseExpectation::SqlStatement));
   }
   auto if_exists = ParseIfExists();
   if (!if_exists.has_value()) {
     return std::unexpected(if_exists.error());
   }
-  auto name = ParseQualifiedName(2U, NameClass::kNm);
+  auto name = ParseQualifiedName(2U, NameClass::Nm);
   if (!name.has_value()) {
     return std::unexpected(name.error());
   }
@@ -256,8 +256,8 @@ StatementResult Parser::ParseReindex() {
   const Token keyword = Consume();
   std::optional<QualifiedName> target;
   ByteOffset end = keyword.span.end();
-  if (Peek().kind != TokenKind::kSemicolon && Peek().kind != TokenKind::kEndOfInput) {
-    auto parsed = ParseQualifiedName(2U, NameClass::kNm);
+  if (Peek().kind != TokenKind::Semicolon && Peek().kind != TokenKind::EndOfInput) {
+    auto parsed = ParseQualifiedName(2U, NameClass::Nm);
     if (!parsed.has_value()) {
       return std::unexpected(parsed.error());
     }
@@ -272,36 +272,36 @@ StatementResult Parser::ParseReindex() {
 
 StatementResult Parser::ParsePragma() {
   const Token pragma_keyword = Consume();
-  auto name = ParseQualifiedName(2U, NameClass::kNm);
+  auto name = ParseQualifiedName(2U, NameClass::Nm);
   if (!name.has_value()) {
     return std::unexpected(name.error());
   }
   const auto parse_pragma_value = [this]() -> std::expected<SourceSpan, ParseError> {
     const Token first = Peek();
-    if (first.kind == TokenKind::kPlus || first.kind == TokenKind::kMinus) {
+    if (first.kind == TokenKind::Plus || first.kind == TokenKind::Minus) {
       static_cast<void>(Consume());
       const Token num = Peek();
-      if (num.kind != TokenKind::kInteger && num.kind != TokenKind::kFloat &&
-          num.kind != TokenKind::kQuotedNumber) {
-        return std::unexpected(Unexpected(num, ParseExpectation::kExpression));
+      if (num.kind != TokenKind::Integer && num.kind != TokenKind::Float &&
+          num.kind != TokenKind::QuotedNumber) {
+        return std::unexpected(Unexpected(num, ParseExpectation::Expression));
       }
       static_cast<void>(Consume());
       return MakeSpan(first.span.begin(), num.span.end());
     }
-    if (first.kind == TokenKind::kInteger || first.kind == TokenKind::kFloat ||
-        first.kind == TokenKind::kQuotedNumber || first.kind == TokenKind::kString ||
-        first.kind == TokenKind::kIdentifier || IsKeyword(first.kind) ||
-        IsNameToken(first.kind, NameClass::kNm)) {
+    if (first.kind == TokenKind::Integer || first.kind == TokenKind::Float ||
+        first.kind == TokenKind::QuotedNumber || first.kind == TokenKind::String ||
+        first.kind == TokenKind::Identifier || IsKeyword(first.kind) ||
+        IsNameToken(first.kind, NameClass::Nm)) {
       static_cast<void>(Consume());
       return first.span;
     }
-    return std::unexpected(Unexpected(first, ParseExpectation::kExpression));
+    return std::unexpected(Unexpected(first, ParseExpectation::Expression));
   };
   std::optional<SourceSpan> value;
   bool has_value = false;
   bool is_call_syntax = false;
   ByteOffset end = name->span.end();
-  if (ConsumeIf(TokenKind::kEquality)) {
+  if (ConsumeIf(TokenKind::Equality)) {
     auto parsed = parse_pragma_value();
     if (!parsed.has_value()) {
       return std::unexpected(parsed.error());
@@ -309,12 +309,12 @@ StatementResult Parser::ParsePragma() {
     value = *parsed;
     has_value = true;
     end = parsed->end();
-  } else if (ConsumeIf(TokenKind::kLeftParenthesis)) {
+  } else if (ConsumeIf(TokenKind::LeftParenthesis)) {
     auto parsed = parse_pragma_value();
     if (!parsed.has_value()) {
       return std::unexpected(parsed.error());
     }
-    TokenResult right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+    TokenResult right = Expect(TokenKind::RightParenthesis, ParseExpectation::RightParenthesis);
     if (!right.has_value()) {
       return std::unexpected(right.error());
     }
@@ -334,17 +334,17 @@ StatementResult Parser::ParsePragma() {
 
 StatementResult Parser::ParseAlter() {
   const Token alter_keyword = Consume();
-  TokenResult table_keyword = Expect(TokenKind::kTable, ParseExpectation::kStatement);
+  TokenResult table_keyword = Expect(TokenKind::Table, ParseExpectation::SqlStatement);
   if (!table_keyword.has_value()) {
     return std::unexpected(table_keyword.error());
   }
-  auto table_name = ParseQualifiedName(2U, NameClass::kNm);
+  auto table_name = ParseQualifiedName(2U, NameClass::Nm);
   if (!table_name.has_value()) {
     return std::unexpected(table_name.error());
   }
-  if (ConsumeIf(TokenKind::kRename)) {
-    if (ConsumeIf(TokenKind::kTo)) {
-      TokenResult new_name = ParseNameToken(NameClass::kNm);
+  if (ConsumeIf(TokenKind::Rename)) {
+    if (ConsumeIf(TokenKind::To)) {
+      TokenResult new_name = ParseNameToken(NameClass::Nm);
       if (!new_name.has_value()) {
         return std::unexpected(new_name.error());
       }
@@ -354,16 +354,16 @@ StatementResult Parser::ParseAlter() {
           .action = AlterTableRenameTable{.new_name = new_name->span},
       }};
     }
-    static_cast<void>(ConsumeIf(TokenKind::kColumnKeyword));
-    TokenResult old_name = ParseNameToken(NameClass::kNm);
+    static_cast<void>(ConsumeIf(TokenKind::ColumnKeyword));
+    TokenResult old_name = ParseNameToken(NameClass::Nm);
     if (!old_name.has_value()) {
       return std::unexpected(old_name.error());
     }
-    TokenResult to_keyword = Expect(TokenKind::kTo, ParseExpectation::kStatement);
+    TokenResult to_keyword = Expect(TokenKind::To, ParseExpectation::SqlStatement);
     if (!to_keyword.has_value()) {
       return std::unexpected(to_keyword.error());
     }
-    TokenResult new_name = ParseNameToken(NameClass::kNm);
+    TokenResult new_name = ParseNameToken(NameClass::Nm);
     if (!new_name.has_value()) {
       return std::unexpected(new_name.error());
     }
@@ -373,11 +373,11 @@ StatementResult Parser::ParseAlter() {
         .action = AlterTableRenameColumn{.old_name = old_name->span, .new_name = new_name->span},
     }};
   }
-  if (ConsumeIf(TokenKind::kAdd)) {
-    if (Peek().kind == TokenKind::kConstraint || Peek().kind == TokenKind::kCheck) {
+  if (ConsumeIf(TokenKind::Add)) {
+    if (Peek().kind == TokenKind::Constraint || Peek().kind == TokenKind::Check) {
       return std::unexpected(Unsupported(Peek()));
     }
-    static_cast<void>(ConsumeIf(TokenKind::kColumnKeyword));
+    static_cast<void>(ConsumeIf(TokenKind::ColumnKeyword));
     auto column = ParseColumnDefinition();
     if (!column.has_value()) {
       return std::unexpected(column.error());
@@ -389,12 +389,12 @@ StatementResult Parser::ParseAlter() {
         .action = AlterTableAddColumn{.column = std::move(*column)},
     }};
   }
-  if (ConsumeIf(TokenKind::kDrop)) {
-    if (Peek().kind == TokenKind::kConstraint) {
+  if (ConsumeIf(TokenKind::Drop)) {
+    if (Peek().kind == TokenKind::Constraint) {
       return std::unexpected(Unsupported(Peek()));
     }
-    static_cast<void>(ConsumeIf(TokenKind::kColumnKeyword));
-    TokenResult col_name = ParseNameToken(NameClass::kNm);
+    static_cast<void>(ConsumeIf(TokenKind::ColumnKeyword));
+    TokenResult col_name = ParseNameToken(NameClass::Nm);
     if (!col_name.has_value()) {
       return std::unexpected(col_name.error());
     }
@@ -404,56 +404,56 @@ StatementResult Parser::ParseAlter() {
         .action = AlterTableDropColumn{.column_name = col_name->span},
     }};
   }
-  if (Peek().kind == TokenKind::kAlter) {
+  if (Peek().kind == TokenKind::Alter) {
     return std::unexpected(Unsupported(Peek()));
   }
-  return std::unexpected(Unexpected(Peek(), ParseExpectation::kStatement));
+  return std::unexpected(Unexpected(Peek(), ParseExpectation::SqlStatement));
 }
 
 StatementResult Parser::ParseCreate() {
   const Token create_keyword = Consume();
   bool temporary = false;
-  if (ConsumeIf(TokenKind::kTemp)) {
+  if (ConsumeIf(TokenKind::Temp)) {
     temporary = true;
   }
-  if (ConsumeIf(TokenKind::kTable)) {
+  if (ConsumeIf(TokenKind::Table)) {
     return ParseCreateTable(create_keyword, temporary);
   }
-  if (ConsumeIf(TokenKind::kView)) {
+  if (ConsumeIf(TokenKind::View)) {
     return ParseCreateView(create_keyword, temporary);
   }
-  if (ConsumeIf(TokenKind::kTrigger)) {
+  if (ConsumeIf(TokenKind::Trigger)) {
     return ParseCreateTrigger(create_keyword, temporary);
   }
   if (temporary) {
-    return std::unexpected(Unexpected(Peek(), ParseExpectation::kStatement));
+    return std::unexpected(Unexpected(Peek(), ParseExpectation::SqlStatement));
   }
 
   bool unique = false;
-  if (ConsumeIf(TokenKind::kUnique)) {
+  if (ConsumeIf(TokenKind::Unique)) {
     unique = true;
   }
-  if (ConsumeIf(TokenKind::kIndex)) {
+  if (ConsumeIf(TokenKind::Index)) {
     return ParseCreateIndex(create_keyword, unique);
   }
-  if (!unique && ConsumeIf(TokenKind::kVirtual)) {
+  if (!unique && ConsumeIf(TokenKind::Virtual)) {
     return ParseCreateVirtualTable(create_keyword);
   }
-  return std::unexpected(Unexpected(Peek(), ParseExpectation::kStatement));
+  return std::unexpected(Unexpected(Peek(), ParseExpectation::SqlStatement));
 }
 
 StatementResult Parser::ParseAttach() {
   const Token attach_kw = Consume();
-  (void)ConsumeIf(TokenKind::kDatabase);
+  (void)ConsumeIf(TokenKind::Database);
   auto file_expr = ParseGeneralExpression();
   if (!file_expr.has_value()) {
     return std::unexpected(file_expr.error());
   }
-  auto as_kw = Expect(TokenKind::kAs, ParseExpectation::kStatement);
+  auto as_kw = Expect(TokenKind::As, ParseExpectation::SqlStatement);
   if (!as_kw.has_value()) {
     return std::unexpected(as_kw.error());
   }
-  auto schema_name = ParseNameToken(NameClass::kNm);
+  auto schema_name = ParseNameToken(NameClass::Nm);
   if (!schema_name.has_value()) {
     return std::unexpected(schema_name.error());
   }
@@ -466,8 +466,8 @@ StatementResult Parser::ParseAttach() {
 
 StatementResult Parser::ParseDetach() {
   const Token detach_kw = Consume();
-  (void)ConsumeIf(TokenKind::kDatabase);
-  auto schema_name = ParseNameToken(NameClass::kNm);
+  (void)ConsumeIf(TokenKind::Database);
+  auto schema_name = ParseNameToken(NameClass::Nm);
   if (!schema_name.has_value()) {
     return std::unexpected(schema_name.error());
   }
@@ -482,16 +482,16 @@ StatementResult Parser::ParseVacuum() {
   ByteOffset end = vacuum_kw.span.end();
   std::optional<SourceSpan> schema_name;
   std::optional<ExpressionId> into_expr;
-  if (Peek().kind != TokenKind::kInto && Peek().kind != TokenKind::kSemicolon &&
-      Peek().kind != TokenKind::kEndOfInput) {
-    auto parsed_schema = ParseNameToken(NameClass::kNm);
+  if (Peek().kind != TokenKind::Into && Peek().kind != TokenKind::Semicolon &&
+      Peek().kind != TokenKind::EndOfInput) {
+    auto parsed_schema = ParseNameToken(NameClass::Nm);
     if (!parsed_schema.has_value()) {
       return std::unexpected(parsed_schema.error());
     }
     schema_name = parsed_schema->span;
     end = parsed_schema->span.end();
   }
-  if (ConsumeIf(TokenKind::kInto)) {
+  if (ConsumeIf(TokenKind::Into)) {
     auto expr = ParseGeneralExpression();
     if (!expr.has_value()) {
       return std::unexpected(expr.error());
@@ -507,7 +507,7 @@ StatementResult Parser::ParseVacuum() {
 }
 
 StatementResult Parser::ParseCreateVirtualTable(Token create_keyword) {
-  auto table_kw = Expect(TokenKind::kTable, ParseExpectation::kStatement);
+  auto table_kw = Expect(TokenKind::Table, ParseExpectation::SqlStatement);
   if (!table_kw.has_value()) {
     return std::unexpected(table_kw.error());
   }
@@ -515,23 +515,23 @@ StatementResult Parser::ParseCreateVirtualTable(Token create_keyword) {
   if (!if_not_exists.has_value()) {
     return std::unexpected(if_not_exists.error());
   }
-  auto table_name = ParseQualifiedName(2U, NameClass::kNm);
+  auto table_name = ParseQualifiedName(2U, NameClass::Nm);
   if (!table_name.has_value()) {
     return std::unexpected(table_name.error());
   }
-  auto using_kw = Expect(TokenKind::kUsing, ParseExpectation::kStatement);
+  auto using_kw = Expect(TokenKind::Using, ParseExpectation::SqlStatement);
   if (!using_kw.has_value()) {
     return std::unexpected(using_kw.error());
   }
-  auto module_name = ParseNameToken(NameClass::kNm);
+  auto module_name = ParseNameToken(NameClass::Nm);
   if (!module_name.has_value()) {
     return std::unexpected(module_name.error());
   }
 
   ByteOffset end = module_name->span.end();
   std::vector<SourceSpan> module_arguments;
-  if (ConsumeIf(TokenKind::kLeftParenthesis)) {
-    if (Peek().kind == TokenKind::kRightParenthesis) {
+  if (ConsumeIf(TokenKind::LeftParenthesis)) {
+    if (Peek().kind == TokenKind::RightParenthesis) {
       end = Consume().span.end();
     } else {
       int depth = 1;
@@ -539,10 +539,10 @@ StatementResult Parser::ParseCreateVirtualTable(Token create_keyword) {
       ByteOffset arg_end{};
       while (true) {
         const Token tok = Peek();
-        if (tok.kind == TokenKind::kEndOfInput || tok.kind == TokenKind::kSemicolon) {
-          return std::unexpected(Unexpected(tok, ParseExpectation::kRightParenthesis));
+        if (tok.kind == TokenKind::EndOfInput || tok.kind == TokenKind::Semicolon) {
+          return std::unexpected(Unexpected(tok, ParseExpectation::RightParenthesis));
         }
-        if (tok.kind == TokenKind::kRightParenthesis && depth == 1) {
+        if (tok.kind == TokenKind::RightParenthesis && depth == 1) {
           if (arg_begin.has_value()) {
             module_arguments.push_back(MakeSpan(*arg_begin, arg_end));
           } else {
@@ -551,7 +551,7 @@ StatementResult Parser::ParseCreateVirtualTable(Token create_keyword) {
           end = Consume().span.end();
           break;
         }
-        if (tok.kind == TokenKind::kComma && depth == 1) {
+        if (tok.kind == TokenKind::Comma && depth == 1) {
           if (module_arguments.size() >= options_.maximum_columns) {
             return std::unexpected(ResourceLimit(tok));
           }
@@ -564,9 +564,9 @@ StatementResult Parser::ParseCreateVirtualTable(Token create_keyword) {
           static_cast<void>(Consume());
           continue;
         }
-        if (tok.kind == TokenKind::kLeftParenthesis) {
+        if (tok.kind == TokenKind::LeftParenthesis) {
           ++depth;
-        } else if (tok.kind == TokenKind::kRightParenthesis) {
+        } else if (tok.kind == TokenKind::RightParenthesis) {
           --depth;
         }
         const Token consumed = Consume();

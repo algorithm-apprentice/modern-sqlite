@@ -15,17 +15,17 @@ bool IsExactlyTokenKind(std::string_view token, TokenKind expected) noexcept {
   const Token first = lexer.Next();
   const Token second = lexer.Next();
   return first.kind == expected && first.span.begin().value() == 0U &&
-         first.span.length().value() == token.size() && second.kind == TokenKind::kEndOfInput;
+         first.span.length().value() == token.size() && second.kind == TokenKind::EndOfInput;
 }
 
 bool IsBareDefaultNameToken(std::string_view token) noexcept {
   Lexer lexer{Utf8View{token}};
   const Token first = lexer.Next();
   const Token second = lexer.Next();
-  return (first.kind == TokenKind::kIdentifier || first.kind == TokenKind::kIndexed ||
-          first.kind == TokenKind::kJoinKeyword || IsKeyword(first.kind)) &&
+  return (first.kind == TokenKind::Identifier || first.kind == TokenKind::Indexed ||
+          first.kind == TokenKind::JoinKeyword || IsKeyword(first.kind)) &&
          first.span.begin().value() == 0U && first.span.length().value() == token.size() &&
-         second.kind == TokenKind::kEndOfInput;
+         second.kind == TokenKind::EndOfInput;
 }
 
 bool NumericUnderscoresAreValid(std::string_view token) noexcept {
@@ -47,34 +47,34 @@ bool NumericUnderscoresAreValid(std::string_view token) noexcept {
 
 bool LiteralTokenMatchesKind(LiteralKind kind, std::string_view token) noexcept {
   switch (kind) {
-    case LiteralKind::kNull:
+    case LiteralKind::Null:
       return NamesEqual(token, "null");
-    case LiteralKind::kInteger:
-      return IsExactlyTokenKind(token, TokenKind::kInteger) ||
-             (IsExactlyTokenKind(token, TokenKind::kQuotedNumber) &&
+    case LiteralKind::Integer:
+      return IsExactlyTokenKind(token, TokenKind::Integer) ||
+             (IsExactlyTokenKind(token, TokenKind::QuotedNumber) &&
               NumericUnderscoresAreValid(token) &&
               (IsHexadecimalLiteral(token) ||
                token.find_first_of(".eE") == std::string_view::npos));
-    case LiteralKind::kReal:
-      return IsExactlyTokenKind(token, TokenKind::kFloat) ||
-             (IsExactlyTokenKind(token, TokenKind::kQuotedNumber) && !IsHexadecimalLiteral(token) &&
+    case LiteralKind::Real:
+      return IsExactlyTokenKind(token, TokenKind::Float) ||
+             (IsExactlyTokenKind(token, TokenKind::QuotedNumber) && !IsHexadecimalLiteral(token) &&
               NumericUnderscoresAreValid(token) &&
               token.find_first_of(".eE") != std::string_view::npos);
-    case LiteralKind::kString:
+    case LiteralKind::String:
       return !token.empty() &&
-             ((token.front() == '\'' && IsExactlyTokenKind(token, TokenKind::kString)) ||
-              (token.front() == '"' && IsExactlyTokenKind(token, TokenKind::kIdentifier)));
-    case LiteralKind::kBlob:
-      return IsExactlyTokenKind(token, TokenKind::kBlob);
-    case LiteralKind::kCurrentDate:
+             ((token.front() == '\'' && IsExactlyTokenKind(token, TokenKind::String)) ||
+              (token.front() == '"' && IsExactlyTokenKind(token, TokenKind::Identifier)));
+    case LiteralKind::Blob:
+      return IsExactlyTokenKind(token, TokenKind::Blob);
+    case LiteralKind::CurrentDate:
       return NamesEqual(token, "current_date");
-    case LiteralKind::kCurrentTime:
+    case LiteralKind::CurrentTime:
       return NamesEqual(token, "current_time");
-    case LiteralKind::kCurrentTimestamp:
+    case LiteralKind::CurrentTimestamp:
       return NamesEqual(token, "current_timestamp");
-    case LiteralKind::kTrue:
+    case LiteralKind::True:
       return NamesEqual(token, "true");
-    case LiteralKind::kFalse:
+    case LiteralKind::False:
       return NamesEqual(token, "false");
   }
   return false;
@@ -148,25 +148,25 @@ std::optional<std::int32_t> NonnegativeIntegerLiteralValue(std::string_view toke
 
 BoundTruthHint IntegerLiteralTruthHint(std::string_view token) noexcept {
   if (token.find('_') != std::string_view::npos) {
-    return BoundTruthHint::kNone;
+    return BoundTruthHint::None;
   }
   const std::optional<std::int32_t> value = NonnegativeIntegerLiteralValue(token);
   if (!value.has_value()) {
-    return BoundTruthHint::kNone;
+    return BoundTruthHint::None;
   }
-  return *value == 0 ? BoundTruthHint::kAlwaysFalse : BoundTruthHint::kAlwaysTrue;
+  return *value == 0 ? BoundTruthHint::AlwaysFalse : BoundTruthHint::AlwaysTrue;
 }
 
 bool IsComparisonOperation(BinaryOperator operation) noexcept {
   switch (operation) {
-    case BinaryOperator::kLess:
-    case BinaryOperator::kLessOrEqual:
-    case BinaryOperator::kGreater:
-    case BinaryOperator::kGreaterOrEqual:
-    case BinaryOperator::kEqual:
-    case BinaryOperator::kNotEqual:
-    case BinaryOperator::kIs:
-    case BinaryOperator::kIsNot:
+    case BinaryOperator::Less:
+    case BinaryOperator::LessOrEqual:
+    case BinaryOperator::Greater:
+    case BinaryOperator::GreaterOrEqual:
+    case BinaryOperator::Equal:
+    case BinaryOperator::NotEqual:
+    case BinaryOperator::Is:
+    case BinaryOperator::IsNot:
       return true;
     default:
       return false;
@@ -213,7 +213,7 @@ BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan sp
       }
       detail.append(stripped);
       return std::unexpected(
-          ValueBinderError(BindErrorCode::kInvalidLiteral, span, std::move(detail)));
+          ValueBinderError(BindErrorCode::InvalidLiteral, span, std::move(detail)));
     };
     std::string_view digits{stripped};
     digits.remove_prefix(2);
@@ -228,7 +228,7 @@ BindExpected<SqlValue> ParseIntegerLiteral(std::string_view token, SourceSpan sp
       const std::optional<std::uint8_t> digit = HexDigit(byte);
       if (!digit.has_value()) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInternalInvariant, span, "malformed hexadecimal literal"));
+            BinderError(BindErrorCode::InternalInvariant, span, "malformed hexadecimal literal"));
       }
       value = (value << 4U) | *digit;
     }
@@ -255,7 +255,7 @@ BindExpected<ByteBuffer> ParseBlobLiteral(std::string_view token, SourceSpan spa
   if (token.size() < 3U || (token.front() != 'x' && token.front() != 'X') || token[1] != '\'' ||
       token.back() != '\'' || ((token.size() - 3U) % 2U) != 0U) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInternalInvariant, span, "malformed blob literal"));
+        BinderError(BindErrorCode::InternalInvariant, span, "malformed blob literal"));
   }
   ByteBuffer bytes{ByteCount{(token.size() - 3U) / 2U}};
   const MutableByteView output = bytes.mutable_view();
@@ -264,7 +264,7 @@ BindExpected<ByteBuffer> ParseBlobLiteral(std::string_view token, SourceSpan spa
     const std::optional<std::uint8_t> low = HexDigit(token[input + 1U]);
     if (!high.has_value() || !low.has_value()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kInternalInvariant, span, "malformed blob literal"));
+          BinderError(BindErrorCode::InternalInvariant, span, "malformed blob literal"));
     }
     const auto combined = static_cast<std::uint8_t>((static_cast<std::uint32_t>(*high) << 4U) |
                                                     static_cast<std::uint32_t>(*low));
@@ -275,144 +275,144 @@ BindExpected<ByteBuffer> ParseBlobLiteral(std::string_view token, SourceSpan spa
 
 BindExpected<SqlValue> MaterializeLiteralValue(LiteralKind kind, std::string_view token,
                                                SourceSpan span, bool negative) {
-  if (negative && kind != LiteralKind::kInteger && kind != LiteralKind::kReal) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+  if (negative && kind != LiteralKind::Integer && kind != LiteralKind::Real) {
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "signed literal generation requires a numeric token"));
   }
   switch (kind) {
-    case LiteralKind::kNull:
+    case LiteralKind::Null:
       return SqlValue{};
-    case LiteralKind::kInteger:
+    case LiteralKind::Integer:
       return ParseIntegerLiteral(token, span, negative);
-    case LiteralKind::kReal: {
+    case LiteralKind::Real: {
       const double real = internal::ParseSqliteReal(StripNumericUnderscores(token));
       return SqlValue::Real(negative ? -real : real);
     }
-    case LiteralKind::kString: {
+    case LiteralKind::String: {
       auto value = internal::DequoteSqlToken(token);
       if (!value.has_value()) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInternalInvariant, span, "unterminated quoted token"));
+            BinderError(BindErrorCode::InternalInvariant, span, "unterminated quoted token"));
       }
       return SqlValue::Text(std::move(*value));
     }
-    case LiteralKind::kBlob: {
+    case LiteralKind::Blob: {
       auto value = ParseBlobLiteral(token, span);
       if (!value.has_value()) {
         return std::unexpected(std::move(value.error()));
       }
       return SqlValue::Blob(std::move(*value));
     }
-    case LiteralKind::kTrue:
+    case LiteralKind::True:
       return SqlValue::Integer(1);
-    case LiteralKind::kFalse:
+    case LiteralKind::False:
       return SqlValue::Integer(0);
-    case LiteralKind::kCurrentDate:
-    case LiteralKind::kCurrentTime:
-    case LiteralKind::kCurrentTimestamp:
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, span,
+    case LiteralKind::CurrentDate:
+    case LiteralKind::CurrentTime:
+    case LiteralKind::CurrentTimestamp:
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, span,
                                          "current-time literals are not supported"));
   }
   return std::unexpected(
-      BinderError(BindErrorCode::kInternalInvariant, span, "unknown literal kind"));
+      BinderError(BindErrorCode::InternalInvariant, span, "unknown literal kind"));
 }
 
 TypeAffinity SelectComparisonAffinity(TypeAffinity left, TypeAffinity right) noexcept {
   const auto is_numeric = [](TypeAffinity affinity) noexcept {
-    return affinity == TypeAffinity::kNumeric || affinity == TypeAffinity::kInteger ||
-           affinity == TypeAffinity::kReal;
+    return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
+           affinity == TypeAffinity::Real;
   };
-  if (left != TypeAffinity::kNone && right != TypeAffinity::kNone) {
-    return is_numeric(left) || is_numeric(right) ? TypeAffinity::kNumeric : TypeAffinity::kBlob;
+  if (left != TypeAffinity::None && right != TypeAffinity::None) {
+    return is_numeric(left) || is_numeric(right) ? TypeAffinity::Numeric : TypeAffinity::Blob;
   }
-  return left != TypeAffinity::kNone ? left : right;
+  return left != TypeAffinity::None ? left : right;
 }
 
 BoundUnaryOperation ToBoundUnary(UnaryOperator operation) noexcept {
   switch (operation) {
-    case UnaryOperator::kPositive:
-      return BoundUnaryOperation::kPositive;
-    case UnaryOperator::kNegative:
-      return BoundUnaryOperation::kNegative;
-    case UnaryOperator::kBitwiseNot:
-      return BoundUnaryOperation::kBitwiseNot;
-    case UnaryOperator::kNot:
-      return BoundUnaryOperation::kLogicalNot;
+    case UnaryOperator::Positive:
+      return BoundUnaryOperation::Positive;
+    case UnaryOperator::Negative:
+      return BoundUnaryOperation::Negative;
+    case UnaryOperator::BitwiseNot:
+      return BoundUnaryOperation::BitwiseNot;
+    case UnaryOperator::Not:
+      return BoundUnaryOperation::LogicalNot;
   }
-  return BoundUnaryOperation::kPositive;
+  return BoundUnaryOperation::Positive;
 }
 
 BoundBinaryOperation ToBoundBinary(BinaryOperator operation) noexcept {
   switch (operation) {
-    case BinaryOperator::kAdd:
-      return BoundBinaryOperation::kAdd;
-    case BinaryOperator::kSubtract:
-      return BoundBinaryOperation::kSubtract;
-    case BinaryOperator::kMultiply:
-      return BoundBinaryOperation::kMultiply;
-    case BinaryOperator::kDivide:
-      return BoundBinaryOperation::kDivide;
-    case BinaryOperator::kRemainder:
-      return BoundBinaryOperation::kRemainder;
-    case BinaryOperator::kLeftShift:
-      return BoundBinaryOperation::kShiftLeft;
-    case BinaryOperator::kRightShift:
-      return BoundBinaryOperation::kShiftRight;
-    case BinaryOperator::kBitwiseAnd:
-      return BoundBinaryOperation::kBitwiseAnd;
-    case BinaryOperator::kBitwiseOr:
-      return BoundBinaryOperation::kBitwiseOr;
-    case BinaryOperator::kConcatenate:
-      return BoundBinaryOperation::kConcatenate;
-    case BinaryOperator::kAnd:
-      return BoundBinaryOperation::kLogicalAnd;
-    case BinaryOperator::kOr:
-      return BoundBinaryOperation::kLogicalOr;
+    case BinaryOperator::Add:
+      return BoundBinaryOperation::Add;
+    case BinaryOperator::Subtract:
+      return BoundBinaryOperation::Subtract;
+    case BinaryOperator::Multiply:
+      return BoundBinaryOperation::Multiply;
+    case BinaryOperator::Divide:
+      return BoundBinaryOperation::Divide;
+    case BinaryOperator::Remainder:
+      return BoundBinaryOperation::Remainder;
+    case BinaryOperator::LeftShift:
+      return BoundBinaryOperation::ShiftLeft;
+    case BinaryOperator::RightShift:
+      return BoundBinaryOperation::ShiftRight;
+    case BinaryOperator::BitwiseAnd:
+      return BoundBinaryOperation::BitwiseAnd;
+    case BinaryOperator::BitwiseOr:
+      return BoundBinaryOperation::BitwiseOr;
+    case BinaryOperator::Concatenate:
+      return BoundBinaryOperation::Concatenate;
+    case BinaryOperator::And:
+      return BoundBinaryOperation::LogicalAnd;
+    case BinaryOperator::Or:
+      return BoundBinaryOperation::LogicalOr;
     default:
-      return BoundBinaryOperation::kAdd;
+      return BoundBinaryOperation::Add;
   }
 }
 
 SqlComparison ToSqlComparison(BinaryOperator operation) noexcept {
   switch (operation) {
-    case BinaryOperator::kLess:
-      return SqlComparison::kLess;
-    case BinaryOperator::kLessOrEqual:
-      return SqlComparison::kLessEqual;
-    case BinaryOperator::kGreater:
-      return SqlComparison::kGreater;
-    case BinaryOperator::kGreaterOrEqual:
-      return SqlComparison::kGreaterEqual;
-    case BinaryOperator::kEqual:
-      return SqlComparison::kEqual;
-    case BinaryOperator::kNotEqual:
-      return SqlComparison::kNotEqual;
-    case BinaryOperator::kIs:
-      return SqlComparison::kIs;
-    case BinaryOperator::kIsNot:
-      return SqlComparison::kIsNot;
+    case BinaryOperator::Less:
+      return SqlComparison::Less;
+    case BinaryOperator::LessOrEqual:
+      return SqlComparison::LessEqual;
+    case BinaryOperator::Greater:
+      return SqlComparison::Greater;
+    case BinaryOperator::GreaterOrEqual:
+      return SqlComparison::GreaterEqual;
+    case BinaryOperator::Equal:
+      return SqlComparison::Equal;
+    case BinaryOperator::NotEqual:
+      return SqlComparison::NotEqual;
+    case BinaryOperator::Is:
+      return SqlComparison::Is;
+    case BinaryOperator::IsNot:
+      return SqlComparison::IsNot;
     default:
-      return SqlComparison::kEqual;
+      return SqlComparison::Equal;
   }
 }
 
 BoundAggregateExtremumKind ToBoundExtremum(AggregateExtremumKind extremum) noexcept {
   switch (extremum) {
-    case AggregateExtremumKind::kNone:
-      return BoundAggregateExtremumKind::kNone;
-    case AggregateExtremumKind::kMinimum:
-      return BoundAggregateExtremumKind::kMinimum;
-    case AggregateExtremumKind::kMaximum:
-      return BoundAggregateExtremumKind::kMaximum;
+    case AggregateExtremumKind::None:
+      return BoundAggregateExtremumKind::None;
+    case AggregateExtremumKind::Minimum:
+      return BoundAggregateExtremumKind::Minimum;
+    case AggregateExtremumKind::Maximum:
+      return BoundAggregateExtremumKind::Maximum;
   }
-  return BoundAggregateExtremumKind::kNone;
+  return BoundAggregateExtremumKind::None;
 }
 
 BindExpected<std::string> DequoteSourceToken(const SyntaxTree& tree, SourceSpan span) {
   auto dequoted = internal::DequoteSqlToken(SourceSpanText(tree, span));
   if (!dequoted.has_value()) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInternalInvariant, span, "unterminated quoted token"));
+        BinderError(BindErrorCode::InternalInvariant, span, "unterminated quoted token"));
   }
   return std::move(*dequoted);
 }
@@ -420,7 +420,7 @@ BindExpected<std::string> DequoteSourceToken(const SyntaxTree& tree, SourceSpan 
 BindExpected<DecodedNameParts> DecodeQualifiedName(const SyntaxTree& tree,
                                                    const QualifiedName& name) {
   if (name.parts.size() > DecodedNameParts{}.parts.size()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, name.span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, name.span,
                                        "qualified name has too many parts"));
   }
   DecodedNameParts result;
@@ -502,12 +502,12 @@ const BoundAggregateInvocation* NativeExpressionComparison::AggregateInvocationF
 BindExpected<std::optional<ExpressionId>> NativeExpressionComparison::ExpressionOrigin(
     BoundExpressionId id) const {
   if (view_.origins.size() != view_.expressions.size() || id.value() >= view_.origins.size()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "bound expression origin arena is inconsistent"));
   }
   const auto origin = view_.origins[id.value()];
   if (origin.has_value() && origin->value >= view_.syntax.expressions().size()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "bound expression syntax origin is out of range"));
   }
   return origin;
@@ -518,7 +518,7 @@ NativeExpressionComparison::NativeLiteralIdentity NativeExpressionComparison::Na
   return NativeLiteralIdentity{
       .kind = kind,
       .integer =
-          kind == LiteralKind::kInteger ? NonnegativeIntegerLiteralValue(token) : std::nullopt,
+          kind == LiteralKind::Integer ? NonnegativeIntegerLiteralValue(token) : std::nullopt,
       .token = token,
       .span = span,
   };
@@ -539,17 +539,17 @@ NativeExpressionComparison::NativeLiteralIdentityOf(BoundExpressionId id) const 
   if (literal == nullptr) {
     return std::optional<NativeLiteralIdentity>{};
   }
-  if (literal->value.type() == SqlValueType::kNull) {
+  if (literal->value.type() == SqlValueType::Null) {
     return NativeLiteralIdentity{};
   }
-  if (literal->value.type() == SqlValueType::kText) {
+  if (literal->value.type() == SqlValueType::Text) {
     const auto text = literal->value.text_value();
     if (!text.has_value()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, expression.span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expression.span,
                                          "native string identity has no text value"));
     }
     return NativeLiteralIdentity{
-        .kind = LiteralKind::kString,
+        .kind = LiteralKind::String,
         .token = text->bytes(),
         .span = expression.span,
         .decoded_text = true,
@@ -566,9 +566,9 @@ NativeExpressionComparison::NativeLiteralIdentityOf(BoundExpressionId id) const 
                                 source->token);
     }
     if (const auto* unary = std::get_if<UnaryExpression>(&syntax.payload);
-        unary != nullptr && unary->op == UnaryOperator::kNegative) {
+        unary != nullptr && unary->op == UnaryOperator::Negative) {
       const auto* source = internal::UnaryNumericLiteral(view_.syntax, unary->operand);
-      if (source != nullptr && source->kind == LiteralKind::kInteger &&
+      if (source != nullptr && source->kind == LiteralKind::Integer &&
           IsSignedMinimumMagnitude(SourceSpanText(view_.syntax, source->token))) {
         auto identity = NativeLiteralToken(
             source->kind, SourceSpanText(view_.syntax, source->token), source->token);
@@ -580,7 +580,7 @@ NativeExpressionComparison::NativeLiteralIdentityOf(BoundExpressionId id) const 
       if (const auto* name = std::get_if<IdentifierExpression>(&syntax.payload);
           name != nullptr && name->name.parts.size() == 1U) {
         return NativeLiteralToken(
-            literal->value.integer_value() == 1 ? LiteralKind::kTrue : LiteralKind::kFalse,
+            literal->value.integer_value() == 1 ? LiteralKind::True : LiteralKind::False,
             SourceSpanText(view_.syntax, name->name.parts.front()), syntax.span);
       }
     }
@@ -588,7 +588,7 @@ NativeExpressionComparison::NativeLiteralIdentityOf(BoundExpressionId id) const 
   if (literal->boolean_keyword) {
     const bool value = literal->value.integer_value() == 1;
     return NativeLiteralIdentity{
-        .kind = value ? LiteralKind::kTrue : LiteralKind::kFalse,
+        .kind = value ? LiteralKind::True : LiteralKind::False,
         .token = value ? "true" : "false",
         .span = expression.span,
     };
@@ -597,12 +597,12 @@ NativeExpressionComparison::NativeLiteralIdentityOf(BoundExpressionId id) const 
       value.has_value() && *value >= std::numeric_limits<std::int32_t>::min() &&
       *value <= std::numeric_limits<std::int32_t>::max()) {
     return NativeLiteralIdentity{
-        .kind = LiteralKind::kInteger,
+        .kind = LiteralKind::Integer,
         .integer = static_cast<std::int32_t>(*value),
         .span = expression.span,
     };
   }
-  return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, expression.span,
+  return std::unexpected(BinderError(BindErrorCode::InternalInvariant, expression.span,
                                      "native literal identity has no retained origin"));
 }
 
@@ -615,13 +615,13 @@ BindExpected<bool> NativeExpressionComparison::NativeLiteralsEquivalent(
     return left.integer == right.integer;
   }
   switch (left.kind) {
-    case LiteralKind::kNull:
+    case LiteralKind::Null:
       return true;
-    case LiteralKind::kInteger:
-    case LiteralKind::kReal:
+    case LiteralKind::Integer:
+    case LiteralKind::Real:
       return std::ranges::equal(NumericTokenCharacters(left.token),
                                 NumericTokenCharacters(right.token));
-    case LiteralKind::kString: {
+    case LiteralKind::String: {
       std::optional<std::string> left_decoded;
       std::optional<std::string> right_decoded;
       auto left_text = left.token;
@@ -629,7 +629,7 @@ BindExpected<bool> NativeExpressionComparison::NativeLiteralsEquivalent(
       if (!left.decoded_text) {
         auto decoded = internal::DequoteSqlToken(left.token);
         if (!decoded.has_value()) {
-          return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, left.span,
+          return std::unexpected(BinderError(BindErrorCode::InternalInvariant, left.span,
                                              "native string identity has an invalid token"));
         }
         left_decoded = std::move(*decoded);
@@ -638,7 +638,7 @@ BindExpected<bool> NativeExpressionComparison::NativeLiteralsEquivalent(
       if (!right.decoded_text) {
         auto decoded = internal::DequoteSqlToken(right.token);
         if (!decoded.has_value()) {
-          return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, right.span,
+          return std::unexpected(BinderError(BindErrorCode::InternalInvariant, right.span,
                                              "native string identity has an invalid token"));
         }
         right_decoded = std::move(*decoded);
@@ -646,14 +646,14 @@ BindExpected<bool> NativeExpressionComparison::NativeLiteralsEquivalent(
       }
       return left_text == right_text;
     }
-    case LiteralKind::kBlob:
-    case LiteralKind::kTrue:
-    case LiteralKind::kFalse:
+    case LiteralKind::Blob:
+    case LiteralKind::True:
+    case LiteralKind::False:
       return left.token == right.token;
-    case LiteralKind::kCurrentDate:
-    case LiteralKind::kCurrentTime:
-    case LiteralKind::kCurrentTimestamp:
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, left.span,
+    case LiteralKind::CurrentDate:
+    case LiteralKind::CurrentTime:
+    case LiteralKind::CurrentTimestamp:
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, left.span,
                                          "native literal identity contains a temporal function"));
   }
   std::terminate();
@@ -693,7 +693,7 @@ BindExpected<bool> NativeExpressionComparison::NativeFunctionIdentityEquivalent(
   }
   if (*left_call == nullptr || *right_call == nullptr) {
     if (synthesized.empty()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                          "native function identity has no retained origin"));
     }
     const auto* call = *left_call != nullptr ? *left_call : *right_call;
@@ -723,7 +723,7 @@ NativeExpressionComparison::CompleteEquivalence(BindExpected<bool> equivalent) {
 BindExpected<bool> NativeExpressionComparison::NativeSignedLiteralEquivalent(
     const NativeLiteralIdentity& literal, const BoundExpression& expression) const {
   const auto* unary = std::get_if<BoundUnaryExpression>(&expression.payload);
-  if (!literal.negative || unary == nullptr || unary->operation != BoundUnaryOperation::kNegative) {
+  if (!literal.negative || unary == nullptr || unary->operation != BoundUnaryOperation::Negative) {
     return false;
   }
   auto operand = NativeLiteralIdentityOf(unary->operand);
@@ -748,7 +748,7 @@ BindExpected<bool> NativeExpressionComparison::NativeExpressionMatchesInteger(
     return false;
   }
   return NativeLiteralsEquivalent(
-      **literal, NativeLiteralIdentity{.kind = LiteralKind::kInteger, .integer = value});
+      **literal, NativeLiteralIdentity{.kind = LiteralKind::Integer, .integer = value});
 }
 
 BindExpected<bool> NativeExpressionComparison::NativeExpressionsEquivalent(
@@ -1133,7 +1133,7 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
     auto right_call = NativeFunctionSyntax(frame.right);
     if (!left_call.has_value() || !right_call.has_value() || *left_call == nullptr ||
         *right_call == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, left.span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, left.span,
                                          "likelihood identity has no function syntax"));
     }
     if ((*left_call)->arguments.size() == 2U && (*right_call)->arguments.size() == 2U) {
@@ -1142,7 +1142,7 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
       const auto* right_probability = std::get_if<LiteralExpression>(
           &UnparenthesizedExpression(view_.syntax, (*right_call)->arguments[1]).payload);
       if (left_probability == nullptr || right_probability == nullptr) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, left.span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, left.span,
                                            "likelihood identity has no probability literal"));
       }
       if (!std::ranges::equal(

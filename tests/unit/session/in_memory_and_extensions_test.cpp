@@ -23,7 +23,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   WriteStatement stmt = std::move(*prepared.statement);
   while (true) {
     const auto step = Must(stmt.Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -37,11 +37,11 @@ std::vector<std::string> QueryFirstColumn(WriteSession& session, std::string_vie
   std::vector<std::string> out;
   while (true) {
     const auto step = Must(stmt.Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     const auto row = stmt.row();
-    if (row.empty() || row[0].type() == SqlValueType::kNull) {
+    if (row.empty() || row[0].type() == SqlValueType::Null) {
       out.emplace_back("NULL");
     } else if (const auto tv = row[0].text_value(); tv.has_value()) {
       out.emplace_back(tv->bytes());
@@ -100,7 +100,7 @@ TEST(InMemoryAndExtensions, NativeCustomScalarAggregateAndCollation) {
   auto db = Must(WriteSession::Open(":memory:"));
 
   ASSERT_TRUE(db.RegisterScalarFunction(
-                    "triple", FunctionArity::Exact(1U), FunctionDeterminism::kDeterministic,
+                    "triple", FunctionArity::Exact(1U), FunctionDeterminism::Deterministic,
                     [](const ScalarFunctionContext&, std::span<const SqlValue> args,
                        void*) -> Result<SqlValue> {
                       if (const auto iv = args[0].integer_value(); iv.has_value()) {
@@ -124,13 +124,13 @@ TEST(InMemoryAndExtensions, NativeCustomScalarAggregateAndCollation) {
 TEST(InMemoryAndExtensions, MemoryVfsSemanticsAndWildcardBuiltInTombstone) {
   MemoryVfs vfs;
   const std::string_view p = "mem_test_file";
-  EXPECT_FALSE(vfs.Open(p, FileOpenOptions{.access = FileAccessMode::kReadWrite, .create = false})
+  EXPECT_FALSE(vfs.Open(p, FileOpenOptions{.access = FileAccessMode::ReadWrite, .create = false})
                    .has_value());
 
   {
     auto opened =
-        Must(vfs.Open(p, FileOpenOptions{.access = FileAccessMode::kReadWrite, .create = true}));
-    EXPECT_FALSE(vfs.Open(p, FileOpenOptions{.access = FileAccessMode::kReadWrite,
+        Must(vfs.Open(p, FileOpenOptions{.access = FileAccessMode::ReadWrite, .create = true}));
+    EXPECT_FALSE(vfs.Open(p, FileOpenOptions{.access = FileAccessMode::ReadWrite,
                                              .create = true,
                                              .exclusive_create = true})
                      .has_value());
@@ -139,23 +139,23 @@ TEST(InMemoryAndExtensions, MemoryVfsSemanticsAndWildcardBuiltInTombstone) {
 
   {
     auto ro =
-        Must(vfs.Open(p, FileOpenOptions{.access = FileAccessMode::kReadOnly, .create = false}));
-    EXPECT_TRUE(ro.file->Lock(DatabaseLock::kShared).has_value());
-    EXPECT_FALSE(ro.file->Lock(DatabaseLock::kReserved).has_value());
+        Must(vfs.Open(p, FileOpenOptions{.access = FileAccessMode::ReadOnly, .create = false}));
+    EXPECT_TRUE(ro.file->Lock(DatabaseLock::Shared).has_value());
+    EXPECT_FALSE(ro.file->Lock(DatabaseLock::Reserved).has_value());
   }
-  EXPECT_TRUE(vfs.Delete(p, DirectorySync::kNo).has_value());
-  EXPECT_FALSE(Must(vfs.Access(p, FileAccessQuery::kExists)));
+  EXPECT_TRUE(vfs.Delete(p, DirectorySync::No).has_value());
+  EXPECT_FALSE(Must(vfs.Access(p, FileAccessQuery::Exists)));
 
   // Wildcard RemoveFunction(std::nullopt) hides built-in `abs`, and re-registering overrides it.
   auto db = Must(WriteSession::Open(":memory:"));
   EXPECT_EQ(QueryFirstColumn(db, "SELECT abs(-5)"), (std::vector<std::string>{"5"}));
   ASSERT_TRUE(db.RemoveFunction("abs", std::nullopt).has_value());
   EXPECT_FALSE(db.Prepare(Utf8View{"SELECT abs(-5)"}).has_value());
-  ASSERT_TRUE(db.RegisterScalarFunction(
-                    "abs", FunctionArity::Exact(1U), FunctionDeterminism::kDeterministic,
-                    [](const ScalarFunctionContext&, std::span<const SqlValue>,
-                       void*) -> Result<SqlValue> { return SqlValue::Integer(999); })
-                  .has_value());
+  ASSERT_TRUE(
+      db.RegisterScalarFunction("abs", FunctionArity::Exact(1U), FunctionDeterminism::Deterministic,
+                                [](const ScalarFunctionContext&, std::span<const SqlValue>,
+                                   void*) -> Result<SqlValue> { return SqlValue::Integer(999); })
+          .has_value());
   EXPECT_EQ(QueryFirstColumn(db, "SELECT abs(-5)"), (std::vector<std::string>{"999"}));
 
   // Varargs RemoveFunction(AtLeast(0)) removes varargs scalar min(...) without removing 1-arg
@@ -213,7 +213,7 @@ TEST(InMemoryAndExtensions, ReindexRebuildsIndexesAndRollsBackUniqueViolations) 
     ASSERT_TRUE(prepared.statement.has_value());
     auto res = prepared.statement->Step();
     ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, res.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, res.error().code());
   }
   coll->collapse_all.store(false, std::memory_order_relaxed);
   EXPECT_EQ(QueryFirstColumn(db, "SELECT k FROM t INDEXED BY idx_t_k ORDER BY k"),

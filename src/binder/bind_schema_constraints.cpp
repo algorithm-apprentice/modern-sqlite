@@ -10,16 +10,16 @@ namespace {
   const Expression& expr = UnparenthesizedExpression(tree, id);
   const auto* literal = std::get_if<LiteralExpression>(&expr.payload);
   if (literal == nullptr ||
-      (literal->kind != LiteralKind::kInteger && literal->kind != LiteralKind::kReal)) {
+      (literal->kind != LiteralKind::Integer && literal->kind != LiteralKind::Real)) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInvalidLiteral, error_span,
+        BinderError(BindErrorCode::InvalidLiteral, error_span,
                     "second argument to likelihood() must be a constant between 0.0 and 1.0"));
   }
   const std::string_view token = Slice(tree.source(), literal->token).value_or(Utf8View{}).bytes();
   const double parsed = internal::ParseSqliteReal(StripNumericUnderscores(token));
   if (parsed < 0.0 || parsed > 1.0) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInvalidLiteral, error_span,
+        BinderError(BindErrorCode::InvalidLiteral, error_span,
                     "second argument to likelihood() must be a constant between 0.0 and 1.0"));
   }
   return parsed;
@@ -32,21 +32,21 @@ namespace {
   const std::size_t argc = fn.arguments.size();
   if (NamesEqual(fn_name, "coalesce")) {
     if (argc < 2U) {
-      return std::unexpected(BinderError(BindErrorCode::kWrongFunctionArity, span,
+      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
                                          "wrong number of arguments to function coalesce()"));
     }
     return {};
   }
   if (NamesEqual(fn_name, "ifnull")) {
     if (argc != 2U) {
-      return std::unexpected(BinderError(BindErrorCode::kWrongFunctionArity, span,
+      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
                                          "wrong number of arguments to function ifnull()"));
     }
     return {};
   }
   if (NamesEqual(fn_name, "iif")) {
     if (argc < 2U || (argc % 2U == 0U && argc > 2U)) {
-      return std::unexpected(BinderError(BindErrorCode::kWrongFunctionArity, span,
+      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
                                          "wrong number of arguments to function iif()"));
     }
     return {};
@@ -54,14 +54,14 @@ namespace {
   if (NamesEqual(fn_name, "likely") || NamesEqual(fn_name, "unlikely")) {
     if (argc != 1U) {
       return std::unexpected(
-          BinderError(BindErrorCode::kWrongFunctionArity, span,
+          BinderError(BindErrorCode::WrongFunctionArity, span,
                       "wrong number of arguments to function " + std::string{fn_name} + "()"));
     }
     return {};
   }
   if (NamesEqual(fn_name, "likelihood")) {
     if (argc != 2U) {
-      return std::unexpected(BinderError(BindErrorCode::kWrongFunctionArity, span,
+      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
                                          "wrong number of arguments to function likelihood()"));
     }
     auto prob = ParseSchemaLikelihoodProbability(tree, fn.arguments[1], span);
@@ -74,8 +74,8 @@ namespace {
 }
 
 [[nodiscard]] bool IsUnsupportedSchemaBinaryOp(BinaryOperator op) noexcept {
-  return op == BinaryOperator::kRegexp || op == BinaryOperator::kNotRegexp ||
-         op == BinaryOperator::kMatch || op == BinaryOperator::kNotMatch;
+  return op == BinaryOperator::Regexp || op == BinaryOperator::NotRegexp ||
+         op == BinaryOperator::Match || op == BinaryOperator::NotMatch;
 }
 
 }  // namespace
@@ -100,7 +100,7 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
       if (!validated.has_value()) {
         return std::unexpected(std::move(validated.error()));
       }
-      if (parenthesized_root && literal->kind == LiteralKind::kString) {
+      if (parenthesized_root && literal->kind == LiteralKind::String) {
         const std::string_view token = SpanText(literal->token);
         if (!token.empty() && token.front() == '"') {
           return std::unexpected(BinderError(
@@ -132,7 +132,7 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
                binary != nullptr) {
       if (IsUnsupportedSchemaBinaryOp(binary->op)) {
         const std::string_view fn_name =
-            (binary->op == BinaryOperator::kRegexp || binary->op == BinaryOperator::kNotRegexp)
+            (binary->op == BinaryOperator::Regexp || binary->op == BinaryOperator::NotRegexp)
                 ? "regexp"
                 : "match";
         return std::unexpected(NoSuchFunctionError(span, fn_name));
@@ -197,13 +197,13 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
         const bool is_agg = AggregateFunctionNameExists(*fn_name);
         const bool is_scalar = FunctionNameExists(*fn_name);
         if (is_agg && !is_scalar) {
-          return std::unexpected(BinderError(BindErrorCode::kAggregateMisuse, span,
+          return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,
                                              "misuse of aggregate function " + *fn_name + "()"));
         }
         if (is_scalar &&
             !environment_.functions().Resolve(*fn_name, fn->arguments.size()).has_value()) {
           return std::unexpected(
-              BinderError(BindErrorCode::kWrongFunctionArity, span,
+              BinderError(BindErrorCode::WrongFunctionArity, span,
                           "wrong number of arguments to function " + *fn_name + "()"));
         }
       }
@@ -239,21 +239,21 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
       continue;
     }
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "parameters prohibited in CHECK constraints"));
     }
     if (std::holds_alternative<SubqueryExpression>(expr.payload)) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "subqueries prohibited in CHECK constraints"));
     }
     if (std::holds_alternative<WildcardExpression>(expr.payload)) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "wildcard prohibited in CHECK constraints"));
     }
     if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
       if (ident->name.parts.size() != 1U) {
-        return std::unexpected(BinderError(BindErrorCode::kNoSuchColumn, span,
-                                           "qualified column prohibited in CHECK"));
+        return std::unexpected(
+            BinderError(BindErrorCode::NoSuchColumn, span, "qualified column prohibited in CHECK"));
       }
       auto col_name = Dequote(ident->name.parts.front());
       if (!col_name.has_value()) {
@@ -265,7 +265,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
           IsRowIdName(*col_name);
       if (!exists) {
         return std::unexpected(
-            BinderError(BindErrorCode::kNoSuchColumn, span, "no such column: " + *col_name));
+            BinderError(BindErrorCode::NoSuchColumn, span, "no such column: " + *col_name));
       }
       continue;
     }
@@ -275,7 +275,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
                binary != nullptr) {
       if (IsUnsupportedSchemaBinaryOp(binary->op)) {
         const std::string_view fn_name =
-            (binary->op == BinaryOperator::kRegexp || binary->op == BinaryOperator::kNotRegexp)
+            (binary->op == BinaryOperator::Regexp || binary->op == BinaryOperator::NotRegexp)
                 ? "regexp"
                 : "match";
         return std::unexpected(NoSuchFunctionError(span, fn_name));
@@ -319,7 +319,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
     } else if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
       if (fn->distinct || !fn->order_by.empty() || fn->filter.has_value() || fn->over.has_value() ||
           fn->name.parts.size() != 1U) {
-        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                            "invalid function call in CHECK constraint"));
       }
       auto fn_name = Dequote(fn->name.parts.front());
@@ -339,7 +339,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
         const bool is_agg = AggregateFunctionNameExists(*fn_name);
         const bool is_scalar = FunctionNameExists(*fn_name);
         if (is_agg && !is_scalar) {
-          return std::unexpected(BinderError(BindErrorCode::kAggregateMisuse, span,
+          return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,
                                              "misuse of aggregate function " + *fn_name + "()"));
         }
         if (!is_scalar) {
@@ -347,7 +347,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
         }
         if (!environment_.functions().Resolve(*fn_name, fn->arguments.size()).has_value()) {
           return std::unexpected(
-              BinderError(BindErrorCode::kWrongFunctionArity, span,
+              BinderError(BindErrorCode::WrongFunctionArity, span,
                           "wrong number of arguments to function " + *fn_name + "()"));
         }
       }
@@ -372,17 +372,17 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
       continue;
     }
     if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload); lit != nullptr) {
-      if (lit->kind == LiteralKind::kCurrentDate || lit->kind == LiteralKind::kCurrentTime ||
-          lit->kind == LiteralKind::kCurrentTimestamp) {
+      if (lit->kind == LiteralKind::CurrentDate || lit->kind == LiteralKind::CurrentTime ||
+          lit->kind == LiteralKind::CurrentTimestamp) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInvalidInput, span,
+            BinderError(BindErrorCode::InvalidInput, span,
                         "non-deterministic functions prohibited in generated columns"));
       }
       if (auto valid_lit = ValidateLiteralToken(*lit, false); !valid_lit.has_value()) {
         return std::unexpected(std::move(valid_lit.error()));
       }
       const std::string_view token = SpanText(lit->token);
-      if (lit->kind == LiteralKind::kString && !token.empty() && token.front() == '"') {
+      if (lit->kind == LiteralKind::String && !token.empty() && token.front() == '"') {
         auto decoded = Dequote(lit->token);
         if (!decoded.has_value()) {
           return std::unexpected(std::move(decoded.error()));
@@ -391,31 +391,31 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
             column_names, [&](const std::string& col) { return NamesEqual(col, *decoded); });
         if (!options_.enable_double_quoted_strings && !exists) {
           return std::unexpected(
-              BinderError(BindErrorCode::kNoSuchColumn, span, "no such column: " + *decoded));
+              BinderError(BindErrorCode::NoSuchColumn, span, "no such column: " + *decoded));
         }
       }
       continue;
     }
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "parameters prohibited in generated columns"));
     }
     if (std::holds_alternative<SubqueryExpression>(expr.payload)) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "subqueries prohibited in generated columns"));
     }
     if (std::holds_alternative<RaiseExpression>(expr.payload)) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "RAISE() may only be used within a trigger-program"));
     }
     if (std::holds_alternative<WildcardExpression>(expr.payload)) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "wildcard prohibited in generated columns"));
     }
     if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
       if (ident->name.parts.size() != 1U) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInvalidInput, span,
+            BinderError(BindErrorCode::InvalidInput, span,
                         "the \".\" operator is prohibited in generated columns"));
       }
       auto col_name = Dequote(ident->name.parts.front());
@@ -429,7 +429,7 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
           options_.enable_double_quoted_strings && !raw_tok.empty() && raw_tok.front() == '"';
       if (!exists && !dqs_literal && !internal::DefaultBooleanValue(tree_, *ident).has_value()) {
         return std::unexpected(
-            BinderError(BindErrorCode::kNoSuchColumn, span, "no such column: " + *col_name));
+            BinderError(BindErrorCode::NoSuchColumn, span, "no such column: " + *col_name));
       }
       continue;
     }
@@ -439,7 +439,7 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
                binary != nullptr) {
       if (IsUnsupportedSchemaBinaryOp(binary->op)) {
         const std::string_view fn_name =
-            (binary->op == BinaryOperator::kRegexp || binary->op == BinaryOperator::kNotRegexp)
+            (binary->op == BinaryOperator::Regexp || binary->op == BinaryOperator::NotRegexp)
                 ? "regexp"
                 : "match";
         return std::unexpected(NoSuchFunctionError(span, fn_name));
@@ -453,7 +453,7 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
         return std::unexpected(std::move(name.error()));
       }
       if (FindRegisteredCollation(*name) == nullptr) {
-        return std::unexpected(BinderError(BindErrorCode::kNoSuchCollation, collate->collation,
+        return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, collate->collation,
                                            "no such collation sequence: " + *name));
       }
       pending.push_back(collate->operand);
@@ -487,7 +487,7 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
     } else if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
       if (fn->distinct || !fn->order_by.empty() || fn->filter.has_value() || fn->over.has_value() ||
           fn->name.parts.size() != 1U) {
-        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                            "invalid function call in generated column"));
       }
       auto fn_name = Dequote(fn->name.parts.front());
@@ -507,7 +507,7 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
         const bool is_agg = AggregateFunctionNameExists(*fn_name);
         const bool is_scalar = FunctionNameExists(*fn_name);
         if (is_agg && !is_scalar) {
-          return std::unexpected(BinderError(BindErrorCode::kAggregateMisuse, span,
+          return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,
                                              "misuse of aggregate function " + *fn_name + "()"));
         }
         if (!is_scalar) {
@@ -516,12 +516,12 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
         auto resolved = environment_.functions().Resolve(*fn_name, fn->arguments.size());
         if (!resolved.has_value()) {
           return std::unexpected(
-              BinderError(BindErrorCode::kWrongFunctionArity, span,
+              BinderError(BindErrorCode::WrongFunctionArity, span,
                           "wrong number of arguments to function " + *fn_name + "()"));
         }
         if (!(**resolved).is_deterministic()) {
           return std::unexpected(
-              BinderError(BindErrorCode::kInvalidInput, span,
+              BinderError(BindErrorCode::InvalidInput, span,
                           "non-deterministic functions prohibited in generated columns"));
         }
       }
@@ -539,12 +539,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
     bool* references_rowid, bool allow_rowid, bool require_deterministic,
     bool expand_virtual_columns, ExpressionFlagSource virtual_flag_source) {
   enum class WorkKind : std::uint8_t {
-    kEnter,
-    kFinish,
-    kFinishVirtual,
+    Enter,
+    Finish,
+    FinishVirtual,
   };
   struct WorkFrame {
-    WorkKind kind = WorkKind::kEnter;
+    WorkKind kind = WorkKind::Enter;
     const SyntaxTree* tree = nullptr;
     ExpressionId expr_id{};
     std::size_t depth = 0U;
@@ -578,21 +578,21 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                   SourceSpan span) -> BindExpected<std::string> {
     auto decoded = internal::DequoteSqlToken(SpanText(tree, span));
     if (!decoded.has_value()) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidLiteral, owner_span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidLiteral, owner_span,
                                          "unterminated quoted schema token"));
     }
     return std::move(*decoded);
   };
 
   enum class ResolvedSchemaColumn : std::uint8_t {
-    kNotFound,
-    kPushedValue,
-    kScheduledVirtual,
+    NotFound,
+    PushedValue,
+    ScheduledVirtual,
   };
   const auto resolve_schema_column =
       [&](std::string_view name, std::size_t cur_depth) -> BindExpected<ResolvedSchemaColumn> {
     if (!allow_columns || target == nullptr) {
-      return ResolvedSchemaColumn::kNotFound;
+      return ResolvedSchemaColumn::NotFound;
     }
     for (std::size_t col_idx = 0; col_idx < target->columns.size(); ++col_idx) {
       if (NamesEqual(target->columns[col_idx].name, name)) {
@@ -605,13 +605,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         if (expand_virtual_columns && catalog_col.is_virtual() &&
             target->check_source_id.has_value()) {
           if (!catalog_col.generated_expression.has_value()) {
-            return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, owner_span,
+            return std::unexpected(BinderError(BindErrorCode::InternalInvariant, owner_span,
                                                "virtual column metadata is incomplete"));
           }
           for (const auto& [active_tid, active_cid] : active_virtual_columns_) {
             if (active_tid == target->table && active_cid == ColumnId{col_idx}) {
               return std::unexpected(
-                  BinderError(BindErrorCode::kInvalidInput, owner_span,
+                  BinderError(BindErrorCode::InvalidInput, owner_span,
                               "generated column loop on \"" + catalog_col.name + "\""));
             }
           }
@@ -619,12 +619,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           if (cur_depth + 1U > kMaximumExpressionConstructionDepth ||
               virtual_expansion_steps_ > 256U) {
             return std::unexpected(
-                BinderError(BindErrorCode::kExpressionDepthExceeded, owner_span,
+                BinderError(BindErrorCode::ExpressionDepthExceeded, owner_span,
                             "virtual generated column expansion depth exceeded"));
           }
           active_virtual_columns_.emplace_back(target->table, ColumnId{col_idx});
           work.push_back(WorkFrame{
-              .kind = WorkKind::kFinishVirtual,
+              .kind = WorkKind::FinishVirtual,
               .virtual_table = target->table,
               .virtual_column = ColumnId{col_idx},
               .virtual_source_column = col_id,
@@ -632,12 +632,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           const SyntaxTree& def_tree =
               catalog_->definition(catalog_col.generated_expression->definition);
           work.push_back(WorkFrame{
-              .kind = WorkKind::kEnter,
+              .kind = WorkKind::Enter,
               .tree = &def_tree,
               .expr_id = catalog_col.generated_expression->expression,
               .depth = cur_depth + 1U,
           });
-          return ResolvedSchemaColumn::kScheduledVirtual;
+          return ResolvedSchemaColumn::ScheduledVirtual;
         }
         auto collation = InternCollation(catalog_col.collation_name, owner_span);
         if (!collation.has_value()) {
@@ -652,7 +652,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           return std::unexpected(std::move(expr.error()));
         }
         values.push_back(*expr);
-        return ResolvedSchemaColumn::kPushedValue;
+        return ResolvedSchemaColumn::PushedValue;
       }
     }
     if (allow_rowid && IsRowIdName(name) && target->check_source_id.has_value()) {
@@ -664,7 +664,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         (*references_column)[target->rowid_alias->value] = true;
       }
       ExpressionProperties props;
-      props.affinity = TypeAffinity::kInteger;
+      props.affinity = TypeAffinity::Integer;
       auto expr =
           AppendExpression(owner_span, BoundRowIdExpression{.source = *target->check_source_id},
                            props, ExpressionFlagSource::ExplicitProperties);
@@ -672,13 +672,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         return std::unexpected(std::move(expr.error()));
       }
       values.push_back(*expr);
-      return ResolvedSchemaColumn::kPushedValue;
+      return ResolvedSchemaColumn::PushedValue;
     }
-    return ResolvedSchemaColumn::kNotFound;
+    return ResolvedSchemaColumn::NotFound;
   };
 
   work.push_back(WorkFrame{
-      .kind = WorkKind::kEnter,
+      .kind = WorkKind::Enter,
       .tree = &schema_tree,
       .expr_id = root,
       .depth = 0U,
@@ -688,12 +688,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
     const WorkFrame frame = work.back();
     work.pop_back();
 
-    if (frame.kind == WorkKind::kFinishVirtual) {
+    if (frame.kind == WorkKind::FinishVirtual) {
       if (active_virtual_columns_.size() > saved_active_virtuals) {
         active_virtual_columns_.pop_back();
       }
       if (values.empty()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, owner_span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, owner_span,
                                            "virtual column evaluation stack underflow"));
       }
       const BoundExpressionId value_expr = values.back();
@@ -729,15 +729,15 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
     const SyntaxTree& cur_tree = *frame.tree;
     const Expression& expr = cur_tree.expression(frame.expr_id);
 
-    if (frame.kind == WorkKind::kEnter) {
+    if (frame.kind == WorkKind::Enter) {
       if (frame.depth > kMaximumExpressionConstructionDepth) {
-        return std::unexpected(BinderError(BindErrorCode::kExpressionDepthExceeded, owner_span,
+        return std::unexpected(BinderError(BindErrorCode::ExpressionDepthExceeded, owner_span,
                                            "schema expression depth exceeded"));
       }
       if (const auto* paren = std::get_if<ParenthesizedExpression>(&expr.payload);
           paren != nullptr) {
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = paren->inner,
             .depth = frame.depth + 1U,
@@ -745,12 +745,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         continue;
       }
       if (const auto* literal = std::get_if<LiteralExpression>(&expr.payload); literal != nullptr) {
-        if (literal->kind == LiteralKind::kCurrentDate ||
-            literal->kind == LiteralKind::kCurrentTime ||
-            literal->kind == LiteralKind::kCurrentTimestamp) {
+        if (literal->kind == LiteralKind::CurrentDate ||
+            literal->kind == LiteralKind::CurrentTime ||
+            literal->kind == LiteralKind::CurrentTimestamp) {
           if (require_deterministic) {
             return std::unexpected(
-                BinderError(BindErrorCode::kInvalidInput, owner_span,
+                BinderError(BindErrorCode::InvalidInput, owner_span,
                             "non-deterministic functions prohibited in generated columns"));
           }
           ExpressionProperties props;
@@ -764,23 +764,23 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           continue;
         }
         const std::string_view token = SpanText(cur_tree, literal->token);
-        if (literal->kind == LiteralKind::kTrue || literal->kind == LiteralKind::kFalse) {
+        if (literal->kind == LiteralKind::True || literal->kind == LiteralKind::False) {
           auto col = resolve_schema_column(token, frame.depth);
           if (!col.has_value()) {
             return std::unexpected(std::move(col.error()));
           }
-          if (*col != ResolvedSchemaColumn::kNotFound) {
+          if (*col != ResolvedSchemaColumn::NotFound) {
             continue;
           }
           auto out =
-              AppendBooleanConstant(literal->kind == LiteralKind::kTrue, owner_span, std::nullopt);
+              AppendBooleanConstant(literal->kind == LiteralKind::True, owner_span, std::nullopt);
           if (!out.has_value()) {
             return std::unexpected(std::move(out.error()));
           }
           values.push_back(*out);
           continue;
         }
-        if (literal->kind == LiteralKind::kString && !token.empty() && token.front() == '"') {
+        if (literal->kind == LiteralKind::String && !token.empty() && token.front() == '"') {
           auto decoded = dequote_schema(cur_tree, literal->token);
           if (!decoded.has_value()) {
             return std::unexpected(std::move(decoded.error()));
@@ -789,11 +789,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           if (!col.has_value()) {
             return std::unexpected(std::move(col.error()));
           }
-          if (*col != ResolvedSchemaColumn::kNotFound) {
+          if (*col != ResolvedSchemaColumn::NotFound) {
             continue;
           }
           if (!options_.enable_double_quoted_strings && allow_columns) {
-            return std::unexpected(BinderError(BindErrorCode::kNoSuchColumn, owner_span,
+            return std::unexpected(BinderError(BindErrorCode::NoSuchColumn, owner_span,
                                                "no such column: " + *decoded));
           }
           auto out = AppendExpression(
@@ -805,7 +805,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           values.push_back(*out);
           continue;
         }
-        if (!allow_columns && literal->kind == LiteralKind::kString && !IsQuotedToken(token)) {
+        if (!allow_columns && literal->kind == LiteralKind::String && !IsQuotedToken(token)) {
           auto out = AppendExpression(
               owner_span, BoundLiteralExpression{.value = SqlValue::Text(std::string{token})}, {},
               ExpressionFlagSource::ExplicitProperties);
@@ -843,7 +843,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
                                              "default value is not constant"));
         }
         if (ident->name.parts.size() != 1U) {
-          return std::unexpected(BinderError(BindErrorCode::kNoSuchColumn, owner_span,
+          return std::unexpected(BinderError(BindErrorCode::NoSuchColumn, owner_span,
                                              "qualified column prohibited in CHECK"));
         }
         auto col_name = dequote_schema(cur_tree, ident->name.parts.front());
@@ -854,7 +854,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         if (!resolved.has_value()) {
           return std::unexpected(std::move(resolved.error()));
         }
-        if (*resolved != ResolvedSchemaColumn::kNotFound) {
+        if (*resolved != ResolvedSchemaColumn::NotFound) {
           continue;
         }
         const std::string_view raw_tok = SpanText(cur_tree, ident->name.parts.front());
@@ -878,14 +878,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           continue;
         }
         return std::unexpected(
-            BinderError(BindErrorCode::kNoSuchColumn, owner_span, "no such column: " + *col_name));
+            BinderError(BindErrorCode::NoSuchColumn, owner_span, "no such column: " + *col_name));
       }
       if (const auto* unary = std::get_if<UnaryExpression>(&expr.payload); unary != nullptr) {
-        if (unary->op == UnaryOperator::kNegative) {
+        if (unary->op == UnaryOperator::Negative) {
           if (const LiteralExpression* lit =
                   internal::UnaryNumericLiteral(cur_tree, unary->operand);
               lit != nullptr &&
-              (lit->kind == LiteralKind::kInteger || lit->kind == LiteralKind::kReal)) {
+              (lit->kind == LiteralKind::Integer || lit->kind == LiteralKind::Real)) {
             auto val = MaterializeLiteralValue(lit->kind, SpanText(cur_tree, lit->token),
                                                owner_span, true);
             if (!val.has_value()) {
@@ -902,13 +902,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           }
         }
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = unary->operand,
             .depth = frame.depth + 1U,
@@ -918,25 +918,25 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       if (const auto* binary = std::get_if<BinaryExpression>(&expr.payload); binary != nullptr) {
         if (IsUnsupportedSchemaBinaryOp(binary->op)) {
           const std::string_view fn_name =
-              (binary->op == BinaryOperator::kRegexp || binary->op == BinaryOperator::kNotRegexp)
+              (binary->op == BinaryOperator::Regexp || binary->op == BinaryOperator::NotRegexp)
                   ? "regexp"
                   : "match";
           return NoSuchFunction(owner_span, fn_name);
         }
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = binary->right,
             .depth = frame.depth + 1U,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = binary->left,
             .depth = frame.depth + 1U,
@@ -945,13 +945,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       }
       if (const auto* collate = std::get_if<CollateExpression>(&expr.payload); collate != nullptr) {
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = collate->operand,
             .depth = frame.depth + 1U,
@@ -960,13 +960,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       }
       if (const auto* cast = std::get_if<CastExpression>(&expr.payload); cast != nullptr) {
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = cast->operand,
             .depth = frame.depth + 1U,
@@ -976,13 +976,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       if (const auto* null_test = std::get_if<NullTestExpression>(&expr.payload);
           null_test != nullptr) {
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = null_test->operand,
             .depth = frame.depth + 1U,
@@ -991,25 +991,25 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       }
       if (const auto* between = std::get_if<BetweenExpression>(&expr.payload); between != nullptr) {
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = between->high,
             .depth = frame.depth + 1U,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = between->low,
             .depth = frame.depth + 1U,
         });
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = between->operand,
             .depth = frame.depth + 1U,
@@ -1019,14 +1019,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       if (const auto* case_expr = std::get_if<CaseExpression>(&expr.payload);
           case_expr != nullptr) {
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         if (case_expr->else_expression.has_value()) {
           work.push_back(WorkFrame{
-              .kind = WorkKind::kEnter,
+              .kind = WorkKind::Enter,
               .tree = &cur_tree,
               .expr_id = *case_expr->else_expression,
               .depth = frame.depth + 1U,
@@ -1035,13 +1035,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         for (std::size_t idx = case_expr->branches.size(); idx > 0U; --idx) {
           const CaseWhenClause& branch = case_expr->branches[idx - 1U];
           work.push_back(WorkFrame{
-              .kind = WorkKind::kEnter,
+              .kind = WorkKind::Enter,
               .tree = &cur_tree,
               .expr_id = branch.then,
               .depth = frame.depth + 1U,
           });
           work.push_back(WorkFrame{
-              .kind = WorkKind::kEnter,
+              .kind = WorkKind::Enter,
               .tree = &cur_tree,
               .expr_id = branch.when,
               .depth = frame.depth + 1U,
@@ -1049,7 +1049,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         }
         if (case_expr->base.has_value()) {
           work.push_back(WorkFrame{
-              .kind = WorkKind::kEnter,
+              .kind = WorkKind::Enter,
               .tree = &cur_tree,
               .expr_id = *case_expr->base,
               .depth = frame.depth + 1U,
@@ -1059,21 +1059,21 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       }
       if (const auto* in_expr = std::get_if<InExpression>(&expr.payload); in_expr != nullptr) {
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         for (std::size_t idx = in_expr->values.size(); idx > 0U; --idx) {
           work.push_back(WorkFrame{
-              .kind = WorkKind::kEnter,
+              .kind = WorkKind::Enter,
               .tree = &cur_tree,
               .expr_id = in_expr->values[idx - 1U],
               .depth = frame.depth + 1U,
           });
         }
         work.push_back(WorkFrame{
-            .kind = WorkKind::kEnter,
+            .kind = WorkKind::Enter,
             .tree = &cur_tree,
             .expr_id = in_expr->operand,
             .depth = frame.depth + 1U,
@@ -1083,7 +1083,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
         if (fn->distinct || !fn->order_by.empty() || fn->filter.has_value() ||
             fn->over.has_value() || fn->name.parts.size() != 1U) {
-          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, owner_span,
+          return std::unexpected(BinderError(BindErrorCode::InvalidInput, owner_span,
                                              "unsupported function in schema expr"));
         }
         auto fn_name = dequote_schema(cur_tree, fn->name.parts.front());
@@ -1099,14 +1099,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
             return std::unexpected(std::move(prob.error()));
           }
           work.push_back(WorkFrame{
-              .kind = WorkKind::kFinish,
+              .kind = WorkKind::Finish,
               .tree = &cur_tree,
               .expr_id = frame.expr_id,
               .depth = frame.depth,
               .likelihood_prob = *prob,
           });
           work.push_back(WorkFrame{
-              .kind = WorkKind::kEnter,
+              .kind = WorkKind::Enter,
               .tree = &cur_tree,
               .expr_id = fn->arguments[0],
               .depth = frame.depth + 1U,
@@ -1114,14 +1114,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           continue;
         }
         work.push_back(WorkFrame{
-            .kind = WorkKind::kFinish,
+            .kind = WorkKind::Finish,
             .tree = &cur_tree,
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
         for (std::size_t idx = fn->arguments.size(); idx > 0U; --idx) {
           work.push_back(WorkFrame{
-              .kind = WorkKind::kEnter,
+              .kind = WorkKind::Enter,
               .tree = &cur_tree,
               .expr_id = fn->arguments[idx - 1U],
               .depth = frame.depth + 1U,
@@ -1130,26 +1130,26 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         continue;
       }
       return std::unexpected(
-          BinderError(BindErrorCode::kInvalidInput, owner_span, "unsupported schema expression"));
+          BinderError(BindErrorCode::InvalidInput, owner_span, "unsupported schema expression"));
     }
 
-    // WorkKind::kFinish
+    // WorkKind::Finish
     if (const auto* unary = std::get_if<UnaryExpression>(&expr.payload); unary != nullptr) {
       const BoundExpressionId operand = values.back();
       values.pop_back();
-      BoundUnaryOperation op = BoundUnaryOperation::kPositive;
+      BoundUnaryOperation op = BoundUnaryOperation::Positive;
       switch (unary->op) {
-        case UnaryOperator::kPositive:
-          op = BoundUnaryOperation::kPositive;
+        case UnaryOperator::Positive:
+          op = BoundUnaryOperation::Positive;
           break;
-        case UnaryOperator::kNegative:
-          op = BoundUnaryOperation::kNegative;
+        case UnaryOperator::Negative:
+          op = BoundUnaryOperation::Negative;
           break;
-        case UnaryOperator::kBitwiseNot:
-          op = BoundUnaryOperation::kBitwiseNot;
+        case UnaryOperator::BitwiseNot:
+          op = BoundUnaryOperation::BitwiseNot;
           break;
-        case UnaryOperator::kNot:
-          op = BoundUnaryOperation::kLogicalNot;
+        case UnaryOperator::Not:
+          op = BoundUnaryOperation::LogicalNot;
           break;
       }
       auto out = AppendBoundUnary(op, operand, owner_span, ConstructionProperties{});
@@ -1164,13 +1164,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       values.pop_back();
       const BoundExpressionId left = values.back();
       values.pop_back();
-      if (binary->op == BinaryOperator::kJsonExtract ||
-          binary->op == BinaryOperator::kJsonExtractText) {
+      if (binary->op == BinaryOperator::JsonExtract ||
+          binary->op == BinaryOperator::JsonExtractText) {
         const std::string_view fn_name =
-            binary->op == BinaryOperator::kJsonExtractText ? "->>" : "->";
+            binary->op == BinaryOperator::JsonExtractText ? "->>" : "->";
         auto resolved = environment_.functions().Resolve(fn_name, 2U);
         if (!resolved.has_value()) {
-          return std::unexpected(BinderError(BindErrorCode::kNoSuchFunction, owner_span,
+          return std::unexpected(BinderError(BindErrorCode::NoSuchFunction, owner_span,
                                              std::string{resolved.error().message()}));
         }
         auto fn_id = InternFunction(**resolved, owner_span);
@@ -1195,15 +1195,15 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         values.push_back(*call);
         continue;
       }
-      if (binary->op == BinaryOperator::kLike || binary->op == BinaryOperator::kNotLike ||
-          binary->op == BinaryOperator::kGlob || binary->op == BinaryOperator::kNotGlob) {
+      if (binary->op == BinaryOperator::Like || binary->op == BinaryOperator::NotLike ||
+          binary->op == BinaryOperator::Glob || binary->op == BinaryOperator::NotGlob) {
         const bool is_glob =
-            binary->op == BinaryOperator::kGlob || binary->op == BinaryOperator::kNotGlob;
+            binary->op == BinaryOperator::Glob || binary->op == BinaryOperator::NotGlob;
         const bool negated =
-            binary->op == BinaryOperator::kNotLike || binary->op == BinaryOperator::kNotGlob;
+            binary->op == BinaryOperator::NotLike || binary->op == BinaryOperator::NotGlob;
         auto resolved = environment_.functions().Resolve(is_glob ? "glob" : "like", 2U);
         if (!resolved.has_value()) {
-          return std::unexpected(BinderError(BindErrorCode::kNoSuchFunction, owner_span,
+          return std::unexpected(BinderError(BindErrorCode::NoSuchFunction, owner_span,
                                              std::string{resolved.error().message()}));
         }
         auto fn_id = InternFunction(**resolved, owner_span);
@@ -1229,7 +1229,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           values.push_back(*call);
           continue;
         }
-        auto neg = AppendBoundUnary(BoundUnaryOperation::kLogicalNot, *call, owner_span,
+        auto neg = AppendBoundUnary(BoundUnaryOperation::LogicalNot, *call, owner_span,
                                     ConstructionProperties{});
         if (!neg.has_value()) {
           return std::unexpected(std::move(neg.error()));
@@ -1237,14 +1237,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         values.push_back(*neg);
         continue;
       }
-      if (binary->op == BinaryOperator::kIs || binary->op == BinaryOperator::kIsNot) {
+      if (binary->op == BinaryOperator::Is || binary->op == BinaryOperator::IsNot) {
         if (const std::optional<bool> truth = TruthLiteral(right); truth.has_value()) {
           auto out = AppendExpression(
               owner_span,
               BoundTruthTestExpression{
                   .operand = left,
-                  .expected = *truth ? BoundTruthValue::kTrue : BoundTruthValue::kFalse,
-                  .negated = binary->op == BinaryOperator::kIsNot,
+                  .expected = *truth ? BoundTruthValue::True : BoundTruthValue::False,
+                  .negated = binary->op == BinaryOperator::IsNot,
               },
               PropagatedExplicitProperties(std::array{left, right}),
               ExpressionFlagSource::ExplicitProperties);
@@ -1262,7 +1262,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           auto out = AppendExpression(owner_span,
                                       BoundComparisonExpression{
                                           .comparison = ToSqlComparison(binary->op),
-                                          .affinity = TypeAffinity::kNone,
+                                          .affinity = TypeAffinity::None,
                                           .collation = *coll,
                                           .left = left,
                                           .right = right,
@@ -1315,23 +1315,23 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       const BoundExpressionId operand = values.back();
       values.pop_back();
       const TypeAffinity affinity = DetermineTypeAffinity(SpanText(cur_tree, cast->type_name));
-      CastTarget cast_target = CastTarget::kNumeric;
+      CastTarget cast_target = CastTarget::Numeric;
       switch (affinity) {
-        case TypeAffinity::kInteger:
-          cast_target = CastTarget::kInteger;
+        case TypeAffinity::Integer:
+          cast_target = CastTarget::Integer;
           break;
-        case TypeAffinity::kReal:
-          cast_target = CastTarget::kReal;
+        case TypeAffinity::Real:
+          cast_target = CastTarget::Real;
           break;
-        case TypeAffinity::kText:
-          cast_target = CastTarget::kText;
+        case TypeAffinity::Text:
+          cast_target = CastTarget::Text;
           break;
-        case TypeAffinity::kBlob:
-        case TypeAffinity::kNone:
-          cast_target = CastTarget::kBlob;
+        case TypeAffinity::Blob:
+        case TypeAffinity::None:
+          cast_target = CastTarget::Blob;
           break;
-        case TypeAffinity::kNumeric:
-          cast_target = CastTarget::kNumeric;
+        case TypeAffinity::Numeric:
+          cast_target = CastTarget::Numeric;
           break;
       }
       const ExpressionProperties operand_props = Properties(operand);
@@ -1364,8 +1364,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       auto out = AppendExpression(
           owner_span,
           BoundComparisonExpression{
-              .comparison = null_test->negated ? SqlComparison::kIsNot : SqlComparison::kIs,
-              .affinity = TypeAffinity::kNone,
+              .comparison = null_test->negated ? SqlComparison::IsNot : SqlComparison::Is,
+              .affinity = TypeAffinity::None,
               .collation = *coll,
               .left = operand,
               .right = *null_lit,
@@ -1566,7 +1566,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       }
       if (require_deterministic && !(**resolved).is_deterministic()) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInvalidInput, owner_span,
+            BinderError(BindErrorCode::InvalidInput, owner_span,
                         "non-deterministic functions prohibited in generated columns"));
       }
       auto fn_id = InternFunction(**resolved, owner_span);
@@ -1592,10 +1592,10 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       continue;
     }
     return std::unexpected(
-        BinderError(BindErrorCode::kInvalidInput, owner_span, "unsupported schema expression"));
+        BinderError(BindErrorCode::InvalidInput, owner_span, "unsupported schema expression"));
   }
   if (values.size() != 1U) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, owner_span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, owner_span,
                                        "schema expression binding did not produce a single value"));
   }
   return values.back();
@@ -1608,12 +1608,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindVirtualColumn(
   const CatalogTable& table = catalog_->table(table_id);
   const CatalogColumn& col = table.columns[col_id.value];
   if (!col.is_virtual() || !col.generated_expression.has_value()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "virtual column metadata is incomplete"));
   }
   for (const auto& [active_tid, active_cid] : active_virtual_columns_) {
     if (active_tid == table_id && active_cid == col_id) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                          "generated column loop on \"" + col.name + "\""));
     }
   }
@@ -1716,8 +1716,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindVirtualColumn(
     auto is_null_cond = AppendExpression(
         span,
         BoundComparisonExpression{
-            .comparison = SqlComparison::kIs,
-            .affinity = TypeAffinity::kNone,
+            .comparison = SqlComparison::Is,
+            .affinity = TypeAffinity::None,
             .collation = *bin_coll,
             .left = *guard_operand,
             .right = *null_lit,
@@ -1791,7 +1791,7 @@ BindExpected<void> StatementBinder::BindTargetGeneratedColumns(BoundMutationTarg
 
   struct PendingGen {
     ColumnId column{};
-    GeneratedColumnKind kind = GeneratedColumnKind::kVirtual;
+    GeneratedColumnKind kind = GeneratedColumnKind::Virtual;
     BoundExpressionId expression{0};
     std::vector<bool> deps{};
   };
@@ -1802,7 +1802,7 @@ BindExpected<void> StatementBinder::BindTargetGeneratedColumns(BoundMutationTarg
       continue;
     }
     if (!col.generated_expression.has_value()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, target.span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, target.span,
                                          "generated column expression is missing"));
     }
     std::vector<bool> refs(target.columns.size(), false);
@@ -1859,7 +1859,7 @@ BindExpected<void> StatementBinder::BindTargetGeneratedColumns(BoundMutationTarg
       for (std::size_t i = 0; i < pending.size(); ++i) {
         if (!emitted[i]) {
           const std::string& cname = catalog_table.columns[pending[i].column.value].name;
-          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, target.span,
+          return std::unexpected(BinderError(BindErrorCode::InvalidInput, target.span,
                                              "generated column loop on \"" + cname + "\""));
         }
       }
@@ -1919,8 +1919,8 @@ BindExpected<void> StatementBinder::BindUpdateNotNullDefaults(BoundUpdate::Impl&
       continue;
     }
     const ConflictAction effective =
-        update.conflict != ConflictAction::kDefault ? update.conflict : column.not_null_conflict;
-    if (effective != ConflictAction::kReplace) {
+        update.conflict != ConflictAction::Default ? update.conflict : column.not_null_conflict;
+    if (effective != ConflictAction::Replace) {
       continue;
     }
     const bool updated =
@@ -1971,13 +1971,13 @@ BindExpected<void> StatementBinder::MaterializeInsertDefaults(BoundInsert::Impl&
   }
   std::optional<BindError> value_error;
   for (BoundMutationColumn& column : insert.target.columns) {
-    if (column.rowid_alias || column.generated_kind != GeneratedColumnKind::kNone) {
+    if (column.rowid_alias || column.generated_kind != GeneratedColumnKind::None) {
       continue;
     }
     const ConflictAction effective_nn =
-        insert.conflict != ConflictAction::kDefault ? insert.conflict : column.not_null_conflict;
+        insert.conflict != ConflictAction::Default ? insert.conflict : column.not_null_conflict;
     const bool needed_for_replace =
-        column.not_null && column.has_default && effective_nn == ConflictAction::kReplace;
+        column.not_null && column.has_default && effective_nn == ConflictAction::Replace;
     const bool omitted =
         insert.default_values || (insert.explicit_columns && !supplied[column.column.value]);
     column.omitted_in_insert = omitted;
@@ -2032,13 +2032,13 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstant(const SyntaxTr
     }
     const auto* unary = std::get_if<UnaryExpression>(&payload);
     if (unary == nullptr ||
-        (unary->op != UnaryOperator::kPositive && unary->op != UnaryOperator::kNegative)) {
+        (unary->op != UnaryOperator::Positive && unary->op != UnaryOperator::Negative)) {
       break;
     }
-    if (unary->op == UnaryOperator::kNegative) {
+    if (unary->op == UnaryOperator::Negative) {
       const auto* literal = internal::UnaryNumericLiteral(tree, unary->operand);
       if (literal != nullptr &&
-          (literal->kind == LiteralKind::kInteger || literal->kind == LiteralKind::kReal)) {
+          (literal->kind == LiteralKind::Integer || literal->kind == LiteralKind::Real)) {
         if (auto validated = ValidateLiteralToken(tree, *literal, true); !validated.has_value()) {
           return std::unexpected(std::move(validated.error()));
         }
@@ -2080,17 +2080,17 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(const Synt
   if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
       literal != nullptr) {
     const std::string_view token = SpanText(tree, literal->token);
-    if (origin == ConstantSyntaxOrigin::Schema && literal->kind == LiteralKind::kNull &&
-        IsExactlyTokenKind(token, TokenKind::kVariable)) {
+    if (origin == ConstantSyntaxOrigin::Schema && literal->kind == LiteralKind::Null &&
+        IsExactlyTokenKind(token, TokenKind::Variable)) {
       return SqlValue{};
     }
     BindExpected<void> validated = ValidateLiteralToken(tree, *literal, true);
     if (!validated.has_value()) {
       return std::unexpected(std::move(validated.error()));
     }
-    if (literal->kind == LiteralKind::kCurrentDate || literal->kind == LiteralKind::kCurrentTime ||
-        literal->kind == LiteralKind::kCurrentTimestamp) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, expression.span,
+    if (literal->kind == LiteralKind::CurrentDate || literal->kind == LiteralKind::CurrentTime ||
+        literal->kind == LiteralKind::CurrentTimestamp) {
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, expression.span,
                                          "current-time defaults are not supported"));
     }
     return MaterializeLiteralValue(literal->kind, token, literal->token);
@@ -2108,28 +2108,28 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(const Synt
       return std::unexpected(std::move(inner.error()));
     }
     const TypeAffinity target_aff = DetermineTypeAffinity(SpanText(tree, cast->type_name));
-    CastTarget cast_target = CastTarget::kNumeric;
+    CastTarget cast_target = CastTarget::Numeric;
     switch (target_aff) {
-      case TypeAffinity::kInteger:
-        cast_target = CastTarget::kInteger;
+      case TypeAffinity::Integer:
+        cast_target = CastTarget::Integer;
         break;
-      case TypeAffinity::kReal:
-        cast_target = CastTarget::kReal;
+      case TypeAffinity::Real:
+        cast_target = CastTarget::Real;
         break;
-      case TypeAffinity::kText:
-        cast_target = CastTarget::kText;
+      case TypeAffinity::Text:
+        cast_target = CastTarget::Text;
         break;
-      case TypeAffinity::kBlob:
-      case TypeAffinity::kNone:
-        cast_target = CastTarget::kBlob;
+      case TypeAffinity::Blob:
+      case TypeAffinity::None:
+        cast_target = CastTarget::Blob;
         break;
-      case TypeAffinity::kNumeric:
-        cast_target = CastTarget::kNumeric;
+      case TypeAffinity::Numeric:
+        cast_target = CastTarget::Numeric;
         break;
     }
     return CastValue(std::move(*inner), cast_target);
   }
-  return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, expression.span,
+  return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, expression.span,
                                      "default value must be a constant literal"));
 }
 

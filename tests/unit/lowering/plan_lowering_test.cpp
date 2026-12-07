@@ -72,12 +72,12 @@ template <typename T>
 }
 
 void ExpectInteger(const SqlValue& value, std::int64_t expected) {
-  EXPECT_EQ(SqlValueType::kInteger, value.type());
+  EXPECT_EQ(SqlValueType::Integer, value.type());
   EXPECT_EQ(expected, value.integer_value());
 }
 
 void ExpectReal(const SqlValue& value, double expected) {
-  EXPECT_EQ(SqlValueType::kReal, value.type());
+  EXPECT_EQ(SqlValueType::Real, value.type());
   ASSERT_TRUE(value.real_value().has_value());
   EXPECT_DOUBLE_EQ(expected, *value.real_value());
 }
@@ -179,7 +179,7 @@ void RequireStatus(Status status) {
               CatalogColumnInput{
                   .name = "id",
                   .declared_type = "INTEGER",
-                  .not_null_conflict = ConflictAction::kDefault,
+                  .not_null_conflict = ConflictAction::Default,
                   .primary_key = true,
                   .default_expression =
                       SchemaExpression{
@@ -191,7 +191,7 @@ void RequireStatus(Status status) {
               CatalogColumnInput{
                   .name = "Name",
                   .declared_type = "TEXT",
-                  .not_null_conflict = ConflictAction::kDefault,
+                  .not_null_conflict = ConflictAction::Default,
                   .default_expression =
                       SchemaExpression{
                           .definition = SchemaDefinitionId{0},
@@ -215,7 +215,7 @@ void RequireStatus(Status status) {
               CatalogColumnInput{
                   .name = "Value",
                   .declared_type = "TEXT",
-                  .not_null_conflict = ConflictAction::kDefault,
+                  .not_null_conflict = ConflictAction::Default,
                   .default_expression =
                       SchemaExpression{
                           .definition = SchemaDefinitionId{1},
@@ -259,7 +259,7 @@ void RequireStatus(Status status) {
                   .name = "Name",
                   .declared_type = "TEXT",
                   .not_null_conflict =
-                      name_not_null ? std::optional{ConflictAction::kDefault} : std::nullopt,
+                      name_not_null ? std::optional{ConflictAction::Default} : std::nullopt,
               },
               CatalogColumnInput{
                   .name = "Score",
@@ -287,21 +287,21 @@ void RequireStatus(Status status) {
       .name = "items_name",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
               CatalogIndexTerm{
                   .target = ColumnId{1},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
               CatalogIndexTerm{
                   .target = RowIdIndexTerm{},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
           },
   });
@@ -310,19 +310,19 @@ void RequireStatus(Status status) {
       .name = "items_score",
       .table = TableId{0},
       .root_page = RootPageId{4},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
               CatalogIndexTerm{
                   .target = ColumnId{2},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kDescending,
+                  .order = SortOrder::Descending,
               },
               CatalogIndexTerm{
                   .target = RowIdIndexTerm{},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
           },
   });
@@ -331,19 +331,19 @@ void RequireStatus(Status status) {
       .name = "items_id",
       .table = TableId{0},
       .root_page = RootPageId{5},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
               CatalogIndexTerm{
                   .target = ColumnId{0},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
               CatalogIndexTerm{
                   .target = RowIdIndexTerm{},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
           },
   });
@@ -389,21 +389,21 @@ void RequireStatus(Status status) {
       .name = "items_name",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
               CatalogIndexTerm{
                   .target = ColumnId{1},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
               CatalogIndexTerm{
                   .target = RowIdIndexTerm{},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
           },
   });
@@ -449,19 +449,19 @@ void RequireStatus(Status status) {
       .name = "items_score",
       .table = TableId{0},
       .root_page = RootPageId{4},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
               CatalogIndexTerm{
                   .target = ColumnId{2},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
               CatalogIndexTerm{
                   .target = RowIdIndexTerm{},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
           },
   });
@@ -779,7 +779,7 @@ TEST(ReadLowering, PreservesMixedLogicalSelectionAndArithmeticDepthOnTheDefaultS
   std::vector<std::vector<SqlValue>> rows;
   while (true) {
     const VmStep step = TakeValue(vm.Step());
-    if (step == VmStep::kDone) {
+    if (step == VmStep::Done) {
       return rows;
     }
     std::vector<SqlValue> row;
@@ -803,7 +803,7 @@ TEST(ReadLowering, PreservesMixedLogicalSelectionAndArithmeticDepthOnTheDefaultS
 void InitializeMutationDatabase(test::WritePagerFixedVfs& vfs) {
   TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   RequireStatus(statement.writer()->InitializeDatabase());
   const TableBtreeWriter table = TakeValue(statement.writer()->CreateTableBtree());
   if (table.root_page() != PageNumber{2}) {
@@ -819,7 +819,7 @@ void InitializeMutationDatabase(test::WritePagerFixedVfs& vfs) {
 void InitializeIndexedMutationDatabase(test::WritePagerFixedVfs& vfs) {
   TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   RequireStatus(statement.writer()->InitializeDatabase());
   const TableBtreeWriter table = TakeValue(statement.writer()->CreateTableBtree());
   if (table.root_page() != PageNumber{2}) {
@@ -837,8 +837,7 @@ void InitializeIndexedMutationDatabase(test::WritePagerFixedVfs& vfs) {
     throw std::runtime_error{"indexed mutation name root is not page 3"};
   }
   const std::array<IndexColumnOrder, 2> score_columns{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
   };
   const IndexBtreeWriter score = TakeValue(modern_sqlite::test::CreateIndexBtree(
@@ -865,7 +864,7 @@ void InitializeIndexedMutationDatabase(test::WritePagerFixedVfs& vfs) {
 void InsertRawMutationRow(TransactionCoordinator& coordinator, std::int64_t rowid,
                           std::span<const SqlValue> fields) {
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{2}));
   const ByteBuffer record = TakeValue(EncodeRecord(fields));
   RequireStatus(table.Insert(rowid, record.view()));
@@ -885,12 +884,12 @@ struct MutationOutcome {
 
 [[nodiscard]] TransactionStatementOptions MutationStatementOptions(const BytecodeProgram& program) {
   return TransactionStatementOptions{
-      .access = program.transaction_access() == ProgramTransactionAccess::kWrite
-                    ? StatementAccess::kWrite
-                    : StatementAccess::kRead,
-      .rollback = program.rollback_mode() == ProgramRollbackMode::kStatement
-                      ? StatementRollbackMode::kStatement
-                      : StatementRollbackMode::kTransaction,
+      .access = program.transaction_access() == ProgramTransactionAccess::Write
+                    ? StatementAccess::Write
+                    : StatementAccess::Read,
+      .rollback = program.rollback_mode() == ProgramRollbackMode::StatementScope
+                      ? StatementRollbackMode::StatementScope
+                      : StatementRollbackMode::TransactionScope,
       .uses_statement_journal = program.uses_statement_journal(),
       .read_only = program.read_only(),
   };
@@ -911,7 +910,7 @@ struct MutationOutcome {
   TransactionStatement statement =
       TakeValue(coordinator.BeginStatement(MutationStatementOptions(program)));
   const TemporaryStorageFactory temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, execution_pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, execution_pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   Vm vm = TakeValue(Vm::Create(program, environment));
   for (std::size_t index = 0; index < parameters.size(); ++index) {
     RequireStatus(vm.Bind(ParameterId{static_cast<std::uint32_t>(index)}, parameters[index]));
@@ -928,7 +927,7 @@ struct MutationOutcome {
     RequireStatus(statement.Rollback());
     return std::unexpected(error);
   }
-  if (*stepped != VmStep::kDone) {
+  if (*stepped != VmStep::Done) {
     throw std::runtime_error{"mutation program unexpectedly produced a row"};
   }
   MutationOutcome outcome{
@@ -997,7 +996,7 @@ void ExpectMutationSchemaGuardRetainsPriorWork(std::string_view sql,
       EXPECT_EQ(static_cast<std::int64_t>(index + 1U), rows[index].first);
       const auto& fields = rows[index].second;
       ASSERT_EQ(3U, fields.size());
-      EXPECT_EQ(SqlValueType::kNull, fields[0].type());
+      EXPECT_EQ(SqlValueType::Null, fields[0].type());
       EXPECT_EQ(names[index], TextBytes(fields[1]));
       ExpectReal(fields[2], 1.25 * static_cast<double>(index + 1U));
     }
@@ -1019,7 +1018,7 @@ void ExpectMutationSchemaGuardRetainsPriorWork(std::string_view sql,
     BtreeDatabase& borrowed = *database;
     TransactionCoordinator coordinator =
         TakeValue(TransactionCoordinator::Open(std::move(database)));
-    RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+    RequireStatus(coordinator.Begin(TransactionMode::Immediate));
     const std::array prior{SqlValue{}, SqlValue::Text("prior"), SqlValue::Real(2.5)};
     InsertRawMutationRow(coordinator, 2, prior);
     if (named) {
@@ -1039,7 +1038,7 @@ void ExpectMutationSchemaGuardRetainsPriorWork(std::string_view sql,
     };
     const auto attached = attach(statement, program.schema_version().generation + 1U);
     ASSERT_FALSE(attached.has_value());
-    EXPECT_EQ(ErrorCode::kSchemaChanged, attached.error().code());
+    EXPECT_EQ(ErrorCode::SchemaChanged, attached.error().code());
     EXPECT_EQ(0U, vm.executed_instruction_count());
     EXPECT_FALSE(vm.has_execution_context());
     RequireStatus(statement.Rollback(attached.error().code()));
@@ -1069,7 +1068,7 @@ void ExpectMutationSchemaGuardRetainsPriorWork(std::string_view sql,
       const TransactionWorkCounters retry_before = coordinator.work_counters();
       TransactionStatement retried = TakeValue(coordinator.BeginStatement(options));
       RequireStatus(attach(retried, program.schema_version().generation));
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       EXPECT_EQ(0U, vm.change_count());
       EXPECT_FALSE(vm.last_insert_rowid_event().has_value());
       RequireStatus(vm.DetachExecutionContext());
@@ -1172,21 +1171,21 @@ std::vector<std::string> callback_trace;
 
 [[nodiscard]] Result<SqlValue> FailCall(const ScalarFunctionContext&, std::span<const SqlValue>) {
   ++callback_count;
-  return std::unexpected(Error::Create(ErrorCode::kGeneric, "failing function executed"));
+  return std::unexpected(Error::Create(ErrorCode::Generic, "failing function executed"));
 }
 
 [[nodiscard]] Result<SqlValue> DeterministicFailCall(const ScalarFunctionContext&,
                                                      std::span<const SqlValue>) {
   ++callback_count;
   return std::unexpected(
-      Error::Create(ErrorCode::kGeneric, "deterministic failing function executed"));
+      Error::Create(ErrorCode::Generic, "deterministic failing function executed"));
 }
 
 [[nodiscard]] Result<SqlValue> FailAfterOne(const ScalarFunctionContext&,
                                             std::span<const SqlValue>) {
   ++callback_count;
   if (callback_count > 1U) {
-    return std::unexpected(Error::Create(ErrorCode::kGeneric, "second function call failed"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "second function call failed"));
   }
   return SqlValue::Integer(1);
 }
@@ -1219,7 +1218,7 @@ std::vector<std::string> callback_trace;
                                              std::span<const SqlValue> arguments) {
   const auto value = arguments.front().real_value();
   if (!value.has_value() || *value != 0.0) {
-    return std::unexpected(Error::Create(ErrorCode::kGeneric, "expected REAL zero"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "expected REAL zero"));
   }
   callback_trace.emplace_back(std::signbit(*value) ? "negative" : "positive");
   return arguments.front().Clone();
@@ -1227,49 +1226,45 @@ std::vector<std::string> callback_trace;
 
 struct CustomEnvironment {
   std::array<ScalarFunction, 16> functions{{
-      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnOne},
-      ScalarFunction{"volatile_key", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
-                     ReturnTwo},
+      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnOne},
+      ScalarFunction{"volatile_key", FunctionArity::Exact(0), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, ReturnTwo},
       ScalarFunction{"volatile_counter", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
-                     CountCall},
+                     FunctionDeterminism::NonDeterministic, FunctionCollationUse::None, CountCall},
       ScalarFunction{"numeric_representative", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
+                     FunctionDeterminism::NonDeterministic, FunctionCollationUse::None,
                      NumericRepresentative},
       ScalarFunction{"text_representative", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
+                     FunctionDeterminism::NonDeterministic, FunctionCollationUse::None,
                      TextRepresentative},
       ScalarFunction{"reverse_text_representative", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
+                     FunctionDeterminism::NonDeterministic, FunctionCollationUse::None,
                      ReverseTextRepresentative},
-      ScalarFunction{"failing", FunctionArity::Exact(0), FunctionDeterminism::kNonDeterministic,
-                     FunctionCollationUse::kNone, FailCall},
+      ScalarFunction{"failing", FunctionArity::Exact(0), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, FailCall},
       ScalarFunction{"deterministic_failing", FunctionArity::Exact(0),
-                     FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
+                     FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                      DeterministicFailCall},
       ScalarFunction{"deterministic_counter", FunctionArity::Exact(1),
-                     FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone, CountCall},
+                     FunctionDeterminism::Deterministic, FunctionCollationUse::None, CountCall},
       ScalarFunction{"deterministic_trace", FunctionArity::Exact(1),
-                     FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
+                     FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                      DeterministicTrace},
       ScalarFunction{"fail_after_one", FunctionArity::Exact(1),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
+                     FunctionDeterminism::NonDeterministic, FunctionCollationUse::None,
                      FailAfterOne},
-      ScalarFunction{"trace_filter", FunctionArity::Exact(1),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
-                     TraceFilter},
-      ScalarFunction{"trace_key", FunctionArity::Exact(1), FunctionDeterminism::kNonDeterministic,
-                     FunctionCollationUse::kNone, TraceKey},
+      ScalarFunction{"trace_filter", FunctionArity::Exact(1), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, TraceFilter},
+      ScalarFunction{"trace_key", FunctionArity::Exact(1), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, TraceKey},
       ScalarFunction{"trace_argument", FunctionArity::Exact(1),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
+                     FunctionDeterminism::NonDeterministic, FunctionCollationUse::None,
                      TraceArgument},
       ScalarFunction{"stable_trace_key", FunctionArity::Exact(1),
-                     FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone, TraceKey},
-      ScalarFunction{"trace_zero_sign", FunctionArity::Exact(1),
-                     FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                     TraceZeroSign},
+                     FunctionDeterminism::Deterministic, FunctionCollationUse::None, TraceKey},
+      ScalarFunction{"trace_zero_sign", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, TraceZeroSign},
   }};
   FunctionRegistry registry{functions, CoreFunctionRegistry().aggregate_functions()};
   std::array<const Collation*, 3> collations{
@@ -1294,7 +1289,7 @@ class ReadLoweringAggregateIntegration : public ::testing::Test {
     pager_ = &database_->pager();
     RequireStatus(pager_->BeginRead());
     catalog_ = TakeValue(LoadCatalog(*database_, CatalogLoadOptions{.generation = 141}));
-    UseTemporaryStorage(TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory});
+    UseTemporaryStorage(TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory});
     callback_count = 0;
   }
 
@@ -1307,7 +1302,7 @@ class ReadLoweringAggregateIntegration : public ::testing::Test {
         OptimizerOptions{.allow_file_backed_automatic_indexes = temporary_->file_spill_enabled()});
     if (temporary_->file_spill_enabled()) {
       EXPECT_TRUE(std::ranges::any_of(program.relations(), [](const auto& relation) {
-        return relation.relation_purpose == RelationPurpose::kLookup;
+        return relation.relation_purpose == RelationPurpose::Lookup;
       })) << sql;
     }
     return Execute(program, environment, parameters);
@@ -1414,7 +1409,7 @@ TEST_F(ReadLoweringAggregateIntegration, ExecutesValuesAggregatesInTheirOuterOwn
       LowerOrThrow("SELECT (VALUES(8),(min(id COLLATE missing))) FROM items", catalog());
   const auto rejected = Vm::Create(missing_collation, VmEnvironment::Core());
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   EXPECT_NE(std::string::npos,
             rejected.error().ToString().find("required collation is not registered"));
 }
@@ -1611,10 +1606,10 @@ TEST_F(ReadLoweringAggregateIntegration, ChecksGeneratedScalarRangesAtTheirExact
     --limits.maximum_registers;
     const auto rejected = LowerPlan(plan, limits);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, rejected.error().code);
+    EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, rejected.error().code);
     const auto* cause = rejected.error().program_error();
     ASSERT_NE(nullptr, cause);
-    EXPECT_EQ(ProgramErrorCode::kRegisterLimitExceeded, cause->code);
+    EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, cause->code);
     ++limits.maximum_registers;
     EXPECT_TRUE(LowerPlan(plan, limits).has_value());
     EXPECT_EQ(test.calls, callback_count);
@@ -1752,7 +1747,7 @@ TEST(PlanLowering, SharesOriginalValuesMembershipProductsInBothTemporaryModes) {
       "SELECT (VALUES(deterministic_trace(?1 IN (7,8,9))),(8) "
       "UNION ALL SELECT items.id ORDER BY 1) AS v FROM items WHERE v",
       catalog, environment.Binder());
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     const auto temporary = TakeValue(
         TemporaryStorageFactory::Create(vfs, pager, TemporaryStorageOptions{.mode = mode}));
     for (const std::int64_t value : {7, 8}) {
@@ -1778,7 +1773,7 @@ TEST(PlanLowering, RecomputesOriginalValuesProductsAfterInstructionBudgetFailure
   RequireStatus(pager.BeginRead());
   const auto catalog = TakeValue(LoadCatalog(*database, CatalogLoadOptions{.generation = 141}));
   const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   const CustomEnvironment environment;
   const auto program = LowerOrThrow(
       "SELECT (VALUES(iif(?1,deterministic_trace(?2 IN (1,2,3,4,5,6,7,8,9,10)),"
@@ -1792,7 +1787,7 @@ TEST(PlanLowering, RecomputesOriginalValuesProductsAfterInstructionBudgetFailure
   };
   Vm ordinary = TakeValue(Vm::Create(program, environment.Vm()));
   attach(ordinary, false, 7);
-  ASSERT_EQ(VmStep::kRow, TakeValue(ordinary.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(ordinary.Step()));
   const auto short_step = ordinary.executed_instruction_count();
   RequireStatus(ordinary.Reset());
   Vm limited = TakeValue(
@@ -1800,18 +1795,18 @@ TEST(PlanLowering, RecomputesOriginalValuesProductsAfterInstructionBudgetFailure
   attach(limited, true, 7);
   const auto failed = limited.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kInterrupted, failed.error().code());
-  EXPECT_EQ(VmState::kError, limited.state());
+  EXPECT_EQ(ErrorCode::Interrupted, failed.error().code());
+  EXPECT_EQ(VmState::Error, limited.state());
   EXPECT_TRUE(limited.row().empty());
   RequireStatus(limited.Reset());
   callback_count = 0;
   attach(limited, false, 9);
   for (std::size_t row = 0; row < 3U; ++row) {
-    ASSERT_EQ(VmStep::kRow, TakeValue(limited.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(limited.Step()));
     ASSERT_EQ(1U, limited.row().size());
     ExpectInteger(limited.row()[0], 9);
   }
-  EXPECT_EQ(VmStep::kDone, TakeValue(limited.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(limited.Step()));
   EXPECT_EQ(1U, callback_count);
   RequireStatus(limited.DetachExecutionContext());
   RequireStatus(pager.EndRead());
@@ -1837,7 +1832,7 @@ TEST(MutationLowering, RetainsGeneratedReadQueryBodiesBehindFalseInputGuards) {
   ASSERT_EQ(4U, rows.size());
   EXPECT_EQ(9, rows.back().first);
   ASSERT_EQ(3U, rows.back().second.size());
-  EXPECT_EQ(SqlValueType::kNull, rows.back().second[2].type());
+  EXPECT_EQ(SqlValueType::Null, rows.back().second[2].type());
 }
 
 TEST(MutationLowering, SharesOriginalValuesSitesThroughMutationQueryHosts) {
@@ -1972,7 +1967,7 @@ TEST_F(ReadLoweringAggregateIntegration, KeepsConstantFunctionSitesDistinctAndRe
       if (test.value.has_value()) {
         ExpectInteger(row[0], *test.value);
       } else {
-        EXPECT_EQ(SqlValueType::kNull, row[0].type());
+        EXPECT_EQ(SqlValueType::Null, row[0].type());
       }
     }
     EXPECT_EQ(test.calls, callback_count);
@@ -2025,7 +2020,7 @@ TEST_F(ReadLoweringAggregateIntegration, PreservesFactoringModesAcrossQueriesAnd
     std::vector<std::int64_t> values;
     for (const auto& row : rows) {
       ASSERT_EQ(1U, row.size());
-      ASSERT_EQ(SqlValueType::kInteger, row[0].type());
+      ASSERT_EQ(SqlValueType::Integer, row[0].type());
       values.push_back(TakeOptional(row[0].integer_value(), "expected an integer result"));
     }
     std::ranges::sort(values);
@@ -2061,7 +2056,7 @@ TEST(PlanLowering, RetainsGeneratedOnceValuesAcrossCoroutineMovesResetAndFailure
   RequireStatus(pager.BeginRead());
   const auto catalog = TakeValue(LoadCatalog(*database, CatalogLoadOptions{.generation = 141}));
   const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   const CustomEnvironment environment;
   const auto attach = [&](Vm& vm, const SqlValue& value, bool fail) {
     RequireStatus(vm.Bind(ParameterId{0}, SqlValue::Integer(fail ? 1 : 0)));
@@ -2113,8 +2108,8 @@ TEST(PlanLowering, RetainsGeneratedOnceValuesAcrossCoroutineMovesResetAndFailure
     attach(first, SqlValue::Integer(7), true);
     const auto failed = first.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
-    EXPECT_EQ(VmState::kError, first.state());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
+    EXPECT_EQ(VmState::Error, first.state());
     EXPECT_TRUE(first.row().empty());
     EXPECT_EQ(1U, callback_count);
     RequireStatus(first.Reset());
@@ -2122,32 +2117,32 @@ TEST(PlanLowering, RetainsGeneratedOnceValuesAcrossCoroutineMovesResetAndFailure
     attach(first, SqlValue::Text(text), false);
     attach(second, SqlValue::Blob(ByteBuffer::CopyOf(AsBytes(bytes))), false);
     for (std::size_t row = 0; row < test.rows; ++row) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(first.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(first.Step()));
       ASSERT_EQ(1U, first.row().size());
       EXPECT_EQ(text, TextBytes(first.row()[0]));
-      ASSERT_EQ(VmStep::kRow, TakeValue(second.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(second.Step()));
       ASSERT_EQ(1U, second.row().size());
       EXPECT_TRUE(std::ranges::equal(AsBytes(bytes), BlobBytes(second.row()[0])));
     }
     EXPECT_EQ(1U + 2U * test.sites, callback_count);
-    EXPECT_EQ(VmStep::kDone, TakeValue(first.Step()));
-    EXPECT_EQ(VmStep::kDone, TakeValue(second.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(first.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(second.Step()));
 
     RequireStatus(first.Reset());
     attach(first, SqlValue::Text(text), false);
-    ASSERT_EQ(VmStep::kRow, TakeValue(first.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(first.Step()));
     ASSERT_EQ(1U, first.row().size());
     EXPECT_EQ(text, TextBytes(first.row()[0]));
     RequireStatus(first.Reset());
     EXPECT_TRUE(first.row().empty());
     attach(first, SqlValue::Blob(ByteBuffer::CopyOf(AsBytes(bytes))), false);
     for (std::size_t row = 0; row < test.rows; ++row) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(first.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(first.Step()));
       ASSERT_EQ(1U, first.row().size());
       EXPECT_TRUE(std::ranges::equal(AsBytes(bytes), BlobBytes(first.row()[0])));
     }
     EXPECT_EQ(1U + 4U * test.sites, callback_count);
-    EXPECT_EQ(VmStep::kDone, TakeValue(first.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(first.Step()));
     RequireStatus(first.DetachExecutionContext());
     RequireStatus(second.DetachExecutionContext());
   }
@@ -2195,7 +2190,7 @@ TEST_F(ReadLoweringAggregateIntegration, UsesNativeSubtractionForGeneralUnaryMin
   }
   const auto null = Execute("SELECT -NULL");
   ASSERT_EQ(1U, null.size());
-  EXPECT_EQ(SqlValueType::kNull, null[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, null[0][0].type());
   const std::array minimum{SqlValue::Integer(std::numeric_limits<std::int64_t>::min())};
   const auto overflow =
       Execute("SELECT -?1", BindEnvironment::Core(), VmEnvironment::Core(), minimum);
@@ -2257,7 +2252,7 @@ TEST_F(ReadLoweringAggregateIntegration, PreservesSignedNumericKindsAndBoundaryB
   ExpectInteger(rows[0][2], 1);
   ExpectReal(rows[0][3], -9223372036854775808.0);
   for (const auto index : {4U, 5U, 6U}) {
-    ASSERT_EQ(SqlValueType::kReal, rows[0][index].type());
+    ASSERT_EQ(SqlValueType::Real, rows[0][index].type());
   }
   const auto zero = TakeOptional(rows[0][4].real_value(), "expected signed REAL zero");
   EXPECT_EQ(0.0, zero);
@@ -2290,8 +2285,8 @@ TEST(PlanLowering, OwnsSignedConstantsAcrossPlanRetirementAndVmReset) {
         first.AttachExecutionContext(VmExecutionContext{*database, catalog->version().generation}));
     RequireStatus(second.AttachExecutionContext(
         VmExecutionContext{*database, catalog->version().generation}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(first.Step()));
-    ASSERT_EQ(VmStep::kRow, TakeValue(second.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(first.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(second.Step()));
     ASSERT_EQ(2U, first.row().size());
     ASSERT_EQ(2U, second.row().size());
     ExpectReal(first.row()[0], 9223372036854775808.0);
@@ -2300,8 +2295,8 @@ TEST(PlanLowering, OwnsSignedConstantsAcrossPlanRetirementAndVmReset) {
     EXPECT_EQ(0.0, zero);
     EXPECT_TRUE(std::signbit(zero));
     EXPECT_EQ(-std::numeric_limits<double>::denorm_min(), second.row()[1].real_value());
-    EXPECT_EQ(VmStep::kDone, TakeValue(first.Step()));
-    EXPECT_EQ(VmStep::kDone, TakeValue(second.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(first.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(second.Step()));
     RequireStatus(first.Reset());
     RequireStatus(second.Reset());
     EXPECT_FALSE(first.has_execution_context());
@@ -2314,10 +2309,10 @@ TEST(PlanLowering, OwnsSignedConstantsAcrossPlanRetirementAndVmReset) {
   limits.maximum_constants = 1;
   const auto limited = LowerPlan(plan, limits);
   ASSERT_FALSE(limited.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, limited.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, limited.error().code);
   const auto* cause = limited.error().program_error();
   ASSERT_NE(nullptr, cause);
-  EXPECT_EQ(ProgramErrorCode::kConstantLimitExceeded, cause->code);
+  EXPECT_EQ(ProgramErrorCode::ConstantLimitExceeded, cause->code);
   EXPECT_TRUE(LowerPlan(plan).has_value());
 }
 
@@ -2346,11 +2341,11 @@ TEST(PlanLowering, RejectsSignedHexadecimalMinimumAtGeneratedValueSites) {
                             : LowerPlan(OptimizeOrThrow(test.sql, read_catalog));
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(PlanLoweringErrorCode::LiteralMaterialization, failed.error().code);
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().base_error_code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().base_error_code());
     EXPECT_EQ("hex literal too big: -0x8000000000000000", failed.error().detail);
     const auto* cause = failed.error().bind_error();
     ASSERT_NE(nullptr, cause);
-    EXPECT_EQ(BindErrorCode::kInvalidLiteral, cause->code);
+    EXPECT_EQ(BindErrorCode::InvalidLiteral, cause->code);
     EXPECT_TRUE(cause->value_requirement);
     EXPECT_EQ(test.sql.find(test.token), cause->span.begin().value());
     EXPECT_EQ(test.token.size(), cause->span.length().value());
@@ -2488,7 +2483,7 @@ TEST_F(ReadLoweringAggregateIntegration, PreservesNativeInCallbackOrderAndShortC
     const auto rows = Execute(test_case.sql, environment.Binder(), environment.Vm());
     ASSERT_EQ(1U, rows.size());
     if (test_case.is_null) {
-      EXPECT_EQ(SqlValueType::kNull, rows[0][0].type());
+      EXPECT_EQ(SqlValueType::Null, rows[0][0].type());
     } else {
       ExpectInteger(rows[0][0], 1);
     }
@@ -2569,11 +2564,11 @@ TEST(PlanLowering, AppliesNativeColumnArgumentHintsBeforeNonlocalValueLimits) {
       vm.AttachExecutionContext(VmExecutionContext{*database, catalog->version().generation}));
   const auto row = vm.Step();
   ASSERT_TRUE(row.has_value()) << row.error().ToString();
-  ASSERT_EQ(VmStep::kRow, *row);
+  ASSERT_EQ(VmStep::Row, *row);
   ASSERT_EQ(2U, vm.row().size());
   EXPECT_EQ("blob", TextBytes(vm.row()[0]));
   ExpectInteger(vm.row()[1], 2'000);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(vm.DetachExecutionContext());
   RequireStatus(pager.EndRead());
 }
@@ -2612,11 +2607,11 @@ TEST(PlanLowering, PreservesColumnHintFallbackAndCapturedPhases) {
     const auto row = vm.Step();
     if (test_case.too_large) {
       ASSERT_FALSE(row.has_value());
-      EXPECT_EQ(ErrorCode::kTooLarge, row.error().code());
+      EXPECT_EQ(ErrorCode::TooLarge, row.error().code());
       EXPECT_TRUE(vm.row().empty());
     } else {
       ASSERT_TRUE(row.has_value()) << row.error().ToString();
-      ASSERT_EQ(VmStep::kRow, *row);
+      ASSERT_EQ(VmStep::Row, *row);
       ASSERT_EQ(1U, vm.row().size());
       if (test_case.text.has_value()) {
         EXPECT_EQ(*test_case.text, TextBytes(vm.row()[0]));
@@ -2624,7 +2619,7 @@ TEST(PlanLowering, PreservesColumnHintFallbackAndCapturedPhases) {
         ASSERT_TRUE(test_case.integer.has_value());
         ExpectInteger(vm.row()[0], *test_case.integer);
       }
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     }
     RequireStatus(vm.DetachExecutionContext());
   }
@@ -2652,7 +2647,7 @@ class ColumnOverrideProbe final {
     if (&context.collation() != collation_ || arguments.size() != 1U ||
         !arguments[0].blob_value().has_value() || arguments[0].blob_value()->size() != 2'000U) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "column override received incomplete arguments"));
+          Error::Create(ErrorCode::Generic, "column override received incomplete arguments"));
     }
     return SqlValue::Integer(static_cast<std::int64_t>(arguments[0].blob_value()->size()));
   }
@@ -2673,10 +2668,10 @@ TEST(PlanLowering, GivesRuntimeColumnFunctionOverridesRealBytesAndTheRegisteredC
               return std::holds_alternative<CallColumnScalarInstruction>(instruction);
             }));
   const std::array functions{
-      ScalarFunction{"typeof", FunctionArity::Exact(1), FunctionDeterminism::kNonDeterministic,
-                     FunctionCollationUse::kRequired, ColumnOverrideProbe::Invoke},
-      ScalarFunction{"length", FunctionArity::Exact(1), FunctionDeterminism::kNonDeterministic,
-                     FunctionCollationUse::kRequired, ColumnOverrideProbe::Invoke},
+      ScalarFunction{"typeof", FunctionArity::Exact(1), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::Required, ColumnOverrideProbe::Invoke},
+      ScalarFunction{"length", FunctionArity::Exact(1), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::Required, ColumnOverrideProbe::Invoke},
   };
   const FunctionRegistry registry{functions};
   const ColumnOverrideBinary binary;
@@ -2688,12 +2683,12 @@ TEST(PlanLowering, GivesRuntimeColumnFunctionOverridesRealBytesAndTheRegisteredC
     Vm vm = TakeValue(Vm::Create(program, environment));
     RequireStatus(
         vm.AttachExecutionContext(VmExecutionContext{*database, catalog->version().generation}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ASSERT_EQ(2U, vm.row().size());
     ExpectInteger(vm.row()[0], 2'000);
     ExpectInteger(vm.row()[1], 2'000);
     EXPECT_EQ(2U, callback_count);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(vm.DetachExecutionContext());
     callback_count = 0;
     Vm limited = TakeValue(Vm::Create(program, environment, VmLimits{.maximum_value_bytes = 64U}));
@@ -2701,7 +2696,7 @@ TEST(PlanLowering, GivesRuntimeColumnFunctionOverridesRealBytesAndTheRegisteredC
         VmExecutionContext{*database, catalog->version().generation}));
     const auto failed = limited.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kTooLarge, failed.error().code());
+    EXPECT_EQ(ErrorCode::TooLarge, failed.error().code());
     EXPECT_EQ(0U, callback_count);
     RequireStatus(limited.DetachExecutionContext());
   }
@@ -2735,31 +2730,31 @@ TEST(PlanLowering, SkipsOnlyUnneededPayloadReadsAndPreservesHeaderErrorsAndRetry
     Vm cold = TakeValue(Vm::Create(metadata, VmEnvironment::Core()));
     RequireStatus(
         cold.AttachExecutionContext(VmExecutionContext{*database, catalog->version().generation}));
-    vfs.FailDatabaseReadAfter(0, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(0, ErrorCode::Io);
     const auto failed = cold.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_TRUE(cold.row().empty());
     RequireStatus(cold.DetachExecutionContext());
   }
   {
     auto cursor = TakeValue(TableBtreeCursor::Open(*database, PageNumber{2}));
-    ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)));
     ASSERT_FALSE(TakeValue(cursor.payload()).is_fully_local());
   }
   const auto reads = vfs.total_database_reads();
   const auto pins = pager.cache_pin_count();
-  vfs.FailDatabaseReadAfter(0, ErrorCode::kIo);
+  vfs.FailDatabaseReadAfter(0, ErrorCode::Io);
   Vm vm = TakeValue(Vm::Create(metadata, VmEnvironment::Core()));
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*database, catalog->version().generation}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(3U, vm.row().size());
   EXPECT_EQ("blob", TextBytes(vm.row()[0]));
   ExpectInteger(vm.row()[1], 4'096);
   EXPECT_EQ("real", TextBytes(vm.row()[2]));
   EXPECT_EQ(reads, vfs.total_database_reads());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   EXPECT_EQ(pins, pager.cache_pin_count());
   RequireStatus(vm.DetachExecutionContext());
   const auto ordinary = LowerOrThrow("SELECT Name FROM Items WHERE id=1", catalog);
@@ -2768,15 +2763,15 @@ TEST(PlanLowering, SkipsOnlyUnneededPayloadReadsAndPreservesHeaderErrorsAndRetry
       full.AttachExecutionContext(VmExecutionContext{*database, catalog->version().generation}));
   const auto failed = full.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_TRUE(full.row().empty());
   EXPECT_EQ(pins, pager.cache_pin_count());
   RequireStatus(full.Reset());
   RequireStatus(
       full.AttachExecutionContext(VmExecutionContext{*database, catalog->version().generation}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(full.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(full.Step()));
   EXPECT_EQ(4'096U, BlobBytes(full.row()[0]).size());
-  EXPECT_EQ(VmStep::kDone, TakeValue(full.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(full.Step()));
   RequireStatus(full.DetachExecutionContext());
   RequireStatus(pager.EndRead());
 }
@@ -2792,13 +2787,13 @@ TEST_F(ReadLoweringAggregateIntegration, ExecutesUnconstrainedNoncoveringOrdered
     EXPECT_FALSE(index->covering);
     EXPECT_TRUE(index->equalities.empty());
     EXPECT_FALSE(index->range.has_value());
-    EXPECT_EQ(reverse ? PhysicalScanDirection::kReverse : PhysicalScanDirection::kForward,
+    EXPECT_EQ(reverse ? PhysicalScanDirection::Reverse : PhysicalScanDirection::Forward,
               index->direction);
     const auto rows = Execute(sql);
     ASSERT_EQ(3U, rows.size());
     EXPECT_EQ(3.0, rows[1][0].real_value());
     EXPECT_EQ(1.5, rows[reverse ? 2U : 0U][0].real_value());
-    EXPECT_EQ(SqlValueType::kNull, rows[reverse ? 0U : 2U][0].type());
+    EXPECT_EQ(SqlValueType::Null, rows[reverse ? 0U : 2U][0].type());
   }
 }
 
@@ -3050,7 +3045,7 @@ TEST_F(ReadLoweringAggregateIntegration, MatchesNativeLogicalQueryValueCallbackW
     if (test.value.has_value()) {
       ExpectInteger(rows[0][0], *test.value);
     } else {
-      EXPECT_EQ(SqlValueType::kNull, rows[0][0].type());
+      EXPECT_EQ(SqlValueType::Null, rows[0][0].type());
     }
     EXPECT_EQ(test.trace, callback_trace);
     EXPECT_EQ(0U, callback_count);
@@ -3138,12 +3133,12 @@ TEST_F(ReadLoweringAggregateIntegration, UsesRowIdAccessInDemandOneCompoundArms)
       "SELECT (SELECT id FROM items WHERE id<0 "
       "UNION SELECT id FROM items WHERE id<0 LIMIT 1)");
   ASSERT_EQ(1U, scalar.size());
-  EXPECT_EQ(SqlValueType::kNull, scalar[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, scalar[0][0].type());
   const auto point_scalar = Execute(
       "SELECT (SELECT id FROM items WHERE id=99 "
       "UNION SELECT id FROM items WHERE id=98 LIMIT 1)");
   ASSERT_EQ(1U, point_scalar.size());
-  EXPECT_EQ(SqlValueType::kNull, point_scalar[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, point_scalar[0][0].type());
 }
 
 TEST_F(ReadLoweringAggregateIntegration, UsesUniqueShortcutsAcrossOrdinaryCompoundCores) {
@@ -3268,7 +3263,7 @@ class ReadLoweringAutomaticJoin : public ReadLoweringAggregateIntegration {
  protected:
   void SetUp() override {
     OpenFixture(ReadCompatibilityFixturePath());
-    UseTemporaryStorage(TemporaryStorageOptions{.mode = TemporaryStoreMode::kFile,
+    UseTemporaryStorage(TemporaryStorageOptions{.mode = TemporaryStoreMode::File,
                                                 .sorter_memory_threshold = ByteCount{1024}});
   }
 };
@@ -3473,7 +3468,7 @@ TEST_F(ReadLoweringJoinedPhase, EvaluatesStoredEndKeysOnlyAfterSuccessfulPositio
       ASSERT_EQ(1U, rows.size());
       ASSERT_EQ(2U, rows[0].size());
       EXPECT_EQ(1, rows[0][0].integer_value());
-      EXPECT_EQ(SqlValueType::kNull, rows[0][1].type());
+      EXPECT_EQ(SqlValueType::Null, rows[0][1].type());
     }
   }
   for (const std::string_view sql :
@@ -3518,7 +3513,7 @@ TEST_F(ReadLoweringAutomaticJoin,
     for (std::size_t field = 0; field < 3U; ++field) {
       EXPECT_EQ(id, ordered[row][field].integer_value());
     }
-    EXPECT_EQ(SqlValueType::kReal, ordered[row][3].type());
+    EXPECT_EQ(SqlValueType::Real, ordered[row][3].type());
     EXPECT_EQ(row == 0U ? 3.0 : 1.5, ordered[row][3].real_value());
     EXPECT_EQ(row == 0U ? "beta" : "alpha", TextBytes(ordered[row][4]));
   }
@@ -3588,7 +3583,7 @@ TEST(PlanLowering, UsesTypedReadRegionsForFlatNestedQueryCalls) {
   for (std::size_t index = construction; index + 1U < instructions.size(); ++index) {
     const auto* initialized = std::get_if<LoadConstantInstruction>(&instructions[index]);
     ASSERT_NE(nullptr, initialized);
-    EXPECT_EQ(SqlValueType::kNull, program.constant(initialized->constant).type());
+    EXPECT_EQ(SqlValueType::Null, program.constant(initialized->constant).type());
   }
   const auto* continuation = std::get_if<JumpInstruction>(&instructions.back());
   ASSERT_NE(nullptr, continuation);
@@ -3603,7 +3598,7 @@ TEST(PlanLowering, UsesTypedReadRegionsForFlatNestedQueryCalls) {
   EXPECT_EQ(1U, result_rows);
   for (std::size_t index = 0; index < program.subroutines().size(); ++index) {
     const SubroutineDescriptor& subroutine = program.subroutines()[index];
-    EXPECT_EQ(SubroutineKind::kRead, subroutine.kind);
+    EXPECT_EQ(SubroutineKind::Read, subroutine.kind);
     ASSERT_LT(subroutine.entry.value(), subroutine.end.value());
     const auto* once = std::get_if<OnceInstruction>(&instructions[subroutine.entry.value()]);
     ASSERT_NE(nullptr, once);
@@ -3893,7 +3888,7 @@ TEST_F(ReadLoweringAggregateIntegration, ExecutesOuterOwnedAggregatesInOwnerPhas
       Execute("SELECT (SELECT sum(volatile_counter()+o.Id) LIMIT 0) FROM Items o", custom.Binder(),
               custom.Vm());
   ASSERT_EQ(1U, scalar_zero.size());
-  EXPECT_EQ(SqlValueType::kNull, scalar_zero[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, scalar_zero[0][0].type());
   EXPECT_EQ(3U, callback_count);
 
   callback_count = 0;
@@ -4143,7 +4138,7 @@ TEST(PlanLowering, PublishesDeferredLiteralsOnceInTheExistingConstantPool) {
   const auto ignored =
       LowerOrThrow("SELECT EXISTS(SELECT 'not a value consumer',x'CAFE')", TestCatalog());
   EXPECT_FALSE(std::ranges::any_of(ignored.constants(), [](const SqlValue& value) {
-    return value.type() == SqlValueType::kText || value.type() == SqlValueType::kBlob;
+    return value.type() == SqlValueType::Text || value.type() == SqlValueType::Blob;
   }));
 }
 
@@ -4151,19 +4146,19 @@ TEST(PlanLowering, RetainsTypedLiteralMaterializationFailures) {
   PlanLoweringError literal{
       .code = PlanLoweringErrorCode::LiteralMaterialization,
       .cause = std::make_shared<const BindError>(
-          BindError{.code = BindErrorCode::kInvalidLiteral, .value_requirement = true}),
+          BindError{.code = BindErrorCode::InvalidLiteral, .value_requirement = true}),
   };
-  EXPECT_EQ(ErrorCode::kGeneric, literal.base_error_code());
+  EXPECT_EQ(ErrorCode::Generic, literal.base_error_code());
   EXPECT_EQ("literal_materialization", PlanLoweringErrorCodeName(literal.code));
   const PlanLoweringError retained = literal;
   literal = PlanLoweringError{};
   const auto* retained_error = retained.bind_error();
   ASSERT_NE(nullptr, retained_error);
-  EXPECT_EQ(BindErrorCode::kInvalidLiteral, retained_error->code);
+  EXPECT_EQ(BindErrorCode::InvalidLiteral, retained_error->code);
   EXPECT_TRUE(retained_error->value_requirement);
   EXPECT_EQ(nullptr, retained.program_error());
   EXPECT_EQ(
-      ErrorCode::kInternal,
+      ErrorCode::Internal,
       (PlanLoweringError{.code = PlanLoweringErrorCode::LiteralMaterialization}).base_error_code());
 }
 
@@ -4177,7 +4172,7 @@ TEST_F(ReadLoweringAggregateIntegration, UsesCanonicalPrivatePointAccessAndState
     ASSERT_EQ(1U, rows.size());
     ASSERT_EQ(2U, rows[0].size());
     if (allowed == 0) {
-      EXPECT_EQ(SqlValueType::kNull, rows[0][0].type());
+      EXPECT_EQ(SqlValueType::Null, rows[0][0].type());
     } else {
       EXPECT_EQ(1, rows[0][0].integer_value());
     }
@@ -4219,7 +4214,7 @@ TEST(PlanLowering, ReadsFullUsingCaptureBranchesOnlyAfterTheirNullGuard) {
     const auto* guard = std::get_if<JumpIfInstruction>(&instructions[index - 1U]);
     const auto* right = std::get_if<ReadFieldInstruction>(&instructions[index]);
     if (left != nullptr && guard != nullptr && right != nullptr &&
-        guard->condition == JumpCondition::kIfNotNull && guard->input == left->output &&
+        guard->condition == JumpCondition::IfNotNull && guard->input == left->output &&
         right->output == left->output && right->cursor != left->cursor &&
         guard->target.value() > index) {
       guarded_source_read = true;
@@ -4321,7 +4316,7 @@ TEST(PlanLowering, PreservesLazyCapturedFieldsAndNativeAggregateSnapshotPhases) 
   ASSERT_NE(nullptr, pager);
   RequireStatus(pager->BeginRead());
   const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   struct Case {
     std::string_view sql;
     std::size_t rows = 0;
@@ -4376,26 +4371,26 @@ TEST(PlanLowering, PreservesLazyCapturedFieldsAndNativeAggregateSnapshotPhases) 
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, catalog->version().generation, temporary}));
     for (std::size_t index = 0; index < test_case.rows; ++index) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ASSERT_EQ(1U, vm.row().size());
       if (test_case.integer.has_value()) {
-        EXPECT_EQ(SqlValueType::kInteger, vm.row()[0].type());
+        EXPECT_EQ(SqlValueType::Integer, vm.row()[0].type());
         EXPECT_EQ(*test_case.integer, vm.row()[0].integer_value());
       } else if (test_case.text.has_value()) {
         EXPECT_EQ(*test_case.text, TextBytes(vm.row()[0]));
       } else {
-        EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
+        EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
       }
     }
     const auto terminal = vm.Step();
     if (test_case.too_large) {
       ASSERT_FALSE(terminal.has_value());
-      EXPECT_EQ(ErrorCode::kTooLarge, terminal.error().code());
-      EXPECT_EQ(VmState::kError, vm.state());
+      EXPECT_EQ(ErrorCode::TooLarge, terminal.error().code());
+      EXPECT_EQ(VmState::Error, vm.state());
       EXPECT_TRUE(vm.row().empty());
     } else {
       ASSERT_TRUE(terminal.has_value()) << terminal.error().ToString();
-      EXPECT_EQ(VmStep::kDone, *terminal);
+      EXPECT_EQ(VmStep::Done, *terminal);
     }
     RequireStatus(vm.Reset());
   }
@@ -4423,7 +4418,7 @@ TEST(PlanLowering, OwnsCapturedOverflowValuesBeyondOnePageCacheAndSourceLifetime
     ASSERT_NE(nullptr, pager);
     RequireStatus(pager->BeginRead());
     const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-        vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+        vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
     const BytecodeProgram program = LowerOrThrow(test_case.sql, catalog);
     const auto rows = ExecuteRows(program, *pager_database, catalog->version().generation,
                                   VmEnvironment::Core(), &temporary);
@@ -4453,7 +4448,7 @@ TEST(PlanLowering, SkipsUnreachedOuterOverflowReadsAndReportsTakenIoAndCorruptio
   const auto page = TakeValue(BtreePageView::Parse(
       valid.view().subspan(test::kWritePagerPageSize, test::kWritePagerPageSize), PageNumber{2},
       geometry));
-  ASSERT_EQ(BtreePageType::kLeafTable, page.type());
+  ASSERT_EQ(BtreePageType::LeafTable, page.type());
   const auto cell = TakeValue(page.cell(0));
   ASSERT_TRUE(cell.first_overflow_page().has_value());
   const auto overflow_offset = static_cast<std::size_t>(cell.first_overflow_page()->value() - 1U) *
@@ -4483,7 +4478,7 @@ TEST(PlanLowering, SkipsUnreachedOuterOverflowReadsAndReportsTakenIoAndCorruptio
         ASSERT_NE(nullptr, pager);
         RequireStatus(pager->BeginRead());
         const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-            vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+            vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
         const BytecodeProgram program = LowerOrThrow(queries[query], catalog);
         Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
         RequireStatus(vm.Bind(ParameterId{0}, full_join ? SqlValue::Integer(taken ? 1 : 0)
@@ -4492,24 +4487,24 @@ TEST(PlanLowering, SkipsUnreachedOuterOverflowReadsAndReportsTakenIoAndCorruptio
         RequireStatus(vm.AttachExecutionContext(
             VmExecutionContext{*pager_database, catalog->version().generation, temporary}));
         if (!corrupt_input) {
-          vfs.FailDatabaseReadAfter(full_join ? 2U : 1U, ErrorCode::kIo);
+          vfs.FailDatabaseReadAfter(full_join ? 2U : 1U, ErrorCode::Io);
         }
         if (taken) {
           const auto failed = vm.Step();
           ASSERT_FALSE(failed.has_value());
-          EXPECT_EQ(corrupt_input ? ErrorCode::kCorruption : ErrorCode::kIo, failed.error().code());
+          EXPECT_EQ(corrupt_input ? ErrorCode::Corruption : ErrorCode::Io, failed.error().code());
           EXPECT_TRUE(vm.row().empty());
-          EXPECT_EQ(VmState::kError, vm.state());
+          EXPECT_EQ(VmState::Error, vm.state());
         } else {
           for (std::size_t row = 0; row < (full_join || existence ? 1U : 3U); ++row) {
-            ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+            ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
             if (full_join) {
               EXPECT_EQ("left", TextBytes(vm.row()[0]));
             } else {
               EXPECT_EQ(1, vm.row()[0].integer_value());
             }
           }
-          EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+          EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
         }
         RequireStatus(vm.Reset());
         RequireStatus(pager->EndRead());
@@ -4565,7 +4560,7 @@ TEST_F(ReadLoweringAggregateIntegration, PreservesThePinnedOuterAliasDepthLimit)
     const auto rejected =
         BindSelectStatement(ParseTree(prefix + "(SELECT " + expression + ")"), catalog());
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, rejected.error().code);
   }
 }
 
@@ -4597,19 +4592,19 @@ TEST(PlanLowering, RecoversCorrelatedQueryIoFailureWithAParentCursorOpen) {
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, catalog->version().generation}));
-    vfs.FailDatabaseReadAfter(1U, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(1U, ErrorCode::Io);
     const auto failed = vm.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-    EXPECT_EQ(VmState::kError, vm.state());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
+    EXPECT_EQ(VmState::Error, vm.state());
     EXPECT_TRUE(vm.row().empty());
     RequireStatus(vm.Reset());
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, catalog->version().generation}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ("parent", TextBytes(vm.row()[0]));
     EXPECT_EQ("inline-parent", TextBytes(vm.row()[1]));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(pager->EndRead());
   }
 }
@@ -4634,20 +4629,20 @@ TEST(PlanLowering, RecoversPrivateQueryIoFailureWithAParentCursorOpen) {
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
-  vfs.FailDatabaseReadAfter(1U, ErrorCode::kIo);
+  vfs.FailDatabaseReadAfter(1U, ErrorCode::Io);
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   EXPECT_TRUE(vm.row().empty());
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
   EXPECT_EQ("parent", TextBytes(vm.row()[0]));
   EXPECT_EQ("private", TextBytes(vm.row()[1]));
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(pager->EndRead());
 }
 
@@ -4670,7 +4665,7 @@ TEST(PlanLowering, RecoversPrivateAndInlineAggregatePmaWriteFailures) {
   RequireStatus(pager->BeginRead());
   const auto factory = TakeValue(TemporaryStorageFactory::Create(
       vfs, *pager,
-      TemporaryStorageOptions{.mode = TemporaryStoreMode::kFile,
+      TemporaryStorageOptions{.mode = TemporaryStoreMode::File,
                               .sorter_memory_threshold = ByteCount{32U << 10U}}));
   for (const std::string_view sql : {
            "SELECT (SELECT group_concat(a.Name ORDER BY b.id,a.id) "
@@ -4686,20 +4681,20 @@ TEST(PlanLowering, RecoversPrivateAndInlineAggregatePmaWriteFailures) {
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, catalog->version().generation, factory}));
-    vfs.FailPathlessWriteAfter(0U, ErrorCode::kIo);
+    vfs.FailPathlessWriteAfter(0U, ErrorCode::Io);
     const auto failed = vm.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-    EXPECT_EQ(VmState::kError, vm.state());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
+    EXPECT_EQ(VmState::Error, vm.state());
     EXPECT_GT(vfs.pathless_open_count(), 0U);
     EXPECT_FALSE(vfs.pathless_file_present());
     RequireStatus(vm.Reset());
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, catalog->version().generation, factory}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ASSERT_EQ(1U, vm.row().size());
     EXPECT_FALSE(TextBytes(vm.row()[0]).empty());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_FALSE(vfs.pathless_file_present());
   }
   RequireStatus(pager->EndRead());
@@ -4832,9 +4827,9 @@ TEST_F(ReadLoweringJoin, FinalizesEmptyJoinedGlobalsButProducesNoEmptyGroups) {
       "FROM items a CROSS JOIN items b WHERE a.id>99");
   ASSERT_EQ(1U, empty.size());
   EXPECT_EQ(0, empty[0][0].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, empty[0][1].type());
+  EXPECT_EQ(SqlValueType::Null, empty[0][1].type());
   EXPECT_EQ(0.0, empty[0][2].real_value());
-  EXPECT_EQ(SqlValueType::kNull, empty[0][3].type());
+  EXPECT_EQ(SqlValueType::Null, empty[0][3].type());
   EXPECT_TRUE(Execute("SELECT b.id,count() FROM items a CROSS JOIN items b WHERE 0 "
                       "GROUP BY b.id ORDER BY b.id")
                   .empty());
@@ -4925,8 +4920,8 @@ TEST_F(ReadLoweringJoin, ExecutesLeftChainsAndNeverExtendsWhereRejectedMatches) 
       EXPECT_EQ(1, chain[index][1].integer_value());
       EXPECT_EQ(1, chain[index][2].integer_value());
     } else {
-      EXPECT_EQ(SqlValueType::kNull, chain[index][1].type());
-      EXPECT_EQ(SqlValueType::kNull, chain[index][2].type());
+      EXPECT_EQ(SqlValueType::Null, chain[index][1].type());
+      EXPECT_EQ(SqlValueType::Null, chain[index][2].type());
     }
   }
   EXPECT_TRUE(
@@ -4935,7 +4930,7 @@ TEST_F(ReadLoweringJoin, ExecutesLeftChainsAndNeverExtendsWhereRejectedMatches) 
       "SELECT a.id,b.id FROM items a LEFT JOIN items b ON 0 WHERE b.id IS NULL ORDER BY a.id");
   ASSERT_EQ(3U, unmatched.size());
   for (const auto& row : unmatched) {
-    EXPECT_EQ(SqlValueType::kNull, row[1].type());
+    EXPECT_EQ(SqlValueType::Null, row[1].type());
   }
 }
 
@@ -4945,8 +4940,8 @@ TEST_F(ReadLoweringJoin, ReplaysRightRowsAfterAnUnmatchedLeftPrefix) {
       "RIGHT JOIN items c ON b.id=c.id ORDER BY c.id");
   ASSERT_EQ(3U, rows.size());
   for (std::size_t index = 0; index < rows.size(); ++index) {
-    EXPECT_EQ(SqlValueType::kNull, rows[index][0].type());
-    EXPECT_EQ(SqlValueType::kNull, rows[index][1].type());
+    EXPECT_EQ(SqlValueType::Null, rows[index][0].type());
+    EXPECT_EQ(SqlValueType::Null, rows[index][1].type());
     EXPECT_EQ(static_cast<std::int64_t>(index + 1U), rows[index][2].integer_value());
   }
 }
@@ -4962,10 +4957,10 @@ TEST_F(ReadLoweringJoin, SharesOneReadableBodyAcrossSixtyFourRightReplays) {
     const BytecodeProgram program = LowerOrThrow(sql, catalog());
     const auto kinds = InstructionKinds(program);
     EXPECT_EQ(sources,
-              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenRead)));
+              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenRead)));
     EXPECT_EQ(sources - 1U,
-              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenRelation)));
-    EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kResultRow));
+              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenRelation)));
+    EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::ResultRow));
     EXPECT_LE(program.instructions().size(), sources * sources * 2U + sources * 64U + 32U);
     RecordProperty("instructions_for_" + std::to_string(sources) + "_right_sources",
                    std::to_string(program.instructions().size()));
@@ -4984,9 +4979,9 @@ TEST_F(ReadLoweringJoin, ComposesFullExtensionsThroughSixtyFourSourcesWithoutCop
     EXPECT_EQ(static_cast<std::int64_t>(sources * 3U), rows[0][0].integer_value());
     const BytecodeProgram program = LowerOrThrow(sql, catalog());
     const auto kinds = InstructionKinds(program);
-    EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kResultRow));
+    EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::ResultRow));
     EXPECT_EQ(sources - 1U,
-              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenRelation)));
+              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenRelation)));
     EXPECT_LE(program.instructions().size(), sources * sources * 2U + sources * 96U + 128U);
   }
 }
@@ -5008,22 +5003,22 @@ TEST_F(ReadLoweringJoin, AppliesInnerForwardConditionsAndConsumesLeftRowsInAllDe
       EXPECT_EQ(1, grouped[index][3].integer_value());
       EXPECT_EQ(1, grouped[index][4].integer_value());
     } else {
-      EXPECT_EQ(SqlValueType::kNull, grouped[index][3].type());
-      EXPECT_EQ(SqlValueType::kNull, grouped[index][4].type());
+      EXPECT_EQ(SqlValueType::Null, grouped[index][3].type());
+      EXPECT_EQ(SqlValueType::Null, grouped[index][4].type());
     }
   }
   const auto distinct = Execute(
       "SELECT DISTINCT b.id FROM items a LEFT JOIN items b ON a.id=b.id AND b.id<2 "
       "ORDER BY b.id");
   ASSERT_EQ(2U, distinct.size());
-  EXPECT_EQ(SqlValueType::kNull, distinct[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, distinct[0][0].type());
   EXPECT_EQ(1, distinct[1][0].integer_value());
   const auto demanded = Execute(
       "SELECT a.id,b.id FROM items a LEFT JOIN items b ON 0 "
       "UNION SELECT 99,99 LIMIT 1");
   ASSERT_EQ(1U, demanded.size());
   EXPECT_EQ(2, demanded[0][0].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, demanded[0][1].type());
+  EXPECT_EQ(SqlValueType::Null, demanded[0][1].type());
   const auto unconditional =
       Execute("SELECT a.id,b.id FROM items a LEFT JOIN items b UNION SELECT 99,99 LIMIT 1");
   ASSERT_EQ(1U, unconditional.size());
@@ -5040,7 +5035,7 @@ TEST_F(ReadLoweringJoin, EvaluatesLeftOnOnlyForPhysicalCandidates) {
   EXPECT_EQ(9U, std::ranges::count(callback_trace, "filter"));
   EXPECT_EQ(3U, std::ranges::count(callback_trace, "argument"));
   for (const auto& row : rows) {
-    EXPECT_EQ(SqlValueType::kNull, row[1].type());
+    EXPECT_EQ(SqlValueType::Null, row[1].type());
   }
   callback_count = 0;
   EXPECT_TRUE(Execute("SELECT failing() FROM items a LEFT JOIN items b ON failing() "
@@ -5063,12 +5058,12 @@ TEST_F(ReadLoweringJoin, EvaluatesFullOnOnceAndNeverMarksVirtualRightRows) {
   std::size_t left_only = 0;
   std::size_t right_only = 0;
   for (const auto& row : rows) {
-    if (row[1].type() == SqlValueType::kNull) {
+    if (row[1].type() == SqlValueType::Null) {
       ++right_only;
-      EXPECT_NE(SqlValueType::kNull, row[2].type());
+      EXPECT_NE(SqlValueType::Null, row[2].type());
     } else {
       ++left_only;
-      EXPECT_EQ(SqlValueType::kNull, row[2].type());
+      EXPECT_EQ(SqlValueType::Null, row[2].type());
     }
   }
   EXPECT_EQ(3U, left_only);
@@ -5209,10 +5204,10 @@ TEST_F(ReadLoweringJoin, SharesOneReadableBodyAcrossSixtyFourLeftSources) {
     const BytecodeProgram program = LowerOrThrow(sql, catalog());
     const auto kinds = InstructionKinds(program);
     EXPECT_EQ(sources,
-              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenRead)));
+              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenRead)));
     EXPECT_EQ(sources - 1U,
-              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kNullRow)));
-    EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kResultRow));
+              static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::NullRow)));
+    EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::ResultRow));
     EXPECT_LE(program.instructions().size(), sources * 48U + 32U);
     RecordProperty("instructions_for_" + std::to_string(sources) + "_sources",
                    std::to_string(program.instructions().size()));
@@ -5220,21 +5215,21 @@ TEST_F(ReadLoweringJoin, SharesOneReadableBodyAcrossSixtyFourLeftSources) {
 }
 
 TEST(PlanLoweringApi, ExposesStableErrorsAndBaseMappings) {
-  EXPECT_EQ("invalid_input", PlanLoweringErrorCodeName(PlanLoweringErrorCode::kInvalidInput));
-  EXPECT_EQ("unsupported_plan", PlanLoweringErrorCodeName(PlanLoweringErrorCode::kUnsupportedPlan));
-  EXPECT_EQ("resource_limit", PlanLoweringErrorCodeName(PlanLoweringErrorCode::kResourceLimit));
+  EXPECT_EQ("invalid_input", PlanLoweringErrorCodeName(PlanLoweringErrorCode::InvalidInput));
+  EXPECT_EQ("unsupported_plan", PlanLoweringErrorCodeName(PlanLoweringErrorCode::UnsupportedPlan));
+  EXPECT_EQ("resource_limit", PlanLoweringErrorCodeName(PlanLoweringErrorCode::ResourceLimit));
   EXPECT_EQ("internal_invariant",
-            PlanLoweringErrorCodeName(PlanLoweringErrorCode::kInternalInvariant));
+            PlanLoweringErrorCodeName(PlanLoweringErrorCode::InternalInvariant));
   EXPECT_EQ("unknown",
             PlanLoweringErrorCodeName(static_cast<PlanLoweringErrorCode>(255)));  // NOLINT
-  EXPECT_EQ(ErrorCode::kMisuse,
-            PlanLoweringError{.code = PlanLoweringErrorCode::kInvalidInput}.base_error_code());
-  EXPECT_EQ(ErrorCode::kGeneric,
-            PlanLoweringError{.code = PlanLoweringErrorCode::kUnsupportedPlan}.base_error_code());
-  EXPECT_EQ(ErrorCode::kTooLarge,
-            PlanLoweringError{.code = PlanLoweringErrorCode::kResourceLimit}.base_error_code());
-  EXPECT_EQ(ErrorCode::kInternal,
-            PlanLoweringError{.code = PlanLoweringErrorCode::kInternalInvariant}.base_error_code());
+  EXPECT_EQ(ErrorCode::Misuse,
+            PlanLoweringError{.code = PlanLoweringErrorCode::InvalidInput}.base_error_code());
+  EXPECT_EQ(ErrorCode::Generic,
+            PlanLoweringError{.code = PlanLoweringErrorCode::UnsupportedPlan}.base_error_code());
+  EXPECT_EQ(ErrorCode::TooLarge,
+            PlanLoweringError{.code = PlanLoweringErrorCode::ResourceLimit}.base_error_code());
+  EXPECT_EQ(ErrorCode::Internal,
+            PlanLoweringError{.code = PlanLoweringErrorCode::InternalInvariant}.base_error_code());
 }
 
 TEST(PlanLowering, LowersGlobalAggregatePlans) {
@@ -5244,10 +5239,10 @@ TEST(PlanLowering, LowersGlobalAggregatePlans) {
   LowerPlanResult lowered = LowerPlan(plan);
   ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
   const std::vector<InstructionKind> kinds = InstructionKinds(*lowered);
-  EXPECT_EQ(1U, std::ranges::count(kinds, InstructionKind::kOpenAggregate));
-  EXPECT_EQ(1U, std::ranges::count(kinds, InstructionKind::kStepAggregate));
-  EXPECT_EQ(1U, std::ranges::count(kinds, InstructionKind::kFinalizeAggregate));
-  EXPECT_EQ(1U, std::ranges::count(kinds, InstructionKind::kCloseAggregate));
+  EXPECT_EQ(1U, std::ranges::count(kinds, InstructionKind::OpenAggregate));
+  EXPECT_EQ(1U, std::ranges::count(kinds, InstructionKind::StepAggregate));
+  EXPECT_EQ(1U, std::ranges::count(kinds, InstructionKind::FinalizeAggregate));
+  EXPECT_EQ(1U, std::ranges::count(kinds, InstructionKind::CloseAggregate));
 }
 
 TEST(PlanLowering, RunsOrderOnlyAggregatesAndSkipsGlobalScalarOrderKeys) {
@@ -5257,12 +5252,12 @@ TEST(PlanLowering, RunsOrderOnlyAggregatesAndSkipsGlobalScalarOrderKeys) {
       "SELECT count() FROM Items ORDER BY sum(id), failing()", catalog, custom.Binder());
   const std::vector<InstructionKind> kinds = InstructionKinds(program);
 
-  EXPECT_EQ(2U, std::ranges::count(kinds, InstructionKind::kOpenAggregate));
-  EXPECT_EQ(2U, std::ranges::count(kinds, InstructionKind::kStepAggregate));
-  EXPECT_EQ(2U, std::ranges::count(kinds, InstructionKind::kFinalizeAggregate));
-  EXPECT_EQ(0U, std::ranges::count(kinds, InstructionKind::kCallScalar));
-  EXPECT_EQ(0U, std::ranges::count(kinds, InstructionKind::kOpenSorter));
-  EXPECT_EQ(0U, std::ranges::count(kinds, InstructionKind::kOpenTopN));
+  EXPECT_EQ(2U, std::ranges::count(kinds, InstructionKind::OpenAggregate));
+  EXPECT_EQ(2U, std::ranges::count(kinds, InstructionKind::StepAggregate));
+  EXPECT_EQ(2U, std::ranges::count(kinds, InstructionKind::FinalizeAggregate));
+  EXPECT_EQ(0U, std::ranges::count(kinds, InstructionKind::CallScalar));
+  EXPECT_EQ(0U, std::ranges::count(kinds, InstructionKind::OpenSorter));
+  EXPECT_EQ(0U, std::ranges::count(kinds, InstructionKind::OpenTopN));
 }
 
 TEST(PlanLowering, RetainsGlobalOrderSnapshotsWithoutReadingInactiveGlobalInputCaptures) {
@@ -5320,19 +5315,19 @@ TEST(PlanLowering, RetainsGlobalOrderSnapshotsWithoutReadingInactiveGlobalInputC
       RequireStatus(vm.AttachExecutionContext(
           VmExecutionContext{*pager_database, catalog->version().generation}));
       if (!corrupt_input) {
-        vfs.FailDatabaseReadAfter(1U, ErrorCode::kIo);
+        vfs.FailDatabaseReadAfter(1U, ErrorCode::Io);
       }
       const auto stepped = vm.Step();
       if (test_case.requires_table) {
         ASSERT_FALSE(stepped.has_value());
-        EXPECT_EQ(corrupt_input ? ErrorCode::kCorruption : ErrorCode::kIo, stepped.error().code());
+        EXPECT_EQ(corrupt_input ? ErrorCode::Corruption : ErrorCode::Io, stepped.error().code());
         EXPECT_TRUE(vm.row().empty());
       } else {
         ASSERT_TRUE(stepped.has_value()) << stepped.error().ToString();
-        EXPECT_EQ(VmStep::kRow, *stepped);
+        EXPECT_EQ(VmStep::Row, *stepped);
         ASSERT_EQ(1U, vm.row().size());
         EXPECT_EQ(1, vm.row()[0].integer_value());
-        EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+        EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       }
       RequireStatus(vm.Reset());
       RequireStatus(pager->EndRead());
@@ -5380,19 +5375,19 @@ TEST(PlanLowering, RetainsGlobalOrderBindingLeavesBeforeElidingScalarKeys) {
       RequireStatus(vm.AttachExecutionContext(
           VmExecutionContext{*pager_database, catalog->version().generation}));
       if (io_failure) {
-        vfs.FailDatabaseReadAfter(test_case.joined ? 2U : 1U, ErrorCode::kIo);
+        vfs.FailDatabaseReadAfter(test_case.joined ? 2U : 1U, ErrorCode::Io);
       }
       const auto stepped = vm.Step();
       if (test_case.retains_value) {
         ASSERT_FALSE(stepped.has_value());
-        EXPECT_EQ(io_failure ? ErrorCode::kIo : ErrorCode::kTooLarge, stepped.error().code());
+        EXPECT_EQ(io_failure ? ErrorCode::Io : ErrorCode::TooLarge, stepped.error().code());
         EXPECT_TRUE(vm.row().empty());
       } else {
         ASSERT_TRUE(stepped.has_value()) << stepped.error().ToString();
-        EXPECT_EQ(VmStep::kRow, *stepped);
+        EXPECT_EQ(VmStep::Row, *stepped);
         ASSERT_EQ(1U, vm.row().size());
         EXPECT_EQ(3, vm.row()[0].integer_value());
-        EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+        EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       }
       RequireStatus(vm.Reset());
       RequireStatus(pager->EndRead());
@@ -5405,17 +5400,17 @@ TEST(PlanLowering, LowersIndexedMinMaxDirectionsAndReverseRanges) {
 
   const BytecodeProgram minimum = LowerOrThrow("SELECT min(Score) FROM Items", catalog);
   const std::vector<InstructionKind> minimum_kinds = InstructionKinds(minimum);
-  EXPECT_EQ(0U, std::ranges::count(minimum_kinds, InstructionKind::kLast));
-  EXPECT_EQ(1U, std::ranges::count(minimum_kinds, InstructionKind::kPrevious));
-  EXPECT_EQ(2U, std::ranges::count(minimum_kinds, InstructionKind::kSeekIndex));
-  EXPECT_EQ(2U, std::ranges::count(minimum_kinds, InstructionKind::kStepAggregate));
+  EXPECT_EQ(0U, std::ranges::count(minimum_kinds, InstructionKind::Last));
+  EXPECT_EQ(1U, std::ranges::count(minimum_kinds, InstructionKind::Previous));
+  EXPECT_EQ(2U, std::ranges::count(minimum_kinds, InstructionKind::SeekIndex));
+  EXPECT_EQ(2U, std::ranges::count(minimum_kinds, InstructionKind::StepAggregate));
 
   const BytecodeProgram maximum = LowerOrThrow("SELECT max(Score) FROM Items", catalog);
   const std::vector<InstructionKind> maximum_kinds = InstructionKinds(maximum);
-  EXPECT_EQ(1U, std::ranges::count(maximum_kinds, InstructionKind::kRewind));
-  EXPECT_EQ(1U, std::ranges::count(maximum_kinds, InstructionKind::kNext));
-  EXPECT_EQ(1U, std::ranges::count(maximum_kinds, InstructionKind::kSeekIndex));
-  EXPECT_EQ(2U, std::ranges::count(maximum_kinds, InstructionKind::kStepAggregate));
+  EXPECT_EQ(1U, std::ranges::count(maximum_kinds, InstructionKind::Rewind));
+  EXPECT_EQ(1U, std::ranges::count(maximum_kinds, InstructionKind::Next));
+  EXPECT_EQ(1U, std::ranges::count(maximum_kinds, InstructionKind::SeekIndex));
+  EXPECT_EQ(2U, std::ranges::count(maximum_kinds, InstructionKind::StepAggregate));
 
   const BytecodeProgram ranged =
       LowerOrThrow("SELECT min(Score) FROM Items WHERE Score>=?1 AND Score<?2", catalog);
@@ -5427,8 +5422,8 @@ TEST(PlanLowering, LowersIndexedMinMaxDirectionsAndReverseRanges) {
   });
   ASSERT_NE(ranged.instructions().end(), seek);
   ASSERT_NE(ranged.instructions().end(), end);
-  EXPECT_EQ(IndexSeekMode::kLessOrEqual, std::get<SeekIndexInstruction>(*seek).mode);
-  EXPECT_EQ(IndexRangeEndMode::kReverseExclusive, std::get<CheckIndexRangeInstruction>(*end).mode);
+  EXPECT_EQ(IndexSeekMode::LessOrEqual, std::get<SeekIndexInstruction>(*seek).mode);
+  EXPECT_EQ(IndexRangeEndMode::ReverseExclusive, std::get<CheckIndexRangeInstruction>(*end).mode);
 }
 
 TEST(PlanLowering, SeeksPastNullableMinMaxNullRegions) {
@@ -5437,22 +5432,22 @@ TEST(PlanLowering, SeeksPastNullableMinMaxNullRegions) {
   const BytecodeProgram ascending_min = LowerOrThrow("SELECT min(Name) FROM Items", catalog);
   const std::vector<IndexSeekMode> ascending_min_seeks = IndexSeekModes(ascending_min);
   ASSERT_FALSE(ascending_min_seeks.empty());
-  EXPECT_EQ(IndexSeekMode::kGreater, ascending_min_seeks.front());
+  EXPECT_EQ(IndexSeekMode::Greater, ascending_min_seeks.front());
 
   const BytecodeProgram descending_min = LowerOrThrow("SELECT min(Score) FROM Items", catalog);
   const std::vector<IndexSeekMode> descending_min_seeks = IndexSeekModes(descending_min);
   ASSERT_FALSE(descending_min_seeks.empty());
-  EXPECT_EQ(IndexSeekMode::kLess, descending_min_seeks.front());
+  EXPECT_EQ(IndexSeekMode::Less, descending_min_seeks.front());
 
   const BytecodeProgram ascending_max = LowerOrThrow("SELECT max(Name) FROM Items", catalog);
   const std::vector<IndexRangeEndMode> ascending_max_ends = IndexRangeEndModes(ascending_max);
   ASSERT_FALSE(ascending_max_ends.empty());
-  EXPECT_EQ(IndexRangeEndMode::kReverseExclusive, ascending_max_ends.front());
+  EXPECT_EQ(IndexRangeEndMode::ReverseExclusive, ascending_max_ends.front());
 
   const BytecodeProgram descending_max = LowerOrThrow("SELECT max(Score) FROM Items", catalog);
   const std::vector<IndexRangeEndMode> descending_max_ends = IndexRangeEndModes(descending_max);
   ASSERT_FALSE(descending_max_ends.empty());
-  EXPECT_EQ(IndexRangeEndMode::kExclusive, descending_max_ends.front());
+  EXPECT_EQ(IndexRangeEndMode::Exclusive, descending_max_ends.front());
 }
 
 TEST(PlanLowering, UsesCanonicalHomesForPrivateIndexedAggregateIsKeys) {
@@ -5494,16 +5489,16 @@ TEST(PlanLowering, ClassifiesIndexRangeNullabilityFromCanonicalCatalogMetadata) 
       .name = "sqlite_autoindex_nullable_pk_1",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kPrimaryKey,
+      .origin = IndexOrigin::PrimaryKey,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
               CatalogIndexTerm{
                   .target = ColumnId{0},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kDescending,
+                  .order = SortOrder::Descending,
               },
               CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
           },
@@ -5523,9 +5518,9 @@ TEST(PlanLowering, ClassifiesIndexRangeNullabilityFromCanonicalCatalogMetadata) 
       Case{.catalog = *created, .column = ColumnId{0}, .nullable = true},
   };
   for (const Case& test_case : cases) {
-    for (const SortOrder order : {SortOrder::kAscending, SortOrder::kDescending}) {
+    for (const SortOrder order : {SortOrder::Ascending, SortOrder::Descending}) {
       for (const PhysicalScanDirection direction :
-           {PhysicalScanDirection::kForward, PhysicalScanDirection::kReverse}) {
+           {PhysicalScanDirection::Forward, PhysicalScanDirection::Reverse}) {
         for (const bool prefix : {false, true}) {
           SCOPED_TRACE(test_case.catalog->table(TableId{0}).name);
           SCOPED_TRACE(test_case.column.value);
@@ -5549,7 +5544,7 @@ TEST(PlanLowering, ClassifiesIndexRangeNullabilityFromCanonicalCatalogMetadata) 
           ASSERT_TRUE(resolved.has_value()) << resolved.error().detail;
           const auto& traversal = *resolved;
           const bool lower_starts =
-              (order == SortOrder::kAscending) == (direction == PhysicalScanDirection::kForward);
+              (order == SortOrder::Ascending) == (direction == PhysicalScanDirection::Forward);
           const PhysicalRangeBound* upper = &*index.range->upper;
           EXPECT_EQ(lower_starts ? nullptr : upper, traversal.start.expression);
           EXPECT_EQ(lower_starts ? upper : nullptr, traversal.end.expression);
@@ -5580,19 +5575,19 @@ TEST(PlanLowering, OmitsImplicitNullSeekForEffectiveNotNullRanges) {
     const BytecodeProgram program =
         LowerOrThrow("SELECT Name FROM Items WHERE Name<?1", IndexedMutationCatalog(not_null));
     ASSERT_EQ(1U, program.cursors().size());
-    EXPECT_EQ(CursorStorageKind::kIndex, program.cursors()[0].storage);
+    EXPECT_EQ(CursorStorageKind::Index, program.cursors()[0].storage);
     const auto seeks = IndexSeekModes(program);
     EXPECT_EQ(not_null ? 0U : 1U, seeks.size());
     if (!not_null) {
       ASSERT_FALSE(seeks.empty());
-      EXPECT_EQ(IndexSeekMode::kGreater, seeks.front());
+      EXPECT_EQ(IndexSeekMode::Greater, seeks.front());
     }
     const auto end = std::ranges::find_if(program.instructions(), [](const Instruction& value) {
       return std::holds_alternative<CheckIndexRangeInstruction>(value);
     });
     ASSERT_NE(program.instructions().end(), end);
     EXPECT_EQ(1U, std::get<CheckIndexRangeInstruction>(*end).key_count);
-    EXPECT_EQ(IndexRangeEndMode::kExclusive, std::get<CheckIndexRangeInstruction>(*end).mode);
+    EXPECT_EQ(IndexRangeEndMode::Exclusive, std::get<CheckIndexRangeInstruction>(*end).mode);
   }
 }
 
@@ -5603,8 +5598,8 @@ TEST(PlanLowering, LowersNoncoveringTwoPassNullOrderingWithoutASorter) {
     const BytecodeProgram program =
         LowerOrThrow("SELECT Score FROM Items ORDER BY " + std::string{ordering}, catalog);
     EXPECT_EQ(2U, program.cursors().size());
-    EXPECT_EQ(0, std::ranges::count(InstructionKinds(program), InstructionKind::kOpenSorter));
-    EXPECT_EQ(0, std::ranges::count(InstructionKinds(program), InstructionKind::kOpenTopN));
+    EXPECT_EQ(0, std::ranges::count(InstructionKinds(program), InstructionKind::OpenSorter));
+    EXPECT_EQ(0, std::ranges::count(InstructionKinds(program), InstructionKind::OpenTopN));
   }
 }
 
@@ -5612,7 +5607,7 @@ TEST(PlanLowering, ResolvesNativeNullPartitionsAcrossPhysicalDirections) {
   const CatalogSnapshotPtr catalog = IndexedMutationCatalog();
   for (const IndexId index : {IndexId{0}, IndexId{1}}) {
     for (const PhysicalScanDirection direction :
-         {PhysicalScanDirection::kForward, PhysicalScanDirection::kReverse}) {
+         {PhysicalScanDirection::Forward, PhysicalScanDirection::Reverse}) {
       const PhysicalIndexScanNode scan{
           .index = index,
           .direction = direction,
@@ -5624,7 +5619,7 @@ TEST(PlanLowering, ResolvesNativeNullPartitionsAcrossPhysicalDirections) {
       EXPECT_TRUE(resolved->has_end_key);
       EXPECT_TRUE(resolved->start.implicit_null);
       EXPECT_TRUE(resolved->end.implicit_null);
-      EXPECT_EQ((index == IndexId{1}) != (direction == PhysicalScanDirection::kReverse),
+      EXPECT_EQ((index == IndexId{1}) != (direction == PhysicalScanDirection::Reverse),
                 resolved->nulls_first);
     }
   }
@@ -5657,12 +5652,12 @@ TEST(PlanLowering, RejectsInvalidCatalogIdentitiesDuringIndexTraversal) {
   };
   auto invalid_table = lowering_internal::ResolveIndexTraversal(index, *catalog);
   ASSERT_FALSE(invalid_table.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kInternalInvariant, invalid_table.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::InternalInvariant, invalid_table.error().code);
   index.table = TableId{0};
   index.range->column = ColumnId{catalog->table(index.table).columns.size()};
   auto invalid_column = lowering_internal::ResolveIndexTraversal(index, *catalog);
   ASSERT_FALSE(invalid_column.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kInternalInvariant, invalid_column.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::InternalInvariant, invalid_column.error().code);
 }
 
 TEST(PlanLowering, LowersGroupedAggregateModifiers) {
@@ -5670,7 +5665,7 @@ TEST(PlanLowering, LowersGroupedAggregateModifiers) {
   const BytecodeProgram distinct =
       LowerOrThrow("SELECT name,count(DISTINCT id) FROM items GROUP BY name", catalog);
   EXPECT_EQ(1U, distinct.relations().size());
-  EXPECT_EQ(1U, std::ranges::count(InstructionKinds(distinct), InstructionKind::kOpenRelation));
+  EXPECT_EQ(1U, std::ranges::count(InstructionKinds(distinct), InstructionKind::OpenRelation));
 
   const BytecodeProgram filtered =
       LowerOrThrow("SELECT name,count() FILTER (WHERE id>1) FROM items GROUP BY name", catalog);
@@ -5680,7 +5675,7 @@ TEST(PlanLowering, LowersGroupedAggregateModifiers) {
   const BytecodeProgram ordered =
       LowerOrThrow("SELECT name,group_concat(id ORDER BY id) FROM items GROUP BY name", catalog);
   EXPECT_EQ(2U, ordered.sorters().size());
-  EXPECT_EQ(2U, std::ranges::count(InstructionKinds(ordered), InstructionKind::kOpenSorter));
+  EXPECT_EQ(2U, std::ranges::count(InstructionKinds(ordered), InstructionKind::OpenSorter));
 }
 
 TEST(ReadLowering, PreservesGlobalAggregateSkippingAndErrors) {
@@ -5710,7 +5705,7 @@ TEST(ReadLowering, PreservesGlobalAggregateSkippingAndErrors) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto immediate_error = immediate_vm.Step();
   ASSERT_FALSE(immediate_error.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, immediate_error.error().code());
+  EXPECT_EQ(ErrorCode::Generic, immediate_error.error().code());
 
   const BytecodeProgram delayed =
       LowerOrThrow("SELECT group_concat(name) FROM items", catalog, custom.Binder());
@@ -5719,7 +5714,7 @@ TEST(ReadLowering, PreservesGlobalAggregateSkippingAndErrors) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto delayed_error = delayed_vm.Step();
   ASSERT_FALSE(delayed_error.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, delayed_error.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, delayed_error.error().code());
 }
 
 TEST(ReadLowering, PreservesGlobalAggregateRepresentatives) {
@@ -5774,12 +5769,12 @@ TEST(ReadLowering, PreservesGlobalAggregateRepresentatives) {
   const auto all_null_rows = ExecuteRows(all_null, *pager_database, catalog->version().generation);
   ASSERT_EQ(1U, all_null_rows.size());
   EXPECT_EQ(3, all_null_rows[0][0].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, all_null_rows[0][1].type());
+  EXPECT_EQ(SqlValueType::Null, all_null_rows[0][1].type());
 
   const BytecodeProgram empty = LowerOrThrow("SELECT id,count() FROM Items WHERE 0", catalog);
   const auto empty_rows = ExecuteRows(empty, *pager_database, catalog->version().generation);
   ASSERT_EQ(1U, empty_rows.size());
-  EXPECT_EQ(SqlValueType::kNull, empty_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, empty_rows[0][0].type());
   EXPECT_EQ(0, empty_rows[0][1].integer_value());
 
   const BytecodeProgram representative_having =
@@ -5827,7 +5822,7 @@ TEST(ReadLowering, ExecutesAggregateFiltersDistinctAndLocalOrdering) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
 
   const BytecodeProgram program = LowerOrThrow(
@@ -5857,7 +5852,7 @@ TEST(ReadLowering, PreservesAggregateModifierEvaluationSchedules) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const CustomEnvironment custom;
 
@@ -5966,7 +5961,7 @@ TEST(ReadLowering, PreservesAggregateDistinctOrderedRepresentatives) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
 
   const BytecodeProgram unique = LowerOrThrow(
@@ -6028,7 +6023,7 @@ TEST(ReadLowering, PreservesFilteredAndDistinctMinMaxRepresentativeGates) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
 
   const BytecodeProgram stale_replace =
@@ -6072,7 +6067,7 @@ TEST(ReadLowering, PreservesFilteredAndDistinctMinMaxRepresentativeGates) {
                                          VmEnvironment::Core(), &memory);
   ASSERT_EQ(1U, rejected_rows.size());
   EXPECT_EQ(1, rejected_rows[0][0].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, rejected_rows[0][1].type());
+  EXPECT_EQ(SqlValueType::Null, rejected_rows[0][1].type());
 
   const BytecodeProgram global_final_skip = LowerOrThrow(
       "SELECT id,min(Score),max(id) FILTER (WHERE 0) "
@@ -6107,12 +6102,12 @@ TEST(ReadLowering, SharesTemporaryStorageAcrossAggregateModifiers) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const TemporaryStorageFactory file = TakeValue(
       TemporaryStorageFactory::Create(vfs, *pager,
                                       TemporaryStorageOptions{
-                                          .mode = TemporaryStoreMode::kFile,
+                                          .mode = TemporaryStoreMode::File,
                                           .sorter_memory_threshold = kModifierSpillThreshold,
                                       }));
   const BytecodeProgram program = LowerOrThrow(
@@ -6218,7 +6213,7 @@ TEST_F(ReadLoweringAggregateIntegration, OrdersCompoundsThroughExpressionAliases
     for (std::size_t row = 0; row < actual.size(); ++row) {
       ASSERT_EQ(test.expected[row].size(), actual[row].size());
       for (std::size_t column = 0; column < actual[row].size(); ++column) {
-        ASSERT_EQ(SqlValueType::kInteger, actual[row][column].type());
+        ASSERT_EQ(SqlValueType::Integer, actual[row][column].type());
         EXPECT_EQ(test.expected[row][column], actual[row][column].integer_value());
       }
     }
@@ -6257,7 +6252,7 @@ TEST_F(ReadLoweringAggregateIntegration, OrdersByNativeEagerComparisonSources) {
     for (std::size_t row = 0; row < actual.size(); ++row) {
       ASSERT_EQ(test.expected[row].size(), actual[row].size());
       for (std::size_t column = 0; column < actual[row].size(); ++column) {
-        ASSERT_EQ(SqlValueType::kInteger, actual[row][column].type());
+        ASSERT_EQ(SqlValueType::Integer, actual[row][column].type());
         EXPECT_EQ(test.expected[row][column], actual[row][column].integer_value());
       }
     }
@@ -6301,7 +6296,7 @@ TEST_F(ReadLoweringAggregateIntegration, OrdersInterleavedCompoundKeysInSqlOrder
     for (std::size_t row = 0; row < actual.size(); ++row) {
       ASSERT_EQ(test.expected[row].size(), actual[row].size());
       for (std::size_t column = 0; column < actual[row].size(); ++column) {
-        ASSERT_EQ(SqlValueType::kInteger, actual[row][column].type());
+        ASSERT_EQ(SqlValueType::Integer, actual[row][column].type());
         EXPECT_EQ(test.expected[row][column], actual[row][column].integer_value());
       }
     }
@@ -6347,7 +6342,7 @@ TEST_F(ReadLoweringAggregateIntegration, ResolvesCompoundNamesThroughTheirNative
     for (std::size_t row = 0; row < rows.size(); ++row) {
       ASSERT_EQ(test.expected[row].size(), rows[row].size());
       for (std::size_t column = 0; column < rows[row].size(); ++column) {
-        ASSERT_EQ(SqlValueType::kInteger, rows[row][column].type());
+        ASSERT_EQ(SqlValueType::Integer, rows[row][column].type());
         EXPECT_EQ(test.expected[row][column], rows[row][column].integer_value());
       }
     }
@@ -6483,8 +6478,8 @@ TEST_F(ReadLoweringAggregateIntegration, SkipsSatisfiedGlobalDistinctOrderOnlyEx
 
   const BytecodeProgram program = LowerOrThrow(kSql, catalog());
   const auto kinds = InstructionKinds(program);
-  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::kOpenSorter));
-  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::kOpenTopN));
+  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::OpenSorter));
+  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::OpenTopN));
   const auto rows = Execute(kSql);
   ASSERT_EQ(1U, rows.size());
   EXPECT_EQ(3, rows[0][0].integer_value());
@@ -6502,8 +6497,8 @@ TEST_F(ReadLoweringAggregateIntegration, CoalescesSatisfiedGroupedDistinctOrderi
 
   const BytecodeProgram program = LowerOrThrow(kSql, catalog());
   const auto kinds = InstructionKinds(program);
-  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::kOpenSorter));
-  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::kOpenTopN));
+  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::OpenSorter));
+  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::OpenTopN));
   const auto rows = Execute(kSql);
   ASSERT_EQ(1U, rows.size());
   EXPECT_EQ("alpha", TextBytes(rows[0][0]));
@@ -6524,8 +6519,8 @@ TEST_F(ReadLoweringAggregateIntegration, StopsSatisfiedSortedDistinctOrderBefore
 
   const BytecodeProgram program = LowerOrThrow(kSql, catalog(), custom.Binder());
   const auto kinds = InstructionKinds(program);
-  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kOpenSorter));
-  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::kOpenTopN));
+  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::OpenSorter));
+  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::OpenTopN));
   const auto rows = Execute(kSql, custom.Binder(), custom.Vm());
   ASSERT_EQ(1U, rows.size());
   EXPECT_EQ(1, rows[0][0].integer_value());
@@ -6785,8 +6780,8 @@ TEST(ReadLowering, BuildsCanonicalLookupAndRetainedProbeForEachAutomaticJoinedSo
   ASSERT_EQ(5U, program.cursors().size());
   const auto kinds = InstructionKinds(program);
   for (const InstructionKind kind :
-       {InstructionKind::kCheckRelationLookup, InstructionKind::kSealRelation,
-        InstructionKind::kSeekRelationPrefix, InstructionKind::kNextRelationPrefix}) {
+       {InstructionKind::CheckRelationLookup, InstructionKind::SealRelation,
+        InstructionKind::SeekRelationPrefix, InstructionKind::NextRelationPrefix}) {
     EXPECT_EQ(2, std::ranges::count(kinds, kind));
   }
   std::vector<const SeekRelationPrefixInstruction*> probes;
@@ -6796,7 +6791,7 @@ TEST(ReadLowering, BuildsCanonicalLookupAndRetainedProbeForEachAutomaticJoinedSo
       probes.push_back(seek);
     }
     if (const auto* rowid = std::get_if<ReadRowIdInstruction>(&instruction); rowid != nullptr) {
-      EXPECT_EQ(CursorStorageKind::kRowIdTable, program.cursor(rowid->cursor).storage);
+      EXPECT_EQ(CursorStorageKind::RowIdTable, program.cursor(rowid->cursor).storage);
     }
   }
 
@@ -6805,12 +6800,12 @@ TEST(ReadLowering, BuildsCanonicalLookupAndRetainedProbeForEachAutomaticJoinedSo
   for (const SeekRelationPrefixInstruction* probe : probes) {
     EXPECT_EQ(1U, probe->key_count);
     const ReadCursorDescriptor& view = program.cursor(probe->cursor);
-    EXPECT_EQ(CursorStorageKind::kEphemeralIndex, view.storage);
+    EXPECT_EQ(CursorStorageKind::EphemeralIndex, view.storage);
     EXPECT_EQ(RootPageNumber(0), view.root_page);
     ASSERT_TRUE(view.relation.has_value());
     EXPECT_EQ(probe->cursor, program.relation_borrower(*view.relation));
     const OrderingRecordDescriptor& owner = program.relation(*view.relation);
-    EXPECT_EQ(RelationPurpose::kLookup, owner.relation_purpose);
+    EXPECT_EQ(RelationPurpose::Lookup, owner.relation_purpose);
     EXPECT_EQ(3U, owner.field_count);
     EXPECT_EQ(owner.field_count, owner.key_field_count);
     EXPECT_EQ(owner.field_count, owner.key_columns.size());
@@ -6837,7 +6832,7 @@ TEST(ReadLowering, PreservesLiveOuterAutomaticRecordsWithOneSharedCachePage) {
       TakeValue(LoadCatalog(*pager_database, CatalogLoadOptions{.generation = 142}));
   const auto factory = TakeValue(TemporaryStorageFactory::Create(
       vfs, *pager,
-      TemporaryStorageOptions{.mode = TemporaryStoreMode::kFile,
+      TemporaryStorageOptions{.mode = TemporaryStoreMode::File,
                               .sorter_memory_threshold = ByteCount{1024}}));
   const BytecodeProgram program = LowerOrThrow(
       "SELECT a.id,b.name,c.name,b.score,c.score,b.name FROM items a "
@@ -6856,7 +6851,7 @@ TEST(ReadLowering, PreservesLiveOuterAutomaticRecordsWithOneSharedCachePage) {
       EXPECT_EQ(names[row], TextBytes(rows[row][field]));
     }
     for (const std::size_t field : {3U, 4U}) {
-      EXPECT_EQ(row == 2U ? SqlValueType::kNull : SqlValueType::kReal, rows[row][field].type());
+      EXPECT_EQ(row == 2U ? SqlValueType::Null : SqlValueType::Real, rows[row][field].type());
     }
   }
 }
@@ -6906,8 +6901,8 @@ TEST(ReadLowering, KeepsNestedJoinedIndexPrefixesInDisjointRegisterBlocks) {
   EXPECT_EQ(2U, seeks[1]->key_count);
   EXPECT_LE(seeks[0]->first_key.value() + seeks[0]->key_count, seeks[1]->first_key.value());
   ASSERT_EQ(3U, program.cursors().size());
-  EXPECT_EQ(CursorStorageKind::kIndex, program.cursors()[1].storage);
-  EXPECT_EQ(CursorStorageKind::kIndex, program.cursors()[2].storage);
+  EXPECT_EQ(CursorStorageKind::Index, program.cursors()[1].storage);
+  EXPECT_EQ(CursorStorageKind::Index, program.cursors()[2].storage);
   const auto rows = ExecuteRows(program, *pager_database, catalog->version().generation);
   ASSERT_EQ(1U, rows.size());
   ASSERT_EQ(3U, rows[0].size());
@@ -6937,7 +6932,7 @@ TEST(ReadLowering, RetiresOrderedInnerCursorsBeforeTheNextOuterIteration) {
   EXPECT_FALSE(retired->enabled);
   EXPECT_TRUE(std::holds_alternative<JumpInstruction>(program.instructions()[rejected + 1U]));
   const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, database->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, database->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   const auto rows = ExecuteRows(program, *database, catalog->version().generation,
                                 VmEnvironment::Core(), &temporary);
   ASSERT_EQ(1U, rows.size());
@@ -6957,7 +6952,7 @@ TEST(ReadLowering, RetiresBothCursorsOnOrderedInnerNoncoveringRangeRejection) {
       "AND iif(b.id=3,abs(-9223372036854775808),1) ORDER BY b.score ASC LIMIT 1",
       catalog);
   const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, database->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, database->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   const auto rows = ExecuteRows(program, *database, catalog->version().generation,
                                 VmEnvironment::Core(), &temporary);
   ASSERT_EQ(1U, rows.size());
@@ -6976,14 +6971,14 @@ TEST(ReadLowering, RejectsOversizedLookaheadRecordsBeforePublishingPriorBlocks) 
       "FROM items WHERE category<='category-0002' ORDER BY category,score+0 LIMIT 1",
       catalog);
   const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, database->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, database->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   Vm vm =
       TakeValue(Vm::Create(program, VmEnvironment::Core(), VmLimits{.maximum_value_bytes = 32}));
   RequireStatus(vm.AttachExecutionContext(
       VmExecutionContext{*database, catalog->version().generation, temporary}));
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, failed.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, failed.error().code());
   EXPECT_TRUE(vm.row().empty());
 }
 
@@ -6996,7 +6991,7 @@ TEST(ReadLowering, RetainsNestedRangeEndsBeforeBackedgesInDisjointSourceBlocks) 
   const auto catalog =
       TakeValue(LoadCatalog(*pager_database, CatalogLoadOptions{.generation = 173}));
   const auto memory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   for (const bool implicit_end : {false, true}) {
     SCOPED_TRACE(implicit_end);
     // Unary plus keeps the lower predicate but excludes it from index matching.
@@ -7036,7 +7031,7 @@ TEST(ReadLowering, RetainsNestedRangeEndsBeforeBackedgesInDisjointSourceBlocks) 
       EXPECT_EQ(seek->first_key, check.first_key);
       EXPECT_EQ(1U, check.key_count);
       if (implicit_end) {
-        EXPECT_EQ(IndexRangeEndMode::kExclusive, check.mode);
+        EXPECT_EQ(IndexRangeEndMode::Exclusive, check.mode);
       }
       const auto start_position =
           static_cast<std::size_t>(std::ranges::distance(program.instructions().begin(), start));
@@ -7049,7 +7044,7 @@ TEST(ReadLowering, RetainsNestedRangeEndsBeforeBackedgesInDisjointSourceBlocks) 
             if (implicit_end) {
               const auto* load = std::get_if<LoadConstantInstruction>(&instruction);
               return load != nullptr && load->output == seek->first_key &&
-                     program.constant(load->constant).type() == SqlValueType::kNull;
+                     program.constant(load->constant).type() == SqlValueType::Null;
             }
             const auto* copy = std::get_if<CopyInstruction>(&instruction);
             return copy != nullptr && copy->output == seek->first_key;
@@ -7096,8 +7091,8 @@ TEST(ReadLowering, RetainsNestedRangeEndsBeforeBackedgesInDisjointSourceBlocks) 
       for (std::size_t column = 0; column < kExpected[row].size(); ++column) {
         EXPECT_EQ(kExpected[row][column], rows[row][column].integer_value());
       }
-      EXPECT_EQ(SqlValueType::kText, rows[row][3].type());
-      EXPECT_EQ(SqlValueType::kText, rows[row][4].type());
+      EXPECT_EQ(SqlValueType::Text, rows[row][3].type());
+      EXPECT_EQ(SqlValueType::Text, rows[row][4].type());
     }
   }
 }
@@ -7111,7 +7106,7 @@ TEST(ReadLowering, ExecutesJoinedCoveringPrefixesAndCompletePreservedReplay) {
   const auto catalog =
       TakeValue(LoadCatalog(*pager_database, CatalogLoadOptions{.generation = 151}));
   const auto memory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   struct Case {
     std::string_view join;
     std::int64_t rows;
@@ -7131,7 +7126,7 @@ TEST(ReadLowering, ExecutesJoinedCoveringPrefixesAndCompletePreservedReplay) {
                          std::string{test_case.join} + " key_rows b ON b.text_key=p.text_key",
                      catalog);
     ASSERT_EQ(2U, program.cursors().size());
-    EXPECT_EQ(CursorStorageKind::kIndex, program.cursors()[1].storage);
+    EXPECT_EQ(CursorStorageKind::Index, program.cursors()[1].storage);
     const auto rows = ExecuteRows(program, *pager_database, catalog->version().generation,
                                   VmEnvironment::Core(), &memory);
     ASSERT_EQ(1U, rows.size());
@@ -7172,10 +7167,10 @@ TEST(ReadLowering, KeepsNestedNoncoveringSourcesAndTheirRetainedPrefixesDistinct
   EXPECT_NE(lookups[0]->cursor, lookups[1]->cursor);
   EXPECT_EQ(lookups[0]->key, lookups[1]->key);
   ASSERT_EQ(5U, program.cursors().size());
-  EXPECT_EQ(CursorStorageKind::kIndex, program.cursors()[1].storage);
-  EXPECT_EQ(CursorStorageKind::kRowIdTable, program.cursors()[2].storage);
-  EXPECT_EQ(CursorStorageKind::kIndex, program.cursors()[3].storage);
-  EXPECT_EQ(CursorStorageKind::kRowIdTable, program.cursors()[4].storage);
+  EXPECT_EQ(CursorStorageKind::Index, program.cursors()[1].storage);
+  EXPECT_EQ(CursorStorageKind::RowIdTable, program.cursors()[2].storage);
+  EXPECT_EQ(CursorStorageKind::Index, program.cursors()[3].storage);
+  EXPECT_EQ(CursorStorageKind::RowIdTable, program.cursors()[4].storage);
   const auto rows = ExecuteRows(program, *pager_database, catalog->version().generation);
   ASSERT_EQ(1U, rows.size());
   ASSERT_EQ(3U, rows[0].size());
@@ -7193,7 +7188,7 @@ TEST(ReadLowering, ExecutesJoinedNoncoveringPrefixesAndCompleteTableReplay) {
   const auto catalog =
       TakeValue(LoadCatalog(*pager_database, CatalogLoadOptions{.generation = 159}));
   const auto memory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   struct Case {
     std::string_view join;
     std::int64_t rows;
@@ -7215,8 +7210,8 @@ TEST(ReadLowering, ExecutesJoinedNoncoveringPrefixesAndCompleteTableReplay) {
             std::string{test_case.join} + " key_rows b ON b.text_key=p.text_key",
         catalog);
     ASSERT_EQ(3U, program.cursors().size());
-    EXPECT_EQ(CursorStorageKind::kIndex, program.cursors()[1].storage);
-    EXPECT_EQ(CursorStorageKind::kRowIdTable, program.cursors()[2].storage);
+    EXPECT_EQ(CursorStorageKind::Index, program.cursors()[1].storage);
+    EXPECT_EQ(CursorStorageKind::RowIdTable, program.cursors()[2].storage);
     const auto table_rewinds =
         std::ranges::count_if(program.instructions(), [](const Instruction& instruction) {
           const auto* rewind = std::get_if<RewindInstruction>(&instruction);
@@ -7243,7 +7238,7 @@ TEST(ReadLowering, ExecutesEmptyJoinedNoncoveringSourcesAndReplay) {
   RequireStatus(pager->BeginRead());
   const auto catalog = IndexedMutationCatalog();
   const auto memory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   for (const std::string_view join : {"CROSS JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"}) {
     for (const std::string_view operation : {"=", ">", "<"}) {
       SCOPED_TRACE(::testing::Message() << join << " " << operation);
@@ -7252,8 +7247,8 @@ TEST(ReadLowering, ExecutesEmptyJoinedNoncoveringSourcesAndReplay) {
                            " Items b ON b.Name" + std::string{operation} + "a.Name",
                        catalog);
       ASSERT_EQ(3U, program.cursors().size());
-      EXPECT_EQ(CursorStorageKind::kIndex, program.cursors()[1].storage);
-      EXPECT_EQ(CursorStorageKind::kRowIdTable, program.cursors()[2].storage);
+      EXPECT_EQ(CursorStorageKind::Index, program.cursors()[1].storage);
+      EXPECT_EQ(CursorStorageKind::RowIdTable, program.cursors()[2].storage);
       EXPECT_TRUE(ExecuteRows(program, *pager_database, catalog->version().generation,
                               VmEnvironment::Core(), &memory)
                       .empty());
@@ -7270,7 +7265,7 @@ TEST(ReadLowering, ReplaysNoncoveringTablesInNativeOrderForPrivateAndAggregateCo
   const auto catalog =
       TakeValue(LoadCatalog(*pager_database, CatalogLoadOptions{.generation = 161}));
   const auto memory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   for (const std::string_view predicate : {"b.text_key=p.text_key", "b.numeric_key>p.id"}) {
     for (const std::string_view join : {"RIGHT JOIN", "FULL JOIN"}) {
       SCOPED_TRACE(::testing::Message() << join << " " << predicate);
@@ -7304,13 +7299,13 @@ TEST(ReadLowering, ReplaysUnboundedCoveringRangeInputForPrivateAndAggregateConsu
   const auto catalog =
       TakeValue(LoadCatalog(*pager_database, CatalogLoadOptions{.generation = 175}));
   const auto memory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   for (const std::string_view join : {"RIGHT JOIN", "FULL JOIN"}) {
     const std::string source =
         " FROM empty_probe_rows p " + std::string{join} + " key_rows b ON b.numeric_key>p.id";
     const BytecodeProgram aggregate = LowerOrThrow("SELECT group_concat(b.id)" + source, catalog);
     ASSERT_EQ(2U, aggregate.cursors().size());
-    EXPECT_EQ(CursorStorageKind::kIndex, aggregate.cursors()[1].storage);
+    EXPECT_EQ(CursorStorageKind::Index, aggregate.cursors()[1].storage);
     const auto rows = ExecuteRows(aggregate, *pager_database, catalog->version().generation,
                                   VmEnvironment::Core(), &memory);
     ASSERT_EQ(1U, rows.size());
@@ -7387,7 +7382,7 @@ TEST(ReadLowering, SharesRowidScratchAcrossJoinedRangeOrdinaryRangeAndIndexedMin
   ASSERT_EQ(3U, rows.size());
   EXPECT_EQ(12, rows[0][0].integer_value());
   EXPECT_EQ(4, rows[1][0].integer_value());
-  EXPECT_EQ(SqlValueType::kReal, rows[2][0].type());
+  EXPECT_EQ(SqlValueType::Real, rows[2][0].type());
   EXPECT_EQ(1.0, rows[2][0].real_value());
 }
 
@@ -7411,7 +7406,7 @@ TEST(ReadLowering, RetainsEachJoinedRowIdEndWhileSharingHeadComparisonScratch) {
     if (compared == nullptr || read == nullptr || compared->left != read->output) {
       continue;
     }
-    EXPECT_EQ(TypeAffinity::kNumeric, compared->affinity);
+    EXPECT_EQ(TypeAffinity::Numeric, compared->affinity);
     if (rowid.has_value()) {
       EXPECT_EQ(*rowid, read->output);
       EXPECT_EQ(*comparison, compared->output);
@@ -7464,9 +7459,9 @@ TEST(ReadLowering, ExecutesSixtyFourNoncoveringSourcesWithOneConsumerAndRowidScr
     const BytecodeProgram program = LowerOrThrow(sql, catalog);
     const auto kinds = InstructionKinds(program);
     EXPECT_EQ(kSources * 2U - 1U, program.cursors().size());
-    EXPECT_EQ(kSources - 1U, std::ranges::count(kinds, InstructionKind::kSeekIndex));
-    EXPECT_EQ(kSources - 1U, std::ranges::count(kinds, InstructionKind::kSeekTableRowId));
-    EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kResultRow));
+    EXPECT_EQ(kSources - 1U, std::ranges::count(kinds, InstructionKind::SeekIndex));
+    EXPECT_EQ(kSources - 1U, std::ranges::count(kinds, InstructionKind::SeekTableRowId));
+    EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::ResultRow));
     EXPECT_LE(program.instructions().size(), kSources * 32U + 128U);
     std::optional<RegisterId> rowid;
     for (const Instruction& instruction : program.instructions()) {
@@ -7502,7 +7497,7 @@ void ExerciseJoinedIndexSuffixFailures(std::string_view predicate) {
           std::string{predicate} + " WHERE p.id=2",
       catalog);
   ASSERT_EQ(3U, program.cursors().size());
-  ASSERT_EQ(CursorStorageKind::kIndex, program.cursors()[1].storage);
+  ASSERT_EQ(CursorStorageKind::Index, program.cursors()[1].storage);
   const PageNumber root{program.cursors()[1].root_page.value()};
   ASSERT_EQ(ByteCount{512}, source->page_size());
   const auto geometry = TakeValue(BtreePageGeometry::Create(ByteCount{512}, ByteCount{512}));
@@ -7529,7 +7524,7 @@ void ExerciseJoinedIndexSuffixFailures(std::string_view predicate) {
     const std::size_t page_offset = (root.value() - 1U) * 512U;
     const MutableByteView bytes = corrupted.mutable_view().subspan(page_offset, 512U);
     const auto page = TakeValue(BtreePageView::Parse(bytes, root, geometry));
-    ASSERT_EQ(BtreePageType::kLeafIndex, page.type());
+    ASSERT_EQ(BtreePageType::LeafIndex, page.type());
     bool patched = false;
     for (std::size_t index = 0; index < page.cell_count(); ++index) {
       const auto cell = TakeValue(page.cell(index));
@@ -7564,15 +7559,15 @@ void ExerciseJoinedIndexSuffixFailures(std::string_view predicate) {
         VmExecutionContext{*pager_database, catalog->version().generation}));
     if (fault == Fault::None) {
       for (const std::string_view payload : {"alpha", "upper-alpha"}) {
-        ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+        ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
         EXPECT_EQ(2, vm.row()[0].integer_value());
         EXPECT_EQ(payload, TextBytes(vm.row()[1]));
       }
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     } else {
       const auto failed = vm.Step();
       ASSERT_FALSE(failed.has_value());
-      EXPECT_EQ(ErrorCode::kCorruption, failed.error().code());
+      EXPECT_EQ(ErrorCode::Corruption, failed.error().code());
       EXPECT_TRUE(vm.row().empty());
     }
     RequireStatus(vm.DetachExecutionContext());
@@ -7607,10 +7602,10 @@ TEST(ReadLowering, SharesOneConsumerAcrossSixtyFourIndexedFullSources) {
   const BytecodeProgram program = LowerOrThrow(sql, catalog);
   const auto kinds = InstructionKinds(program);
   EXPECT_EQ(kSources - 1U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kSeekIndex)));
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::SeekIndex)));
   EXPECT_EQ(kSources - 1U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenRelation)));
-  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kResultRow));
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenRelation)));
+  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::ResultRow));
   EXPECT_LE(program.instructions().size(), kSources * kSources * 2U + kSources * 96U + 128U);
 }
 
@@ -7625,7 +7620,7 @@ TEST(ReadLowering, ExecutesStableSortedGroupedAggregates) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
 
   const BytecodeProgram program = LowerOrThrow(
@@ -7731,7 +7726,7 @@ TEST(ReadLowering, PreservesGroupedRepresentativesAndSelectedKeys) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
 
   const BytecodeProgram ordinary = LowerOrThrow(
@@ -7810,7 +7805,7 @@ TEST(ReadLowering, PreservesGroupedHavingOffsetAndTopNSkipping) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const CustomEnvironment custom;
 
@@ -7895,7 +7890,7 @@ TEST(ReadLowering, ExecutesGroupedEmptySingleLookupAndIndexAccess) {
       LowerOrThrow("SELECT count() FROM items WHERE 0 GROUP BY score IS NULL", catalog);
   {
     const TemporaryStorageFactory memory = TakeValue(TemporaryStorageFactory::Create(
-        vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+        vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
     EXPECT_TRUE(ExecuteRows(empty, *pager_database, catalog->version().generation,
                             VmEnvironment::Core(), &memory)
                     .empty());
@@ -7962,7 +7957,7 @@ TEST(ReadLowering, ExecutesSpilledSortedGroupingWithOuterOrder) {
   const TemporaryStorageFactory temporary_storage = TakeValue(
       TemporaryStorageFactory::Create(vfs, *pager,
                                       TemporaryStorageOptions{
-                                          .mode = TemporaryStoreMode::kFile,
+                                          .mode = TemporaryStoreMode::File,
                                           .sorter_memory_threshold = kGroupedSpillThreshold,
                                       }));
 
@@ -8096,7 +8091,7 @@ TEST(ReadLowering, LowersAndExecutesValuesAndStreamingUnionAll) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto eager_failure = eager_vm.Step();
   ASSERT_FALSE(eager_failure.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, eager_failure.error().code());
+  EXPECT_EQ(ErrorCode::Generic, eager_failure.error().code());
   EXPECT_EQ(1U, callback_count);
 
   callback_count = 0;
@@ -8109,7 +8104,7 @@ TEST(ReadLowering, LowersAndExecutesValuesAndStreamingUnionAll) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto null_test_failure = null_test_vm.Step();
   ASSERT_FALSE(null_test_failure.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, null_test_failure.error().code());
+  EXPECT_EQ(ErrorCode::Generic, null_test_failure.error().code());
   EXPECT_EQ(1U, callback_count);
 
   callback_count = 0;
@@ -8122,7 +8117,7 @@ TEST(ReadLowering, LowersAndExecutesValuesAndStreamingUnionAll) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto restarted_failure = restarted_vm.Step();
   ASSERT_FALSE(restarted_failure.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, restarted_failure.error().code());
+  EXPECT_EQ(ErrorCode::Generic, restarted_failure.error().code());
   EXPECT_EQ(1U, callback_count);
 
   callback_count = 0;
@@ -8161,17 +8156,17 @@ TEST(ReadLowering, LowersAndExecutesValuesAndStreamingUnionAll) {
   Vm later_vm = TakeValue(Vm::Create(later, custom.Vm()));
   RequireStatus(later_vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(later_vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(later_vm.Step()));
   EXPECT_EQ(1, later_vm.row()[0].integer_value());
   const auto later_failure = later_vm.Step();
   ASSERT_FALSE(later_failure.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, later_failure.error().code());
+  EXPECT_EQ(ErrorCode::Generic, later_failure.error().code());
   EXPECT_EQ(1U, callback_count);
 
   const TemporaryStorageFactory temporary_storage =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const BytecodeProgram distinct_arm =
       LowerOrThrow("SELECT DISTINCT 1 FROM items UNION ALL SELECT 2", catalog);
@@ -8207,7 +8202,7 @@ TEST(ReadLowering, LowersAndExecutesValuesAndStreamingUnionAll) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto guard_failure = guarded_vm.Step();
   ASSERT_FALSE(guard_failure.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, guard_failure.error().code());
+  EXPECT_EQ(ErrorCode::Generic, guard_failure.error().code());
   RequireStatus(pager->EndRead());
 }
 
@@ -8230,11 +8225,11 @@ TEST(ReadLowering, ResetsAndRebindsValuesUnionAllParameters) {
     RequireStatus(vm.Bind(ParameterId{4}, SqlValue::Integer(1)));
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, catalog->version().generation}));
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(second, vm.row()[0].integer_value());
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(third, vm.row()[0].integer_value());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   };
   run(1, 2, 3);
   RequireStatus(vm.Reset());
@@ -8253,7 +8248,7 @@ TEST(ReadLowering, ExecutesOrderedUnionAllWithStablePerArmTopN) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const CustomEnvironment custom;
 
@@ -8264,7 +8259,7 @@ TEST(ReadLowering, ExecutesOrderedUnionAllWithStablePerArmTopN) {
   ASSERT_EQ(2U, stable_rows.size());
   EXPECT_EQ("left", TextBytes(stable_rows[0][1]));
   EXPECT_EQ("right", TextBytes(stable_rows[1][1]));
-  EXPECT_GT(std::ranges::count(InstructionKinds(stable), InstructionKind::kCompareRecords), 0);
+  EXPECT_GT(std::ranges::count(InstructionKinds(stable), InstructionKind::CompareRecords), 0);
 
   const BytecodeProgram native_identity =
       LowerOrThrow("SELECT 7.0 AS a,2 AS b UNION ALL SELECT 3,7.00 ORDER BY 7.00", catalog);
@@ -8307,7 +8302,7 @@ TEST(ReadLowering, ExecutesOrderedUnionAllWithStablePerArmTopN) {
       "UNION ALL SELECT id FROM items "
       "ORDER BY 1 LIMIT 1",
       catalog);
-  EXPECT_EQ(0, std::ranges::count(InstructionKinds(bounded_distinct), InstructionKind::kOpenTopN));
+  EXPECT_EQ(0, std::ranges::count(InstructionKinds(bounded_distinct), InstructionKind::OpenTopN));
   EXPECT_TRUE(bounded_distinct.sorters().empty());
   const auto bounded_distinct_rows =
       ExecuteRows(bounded_distinct, *pager_database, catalog->version().generation,
@@ -8317,7 +8312,7 @@ TEST(ReadLowering, ExecutesOrderedUnionAllWithStablePerArmTopN) {
 
   const BytecodeProgram bounded_values =
       LowerOrThrow("VALUES(3),(1),(2) UNION ALL SELECT 4 ORDER BY 1 LIMIT 1", catalog);
-  EXPECT_EQ(1, std::ranges::count(InstructionKinds(bounded_values), InstructionKind::kOpenTopN));
+  EXPECT_EQ(1, std::ranges::count(InstructionKinds(bounded_values), InstructionKind::OpenTopN));
   const auto bounded_value_rows =
       ExecuteRows(bounded_values, *pager_database, catalog->version().generation,
                   VmEnvironment::Core(), &memory);
@@ -8360,7 +8355,7 @@ TEST(ReadLowering, ExecutesOrderedUnionAllWithStablePerArmTopN) {
   RequireStatus(overflow_vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation, memory}));
   std::size_t overflow_rows = 0;
-  while (TakeValue(overflow_vm.Step()) == VmStep::kRow) {
+  while (TakeValue(overflow_vm.Step()) == VmStep::Row) {
     ++overflow_rows;
   }
   EXPECT_EQ(5U, overflow_rows);
@@ -8376,7 +8371,7 @@ TEST(ReadLowering, ExecutesOrderedUnionAllWithStablePerArmTopN) {
   const TemporaryStorageFactory file =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
   const BytecodeProgram file_program = LowerOrThrow(
@@ -8404,7 +8399,7 @@ TEST(ReadLowering, ExecutesOrderedSetMergesAndSetThenOrder) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const CustomEnvironment custom;
   const auto execute = [&](std::string_view sql) {
@@ -8415,12 +8410,12 @@ TEST(ReadLowering, ExecutesOrderedSetMergesAndSetThenOrder) {
 
   const auto union_rows = execute("SELECT 1.0 UNION SELECT 1 ORDER BY 1");
   ASSERT_EQ(1U, union_rows.size());
-  EXPECT_EQ(SqlValueType::kInteger, union_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Integer, union_rows[0][0].type());
   EXPECT_EQ(1, union_rows[0][0].integer_value());
 
   const auto grouped_union = execute("SELECT 1.0 UNION SELECT 1 UNION SELECT 1.0 ORDER BY 1");
   ASSERT_EQ(1U, grouped_union.size());
-  EXPECT_EQ(SqlValueType::kReal, grouped_union[0][0].type());
+  EXPECT_EQ(SqlValueType::Real, grouped_union[0][0].type());
   EXPECT_EQ(1.0, grouped_union[0][0].real_value());
 
   callback_count = 0;
@@ -8441,7 +8436,7 @@ TEST(ReadLowering, ExecutesOrderedSetMergesAndSetThenOrder) {
 
   const auto intersect_rows = execute("SELECT 1 INTERSECT SELECT 1.0 ORDER BY 1");
   ASSERT_EQ(1U, intersect_rows.size());
-  EXPECT_EQ(SqlValueType::kInteger, intersect_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Integer, intersect_rows[0][0].type());
   EXPECT_EQ(1, intersect_rows[0][0].integer_value());
 
   const auto except_rows = execute("SELECT 2 UNION SELECT 1 EXCEPT SELECT 2 ORDER BY 1");
@@ -8504,7 +8499,7 @@ TEST(ReadLowering, ExecutesOrderedSetMergesAndSetThenOrder) {
       VmExecutionContext{*pager_database, catalog->version().generation, memory}));
   const auto materialized_failure = materialized_vm.Step();
   ASSERT_FALSE(materialized_failure.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, materialized_failure.error().code());
+  EXPECT_EQ(ErrorCode::Generic, materialized_failure.error().code());
   EXPECT_EQ(1U, callback_count);
 
   const auto limit_one = execute("SELECT 3 UNION SELECT 1 ORDER BY 1 LIMIT +1");
@@ -8536,7 +8531,7 @@ TEST(ReadLowering, ResetsAndRebindsOrderedCompoundParameters) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const BytecodeProgram program =
       LowerOrThrow("VALUES(?1),(?2) UNION ALL SELECT ?3 ORDER BY 1 LIMIT ?4 OFFSET ?5", catalog);
@@ -8549,11 +8544,11 @@ TEST(ReadLowering, ResetsAndRebindsOrderedCompoundParameters) {
     RequireStatus(vm.Bind(ParameterId{4}, SqlValue::Integer(1)));
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, catalog->version().generation, memory}));
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(second, vm.row()[0].integer_value());
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(third, vm.row()[0].integer_value());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   };
   run(1, 2, 3);
   RequireStatus(vm.Reset());
@@ -8572,7 +8567,7 @@ TEST(ReadLowering, ExecutesUnorderedSetOperatorsAndRepresentatives) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const CustomEnvironment custom;
 
@@ -8584,18 +8579,18 @@ TEST(ReadLowering, ExecutesUnorderedSetOperatorsAndRepresentatives) {
 
   const auto union_rows = execute("SELECT 1 UNION SELECT 1.0");
   ASSERT_EQ(1U, union_rows.size());
-  EXPECT_EQ(SqlValueType::kReal, union_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Real, union_rows[0][0].type());
   EXPECT_EQ(1.0, union_rows[0][0].real_value());
 
   const auto intersect_rows = execute("SELECT 1 INTERSECT SELECT 1.0");
   ASSERT_EQ(1U, intersect_rows.size());
-  EXPECT_EQ(SqlValueType::kInteger, intersect_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Integer, intersect_rows[0][0].type());
   EXPECT_EQ(1, intersect_rows[0][0].integer_value());
 
   EXPECT_TRUE(execute("SELECT 1 EXCEPT SELECT 1.0").empty());
   const auto null_rows = execute("SELECT NULL UNION SELECT NULL");
   ASSERT_EQ(1U, null_rows.size());
-  EXPECT_EQ(SqlValueType::kNull, null_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, null_rows[0][0].type());
 
   const auto nocase = execute("SELECT 'a' UNION SELECT 'A' COLLATE NOCASE");
   ASSERT_EQ(1U, nocase.size());
@@ -8669,7 +8664,7 @@ TEST(ReadLowering, ExecutesUnorderedSetOperatorsAndRepresentatives) {
 
   const auto collapsed_union_all = execute("SELECT 1.0 UNION ALL SELECT 1 UNION SELECT 2");
   ASSERT_EQ(2U, collapsed_union_all.size());
-  EXPECT_EQ(SqlValueType::kReal, collapsed_union_all[0][0].type());
+  EXPECT_EQ(SqlValueType::Real, collapsed_union_all[0][0].type());
   EXPECT_EQ(1.0, collapsed_union_all[0][0].real_value());
   EXPECT_EQ(2, collapsed_union_all[1][0].integer_value());
 
@@ -8687,7 +8682,7 @@ TEST(ReadLowering, ExecutesUnorderedSetOperatorsAndRepresentatives) {
   const TemporaryStorageFactory file =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                 }));
   const BytecodeProgram file_program =
       LowerOrThrow("SELECT 3 UNION SELECT 1 UNION SELECT 2", catalog);
@@ -8709,11 +8704,11 @@ TEST(ReadLowering, ExecutesUnorderedSetOperatorsAndRepresentatives) {
   Vm streaming = TakeValue(Vm::Create(missing_program, VmEnvironment::Core()));
   RequireStatus(streaming.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(streaming.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(streaming.Step()));
   EXPECT_EQ(1, streaming.row()[0].integer_value());
-  EXPECT_EQ(VmStep::kRow, TakeValue(streaming.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(streaming.Step()));
   EXPECT_EQ(2, streaming.row()[0].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(streaming.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(streaming.Step()));
   const BytecodeProgram required_sort =
       LowerOrThrow("SELECT id+0 FROM items UNION SELECT 2", catalog);
   Vm missing = TakeValue(Vm::Create(required_sort, VmEnvironment::Core()));
@@ -8721,7 +8716,7 @@ TEST(ReadLowering, ExecutesUnorderedSetOperatorsAndRepresentatives) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto missing_storage = missing.Step();
   ASSERT_FALSE(missing_storage.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_storage.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_storage.error().code());
   RequireStatus(pager->EndRead());
 }
 
@@ -8736,7 +8731,7 @@ TEST(ReadLowering, SuppressesEmptySetRightArmsAndKeepsNativeUnionErrors) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const CustomEnvironment custom;
 
@@ -8757,7 +8752,7 @@ TEST(ReadLowering, SuppressesEmptySetRightArmsAndKeepsNativeUnionErrors) {
       LowerOrThrow("SELECT 1 WHERE 0 INTERSECT SELECT failing()", catalog, custom.Binder());
   const std::vector<InstructionKind> empty_intersect_kinds = InstructionKinds(empty_intersect);
   EXPECT_EQ(2U, empty_intersect.coroutines().size());
-  EXPECT_EQ(0, std::ranges::count(empty_intersect_kinds, InstructionKind::kOpenRelation));
+  EXPECT_EQ(0, std::ranges::count(empty_intersect_kinds, InstructionKind::OpenRelation));
   EXPECT_EQ(4, std::ranges::count(empty_intersect_kinds, InstructionKind::ResumeCoroutine));
   EXPECT_EQ(2, std::ranges::count(empty_intersect_kinds, InstructionKind::YieldCoroutine));
 
@@ -8768,12 +8763,12 @@ TEST(ReadLowering, SuppressesEmptySetRightArmsAndKeepsNativeUnionErrors) {
   const std::vector<InstructionKind> distinct_right_kinds = InstructionKinds(distinct_right);
   std::vector<std::size_t> relation_opens;
   for (std::size_t index = 0; index < distinct_right_kinds.size(); ++index) {
-    if (distinct_right_kinds[index] == InstructionKind::kOpenRelation) {
+    if (distinct_right_kinds[index] == InstructionKind::OpenRelation) {
       relation_opens.push_back(index);
     }
   }
   const auto first_relation_close =
-      std::ranges::find(distinct_right_kinds, InstructionKind::kCloseRelation);
+      std::ranges::find(distinct_right_kinds, InstructionKind::CloseRelation);
   ASSERT_EQ(1U, relation_opens.size());
   ASSERT_NE(distinct_right_kinds.end(), first_relation_close);
   EXPECT_GT(
@@ -8789,7 +8784,7 @@ TEST(ReadLowering, SuppressesEmptySetRightArmsAndKeepsNativeUnionErrors) {
       VmExecutionContext{*pager_database, catalog->version().generation, memory}));
   const auto failed = ordinary_vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_EQ(1U, callback_count);
 
   callback_count = 0;
@@ -8812,7 +8807,7 @@ TEST(ReadLowering, PreservesExactUnionLimitOneShortCircuitClassifier) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const CustomEnvironment custom;
 
@@ -8833,7 +8828,7 @@ TEST(ReadLowering, PreservesExactUnionLimitOneShortCircuitClassifier) {
   const auto representative_rows =
       ExecuteRows(representative, *pager_database, catalog->version().generation);
   ASSERT_EQ(1U, representative_rows.size());
-  EXPECT_EQ(SqlValueType::kReal, representative_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Real, representative_rows[0][0].type());
   EXPECT_EQ(1.0, representative_rows[0][0].real_value());
 
   for (const std::string_view limit : {"1+0", "1.0", "TRUE", "+TRUE", "-(-TRUE)"}) {
@@ -8847,7 +8842,7 @@ TEST(ReadLowering, PreservesExactUnionLimitOneShortCircuitClassifier) {
         VmExecutionContext{*pager_database, catalog->version().generation, memory}));
     const auto failed = vm.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_GT(callback_count, 1U);
   }
 
@@ -8861,7 +8856,7 @@ TEST(ReadLowering, PreservesExactUnionLimitOneShortCircuitClassifier) {
       VmExecutionContext{*pager_database, catalog->version().generation, memory}));
   const auto parameter_failure = parameter_vm.Step();
   ASSERT_FALSE(parameter_failure.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, parameter_failure.error().code());
+  EXPECT_EQ(ErrorCode::Generic, parameter_failure.error().code());
   EXPECT_GT(callback_count, 1U);
 
   callback_count = 0;
@@ -8895,7 +8890,7 @@ TEST(ReadLowering, ResetsAndRebindsUnorderedSetParameters) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const BytecodeProgram program =
       LowerOrThrow("VALUES(?1),(?2) UNION SELECT ?3 LIMIT 2 OFFSET 1", catalog);
@@ -8906,11 +8901,11 @@ TEST(ReadLowering, ResetsAndRebindsUnorderedSetParameters) {
     RequireStatus(vm.Bind(ParameterId{2}, SqlValue::Integer(third)));
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, catalog->version().generation, memory}));
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(second, vm.row()[0].integer_value());
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(third, vm.row()[0].integer_value());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   };
   run(1, 2, 3);
   RequireStatus(vm.Reset());
@@ -8930,11 +8925,11 @@ TEST(ReadLowering, LowersSimpleDistinctIntoMembershipAndOptionalOrderingBytecode
   EXPECT_EQ("BINARY", simple.symbol(membership.key_columns[0].collation));
   const std::vector<InstructionKind> simple_kinds = InstructionKinds(simple);
   EXPECT_EQ(1U, static_cast<std::size_t>(
-                    std::ranges::count(simple_kinds, InstructionKind::kOpenRelation)));
+                    std::ranges::count(simple_kinds, InstructionKind::OpenRelation)));
   EXPECT_EQ(1U, static_cast<std::size_t>(
-                    std::ranges::count(simple_kinds, InstructionKind::kInsertRelation)));
+                    std::ranges::count(simple_kinds, InstructionKind::InsertRelation)));
   EXPECT_EQ(1U, static_cast<std::size_t>(
-                    std::ranges::count(simple_kinds, InstructionKind::kCloseRelation)));
+                    std::ranges::count(simple_kinds, InstructionKind::CloseRelation)));
 
   const CustomEnvironment custom;
   const BytecodeProgram ordered = LowerOrThrow(
@@ -8972,7 +8967,7 @@ TEST(ReadLowering, ExecutesSimpleDistinctRepresentativesLimitsOrderingAndCleanup
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const CustomEnvironment custom;
 
@@ -8982,7 +8977,7 @@ TEST(ReadLowering, ExecutesSimpleDistinctRepresentativesLimitsOrderingAndCleanup
   const auto representative_rows = ExecuteRows(representative, *pager_database,
                                                catalog->version().generation, custom.Vm(), &memory);
   ASSERT_EQ(1U, representative_rows.size());
-  EXPECT_EQ(SqlValueType::kInteger, representative_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Integer, representative_rows[0][0].type());
   EXPECT_EQ(1, representative_rows[0][0].integer_value());
   EXPECT_EQ(3U, callback_count);
 
@@ -8990,7 +8985,7 @@ TEST(ReadLowering, ExecutesSimpleDistinctRepresentativesLimitsOrderingAndCleanup
   const auto null_rows = ExecuteRows(nulls, *pager_database, catalog->version().generation,
                                      VmEnvironment::Core(), &memory);
   ASSERT_EQ(1U, null_rows.size());
-  EXPECT_EQ(SqlValueType::kNull, null_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, null_rows[0][0].type());
 
   const BytecodeProgram offset_after_membership =
       LowerOrThrow("SELECT DISTINCT 1 FROM items LIMIT 1 OFFSET 1", catalog);
@@ -9021,7 +9016,7 @@ TEST(ReadLowering, ExecutesSimpleDistinctRepresentativesLimitsOrderingAndCleanup
   Vm zero_without_storage = TakeValue(Vm::Create(zero, custom.Vm()));
   RequireStatus(zero_without_storage.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
-  EXPECT_EQ(VmStep::kDone, TakeValue(zero_without_storage.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(zero_without_storage.Step()));
   EXPECT_EQ(0U, callback_count);
 
   callback_count = 0;
@@ -9057,17 +9052,17 @@ TEST(ReadLowering, ExecutesSimpleDistinctRepresentativesLimitsOrderingAndCleanup
   Vm later_error_vm = TakeValue(Vm::Create(later_error, custom.Vm()));
   RequireStatus(later_error_vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation, memory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(later_error_vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(later_error_vm.Step()));
   EXPECT_EQ(1, later_error_vm.row()[0].integer_value());
   const auto failed_after_row = later_error_vm.Step();
   ASSERT_FALSE(failed_after_row.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed_after_row.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed_after_row.error().code());
   EXPECT_EQ(2U, callback_count);
 
   const TemporaryStorageFactory file =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
   const BytecodeProgram file_program =
@@ -9081,7 +9076,7 @@ TEST(ReadLowering, ExecutesSimpleDistinctRepresentativesLimitsOrderingAndCleanup
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto missing_storage = missing.Step();
   ASSERT_FALSE(missing_storage.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_storage.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_storage.error().code());
 
   const BytecodeProgram empty_guard = LowerOrThrow(
       "SELECT DISTINCT 1 FROM items WHERE id<0 AND abs(-9223372036854775808)", catalog);
@@ -9090,7 +9085,7 @@ TEST(ReadLowering, ExecutesSimpleDistinctRepresentativesLimitsOrderingAndCleanup
       VmExecutionContext{*pager_database, catalog->version().generation, memory}));
   const auto guard_failure = empty_guard_vm.Step();
   ASSERT_FALSE(guard_failure.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, guard_failure.error().code());
+  EXPECT_EQ(ErrorCode::Generic, guard_failure.error().code());
   EXPECT_EQ("integer overflow", guard_failure.error().message());
   RequireStatus(pager->EndRead());
 }
@@ -9106,7 +9101,7 @@ TEST(ReadLowering, ResetsAndRebindsSimpleDistinctParameters) {
   const TemporaryStorageFactory memory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   const BytecodeProgram program = LowerOrThrow("SELECT DISTINCT ?1 FROM items LIMIT ?2", catalog);
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
@@ -9115,18 +9110,18 @@ TEST(ReadLowering, ResetsAndRebindsSimpleDistinctParameters) {
   RequireStatus(vm.Bind(ParameterId{1}, SqlValue::Integer(1)));
   RequireStatus(vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation, memory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(5, vm.row()[0].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 
   RequireStatus(vm.Reset());
   RequireStatus(vm.Bind(ParameterId{0}, SqlValue::Integer(7)));
   RequireStatus(vm.Bind(ParameterId{1}, SqlValue::Integer(1)));
   RequireStatus(vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation, memory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(7, vm.row()[0].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(pager->EndRead());
 }
 
@@ -9137,14 +9132,13 @@ TEST(ReadLowering, LowersAndExecutesOrderedStreamDistinctWithoutRelationOrTempSt
   EXPECT_TRUE(ordered_distinct.sorters().empty());
   ASSERT_EQ(1U, ordered_distinct.record_comparisons().size());
   const std::vector<InstructionKind> kinds = InstructionKinds(ordered_distinct);
+  EXPECT_EQ(0U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenRelation)));
   EXPECT_EQ(0U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenRelation)));
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::InsertRelation)));
   EXPECT_EQ(0U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kInsertRelation)));
-  EXPECT_EQ(0U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kCloseRelation)));
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::CloseRelation)));
   EXPECT_EQ(1U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kCompareRecords)));
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::CompareRecords)));
 
   // Rowid-ordered DISTINCT also emits kCompareRecords without opening an ephemeral relation,
   // and executes cleanly even without a TemporaryStorageFactory attached.
@@ -9176,20 +9170,20 @@ TEST(ReadLowering, LowersAndExecutesOrderedStreamDistinctWithoutRelationOrTempSt
   RequireStatus(vm.Bind(ParameterId{1}, SqlValue::Integer(1)));
   RequireStatus(vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(2, vm.row()[0].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 
   RequireStatus(vm.Reset());
   RequireStatus(vm.Bind(ParameterId{0}, SqlValue::Integer(2)));
   RequireStatus(vm.Bind(ParameterId{1}, SqlValue::Integer(0)));
   RequireStatus(vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(1, vm.row()[0].integer_value());
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(2, vm.row()[0].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(pager->EndRead());
 }
 
@@ -9203,12 +9197,12 @@ TEST(ReadLowering, LowersRuntimeLimitOrderByIntoTopNAndExternalFallbackBytecode)
   EXPECT_EQ(program.sorters()[0].field_count, program.top_ns()[0].field_count);
   EXPECT_EQ(program.sorters()[0].key_field_count, program.top_ns()[0].key_field_count);
   const std::vector<InstructionKind> kinds = InstructionKinds(program);
-  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenSorter)));
-  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenTopN)));
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kCheckTopN), kinds.end());
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kInsertTopN), kinds.end());
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kRewindTopN), kinds.end());
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kRewindSorter), kinds.end());
+  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenSorter)));
+  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenTopN)));
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::CheckTopN), kinds.end());
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::InsertTopN), kinds.end());
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::RewindTopN), kinds.end());
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::RewindSorter), kinds.end());
 }
 
 TEST(ReadLowering, LowersExternalOrderByIntoVerifiedSorterBytecode) {
@@ -9222,19 +9216,17 @@ TEST(ReadLowering, LowersExternalOrderByIntoVerifiedSorterBytecode) {
   EXPECT_EQ(1U, sorter.key_field_count);
   ASSERT_EQ(1U, sorter.key_columns.size());
   EXPECT_EQ("BINARY", program.symbol(sorter.key_columns[0].collation));
-  EXPECT_EQ(BytecodeSortOrder::kDescending, sorter.key_columns[0].order);
-  EXPECT_EQ(BytecodeNullPlacement::kFirst, sorter.key_columns[0].null_placement);
+  EXPECT_EQ(BytecodeSortOrder::Descending, sorter.key_columns[0].order);
+  EXPECT_EQ(BytecodeNullPlacement::First, sorter.key_columns[0].null_placement);
 
   const std::vector<InstructionKind> kinds = InstructionKinds(program);
-  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenSorter)));
-  EXPECT_EQ(1U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kInsertSorter)));
-  EXPECT_EQ(1U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kRewindSorter)));
+  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::OpenSorter)));
+  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::InsertSorter)));
+  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::RewindSorter)));
   EXPECT_EQ(2U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kReadSorterField)));
-  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kNextSorter)));
-  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kCloseSorter)));
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::ReadSorterField)));
+  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::NextSorter)));
+  EXPECT_EQ(1U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::CloseSorter)));
 
   const auto insert = std::ranges::find_if(program.instructions(), [](const Instruction& value) {
     return std::holds_alternative<InsertSorterInstruction>(value);
@@ -9259,7 +9251,7 @@ TEST(ReadLowering, LowersExternalOrderByIntoVerifiedSorterBytecode) {
   ASSERT_TRUE(payload_copy.has_value());
   ASSERT_TRUE(key_copy.has_value());
   EXPECT_LT(*payload_copy, *key_copy);
-  const auto rewind = std::ranges::find(kinds, InstructionKind::kRewindSorter) - kinds.begin();
+  const auto rewind = std::ranges::find(kinds, InstructionKind::RewindSorter) - kinds.begin();
   EXPECT_LT(insert_index, static_cast<std::size_t>(rewind));
 
   std::vector<std::uint32_t> output_fields;
@@ -9282,7 +9274,7 @@ TEST(ReadLowering, ExecutesExternalOrderByWithPmaSpillAndEmptyInputs) {
   const TemporaryStorageFactory temporary_storage =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
 
@@ -9316,7 +9308,7 @@ TEST(ReadLowering, ExecutesOrderByForSourceFreeGuardFilterAndLookupPlans) {
   const TemporaryStorageFactory temporary_storage =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{1U << 20U},
                                                 }));
   const CustomEnvironment custom;
@@ -9414,7 +9406,7 @@ TEST(ReadLowering, ExecutesExternalOrderByAcrossCoveringAndNoncoveringIndexScans
   const TemporaryStorageFactory temporary_storage =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{1U << 20U},
                                                 }));
 
@@ -9507,7 +9499,7 @@ TEST(ReadLowering, ExecutesRuntimeLimitOrderByStrategiesAndLazyPayloadEvaluation
   const TemporaryStorageFactory memory_storage =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{1U << 20U},
                                                 }));
   const CustomEnvironment custom;
@@ -9566,7 +9558,7 @@ TEST(ReadLowering, ExecutesRuntimeLimitOrderByStrategiesAndLazyPayloadEvaluation
   Vm zero_without_storage = TakeValue(Vm::Create(zero, custom.Vm()));
   RequireStatus(zero_without_storage.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
-  EXPECT_EQ(VmStep::kDone, TakeValue(zero_without_storage.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(zero_without_storage.Step()));
 }
 
 TEST(ReadLowering, VerifiesNativeCompoundProducerRegions) {
@@ -9592,13 +9584,13 @@ TEST(ReadLowering, LowersConstantRowsIntoVerifiedOwnedPrograms) {
             lowered->schema_version());
   ASSERT_EQ(1U, lowered->result_columns().size());
   EXPECT_EQ("answer", lowered->result_columns()[0].name);
-  EXPECT_EQ(TypeAffinity::kNone, lowered->result_columns()[0].affinity);
+  EXPECT_EQ(TypeAffinity::None, lowered->result_columns()[0].affinity);
   ASSERT_EQ(1U, lowered->constants().size());
   EXPECT_EQ(1, lowered->constants()[0].integer_value());
   EXPECT_EQ((std::vector<InstructionKind>{
-                InstructionKind::kLoadConstant,
-                InstructionKind::kResultRow,
-                InstructionKind::kHalt,
+                InstructionKind::LoadConstant,
+                InstructionKind::ResultRow,
+                InstructionKind::Halt,
             }),
             InstructionKinds(*lowered));
   EXPECT_EQ(lowered->instructions().size(),
@@ -9614,9 +9606,9 @@ TEST(InsertLowering, EmitsVerifiedWriteProgramAndPreservesDuplicateInputOwnershi
   ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
   EXPECT_EQ((SchemaVersionRequirement{.schema_cookie = 0, .generation = 11}),
             lowered->schema_version());
-  EXPECT_EQ(ProgramStatementKind::kInsert, lowered->statement_kind());
-  EXPECT_EQ(ProgramTransactionAccess::kWrite, lowered->transaction_access());
-  EXPECT_EQ(ProgramRollbackMode::kStatement, lowered->rollback_mode());
+  EXPECT_EQ(ProgramStatementKind::Insert, lowered->statement_kind());
+  EXPECT_EQ(ProgramTransactionAccess::Write, lowered->transaction_access());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, lowered->rollback_mode());
   EXPECT_TRUE(lowered->mutation_result().publishes_changes);
   EXPECT_TRUE(lowered->mutation_result().publishes_last_insert_rowid);
   EXPECT_TRUE(lowered->requires_database_snapshot());
@@ -9633,7 +9625,7 @@ TEST(InsertLowering, EmitsVerifiedWriteProgramAndPreservesDuplicateInputOwnershi
   EXPECT_TRUE(cursor.columns[0].not_null);
   EXPECT_FALSE(cursor.columns[0].default_value.has_value());
   EXPECT_FALSE(cursor.columns[1].default_value.has_value());
-  EXPECT_EQ(TypeAffinity::kReal, cursor.columns[2].affinity);
+  EXPECT_EQ(TypeAffinity::Real, cursor.columns[2].affinity);
 
   std::vector<std::uint32_t> loaded_parameters;
   for (const Instruction& instruction : lowered->instructions()) {
@@ -9643,16 +9635,16 @@ TEST(InsertLowering, EmitsVerifiedWriteProgramAndPreservesDuplicateInputOwnershi
   }
   EXPECT_EQ((std::vector<std::uint32_t>{0, 4, 3}), loaded_parameters);
   EXPECT_EQ((std::vector{
-                InstructionKind::kLoadConstant,
-                InstructionKind::kLoadParameter,
-                InstructionKind::kLoadParameter,
-                InstructionKind::kLoadParameter,
-                InstructionKind::kOpenWrite,
-                InstructionKind::kResolveInsertRowId,
-                InstructionKind::kBuildTableRecord,
-                InstructionKind::kInsertTable,
-                InstructionKind::kCloseWrite,
-                InstructionKind::kHalt,
+                InstructionKind::LoadConstant,
+                InstructionKind::LoadParameter,
+                InstructionKind::LoadParameter,
+                InstructionKind::LoadParameter,
+                InstructionKind::OpenWrite,
+                InstructionKind::ResolveInsertRowId,
+                InstructionKind::BuildTableRecord,
+                InstructionKind::InsertTable,
+                InstructionKind::CloseWrite,
+                InstructionKind::Halt,
             }),
             InstructionKinds(*lowered));
 }
@@ -9673,13 +9665,13 @@ TEST(MutationLowering, PreservesGuardErrorsBeforeFalsePredicates) {
     const BytecodeProgram program = LowerMutationOrThrow(sql, catalog);
     const Result<MutationOutcome> failed = ExecuteMutationProgram(program, vfs);
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     EXPECT_EQ("integer overflow", failed.error().message());
     const auto rows = ReadMutationRows(vfs);
     ASSERT_EQ(1U, rows.size());
     EXPECT_EQ(1, rows.front().first);
     ASSERT_EQ(3U, rows.front().second.size());
-    EXPECT_EQ(SqlValueType::kNull, rows.front().second[0].type());
+    EXPECT_EQ(SqlValueType::Null, rows.front().second[0].type());
     EXPECT_EQ("kept", TextBytes(rows.front().second[1]));
     ExpectReal(rows.front().second[2], 1.25);
   }
@@ -9773,7 +9765,7 @@ TEST(MutationLowering, PreservesPrivateReadRegionsAndStatementOwnedQueryEffects)
     const auto program = LowerMutationOrThrow(test.sql, catalog);
     ASSERT_FALSE(program.subroutines().empty());
     for (const auto& region : program.subroutines()) {
-      EXPECT_EQ(SubroutineKind::kRead, region.kind);
+      EXPECT_EQ(SubroutineKind::Read, region.kind);
     }
     EXPECT_EQ(test.effects, program.write_effects());
     EXPECT_EQ(test.effects.multi_write && test.effects.may_abort, program.uses_statement_journal());
@@ -9822,7 +9814,7 @@ TEST(MutationLowering, RetainsGuardedBodiesWithoutExecutingUnreachedCallbacks) {
     ASSERT_EQ(1U, rows.size());
     EXPECT_EQ(1, rows.front().first);
     ASSERT_EQ(3U, rows.front().second.size());
-    EXPECT_EQ(SqlValueType::kNull, rows.front().second[0].type());
+    EXPECT_EQ(SqlValueType::Null, rows.front().second[0].type());
     EXPECT_EQ("kept", TextBytes(rows.front().second[1]));
     ExpectReal(rows.front().second[2], 1.25);
   }
@@ -9855,7 +9847,7 @@ TEST(MutationLowering, PreservesPriorWorkWhenGuardErrorsRepeatAfterReset) {
         ASSERT_NE(nullptr, database);
         BtreeDatabase& borrowed = *database;
         auto coordinator = TakeValue(TransactionCoordinator::Open(std::move(database)));
-        RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+        RequireStatus(coordinator.Begin(TransactionMode::Immediate));
         const std::array prior{SqlValue{}, SqlValue::Text("prior"), SqlValue::Real(2.5)};
         InsertRawMutationRow(coordinator, 2, prior);
         if (named) {
@@ -9871,7 +9863,7 @@ TEST(MutationLowering, PreservesPriorWorkWhenGuardErrorsRepeatAfterReset) {
               VmExecutionContext{*statement.writer(), program.schema_version().generation}));
           const auto failed = vm.Step();
           ASSERT_FALSE(failed.has_value());
-          EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+          EXPECT_EQ(ErrorCode::Generic, failed.error().code());
           EXPECT_EQ("integer overflow", failed.error().message());
           EXPECT_EQ(0U, vm.change_count());
           RequireStatus(vm.DetachExecutionContext());
@@ -9957,10 +9949,10 @@ TEST(MutationLowering, IncludesPrivateQueryLayoutsInTheExactRegisterLimit) {
   --limit.maximum_registers;
   const auto rejected = LowerPlan(plan, limit);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, rejected.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, rejected.error().code);
   const auto* program_error = rejected.error().program_error();
   ASSERT_NE(nullptr, program_error);
-  EXPECT_EQ(ProgramErrorCode::kRegisterLimitExceeded, program_error->code);
+  EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, program_error->code);
 }
 
 TEST(MutationLowering, EmitsEffectiveQueryValuesInSchemaOrderWithoutOverwrittenCalls) {
@@ -10034,7 +10026,7 @@ TEST(InsertLowering, EmitsOnlyEffectiveValuesInNativeFieldOrder) {
   ASSERT_EQ(1U, rows.size());
   EXPECT_EQ(31, rows[0].first);
   ASSERT_EQ(3U, rows[0].second.size());
-  EXPECT_EQ(SqlValueType::kNull, rows[0].second[0].type());
+  EXPECT_EQ(SqlValueType::Null, rows[0].second[0].type());
   EXPECT_EQ("kept", TextBytes(rows[0].second[1]));
   EXPECT_EQ(7, rows[0].second[2].integer_value());
 }
@@ -10094,7 +10086,7 @@ TEST(InsertLowering, ExecutesDefaultsAffinityDuplicateTargetsAndRowidAliases) {
       LowerMutationOrThrow("INSERT INTO Plain(Value) VALUES(NULL)", catalog);
   const Result<MutationOutcome> null_failed = ExecuteMutationProgram(null_plain, vfs);
   ASSERT_FALSE(null_failed.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, null_failed.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, null_failed.error().code());
 
   callback_count = 0;
   const BytecodeProgram ignored_failure = LowerMutationOrThrow(
@@ -10109,7 +10101,7 @@ TEST(InsertLowering, ExecutesDefaultsAffinityDuplicateTargetsAndRowidAliases) {
       "INSERT INTO Items(Name,name) VALUES(failing(),'ignored')", catalog, custom.Binder());
   const Result<MutationOutcome> failed = ExecuteMutationProgram(failing, vfs, {}, custom.Vm());
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_EQ(1U, callback_count);
 
   const auto rows = ReadMutationRows(vfs);
@@ -10117,24 +10109,24 @@ TEST(InsertLowering, ExecutesDefaultsAffinityDuplicateTargetsAndRowidAliases) {
 
   EXPECT_EQ(1, rows[0].first);
   ASSERT_EQ(3U, rows[0].second.size());
-  EXPECT_EQ(SqlValueType::kNull, rows[0].second[0].type());
+  EXPECT_EQ(SqlValueType::Null, rows[0].second[0].type());
   EXPECT_EQ("1", TextBytes(rows[0].second[1]));
   EXPECT_EQ(7, rows[0].second[2].integer_value());
 
   EXPECT_EQ(2, rows[1].first);
-  EXPECT_EQ(SqlValueType::kNull, rows[1].second[0].type());
+  EXPECT_EQ(SqlValueType::Null, rows[1].second[0].type());
   EXPECT_EQ("seed", TextBytes(rows[1].second[1]));
-  EXPECT_EQ(SqlValueType::kNull, rows[1].second[2].type());
+  EXPECT_EQ(SqlValueType::Null, rows[1].second[2].type());
 
   EXPECT_EQ(11, rows[2].first);
-  EXPECT_EQ(SqlValueType::kNull, rows[2].second[0].type());
+  EXPECT_EQ(SqlValueType::Null, rows[2].second[0].type());
   EXPECT_EQ("alias", TextBytes(rows[2].second[1]));
-  EXPECT_EQ(SqlValueType::kNull, rows[2].second[2].type());
+  EXPECT_EQ(SqlValueType::Null, rows[2].second[2].type());
 
   EXPECT_EQ(12, rows[3].first);
-  EXPECT_EQ(SqlValueType::kNull, rows[3].second[0].type());
+  EXPECT_EQ(SqlValueType::Null, rows[3].second[0].type());
   EXPECT_EQ("kept", TextBytes(rows[3].second[1]));
-  EXPECT_EQ(SqlValueType::kNull, rows[3].second[2].type());
+  EXPECT_EQ(SqlValueType::Null, rows[3].second[2].type());
 
   const auto plain_rows = ReadMutationRows(vfs, PageNumber{3});
   ASSERT_EQ(2U, plain_rows.size());
@@ -10152,20 +10144,20 @@ TEST(InsertLowering, MaintainsIndexesAndEnforcesUniquePrefixes) {
   const BytecodeProgram insert =
       LowerMutationOrThrow("INSERT INTO Items(id,Name,Score) VALUES(?1,?2,?3)", catalog);
   const std::vector<InstructionKind> kinds = InstructionKinds(insert);
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kCheckInsertRowId), kinds.end());
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kCheckUniqueIndex), kinds.end());
-  EXPECT_EQ(3U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kInsertIndex)));
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::CheckInsertRowId), kinds.end());
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::CheckUniqueIndex), kinds.end());
+  EXPECT_EQ(3U, static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::InsertIndex)));
   EXPECT_EQ(1U, static_cast<std::size_t>(
-                    std::ranges::count(kinds, InstructionKind::kRealStorageAffinity)));
+                    std::ranges::count(kinds, InstructionKind::RealStorageAffinity)));
   const auto build_record =
       std::ranges::find_if(insert.instructions(), [](const Instruction& instruction) {
         return std::holds_alternative<BuildTableRecordInstruction>(instruction);
       });
   ASSERT_NE(insert.instructions().end(), build_record);
-  EXPECT_EQ(TableRecordAffinityMode::kAffinityPreapplied,
+  EXPECT_EQ(TableRecordAffinityMode::AffinityPreapplied,
             std::get<BuildTableRecordInstruction>(*build_record).affinity_mode);
-  const auto table_insert = std::ranges::find(kinds, InstructionKind::kInsertTable);
-  const auto first_index_insert = std::ranges::find(kinds, InstructionKind::kInsertIndex);
+  const auto table_insert = std::ranges::find(kinds, InstructionKind::InsertTable);
+  const auto first_index_insert = std::ranges::find(kinds, InstructionKind::InsertIndex);
   ASSERT_NE(kinds.end(), table_insert);
   ASSERT_NE(kinds.end(), first_index_insert);
   EXPECT_LT(first_index_insert, table_insert);
@@ -10181,7 +10173,7 @@ TEST(InsertLowering, MaintainsIndexesAndEnforcesUniquePrefixes) {
   EXPECT_EQ(1U, TakeValue(execute(1, SqlValue::Text("alpha"), SqlValue::Integer(7))).changes);
   const auto duplicate = execute(2, SqlValue::Text("alpha"), SqlValue::Integer(8));
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
   EXPECT_EQ(1U, ReadMutationRows(vfs).size());
 
   EXPECT_EQ(1U, TakeValue(execute(2, SqlValue{}, SqlValue::Integer(8))).changes);
@@ -10196,14 +10188,13 @@ TEST(InsertLowering, MaintainsIndexesAndEnforcesUniquePrefixes) {
   };
   const auto name_rows = ReadIndexRows(vfs, PageNumber{3}, name_columns);
   ASSERT_EQ(3U, name_rows.size());
-  EXPECT_EQ(SqlValueType::kNull, name_rows[0][0].type());
-  EXPECT_EQ(SqlValueType::kNull, name_rows[1][0].type());
+  EXPECT_EQ(SqlValueType::Null, name_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, name_rows[1][0].type());
   EXPECT_EQ("alpha", TextBytes(name_rows[2][0]));
   EXPECT_EQ(1, name_rows[2][1].integer_value());
 
   const std::array<IndexColumnOrder, 2> score_columns{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
   };
   const auto score_rows = ReadIndexRows(vfs, PageNumber{4}, score_columns);
@@ -10237,10 +10228,10 @@ TEST(InsertLowering, UsesMakeRecordIntRealOnlyWithoutAffectedIndexes) {
         return std::holds_alternative<BuildTableRecordInstruction>(instruction);
       });
   ASSERT_NE(insert.instructions().end(), build_record);
-  EXPECT_EQ(TableRecordAffinityMode::kApplyColumnAffinity,
+  EXPECT_EQ(TableRecordAffinityMode::ApplyColumnAffinity,
             std::get<BuildTableRecordInstruction>(*build_record).affinity_mode);
-  EXPECT_EQ(0U, static_cast<std::size_t>(std::ranges::count(
-                    InstructionKinds(insert), InstructionKind::kRealStorageAffinity)));
+  EXPECT_EQ(0U, static_cast<std::size_t>(std::ranges::count(InstructionKinds(insert),
+                                                            InstructionKind::RealStorageAffinity)));
   const auto execute = [&](std::int64_t rowid, SqlValue score) {
     const std::array parameters{
         SqlValue::Integer(rowid),
@@ -10279,17 +10270,17 @@ TEST(IndexedMutationLowering, AppliesStorageAffinityOnlyForAffectedIndexes) {
       LowerMutationOrThrow("UPDATE Items SET Score=43 WHERE id=1", catalog);
   const std::vector<InstructionKind> unaffected_kinds = InstructionKinds(unaffected);
   EXPECT_EQ(0U, static_cast<std::size_t>(
-                    std::ranges::count(unaffected_kinds, InstructionKind::kDeleteIndex)));
+                    std::ranges::count(unaffected_kinds, InstructionKind::DeleteIndex)));
   EXPECT_EQ(0U, static_cast<std::size_t>(
-                    std::ranges::count(unaffected_kinds, InstructionKind::kInsertIndex)));
+                    std::ranges::count(unaffected_kinds, InstructionKind::InsertIndex)));
   EXPECT_EQ(0U, static_cast<std::size_t>(
-                    std::ranges::count(unaffected_kinds, InstructionKind::kRealStorageAffinity)));
+                    std::ranges::count(unaffected_kinds, InstructionKind::RealStorageAffinity)));
   const auto unaffected_record =
       std::ranges::find_if(unaffected.instructions(), [](const Instruction& instruction) {
         return std::holds_alternative<BuildTableRecordInstruction>(instruction);
       });
   ASSERT_NE(unaffected.instructions().end(), unaffected_record);
-  EXPECT_EQ(TableRecordAffinityMode::kApplyColumnAffinity,
+  EXPECT_EQ(TableRecordAffinityMode::ApplyColumnAffinity,
             std::get<BuildTableRecordInstruction>(*unaffected_record).affinity_mode);
   EXPECT_EQ(1U, TakeValue(ExecuteMutationProgram(unaffected, vfs)).changes);
   rows = ReadMutationRows(vfs);
@@ -10300,17 +10291,17 @@ TEST(IndexedMutationLowering, AppliesStorageAffinityOnlyForAffectedIndexes) {
       LowerMutationOrThrow("UPDATE Items SET Name='beta' WHERE id=1", catalog);
   const std::vector<InstructionKind> affected_kinds = InstructionKinds(affected);
   EXPECT_EQ(1U, static_cast<std::size_t>(
-                    std::ranges::count(affected_kinds, InstructionKind::kDeleteIndex)));
+                    std::ranges::count(affected_kinds, InstructionKind::DeleteIndex)));
   EXPECT_EQ(1U, static_cast<std::size_t>(
-                    std::ranges::count(affected_kinds, InstructionKind::kInsertIndex)));
+                    std::ranges::count(affected_kinds, InstructionKind::InsertIndex)));
   EXPECT_EQ(1U, static_cast<std::size_t>(
-                    std::ranges::count(affected_kinds, InstructionKind::kRealStorageAffinity)));
+                    std::ranges::count(affected_kinds, InstructionKind::RealStorageAffinity)));
   const auto affected_record =
       std::ranges::find_if(affected.instructions(), [](const Instruction& instruction) {
         return std::holds_alternative<BuildTableRecordInstruction>(instruction);
       });
   ASSERT_NE(affected.instructions().end(), affected_record);
-  EXPECT_EQ(TableRecordAffinityMode::kAffinityPreapplied,
+  EXPECT_EQ(TableRecordAffinityMode::AffinityPreapplied,
             std::get<BuildTableRecordInstruction>(*affected_record).affinity_mode);
   EXPECT_EQ(1U, TakeValue(ExecuteMutationProgram(affected, vfs)).changes);
   rows = ReadMutationRows(vfs);
@@ -10339,22 +10330,22 @@ TEST(IndexedMutationLowering, MaintainsIndexesForExactUpdateAndDelete) {
   const BytecodeProgram update =
       LowerMutationOrThrow("UPDATE Items SET id=?1,Name=?2,Score=?3 WHERE id=?4", catalog);
   const std::vector<InstructionKind> update_kinds = InstructionKinds(update);
-  EXPECT_EQ(3U, static_cast<std::size_t>(
-                    std::ranges::count(update_kinds, InstructionKind::kDeleteIndex)));
-  EXPECT_EQ(3U, static_cast<std::size_t>(
-                    std::ranges::count(update_kinds, InstructionKind::kInsertIndex)));
-  const auto rowid_check = std::ranges::find(update_kinds, InstructionKind::kCheckUpdateRowId);
-  const auto first_index_delete = std::ranges::find(update_kinds, InstructionKind::kDeleteIndex);
+  EXPECT_EQ(
+      3U, static_cast<std::size_t>(std::ranges::count(update_kinds, InstructionKind::DeleteIndex)));
+  EXPECT_EQ(
+      3U, static_cast<std::size_t>(std::ranges::count(update_kinds, InstructionKind::InsertIndex)));
+  const auto rowid_check = std::ranges::find(update_kinds, InstructionKind::CheckUpdateRowId);
+  const auto first_index_delete = std::ranges::find(update_kinds, InstructionKind::DeleteIndex);
   const auto last_unique_check = std::ranges::find(update_kinds.rbegin(), update_kinds.rend(),
-                                                   InstructionKind::kCheckUniqueIndex);
+                                                   InstructionKind::CheckUniqueIndex);
   ASSERT_NE(update_kinds.end(), rowid_check);
   ASSERT_NE(update_kinds.end(), first_index_delete);
   ASSERT_NE(update_kinds.rend(), last_unique_check);
   EXPECT_LT(rowid_check, first_index_delete);
   EXPECT_LT(std::prev(last_unique_check.base()), first_index_delete);
-  const auto table_update = std::ranges::find(update_kinds, InstructionKind::kUpdateTable);
+  const auto table_update = std::ranges::find(update_kinds, InstructionKind::UpdateTable);
   const auto last_index_insert =
-      std::ranges::find(update_kinds.rbegin(), update_kinds.rend(), InstructionKind::kInsertIndex);
+      std::ranges::find(update_kinds.rbegin(), update_kinds.rend(), InstructionKind::InsertIndex);
   ASSERT_NE(update_kinds.end(), table_update);
   ASSERT_NE(update_kinds.rend(), last_index_insert);
   EXPECT_LT(std::distance(update_kinds.begin(), std::prev(last_index_insert.base())),
@@ -10369,7 +10360,7 @@ TEST(IndexedMutationLowering, MaintainsIndexesForExactUpdateAndDelete) {
   const Result<MutationOutcome> rowid_conflict =
       ExecuteMutationProgram(update, vfs, rowid_conflict_parameters);
   ASSERT_FALSE(rowid_conflict.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, rowid_conflict.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, rowid_conflict.error().code());
 
   const std::array update_parameters{
       SqlValue::Integer(4),
@@ -10388,7 +10379,7 @@ TEST(IndexedMutationLowering, MaintainsIndexesForExactUpdateAndDelete) {
   const Result<MutationOutcome> duplicate_result =
       ExecuteMutationProgram(duplicate, vfs, duplicate_parameters);
   ASSERT_FALSE(duplicate_result.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate_result.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate_result.error().code());
 
   auto table_rows = ReadMutationRows(vfs);
   ASSERT_EQ(2U, table_rows.size());
@@ -10411,8 +10402,7 @@ TEST(IndexedMutationLowering, MaintainsIndexesForExactUpdateAndDelete) {
   EXPECT_EQ(4, name_rows[1][1].integer_value());
 
   const std::array<IndexColumnOrder, 2> score_columns{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
   };
   auto score_rows = ReadIndexRows(vfs, PageNumber{4}, score_columns);
@@ -10436,11 +10426,11 @@ TEST(IndexedMutationLowering, MaintainsIndexesForExactUpdateAndDelete) {
   const BytecodeProgram delete_program =
       LowerMutationOrThrow("DELETE FROM Items WHERE id=?1", catalog);
   const std::vector<InstructionKind> delete_kinds = InstructionKinds(delete_program);
-  EXPECT_EQ(3U, static_cast<std::size_t>(
-                    std::ranges::count(delete_kinds, InstructionKind::kDeleteIndex)));
-  const auto table_delete = std::ranges::find(delete_kinds, InstructionKind::kDeleteTable);
+  EXPECT_EQ(
+      3U, static_cast<std::size_t>(std::ranges::count(delete_kinds, InstructionKind::DeleteIndex)));
+  const auto table_delete = std::ranges::find(delete_kinds, InstructionKind::DeleteTable);
   const auto last_index_delete =
-      std::ranges::find(delete_kinds.rbegin(), delete_kinds.rend(), InstructionKind::kDeleteIndex);
+      std::ranges::find(delete_kinds.rbegin(), delete_kinds.rend(), InstructionKind::DeleteIndex);
   ASSERT_NE(delete_kinds.end(), table_delete);
   ASSERT_NE(delete_kinds.rend(), last_index_delete);
   EXPECT_LT(std::distance(delete_kinds.begin(), std::prev(last_index_delete.base())),
@@ -10492,7 +10482,7 @@ TEST(IndexedMutationLowering, CollectsScanRowidsAndRollsBackPartialIndexWork) {
       LowerMutationOrThrow("UPDATE Items SET Name='same' WHERE Score>=7", catalog);
   const Result<MutationOutcome> conflict = ExecuteMutationProgram(conflicting, vfs);
   ASSERT_FALSE(conflict.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, conflict.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, conflict.error().code());
   auto table_rows = ReadMutationRows(vfs);
   ASSERT_EQ(5U, table_rows.size());
   EXPECT_EQ("alpha", TextBytes(table_rows[0].second[1]));
@@ -10501,11 +10491,11 @@ TEST(IndexedMutationLowering, CollectsScanRowidsAndRollsBackPartialIndexWork) {
   const BytecodeProgram stable_scan =
       LowerMutationOrThrow("UPDATE Items SET Score=Score+10 WHERE Score>=9", catalog);
   const std::vector<InstructionKind> update_kinds = InstructionKinds(stable_scan);
-  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::kClearRowIdList), update_kinds.end());
-  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::kAppendRowIdList), update_kinds.end());
-  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::kUpdateTable), update_kinds.end());
-  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::kOpenMutation), update_kinds.end());
-  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::kUpdateCurrentTable),
+  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::ClearRowIdList), update_kinds.end());
+  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::AppendRowIdList), update_kinds.end());
+  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::UpdateTable), update_kinds.end());
+  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::OpenMutation), update_kinds.end());
+  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::UpdateCurrentTable),
             update_kinds.end());
   EXPECT_EQ(3U, TakeValue(ExecuteMutationProgram(stable_scan, vfs)).changes);
 
@@ -10526,9 +10516,9 @@ TEST(IndexedMutationLowering, CollectsScanRowidsAndRollsBackPartialIndexWork) {
   };
   auto name_rows = ReadIndexRows(vfs, PageNumber{3}, name_columns);
   ASSERT_EQ(5U, name_rows.size());
-  EXPECT_EQ(SqlValueType::kNull, name_rows[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, name_rows[0][0].type());
   EXPECT_EQ(14, name_rows[0][1].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, name_rows[1][0].type());
+  EXPECT_EQ(SqlValueType::Null, name_rows[1][0].type());
   EXPECT_EQ(15, name_rows[1][1].integer_value());
 
   const std::array<IndexColumnOrder, 2> id_columns{
@@ -10549,11 +10539,11 @@ TEST(IndexedMutationLowering, CollectsScanRowidsAndRollsBackPartialIndexWork) {
   const BytecodeProgram delete_scan =
       LowerMutationOrThrow("DELETE FROM Items WHERE Score>=20", catalog);
   const std::vector<InstructionKind> delete_kinds = InstructionKinds(delete_scan);
-  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::kClearRowIdList), delete_kinds.end());
-  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::kAppendRowIdList), delete_kinds.end());
-  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::kDeleteTable), delete_kinds.end());
-  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::kOpenMutation), delete_kinds.end());
-  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::kDeleteCurrentTable),
+  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::ClearRowIdList), delete_kinds.end());
+  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::AppendRowIdList), delete_kinds.end());
+  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::DeleteTable), delete_kinds.end());
+  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::OpenMutation), delete_kinds.end());
+  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::DeleteCurrentTable),
             delete_kinds.end());
   EXPECT_EQ(2U, TakeValue(ExecuteMutationProgram(delete_scan, vfs)).changes);
 
@@ -10579,8 +10569,7 @@ TEST(IndexedMutationLowering, CollectsScanRowidsAndRollsBackPartialIndexWork) {
   EXPECT_EQ(3, name_rows[2][1].integer_value());
 
   const std::array<IndexColumnOrder, 2> score_columns{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
   };
   const auto score_rows = ReadIndexRows(vfs, PageNumber{4}, score_columns);
@@ -10640,8 +10629,7 @@ TEST(IndexedMutationLowering, RoundsRealAffinityBeforeBuildingPhysicalKeys) {
       LowerMutationOrThrow("UPDATE Items SET id=2,Name='updated' WHERE id=1", catalog);
   EXPECT_EQ(1U, TakeValue(ExecuteMutationProgram(update, vfs)).changes);
   const std::array<IndexColumnOrder, 2> score_columns{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
   };
   const auto score_rows = ReadIndexRows(vfs, PageNumber{4}, score_columns);
@@ -10663,17 +10651,17 @@ TEST(InsertLowering, RetainsLimitsAndRejectsMovedFromPlans) {
   limits.maximum_constants = 1;
   LowerPlanResult limited = LowerPlan(plan, limits);
   ASSERT_FALSE(limited.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, limited.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, limited.error().code);
   const auto* program_error = limited.error().program_error();
   ASSERT_NE(nullptr, program_error);
-  EXPECT_EQ(ProgramErrorCode::kConstantLimitExceeded, program_error->code);
+  EXPECT_EQ(ProgramErrorCode::ConstantLimitExceeded, program_error->code);
 
   const PhysicalMutationPlan moved = std::move(plan);
   // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   LowerPlanResult invalid = LowerPlan(plan);
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kInvalidInput, invalid.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::InvalidInput, invalid.error().code);
   EXPECT_TRUE(LowerPlan(moved).has_value());
 }
 
@@ -10682,9 +10670,9 @@ TEST(DeleteLowering, EmitsEmptyExactAndSafeScanPrograms) {
   const CustomEnvironment custom;
 
   const BytecodeProgram empty = LowerMutationOrThrow("DELETE FROM Items WHERE 0", catalog);
-  EXPECT_EQ(ProgramStatementKind::kDelete, empty.statement_kind());
-  EXPECT_EQ(ProgramTransactionAccess::kWrite, empty.transaction_access());
-  EXPECT_EQ(ProgramRollbackMode::kStatement, empty.rollback_mode());
+  EXPECT_EQ(ProgramStatementKind::Delete, empty.statement_kind());
+  EXPECT_EQ(ProgramTransactionAccess::Write, empty.transaction_access());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, empty.rollback_mode());
   EXPECT_EQ((ProgramWriteEffects{true, false}), empty.write_effects());
   EXPECT_FALSE(empty.uses_statement_journal());
   EXPECT_TRUE(empty.mutation_result().publishes_changes);
@@ -10697,7 +10685,7 @@ TEST(DeleteLowering, EmitsEmptyExactAndSafeScanPrograms) {
 
   const BytecodeProgram exact =
       LowerMutationOrThrow("DELETE FROM Items WHERE id=?1 AND Name=?2", catalog);
-  EXPECT_EQ(ProgramRollbackMode::kStatement, exact.rollback_mode());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, exact.rollback_mode());
   ASSERT_EQ(1U, exact.cursors().size());
   ASSERT_EQ(1U, exact.write_cursors().size());
   EXPECT_EQ(RootPageNumber{2}, exact.cursor(CursorId{0}).root_page);
@@ -10710,7 +10698,7 @@ TEST(DeleteLowering, EmitsEmptyExactAndSafeScanPrograms) {
     const Instruction& instruction = exact.instructions()[index];
     if (const auto* seek = std::get_if<SeekRowIdInstruction>(&instruction); seek != nullptr) {
       exact_seek = true;
-      EXPECT_EQ(RowIdSeekMode::kEqual, seek->mode);
+      EXPECT_EQ(RowIdSeekMode::Equal, seek->mode);
     }
     if (!exact_close.has_value() && std::holds_alternative<CloseCursorInstruction>(instruction)) {
       exact_close = index;
@@ -10728,7 +10716,7 @@ TEST(DeleteLowering, EmitsEmptyExactAndSafeScanPrograms) {
             TakeOptional(exact_delete_index, "missing exact delete"));
 
   const BytecodeProgram scan = LowerMutationOrThrow("DELETE FROM Items WHERE Score>=?1", catalog);
-  EXPECT_EQ(ProgramRollbackMode::kStatement, scan.rollback_mode());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, scan.rollback_mode());
   ASSERT_EQ(1U, scan.cursors().size());
   EXPECT_TRUE(scan.write_cursors().empty());
   EXPECT_TRUE(std::ranges::any_of(scan.instructions(), [](const Instruction& instruction) {
@@ -10753,7 +10741,7 @@ TEST(DeleteLowering, EmitsEmptyExactAndSafeScanPrograms) {
     EXPECT_FALSE(std::holds_alternative<OpenWriteCursorInstruction>(instruction));
     EXPECT_FALSE(std::holds_alternative<DeleteTableInstruction>(instruction));
     if (const auto* seek = std::get_if<SeekRowIdInstruction>(&instruction); seek != nullptr) {
-      EXPECT_NE(RowIdSeekMode::kGreater, seek->mode);
+      EXPECT_NE(RowIdSeekMode::Greater, seek->mode);
     }
   }
   EXPECT_TRUE(mutation_open);
@@ -10769,10 +10757,10 @@ TEST(DeleteLowering, EmitsEmptyExactAndSafeScanPrograms) {
   limits.maximum_cursors = 0;
   LowerPlanResult limited = LowerPlan(limited_plan, limits);
   ASSERT_FALSE(limited.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, limited.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, limited.error().code);
   const auto* program_error = limited.error().program_error();
   ASSERT_NE(nullptr, program_error);
-  EXPECT_EQ(ProgramErrorCode::kCursorLimitExceeded, program_error->code);
+  EXPECT_EQ(ProgramErrorCode::CursorLimitExceeded, program_error->code);
 
   const BytecodeProgram function_scan = LowerMutationOrThrow(
       "DELETE FROM Items WHERE fail_after_one(Score)", catalog, custom.Binder());
@@ -10903,7 +10891,7 @@ TEST(DeleteLowering, ExecutesExactAndScanDeletesWithStatementRollback) {
   const Result<MutationOutcome> failed =
       ExecuteMutationProgram(failing, rollback_vfs, {}, custom.Vm());
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_EQ(2U, callback_count);
 
   const auto restored = ReadMutationRows(rollback_vfs);
@@ -10943,8 +10931,8 @@ TEST(UpdateLowering, EmitsEmptyExactAndSafeStableRowidScanPrograms) {
 
   const BytecodeProgram empty =
       LowerMutationOrThrow("UPDATE Items SET Name='unused' WHERE 0", catalog);
-  EXPECT_EQ(ProgramStatementKind::kUpdate, empty.statement_kind());
-  EXPECT_EQ(ProgramRollbackMode::kStatement, empty.rollback_mode());
+  EXPECT_EQ(ProgramStatementKind::Update, empty.statement_kind());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, empty.rollback_mode());
   EXPECT_EQ((ProgramWriteEffects{true, true}), empty.write_effects());
   EXPECT_TRUE(empty.uses_statement_journal());
   EXPECT_EQ(1U, empty.cursors().size());
@@ -10955,28 +10943,28 @@ TEST(UpdateLowering, EmitsEmptyExactAndSafeStableRowidScanPrograms) {
 
   const BytecodeProgram exact =
       LowerMutationOrThrow("UPDATE Items SET Name=?1 WHERE id=?2", catalog);
-  EXPECT_EQ(ProgramRollbackMode::kStatement, exact.rollback_mode());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, exact.rollback_mode());
   EXPECT_TRUE(std::ranges::any_of(exact.instructions(), [](const Instruction& instruction) {
     return std::holds_alternative<UpdateTableInstruction>(instruction);
   }));
 
   const BytecodeProgram moving =
       LowerMutationOrThrow("UPDATE Items SET id=?1 WHERE id=?2", catalog);
-  EXPECT_EQ(ProgramRollbackMode::kStatement, moving.rollback_mode());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, moving.rollback_mode());
   EXPECT_TRUE(std::ranges::any_of(moving.instructions(), [](const Instruction& instruction) {
     return std::holds_alternative<MustBeIntegerInstruction>(instruction);
   }));
 
   const BytecodeProgram scan =
       LowerMutationOrThrow("UPDATE Items SET Name=Name||?1 WHERE Score>=?2", catalog);
-  EXPECT_EQ(ProgramRollbackMode::kStatement, scan.rollback_mode());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, scan.rollback_mode());
   bool mutation_open = false;
   bool update = false;
   for (const Instruction& instruction : scan.instructions()) {
     mutation_open =
         mutation_open || std::holds_alternative<OpenMutationCursorInstruction>(instruction);
     if (const auto* seek = std::get_if<SeekRowIdInstruction>(&instruction); seek != nullptr) {
-      EXPECT_NE(RowIdSeekMode::kGreater, seek->mode);
+      EXPECT_NE(RowIdSeekMode::Greater, seek->mode);
     }
     EXPECT_FALSE(std::holds_alternative<UpdateTableInstruction>(instruction));
     update = update || std::holds_alternative<UpdateCurrentTableInstruction>(instruction);
@@ -11009,17 +10997,17 @@ TEST(UpdateLowering, EmitsEmptyExactAndSafeStableRowidScanPrograms) {
 
   const BytecodeProgram moving_scan =
       LowerMutationOrThrow("UPDATE Items SET id=id+10 WHERE Score>=?1", catalog);
-  EXPECT_EQ(ProgramRollbackMode::kStatement, moving_scan.rollback_mode());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, moving_scan.rollback_mode());
   const auto kinds = InstructionKinds(moving_scan);
   const auto has_kind = [&](InstructionKind kind) {
     return std::ranges::find(kinds, kind) != kinds.end();
   };
-  EXPECT_TRUE(has_kind(InstructionKind::kClearRowIdList));
-  EXPECT_TRUE(has_kind(InstructionKind::kAppendRowIdList));
-  EXPECT_TRUE(has_kind(InstructionKind::kRewindRowIdList));
-  EXPECT_TRUE(has_kind(InstructionKind::kNextRowIdList));
-  EXPECT_TRUE(has_kind(InstructionKind::kUpdateTable));
-  EXPECT_FALSE(has_kind(InstructionKind::kUpdateCurrentTable));
+  EXPECT_TRUE(has_kind(InstructionKind::ClearRowIdList));
+  EXPECT_TRUE(has_kind(InstructionKind::AppendRowIdList));
+  EXPECT_TRUE(has_kind(InstructionKind::RewindRowIdList));
+  EXPECT_TRUE(has_kind(InstructionKind::NextRowIdList));
+  EXPECT_TRUE(has_kind(InstructionKind::UpdateTable));
+  EXPECT_FALSE(has_kind(InstructionKind::UpdateCurrentTable));
 }
 
 TEST(UpdateLowering, ExecutesAssignmentsRowidMovesAndStatementRollback) {
@@ -11076,14 +11064,14 @@ TEST(UpdateLowering, ExecutesAssignmentsRowidMovesAndStatementRollback) {
   conflict_parameters.push_back(SqlValue::Integer(1));
   const Result<MutationOutcome> conflict = ExecuteMutationProgram(move, vfs, conflict_parameters);
   ASSERT_FALSE(conflict.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, conflict.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, conflict.error().code());
 
   std::vector<SqlValue> null_parameters;
   null_parameters.emplace_back();
   null_parameters.push_back(SqlValue::Integer(1));
   const Result<MutationOutcome> null_rowid = ExecuteMutationProgram(move, vfs, null_parameters);
   ASSERT_FALSE(null_rowid.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, null_rowid.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, null_rowid.error().code());
 
   std::vector<SqlValue> missing_parameters;
   missing_parameters.push_back(SqlValue::Text("missing"));
@@ -11151,7 +11139,7 @@ TEST(UpdateLowering, ExecutesAssignmentsRowidMovesAndStatementRollback) {
   const Result<MutationOutcome> moving_conflict_result =
       ExecuteMutationProgram(moving_conflict, conflict_vfs);
   ASSERT_FALSE(moving_conflict_result.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, moving_conflict_result.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, moving_conflict_result.error().code());
   const auto conflict_rows = ReadMutationRows(conflict_vfs);
   ASSERT_EQ(2U, conflict_rows.size());
   EXPECT_EQ(1, conflict_rows[0].first);
@@ -11167,7 +11155,7 @@ TEST(UpdateLowering, ExecutesAssignmentsRowidMovesAndStatementRollback) {
   const Result<MutationOutcome> collection_failed =
       ExecuteMutationProgram(collection_failure, collection_failure_vfs, {}, custom.Vm());
   ASSERT_FALSE(collection_failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, collection_failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, collection_failed.error().code());
   EXPECT_EQ(2U, callback_count);
   const auto collection_restored = ReadMutationRows(collection_failure_vfs);
   ASSERT_EQ(2U, collection_restored.size());
@@ -11184,7 +11172,7 @@ TEST(UpdateLowering, ExecutesAssignmentsRowidMovesAndStatementRollback) {
   const Result<MutationOutcome> moving_failed =
       ExecuteMutationProgram(moving_failure, moving_failure_vfs, {}, custom.Vm());
   ASSERT_FALSE(moving_failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, moving_failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, moving_failed.error().code());
   EXPECT_EQ(2U, callback_count);
   const auto moving_restored = ReadMutationRows(moving_failure_vfs);
   ASSERT_EQ(2U, moving_restored.size());
@@ -11203,7 +11191,7 @@ TEST(UpdateLowering, ExecutesAssignmentsRowidMovesAndStatementRollback) {
   const Result<MutationOutcome> failed =
       ExecuteMutationProgram(failing, rollback_vfs, {}, custom.Vm());
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_EQ(2U, callback_count);
   const auto restored = ReadMutationRows(rollback_vfs);
   ASSERT_EQ(2U, restored.size());
@@ -11219,9 +11207,9 @@ TEST(CreateTableLowering, EmitsSchemaMutationAndNoOpPrograms) {
       "Name TEXT NOT NULL DEFAULT 'seed'"
       ")",
       catalog);
-  EXPECT_EQ(ProgramStatementKind::kCreateTable, program.statement_kind());
-  EXPECT_EQ(ProgramTransactionAccess::kWrite, program.transaction_access());
-  EXPECT_EQ(ProgramRollbackMode::kStatement, program.rollback_mode());
+  EXPECT_EQ(ProgramStatementKind::CreateTable, program.statement_kind());
+  EXPECT_EQ(ProgramTransactionAccess::Write, program.transaction_access());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, program.rollback_mode());
   EXPECT_FALSE(program.mutation_result().publishes_changes);
   EXPECT_FALSE(program.mutation_result().publishes_last_insert_rowid);
   EXPECT_EQ(8U, program.register_count());
@@ -11229,32 +11217,32 @@ TEST(CreateTableLowering, EmitsSchemaMutationAndNoOpPrograms) {
   const WriteCursorDescriptor& schema = program.write_cursor(WriteCursorId{0});
   EXPECT_EQ(RootPageNumber{1}, schema.root_page);
   ASSERT_EQ(5U, schema.columns.size());
-  EXPECT_EQ(TypeAffinity::kInteger, schema.columns[3].affinity);
+  EXPECT_EQ(TypeAffinity::Integer, schema.columns[3].affinity);
   EXPECT_FALSE(schema.rowid_alias.has_value());
   EXPECT_EQ((std::vector{
-                InstructionKind::kEnsureDatabaseInitialized,
-                InstructionKind::kCreateTableRoot,
-                InstructionKind::kLoadConstant,
-                InstructionKind::kLoadConstant,
-                InstructionKind::kLoadConstant,
-                InstructionKind::kLoadConstant,
-                InstructionKind::kLoadConstant,
-                InstructionKind::kOpenWrite,
-                InstructionKind::kResolveInsertRowId,
-                InstructionKind::kBuildTableRecord,
-                InstructionKind::kInsertTable,
-                InstructionKind::kCloseWrite,
-                InstructionKind::kIncrementSchemaCookie,
-                InstructionKind::kHalt,
+                InstructionKind::EnsureDatabaseInitialized,
+                InstructionKind::CreateTableRoot,
+                InstructionKind::LoadConstant,
+                InstructionKind::LoadConstant,
+                InstructionKind::LoadConstant,
+                InstructionKind::LoadConstant,
+                InstructionKind::LoadConstant,
+                InstructionKind::OpenWrite,
+                InstructionKind::ResolveInsertRowId,
+                InstructionKind::BuildTableRecord,
+                InstructionKind::InsertTable,
+                InstructionKind::CloseWrite,
+                InstructionKind::IncrementSchemaCookie,
+                InstructionKind::Halt,
             }),
             InstructionKinds(program));
 
   const CatalogSnapshotPtr existing = MutationCatalog();
   const BytecodeProgram no_op =
       LowerMutationOrThrow("CREATE TABLE IF NOT EXISTS Items(a UNIQUE)", existing);
-  EXPECT_EQ(ProgramStatementKind::kCreateTable, no_op.statement_kind());
-  EXPECT_EQ(ProgramRollbackMode::kStatement, no_op.rollback_mode());
-  EXPECT_EQ(ProgramTransactionAccess::kRead, no_op.transaction_access());
+  EXPECT_EQ(ProgramStatementKind::CreateTable, no_op.statement_kind());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, no_op.rollback_mode());
+  EXPECT_EQ(ProgramTransactionAccess::Read, no_op.transaction_access());
   EXPECT_FALSE(no_op.read_only());
   EXPECT_TRUE(no_op.requires_database_snapshot());
   EXPECT_EQ(MutationResultMetadata{}, no_op.mutation_result());
@@ -11265,7 +11253,7 @@ TEST(CreateTableLowering, EmitsSchemaMutationAndNoOpPrograms) {
   EXPECT_EQ(0U, no_op.register_count());
   EXPECT_TRUE(no_op.constants().empty());
   EXPECT_TRUE(no_op.write_cursors().empty());
-  EXPECT_EQ((std::vector{InstructionKind::kHalt}), InstructionKinds(no_op));
+  EXPECT_EQ((std::vector{InstructionKind::Halt}), InstructionKinds(no_op));
 }
 
 TEST(CreateTableLowering, WritesLoadableCanonicalSchema) {
@@ -11287,12 +11275,12 @@ TEST(CreateTableLowering, WritesLoadableCanonicalSchema) {
         TakeValue(TransactionCoordinator::Open(std::move(active_database)));
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 11}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(0U, vm.change_count());
     EXPECT_FALSE(vm.last_insert_rowid_event().has_value());
     RequireStatus(vm.DetachExecutionContext());
@@ -11335,50 +11323,50 @@ TEST(CreateIndexLowering, SortsLogicalKeysBeforePopulation) {
   EXPECT_EQ(2U, sorter.key_field_count);
   ASSERT_EQ(2U, sorter.key_columns.size());
   EXPECT_EQ("NOCASE", program.symbol(sorter.key_columns[0].collation));
-  EXPECT_EQ(BytecodeSortOrder::kDescending, sorter.key_columns[0].order);
-  EXPECT_EQ(BytecodeNullPlacement::kLast, sorter.key_columns[0].null_placement);
+  EXPECT_EQ(BytecodeSortOrder::Descending, sorter.key_columns[0].order);
+  EXPECT_EQ(BytecodeNullPlacement::Last, sorter.key_columns[0].null_placement);
   EXPECT_EQ("BINARY", program.symbol(sorter.key_columns[1].collation));
-  EXPECT_EQ(BytecodeSortOrder::kAscending, sorter.key_columns[1].order);
+  EXPECT_EQ(BytecodeSortOrder::Ascending, sorter.key_columns[1].order);
   EXPECT_TRUE(program.write_effects().multi_write);
   EXPECT_TRUE(program.write_effects().may_abort);
   const auto kinds = InstructionKinds(program);
-  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kOpenSorter));
-  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kInsertSorter));
-  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::kRewindSorter));
-  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::kInsertIndex));
-  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::kCheckUniqueIndex));
+  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::OpenSorter));
+  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::InsertSorter));
+  EXPECT_EQ(1, std::ranges::count(kinds, InstructionKind::RewindSorter));
+  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::InsertIndex));
+  EXPECT_EQ(0, std::ranges::count(kinds, InstructionKind::CheckUniqueIndex));
 }
 
 TEST(CreateIndexLowering, EmitsSchemaPopulationProgram) {
   const CatalogSnapshotPtr catalog = CreateIndexCatalog();
   const BytecodeProgram program = LowerMutationOrThrow(
       "CREATE UNIQUE INDEX items_name_score ON Items(Name COLLATE NOCASE DESC,Score)", catalog);
-  EXPECT_EQ(ProgramStatementKind::kCreateIndex, program.statement_kind());
-  EXPECT_EQ(ProgramRollbackMode::kStatement, program.rollback_mode());
+  EXPECT_EQ(ProgramStatementKind::CreateIndex, program.statement_kind());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, program.rollback_mode());
   EXPECT_TRUE(program.requires_database_snapshot());
   EXPECT_FALSE(program.mutation_result().publishes_changes);
   EXPECT_EQ(11U, program.register_count());
   ASSERT_EQ(1U, program.cursors().size());
   ASSERT_EQ(2U, program.write_cursors().size());
-  EXPECT_EQ(CursorStorageKind::kRowIdTable, program.cursors()[0].storage);
-  EXPECT_EQ(WriteCursorStorageKind::kRowIdTable, program.write_cursors()[0].storage);
-  EXPECT_EQ(WriteCursorStorageKind::kIndex, program.write_cursors()[1].storage);
+  EXPECT_EQ(CursorStorageKind::RowIdTable, program.cursors()[0].storage);
+  EXPECT_EQ(WriteCursorStorageKind::RowIdTable, program.write_cursors()[0].storage);
+  EXPECT_EQ(WriteCursorStorageKind::Index, program.write_cursors()[1].storage);
   EXPECT_TRUE(program.write_cursors()[1].pending_root);
   EXPECT_EQ(RootPageNumber{0}, program.write_cursors()[1].root_page);
   EXPECT_EQ(2U, program.write_cursors()[1].key_term_count);
   EXPECT_TRUE(program.write_cursors()[1].unique);
   ASSERT_EQ(3U, program.write_cursors()[1].index_columns.size());
-  EXPECT_EQ(BytecodeSortOrder::kDescending, program.write_cursors()[1].index_columns[0].order);
+  EXPECT_EQ(BytecodeSortOrder::Descending, program.write_cursors()[1].index_columns[0].order);
 
   const std::vector<InstructionKind> kinds = InstructionKinds(program);
   EXPECT_EQ(0U,
-            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kApplyAffinity)));
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::ApplyAffinity)));
   EXPECT_EQ(0U, static_cast<std::size_t>(
-                    std::ranges::count(kinds, InstructionKind::kRealStorageAffinity)));
-  const auto create_root = std::ranges::find(kinds, InstructionKind::kCreateIndexRoot);
-  const auto schema_insert = std::ranges::find(kinds, InstructionKind::kInsertTable);
+                    std::ranges::count(kinds, InstructionKind::RealStorageAffinity)));
+  const auto create_root = std::ranges::find(kinds, InstructionKind::CreateIndexRoot);
+  const auto schema_insert = std::ranges::find(kinds, InstructionKind::InsertTable);
   const auto index_insert = std::ranges::find(kinds, InstructionKind::InsertSorterIndex);
-  const auto cookie = std::ranges::find(kinds, InstructionKind::kIncrementSchemaCookie);
+  const auto cookie = std::ranges::find(kinds, InstructionKind::IncrementSchemaCookie);
   ASSERT_NE(kinds.end(), create_root);
   ASSERT_NE(kinds.end(), schema_insert);
   ASSERT_NE(kinds.end(), index_insert);
@@ -11390,9 +11378,9 @@ TEST(CreateIndexLowering, EmitsSchemaPopulationProgram) {
   const CatalogSnapshotPtr indexed = IndexedMutationCatalog();
   const BytecodeProgram no_op = LowerMutationOrThrow(
       "CREATE INDEX IF NOT EXISTS items_name ON Items(no_such_column)", indexed);
-  EXPECT_EQ(ProgramStatementKind::kCreateIndex, no_op.statement_kind());
-  EXPECT_EQ(ProgramRollbackMode::kStatement, no_op.rollback_mode());
-  EXPECT_EQ(ProgramTransactionAccess::kRead, no_op.transaction_access());
+  EXPECT_EQ(ProgramStatementKind::CreateIndex, no_op.statement_kind());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, no_op.rollback_mode());
+  EXPECT_EQ(ProgramTransactionAccess::Read, no_op.transaction_access());
   EXPECT_FALSE(no_op.read_only());
   EXPECT_TRUE(no_op.requires_database_snapshot());
   EXPECT_EQ(MutationResultMetadata{}, no_op.mutation_result());
@@ -11404,7 +11392,7 @@ TEST(CreateIndexLowering, EmitsSchemaPopulationProgram) {
   EXPECT_TRUE(no_op.cursors().empty());
   EXPECT_TRUE(no_op.write_cursors().empty());
   EXPECT_TRUE(no_op.sorters().empty());
-  EXPECT_EQ((std::vector{InstructionKind::kHalt}), InstructionKinds(no_op));
+  EXPECT_EQ((std::vector{InstructionKind::Halt}), InstructionKinds(no_op));
 }
 
 TEST(CreateIndexLowering, PopulatesPhysicalRecordsAndRollsBackUniqueFailure) {
@@ -11442,8 +11430,7 @@ TEST(CreateIndexLowering, PopulatesPhysicalRecordsAndRollsBackUniqueFailure) {
             TextBytes(schema_rows[0].second[4]));
 
   const std::array<IndexColumnOrder, 3> columns{
-      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
       IndexColumnOrder{BinaryCollation()},
   };
@@ -11455,9 +11442,9 @@ TEST(CreateIndexLowering, PopulatesPhysicalRecordsAndRollsBackUniqueFailure) {
   EXPECT_EQ("alpha", TextBytes(index_rows[1][0]));
   EXPECT_EQ(7, index_rows[1][1].integer_value());
   EXPECT_EQ(1, index_rows[1][2].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, index_rows[2][0].type());
+  EXPECT_EQ(SqlValueType::Null, index_rows[2][0].type());
   EXPECT_EQ(3, index_rows[2][2].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, index_rows[3][0].type());
+  EXPECT_EQ(SqlValueType::Null, index_rows[3][0].type());
   EXPECT_EQ(4, index_rows[3][2].integer_value());
 
   {
@@ -11477,7 +11464,7 @@ TEST(CreateIndexLowering, PopulatesPhysicalRecordsAndRollsBackUniqueFailure) {
   EXPECT_EQ(1U, TakeValue(insert_row(conflict_vfs, 2, SqlValue::Text("ALPHA"), 7)).changes);
   const Result<MutationOutcome> conflict = ExecuteMutationProgram(create, conflict_vfs);
   ASSERT_FALSE(conflict.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, conflict.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, conflict.error().code());
   EXPECT_TRUE(ReadMutationRows(conflict_vfs, PageNumber{1}).empty());
 
   const BytecodeProgram nonunique = LowerMutationOrThrow(
@@ -11565,9 +11552,9 @@ TEST(CreateIndexLowering, PreservesRawRealStorageAcrossMixedWriteHistory) {
       LowerMutationOrThrow("UPDATE Items SET Name='renamed' WHERE id=1", indexed_catalog);
   const std::vector<InstructionKind> unaffected_kinds = InstructionKinds(unaffected);
   EXPECT_EQ(0U, static_cast<std::size_t>(
-                    std::ranges::count(unaffected_kinds, InstructionKind::kDeleteIndex)));
+                    std::ranges::count(unaffected_kinds, InstructionKind::DeleteIndex)));
   EXPECT_EQ(0U, static_cast<std::size_t>(
-                    std::ranges::count(unaffected_kinds, InstructionKind::kInsertIndex)));
+                    std::ranges::count(unaffected_kinds, InstructionKind::InsertIndex)));
   EXPECT_EQ(1U, TakeValue(ExecuteMutationProgram(unaffected, vfs)).changes);
   table_rows = ReadMutationRows(vfs);
   ExpectInteger(table_rows[0].second[2], 42);
@@ -11718,8 +11705,7 @@ TEST(CreateIndexLowering, PopulatesIntegerPrimaryKeyTermsFromRowids) {
       LowerMutationOrThrow("CREATE INDEX items_id ON Items(id DESC)", catalog);
   EXPECT_EQ(0U, TakeValue(ExecuteMutationProgram(create, vfs)).changes);
   const std::array<IndexColumnOrder, 2> columns{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
   };
   const auto rows = ReadIndexRows(vfs, PageNumber{4}, columns);
@@ -11741,17 +11727,17 @@ TEST(CreateIndexLowering, RetainsResourceLimitsAndMoveSafety) {
   limits.maximum_cursors = 2;
   LowerPlanResult limited = LowerPlan(plan, limits);
   ASSERT_FALSE(limited.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, limited.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, limited.error().code);
   const auto* program_error = limited.error().program_error();
   ASSERT_NE(nullptr, program_error);
-  EXPECT_EQ(ProgramErrorCode::kCursorLimitExceeded, program_error->code);
+  EXPECT_EQ(ProgramErrorCode::CursorLimitExceeded, program_error->code);
 
   const PhysicalMutationPlan moved = std::move(plan);
   // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   LowerPlanResult invalid = LowerPlan(plan);
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kInvalidInput, invalid.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::InvalidInput, invalid.error().code);
   EXPECT_TRUE(LowerPlan(moved).has_value());
 }
 
@@ -11767,7 +11753,7 @@ TEST(ReadLowering, SeparatesRangeEndFromPositionedLimitCompletion) {
         range_targets.push_back(range->end_target);
       }
       if (const auto* jump = std::get_if<JumpIfInstruction>(&instruction);
-          jump != nullptr && jump->condition == JumpCondition::kIfFalse) {
+          jump != nullptr && jump->condition == JumpCondition::IfFalse) {
         limit_targets.push_back(jump->target);
       }
     }
@@ -11784,11 +11770,11 @@ TEST(ReadLowering, SeparatesRangeEndFromPositionedLimitCompletion) {
 TEST(AnalyzeLowering, CreatesStat1AndComputesIndexPrefixes) {
   const CatalogSnapshotPtr catalog = IndexedMutationCatalog();
   const BytecodeProgram program = LowerMutationOrThrow("ANALYZE items_name", catalog);
-  EXPECT_EQ(ProgramStatementKind::kAnalyze, program.statement_kind());
+  EXPECT_EQ(ProgramStatementKind::Analyze, program.statement_kind());
   const std::vector<InstructionKind> kinds = InstructionKinds(program);
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kCreateTableRoot), kinds.end());
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kClearStat1), kinds.end());
-  EXPECT_NE(std::ranges::find(kinds, InstructionKind::kComputeIndexStat1), kinds.end());
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::CreateTableRoot), kinds.end());
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::ClearStat1), kinds.end());
+  EXPECT_NE(std::ranges::find(kinds, InstructionKind::ComputeIndexStat1), kinds.end());
 
   test::WritePagerFixedVfs vfs{false};
   InitializeIndexedMutationDatabase(vfs);
@@ -11850,38 +11836,38 @@ TEST(ReadLowering, EmitsStableCanonicalAccessPathShapes) {
 
   const BytecodeProgram empty = LowerOrThrow("SELECT name FROM items WHERE 0", catalog);
   EXPECT_EQ((std::vector<InstructionKind>{
-                InstructionKind::kLoadConstant,
-                InstructionKind::kJumpIf,
-                InstructionKind::kOpenRead,
-                InstructionKind::kRewind,
-                InstructionKind::kReadField,
-                InstructionKind::kResultRow,
-                InstructionKind::kNext,
-                InstructionKind::kHalt,
-                InstructionKind::kHalt,
+                InstructionKind::LoadConstant,
+                InstructionKind::JumpIf,
+                InstructionKind::OpenRead,
+                InstructionKind::Rewind,
+                InstructionKind::ReadField,
+                InstructionKind::ResultRow,
+                InstructionKind::Next,
+                InstructionKind::Halt,
+                InstructionKind::Halt,
             }),
             InstructionKinds(empty));
 
   const BytecodeProgram scan = LowerOrThrow("SELECT name FROM items", catalog);
   EXPECT_EQ((std::vector<InstructionKind>{
-                InstructionKind::kOpenRead,
-                InstructionKind::kRewind,
-                InstructionKind::kReadField,
-                InstructionKind::kResultRow,
-                InstructionKind::kNext,
-                InstructionKind::kHalt,
+                InstructionKind::OpenRead,
+                InstructionKind::Rewind,
+                InstructionKind::ReadField,
+                InstructionKind::ResultRow,
+                InstructionKind::Next,
+                InstructionKind::Halt,
             }),
             InstructionKinds(scan));
 
   const BytecodeProgram lookup = LowerOrThrow("SELECT name FROM items WHERE rowid=2", catalog);
   EXPECT_EQ((std::vector<InstructionKind>{
-                InstructionKind::kOpenRead,
-                InstructionKind::kLoadConstant,
-                InstructionKind::kSeekRowId,
-                InstructionKind::kReadField,
-                InstructionKind::kResultRow,
-                InstructionKind::kHalt,
-                InstructionKind::kHalt,
+                InstructionKind::OpenRead,
+                InstructionKind::LoadConstant,
+                InstructionKind::SeekRowId,
+                InstructionKind::ReadField,
+                InstructionKind::ResultRow,
+                InstructionKind::Halt,
+                InstructionKind::Halt,
             }),
             InstructionKinds(lookup));
 }
@@ -11894,10 +11880,10 @@ TEST(ReadLowering, RetainsExactProgramLimitFailuresAndRejectsMovedFromPlans) {
   limits.maximum_instructions = 2;
   LowerPlanResult limited = LowerPlan(plan, limits);
   ASSERT_FALSE(limited.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, limited.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, limited.error().code);
   const auto* program_error = limited.error().program_error();
   ASSERT_NE(nullptr, program_error);
-  EXPECT_EQ(ProgramErrorCode::kInstructionLimitExceeded, program_error->code);
+  EXPECT_EQ(ProgramErrorCode::InstructionLimitExceeded, program_error->code);
 
   const PhysicalPlan moved = std::move(plan);
   // NOLINTNEXTLINE(bugprone-use-after-move)
@@ -11913,7 +11899,7 @@ TEST(ReadLowering, PreservesNestedProgramResourceLimitCodes) {
     const PhysicalPlan plan = OptimizeOrThrow(sql, catalog);
     LowerPlanResult lowered = LowerPlan(plan, limits);
     ASSERT_FALSE(lowered.has_value());
-    EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, lowered.error().code);
+    EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, lowered.error().code);
     const auto* program_error = lowered.error().program_error();
     ASSERT_NE(nullptr, program_error);
     EXPECT_EQ(expected, program_error->code);
@@ -11921,58 +11907,58 @@ TEST(ReadLowering, PreservesNestedProgramResourceLimitCodes) {
 
   ProgramLimits register_limit;
   register_limit.maximum_registers = 0;
-  expect_limit("SELECT 1", register_limit, ProgramErrorCode::kRegisterLimitExceeded);
+  expect_limit("SELECT 1", register_limit, ProgramErrorCode::RegisterLimitExceeded);
 
   ProgramLimits parameter_limit;
   parameter_limit.maximum_parameters = 0;
-  expect_limit("SELECT ?1", parameter_limit, ProgramErrorCode::kParameterLimitExceeded);
+  expect_limit("SELECT ?1", parameter_limit, ProgramErrorCode::ParameterLimitExceeded);
 
   ProgramLimits constant_limit;
   constant_limit.maximum_constants = 0;
-  expect_limit("SELECT 1", constant_limit, ProgramErrorCode::kConstantLimitExceeded);
+  expect_limit("SELECT 1", constant_limit, ProgramErrorCode::ConstantLimitExceeded);
 
   ProgramLimits symbol_limit;
   symbol_limit.maximum_symbols = 0;
-  expect_limit("SELECT name FROM items", symbol_limit, ProgramErrorCode::kSymbolLimitExceeded);
+  expect_limit("SELECT name FROM items", symbol_limit, ProgramErrorCode::SymbolLimitExceeded);
 
   ProgramLimits cursor_limit;
   cursor_limit.maximum_cursors = 0;
-  expect_limit("SELECT name FROM items", cursor_limit, ProgramErrorCode::kCursorLimitExceeded);
+  expect_limit("SELECT name FROM items", cursor_limit, ProgramErrorCode::CursorLimitExceeded);
 
   ProgramLimits sorter_limit;
   sorter_limit.maximum_sorters = 0;
   expect_limit("SELECT name FROM items ORDER BY name", sorter_limit,
-               ProgramErrorCode::kSorterLimitExceeded);
+               ProgramErrorCode::SorterLimitExceeded);
 
   ProgramLimits top_n_limit;
   top_n_limit.maximum_top_ns = 0;
   expect_limit("SELECT name FROM items ORDER BY name LIMIT 1", top_n_limit,
-               ProgramErrorCode::kTopNLimitExceeded);
+               ProgramErrorCode::TopNLimitExceeded);
 
   ProgramLimits relation_limit;
   relation_limit.maximum_relations = 0;
   expect_limit("SELECT DISTINCT name FROM items", relation_limit,
-               ProgramErrorCode::kRelationLimitExceeded);
+               ProgramErrorCode::RelationLimitExceeded);
 
   ProgramLimits result_limit;
   result_limit.maximum_result_columns = 0;
-  expect_limit("SELECT 1", result_limit, ProgramErrorCode::kResultColumnLimitExceeded);
+  expect_limit("SELECT 1", result_limit, ProgramErrorCode::ResultColumnLimitExceeded);
 
   ProgramLimits label_limit;
   label_limit.maximum_labels = 0;
-  expect_limit("SELECT 1", label_limit, ProgramErrorCode::kLabelLimitExceeded);
+  expect_limit("SELECT 1", label_limit, ProgramErrorCode::LabelLimitExceeded);
 
   ProgramLimits owned_bytes_limit;
   owned_bytes_limit.maximum_owned_bytes = 0;
-  expect_limit("SELECT 1", owned_bytes_limit, ProgramErrorCode::kOwnedBytesLimitExceeded);
+  expect_limit("SELECT 1", owned_bytes_limit, ProgramErrorCode::OwnedBytesLimitExceeded);
 
   ProgramLimits analysis_limit;
   analysis_limit.maximum_analysis_words = 0;
-  expect_limit("SELECT 1", analysis_limit, ProgramErrorCode::kAnalysisLimitExceeded);
+  expect_limit("SELECT 1", analysis_limit, ProgramErrorCode::AnalysisLimitExceeded);
 
   ProgramLimits analysis_work_limit;
   analysis_work_limit.maximum_analysis_edge_words = 0;
-  expect_limit("SELECT 1", analysis_work_limit, ProgramErrorCode::kAnalysisWorkLimitExceeded);
+  expect_limit("SELECT 1", analysis_work_limit, ProgramErrorCode::AnalysisWorkLimitExceeded);
 }
 
 TEST(ReadLowering, LowersCursorDescriptorsAndSourceOrdering) {
@@ -11986,17 +11972,17 @@ TEST(ReadLowering, LowersCursorDescriptorsAndSourceOrdering) {
   const BytecodeProgram table = LowerOrThrow("SELECT id, name, score FROM items", catalog);
   EXPECT_TRUE(table.requires_database_snapshot());
   ASSERT_EQ(1U, table.cursors().size());
-  EXPECT_EQ(CursorStorageKind::kRowIdTable, table.cursors()[0].storage);
+  EXPECT_EQ(CursorStorageKind::RowIdTable, table.cursors()[0].storage);
   ASSERT_EQ(4U, table.cursors()[0].fields.size());
-  EXPECT_EQ(CursorFieldSourceKind::kRowId, table.cursors()[0].fields[0].kind);
-  EXPECT_EQ(CursorFieldSourceKind::kRecordField, table.cursors()[0].fields[2].kind);
+  EXPECT_EQ(CursorFieldSourceKind::RowId, table.cursors()[0].fields[0].kind);
+  EXPECT_EQ(CursorFieldSourceKind::RecordField, table.cursors()[0].fields[2].kind);
   const std::vector<InstructionKind> table_kinds = InstructionKinds(table);
-  EXPECT_NE(std::ranges::find(table_kinds, InstructionKind::kRealAffinity), table_kinds.end());
+  EXPECT_NE(std::ranges::find(table_kinds, InstructionKind::RealAffinity), table_kinds.end());
 
   const BytecodeProgram without_rowid = LowerOrThrow("SELECT a, b, c, payload FROM wr", catalog);
   ASSERT_EQ(1U, without_rowid.cursors().size());
   const ReadCursorDescriptor& descriptor = without_rowid.cursors()[0];
-  EXPECT_EQ(CursorStorageKind::kIndex, descriptor.storage);
+  EXPECT_EQ(CursorStorageKind::Index, descriptor.storage);
   EXPECT_EQ(4U, descriptor.record_field_count);
   ASSERT_EQ(4U, descriptor.index_columns.size());
   ASSERT_EQ(4U, descriptor.fields.size());
@@ -12064,7 +12050,7 @@ TEST(ReadLowering, ExecutesScansLookupsLimitsAndRealAffinity) {
   EXPECT_EQ(1.5, rows[0][2].real_value());
   EXPECT_EQ(2, rows[1][0].integer_value());
   EXPECT_EQ(3.0, rows[1][2].real_value());
-  EXPECT_EQ(SqlValueType::kNull, rows[2][2].type());
+  EXPECT_EQ(SqlValueType::Null, rows[2][2].type());
 
   const BytecodeProgram lookup = LowerOrThrow("SELECT name FROM items WHERE rowid=2", catalog);
   const auto lookup_rows = ExecuteRows(lookup, *pager_database, catalog->version().generation);
@@ -12079,9 +12065,9 @@ TEST(ReadLowering, ExecutesScansLookupsLimitsAndRealAffinity) {
   const SqlValue one = SqlValue::Integer(1);
   RequireStatus(limited_vm.Bind(ParameterId{0}, one));
   RequireStatus(limited_vm.Bind(ParameterId{1}, one));
-  ASSERT_EQ(VmStep::kRow, TakeValue(limited_vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(limited_vm.Step()));
   EXPECT_EQ("beta", TextBytes(limited_vm.row()[0]));
-  EXPECT_EQ(VmStep::kDone, TakeValue(limited_vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(limited_vm.Step()));
 
   const BytecodeProgram negative =
       LowerOrThrow("SELECT name FROM items LIMIT -1 OFFSET -2", catalog);
@@ -12111,7 +12097,7 @@ TEST(ReadLowering, LowersAndExecutesIndexRanges) {
       LowerOrThrow("SELECT id, score FROM items WHERE category='category-000a'", catalog);
   ASSERT_EQ(1U, equality.cursors().size());
   const ReadCursorDescriptor& equality_cursor = equality.cursors()[0];
-  EXPECT_EQ(CursorStorageKind::kIndex, equality_cursor.storage);
+  EXPECT_EQ(CursorStorageKind::Index, equality_cursor.storage);
   const IndexId category_index =
       TakeOptional(catalog->FindIndex("items_category_score"), "missing category index");
   EXPECT_EQ(catalog->index(category_index).root_page.value, equality_cursor.root_page.value());
@@ -12119,10 +12105,10 @@ TEST(ReadLowering, LowersAndExecutesIndexRanges) {
   ASSERT_EQ(3U, equality_cursor.fields.size());
   ASSERT_EQ(3U, equality_cursor.index_columns.size());
   const std::vector<InstructionKind> equality_kinds = InstructionKinds(equality);
-  EXPECT_NE(std::ranges::find(equality_kinds, InstructionKind::kApplyAffinity),
+  EXPECT_NE(std::ranges::find(equality_kinds, InstructionKind::ApplyAffinity),
             equality_kinds.end());
-  EXPECT_NE(std::ranges::find(equality_kinds, InstructionKind::kSeekIndex), equality_kinds.end());
-  EXPECT_NE(std::ranges::find(equality_kinds, InstructionKind::kCheckIndexRange),
+  EXPECT_NE(std::ranges::find(equality_kinds, InstructionKind::SeekIndex), equality_kinds.end());
+  EXPECT_NE(std::ranges::find(equality_kinds, InstructionKind::CheckIndexRange),
             equality_kinds.end());
 
   const auto equality_rows = ExecuteRows(equality, *pager_database, catalog->version().generation);
@@ -12177,12 +12163,12 @@ TEST(ReadLowering, LowersAndExecutesIndexRanges) {
     return std::holds_alternative<SeekIndexInstruction>(value);
   });
   ASSERT_NE(descending.instructions().end(), seek);
-  EXPECT_EQ(IndexSeekMode::kGreater, std::get<SeekIndexInstruction>(*seek).mode);
+  EXPECT_EQ(IndexSeekMode::Greater, std::get<SeekIndexInstruction>(*seek).mode);
   const auto end = std::ranges::find_if(descending.instructions(), [](const Instruction& value) {
     return std::holds_alternative<CheckIndexRangeInstruction>(value);
   });
   ASSERT_NE(descending.instructions().end(), end);
-  EXPECT_EQ(IndexRangeEndMode::kInclusive, std::get<CheckIndexRangeInstruction>(*end).mode);
+  EXPECT_EQ(IndexRangeEndMode::Inclusive, std::get<CheckIndexRangeInstruction>(*end).mode);
 
   const auto descending_rows =
       ExecuteRows(descending, *pager_database, catalog->version().generation);
@@ -12239,7 +12225,7 @@ TEST(ReadLowering, LowersAndExecutesIndexRanges) {
   RequireStatus(null_vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, catalog->version().generation}));
   RequireStatus(null_vm.Bind(ParameterId{0}, SqlValue{}));
-  EXPECT_EQ(VmStep::kDone, TakeValue(null_vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(null_vm.Step()));
 
   const BytecodeProgram missing =
       LowerOrThrow("SELECT id FROM items WHERE category='missing'", catalog);
@@ -12248,14 +12234,14 @@ TEST(ReadLowering, LowersAndExecutesIndexRanges) {
   const BytecodeProgram noncovering =
       LowerOrThrow("SELECT payload FROM items WHERE category='category-000a'", catalog);
   ASSERT_EQ(2U, noncovering.cursors().size());
-  EXPECT_EQ(CursorStorageKind::kIndex, noncovering.cursors()[0].storage);
-  EXPECT_EQ(CursorStorageKind::kRowIdTable, noncovering.cursors()[1].storage);
+  EXPECT_EQ(CursorStorageKind::Index, noncovering.cursors()[0].storage);
+  EXPECT_EQ(CursorStorageKind::RowIdTable, noncovering.cursors()[1].storage);
   const std::vector<InstructionKind> noncovering_kinds = InstructionKinds(noncovering);
   EXPECT_EQ(2U, static_cast<std::size_t>(
-                    std::ranges::count(noncovering_kinds, InstructionKind::kOpenRead)));
-  EXPECT_NE(std::ranges::find(noncovering_kinds, InstructionKind::kReadField),
+                    std::ranges::count(noncovering_kinds, InstructionKind::OpenRead)));
+  EXPECT_NE(std::ranges::find(noncovering_kinds, InstructionKind::ReadField),
             noncovering_kinds.end());
-  EXPECT_NE(std::ranges::find(noncovering_kinds, InstructionKind::kSeekTableRowId),
+  EXPECT_NE(std::ranges::find(noncovering_kinds, InstructionKind::SeekTableRowId),
             noncovering_kinds.end());
   const auto noncovering_rows =
       ExecuteRows(noncovering, *pager_database, catalog->version().generation);
@@ -12300,7 +12286,7 @@ TEST(ReadLowering, LowersAndExecutesIndexRanges) {
   const BytecodeProgram unselective_noncovering =
       LowerOrThrow("SELECT payload FROM items WHERE flag=0", catalog);
   ASSERT_EQ(1U, unselective_noncovering.cursors().size());
-  EXPECT_EQ(CursorStorageKind::kRowIdTable, unselective_noncovering.cursors()[0].storage);
+  EXPECT_EQ(CursorStorageKind::RowIdTable, unselective_noncovering.cursors()[0].storage);
 
   const CustomEnvironment custom;
   callback_count = 0;
@@ -12319,7 +12305,7 @@ TEST(ReadLowering, LowersAndExecutesIndexRanges) {
       "WHERE score>=volatile_counter() AND score<volatile_counter() ORDER BY score ASC",
       catalog, custom.Binder());
   const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   const auto reversed_key_rows = ExecuteRows(
       reversed_keys, *pager_database, catalog->version().generation, custom.Vm(), &temporary);
   EXPECT_EQ(2U, callback_count);
@@ -12388,7 +12374,7 @@ TEST(ReadLowering, PreservesLazyExpressionsAndNoFromEffects) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto failed = barrier_vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
   EXPECT_EQ(1U, callback_count);
 
   callback_count = 0;
@@ -12399,7 +12385,7 @@ TEST(ReadLowering, PreservesLazyExpressionsAndNoFromEffects) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto high_bit_hex_failed = high_bit_hex_vm.Step();
   ASSERT_FALSE(high_bit_hex_failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, high_bit_hex_failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, high_bit_hex_failed.error().code());
   EXPECT_EQ(1U, callback_count);
 }
 
@@ -12419,7 +12405,7 @@ TEST(ReadLowering, ReportsStrictLimitTypeMismatchBeforeRowWork) {
       VmExecutionContext{*pager_database, catalog->version().generation}));
   const auto stepped = vm.Step();
   ASSERT_FALSE(stepped.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, stepped.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, stepped.error().code());
   EXPECT_EQ("datatype mismatch", stepped.error().message());
 }
 
@@ -12439,11 +12425,11 @@ TEST(ReadLowering, SubstitutesAlterDefaultsOnlyForPhysicallyMissingFields) {
   ASSERT_EQ(1U, program.cursors().size());
   const ReadCursorDescriptor& descriptor = program.cursors()[0];
   ASSERT_EQ(7U, descriptor.fields.size());
-  EXPECT_EQ(MissingFieldValueKind::kConstant, descriptor.fields[2].missing_value_kind);
-  EXPECT_EQ(MissingFieldValueKind::kConstant, descriptor.fields[3].missing_value_kind);
-  EXPECT_EQ(MissingFieldValueKind::kConstant, descriptor.fields[4].missing_value_kind);
-  EXPECT_EQ(MissingFieldValueKind::kConstant, descriptor.fields[5].missing_value_kind);
-  EXPECT_EQ(MissingFieldValueKind::kConstant, descriptor.fields[6].missing_value_kind);
+  EXPECT_EQ(MissingFieldValueKind::Constant, descriptor.fields[2].missing_value_kind);
+  EXPECT_EQ(MissingFieldValueKind::Constant, descriptor.fields[3].missing_value_kind);
+  EXPECT_EQ(MissingFieldValueKind::Constant, descriptor.fields[4].missing_value_kind);
+  EXPECT_EQ(MissingFieldValueKind::Constant, descriptor.fields[5].missing_value_kind);
+  EXPECT_EQ(MissingFieldValueKind::Constant, descriptor.fields[6].missing_value_kind);
 
   const auto rows = ExecuteRows(program, *pager_database, catalog->version().generation);
   ASSERT_EQ(2U, rows.size());
@@ -12451,7 +12437,7 @@ TEST(ReadLowering, SubstitutesAlterDefaultsOnlyForPhysicallyMissingFields) {
   EXPECT_EQ("old", TextBytes(rows[0][1]));
   EXPECT_EQ("legacy", TextBytes(rows[0][2]));
   EXPECT_EQ(7.0, rows[0][3].real_value());
-  EXPECT_EQ(SqlValueType::kNull, rows[0][4].type());
+  EXPECT_EQ(SqlValueType::Null, rows[0][4].type());
   const ByteView blob = BlobBytes(rows[0][5]);
   ASSERT_EQ(2U, blob.size());
   EXPECT_EQ(std::byte{0x01}, blob[0]);
@@ -12460,7 +12446,7 @@ TEST(ReadLowering, SubstitutesAlterDefaultsOnlyForPhysicallyMissingFields) {
 
   EXPECT_EQ(2, rows[1][0].integer_value());
   for (std::size_t index = 2; index < rows[1].size(); ++index) {
-    EXPECT_EQ(SqlValueType::kNull, rows[1][index].type()) << index;
+    EXPECT_EQ(SqlValueType::Null, rows[1][index].type()) << index;
   }
 
   const BytecodeProgram without_rowid =
@@ -12468,7 +12454,7 @@ TEST(ReadLowering, SubstitutesAlterDefaultsOnlyForPhysicallyMissingFields) {
   const auto wr_rows = ExecuteRows(without_rowid, *pager_database, catalog->version().generation);
   ASSERT_EQ(2U, wr_rows.size());
   EXPECT_EQ("new", TextBytes(wr_rows[0][0]));
-  EXPECT_EQ(SqlValueType::kNull, wr_rows[0][2].type());
+  EXPECT_EQ(SqlValueType::Null, wr_rows[0][2].type());
   EXPECT_EQ("old", TextBytes(wr_rows[1][0]));
   EXPECT_EQ("wr-default", TextBytes(wr_rows[1][2]));
 }
@@ -12515,10 +12501,10 @@ TEST_F(ReadLoweringAggregateIntegration, AccountsForPrivateExpressionRegisterGro
   --limits.maximum_registers;
   const auto rejected = LowerPlan(plan, limits);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, rejected.error().code);
+  EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, rejected.error().code);
   const auto* cause = rejected.error().program_error();
   ASSERT_NE(nullptr, cause);
-  EXPECT_EQ(ProgramErrorCode::kRegisterLimitExceeded, cause->code);
+  EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, cause->code);
 }
 
 TEST(PlanLowering, BoundsPrivateGlobalAggregateRangeExpressionHomes) {
@@ -12538,10 +12524,10 @@ TEST(PlanLowering, BoundsPrivateGlobalAggregateRangeExpressionHomes) {
     --limits.maximum_registers;
     const auto rejected = LowerPlan(plan, limits);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(PlanLoweringErrorCode::kResourceLimit, rejected.error().code);
+    EXPECT_EQ(PlanLoweringErrorCode::ResourceLimit, rejected.error().code);
     const auto* cause = rejected.error().program_error();
     ASSERT_NE(nullptr, cause);
-    EXPECT_EQ(ProgramErrorCode::kRegisterLimitExceeded, cause->code);
+    EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, cause->code);
   }
 }
 

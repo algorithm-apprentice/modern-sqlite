@@ -11,98 +11,98 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
 
   if (!AddArrayBytes<SqlValue>(ElementCount(input.constants, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& value : input.constants) {
     if (!add(DynamicValueBytes(value, measure))) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<std::string>(ElementCount(input.symbols, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& symbol : input.symbols) {
     if (!add(StringBytes(symbol, measure))) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<ReadCursorDescriptor>(ElementCount(input.cursors, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& cursor : input.cursors) {
     if (!AddArrayBytes<CursorFieldSource>(ElementCount(cursor.fields, measure), &total) ||
         !AddArrayBytes<IndexColumnMetadata>(ElementCount(cursor.index_columns, measure), &total) ||
         total > limits.maximum_owned_bytes) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<WriteCursorDescriptor>(ElementCount(input.write_cursors, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& cursor : input.write_cursors) {
     if (!AddArrayBytes<WriteColumnDescriptor>(ElementCount(cursor.columns, measure), &total) ||
         !AddArrayBytes<IndexColumnMetadata>(ElementCount(cursor.index_columns, measure), &total) ||
         total > limits.maximum_owned_bytes) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<OrderingRecordDescriptor>(ElementCount(input.sorters, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& sorter : input.sorters) {
     if (!AddArrayBytes<OrderingColumnMetadata>(ElementCount(sorter.key_columns, measure), &total) ||
         total > limits.maximum_owned_bytes) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<OrderingRecordDescriptor>(ElementCount(input.top_ns, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& top_n : input.top_ns) {
     if (!AddArrayBytes<OrderingColumnMetadata>(ElementCount(top_n.key_columns, measure), &total) ||
         total > limits.maximum_owned_bytes) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<OrderingRecordDescriptor>(ElementCount(input.relations, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& relation : input.relations) {
     if (!AddArrayBytes<OrderingColumnMetadata>(ElementCount(relation.key_columns, measure),
                                                &total) ||
         total > limits.maximum_owned_bytes) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<RecordComparisonDescriptor>(ElementCount(input.record_comparisons, measure),
                                                  &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& comparison : input.record_comparisons) {
     if (!AddArrayBytes<RecordComparisonColumnMetadata>(
             ElementCount(comparison.key_columns, measure), &total) ||
         total > limits.maximum_owned_bytes) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<ResultColumnMetadata>(ElementCount(input.result_columns, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const auto& column : input.result_columns) {
     const std::size_t declared_type_bytes =
@@ -110,27 +110,27 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
             .transform([measure](const std::string& value) { return StringBytes(value, measure); })
             .value_or(0);
     if (!add(StringBytes(column.name, measure)) || !add(declared_type_bytes)) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
 
   if (!AddArrayBytes<Instruction>(ElementCount(input.instructions, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (!AddArrayBytes<AggregateDescriptor>(ElementCount(input.aggregates, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (!AddArrayBytes<WindowDescriptor>(ElementCount(input.windows, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const WindowDescriptor& win : input.windows) {
     if (!AddArrayBytes<WindowInvocationDescriptor>(ElementCount(win.invocations, measure),
                                                    &total) ||
         total > limits.maximum_owned_bytes) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
     for (const WindowInvocationDescriptor& inv : win.invocations) {
       if (!AddArrayBytes<WindowColumnKeyDescriptor>(ElementCount(inv.partition_by, measure),
@@ -138,37 +138,37 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
           !AddArrayBytes<WindowColumnKeyDescriptor>(ElementCount(inv.order_by, measure), &total) ||
           !AddArrayBytes<std::uint32_t>(ElementCount(inv.argument_fields, measure), &total) ||
           total > limits.maximum_owned_bytes) {
-        return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+        return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
       }
     }
   }
   if (!AddArrayBytes<ConflictDeleteDescriptor>(ElementCount(input.conflict_deletes, measure),
                                                &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const ConflictDeleteDescriptor& desc : input.conflict_deletes) {
     if (!AddArrayBytes<std::optional<ConstantId>>(
             ElementCount(desc.missing_column_constants, measure), &total) ||
         !AddArrayBytes<ConflictDeleteIndexEntry>(ElementCount(desc.indexes, measure), &total) ||
         total > limits.maximum_owned_bytes) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
     for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
       if (!AddArrayBytes<std::optional<std::uint32_t>>(ElementCount(entry.term_columns, measure),
                                                        &total) ||
           total > limits.maximum_owned_bytes) {
-        return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+        return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
       }
     }
   }
   if (!AddArrayBytes<SubroutineDescriptor>(ElementCount(input.subroutines, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (!AddArrayBytes<CoroutineDescriptor>(ElementCount(input.coroutines, measure), &total) ||
       total > limits.maximum_owned_bytes) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   return total;
 }
@@ -176,11 +176,11 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept {
   input.requires_database_snapshot =
       input.requires_database_snapshot ||
-      input.transaction_access == ProgramTransactionAccess::kWrite ||
+      input.transaction_access == ProgramTransactionAccess::Write ||
       std::ranges::any_of(input.cursors,
                           [](const ReadCursorDescriptor& cursor) {
                             return !IsEphemeralCursor(cursor.storage) &&
-                                   cursor.storage != CursorStorageKind::kVirtualTable;
+                                   cursor.storage != CursorStorageKind::VirtualTable;
                           }) ||
       !input.write_cursors.empty();
 }
@@ -309,70 +309,70 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
 
 ProgramResult<void> CheckCounts(const ProgramInput& input, const ProgramLimits& limits) {
   if (input.instructions.empty()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kEmptyProgram));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::EmptyProgram));
   }
   if (input.instructions.size() > limits.maximum_instructions ||
       input.instructions.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInstructionLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   if (input.once_site_count > input.instructions.size()) {
     return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOnceSite, ProgramError::kNoInstruction,
                                    input.once_site_count));
   }
   if (static_cast<std::size_t>(input.register_count) > limits.maximum_registers) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kRegisterLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::RegisterLimitExceeded));
   }
   if (input.cursors.size() > limits.maximum_cursors ||
       input.write_cursors.size() > limits.maximum_cursors - input.cursors.size() ||
       input.cursors.size() > std::numeric_limits<std::uint32_t>::max() ||
       input.write_cursors.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kCursorLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::CursorLimitExceeded));
   }
   if (input.sorters.size() > limits.maximum_sorters ||
       input.sorters.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kSorterLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::SorterLimitExceeded));
   }
   if (input.top_ns.size() > limits.maximum_top_ns ||
       input.top_ns.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kTopNLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::TopNLimitExceeded));
   }
   if (input.relations.size() > limits.maximum_relations ||
       input.relations.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kRelationLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::RelationLimitExceeded));
   }
   if (input.record_comparisons.size() > limits.maximum_record_comparisons ||
       input.record_comparisons.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kRecordComparisonLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::RecordComparisonLimitExceeded));
   }
   if (static_cast<std::size_t>(input.parameter_count) > limits.maximum_parameters) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kParameterLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::ParameterLimitExceeded));
   }
   if (input.constants.size() > limits.maximum_constants ||
       input.constants.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kConstantLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::ConstantLimitExceeded));
   }
   if (input.symbols.size() > limits.maximum_symbols ||
       input.symbols.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kSymbolLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::SymbolLimitExceeded));
   }
   if (input.result_columns.size() > limits.maximum_result_columns ||
       input.result_columns.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kResultColumnLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::ResultColumnLimitExceeded));
   }
   if (input.aggregates.size() > limits.maximum_aggregates ||
       input.aggregates.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kAggregateLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::AggregateLimitExceeded));
   }
   if (input.windows.size() > limits.maximum_aggregates ||
       input.windows.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kAggregateLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::AggregateLimitExceeded));
   }
   if (input.conflict_deletes.size() > limits.maximum_cursors ||
       input.conflict_deletes.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kCursorLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::CursorLimitExceeded));
   }
   if (input.subroutines.size() > input.instructions.size()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidSubroutineDescriptor));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidSubroutineDescriptor));
   }
   if (input.coroutines.size() > input.instructions.size() - input.subroutines.size()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidCoroutineDescriptor));
@@ -383,18 +383,18 @@ ProgramResult<void> CheckCounts(const ProgramInput& input, const ProgramLimits& 
 ProgramResult<void> CheckExecutionMetadata(const ProgramInput& input) {
   if (!IsValid(input.statement_kind) || !IsValid(input.transaction_access) ||
       !IsValid(input.rollback_mode)) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidEnumValue));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidEnumValue));
   }
-  const bool is_select = input.statement_kind == ProgramStatementKind::kSelect;
-  const bool is_insert = input.statement_kind == ProgramStatementKind::kInsert;
-  const bool is_update = input.statement_kind == ProgramStatementKind::kUpdate;
-  const bool is_delete = input.statement_kind == ProgramStatementKind::kDelete;
-  const bool is_create_table = input.statement_kind == ProgramStatementKind::kCreateTable;
-  const bool is_create_index = input.statement_kind == ProgramStatementKind::kCreateIndex;
-  const bool is_schema_ddl = input.statement_kind == ProgramStatementKind::kSchemaDdl;
-  const bool is_analyze = input.statement_kind == ProgramStatementKind::kAnalyze;
+  const bool is_select = input.statement_kind == ProgramStatementKind::Select;
+  const bool is_insert = input.statement_kind == ProgramStatementKind::Insert;
+  const bool is_update = input.statement_kind == ProgramStatementKind::Update;
+  const bool is_delete = input.statement_kind == ProgramStatementKind::Delete;
+  const bool is_create_table = input.statement_kind == ProgramStatementKind::CreateTable;
+  const bool is_create_index = input.statement_kind == ProgramStatementKind::CreateIndex;
+  const bool is_schema_ddl = input.statement_kind == ProgramStatementKind::SchemaDdl;
+  const bool is_analyze = input.statement_kind == ProgramStatementKind::Analyze;
   const bool read_ddl = (is_create_table || is_create_index || is_schema_ddl) &&
-                        input.transaction_access == ProgramTransactionAccess::kRead;
+                        input.transaction_access == ProgramTransactionAccess::Read;
   const bool mutation_results_valid =
       (is_select && !input.mutation_result.publishes_changes &&
        !input.mutation_result.publishes_last_insert_rowid) ||
@@ -405,17 +405,17 @@ ProgramResult<void> CheckExecutionMetadata(const ProgramInput& input) {
       ((is_create_table || is_create_index || is_schema_ddl || is_analyze) &&
        !input.mutation_result.publishes_changes &&
        !input.mutation_result.publishes_last_insert_rowid);
-  if ((is_select && input.transaction_access != ProgramTransactionAccess::kRead) ||
-      (!is_select && !read_ddl && input.transaction_access != ProgramTransactionAccess::kWrite) ||
+  if ((is_select && input.transaction_access != ProgramTransactionAccess::Read) ||
+      (!is_select && !read_ddl && input.transaction_access != ProgramTransactionAccess::Write) ||
       (read_ddl &&
        (!input.requires_database_snapshot ||
-        input.rollback_mode != ProgramRollbackMode::kStatement ||
+        input.rollback_mode != ProgramRollbackMode::StatementScope ||
         input.write_effects != ProgramWriteEffects{} || !input.write_cursors.empty())) ||
-      (is_select && input.rollback_mode != ProgramRollbackMode::kTransaction) ||
+      (is_select && input.rollback_mode != ProgramRollbackMode::TransactionScope) ||
       (is_select && (input.write_effects.multi_write || input.write_effects.may_abort)) ||
       (is_select && !input.write_cursors.empty()) ||
       (!is_select && !input.result_columns.empty()) || !mutation_results_valid) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidExecutionMetadata));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidExecutionMetadata));
   }
   return {};
 }
@@ -426,7 +426,7 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     for (const OrderingColumnMetadata& column : columns) {
       if (column.collation.value() >= input.symbols.size() || !IsValid(column.order) ||
           !IsValid(column.null_placement)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor,
                                        ProgramError::kNoInstruction, descriptor_index));
       }
     }
@@ -438,31 +438,30 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     const bool probe_membership =
         descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
         descriptor.relation_purpose == RelationPurpose::ScopedMembership;
-    const bool materialized = descriptor.relation_purpose == RelationPurpose::kMaterialized;
-    const bool queue = descriptor.relation_purpose == RelationPurpose::kQueue;
+    const bool materialized = descriptor.relation_purpose == RelationPurpose::Materialized;
+    const bool queue = descriptor.relation_purpose == RelationPurpose::Queue;
     if (descriptor.field_count == 0U || descriptor.key_field_count == 0U ||
         descriptor.key_field_count > descriptor.field_count ||
         descriptor.key_columns.size() != descriptor.key_field_count ||
-        (descriptor.relation_purpose == RelationPurpose::kLookup &&
+        (descriptor.relation_purpose == RelationPurpose::Lookup &&
          descriptor.key_field_count != descriptor.field_count) ||
-        (descriptor.relation_purpose != RelationPurpose::kMembership &&
-         (!relation || (descriptor.relation_purpose != RelationPurpose::kLookup &&
+        (descriptor.relation_purpose != RelationPurpose::Membership &&
+         (!relation || (descriptor.relation_purpose != RelationPurpose::Lookup &&
                         !probe_membership && !materialized && !queue))) ||
         (descriptor.track_nulls && !probe_membership) ||
         (probe_membership &&
          (descriptor.field_count != 1U ||
-          descriptor.key_columns.front().order != BytecodeSortOrder::kAscending ||
-          descriptor.key_columns.front().null_placement != BytecodeNullPlacement::kFirst)) ||
+          descriptor.key_columns.front().order != BytecodeSortOrder::Ascending ||
+          descriptor.key_columns.front().null_placement != BytecodeNullPlacement::First)) ||
         (materialized &&
          (descriptor.field_count >= kMaximumRecordFieldCount || descriptor.key_field_count != 1U ||
-          descriptor.key_columns.front().order != BytecodeSortOrder::kAscending ||
-          descriptor.key_columns.front().null_placement != BytecodeNullPlacement::kFirst)) ||
-        (queue &&
-         (descriptor.field_count >= kMaximumRecordFieldCount ||
-          descriptor.key_columns.back().order != BytecodeSortOrder::kAscending ||
-          descriptor.key_columns.back().null_placement != BytecodeNullPlacement::kFirst)) ||
+          descriptor.key_columns.front().order != BytecodeSortOrder::Ascending ||
+          descriptor.key_columns.front().null_placement != BytecodeNullPlacement::First)) ||
+        (queue && (descriptor.field_count >= kMaximumRecordFieldCount ||
+                   descriptor.key_columns.back().order != BytecodeSortOrder::Ascending ||
+                   descriptor.key_columns.back().null_placement != BytecodeNullPlacement::First)) ||
         (descriptor.index_refill_cursor.has_value() && !sorter)) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor,
                                      ProgramError::kNoInstruction, descriptor_index));
     }
     return check_ordering_columns(descriptor.key_columns, descriptor_index);
@@ -471,25 +470,25 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
   for (std::size_t cursor_index = 0; cursor_index < input.cursors.size(); ++cursor_index) {
     const auto& cursor = input.cursors[cursor_index];
     const bool ephemeral = IsEphemeralCursor(cursor.storage);
-    const bool virtual_table = cursor.storage == CursorStorageKind::kVirtualTable;
+    const bool virtual_table = cursor.storage == CursorStorageKind::VirtualTable;
     if ((ephemeral || virtual_table) ? cursor.root_page.value() != 0U
                                      : cursor.root_page.value() == 0U) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidRootPage, ProgramError::kNoInstruction, cursor_index));
+          ErrorAt(ProgramErrorCode::InvalidRootPage, ProgramError::kNoInstruction, cursor_index));
     }
     if (!IsValid(cursor.storage) || cursor.record_field_count == 0 ||
         cursor.fields.size() > std::numeric_limits<std::uint32_t>::max() ||
         cursor.index_columns.size() > std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                      ProgramError::kNoInstruction, cursor_index));
     }
-    if (cursor.storage == CursorStorageKind::kIndex
+    if (cursor.storage == CursorStorageKind::Index
             ? cursor.index_key_field_count == 0U ||
                   cursor.index_key_field_count >= std::numeric_limits<std::uint16_t>::max() ||
                   cursor.index_key_field_count > cursor.index_columns.size() ||
                   cursor.index_columns.size() > std::numeric_limits<std::uint16_t>::max()
             : cursor.index_key_field_count != 0U) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                      ProgramError::kNoInstruction, cursor_index));
     }
 
@@ -499,69 +498,69 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
                               cursor.virtual_table->table_name.value() < input.symbols.size() &&
                               cursor.virtual_table->module_name.value() < input.symbols.size();
       if (!valid_vtab) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
     } else if (ephemeral) {
       if (cursor.virtual_table.has_value() || !cursor.relation.has_value() ||
           cursor.relation->value() >= input.relations.size() || !cursor.index_columns.empty()) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
       const OrderingRecordDescriptor& owner = input.relations[cursor.relation->value()];
-      const bool valid_owner = cursor.storage == CursorStorageKind::kEphemeralIndex
-                                   ? (owner.relation_purpose == RelationPurpose::kLookup &&
+      const bool valid_owner = cursor.storage == CursorStorageKind::EphemeralIndex
+                                   ? (owner.relation_purpose == RelationPurpose::Lookup &&
                                       owner.field_count == cursor.record_field_count)
-                                   : (owner.relation_purpose == RelationPurpose::kMaterialized &&
+                                   : (owner.relation_purpose == RelationPurpose::Materialized &&
                                       owner.field_count < kMaximumRecordFieldCount &&
                                       cursor.record_field_count == owner.field_count + 1U);
       if (!valid_owner) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
     } else if (cursor.virtual_table.has_value() || cursor.relation.has_value() ||
-               (cursor.storage == CursorStorageKind::kRowIdTable
+               (cursor.storage == CursorStorageKind::RowIdTable
                     ? !cursor.index_columns.empty()
                     : cursor.index_columns.size() != cursor.record_field_count)) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                      ProgramError::kNoInstruction, cursor_index));
     }
 
     for (const auto& field : cursor.fields) {
       if (!IsValid(field.kind) || !IsValid(field.missing_value_kind)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
-      if (field.kind == CursorFieldSourceKind::kRecordField) {
+      if (field.kind == CursorFieldSourceKind::RecordField) {
         const bool constant_is_valid =
-            field.missing_value_kind == MissingFieldValueKind::kConstant &&
+            field.missing_value_kind == MissingFieldValueKind::Constant &&
             field.missing_value.has_value() &&
             field.missing_value->value() < input.constants.size();
         const bool no_constant_is_valid =
-            field.missing_value_kind != MissingFieldValueKind::kConstant &&
+            field.missing_value_kind != MissingFieldValueKind::Constant &&
             !field.missing_value.has_value();
         if (field.record_field >= cursor.record_field_count ||
             (!constant_is_valid && !no_constant_is_valid)) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                          ProgramError::kNoInstruction, cursor_index));
         }
-      } else if (field.kind == CursorFieldSourceKind::kNull) {
-        if (field.record_field != 0 || field.missing_value_kind != MissingFieldValueKind::kNull ||
+      } else if (field.kind == CursorFieldSourceKind::Null) {
+        if (field.record_field != 0 || field.missing_value_kind != MissingFieldValueKind::Null ||
             field.missing_value.has_value()) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                          ProgramError::kNoInstruction, cursor_index));
         }
-      } else if (cursor.storage != CursorStorageKind::kRowIdTable || field.record_field != 0 ||
-                 field.missing_value_kind != MissingFieldValueKind::kNull ||
+      } else if (cursor.storage != CursorStorageKind::RowIdTable || field.record_field != 0 ||
+                 field.missing_value_kind != MissingFieldValueKind::Null ||
                  field.missing_value.has_value()) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
     }
 
     for (const auto& column : cursor.index_columns) {
       if (column.collation.value() >= input.symbols.size() || !IsValid(column.order)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
     }
@@ -572,19 +571,19 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
         cursor.pending_root ? cursor.root_page.value() == 0 : cursor.root_page.value() != 0;
     if (!root_is_valid) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidRootPage, ProgramError::kNoInstruction, cursor_index));
+          ErrorAt(ProgramErrorCode::InvalidRootPage, ProgramError::kNoInstruction, cursor_index));
     }
     if (!IsValid(cursor.storage)) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                      ProgramError::kNoInstruction, cursor_index));
     }
-    if (cursor.storage == WriteCursorStorageKind::kRowIdTable) {
+    if (cursor.storage == WriteCursorStorageKind::RowIdTable) {
       if (cursor.columns.empty() ||
           cursor.columns.size() > std::numeric_limits<std::uint32_t>::max() ||
           (cursor.rowid_alias.has_value() && *cursor.rowid_alias >= cursor.columns.size()) ||
           !cursor.index_columns.empty() || cursor.key_term_count != 0U || cursor.unique ||
           cursor.unique_not_null) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
       std::optional<std::uint32_t> rowid_alias;
@@ -593,19 +592,19 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
         if (!IsValid(column.affinity) ||
             (column.default_value.has_value() &&
              column.default_value->value() >= input.constants.size())) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                          ProgramError::kNoInstruction, cursor_index));
         }
         if (column.rowid_alias) {
           if (rowid_alias.has_value()) {
-            return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+            return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                            ProgramError::kNoInstruction, cursor_index));
           }
           rowid_alias = static_cast<std::uint32_t>(column_index);
         }
       }
       if (cursor.rowid_alias != rowid_alias) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
     } else {
@@ -614,12 +613,12 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
           cursor.index_columns.size() > std::numeric_limits<std::uint32_t>::max() ||
           cursor.key_term_count == 0U || cursor.key_term_count >= cursor.index_columns.size() ||
           (cursor.unique_not_null && !cursor.unique)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
       for (const IndexColumnMetadata& column : cursor.index_columns) {
         if (column.collation.value() >= input.symbols.size() || !IsValid(column.order)) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                          ProgramError::kNoInstruction, cursor_index));
         }
       }
@@ -636,28 +635,28 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     }
     const std::size_t target = sorter.index_refill_cursor->value();
     const auto invalid_refill = [&]() {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor,
                                      ProgramError::kNoInstruction, sorter_index));
     };
-    if (input.statement_kind != ProgramStatementKind::kCreateIndex ||
+    if (input.statement_kind != ProgramStatementKind::CreateIndex ||
         !input.write_effects.multi_write || !input.write_effects.may_abort ||
         target >= input.write_cursors.size()) {
       return invalid_refill();
     }
     const WriteCursorDescriptor& cursor = input.write_cursors[target];
-    if (cursor.storage != WriteCursorStorageKind::kIndex || !cursor.pending_root ||
+    if (cursor.storage != WriteCursorStorageKind::Index || !cursor.pending_root ||
         sorter.field_count != cursor.index_columns.size() ||
         sorter.key_field_count != cursor.key_term_count ||
         sorter.field_count - sorter.key_field_count != 1U ||
-        cursor.index_columns.back().order != BytecodeSortOrder::kAscending) {
+        cursor.index_columns.back().order != BytecodeSortOrder::Ascending) {
       return invalid_refill();
     }
     for (std::size_t term = 0; term < sorter.key_columns.size(); ++term) {
       const OrderingColumnMetadata& column = sorter.key_columns[term];
       const IndexColumnMetadata& index_column = cursor.index_columns[term];
-      const BytecodeNullPlacement nulls = column.order == BytecodeSortOrder::kDescending
-                                              ? BytecodeNullPlacement::kLast
-                                              : BytecodeNullPlacement::kFirst;
+      const BytecodeNullPlacement nulls = column.order == BytecodeSortOrder::Descending
+                                              ? BytecodeNullPlacement::Last
+                                              : BytecodeNullPlacement::First;
       if (column.collation != index_column.collation || column.order != index_column.order ||
           column.null_placement != nulls) {
         return invalid_refill();
@@ -692,7 +691,7 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
         std::ranges::any_of(descriptor.key_columns, [&](const RecordComparisonColumnMetadata& key) {
           return key.field_index >= descriptor.field_count;
         })) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor,
                                      ProgramError::kNoInstruction, comparison_index));
     }
     for (const RecordComparisonColumnMetadata& key : descriptor.key_columns) {
@@ -707,7 +706,7 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     const AggregateDescriptor& descriptor = input.aggregates[aggregate_index];
     if (descriptor.function.value() >= input.symbols.size() ||
         descriptor.collation.value() >= input.symbols.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
                                      ProgramError::kNoInstruction, aggregate_index));
     }
   }
@@ -715,86 +714,86 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     const WindowDescriptor& win = input.windows[win_index];
     if (win.input_field_count == 0U || win.passthrough_count > win.input_field_count ||
         win.invocations.empty()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
                                      ProgramError::kNoInstruction, win_index));
     }
     for (const WindowInvocationDescriptor& inv : win.invocations) {
       if (static_cast<std::uint8_t>(inv.kind) >
-              static_cast<std::uint8_t>(BytecodeWindowFunctionKind::kLead) ||
+              static_cast<std::uint8_t>(BytecodeWindowFunctionKind::Lead) ||
           static_cast<std::uint8_t>(inv.frame_units) >
-              static_cast<std::uint8_t>(BytecodeWindowFrameUnits::kGroups) ||
+              static_cast<std::uint8_t>(BytecodeWindowFrameUnits::Groups) ||
           static_cast<std::uint8_t>(inv.start_kind) >
-              static_cast<std::uint8_t>(BytecodeWindowFrameBoundKind::kUnboundedFollowing) ||
+              static_cast<std::uint8_t>(BytecodeWindowFrameBoundKind::UnboundedFollowing) ||
           static_cast<std::uint8_t>(inv.end_kind) >
-              static_cast<std::uint8_t>(BytecodeWindowFrameBoundKind::kUnboundedFollowing) ||
+              static_cast<std::uint8_t>(BytecodeWindowFrameBoundKind::UnboundedFollowing) ||
           static_cast<std::uint8_t>(inv.exclude) >
-              static_cast<std::uint8_t>(BytecodeWindowFrameExclude::kTies)) {
+              static_cast<std::uint8_t>(BytecodeWindowFrameExclude::Ties)) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidEnumValue, ProgramError::kNoInstruction, win_index));
+            ErrorAt(ProgramErrorCode::InvalidEnumValue, ProgramError::kNoInstruction, win_index));
       }
-      const bool start_needs_offset = inv.start_kind == BytecodeWindowFrameBoundKind::kPreceding ||
-                                      inv.start_kind == BytecodeWindowFrameBoundKind::kFollowing;
-      const bool end_needs_offset = inv.end_kind == BytecodeWindowFrameBoundKind::kPreceding ||
-                                    inv.end_kind == BytecodeWindowFrameBoundKind::kFollowing;
+      const bool start_needs_offset = inv.start_kind == BytecodeWindowFrameBoundKind::Preceding ||
+                                      inv.start_kind == BytecodeWindowFrameBoundKind::Following;
+      const bool end_needs_offset = inv.end_kind == BytecodeWindowFrameBoundKind::Preceding ||
+                                    inv.end_kind == BytecodeWindowFrameBoundKind::Following;
       const std::size_t argc = inv.argument_fields.size();
-      const bool valid_arity = inv.kind == BytecodeWindowFunctionKind::kAggregate ||
-                               ((inv.kind == BytecodeWindowFunctionKind::kRowNumber ||
-                                 inv.kind == BytecodeWindowFunctionKind::kRank ||
-                                 inv.kind == BytecodeWindowFunctionKind::kDenseRank ||
-                                 inv.kind == BytecodeWindowFunctionKind::kPercentRank ||
-                                 inv.kind == BytecodeWindowFunctionKind::kCumeDist) &&
+      const bool valid_arity = inv.kind == BytecodeWindowFunctionKind::Aggregate ||
+                               ((inv.kind == BytecodeWindowFunctionKind::RowNumber ||
+                                 inv.kind == BytecodeWindowFunctionKind::Rank ||
+                                 inv.kind == BytecodeWindowFunctionKind::DenseRank ||
+                                 inv.kind == BytecodeWindowFunctionKind::PercentRank ||
+                                 inv.kind == BytecodeWindowFunctionKind::CumeDist) &&
                                 argc == 0U) ||
-                               ((inv.kind == BytecodeWindowFunctionKind::kNtile ||
-                                 inv.kind == BytecodeWindowFunctionKind::kFirstValue ||
-                                 inv.kind == BytecodeWindowFunctionKind::kLastValue) &&
+                               ((inv.kind == BytecodeWindowFunctionKind::Ntile ||
+                                 inv.kind == BytecodeWindowFunctionKind::FirstValue ||
+                                 inv.kind == BytecodeWindowFunctionKind::LastValue) &&
                                 argc == 1U) ||
-                               (inv.kind == BytecodeWindowFunctionKind::kNthValue && argc == 2U) ||
-                               ((inv.kind == BytecodeWindowFunctionKind::kLag ||
-                                 inv.kind == BytecodeWindowFunctionKind::kLead) &&
+                               (inv.kind == BytecodeWindowFunctionKind::NthValue && argc == 2U) ||
+                               ((inv.kind == BytecodeWindowFunctionKind::Lag ||
+                                 inv.kind == BytecodeWindowFunctionKind::Lead) &&
                                 argc >= 1U && argc <= 3U);
-      const bool range_offset_valid = inv.frame_units != BytecodeWindowFrameUnits::kRange ||
+      const bool range_offset_valid = inv.frame_units != BytecodeWindowFrameUnits::Range ||
                                       (!start_needs_offset && !end_needs_offset) ||
                                       inv.order_by.size() == 1U;
       if (!valid_arity || !range_offset_valid ||
           inv.start_bound_slot.has_value() != start_needs_offset ||
           inv.end_bound_slot.has_value() != end_needs_offset ||
-          (inv.kind != BytecodeWindowFunctionKind::kAggregate &&
+          (inv.kind != BytecodeWindowFunctionKind::Aggregate &&
            (inv.aggregate_function.has_value() || inv.filter_field.has_value())) ||
           inv.aggregate_collation.value() >= input.symbols.size() ||
-          (inv.kind == BytecodeWindowFunctionKind::kAggregate &&
+          (inv.kind == BytecodeWindowFunctionKind::Aggregate &&
            (!inv.aggregate_function.has_value() ||
             inv.aggregate_function->value() >= input.symbols.size())) ||
           (inv.filter_field.has_value() && *inv.filter_field >= win.input_field_count) ||
           (inv.start_bound_slot.has_value() && *inv.start_bound_slot >= win.bound_count) ||
           (inv.end_bound_slot.has_value() && *inv.end_bound_slot >= win.bound_count)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
                                        ProgramError::kNoInstruction, win_index));
       }
       for (const WindowColumnKeyDescriptor& key : inv.partition_by) {
         if (!IsValid(key.order) || !IsValid(key.null_placement)) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue,
-                                         ProgramError::kNoInstruction, win_index));
+          return std::unexpected(
+              ErrorAt(ProgramErrorCode::InvalidEnumValue, ProgramError::kNoInstruction, win_index));
         }
         if (key.field_index >= win.input_field_count ||
             key.collation.value() >= input.symbols.size()) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
                                          ProgramError::kNoInstruction, win_index));
         }
       }
       for (const WindowColumnKeyDescriptor& key : inv.order_by) {
         if (!IsValid(key.order) || !IsValid(key.null_placement)) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue,
-                                         ProgramError::kNoInstruction, win_index));
+          return std::unexpected(
+              ErrorAt(ProgramErrorCode::InvalidEnumValue, ProgramError::kNoInstruction, win_index));
         }
         if (key.field_index >= win.input_field_count ||
             key.collation.value() >= input.symbols.size()) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
                                          ProgramError::kNoInstruction, win_index));
         }
       }
       for (const std::uint32_t arg : inv.argument_fields) {
         if (arg >= win.input_field_count) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregateDescriptor,
                                          ProgramError::kNoInstruction, win_index));
         }
       }
@@ -803,37 +802,37 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
   for (std::size_t cd_index = 0; cd_index < input.conflict_deletes.size(); ++cd_index) {
     const ConflictDeleteDescriptor& desc = input.conflict_deletes[cd_index];
     if (desc.table_cursor.value() >= input.write_cursors.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                      ProgramError::kNoInstruction, cd_index));
     }
     const WriteCursorDescriptor& table_cursor = input.write_cursors[desc.table_cursor.value()];
-    if (table_cursor.storage != WriteCursorStorageKind::kRowIdTable ||
+    if (table_cursor.storage != WriteCursorStorageKind::RowIdTable ||
         desc.missing_column_constants.size() != table_cursor.columns.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                      ProgramError::kNoInstruction, cd_index));
     }
     for (const std::optional<ConstantId>& constant : desc.missing_column_constants) {
       if (constant.has_value() && constant->value() >= input.constants.size()) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidConstant,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidConstant,
                                        ProgramError::kNoInstruction, constant->value()));
       }
     }
     for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
       if (entry.index_cursor.value() >= input.write_cursors.size()) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cd_index));
       }
       const WriteCursorDescriptor& index_cursor = input.write_cursors[entry.index_cursor.value()];
-      if (index_cursor.storage != WriteCursorStorageKind::kIndex ||
+      if (index_cursor.storage != WriteCursorStorageKind::Index ||
           entry.term_columns.size() != index_cursor.index_columns.size()) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cd_index));
       }
       for (const std::optional<std::uint32_t>& col : entry.term_columns) {
         if (col.has_value() &&
             (*col >= table_cursor.columns.size() ||
              (table_cursor.rowid_alias.has_value() && *col == *table_cursor.rowid_alias))) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                          ProgramError::kNoInstruction, cd_index));
         }
       }
@@ -846,7 +845,7 @@ ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input) {
   for (std::size_t index = 0; index < input.symbols.size(); ++index) {
     if (!IsValidText(input.symbols[index], false)) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidText, ProgramError::kNoInstruction, index));
+          ErrorAt(ProgramErrorCode::InvalidText, ProgramError::kNoInstruction, index));
     }
   }
   for (std::size_t index = 0; index < input.result_columns.size(); ++index) {
@@ -857,7 +856,7 @@ ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input) {
             .value_or(true);
     if (!IsValidText(column.name, true) || !declared_type_is_valid || !IsValid(column.affinity)) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidText, ProgramError::kNoInstruction, index));
+          ErrorAt(ProgramErrorCode::InvalidText, ProgramError::kNoInstruction, index));
     }
   }
   return {};

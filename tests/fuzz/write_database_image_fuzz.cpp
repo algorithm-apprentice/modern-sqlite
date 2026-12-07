@@ -23,7 +23,7 @@ void ExecuteBounded(WriteSession& session, std::string_view sql) {
   WriteStatement statement = std::move(*prepared->statement);
   for (std::size_t row = 0; row < kMaximumRows; ++row) {
     const Result<WriteStep> stepped = statement.Step();
-    if (!stepped.has_value() || *stepped == WriteStep::kDone) {
+    if (!stepped.has_value() || *stepped == WriteStep::Done) {
       break;
     }
   }

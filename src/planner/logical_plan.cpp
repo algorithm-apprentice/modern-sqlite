@@ -22,7 +22,7 @@ namespace {
 }
 
 [[nodiscard]] LogicalPlanError InvariantError(std::string_view detail) {
-  return PlanError(LogicalPlanErrorCode::kInternalInvariant, detail);
+  return PlanError(LogicalPlanErrorCode::InternalInvariant, detail);
 }
 
 [[nodiscard]] bool IsValidExpressionId(const BoundQueryView& bound_select,
@@ -45,13 +45,13 @@ namespace {
 
 [[nodiscard]] bool IsValidSource(const BoundTableSource& source) noexcept {
   switch (source.kind) {
-    case BoundSourceKind::kCatalogTable:
+    case BoundSourceKind::CatalogTable:
       return source.table.has_value() && !source.subquery.has_value();
-    case BoundSourceKind::kSchemaTable:
-    case BoundSourceKind::kRecursiveWorkingTable:
-    case BoundSourceKind::kVirtualTable:
+    case BoundSourceKind::SchemaTable:
+    case BoundSourceKind::RecursiveWorkingTable:
+    case BoundSourceKind::VirtualTable:
       return !source.table.has_value() && !source.subquery.has_value();
-    case BoundSourceKind::kSubquery:
+    case BoundSourceKind::Subquery:
       return !source.table.has_value() && source.subquery.has_value();
   }
   return false;
@@ -113,19 +113,19 @@ struct AdvancedOrderLayout {
 [[nodiscard]] bool RequiresFullRowsBeforeOrder(const BoundQueryView& bound_select) {
   for (const BoundQueryCore& core : bound_select.query_cores()) {
     if (const auto* select = std::get_if<BoundSelectCore>(&core);
-        select != nullptr && select->quantifier == SelectQuantifier::kDistinct) {
+        select != nullptr && select->quantifier == SelectQuantifier::Distinct) {
       return true;
     }
   }
   return std::ranges::any_of(bound_select.compound_operators(), [](CompoundOperator operation) {
-    return operation != CompoundOperator::kUnionAll;
+    return operation != CompoundOperator::UnionAll;
   });
 }
 
 [[nodiscard]] OrderEvaluationSchedule ExpectedOrderSchedule(const BoundQueryView& bound_select) {
   return bound_select.limit() != nullptr && !RequiresFullRowsBeforeOrder(bound_select)
-             ? OrderEvaluationSchedule::kKeysThenAdmissionThenPayload
-             : OrderEvaluationSchedule::kPayloadThenKeys;
+             ? OrderEvaluationSchedule::KeysThenAdmissionThenPayload
+             : OrderEvaluationSchedule::PayloadThenKeys;
 }
 
 [[nodiscard]] std::expected<OrderLayout, LogicalPlanError> BuildOrderLayout(
@@ -147,7 +147,7 @@ struct AdvancedOrderLayout {
   layout.output_fields = std::move(*fields);
 
   for (std::size_t result_index = 0; result_index < results.size(); ++result_index) {
-    if (layout.output_fields[result_index].kind == SortOutputFieldKind::kKey) {
+    if (layout.output_fields[result_index].kind == SortOutputFieldKind::Key) {
       continue;
     }
     layout.payload_expressions.push_back(results[result_index].expression);
@@ -174,12 +174,12 @@ struct AdvancedOrderLayout {
       complete_rows[core_index] = true;
     } else {
       complete_rows[core_index] =
-          std::get<BoundSelectCore>(cores[core_index]).quantifier == SelectQuantifier::kDistinct;
+          std::get<BoundSelectCore>(cores[core_index]).quantifier == SelectQuantifier::Distinct;
     }
   }
   for (std::size_t operation = 0; operation < bound_select.compound_operators().size();
        ++operation) {
-    if (bound_select.compound_operators()[operation] != CompoundOperator::kUnionAll) {
+    if (bound_select.compound_operators()[operation] != CompoundOperator::UnionAll) {
       std::fill_n(complete_rows.begin(), operation + 2U, true);
     }
   }
@@ -192,8 +192,8 @@ struct AdvancedOrderLayout {
     auto core_layout = planner_detail::BuildCoreOrderLayout(
         core_index, BoundCoreResultColumns(cores[core_index]), terms,
         bound_select.limit() != nullptr && !complete_rows[core_index]
-            ? OrderEvaluationSchedule::kKeysThenAdmissionThenPayload
-            : OrderEvaluationSchedule::kPayloadThenKeys,
+            ? OrderEvaluationSchedule::KeysThenAdmissionThenPayload
+            : OrderEvaluationSchedule::PayloadThenKeys,
         complete_rows[core_index]);
     if (!core_layout.has_value()) {
       return std::unexpected(std::move(core_layout.error()));
@@ -232,12 +232,12 @@ struct AdvancedOrderLayout {
     }
     const SortOutputField& field = order.output_fields[result_index];
     if (key_index.has_value()) {
-      if (field.kind != SortOutputFieldKind::kKey || field.field_index != *key_index) {
+      if (field.kind != SortOutputFieldKind::Key || field.field_index != *key_index) {
         return std::unexpected{InvariantError("logical order key output mapping is invalid")};
       }
       continue;
     }
-    if (field.kind != SortOutputFieldKind::kPayload || field.field_index != payload_index ||
+    if (field.kind != SortOutputFieldKind::Payload || field.field_index != payload_index ||
         payload_index >= order.payload_expressions.size() ||
         order.payload_expressions[payload_index] != results[result_index].expression ||
         !IsValidExpressionId(bound_select, order.payload_expressions[payload_index])) {
@@ -256,7 +256,7 @@ struct AdvancedOrderLayout {
     return true;
   }
   const auto* core = std::get_if<BoundSelectCore>(&bound_select.query_cores().front());
-  return core == nullptr || core->quantifier == SelectQuantifier::kDistinct ||
+  return core == nullptr || core->quantifier == SelectQuantifier::Distinct ||
          core->table_sources.size() > 1U;
 }
 
@@ -377,7 +377,7 @@ struct AdvancedOrderLayout {
     }
     input = LogicalNodeId{static_cast<std::uint32_t>(index++)};
 
-    if (select.quantifier == SelectQuantifier::kDistinct) {
+    if (select.quantifier == SelectQuantifier::Distinct) {
       if (index >= nodes.size()) {
         return std::unexpected{InvariantError("logical DISTINCT node is missing")};
       }
@@ -637,10 +637,10 @@ std::expected<LogicalCoreOrderLayout, LogicalPlanError> BuildCoreOrderLayout(
   LogicalCoreOrderLayout layout{
       .core_index = core_index, .output_fields = std::move(*fields), .schedule = schedule};
   const auto value_for_column = [&](std::size_t column) {
-    return complete_rows ? LogicalOrderValue{.kind = LogicalOrderValueKind::kInputField,
+    return complete_rows ? LogicalOrderValue{.kind = LogicalOrderValueKind::InputField,
                                              .expression = std::nullopt,
                                              .field_index = static_cast<std::uint32_t>(column)}
-                         : LogicalOrderValue{.kind = LogicalOrderValueKind::kExpression,
+                         : LogicalOrderValue{.kind = LogicalOrderValueKind::Expression,
                                              .expression = results[column].expression};
   };
   layout.key_values.reserve(terms.size());
@@ -655,12 +655,12 @@ std::expected<LogicalCoreOrderLayout, LogicalPlanError> BuildCoreOrderLayout(
         return std::unexpected(
             InvariantError("hidden ORDER BY expression escaped the first query core"));
       }
-      layout.key_values.push_back(LogicalOrderValue{.kind = LogicalOrderValueKind::kExpression,
+      layout.key_values.push_back(LogicalOrderValue{.kind = LogicalOrderValueKind::Expression,
                                                     .expression = term.expression});
     }
   }
   for (std::size_t column = 0; column < results.size(); ++column) {
-    if (layout.output_fields[column].kind != SortOutputFieldKind::kKey) {
+    if (layout.output_fields[column].kind != SortOutputFieldKind::Key) {
       layout.payload_values.push_back(value_for_column(column));
     }
   }
@@ -685,13 +685,13 @@ std::expected<std::vector<SortOutputField>, LogicalPlanError> BuildSortOutputFie
       return std::unexpected(InvariantError("ORDER BY term references an invalid result column"));
     }
     fields[column] = SortOutputField{
-        .kind = SortOutputFieldKind::kKey,
+        .kind = SortOutputFieldKind::Key,
         .field_index = static_cast<std::uint32_t>(term - ordered_prefix),
     };
   }
   std::uint32_t payload = 0;
   for (SortOutputField& field : fields) {
-    if (field.kind == SortOutputFieldKind::kPayload) {
+    if (field.kind == SortOutputFieldKind::Payload) {
       field.field_index = payload++;
     }
   }
@@ -705,7 +705,7 @@ class LogicalPlanBuilder final {
   [[nodiscard]] static BuildLogicalPlanResult Build(BoundSelect bound_select) {
     if (!bound_select.valid()) {
       return std::unexpected{
-          PlanError(LogicalPlanErrorCode::kInvalidInput, "bound select is invalid")};
+          PlanError(LogicalPlanErrorCode::InvalidInput, "bound select is invalid")};
     }
     auto impl = std::make_unique<LogicalPlan::Impl>(std::move(bound_select));
     const std::size_t count = impl->bound_select.query_count();
@@ -778,7 +778,7 @@ class LogicalPlanBuilder final {
         return std::unexpected{InvariantError("window query child references or shape is invalid")};
       }
       for (const BoundWindowInvocation& inv : window->invocations) {
-        if (inv.kind == BoundWindowFunctionKind::kAggregate &&
+        if (inv.kind == BoundWindowFunctionKind::Aggregate &&
             (!inv.aggregate_function.has_value() ||
              inv.aggregate_function->value() >= bound_select.aggregate_functions().size())) {
           return std::unexpected{InvariantError("window aggregate function ID is invalid")};
@@ -902,8 +902,8 @@ class LogicalPlanBuilder final {
                   .payload_expressions = std::move(layout->payload_expressions),
                   .output_fields = std::move(layout->output_fields),
                   .schedule = bound_select.limit() == nullptr
-                                  ? OrderEvaluationSchedule::kPayloadThenKeys
-                                  : OrderEvaluationSchedule::kKeysThenAdmissionThenPayload,
+                                  ? OrderEvaluationSchedule::PayloadThenKeys
+                                  : OrderEvaluationSchedule::KeysThenAdmissionThenPayload,
               },
       });
       input = LogicalNodeId{static_cast<std::uint32_t>(impl->nodes.size() - 1U)};
@@ -995,7 +995,7 @@ class LogicalPlanBuilder final {
                       .subquery = source.subquery,
                   },
           });
-          if (source.join == SourceJoinKind::kFirst) {
+          if (source.join == SourceJoinKind::First) {
             input = scan;
           } else {
             input = append(LogicalNode{
@@ -1058,7 +1058,7 @@ class LogicalPlanBuilder final {
               },
       });
 
-      if (select.quantifier == SelectQuantifier::kDistinct) {
+      if (select.quantifier == SelectQuantifier::Distinct) {
         std::expected<std::vector<BoundCollationId>, LogicalPlanError> collations =
             DistinctCollations(bound_select, select);
         if (!collations.has_value()) {
@@ -1140,7 +1140,7 @@ class LogicalStatementPlanBuilder final {
   [[nodiscard]] static BuildLogicalStatementPlanResult Build(BoundStatement bound_statement) {
     if (!BoundStatementIsValid(bound_statement)) {
       return std::unexpected{
-          PlanError(LogicalPlanErrorCode::kInvalidInput, "bound statement is invalid")};
+          PlanError(LogicalPlanErrorCode::InvalidInput, "bound statement is invalid")};
     }
     if (std::holds_alternative<BoundSelect>(bound_statement)) {
       BuildLogicalPlanResult select =
@@ -1354,19 +1354,19 @@ LogicalMutationKind LogicalMutationKindOf(const LogicalMutationPayload& payload)
 
 std::string_view LogicalMutationKindName(LogicalMutationKind kind) noexcept {
   switch (kind) {
-    case LogicalMutationKind::kInsert:
+    case LogicalMutationKind::Insert:
       return "insert";
-    case LogicalMutationKind::kUpdate:
+    case LogicalMutationKind::Update:
       return "update";
-    case LogicalMutationKind::kDelete:
+    case LogicalMutationKind::Delete:
       return "delete";
-    case LogicalMutationKind::kCreateTable:
+    case LogicalMutationKind::CreateTable:
       return "create_table";
-    case LogicalMutationKind::kCreateIndex:
+    case LogicalMutationKind::CreateIndex:
       return "create_index";
-    case LogicalMutationKind::kSchemaDdl:
+    case LogicalMutationKind::SchemaDdl:
       return "schema_ddl";
-    case LogicalMutationKind::kAnalyze:
+    case LogicalMutationKind::Analyze:
       return "analyze";
   }
   return "unknown";
@@ -1374,37 +1374,37 @@ std::string_view LogicalMutationKindName(LogicalMutationKind kind) noexcept {
 
 std::string_view LogicalNodeKindName(LogicalNodeKind kind) noexcept {
   switch (kind) {
-    case LogicalNodeKind::kSingleRow:
+    case LogicalNodeKind::SingleRow:
       return "single_row";
-    case LogicalNodeKind::kScan:
+    case LogicalNodeKind::Scan:
       return "scan";
-    case LogicalNodeKind::kFilter:
+    case LogicalNodeKind::Filter:
       return "filter";
-    case LogicalNodeKind::kLimit:
+    case LogicalNodeKind::Limit:
       return "limit";
-    case LogicalNodeKind::kProjection:
+    case LogicalNodeKind::Projection:
       return "projection";
-    case LogicalNodeKind::kOrder:
+    case LogicalNodeKind::Order:
       return "order";
-    case LogicalNodeKind::kOutput:
+    case LogicalNodeKind::Output:
       return "output";
-    case LogicalNodeKind::kValues:
+    case LogicalNodeKind::Values:
       return "values";
-    case LogicalNodeKind::kDistinct:
+    case LogicalNodeKind::Distinct:
       return "distinct";
-    case LogicalNodeKind::kCompound:
+    case LogicalNodeKind::Compound:
       return "compound";
-    case LogicalNodeKind::kAdvancedOrder:
+    case LogicalNodeKind::AdvancedOrder:
       return "advanced_order";
-    case LogicalNodeKind::kAggregate:
+    case LogicalNodeKind::Aggregate:
       return "aggregate";
-    case LogicalNodeKind::kHaving:
+    case LogicalNodeKind::Having:
       return "having";
-    case LogicalNodeKind::kJoin:
+    case LogicalNodeKind::Join:
       return "join";
-    case LogicalNodeKind::kRecursive:
+    case LogicalNodeKind::Recursive:
       return "recursive";
-    case LogicalNodeKind::kWindow:
+    case LogicalNodeKind::Window:
       return "window";
   }
   return "unknown";
@@ -1412,11 +1412,11 @@ std::string_view LogicalNodeKindName(LogicalNodeKind kind) noexcept {
 
 std::string_view LogicalPlanErrorCodeName(LogicalPlanErrorCode code) noexcept {
   switch (code) {
-    case LogicalPlanErrorCode::kInvalidInput:
+    case LogicalPlanErrorCode::InvalidInput:
       return "invalid_input";
-    case LogicalPlanErrorCode::kUnsupportedFeature:
+    case LogicalPlanErrorCode::UnsupportedFeature:
       return "unsupported_feature";
-    case LogicalPlanErrorCode::kInternalInvariant:
+    case LogicalPlanErrorCode::InternalInvariant:
       return "internal_invariant";
   }
   return "unknown";
@@ -1424,14 +1424,14 @@ std::string_view LogicalPlanErrorCodeName(LogicalPlanErrorCode code) noexcept {
 
 ErrorCode LogicalPlanError::base_error_code() const noexcept {
   switch (code) {
-    case LogicalPlanErrorCode::kInvalidInput:
-      return ErrorCode::kMisuse;
-    case LogicalPlanErrorCode::kUnsupportedFeature:
-      return ErrorCode::kGeneric;
-    case LogicalPlanErrorCode::kInternalInvariant:
-      return ErrorCode::kInternal;
+    case LogicalPlanErrorCode::InvalidInput:
+      return ErrorCode::Misuse;
+    case LogicalPlanErrorCode::UnsupportedFeature:
+      return ErrorCode::Generic;
+    case LogicalPlanErrorCode::InternalInvariant:
+      return ErrorCode::Internal;
   }
-  return ErrorCode::kInternal;
+  return ErrorCode::Internal;
 }
 
 LogicalPlan::LogicalPlan(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}

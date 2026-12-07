@@ -24,15 +24,15 @@
 namespace {
 
 enum class OutputMode : std::uint8_t {
-  kList,
-  kCsv,
-  kColumn,
-  kBox,
-  kJson,
+  List,
+  Csv,
+  Column,
+  Box,
+  Json,
 };
 
 struct ShellConfig {
-  OutputMode mode = OutputMode::kList;
+  OutputMode mode = OutputMode::List;
   std::string separator = "|";
   std::string null_value{};
   bool show_headers = false;
@@ -259,10 +259,10 @@ void RenderResult(const CapturedResult& result, const ShellConfig& config, std::
     return;
   }
   const bool print_headers = config.headers_explicit ? config.show_headers
-                                                     : (config.mode == OutputMode::kColumn ||
-                                                        config.mode == OutputMode::kBox);
+                                                     : (config.mode == OutputMode::Column ||
+                                                        config.mode == OutputMode::Box);
 
-  if (config.mode == OutputMode::kJson) {
+  if (config.mode == OutputMode::Json) {
     out << '[';
     for (std::size_t r = 0U; r < result.rows.size(); ++r) {
       if (r > 0U) {
@@ -293,7 +293,7 @@ void RenderResult(const CapturedResult& result, const ShellConfig& config, std::
     return;
   }
 
-  if (config.mode == OutputMode::kList) {
+  if (config.mode == OutputMode::List) {
     if (print_headers) {
       for (std::size_t c = 0U; c < result.headers.size(); ++c) {
         if (c > 0U) {
@@ -315,7 +315,7 @@ void RenderResult(const CapturedResult& result, const ShellConfig& config, std::
     return;
   }
 
-  if (config.mode == OutputMode::kCsv) {
+  if (config.mode == OutputMode::Csv) {
     if (print_headers) {
       for (std::size_t c = 0U; c < result.headers.size(); ++c) {
         if (c > 0U) {
@@ -351,7 +351,7 @@ void RenderResult(const CapturedResult& result, const ShellConfig& config, std::
     }
   }
 
-  if (config.mode == OutputMode::kColumn) {
+  if (config.mode == OutputMode::Column) {
     if (print_headers) {
       for (std::size_t c = 0U; c < result.headers.size(); ++c) {
         if (c > 0U) {
@@ -520,7 +520,7 @@ class CliShell final {
         if (config_.bail) {
           break;
         }
-      } else if (ncols > 0 && (!result.rows.empty() || config_.mode == OutputMode::kJson)) {
+      } else if (ncols > 0 && (!result.rows.empty() || config_.mode == OutputMode::Json)) {
         RenderResult(result, config_, out_);
       }
       if (tail == nullptr || tail <= cursor) {
@@ -625,15 +625,15 @@ class CliShell final {
       }
       const std::string m = ToLowerAscii(args[1]);
       if (m == "list") {
-        config_.mode = OutputMode::kList;
+        config_.mode = OutputMode::List;
       } else if (m == "csv") {
-        config_.mode = OutputMode::kCsv;
+        config_.mode = OutputMode::Csv;
       } else if (m == "column") {
-        config_.mode = OutputMode::kColumn;
+        config_.mode = OutputMode::Column;
       } else if (m == "box") {
-        config_.mode = OutputMode::kBox;
+        config_.mode = OutputMode::Box;
       } else if (m == "json") {
-        config_.mode = OutputMode::kJson;
+        config_.mode = OutputMode::Json;
       } else {
         err_ << "Error: unknown mode \"" << args[1] << "\"\n";
         had_error = true;
@@ -642,7 +642,7 @@ class CliShell final {
     }
     if (cmd == ".databases") {
       const ShellConfig saved = config_;
-      config_.mode = OutputMode::kList;
+      config_.mode = OutputMode::List;
       config_.separator = ": ";
       config_.headers_explicit = true;
       config_.show_headers = false;
@@ -671,7 +671,7 @@ class CliShell final {
       }
       sql.append(" ORDER BY name;");
       const ShellConfig saved = config_;
-      config_.mode = OutputMode::kList;
+      config_.mode = OutputMode::List;
       config_.headers_explicit = true;
       config_.show_headers = false;
       if (!ExecuteSql(sql)) {
@@ -694,7 +694,7 @@ class CliShell final {
       }
       sql.append(" ORDER BY name;");
       const ShellConfig saved = config_;
-      config_.mode = OutputMode::kList;
+      config_.mode = OutputMode::List;
       config_.headers_explicit = true;
       config_.show_headers = false;
       if (!ExecuteSql(sql)) {
@@ -717,7 +717,7 @@ class CliShell final {
       }
       sql.append(" ORDER BY rowid;");
       const ShellConfig saved = config_;
-      config_.mode = OutputMode::kList;
+      config_.mode = OutputMode::List;
       config_.headers_explicit = true;
       config_.show_headers = false;
       if (!ExecuteSql(sql)) {
@@ -956,15 +956,15 @@ int main(int argc, char** argv) {  // NOLINT(misc-const-correctness)
         config.show_headers = false;
         config.headers_explicit = true;
       } else if (arg == "-list") {
-        config.mode = OutputMode::kList;
+        config.mode = OutputMode::List;
       } else if (arg == "-csv") {
-        config.mode = OutputMode::kCsv;
+        config.mode = OutputMode::Csv;
       } else if (arg == "-column") {
-        config.mode = OutputMode::kColumn;
+        config.mode = OutputMode::Column;
       } else if (arg == "-box") {
-        config.mode = OutputMode::kBox;
+        config.mode = OutputMode::Box;
       } else if (arg == "-json") {
-        config.mode = OutputMode::kJson;
+        config.mode = OutputMode::Json;
       } else if (arg == "-bail") {
         config.bail = true;
       } else if (arg == "-separator" && i + 1 < argc) {

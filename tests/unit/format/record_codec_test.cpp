@@ -48,7 +48,7 @@ namespace {
 }
 
 [[nodiscard]] RecordCodecOptions LegacyOptions() noexcept {
-  return RecordCodecOptions{.schema_format = RecordSchemaFormat::kOne};
+  return RecordCodecOptions{.schema_format = RecordSchemaFormat::One};
 }
 
 void ExpectRecordError(const Result<RecordView>& result, ErrorCode code) {
@@ -57,7 +57,7 @@ void ExpectRecordError(const Result<RecordView>& result, ErrorCode code) {
 }
 
 void ExpectInteger(const RecordFieldView& field, std::int64_t expected) {
-  EXPECT_EQ(SqlValueType::kInteger, field.type());
+  EXPECT_EQ(SqlValueType::Integer, field.type());
   ASSERT_TRUE(field.integer_value().has_value());
   EXPECT_EQ(expected, field.integer_value().value_or(0));
 }
@@ -83,11 +83,10 @@ template <typename Enum>
 
 TEST(RecordColumnField, SharesConsumedSerialClassesWithoutChangingPayloadDecoding) {
   const std::array classes{
-      SqlValueType::kNull,    SqlValueType::kInteger, SqlValueType::kInteger,
-      SqlValueType::kInteger, SqlValueType::kInteger, SqlValueType::kInteger,
-      SqlValueType::kInteger, SqlValueType::kReal,    SqlValueType::kInteger,
-      SqlValueType::kInteger, SqlValueType::kNull,    SqlValueType::kNull,
-      SqlValueType::kBlob,    SqlValueType::kText,
+      SqlValueType::Null,    SqlValueType::Integer, SqlValueType::Integer, SqlValueType::Integer,
+      SqlValueType::Integer, SqlValueType::Integer, SqlValueType::Integer, SqlValueType::Real,
+      SqlValueType::Integer, SqlValueType::Integer, SqlValueType::Null,    SqlValueType::Null,
+      SqlValueType::Blob,    SqlValueType::Text,
   };
   for (std::size_t index = 0; index < classes.size(); ++index) {
     const RecordColumnField field{.serial_type = static_cast<std::uint32_t>(index),
@@ -97,10 +96,10 @@ TEST(RecordColumnField, SharesConsumedSerialClassesWithoutChangingPayloadDecodin
   }
   const auto nan = Bytes({0x7f, 0xf8, 0, 0, 0, 0, 0, 0});
   const RecordColumnField real{.serial_type = 7, .offset = ByteOffset{}, .size = ByteCount{8}};
-  EXPECT_EQ(SqlValueType::kReal, real.type());
+  EXPECT_EQ(SqlValueType::Real, real.type());
   const auto decoded = RecordFieldView::ParseColumn(real.serial_type, nan.view());
   ASSERT_TRUE(decoded.has_value());
-  EXPECT_EQ(SqlValueType::kNull, decoded->type());
+  EXPECT_EQ(SqlValueType::Null, decoded->type());
   EXPECT_FALSE(InterpretRecordSerialType(10).has_value());
   EXPECT_FALSE(InterpretRecordSerialType(11).has_value());
   EXPECT_FALSE(InterpretRecordSerialType(8, LegacyOptions()).has_value());
@@ -132,8 +131,8 @@ TEST(RecordColumnLayout, DefersUnrequestedHeaderAndTrailingPayloadErrors) {
     EXPECT_EQ((*first)->offset, (*cached)->offset);
     const auto requested = layout.field(1, record.view());
     ASSERT_FALSE(requested.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, requested.error().code());
-    ExpectRecordError(RecordView::Parse(record.view()), ErrorCode::kCorruption);
+    EXPECT_EQ(ErrorCode::Corruption, requested.error().code());
+    ExpectRecordError(RecordView::Parse(record.view()), ErrorCode::Corruption);
   }
 }
 
@@ -145,7 +144,7 @@ TEST(RecordColumnLayout, DistinguishesMissingFieldsFromNativeNullAndConstantCode
   const auto missing = layout.field(0, {});
   ASSERT_TRUE(missing.has_value());
   EXPECT_FALSE(missing->has_value());
-  ExpectRecordError(RecordView::Parse(zero_header.view()), ErrorCode::kCorruption);
+  ExpectRecordError(RecordView::Parse(zero_header.view()), ErrorCode::Corruption);
 
   constexpr std::array<std::uint8_t, 7> kCodes{0, 8, 9, 10, 11, 12, 13};
   for (const auto code : kCodes) {
@@ -160,16 +159,16 @@ TEST(RecordColumnLayout, DistinguishesMissingFieldsFromNativeNullAndConstantCode
     if (code == 8U || code == 9U) {
       ExpectInteger(*value, static_cast<std::int64_t>(code - 8U));
     } else if (code == 12U) {
-      ASSERT_EQ(SqlValueType::kBlob, value->type());
+      ASSERT_EQ(SqlValueType::Blob, value->type());
       EXPECT_TRUE(value->blob_value()->empty());
     } else if (code == 13U) {
-      ASSERT_EQ(SqlValueType::kText, value->type());
+      ASSERT_EQ(SqlValueType::Text, value->type());
       EXPECT_TRUE(value->text_value()->empty());
     } else {
-      EXPECT_EQ(SqlValueType::kNull, value->type());
+      EXPECT_EQ(SqlValueType::Null, value->type());
     }
     if (code >= 8U && code <= 11U) {
-      ExpectRecordError(RecordView::Parse(record.view(), LegacyOptions()), ErrorCode::kCorruption);
+      ExpectRecordError(RecordView::Parse(record.view(), LegacyOptions()), ErrorCode::Corruption);
     }
   }
 }
@@ -178,16 +177,16 @@ TEST(RecordColumnLayout, ChecksBoundsAndRetriesAfterIncompleteHeaderInput) {
   RecordColumnLayout layout;
   const auto unprepared = layout.field(0, {});
   ASSERT_FALSE(unprepared.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, unprepared.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, unprepared.error().code());
   const auto excessive = layout.Prepare(kMaximumRecordFieldCount + 1U);
   ASSERT_FALSE(excessive.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, excessive.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, excessive.error().code());
   ASSERT_TRUE(layout.Prepare(2).has_value());
   const ByteBuffer record = Bytes({3, 1, 1, 42, 43});
   ASSERT_TRUE(layout.Reset(record.view().first(1), record.size()).has_value());
   const auto truncated = layout.field(0, record.view().first(2));
   ASSERT_FALSE(truncated.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, truncated.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, truncated.error().code());
   const auto retried = layout.field(0, record.view().first(3));
   ASSERT_TRUE(retried.has_value());
   ASSERT_TRUE(retried->has_value());
@@ -197,14 +196,14 @@ TEST(RecordColumnLayout, ChecksBoundsAndRetriesAfterIncompleteHeaderInput) {
   EXPECT_EQ(ByteOffset{4}, (*next)->offset);
   const auto outside = layout.field(2, record.view());
   ASSERT_FALSE(outside.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, outside.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, outside.error().code());
   const ByteBuffer empty_header = Bytes({1});
   const auto invalid = layout.Reset(empty_header.view(), empty_header.size());
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, invalid.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, invalid.error().code());
   const auto wrong_payload = RecordFieldView::ParseColumn(7, record.view().first(1));
   ASSERT_FALSE(wrong_payload.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, wrong_payload.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, wrong_payload.error().code());
 }
 
 TEST(RecordFieldView, RetainsValuesInReusableCallerStorageWithoutChangingLogicalBytes) {
@@ -354,15 +353,15 @@ TEST(RecordSerialType, SelectsSmallestSQLiteIntegerWidth) {
     ASSERT_TRUE(serial_type.has_value()) << vector.value;
     EXPECT_EQ(vector.code, serial_type->code());
     EXPECT_EQ(vector.payload_size, serial_type->payload_size().value());
-    EXPECT_EQ(SqlValueType::kInteger, serial_type->value_type());
+    EXPECT_EQ(SqlValueType::Integer, serial_type->value_type());
   }
 }
 
 TEST(RecordSerialType, UsesOneByteIntegersBeforeSchemaFormatFour) {
   constexpr std::array<RecordSchemaFormat, 3> kLegacyFormats{
-      RecordSchemaFormat::kOne,
-      RecordSchemaFormat::kTwo,
-      RecordSchemaFormat::kThree,
+      RecordSchemaFormat::One,
+      RecordSchemaFormat::Two,
+      RecordSchemaFormat::Three,
   };
   for (const RecordSchemaFormat format : kLegacyFormats) {
     for (const std::int64_t value : {0, 1}) {
@@ -417,20 +416,20 @@ TEST(RecordSerialType, InterpretsEveryPersistentStorageClass) {
         : code(vector_code), type(vector_type), payload_size(vector_payload_size) {}
   };
   constexpr std::array<Vector, 14> kVectors{{
-      {0, SqlValueType::kNull, 0},
-      {1, SqlValueType::kInteger, 1},
-      {2, SqlValueType::kInteger, 2},
-      {3, SqlValueType::kInteger, 3},
-      {4, SqlValueType::kInteger, 4},
-      {5, SqlValueType::kInteger, 6},
-      {6, SqlValueType::kInteger, 8},
-      {7, SqlValueType::kReal, 8},
-      {8, SqlValueType::kInteger, 0},
-      {9, SqlValueType::kInteger, 0},
-      {12, SqlValueType::kBlob, 0},
-      {13, SqlValueType::kText, 0},
-      {128, SqlValueType::kBlob, 58},
-      {129, SqlValueType::kText, 58},
+      {0, SqlValueType::Null, 0},
+      {1, SqlValueType::Integer, 1},
+      {2, SqlValueType::Integer, 2},
+      {3, SqlValueType::Integer, 3},
+      {4, SqlValueType::Integer, 4},
+      {5, SqlValueType::Integer, 6},
+      {6, SqlValueType::Integer, 8},
+      {7, SqlValueType::Real, 8},
+      {8, SqlValueType::Integer, 0},
+      {9, SqlValueType::Integer, 0},
+      {12, SqlValueType::Blob, 0},
+      {13, SqlValueType::Text, 0},
+      {128, SqlValueType::Blob, 58},
+      {129, SqlValueType::Text, 58},
   }};
 
   for (const Vector& vector : kVectors) {
@@ -449,14 +448,14 @@ TEST(RecordSerialType, RejectsSchemaAndReservedCodes) {
     const auto result = InterpretRecordSerialType(code, LegacyOptions());
 
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, result.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, result.error().code());
   }
   constexpr std::array<std::uint64_t, 2> kReservedCodes{10, 11};
   for (const std::uint64_t code : kReservedCodes) {
     const auto result = InterpretRecordSerialType(code);
 
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, result.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, result.error().code());
   }
 }
 
@@ -496,8 +495,8 @@ TEST(RecordCodec, RejectsEmptyAndOversizedFieldSets) {
 
   ASSERT_FALSE(empty.has_value());
   ASSERT_FALSE(too_many.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, empty.error().code());
-  EXPECT_EQ(ErrorCode::kTooLarge, too_many.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, empty.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, too_many.error().code());
 }
 
 TEST(RecordCodec, AcceptsMaximumWithoutRowidIndexFieldCount) {
@@ -543,7 +542,7 @@ TEST(RecordPrefixViewTest, BorrowsOnlyAvailableInitialFieldsFromIndependentBytes
       switch (index) {
         case 0:
         case 4:
-          EXPECT_EQ(SqlValueType::kNull, field->type());
+          EXPECT_EQ(SqlValueType::Null, field->type());
           break;
         case 1:
           ExpectInteger(*field, 0);
@@ -587,13 +586,12 @@ TEST(RecordPrefixViewTest, PreservesComparisonSemanticsAndStoredWidthErrors) {
   ASSERT_TRUE(complete.has_value());
   ASSERT_TRUE(prefix.has_value());
   const std::array<IndexColumnOrder, 2> columns{
-      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
   };
   const std::array<SqlValue, 1> key{SqlValue::Text("aLPHa")};
   for (const EqualPrefixResult policy :
-       {EqualPrefixResult::kLess, EqualPrefixResult::kEquivalent, EqualPrefixResult::kGreater}) {
+       {EqualPrefixResult::Less, EqualPrefixResult::Equivalent, EqualPrefixResult::Greater}) {
     const auto expected = CompareIndexRecord(*complete, key, columns, policy);
     const auto actual = CompareIndexRecord(*prefix, key, columns, policy);
     ASSERT_TRUE(expected.has_value());
@@ -614,10 +612,10 @@ TEST(RecordPrefixViewTest, PreservesComparisonSemanticsAndStoredWidthErrors) {
   const std::array<SqlValue, 2> longer{SqlValue::Text("Alpha"), SqlValue::Integer(7)};
   const auto unavailable = CompareIndexRecord(*prefix, longer, columns);
   ASSERT_FALSE(unavailable.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, unavailable.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, unavailable.error().code());
   const auto unavailable_record = CompareRecordPrefixes(*prefix, *complete, columns);
   ASSERT_FALSE(unavailable_record.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, unavailable_record.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, unavailable_record.error().code());
   const ByteBuffer one_field = Bytes({0x02, 0x09});
   const auto shorter = RecordPrefixView::Parse(one_field.view(), one_field.size(), 2);
   ASSERT_TRUE(shorter.has_value());
@@ -625,7 +623,7 @@ TEST(RecordPrefixViewTest, PreservesComparisonSemanticsAndStoredWidthErrors) {
   EXPECT_EQ(1U, shorter->field_count());
   const auto malformed = CompareIndexRecord(*shorter, longer, columns);
   ASSERT_FALSE(malformed.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, malformed.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, malformed.error().code());
 }
 
 TEST(RecordPrefixViewTest, RejectsMalformedUnrequestedMetadataAndMissingPrefixBytes) {
@@ -644,26 +642,26 @@ TEST(RecordPrefixViewTest, RejectsMalformedUnrequestedMetadataAndMissingPrefixBy
     const auto required = RecordPrefixView::RequiredPrefixSize(encoded.view(), encoded.size(), 1);
     ASSERT_FALSE(prefix.has_value());
     ASSERT_FALSE(required.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, prefix.error().code());
-    EXPECT_EQ(ErrorCode::kCorruption, required.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, prefix.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, required.error().code());
   }
 
   const ByteBuffer integer = Bytes({0x02, 0x01, 0x07});
   const auto truncated = RecordPrefixView::Parse(integer.view().first(2), integer.size(), 1);
   ASSERT_FALSE(truncated.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, truncated.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, truncated.error().code());
   const auto oversized_input = RecordPrefixView::Parse(integer.view(), ByteCount{2}, 1);
   ASSERT_FALSE(oversized_input.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, oversized_input.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, oversized_input.error().code());
   const auto invalid_width = RecordPrefixView::Parse(integer.view(), integer.size(), 0);
   ASSERT_FALSE(invalid_width.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_width.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_width.error().code());
 
   const ByteBuffer legacy_suffix = Bytes({0x03, 0x01, 0x08, 0x07});
   const auto legacy =
       RecordPrefixView::Parse(legacy_suffix.view(), legacy_suffix.size(), 1, LegacyOptions());
   ASSERT_FALSE(legacy.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, legacy.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, legacy.error().code());
 }
 
 TEST(RecordPrefixViewTest, SharesComparisonForAllStorageClassesAndOrderingPolicies) {
@@ -682,11 +680,9 @@ TEST(RecordPrefixViewTest, SharesComparisonForAllStorageClassesAndOrderingPolici
   ASSERT_TRUE(source.has_value());
   const std::array<IndexColumnOrder, 4> policies{
       IndexColumnOrder{BinaryCollation()},
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
-      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kLast},
-      IndexColumnOrder{RTrimCollation(), IndexSortDirection::kDescending},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
+      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
+      IndexColumnOrder{RTrimCollation(), IndexSortDirection::Descending},
   };
   for (std::size_t stored = 0; stored < values.size(); ++stored) {
     SCOPED_TRACE(stored);
@@ -743,11 +739,11 @@ TEST(RecordPrefixViewTest, ValidatesCompleteLargeHeadersAndStructuralLimits) {
   too_many.mutable_view()[2] = Byte(0x02);
   const auto excessive = RecordPrefixView::Parse(too_many.view(), too_many.size(), 1);
   ASSERT_FALSE(excessive.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, excessive.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, excessive.error().code());
   const auto too_large = RecordPrefixView::RequiredHeaderSize(
       encoded->view().first(3), ByteCount{std::numeric_limits<std::size_t>::max()});
   ASSERT_FALSE(too_large.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, too_large.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, too_large.error().code());
 }
 
 TEST(RecordCodec, ReportsTheExactEncodedSize) {
@@ -788,7 +784,7 @@ TEST(RecordCodec, EncodesIntoCallerOwnedStorage) {
   const auto too_small =
       EncodeRecordInto(values, MutableByteView{storage}.first(storage.size() - 1U));
   ASSERT_FALSE(too_small.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, too_small.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, too_small.error().code());
 }
 
 TEST(RecordCodec, AcceptsSQLiteCompatibleOverlongVarints) {
@@ -803,8 +799,8 @@ TEST(RecordCodec, AcceptsSQLiteCompatibleOverlongVarints) {
   EXPECT_EQ(1U, header_view->field_count());
   EXPECT_EQ(1U, serial_view->field_count());
   ASSERT_TRUE(header_view->field(0).has_value());
-  EXPECT_EQ(SqlValueType::kNull, header_view->field(0)->type());
-  EXPECT_EQ(SqlValueType::kNull, serial_view->field(0)->type());
+  EXPECT_EQ(SqlValueType::Null, header_view->field(0)->type());
+  EXPECT_EQ(SqlValueType::Null, serial_view->field(0)->type());
 }
 
 TEST(RecordCodec, RejectsMalformedRecordBoundaries) {
@@ -816,7 +812,7 @@ TEST(RecordCodec, RejectsMalformedRecordBoundaries) {
   };
 
   for (const ByteBuffer& record : malformed) {
-    ExpectRecordError(RecordView::Parse(record.view()), ErrorCode::kCorruption);
+    ExpectRecordError(RecordView::Parse(record.view()), ErrorCode::Corruption);
   }
 }
 
@@ -825,14 +821,14 @@ TEST(RecordCodec, RejectsLegacyConstantAndReservedSerialTypes) {
   const ByteBuffer reserved_eleven = Bytes({0x02, 0x0b});
 
   ExpectRecordError(RecordView::Parse(constant_zero.view(), LegacyOptions()),
-                    ErrorCode::kCorruption);
-  ExpectRecordError(RecordView::Parse(reserved_eleven.view()), ErrorCode::kCorruption);
+                    ErrorCode::Corruption);
+  ExpectRecordError(RecordView::Parse(reserved_eleven.view()), ErrorCode::Corruption);
 }
 
 TEST(RecordCodec, RejectsOversizedHeadersBeforeReadingTheirContents) {
   const ByteBuffer record = Bytes({0x86, 0x80, 0x04});
 
-  ExpectRecordError(RecordView::Parse(record.view()), ErrorCode::kCorruption);
+  ExpectRecordError(RecordView::Parse(record.view()), ErrorCode::Corruption);
 }
 
 TEST(RecordCodec, DecodesSignedIntegersAndRealBitPatterns) {
@@ -876,7 +872,7 @@ TEST(RecordCodec, ConvertsStoredNaNToNull) {
   ASSERT_TRUE(view.has_value());
   const auto field = view->field(0);
   ASSERT_TRUE(field.has_value());
-  EXPECT_EQ(SqlValueType::kNull, field->type());
+  EXPECT_EQ(SqlValueType::Null, field->type());
 }
 
 TEST(RecordCodec, CursorWalksBorrowedFieldsAndOwnedDecodeClonesBytes) {
@@ -927,7 +923,7 @@ TEST(RecordCodec, ReportsOutOfRangeFieldAccess) {
   const auto field = view->field(1);
 
   ASSERT_FALSE(field.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, field.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, field.error().code());
 }
 
 TEST(RecordCodec, RejectsInvalidSchemaFormatConfiguration) {
@@ -944,9 +940,9 @@ TEST(RecordCodec, RejectsInvalidSchemaFormatConfiguration) {
   ASSERT_FALSE(selected.has_value());
   ASSERT_FALSE(interpreted.has_value());
   ASSERT_FALSE(parsed.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, selected.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, interpreted.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, parsed.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, selected.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, interpreted.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, parsed.error().code());
 }
 
 [[nodiscard]] Result<RecordView> EncodeAndParse(std::span<const SqlValue> values,
@@ -965,8 +961,8 @@ TEST(IndexComparisonInfo, SharesImmutableOrdersAfterTheInputOwnerExpires) {
   {
     const std::array orders{
         IndexColumnOrder{},
-        IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                         IndexNullPlacement::kLast},
+        IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending,
+                         IndexNullPlacement::Last},
     };
     const auto created = IndexComparisonInfo::CopyOf(orders);
     ASSERT_TRUE(created.has_value());
@@ -974,8 +970,8 @@ TEST(IndexComparisonInfo, SharesImmutableOrdersAfterTheInputOwnerExpires) {
     ASSERT_EQ(2U, created_columns.size());
     ASSERT_NE(nullptr, created_columns.data());
     EXPECT_EQ(&BinaryCollation(), &created_columns[0].collation());
-    EXPECT_EQ(IndexSortDirection::kAscending, created_columns[0].direction());
-    EXPECT_EQ(IndexNullPlacement::kFirst, created_columns[0].null_placement());
+    EXPECT_EQ(IndexSortDirection::Ascending, created_columns[0].direction());
+    EXPECT_EQ(IndexNullPlacement::First, created_columns[0].null_placement());
     shared_address = created_columns.data();
     EXPECT_NE(orders.data(), shared_address);
     auto shared = *created;
@@ -989,8 +985,8 @@ TEST(IndexComparisonInfo, SharesImmutableOrdersAfterTheInputOwnerExpires) {
   ASSERT_NE(nullptr, retained_columns.data());
   EXPECT_EQ(shared_address, retained_columns.data());
   EXPECT_EQ(&NoCaseCollation(), &retained_columns[1].collation());
-  EXPECT_EQ(IndexSortDirection::kDescending, retained_columns[1].direction());
-  EXPECT_EQ(IndexNullPlacement::kLast, retained_columns[1].null_placement());
+  EXPECT_EQ(IndexSortDirection::Descending, retained_columns[1].direction());
+  EXPECT_EQ(IndexNullPlacement::Last, retained_columns[1].null_placement());
 }
 
 TEST(UnpackedIndexRecord, BorrowsOnlyTheNativeKeyPlusOneFields) {
@@ -1028,8 +1024,8 @@ TEST(UnpackedIndexRecord, BorrowsOnlyTheNativeKeyPlusOneFields) {
 }
 
 TEST(IndexComparisonInfo, KeepsNativeShapeIndependentOfTheSuppliedOrderPrefix) {
-  const std::array columns{IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                                            IndexNullPlacement::kLast}};
+  const std::array columns{IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending,
+                                            IndexNullPlacement::Last}};
   auto info = IndexComparisonInfo::CopyOf(
       columns, IndexKeyShape{.key_field_count = 2U, .all_field_count = 4U});
   ASSERT_TRUE(info.has_value());
@@ -1038,8 +1034,8 @@ TEST(IndexComparisonInfo, KeepsNativeShapeIndependentOfTheSuppliedOrderPrefix) {
   ASSERT_EQ(4U, info->all_columns().size());
   for (const auto& column : info->all_columns().subspan(1U)) {
     EXPECT_EQ(&BinaryCollation(), &column.collation());
-    EXPECT_EQ(IndexSortDirection::kAscending, column.direction());
-    EXPECT_EQ(IndexNullPlacement::kFirst, column.null_placement());
+    EXPECT_EQ(IndexSortDirection::Ascending, column.direction());
+    EXPECT_EQ(IndexNullPlacement::First, column.null_placement());
   }
   auto moved = std::move(*info);
   EXPECT_TRUE(info->columns().empty());
@@ -1050,7 +1046,7 @@ TEST(IndexComparisonInfo, KeepsNativeShapeIndependentOfTheSuppliedOrderPrefix) {
   EXPECT_EQ(4U, moved.all_field_count());
   const auto missing = UnpackedIndexRecord::Decode({}, *info);
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing.error().code());
 }
 
 TEST(IndexComparisonInfo, RejectsInvalidNativeFieldCounts) {
@@ -1066,13 +1062,13 @@ TEST(IndexComparisonInfo, RejectsInvalidNativeFieldCounts) {
   for (const auto shape : shapes) {
     const auto result = IndexComparisonInfo::CopyOf(columns, shape);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, result.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, result.error().code());
   }
   const auto short_all =
       IndexComparisonInfo::CopyOf(std::array{IndexColumnOrder{}, IndexColumnOrder{}},
                                   IndexKeyShape{.key_field_count = 1U, .all_field_count = 1U});
   ASSERT_FALSE(short_all.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, short_all.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, short_all.error().code());
 }
 
 TEST(UnpackedIndexRecord, RejectsMalformedAndOverwideSavedKeys) {
@@ -1085,16 +1081,16 @@ TEST(UnpackedIndexRecord, RejectsMalformedAndOverwideSavedKeys) {
   for (const auto& bytes : malformed) {
     const auto result = UnpackedIndexRecord::Decode(bytes.view(), *info);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, result.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, result.error().code());
   }
   const auto overwide = EncodeRecord(std::array{SqlValue::Integer(1), SqlValue::Integer(2)});
   ASSERT_TRUE(overwide.has_value());
   const auto rejected = UnpackedIndexRecord::Decode(overwide->view(), *info);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, rejected.error().code());
   const auto legacy = UnpackedIndexRecord::Decode(Bytes({2, 8}).view(), *info, LegacyOptions());
   ASSERT_FALSE(legacy.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, legacy.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, legacy.error().code());
 }
 
 TEST(UnpackedIndexRecord, BorrowsBlobIdentityButIgnoresFieldsBeyondTheNativeUnpackLimit) {
@@ -1211,12 +1207,11 @@ TEST(IndexRecordComparison, AppliesDirectionAndNullPlacementIndependently) {
   integer_key.push_back(SqlValue::Integer(1));
 
   const std::array<IndexColumnOrder, 1> nulls_first{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                       IndexNullPlacement::First},
   };
   const std::array<IndexColumnOrder, 1> nulls_last{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
   };
 
   const auto first = CompareIndexRecord(*null_record, integer_key, nulls_first);
@@ -1233,8 +1228,7 @@ TEST(IndexRecordComparison, AppliesDirectionAndNullPlacementIndependently) {
   const auto two_record = EncodeAndParse(two_field, two_storage);
   ASSERT_TRUE(two_record.has_value());
   const std::array<IndexColumnOrder, 1> descending{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
   };
   const auto reversed = CompareIndexRecord(*two_record, integer_key, descending);
   ASSERT_TRUE(reversed.has_value());
@@ -1274,9 +1268,9 @@ TEST(IndexRecordComparison, PreservesEquivalentPrefixPolicyAndRowidTail) {
   };
 
   const auto equivalent =
-      CompareIndexRecord(*record, prefix, columns, EqualPrefixResult::kEquivalent);
-  const auto before = CompareIndexRecord(*record, prefix, columns, EqualPrefixResult::kLess);
-  const auto after = CompareIndexRecord(*record, prefix, columns, EqualPrefixResult::kGreater);
+      CompareIndexRecord(*record, prefix, columns, EqualPrefixResult::Equivalent);
+  const auto before = CompareIndexRecord(*record, prefix, columns, EqualPrefixResult::Less);
+  const auto after = CompareIndexRecord(*record, prefix, columns, EqualPrefixResult::Greater);
 
   ASSERT_TRUE(equivalent.has_value());
   ASSERT_TRUE(before.has_value());
@@ -1319,8 +1313,8 @@ TEST(IndexRecordComparison, RejectsMissingMetadataAndShortRecords) {
 
   ASSERT_FALSE(missing_metadata.has_value());
   ASSERT_FALSE(short_record.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_metadata.error().code());
-  EXPECT_EQ(ErrorCode::kCorruption, short_record.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_metadata.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, short_record.error().code());
 }
 
 TEST(IndexRecordComparison, RejectsInvalidOrderingConfiguration) {
@@ -1333,10 +1327,10 @@ TEST(IndexRecordComparison, RejectsInvalidOrderingConfiguration) {
   key.push_back(SqlValue::Integer(1));
   const std::array<IndexColumnOrder, 1> invalid_direction{
       IndexColumnOrder{BinaryCollation(), InvalidEnumValue<IndexSortDirection>(2),
-                       IndexNullPlacement::kFirst},
+                       IndexNullPlacement::First},
   };
   const std::array<IndexColumnOrder, 1> invalid_null_placement{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
                        InvalidEnumValue<IndexNullPlacement>(2)},
   };
 
@@ -1348,9 +1342,9 @@ TEST(IndexRecordComparison, RejectsInvalidOrderingConfiguration) {
   ASSERT_FALSE(direction.has_value());
   ASSERT_FALSE(null_placement.has_value());
   ASSERT_FALSE(prefix.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, direction.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, null_placement.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, prefix.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, direction.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, null_placement.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, prefix.error().code());
 }
 
 TEST(RecordValueComparison, UsesRepeatedAndPermutedFieldsWithoutReorderingKeyMetadata) {
@@ -1358,8 +1352,8 @@ TEST(RecordValueComparison, UsesRepeatedAndPermutedFieldsWithoutReorderingKeyMet
   const std::array right{SqlValue::Integer(0), SqlValue::Integer(2)};
   const std::array<RecordValueComparisonKey, 3> keys{
       RecordValueComparisonKey{1, IndexColumnOrder{BinaryCollation()}},
-      RecordValueComparisonKey{
-          0, IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending}},
+      RecordValueComparisonKey{0,
+                               IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending}},
       RecordValueComparisonKey{1, IndexColumnOrder{BinaryCollation()}},
   };
   const auto comparison = CompareRecordValues(left, right, keys);
@@ -1386,7 +1380,7 @@ TEST(RecordValueComparison, RejectsInvalidFieldMapsBeforeComparingAnyKey) {
         RecordValueComparisonKey{field, IndexColumnOrder{BinaryCollation()}}};
     const auto rejected = CompareRecordValues(left, right, keys);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   }
   const std::array<RecordValueComparisonKey, 2> keys{
       RecordValueComparisonKey{0, IndexColumnOrder{BinaryCollation()}},
@@ -1394,7 +1388,7 @@ TEST(RecordValueComparison, RejectsInvalidFieldMapsBeforeComparingAnyKey) {
   const auto short_right =
       CompareRecordValues(left, std::span<const SqlValue>{right}.first(1), keys);
   ASSERT_FALSE(short_right.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, short_right.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, short_right.error().code());
   const auto empty = CompareRecordValues({}, {}, {});
   ASSERT_TRUE(empty.has_value());
   EXPECT_EQ(std::weak_ordering::equivalent, *empty);
@@ -1418,8 +1412,8 @@ TEST(RecordPrefixComparison, ComparesBorrowedFieldsWithCollationDirectionAndNull
 
   const std::array<IndexColumnOrder, 2> descending_second{
       IndexColumnOrder{NoCaseCollation()},
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                       IndexNullPlacement::First},
   };
   const auto descending = CompareRecordPrefixes(*left, *right, descending_second);
   ASSERT_TRUE(descending.has_value());
@@ -1444,14 +1438,13 @@ TEST(RecordPrefixComparison, ComparesBorrowedFieldsWithCollationDirectionAndNull
   const std::array<IndexColumnOrder, 3> nulls_first{
       IndexColumnOrder{NoCaseCollation()},
       IndexColumnOrder{BinaryCollation()},
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                       IndexNullPlacement::First},
   };
   const std::array<IndexColumnOrder, 3> nulls_last{
       IndexColumnOrder{NoCaseCollation()},
       IndexColumnOrder{BinaryCollation()},
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
   };
   const auto first = CompareRecordPrefixes(*null_left, *null_right, nulls_first);
   const auto last = CompareRecordPrefixes(*null_left, *null_right, nulls_last);
@@ -1573,31 +1566,31 @@ TEST(RecordPrefixComparison, RejectsShortRecordsAndInvalidOrderingMetadata) {
   const auto short_right = CompareRecordPrefixes(*two, *one, two_columns);
   ASSERT_FALSE(short_left.has_value());
   ASSERT_FALSE(short_right.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, short_left.error().code());
-  EXPECT_EQ(ErrorCode::kCorruption, short_right.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, short_left.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, short_right.error().code());
   const std::array<RecordValueComparisonKey, 2> two_keys{
       RecordValueComparisonKey{0, two_columns[0]}, RecordValueComparisonKey{1, two_columns[1]}};
   const auto short_left_values = CompareRecordValues(one_field, two_fields, two_keys);
   const auto short_right_values = CompareRecordValues(two_fields, one_field, two_keys);
   ASSERT_FALSE(short_left_values.has_value());
   ASSERT_FALSE(short_right_values.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, short_left_values.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, short_right_values.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, short_left_values.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, short_right_values.error().code());
 
   const std::array<IndexColumnOrder, 1> invalid_direction{
       IndexColumnOrder{BinaryCollation(), InvalidEnumValue<IndexSortDirection>(2),
-                       IndexNullPlacement::kFirst},
+                       IndexNullPlacement::First},
   };
   const std::array<IndexColumnOrder, 1> invalid_null_placement{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
                        InvalidEnumValue<IndexNullPlacement>(2)},
   };
   const auto direction = CompareRecordPrefixes(*one, *two, invalid_direction);
   const auto null_placement = CompareRecordPrefixes(*one, *two, invalid_null_placement);
   ASSERT_FALSE(direction.has_value());
   ASSERT_FALSE(null_placement.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, direction.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, null_placement.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, direction.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, null_placement.error().code());
   const std::array<RecordValueComparisonKey, 1> invalid_direction_key{
       RecordValueComparisonKey{0, invalid_direction[0]}};
   const std::array<RecordValueComparisonKey, 1> invalid_null_key{
@@ -1606,8 +1599,8 @@ TEST(RecordPrefixComparison, RejectsShortRecordsAndInvalidOrderingMetadata) {
   const auto value_nulls = CompareRecordValues(one_field, two_fields, invalid_null_key);
   ASSERT_FALSE(value_direction.has_value());
   ASSERT_FALSE(value_nulls.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, value_direction.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, value_nulls.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, value_direction.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, value_nulls.error().code());
 
   const auto empty = CompareRecordPrefixes(*one, *two, std::span<const IndexColumnOrder>{});
   ASSERT_TRUE(empty.has_value());

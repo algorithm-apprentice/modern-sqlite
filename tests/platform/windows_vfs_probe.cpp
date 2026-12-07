@@ -16,7 +16,7 @@ namespace {
 
 [[nodiscard]] int Report(const modern_sqlite::Error& error) {
   std::fprintf(stderr, "Windows VFS probe: %s\n", error.ToString().c_str());
-  return error.code() == modern_sqlite::ErrorCode::kBusy ? 10 : 1;
+  return error.code() == modern_sqlite::ErrorCode::Busy ? 10 : 1;
 }
 
 [[nodiscard]] int RawLock(int argc, wchar_t* argv[]) {
@@ -74,30 +74,30 @@ namespace {
   const std::string path{reinterpret_cast<const char*>(utf8.data()), utf8.size()};
   modern_sqlite::WindowsVfs vfs;
   auto opened = vfs.Open(
-      path, modern_sqlite::FileOpenOptions{.access = modern_sqlite::FileAccessMode::kReadWrite});
+      path, modern_sqlite::FileOpenOptions{.access = modern_sqlite::FileAccessMode::ReadWrite});
   if (!opened.has_value()) {
     return Report(opened.error());
   }
   auto& file = *opened->file;
   if (mode == L"reader" || mode == L"writer") {
-    auto locked = file.Lock(modern_sqlite::DatabaseLock::kShared);
+    auto locked = file.Lock(modern_sqlite::DatabaseLock::Shared);
     if (!locked.has_value()) {
       return Report(locked.error());
     }
     if (mode == L"writer") {
-      locked = file.Lock(modern_sqlite::DatabaseLock::kReserved);
+      locked = file.Lock(modern_sqlite::DatabaseLock::Reserved);
       if (!locked.has_value()) {
         return Report(locked.error());
       }
-      locked = file.Lock(modern_sqlite::DatabaseLock::kExclusive);
+      locked = file.Lock(modern_sqlite::DatabaseLock::Exclusive);
     }
     return locked.has_value() ? 0 : Report(locked.error());
   }
   const bool crash = mode == L"shm-crash";
   auto mapping = file.MapSharedMemory(modern_sqlite::SharedMemoryRegionIndex{0},
                                       modern_sqlite::ByteCount{4096},
-                                      crash ? modern_sqlite::SharedMemoryMapMode::kExtend
-                                            : modern_sqlite::SharedMemoryMapMode::kExistingOnly);
+                                      crash ? modern_sqlite::SharedMemoryMapMode::Extend
+                                            : modern_sqlite::SharedMemoryMapMode::ExistingOnly);
   if (!mapping.has_value()) {
     return Report(mapping.error());
   }
@@ -125,8 +125,8 @@ namespace {
   }
   if (mode == L"shm-exclusive") {
     const auto locked = file.LockSharedMemory({.offset = 1, .count = 1},
-                                              modern_sqlite::SharedMemoryLockOperation::kLock,
-                                              modern_sqlite::SharedMemoryLockMode::kExclusive);
+                                              modern_sqlite::SharedMemoryLockOperation::Lock,
+                                              modern_sqlite::SharedMemoryLockMode::Exclusive);
     return locked.has_value() ? 0 : Report(locked.error());
   }
   std::fputs("Windows VFS probe received an unknown mode\n", stderr);

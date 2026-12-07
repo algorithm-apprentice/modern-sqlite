@@ -19,11 +19,11 @@ namespace modern_sqlite {
 namespace {
 
 [[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::kMisuse, std::move(message));
+  return Error::Create(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] Error Busy(std::string message) {
-  return Error::Create(ErrorCode::kBusy, std::move(message));
+  return Error::Create(ErrorCode::Busy, std::move(message));
 }
 
 }  // namespace
@@ -237,13 +237,13 @@ Result<std::optional<PageCache::Pin>> PageCache::Lookup(PageNumber page_number) 
 
   Entry* const entry = Find(page_number);
   if (entry == nullptr) {
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheMisses, 1U);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheMisses, 1U);
     return std::optional<Pin>{};
   }
   if (entry->exclusively_pinned) {
     return std::unexpected(Busy("cannot read a page while it has an exclusive pin"));
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheHits, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheHits, 1U);
   return std::optional<Pin>{Acquire(*entry, false)};
 }
 
@@ -254,13 +254,13 @@ Result<std::optional<PageCache::Pin>> PageCache::LookupExclusive(PageNumber page
 
   Entry* const entry = Find(page_number);
   if (entry == nullptr) {
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheMisses, 1U);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheMisses, 1U);
     return std::optional<Pin>{};
   }
   if (entry->pin_count != 0) {
     return std::unexpected(Busy("cannot exclusively pin an already pinned page"));
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheHits, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheHits, 1U);
   return std::optional<Pin>{Acquire(*entry, true)};
 }
 
@@ -334,7 +334,7 @@ std::optional<PageCache::Pin> PageCache::TryLookupFast(PageNumber page_number) n
   if (entry == nullptr || entry->exclusively_pinned) {
     return std::nullopt;
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheHits, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheHits, 1U);
   if (entry->in_clean_list) {
     RemoveClean(*entry);
   }
@@ -348,7 +348,7 @@ std::optional<PageCache::Pin> PageCache::TryLookupExclusiveFast(PageNumber page_
   if (entry == nullptr || entry->pin_count != 0U) {
     return std::nullopt;
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheHits, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheHits, 1U);
   return Acquire(*entry, true);
 }
 

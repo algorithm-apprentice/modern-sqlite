@@ -148,7 +148,7 @@ class JsonParser final {
         const bool is_object = (c == '{');
         ++pos_;
         const std::uint32_t container_id = doc_.AddNode(JsonNode{
-            .kind = is_object ? JsonNodeKind::kObject : JsonNodeKind::kArray,
+            .kind = is_object ? JsonNodeKind::Object : JsonNodeKind::Array,
         });
         attach_child(container_id);
         SkipWhitespace();
@@ -563,7 +563,7 @@ class JsonParser final {
     if (allow_json5_) {
       if (MatchKeywordNoCase("Infinity")) {
         JsonNode node;
-        node.kind = JsonNodeKind::kReal;
+        node.kind = JsonNodeKind::Real;
         node.real_value = negative ? -std::numeric_limits<double>::infinity()
                                    : std::numeric_limits<double>::infinity();
         node.text_value = negative ? "-9e999" : "9e999";
@@ -596,11 +596,11 @@ class JsonParser final {
             negative ? (std::uint64_t{1} << 63U)
                      : static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         if (!overflow && mag == 0U) {
-          node.kind = JsonNodeKind::kInteger;
+          node.kind = JsonNodeKind::Integer;
           node.integer_value = 0;
           node.text_value = negative ? "-0" : "0";
         } else if (!overflow && mag <= limit) {
-          node.kind = JsonNodeKind::kInteger;
+          node.kind = JsonNodeKind::Integer;
           if (negative && mag == (std::uint64_t{1} << 63U)) {
             node.integer_value = std::numeric_limits<std::int64_t>::min();
           } else {
@@ -609,12 +609,12 @@ class JsonParser final {
           }
           node.text_value = std::to_string(node.integer_value);
         } else if (!overflow) {
-          node.kind = JsonNodeKind::kInteger;
+          node.kind = JsonNodeKind::Integer;
           node.integer_overflow = true;
           node.real_value = negative ? -approx : approx;
           node.text_value = (negative ? "-" : "") + std::to_string(mag);
         } else {
-          node.kind = JsonNodeKind::kReal;
+          node.kind = JsonNodeKind::Real;
           node.real_value = negative ? -approx : approx;
           node.text_value = std::isinf(node.real_value)
                                 ? (negative ? "-9e999" : "9e999")
@@ -709,7 +709,7 @@ class JsonParser final {
 
     JsonNode node;
     if (!is_real) {
-      node.kind = JsonNodeKind::kInteger;
+      node.kind = JsonNodeKind::Integer;
       node.text_value = canonical;
       std::int64_t val = 0;
       const auto res = std::from_chars(canonical.data(), canonical.data() + canonical.size(), val);
@@ -721,7 +721,7 @@ class JsonParser final {
         node.real_value = internal::ParseSqliteReal(canonical);
       }
     } else {
-      node.kind = JsonNodeKind::kReal;
+      node.kind = JsonNodeKind::Real;
       node.text_value = canonical;
       node.real_value = internal::ParseSqliteReal(canonical);
     }
@@ -739,7 +739,7 @@ class JsonParser final {
         if (!str.has_value()) {
           return std::unexpected(std::move(str.error()));
         }
-        return doc_.AddNode(JsonNode{.kind = JsonNodeKind::kString, .text_value = std::move(*str)});
+        return doc_.AddNode(JsonNode{.kind = JsonNodeKind::String, .text_value = std::move(*str)});
       }
       case '\'': {
         if (!allow_json5_) {
@@ -749,23 +749,23 @@ class JsonParser final {
         if (!str.has_value()) {
           return std::unexpected(std::move(str.error()));
         }
-        return doc_.AddNode(JsonNode{.kind = JsonNodeKind::kString, .text_value = std::move(*str)});
+        return doc_.AddNode(JsonNode{.kind = JsonNodeKind::String, .text_value = std::move(*str)});
       }
       case 't':
         if (MatchKeyword("true")) {
-          return doc_.AddNode(JsonNode{.kind = JsonNodeKind::kTrue});
+          return doc_.AddNode(JsonNode{.kind = JsonNodeKind::True});
         }
         return FailAt(pos_, "malformed JSON");
       case 'f':
         if (MatchKeyword("false")) {
-          return doc_.AddNode(JsonNode{.kind = JsonNodeKind::kFalse});
+          return doc_.AddNode(JsonNode{.kind = JsonNodeKind::False});
         }
         return FailAt(pos_, "malformed JSON");
       case 'I':
       case 'i':
         if (allow_json5_ && MatchKeywordNoCase("Infinity")) {
           return doc_.AddNode(JsonNode{
-              .kind = JsonNodeKind::kReal,
+              .kind = JsonNodeKind::Real,
               .real_value = std::numeric_limits<double>::infinity(),
               .text_value = "9e999",
           });
@@ -774,10 +774,10 @@ class JsonParser final {
       case 'N':
       case 'n':
         if (c == 'n' && MatchKeyword("null")) {
-          return doc_.AddNode(JsonNode{.kind = JsonNodeKind::kNull});
+          return doc_.AddNode(JsonNode{.kind = JsonNodeKind::Null});
         }
         if (allow_json5_ && MatchKeywordNoCase("NaN")) {
-          return doc_.AddNode(JsonNode{.kind = JsonNodeKind::kNull});
+          return doc_.AddNode(JsonNode{.kind = JsonNodeKind::Null});
         }
         return FailAt(pos_, "malformed JSON");
       default:
@@ -817,14 +817,14 @@ class JsonParser final {
 
   while (!stack.empty()) {
     if (out.size() > max_bytes.value()) {
-      return std::unexpected(JsonError(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
     }
     Frame& top = stack.back();
     if (top.depth > kJsonMaxDepth) {
-      return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON nesting depth exceeded"));
+      return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
     }
     const JsonNode& node = doc.nodes[top.node_id];
-    if (node.kind == JsonNodeKind::kArray) {
+    if (node.kind == JsonNodeKind::Array) {
       const std::size_t count = node.array_elements.size();
       if (count == 0U) {
         out.append("[]");
@@ -859,7 +859,7 @@ class JsonParser final {
       stack.pop_back();
       continue;
     }
-    if (node.kind == JsonNodeKind::kObject) {
+    if (node.kind == JsonNodeKind::Object) {
       const std::size_t count = node.object_members.size();
       if (count == 0U) {
         out.append("{}");
@@ -901,23 +901,23 @@ class JsonParser final {
     }
 
     switch (node.kind) {
-      case JsonNodeKind::kNull:
+      case JsonNodeKind::Null:
         out.append("null");
         break;
-      case JsonNodeKind::kFalse:
+      case JsonNodeKind::False:
         out.append("false");
         break;
-      case JsonNodeKind::kTrue:
+      case JsonNodeKind::True:
         out.append("true");
         break;
-      case JsonNodeKind::kInteger:
+      case JsonNodeKind::Integer:
         if (!node.text_value.empty()) {
           out.append(node.text_value);
         } else {
           out.append(std::to_string(node.integer_value));
         }
         break;
-      case JsonNodeKind::kReal:
+      case JsonNodeKind::Real:
         if (!node.text_value.empty()) {
           out.append(node.text_value);
         } else if (std::isnan(node.real_value)) {
@@ -929,17 +929,17 @@ class JsonParser final {
           out.append(internal::FormatSqliteReal(normalized));
         }
         break;
-      case JsonNodeKind::kString:
+      case JsonNodeKind::String:
         AppendJsonEscapedString(out, node.text_value);
         break;
-      case JsonNodeKind::kArray:
-      case JsonNodeKind::kObject:
+      case JsonNodeKind::Array:
+      case JsonNodeKind::Object:
         break;
     }
     stack.pop_back();
   }
   if (out.size() > max_bytes.value()) {
-    return std::unexpected(JsonError(ErrorCode::kTooLarge, "string or blob too big"));
+    return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
   }
   return {};
 }
@@ -963,7 +963,7 @@ class JsonParser final {
   };
 
   if (start_depth > kJsonMaxDepth) {
-    return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON nesting depth exceeded"));
+    return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
   }
   const std::uint32_t dst_root = clone_shallow(src_root);
   std::vector<CloneItem> stack;
@@ -973,32 +973,32 @@ class JsonParser final {
     const CloneItem item = stack.back();
     stack.pop_back();
     const JsonNode& s = src.nodes[item.src_id];
-    if (s.kind == JsonNodeKind::kArray) {
+    if (s.kind == JsonNodeKind::Array) {
       if (item.depth + 1U > kJsonMaxDepth) {
-        return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON nesting depth exceeded"));
+        return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
       }
       std::vector<std::uint32_t> elems;
       elems.reserve(s.array_elements.size());
       for (const std::uint32_t child : s.array_elements) {
         const std::uint32_t c_dst = clone_shallow(child);
         elems.push_back(c_dst);
-        if (src.nodes[child].kind == JsonNodeKind::kArray ||
-            src.nodes[child].kind == JsonNodeKind::kObject) {
+        if (src.nodes[child].kind == JsonNodeKind::Array ||
+            src.nodes[child].kind == JsonNodeKind::Object) {
           stack.push_back(CloneItem{.src_id = child, .dst_id = c_dst, .depth = item.depth + 1U});
         }
       }
       dst.nodes[item.dst_id].array_elements = std::move(elems);
-    } else if (s.kind == JsonNodeKind::kObject) {
+    } else if (s.kind == JsonNodeKind::Object) {
       if (item.depth + 1U > kJsonMaxDepth) {
-        return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON nesting depth exceeded"));
+        return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
       }
       std::vector<JsonObjectMember> members;
       members.reserve(s.object_members.size());
       for (const JsonObjectMember& member : s.object_members) {
         const std::uint32_t c_dst = clone_shallow(member.value);
         members.push_back(JsonObjectMember{.key = member.key, .value = c_dst});
-        if (src.nodes[member.value].kind == JsonNodeKind::kArray ||
-            src.nodes[member.value].kind == JsonNodeKind::kObject) {
+        if (src.nodes[member.value].kind == JsonNodeKind::Array ||
+            src.nodes[member.value].kind == JsonNodeKind::Object) {
           stack.push_back(
               CloneItem{.src_id = member.value, .dst_id = c_dst, .depth = item.depth + 1U});
         }
@@ -1011,14 +1011,14 @@ class JsonParser final {
 
 [[nodiscard]] std::optional<std::size_t> ResolveArrayStep(const JsonNode& arr,
                                                           const JsonPathStep& step) noexcept {
-  if (arr.kind != JsonNodeKind::kArray) {
+  if (arr.kind != JsonNodeKind::Array) {
     return std::nullopt;
   }
   const std::size_t n = arr.array_elements.size();
-  if (step.kind == JsonPathStepKind::kArrayIndex) {
+  if (step.kind == JsonPathStepKind::ArrayIndex) {
     return step.index < n ? std::optional<std::size_t>{step.index} : std::nullopt;
   }
-  if (step.kind == JsonPathStepKind::kArrayFromEnd) {
+  if (step.kind == JsonPathStepKind::ArrayFromEnd) {
     return (step.index >= 1U && step.index <= n) ? std::optional<std::size_t>{n - step.index}
                                                  : std::nullopt;
   }
@@ -1081,21 +1081,21 @@ void AppendJsonPathSegment(std::string& path, std::string_view key) {
 
 std::string_view JsonTypeName(JsonNodeKind kind) noexcept {
   switch (kind) {
-    case JsonNodeKind::kNull:
+    case JsonNodeKind::Null:
       return "null";
-    case JsonNodeKind::kFalse:
+    case JsonNodeKind::False:
       return "false";
-    case JsonNodeKind::kTrue:
+    case JsonNodeKind::True:
       return "true";
-    case JsonNodeKind::kInteger:
+    case JsonNodeKind::Integer:
       return "integer";
-    case JsonNodeKind::kReal:
+    case JsonNodeKind::Real:
       return "real";
-    case JsonNodeKind::kString:
+    case JsonNodeKind::String:
       return "text";
-    case JsonNodeKind::kArray:
+    case JsonNodeKind::Array:
       return "array";
-    case JsonNodeKind::kObject:
+    case JsonNodeKind::Object:
       return "object";
   }
   return "null";
@@ -1118,7 +1118,7 @@ std::expected<JsonDocument, JsonParseFailure> ParseJson(std::string_view input,
 Result<JsonPath> ParseJsonPath(std::string_view path_text) {
   const auto bad = [&]() {
     return std::unexpected(
-        JsonError(ErrorCode::kGeneric, "bad JSON path: '" + std::string{path_text} + "'"));
+        JsonError(ErrorCode::Generic, "bad JSON path: '" + std::string{path_text} + "'"));
   };
   if (path_text.empty() || path_text[0] != '$') {
     return bad();
@@ -1250,7 +1250,7 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
           return bad();
         }
         path.steps.push_back(
-            JsonPathStep{.kind = JsonPathStepKind::kObjectKey, .key = std::move(key)});
+            JsonPathStep{.kind = JsonPathStepKind::ObjectKey, .key = std::move(key)});
       } else {
         const std::size_t key_start = pos;
         while (pos < path_text.size() && path_text[pos] != '.' && path_text[pos] != '[') {
@@ -1260,7 +1260,7 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
           return bad();
         }
         path.steps.push_back(JsonPathStep{
-            .kind = JsonPathStepKind::kObjectKey,
+            .kind = JsonPathStepKind::ObjectKey,
             .key = std::string{path_text.substr(key_start, pos - key_start)},
         });
       }
@@ -1273,7 +1273,7 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
         ++pos;
         if (pos < path_text.size() && path_text[pos] == ']') {
           ++pos;
-          path.steps.push_back(JsonPathStep{.kind = JsonPathStepKind::kArrayAppend});
+          path.steps.push_back(JsonPathStep{.kind = JsonPathStepKind::ArrayAppend});
           continue;
         }
         if (pos < path_text.size() && path_text[pos] == '-') {
@@ -1294,7 +1294,7 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
           }
           ++pos;
           path.steps.push_back(
-              JsonPathStep{.kind = JsonPathStepKind::kArrayFromEnd, .index = offset});
+              JsonPathStep{.kind = JsonPathStepKind::ArrayFromEnd, .index = offset});
           continue;
         }
         return bad();
@@ -1314,7 +1314,7 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
         return bad();
       }
       ++pos;
-      path.steps.push_back(JsonPathStep{.kind = JsonPathStepKind::kArrayIndex, .index = idx});
+      path.steps.push_back(JsonPathStep{.kind = JsonPathStepKind::ArrayIndex, .index = idx});
     } else {
       return bad();
     }
@@ -1324,14 +1324,14 @@ Result<JsonPath> ParseJsonPath(std::string_view path_text) {
 
 Result<JsonPath> ParseArrowPath(const SqlValue& rhs) {
   switch (rhs.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return JsonPath{};
-    case SqlValueType::kInteger: {
+    case SqlValueType::Integer: {
       const std::int64_t v = rhs.integer_value().value_or(0);
       JsonPath path;
       if (v >= 0) {
         path.steps.push_back(JsonPathStep{
-            .kind = JsonPathStepKind::kArrayIndex,
+            .kind = JsonPathStepKind::ArrayIndex,
             .index = static_cast<std::size_t>(v),
         });
       } else {
@@ -1341,48 +1341,48 @@ Result<JsonPath> ParseArrowPath(const SqlValue& rhs) {
                 ? std::numeric_limits<std::size_t>::max()
                 : static_cast<std::size_t>(mag);
         path.steps.push_back(JsonPathStep{
-            .kind = JsonPathStepKind::kArrayFromEnd,
+            .kind = JsonPathStepKind::ArrayFromEnd,
             .index = clamped,
         });
       }
       return path;
     }
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const double d = rhs.real_value().value_or(0.0);
       JsonPath path;
       path.steps.push_back(JsonPathStep{
-          .kind = JsonPathStepKind::kObjectKey,
+          .kind = JsonPathStepKind::ObjectKey,
           .key = internal::FormatSqliteReal(d == 0.0 ? 0.0 : d),
       });
       return path;
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const std::string_view text = rhs.text_value().value_or(Utf8View{}).bytes();
       if (text.empty()) {
-        return std::unexpected(JsonError(ErrorCode::kGeneric, "bad JSON path: ''"));
+        return std::unexpected(JsonError(ErrorCode::Generic, "bad JSON path: ''"));
       }
       if (text[0] == '$') {
         return ParseJsonPath(text);
       }
       JsonPath path;
       path.steps.push_back(JsonPathStep{
-          .kind = JsonPathStepKind::kObjectKey,
+          .kind = JsonPathStepKind::ObjectKey,
           .key = std::string{text},
       });
       return path;
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const ByteView blob = rhs.blob_value().value_or(ByteView{});
       const std::string_view text{reinterpret_cast<const char*>(blob.data()), blob.size()};
       if (text.empty()) {
-        return std::unexpected(JsonError(ErrorCode::kGeneric, "bad JSON path: ''"));
+        return std::unexpected(JsonError(ErrorCode::Generic, "bad JSON path: ''"));
       }
       if (text[0] == '$') {
         return ParseJsonPath(text);
       }
       JsonPath path;
       path.steps.push_back(JsonPathStep{
-          .kind = JsonPathStepKind::kObjectKey,
+          .kind = JsonPathStepKind::ObjectKey,
           .key = std::string{text},
       });
       return path;
@@ -1400,8 +1400,8 @@ std::optional<std::uint32_t> EvaluateJsonPath(const JsonDocument& doc,
   for (const JsonPathStep& step : path.steps) {
     const JsonNode& node = doc.nodes[cur];
     switch (step.kind) {
-      case JsonPathStepKind::kObjectKey: {
-        if (node.kind != JsonNodeKind::kObject) {
+      case JsonPathStepKind::ObjectKey: {
+        if (node.kind != JsonNodeKind::Object) {
           return std::nullopt;
         }
         bool found = false;
@@ -1417,8 +1417,8 @@ std::optional<std::uint32_t> EvaluateJsonPath(const JsonDocument& doc,
         }
         break;
       }
-      case JsonPathStepKind::kArrayIndex:
-      case JsonPathStepKind::kArrayFromEnd: {
+      case JsonPathStepKind::ArrayIndex:
+      case JsonPathStepKind::ArrayFromEnd: {
         const auto pos = ResolveArrayStep(node, step);
         if (!pos.has_value()) {
           return std::nullopt;
@@ -1426,7 +1426,7 @@ std::optional<std::uint32_t> EvaluateJsonPath(const JsonDocument& doc,
         cur = node.array_elements[*pos];
         break;
       }
-      case JsonPathStepKind::kArrayAppend:
+      case JsonPathStepKind::ArrayAppend:
         return std::nullopt;
     }
   }
@@ -1453,36 +1453,36 @@ Result<std::string> SerializeJsonPretty(const JsonDocument& doc, std::uint32_t n
 
 Result<std::uint32_t> SqlValueToJsonNode(JsonDocument& doc, const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
-      return doc.AddNode(JsonNode{.kind = JsonNodeKind::kNull});
-    case SqlValueType::kInteger: {
+    case SqlValueType::Null:
+      return doc.AddNode(JsonNode{.kind = JsonNodeKind::Null});
+    case SqlValueType::Integer: {
       const std::int64_t v = value.integer_value().value_or(0);
       return doc.AddNode(JsonNode{
-          .kind = JsonNodeKind::kInteger,
+          .kind = JsonNodeKind::Integer,
           .integer_value = v,
           .text_value = std::to_string(v),
       });
     }
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const double d = value.real_value().value_or(0.0);
       if (std::isnan(d)) {
-        return doc.AddNode(JsonNode{.kind = JsonNodeKind::kNull});
+        return doc.AddNode(JsonNode{.kind = JsonNodeKind::Null});
       }
       if (std::isinf(d)) {
         return doc.AddNode(JsonNode{
-            .kind = JsonNodeKind::kReal,
+            .kind = JsonNodeKind::Real,
             .real_value = d,
             .text_value = d > 0.0 ? "9.0e+999" : "-9.0e+999",
         });
       }
       const double normalized = d == 0.0 ? 0.0 : d;
       return doc.AddNode(JsonNode{
-          .kind = JsonNodeKind::kReal,
+          .kind = JsonNodeKind::Real,
           .real_value = normalized,
           .text_value = internal::FormatSqliteReal(normalized),
       });
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const std::string_view text = value.text_value().value_or(Utf8View{}).bytes();
       if (value.subtype() == kJsonSqlValueSubtype) {
         auto parsed = ParseJson(text, kParseDefault);
@@ -1490,38 +1490,38 @@ Result<std::uint32_t> SqlValueToJsonNode(JsonDocument& doc, const SqlValue& valu
           return CloneSubtree(*parsed, parsed->root, doc, 0U);
         }
       }
-      return doc.AddNode(JsonNode{.kind = JsonNodeKind::kString, .text_value = std::string{text}});
+      return doc.AddNode(JsonNode{.kind = JsonNodeKind::String, .text_value = std::string{text}});
     }
-    case SqlValueType::kBlob:
-      return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON cannot hold BLOB values"));
+    case SqlValueType::Blob:
+      return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
   }
-  return doc.AddNode(JsonNode{.kind = JsonNodeKind::kNull});
+  return doc.AddNode(JsonNode{.kind = JsonNodeKind::Null});
 }
 
 Result<SqlValue> JsonNodeToSqlValue(const JsonDocument& doc, std::uint32_t node_id,
                                     ByteCount max_bytes, bool stamp_subtype) {
   const JsonNode& node = doc.nodes[node_id];
   switch (node.kind) {
-    case JsonNodeKind::kNull:
+    case JsonNodeKind::Null:
       return SqlValue{};
-    case JsonNodeKind::kFalse:
+    case JsonNodeKind::False:
       return SqlValue::Integer(0);
-    case JsonNodeKind::kTrue:
+    case JsonNodeKind::True:
       return SqlValue::Integer(1);
-    case JsonNodeKind::kInteger:
+    case JsonNodeKind::Integer:
       if (node.integer_overflow) {
         return SqlValue::Real(node.real_value);
       }
       return SqlValue::Integer(node.integer_value);
-    case JsonNodeKind::kReal:
+    case JsonNodeKind::Real:
       return SqlValue::Real(node.real_value);
-    case JsonNodeKind::kString:
+    case JsonNodeKind::String:
       if (node.text_value.size() > max_bytes.value()) {
-        return std::unexpected(JsonError(ErrorCode::kTooLarge, "string or blob too big"));
+        return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
       }
       return SqlValue::Text(node.text_value);
-    case JsonNodeKind::kArray:
-    case JsonNodeKind::kObject: {
+    case JsonNodeKind::Array:
+    case JsonNodeKind::Object: {
       auto serialized = SerializeJson(doc, node_id, max_bytes);
       if (!serialized.has_value()) {
         return std::unexpected(std::move(serialized.error()));
@@ -1544,11 +1544,11 @@ Result<SqlValue> JsonNodeToJsonTextValue(const JsonDocument& doc, std::uint32_t 
 
 Result<std::string> SqlValueToJsonText(const SqlValue& value, ByteCount max_bytes) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return std::string{"null"};
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const double d = value.real_value().value_or(0.0);
       if (std::isnan(d)) {
         return std::string{"null"};
@@ -1558,11 +1558,11 @@ Result<std::string> SqlValueToJsonText(const SqlValue& value, ByteCount max_byte
       }
       return internal::FormatSqliteReal(d == 0.0 ? 0.0 : d);
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const std::string_view text = value.text_value().value_or(Utf8View{}).bytes();
       if (value.subtype() == kJsonSqlValueSubtype) {
         if (text.size() > max_bytes.value()) {
-          return std::unexpected(JsonError(ErrorCode::kTooLarge, "string or blob too big"));
+          return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
         }
         return std::string{text};
       }
@@ -1570,23 +1570,23 @@ Result<std::string> SqlValueToJsonText(const SqlValue& value, ByteCount max_byte
       out.reserve(text.size() + 2U);
       AppendJsonEscapedString(out, text);
       if (out.size() > max_bytes.value()) {
-        return std::unexpected(JsonError(ErrorCode::kTooLarge, "string or blob too big"));
+        return std::unexpected(JsonError(ErrorCode::TooLarge, "string or blob too big"));
       }
       return out;
     }
-    case SqlValueType::kBlob:
-      return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON cannot hold BLOB values"));
+    case SqlValueType::Blob:
+      return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
   }
   return std::string{"null"};
 }
 
 Result<std::string> SqlValueToInputJsonText(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return std::string{};
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const double d = value.real_value().value_or(0.0);
       if (std::isnan(d)) {
         return std::string{"null"};
@@ -1596,9 +1596,9 @@ Result<std::string> SqlValueToInputJsonText(const SqlValue& value) {
       }
       return internal::FormatSqliteReal(d == 0.0 ? 0.0 : d);
     }
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return std::string{value.text_value().value_or(Utf8View{}).bytes()};
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const ByteView blob = value.blob_value().value_or(ByteView{});
       return std::string{reinterpret_cast<const char*>(blob.data()), blob.size()};
     }
@@ -1608,11 +1608,11 @@ Result<std::string> SqlValueToInputJsonText(const SqlValue& value) {
 
 Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue& value,
                          JsonMutationMode mode) {
-  if (value.type() == SqlValueType::kBlob) {
-    return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON cannot hold BLOB values"));
+  if (value.type() == SqlValueType::Blob) {
+    return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
   }
   if (path.steps.empty()) {
-    if (mode == JsonMutationMode::kInsert || mode == JsonMutationMode::kArrayInsert) {
+    if (mode == JsonMutationMode::Insert || mode == JsonMutationMode::ArrayInsert) {
       return {};
     }
     auto replacement = SqlValueToJsonNode(doc, value);
@@ -1622,19 +1622,19 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
     doc.root = *replacement;
     return {};
   }
-  if (mode == JsonMutationMode::kArrayInsert &&
-      path.steps.back().kind == JsonPathStepKind::kObjectKey) {
-    return std::unexpected(JsonError(ErrorCode::kGeneric, "not an array element"));
+  if (mode == JsonMutationMode::ArrayInsert &&
+      path.steps.back().kind == JsonPathStepKind::ObjectKey) {
+    return std::unexpected(JsonError(ErrorCode::Generic, "not an array element"));
   }
 
-  const bool auto_create = mode != JsonMutationMode::kReplace;
+  const bool auto_create = mode != JsonMutationMode::Replace;
   const auto can_auto_create_suffix = [&](std::size_t from_idx) noexcept -> bool {
     for (std::size_t j = from_idx; j < path.steps.size(); ++j) {
       const JsonPathStep& s = path.steps[j];
-      if (s.kind == JsonPathStepKind::kArrayIndex && s.index != 0U) {
+      if (s.kind == JsonPathStepKind::ArrayIndex && s.index != 0U) {
         return false;
       }
-      if (s.kind == JsonPathStepKind::kArrayFromEnd && s.index != 0U) {
+      if (s.kind == JsonPathStepKind::ArrayFromEnd && s.index != 0U) {
         return false;
       }
     }
@@ -1643,12 +1643,12 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
   std::uint32_t parent_id = doc.root;
   for (std::size_t i = 0U; i + 1U < path.steps.size(); ++i) {
     const JsonPathStep& step = path.steps[i];
-    const JsonNodeKind next_container_kind = path.steps[i + 1U].kind == JsonPathStepKind::kObjectKey
-                                                 ? JsonNodeKind::kObject
-                                                 : JsonNodeKind::kArray;
+    const JsonNodeKind next_container_kind = path.steps[i + 1U].kind == JsonPathStepKind::ObjectKey
+                                                 ? JsonNodeKind::Object
+                                                 : JsonNodeKind::Array;
     const JsonNodeKind cur_kind = doc.nodes[parent_id].kind;
-    if (step.kind == JsonPathStepKind::kObjectKey) {
-      if (cur_kind != JsonNodeKind::kObject) {
+    if (step.kind == JsonPathStepKind::ObjectKey) {
+      if (cur_kind != JsonNodeKind::Object) {
         return {};
       }
       std::optional<std::uint32_t> found_child;
@@ -1662,7 +1662,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
         parent_id = *found_child;
       } else if (auto_create && can_auto_create_suffix(i + 1U)) {
         if (i + 2U >= kJsonMaxDepth) {
-          return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON nesting depth exceeded"));
+          return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
         }
         const std::uint32_t created = doc.AddNode(JsonNode{.kind = next_container_kind});
         doc.nodes[parent_id].object_members.push_back(
@@ -1672,19 +1672,19 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
         return {};
       }
     } else {
-      if (cur_kind != JsonNodeKind::kArray) {
+      if (cur_kind != JsonNodeKind::Array) {
         return {};
       }
       const std::size_t n = doc.nodes[parent_id].array_elements.size();
-      const bool is_append = (step.kind == JsonPathStepKind::kArrayAppend) ||
-                             (step.kind == JsonPathStepKind::kArrayIndex && step.index == n) ||
-                             (step.kind == JsonPathStepKind::kArrayFromEnd && step.index == 0U);
+      const bool is_append = (step.kind == JsonPathStepKind::ArrayAppend) ||
+                             (step.kind == JsonPathStepKind::ArrayIndex && step.index == n) ||
+                             (step.kind == JsonPathStepKind::ArrayFromEnd && step.index == 0U);
       if (is_append) {
         if (!auto_create || !can_auto_create_suffix(i + 1U)) {
           return {};
         }
         if (i + 2U >= kJsonMaxDepth) {
-          return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON nesting depth exceeded"));
+          return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
         }
         const std::uint32_t created = doc.AddNode(JsonNode{.kind = next_container_kind});
         doc.nodes[parent_id].array_elements.push_back(created);
@@ -1701,8 +1701,8 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
 
   const JsonPathStep& leaf = path.steps.back();
   const JsonNodeKind parent_kind = doc.nodes[parent_id].kind;
-  if (leaf.kind == JsonPathStepKind::kObjectKey) {
-    if (parent_kind != JsonNodeKind::kObject) {
+  if (leaf.kind == JsonPathStepKind::ObjectKey) {
+    if (parent_kind != JsonNodeKind::Object) {
       return {};
     }
     std::optional<std::size_t> existing;
@@ -1714,7 +1714,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
       }
     }
     if (existing.has_value()) {
-      if (mode == JsonMutationMode::kInsert) {
+      if (mode == JsonMutationMode::Insert) {
         return {};
       }
       auto new_node = SqlValueToJsonNode(doc, value);
@@ -1723,7 +1723,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
       }
       doc.nodes[parent_id].object_members[*existing].value = *new_node;
     } else {
-      if (mode == JsonMutationMode::kReplace) {
+      if (mode == JsonMutationMode::Replace) {
         return {};
       }
       auto new_node = SqlValueToJsonNode(doc, value);
@@ -1736,15 +1736,15 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
     return {};
   }
 
-  if (parent_kind != JsonNodeKind::kArray) {
+  if (parent_kind != JsonNodeKind::Array) {
     return {};
   }
   const std::size_t n = doc.nodes[parent_id].array_elements.size();
-  const bool is_append = (leaf.kind == JsonPathStepKind::kArrayAppend) ||
-                         (leaf.kind == JsonPathStepKind::kArrayIndex && leaf.index == n) ||
-                         (leaf.kind == JsonPathStepKind::kArrayFromEnd && leaf.index == 0U);
+  const bool is_append = (leaf.kind == JsonPathStepKind::ArrayAppend) ||
+                         (leaf.kind == JsonPathStepKind::ArrayIndex && leaf.index == n) ||
+                         (leaf.kind == JsonPathStepKind::ArrayFromEnd && leaf.index == 0U);
   if (is_append) {
-    if (mode == JsonMutationMode::kReplace) {
+    if (mode == JsonMutationMode::Replace) {
       return {};
     }
     auto new_node = SqlValueToJsonNode(doc, value);
@@ -1759,7 +1759,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
   if (!pos.has_value()) {
     return {};
   }
-  if (mode == JsonMutationMode::kInsert) {
+  if (mode == JsonMutationMode::Insert) {
     return {};
   }
   auto new_node = SqlValueToJsonNode(doc, value);
@@ -1767,7 +1767,7 @@ Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue
     return std::unexpected(std::move(new_node.error()));
   }
   auto& elements = doc.nodes[parent_id].array_elements;
-  if (mode == JsonMutationMode::kArrayInsert) {
+  if (mode == JsonMutationMode::ArrayInsert) {
     elements.insert(elements.begin() + static_cast<std::ptrdiff_t>(*pos), *new_node);
   } else {
     elements[*pos] = *new_node;
@@ -1783,8 +1783,8 @@ bool ApplyJsonRemove(JsonDocument& doc, const JsonPath& path) {
   for (std::size_t i = 0U; i + 1U < path.steps.size(); ++i) {
     const JsonPathStep& step = path.steps[i];
     const JsonNode& node = doc.nodes[parent_id];
-    if (step.kind == JsonPathStepKind::kObjectKey) {
-      if (node.kind != JsonNodeKind::kObject) {
+    if (step.kind == JsonPathStepKind::ObjectKey) {
+      if (node.kind != JsonNodeKind::Object) {
         return false;
       }
       bool found = false;
@@ -1798,8 +1798,8 @@ bool ApplyJsonRemove(JsonDocument& doc, const JsonPath& path) {
       if (!found) {
         return false;
       }
-    } else if (step.kind == JsonPathStepKind::kArrayIndex ||
-               step.kind == JsonPathStepKind::kArrayFromEnd) {
+    } else if (step.kind == JsonPathStepKind::ArrayIndex ||
+               step.kind == JsonPathStepKind::ArrayFromEnd) {
       const auto pos = ResolveArrayStep(node, step);
       if (!pos.has_value()) {
         return false;
@@ -1812,16 +1812,16 @@ bool ApplyJsonRemove(JsonDocument& doc, const JsonPath& path) {
 
   const JsonPathStep& leaf = path.steps.back();
   JsonNode& parent = doc.nodes[parent_id];
-  if (leaf.kind == JsonPathStepKind::kObjectKey && parent.kind == JsonNodeKind::kObject) {
+  if (leaf.kind == JsonPathStepKind::ObjectKey && parent.kind == JsonNodeKind::Object) {
     for (auto it = parent.object_members.begin(); it != parent.object_members.end(); ++it) {
       if (it->key == leaf.key) {
         parent.object_members.erase(it);
         break;
       }
     }
-  } else if ((leaf.kind == JsonPathStepKind::kArrayIndex ||
-              leaf.kind == JsonPathStepKind::kArrayFromEnd) &&
-             parent.kind == JsonNodeKind::kArray) {
+  } else if ((leaf.kind == JsonPathStepKind::ArrayIndex ||
+              leaf.kind == JsonPathStepKind::ArrayFromEnd) &&
+             parent.kind == JsonNodeKind::Array) {
     const auto pos = ResolveArrayStep(parent, leaf);
     if (pos.has_value()) {
       parent.array_elements.erase(parent.array_elements.begin() +
@@ -1835,14 +1835,14 @@ Result<std::uint32_t> ApplyJsonPatch(JsonDocument& target_doc, std::uint32_t roo
                                      const JsonDocument& patch_doc, std::uint32_t root_patch_id,
                                      std::size_t start_depth) {
   if (start_depth > kJsonMaxDepth) {
-    return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON nesting depth exceeded"));
+    return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
   }
-  if (patch_doc.nodes[root_patch_id].kind != JsonNodeKind::kObject) {
+  if (patch_doc.nodes[root_patch_id].kind != JsonNodeKind::Object) {
     return CloneSubtree(patch_doc, root_patch_id, target_doc, start_depth);
   }
   std::uint32_t result_root = root_target_id;
-  if (target_doc.nodes[result_root].kind != JsonNodeKind::kObject) {
-    result_root = target_doc.AddNode(JsonNode{.kind = JsonNodeKind::kObject});
+  if (target_doc.nodes[result_root].kind != JsonNodeKind::Object) {
+    result_root = target_doc.AddNode(JsonNode{.kind = JsonNodeKind::Object});
   }
 
   struct PatchTask {
@@ -1858,13 +1858,13 @@ Result<std::uint32_t> ApplyJsonPatch(JsonDocument& target_doc, std::uint32_t roo
     const PatchTask task = stack.back();
     stack.pop_back();
     if (task.depth > kJsonMaxDepth) {
-      return std::unexpected(JsonError(ErrorCode::kGeneric, "JSON nesting depth exceeded"));
+      return std::unexpected(JsonError(ErrorCode::Generic, "JSON nesting depth exceeded"));
     }
     const JsonNode& patch_node = patch_doc.nodes[task.patch_obj];
     std::vector<PatchTask> child_tasks;
     for (const JsonObjectMember& member : patch_node.object_members) {
       const JsonNode& patch_val = patch_doc.nodes[member.value];
-      if (patch_val.kind == JsonNodeKind::kNull) {
+      if (patch_val.kind == JsonNodeKind::Null) {
         auto& target_members = target_doc.nodes[task.target_obj].object_members;
         for (auto it = target_members.begin(); it != target_members.end(); ++it) {
           if (it->key == member.key) {
@@ -1884,16 +1884,16 @@ Result<std::uint32_t> ApplyJsonPatch(JsonDocument& target_doc, std::uint32_t roo
           }
         }
       }
-      if (patch_val.kind == JsonNodeKind::kObject) {
+      if (patch_val.kind == JsonNodeKind::Object) {
         std::uint32_t child_obj = 0U;
         if (existing.has_value()) {
           child_obj = target_doc.nodes[task.target_obj].object_members[*existing].value;
-          if (target_doc.nodes[child_obj].kind != JsonNodeKind::kObject) {
-            child_obj = target_doc.AddNode(JsonNode{.kind = JsonNodeKind::kObject});
+          if (target_doc.nodes[child_obj].kind != JsonNodeKind::Object) {
+            child_obj = target_doc.AddNode(JsonNode{.kind = JsonNodeKind::Object});
             target_doc.nodes[task.target_obj].object_members[*existing].value = child_obj;
           }
         } else {
-          child_obj = target_doc.AddNode(JsonNode{.kind = JsonNodeKind::kObject});
+          child_obj = target_doc.AddNode(JsonNode{.kind = JsonNodeKind::Object});
           target_doc.nodes[task.target_obj].object_members.push_back(
               JsonObjectMember{.key = member.key, .value = child_obj});
         }

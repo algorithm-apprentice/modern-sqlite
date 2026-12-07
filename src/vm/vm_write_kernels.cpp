@@ -49,15 +49,15 @@ constexpr std::size_t kMinInsertBuildBufferBytes = 1024U;
 
 [[nodiscard]] bool IsSupportedIntBinaryOp(BinaryOperation op) noexcept {
   switch (op) {
-    case BinaryOperation::kAdd:
-    case BinaryOperation::kSubtract:
-    case BinaryOperation::kMultiply:
-    case BinaryOperation::kBitwiseAnd:
-    case BinaryOperation::kBitwiseOr:
-    case BinaryOperation::kShiftLeft:
-    case BinaryOperation::kShiftRight:
-    case BinaryOperation::kRemainder:
-    case BinaryOperation::kDivide:
+    case BinaryOperation::Add:
+    case BinaryOperation::Subtract:
+    case BinaryOperation::Multiply:
+    case BinaryOperation::BitwiseAnd:
+    case BinaryOperation::BitwiseOr:
+    case BinaryOperation::ShiftLeft:
+    case BinaryOperation::ShiftRight:
+    case BinaryOperation::Remainder:
+    case BinaryOperation::Divide:
       return true;
     default:
       return false;
@@ -67,43 +67,43 @@ constexpr std::size_t kMinInsertBuildBufferBytes = 1024U;
 [[nodiscard]] inline bool ApplyFastIntBinaryOp(BinaryOperation op, std::int64_t lhs,
                                                std::int64_t rhs, std::int64_t& out) noexcept {
   switch (op) {
-    case BinaryOperation::kBitwiseAnd:
+    case BinaryOperation::BitwiseAnd:
       out = BitwiseAnd(lhs, rhs);
       return true;
-    case BinaryOperation::kBitwiseOr:
+    case BinaryOperation::BitwiseOr:
       out = BitwiseOr(lhs, rhs);
       return true;
-    case BinaryOperation::kAdd:
+    case BinaryOperation::Add:
       if (const auto r = CheckedAdd(lhs, rhs); r.has_value()) {
         out = *r;
         return true;
       }
       return false;
-    case BinaryOperation::kSubtract:
+    case BinaryOperation::Subtract:
       if (const auto r = CheckedSubtract(lhs, rhs); r.has_value()) {
         out = *r;
         return true;
       }
       return false;
-    case BinaryOperation::kMultiply:
+    case BinaryOperation::Multiply:
       if (const auto r = CheckedMultiply(lhs, rhs); r.has_value()) {
         out = *r;
         return true;
       }
       return false;
-    case BinaryOperation::kShiftLeft:
+    case BinaryOperation::ShiftLeft:
       out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, true);
       return true;
-    case BinaryOperation::kShiftRight:
+    case BinaryOperation::ShiftRight:
       out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, false);
       return true;
-    case BinaryOperation::kDivide:
+    case BinaryOperation::Divide:
       if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
         return false;
       }
       out = lhs / rhs;
       return true;
-    case BinaryOperation::kRemainder:
+    case BinaryOperation::Remainder:
       if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
         return false;
       }
@@ -359,7 +359,7 @@ struct LocatedIntField {
   }
   const WriteCursorId wc_id{0};
   const WriteCursorDescriptor& wdesc = program.write_cursor(wc_id);
-  if (wdesc.storage != WriteCursorStorageKind::kRowIdTable || wdesc.pending_root ||
+  if (wdesc.storage != WriteCursorStorageKind::RowIdTable || wdesc.pending_root ||
       wdesc.columns.empty() || wdesc.columns.size() > kMaxFastInsertCols) {
     return false;
   }
@@ -377,7 +377,7 @@ struct LocatedIntField {
         return false;
       }
       reg_sources[lp->output.value()] = FastInsertSource{
-          .kind = FastInsertSource::Kind::kParameter,
+          .kind = FastInsertSource::Kind::Parameter,
           .index = lp->parameter.value(),
       };
       ++pos;
@@ -388,7 +388,7 @@ struct LocatedIntField {
         return false;
       }
       reg_sources[lc->output.value()] = FastInsertSource{
-          .kind = FastInsertSource::Kind::kConstant,
+          .kind = FastInsertSource::Kind::Constant,
           .index = lc->constant.value(),
       };
       ++pos;
@@ -416,7 +416,7 @@ struct LocatedIntField {
     return false;
   }
   const FastInsertSource rid_src = reg_sources[resolve->input.value()];
-  if (rid_src.kind != FastInsertSource::Kind::kParameter) {
+  if (rid_src.kind != FastInsertSource::Kind::Parameter) {
     return false;
   }
 
@@ -427,12 +427,12 @@ struct LocatedIntField {
   plan.col_count = static_cast<std::uint8_t>(wdesc.columns.size());
   for (std::uint8_t i = 0U; i < plan.col_count; ++i) {
     const std::uint32_t reg = build->first_value.value() + i;
-    if (reg >= kMaxTrackedRegs || reg_sources[reg].kind == FastInsertSource::Kind::kNone) {
+    if (reg >= kMaxTrackedRegs || reg_sources[reg].kind == FastInsertSource::Kind::None) {
       return false;
     }
     plan.sources[i] = reg_sources[reg];
   }
-  out.kind = FastKernelKind::kFastTablePointInsert;
+  out.kind = FastKernelKind::FastTablePointInsert;
   out.entry_pc = 0U;
   out.fast_table_insert = plan;
   return true;
@@ -450,8 +450,8 @@ struct LocatedIntField {
   const CursorId rc_id{0};
   const WriteCursorDescriptor& wdesc = program.write_cursor(wc_id);
   const ReadCursorDescriptor& rdesc = program.cursor(rc_id);
-  if (wdesc.storage != WriteCursorStorageKind::kRowIdTable || wdesc.pending_root ||
-      rdesc.storage != CursorStorageKind::kRowIdTable || rdesc.root_page != wdesc.root_page ||
+  if (wdesc.storage != WriteCursorStorageKind::RowIdTable || wdesc.pending_root ||
+      rdesc.storage != CursorStorageKind::RowIdTable || rdesc.root_page != wdesc.root_page ||
       wdesc.columns.empty() || wdesc.columns.size() > kMaxFastInsertCols) {
     return false;
   }
@@ -471,7 +471,7 @@ struct LocatedIntField {
     return false;
   }
   if (open_wc->cursor != wc_id || open_rc->cursor != rc_id || seek->cursor != rc_id ||
-      seek->mode != RowIdSeekMode::kEqual || seek->key != load_param->output ||
+      seek->mode != RowIdSeekMode::Equal || seek->key != load_param->output ||
       !EndsWithCloseAndHalt(insns, seek->missing_target.value()) || read_rid->cursor != rc_id) {
     return false;
   }
@@ -494,11 +494,11 @@ struct LocatedIntField {
     const CursorFieldSource& src = rdesc.fields[rf->field.value()];
     const WriteColumnDescriptor& wcol = wdesc.columns[i];
     if (wcol.rowid_alias) {
-      if (src.kind != CursorFieldSourceKind::kRowId) {
+      if (src.kind != CursorFieldSourceKind::RowId) {
         return false;
       }
     } else {
-      if (src.kind != CursorFieldSourceKind::kRecordField || src.record_field != i) {
+      if (src.kind != CursorFieldSourceKind::RecordField || src.record_field != i) {
         return false;
       }
     }
@@ -533,7 +533,7 @@ struct LocatedIntField {
     if (const auto* lc = std::get_if<LoadConstantInstruction>(&insns[pos]);
         lc != nullptr && !const_reg.has_value()) {
       const SqlValue& cv = program.constant(lc->constant);
-      if (cv.type() != SqlValueType::kInteger) {
+      if (cv.type() != SqlValueType::Integer) {
         return false;
       }
       const_val = SqlValueAccess::Integer(cv);
@@ -571,8 +571,8 @@ struct LocatedIntField {
   }
   const WriteColumnDescriptor& ucol = wdesc.columns[updated_col];
   if (ucol.rowid_alias ||
-      (ucol.affinity != TypeAffinity::kNone && ucol.affinity != TypeAffinity::kInteger &&
-       ucol.affinity != TypeAffinity::kNumeric)) {
+      (ucol.affinity != TypeAffinity::None && ucol.affinity != TypeAffinity::Integer &&
+       ucol.affinity != TypeAffinity::Numeric)) {
     return false;
   }
   if (build->cursor != wc_id || build->first_value.value() != first_val_reg ||
@@ -582,7 +582,7 @@ struct LocatedIntField {
     return false;
   }
 
-  out.kind = FastKernelKind::kFastTablePointUpdate;
+  out.kind = FastKernelKind::FastTablePointUpdate;
   out.entry_pc = 0U;
   out.fast_table_update = FastTablePointUpdatePlan{
       .write_cursor = wc_id,
@@ -613,7 +613,7 @@ struct LocatedIntField {
     }
     const CursorId tbl_c = next->cursor;
     const ReadCursorDescriptor& tbl_desc = program.cursor(tbl_c);
-    if (tbl_desc.storage != CursorStorageKind::kRowIdTable) {
+    if (tbl_desc.storage != CursorStorageKind::RowIdTable) {
       continue;
     }
     const auto* ins_sort = std::get_if<InsertSorterInstruction>(&insns[loop_pc + 2U]);
@@ -625,14 +625,14 @@ struct LocatedIntField {
     if (!sdesc.index_refill_cursor.has_value() || sdesc.field_count != 2U ||
         sdesc.key_columns.empty() || sdesc.key_field_count > 2U || sdesc.key_columns.size() > 2U ||
         (sdesc.key_columns.size() == 2U &&
-         sdesc.key_columns[1].order != BytecodeSortOrder::kAscending)) {
+         sdesc.key_columns[1].order != BytecodeSortOrder::Ascending)) {
       continue;
     }
     const WriteCursorId idx_wc = *sdesc.index_refill_cursor;
     const WriteCursorDescriptor& wdesc = program.write_cursor(idx_wc);
-    if (wdesc.storage != WriteCursorStorageKind::kIndex || wdesc.key_term_count != 1U ||
+    if (wdesc.storage != WriteCursorStorageKind::Index || wdesc.key_term_count != 1U ||
         wdesc.index_columns.size() != 2U ||
-        wdesc.index_columns[1].order != BytecodeSortOrder::kAscending) {
+        wdesc.index_columns[1].order != BytecodeSortOrder::Ascending) {
       continue;
     }
 
@@ -650,12 +650,12 @@ struct LocatedIntField {
                  rf != nullptr && rf->cursor == tbl_c &&
                  rf->field.value() < tbl_desc.fields.size()) {
         const CursorFieldSource& src = tbl_desc.fields[rf->field.value()];
-        if (rf->output == rid_reg && src.kind == CursorFieldSourceKind::kRowId) {
+        if (rf->output == rid_reg && src.kind == CursorFieldSourceKind::RowId) {
           got_rowid = true;
-        } else if (rf->output == key_reg && src.kind == CursorFieldSourceKind::kRecordField &&
+        } else if (rf->output == key_reg && src.kind == CursorFieldSourceKind::RecordField &&
                    src.record_field <= kMaxInlineFieldIndex) {
           key_col = FastReadColumn{
-              .kind = FastReadSourceKind::kRecordField,
+              .kind = FastReadSourceKind::RecordField,
               .record_field = src.record_field,
           };
         }
@@ -678,7 +678,7 @@ struct LocatedIntField {
       continue;
     }
 
-    out.kind = FastKernelKind::kFastBulkIntIndexBuild;
+    out.kind = FastKernelKind::FastBulkIntIndexBuild;
     out.entry_pc = loop_pc;
     out.bulk_int_index = FastBulkIntIndexBuildPlan{
         .table_cursor = tbl_c,
@@ -687,7 +687,7 @@ struct LocatedIntField {
         .loop_pc = loop_pc,
         .exit_pc = static_cast<std::uint32_t>(next_idx + 4U),
         .key_col = *key_col,
-        .descending = sdesc.key_columns[0].order == BytecodeSortOrder::kDescending,
+        .descending = sdesc.key_columns[0].order == BytecodeSortOrder::Descending,
         .unique = wdesc.unique,
     };
     return true;
@@ -746,9 +746,9 @@ void StableRadixSortBulkPairs(std::vector<BulkIndexInt64Pair>& pairs, std::uint6
 }
 
 enum class UpdatePeekStatus : std::uint8_t {
-  kFallback = 0,
-  kNotFound = 1,
-  kFound = 2,
+  Fallback = 0,
+  NotFound = 1,
+  Found = 2,
 };
 
 [[nodiscard]] UpdatePeekStatus PeekTableLeafForUpdate(const Pager& pager, BtreePageGeometry geom,
@@ -757,43 +757,43 @@ enum class UpdatePeekStatus : std::uint8_t {
                                                       const PageFrame*& leaf_frame_out,
                                                       ByteView& payload_out) noexcept {
   BtreePageView cur = BtreePageView::FromCachedHeader(
-      {}, root_page, geom, static_cast<std::uint64_t>(BtreePageType::kLeafTable), 0U);
+      {}, root_page, geom, static_cast<std::uint64_t>(BtreePageType::LeafTable), 0U);
   const PageFrame* cur_frame = nullptr;
   if (!TryPeekPageView(pager, root_page, geom, cur, &cur_frame) || !cur.is_table()) {
-    return UpdatePeekStatus::kFallback;
+    return UpdatePeekStatus::Fallback;
   }
   if (cur.cell_count() == 0U) {
-    return cur.is_leaf() ? UpdatePeekStatus::kNotFound : UpdatePeekStatus::kFallback;
+    return cur.is_leaf() ? UpdatePeekStatus::NotFound : UpdatePeekStatus::Fallback;
   }
   std::size_t depth = 0U;
   while (true) {
     BtreePageSearchResult search{};
     if (!cur.TrySearchRowid(rowid, search)) {
-      return UpdatePeekStatus::kFallback;
+      return UpdatePeekStatus::Fallback;
     }
     if (cur.is_leaf()) {
       if (search.comparison != 0) {
-        return UpdatePeekStatus::kNotFound;
+        return UpdatePeekStatus::NotFound;
       }
       if (!cur.TryDecodeLeafLocalCell(search.cell_index, payload_out)) {
-        return UpdatePeekStatus::kFallback;
+        return UpdatePeekStatus::Fallback;
       }
       leaf_page_out = cur.page_number();
       leaf_frame_out = cur_frame;
-      return UpdatePeekStatus::kFound;
+      return UpdatePeekStatus::Found;
     }
     ++depth;
     if (depth >= kMaxPeekDepth) [[unlikely]] {
-      return UpdatePeekStatus::kFallback;
+      return UpdatePeekStatus::Fallback;
     }
     PageNumber child{};
     if (!cur.TryReadInteriorChild(search.insertion_index, child)) {
-      return UpdatePeekStatus::kFallback;
+      return UpdatePeekStatus::Fallback;
     }
     BtreePageView next_page = cur;
     const PageFrame* next_frame = nullptr;
     if (!TryPeekPageView(pager, child, geom, next_page, &next_frame) || !next_page.is_table()) {
-      return UpdatePeekStatus::kFallback;
+      return UpdatePeekStatus::Fallback;
     }
     cur = next_page;
     cur_frame = next_frame;
@@ -816,20 +816,20 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
   if (writer_ == nullptr || pager_ == nullptr) {
     return false;
   }
-  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::kFour;
+  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
 
-  if (fast_kernels_.kind == FastKernelKind::kFastTablePointInsert) {
+  if (fast_kernels_.kind == FastKernelKind::FastTablePointInsert) {
     const FastTablePointInsertPlan& plan = fast_kernels_.fast_table_insert;
     if (record_build_buffer_.size().value() < kMinInsertBuildBufferBytes) {
       return false;
     }
     const SqlValue& rid_val = parameters_[plan.rowid_param.value()];
-    if (rid_val.type() != SqlValueType::kInteger) {
+    if (rid_val.type() != SqlValueType::Integer) {
       return false;
     }
     const std::int64_t rowid = SqlValueAccess::Integer(rid_val);
     const WriteCursorDescriptor& wdesc = program_->write_cursor(plan.write_cursor);
-    const bool apply_affinity = plan.affinity_mode == TableRecordAffinityMode::kApplyColumnAffinity;
+    const bool apply_affinity = plan.affinity_mode == TableRecordAffinityMode::ApplyColumnAffinity;
     std::byte* const dst = record_build_buffer_.mutable_view().data();
     const std::size_t header_size = 1U + plan.col_count;
     dst[0] = static_cast<std::byte>(header_size);
@@ -842,27 +842,27 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
         continue;
       }
       const FastInsertSource src_ref = plan.sources[i];
-      const SqlValue& src = (src_ref.kind == FastInsertSource::Kind::kParameter)
+      const SqlValue& src = (src_ref.kind == FastInsertSource::Kind::Parameter)
                                 ? parameters_[src_ref.index]
                                 : program_->constant(ConstantId{src_ref.index});
       const SqlValueType stype = src.type();
-      if (col.not_null && stype == SqlValueType::kNull) {
+      if (col.not_null && stype == SqlValueType::Null) {
         return false;
       }
       const bool noop_affinity =
-          !apply_affinity || stype == SqlValueType::kNull || stype == SqlValueType::kBlob ||
-          col.affinity == TypeAffinity::kNone || col.affinity == TypeAffinity::kBlob ||
-          (stype == SqlValueType::kInteger &&
-           (col.affinity == TypeAffinity::kInteger || col.affinity == TypeAffinity::kNumeric)) ||
-          (stype == SqlValueType::kText && col.affinity == TypeAffinity::kText);
+          !apply_affinity || stype == SqlValueType::Null || stype == SqlValueType::Blob ||
+          col.affinity == TypeAffinity::None || col.affinity == TypeAffinity::Blob ||
+          (stype == SqlValueType::Integer &&
+           (col.affinity == TypeAffinity::Integer || col.affinity == TypeAffinity::Numeric)) ||
+          (stype == SqlValueType::Text && col.affinity == TypeAffinity::Text);
       if (!noop_affinity) {
         return false;
       }
       switch (stype) {
-        case SqlValueType::kNull:
+        case SqlValueType::Null:
           dst[1U + i] = std::byte{0};
           break;
-        case SqlValueType::kInteger: {
+        case SqlValueType::Integer: {
           const std::int64_t v = SqlValueAccess::Integer(src);
           const EncodedIntSpec spec = SelectIntSpec(v, allow_format4);
           if (pos + spec.byte_len > kMinInsertBuildBufferBytes) {
@@ -873,7 +873,7 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
           pos += spec.byte_len;
           break;
         }
-        case SqlValueType::kReal: {
+        case SqlValueType::Real: {
           if (pos + 8U > kMinInsertBuildBufferBytes) {
             return false;
           }
@@ -885,7 +885,7 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
           pos += 8U;
           break;
         }
-        case SqlValueType::kText: {
+        case SqlValueType::Text: {
           const std::string_view sv = SqlValueAccess::Text(src).bytes();
           const std::size_t st = 13U + (sv.size() * 2U);
           if (st >= 0x80U || pos + sv.size() > kMinInsertBuildBufferBytes) {
@@ -898,7 +898,7 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
           }
           break;
         }
-        case SqlValueType::kBlob: {
+        case SqlValueType::Blob: {
           const ByteView bv = SqlValueAccess::Blob(src);
           const std::size_t st = 12U + (bv.size() * 2U);
           if (st >= 0x80U || pos + bv.size() > kMinInsertBuildBufferBytes) {
@@ -931,23 +931,23 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
     executed_instruction_count_ += static_cast<std::uint64_t>(program_->instructions().size());
     execution_data_version_.reset();
     execution_dirty_ = false;
-    state_ = VmState::kDone;
-    step_out = VmStep::kDone;
+    state_ = VmState::Done;
+    step_out = VmStep::Done;
     return true;
   }
 
-  if (fast_kernels_.kind == FastKernelKind::kFastTablePointUpdate) {
+  if (fast_kernels_.kind == FastKernelKind::FastTablePointUpdate) {
     const FastTablePointUpdatePlan& plan = fast_kernels_.fast_table_update;
     const SqlValue& param = parameters_[plan.param.value()];
-    if (param.type() == SqlValueType::kNull) {
+    if (param.type() == SqlValueType::Null) {
       executed_instruction_count_ += 6U;
       execution_data_version_.reset();
       execution_dirty_ = false;
-      state_ = VmState::kDone;
-      step_out = VmStep::kDone;
+      state_ = VmState::Done;
+      step_out = VmStep::Done;
       return true;
     }
-    if (param.type() != SqlValueType::kInteger) {
+    if (param.type() != SqlValueType::Integer) {
       return false;
     }
     const DatabaseHeader* const hdr = pager_->TryHeaderFast();
@@ -975,15 +975,15 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
     ByteView local_payload{};
     const UpdatePeekStatus pst = PeekTableLeafForUpdate(*pager_, cached_geom_, root_pg, rowid,
                                                         leaf_page, leaf_frame, local_payload);
-    if (pst == UpdatePeekStatus::kFallback) {
+    if (pst == UpdatePeekStatus::Fallback) {
       return false;
     }
-    if (pst == UpdatePeekStatus::kNotFound) {
+    if (pst == UpdatePeekStatus::NotFound) {
       executed_instruction_count_ += 6U;
       execution_data_version_.reset();
       execution_dirty_ = false;
-      state_ = VmState::kDone;
-      step_out = VmStep::kDone;
+      state_ = VmState::Done;
+      step_out = VmStep::Done;
       return true;
     }
     if (leaf_frame == nullptr || !leaf_frame->dirty()) {
@@ -1021,8 +1021,8 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
     executed_instruction_count_ += static_cast<std::uint64_t>(program_->instructions().size());
     execution_data_version_.reset();
     execution_dirty_ = false;
-    state_ = VmState::kDone;
-    step_out = VmStep::kDone;
+    state_ = VmState::Done;
+    step_out = VmStep::Done;
     return true;
   }
 
@@ -1033,29 +1033,24 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
     std::uint64_t& step_instruction_count) {
   const FastBulkIntIndexBuildPlan& plan = fast_kernels_.bulk_int_index;
   if (writer_ == nullptr || pager_ == nullptr ||
-      record_options_.schema_format != RecordSchemaFormat::kFour) {
-    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
-                             .disable_fast_entry = true};
+      record_options_.schema_format != RecordSchemaFormat::Four) {
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
   }
   RuntimeCursor& tbl_rt = cursors_[plan.table_cursor.value()];
   if (tbl_rt.row_state != RuntimeCursor::RowState::Ordinary) {
-    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
-                             .disable_fast_entry = true};
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
   }
   auto* tbl_cursor = std::get_if<TableBtreeCursor>(&tbl_rt.storage);
   if (tbl_cursor == nullptr || !tbl_cursor->valid()) {
-    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
-                             .disable_fast_entry = true};
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
   }
   RuntimeWriteCursor& idx_w = WriteCursor(plan.index_write_cursor);
   if (!idx_w.index.has_value() || idx_w.index_refill.has_value()) {
-    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
-                             .disable_fast_entry = true};
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
   }
   const std::optional<RecordSorter>& sorter = sorters_[plan.sorter.value()];
   if (!sorter.has_value() || sorter->record_count() != 0U) {
-    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
-                             .disable_fast_entry = true};
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
   }
 
   const auto rewind_and_fallback = [&]() -> Result<FastKernelOutcome> {
@@ -1064,8 +1059,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
     if (!rew.has_value()) {
       return std::unexpected(std::move(rew.error()));
     }
-    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
-                             .disable_fast_entry = true};
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
   };
 
   try {
@@ -1078,7 +1072,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
 
     while (true) {
       if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
-        return std::unexpected(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+        return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
       }
       BtreeLeafBatch batch{};
       if (!tbl_cursor->TryBorrowLeafBatch(batch)) {
@@ -1095,7 +1089,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
         }
         const FastRecordScalar k =
             TryReadInlineRecordField(payload, plan.key_col.record_field, true);
-        if (k.kind != FastRecordScalarKind::kInteger) {
+        if (k.kind != FastRecordScalarKind::Integer) {
           return rewind_and_fallback();
         }
         const std::uint64_t ku = SortableInt64Key(k.integer_value, plan.descending);
@@ -1126,7 +1120,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
     if (plan.unique) {
       for (std::size_t i = 1U; i < pairs.size(); ++i) {
         if (pairs[i].key == pairs[i - 1U].key) {
-          return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+          return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
         }
       }
     }
@@ -1144,7 +1138,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
     ++column_write_counter_;
     step_instruction_count += static_cast<std::uint64_t>(pairs.size()) * 6U + 4U;
     return FastKernelOutcome{
-        .kind = FastKernelOutcome::Kind::kJumpToPc,
+        .kind = FastKernelOutcome::Kind::JumpToPc,
         .next_pc = plan.exit_pc,
     };
   } catch (const std::bad_alloc&) {

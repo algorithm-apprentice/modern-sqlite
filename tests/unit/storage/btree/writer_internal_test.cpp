@@ -65,7 +65,7 @@ void Store32(MutableByteView bytes, std::size_t offset, std::uint32_t value) {
 void WriteTableLeaf(MutableByteView bytes, bool page_one, std::int64_t rowid) {
   const std::size_t header = page_one ? 100U : 0U;
   std::ranges::fill(bytes.subspan(header), std::byte{0});
-  bytes[header] = static_cast<std::byte>(BtreePageType::kLeafTable);
+  bytes[header] = static_cast<std::byte>(BtreePageType::LeafTable);
   Store16(bytes, header + 3U, 1U);
   const std::size_t cell_offset = bytes.size() - 4U;
   Store16(bytes, header + 5U, static_cast<std::uint16_t>(cell_offset));
@@ -84,7 +84,7 @@ void WriteTableInterior(MutableByteView bytes, bool page_one, PageNumber left_ch
                         PageNumber right_child, std::int64_t separator) {
   const std::size_t header = page_one ? 100U : 0U;
   std::ranges::fill(bytes.subspan(header), std::byte{0});
-  bytes[header] = static_cast<std::byte>(BtreePageType::kInteriorTable);
+  bytes[header] = static_cast<std::byte>(BtreePageType::InteriorTable);
   Store16(bytes, header + 3U, 1U);
   Store32(bytes, header + 8U, right_child.value());
   std::array<std::byte, 9> encoded{};
@@ -106,7 +106,7 @@ void WriteIndexPage(MutableByteView bytes, BtreePageType type, ByteView record,
   std::ranges::fill(bytes, std::byte{0});
   bytes[0] = static_cast<std::byte>(type);
   Store16(bytes, 3U, 1U);
-  const bool leaf = type == BtreePageType::kLeafIndex;
+  const bool leaf = type == BtreePageType::LeafIndex;
   ASSERT_EQ(leaf, !left_child.has_value());
   if (!leaf) {
     ASSERT_TRUE(right_child.has_value());
@@ -143,7 +143,7 @@ void WriteIndexPage(MutableByteView bytes, BtreePageType type, ByteView record,
 void WriteOverflowIndexLeaf(MutableByteView bytes, ByteView record, PageNumber first_overflow,
                             BtreePageGeometry geometry) {
   std::ranges::fill(bytes, std::byte{0});
-  bytes[0] = static_cast<std::byte>(BtreePageType::kLeafIndex);
+  bytes[0] = static_cast<std::byte>(BtreePageType::LeafIndex);
   Store16(bytes, 3U, 1U);
   std::array<std::byte, 9> encoded_size{};
   const auto size = EncodeSqliteVarint(record.size(), MutableByteView{encoded_size});
@@ -270,7 +270,7 @@ struct TableLeafSpec {
   }
   bytes[0] = static_cast<std::byte>(type);
   Store16(bytes, 3U, 1U);
-  const bool leaf = type == BtreePageType::kLeafIndex || type == BtreePageType::kLeafTable;
+  const bool leaf = type == BtreePageType::LeafIndex || type == BtreePageType::LeafTable;
   const std::size_t header_size = leaf ? 8U : 12U;
   if (!leaf) {
     Store32(bytes, 8U, 99U);
@@ -352,7 +352,7 @@ TEST(MutationPageOwner, BorrowsExplicitlyAndRejectsStructuralAliases) {
   EXPECT_EQ(slot, TakeValue(owner.Borrow(PageNumber{2})));
   const auto duplicate = owner.AcquireRead(PageNumber{2});
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, duplicate.error().code());
   EXPECT_EQ(1U, owner.size());
 
   owner.Release(slot);
@@ -373,7 +373,7 @@ TEST(MutationPageOwner, PromotesInPlaceAndRejectsAnExternalAlias) {
 
     const auto busy = owner.Promote(aliased_slot);
     ASSERT_FALSE(busy.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
+    EXPECT_EQ(ErrorCode::Busy, busy.error().code());
     EXPECT_EQ(0U, owner.size());
   }
 
@@ -446,7 +446,7 @@ TEST(MutationPageOwner, PreflightsAllWriteHandoffsAndLatchesPostMutationFailure)
     std::array<std::byte, 32> staged_copy{};
     {
       MutableBtreePage page = TakeValue(
-          MutableBtreePage::Initialize(owner, second, geometry, BtreePageType::kLeafTable));
+          MutableBtreePage::Initialize(owner, second, geometry, BtreePageType::LeafTable));
       const ByteBuffer one = TableLeafCell(1, 230U);
       const ByteBuffer two = TableLeafCell(2, 11U);
       const ByteBuffer three = TableLeafCell(3, 250U);
@@ -461,15 +461,15 @@ TEST(MutationPageOwner, PreflightsAllWriteHandoffsAndLatchesPostMutationFailure)
     const auto handed_off = owner.DemoteWrites(checkpoint);
 
     ASSERT_FALSE(handed_off.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, handed_off.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, handed_off.error().code());
     EXPECT_TRUE(owner.IsWritable(first));
     EXPECT_TRUE(owner.IsWritable(second));
     EXPECT_EQ(2U, owner.size());
-    EXPECT_EQ(ErrorCode::kMisuse, pager->write_failure_code());
+    EXPECT_EQ(ErrorCode::Misuse, pager->write_failure_code());
   }
   const auto committed = pager->Commit();
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, committed.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, committed.error().code());
   RequireStatus(pager->Rollback());
   EXPECT_TRUE(std::ranges::equal(original.view(), vfs.database_bytes()));
 }
@@ -523,7 +523,7 @@ TEST(MutationPageOwner, RejectsUseAfterWriteGenerationChanges) {
 
   const auto stale = owner.AcquireRead(PageNumber{2});
   ASSERT_FALSE(stale.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, stale.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, stale.error().code());
   RequireStatus(pager->Rollback());
 }
 
@@ -752,7 +752,7 @@ TEST(BtreeFreelist, RejectsImpossibleHeaderCountsBeforeMutation) {
     MutationPageOwner owner{*pager};
     const auto allocated = AllocateBtreePage(owner, geometry);
     ASSERT_FALSE(allocated.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, allocated.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, allocated.error().code());
   }
   {
     const auto after = TakeValue(pager->ReadPage(PageNumber{1}));
@@ -774,7 +774,7 @@ TEST(BtreeFreelist, RejectsAppendBeyondSqlitesMaximumPageNumber) {
     MutationPageOwner owner{*pager};
     const auto appended = AllocateBtreePage(owner, geometry);
     ASSERT_FALSE(appended.has_value());
-    EXPECT_EQ(ErrorCode::kTooLarge, appended.error().code());
+    EXPECT_EQ(ErrorCode::TooLarge, appended.error().code());
     EXPECT_EQ(0xfffffffeU, pager->page_count());
     EXPECT_EQ(0U, owner.mutation_sequence());
   }
@@ -810,12 +810,12 @@ TEST(BtreeFreelist, LatchesRollbackAfterPostHeaderCorruption) {
     MutationPageOwner owner{*pager};
     const auto allocated = AllocateBtreePage(owner, geometry);
     ASSERT_FALSE(allocated.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, allocated.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, allocated.error().code());
   }
-  ASSERT_EQ(ErrorCode::kCorruption, pager->write_failure_code());
+  ASSERT_EQ(ErrorCode::Corruption, pager->write_failure_code());
   const auto blocked = pager->AllocatePage();
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, blocked.error().code());
   RequireStatus(pager->Rollback());
 }
 
@@ -872,7 +872,7 @@ TEST(BtreeOverflow, FormatsLocalTableAndInteriorIndexCellsInRetainedScratch) {
         TakeValue(FillTableLeafCell(owner, geometry, workspace, -7, payload));
     EXPECT_EQ(0U, table.first_overflow_page.has_value());
     EXPECT_GE(table.bytes.size(), 4U);
-    const ByteBuffer table_page = CellImagePage(table.bytes, BtreePageType::kLeafTable, geometry);
+    const ByteBuffer table_page = CellImagePage(table.bytes, BtreePageType::LeafTable, geometry);
     const auto parsed_table =
         TakeValue(BtreePageView::Parse(table_page.view(), PageNumber{98}, geometry));
     const BtreeCellView table_cell = TakeValue(parsed_table.cell(0U));
@@ -881,9 +881,9 @@ TEST(BtreeOverflow, FormatsLocalTableAndInteriorIndexCellsInRetainedScratch) {
 
     const ByteBuffer record = TakeValue(EncodeRecord(std::array{SqlValue::Integer(42)}));
     const FormattedCell index = TakeValue(FillIndexCell(
-        owner, geometry, workspace, record.view(), BtreePageType::kInteriorIndex, PageNumber{7}));
+        owner, geometry, workspace, record.view(), BtreePageType::InteriorIndex, PageNumber{7}));
     const ByteBuffer index_page =
-        CellImagePage(index.bytes, BtreePageType::kInteriorIndex, geometry);
+        CellImagePage(index.bytes, BtreePageType::InteriorIndex, geometry);
     const auto parsed_index =
         TakeValue(BtreePageView::Parse(index_page.view(), PageNumber{98}, geometry));
     const BtreeCellView index_cell = TakeValue(parsed_index.cell(0U));
@@ -912,8 +912,7 @@ TEST(BtreeOverflow, WritesAndClearsAReferenceOrderedOverflowChain) {
     const FormattedCell formatted =
         TakeValue(FillTableLeafCell(owner, geometry, workspace, 9, payload.view()));
     ASSERT_TRUE(formatted.first_overflow_page.has_value());
-    const ByteBuffer cell_page =
-        CellImagePage(formatted.bytes, BtreePageType::kLeafTable, geometry);
+    const ByteBuffer cell_page = CellImagePage(formatted.bytes, BtreePageType::LeafTable, geometry);
     const auto parsed_cell =
         TakeValue(BtreePageView::Parse(cell_page.view(), PageNumber{98}, geometry));
     const BtreeCellView cell = TakeValue(parsed_cell.cell(0U));
@@ -964,8 +963,7 @@ TEST(BtreeOverflow, ClearsMoreThanThirtyFreelistTrunksWithBoundedPins) {
     MutationPageOwner owner{*pager};
     const auto formatted =
         TakeValue(FillTableLeafCell(owner, geometry, workspace, 1, payload.view()));
-    const ByteBuffer cell_page =
-        CellImagePage(formatted.bytes, BtreePageType::kLeafTable, geometry);
+    const ByteBuffer cell_page = CellImagePage(formatted.bytes, BtreePageType::LeafTable, geometry);
     const auto parsed = TakeValue(BtreePageView::Parse(cell_page.view(), PageNumber{98}, geometry));
     const auto cell = TakeValue(parsed.cell(0U));
 
@@ -1000,7 +998,7 @@ TEST(BtreeOverflow, OverwritesEqualPayloadsWithoutChangingOverflowOwnership) {
         TakeValue(FillTableLeafCell(owner, geometry, workspace, 12, original.view()));
     const AllocatedBtreePage table_page = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage page = TakeValue(MutableBtreePage::Initialize(
-        owner, table_page.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, table_page.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(page.InsertCell(0U, formatted.bytes, std::nullopt, {}, workspace));
     const std::uint32_t page_count = pager->page_count();
     const ByteView before = TakeValue(owner.Frame(table_page.owner_slot)).get().bytes();
@@ -1066,7 +1064,7 @@ TEST(BtreeOverflow, OverwritesAnOverlappingLocalPayloadSafely) {
     MutationPageOwner owner{*pager};
     const AllocatedBtreePage table_page = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage page = TakeValue(MutableBtreePage::Initialize(
-        owner, table_page.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, table_page.owner_slot, geometry, BtreePageType::LeafTable));
     const std::array<std::byte, 5> payload{
         std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0x40}, std::byte{0x50},
     };
@@ -1106,7 +1104,7 @@ TEST(BtreeOverflow, StagesPageAliasedOverflowPayloadBeforeTheFirstCopy) {
     MutationPageOwner owner{*pager};
     const AllocatedBtreePage table_page = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage page = TakeValue(MutableBtreePage::Initialize(
-        owner, table_page.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, table_page.owner_slot, geometry, BtreePageType::LeafTable));
     const ByteBuffer initial = FilledBuffer(500U, std::byte{0x6a});
     const FormattedCell formatted =
         TakeValue(FillTableLeafCell(owner, geometry, workspace, 1, initial.view()));
@@ -1176,13 +1174,13 @@ TEST(BtreeWriteWorkspace, RejectsInvalidGeometryAndNonPageSizedReconstructionVie
     const auto workspace =
         BtreeWriteWorkspace::Create(ByteCount{page_size}, reconstruction.mutable_view());
     ASSERT_FALSE(workspace.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, workspace.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, workspace.error().code());
   }
   for (const std::size_t size : {0U, 511U, 513U, 520U}) {
     ByteBuffer invalid{ByteCount{size}};
     const auto workspace = BtreeWriteWorkspace::Create(ByteCount{512}, invalid.mutable_view());
     ASSERT_FALSE(workspace.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, workspace.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, workspace.error().code());
   }
 }
 
@@ -1206,7 +1204,7 @@ TEST(CellArray, EnforcesTheReferenceMaximumWithoutGrowingAfterCreation) {
 
   const auto overflow = cells.AppendBorrowed(cell.view(), 0U, cell.size().value());
   ASSERT_FALSE(overflow.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, overflow.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, overflow.error().code());
   EXPECT_EQ(maximum_cells, cells.size());
 }
 
@@ -1234,7 +1232,7 @@ TEST(MutableBtreePage, RejectsRebuildCellsFromDifferentPageGeometryWithoutMutati
     const auto rebuilt = page.Rebuild(cells, 0U, 1U, workspace);
 
     ASSERT_FALSE(rebuilt.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rebuilt.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rebuilt.error().code());
     EXPECT_TRUE(std::ranges::equal(before.view(), TakeValue(owner.Frame(slot)).get().bytes()));
   }
   RequireStatus(pager->Rollback());
@@ -1308,7 +1306,7 @@ TEST(MutableBtreePage, RejectsPartiallyOverlappingRebuildSourcesWithoutMutation)
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     RequireStatus(InsertTableLeafCell(page, 0U, TableLeafSpec{.rowid = 1, .payload_size = 20U}, {},
                                       workspace));
     const ByteView bytes = TakeValue(owner.Frame(slot)).get().bytes();
@@ -1324,7 +1322,7 @@ TEST(MutableBtreePage, RejectsPartiallyOverlappingRebuildSourcesWithoutMutation)
     const auto rebuilt = page.Rebuild(cells, 0U, 1U, workspace);
 
     ASSERT_FALSE(rebuilt.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, rebuilt.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, rebuilt.error().code());
     EXPECT_TRUE(std::ranges::equal(before.view(), TakeValue(owner.Frame(slot)).get().bytes()));
   }
   RequireStatus(pager->Rollback());
@@ -1348,7 +1346,7 @@ TEST(MutableBtreePage, RebuildsPaddedFourByteLeafIndexCells) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafIndex));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafIndex));
     const std::array<std::byte, 4> tiny_cell{
         std::byte{0x02},
         std::byte{0x11},
@@ -1388,7 +1386,7 @@ TEST(MutableBtreePage, EditsAnOverfullPageByMaterializingAStagedCell) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     const ByteBuffer one = TableLeafCell(1, 230U);
     const ByteBuffer two = TableLeafCell(2, 11U);
     const ByteBuffer three = TableLeafCell(3, 250U);
@@ -1433,7 +1431,7 @@ TEST(MutableBtreePage, PrependsCellsThroughTheEditFastPath) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     RequireStatus(InsertTableLeafCell(page, 0U, TableLeafSpec{.rowid = 2, .payload_size = 20U}, {},
                                       workspace));
     RequireStatus(InsertTableLeafCell(page, 1U, TableLeafSpec{.rowid = 3, .payload_size = 24U}, {},
@@ -1472,7 +1470,7 @@ TEST(MutableBtreePage, DropsPrefixCellsThroughTheEditFastPath) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     RequireStatus(InsertTableLeafCell(page, 0U, TableLeafSpec{.rowid = 1, .payload_size = 16U}, {},
                                       workspace));
     RequireStatus(InsertTableLeafCell(page, 1U, TableLeafSpec{.rowid = 2, .payload_size = 20U}, {},
@@ -1511,7 +1509,7 @@ TEST(MutableBtreePage, PreservesTheEditFastPathByteForByteWhenTheRangeIsUnchange
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     const ByteBuffer one = TableLeafCell(1, 80U);
     const ByteBuffer two = TableLeafCell(2, 60U);
     const ByteBuffer three = TableLeafCell(3, 40U);
@@ -1551,7 +1549,7 @@ TEST(MutableBtreePage, RebuildsWhenTheEditFastPathCannotExtendThePointerArray) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     RequireStatus(InsertTableLeafCell(page, 0U, TableLeafSpec{.rowid = 1, .payload_size = 170U}, {},
                                       workspace));
     RequireStatus(InsertTableLeafCell(page, 1U, TableLeafSpec{.rowid = 2, .payload_size = 170U}, {},
@@ -1594,7 +1592,7 @@ TEST(MutableBtreePage, PreservesFragmentsAcrossTheFastDefragmentPath) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     const ByteBuffer larger = TableLeafCell(1, 20U);
     const ByteBuffer smaller = TableLeafCell(1, 18U);
     const ByteBuffer middle = TableLeafCell(2, 30U);
@@ -1632,9 +1630,9 @@ TEST(MutableBtreePage, MovesWithoutDuplicatingTheFacade) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage source =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     const MutableBtreePage destination{std::move(source)};
-    EXPECT_EQ(BtreePageType::kLeafTable, destination.type());
+    EXPECT_EQ(BtreePageType::LeafTable, destination.type());
   }
   RequireStatus(pager->Rollback());
 }
@@ -1654,21 +1652,21 @@ TEST(MutableBtreePage, InitializesAndZerosOrdinaryAndPageOneHeaders) {
     MutationPageOwner owner{*pager};
     const std::size_t page_two_slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     const MutableBtreePage page = TakeValue(
-        MutableBtreePage::Initialize(owner, page_two_slot, geometry, BtreePageType::kLeafIndex));
-    EXPECT_EQ(BtreePageType::kLeafIndex, page.type());
+        MutableBtreePage::Initialize(owner, page_two_slot, geometry, BtreePageType::LeafIndex));
+    EXPECT_EQ(BtreePageType::LeafIndex, page.type());
     EXPECT_EQ(0U, page.header_offset());
     EXPECT_EQ(8U, page.cell_pointer_offset());
     EXPECT_EQ(504U, page.free_bytes());
     const auto parsed = TakeValue(BtreePageView::Parse(
         TakeValue(owner.Frame(page_two_slot)).get().bytes(), PageNumber{2}, geometry));
-    EXPECT_EQ(BtreePageType::kLeafIndex, parsed.type());
+    EXPECT_EQ(BtreePageType::LeafIndex, parsed.type());
 
     const std::size_t page_one_slot = TakeValue(owner.AcquireWrite(PageNumber{1}));
     const ByteView before = TakeValue(owner.Frame(page_one_slot)).get().bytes();
     std::array<std::byte, 100> header{};
     std::ranges::copy(before.first(header.size()), header.begin());
     MutableBtreePage page_one = TakeValue(MutableBtreePage::Open(owner, page_one_slot, geometry));
-    RequireStatus(page_one.Zero(BtreePageType::kLeafTable));
+    RequireStatus(page_one.Zero(BtreePageType::LeafTable));
     EXPECT_EQ(100U, page_one.header_offset());
     EXPECT_TRUE(std::ranges::equal(
         header, TakeValue(owner.Frame(page_one_slot)).get().bytes().first<100>()));
@@ -1694,7 +1692,7 @@ TEST(MutableBtreePage, InsertsDropsCoalescesAndResetsAnEmptyLeaf) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     const ByteBuffer one = TableLeafCell(1, 20U);
     const ByteBuffer two = TableLeafCell(2, 24U);
     const ByteBuffer three = TableLeafCell(3, 28U);
@@ -1752,7 +1750,7 @@ TEST(MutableBtreePage, DefragmentsFreeblocksIntoOneUnallocatedRegion) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     const ByteBuffer one = TableLeafCell(1, 90U);
     const ByteBuffer two = TableLeafCell(2, 90U);
     const ByteBuffer three = TableLeafCell(3, 90U);
@@ -1790,7 +1788,7 @@ TEST(MutableBtreePage, StagesThreeSequentialOverflowCellsAndProtectsTheFourthSlo
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     MutableBtreePage page =
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable));
     const ByteBuffer first = TableLeafCell(1, 230U);
     const ByteBuffer second = TableLeafCell(2, 250U);
     RequireStatus(page.InsertCell(0U, first.view(), std::nullopt, {}, workspace));
@@ -1805,7 +1803,7 @@ TEST(MutableBtreePage, StagesThreeSequentialOverflowCellsAndProtectsTheFourthSlo
     const auto fourth =
         page.InsertCell(5U, staged.view(), std::nullopt, MutableByteView{copies[3]}, workspace);
     ASSERT_FALSE(fourth.has_value());
-    EXPECT_EQ(ErrorCode::kTooLarge, fourth.error().code());
+    EXPECT_EQ(ErrorCode::TooLarge, fourth.error().code());
     EXPECT_EQ(3U, page.staged_count());
     EXPECT_EQ(2U, page.cell_count());
     EXPECT_TRUE(std::ranges::equal(before.view(), TakeValue(owner.Frame(slot)).get().bytes()));
@@ -1836,7 +1834,7 @@ TEST(MutableBtreePage, RejectsMalformedFreeblocksWithoutMutation) {
     MutationPageOwner owner{*pager};
     const std::size_t slot = TakeValue(owner.AcquireWrite(PageNumber{2}));
     static_cast<void>(
-        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::kLeafTable)));
+        TakeValue(MutableBtreePage::Initialize(owner, slot, geometry, BtreePageType::LeafTable)));
     const MutableByteView bytes = TakeValue(owner.MutableBytes(slot));
     Store16(bytes, 1U, 200U);
     const ByteBuffer before = ByteBuffer::CopyOf(bytes);
@@ -1844,7 +1842,7 @@ TEST(MutableBtreePage, RejectsMalformedFreeblocksWithoutMutation) {
     const auto malformed = MutableBtreePage::Open(owner, slot, geometry);
 
     ASSERT_FALSE(malformed.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, malformed.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, malformed.error().code());
     EXPECT_TRUE(std::ranges::equal(before.view(), TakeValue(owner.Frame(slot)).get().bytes()));
   }
   RequireStatus(pager->Rollback());
@@ -1867,9 +1865,9 @@ TEST(BtreeBalance, QuickBalanceMovesTheRightmostOverflowCellToANewSibling) {
     ASSERT_EQ(PageNumber{2}, parent_allocation.page_number);
     ASSERT_EQ(PageNumber{3}, leaf_allocation.page_number);
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage leaf = TakeValue(MutableBtreePage::Initialize(
-        owner, leaf_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, leaf_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(parent.SetRightmostChild(leaf.page_number()));
     RequireStatus(InsertTableLeafCell(leaf, 0U, TableLeafSpec{.rowid = 1, .payload_size = 477U}, {},
                                       workspace));
@@ -1894,7 +1892,7 @@ TEST(BtreeBalance, QuickBalanceMovesTheRightmostOverflowCellToANewSibling) {
     const auto new_page_pin = TakeValue(pager->ReadPage(PageNumber{4}));
     const BtreePageView new_page =
         TakeValue(BtreePageView::Parse(new_page_pin.frame().bytes(), PageNumber{4}, geometry));
-    ASSERT_EQ(BtreePageType::kLeafTable, new_page.type());
+    ASSERT_EQ(BtreePageType::LeafTable, new_page.type());
     ASSERT_EQ(1U, new_page.cell_count());
     EXPECT_EQ(2, TakeValue(new_page.cell(0U)).rowid());
   }
@@ -1916,9 +1914,9 @@ TEST(BtreeBalance, QuickBalancePreservesTheRawDividerRowidEncoding) {
     const AllocatedBtreePage parent_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage leaf_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage leaf = TakeValue(MutableBtreePage::Initialize(
-        owner, leaf_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, leaf_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(parent.SetRightmostChild(leaf.page_number()));
     const std::array<std::byte, 9> overlong_rowid{
         std::byte{0x80}, std::byte{0x80}, std::byte{0x80}, std::byte{0x80}, std::byte{0x80},
@@ -1962,9 +1960,9 @@ TEST(BtreeBalance, QuickBalanceStagesAParentDividerForTheNextUpwardBalance) {
     const AllocatedBtreePage parent_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage leaf_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage leaf = TakeValue(MutableBtreePage::Initialize(
-        owner, leaf_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, leaf_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(parent.SetRightmostChild(leaf.page_number()));
     const ByteBuffer large_divider = TableInteriorCell(leaf.page_number(), -1);
     ASSERT_EQ(ByteCount{13}, large_divider.size());
@@ -1987,7 +1985,7 @@ TEST(BtreeBalance, QuickBalanceStagesAParentDividerForTheNextUpwardBalance) {
     ASSERT_TRUE(staged.has_value());
     EXPECT_EQ(33U, staged->index);
     const ByteBuffer divider_page =
-        CellImagePage(staged->bytes, BtreePageType::kInteriorTable, geometry);
+        CellImagePage(staged->bytes, BtreePageType::InteriorTable, geometry);
     const BtreeCellView divider = TakeValue(
         TakeValue(BtreePageView::Parse(divider_page.view(), PageNumber{98}, geometry)).cell(0U));
     EXPECT_EQ(leaf.page_number(), divider.left_child().value_or(PageNumber{}));
@@ -2015,9 +2013,9 @@ TEST(BtreeBalance, QuickBalanceRejectsANonIncreasingOverflowBeforeAllocation) {
     const AllocatedBtreePage parent_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage leaf_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage leaf = TakeValue(MutableBtreePage::Initialize(
-        owner, leaf_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, leaf_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(parent.SetRightmostChild(leaf.page_number()));
     RequireStatus(InsertTableLeafCell(leaf, 0U, TableLeafSpec{.rowid = 2, .payload_size = 477U}, {},
                                       workspace));
@@ -2032,7 +2030,7 @@ TEST(BtreeBalance, QuickBalanceRejectsANonIncreasingOverflowBeforeAllocation) {
     const auto balanced = MutableBtreePage::BalanceQuick(parent, leaf, workspace);
 
     ASSERT_FALSE(balanced.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, balanced.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, balanced.error().code());
     EXPECT_EQ(3U, pager->page_count());
     EXPECT_TRUE(std::ranges::equal(
         parent_before.view(), TakeValue(owner.Frame(parent_allocation.owner_slot)).get().bytes()));
@@ -2058,9 +2056,9 @@ TEST(BtreeBalance, QuickBalanceRejectsPageOneAsTheParent) {
     const AllocatedBtreePage leaf_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const std::size_t parent_slot = TakeValue(owner.Borrow(PageNumber{1}));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Open(owner, parent_slot, geometry));
-    RequireStatus(parent.Zero(BtreePageType::kInteriorTable));
+    RequireStatus(parent.Zero(BtreePageType::InteriorTable));
     MutableBtreePage leaf = TakeValue(MutableBtreePage::Initialize(
-        owner, leaf_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, leaf_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(parent.SetRightmostChild(leaf.page_number()));
     RequireStatus(InsertTableLeafCell(leaf, 0U, TableLeafSpec{.rowid = 1, .payload_size = 477U}, {},
                                       workspace));
@@ -2071,7 +2069,7 @@ TEST(BtreeBalance, QuickBalanceRejectsPageOneAsTheParent) {
     const auto balanced = MutableBtreePage::BalanceQuick(parent, leaf, workspace);
 
     ASSERT_FALSE(balanced.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, balanced.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, balanced.error().code());
     EXPECT_EQ(2U, pager->page_count());
   }
   RequireStatus(pager->Rollback());
@@ -2100,13 +2098,13 @@ TEST(BtreeBalance, NonrootBalanceRedistributesThreeTableLeavesAndFreesTheSurplus
     ASSERT_EQ(PageNumber{5}, right_allocation.page_number);
 
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
 
     RequireStatus(InsertTableLeafCell(left, 0U, TableLeafSpec{.rowid = 1, .payload_size = 160U}, {},
                                       workspace));
@@ -2187,13 +2185,13 @@ TEST(BtreeBalance, NonrootBalanceKeepsThreeFullTableLeafSiblings) {
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(InsertTableLeafCell(left, 0U, TableLeafSpec{.rowid = 1, .payload_size = 477U}, {},
                                       workspace));
     RequireStatus(InsertTableLeafCell(middle, 0U, TableLeafSpec{.rowid = 2, .payload_size = 477U},
@@ -2250,13 +2248,13 @@ TEST(BtreeBalance, NonrootBalanceCanonicalizesTableDividerRowids) {
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     const std::array<std::byte, 9> overlong_rowid{
         std::byte{0x80}, std::byte{0x80}, std::byte{0x80}, std::byte{0x80}, std::byte{0x80},
         std::byte{0x80}, std::byte{0x80}, std::byte{0x80}, std::byte{0x01},
@@ -2345,13 +2343,13 @@ TEST(BtreeBalance, NonrootBalanceSelectsLeftMiddleAndRightThreeSiblingWindows) {
       MutationPageOwner owner{*pager};
       const AllocatedBtreePage parent_allocation = TakeValue(AllocateBtreePage(owner, geometry));
       MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-          owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+          owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
       std::array<AllocatedBtreePage, 5> allocations{};
       std::array<std::optional<MutableBtreePage>, 5> leaves{};
       for (std::size_t index = 0U; index < leaves.size(); ++index) {
         allocations[index] = TakeValue(AllocateBtreePage(owner, geometry));
         leaves[index].emplace(TakeValue(MutableBtreePage::Initialize(
-            owner, allocations[index].owner_slot, geometry, BtreePageType::kLeafTable)));
+            owner, allocations[index].owner_slot, geometry, BtreePageType::LeafTable)));
         RequireStatus(
             InsertTableLeafCell(*leaves[index], 0U,
                                 TableLeafSpec{
@@ -2419,13 +2417,13 @@ TEST(BtreeBalance, NonrootBalanceRejectsMismatchedSiblingKindsBeforeMutation) {
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     RequireStatus(InsertTableLeafCell(left, 0U, TableLeafSpec{.rowid = 1, .payload_size = 0U}, {},
                                       workspace));
     RequireStatus(InsertTableLeafCell(middle, 0U, TableLeafSpec{.rowid = 2, .payload_size = 0U}, {},
@@ -2450,7 +2448,7 @@ TEST(BtreeBalance, NonrootBalanceRejectsMismatchedSiblingKindsBeforeMutation) {
         parent, middle, 1U, parent_overflow.mutable_view(), workspace, false);
 
     ASSERT_FALSE(balanced.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, balanced.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, balanced.error().code());
     EXPECT_TRUE(std::ranges::equal(
         parent_before.view(), TakeValue(owner.Frame(parent_allocation.owner_slot)).get().bytes()));
     EXPECT_TRUE(std::ranges::equal(
@@ -2479,13 +2477,13 @@ TEST(BtreeBalance, NonrootBalanceConsumesAParentDividerStagedAtTheSelectedChild)
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(InsertTableLeafCell(left, 0U, TableLeafSpec{.rowid = 1, .payload_size = 0U}, {},
                                       workspace));
     RequireStatus(InsertTableLeafCell(middle, 0U, TableLeafSpec{.rowid = 2, .payload_size = 0U}, {},
@@ -2548,13 +2546,13 @@ TEST(BtreeBalance, NonrootBalanceRetainsAStagedParentDividerInCallerStorage) {
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(InsertTableLeafCell(left, 0U, TableLeafSpec{.rowid = -4, .payload_size = 477U},
                                       {}, workspace));
     RequireStatus(InsertTableLeafCell(middle, 0U, TableLeafSpec{.rowid = -3, .payload_size = 477U},
@@ -2588,7 +2586,7 @@ TEST(BtreeBalance, NonrootBalanceRetainsAStagedParentDividerInCallerStorage) {
     ASSERT_TRUE(staged.has_value());
     EXPECT_EQ(33U, staged->index);
     const ByteBuffer staged_page =
-        CellImagePage(staged->bytes, BtreePageType::kInteriorTable, geometry);
+        CellImagePage(staged->bytes, BtreePageType::InteriorTable, geometry);
     const BtreeCellView divider = TakeValue(
         TakeValue(BtreePageView::Parse(staged_page.view(), PageNumber{98}, geometry)).cell(0U));
     EXPECT_EQ(PageNumber{5}, divider.left_child().value_or(PageNumber{}));
@@ -2620,13 +2618,13 @@ TEST(BtreeBalance, NonrootBalanceAllocatesAndRekeysAscendingPagesForAStagedTable
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage left_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
 
     RequireStatus(InsertTableLeafCell(left, 0U, TableLeafSpec{.rowid = 1, .payload_size = 477U}, {},
                                       workspace));
@@ -2695,13 +2693,13 @@ TEST(BtreeBalance, NonrootBalanceProducesFiveSiblingsAtTheReferenceBound) {
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
 
     for (std::size_t index = 0U; index < 84U; ++index) {
       RequireStatus(InsertTableLeafCell(left, index,
@@ -2759,7 +2757,7 @@ TEST(BtreeBalance, NonrootBalanceProducesFiveSiblingsAtTheReferenceBound) {
       const ByteBuffer page_image = SnapshotPage(*pager, owner, PageNumber{page_number});
       const BtreePageView leaf =
           TakeValue(BtreePageView::Parse(page_image.view(), PageNumber{page_number}, geometry));
-      ASSERT_EQ(BtreePageType::kLeafTable, leaf.type());
+      ASSERT_EQ(BtreePageType::LeafTable, leaf.type());
       ASSERT_GT(leaf.cell_count(), 0U);
       total_cells += leaf.cell_count();
       for (std::size_t index = 0U; index < leaf.cell_count(); ++index) {
@@ -2791,13 +2789,13 @@ TEST(BtreeBalance, NonrootBalanceOrdersInteriorTableCellsAndPreservesTheFinalChi
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
 
     const auto insert = [&workspace](MutableBtreePage& target, std::size_t index, PageNumber child,
                                      std::int64_t rowid) {
@@ -2835,7 +2833,7 @@ TEST(BtreeBalance, NonrootBalanceOrdersInteriorTableCellsAndPreservesTheFinalChi
     const ByteBuffer page_image = SnapshotPage(*pager, owner, PageNumber{3});
     const BtreePageView combined =
         TakeValue(BtreePageView::Parse(page_image.view(), PageNumber{3}, geometry));
-    ASSERT_EQ(BtreePageType::kInteriorTable, combined.type());
+    ASSERT_EQ(BtreePageType::InteriorTable, combined.type());
     ASSERT_EQ(8U, combined.cell_count());
     const std::array<PageNumber, 8> expected_children{
         PageNumber{10}, PageNumber{11}, PageNumber{12}, PageNumber{20},
@@ -2872,13 +2870,13 @@ TEST(BtreeBalance, NonrootBalancePadsTinyIndexLeafDividersWithoutChangingTheirPa
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
 
     for (std::size_t index = 0U; index < 30U; ++index) {
       RequireStatus(left.InsertCell(index, leaf_cell.view(), std::nullopt, {}, workspace));
@@ -2913,7 +2911,7 @@ TEST(BtreeBalance, NonrootBalancePadsTinyIndexLeafDividersWithoutChangingTheirPa
       const ByteBuffer page_image = SnapshotPage(*pager, owner, PageNumber{page_number});
       const BtreePageView leaf =
           TakeValue(BtreePageView::Parse(page_image.view(), PageNumber{page_number}, geometry));
-      ASSERT_EQ(BtreePageType::kLeafIndex, leaf.type());
+      ASSERT_EQ(BtreePageType::LeafIndex, leaf.type());
       leaf_cells += leaf.cell_count();
       for (std::size_t index = 0U; index < leaf.cell_count(); ++index) {
         EXPECT_EQ(ByteCount{4}, TakeValue(leaf.cell(index)).encoded_size());
@@ -2944,18 +2942,18 @@ TEST(BtreeBalance, NonrootBalanceKeepsStagedIndexCellsOutsideDividerScratch) {
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
 
     const auto insert_leaf = [&](MutableBtreePage& target, std::size_t index,
                                  MutableByteView staged_copy) {
       const FormattedCell cell = TakeValue(FillIndexCell(owner, geometry, workspace, payload.view(),
-                                                         BtreePageType::kLeafIndex, std::nullopt));
+                                                         BtreePageType::LeafIndex, std::nullopt));
       EXPECT_EQ(108U, cell.bytes.size());
       return target.InsertCell(index, cell.bytes, std::nullopt, staged_copy, workspace);
     };
@@ -2972,7 +2970,7 @@ TEST(BtreeBalance, NonrootBalanceKeepsStagedIndexCellsOutsideDividerScratch) {
 
     const auto divider = [&](PageNumber child) {
       return TakeValue(FillIndexCell(owner, geometry, workspace, payload.view(),
-                                     BtreePageType::kInteriorIndex, child));
+                                     BtreePageType::InteriorIndex, child));
     };
     const FormattedCell left_divider = divider(left.page_number());
     ASSERT_EQ(112U, left_divider.bytes.size());
@@ -3003,7 +3001,7 @@ TEST(BtreeBalance, NonrootBalanceKeepsStagedIndexCellsOutsideDividerScratch) {
       const ByteBuffer page_image = SnapshotPage(*pager, owner, child);
       const BtreePageView leaf =
           TakeValue(BtreePageView::Parse(page_image.view(), child, geometry));
-      ASSERT_EQ(BtreePageType::kLeafIndex, leaf.type());
+      ASSERT_EQ(BtreePageType::LeafIndex, leaf.type());
       leaf_cells += leaf.cell_count();
     }
     EXPECT_EQ(17U, leaf_cells + parent_view.cell_count());
@@ -3029,13 +3027,13 @@ TEST(BtreeBalance, NonrootBalanceOrdersInteriorIndexCellsAndPreservesTheFinalChi
     const AllocatedBtreePage middle_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     MutableBtreePage middle = TakeValue(MutableBtreePage::Initialize(
-        owner, middle_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, middle_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
 
     const auto insert = [&workspace](MutableBtreePage& target, std::size_t index, PageNumber child,
                                      std::uint8_t marker) {
@@ -3076,7 +3074,7 @@ TEST(BtreeBalance, NonrootBalanceOrdersInteriorIndexCellsAndPreservesTheFinalChi
     const ByteBuffer page_image = SnapshotPage(*pager, owner, PageNumber{3});
     const BtreePageView combined =
         TakeValue(BtreePageView::Parse(page_image.view(), PageNumber{3}, geometry));
-    ASSERT_EQ(BtreePageType::kInteriorIndex, combined.type());
+    ASSERT_EQ(BtreePageType::InteriorIndex, combined.type());
     ASSERT_EQ(8U, combined.cell_count());
     const std::array<PageNumber, 8> expected_children{
         PageNumber{10}, PageNumber{11}, PageNumber{12}, PageNumber{20},
@@ -3110,9 +3108,9 @@ TEST(BtreeBalance, NonrootBalanceShallowsAnEmptyPageOneRoot) {
     ASSERT_EQ(PageNumber{2}, child_allocation.page_number);
     const std::size_t root_slot = TakeValue(owner.Borrow(PageNumber{1}));
     MutableBtreePage root = TakeValue(MutableBtreePage::Open(owner, root_slot, geometry));
-    RequireStatus(root.Zero(BtreePageType::kInteriorTable));
+    RequireStatus(root.Zero(BtreePageType::InteriorTable));
     MutableBtreePage child = TakeValue(MutableBtreePage::Initialize(
-        owner, child_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, child_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(root.SetRightmostChild(child.page_number()));
     const ByteBuffer header_before =
         ByteBuffer::CopyOf(TakeValue(owner.Frame(root_slot)).get().bytes().first(100U));
@@ -3129,7 +3127,7 @@ TEST(BtreeBalance, NonrootBalanceShallowsAnEmptyPageOneRoot) {
     EXPECT_EQ(1U, Load32(root_bytes, 36U));
     const BtreePageView root_view =
         TakeValue(BtreePageView::Parse(root_bytes, PageNumber{1}, geometry));
-    EXPECT_EQ(BtreePageType::kLeafTable, root_view.type());
+    EXPECT_EQ(BtreePageType::LeafTable, root_view.type());
     EXPECT_EQ(0U, root_view.cell_count());
     EXPECT_FALSE(root_view.rightmost_child().has_value());
   }
@@ -3169,7 +3167,7 @@ TEST(BtreeBalance, CursorBalanceDeepensAndSplitsAnOverfullRoot) {
         TakeValue(owner.Frame(TakeValue(owner.Borrow(PageNumber{1})))).get().bytes();
     const BtreePageView root_view =
         TakeValue(BtreePageView::Parse(root_bytes, PageNumber{1}, geometry));
-    ASSERT_EQ(BtreePageType::kInteriorTable, root_view.type());
+    ASSERT_EQ(BtreePageType::InteriorTable, root_view.type());
     ASSERT_EQ(1U, root_view.cell_count());
     const BtreeCellView divider = TakeValue(root_view.cell(0U));
     EXPECT_EQ(PageNumber{2}, divider.left_child().value_or(PageNumber{}));
@@ -3204,11 +3202,11 @@ TEST(BtreeBalance, CursorBalancePropagatesQuickBalanceIntoTheRoot) {
     const AllocatedBtreePage leaf_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const std::size_t root_slot = TakeValue(owner.Borrow(PageNumber{1}));
     MutableBtreePage root = TakeValue(MutableBtreePage::Open(owner, root_slot, geometry));
-    RequireStatus(root.Zero(BtreePageType::kInteriorTable));
+    RequireStatus(root.Zero(BtreePageType::InteriorTable));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage leaf = TakeValue(MutableBtreePage::Initialize(
-        owner, leaf_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, leaf_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(root.SetRightmostChild(parent.page_number()));
     const ByteBuffer large_divider = TableInteriorCell(PageNumber{100}, -1);
     for (std::size_t index = 0U; index < 33U; ++index) {
@@ -3237,7 +3235,7 @@ TEST(BtreeBalance, CursorBalancePropagatesQuickBalanceIntoTheRoot) {
     const ByteView root_bytes = TakeValue(owner.Frame(root_slot)).get().bytes();
     const BtreePageView root_view =
         TakeValue(BtreePageView::Parse(root_bytes, PageNumber{1}, geometry));
-    ASSERT_EQ(BtreePageType::kInteriorTable, root_view.type());
+    ASSERT_EQ(BtreePageType::InteriorTable, root_view.type());
     ASSERT_EQ(1U, root_view.cell_count());
     EXPECT_EQ(PageNumber{2}, TakeValue(root_view.cell(0U)).left_child().value_or(PageNumber{}));
     EXPECT_EQ(PageNumber{5}, root_view.rightmost_child().value_or(PageNumber{}));
@@ -3246,7 +3244,7 @@ TEST(BtreeBalance, CursorBalancePropagatesQuickBalanceIntoTheRoot) {
       const ByteBuffer page_image = SnapshotPage(*pager, owner, PageNumber{page_number});
       const BtreePageView leaf_view =
           TakeValue(BtreePageView::Parse(page_image.view(), PageNumber{page_number}, geometry));
-      ASSERT_EQ(BtreePageType::kLeafTable, leaf_view.type());
+      ASSERT_EQ(BtreePageType::LeafTable, leaf_view.type());
       ASSERT_EQ(1U, leaf_view.cell_count());
       EXPECT_EQ(static_cast<std::int64_t>(page_number - 2U), TakeValue(leaf_view.cell(0U)).rowid());
     }
@@ -3274,15 +3272,15 @@ TEST(BtreeBalance, CursorBalancePreservesAStagedAncestorDivider) {
     const AllocatedBtreePage left_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const std::size_t root_slot = TakeValue(owner.Borrow(PageNumber{1}));
     MutableBtreePage root = TakeValue(MutableBtreePage::Open(owner, root_slot, geometry));
-    RequireStatus(root.Zero(BtreePageType::kInteriorTable));
+    RequireStatus(root.Zero(BtreePageType::InteriorTable));
     MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
-        owner, parent_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     MutableBtreePage current = TakeValue(MutableBtreePage::Initialize(
-        owner, current_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, current_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(root.SetRightmostChild(parent.page_number()));
     const ByteBuffer large_divider = TableInteriorCell(PageNumber{100}, -1);
     for (std::size_t index = 0U; index < 32U; ++index) {
@@ -3353,9 +3351,9 @@ TEST(BtreeBalance, CursorBalanceShallowsAnUnderfullRootChild) {
     const AllocatedBtreePage child_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const std::size_t root_slot = TakeValue(owner.Borrow(PageNumber{1}));
     MutableBtreePage root = TakeValue(MutableBtreePage::Open(owner, root_slot, geometry));
-    RequireStatus(root.Zero(BtreePageType::kInteriorTable));
+    RequireStatus(root.Zero(BtreePageType::InteriorTable));
     MutableBtreePage child = TakeValue(MutableBtreePage::Initialize(
-        owner, child_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, child_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(root.SetRightmostChild(child.page_number()));
     RequireStatus(InsertTableLeafCell(child, 0U, TableLeafSpec{.rowid = 1, .payload_size = 0U}, {},
                                       workspace));
@@ -3375,7 +3373,7 @@ TEST(BtreeBalance, CursorBalanceShallowsAnUnderfullRootChild) {
     const ByteView root_bytes = TakeValue(owner.Frame(root_slot)).get().bytes();
     const BtreePageView root_view =
         TakeValue(BtreePageView::Parse(root_bytes, PageNumber{1}, geometry));
-    ASSERT_EQ(BtreePageType::kLeafTable, root_view.type());
+    ASSERT_EQ(BtreePageType::LeafTable, root_view.type());
     ASSERT_EQ(1U, root_view.cell_count());
     EXPECT_EQ(1, TakeValue(root_view.cell(0U)).rowid());
     EXPECT_EQ(PageNumber{2}, PageNumber{Load32(root_bytes, 32U)});
@@ -3400,9 +3398,9 @@ TEST(BtreeBalance, CursorBalanceStopsAtTheReferenceFreeSpaceThreshold) {
     const AllocatedBtreePage child_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const std::size_t root_slot = TakeValue(owner.Borrow(PageNumber{1}));
     MutableBtreePage root = TakeValue(MutableBtreePage::Open(owner, root_slot, geometry));
-    RequireStatus(root.Zero(BtreePageType::kInteriorTable));
+    RequireStatus(root.Zero(BtreePageType::InteriorTable));
     MutableBtreePage child = TakeValue(MutableBtreePage::Initialize(
-        owner, child_allocation.owner_slot, geometry, BtreePageType::kLeafTable));
+        owner, child_allocation.owner_slot, geometry, BtreePageType::LeafTable));
     RequireStatus(root.SetRightmostChild(child.page_number()));
     RequireStatus(InsertTableLeafCell(child, 0U, TableLeafSpec{.rowid = 1, .payload_size = 200U},
                                       {}, workspace));
@@ -3472,14 +3470,14 @@ TEST(BtreeBalance, DeepensAnOverfullLeafRootAndTransfersItsStagedCell) {
     EXPECT_TRUE(std::ranges::equal(expected_header, root_bytes.first<100>()));
     const BtreePageView root_view =
         TakeValue(BtreePageView::Parse(root_bytes, PageNumber{1}, geometry));
-    EXPECT_EQ(BtreePageType::kInteriorTable, root_view.type());
+    EXPECT_EQ(BtreePageType::InteriorTable, root_view.type());
     EXPECT_EQ(0U, root_view.cell_count());
     EXPECT_EQ(child.page_number(), root_view.rightmost_child().value_or(PageNumber{}));
 
     const BtreePageView child_view = TakeValue(BtreePageView::Parse(
         TakeValue(owner.Frame(TakeValue(owner.Borrow(child.page_number())))).get().bytes(),
         child.page_number(), geometry));
-    EXPECT_EQ(BtreePageType::kLeafTable, child_view.type());
+    EXPECT_EQ(BtreePageType::LeafTable, child_view.type());
     ASSERT_EQ(1U, child_view.cell_count());
     EXPECT_EQ(1, TakeValue(child_view.cell(0U)).rowid());
     const ByteView child_bytes =
@@ -3492,8 +3490,7 @@ TEST(BtreeBalance, DeepensAnOverfullLeafRootAndTransfersItsStagedCell) {
     const std::optional<StagedCell> staged = child.staged_cell(0U);
     ASSERT_TRUE(staged.has_value());
     EXPECT_EQ(1U, staged->index);
-    const ByteBuffer staged_page =
-        CellImagePage(staged->bytes, BtreePageType::kLeafTable, geometry);
+    const ByteBuffer staged_page = CellImagePage(staged->bytes, BtreePageType::LeafTable, geometry);
     EXPECT_EQ(
         2,
         TakeValue(
@@ -3518,7 +3515,7 @@ TEST(BtreeBalance, DeepensAnInteriorRootWithoutChangingTheChildPageKind) {
     const AllocatedBtreePage root_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage existing_child = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage root = TakeValue(MutableBtreePage::Initialize(
-        owner, root_allocation.owner_slot, geometry, BtreePageType::kInteriorTable));
+        owner, root_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
     RequireStatus(root.SetRightmostChild(existing_child.page_number));
     const ByteBuffer large_divider = TableInteriorCell(existing_child.page_number, -1);
     for (std::size_t index = 0U; index < 33U; ++index) {
@@ -3533,8 +3530,8 @@ TEST(BtreeBalance, DeepensAnInteriorRootWithoutChangingTheChildPageKind) {
 
     const MutableBtreePage child = TakeValue(MutableBtreePage::BalanceDeeper(root));
 
-    EXPECT_EQ(BtreePageType::kInteriorTable, root.type());
-    EXPECT_EQ(BtreePageType::kInteriorTable, child.type());
+    EXPECT_EQ(BtreePageType::InteriorTable, root.type());
+    EXPECT_EQ(BtreePageType::InteriorTable, child.type());
     EXPECT_EQ(0U, root.cell_count());
     EXPECT_EQ(0U, root.staged_count());
     EXPECT_EQ(33U, child.cell_count());
@@ -3580,7 +3577,7 @@ TEST(BtreeBalance, RejectsRootDeepeningWhenAStagedCellAliasesTheRootPage) {
     const auto deepened = MutableBtreePage::BalanceDeeper(root);
 
     ASSERT_FALSE(deepened.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, deepened.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, deepened.error().code());
     EXPECT_EQ(1U, pager->page_count());
     EXPECT_TRUE(std::ranges::equal(before.view(), TakeValue(owner.Frame(root_slot)).get().bytes()));
     EXPECT_FALSE(pager->write_failure_code().has_value());
@@ -3605,15 +3602,15 @@ TEST(BtreeInsert, InsertsTableRowsInOrderAndRejectsInsertOnlyDuplicates) {
     return cursor.InsertTable(rowid, payload, mode, workspace);
   };
 
-  RequireStatus(insert(2, std::byte{0x22}, BtreeInsertMode::kInsertOnly));
-  RequireStatus(insert(1, std::byte{0x11}, BtreeInsertMode::kInsertOnly));
-  RequireStatus(insert(3, std::byte{0x33}, BtreeInsertMode::kInsertOnly));
+  RequireStatus(insert(2, std::byte{0x22}, BtreeInsertMode::InsertOnly));
+  RequireStatus(insert(1, std::byte{0x11}, BtreeInsertMode::InsertOnly));
+  RequireStatus(insert(3, std::byte{0x33}, BtreeInsertMode::InsertOnly));
 
   const ByteBuffer before =
       ByteBuffer::CopyOf(TakeValue(pager->ReadPage(PageNumber{1})).frame().bytes());
-  const auto duplicate = insert(2, std::byte{0x7f}, BtreeInsertMode::kInsertOnly);
+  const auto duplicate = insert(2, std::byte{0x7f}, BtreeInsertMode::InsertOnly);
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
   EXPECT_TRUE(
       std::ranges::equal(before.view(), TakeValue(pager->ReadPage(PageNumber{1})).frame().bytes()));
   EXPECT_FALSE(pager->write_failure_code().has_value());
@@ -3623,7 +3620,7 @@ TEST(BtreeInsert, InsertsTableRowsInOrderAndRejectsInsertOnlyDuplicates) {
   const ByteBuffer root_image = SnapshotPage(*pager, PageNumber{1});
   const BtreePageView root =
       TakeValue(BtreePageView::Parse(root_image.view(), PageNumber{1}, geometry));
-  ASSERT_EQ(BtreePageType::kLeafTable, root.type());
+  ASSERT_EQ(BtreePageType::LeafTable, root.type());
   ASSERT_EQ(3U, root.cell_count());
   for (std::size_t index = 0U; index < root.cell_count(); ++index) {
     const BtreeCellView cell = TakeValue(root.cell(index));
@@ -3648,7 +3645,7 @@ TEST(WritableCursor, MatchesNativeNearestPredecessorInsteadOfAlwaysChoosingSucce
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
     constexpr std::array payload{std::byte{0x41}};
     for (const std::int64_t rowid : {2, 4, 6}) {
-      RequireStatus(cursor.InsertTable(rowid, payload, BtreeInsertMode::kInsertOnly, workspace));
+      RequireStatus(cursor.InsertTable(rowid, payload, BtreeInsertMode::InsertOnly, workspace));
     }
 
     const TableSeekResult nearest = TakeValue(cursor.SeekTable(3));
@@ -3679,7 +3676,7 @@ TEST(BtreeInsert, BalancesASequenceOfLargeTableRows) {
     const ByteBuffer payload =
         FilledBuffer(380U, static_cast<std::byte>(static_cast<std::uint8_t>(rowid)));
     RequireStatus(
-        cursor.InsertTable(rowid, payload.view(), BtreeInsertMode::kInsertOnly, workspace));
+        cursor.InsertTable(rowid, payload.view(), BtreeInsertMode::InsertOnly, workspace));
   }
 
   EXPECT_GT(pager->page_count(), 1U);
@@ -3688,7 +3685,7 @@ TEST(BtreeInsert, BalancesASequenceOfLargeTableRows) {
   const ByteBuffer root_image = SnapshotPage(*pager, PageNumber{1});
   const BtreePageView root =
       TakeValue(BtreePageView::Parse(root_image.view(), PageNumber{1}, geometry));
-  EXPECT_EQ(BtreePageType::kInteriorTable, root.type());
+  EXPECT_EQ(BtreePageType::InteriorTable, root.type());
   for (std::int64_t rowid = 1; rowid <= 6; ++rowid) {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
@@ -3716,7 +3713,7 @@ TEST(BtreeInsert, SameSizeReplacementRetainsOverflowPages) {
   {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
-    RequireStatus(cursor.InsertTable(7, original.view(), BtreeInsertMode::kInsertOnly, workspace));
+    RequireStatus(cursor.InsertTable(7, original.view(), BtreeInsertMode::InsertOnly, workspace));
   }
 
   PageNumber first_overflow;
@@ -3736,7 +3733,7 @@ TEST(BtreeInsert, SameSizeReplacementRetainsOverflowPages) {
   {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
-    RequireStatus(cursor.InsertTable(7, replacement.view(), BtreeInsertMode::kReplace, workspace));
+    RequireStatus(cursor.InsertTable(7, replacement.view(), BtreeInsertMode::Replace, workspace));
   }
 
   EXPECT_EQ(page_count_before, pager->page_count());
@@ -3778,7 +3775,7 @@ TEST(BtreeInsert, DifferentSizeReplacementReleasesTheOldOverflowChain) {
   {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
-    RequireStatus(cursor.InsertTable(9, original.view(), BtreeInsertMode::kInsertOnly, workspace));
+    RequireStatus(cursor.InsertTable(9, original.view(), BtreeInsertMode::InsertOnly, workspace));
   }
   const std::uint32_t free_count_before =
       Load32(TakeValue(pager->ReadPage(PageNumber{1})).frame().bytes(), 36U);
@@ -3786,7 +3783,7 @@ TEST(BtreeInsert, DifferentSizeReplacementReleasesTheOldOverflowChain) {
   {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
-    RequireStatus(cursor.InsertTable(9, replacement.view(), BtreeInsertMode::kReplace, workspace));
+    RequireStatus(cursor.InsertTable(9, replacement.view(), BtreeInsertMode::Replace, workspace));
   }
 
   EXPECT_GT(Load32(TakeValue(pager->ReadPage(PageNumber{1})).frame().bytes(), 36U),
@@ -3817,7 +3814,7 @@ TEST(BtreeInsert, SameLocalCellSizeReplacementKeepsTheCellOffset) {
   {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
-    RequireStatus(cursor.InsertTable(1, {}, BtreeInsertMode::kInsertOnly, workspace));
+    RequireStatus(cursor.InsertTable(1, {}, BtreeInsertMode::InsertOnly, workspace));
   }
   const BtreePageGeometry geometry = TakeValue(
       BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
@@ -3831,7 +3828,7 @@ TEST(BtreeInsert, SameLocalCellSizeReplacementKeepsTheCellOffset) {
   {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
-    RequireStatus(cursor.InsertTable(1, payload, BtreeInsertMode::kReplace, workspace));
+    RequireStatus(cursor.InsertTable(1, payload, BtreeInsertMode::Replace, workspace));
   }
 
   const ByteBuffer after_image = SnapshotPage(*pager, PageNumber{1});
@@ -3859,13 +3856,13 @@ TEST(BtreeInsert, InsertsIndexRecordsInOrderAndRejectsDuplicates) {
     MutationPageOwner owner{*pager};
     const AllocatedBtreePage root = TakeValue(AllocateBtreePage(owner, geometry));
     static_cast<void>(TakeValue(
-        MutableBtreePage::Initialize(owner, root.owner_slot, geometry, BtreePageType::kLeafIndex)));
+        MutableBtreePage::Initialize(owner, root.owner_slot, geometry, BtreePageType::LeafIndex)));
     root_page = root.page_number;
   }
   ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
   BtreeWriteWorkspace workspace = TakeValue(
       BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 1> columns{
       IndexColumnOrder{BinaryCollation()},
   };
@@ -3880,13 +3877,13 @@ TEST(BtreeInsert, InsertsIndexRecordsInOrderAndRejectsDuplicates) {
     return cursor.InsertIndex(record.view(), key, mode, scratch, workspace);
   };
 
-  RequireStatus(insert(2, BtreeInsertMode::kInsertOnly));
-  RequireStatus(insert(1, BtreeInsertMode::kInsertOnly));
-  RequireStatus(insert(3, BtreeInsertMode::kInsertOnly));
+  RequireStatus(insert(2, BtreeInsertMode::InsertOnly));
+  RequireStatus(insert(1, BtreeInsertMode::InsertOnly));
+  RequireStatus(insert(3, BtreeInsertMode::InsertOnly));
   const ByteBuffer before = SnapshotPage(*pager, root_page);
-  const auto duplicate = insert(2, BtreeInsertMode::kInsertOnly);
+  const auto duplicate = insert(2, BtreeInsertMode::InsertOnly);
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
   EXPECT_TRUE(std::ranges::equal(before.view(), SnapshotPage(*pager, root_page).view()));
   EXPECT_FALSE(pager->write_failure_code().has_value());
   {
@@ -3898,9 +3895,9 @@ TEST(BtreeInsert, InsertsIndexRecordsInOrderAndRejectsDuplicates) {
         TakeValue(test::OpenWritableIndexCursor(*database, owner, root_page, columns, options));
     ResizablePayloadScratch scratch;
     const auto mismatched = cursor.InsertIndex(mismatched_record.view(), comparison_key,
-                                               BtreeInsertMode::kInsertOnly, scratch, workspace);
+                                               BtreeInsertMode::InsertOnly, scratch, workspace);
     ASSERT_FALSE(mismatched.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, mismatched.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, mismatched.error().code());
   }
   EXPECT_TRUE(std::ranges::equal(before.view(), SnapshotPage(*pager, root_page).view()));
   {
@@ -3916,16 +3913,16 @@ TEST(BtreeInsert, InsertsIndexRecordsInOrderAndRejectsDuplicates) {
         TakeValue(test::OpenWritableIndexCursor(*database, owner, root_page, two_columns, options));
     ResizablePayloadScratch scratch;
     const auto incomplete =
-        cursor.InsertIndex(record.view(), prefix, BtreeInsertMode::kInsertOnly, scratch, workspace);
+        cursor.InsertIndex(record.view(), prefix, BtreeInsertMode::InsertOnly, scratch, workspace);
     ASSERT_FALSE(incomplete.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, incomplete.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, incomplete.error().code());
   }
   EXPECT_TRUE(std::ranges::equal(before.view(), SnapshotPage(*pager, root_page).view()));
 
   const ByteBuffer root_image = SnapshotPage(*pager, root_page);
   const BtreePageView root =
       TakeValue(BtreePageView::Parse(root_image.view(), root_page, geometry));
-  ASSERT_EQ(BtreePageType::kLeafIndex, root.type());
+  ASSERT_EQ(BtreePageType::LeafIndex, root.type());
   ASSERT_EQ(3U, root.cell_count());
   for (std::size_t index = 0U; index < root.cell_count(); ++index) {
     const std::array<SqlValue, 1> key{
@@ -3950,13 +3947,13 @@ TEST(BtreeInsert, BalancesLargeIndexRecordsInsertedOutOfOrder) {
     MutationPageOwner owner{*pager};
     const AllocatedBtreePage root = TakeValue(AllocateBtreePage(owner, geometry));
     static_cast<void>(TakeValue(
-        MutableBtreePage::Initialize(owner, root.owner_slot, geometry, BtreePageType::kLeafIndex)));
+        MutableBtreePage::Initialize(owner, root.owner_slot, geometry, BtreePageType::LeafIndex)));
     root_page = root.page_number;
   }
   ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
   BtreeWriteWorkspace workspace = TakeValue(
       BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 1> columns{
       IndexColumnOrder{BinaryCollation()},
   };
@@ -3973,7 +3970,7 @@ TEST(BtreeInsert, BalancesLargeIndexRecordsInsertedOutOfOrder) {
     WritableCursor cursor =
         TakeValue(test::OpenWritableIndexCursor(*database, owner, root_page, columns, options));
     ResizablePayloadScratch scratch;
-    return cursor.InsertIndex(record.view(), key, BtreeInsertMode::kInsertOnly, scratch, workspace);
+    return cursor.InsertIndex(record.view(), key, BtreeInsertMode::InsertOnly, scratch, workspace);
   };
   const std::array<std::uint8_t, 12> insertion_order{7U, 1U, 10U, 4U, 12U, 2U,
                                                      9U, 5U, 11U, 3U, 8U,  6U};
@@ -3985,7 +3982,7 @@ TEST(BtreeInsert, BalancesLargeIndexRecordsInsertedOutOfOrder) {
   const ByteBuffer root_image = SnapshotPage(*pager, root_page);
   const BtreePageView root =
       TakeValue(BtreePageView::Parse(root_image.view(), root_page, geometry));
-  EXPECT_EQ(BtreePageType::kInteriorIndex, root.type());
+  EXPECT_EQ(BtreePageType::InteriorIndex, root.type());
   for (std::uint8_t marker = 1U; marker <= 12U; ++marker) {
     std::array<SqlValue, 1> key = make_key(marker);
     MutationPageOwner owner{*pager};
@@ -4002,7 +3999,7 @@ TEST(BtreeInsert, ReplacesAnInteriorIndexRecordWithoutChangingItsLeftChild) {
   auto database = OpenInitialized<BtreeDatabase>(vfs);
   Pager* const pager = database == nullptr ? nullptr : &database->pager();
   ASSERT_NE(nullptr, pager);
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const ByteBuffer ten = TakeValue(EncodeRecord(std::array{SqlValue::Integer(10)}, options));
   const ByteBuffer forty_two = TakeValue(EncodeRecord(std::array{SqlValue::Integer(42)}, options));
   const ByteBuffer seventy = TakeValue(EncodeRecord(std::array{SqlValue::Integer(70)}, options));
@@ -4019,16 +4016,16 @@ TEST(BtreeInsert, ReplacesAnInteriorIndexRecordWithoutChangingItsLeftChild) {
   }
   {
     auto root = TakeValue(pager->WritePage(PageNumber{2}));
-    WriteIndexPage(root.mutable_bytes().value(), BtreePageType::kInteriorIndex, forty_two.view(),
+    WriteIndexPage(root.mutable_bytes().value(), BtreePageType::InteriorIndex, forty_two.view(),
                    PageNumber{3}, PageNumber{4});
   }
   {
     auto left = TakeValue(pager->WritePage(PageNumber{3}));
-    WriteIndexPage(left.mutable_bytes().value(), BtreePageType::kLeafIndex, ten.view());
+    WriteIndexPage(left.mutable_bytes().value(), BtreePageType::LeafIndex, ten.view());
   }
   {
     auto right = TakeValue(pager->WritePage(PageNumber{4}));
-    WriteIndexPage(right.mutable_bytes().value(), BtreePageType::kLeafIndex, seventy.view());
+    WriteIndexPage(right.mutable_bytes().value(), BtreePageType::LeafIndex, seventy.view());
   }
   {
     auto page_one = TakeValue(pager->WritePage(PageNumber{1}));
@@ -4050,7 +4047,7 @@ TEST(BtreeInsert, ReplacesAnInteriorIndexRecordWithoutChangingItsLeftChild) {
         TakeValue(test::OpenWritableIndexCursor(*database, owner, PageNumber{2}, columns, options));
     ResizablePayloadScratch scratch;
     RequireStatus(
-        cursor.InsertIndex(wide_forty_two, key, BtreeInsertMode::kReplace, scratch, workspace));
+        cursor.InsertIndex(wide_forty_two, key, BtreeInsertMode::Replace, scratch, workspace));
   }
 
   const BtreePageGeometry geometry = TakeValue(
@@ -4077,7 +4074,7 @@ TEST(BtreeInsert, GrowingInteriorIndexReplacementStagesAndBalances) {
   ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
   BtreeWriteWorkspace workspace = TakeValue(
       BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 1> columns{
       IndexColumnOrder{BinaryCollation()},
   };
@@ -4089,14 +4086,14 @@ TEST(BtreeInsert, GrowingInteriorIndexReplacementStagesAndBalances) {
     MutationPageOwner owner{*pager};
     const AllocatedBtreePage root_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage root = TakeValue(MutableBtreePage::Initialize(
-        owner, root_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, root_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     root_page = root.page_number();
     for (std::size_t index = 0U; index < kCellCount; ++index) {
       const ByteBuffer record = TakeValue(EncodeRecord(
           std::array{SqlValue::Integer(kFirstMarker + static_cast<std::int64_t>(index))}, options));
       const PageNumber child{static_cast<std::uint32_t>(100U + index)};
       const FormattedCell cell = TakeValue(FillIndexCell(owner, geometry, workspace, record.view(),
-                                                         BtreePageType::kInteriorIndex, child));
+                                                         BtreePageType::InteriorIndex, child));
       ASSERT_EQ(8U, cell.bytes.size());
       RequireStatus(root.InsertCell(index, cell.bytes, child, {}, workspace));
     }
@@ -4115,7 +4112,7 @@ TEST(BtreeInsert, GrowingInteriorIndexReplacementStagesAndBalances) {
         TakeValue(test::OpenWritableIndexCursor(*database, owner, root_page, columns, options));
     ResizablePayloadScratch scratch;
     RequireStatus(
-        cursor.InsertIndex(replacement, key, BtreeInsertMode::kReplace, scratch, workspace));
+        cursor.InsertIndex(replacement, key, BtreeInsertMode::Replace, scratch, workspace));
   }
 
   EXPECT_GT(pager->page_count(), root_page.value());
@@ -4145,13 +4142,13 @@ TEST(BtreeInsert, SameSizeIndexReplacementRetainsOverflowPages) {
     MutationPageOwner owner{*pager};
     const AllocatedBtreePage root = TakeValue(AllocateBtreePage(owner, geometry));
     static_cast<void>(TakeValue(
-        MutableBtreePage::Initialize(owner, root.owner_slot, geometry, BtreePageType::kLeafIndex)));
+        MutableBtreePage::Initialize(owner, root.owner_slot, geometry, BtreePageType::LeafIndex)));
     root_page = root.page_number;
   }
   ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
   BtreeWriteWorkspace workspace = TakeValue(
       BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 1> columns{
       IndexColumnOrder{BinaryCollation()},
   };
@@ -4165,7 +4162,7 @@ TEST(BtreeInsert, SameSizeIndexReplacementRetainsOverflowPages) {
         TakeValue(test::OpenWritableIndexCursor(*database, owner, root_page, columns, options));
     ResizablePayloadScratch scratch;
     RequireStatus(
-        cursor.InsertIndex(record.view(), key, BtreeInsertMode::kInsertOnly, scratch, workspace));
+        cursor.InsertIndex(record.view(), key, BtreeInsertMode::InsertOnly, scratch, workspace));
   }
 
   PageNumber first_overflow;
@@ -4189,7 +4186,7 @@ TEST(BtreeInsert, SameSizeIndexReplacementRetainsOverflowPages) {
         TakeValue(test::OpenWritableIndexCursor(*database, owner, root_page, columns, options));
     ResizablePayloadScratch scratch;
     RequireStatus(
-        cursor.InsertIndex(record.view(), key, BtreeInsertMode::kReplace, scratch, workspace));
+        cursor.InsertIndex(record.view(), key, BtreeInsertMode::Replace, scratch, workspace));
   }
   EXPECT_EQ(page_count_before, pager->page_count());
   EXPECT_EQ(free_count_before,
@@ -4221,7 +4218,7 @@ TEST(BtreeDelete, DeletesTableRowsAndRejectsMissingRowidsBeforeMutation) {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
     const std::array payload{static_cast<std::byte>(static_cast<std::uint8_t>(rowid))};
-    RequireStatus(cursor.InsertTable(rowid, payload, BtreeInsertMode::kInsertOnly, workspace));
+    RequireStatus(cursor.InsertTable(rowid, payload, BtreeInsertMode::InsertOnly, workspace));
   }
 
   const ByteBuffer before = SnapshotPage(*pager, PageNumber{1});
@@ -4230,7 +4227,7 @@ TEST(BtreeDelete, DeletesTableRowsAndRejectsMissingRowidsBeforeMutation) {
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
     const auto missing = cursor.DeleteTable(99, workspace);
     ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(ErrorCode::kNotFound, missing.error().code());
+    EXPECT_EQ(ErrorCode::NotFound, missing.error().code());
   }
   EXPECT_TRUE(std::ranges::equal(before.view(), SnapshotPage(*pager, PageNumber{1}).view()));
   EXPECT_FALSE(pager->write_failure_code().has_value());
@@ -4263,7 +4260,7 @@ TEST(BtreeDelete, TableDeleteBalancesAndShallowsTheRoot) {
     const ByteBuffer payload =
         FilledBuffer(380U, static_cast<std::byte>(static_cast<std::uint8_t>(rowid)));
     RequireStatus(
-        cursor.InsertTable(rowid, payload.view(), BtreeInsertMode::kInsertOnly, workspace));
+        cursor.InsertTable(rowid, payload.view(), BtreeInsertMode::InsertOnly, workspace));
   }
   {
     MutationPageOwner owner{*pager};
@@ -4276,7 +4273,7 @@ TEST(BtreeDelete, TableDeleteBalancesAndShallowsTheRoot) {
   const ByteBuffer root_image = SnapshotPage(*pager, PageNumber{1});
   const BtreePageView root =
       TakeValue(BtreePageView::Parse(root_image.view(), PageNumber{1}, geometry));
-  ASSERT_EQ(BtreePageType::kLeafTable, root.type());
+  ASSERT_EQ(BtreePageType::LeafTable, root.type());
   ASSERT_EQ(1U, root.cell_count());
   EXPECT_EQ(1, TakeValue(root.cell(0U)).rowid());
   EXPECT_GT(Load32(root_image.view(), 36U), 0U);
@@ -4296,7 +4293,7 @@ TEST(BtreeDelete, TableDeleteReleasesOverflowAndLeavesAnEmptyLeafRoot) {
   {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
-    RequireStatus(cursor.InsertTable(7, payload.view(), BtreeInsertMode::kInsertOnly, workspace));
+    RequireStatus(cursor.InsertTable(7, payload.view(), BtreeInsertMode::InsertOnly, workspace));
   }
   const std::uint32_t free_before =
       Load32(TakeValue(pager->ReadPage(PageNumber{1})).frame().bytes(), 36U);
@@ -4311,7 +4308,7 @@ TEST(BtreeDelete, TableDeleteReleasesOverflowAndLeavesAnEmptyLeafRoot) {
   const ByteBuffer root_image = SnapshotPage(*pager, PageNumber{1});
   const BtreePageView root =
       TakeValue(BtreePageView::Parse(root_image.view(), PageNumber{1}, geometry));
-  EXPECT_EQ(BtreePageType::kLeafTable, root.type());
+  EXPECT_EQ(BtreePageType::LeafTable, root.type());
   EXPECT_EQ(0U, root.cell_count());
   EXPECT_GT(Load32(root_image.view(), 36U), free_before);
   RequireStatus(pager->Rollback());
@@ -4330,13 +4327,13 @@ TEST(BtreeDelete, DeletesIndexLeafRecordsAndRejectsMissingKeys) {
     MutationPageOwner owner{*pager};
     const AllocatedBtreePage root = TakeValue(AllocateBtreePage(owner, geometry));
     static_cast<void>(TakeValue(
-        MutableBtreePage::Initialize(owner, root.owner_slot, geometry, BtreePageType::kLeafIndex)));
+        MutableBtreePage::Initialize(owner, root.owner_slot, geometry, BtreePageType::LeafIndex)));
     root_page = root.page_number;
   }
   ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
   BtreeWriteWorkspace workspace = TakeValue(
       BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 1> columns{
       IndexColumnOrder{BinaryCollation()},
   };
@@ -4348,7 +4345,7 @@ TEST(BtreeDelete, DeletesIndexLeafRecordsAndRejectsMissingKeys) {
         TakeValue(test::OpenWritableIndexCursor(*database, owner, root_page, columns, options));
     ResizablePayloadScratch scratch;
     RequireStatus(
-        cursor.InsertIndex(record.view(), key, BtreeInsertMode::kInsertOnly, scratch, workspace));
+        cursor.InsertIndex(record.view(), key, BtreeInsertMode::InsertOnly, scratch, workspace));
   }
 
   {
@@ -4360,7 +4357,7 @@ TEST(BtreeDelete, DeletesIndexLeafRecordsAndRejectsMissingKeys) {
     const ByteBuffer before = SnapshotPage(*pager, root_page);
     const auto missing = cursor.DeleteIndex(key, scratch, workspace);
     ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(ErrorCode::kNotFound, missing.error().code());
+    EXPECT_EQ(ErrorCode::NotFound, missing.error().code());
     EXPECT_TRUE(std::ranges::equal(before.view(), SnapshotPage(*pager, root_page).view()));
   }
   {
@@ -4393,7 +4390,7 @@ TEST(BtreeDelete, InteriorIndexDeleteMovesThePredecessorWithoutASecondSeek) {
   ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
   BtreeWriteWorkspace workspace = TakeValue(
       BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 2> columns{
       IndexColumnOrder{BinaryCollation()},
       IndexColumnOrder{BinaryCollation()},
@@ -4417,11 +4414,11 @@ TEST(BtreeDelete, InteriorIndexDeleteMovesThePredecessorWithoutASecondSeek) {
     const AllocatedBtreePage left_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage root = TakeValue(MutableBtreePage::Initialize(
-        owner, root_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, root_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     root_page = root.page_number();
     left_page = left.page_number();
     right_page = right.page_number();
@@ -4429,16 +4426,16 @@ TEST(BtreeDelete, InteriorIndexDeleteMovesThePredecessorWithoutASecondSeek) {
     for (std::size_t index = 0U; index < left_markers.size(); ++index) {
       const ByteBuffer record = make_record(left_markers[index]);
       const FormattedCell cell = TakeValue(FillIndexCell(owner, geometry, workspace, record.view(),
-                                                         BtreePageType::kLeafIndex, std::nullopt));
+                                                         BtreePageType::LeafIndex, std::nullopt));
       RequireStatus(left.InsertCell(index, cell.bytes, std::nullopt, {}, workspace));
     }
     const ByteBuffer seventy = make_record(70);
     const FormattedCell right_cell = TakeValue(FillIndexCell(
-        owner, geometry, workspace, seventy.view(), BtreePageType::kLeafIndex, std::nullopt));
+        owner, geometry, workspace, seventy.view(), BtreePageType::LeafIndex, std::nullopt));
     RequireStatus(right.InsertCell(0U, right_cell.bytes, std::nullopt, {}, workspace));
     const ByteBuffer fifty = make_record(50);
-    const FormattedCell divider = TakeValue(FillIndexCell(
-        owner, geometry, workspace, fifty.view(), BtreePageType::kInteriorIndex, left_page));
+    const FormattedCell divider = TakeValue(FillIndexCell(owner, geometry, workspace, fifty.view(),
+                                                          BtreePageType::InteriorIndex, left_page));
     RequireStatus(root.InsertCell(0U, divider.bytes, left_page, {}, workspace));
     RequireStatus(root.SetRightmostChild(right_page));
   }
@@ -4460,7 +4457,7 @@ TEST(BtreeDelete, InteriorIndexDeleteMovesThePredecessorWithoutASecondSeek) {
   const ByteBuffer root_image = SnapshotPage(*pager, root_page);
   const BtreePageView root =
       TakeValue(BtreePageView::Parse(root_image.view(), root_page, geometry));
-  ASSERT_EQ(BtreePageType::kInteriorIndex, root.type());
+  ASSERT_EQ(BtreePageType::InteriorIndex, root.type());
   ASSERT_EQ(1U, root.cell_count());
   const BtreeCellView divider = TakeValue(root.cell(0U));
   EXPECT_EQ(left_page, divider.left_child().value_or(PageNumber{}));
@@ -4490,7 +4487,7 @@ TEST(BtreeDelete, InteriorIndexDeleteStripsTinyLeafPaddingFromThePredecessor) {
   ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
   BtreeWriteWorkspace workspace = TakeValue(
       BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 1> columns{
       IndexColumnOrder{BinaryCollation()},
   };
@@ -4501,24 +4498,24 @@ TEST(BtreeDelete, InteriorIndexDeleteStripsTinyLeafPaddingFromThePredecessor) {
     const AllocatedBtreePage left_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage root = TakeValue(MutableBtreePage::Initialize(
-        owner, root_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, root_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     root_page = root.page_number();
     const ByteBuffer one = TakeValue(EncodeRecord(std::array{SqlValue::Integer(1)}, options));
-    const FormattedCell one_cell = TakeValue(FillIndexCell(
-        owner, geometry, workspace, one.view(), BtreePageType::kLeafIndex, std::nullopt));
+    const FormattedCell one_cell = TakeValue(FillIndexCell(owner, geometry, workspace, one.view(),
+                                                           BtreePageType::LeafIndex, std::nullopt));
     ASSERT_EQ(4U, one_cell.bytes.size());
     RequireStatus(left.InsertCell(0U, one_cell.bytes, std::nullopt, {}, workspace));
     const ByteBuffer three = TakeValue(EncodeRecord(std::array{SqlValue::Integer(3)}, options));
     const FormattedCell three_cell = TakeValue(FillIndexCell(
-        owner, geometry, workspace, three.view(), BtreePageType::kLeafIndex, std::nullopt));
+        owner, geometry, workspace, three.view(), BtreePageType::LeafIndex, std::nullopt));
     RequireStatus(right.InsertCell(0U, three_cell.bytes, std::nullopt, {}, workspace));
     const ByteBuffer two = TakeValue(EncodeRecord(std::array{SqlValue::Integer(2)}, options));
     const FormattedCell divider = TakeValue(FillIndexCell(
-        owner, geometry, workspace, two.view(), BtreePageType::kInteriorIndex, left.page_number()));
+        owner, geometry, workspace, two.view(), BtreePageType::InteriorIndex, left.page_number()));
     ASSERT_EQ(8U, divider.bytes.size());
     RequireStatus(root.InsertCell(0U, divider.bytes, left.page_number(), {}, workspace));
     RequireStatus(root.SetRightmostChild(right.page_number()));
@@ -4554,7 +4551,7 @@ TEST(BtreeDelete, InteriorIndexDeleteTransfersPredecessorOverflowOwnership) {
   ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
   BtreeWriteWorkspace workspace = TakeValue(
       BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 2> columns{
       IndexColumnOrder{BinaryCollation()},
       IndexColumnOrder{BinaryCollation()},
@@ -4577,30 +4574,30 @@ TEST(BtreeDelete, InteriorIndexDeleteTransfersPredecessorOverflowOwnership) {
     const AllocatedBtreePage left_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
     MutableBtreePage root = TakeValue(MutableBtreePage::Initialize(
-        owner, root_allocation.owner_slot, geometry, BtreePageType::kInteriorIndex));
+        owner, root_allocation.owner_slot, geometry, BtreePageType::InteriorIndex));
     MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
-        owner, left_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
-        owner, right_allocation.owner_slot, geometry, BtreePageType::kLeafIndex));
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafIndex));
     root_page = root.page_number();
     const ByteBuffer ten = make_record(10, 4U);
-    const FormattedCell ten_cell = TakeValue(FillIndexCell(
-        owner, geometry, workspace, ten.view(), BtreePageType::kLeafIndex, std::nullopt));
+    const FormattedCell ten_cell = TakeValue(FillIndexCell(owner, geometry, workspace, ten.view(),
+                                                           BtreePageType::LeafIndex, std::nullopt));
     RequireStatus(left.InsertCell(0U, ten_cell.bytes, std::nullopt, {}, workspace));
     const ByteBuffer forty = make_record(40, 700U);
     const FormattedCell forty_cell = TakeValue(FillIndexCell(
-        owner, geometry, workspace, forty.view(), BtreePageType::kLeafIndex, std::nullopt));
+        owner, geometry, workspace, forty.view(), BtreePageType::LeafIndex, std::nullopt));
     predecessor_overflow = forty_cell.first_overflow_page.value_or(PageNumber{});
     ASSERT_NE(PageNumber{}, predecessor_overflow);
     RequireStatus(left.InsertCell(1U, forty_cell.bytes, std::nullopt, {}, workspace));
     const ByteBuffer seventy = make_record(70, 4U);
     const FormattedCell seventy_cell = TakeValue(FillIndexCell(
-        owner, geometry, workspace, seventy.view(), BtreePageType::kLeafIndex, std::nullopt));
+        owner, geometry, workspace, seventy.view(), BtreePageType::LeafIndex, std::nullopt));
     RequireStatus(right.InsertCell(0U, seventy_cell.bytes, std::nullopt, {}, workspace));
     const ByteBuffer fifty = make_record(50, 4U);
     const FormattedCell divider =
         TakeValue(FillIndexCell(owner, geometry, workspace, fifty.view(),
-                                BtreePageType::kInteriorIndex, left.page_number()));
+                                BtreePageType::InteriorIndex, left.page_number()));
     RequireStatus(root.InsertCell(0U, divider.bytes, left.page_number(), {}, workspace));
     RequireStatus(root.SetRightmostChild(right.page_number()));
   }
@@ -4664,8 +4661,8 @@ TEST(BtreeLifecycle, CreatesTableAndIndexRoots) {
     const BtreePageView index = TakeValue(BtreePageView::Parse(
         TakeValue(owner.Frame(TakeValue(owner.Borrow(index_root)))).get().bytes(), index_root,
         geometry));
-    EXPECT_EQ(BtreePageType::kLeafTable, table.type());
-    EXPECT_EQ(BtreePageType::kLeafIndex, index.type());
+    EXPECT_EQ(BtreePageType::LeafTable, table.type());
+    EXPECT_EQ(BtreePageType::LeafIndex, index.type());
     EXPECT_EQ(0U, table.cell_count());
     EXPECT_EQ(0U, index.cell_count());
   }
@@ -4696,9 +4693,9 @@ TEST(BtreeLifecycle, ClearsTableAndIndexTreesWhileRetainingTheirRoots) {
     const ByteBuffer payload =
         FilledBuffer(380U, static_cast<std::byte>(static_cast<std::uint8_t>(rowid)));
     RequireStatus(
-        cursor.InsertTable(rowid, payload.view(), BtreeInsertMode::kInsertOnly, workspace));
+        cursor.InsertTable(rowid, payload.view(), BtreeInsertMode::InsertOnly, workspace));
   }
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const std::array<IndexColumnOrder, 1> columns{
       IndexColumnOrder{BinaryCollation()},
   };
@@ -4712,7 +4709,7 @@ TEST(BtreeLifecycle, ClearsTableAndIndexTreesWhileRetainingTheirRoots) {
         TakeValue(test::OpenWritableIndexCursor(*database, owner, index_root, columns, options));
     ResizablePayloadScratch scratch;
     RequireStatus(
-        cursor.InsertIndex(record.view(), key, BtreeInsertMode::kInsertOnly, scratch, workspace));
+        cursor.InsertIndex(record.view(), key, BtreeInsertMode::InsertOnly, scratch, workspace));
   }
 
   {
@@ -4729,8 +4726,8 @@ TEST(BtreeLifecycle, ClearsTableAndIndexTreesWhileRetainingTheirRoots) {
       TakeValue(BtreePageView::Parse(table_image.view(), table_root, geometry));
   const BtreePageView index =
       TakeValue(BtreePageView::Parse(index_image.view(), index_root, geometry));
-  EXPECT_EQ(BtreePageType::kLeafTable, table.type());
-  EXPECT_EQ(BtreePageType::kLeafIndex, index.type());
+  EXPECT_EQ(BtreePageType::LeafTable, table.type());
+  EXPECT_EQ(BtreePageType::LeafIndex, index.type());
   EXPECT_EQ(0U, table.cell_count());
   EXPECT_EQ(0U, index.cell_count());
   EXPECT_GT(Load32(SnapshotPage(*pager, PageNumber{1}).view(), 36U), 0U);
@@ -4759,7 +4756,7 @@ TEST(BtreeLifecycle, DropsAndReusesANonPageOneRoot) {
     const ByteBuffer payload =
         FilledBuffer(380U, static_cast<std::byte>(static_cast<std::uint8_t>(rowid)));
     RequireStatus(
-        cursor.InsertTable(rowid, payload.view(), BtreeInsertMode::kInsertOnly, workspace));
+        cursor.InsertTable(rowid, payload.view(), BtreeInsertMode::InsertOnly, workspace));
   }
 
   {
@@ -4777,7 +4774,7 @@ TEST(BtreeLifecycle, DropsAndReusesANonPageOneRoot) {
   const ByteBuffer root_image = SnapshotPage(*pager, root_page);
   const BtreePageView root =
       TakeValue(BtreePageView::Parse(root_image.view(), root_page, geometry));
-  EXPECT_EQ(BtreePageType::kLeafIndex, root.type());
+  EXPECT_EQ(BtreePageType::LeafIndex, root.type());
   EXPECT_EQ(0U, root.cell_count());
   RequireStatus(pager->Rollback());
 }
@@ -4795,7 +4792,7 @@ TEST(BtreeLifecycle, RejectsAChildCycleBeforeClearingTheRoot) {
     root_page = TakeValue(CreateBtreeRoot(owner, geometry, true));
     const std::size_t root_slot = TakeValue(owner.Borrow(root_page));
     MutableBtreePage root = TakeValue(MutableBtreePage::Open(owner, root_slot, geometry));
-    RequireStatus(root.Zero(BtreePageType::kInteriorTable));
+    RequireStatus(root.Zero(BtreePageType::InteriorTable));
     RequireStatus(root.SetRightmostChild(root_page));
   }
   const ByteBuffer before = SnapshotPage(*pager, root_page);
@@ -4803,7 +4800,7 @@ TEST(BtreeLifecycle, RejectsAChildCycleBeforeClearingTheRoot) {
     MutationPageOwner owner{*pager};
     const auto cleared = ClearBtree(owner, geometry, root_page);
     ASSERT_FALSE(cleared.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, cleared.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, cleared.error().code());
   }
   EXPECT_TRUE(std::ranges::equal(before.view(), SnapshotPage(*pager, root_page).view()));
   EXPECT_FALSE(pager->write_failure_code().has_value());
@@ -4831,7 +4828,7 @@ TEST(BtreeLifecycle, RejectsDroppingAnExternallyPinnedRootBeforeFreelistMutation
     MutationPageOwner owner{*pager};
     const auto dropped = DropBtree(owner, geometry, root_page);
     ASSERT_FALSE(dropped.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, dropped.error().code());
+    EXPECT_EQ(ErrorCode::Busy, dropped.error().code());
     EXPECT_EQ(root_page, external.frame().page_number());
   }
   EXPECT_TRUE(
@@ -4861,7 +4858,7 @@ TEST(BtreeLifecycle, RejectsClearingAnExternallyPinnedOverflowPage) {
   {
     MutationPageOwner owner{*pager};
     WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, root_page));
-    RequireStatus(cursor.InsertTable(7, payload.view(), BtreeInsertMode::kInsertOnly, workspace));
+    RequireStatus(cursor.InsertTable(7, payload.view(), BtreeInsertMode::InsertOnly, workspace));
   }
   PageNumber overflow_page;
   {
@@ -4880,7 +4877,7 @@ TEST(BtreeLifecycle, RejectsClearingAnExternallyPinnedOverflowPage) {
     MutationPageOwner owner{*pager};
     const auto cleared = ClearBtree(owner, geometry, root_page);
     ASSERT_FALSE(cleared.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, cleared.error().code());
+    EXPECT_EQ(ErrorCode::Busy, cleared.error().code());
     EXPECT_EQ(overflow_page, external.frame().page_number());
   }
   EXPECT_TRUE(
@@ -4946,7 +4943,7 @@ TEST(WritableCursor, AcceptsTwentyLevelsAndRejectsTwentyOne) {
       WritableCursor cursor = TakeValue(WritableCursor::OpenTable(*database, owner, PageNumber{1}));
       const auto too_deep = cursor.SeekTable(1);
       ASSERT_FALSE(too_deep.has_value());
-      EXPECT_EQ(ErrorCode::kCorruption, too_deep.error().code());
+      EXPECT_EQ(ErrorCode::Corruption, too_deep.error().code());
       EXPECT_EQ(BtreeCursorPhase::Fault, cursor.state());
     }
     RequireStatus(pager->Rollback());
@@ -4993,7 +4990,7 @@ TEST(BtreeIndexSearch, DoesNotCompareEmptyInputOrRetryAfterTheFirstError) {
   std::size_t comparisons = 0;
   const auto fail = [&](std::size_t) -> Result<std::weak_ordering> {
     ++comparisons;
-    return std::unexpected(Error::Create(ErrorCode::kIo, "injected index comparison failure"));
+    return std::unexpected(Error::Create(ErrorCode::Io, "injected index comparison failure"));
   };
   const auto empty = TakeValue(SearchIndexCells(0, fail));
   EXPECT_EQ(0U, comparisons);
@@ -5002,7 +4999,7 @@ TEST(BtreeIndexSearch, DoesNotCompareEmptyInputOrRetryAfterTheFirstError) {
   EXPECT_EQ(-1, empty.comparison);
   const auto failed = SearchIndexCells(3, fail);
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_EQ("injected index comparison failure", failed.error().message());
   EXPECT_EQ(1U, comparisons);
 }
@@ -5031,7 +5028,7 @@ TEST(WritableCursor, RetainsOpenedIndexOrdersAndCodecAfterTheirInputOwnerExpires
   RequireStatus(pager->BeginWrite());
   const BtreePageGeometry geometry = TakeValue(
       BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kOne};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::One};
   ByteBuffer workspace_reconstruction_scratch{pager->page_size()};
   BtreeWriteWorkspace workspace = TakeValue(BtreeWriteWorkspace::Create(
       pager->page_size(), workspace_reconstruction_scratch.mutable_view()));
@@ -5045,8 +5042,8 @@ TEST(WritableCursor, RetainsOpenedIndexOrdersAndCodecAfterTheirInputOwnerExpires
     std::optional<WritableCursor> retained;
     {
       const std::array columns{
-          IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                           IndexNullPlacement::kLast},
+          IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending,
+                           IndexNullPlacement::Last},
       };
       auto comparison_info = TakeValue(IndexComparisonInfo::CopyOf(columns));
       {
@@ -5057,8 +5054,8 @@ TEST(WritableCursor, RetainsOpenedIndexOrdersAndCodecAfterTheirInputOwnerExpires
         for (const auto text : {"a", "c", "B"}) {
           const std::array key{SqlValue::Text(text)};
           const ByteBuffer record = TakeValue(EncodeRecord(key, options));
-          RequireStatus(cursor.InsertIndex(record.view(), key, BtreeInsertMode::kInsertOnly,
-                                           scratch, workspace));
+          RequireStatus(cursor.InsertIndex(record.view(), key, BtreeInsertMode::InsertOnly, scratch,
+                                           workspace));
         }
       }
       retained.emplace(TakeValue(WritableCursor::OpenIndex(*database, retained_owner, root_page,
@@ -5067,17 +5064,17 @@ TEST(WritableCursor, RetainsOpenedIndexOrdersAndCodecAfterTheirInputOwnerExpires
       const auto missing =
           WritableCursor::OpenIndex(*database, retained_owner, root_page, comparison_info, options);
       ASSERT_FALSE(missing.has_value());
-      EXPECT_EQ(ErrorCode::kMisuse, missing.error().code());
+      EXPECT_EQ(ErrorCode::Misuse, missing.error().code());
       EXPECT_EQ(pins, pager->cache_pin_count());
     }
     ASSERT_TRUE(retained.has_value());
-    EXPECT_EQ(RecordSchemaFormat::kOne, retained->record_options().schema_format);
+    EXPECT_EQ(RecordSchemaFormat::One, retained->record_options().schema_format);
     const auto retained_columns = retained->IndexColumns();
     ASSERT_EQ(1U, retained_columns.size());
     ASSERT_NE(nullptr, retained_columns.data());
     EXPECT_EQ(&NoCaseCollation(), &retained_columns[0].collation());
-    EXPECT_EQ(IndexSortDirection::kDescending, retained_columns[0].direction());
-    EXPECT_EQ(IndexNullPlacement::kLast, retained_columns[0].null_placement());
+    EXPECT_EQ(IndexSortDirection::Descending, retained_columns[0].direction());
+    EXPECT_EQ(IndexNullPlacement::Last, retained_columns[0].null_placement());
     ResizablePayloadScratch scratch;
     const auto found = TakeValue(retained->SeekIndex(std::array{SqlValue::Text("b")}, scratch));
     EXPECT_TRUE(found.exact);
@@ -5094,7 +5091,7 @@ TEST(WritableCursor, UsesNativeColdIndexCandidateForAnAbsentKey) {
   RequireStatus(pager->BeginWrite());
   const BtreePageGeometry geometry = TakeValue(
       BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   ByteBuffer workspace_reconstruction_scratch{pager->page_size()};
   BtreeWriteWorkspace workspace = TakeValue(BtreeWriteWorkspace::Create(
       pager->page_size(), workspace_reconstruction_scratch.mutable_view()));
@@ -5109,7 +5106,7 @@ TEST(WritableCursor, UsesNativeColdIndexCandidateForAnAbsentKey) {
       const ByteBuffer record = TakeValue(EncodeRecord(
           std::array{SqlValue::Integer(rowid * 2), SqlValue::Integer(rowid)}, options));
       const FormattedCell cell = TakeValue(FillIndexCell(owner, geometry, workspace, record.view(),
-                                                         BtreePageType::kLeafIndex, std::nullopt));
+                                                         BtreePageType::LeafIndex, std::nullopt));
       RequireStatus(root.InsertCell(index, cell.bytes, std::nullopt, {}, workspace));
     }
   }
@@ -5139,7 +5136,7 @@ TEST(WritableCursor, UsesNativeColdIndexCandidateForAnAbsentKey) {
     const auto record = TakeValue(RecordView::Parse(cell.local_payload(), options));
     EXPECT_EQ(2, TakeValue(record.field(0)).integer_value());
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
-    EXPECT_EQ(2U, values_work.Value(instrumentation::Counter::kBtreeComparisons));
+    EXPECT_EQ(2U, values_work.Value(instrumentation::Counter::BtreeComparisons));
 #endif
     const ByteBuffer encoded =
         TakeValue(EncodeRecord(std::array{SqlValue::Integer(3), SqlValue::Integer(4)}, options));
@@ -5157,7 +5154,7 @@ TEST(WritableCursor, UsesNativeColdIndexCandidateForAnAbsentKey) {
     EXPECT_EQ(-1, encoded_seek.comparison);
     EXPECT_EQ(1U, encoded_seek.insertion_index);
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
-    EXPECT_EQ(2U, record_work.Value(instrumentation::Counter::kBtreeComparisons));
+    EXPECT_EQ(2U, record_work.Value(instrumentation::Counter::BtreeComparisons));
 #endif
   }
   RequireStatus(pager->Rollback());
@@ -5173,22 +5170,22 @@ TEST(WritableCursor, SeeksInteriorAndLeafIndexEntriesWithSharedRecordComparison)
     const auto allocated = TakeValue(pager->AllocatePage());
     EXPECT_EQ(PageNumber{page}, allocated.frame().page_number());
   }
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   const ByteBuffer ten = TakeValue(EncodeRecord(std::array{SqlValue::Integer(10)}, options));
   const ByteBuffer fifty = TakeValue(EncodeRecord(std::array{SqlValue::Integer(50)}, options));
   const ByteBuffer seventy = TakeValue(EncodeRecord(std::array{SqlValue::Integer(70)}, options));
   {
     auto root = TakeValue(pager->WritePage(PageNumber{2}));
-    WriteIndexPage(root.mutable_bytes().value(), BtreePageType::kInteriorIndex, fifty.view(),
+    WriteIndexPage(root.mutable_bytes().value(), BtreePageType::InteriorIndex, fifty.view(),
                    PageNumber{3}, PageNumber{4});
   }
   {
     auto left = TakeValue(pager->WritePage(PageNumber{3}));
-    WriteIndexPage(left.mutable_bytes().value(), BtreePageType::kLeafIndex, ten.view());
+    WriteIndexPage(left.mutable_bytes().value(), BtreePageType::LeafIndex, ten.view());
   }
   {
     auto right = TakeValue(pager->WritePage(PageNumber{4}));
-    WriteIndexPage(right.mutable_bytes().value(), BtreePageType::kLeafIndex, seventy.view());
+    WriteIndexPage(right.mutable_bytes().value(), BtreePageType::LeafIndex, seventy.view());
   }
   {
     auto page_one = TakeValue(pager->WritePage(PageNumber{1}));
@@ -5231,7 +5228,7 @@ TEST(WritableCursor, SeeksOverflowIndexEntriesAndRejectsPathAliasing) {
   auto database = OpenInitialized<BtreeDatabase>(vfs);
   Pager* const pager = database == nullptr ? nullptr : &database->pager();
   ASSERT_NE(nullptr, pager);
-  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::kFour};
+  const RecordCodecOptions options{.schema_format = RecordSchemaFormat::Four};
   ByteBuffer blob{ByteCount{700}};
   std::ranges::fill(blob.mutable_view(), std::byte{0x5a});
   std::array<SqlValue, 1> key{SqlValue::Blob(std::move(blob))};
@@ -5310,7 +5307,7 @@ TEST(WritableCursor, SeeksOverflowIndexEntriesAndRejectsPathAliasing) {
     ResizablePayloadScratch scratch;
     const auto aliased = cursor.SeekIndex(key, scratch);
     ASSERT_FALSE(aliased.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, aliased.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, aliased.error().code());
     EXPECT_EQ(1U, owner.size());
   }
   RequireStatus(pager->Rollback());
@@ -5335,7 +5332,7 @@ TEST(WritableCursor, RejectsAnAncestorCycleWithoutAcquiringAnotherPin) {
     const auto cycle = cursor.SeekTable(1);
 
     ASSERT_FALSE(cycle.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, cycle.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, cycle.error().code());
     EXPECT_EQ(1U, owner.size());
     EXPECT_EQ(BtreeCursorPhase::Fault, cursor.state());
   }

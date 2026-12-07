@@ -14,9 +14,9 @@
 namespace modern_sqlite {
 
 enum class SourceSpanError {
-  kReversedBounds,
-  kOffsetOverflow,
-  kOutOfRange,
+  ReversedBounds,
+  OffsetOverflow,
+  OutOfRange,
 };
 
 class SourceSpan {
@@ -26,7 +26,7 @@ class SourceSpan {
   [[nodiscard]] static constexpr std::expected<SourceSpan, SourceSpanError> FromBounds(
       ByteOffset begin, ByteOffset end) noexcept {
     if (end < begin) {
-      return std::unexpected(SourceSpanError::kReversedBounds);
+      return std::unexpected(SourceSpanError::ReversedBounds);
     }
     return SourceSpan{begin, end};
   }
@@ -34,7 +34,7 @@ class SourceSpan {
   [[nodiscard]] static constexpr std::expected<SourceSpan, SourceSpanError> FromOffsetAndLength(
       ByteOffset offset, ByteCount length) noexcept {
     if (length.value() > std::numeric_limits<std::size_t>::max() - offset.value()) {
-      return std::unexpected(SourceSpanError::kOffsetOverflow);
+      return std::unexpected(SourceSpanError::OffsetOverflow);
     }
     return SourceSpan{offset, ByteOffset{offset.value() + length.value()}};
   }
@@ -74,7 +74,7 @@ class Utf8View {
 [[nodiscard]] inline std::expected<Utf8View, SourceSpanError> Slice(Utf8View value,
                                                                     SourceSpan span) noexcept {
   if (span.end().value() > value.size_bytes()) {
-    return std::unexpected(SourceSpanError::kOutOfRange);
+    return std::unexpected(SourceSpanError::OutOfRange);
   }
   if (value.empty()) {
     return Utf8View{};
@@ -83,14 +83,14 @@ class Utf8View {
 }
 
 enum class Utf8ErrorKind {
-  kEndOfInput,
-  kOffsetOutOfRange,
-  kUnexpectedContinuationByte,
-  kInvalidContinuationByte,
-  kTruncatedSequence,
-  kOverlongEncoding,
-  kSurrogateCodePoint,
-  kCodePointOutOfRange,
+  EndOfInput,
+  OffsetOutOfRange,
+  UnexpectedContinuationByte,
+  InvalidContinuationByte,
+  TruncatedSequence,
+  OverlongEncoding,
+  SurrogateCodePoint,
+  CodePointOutOfRange,
 };
 
 struct Utf8Error {

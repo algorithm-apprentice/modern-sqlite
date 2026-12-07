@@ -65,7 +65,7 @@ struct TriggeredExecutionOutcome {
 
 struct TriggeredExecutionFailure {
   Error error;
-  VmFailureAction action = VmFailureAction::kAbort;
+  VmFailureAction action = VmFailureAction::Abort;
   std::uint64_t partial_changes = 0;
   std::optional<std::int64_t> last_insert_rowid{};
   std::int64_t delta_deferred_fk = 0;

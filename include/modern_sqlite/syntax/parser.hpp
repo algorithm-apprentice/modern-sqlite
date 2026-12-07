@@ -13,33 +13,33 @@
 namespace modern_sqlite {
 
 enum class ParseErrorCode : std::uint8_t {
-  kIllegalToken,
-  kUnexpectedToken,
-  kUnsupportedSyntax,
-  kResourceLimitExceeded,
-  kExpressionDepthExceeded,
-  kParserDepthExceeded,
-  kInternalInvariant,
+  IllegalToken,
+  UnexpectedToken,
+  UnsupportedSyntax,
+  ResourceLimitExceeded,
+  ExpressionDepthExceeded,
+  ParserDepthExceeded,
+  InternalInvariant,
 };
 
 enum class ParseExpectation : std::uint8_t {
-  kNone,
-  kStatement,
-  kExpression,
-  kName,
-  kRightParenthesis,
-  kCommaOrRightParenthesis,
-  kEndOfStatement,
-  kColumnDefinition,
-  kConstraint,
-  kTableOption,
+  None,
+  SqlStatement,
+  Expression,
+  Name,
+  RightParenthesis,
+  CommaOrRightParenthesis,
+  EndOfStatement,
+  ColumnDefinition,
+  Constraint,
+  TableOption,
 };
 
 struct ParseError {
-  ParseErrorCode code = ParseErrorCode::kUnexpectedToken;
+  ParseErrorCode code = ParseErrorCode::UnexpectedToken;
   SourceSpan span{};
-  TokenKind actual = TokenKind::kEndOfInput;
-  ParseExpectation expected = ParseExpectation::kNone;
+  TokenKind actual = TokenKind::EndOfInput;
+  ParseExpectation expected = ParseExpectation::None;
   ByteOffset next_offset{};
 
   constexpr auto operator<=>(const ParseError&) const noexcept = default;
@@ -62,19 +62,19 @@ inline constexpr std::size_t kMaximumParserRecursionDepth = 512;
 
 [[nodiscard]] constexpr std::string_view ParseErrorCodeName(ParseErrorCode code) noexcept {
   switch (code) {
-    case ParseErrorCode::kIllegalToken:
+    case ParseErrorCode::IllegalToken:
       return "illegal_token";
-    case ParseErrorCode::kUnexpectedToken:
+    case ParseErrorCode::UnexpectedToken:
       return "unexpected_token";
-    case ParseErrorCode::kUnsupportedSyntax:
+    case ParseErrorCode::UnsupportedSyntax:
       return "unsupported_syntax";
-    case ParseErrorCode::kResourceLimitExceeded:
+    case ParseErrorCode::ResourceLimitExceeded:
       return "resource_limit_exceeded";
-    case ParseErrorCode::kExpressionDepthExceeded:
+    case ParseErrorCode::ExpressionDepthExceeded:
       return "expression_depth_exceeded";
-    case ParseErrorCode::kParserDepthExceeded:
+    case ParseErrorCode::ParserDepthExceeded:
       return "parser_depth_exceeded";
-    case ParseErrorCode::kInternalInvariant:
+    case ParseErrorCode::InternalInvariant:
       return "internal_invariant";
   }
   return "unknown";
@@ -83,25 +83,25 @@ inline constexpr std::size_t kMaximumParserRecursionDepth = 512;
 [[nodiscard]] constexpr std::string_view ParseExpectationName(
     ParseExpectation expectation) noexcept {
   switch (expectation) {
-    case ParseExpectation::kNone:
+    case ParseExpectation::None:
       return "none";
-    case ParseExpectation::kStatement:
+    case ParseExpectation::SqlStatement:
       return "statement";
-    case ParseExpectation::kExpression:
+    case ParseExpectation::Expression:
       return "expression";
-    case ParseExpectation::kName:
+    case ParseExpectation::Name:
       return "name";
-    case ParseExpectation::kRightParenthesis:
+    case ParseExpectation::RightParenthesis:
       return "right_parenthesis";
-    case ParseExpectation::kCommaOrRightParenthesis:
+    case ParseExpectation::CommaOrRightParenthesis:
       return "comma_or_right_parenthesis";
-    case ParseExpectation::kEndOfStatement:
+    case ParseExpectation::EndOfStatement:
       return "end_of_statement";
-    case ParseExpectation::kColumnDefinition:
+    case ParseExpectation::ColumnDefinition:
       return "column_definition";
-    case ParseExpectation::kConstraint:
+    case ParseExpectation::Constraint:
       return "constraint";
-    case ParseExpectation::kTableOption:
+    case ParseExpectation::TableOption:
       return "table_option";
   }
   return "unknown";
@@ -109,19 +109,19 @@ inline constexpr std::size_t kMaximumParserRecursionDepth = 512;
 
 [[nodiscard]] constexpr std::string_view ParseErrorMessage(const ParseError& error) noexcept {
   switch (error.code) {
-    case ParseErrorCode::kIllegalToken:
+    case ParseErrorCode::IllegalToken:
       return "unrecognized token";
-    case ParseErrorCode::kUnexpectedToken:
-      return error.actual == TokenKind::kEndOfInput ? "incomplete input" : "syntax error";
-    case ParseErrorCode::kUnsupportedSyntax:
+    case ParseErrorCode::UnexpectedToken:
+      return error.actual == TokenKind::EndOfInput ? "incomplete input" : "syntax error";
+    case ParseErrorCode::UnsupportedSyntax:
       return "unsupported syntax";
-    case ParseErrorCode::kResourceLimitExceeded:
+    case ParseErrorCode::ResourceLimitExceeded:
       return "resource limit exceeded";
-    case ParseErrorCode::kExpressionDepthExceeded:
+    case ParseErrorCode::ExpressionDepthExceeded:
       return "expression depth exceeded";
-    case ParseErrorCode::kParserDepthExceeded:
+    case ParseErrorCode::ParserDepthExceeded:
       return "parser depth exceeded";
-    case ParseErrorCode::kInternalInvariant:
+    case ParseErrorCode::InternalInvariant:
       return "internal parser invariant failed";
   }
   return "unknown parser error";

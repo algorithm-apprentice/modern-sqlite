@@ -44,11 +44,11 @@ namespace modern_sqlite {
 namespace {
 
 enum class SchemaExpressionContext : std::uint8_t {
-  kDefault,
-  kCheck,
-  kIndex,
-  kPartialIndex,
-  kGenerated,
+  Default,
+  Check,
+  Index,
+  PartialIndex,
+  Generated,
 };
 
 struct SchemaRow {
@@ -77,19 +77,19 @@ struct IndexedTermClassification {
 }
 
 [[nodiscard]] Error Corruption(std::string message) {
-  return LoaderError(ErrorCode::kCorruption, std::move(message));
+  return LoaderError(ErrorCode::Corruption, std::move(message));
 }
 
 [[nodiscard]] Error Protocol(std::string message) {
-  return LoaderError(ErrorCode::kProtocol, std::move(message));
+  return LoaderError(ErrorCode::Protocol, std::move(message));
 }
 
 [[nodiscard]] Error TooLarge(std::string message) {
-  return LoaderError(ErrorCode::kTooLarge, std::move(message));
+  return LoaderError(ErrorCode::TooLarge, std::move(message));
 }
 
 [[nodiscard]] Error Misuse(std::string message) {
-  return LoaderError(ErrorCode::kMisuse, std::move(message));
+  return LoaderError(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] bool IsSqliteSpace(char value) noexcept {
@@ -200,20 +200,20 @@ struct IndexedTermClassification {
                                                          const LiteralExpression& literal,
                                                          TypeAffinity affinity, bool negative) {
   const std::string_view token = SpanText(tree, literal.token);
-  if (literal.kind == LiteralKind::kInteger) {
+  if (literal.kind == LiteralKind::Integer) {
     auto value = MaterializeIntegerLiteral(token, negative);
     if (!value.has_value()) {
       return std::unexpected(std::move(value.error()));
     }
     return ApplyAffinity(std::move(*value),
-                         affinity == TypeAffinity::kBlob ? TypeAffinity::kNumeric : affinity);
+                         affinity == TypeAffinity::Blob ? TypeAffinity::Numeric : affinity);
   }
-  assert(literal.kind == LiteralKind::kReal);
+  assert(literal.kind == LiteralKind::Real);
   std::string normalized = StripNumericUnderscores(token);
   if (negative) {
     normalized.insert(normalized.begin(), '-');
   }
-  if (affinity == TypeAffinity::kBlob) {
+  if (affinity == TypeAffinity::Blob) {
     return SqlValue::Real(internal::ParseSqliteReal(normalized));
   }
   return ApplyAffinity(SqlValue::Text(std::move(normalized)), affinity);
@@ -241,9 +241,9 @@ struct IndexedTermClassification {
 [[nodiscard]] Result<std::optional<SqlValue>> MaterializeDefaultValue(const SyntaxTree& tree,
                                                                       ExpressionId id,
                                                                       TypeAffinity affinity) {
-  if (affinity == TypeAffinity::kReal) {
+  if (affinity == TypeAffinity::Real) {
     // REAL publication follows extraction; native recursive affinity prefers integers.
-    affinity = TypeAffinity::kNumeric;
+    affinity = TypeAffinity::Numeric;
   }
   const Expression& expression = tree.expression(id);
   if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&expression.payload);
@@ -254,17 +254,17 @@ struct IndexedTermClassification {
       literal != nullptr) {
     const std::string_view token = SpanText(tree, literal->token);
     switch (literal->kind) {
-      case LiteralKind::kNull:
+      case LiteralKind::Null:
         return std::optional<SqlValue>{std::in_place};
-      case LiteralKind::kInteger:
-      case LiteralKind::kReal: {
+      case LiteralKind::Integer:
+      case LiteralKind::Real: {
         auto value = MaterializeNumericLiteral(tree, *literal, affinity, false);
         if (!value.has_value()) {
           return std::unexpected(std::move(value.error()));
         }
         return std::optional<SqlValue>{std::in_place, std::move(*value)};
       }
-      case LiteralKind::kString: {
+      case LiteralKind::String: {
         auto value = Dequote(token);
         if (!value.has_value()) {
           return std::unexpected(std::move(value.error()));
@@ -272,22 +272,22 @@ struct IndexedTermClassification {
         return std::optional<SqlValue>{std::in_place,
                                        ApplyAffinity(SqlValue::Text(std::move(*value)), affinity)};
       }
-      case LiteralKind::kBlob: {
+      case LiteralKind::Blob: {
         auto value = MaterializeBlobLiteral(token);
         if (!value.has_value()) {
           return std::unexpected(std::move(value.error()));
         }
         return std::optional<SqlValue>{std::in_place, std::move(*value)};
       }
-      case LiteralKind::kTrue:
+      case LiteralKind::True:
         return std::optional<SqlValue>{std::in_place,
                                        ApplyAffinity(SqlValue::Integer(1), affinity)};
-      case LiteralKind::kFalse:
+      case LiteralKind::False:
         return std::optional<SqlValue>{std::in_place,
                                        ApplyAffinity(SqlValue::Integer(0), affinity)};
-      case LiteralKind::kCurrentDate:
-      case LiteralKind::kCurrentTime:
-      case LiteralKind::kCurrentTimestamp:
+      case LiteralKind::CurrentDate:
+      case LiteralKind::CurrentTime:
+      case LiteralKind::CurrentTimestamp:
         return std::optional<SqlValue>{};
     }
   }
@@ -302,13 +302,13 @@ struct IndexedTermClassification {
   }
   if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload);
       unary != nullptr &&
-      (unary->op == UnaryOperator::kPositive || unary->op == UnaryOperator::kNegative)) {
-    if (unary->op == UnaryOperator::kPositive) {
+      (unary->op == UnaryOperator::Positive || unary->op == UnaryOperator::Negative)) {
+    if (unary->op == UnaryOperator::Positive) {
       return MaterializeDefaultValue(tree, unary->operand, affinity);
     }
     const LiteralExpression* literal = internal::UnaryNumericLiteral(tree, unary->operand);
     if (literal != nullptr &&
-        (literal->kind == LiteralKind::kInteger || literal->kind == LiteralKind::kReal)) {
+        (literal->kind == LiteralKind::Integer || literal->kind == LiteralKind::Real)) {
       const std::string_view token = SpanText(tree, literal->token);
       if (!token.starts_with("0x") && !token.starts_with("0X")) {
         auto value = MaterializeNumericLiteral(tree, *literal, affinity, true);
@@ -325,19 +325,19 @@ struct IndexedTermClassification {
     if (!operand_value->has_value()) {
       return std::optional<SqlValue>{};
     }
-    SqlValue value = CastValue(std::move(**operand_value), CastTarget::kNumeric);
-    if (value.type() == SqlValueType::kInteger) {
+    SqlValue value = CastValue(std::move(**operand_value), CastTarget::Numeric);
+    if (value.type() == SqlValueType::Integer) {
       const std::int64_t integer = value.integer_value().value_or(0);
       value = integer == std::numeric_limits<std::int64_t>::min()
                   ? SqlValue::Real(-static_cast<double>(integer))
                   : SqlValue::Integer(-integer);
-    } else if (value.type() == SqlValueType::kReal) {
+    } else if (value.type() == SqlValueType::Real) {
       value = SqlValue::Real(-value.real_value().value_or(0.0));
     }
     return std::optional<SqlValue>{std::in_place, ApplyAffinity(std::move(value), affinity)};
   }
   if (const auto* cast = std::get_if<CastExpression>(&expression.payload); cast != nullptr) {
-    auto operand_value = MaterializeDefaultValue(tree, cast->operand, TypeAffinity::kBlob);
+    auto operand_value = MaterializeDefaultValue(tree, cast->operand, TypeAffinity::Blob);
     if (!operand_value.has_value()) {
       return std::unexpected(std::move(operand_value.error()));
     }
@@ -345,23 +345,23 @@ struct IndexedTermClassification {
       return std::optional<SqlValue>{};
     }
     const TypeAffinity target_aff = DetermineTypeAffinity(SpanText(tree, cast->type_name));
-    CastTarget cast_target = CastTarget::kNumeric;
+    CastTarget cast_target = CastTarget::Numeric;
     switch (target_aff) {
-      case TypeAffinity::kInteger:
-        cast_target = CastTarget::kInteger;
+      case TypeAffinity::Integer:
+        cast_target = CastTarget::Integer;
         break;
-      case TypeAffinity::kReal:
-        cast_target = CastTarget::kReal;
+      case TypeAffinity::Real:
+        cast_target = CastTarget::Real;
         break;
-      case TypeAffinity::kText:
-        cast_target = CastTarget::kText;
+      case TypeAffinity::Text:
+        cast_target = CastTarget::Text;
         break;
-      case TypeAffinity::kBlob:
-      case TypeAffinity::kNone:
-        cast_target = CastTarget::kBlob;
+      case TypeAffinity::Blob:
+      case TypeAffinity::None:
+        cast_target = CastTarget::Blob;
         break;
-      case TypeAffinity::kNumeric:
-        cast_target = CastTarget::kNumeric;
+      case TypeAffinity::Numeric:
+        cast_target = CastTarget::Numeric;
         break;
     }
     SqlValue cast_result = CastValue(std::move(**operand_value), cast_target);
@@ -412,17 +412,17 @@ struct IndexedTermClassification {
 
 [[nodiscard]] SortOrder EffectiveSortOrder(SortOrder order,
                                            DatabaseSchemaFormat schema_format) noexcept {
-  if (schema_format != DatabaseSchemaFormat::kFour) {
-    return SortOrder::kAscending;
+  if (schema_format != DatabaseSchemaFormat::Four) {
+    return SortOrder::Ascending;
   }
-  return order == SortOrder::kDescending ? SortOrder::kDescending : SortOrder::kAscending;
+  return order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending;
 }
 
 [[nodiscard]] std::optional<std::string> CoerceText(const RecordFieldView& field) {
-  if (field.type() == SqlValueType::kNull) {
+  if (field.type() == SqlValueType::Null) {
     return std::nullopt;
   }
-  const SqlValue text = CastValue(field.ToOwned(), CastTarget::kText);
+  const SqlValue text = CastValue(field.ToOwned(), CastTarget::Text);
   const std::optional<Utf8View> value = text.text_value();
   if (!value.has_value()) {
     std::terminate();
@@ -499,7 +499,7 @@ void NormalizeDefaultVariables(std::vector<Expression>& expressions, ExpressionI
     Expression& expression = expressions[id.value];
     if (const auto* variable = std::get_if<VariableExpression>(&expression.payload);
         variable != nullptr) {
-      expression.payload = LiteralExpression{.kind = LiteralKind::kNull, .token = variable->token};
+      expression.payload = LiteralExpression{.kind = LiteralKind::Null, .token = variable->token};
       continue;
     }
     if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload); unary != nullptr) {
@@ -614,10 +614,10 @@ void NormalizeDefaultVariables(std::vector<Expression>& expressions, ExpressionI
   Lexer lexer{Utf8View{source.bytes().substr(offset.value())}};
   while (true) {
     const Token token = lexer.Next();
-    if (token.kind == TokenKind::kEndOfInput) {
+    if (token.kind == TokenKind::EndOfInput) {
       return true;
     }
-    if (!IsTrivia(token.kind) && token.kind != TokenKind::kSemicolon) {
+    if (!IsTrivia(token.kind) && token.kind != TokenKind::Semicolon) {
       return false;
     }
   }
@@ -800,7 +800,7 @@ class CatalogLoader final {
     if (!text_encoding.has_value()) {
       return std::unexpected(std::move(text_encoding.error()));
     }
-    if (*text_encoding != DatabaseTextEncoding::kUtf8) {
+    if (*text_encoding != DatabaseTextEncoding::Utf8) {
       return std::unexpected(Protocol("UTF-16 catalog loading is not implemented"));
     }
     record_options_.schema_format = schema_format_;
@@ -949,7 +949,7 @@ class CatalogLoader final {
         .definition = definition,
         .name = std::move(*view_name),
         .column_names = std::move(column_names),
-        .scope = SchemaScope::kTemp,
+        .scope = SchemaScope::Temp,
     });
     return {};
   }
@@ -1003,7 +1003,7 @@ class CatalogLoader final {
         .event = statement.event,
         .update_columns = std::move(update_columns),
         .when_expression = when_expr,
-        .scope = SchemaScope::kTemp,
+        .scope = SchemaScope::Temp,
         .target_scope = entry.target_scope,
     });
     return {};
@@ -1103,10 +1103,10 @@ class CatalogLoader final {
         ParseOne(Utf8View{sql}, ParseOptions{.maximum_source_bytes = options_.maximum_sql_bytes,
                                              .maximum_columns = options_.maximum_columns});
     if (!parsed.has_value()) {
-      if (parsed.error().code == ParseErrorCode::kResourceLimitExceeded) {
+      if (parsed.error().code == ParseErrorCode::ResourceLimitExceeded) {
         return std::unexpected(TooLarge("stored schema SQL exceeds a parser resource limit"));
       }
-      if (parsed.error().code == ParseErrorCode::kUnsupportedSyntax) {
+      if (parsed.error().code == ParseErrorCode::UnsupportedSyntax) {
         return std::unexpected(Protocol("stored schema SQL uses an unsupported feature"));
       }
       return std::unexpected(Corruption("stored schema SQL cannot be parsed"));
@@ -1392,9 +1392,9 @@ class CatalogLoader final {
       return std::unexpected(
           Corruption("schema expression calls a known function with invalid arity"));
     }
-    const bool requires_determinism = context == SchemaExpressionContext::kIndex ||
-                                      context == SchemaExpressionContext::kPartialIndex ||
-                                      context == SchemaExpressionContext::kGenerated;
+    const bool requires_determinism = context == SchemaExpressionContext::Index ||
+                                      context == SchemaExpressionContext::PartialIndex ||
+                                      context == SchemaExpressionContext::Generated;
     if (selected != nullptr && requires_determinism && !selected->is_deterministic()) {
       return std::unexpected(
           Corruption("index schema expression calls a nondeterministic function"));
@@ -1439,12 +1439,12 @@ class CatalogLoader final {
       const Expression& expression = tree.expression(id);
       if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
           literal != nullptr) {
-        const bool current_time = literal->kind == LiteralKind::kCurrentDate ||
-                                  literal->kind == LiteralKind::kCurrentTime ||
-                                  literal->kind == LiteralKind::kCurrentTimestamp;
-        if (current_time && (context == SchemaExpressionContext::kIndex ||
-                             context == SchemaExpressionContext::kPartialIndex ||
-                             context == SchemaExpressionContext::kGenerated)) {
+        const bool current_time = literal->kind == LiteralKind::CurrentDate ||
+                                  literal->kind == LiteralKind::CurrentTime ||
+                                  literal->kind == LiteralKind::CurrentTimestamp;
+        if (current_time && (context == SchemaExpressionContext::Index ||
+                             context == SchemaExpressionContext::PartialIndex ||
+                             context == SchemaExpressionContext::Generated)) {
           return std::unexpected(
               Corruption("schema expression uses a nondeterministic time value"));
         }
@@ -1455,7 +1455,7 @@ class CatalogLoader final {
       }
       if (const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
           identifier != nullptr) {
-        if (context == SchemaExpressionContext::kDefault) {
+        if (context == SchemaExpressionContext::Default) {
           if (internal::DefaultBooleanValue(tree, *identifier).has_value()) {
             continue;
           }
@@ -1472,7 +1472,7 @@ class CatalogLoader final {
         if (columns.contains(FoldName(*name))) {
           continue;
         }
-        if (context == SchemaExpressionContext::kGenerated) {
+        if (context == SchemaExpressionContext::Generated) {
           if (internal::DefaultBooleanValue(tree, *identifier).has_value()) {
             continue;
           }
@@ -1481,8 +1481,8 @@ class CatalogLoader final {
             continue;
           }
         }
-        const bool rowid_context = context == SchemaExpressionContext::kCheck ||
-                                   context == SchemaExpressionContext::kPartialIndex;
+        const bool rowid_context = context == SchemaExpressionContext::Check ||
+                                   context == SchemaExpressionContext::PartialIndex;
         const bool rowid_name = CatalogNamesEqual(*name, "rowid") ||
                                 CatalogNamesEqual(*name, "_rowid_") ||
                                 CatalogNamesEqual(*name, "oid");
@@ -1513,7 +1513,7 @@ class CatalogLoader final {
         if (!nonaggregate.has_value()) {
           return nonaggregate;
         }
-        if (context != SchemaExpressionContext::kDefault) {
+        if (context != SchemaExpressionContext::Default) {
           auto valid = ValidateKnownFunction(tree, *function, context);
           if (!valid.has_value()) {
             return valid;
@@ -1570,7 +1570,7 @@ class CatalogLoader final {
       }
       column = *resolved;
     } else if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
-               literal != nullptr && literal->kind == LiteralKind::kString) {
+               literal != nullptr && literal->kind == LiteralKind::String) {
       auto legacy_name = DequoteSpan(tree, literal->token);
       if (!legacy_name.has_value()) {
         return std::unexpected(std::move(legacy_name.error()));
@@ -1620,9 +1620,9 @@ class CatalogLoader final {
       return std::unexpected(Corruption("automatic index has no conflict policy"));
     }
     ConflictAction& current = *existing.conflict_action;
-    if (current == ConflictAction::kDefault) {
+    if (current == ConflictAction::Default) {
       current = incoming;
-    } else if (incoming != ConflictAction::kDefault && incoming != current) {
+    } else if (incoming != ConflictAction::Default && incoming != current) {
       return std::unexpected(
           Corruption("equivalent constraints have incompatible conflict actions"));
     }
@@ -1653,8 +1653,8 @@ class CatalogLoader final {
       if (!merged.has_value()) {
         return std::unexpected(std::move(merged.error()));
       }
-      if (origin == IndexOrigin::kPrimaryKey) {
-        existing.origin = IndexOrigin::kPrimaryKey;
+      if (origin == IndexOrigin::PrimaryKey) {
+        existing.origin = IndexOrigin::PrimaryKey;
       }
       return index;
     }
@@ -1683,7 +1683,7 @@ class CatalogLoader final {
                                                 std::vector<CatalogIndexInput>& indexes) const {
     CatalogIndexInput* primary = nullptr;
     for (CatalogIndexInput& index : indexes) {
-      if (index.origin == IndexOrigin::kPrimaryKey) {
+      if (index.origin == IndexOrigin::PrimaryKey) {
         primary = &index;
         break;
       }
@@ -1708,7 +1708,7 @@ class CatalogLoader final {
       primary->root_page = table.root_page;
 
       for (std::size_t column = 0; column < table.columns.size(); ++column) {
-        if (table.columns[column].generated_kind == GeneratedColumnKind::kVirtual) {
+        if (table.columns[column].generated_kind == GeneratedColumnKind::Virtual) {
           continue;
         }
         const bool is_key_column =
@@ -1720,7 +1720,7 @@ class CatalogLoader final {
           primary->terms.push_back(CatalogIndexTerm{
               .target = ColumnId{column},
               .collation_name = table.columns[column].collation_name,
-              .order = SortOrder::kAscending,
+              .order = SortOrder::Ascending,
           });
         }
       }
@@ -1738,7 +1738,7 @@ class CatalogLoader final {
                   })) {
             continue;
           }
-          suffix.order = SortOrder::kAscending;
+          suffix.order = SortOrder::Ascending;
           index.terms.push_back(std::move(suffix));
         }
       }
@@ -1749,7 +1749,7 @@ class CatalogLoader final {
       index.terms.push_back(CatalogIndexTerm{
           .target = RowIdIndexTerm{},
           .collation_name = "BINARY",
-          .order = SortOrder::kAscending,
+          .order = SortOrder::Ascending,
       });
     }
     return {};
@@ -1885,7 +1885,7 @@ class CatalogLoader final {
         return {};
       }
       auto added = AddAutomaticIndex(indexes, table.name, definition, table_id,
-                                     IndexOrigin::kPrimaryKey, conflict, std::move(terms));
+                                     IndexOrigin::PrimaryKey, conflict, std::move(terms));
       if (!added.has_value()) {
         return std::unexpected(std::move(added.error()));
       }
@@ -1904,7 +1904,7 @@ class CatalogLoader final {
                                    .order = EffectiveSortOrder(primary->order, schema_format_),
                                }},
                                primary->conflict, primary->autoincrement, ColumnId{column_index},
-                               primary->order == SortOrder::kDescending);
+                               primary->order == SortOrder::Descending);
           if (!status.has_value()) {
             return status;
           }
@@ -1912,18 +1912,18 @@ class CatalogLoader final {
                    unique != nullptr) {
           auto added =
               AddAutomaticIndex(indexes, table.name, definition, table_id,
-                                IndexOrigin::kUniqueConstraint, unique->conflict,
+                                IndexOrigin::UniqueConstraint, unique->conflict,
                                 {CatalogIndexTerm{
                                     .target = ColumnId{column_index},
                                     .collation_name = table.columns[column_index].collation_name,
-                                    .order = SortOrder::kAscending,
+                                    .order = SortOrder::Ascending,
                                 }});
           if (!added.has_value()) {
             return std::unexpected(std::move(added.error()));
           }
         } else if (const auto* check = std::get_if<CheckColumnConstraint>(&constraint.payload);
                    check != nullptr) {
-          auto valid = ValidateExpression(tree, check->expression, SchemaExpressionContext::kCheck,
+          auto valid = ValidateExpression(tree, check->expression, SchemaExpressionContext::Check,
                                           columns, !table.without_rowid);
           if (!valid.has_value()) {
             return valid;
@@ -1935,12 +1935,12 @@ class CatalogLoader final {
                    default_constraint != nullptr) {
           auto valid =
               ValidateExpression(tree, default_constraint->expression,
-                                 SchemaExpressionContext::kDefault, columns, !table.without_rowid);
+                                 SchemaExpressionContext::Default, columns, !table.without_rowid);
           if (!valid.has_value()) {
             return valid;
           }
           CatalogColumnInput& column = table.columns[column_index];
-          if (column.generated_kind != GeneratedColumnKind::kNone) {
+          if (column.generated_kind != GeneratedColumnKind::None) {
             return std::unexpected(Corruption("generated column cannot have a DEFAULT clause"));
           }
           column.default_expression = SchemaExpression{
@@ -1997,20 +1997,19 @@ class CatalogLoader final {
         } else if (const auto* gen = std::get_if<GeneratedColumnConstraint>(&constraint.payload);
                    gen != nullptr) {
           CatalogColumnInput& column = table.columns[column_index];
-          if (column.generated_kind != GeneratedColumnKind::kNone ||
+          if (column.generated_kind != GeneratedColumnKind::None ||
               column.default_expression.has_value()) {
             return std::unexpected(
                 Corruption("generated column conflicts with another generated or DEFAULT clause"));
           }
-          auto valid =
-              ValidateExpression(tree, gen->expression, SchemaExpressionContext::kGenerated,
-                                 columns, !table.without_rowid);
+          auto valid = ValidateExpression(tree, gen->expression, SchemaExpressionContext::Generated,
+                                          columns, !table.without_rowid);
           if (!valid.has_value()) {
             return valid;
           }
-          column.generated_kind = gen->storage == GeneratedColumnStorage::kStored
-                                      ? GeneratedColumnKind::kStored
-                                      : GeneratedColumnKind::kVirtual;
+          column.generated_kind = gen->storage == GeneratedColumnStorage::Stored
+                                      ? GeneratedColumnKind::Stored
+                                      : GeneratedColumnKind::Virtual;
           column.generated_expression =
               SchemaExpression{.definition = definition, .expression = gen->expression};
         }
@@ -2023,8 +2022,8 @@ class CatalogLoader final {
         std::vector<CatalogIndexTerm> terms;
         terms.reserve(primary->terms.size());
         for (const IndexedTerm& term : primary->terms) {
-          auto resolved = ResolveIndexedTerm(tree, term, SchemaExpressionContext::kIndex,
-                                             definition, table, columns, true);
+          auto resolved = ResolveIndexedTerm(tree, term, SchemaExpressionContext::Index, definition,
+                                             table, columns, true);
           if (!resolved.has_value()) {
             return std::unexpected(std::move(resolved.error()));
           }
@@ -2047,8 +2046,8 @@ class CatalogLoader final {
         std::vector<CatalogIndexTerm> terms;
         terms.reserve(unique->terms.size());
         for (const IndexedTerm& term : unique->terms) {
-          auto resolved = ResolveIndexedTerm(tree, term, SchemaExpressionContext::kIndex,
-                                             definition, table, columns, true);
+          auto resolved = ResolveIndexedTerm(tree, term, SchemaExpressionContext::Index, definition,
+                                             table, columns, true);
           if (!resolved.has_value()) {
             return std::unexpected(std::move(resolved.error()));
           }
@@ -2056,13 +2055,13 @@ class CatalogLoader final {
         }
         auto added =
             AddAutomaticIndex(indexes, table.name, definition, table_id,
-                              IndexOrigin::kUniqueConstraint, unique->conflict, std::move(terms));
+                              IndexOrigin::UniqueConstraint, unique->conflict, std::move(terms));
         if (!added.has_value()) {
           return std::unexpected(std::move(added.error()));
         }
       } else if (const auto* check = std::get_if<CheckTableConstraint>(&constraint.payload);
                  check != nullptr) {
-        auto valid = ValidateExpression(tree, check->expression, SchemaExpressionContext::kCheck,
+        auto valid = ValidateExpression(tree, check->expression, SchemaExpressionContext::Check,
                                         columns, !table.without_rowid);
         if (!valid.has_value()) {
           return valid;
@@ -2123,7 +2122,7 @@ class CatalogLoader final {
       static_cast<void>(autoincrement);
       static_cast<void>(alias);
       auto added = AddAutomaticIndex(indexes, table.name, definition, table_id,
-                                     IndexOrigin::kPrimaryKey, conflict, std::move(terms));
+                                     IndexOrigin::PrimaryKey, conflict, std::move(terms));
       if (!added.has_value()) {
         return std::unexpected(std::move(added.error()));
       }
@@ -2161,7 +2160,7 @@ class CatalogLoader final {
   [[nodiscard]] const CatalogIndexInput* PrimaryIndex(TableId table) const {
     const auto found =
         std::ranges::find_if(input_.indexes, [table](const CatalogIndexInput& index) {
-          return index.table == table && index.origin == IndexOrigin::kPrimaryKey;
+          return index.table == table && index.origin == IndexOrigin::PrimaryKey;
         });
     return found == input_.indexes.end() ? nullptr : &*found;
   }
@@ -2173,7 +2172,7 @@ class CatalogLoader final {
       index.terms.push_back(CatalogIndexTerm{
           .target = RowIdIndexTerm{},
           .collation_name = "BINARY",
-          .order = SortOrder::kAscending,
+          .order = SortOrder::Ascending,
       });
       return {};
     }
@@ -2191,7 +2190,7 @@ class CatalogLoader final {
         continue;
       }
       if (!preserve_primary_order) {
-        suffix.order = SortOrder::kAscending;
+        suffix.order = SortOrder::Ascending;
       }
       index.terms.push_back(std::move(suffix));
     }
@@ -2244,14 +2243,13 @@ class CatalogLoader final {
         .root_page = RootPageId{row.root_page},
         .database_index = current_db_index_,
         .schema_name = current_schema_name_,
-        .origin = IndexOrigin::kCreateIndex,
+        .origin = IndexOrigin::CreateIndex,
         .unique = statement.unique,
-        .conflict_action =
-            statement.unique ? std::optional{ConflictAction::kDefault} : std::nullopt,
+        .conflict_action = statement.unique ? std::optional{ConflictAction::Default} : std::nullopt,
     };
     index.terms.reserve(statement.terms.size() + 2U);
     for (const IndexedTerm& term : statement.terms) {
-      auto resolved = ResolveIndexedTerm(tree, term, SchemaExpressionContext::kIndex, definition,
+      auto resolved = ResolveIndexedTerm(tree, term, SchemaExpressionContext::Index, definition,
                                          table, columns, false);
       if (!resolved.has_value()) {
         return std::unexpected(std::move(resolved.error()));
@@ -2260,9 +2258,8 @@ class CatalogLoader final {
     }
     index.key_term_count = index.terms.size();
     if (statement.where.has_value()) {
-      auto valid =
-          ValidateExpression(tree, *statement.where, SchemaExpressionContext::kPartialIndex,
-                             columns, !table.without_rowid);
+      auto valid = ValidateExpression(tree, *statement.where, SchemaExpressionContext::PartialIndex,
+                                      columns, !table.without_rowid);
       if (!valid.has_value()) {
         return valid;
       }
@@ -2282,7 +2279,7 @@ class CatalogLoader final {
       return std::unexpected(Corruption("blank sqlite_schema row names no automatic index"));
     }
     CatalogIndexInput& index = input_.indexes[found->second.value];
-    if (index.origin == IndexOrigin::kCreateIndex) {
+    if (index.origin == IndexOrigin::CreateIndex) {
       return std::unexpected(Corruption("blank sqlite_schema row refers to an explicit index"));
     }
     auto valid = ValidateRoot(row.root_page);
@@ -2423,7 +2420,7 @@ class CatalogLoader final {
   std::string current_schema_name_{"main"};
   CatalogLoadOptions options_;
   CatalogInput input_;
-  DatabaseSchemaFormat schema_format_ = DatabaseSchemaFormat::kFour;
+  DatabaseSchemaFormat schema_format_ = DatabaseSchemaFormat::Four;
   RecordCodecOptions record_options_{};
   std::size_t object_count_ = 0;
   std::unordered_map<std::string, TableId> table_lookup_;

@@ -23,7 +23,7 @@ void ExecSql(WriteSession& session, std::string_view sql) {
     while (true) {
       auto step = prep->statement->Step();
       ASSERT_TRUE(step.has_value()) << step.error().ToString() << " in SQL: " << sql;
-      if (*step == WriteStep::kDone) {
+      if (*step == WriteStep::Done) {
         break;
       }
     }
@@ -41,7 +41,7 @@ void ExecSql(WriteSession& session, std::string_view sql) {
   while (true) {
     auto step = prep->statement->Step();
     EXPECT_TRUE(step.has_value()) << (step.has_value() ? "" : step.error().ToString());
-    if (!step.has_value() || *step == WriteStep::kDone) {
+    if (!step.has_value() || *step == WriteStep::Done) {
       break;
     }
     if (!prep->statement->row().empty() && prep->statement->row()[0].integer_value().has_value()) {

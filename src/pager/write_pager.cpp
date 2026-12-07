@@ -34,27 +34,27 @@ constexpr std::uint32_t kSqliteVersion = 3'054'000;
 }
 
 [[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return MakeError(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] Error Busy(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kBusy, message);
+  return MakeError(ErrorCode::Busy, message);
 }
 
 [[nodiscard]] Error Locked(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kLocked, message);
+  return MakeError(ErrorCode::Locked, message);
 }
 
 [[nodiscard]] Error Protocol(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kProtocol, message);
+  return MakeError(ErrorCode::Protocol, message);
 }
 
 [[nodiscard]] Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kTooLarge, message);
+  return MakeError(ErrorCode::TooLarge, message);
 }
 
 [[nodiscard]] Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kInternal, message);
+  return MakeError(ErrorCode::Internal, message);
 }
 
 [[nodiscard]] std::uint32_t LockingPage(ByteCount page_size) noexcept {
@@ -93,7 +93,7 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
       return std::unexpected(Busy("journal playback cannot replace pinned pages"));
     }
 
-    if (info.kind == JournalPlaybackKind::kSavepointRollback) {
+    if (info.kind == JournalPlaybackKind::SavepointRollback) {
       if (pager_->cache_ == nullptr || pager_->cache_->page_size() != info.page_size) {
         return std::unexpected(
             Internal("savepoint playback page size does not match the pager cache"));
@@ -113,7 +113,7 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
     }
     const JournalPlaybackInfo info = *info_;
     pager_->current_page_count_ = page_count;
-    if (info.kind == JournalPlaybackKind::kSavepointRollback) {
+    if (info.kind == JournalPlaybackKind::SavepointRollback) {
       pager_->change_counter_updated_ = false;
       return pager_->cache_->DiscardAfter(page_count);
     }
@@ -129,7 +129,7 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
       return std::unexpected(Internal("recovery target restore requires playback metadata"));
     }
     const JournalPlaybackInfo info = *info_;
-    if (info.kind != JournalPlaybackKind::kSavepointRollback) {
+    if (info.kind != JournalPlaybackKind::SavepointRollback) {
       if (!image.main_journal_durability.has_value()) {
         return std::unexpected(Internal("main-journal playback requires durability metadata"));
       }
@@ -182,13 +182,13 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
       return {};
     }
     return pager_->file_->Sync(SyncOptions{
-        .mode = SyncMode::kNormal,
+        .mode = SyncMode::Normal,
         .data_only = false,
     });
   }
 
   [[nodiscard]] Status CompletePlayback(JournalPlaybackInfo info) override {
-    if (info.kind == JournalPlaybackKind::kSavepointRollback) {
+    if (info.kind == JournalPlaybackKind::SavepointRollback) {
       return pager_->RefreshCurrentHeader();
     }
     return {};
@@ -203,7 +203,7 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
     if (!offset.has_value()) {
       return std::unexpected(std::move(offset.error()));
     }
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPagesWritten, 1U);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PagesWritten, 1U);
     auto written = pager_->file_->WriteAt(image.bytes, *offset);
     pager_->database_file_page_count_ =
         std::max(pager_->database_file_page_count_, image.page_number.value());
@@ -219,17 +219,17 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
 };
 
 Status Pager::BeginWrite() {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
   if (!writable()) {
-    return std::unexpected(MakeError(ErrorCode::kReadOnly, "pager was not opened for writing"));
+    return std::unexpected(MakeError(ErrorCode::ReadOnly, "pager was not opened for writing"));
   }
-  if (state_ != PagerState::kReader) {
+  if (state_ != PagerState::Reader) {
     return std::unexpected(Misuse("write transaction requires reader state"));
   }
   if (IsInterrupted()) {
-    return std::unexpected(MakeError(ErrorCode::kInterrupted, "write transaction was interrupted"));
+    return std::unexpected(MakeError(ErrorCode::Interrupted, "write transaction was interrupted"));
   }
   if (!current_header_.has_value() && exclusive_snapshot_valid_) {
     current_header_ = exclusive_cached_header_;
@@ -255,21 +255,21 @@ Status Pager::BeginWrite() {
       return wal_write;
     }
     wal_savepoints_.clear();
-  } else if (storage_mode_ != StorageMode::kEphemeral) {
-    if (options_.exclusive_in_memory && database_lock_ == DatabaseLock::kNone) {
-      auto shared = file_->Lock(DatabaseLock::kShared);
+  } else if (storage_mode_ != StorageMode::Ephemeral) {
+    if (options_.exclusive_in_memory && database_lock_ == DatabaseLock::None) {
+      auto shared = file_->Lock(DatabaseLock::Shared);
       SyncDatabaseLock();
       if (!shared.has_value()) {
         return std::unexpected(std::move(shared.error()));
       }
-      database_lock_ = DatabaseLock::kShared;
+      database_lock_ = DatabaseLock::Shared;
     }
-    auto locked = file_->Lock(DatabaseLock::kReserved);
+    auto locked = file_->Lock(DatabaseLock::Reserved);
     SyncDatabaseLock();
     if (!locked.has_value()) {
       return std::unexpected(std::move(locked.error()));
     }
-    database_lock_ = DatabaseLock::kReserved;
+    database_lock_ = DatabaseLock::Reserved;
   }
   transaction_start_header_ = current_header_;
   transaction_start_change_token_ = last_change_token_;
@@ -280,22 +280,22 @@ Status Pager::BeginWrite() {
   change_counter_updated_ = false;
   final_image_ = false;
   journal_finalized_ = false;
-  completion_ = WriteCompletion::kNone;
+  completion_ = WriteCompletion::None;
   AdvanceWriteTransactionGeneration();
   write_coordinator_claimed_ = false;
   write_coordinator_failure_.reset();
   write_attempt_sealed_ = false;
   page_content_required_.reset();
-  state_ = PagerState::kWriterLocked;
+  state_ = PagerState::WriterLocked;
   return {};
 }
 
 Status Pager::ClaimWriteCoordinator() {
   try {
-    if (state_ == PagerState::kError) {
+    if (state_ == PagerState::Error) {
       return StoredError();
     }
-    if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+    if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
       return std::unexpected(
           Misuse("write coordinator claim requires a mutable write transaction"));
     }
@@ -318,7 +318,7 @@ Status Pager::ClaimWriteCoordinator() {
 
 Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
   try {
-    if (state_ == PagerState::kWriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
+    if (state_ == PagerState::WriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
         !write_failure_code().has_value() && page_number.value() != 0U &&
         page_number.value() <= current_page_count_ && page_number.value() != cached_locking_page_ &&
         cached_locking_page_ != 0U && cache_ != nullptr &&
@@ -333,7 +333,7 @@ Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
         pin.emplace(std::move(*acquired));
       }
       if (pin->frame().dirty() &&
-          (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
+          (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr ||
            (journal_transaction_ != nullptr && !journal_transaction_->NeedsCapture(page_number) &&
             (pin->needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
                                     !journal_transaction_->journal_ever_synced()))))) {
@@ -355,10 +355,10 @@ Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
       transaction_modified_ = true;
       return WritePagePin{std::move(*pin)};
     }
-    if (state_ == PagerState::kError) {
+    if (state_ == PagerState::Error) {
       return std::unexpected(StoredError().error());
     }
-    if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+    if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
       return std::unexpected(Misuse("writable page requires an active write transaction"));
     }
     if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -393,8 +393,8 @@ Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
     }
 
     transaction_modified_ = true;
-    if (state_ == PagerState::kWriterLocked) {
-      state_ = PagerState::kWriterCacheModified;
+    if (state_ == PagerState::WriterLocked) {
+      state_ = PagerState::WriterCacheModified;
     }
     return WritePagePin{std::move(*pin)};
   } catch (const std::bad_alloc&) {
@@ -404,10 +404,10 @@ Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
 
 Result<WritePagePin> Pager::WritePage(ReadPagePin&& read_pin) {
   try {
-    if (state_ == PagerState::kError) {
+    if (state_ == PagerState::Error) {
       return std::unexpected(StoredError().error());
     }
-    if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+    if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
       return std::unexpected(Misuse("writable page requires an active write transaction"));
     }
     if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -425,9 +425,9 @@ Result<WritePagePin> Pager::WritePage(ReadPagePin&& read_pin) {
       return std::unexpected(Misuse("page promotion requires a pin from this pager"));
     }
     const PageNumber page_number = pin.frame().page_number();
-    if (state_ == PagerState::kWriterCacheModified && pin.frame().dirty() &&
+    if (state_ == PagerState::WriterCacheModified && pin.frame().dirty() &&
         journal_sector_size_.value() <= page_size().value() &&
-        (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
+        (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr ||
          (journal_transaction_ != nullptr && !journal_transaction_->NeedsCapture(page_number) &&
           (pin.needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
                                  !journal_transaction_->journal_ever_synced()))))) {
@@ -465,8 +465,8 @@ Result<WritePagePin> Pager::WritePage(ReadPagePin&& read_pin) {
     }
 
     transaction_modified_ = true;
-    if (state_ == PagerState::kWriterLocked) {
-      state_ = PagerState::kWriterCacheModified;
+    if (state_ == PagerState::WriterLocked) {
+      state_ = PagerState::WriterCacheModified;
     }
     return WritePagePin{std::move(pin)};
   } catch (const std::bad_alloc&) {
@@ -476,7 +476,7 @@ Result<WritePagePin> Pager::WritePage(ReadPagePin&& read_pin) {
 
 Result<ReadPagePin> Pager::ReadPage(WritePagePin&& write_pin) {
   try {
-    if (state_ == PagerState::kError) {
+    if (state_ == PagerState::Error) {
       return std::unexpected(StoredError().error());
     }
     if (!in_read_transaction()) {
@@ -498,7 +498,7 @@ Result<ReadPagePin> Pager::ReadPage(WritePagePin&& write_pin) {
 
 MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin,
                                                      bool preserve_header_hint) noexcept {
-  if (state_ != PagerState::kWriterCacheModified || write_attempt_sealed_ || final_image_ ||
+  if (state_ != PagerState::WriterCacheModified || write_attempt_sealed_ || final_image_ ||
       write_failure_code().has_value() || cache_ == nullptr ||
       journal_sector_size_.value() > page_size().value() ||
       !cache_->OwnsPinForPager(read_pin.pin_) || !read_pin.pin_.sole() ||
@@ -507,7 +507,7 @@ MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin
   }
   const PageNumber page_number = read_pin.frame().page_number();
   const bool capture_clear =
-      storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
+      storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr ||
       (journal_transaction_ != nullptr &&
        (journal_transaction_->savepoint_count() == 0U ||
         !journal_transaction_->NeedsCapture(page_number)) &&
@@ -527,9 +527,9 @@ MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin
 MutableByteView Pager::TryBorrowUnpinnedWritableBytes(PageNumber page_number,
                                                       bool preserve_header_hint) noexcept {
   const std::uint32_t pg = page_number.value();
-  const bool wal_or_ephemeral = (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr);
-  const bool valid_state = state_ == PagerState::kWriterCacheModified ||
-                           (wal_or_ephemeral && state_ == PagerState::kWriterLocked);
+  const bool wal_or_ephemeral = (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr);
+  const bool valid_state = state_ == PagerState::WriterCacheModified ||
+                           (wal_or_ephemeral && state_ == PagerState::WriterLocked);
   if (!valid_state || write_attempt_sealed_ || final_image_ || write_failure_code().has_value() ||
       cache_ == nullptr || pg == 0U || pg > current_page_count_ || pg == cached_locking_page_ ||
       cached_locking_page_ == 0U || journal_sector_size_.value() > page_size().value()) {
@@ -554,18 +554,18 @@ MutableByteView Pager::TryBorrowUnpinnedWritableBytes(PageNumber page_number,
                    });
   if (!writable.empty()) {
     transaction_modified_ = true;
-    if (state_ == PagerState::kWriterLocked) {
-      state_ = PagerState::kWriterCacheModified;
+    if (state_ == PagerState::WriterLocked) {
+      state_ = PagerState::WriterCacheModified;
     }
   }
   return writable;
 }
 
 Status Pager::WritePage(WritePagePin& write_pin) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
     return std::unexpected(Misuse("writable page requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -596,17 +596,17 @@ Status Pager::WritePage(WritePagePin& write_pin) {
     return dirty;
   }
   transaction_modified_ = true;
-  if (state_ == PagerState::kWriterLocked) {
-    state_ = PagerState::kWriterCacheModified;
+  if (state_ == PagerState::WriterLocked) {
+    state_ = PagerState::WriterCacheModified;
   }
   return {};
 }
 
 Status Pager::MarkPageDontWrite(WritePagePin& write_pin) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished || write_attempt_sealed_ ||
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished || write_attempt_sealed_ ||
       final_image_) {
     return std::unexpected(Misuse("DONT_WRITE requires an active mutable write transaction"));
   }
@@ -617,7 +617,7 @@ Status Pager::MarkPageDontWrite(WritePagePin& write_pin) {
       !write_pin.frame().dirty()) {
     return std::unexpected(Misuse("DONT_WRITE requires a dirty exclusive pin"));
   }
-  if (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr) {
+  if (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr) {
     return {};
   }
   if (journal_transaction_ == nullptr) {
@@ -630,10 +630,10 @@ Status Pager::MarkPageDontWrite(WritePagePin& write_pin) {
 }
 
 Status Pager::MarkPageDontWrite(PageNumber page_number) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished || write_attempt_sealed_ ||
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished || write_attempt_sealed_ ||
       final_image_) {
     return std::unexpected(Misuse("DONT_WRITE requires an active mutable write transaction"));
   }
@@ -644,7 +644,7 @@ Status Pager::MarkPageDontWrite(PageNumber page_number) {
   if (!valid.has_value()) {
     return valid;
   }
-  if (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr) {
+  if (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr) {
     return {};
   }
   if (journal_transaction_ == nullptr) {
@@ -672,7 +672,7 @@ Result<std::uint32_t> Pager::IncrementSchemaCookie() {
   constexpr std::size_t kSchemaCookieOffset = 40U;
   if (bytes->size() < kSchemaCookieOffset + sizeof(std::uint32_t)) {
     return std::unexpected(
-        MakeError(ErrorCode::kCorruption, "database page 1 is too small for the schema cookie"));
+        MakeError(ErrorCode::Corruption, "database page 1 is too small for the schema cookie"));
   }
   const auto encoded = std::span<const std::byte, sizeof(std::uint32_t)>{
       bytes->data() + kSchemaCookieOffset, sizeof(std::uint32_t)};
@@ -690,7 +690,7 @@ Result<std::uint32_t> Pager::IncrementSchemaCookie() {
 }
 
 Status Pager::WriteHeaderField32(HeaderField32Offset field, std::uint32_t value) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
   if (current_page_count_ == 0U) {
@@ -707,7 +707,7 @@ Status Pager::WriteHeaderField32(HeaderField32Offset field, std::uint32_t value)
   const auto offset = static_cast<std::size_t>(field);
   if (bytes->size() < offset + sizeof(std::uint32_t)) {
     return std::unexpected(
-        MakeError(ErrorCode::kCorruption, "database page 1 is too small for header field"));
+        MakeError(ErrorCode::Corruption, "database page 1 is too small for header field"));
   }
   StoreBigEndian<std::uint32_t>(
       std::span<std::byte, sizeof(std::uint32_t)>{bytes->data() + offset, sizeof(std::uint32_t)},
@@ -721,15 +721,15 @@ Status Pager::WriteHeaderField32(HeaderField32Offset field, std::uint32_t value)
 }
 
 Status Pager::SetSchemaCookie(std::uint32_t cookie) {
-  return WriteHeaderField32(HeaderField32Offset::kSchemaCookie, cookie);
+  return WriteHeaderField32(HeaderField32Offset::SchemaCookie, cookie);
 }
 
 Status Pager::SetUserVersion(std::uint32_t user_version) {
-  return WriteHeaderField32(HeaderField32Offset::kUserVersion, user_version);
+  return WriteHeaderField32(HeaderField32Offset::UserVersion, user_version);
 }
 
 Status Pager::SetApplicationId(std::uint32_t application_id) {
-  return WriteHeaderField32(HeaderField32Offset::kApplicationId, application_id);
+  return WriteHeaderField32(HeaderField32Offset::ApplicationId, application_id);
 }
 
 Status Pager::EnsureMinimumSchemaFormat(std::uint32_t minimum_format) {
@@ -750,7 +750,7 @@ Status Pager::EnsureMinimumSchemaFormat(std::uint32_t minimum_format) {
   constexpr std::size_t kSchemaFormatOffset = 44U;
   if (bytes->size() < kSchemaFormatOffset + sizeof(std::uint32_t)) {
     return std::unexpected(
-        MakeError(ErrorCode::kCorruption, "database page 1 is too small for the schema format"));
+        MakeError(ErrorCode::Corruption, "database page 1 is too small for the schema format"));
   }
   const auto encoded = std::span<const std::byte, sizeof(std::uint32_t)>{
       bytes->data() + kSchemaFormatOffset, sizeof(std::uint32_t)};
@@ -771,10 +771,10 @@ Status Pager::EnsureMinimumSchemaFormat(std::uint32_t minimum_format) {
 }
 
 Status Pager::PermutePageNumbers(std::span<const PageNumberRekey> pages) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
     return std::unexpected(Misuse("page permutation requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -848,10 +848,10 @@ Status Pager::PermutePageNumbers(std::span<const PageNumberRekey> pages) {
 
 Result<WritePagePin> Pager::AllocatePage() {
   try {
-    if (state_ == PagerState::kError) {
+    if (state_ == PagerState::Error) {
       return std::unexpected(StoredError().error());
     }
-    if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+    if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
       return std::unexpected(Misuse("page allocation requires an active write transaction"));
     }
     if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -903,8 +903,8 @@ Result<WritePagePin> Pager::AllocatePage() {
           current_page_count_ = candidate;
           transaction_modified_ = true;
           image_size_changed_ = true;
-          if (state_ == PagerState::kWriterLocked) {
-            state_ = PagerState::kWriterCacheModified;
+          if (state_ == PagerState::WriterLocked) {
+            state_ = PagerState::WriterCacheModified;
           }
           return WritePagePin{std::move(pin)};
         }
@@ -925,7 +925,7 @@ Status Pager::MarkPageContentRequired(PageNumber page_number) {
   if (!valid.has_value()) {
     return valid;
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
     return std::unexpected(Misuse("page content history requires an active write transaction"));
   }
   if (!page_content_required_.has_value()) {
@@ -952,10 +952,10 @@ bool Pager::PageContentRequired(PageNumber page_number) const noexcept {
 }
 
 Status Pager::TruncateImage(std::uint32_t page_count) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
     return std::unexpected(Misuse("logical truncation requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -1005,17 +1005,17 @@ Status Pager::TruncateImage(std::uint32_t page_count) {
   transaction_modified_ = true;
   image_size_changed_ = true;
   final_image_ = true;
-  if (state_ == PagerState::kWriterLocked) {
-    state_ = PagerState::kWriterCacheModified;
+  if (state_ == PagerState::WriterLocked) {
+    state_ = PagerState::WriterCacheModified;
   }
   return {};
 }
 
 Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
     return std::unexpected(Misuse("image replacement requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -1039,7 +1039,7 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
   const std::byte version_byte = wal_ != nullptr ? std::byte{2} : std::byte{1};
   const auto patch_page_one = [&](MutableByteView dst) -> Status {
     if (dst.size() < 100U) {
-      return std::unexpected(MakeError(ErrorCode::kCorruption, "replacement page 1 is too small"));
+      return std::unexpected(MakeError(ErrorCode::Corruption, "replacement page 1 is too small"));
     }
     dst[18] = version_byte;
     dst[19] = version_byte;
@@ -1097,13 +1097,13 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
 }
 
 Result<JournalSavepointId> Pager::CreateSavepoint() {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return std::unexpected(StoredError().error());
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished || final_image_) {
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished || final_image_) {
     return std::unexpected(Misuse("savepoint creation requires a mutable write transaction"));
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     return std::unexpected(Misuse("ephemeral pager does not support savepoints"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -1126,13 +1126,13 @@ Result<JournalSavepointId> Pager::CreateSavepoint() {
 }
 
 Status Pager::ReleaseSavepoint(JournalSavepointId savepoint) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     return std::unexpected(Misuse("ephemeral pager does not support savepoints"));
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished || final_image_ ||
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished || final_image_ ||
       (wal_ == nullptr && journal_transaction_ == nullptr)) {
     return std::unexpected(Misuse("savepoint release requires a mutable write transaction"));
   }
@@ -1149,13 +1149,13 @@ Status Pager::ReleaseSavepoint(JournalSavepointId savepoint) {
 }
 
 Status Pager::RollbackToSavepoint(JournalSavepointId savepoint) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     return std::unexpected(Misuse("ephemeral pager does not support savepoints"));
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished || final_image_ ||
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished || final_image_ ||
       (wal_ == nullptr && journal_transaction_ == nullptr)) {
     return std::unexpected(Misuse("savepoint rollback requires a mutable write transaction"));
   }
@@ -1167,10 +1167,10 @@ Status Pager::RollbackToSavepoint(JournalSavepointId savepoint) {
   }
   write_attempt_sealed_ = true;
   AdvanceWriteTransactionGeneration();
-  RecoveryTarget target{*this, state_ == PagerState::kWriterDatabaseModified};
+  RecoveryTarget target{*this, state_ == PagerState::WriterDatabaseModified};
   auto rolled_back = journal_transaction_->RollbackToSavepoint(savepoint, target);
   if (!rolled_back.has_value()) {
-    if (journal_transaction_->state() == JournalTransactionState::kError) {
+    if (journal_transaction_->state() == JournalTransactionState::Error) {
       return EnterError(std::move(rolled_back.error()));
     }
     return rolled_back;
@@ -1188,17 +1188,17 @@ Status Pager::RollbackToSavepoint(JournalSavepointId savepoint) {
 }
 
 Status Pager::Commit() {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     return std::unexpected(Misuse("ephemeral pager is discarded instead of committed"));
   }
-  if (state_ == PagerState::kWriterFinished) {
-    if (completion_ != WriteCompletion::kCommit) {
+  if (state_ == PagerState::WriterFinished) {
+    if (completion_ != WriteCompletion::Commit) {
       return std::unexpected(Misuse("rollback cleanup cannot be completed by commit"));
     }
-    return CompleteWriteCleanup(WriteCompletion::kCommit);
+    return CompleteWriteCleanup(WriteCompletion::Commit);
   }
   if (!in_write_transaction()) {
     return std::unexpected(Misuse("commit requires an active write transaction"));
@@ -1220,16 +1220,16 @@ Status Pager::Commit() {
       RecoveryTarget target{*this, false};
       auto discarded = journal_transaction_->Rollback(target);
       if (!discarded.has_value()) {
-        if (journal_transaction_->state() == JournalTransactionState::kError) {
+        if (journal_transaction_->state() == JournalTransactionState::Error) {
           return EnterError(std::move(discarded.error()));
         }
         return discarded;
       }
     }
     journal_finalized_ = true;
-    completion_ = WriteCompletion::kCommit;
-    state_ = PagerState::kWriterFinished;
-    return CompleteWriteCleanup(WriteCompletion::kCommit);
+    completion_ = WriteCompletion::Commit;
+    state_ = PagerState::WriterFinished;
+    return CompleteWriteCleanup(WriteCompletion::Commit);
   }
 
   auto journal = EnsureJournalTransaction();
@@ -1269,7 +1269,7 @@ Status Pager::Commit() {
     }
   }
   auto synced_database = file_->Sync(SyncOptions{
-      .mode = SyncMode::kNormal,
+      .mode = SyncMode::Normal,
       .data_only = false,
   });
   if (!synced_database.has_value()) {
@@ -1281,28 +1281,28 @@ Status Pager::Commit() {
     return marked;
   }
 
-  completion_ = WriteCompletion::kCommit;
-  state_ = PagerState::kWriterFinished;
+  completion_ = WriteCompletion::Commit;
+  state_ = PagerState::WriterFinished;
   auto finalized = journal_transaction_->Commit();
   if (!finalized.has_value()) {
     return EnterError(std::move(finalized.error()));
   }
   journal_finalized_ = true;
-  return CompleteWriteCleanup(WriteCompletion::kCommit);
+  return CompleteWriteCleanup(WriteCompletion::Commit);
 }
 
 Status Pager::Rollback() {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     return std::unexpected(Misuse("ephemeral pager is discarded instead of rolled back"));
   }
-  if (state_ == PagerState::kWriterFinished) {
-    if (completion_ != WriteCompletion::kRollback) {
+  if (state_ == PagerState::WriterFinished) {
+    if (completion_ != WriteCompletion::Rollback) {
       return std::unexpected(Misuse("committed transaction cannot be rolled back"));
     }
-    return CompleteWriteCleanup(WriteCompletion::kRollback);
+    return CompleteWriteCleanup(WriteCompletion::Rollback);
   }
   if (!in_write_transaction()) {
     return std::unexpected(Misuse("rollback requires an active write transaction"));
@@ -1317,10 +1317,10 @@ Status Pager::Rollback() {
   write_attempt_sealed_ = true;
   AdvanceWriteTransactionGeneration();
   if (journal_transaction_ != nullptr) {
-    RecoveryTarget target{*this, state_ == PagerState::kWriterDatabaseModified};
+    RecoveryTarget target{*this, state_ == PagerState::WriterDatabaseModified};
     auto rolled_back = journal_transaction_->Rollback(target);
     if (!rolled_back.has_value()) {
-      if (journal_transaction_->state() == JournalTransactionState::kError) {
+      if (journal_transaction_->state() == JournalTransactionState::Error) {
         return EnterError(std::move(rolled_back.error()));
       }
       return rolled_back;
@@ -1328,9 +1328,9 @@ Status Pager::Rollback() {
   }
 
   journal_finalized_ = true;
-  completion_ = WriteCompletion::kRollback;
-  state_ = PagerState::kWriterFinished;
-  return CompleteWriteCleanup(WriteCompletion::kRollback);
+  completion_ = WriteCompletion::Rollback;
+  state_ = PagerState::WriterFinished;
+  return CompleteWriteCleanup(WriteCompletion::Rollback);
 }
 
 Status Pager::RecoverHotJournalIfNeeded() {
@@ -1350,42 +1350,42 @@ Status Pager::RecoverHotJournalIfNeeded() {
         Protocol("hot rollback journal requires recovery before the database can be read"));
   }
 
-  auto exclusive = file_->Lock(DatabaseLock::kExclusive);
+  auto exclusive = file_->Lock(DatabaseLock::Exclusive);
   if (!exclusive.has_value()) {
     SyncDatabaseLock();
     Error lock_error = std::move(exclusive.error());
-    auto unlocked = file_->Unlock(DatabaseLock::kNone);
+    auto unlocked = file_->Unlock(DatabaseLock::None);
     SyncDatabaseLock();
     if (unlocked.has_value()) {
-      database_lock_ = DatabaseLock::kNone;
+      database_lock_ = DatabaseLock::None;
       return std::unexpected(std::move(lock_error));
     }
     return std::unexpected(std::move(unlocked.error()));
   }
-  database_lock_ = DatabaseLock::kExclusive;
+  database_lock_ = DatabaseLock::Exclusive;
 
-  auto still_exists = vfs_->Access(journal_path_, FileAccessQuery::kExists);
+  auto still_exists = vfs_->Access(journal_path_, FileAccessQuery::Exists);
   if (!still_exists.has_value()) {
     Error check_error = std::move(still_exists.error());
-    const auto unlocked = file_->Unlock(DatabaseLock::kNone);
+    const auto unlocked = file_->Unlock(DatabaseLock::None);
     SyncDatabaseLock();
     if (unlocked.has_value()) {
-      database_lock_ = DatabaseLock::kNone;
+      database_lock_ = DatabaseLock::None;
     }
     return std::unexpected(std::move(check_error));
   }
   bool journal_active = *still_exists;
   if (journal_active) {
     auto journal = vfs_->Open(journal_path_, FileOpenOptions{
-                                                 .kind = FileKind::kMainJournal,
-                                                 .access = FileAccessMode::kReadOnly,
+                                                 .kind = FileKind::MainJournal,
+                                                 .access = FileAccessMode::ReadOnly,
                                              });
     if (!journal.has_value()) {
       Error open_error = std::move(journal.error());
-      const auto unlocked = file_->Unlock(DatabaseLock::kNone);
+      const auto unlocked = file_->Unlock(DatabaseLock::None);
       SyncDatabaseLock();
       if (unlocked.has_value()) {
-        database_lock_ = DatabaseLock::kNone;
+        database_lock_ = DatabaseLock::None;
       }
       return std::unexpected(std::move(open_error));
     }
@@ -1393,22 +1393,22 @@ Status Pager::RecoverHotJournalIfNeeded() {
     auto read = journal->file->ReadAt(first, FileOffset{0});
     if (!read.has_value()) {
       Error read_error = std::move(read.error());
-      const auto unlocked = file_->Unlock(DatabaseLock::kNone);
+      const auto unlocked = file_->Unlock(DatabaseLock::None);
       SyncDatabaseLock();
       if (unlocked.has_value()) {
-        database_lock_ = DatabaseLock::kNone;
+        database_lock_ = DatabaseLock::None;
       }
       return std::unexpected(std::move(read_error));
     }
     journal_active = first.front() != std::byte{0};
   }
   if (!journal_active) {
-    auto downgraded = file_->Unlock(DatabaseLock::kShared);
+    auto downgraded = file_->Unlock(DatabaseLock::Shared);
     if (!downgraded.has_value()) {
       SyncDatabaseLock();
       return EnterError(std::move(downgraded.error()));
     }
-    database_lock_ = DatabaseLock::kShared;
+    database_lock_ = DatabaseLock::Shared;
     return {};
   }
 
@@ -1416,25 +1416,25 @@ Status Pager::RecoverHotJournalIfNeeded() {
   auto recovered = RecoverHotJournal(*rollback_journal_, target);
   if (!recovered.has_value()) {
     Error error = std::move(recovered.error());
-    const auto unlocked = file_->Unlock(DatabaseLock::kNone);
+    const auto unlocked = file_->Unlock(DatabaseLock::None);
     SyncDatabaseLock();
     if (unlocked.has_value()) {
-      database_lock_ = DatabaseLock::kNone;
+      database_lock_ = DatabaseLock::None;
     }
     return EnterError(std::move(error));
   }
-  auto downgraded = file_->Unlock(DatabaseLock::kShared);
+  auto downgraded = file_->Unlock(DatabaseLock::Shared);
   if (!downgraded.has_value()) {
     SyncDatabaseLock();
     return EnterError(std::move(downgraded.error()));
   }
-  database_lock_ = DatabaseLock::kShared;
+  database_lock_ = DatabaseLock::Shared;
   return {};
 }
 
 Status Pager::MaintainCachePressure() {
-  if (!in_write_transaction() || state_ == PagerState::kWriterLocked ||
-      state_ == PagerState::kWriterFinished || cache_ == nullptr) {
+  if (!in_write_transaction() || state_ == PagerState::WriterLocked ||
+      state_ == PagerState::WriterFinished || cache_ == nullptr) {
     return {};
   }
   if (memory_ephemeral()) {
@@ -1454,10 +1454,10 @@ Status Pager::MaintainCachePressure() {
 
 Status Pager::EnsureJournalTransaction() {
   if (journal_transaction_ != nullptr) {
-    if (journal_transaction_->state() == JournalTransactionState::kActive) {
+    if (journal_transaction_->state() == JournalTransactionState::Active) {
       return {};
     }
-    const ErrorCode code = journal_transaction_->failure_code().value_or(ErrorCode::kInternal);
+    const ErrorCode code = journal_transaction_->failure_code().value_or(ErrorCode::Internal);
     return std::unexpected(MakeError(code, "journal transaction requires full rollback"));
   }
   if (rollback_journal_ == nullptr || journal_sector_size_.value() == 0) {
@@ -1478,7 +1478,7 @@ Status Pager::EnsureJournalTransaction() {
 
 Status Pager::PreparePageWrite(PageNumber page_number, PageCache::Pin& target,
                                std::uint32_t logical_page_count) {
-  if (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr) {
+  if (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr) {
     return {};
   }
   auto journal = EnsureJournalTransaction();
@@ -1602,31 +1602,31 @@ Status Pager::CaptureSector(PageNumber page_number, PageCache::Pin& target,
 }
 
 Status Pager::AcquireExclusiveLock(std::uint32_t initial_busy_attempts) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
     return std::unexpected(Misuse("exclusive lock requires an active write transaction"));
   }
-  if (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
-      database_lock_ == DatabaseLock::kExclusive) {
+  if (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr ||
+      database_lock_ == DatabaseLock::Exclusive) {
     return {};
   }
-  return AcquireLockWithBusy(DatabaseLock::kExclusive, initial_busy_attempts);
+  return AcquireLockWithBusy(DatabaseLock::Exclusive, initial_busy_attempts);
 }
 
 Status Pager::EnsureExclusiveLock() {
-  if (database_lock_ == DatabaseLock::kExclusive) {
+  if (database_lock_ == DatabaseLock::Exclusive) {
     return {};
   }
-  return AcquireLockWithBusy(DatabaseLock::kExclusive);
+  return AcquireLockWithBusy(DatabaseLock::Exclusive);
 }
 
 Status Pager::ResizeDatabaseFile(std::uint32_t page_count) {
   assert(file_ != nullptr);
-  assert(database_lock_ == DatabaseLock::kExclusive);
-  assert(state_ == PagerState::kOpen || state_ == PagerState::kWriterDatabaseModified ||
-         state_ == PagerState::kWriterFinished);
+  assert(database_lock_ == DatabaseLock::Exclusive);
+  assert(state_ == PagerState::Open || state_ == PagerState::WriterDatabaseModified ||
+         state_ == PagerState::WriterFinished);
   auto target_size = DatabaseSize(page_count, page_size());
   if (!target_size.has_value()) {
     return std::unexpected(std::move(target_size.error()));
@@ -1646,7 +1646,7 @@ Status Pager::ResizeDatabaseFile(std::uint32_t page_count) {
   } else if (target_size->value() - actual_size->value() >= page_size().value()) {
     const MutableByteView temporary = page_scratch_.mutable_view().first(page_size().value());
     std::ranges::fill(temporary, std::byte{0});
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPagesWritten, 1U);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PagesWritten, 1U);
     auto grown = file_->WriteAt(temporary, FileOffset{target_size->value() - page_size().value()});
     if (!grown.has_value()) {
       return grown;
@@ -1666,7 +1666,7 @@ Status Pager::SyncJournalForWriteback() {
     return synced;
   }
   cache_->ClearSyncFlags();
-  state_ = PagerState::kWriterDatabaseModified;
+  state_ = PagerState::WriterDatabaseModified;
   return {};
 }
 
@@ -1686,7 +1686,7 @@ Status Pager::SpillPage(PageNumber page_number) {
     return SpillWalPage(page_number, **pin);
   }
 
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     if (memory_ephemeral()) {
       return std::unexpected(Internal("in-memory ephemeral Pager cannot spill a page"));
     }
@@ -1695,7 +1695,7 @@ Status Pager::SpillPage(PageNumber page_number) {
       ReportWriteCoordinatorFailure(offset.error().code());
       return std::unexpected(std::move(offset.error()));
     }
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPagesWritten, 1U);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PagesWritten, 1U);
     auto written = file_->WriteAt((***pin).bytes(), *offset);
     database_file_page_count_ = std::max(database_file_page_count_, page_number.value());
     if (!written.has_value()) {
@@ -1707,7 +1707,7 @@ Status Pager::SpillPage(PageNumber page_number) {
       ReportWriteCoordinatorFailure(clean.error().code());
       return clean;
     }
-    state_ = PagerState::kWriterDatabaseModified;
+    state_ = PagerState::WriterDatabaseModified;
     return {};
   }
 
@@ -1716,7 +1716,7 @@ Status Pager::SpillPage(PageNumber page_number) {
   if (!exclusive.has_value()) {
     return exclusive;
   }
-  if ((**pin).needs_sync() || state_ == PagerState::kWriterCacheModified) {
+  if ((**pin).needs_sync() || state_ == PagerState::WriterCacheModified) {
     auto synced = SyncJournalForWriteback();
     if (!synced.has_value()) {
       return synced;
@@ -1738,7 +1738,7 @@ Status Pager::SpillPage(PageNumber page_number) {
     journal_transaction_->ReportDatabaseFailure(offset.error().code());
     return std::unexpected(std::move(offset.error()));
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPagesWritten, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PagesWritten, 1U);
   auto written = file_->WriteAt((***pin).bytes(), *offset);
   database_file_page_count_ = std::max(database_file_page_count_, page_number.value());
   if (!written.has_value()) {
@@ -1749,7 +1749,7 @@ Status Pager::SpillPage(PageNumber page_number) {
   if (!clean.has_value()) {
     return clean;
   }
-  state_ = PagerState::kWriterDatabaseModified;
+  state_ = PagerState::WriterDatabaseModified;
   return {};
 }
 
@@ -1776,7 +1776,7 @@ Status Pager::UpdateChangeCounter() {
     if (!dirty.has_value()) {
       return dirty;
     }
-  } else if (storage_mode_ != StorageMode::kEphemeral && wal_ == nullptr &&
+  } else if (storage_mode_ != StorageMode::Ephemeral && wal_ == nullptr &&
              journal_transaction_->NeedsCapture(PageNumber{1})) {
     auto captured = CaptureSector(PageNumber{1}, *page_one, current_page_count_);
     if (!captured.has_value()) {
@@ -1861,25 +1861,25 @@ Status Pager::FlushDirtyPages() {
 }
 
 Status Pager::CompleteWriteCleanup(WriteCompletion completion) {
-  if (state_ != PagerState::kWriterFinished || completion_ != completion || !journal_finalized_) {
+  if (state_ != PagerState::WriterFinished || completion_ != completion || !journal_finalized_) {
     return std::unexpected(Internal("write completion state is inconsistent"));
   }
 
-  if (completion == WriteCompletion::kCommit && database_file_page_count_ > current_page_count_) {
+  if (completion == WriteCompletion::Commit && database_file_page_count_ > current_page_count_) {
     auto truncated = ResizeDatabaseFile(current_page_count_);
     if (!truncated.has_value()) {
       return truncated;
     }
   }
 
-  auto downgraded = file_->Unlock(DatabaseLock::kShared);
+  auto downgraded = file_->Unlock(DatabaseLock::Shared);
   if (!downgraded.has_value()) {
     SyncDatabaseLock();
     return std::unexpected(std::move(downgraded.error()));
   }
-  database_lock_ = DatabaseLock::kShared;
+  database_lock_ = DatabaseLock::Shared;
 
-  if (completion == WriteCompletion::kRollback) {
+  if (completion == WriteCompletion::Rollback) {
     current_header_ = transaction_start_header_;
     last_change_token_ = transaction_start_change_token_;
     current_page_count_ = transaction_start_page_count_;
@@ -1887,7 +1887,7 @@ Status Pager::CompleteWriteCleanup(WriteCompletion completion) {
     last_change_token_ = current_header_->change_token_;
   }
   ResetWriteState();
-  state_ = PagerState::kReader;
+  state_ = PagerState::Reader;
   return {};
 }
 
@@ -1915,7 +1915,7 @@ Status Pager::EnterError(Error error) {
   InvalidateWalSnapshotCache();
   wal_main_db_nonempty_ = false;
   persistent_error_ = error.code();
-  state_ = PagerState::kError;
+  state_ = PagerState::Error;
   return std::unexpected(std::move(error));
 }
 
@@ -1925,7 +1925,7 @@ void Pager::ResetWriteState() noexcept {
   transaction_start_change_token_.reset();
   transaction_start_page_count_ = 0;
   database_file_page_count_ = 0;
-  completion_ = WriteCompletion::kNone;
+  completion_ = WriteCompletion::None;
   transaction_modified_ = false;
   image_size_changed_ = false;
   change_counter_updated_ = false;

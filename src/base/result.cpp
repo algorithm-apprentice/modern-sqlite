@@ -27,57 +27,57 @@ constexpr int kSqliteDone = 101;
 [[nodiscard]] constexpr std::optional<ErrorCode> ErrorCodeFromPrimary(int primary_code) noexcept {
   switch (primary_code) {
     case 1:
-      return ErrorCode::kGeneric;
+      return ErrorCode::Generic;
     case 2:
-      return ErrorCode::kInternal;
+      return ErrorCode::Internal;
     case 3:
-      return ErrorCode::kPermissionDenied;
+      return ErrorCode::PermissionDenied;
     case 4:
-      return ErrorCode::kAborted;
+      return ErrorCode::Aborted;
     case 5:
-      return ErrorCode::kBusy;
+      return ErrorCode::Busy;
     case 6:
-      return ErrorCode::kLocked;
+      return ErrorCode::Locked;
     case 7:
-      return ErrorCode::kOutOfMemory;
+      return ErrorCode::OutOfMemory;
     case 8:
-      return ErrorCode::kReadOnly;
+      return ErrorCode::ReadOnly;
     case 9:
-      return ErrorCode::kInterrupted;
+      return ErrorCode::Interrupted;
     case 10:
-      return ErrorCode::kIo;
+      return ErrorCode::Io;
     case 11:
-      return ErrorCode::kCorruption;
+      return ErrorCode::Corruption;
     case 12:
-      return ErrorCode::kNotFound;
+      return ErrorCode::NotFound;
     case 13:
-      return ErrorCode::kFull;
+      return ErrorCode::Full;
     case 14:
-      return ErrorCode::kCannotOpen;
+      return ErrorCode::CannotOpen;
     case 15:
-      return ErrorCode::kProtocol;
+      return ErrorCode::Protocol;
     case 16:
-      return ErrorCode::kEmpty;
+      return ErrorCode::Empty;
     case 17:
-      return ErrorCode::kSchemaChanged;
+      return ErrorCode::SchemaChanged;
     case 18:
-      return ErrorCode::kTooLarge;
+      return ErrorCode::TooLarge;
     case 19:
-      return ErrorCode::kConstraint;
+      return ErrorCode::Constraint;
     case 20:
-      return ErrorCode::kTypeMismatch;
+      return ErrorCode::TypeMismatch;
     case 21:
-      return ErrorCode::kMisuse;
+      return ErrorCode::Misuse;
     case 22:
-      return ErrorCode::kNoLargeFileSupport;
+      return ErrorCode::NoLargeFileSupport;
     case 23:
-      return ErrorCode::kAuthorization;
+      return ErrorCode::Authorization;
     case 24:
-      return ErrorCode::kFormat;
+      return ErrorCode::Format;
     case 25:
-      return ErrorCode::kOutOfRange;
+      return ErrorCode::OutOfRange;
     case 26:
-      return ErrorCode::kNotDatabase;
+      return ErrorCode::NotDatabase;
     default:
       return std::nullopt;
   }
@@ -96,8 +96,8 @@ Error Error::Create(ErrorCode code, std::string message, std::source_location lo
 
 Error Error::OutOfMemory(std::source_location location) noexcept {
   return Error{
-      ErrorCode::kOutOfMemory,
-      ToSqlitePrimaryCode(ErrorCode::kOutOfMemory),
+      ErrorCode::OutOfMemory,
+      ToSqlitePrimaryCode(ErrorCode::OutOfMemory),
       {},
       location,
   };
@@ -107,15 +107,15 @@ std::expected<Error, SqliteCodeMappingError> Error::FromSqliteCode(int sqlite_co
                                                                    std::string message,
                                                                    std::source_location location) {
   if (sqlite_code < 0) {
-    return std::unexpected(SqliteCodeMappingError::kUnknownPrimaryCode);
+    return std::unexpected(SqliteCodeMappingError::UnknownPrimaryCode);
   }
 
   const int primary_code = PrimaryCode(sqlite_code);
   const std::optional<ErrorCode> code = ErrorCodeFromPrimary(primary_code);
   if (!code.has_value()) {
     const SqliteCodeMappingError mapping_error = IsNonErrorCode(primary_code)
-                                                     ? SqliteCodeMappingError::kNotAnError
-                                                     : SqliteCodeMappingError::kUnknownPrimaryCode;
+                                                     ? SqliteCodeMappingError::NotAnError
+                                                     : SqliteCodeMappingError::UnknownPrimaryCode;
     return std::unexpected(mapping_error);
   }
   return Error{*code, sqlite_code, std::move(message), location};

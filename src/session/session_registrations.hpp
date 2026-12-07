@@ -96,7 +96,7 @@ class SessionRegistrationTable final {
   struct CustomScalarEntry {
     std::string name;
     FunctionArity arity = FunctionArity::AtLeast(0);
-    FunctionDeterminism determinism = FunctionDeterminism::kNonDeterministic;
+    FunctionDeterminism determinism = FunctionDeterminism::NonDeterministic;
     CustomScalarFunctionCallback callback = nullptr;
     std::shared_ptr<void> user_data;
   };
@@ -104,7 +104,7 @@ class SessionRegistrationTable final {
   struct CustomAggregateEntry {
     std::string name;
     FunctionArity arity = FunctionArity::AtLeast(0);
-    FunctionDeterminism determinism = FunctionDeterminism::kNonDeterministic;
+    FunctionDeterminism determinism = FunctionDeterminism::NonDeterministic;
     CustomAggregateHooks hooks{};
     std::shared_ptr<void> user_data;
   };

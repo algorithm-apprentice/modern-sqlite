@@ -31,11 +31,11 @@ constexpr std::size_t kMaximumRecordHeaderSize = 98307;
 constexpr std::size_t kMaximumRecordSize = 2147483645;
 constexpr std::array<std::size_t, 12> kSmallSerialTypeSizes{0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0};
 
-static_assert(static_cast<std::size_t>(SqlValueType::kNull) == 0);
-static_assert(static_cast<std::size_t>(SqlValueType::kInteger) == 1);
-static_assert(static_cast<std::size_t>(SqlValueType::kReal) == 2);
-static_assert(static_cast<std::size_t>(SqlValueType::kText) == 3);
-static_assert(static_cast<std::size_t>(SqlValueType::kBlob) == 4);
+static_assert(static_cast<std::size_t>(SqlValueType::Null) == 0);
+static_assert(static_cast<std::size_t>(SqlValueType::Integer) == 1);
+static_assert(static_cast<std::size_t>(SqlValueType::Real) == 2);
+static_assert(static_cast<std::size_t>(SqlValueType::Text) == 3);
+static_assert(static_cast<std::size_t>(SqlValueType::Blob) == 4);
 
 struct RecordMeasurements {
   std::size_t header_size;
@@ -55,7 +55,7 @@ struct RecordMeasurements {
     case 0:
     case 10:
     case 11:
-      return SqlValueType::kNull;
+      return SqlValueType::Null;
     case 1:
     case 2:
     case 3:
@@ -64,27 +64,27 @@ struct RecordMeasurements {
     case 6:
     case 8:
     case 9:
-      return SqlValueType::kInteger;
+      return SqlValueType::Integer;
     case 7:
-      return SqlValueType::kReal;
+      return SqlValueType::Real;
     default:
-      return (code & 1U) == 0U ? SqlValueType::kBlob : SqlValueType::kText;
+      return (code & 1U) == 0U ? SqlValueType::Blob : SqlValueType::Text;
   }
 }
 
 [[nodiscard]] bool IsValidSchemaFormat(RecordSchemaFormat format) noexcept {
   switch (format) {
-    case RecordSchemaFormat::kOne:
-    case RecordSchemaFormat::kTwo:
-    case RecordSchemaFormat::kThree:
-    case RecordSchemaFormat::kFour:
+    case RecordSchemaFormat::One:
+    case RecordSchemaFormat::Two:
+    case RecordSchemaFormat::Three:
+    case RecordSchemaFormat::Four:
       return true;
   }
   return false;
 }
 
 [[nodiscard]] bool SupportsIntegerConstants(RecordSchemaFormat format) noexcept {
-  return format == RecordSchemaFormat::kFour;
+  return format == RecordSchemaFormat::Four;
 }
 
 [[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
@@ -98,15 +98,15 @@ struct RecordMeasurements {
 }
 
 [[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return MakeError(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kCorruption, message);
+  return MakeError(ErrorCode::Corruption, message);
 }
 
 [[nodiscard]] Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kTooLarge, message);
+  return MakeError(ErrorCode::TooLarge, message);
 }
 
 [[nodiscard]] Result<void> ValidateOptions(RecordCodecOptions options) {
@@ -156,10 +156,10 @@ template <typename Value>
   if (fast_ok) {
     for (const SqlValue& value : values) {
       switch (value.type()) {
-        case SqlValueType::kNull:
+        case SqlValueType::Null:
           ++serial_type_bytes;
           break;
-        case SqlValueType::kInteger: {
+        case SqlValueType::Integer: {
           ++serial_type_bytes;
           const std::int64_t integer = Required(value.integer_value());
           if (allow_const_ints && (integer == 0 || integer == 1)) {
@@ -182,11 +182,11 @@ template <typename Value>
           }
           break;
         }
-        case SqlValueType::kReal:
+        case SqlValueType::Real:
           ++serial_type_bytes;
           body_size += 8U;
           break;
-        case SqlValueType::kText: {
+        case SqlValueType::Text: {
           const std::size_t sz = Required(value.text_value()).size_bytes();
           if (sz > 1'000'000U) {
             fast_ok = false;
@@ -198,7 +198,7 @@ template <typename Value>
           body_size += sz;
           break;
         }
-        case SqlValueType::kBlob: {
+        case SqlValueType::Blob: {
           const std::size_t sz = Required(value.blob_value()).size();
           if (sz > 1'000'000U) {
             fast_ok = false;
@@ -414,14 +414,14 @@ void WriteSignedInteger(MutableByteView output, std::int64_t value) noexcept {
 
 [[nodiscard]] constexpr int StorageClassRank(SqlValueType type) noexcept {
   switch (type) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return 0;
-    case SqlValueType::kInteger:
-    case SqlValueType::kReal:
+    case SqlValueType::Integer:
+    case SqlValueType::Real:
       return 1;
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return 2;
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return 3;
   }
   return 0;
@@ -440,13 +440,13 @@ void WriteSignedInteger(MutableByteView output, std::int64_t value) noexcept {
 template <typename Left, typename Right>
 [[nodiscard]] std::weak_ordering CompareField(const Left& left, const Right& right,
                                               const IndexColumnOrder& column) {
-  const bool left_is_null = left.type() == SqlValueType::kNull;
-  const bool right_is_null = right.type() == SqlValueType::kNull;
+  const bool left_is_null = left.type() == SqlValueType::Null;
+  const bool right_is_null = right.type() == SqlValueType::Null;
   if (left_is_null || right_is_null) {
     if (left_is_null && right_is_null) {
       return std::weak_ordering::equivalent;
     }
-    const bool left_first = column.null_placement() == IndexNullPlacement::kFirst;
+    const bool left_first = column.null_placement() == IndexNullPlacement::First;
     return left_is_null == left_first ? std::weak_ordering::less : std::weak_ordering::greater;
   }
 
@@ -456,26 +456,26 @@ template <typename Left, typename Right>
   if (left_rank != right_rank) {
     ordering = left_rank < right_rank ? std::weak_ordering::less : std::weak_ordering::greater;
   } else if (left_rank == 1) {
-    if (left.type() == SqlValueType::kInteger && right.type() == SqlValueType::kInteger) {
+    if (left.type() == SqlValueType::Integer && right.type() == SqlValueType::Integer) {
       ordering =
           CompareSqlIntegers(Required(left.integer_value()), Required(right.integer_value()));
-    } else if (left.type() == SqlValueType::kInteger) {
+    } else if (left.type() == SqlValueType::Integer) {
       ordering =
           CompareSqlIntegerAndReal(Required(left.integer_value()), Required(right.real_value()));
-    } else if (right.type() == SqlValueType::kInteger) {
+    } else if (right.type() == SqlValueType::Integer) {
       ordering =
           CompareSqlRealAndInteger(Required(left.real_value()), Required(right.integer_value()));
     } else {
       ordering = CompareSqlReals(Required(left.real_value()), Required(right.real_value()));
     }
-  } else if (left.type() == SqlValueType::kText) {
+  } else if (left.type() == SqlValueType::Text) {
     ordering =
         column.collation().Compare(Required(left.text_value()), Required(right.text_value()));
   } else {
     ordering = CompareBytes(Required(left.blob_value()), Required(right.blob_value()));
   }
 
-  if (column.direction() == IndexSortDirection::kDescending) {
+  if (column.direction() == IndexSortDirection::Descending) {
     return Reverse(ordering);
   }
   return ordering;
@@ -483,28 +483,27 @@ template <typename Left, typename Right>
 
 [[nodiscard]] std::weak_ordering PrefixOrdering(EqualPrefixResult result) noexcept {
   switch (result) {
-    case EqualPrefixResult::kLess:
+    case EqualPrefixResult::Less:
       return std::weak_ordering::less;
-    case EqualPrefixResult::kEquivalent:
+    case EqualPrefixResult::Equivalent:
       return std::weak_ordering::equivalent;
-    case EqualPrefixResult::kGreater:
+    case EqualPrefixResult::Greater:
       return std::weak_ordering::greater;
   }
   return std::weak_ordering::equivalent;
 }
 
 [[nodiscard]] bool IsValidDirection(IndexSortDirection direction) noexcept {
-  return direction == IndexSortDirection::kAscending ||
-         direction == IndexSortDirection::kDescending;
+  return direction == IndexSortDirection::Ascending || direction == IndexSortDirection::Descending;
 }
 
 [[nodiscard]] bool IsValidNullPlacement(IndexNullPlacement placement) noexcept {
-  return placement == IndexNullPlacement::kFirst || placement == IndexNullPlacement::kLast;
+  return placement == IndexNullPlacement::First || placement == IndexNullPlacement::Last;
 }
 
 [[nodiscard]] bool IsValidEqualPrefixResult(EqualPrefixResult result) noexcept {
-  return result == EqualPrefixResult::kLess || result == EqualPrefixResult::kEquivalent ||
-         result == EqualPrefixResult::kGreater;
+  return result == EqualPrefixResult::Less || result == EqualPrefixResult::Equivalent ||
+         result == EqualPrefixResult::Greater;
 }
 
 [[nodiscard]] Result<void> ValidateComparisonColumns(std::span<const IndexColumnOrder> columns) {
@@ -576,11 +575,11 @@ void EncodeMeasuredRecord(std::span<const SqlValue> values, RecordCodecOptions o
     std::uint64_t code = 0;
     std::size_t payload_size = 0;
     switch (value.type()) {
-      case SqlValueType::kNull:
+      case SqlValueType::Null:
         code = 0;
         payload_size = 0;
         break;
-      case SqlValueType::kInteger: {
+      case SqlValueType::Integer: {
         const std::int64_t integer = Required(value.integer_value());
         if (allow_const_ints && (integer == 0 || integer == 1)) {
           code = static_cast<std::uint64_t>(8 + integer);
@@ -622,7 +621,7 @@ void EncodeMeasuredRecord(std::span<const SqlValue> values, RecordCodecOptions o
         }
         break;
       }
-      case SqlValueType::kReal: {
+      case SqlValueType::Real: {
         code = 7;
         payload_size = sizeof(std::uint64_t);
         const auto bits = std::bit_cast<std::uint64_t>(Required(value.real_value()));
@@ -631,7 +630,7 @@ void EncodeMeasuredRecord(std::span<const SqlValue> values, RecordCodecOptions o
             bits);
         break;
       }
-      case SqlValueType::kText: {
+      case SqlValueType::Text: {
         const ByteView source = AsBytes(Required(value.text_value()).bytes());
         payload_size = source.size();
         code = 13U + (payload_size * 2U);
@@ -640,7 +639,7 @@ void EncodeMeasuredRecord(std::span<const SqlValue> values, RecordCodecOptions o
         }
         break;
       }
-      case SqlValueType::kBlob: {
+      case SqlValueType::Blob: {
         const ByteView source = Required(value.blob_value());
         payload_size = source.size();
         code = 12U + (payload_size * 2U);
@@ -675,40 +674,40 @@ Result<RecordSerialType> SelectRecordSerialType(const SqlValue& value, RecordCod
   }
 
   switch (value.type()) {
-    case SqlValueType::kNull:
-      return RecordSerialType{0, ByteCount{0}, SqlValueType::kNull};
-    case SqlValueType::kInteger: {
+    case SqlValueType::Null:
+      return RecordSerialType{0, ByteCount{0}, SqlValueType::Null};
+    case SqlValueType::Integer: {
       const std::int64_t integer = Required(value.integer_value());
       if (SupportsIntegerConstants(options.schema_format) && (integer == 0 || integer == 1)) {
         return RecordSerialType{
             static_cast<std::uint64_t>(8 + integer),
             ByteCount{0},
-            SqlValueType::kInteger,
+            SqlValueType::Integer,
         };
       }
 
       const auto unsigned_integer = static_cast<std::uint64_t>(integer);
       const std::uint64_t magnitude = integer < 0 ? ~unsigned_integer : unsigned_integer;
       if (magnitude <= 127U) {
-        return RecordSerialType{1, ByteCount{1}, SqlValueType::kInteger};
+        return RecordSerialType{1, ByteCount{1}, SqlValueType::Integer};
       }
       if (magnitude <= 32767U) {
-        return RecordSerialType{2, ByteCount{2}, SqlValueType::kInteger};
+        return RecordSerialType{2, ByteCount{2}, SqlValueType::Integer};
       }
       if (magnitude <= 8388607U) {
-        return RecordSerialType{3, ByteCount{3}, SqlValueType::kInteger};
+        return RecordSerialType{3, ByteCount{3}, SqlValueType::Integer};
       }
       if (magnitude <= 2147483647U) {
-        return RecordSerialType{4, ByteCount{4}, SqlValueType::kInteger};
+        return RecordSerialType{4, ByteCount{4}, SqlValueType::Integer};
       }
       if (magnitude <= 140737488355327ULL) {
-        return RecordSerialType{5, ByteCount{6}, SqlValueType::kInteger};
+        return RecordSerialType{5, ByteCount{6}, SqlValueType::Integer};
       }
-      return RecordSerialType{6, ByteCount{8}, SqlValueType::kInteger};
+      return RecordSerialType{6, ByteCount{8}, SqlValueType::Integer};
     }
-    case SqlValueType::kReal:
-      return RecordSerialType{7, ByteCount{8}, SqlValueType::kReal};
-    case SqlValueType::kText: {
+    case SqlValueType::Real:
+      return RecordSerialType{7, ByteCount{8}, SqlValueType::Real};
+    case SqlValueType::Text: {
       const std::size_t size = Required(value.text_value()).size_bytes();
       if (size > (std::numeric_limits<std::uint64_t>::max() - 13U) / 2U ||
           size > kMaximumRecordSize) {
@@ -717,10 +716,10 @@ Result<RecordSerialType> SelectRecordSerialType(const SqlValue& value, RecordCod
       return RecordSerialType{
           (static_cast<std::uint64_t>(size) * 2U) + 13U,
           ByteCount{size},
-          SqlValueType::kText,
+          SqlValueType::Text,
       };
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const std::size_t size = Required(value.blob_value()).size();
       if (size > (std::numeric_limits<std::uint64_t>::max() - 12U) / 2U ||
           size > kMaximumRecordSize) {
@@ -729,7 +728,7 @@ Result<RecordSerialType> SelectRecordSerialType(const SqlValue& value, RecordCod
       return RecordSerialType{
           (static_cast<std::uint64_t>(size) * 2U) + 12U,
           ByteCount{size},
-          SqlValueType::kBlob,
+          SqlValueType::Blob,
       };
     }
   }
@@ -802,15 +801,15 @@ std::optional<ByteView> RecordFieldView::blob_value() const noexcept {
 
 SqlValue RecordFieldView::ToOwned() const {
   switch (type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return {};
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return SqlValue::Integer(Required(integer_value()));
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return SqlValue::Real(Required(real_value()));
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return SqlValue::Text(std::string{Required(text_value()).bytes()});
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return SqlValue::Blob(ByteBuffer::CopyOf(Required(blob_value())));
   }
   return {};
@@ -818,15 +817,15 @@ SqlValue RecordFieldView::ToOwned() const {
 
 Result<RecordFieldView> RecordFieldView::CopyTo(ByteBuffer& storage) const {
   switch (type()) {
-    case SqlValueType::kNull:
-    case SqlValueType::kInteger:
-    case SqlValueType::kReal:
+    case SqlValueType::Null:
+    case SqlValueType::Integer:
+    case SqlValueType::Real:
       return *this;
-    case SqlValueType::kText:
-    case SqlValueType::kBlob:
+    case SqlValueType::Text:
+    case SqlValueType::Blob:
       break;
   }
-  const bool text = type() == SqlValueType::kText;
+  const bool text = type() == SqlValueType::Text;
   const ByteView source = text ? AsBytes(Required(text_value()).bytes()) : Required(blob_value());
   auto retained = SqlValueAccess::RetainBytes(storage, source);
   if (!retained.has_value()) {
@@ -850,14 +849,14 @@ Result<RecordFieldView> RecordFieldView::ParseColumn(std::uint32_t serial_type,
 
 RecordFieldView RecordFieldView::DecodePayload(std::uint64_t code, ByteView payload) noexcept {
   switch (SerialTypeValueType(code)) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return RecordFieldView{};
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       if (code == 8 || code == 9) {
         return RecordFieldView{static_cast<std::int64_t>(code - 8U)};
       }
       return RecordFieldView{ReadSignedInteger(payload)};
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const auto bits = LoadBigEndian<std::uint64_t>(payload.first<sizeof(std::uint64_t)>());
       const auto value = std::bit_cast<double>(bits);
       if (std::isnan(value)) {
@@ -865,9 +864,9 @@ RecordFieldView RecordFieldView::DecodePayload(std::uint64_t code, ByteView payl
       }
       return RecordFieldView{value};
     }
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return RecordFieldView{Utf8View{AsStringView(payload)}};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return RecordFieldView{payload};
   }
   std::terminate();
@@ -930,7 +929,7 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
     return std::unexpected(Misuse("column layout requires a record"));
   }
   if (index >= fields_.size()) {
-    return std::unexpected(MakeError(ErrorCode::kOutOfRange, "column field index is out of range"));
+    return std::unexpected(MakeError(ErrorCode::OutOfRange, "column field index is out of range"));
   }
   if (needs_header(index)) {
     if (header.size() < header_size_) {
@@ -983,7 +982,7 @@ RecordCursor RecordView::cursor() const noexcept {
 
 Result<RecordFieldView> RecordView::field(std::size_t index) const {
   if (index >= field_count_) {
-    return std::unexpected(MakeError(ErrorCode::kOutOfRange, "record field index is out of range"));
+    return std::unexpected(MakeError(ErrorCode::OutOfRange, "record field index is out of range"));
   }
 
   RecordCursor record_cursor = cursor();
@@ -1406,21 +1405,21 @@ namespace {
                                                          std::size_t payload_len,
                                                          const SqlValue& rhs,
                                                          const IndexColumnOrder& column) noexcept {
-  if (IsIntegerSerialType(code) && rhs.type() == SqlValueType::kInteger) {
+  if (IsIntegerSerialType(code) && rhs.type() == SqlValueType::Integer) {
     const std::int64_t lv = DecodeFastInteger(code, payload_ptr);
     const std::int64_t rv = Required(rhs.integer_value());
     std::weak_ordering ord =
         lv < rv ? std::weak_ordering::less
                 : (lv > rv ? std::weak_ordering::greater : std::weak_ordering::equivalent);
-    if (column.direction() == IndexSortDirection::kDescending) {
+    if (column.direction() == IndexSortDirection::Descending) {
       ord = Reverse(ord);
     }
     return ord;
   }
   const SqlValueType ltype = SerialTypeValueType(code);
   double lreal = 0.0;
-  bool left_is_null = (ltype == SqlValueType::kNull);
-  if (ltype == SqlValueType::kReal) {
+  bool left_is_null = (ltype == SqlValueType::Null);
+  if (ltype == SqlValueType::Real) {
     const auto bits = LoadBigEndian<std::uint64_t>(
         ByteView{payload_ptr, payload_len}.first<sizeof(std::uint64_t)>());
     lreal = std::bit_cast<double>(bits);
@@ -1428,12 +1427,12 @@ namespace {
       left_is_null = true;
     }
   }
-  const bool right_is_null = rhs.type() == SqlValueType::kNull;
+  const bool right_is_null = rhs.type() == SqlValueType::Null;
   if (left_is_null || right_is_null) {
     if (left_is_null && right_is_null) {
       return std::weak_ordering::equivalent;
     }
-    const bool left_first = column.null_placement() == IndexNullPlacement::kFirst;
+    const bool left_first = column.null_placement() == IndexNullPlacement::First;
     return left_is_null == left_first ? std::weak_ordering::less : std::weak_ordering::greater;
   }
   const int lrank = StorageClassRank(ltype);
@@ -1442,21 +1441,21 @@ namespace {
   if (lrank != rrank) {
     ord = lrank < rrank ? std::weak_ordering::less : std::weak_ordering::greater;
   } else if (lrank == 1) {
-    if (ltype == SqlValueType::kInteger) {
+    if (ltype == SqlValueType::Integer) {
       ord = CompareSqlIntegerAndReal(DecodeFastInteger(code, payload_ptr),
                                      Required(rhs.real_value()));
-    } else if (rhs.type() == SqlValueType::kInteger) {
+    } else if (rhs.type() == SqlValueType::Integer) {
       ord = CompareSqlRealAndInteger(lreal, Required(rhs.integer_value()));
     } else {
       ord = CompareSqlReals(lreal, Required(rhs.real_value()));
     }
-  } else if (ltype == SqlValueType::kText) {
+  } else if (ltype == SqlValueType::Text) {
     ord = column.collation().Compare(Utf8View{AsStringView(ByteView{payload_ptr, payload_len})},
                                      Required(rhs.text_value()));
   } else {
     ord = CompareBytes(ByteView{payload_ptr, payload_len}, Required(rhs.blob_value()));
   }
-  if (column.direction() == IndexSortDirection::kDescending) {
+  if (column.direction() == IndexSortDirection::Descending) {
     ord = Reverse(ord);
   }
   return ord;

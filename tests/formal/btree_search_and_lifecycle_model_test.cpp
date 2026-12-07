@@ -56,7 +56,7 @@ void ExecSql(WriteSession& session, std::string_view sql) {
   ASSERT_TRUE(prepared.statement.has_value()) << sql;
   while (true) {
     const auto step = Must(prepared.statement->Step(), sql);
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -85,7 +85,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
   MustOk(db->pager().BeginRead(), "begin read");
   MustOk(db->pager().BeginWrite(), "begin write");
   auto ws = Must(BtreeWriteSession::Open(*db), "open writer");
-  MustOk(ws.InitializeDatabase(BtreeDatabaseOptions{.schema_format = DatabaseSchemaFormat::kFour}),
+  MustOk(ws.InitializeDatabase(BtreeDatabaseOptions{.schema_format = DatabaseSchemaFormat::Four}),
          "init db");
 
   // A1: Table B-tree with extreme rowids spanning 1, 2, 3, and 9-byte SQLite varints.
@@ -118,7 +118,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     const auto tagged = static_cast<std::int64_t>(static_cast<std::uint64_t>(rid) ^ 0x5A5AU);
     const std::array<SqlValue, 1> fields{SqlValue::Integer(tagged)};
     const auto rec = Must(EncodeRecord(fields), "enc tbl");
-    MustOk(tbl.Insert(rid, rec.view(), BtreeInsertMode::kInsertOnly), "insert boundary rowid");
+    MustOk(tbl.Insert(rid, rec.view(), BtreeInsertMode::InsertOnly), "insert boundary rowid");
     tbl_model.emplace(rid, tagged);
   }
   // Add dense interior-splitting rows to guarantee multi-level depth >= 2 on 512B pages.
@@ -126,7 +126,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     const std::array<SqlValue, 2> fields{SqlValue::Integer(r),
                                          SqlValue::Text("row_payload_0123456789")};
     const auto rec = Must(EncodeRecord(fields), "enc dense");
-    MustOk(tbl.Insert(r, rec.view(), BtreeInsertMode::kInsertOnly), "insert dense");
+    MustOk(tbl.Insert(r, rec.view(), BtreeInsertMode::InsertOnly), "insert dense");
     tbl_model.emplace(r, r);
   }
 
@@ -145,27 +145,27 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     probes.push_back(std::numeric_limits<std::int64_t>::max() - 2);
 
     for (const std::int64_t probe : probes) {
-      const auto eq = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::kEqual), "tbl eq");
+      const auto eq = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::Equal), "tbl eq");
       EXPECT_EQ(tbl_model.contains(probe), eq.found) << "eq probe=" << probe;
       if (eq.found) {
         EXPECT_EQ(probe, eq.rowid);
       }
 
-      const auto ge = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::kGreaterOrEqual), "tbl ge");
+      const auto ge = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::GreaterOrEqual), "tbl ge");
       const auto it_ge = tbl_model.lower_bound(probe);
       EXPECT_EQ(it_ge != tbl_model.end(), ge.found) << "ge probe=" << probe;
       if (ge.found) {
         EXPECT_EQ(it_ge->first, ge.rowid);
       }
 
-      const auto gt = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::kGreater), "tbl gt");
+      const auto gt = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::Greater), "tbl gt");
       const auto it_gt = tbl_model.upper_bound(probe);
       EXPECT_EQ(it_gt != tbl_model.end(), gt.found) << "gt probe=" << probe;
       if (gt.found) {
         EXPECT_EQ(it_gt->first, gt.rowid);
       }
 
-      const auto le = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::kLessOrEqual), "tbl le");
+      const auto le = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::LessOrEqual), "tbl le");
       auto it_le = tbl_model.upper_bound(probe);
       EXPECT_EQ(it_le != tbl_model.begin(), le.found) << "le probe=" << probe;
       if (le.found) {
@@ -173,7 +173,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
         EXPECT_EQ(it_le->first, le.rowid);
       }
 
-      const auto lt = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::kLess), "tbl lt");
+      const auto lt = Must(tcur.SeekWithLocal(probe, BtreeSeekMode::Less), "tbl lt");
       auto it_lt = tbl_model.lower_bound(probe);
       EXPECT_EQ(it_lt != tbl_model.begin(), lt.found) << "lt probe=" << probe;
       if (lt.found) {
@@ -216,11 +216,11 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
   };
 
   for (const IndexSortDirection dir :
-       {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+       {IndexSortDirection::Ascending, IndexSortDirection::Descending}) {
     const std::array<IndexColumnOrder, 2> cols{
-        IndexColumnOrder{BinaryCollation(), dir, IndexNullPlacement::kFirst},
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), dir, IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
     };
     const auto info = Must(IndexComparisonInfo::CopyOf(
                                cols, IndexKeyShape{.key_field_count = 1U, .all_field_count = 2U}),
@@ -244,7 +244,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     }
     std::ranges::sort(ref, [dir](const auto& a, const auto& b) {
       if (a.first != b.first) {
-        return dir == IndexSortDirection::kAscending ? (a.first < b.first) : (a.first > b.first);
+        return dir == IndexSortDirection::Ascending ? (a.first < b.first) : (a.first > b.first);
       }
       return a.second < b.second;
     });
@@ -262,27 +262,27 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     for (const std::int64_t probe : probes) {
       const std::array<SqlValue, 1> key{SqlValue::Integer(probe)};
       for (const BtreeSeekMode mode :
-           {BtreeSeekMode::kGreaterOrEqual, BtreeSeekMode::kGreater, BtreeSeekMode::kLessOrEqual,
-            BtreeSeekMode::kLess, BtreeSeekMode::kEqual}) {
+           {BtreeSeekMode::GreaterOrEqual, BtreeSeekMode::Greater, BtreeSeekMode::LessOrEqual,
+            BtreeSeekMode::Less, BtreeSeekMode::Equal}) {
         const auto res = Must(icur.SeekWithLocal(key, mode), "idx seek");
         std::optional<std::pair<std::int64_t, std::int64_t>> expected;
-        if (mode == BtreeSeekMode::kGreaterOrEqual || mode == BtreeSeekMode::kGreater) {
+        if (mode == BtreeSeekMode::GreaterOrEqual || mode == BtreeSeekMode::Greater) {
           for (const auto& p : ref) {
             const bool match =
-                mode == BtreeSeekMode::kGreaterOrEqual
-                    ? (dir == IndexSortDirection::kAscending ? p.first >= probe : p.first <= probe)
-                    : (dir == IndexSortDirection::kAscending ? p.first > probe : p.first < probe);
+                mode == BtreeSeekMode::GreaterOrEqual
+                    ? (dir == IndexSortDirection::Ascending ? p.first >= probe : p.first <= probe)
+                    : (dir == IndexSortDirection::Ascending ? p.first > probe : p.first < probe);
             if (match) {
               expected = p;
               break;
             }
           }
-        } else if (mode == BtreeSeekMode::kLessOrEqual || mode == BtreeSeekMode::kLess) {
+        } else if (mode == BtreeSeekMode::LessOrEqual || mode == BtreeSeekMode::Less) {
           for (const auto& p : ref) {
             const bool match =
-                mode == BtreeSeekMode::kLessOrEqual
-                    ? (dir == IndexSortDirection::kAscending ? p.first <= probe : p.first >= probe)
-                    : (dir == IndexSortDirection::kAscending ? p.first < probe : p.first > probe);
+                mode == BtreeSeekMode::LessOrEqual
+                    ? (dir == IndexSortDirection::Ascending ? p.first <= probe : p.first >= probe)
+                    : (dir == IndexSortDirection::Ascending ? p.first < probe : p.first > probe);
             if (match) {
               expected = p;
             }
@@ -304,7 +304,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
           std::int64_t drid = 0;
           ASSERT_TRUE(TryDecodeTwoInt64Record(res.local_payload, dk, drid, true));
           EXPECT_EQ(expected->first, dk);
-          if (mode != BtreeSeekMode::kEqual) {
+          if (mode != BtreeSeekMode::Equal) {
             EXPECT_EQ(expected->second, drid);
           }
         }
@@ -321,7 +321,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     const std::array<SqlValue, 2> vals{SqlValue::Integer(10000 + i),
                                        SqlValue::Text("fixed_width_payload_00")};
     const auto rec = Must(EncodeRecord(vals), "enc mono");
-    MustOk(mono.Insert(i, rec.view(), BtreeInsertMode::kInsertOnly), "mono insert");
+    MustOk(mono.Insert(i, rec.view(), BtreeInsertMode::InsertOnly), "mono insert");
     mono_model.emplace(i, 10000 + i);
   }
   const BtreePageGeometry geom =
@@ -332,7 +332,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
   std::size_t target_cell = 0U;
   {
     auto cur = Must(TableBtreeCursor::Open(*db, mono.root_page()), "open mono cur");
-    const auto sk = Must(cur.SeekWithLocal(200, BtreeSeekMode::kEqual), "seek 200");
+    const auto sk = Must(cur.SeekWithLocal(200, BtreeSeekMode::Equal), "seek 200");
     ASSERT_TRUE(sk.found);
     target_leaf = sk.leaf_page;
     target_cell = sk.cell_index;
@@ -409,13 +409,13 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     EXPECT_EQ(cap1, slot.owned_capacity_bytes());
     EXPECT_EQ(slot.text_value()->bytes(), "ort_re");
     SqlValueAccess::ClearForReuse(slot);
-    EXPECT_EQ(SqlValueType::kNull, slot.type());
+    EXPECT_EQ(SqlValueType::Null, slot.type());
     EXPECT_EQ(cap1, slot.owned_capacity_bytes());
     MustOk(SqlValueAccess::CopyText(slot, Utf8View{"reused_after_clear_012345"}), "copy 3");
     EXPECT_EQ(cap1, slot.owned_capacity_bytes());
     EXPECT_EQ(slot.text_value()->bytes(), "reused_after_clear_012345");
     MustOk(SqlValueAccess::CopyBlob(slot, AsBytes(std::string_view{"blob_reused"})), "copy blob");
-    EXPECT_EQ(SqlValueType::kBlob, slot.type());
+    EXPECT_EQ(SqlValueType::Blob, slot.type());
     EXPECT_EQ(cap1, slot.owned_capacity_bytes());
   }
 
@@ -438,7 +438,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
       MustOk(st.BindInt64(1U, static_cast<std::int64_t>(i + 1U)), "bind id");
       MustOk(st.BindInt64(2U, test_vals[i]), "bind a");
       MustOk(st.BindInt64(3U, static_cast<std::int64_t>(i) * 10), "bind c");
-      EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step ins"));
+      EXPECT_EQ(WriteStep::Done, Must(st.Step(), "step ins"));
       MustOk(st.Reset(), "reset ins");
     }
     MustOk(st.Finalize(), "fin full");
@@ -449,7 +449,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     auto& st = *prep_part.statement;
     MustOk(st.BindInt64(1U, 100), "bind part id");
     MustOk(st.BindInt64(2U, 999), "bind part c");
-    EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step part"));
+    EXPECT_EQ(WriteStep::Done, Must(st.Step(), "step part"));
     MustOk(st.Finalize(), "fin part");
   }
   {
@@ -457,7 +457,7 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
         Must(session.Prepare(Utf8View{"SELECT id, a, b, c FROM ins_test ORDER BY id;"}), "sel");
     auto& st = *prep_sel.statement;
     std::vector<std::tuple<std::int64_t, std::int64_t, std::string, std::int64_t>> rows;
-    while (Must(st.Step(), "step sel") == WriteStep::kRow) {
+    while (Must(st.Step(), "step sel") == WriteStep::Row) {
       const auto r = st.row();
       rows.emplace_back(r[0].integer_value().value_or(-1), r[1].integer_value().value_or(-1),
                         std::string{r[2].text_value().value_or(Utf8View{}).bytes()},
@@ -491,11 +491,11 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
     auto prep = Must(s.Prepare(Utf8View{sql}), "prep query");
     auto& st = *prep.statement;
     std::vector<std::tuple<std::int64_t, std::int64_t, std::int64_t, std::string>> rows;
-    while (Must(st.Step(), "step query") == WriteStep::kRow) {
+    while (Must(st.Step(), "step query") == WriteStep::Row) {
       const auto r = st.row();
       rows.emplace_back(r[0].integer_value().value_or(-1), r[1].integer_value().value_or(-1),
                         r[2].integer_value().value_or(-1),
-                        r[3].type() == SqlValueType::kText
+                        r[3].type() == SqlValueType::Text
                             ? std::string{r[3].text_value().value_or(Utf8View{}).bytes()}
                             : std::string{"<NULL>"});
     }
@@ -505,9 +505,9 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
   const auto check_integrity = [](WriteSession& s) {
     auto prep = Must(s.Prepare(Utf8View{"PRAGMA integrity_check;"}), "prep ic");
     auto& st = *prep.statement;
-    ASSERT_EQ(WriteStep::kRow, Must(st.Step(), "step ic"));
+    ASSERT_EQ(WriteStep::Row, Must(st.Step(), "step ic"));
     EXPECT_EQ("ok", st.row()[0].text_value().value_or(Utf8View{}).bytes());
-    EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "done ic"));
+    EXPECT_EQ(WriteStep::Done, Must(st.Step(), "done ic"));
     MustOk(st.Finalize(), "fin ic");
   };
 
@@ -592,16 +592,16 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
     MustOk(ws.InitializeDatabase(), "init");
     auto tbl = Must(ws.CreateTableBtree(), "tbl");
     const std::array<IndexColumnOrder, 2> asc_cols{
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
     };
     const std::array<IndexColumnOrder, 2> desc_cols{
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                         IndexNullPlacement::kFirst},
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                         IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
     };
     const auto asc_info =
         Must(IndexComparisonInfo::CopyOf(
@@ -618,7 +618,7 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
       const std::int64_t k = (id * 17) % 89;
       const std::array<SqlValue, 2> trow{SqlValue::Integer(k), SqlValue::Integer(id * 11)};
       const auto rec = Must(EncodeRecord(trow), "enc t");
-      MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::kInsertOnly), "ins t");
+      MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::InsertOnly), "ins t");
       const std::array<SqlValue, 2> ikey{SqlValue::Integer(k), SqlValue::Integer(id)};
       MustOk(idx_asc.Insert(ikey), "ins asc");
       MustOk(idx_desc.Insert(ikey), "ins desc");
@@ -631,8 +631,8 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
 
     // Sequential probes exercise same-leaf frame reuse; interspersed misses and ParkPosition.
     for (std::int64_t id = 1; id <= 265; ++id) {
-      const auto got = Must(tcur.SeekWithLocal(id, BtreeSeekMode::kEqual), "t seek");
-      const auto exp = Must(tcur_ref.SeekWithLocal(id, BtreeSeekMode::kEqual), "t ref seek");
+      const auto got = Must(tcur.SeekWithLocal(id, BtreeSeekMode::Equal), "t seek");
+      const auto exp = Must(tcur_ref.SeekWithLocal(id, BtreeSeekMode::Equal), "t ref seek");
       ASSERT_EQ(exp.found, got.found) << "id=" << id;
       if (got.found) {
         ASSERT_TRUE(got.has_local);
@@ -656,8 +656,8 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
             Must(IndexBtreeCursor::Open(*db, desc ? idx_desc.root_page() : idx_asc.root_page(),
                                         desc ? desc_info : asc_info),
                  "fresh idx");
-        const auto got = Must(cur.SeekWithLocal(probe, BtreeSeekMode::kGreaterOrEqual), "i seek");
-        const auto exp = Must(fresh.SeekWithLocal(probe, BtreeSeekMode::kGreaterOrEqual), "i ref");
+        const auto got = Must(cur.SeekWithLocal(probe, BtreeSeekMode::GreaterOrEqual), "i seek");
+        const auto exp = Must(fresh.SeekWithLocal(probe, BtreeSeekMode::GreaterOrEqual), "i ref");
         ASSERT_EQ(exp.found, got.found) << "desc=" << desc << " k=" << k;
         if (got.found) {
           ASSERT_TRUE(got.has_local);
@@ -673,7 +673,7 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
     const std::array<SqlValue, 2> upd_row{SqlValue::Integer(42), SqlValue::Integer(999999)};
     const auto upd_rec = Must(EncodeRecord(upd_row), "enc upd");
     EXPECT_TRUE(Must(tbl.UpdateExisting(120, upd_rec.view()), "upd while parked"));
-    const auto after_upd = Must(tcur.SeekWithLocal(120, BtreeSeekMode::kEqual), "reseek after upd");
+    const auto after_upd = Must(tcur.SeekWithLocal(120, BtreeSeekMode::Equal), "reseek after upd");
     ASSERT_TRUE(after_upd.found);
     ASSERT_TRUE(after_upd.has_local);
     EXPECT_TRUE(std::ranges::equal(upd_rec.view(), after_upd.local_payload));
@@ -725,7 +725,7 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
       MustOk(p.statement->BindInt64(2U, k), "b2");
       MustOk(p.statement->BindInt64(3U, edge_ints[i]), "b3");
       MustOk(p.statement->Bind(4U, SqlValue::Text(pad)), "b4");
-      EXPECT_EQ(WriteStep::kDone, Must(p.statement->Step(), "s ins"));
+      EXPECT_EQ(WriteStep::Done, Must(p.statement->Step(), "s ins"));
       MustOk(p.statement->Finalize(), "f ins");
       model[id] = RowModel{.k = k, .v = edge_ints[i], .pad = pad};
     }
@@ -737,7 +737,7 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
       for (std::size_t i = 0; i < edge_ints.size(); ++i) {
         const auto id = static_cast<std::int64_t>(i + 1U);
         MustOk(p.statement->BindInt64(1U, id), "bu1");
-        EXPECT_EQ(WriteStep::kDone, Must(p.statement->Step(), "su1"));
+        EXPECT_EQ(WriteStep::Done, Must(p.statement->Step(), "su1"));
         MustOk(p.statement->Reset(), "ru1");
         model[id].v = *model[id].v + 1;
       }
@@ -814,18 +814,18 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
     MustOk(ws.InitializeDatabase(), "init");
     auto tbl = Must(ws.CreateTableBtree(), "tbl");
     const std::array<IndexColumnOrder, 2> asc2_cols{
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
     };
     const std::array<IndexColumnOrder, 3> asc3_cols{
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
     };
     const auto asc2_info =
         Must(IndexComparisonInfo::CopyOf(
@@ -856,7 +856,7 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
     for (const std::int64_t k : extreme_keys) {
       const std::array<SqlValue, 2> trow{SqlValue::Integer(k), SqlValue::Integer(next_id)};
       const auto rec = Must(EncodeRecord(trow), "enc ext");
-      MustOk(tbl.Insert(next_id, rec.view(), BtreeInsertMode::kInsertOnly), "ins ext t");
+      MustOk(tbl.Insert(next_id, rec.view(), BtreeInsertMode::InsertOnly), "ins ext t");
       const std::array<SqlValue, 2> ik2{SqlValue::Integer(k), SqlValue::Integer(next_id)};
       MustOk(idx2.Insert(ik2), "ins ext i2");
       const std::array<SqlValue, 3> ik3{SqlValue::Integer(k), SqlValue::Integer(k % 7),
@@ -870,7 +870,7 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
       const std::int64_t k = (i - 130) * 5;
       const std::array<SqlValue, 2> trow{SqlValue::Integer(k), SqlValue::Integer(rid * 3)};
       const auto rec = Must(EncodeRecord(trow), "enc bulk");
-      MustOk(tbl.Insert(rid, rec.view(), BtreeInsertMode::kInsertOnly), "ins bulk t");
+      MustOk(tbl.Insert(rid, rec.view(), BtreeInsertMode::InsertOnly), "ins bulk t");
       const std::array<SqlValue, 2> ik2{SqlValue::Integer(k), SqlValue::Integer(rid)};
       MustOk(idx2.Insert(ik2), "ins bulk i2");
       const std::array<SqlValue, 3> ik3{SqlValue::Integer(k), SqlValue::Integer(i % 4),
@@ -902,10 +902,10 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
     for (const std::int64_t rid : {1LL, 2LL, 3LL, 4LL, 250LL, 251LL, 50LL, 150LL, 99999LL, -5LL}) {
       BtreeSeekLocalResult got{};
       if (!tcur.TrySeekEqualLocalFast(rid, got)) {
-        got = Must(tcur.SeekWithLocal(rid, BtreeSeekMode::kEqual), "t slow");
+        got = Must(tcur.SeekWithLocal(rid, BtreeSeekMode::Equal), "t slow");
       }
       auto fresh = Must(TableBtreeCursor::Open(*db, tbl.root_page()), "t fresh");
-      const auto exp = Must(fresh.SeekWithLocal(rid, BtreeSeekMode::kEqual), "t ref");
+      const auto exp = Must(fresh.SeekWithLocal(rid, BtreeSeekMode::Equal), "t ref");
       ASSERT_EQ(exp.found, got.found) << "rid=" << rid;
       if (got.found) {
         ASSERT_TRUE(got.has_local);
@@ -928,14 +928,13 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
         auto& cur = three_col ? icur3 : icur2;
         BtreeSeekLocalResult got{};
         if (!cur.TrySeekInt64GeLocalFast(k, got)) {
-          got = Must(cur.SeekWithLocal(key_arr, BtreeSeekMode::kGreaterOrEqual), "i slow");
+          got = Must(cur.SeekWithLocal(key_arr, BtreeSeekMode::GreaterOrEqual), "i slow");
         }
         auto fresh =
             Must(IndexBtreeCursor::Open(*db, three_col ? idx3.root_page() : idx2.root_page(),
                                         three_col ? asc3_info : asc2_info),
                  "i fresh");
-        const auto exp =
-            Must(fresh.SeekWithLocal(key_arr, BtreeSeekMode::kGreaterOrEqual), "i ref");
+        const auto exp = Must(fresh.SeekWithLocal(key_arr, BtreeSeekMode::GreaterOrEqual), "i ref");
         ASSERT_EQ(exp.found, got.found) << "3col=" << three_col << " k=" << k;
         if (got.found) {
           ASSERT_TRUE(got.has_local);
@@ -964,7 +963,7 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
       for (std::int64_t i = 1; i <= 50; ++i) {
         ASSERT_TRUE(st.TryBindInt64Fast(1U, i));
         ASSERT_TRUE(st.TryBindInt64Fast(2U, i * 10));
-        EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step ins"));
+        EXPECT_EQ(WriteStep::Done, Must(st.Step(), "step ins"));
         ASSERT_TRUE(st.TryResetFast());
       }
       // Trigger UNIQUE constraint failure (ABORT) and verify clean rollback & recovery on Reset().
@@ -976,7 +975,7 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
       // Statement must be reusable cleanly after Reset().
       ASSERT_TRUE(st.TryBindInt64Fast(1U, 51));
       ASSERT_TRUE(st.TryBindInt64Fast(2U, 510));
-      EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step after err"));
+      EXPECT_EQ(WriteStep::Done, Must(st.Step(), "step after err"));
       MustOk(st.Finalize(), "fin ins");
     }
     ExecSql(session, "COMMIT;");
@@ -987,7 +986,7 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
       auto& st = *prep.statement;
       ASSERT_TRUE(st.TryBindInt64Fast(1U, 52));
       ASSERT_TRUE(st.TryBindInt64Fast(2U, 520));
-      EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step auto"));
+      EXPECT_EQ(WriteStep::Done, Must(st.Step(), "step auto"));
       ASSERT_TRUE(st.TryResetFast());
       MustOk(st.Finalize(), "fin auto");
     }
@@ -998,7 +997,7 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
           session.Prepare(Utf8View{"SELECT id, v FROM tk WHERE id >= ?1 ORDER BY id;"}), "p sel");
       auto& st = *prep.statement;
       ASSERT_TRUE(st.TryBindInt64Fast(1U, 1));
-      EXPECT_EQ(WriteStep::kRow, Must(st.Step(), "row1"));
+      EXPECT_EQ(WriteStep::Row, Must(st.Step(), "row1"));
       EXPECT_EQ(1, st.row()[0].integer_value().value_or(-1));
       // Mid-row Reset must roll back the active fast read statement cleanly.
       EXPECT_FALSE(st.TryResetFast());
@@ -1008,7 +1007,7 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
       ExecSql(session, "ALTER TABLE tk ADD COLUMN w INT DEFAULT 7;");
       ASSERT_TRUE(st.TryBindInt64Fast(1U, 50));
       std::vector<std::int64_t> ids;
-      while (Must(st.Step(), "step after alter") == WriteStep::kRow) {
+      while (Must(st.Step(), "step after alter") == WriteStep::Row) {
         ids.push_back(st.row()[0].integer_value().value_or(-1));
       }
       ASSERT_EQ(3U, ids.size());
@@ -1019,7 +1018,7 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
 
       // Mid-row Finalize must release active fast statement without leaking transaction lock.
       ASSERT_TRUE(st.TryBindInt64Fast(1U, 1));
-      EXPECT_EQ(WriteStep::kRow, Must(st.Step(), "row before fin"));
+      EXPECT_EQ(WriteStep::Row, Must(st.Step(), "row before fin"));
       MustOk(st.Finalize(), "mid-row fin");
     }
 
@@ -1030,9 +1029,9 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
     {
       auto prep = Must(session.Prepare(Utf8View{"PRAGMA integrity_check;"}), "prep ic");
       auto& st = *prep.statement;
-      ASSERT_EQ(WriteStep::kRow, Must(st.Step(), "step ic"));
+      ASSERT_EQ(WriteStep::Row, Must(st.Step(), "step ic"));
       EXPECT_EQ("ok", st.row()[0].text_value().value_or(Utf8View{}).bytes());
-      EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "done ic"));
+      EXPECT_EQ(WriteStep::Done, Must(st.Step(), "done ic"));
       MustOk(st.Finalize(), "fin ic");
     }
   }
@@ -1082,8 +1081,8 @@ TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutation
       const auto enc = Must(EncodeRecord(vals), "enc 2int");
       const auto f0 = TryReadInlineRecordField(enc.view(), 0U, true);
       const auto f1 = TryReadInlineRecordField(enc.view(), 1U, true);
-      ASSERT_EQ(FastRecordScalarKind::kInteger, f0.kind);
-      ASSERT_EQ(FastRecordScalarKind::kInteger, f1.kind);
+      ASSERT_EQ(FastRecordScalarKind::Integer, f0.kind);
+      ASSERT_EQ(FastRecordScalarKind::Integer, f1.kind);
       EXPECT_EQ(a, f0.integer_value);
       EXPECT_EQ(b, f1.integer_value);
     }
@@ -1105,16 +1104,16 @@ TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutation
         const auto ref = cursor.Next();
         ASSERT_TRUE(ref.has_value());
         const auto fast = TryReadInlineRecordField(enc.view(), col, true);
-        if (ref->type() == SqlValueType::kNull) {
-          EXPECT_EQ(FastRecordScalarKind::kNull, fast.kind);
-        } else if (ref->type() == SqlValueType::kInteger) {
-          ASSERT_EQ(FastRecordScalarKind::kInteger, fast.kind);
+        if (ref->type() == SqlValueType::Null) {
+          EXPECT_EQ(FastRecordScalarKind::Null, fast.kind);
+        } else if (ref->type() == SqlValueType::Integer) {
+          ASSERT_EQ(FastRecordScalarKind::Integer, fast.kind);
           EXPECT_EQ(ref->integer_value().value_or(0), fast.integer_value);
-        } else if (ref->type() == SqlValueType::kReal) {
-          ASSERT_EQ(FastRecordScalarKind::kReal, fast.kind);
+        } else if (ref->type() == SqlValueType::Real) {
+          ASSERT_EQ(FastRecordScalarKind::Real, fast.kind);
           EXPECT_DOUBLE_EQ(ref->real_value().value_or(0.0), fast.real_value);
-        } else if (ref->type() == SqlValueType::kText) {
-          ASSERT_EQ(FastRecordScalarKind::kText, fast.kind);
+        } else if (ref->type() == SqlValueType::Text) {
+          ASSERT_EQ(FastRecordScalarKind::Text, fast.kind);
           EXPECT_EQ(ref->text_value().value_or(Utf8View{}).bytes(), AsStringView(fast.bytes_value));
         }
       }
@@ -1136,7 +1135,7 @@ TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutation
         ASSERT_TRUE(st.TryBindInt64Fast(1U, i));
         ASSERT_TRUE(st.TryBindInt64Fast(2U, i * 3));
         ASSERT_TRUE(st.TryBindInt64Fast(3U, 1000 + i));
-        EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step sp ins"));
+        EXPECT_EQ(WriteStep::Done, Must(st.Step(), "step sp ins"));
         ASSERT_TRUE(st.TryResetFast());
       }
       // Duplicate rowid must still fail with constraint error (fallback from
@@ -1162,7 +1161,7 @@ TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutation
       auto& st = *prep.statement;
       for (std::int64_t i = 1; i <= 300; ++i) {
         ASSERT_TRUE(st.TryBindInt64Fast(1U, i));
-        EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step u1"));
+        EXPECT_EQ(WriteStep::Done, Must(st.Step(), "step u1"));
         ASSERT_TRUE(st.TryResetFast());
       }
       MustOk(st.Finalize(), "fin u1");
@@ -1175,7 +1174,7 @@ TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutation
       auto& st = *prep.statement;
       for (std::int64_t i = 1; i <= 300; ++i) {
         ASSERT_TRUE(st.TryBindInt64Fast(1U, i));
-        EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step u2"));
+        EXPECT_EQ(WriteStep::Done, Must(st.Step(), "step u2"));
         ASSERT_TRUE(st.TryResetFast());
       }
       MustOk(st.Finalize(), "fin u2");
@@ -1190,7 +1189,7 @@ TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutation
     ASSERT_TRUE(sel.statement.has_value());
     auto& st = *sel.statement;
     std::int64_t expected_id = 1;
-    while (Must(st.Step(), "step sel sp") == WriteStep::kRow) {
+    while (Must(st.Step(), "step sel sp") == WriteStep::Row) {
       const auto r = st.row();
       const std::int64_t id = r[0].integer_value().value_or(-1);
       const std::int64_t v = r[1].integer_value().value_or(-1);
@@ -1208,7 +1207,7 @@ TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutation
     auto ic = Must(session.Prepare(Utf8View{"PRAGMA integrity_check;"}), "ic sp");
     ASSERT_TRUE(ic.statement.has_value());
     auto& ic_st = *ic.statement;
-    ASSERT_EQ(WriteStep::kRow, Must(ic_st.Step(), "step ic sp"));
+    ASSERT_EQ(WriteStep::Row, Must(ic_st.Step(), "step ic sp"));
     EXPECT_EQ("ok", ic_st.row()[0].text_value().value_or(Utf8View{}).bytes());
     MustOk(ic_st.Finalize(), "fin ic sp");
   }
@@ -1238,7 +1237,7 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
     const auto rel = b1.AddRelation(OrderingRecordDescriptor{
         .field_count = 1U,
         .key_columns = {OrderingColumnMetadata{.collation = *sym}},
-        .relation_purpose = RelationPurpose::kMembership,
+        .relation_purpose = RelationPurpose::Membership,
     });
     ASSERT_TRUE(rel.has_value());
     const auto c0 = b1.AddConstant(SqlValue::Integer(1));
@@ -1248,7 +1247,7 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
     const auto dup = b1.CreateLabel();
     ASSERT_TRUE(dup.has_value());
     ASSERT_TRUE(
-        b1.EmitInsertRelation(*rel, RegisterId{0}, 1U, RelationInsertMode::kKeepExisting, *dup)
+        b1.EmitInsertRelation(*rel, RegisterId{0}, 1U, RelationInsertMode::KeepExisting, *dup)
             .has_value());
     ASSERT_TRUE(b1.BindLabel(*dup).has_value());
     ASSERT_TRUE(b1.Append(HaltInstruction{}).has_value());
@@ -1289,9 +1288,9 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
              "open pager");
     // Exercise both in-memory hash backend and tight-budget B-tree spill backend.
     for (const auto& cfg : std::array<std::pair<TemporaryStoreMode, std::size_t>, 2>{
-             std::pair{TemporaryStoreMode::kMemory,
+             std::pair{TemporaryStoreMode::Memory,
                        std::size_t{4U} * std::size_t{1024U} * std::size_t{1024U}},
-             std::pair{TemporaryStoreMode::kFile, std::size_t{256U}},
+             std::pair{TemporaryStoreMode::File, std::size_t{256U}},
          }) {
       const auto factory =
           Must(TemporaryStorageFactory::Create(
@@ -1307,7 +1306,7 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
             .field_count = 1U,
             .key_field_count = 1U,
             .key_columns = {IndexColumnOrder{BinaryCollation()}},
-            .purpose = EphemeralRelationPurpose::kMembership,
+            .purpose = EphemeralRelationPurpose::Membership,
         };
         auto rel_fast = Must(stmt_storage.CreateEphemeralRelation(desc), "rel_fast int");
         auto rel_ref = Must(stmt_storage.CreateEphemeralRelation(desc), "rel_ref int");
@@ -1330,9 +1329,9 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
           const std::array<SqlValue, 1> row{v.Clone()};
           const auto enc = Must(EncodeRecord(row), "enc ref int");
           const auto r_fast =
-              Must(rel_fast.InsertValues(row, EphemeralInsertMode::kKeepExisting), "ins fast int");
+              Must(rel_fast.InsertValues(row, EphemeralInsertMode::KeepExisting), "ins fast int");
           const auto r_ref = Must(
-              rel_ref.InsertEncoded(enc.view(), EphemeralInsertMode::kKeepExisting), "ins ref int");
+              rel_ref.InsertEncoded(enc.view(), EphemeralInsertMode::KeepExisting), "ins ref int");
           EXPECT_EQ(r_ref, r_fast);
         }
         EXPECT_EQ(rel_ref.record_count(), rel_fast.record_count());
@@ -1344,7 +1343,7 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
             .field_count = 2U,
             .key_field_count = 1U,
             .key_columns = {IndexColumnOrder{BinaryCollation()}},
-            .purpose = EphemeralRelationPurpose::kLookup,
+            .purpose = EphemeralRelationPurpose::Lookup,
         };
         auto rel_fast = Must(stmt_storage.CreateEphemeralRelation(desc), "rel_fast txt");
         auto rel_ref = Must(stmt_storage.CreateEphemeralRelation(desc), "rel_ref txt");
@@ -1355,8 +1354,8 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
             {long_b, 5},  {long_a, 6}, {"", 7},      {"", 8},
         };
         for (std::size_t idx = 0U; idx < pairs.size(); ++idx) {
-          const EphemeralInsertMode mode = (idx % 2U == 0U) ? EphemeralInsertMode::kKeepExisting
-                                                            : EphemeralInsertMode::kReplaceExisting;
+          const EphemeralInsertMode mode = (idx % 2U == 0U) ? EphemeralInsertMode::KeepExisting
+                                                            : EphemeralInsertMode::ReplaceExisting;
           const std::array<SqlValue, 2> row{SqlValue::Text(pairs[idx].first),
                                             SqlValue::Integer(pairs[idx].second)};
           const auto enc = Must(EncodeRecord(row), "enc ref txt");
@@ -1387,7 +1386,7 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
       ASSERT_TRUE(prep.statement.has_value());
       auto& st = *prep.statement;
       int expected = 0;
-      while (Must(st.Step(), "step dist a") == WriteStep::kRow) {
+      while (Must(st.Step(), "step dist a") == WriteStep::Row) {
         EXPECT_EQ(expected, st.row()[0].integer_value().value_or(-1));
         ++expected;
       }
@@ -1401,7 +1400,7 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
                        "prep union");
       ASSERT_TRUE(prep.statement.has_value());
       auto& st = *prep.statement;
-      ASSERT_EQ(WriteStep::kRow, Must(st.Step(), "step union"));
+      ASSERT_EQ(WriteStep::Row, Must(st.Step(), "step union"));
       EXPECT_EQ(75, st.row()[0].integer_value().value_or(-1));
       MustOk(st.Finalize(), "fin union");
     }
@@ -1444,7 +1443,7 @@ TEST(FormalStorageInvariants, AlgebraicLoweringAggregateModifierGroupedAndGlobal
     }
     auto& st = *prep.statement;
     std::string out;
-    while (Must(st.Step(), sql) == WriteStep::kRow) {
+    while (Must(st.Step(), sql) == WriteStep::Row) {
       if (!out.empty()) {
         out.push_back(';');
       }
@@ -1453,7 +1452,7 @@ TEST(FormalStorageInvariants, AlgebraicLoweringAggregateModifierGroupedAndGlobal
         if (i > 0U) {
           out.push_back('|');
         }
-        if (row[i].type() == SqlValueType::kNull) {
+        if (row[i].type() == SqlValueType::Null) {
           out.append("NULL");
         } else if (const auto iv = row[i].integer_value(); iv.has_value()) {
           out.append(std::to_string(*iv));
@@ -1535,7 +1534,7 @@ TEST(FormalStorageInvariants, TempSchemaResolutionShadowingAndTransactionalRollb
         [[maybe_unused]] const Status fin = st.Finalize();
         return false;
       }
-      if (*step == WriteStep::kDone) {
+      if (*step == WriteStep::Done) {
         break;
       }
     }
@@ -1550,7 +1549,7 @@ TEST(FormalStorageInvariants, TempSchemaResolutionShadowingAndTransactionalRollb
     auto& st = *prep->statement;
     std::optional<int> result;
     auto step = st.Step();
-    if (step.has_value() && *step == WriteStep::kRow && !st.row().empty()) {
+    if (step.has_value() && *step == WriteStep::Row && !st.row().empty()) {
       if (const auto iv = st.row()[0].integer_value(); iv.has_value()) {
         result = static_cast<int>(*iv);
       }
@@ -1760,7 +1759,7 @@ TEST(FormalStorageInvariants, AlgebraicLoweringRegisterLayoutsAndOutputSinksRefi
     }
     auto& st = *prep.statement;
     std::string out;
-    while (Must(st.Step(), sql) == WriteStep::kRow) {
+    while (Must(st.Step(), sql) == WriteStep::Row) {
       if (!out.empty()) {
         out.push_back(';');
       }
@@ -1769,7 +1768,7 @@ TEST(FormalStorageInvariants, AlgebraicLoweringRegisterLayoutsAndOutputSinksRefi
         if (i > 0U) {
           out.push_back('|');
         }
-        if (row[i].type() == SqlValueType::kNull) {
+        if (row[i].type() == SqlValueType::Null) {
           out.append("NULL");
         } else if (const auto iv = row[i].integer_value(); iv.has_value()) {
           out.append(std::to_string(*iv));

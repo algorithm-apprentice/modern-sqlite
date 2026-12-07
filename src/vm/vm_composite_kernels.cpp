@@ -29,14 +29,13 @@ inline constexpr std::uint32_t kMaxInlineFieldIndex = 128U;
 inline constexpr std::size_t kMaxPeekDepth = 8U;
 
 [[nodiscard]] inline bool IsIntPreservingAffinity(TypeAffinity aff) noexcept {
-  return aff == TypeAffinity::kNone || aff == TypeAffinity::kInteger ||
-         aff == TypeAffinity::kNumeric;
+  return aff == TypeAffinity::None || aff == TypeAffinity::Integer || aff == TypeAffinity::Numeric;
 }
 
 [[nodiscard]] inline bool IsFastBuiltinAggregate(BuiltinAggregateKind kind) noexcept {
-  return kind == BuiltinAggregateKind::kCount || kind == BuiltinAggregateKind::kSum ||
-         kind == BuiltinAggregateKind::kTotal || kind == BuiltinAggregateKind::kMinimum ||
-         kind == BuiltinAggregateKind::kMaximum || kind == BuiltinAggregateKind::kAverage;
+  return kind == BuiltinAggregateKind::Count || kind == BuiltinAggregateKind::Sum ||
+         kind == BuiltinAggregateKind::Total || kind == BuiltinAggregateKind::Minimum ||
+         kind == BuiltinAggregateKind::Maximum || kind == BuiltinAggregateKind::Average;
 }
 
 [[nodiscard]] inline std::int64_t SignExtendByte(std::uint8_t b) noexcept {
@@ -141,8 +140,8 @@ struct DecodedIndexThreeInts {
   const FastRecordScalar s0 = TryReadInlineRecordField(encoded, 0U, allow_format4);
   const FastRecordScalar s1 = TryReadInlineRecordField(encoded, 1U, allow_format4);
   const FastRecordScalar sr = TryReadInlineRecordField(encoded, rid_field, allow_format4);
-  if (s0.kind != FastRecordScalarKind::kInteger || s1.kind != FastRecordScalarKind::kInteger ||
-      sr.kind != FastRecordScalarKind::kInteger) {
+  if (s0.kind != FastRecordScalarKind::Integer || s1.kind != FastRecordScalarKind::Integer ||
+      sr.kind != FastRecordScalarKind::Integer) {
     return false;
   }
   out = DecodedIndexThreeInts{
@@ -239,9 +238,9 @@ struct DecodedIndexThreeInts {
 }
 
 enum class FastFieldReadStatus : std::uint8_t {
-  kInteger = 0,
-  kNull = 1,
-  kFallback = 2,
+  Integer = 0,
+  Null = 1,
+  Fallback = 2,
 };
 
 [[nodiscard]] inline FastFieldReadStatus TryReadTableIntFieldFast(ByteView encoded,
@@ -270,14 +269,14 @@ enum class FastFieldReadStatus : std::uint8_t {
       if (ok) [[likely]] {
         const auto target_st = std::to_integer<std::uint8_t>(base[1U + field_index]);
         if (target_st == 0U) {
-          return FastFieldReadStatus::kNull;
+          return FastFieldReadStatus::Null;
         }
         if ((target_st >= 1U && target_st <= 6U) ||
             (allow_format4 && (target_st == 8U || target_st == 9U))) [[likely]] {
           const std::size_t sz = kSizes[target_st];
           if (body_off + sz <= len) [[likely]] {
             if (DecodeInlineInt(base + body_off, target_st, out)) {
-              return FastFieldReadStatus::kInteger;
+              return FastFieldReadStatus::Integer;
             }
           }
         }
@@ -285,14 +284,14 @@ enum class FastFieldReadStatus : std::uint8_t {
     }
   }
   const FastRecordScalar col = TryReadInlineRecordField(encoded, field_index, allow_format4);
-  if (col.kind == FastRecordScalarKind::kNull || col.kind == FastRecordScalarKind::kMissing) {
-    return FastFieldReadStatus::kNull;
+  if (col.kind == FastRecordScalarKind::Null || col.kind == FastRecordScalarKind::Missing) {
+    return FastFieldReadStatus::Null;
   }
-  if (col.kind == FastRecordScalarKind::kInteger) {
+  if (col.kind == FastRecordScalarKind::Integer) {
     out = col.integer_value;
-    return FastFieldReadStatus::kInteger;
+    return FastFieldReadStatus::Integer;
   }
-  return FastFieldReadStatus::kFallback;
+  return FastFieldReadStatus::Fallback;
 }
 
 struct CompositeBounds {
@@ -300,7 +299,7 @@ struct CompositeBounds {
   std::int64_t k1 = 0;
   bool desc0 = false;
   bool desc1 = false;
-  IndexRangeEndMode mode = IndexRangeEndMode::kInclusive;
+  IndexRangeEndMode mode = IndexRangeEndMode::Inclusive;
 };
 
 [[nodiscard]] inline int CompareTwoInts(std::int64_t a0, std::int64_t a1,
@@ -360,8 +359,8 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
   if (!lo_val.has_value() || !hi_val.has_value()) {
     return false;
   }
-  if (oa->aggregate.value() != 0U || jn0->condition != JumpCondition::kIfNull ||
-      jn0->input != lp->output || jn1->condition != JumpCondition::kIfNull ||
+  if (oa->aggregate.value() != 0U || jn0->condition != JumpCondition::IfNull ||
+      jn0->input != lp->output || jn1->condition != JumpCondition::IfNull ||
       jn1->input != lc_lo->output || cp0->input != lp->output || af0->input != cp0->output ||
       af0->output != cp0->output || !IsIntPreservingAffinity(af0->affinity) ||
       cp1->input != lc_lo->output || cp1->output.value() != cp0->output.value() + 1U ||
@@ -370,34 +369,33 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
     return false;
   }
   const ReadCursorDescriptor& idx_desc = program_->cursor(open_idx->cursor);
-  if (idx_desc.storage != CursorStorageKind::kIndex || idx_desc.index_columns.size() < 2U) {
+  if (idx_desc.storage != CursorStorageKind::Index || idx_desc.index_columns.size() < 2U) {
     return false;
   }
   if (seek_idx->cursor != open_idx->cursor || seek_idx->first_key != cp0->output ||
       seek_idx->key_count != 2U ||
-      (seek_idx->mode != IndexSeekMode::kGreaterOrEqual &&
-       seek_idx->mode != IndexSeekMode::kGreater) ||
-      jnn_hi->condition != JumpCondition::kIfNotNull || jnn_hi->input != lc_hi->output ||
+      (seek_idx->mode != IndexSeekMode::GreaterOrEqual &&
+       seek_idx->mode != IndexSeekMode::Greater) ||
+      jnn_hi->condition != JumpCondition::IfNotNull || jnn_hi->input != lc_hi->output ||
       jnn_hi->target.value() != 15U || cp_hi->input != lc_hi->output ||
       cp_hi->output != cp1->output || af_hi->input != cp1->output || af_hi->output != cp1->output ||
       !IsIntPreservingAffinity(af_hi->affinity)) {
     return false;
   }
   if (chk1->cursor != open_idx->cursor || chk1->first_key != cp0->output || chk1->key_count != 2U ||
-      (chk1->mode != IndexRangeEndMode::kInclusive &&
-       chk1->mode != IndexRangeEndMode::kExclusive) ||
+      (chk1->mode != IndexRangeEndMode::Inclusive && chk1->mode != IndexRangeEndMode::Exclusive) ||
       chk2->cursor != open_idx->cursor || chk2->first_key != cp0->output || chk2->key_count != 2U ||
       chk2->mode != chk1->mode || rf_rid1->cursor != open_idx->cursor ||
       rf_rid2->cursor != open_idx->cursor || rf_rid2->field != rf_rid1->field ||
       open_tbl->cursor == open_idx->cursor ||
-      program_->cursor(open_tbl->cursor).storage != CursorStorageKind::kRowIdTable ||
+      program_->cursor(open_tbl->cursor).storage != CursorStorageKind::RowIdTable ||
       seek_tbl1->cursor != open_tbl->cursor || seek_tbl1->key != rf_rid1->output ||
       seek_tbl2->cursor != open_tbl->cursor || seek_tbl2->key != rf_rid2->output ||
       jmp_body->target.value() != 25U) {
     return false;
   }
   const CursorFieldSource& rid_src = idx_desc.fields[rf_rid1->field.value()];
-  if (rid_src.kind != CursorFieldSourceKind::kRecordField ||
+  if (rid_src.kind != CursorFieldSourceKind::RecordField ||
       rid_src.record_field > kMaxInlineFieldIndex) {
     return false;
   }
@@ -413,15 +411,15 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
       return false;
     }
     const CursorFieldSource& tsrc = tdesc.fields[rf->field.value()];
-    if (tsrc.kind == CursorFieldSourceKind::kRowId) {
-      val_col = FastReadColumn{.kind = FastReadSourceKind::kRowId, .record_field = 0U};
+    if (tsrc.kind == CursorFieldSourceKind::RowId) {
+      val_col = FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
       val_reg = rf->output;
       has_val_col = true;
       ++pos;
-    } else if (tsrc.kind == CursorFieldSourceKind::kRecordField &&
+    } else if (tsrc.kind == CursorFieldSourceKind::RecordField &&
                tsrc.record_field <= kMaxInlineFieldIndex &&
-               tsrc.missing_value_kind == MissingFieldValueKind::kNull) {
-      val_col = FastReadColumn{.kind = FastReadSourceKind::kRecordField,
+               tsrc.missing_value_kind == MissingFieldValueKind::Null) {
+      val_col = FastReadColumn{.kind = FastReadSourceKind::RecordField,
                                .record_field = tsrc.record_field};
       val_reg = rf->output;
       has_val_col = true;
@@ -449,7 +447,7 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
     if (!has_val_col || sa->first_argument != val_reg) {
       return false;
     }
-  } else if (bkind != BuiltinAggregateKind::kCount) {
+  } else if (bkind != BuiltinAggregateKind::Count) {
     return false;
   }
 
@@ -471,15 +469,15 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
   plan.hi_const = *hi_val;
   plan.seek_mode = seek_idx->mode;
   plan.range_mode = chk1->mode;
-  plan.desc0 = idx_desc.index_columns[0].order == BytecodeSortOrder::kDescending;
-  plan.desc1 = idx_desc.index_columns[1].order == BytecodeSortOrder::kDescending;
+  plan.desc0 = idx_desc.index_columns[0].order == BytecodeSortOrder::Descending;
+  plan.desc1 = idx_desc.index_columns[1].order == BytecodeSortOrder::Descending;
   plan.index_rowid_field = rid_src.record_field;
   plan.agg_kind = bkind;
   plan.has_agg_arg = (adesc.argument_count == 1U);
   plan.val_col = val_col;
   plan.result_reg = res_reg;
 
-  fast_kernels_.kind = FastKernelKind::kPeekCompositeIndexRangeAgg;
+  fast_kernels_.kind = FastKernelKind::PeekCompositeIndexRangeAgg;
   fast_kernels_.entry_pc = 0U;
   fast_kernels_.composite_range_agg = plan;
   return true;
@@ -505,7 +503,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
     cached_geom_usable_size_ = us;
   }
   const BtreePageGeometry geom = cached_geom_;
-  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::kFour;
+  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
   const PeekCompositeIndexRangeAggPlan& plan = fast_kernels_.composite_range_agg;
 
   struct CompositeAggState {
@@ -518,28 +516,28 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
                                   std::uint64_t insn_cost) noexcept -> bool {
     SqlValue& dst = registers_[plan.result_reg.value()];
     switch (plan.agg_kind) {
-      case BuiltinAggregateKind::kCount:
+      case BuiltinAggregateKind::Count:
         SqlValueAccess::SetInteger(dst, agg.count);
         break;
-      case BuiltinAggregateKind::kTotal:
+      case BuiltinAggregateKind::Total:
         SqlValueAccess::SetReal(dst, agg.real_sum);
         break;
-      case BuiltinAggregateKind::kSum:
+      case BuiltinAggregateKind::Sum:
         if (agg.count > 0) {
           SqlValueAccess::SetInteger(dst, agg.value);
         } else {
           SqlValueAccess::SetNull(dst);
         }
         break;
-      case BuiltinAggregateKind::kAverage:
+      case BuiltinAggregateKind::Average:
         if (agg.count > 0) {
           SqlValueAccess::SetReal(dst, agg.real_sum / static_cast<double>(agg.count));
         } else {
           SqlValueAccess::SetNull(dst);
         }
         break;
-      case BuiltinAggregateKind::kMinimum:
-      case BuiltinAggregateKind::kMaximum:
+      case BuiltinAggregateKind::Minimum:
+      case BuiltinAggregateKind::Maximum:
         if (agg.has_value) {
           SqlValueAccess::SetInteger(dst, agg.value);
         } else {
@@ -552,20 +550,20 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
     executed_instruction_count_ += insn_cost;
     row_first_ = plan.result_reg.value();
     row_count_ = 1U;
-    fast_stream_.kind = FastStreamKind::kSingleRowDone;
+    fast_stream_.kind = FastStreamKind::SingleRowDone;
     fast_stream_.single_row_first = plan.result_reg.value();
     fast_stream_.single_row_count = 1U;
     execution_dirty_ = false;
-    state_ = VmState::kRow;
-    step_out = VmStep::kRow;
+    state_ = VmState::Row;
+    step_out = VmStep::Row;
     return true;
   };
 
   const SqlValue& param = parameters_[plan.param.value()];
-  if (param.type() == SqlValueType::kNull) {
+  if (param.type() == SqlValueType::Null) {
     return publish_result(CompositeAggState{}, 8U);
   }
-  if (param.type() != SqlValueType::kInteger) {
+  if (param.type() != SqlValueType::Integer) {
     return false;
   }
   const std::int64_t target_k0 = SqlValueAccess::Integer(param);
@@ -575,7 +573,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
       .k1 = plan.lo_const,
       .desc0 = plan.desc0,
       .desc1 = plan.desc1,
-      .mode = IndexRangeEndMode::kInclusive,
+      .mode = IndexRangeEndMode::Inclusive,
   };
   const CompositeBounds hi_bounds{
       .k0 = target_k0,
@@ -586,15 +584,15 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
   };
   {
     const int lh_cmp = CompareTwoInts(target_k0, plan.lo_const, hi_bounds);
-    if (lh_cmp > 0 || (lh_cmp == 0 && (plan.seek_mode == IndexSeekMode::kGreater ||
-                                       plan.range_mode == IndexRangeEndMode::kExclusive))) {
+    if (lh_cmp > 0 || (lh_cmp == 0 && (plan.seek_mode == IndexSeekMode::Greater ||
+                                       plan.range_mode == IndexRangeEndMode::Exclusive))) {
       return publish_result(CompositeAggState{}, 12U);
     }
   }
 
   const PageNumber idx_root_pg{program_->cursor(plan.index_cursor).root_page.value()};
   BtreePageView idx_root = BtreePageView::FromCachedHeader(
-      {}, idx_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafIndex), 0U);
+      {}, idx_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafIndex), 0U);
   if (!TryPeekCachedView(*pager_, idx_root_pg, geom, idx_root) || idx_root.is_table()) {
     return false;
   }
@@ -604,7 +602,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
 
   const PageNumber tbl_root_pg{program_->cursor(plan.table_cursor).root_page.value()};
   BtreePageView tbl_root = BtreePageView::FromCachedHeader(
-      {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafTable), 0U);
+      {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafTable), 0U);
   if (plan.has_agg_arg) {
     if (!TryPeekCachedView(*pager_, tbl_root_pg, geom, tbl_root) || !tbl_root.is_table()) {
       return false;
@@ -622,7 +620,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
   const IndexTwoInt64ProbeOptions seek_probe{
       .target0 = target_k0,
       .target1 = plan.lo_const,
-      .prefix_bias = plan.seek_mode == IndexSeekMode::kGreaterOrEqual ? 1 : -1,
+      .prefix_bias = plan.seek_mode == IndexSeekMode::GreaterOrEqual ? 1 : -1,
       .descending0 = plan.desc0,
       .descending1 = plan.desc1,
       .allow_const_ints = allow_format4,
@@ -663,11 +661,11 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
     if (!TryDecodeIndexThreeInts(idx_payload, plan.index_rowid_field, allow_format4, d)) {
       return false;
     }
-    if (plan.seek_mode == IndexSeekMode::kGreater && CompareTwoInts(d.k0, d.k1, lo_bounds) <= 0) {
+    if (plan.seek_mode == IndexSeekMode::Greater && CompareTwoInts(d.k0, d.k1, lo_bounds) <= 0) {
       return true;
     }
     const int hi_cmp = CompareTwoInts(d.k0, d.k1, hi_bounds);
-    if (plan.range_mode == IndexRangeEndMode::kInclusive ? (hi_cmp > 0) : (hi_cmp >= 0)) {
+    if (plan.range_mode == IndexRangeEndMode::Inclusive ? (hi_cmp > 0) : (hi_cmp >= 0)) {
       ended = true;
       return true;
     }
@@ -684,26 +682,26 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
       return false;
     }
     std::int64_t iv = 0;
-    if (plan.val_col.kind == FastReadSourceKind::kRowId) {
+    if (plan.val_col.kind == FastReadSourceKind::RowId) {
       iv = d.rid;
     } else {
       const FastFieldReadStatus fst =
           TryReadTableIntFieldFast(tbl_payload, plan.val_col.record_field, allow_format4, iv);
-      if (fst == FastFieldReadStatus::kNull) {
+      if (fst == FastFieldReadStatus::Null) {
         return true;
       }
-      if (fst != FastFieldReadStatus::kInteger) {
+      if (fst != FastFieldReadStatus::Integer) {
         return false;
       }
     }
     switch (plan.agg_kind) {
-      case BuiltinAggregateKind::kCount:
+      case BuiltinAggregateKind::Count:
         if (agg.count == std::numeric_limits<std::int64_t>::max()) {
           return false;
         }
         ++agg.count;
         return true;
-      case BuiltinAggregateKind::kSum:
+      case BuiltinAggregateKind::Sum:
         if ((iv > 0 && agg.value > std::numeric_limits<std::int64_t>::max() - iv) ||
             (iv < 0 && agg.value < std::numeric_limits<std::int64_t>::min() - iv) ||
             agg.count == std::numeric_limits<std::int64_t>::max()) {
@@ -712,21 +710,21 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
         agg.value += iv;
         ++agg.count;
         return true;
-      case BuiltinAggregateKind::kTotal:
-      case BuiltinAggregateKind::kAverage:
+      case BuiltinAggregateKind::Total:
+      case BuiltinAggregateKind::Average:
         if (agg.count == std::numeric_limits<std::int64_t>::max()) {
           return false;
         }
         agg.real_sum += static_cast<double>(iv);
         ++agg.count;
         return true;
-      case BuiltinAggregateKind::kMinimum:
+      case BuiltinAggregateKind::Minimum:
         if (!agg.has_value || iv < agg.value) {
           agg.value = iv;
           agg.has_value = true;
         }
         return true;
-      case BuiltinAggregateKind::kMaximum:
+      case BuiltinAggregateKind::Maximum:
         if (!agg.has_value || iv > agg.value) {
           agg.value = iv;
           agg.has_value = true;

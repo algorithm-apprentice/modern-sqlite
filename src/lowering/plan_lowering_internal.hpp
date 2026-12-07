@@ -48,23 +48,23 @@ template <typename Optional>
 
 [[nodiscard]] inline PlanLoweringError InternalFailure(std::string detail) {
   return PlanLoweringError{
-      .code = PlanLoweringErrorCode::kInternalInvariant,
+      .code = PlanLoweringErrorCode::InternalInvariant,
       .detail = std::move(detail),
   };
 }
 
 [[nodiscard]] inline PlanLoweringError UnsupportedFailure(std::string detail) {
   return PlanLoweringError{
-      .code = PlanLoweringErrorCode::kUnsupportedPlan,
+      .code = PlanLoweringErrorCode::UnsupportedPlan,
       .detail = std::move(detail),
   };
 }
 
 [[nodiscard]] inline PlanLoweringError ProgramFailure(ProgramError error, std::string detail) {
   return PlanLoweringError{
-      .code = error.base_error_code() == ErrorCode::kTooLarge
-                  ? PlanLoweringErrorCode::kResourceLimit
-                  : PlanLoweringErrorCode::kInternalInvariant,
+      .code = error.base_error_code() == ErrorCode::TooLarge
+                  ? PlanLoweringErrorCode::ResourceLimit
+                  : PlanLoweringErrorCode::InternalInvariant,
       .cause = error,
       .detail = std::move(detail),
   };
@@ -122,8 +122,8 @@ struct IndexTraversal {
 struct RowIdTraversal {
   const PhysicalRangeBound* start = nullptr;
   const PhysicalRangeBound* end = nullptr;
-  RowIdSeekMode start_mode = RowIdSeekMode::kEqual;
-  SqlComparison end_comparison = SqlComparison::kEqual;
+  RowIdSeekMode start_mode = RowIdSeekMode::Equal;
+  SqlComparison end_comparison = SqlComparison::Equal;
   bool reverse = false;
 };
 
@@ -133,28 +133,28 @@ struct RowIdTraversal {
     return std::unexpected(InternalFailure("rowid range has no bound"));
   }
   RowIdTraversal traversal;
-  traversal.reverse = range.direction == PhysicalScanDirection::kReverse;
+  traversal.reverse = range.direction == PhysicalScanDirection::Reverse;
   if (!traversal.reverse) {
     traversal.start = range.lower.has_value() ? &*range.lower : nullptr;
     traversal.end = range.upper.has_value() ? &*range.upper : nullptr;
     if (traversal.start != nullptr) {
       traversal.start_mode =
-          traversal.start->inclusive ? RowIdSeekMode::kGreaterOrEqual : RowIdSeekMode::kGreater;
+          traversal.start->inclusive ? RowIdSeekMode::GreaterOrEqual : RowIdSeekMode::Greater;
     }
     if (traversal.end != nullptr) {
       traversal.end_comparison =
-          traversal.end->inclusive ? SqlComparison::kGreater : SqlComparison::kGreaterEqual;
+          traversal.end->inclusive ? SqlComparison::Greater : SqlComparison::GreaterEqual;
     }
   } else {
     traversal.start = range.upper.has_value() ? &*range.upper : nullptr;
     traversal.end = range.lower.has_value() ? &*range.lower : nullptr;
     if (traversal.start != nullptr) {
       traversal.start_mode =
-          traversal.start->inclusive ? RowIdSeekMode::kLessOrEqual : RowIdSeekMode::kLess;
+          traversal.start->inclusive ? RowIdSeekMode::LessOrEqual : RowIdSeekMode::Less;
     }
     if (traversal.end != nullptr) {
       traversal.end_comparison =
-          traversal.end->inclusive ? SqlComparison::kLess : SqlComparison::kLessEqual;
+          traversal.end->inclusive ? SqlComparison::Less : SqlComparison::LessEqual;
     }
   }
   return traversal;
@@ -172,7 +172,7 @@ struct RowIdTraversal {
   }
   auto compared = ConvertProgramResult(builder.Append(CompareInstruction{
                                            .comparison = traversal.end_comparison,
-                                           .affinity = TypeAffinity::kNumeric,
+                                           .affinity = TypeAffinity::Numeric,
                                            .collation = binary,
                                            .left = rowid,
                                            .right = end_key,
@@ -183,7 +183,7 @@ struct RowIdTraversal {
     return std::unexpected(std::move(compared.error()));
   }
   auto jumped =
-      ConvertProgramResult(builder.EmitJumpIf(comparison, JumpCondition::kIfTrueOrNull, end),
+      ConvertProgramResult(builder.EmitJumpIf(comparison, JumpCondition::IfTrueOrNull, end),
                            kEmitConditionalJumpFailureDetail);
   if (!jumped.has_value()) {
     return std::unexpected(std::move(jumped.error()));
@@ -206,9 +206,8 @@ struct RowIdTraversal {
         .end = {.implicit_null = true},
         .has_start_key = true,
         .has_end_key = true,
-        .nulls_first =
-            (definition.terms[index.equalities.size()].order == SortOrder::kDescending) !=
-            (index.direction == PhysicalScanDirection::kReverse),
+        .nulls_first = (definition.terms[index.equalities.size()].order == SortOrder::Descending) !=
+                       (index.direction == PhysicalScanDirection::Reverse),
     };
   }
   IndexTraversalBound forward_start;
@@ -231,7 +230,7 @@ struct RowIdTraversal {
     const IndexTraversalBound upper{
         .expression = index.range->upper.has_value() ? &*index.range->upper : nullptr,
     };
-    if (index.range->order == SortOrder::kDescending) {
+    if (index.range->order == SortOrder::Descending) {
       forward_start = upper;
       forward_end = lower;
     } else {
@@ -239,7 +238,7 @@ struct RowIdTraversal {
       forward_end = upper;
     }
   }
-  const bool reverse = index.direction == PhysicalScanDirection::kReverse;
+  const bool reverse = index.direction == PhysicalScanDirection::Reverse;
   const IndexTraversalBound start = reverse ? forward_end : forward_start;
   const IndexTraversalBound end = reverse ? forward_start : forward_end;
   return IndexTraversal{
@@ -252,17 +251,17 @@ struct RowIdTraversal {
 
 [[nodiscard]] inline IndexSeekMode ResolveIndexSeekMode(PhysicalScanDirection direction,
                                                         bool inclusive) noexcept {
-  return direction == PhysicalScanDirection::kReverse
-             ? (inclusive ? IndexSeekMode::kLessOrEqual : IndexSeekMode::kLess)
-             : (inclusive ? IndexSeekMode::kGreaterOrEqual : IndexSeekMode::kGreater);
+  return direction == PhysicalScanDirection::Reverse
+             ? (inclusive ? IndexSeekMode::LessOrEqual : IndexSeekMode::Less)
+             : (inclusive ? IndexSeekMode::GreaterOrEqual : IndexSeekMode::Greater);
 }
 
 [[nodiscard]] inline IndexRangeEndMode ResolveIndexRangeEndMode(PhysicalScanDirection direction,
                                                                 bool inclusive) noexcept {
-  return direction == PhysicalScanDirection::kReverse
-             ? (inclusive ? IndexRangeEndMode::kReverseInclusive
-                          : IndexRangeEndMode::kReverseExclusive)
-             : (inclusive ? IndexRangeEndMode::kInclusive : IndexRangeEndMode::kExclusive);
+  return direction == PhysicalScanDirection::Reverse
+             ? (inclusive ? IndexRangeEndMode::ReverseInclusive
+                          : IndexRangeEndMode::ReverseExclusive)
+             : (inclusive ? IndexRangeEndMode::Inclusive : IndexRangeEndMode::Exclusive);
 }
 
 [[nodiscard]] inline ProgramResult<InstructionAddress> EmitIndexTraversalSeek(

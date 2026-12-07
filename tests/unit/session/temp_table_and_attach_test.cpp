@@ -50,7 +50,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   ASSERT_TRUE(prepared.statement.has_value()) << sql;
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -74,7 +74,7 @@ Status TryExec(WriteSession& session, std::string_view sql) {
       [[maybe_unused]] const Status fin = prepared->statement->Finalize();
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -89,7 +89,7 @@ std::vector<std::vector<SqlValue>> Query(WriteSession& session, std::string_view
   std::vector<std::vector<SqlValue>> rows;
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::vector<SqlValue> row;
@@ -121,12 +121,12 @@ std::string FormatSqlPath(const std::filesystem::path& path) {
 }
 
 void ExpectInt(const SqlValue& actual, std::int64_t expected) {
-  ASSERT_EQ(SqlValueType::kInteger, actual.type());
+  ASSERT_EQ(SqlValueType::Integer, actual.type());
   EXPECT_EQ(expected, actual.integer_value().value_or(-999999));
 }
 
 void ExpectText(const SqlValue& actual, std::string_view expected) {
-  ASSERT_EQ(SqlValueType::kText, actual.type());
+  ASSERT_EQ(SqlValueType::Text, actual.type());
   ASSERT_TRUE(actual.text_value().has_value());
   EXPECT_EQ(expected, actual.text_value()->bytes());
 }
@@ -249,9 +249,9 @@ TEST(TempTableAndAttach, TempTableShadowsMainAndRecompilesPreparedStatement) {
   auto prepared = Must(session.Prepare(Utf8View{"SELECT src FROM items ORDER BY id"}));
   ASSERT_TRUE(prepared.statement.has_value());
   {
-    ASSERT_EQ(WriteStep::kRow, Must(prepared.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, Must(prepared.statement->Step()));
     ExpectText(prepared.statement->row()[0], "main_row");
-    ASSERT_EQ(WriteStep::kDone, Must(prepared.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, Must(prepared.statement->Step()));
     ASSERT_TRUE(prepared.statement->Reset().has_value());
   }
 
@@ -261,9 +261,9 @@ TEST(TempTableAndAttach, TempTableShadowsMainAndRecompilesPreparedStatement) {
 
   // Re-executing the previously prepared statement must pick up the temp shadow!
   {
-    ASSERT_EQ(WriteStep::kRow, Must(prepared.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, Must(prepared.statement->Step()));
     ExpectText(prepared.statement->row()[0], "temp_row");
-    ASSERT_EQ(WriteStep::kDone, Must(prepared.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, Must(prepared.statement->Step()));
     ASSERT_TRUE(prepared.statement->Finalize().has_value());
   }
 
@@ -292,7 +292,7 @@ TEST(TempTableAndAttach, TempTableCtasAlterAndTransactions) {
         Utf8View{"CREATE TEMP TABLE filtered AS SELECT a, b FROM base WHERE a >= ?"}));
     ASSERT_TRUE(prep.statement.has_value());
     ASSERT_TRUE(prep.statement->BindInt64(1U, 2).has_value());
-    ASSERT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, Must(prep.statement->Step()));
     ASSERT_TRUE(prep.statement->Finalize().has_value());
   }
   const auto ctas_rows = Query(session, "SELECT a, b FROM filtered ORDER BY a");
@@ -470,7 +470,7 @@ TEST(TempTableAndAttach, AttachParameterExpressionAndErrorPaths) {
     auto prep = Must(session.Prepare(Utf8View{"ATTACH DATABASE ? AS bound_db"}));
     ASSERT_TRUE(prep.statement.has_value());
     ASSERT_TRUE(prep.statement->Bind(1U, SqlValue::Text(dyn_path.string())).has_value());
-    ASSERT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, Must(prep.statement->Step()));
     ASSERT_TRUE(prep.statement->Finalize().has_value());
   }
   Exec(session, "CREATE TABLE bound_db.k(v INT)");
@@ -513,10 +513,10 @@ TEST(TempTableAndAttach, AttachParameterExpressionAndErrorPaths) {
   {
     auto active = Must(session.Prepare(Utf8View{"SELECT x FROM t ORDER BY x"}));
     ASSERT_TRUE(active.statement.has_value());
-    ASSERT_EQ(WriteStep::kRow, Must(active.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, Must(active.statement->Step()));
     const Status detach_locked = TryExec(session, "DETACH bound_db");
     ASSERT_FALSE(detach_locked.has_value());
-    EXPECT_EQ(ErrorCode::kLocked, detach_locked.error().code());
+    EXPECT_EQ(ErrorCode::Locked, detach_locked.error().code());
     ASSERT_TRUE(active.statement->Finalize().has_value());
   }
 

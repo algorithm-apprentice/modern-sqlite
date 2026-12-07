@@ -31,7 +31,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   WriteStatement stmt = std::move(*prepared.statement);
   while (true) {
     const auto step = Must(stmt.Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -45,12 +45,12 @@ std::vector<std::vector<std::string>> QueryRows(WriteSession& session, std::stri
   std::vector<std::vector<std::string>> rows;
   while (true) {
     const auto step = Must(stmt.Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::vector<std::string> cells;
     for (const SqlValue& cell : stmt.row()) {
-      if (cell.type() == SqlValueType::kNull) {
+      if (cell.type() == SqlValueType::Null) {
         cells.emplace_back("NULL");
       } else if (const auto tv = cell.text_value(); tv.has_value()) {
         cells.emplace_back(tv->bytes());
@@ -165,7 +165,7 @@ class MemKvTable final : public VirtualTable {
     info.constraint_usage.assign(info.constraints.size(), VirtualTableConstraintUsage{});
     for (std::size_t i = 0U; i < info.constraints.size(); ++i) {
       if (info.constraints[i].usable && info.constraints[i].column == 0 &&
-          info.constraints[i].op == VirtualTableConstraintOp::kEq) {
+          info.constraints[i].op == VirtualTableConstraintOp::Eq) {
         info.idx_num = 1;
         info.constraint_usage[i].argv_index = 1;
         info.estimated_cost = 10.0;
@@ -184,7 +184,7 @@ class MemKvTable final : public VirtualTable {
   [[nodiscard]] bool supports_update() const noexcept override { return true; }
 
   [[nodiscard]] Result<std::int64_t> Update(const VirtualTableUpdateRequest& req) override {
-    if (req.kind == VirtualTableUpdateRequest::Kind::kDelete) {
+    if (req.kind == VirtualTableUpdateRequest::Kind::Delete) {
       state_->rows.erase(req.old_rowid.value_or(0));
       return std::int64_t{0};
     }
@@ -199,7 +199,7 @@ class MemKvTable final : public VirtualTable {
         row.val = *iv;
       }
     }
-    if (req.kind == VirtualTableUpdateRequest::Kind::kInsert) {
+    if (req.kind == VirtualTableUpdateRequest::Kind::Insert) {
       const std::int64_t rid = req.new_rowid.value_or(state_->next_rowid++);
       if (rid >= state_->next_rowid) {
         state_->next_rowid = rid + 1;
@@ -370,7 +370,7 @@ TEST(VirtualTables, CustomWritableVirtualTableLifecycleTransactionsAndDrop) {
     ASSERT_TRUE(p.statement.has_value());
     ASSERT_TRUE(p.statement->Bind(1U, SqlValue::Text("delta")).has_value());
     ASSERT_TRUE(p.statement->Bind(2U, SqlValue::Integer(40)).has_value());
-    EXPECT_EQ(Must(p.statement->Step()), WriteStep::kDone);
+    EXPECT_EQ(Must(p.statement->Step()), WriteStep::Done);
   }
 
   const int eq_before = state->filter_eq_calls.load();

@@ -42,14 +42,12 @@ using trigger_internal::SliceSpan;
 }
 
 [[nodiscard]] bool IsFatalRuntimeError(ErrorCode code) noexcept {
-  return code == ErrorCode::kInterrupted || code == ErrorCode::kOutOfMemory ||
-         code == ErrorCode::kIo;
+  return code == ErrorCode::Interrupted || code == ErrorCode::OutOfMemory || code == ErrorCode::Io;
 }
 
 [[nodiscard]] Status CheckInterrupted(const std::atomic<bool>* interrupted) {
   if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(
-        PragmaError(ErrorCode::kInterrupted, "PRAGMA execution was interrupted"));
+    return std::unexpected(PragmaError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
   }
   return {};
 }
@@ -62,21 +60,21 @@ using trigger_internal::SliceSpan;
   return ResultColumnMetadata{
       .name = std::move(name),
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kNone,
+      .affinity = TypeAffinity::None,
   };
 }
 
 [[nodiscard]] std::string_view ForeignKeyActionText(ForeignKeyAction action) noexcept {
   switch (action) {
-    case ForeignKeyAction::kNoAction:
+    case ForeignKeyAction::NoAction:
       return "NO ACTION";
-    case ForeignKeyAction::kRestrict:
+    case ForeignKeyAction::Restrict:
       return "RESTRICT";
-    case ForeignKeyAction::kSetNull:
+    case ForeignKeyAction::SetNull:
       return "SET NULL";
-    case ForeignKeyAction::kSetDefault:
+    case ForeignKeyAction::SetDefault:
       return "SET DEFAULT";
-    case ForeignKeyAction::kCascade:
+    case ForeignKeyAction::Cascade:
       return "CASCADE";
   }
   return "NO ACTION";
@@ -114,17 +112,17 @@ using trigger_internal::SliceSpan;
     return *col.declared_type;
   }
   switch (col.affinity) {
-    case TypeAffinity::kInteger:
+    case TypeAffinity::Integer:
       return "INT";
-    case TypeAffinity::kReal:
+    case TypeAffinity::Real:
       return "REAL";
-    case TypeAffinity::kText:
+    case TypeAffinity::Text:
       return "TEXT";
-    case TypeAffinity::kNumeric:
+    case TypeAffinity::Numeric:
       return "NUM";
-    case TypeAffinity::kBlob:
+    case TypeAffinity::Blob:
       return "BLOB";
-    case TypeAffinity::kNone:
+    case TypeAffinity::None:
       return {};
   }
   return {};
@@ -137,7 +135,7 @@ using trigger_internal::SliceSpan;
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
-        PragmaError(ErrorCode::kInternal, "unable to parse view introspection query"));
+        PragmaError(ErrorCode::Internal, "unable to parse view introspection query"));
   }
   auto bound = BindSelectStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!bound.has_value()) {
@@ -165,10 +163,9 @@ using trigger_internal::SliceSpan;
   orders.reserve(count);
   for (std::size_t t = 0U; t < count; ++t) {
     const Collation& coll = ResolveSessionCollation(collations, idx.terms[t].collation_name);
-    const bool desc = idx.terms[t].order == SortOrder::kDescending;
-    orders.emplace_back(coll,
-                        desc ? IndexSortDirection::kDescending : IndexSortDirection::kAscending,
-                        desc ? IndexNullPlacement::kLast : IndexNullPlacement::kFirst);
+    const bool desc = idx.terms[t].order == SortOrder::Descending;
+    orders.emplace_back(coll, desc ? IndexSortDirection::Descending : IndexSortDirection::Ascending,
+                        desc ? IndexNullPlacement::Last : IndexNullPlacement::First);
   }
   return IndexComparisonInfo::CopyOf(orders,
                                      IndexKeyShape{
@@ -181,21 +178,21 @@ using trigger_internal::SliceSpan;
 // type affinity coercion (matching SQLite PRAGMA integrity_check OP_IsType).
 [[nodiscard]] bool RawValueMatchesStrictType(
     const SqlValue& value, const std::optional<std::string>& declared_type) noexcept {
-  if (value.type() == SqlValueType::kNull || !declared_type.has_value() ||
+  if (value.type() == SqlValueType::Null || !declared_type.has_value() ||
       CatalogNamesEqual(*declared_type, "ANY")) {
     return true;
   }
   if (CatalogNamesEqual(*declared_type, "INT") || CatalogNamesEqual(*declared_type, "INTEGER")) {
-    return value.type() == SqlValueType::kInteger;
+    return value.type() == SqlValueType::Integer;
   }
   if (CatalogNamesEqual(*declared_type, "REAL")) {
-    return value.type() == SqlValueType::kReal || value.type() == SqlValueType::kInteger;
+    return value.type() == SqlValueType::Real || value.type() == SqlValueType::Integer;
   }
   if (CatalogNamesEqual(*declared_type, "TEXT")) {
-    return value.type() == SqlValueType::kText;
+    return value.type() == SqlValueType::Text;
   }
   if (CatalogNamesEqual(*declared_type, "BLOB")) {
-    return value.type() == SqlValueType::kBlob;
+    return value.type() == SqlValueType::Blob;
   }
   return true;
 }
@@ -274,7 +271,7 @@ class LiveIntegrityRunner final {
       } else {
         const auto tid = catalog_->FindTable(*target, database_index_);
         if (!tid.has_value()) {
-          return std::unexpected(PragmaError(ErrorCode::kGeneric, "no such table: " + *target));
+          return std::unexpected(PragmaError(ErrorCode::Generic, "no such table: " + *target));
         }
         if (auto st = CheckTableAndIndexes(*tid); !st.has_value()) {
           return std::unexpected(std::move(st.error()));
@@ -600,8 +597,8 @@ class LiveIntegrityRunner final {
                   state.prev_index_key->size() >= unique_key_count) {
                 bool any_null = false;
                 for (std::size_t k = 0U; k < unique_key_count; ++k) {
-                  if ((*decoded)[k].type() == SqlValueType::kNull ||
-                      (*state.prev_index_key)[k].type() == SqlValueType::kNull) {
+                  if ((*decoded)[k].type() == SqlValueType::Null ||
+                      (*state.prev_index_key)[k].type() == SqlValueType::Null) {
                     any_null = true;
                     break;
                   }
@@ -713,7 +710,7 @@ class LiveIntegrityRunner final {
               raw_val = col.missing_record_value->Clone();
             }
             if (col.effective_not_null_conflict.has_value() &&
-                raw_val.type() == SqlValueType::kNull) {
+                raw_val.type() == SqlValueType::Null) {
               AddIssue("NOT NULL constraint failed: " + tbl.name + "." + col.name);
             }
             if (tbl.strict && !RawValueMatchesStrictType(raw_val, col.declared_type)) {
@@ -785,7 +782,7 @@ class LiveIntegrityRunner final {
                 raw_val = col.missing_record_value->Clone();
               }
               if (col.effective_not_null_conflict.has_value() &&
-                  raw_val.type() == SqlValueType::kNull) {
+                  raw_val.type() == SqlValueType::Null) {
                 AddIssue("NOT NULL constraint failed: " + tbl.name + "." + col.name);
               }
               if (tbl.strict && !RawValueMatchesStrictType(raw_val, col.declared_type)) {
@@ -910,7 +907,7 @@ class LiveIntegrityRunner final {
 
     const auto verify_key = [&](const std::vector<SqlValue>& key_vals,
                                 const std::string& row_desc) -> Status {
-      auto found = idx_cursor->Seek(key_vals, BtreeSeekMode::kGreaterOrEqual);
+      auto found = idx_cursor->Seek(key_vals, BtreeSeekMode::GreaterOrEqual);
       if (!found.has_value()) {
         if (IsFatalRuntimeError(found.error().code())) {
           return std::unexpected(std::move(found.error()));
@@ -1222,7 +1219,7 @@ class LiveIntegrityRunner final {
     std::uint16_t database_index = kMainDatabaseIndex, BtreeDatabase* main_database = nullptr) {
   if (pager.page_count() == 0U) {
     if (target.has_value() && !IsSchemaTableName(*target)) {
-      return std::unexpected(PragmaError(ErrorCode::kGeneric, "no such table: " + *target));
+      return std::unexpected(PragmaError(ErrorCode::Generic, "no such table: " + *target));
     }
     return std::vector<std::string>{"ok"};
   }
@@ -1269,7 +1266,7 @@ class LiveIntegrityRunner final {
     return catalog.FindSchemaDatabaseIndex(*attached_schema_name);
   }
   if (schema_scope.has_value()) {
-    return *schema_scope == SchemaScope::kTemp ? kTempDatabaseIndex : kMainDatabaseIndex;
+    return *schema_scope == SchemaScope::Temp ? kTempDatabaseIndex : kMainDatabaseIndex;
   }
   return std::nullopt;
 }
@@ -1387,7 +1384,7 @@ class LiveIntegrityRunner final {
     }
     return rows;
   }
-  if (schema_scope == SchemaScope::kTemp) {
+  if (schema_scope == SchemaScope::Temp) {
     if (IsSchemaTableName(target_name) || CatalogNamesEqual(target_name, "sqlite_temp_schema") ||
         CatalogNamesEqual(target_name, "sqlite_temp_master")) {
       return emit_schema_table_rows();
@@ -1395,7 +1392,7 @@ class LiveIntegrityRunner final {
     if (const auto tid = catalog->FindTable(target_name, kTempDatabaseIndex); tid.has_value()) {
       return emit_table_rows(*tid);
     }
-    if (const auto vid = catalog->FindView(target_name, SchemaScope::kTemp); vid.has_value()) {
+    if (const auto vid = catalog->FindView(target_name, SchemaScope::Temp); vid.has_value()) {
       return emit_view_rows(*vid);
     }
     return rows;
@@ -1408,7 +1405,7 @@ class LiveIntegrityRunner final {
     if (const auto tid = catalog->FindTable(target_name, kTempDatabaseIndex); tid.has_value()) {
       return emit_table_rows(*tid);
     }
-    if (const auto vid = catalog->FindView(target_name, SchemaScope::kTemp); vid.has_value()) {
+    if (const auto vid = catalog->FindView(target_name, SchemaScope::Temp); vid.has_value()) {
       return emit_view_rows(*vid);
     }
   }
@@ -1416,14 +1413,14 @@ class LiveIntegrityRunner final {
     return emit_schema_table_rows();
   }
 
-  const std::optional<TableId> tid = schema_scope == SchemaScope::kMain
+  const std::optional<TableId> tid = schema_scope == SchemaScope::Main
                                          ? catalog->FindTable(target_name, kMainDatabaseIndex)
                                          : catalog->FindTable(target_name);
   if (tid.has_value()) {
     return emit_table_rows(*tid);
   }
 
-  if (const auto vid = catalog->FindView(target_name, SchemaScope::kMain); vid.has_value()) {
+  if (const auto vid = catalog->FindView(target_name, SchemaScope::Main); vid.has_value()) {
     return emit_view_rows(*vid);
   }
 
@@ -1480,9 +1477,9 @@ class LiveIntegrityRunner final {
   for (std::size_t i = idx_ids.size(); i > 0U; --i) {
     const CatalogIndex& idx = catalog.index(idx_ids[i - 1U]);
     const char* origin = "c";
-    if (idx.origin == IndexOrigin::kUniqueConstraint) {
+    if (idx.origin == IndexOrigin::UniqueConstraint) {
       origin = "u";
-    } else if (idx.origin == IndexOrigin::kPrimaryKey) {
+    } else if (idx.origin == IndexOrigin::PrimaryKey) {
       origin = "pk";
     }
     std::vector<SqlValue> row;
@@ -1546,7 +1543,7 @@ class LiveIntegrityRunner final {
       row.emplace_back();
     }
     if (xinfo) {
-      row.push_back(SqlValue::Integer(term.order == SortOrder::kDescending ? 1 : 0));
+      row.push_back(SqlValue::Integer(term.order == SortOrder::Descending ? 1 : 0));
       row.push_back(SqlValue::Text(term.collation_name));
       row.push_back(SqlValue::Integer(t < idx.key_term_count ? 1 : 0));
     }
@@ -1608,11 +1605,11 @@ class LiveIntegrityRunner final {
   };
   const bool filter_attached = attached_schema_name.has_value();
   const bool include_main =
-      !filter_attached && (!schema_scope.has_value() || *schema_scope == SchemaScope::kMain);
+      !filter_attached && (!schema_scope.has_value() || *schema_scope == SchemaScope::Main);
   const bool include_temp =
       !filter_attached &&
       ((!schema_scope.has_value() && (temp_schema_active || catalog->has_temp_objects())) ||
-       schema_scope == SchemaScope::kTemp);
+       schema_scope == SchemaScope::Temp);
   if (include_main) {
     for (const CatalogTable& tbl : catalog->tables()) {
       if (tbl.database_index != kMainDatabaseIndex || !matches(tbl.name)) {
@@ -1629,7 +1626,7 @@ class LiveIntegrityRunner final {
       rows.push_back(std::move(row));
     }
     for (const CatalogView& view : catalog->views()) {
-      if (view.scope != SchemaScope::kMain || !matches(view.name)) {
+      if (view.scope != SchemaScope::Main || !matches(view.name)) {
         continue;
       }
       std::int64_t ncol = 0;
@@ -1702,7 +1699,7 @@ class LiveIntegrityRunner final {
       rows.push_back(std::move(row));
     }
     for (const CatalogView& view : catalog->views()) {
-      if (view.scope != SchemaScope::kTemp || !matches(view.name)) {
+      if (view.scope != SchemaScope::Temp || !matches(view.name)) {
         continue;
       }
       std::int64_t ncol = 0;
@@ -1722,8 +1719,8 @@ class LiveIntegrityRunner final {
     if (matches("sqlite_temp_schema") ||
         (filter.has_value() &&
          (CatalogNamesEqual(*filter, "sqlite_temp_master") ||
-          (schema_scope == SchemaScope::kTemp && (CatalogNamesEqual(*filter, "sqlite_schema") ||
-                                                  CatalogNamesEqual(*filter, "sqlite_master")))))) {
+          (schema_scope == SchemaScope::Temp && (CatalogNamesEqual(*filter, "sqlite_schema") ||
+                                                 CatalogNamesEqual(*filter, "sqlite_master")))))) {
       std::vector<SqlValue> row;
       row.reserve(6U);
       row.push_back(SqlValue::Text("temp"));
@@ -1819,107 +1816,107 @@ std::vector<ResultColumnMetadata> PragmaResultColumns(const BoundPragma& pragma)
     }
   };
   switch (pragma.kind) {
-    case BoundPragmaKind::kNoOp:
+    case BoundPragmaKind::NoOp:
       return cols;
-    case BoundPragmaKind::kRecursiveTriggers:
+    case BoundPragmaKind::RecursiveTriggers:
       if (!pragma.has_argument) {
         add({"recursive_triggers"});
       }
       return cols;
-    case BoundPragmaKind::kForeignKeys:
+    case BoundPragmaKind::ForeignKeys:
       if (!pragma.has_argument) {
         add({"foreign_keys"});
       }
       return cols;
-    case BoundPragmaKind::kDeferForeignKeys:
+    case BoundPragmaKind::DeferForeignKeys:
       if (!pragma.has_argument) {
         add({"defer_foreign_keys"});
       }
       return cols;
-    case BoundPragmaKind::kForeignKeyCheck:
+    case BoundPragmaKind::ForeignKeyCheck:
       add({"table", "rowid", "parent", "fkid"});
       return cols;
-    case BoundPragmaKind::kForeignKeyList:
+    case BoundPragmaKind::ForeignKeyList:
       add({"id", "seq", "table", "from", "to", "on_update", "on_delete", "match"});
       return cols;
-    case BoundPragmaKind::kTableInfo:
+    case BoundPragmaKind::TableInfo:
       add({"cid", "name", "type", "notnull", "dflt_value", "pk"});
       return cols;
-    case BoundPragmaKind::kTableXInfo:
+    case BoundPragmaKind::TableXInfo:
       add({"cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"});
       return cols;
-    case BoundPragmaKind::kIndexList:
+    case BoundPragmaKind::IndexList:
       add({"seq", "name", "unique", "origin", "partial"});
       return cols;
-    case BoundPragmaKind::kIndexInfo:
+    case BoundPragmaKind::IndexInfo:
       add({"seqno", "cid", "name"});
       return cols;
-    case BoundPragmaKind::kIndexXInfo:
+    case BoundPragmaKind::IndexXInfo:
       add({"seqno", "cid", "name", "desc", "coll", "key"});
       return cols;
-    case BoundPragmaKind::kTableList:
+    case BoundPragmaKind::TableList:
       add({"schema", "name", "type", "ncol", "wr", "strict"});
       return cols;
-    case BoundPragmaKind::kDatabaseList:
+    case BoundPragmaKind::DatabaseList:
       add({"seq", "name", "file"});
       return cols;
-    case BoundPragmaKind::kIntegrityCheck:
+    case BoundPragmaKind::IntegrityCheck:
       add({"integrity_check"});
       return cols;
-    case BoundPragmaKind::kQuickCheck:
+    case BoundPragmaKind::QuickCheck:
       add({"quick_check"});
       return cols;
-    case BoundPragmaKind::kJournalMode:
+    case BoundPragmaKind::JournalMode:
       add({"journal_mode"});
       return cols;
-    case BoundPragmaKind::kWalCheckpoint:
+    case BoundPragmaKind::WalCheckpoint:
       add({"busy", "log", "checkpointed"});
       return cols;
-    case BoundPragmaKind::kWalAutoCheckpoint:
+    case BoundPragmaKind::WalAutoCheckpoint:
       add({"wal_autocheckpoint"});
       return cols;
-    case BoundPragmaKind::kSynchronous:
+    case BoundPragmaKind::Synchronous:
       if (!pragma.has_argument) {
         add({"synchronous"});
       }
       return cols;
-    case BoundPragmaKind::kPageSize:
+    case BoundPragmaKind::PageSize:
       if (!pragma.has_argument) {
         add({"page_size"});
       }
       return cols;
-    case BoundPragmaKind::kCacheSize:
+    case BoundPragmaKind::CacheSize:
       if (!pragma.has_argument) {
         add({"cache_size"});
       }
       return cols;
-    case BoundPragmaKind::kPageCount:
+    case BoundPragmaKind::PageCount:
       add({"page_count"});
       return cols;
-    case BoundPragmaKind::kFreelistCount:
+    case BoundPragmaKind::FreelistCount:
       add({"freelist_count"});
       return cols;
-    case BoundPragmaKind::kUserVersion:
+    case BoundPragmaKind::UserVersion:
       if (!pragma.has_argument) {
         add({"user_version"});
       }
       return cols;
-    case BoundPragmaKind::kSchemaVersion:
+    case BoundPragmaKind::SchemaVersion:
       if (!pragma.has_argument) {
         add({"schema_version"});
       }
       return cols;
-    case BoundPragmaKind::kApplicationId:
+    case BoundPragmaKind::ApplicationId:
       if (!pragma.has_argument) {
         add({"application_id"});
       }
       return cols;
-    case BoundPragmaKind::kEncoding:
+    case BoundPragmaKind::Encoding:
       if (!pragma.has_argument) {
         add({"encoding"});
       }
       return cols;
-    case BoundPragmaKind::kBusyTimeout:
+    case BoundPragmaKind::BusyTimeout:
       add({"timeout"});
       return cols;
   }
@@ -1935,14 +1932,14 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
   // Helper to run a read-snapshot callback with refreshed catalog.
   const auto with_read_snapshot = [&](auto&& fn) -> Result<std::vector<std::vector<SqlValue>>> {
     auto read_stmt = ctx.coordinator->BeginStatement(
-        TransactionStatementOptions{.access = StatementAccess::kRead});
+        TransactionStatementOptions{.access = StatementAccess::Read});
     if (!read_stmt.has_value()) {
       return std::unexpected(std::move(read_stmt.error()));
     }
     ExtraStatementGroup extra_reads;
     if (ctx.attached_dbs != nullptr && !ctx.attached_dbs->empty()) {
       if (auto ex = ctx.attached_dbs->BeginExtraStatements(
-              std::nullopt, false, StatementRollbackMode::kStatement, extra_reads);
+              std::nullopt, false, StatementRollbackMode::StatementScope, extra_reads);
           !ex.has_value()) {
         auto rolled = read_stmt->Rollback(ex.error().code());
         return std::unexpected(!rolled.has_value()
@@ -1991,17 +1988,17 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
   };
 
   switch (pragma.kind) {
-    case BoundPragmaKind::kNoOp:
+    case BoundPragmaKind::NoOp:
       return std::vector<std::vector<SqlValue>>{};
 
-    case BoundPragmaKind::kRecursiveTriggers:
+    case BoundPragmaKind::RecursiveTriggers:
       if (pragma.bool_value.has_value()) {
         *ctx.recursive_triggers = *pragma.bool_value;
         return std::vector<std::vector<SqlValue>>{};
       }
       return SingleScalarRow(SqlValue::Integer(*ctx.recursive_triggers ? 1 : 0));
 
-    case BoundPragmaKind::kForeignKeys:
+    case BoundPragmaKind::ForeignKeys:
       if (pragma.bool_value.has_value()) {
         // SQLite rule: toggling PRAGMA foreign_keys inside an active transaction is a no-op.
         if (ctx.coordinator->autocommit() && *ctx.foreign_keys != *pragma.bool_value) {
@@ -2012,7 +2009,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       }
       return SingleScalarRow(SqlValue::Integer(*ctx.foreign_keys ? 1 : 0));
 
-    case BoundPragmaKind::kDeferForeignKeys:
+    case BoundPragmaKind::DeferForeignKeys:
       if (pragma.bool_value.has_value()) {
         *ctx.defer_foreign_keys = *pragma.bool_value;
         if (!(*pragma.bool_value)) {
@@ -2024,7 +2021,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       }
       return SingleScalarRow(SqlValue::Integer(*ctx.defer_foreign_keys ? 1 : 0));
 
-    case BoundPragmaKind::kForeignKeyCheck:
+    case BoundPragmaKind::ForeignKeyCheck:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         auto checked = ExecuteForeignKeyCheck(*ctx.catalog, *ctx.catalog_generation, *ctx.database,
                                               ctx.temporary_storage, ctx.interrupted,
@@ -2050,18 +2047,18 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
         return rows;
       });
 
-    case BoundPragmaKind::kTableInfo:
-    case BoundPragmaKind::kTableXInfo:
+    case BoundPragmaKind::TableInfo:
+    case BoundPragmaKind::TableXInfo:
       if (!pragma.target_name.has_value()) {
         return std::vector<std::vector<SqlValue>>{};
       }
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         return BuildTableInfoRows(*ctx.catalog, *pragma.target_name,
-                                  pragma.kind == BoundPragmaKind::kTableXInfo, ctx.registrations,
+                                  pragma.kind == BoundPragmaKind::TableXInfo, ctx.registrations,
                                   pragma.schema_scope, pragma.attached_schema_name);
       });
 
-    case BoundPragmaKind::kIndexList:
+    case BoundPragmaKind::IndexList:
       if (!pragma.target_name.has_value()) {
         return std::vector<std::vector<SqlValue>>{};
       }
@@ -2070,18 +2067,18 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
                                   pragma.attached_schema_name);
       });
 
-    case BoundPragmaKind::kIndexInfo:
-    case BoundPragmaKind::kIndexXInfo:
+    case BoundPragmaKind::IndexInfo:
+    case BoundPragmaKind::IndexXInfo:
       if (!pragma.target_name.has_value()) {
         return std::vector<std::vector<SqlValue>>{};
       }
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         return BuildIndexInfoRows(**ctx.catalog, *pragma.target_name,
-                                  pragma.kind == BoundPragmaKind::kIndexXInfo, pragma.schema_scope,
+                                  pragma.kind == BoundPragmaKind::IndexXInfo, pragma.schema_scope,
                                   pragma.attached_schema_name);
       });
 
-    case BoundPragmaKind::kForeignKeyList:
+    case BoundPragmaKind::ForeignKeyList:
       if (!pragma.target_name.has_value()) {
         return std::vector<std::vector<SqlValue>>{};
       }
@@ -2090,7 +2087,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
                                        pragma.attached_schema_name);
       });
 
-    case BoundPragmaKind::kTableList:
+    case BoundPragmaKind::TableList:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         return BuildTableListRows(*ctx.catalog, pragma.target_name, ctx.registrations,
                                   ctx.temp_schema_active || (ctx.attached_dbs != nullptr &&
@@ -2098,7 +2095,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
                                   pragma.schema_scope, pragma.attached_schema_name);
       });
 
-    case BoundPragmaKind::kDatabaseList: {
+    case BoundPragmaKind::DatabaseList: {
       std::vector<std::vector<SqlValue>> rows;
       std::vector<SqlValue> row;
       row.reserve(3U);
@@ -2120,8 +2117,8 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       return rows;
     }
 
-    case BoundPragmaKind::kIntegrityCheck:
-    case BoundPragmaKind::kQuickCheck:
+    case BoundPragmaKind::IntegrityCheck:
+    case BoundPragmaKind::QuickCheck:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         // SQLite treats PRAGMA integrity_check(0) or negative values as default 100.
         const std::int64_t raw_max = pragma.int_value.value_or(100);
@@ -2144,7 +2141,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
         }
         auto messages = RunLiveIntegrityCheck(
             *check_pager, *check_db, *ctx.catalog, *ctx.catalog_generation, ctx.temporary_storage,
-            ctx.interrupted, max_errors, pragma.kind == BoundPragmaKind::kIntegrityCheck,
+            ctx.interrupted, max_errors, pragma.kind == BoundPragmaKind::IntegrityCheck,
             pragma.target_name, ctx.registrations, check_db_index, ctx.database);
         if (!messages.has_value()) {
           return std::unexpected(std::move(messages.error()));
@@ -2159,12 +2156,12 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
         return rows;
       });
 
-    case BoundPragmaKind::kJournalMode: {
+    case BoundPragmaKind::JournalMode: {
       if (ctx.in_memory) {
         return SingleScalarRow(SqlValue::Text("memory"));
       }
       const auto mode_name = [](JournalMode mode) -> std::string {
-        return mode == JournalMode::kWal ? "wal" : "delete";
+        return mode == JournalMode::Wal ? "wal" : "delete";
       };
       if (!pragma.has_argument || !pragma.text_value.has_value()) {
         return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
@@ -2174,16 +2171,16 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       const std::string_view req = *pragma.text_value;
       std::optional<JournalMode> requested;
       if (CatalogNamesEqual(req, "wal")) {
-        requested = JournalMode::kWal;
+        requested = JournalMode::Wal;
       } else if (CatalogNamesEqual(req, "delete")) {
-        requested = JournalMode::kDelete;
+        requested = JournalMode::Delete;
       }
       // Once the pager has dirtied pages (>= kWriterCacheModified), SQLite silently returns the
       // unchanged current mode. In kWriterLocked (BEGIN IMMEDIATE) or deferred BEGIN, switching
       // into/out of WAL errors cleanly.
       const PagerState pstate = ctx.pager->state();
-      if (!requested.has_value() || pstate == PagerState::kWriterCacheModified ||
-          pstate == PagerState::kWriterDatabaseModified || pstate == PagerState::kWriterFinished) {
+      if (!requested.has_value() || pstate == PagerState::WriterCacheModified ||
+          pstate == PagerState::WriterDatabaseModified || pstate == PagerState::WriterFinished) {
         return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
           return SingleScalarRow(SqlValue::Text(mode_name(ctx.coordinator->journal_mode())));
         });
@@ -2200,9 +2197,9 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
           return probe;
         }
         return std::unexpected(PragmaError(
-            ErrorCode::kGeneric, std::string{"cannot change "} +
-                                     (*requested == JournalMode::kWal ? "into" : "out of") +
-                                     " wal mode from within a transaction"));
+            ErrorCode::Generic, std::string{"cannot change "} +
+                                    (*requested == JournalMode::Wal ? "into" : "out of") +
+                                    " wal mode from within a transaction"));
       }
       auto switched = ctx.coordinator->SetJournalMode(*requested);
       if (!switched.has_value()) {
@@ -2211,9 +2208,9 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       return SingleScalarRow(SqlValue::Text(mode_name(*switched)));
     }
 
-    case BoundPragmaKind::kWalCheckpoint: {
-      if (ctx.pager->state() != PagerState::kOpen) {
-        return std::unexpected(PragmaError(ErrorCode::kLocked, "database table is locked"));
+    case BoundPragmaKind::WalCheckpoint: {
+      if (ctx.pager->state() != PagerState::Open) {
+        return std::unexpected(PragmaError(ErrorCode::Locked, "database table is locked"));
       }
       if (ctx.in_memory) {
         std::vector<std::vector<SqlValue>> rows;
@@ -2225,16 +2222,16 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
         rows.push_back(std::move(row));
         return rows;
       }
-      WalCheckpointMode mode = WalCheckpointMode::kPassive;
+      WalCheckpointMode mode = WalCheckpointMode::Passive;
       if (pragma.text_value.has_value()) {
         if (CatalogNamesEqual(*pragma.text_value, "full")) {
-          mode = WalCheckpointMode::kFull;
+          mode = WalCheckpointMode::Full;
         } else if (CatalogNamesEqual(*pragma.text_value, "restart")) {
-          mode = WalCheckpointMode::kRestart;
+          mode = WalCheckpointMode::Restart;
         } else if (CatalogNamesEqual(*pragma.text_value, "truncate")) {
-          mode = WalCheckpointMode::kTruncate;
+          mode = WalCheckpointMode::Truncate;
         } else if (CatalogNamesEqual(*pragma.text_value, "noop")) {
-          mode = WalCheckpointMode::kNoOp;
+          mode = WalCheckpointMode::NoOp;
         }
       }
       auto ckpt = ctx.coordinator->CheckpointWal(mode);
@@ -2244,7 +2241,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       std::vector<std::vector<SqlValue>> rows;
       std::vector<SqlValue> row;
       row.reserve(3U);
-      if (ctx.coordinator->journal_mode() != JournalMode::kWal) {
+      if (ctx.coordinator->journal_mode() != JournalMode::Wal) {
         row.push_back(SqlValue::Integer(0));
         row.push_back(SqlValue::Integer(-1));
         row.push_back(SqlValue::Integer(-1));
@@ -2257,7 +2254,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       return rows;
     }
 
-    case BoundPragmaKind::kWalAutoCheckpoint: {
+    case BoundPragmaKind::WalAutoCheckpoint: {
       if (pragma.has_argument) {
         const std::int64_t raw = pragma.int_value.value_or(0);
         const std::uint32_t threshold =
@@ -2271,13 +2268,13 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
           SqlValue::Integer(static_cast<std::int64_t>(ctx.coordinator->wal_auto_checkpoint())));
     }
 
-    case BoundPragmaKind::kSynchronous: {
+    case BoundPragmaKind::Synchronous: {
       if (!pragma.has_argument) {
         return SingleScalarRow(
             SqlValue::Integer(static_cast<std::int64_t>(ctx.coordinator->synchronous_level())));
       }
       if (!ctx.coordinator->autocommit()) {
-        return std::unexpected(PragmaError(ErrorCode::kGeneric,
+        return std::unexpected(PragmaError(ErrorCode::Generic,
                                            "Safety level may not be changed inside a transaction"));
       }
       ctx.coordinator->SetSynchronousLevel(
@@ -2285,7 +2282,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       return std::vector<std::vector<SqlValue>>{};
     }
 
-    case BoundPragmaKind::kPageSize: {
+    case BoundPragmaKind::PageSize: {
       if (!pragma.has_argument) {
         return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
           return SingleScalarRow(
@@ -2303,7 +2300,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       return std::vector<std::vector<SqlValue>>{};
     }
 
-    case BoundPragmaKind::kCacheSize: {
+    case BoundPragmaKind::CacheSize: {
       if (!pragma.has_argument) {
         return SingleScalarRow(SqlValue::Integer(*ctx.configured_cache_size));
       }
@@ -2326,30 +2323,30 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       return std::vector<std::vector<SqlValue>>{};
     }
 
-    case BoundPragmaKind::kPageCount:
+    case BoundPragmaKind::PageCount:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         return SingleScalarRow(
             SqlValue::Integer(static_cast<std::int64_t>(ctx.pager->page_count())));
       });
 
-    case BoundPragmaKind::kFreelistCount:
+    case BoundPragmaKind::FreelistCount:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         const std::uint32_t count =
             ctx.pager->header() != nullptr ? ctx.pager->header()->freelist_page_count() : 0U;
         return SingleScalarRow(SqlValue::Integer(static_cast<std::int64_t>(count)));
       });
 
-    case BoundPragmaKind::kUserVersion:
-    case BoundPragmaKind::kSchemaVersion:
-    case BoundPragmaKind::kApplicationId:
+    case BoundPragmaKind::UserVersion:
+    case BoundPragmaKind::SchemaVersion:
+    case BoundPragmaKind::ApplicationId:
       // Header write mutations are handled in WriteStatement::Impl::StepPragmaHeaderWrite so
       // active_statement retention and CompletePendingSuccess() work uniformly.
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         std::uint32_t raw = 0U;
         if (ctx.pager->header() != nullptr) {
-          if (pragma.kind == BoundPragmaKind::kUserVersion) {
+          if (pragma.kind == BoundPragmaKind::UserVersion) {
             raw = ctx.pager->header()->user_version();
-          } else if (pragma.kind == BoundPragmaKind::kSchemaVersion) {
+          } else if (pragma.kind == BoundPragmaKind::SchemaVersion) {
             raw = ctx.pager->header()->schema_cookie();
           } else {
             raw = ctx.pager->header()->application_id();
@@ -2359,7 +2356,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
             SqlValue::Integer(static_cast<std::int64_t>(static_cast<std::int32_t>(raw))));
       });
 
-    case BoundPragmaKind::kEncoding: {
+    case BoundPragmaKind::Encoding: {
       if (!pragma.has_argument) {
         return SingleScalarRow(SqlValue::Text("UTF-8"));
       }
@@ -2381,17 +2378,17 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
             CatalogNamesEqual(enc, "UTF16le") || CatalogNamesEqual(enc, "UTF16be");
         if (!is_utf8 && !is_utf16) {
           return std::unexpected(
-              PragmaError(ErrorCode::kGeneric, "unsupported encoding: " + *pragma.text_value));
+              PragmaError(ErrorCode::Generic, "unsupported encoding: " + *pragma.text_value));
         }
         if (db_empty && is_utf16) {
           return std::unexpected(
-              PragmaError(ErrorCode::kProtocol, "UTF-16 encoding is not supported"));
+              PragmaError(ErrorCode::Protocol, "UTF-16 encoding is not supported"));
         }
       }
       return std::vector<std::vector<SqlValue>>{};
     }
 
-    case BoundPragmaKind::kBusyTimeout: {
+    case BoundPragmaKind::BusyTimeout: {
       if (pragma.has_argument) {
         const std::int64_t ms = std::max<std::int64_t>(0, pragma.int_value.value_or(0));
         *ctx.busy_timeout_ms = ms;

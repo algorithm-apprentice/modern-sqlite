@@ -63,7 +63,7 @@ template <typename T>
 void Exec(WriteSession& session, std::string_view sql) {
   auto prepared = Must(session.Prepare(Utf8View{sql}));
   ASSERT_TRUE(prepared.statement.has_value());
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
   }
   ASSERT_TRUE(prepared.statement->Finalize().has_value());
 }
@@ -74,12 +74,12 @@ void Exec(WriteSession& session, std::string_view sql) {
     return std::unexpected(std::move(prepared.error()));
   }
   if (!prepared->statement.has_value()) {
-    return WriteStep::kDone;
+    return WriteStep::Done;
   }
-  Result<WriteStep> step = WriteStep::kDone;
+  Result<WriteStep> step = WriteStep::Done;
   while (true) {
     step = prepared->statement->Step();
-    if (!step.has_value() || *step == WriteStep::kDone) {
+    if (!step.has_value() || *step == WriteStep::Done) {
       break;
     }
   }
@@ -94,7 +94,7 @@ void Exec(WriteSession& session, std::string_view sql) {
     throw std::runtime_error("expected statement");
   }
   std::vector<std::vector<SqlValue>> rows;
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
     std::vector<SqlValue> row;
     row.reserve(prepared.statement->row().size());
     for (const SqlValue& cell : prepared.statement->row()) {
@@ -115,7 +115,7 @@ void Exec(WriteSession& session, std::string_view sql) {
     throw std::runtime_error("expected statement");
   }
   std::vector<std::vector<SqlValue>> rows;
-  while (Must(prepared.statement->Step()) == ReadStep::kRow) {
+  while (Must(prepared.statement->Step()) == ReadStep::Row) {
     std::vector<SqlValue> row;
     row.reserve(prepared.statement->row().size());
     for (const SqlValue& cell : prepared.statement->row()) {
@@ -137,34 +137,34 @@ TEST(ConcurrencyLockingTest, FiveStateLockLifecycleAndBeginExclusive) {
 
   Exec(conn_a, "CREATE TABLE Items(id INTEGER PRIMARY KEY, v INTEGER)");
   Exec(conn_a, "INSERT INTO Items VALUES(1, 10)");
-  EXPECT_EQ(DatabaseLock::kNone, conn_a.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_a.database_lock());
 
   // BEGIN EXCLUSIVE acquires SHARED -> RESERVED -> PENDING -> EXCLUSIVE.
   Exec(conn_a, "BEGIN EXCLUSIVE TRANSACTION");
-  EXPECT_EQ(DatabaseLock::kExclusive, conn_a.database_lock());
+  EXPECT_EQ(DatabaseLock::Exclusive, conn_a.database_lock());
   EXPECT_FALSE(conn_a.autocommit());
 
   // While conn_a holds EXCLUSIVE, both readers and writers fail immediately with kBusy.
   auto blocked_read = reader.Prepare(Utf8View{"SELECT id FROM Items"});
   ASSERT_FALSE(blocked_read.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked_read.error().code());
-  EXPECT_EQ(DatabaseLock::kNone, reader.database_lock());
+  EXPECT_EQ(ErrorCode::Busy, blocked_read.error().code());
+  EXPECT_EQ(DatabaseLock::None, reader.database_lock());
 
   auto blocked_write = TryExec(conn_b, "BEGIN IMMEDIATE");
   ASSERT_FALSE(blocked_write.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked_write.error().code());
-  EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+  EXPECT_EQ(ErrorCode::Busy, blocked_write.error().code());
+  EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
 
   Exec(conn_a, "INSERT INTO Items VALUES(2, 20)");
   Exec(conn_a, "COMMIT");
-  EXPECT_EQ(DatabaseLock::kNone, conn_a.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_a.database_lock());
   EXPECT_TRUE(conn_a.autocommit());
 
   const auto rows = QueryRead(reader, "SELECT id, v FROM Items ORDER BY id");
   ASSERT_EQ(2U, rows.size());
   EXPECT_EQ(1, rows[0][0].integer_value());
   EXPECT_EQ(20, rows[1][1].integer_value());
-  EXPECT_EQ(DatabaseLock::kNone, reader.database_lock());
+  EXPECT_EQ(DatabaseLock::None, reader.database_lock());
 }
 
 TEST(ConcurrencyLockingTest, PendingLockPreventsWriterStarvationAndAllowsCommitRetry) {
@@ -184,35 +184,35 @@ TEST(ConcurrencyLockingTest, PendingLockPreventsWriterStarvationAndAllowsCommitR
   // conn_a holds SHARED via an active row-suspended SELECT.
   auto select_a = Must(conn_a.Prepare(Utf8View{"SELECT id, v FROM Items ORDER BY id"}));
   ASSERT_TRUE(select_a.statement.has_value());
-  ASSERT_EQ(WriteStep::kRow, Must(select_a.statement->Step()));
-  EXPECT_EQ(DatabaseLock::kShared, conn_a.database_lock());
+  ASSERT_EQ(WriteStep::Row, Must(select_a.statement->Step()));
+  EXPECT_EQ(DatabaseLock::Shared, conn_a.database_lock());
 
   // conn_b starts an IMMEDIATE transaction (acquires RESERVED) and mutates.
   Exec(conn_b, "BEGIN IMMEDIATE");
-  EXPECT_EQ(DatabaseLock::kReserved, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::Reserved, conn_b.database_lock());
   Exec(conn_b, "INSERT INTO Items VALUES(3, 30)");
 
   // conn_b attempts COMMIT while conn_a holds SHARED -> transitions to PENDING and returns kBusy.
   auto busy_commit = TryExec(conn_b, "COMMIT");
   ASSERT_FALSE(busy_commit.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_commit.error().code());
-  EXPECT_EQ(DatabaseLock::kPending, conn_b.database_lock());
+  EXPECT_EQ(ErrorCode::Busy, busy_commit.error().code());
+  EXPECT_EQ(DatabaseLock::Pending, conn_b.database_lock());
   EXPECT_FALSE(conn_b.autocommit());
 
   // Because conn_b holds PENDING, new reader conn_c is blocked (preventing writer starvation).
   auto blocked_c = TryExec(conn_c, "SELECT id FROM Items");
   ASSERT_FALSE(blocked_c.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked_c.error().code());
-  EXPECT_EQ(DatabaseLock::kNone, conn_c.database_lock());
+  EXPECT_EQ(ErrorCode::Busy, blocked_c.error().code());
+  EXPECT_EQ(DatabaseLock::None, conn_c.database_lock());
 
   // Once conn_a drains and releases SHARED, conn_b retries COMMIT and succeeds.
-  ASSERT_EQ(WriteStep::kRow, Must(select_a.statement->Step()));
-  ASSERT_EQ(WriteStep::kDone, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Row, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(select_a.statement->Step()));
   ASSERT_TRUE(select_a.statement->Finalize().has_value());
-  EXPECT_EQ(DatabaseLock::kNone, conn_a.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_a.database_lock());
 
   Exec(conn_b, "COMMIT");
-  EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
   EXPECT_TRUE(conn_b.autocommit());
 
   const auto rows = Query(conn_c, "SELECT id, v FROM Items ORDER BY id");
@@ -230,22 +230,22 @@ TEST(ConcurrencyLockingTest, ExplicitCommitBusyCanBeRolledBackCleanly) {
 
   auto select_a = Must(conn_a.Prepare(Utf8View{"SELECT id FROM Items"}));
   ASSERT_TRUE(select_a.statement.has_value());
-  ASSERT_EQ(WriteStep::kRow, Must(select_a.statement->Step()));
-  EXPECT_EQ(DatabaseLock::kShared, conn_a.database_lock());
+  ASSERT_EQ(WriteStep::Row, Must(select_a.statement->Step()));
+  EXPECT_EQ(DatabaseLock::Shared, conn_a.database_lock());
 
   Exec(conn_b, "BEGIN IMMEDIATE");
   Exec(conn_b, "INSERT INTO Items VALUES(2, 20)");
   auto busy_commit = TryExec(conn_b, "COMMIT");
   ASSERT_FALSE(busy_commit.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_commit.error().code());
-  EXPECT_EQ(DatabaseLock::kPending, conn_b.database_lock());
+  EXPECT_EQ(ErrorCode::Busy, busy_commit.error().code());
+  EXPECT_EQ(DatabaseLock::Pending, conn_b.database_lock());
 
   // Caller chooses ROLLBACK instead of retrying COMMIT: must succeed cleanly and release locks.
   Exec(conn_b, "ROLLBACK");
-  EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
   EXPECT_TRUE(conn_b.autocommit());
 
-  ASSERT_EQ(WriteStep::kDone, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(select_a.statement->Step()));
   ASSERT_TRUE(select_a.statement->Finalize().has_value());
 
   const auto rows = Query(conn_a, "SELECT id, v FROM Items ORDER BY id");
@@ -270,24 +270,24 @@ TEST(ConcurrencyLockingTest, DeferredUpgradeReturnsBusyImmediatelyWithoutCalling
   // conn_a starts DEFERRED and reads -> holds SHARED snapshot.
   Exec(conn_a, "BEGIN DEFERRED");
   ASSERT_EQ(1U, Query(conn_a, "SELECT id FROM Items").size());
-  EXPECT_EQ(DatabaseLock::kShared, conn_a.database_lock());
+  EXPECT_EQ(DatabaseLock::Shared, conn_a.database_lock());
 
   // conn_b starts IMMEDIATE -> acquires RESERVED while conn_a holds SHARED.
   Exec(conn_b, "BEGIN IMMEDIATE");
   Exec(conn_b, "INSERT INTO Items VALUES(2, 20)");
-  EXPECT_EQ(DatabaseLock::kReserved, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::Reserved, conn_b.database_lock());
 
   // conn_a tries to upgrade SHARED -> RESERVED: must NOT invoke busy handler (deadlock prevention).
   auto upgrade = TryExec(conn_a, "INSERT INTO Items VALUES(3, 30)");
   ASSERT_FALSE(upgrade.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, upgrade.error().code());
+  EXPECT_EQ(ErrorCode::Busy, upgrade.error().code());
   EXPECT_EQ(0U, busy_calls);
-  EXPECT_EQ(DatabaseLock::kShared, conn_a.database_lock());
+  EXPECT_EQ(DatabaseLock::Shared, conn_a.database_lock());
   EXPECT_FALSE(conn_a.autocommit());
 
   // conn_a rolls back cleanly, allowing conn_b to COMMIT.
   Exec(conn_a, "ROLLBACK");
-  EXPECT_EQ(DatabaseLock::kNone, conn_a.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_a.database_lock());
 
   Exec(conn_b, "COMMIT");
   const auto rows = Query(conn_a, "SELECT id, v FROM Items ORDER BY id");
@@ -341,9 +341,9 @@ TEST(ConcurrencyLockingTest, BusyTimeoutExpiresWhenExclusiveLockIsHeld) {
   const auto elapsed = std::chrono::steady_clock::now() - start;
 
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
   EXPECT_GE(elapsed, std::chrono::milliseconds{20});
-  EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
 
   Exec(conn_a, "COMMIT");
 }
@@ -366,11 +366,11 @@ TEST(ConcurrencyLockingTest, CrossConnectionSchemaRefreshUpdatesPreparedAndNewSt
   ASSERT_TRUE(select_r.statement.has_value());
 
   // Execute once at schema_cookie == 1.
-  ASSERT_EQ(WriteStep::kRow, Must(select_b.statement->Step()));
-  ASSERT_EQ(WriteStep::kDone, Must(select_b.statement->Step()));
-  ASSERT_EQ(ReadStep::kRow, Must(select_r.statement->Step()));
+  ASSERT_EQ(WriteStep::Row, Must(select_b.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(select_b.statement->Step()));
+  ASSERT_EQ(ReadStep::Row, Must(select_r.statement->Step()));
   EXPECT_EQ(1, select_r.statement->row()[0].integer_value());
-  ASSERT_EQ(ReadStep::kDone, Must(select_r.statement->Step()));
+  ASSERT_EQ(ReadStep::Done, Must(select_r.statement->Step()));
 
   // conn_a creates an index on Items and a brand-new table Extra.
   Exec(conn_a, "CREATE UNIQUE INDEX idx_items_name ON Items(name)");
@@ -383,27 +383,27 @@ TEST(ConcurrencyLockingTest, CrossConnectionSchemaRefreshUpdatesPreparedAndNewSt
   ASSERT_TRUE(insert_b.statement->Bind(2, SqlValue::Text("alpha")).has_value());
   auto dup = insert_b.statement->Step();
   ASSERT_FALSE(dup.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, dup.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, dup.error().code());
   static_cast<void>(insert_b.statement->Reset());
 
   ASSERT_TRUE(insert_b.statement->Bind(1, SqlValue::Integer(2)).has_value());
   ASSERT_TRUE(insert_b.statement->Bind(2, SqlValue::Text("beta")).has_value());
-  ASSERT_EQ(WriteStep::kDone, Must(insert_b.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(insert_b.statement->Step()));
 
   // conn_b re-executes pre-prepared SELECT and prepares a query against the new table Extra.
-  ASSERT_EQ(WriteStep::kRow, Must(select_b.statement->Step()));
-  ASSERT_EQ(WriteStep::kRow, Must(select_b.statement->Step()));
+  ASSERT_EQ(WriteStep::Row, Must(select_b.statement->Step()));
+  ASSERT_EQ(WriteStep::Row, Must(select_b.statement->Step()));
   EXPECT_EQ("beta", select_b.statement->row()[1].text_value()->bytes());
-  ASSERT_EQ(WriteStep::kDone, Must(select_b.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(select_b.statement->Step()));
 
   const auto extra_rows = Query(conn_b, "SELECT k, label FROM Extra");
   ASSERT_EQ(1U, extra_rows.size());
   EXPECT_EQ("new-table", extra_rows[0][1].text_value()->bytes());
 
   // ReadSession re-executes pre-prepared SELECT and prepares against Extra.
-  ASSERT_EQ(ReadStep::kRow, Must(select_r.statement->Step()));
+  ASSERT_EQ(ReadStep::Row, Must(select_r.statement->Step()));
   EXPECT_EQ(2, select_r.statement->row()[0].integer_value());
-  ASSERT_EQ(ReadStep::kDone, Must(select_r.statement->Step()));
+  ASSERT_EQ(ReadStep::Done, Must(select_r.statement->Step()));
 
   const auto reader_extra = QueryRead(reader, "SELECT label FROM Extra WHERE k = 100");
   ASSERT_EQ(1U, reader_extra.size());
@@ -449,7 +449,7 @@ TEST(ConcurrencyLockingTest, MultiThreadedReadersAndWritersCoordinateWithBusyTim
             record_error("writer bind failed");
             return;
           }
-          if (Must(insert.statement->Step()) != WriteStep::kDone) {
+          if (Must(insert.statement->Step()) != WriteStep::Done) {
             record_error("writer step did not finish");
             return;
           }
@@ -479,7 +479,7 @@ TEST(ConcurrencyLockingTest, MultiThreadedReadersAndWritersCoordinateWithBusyTim
       }
       std::int64_t previous = 0;
       while (!writers_done.load(std::memory_order_acquire) || reader_checks.load() == 0) {
-        if (Must(count_stmt.statement->Step()) != ReadStep::kRow) {
+        if (Must(count_stmt.statement->Step()) != ReadStep::Row) {
           record_error("reader expected row");
           return;
         }
@@ -489,7 +489,7 @@ TEST(ConcurrencyLockingTest, MultiThreadedReadersAndWritersCoordinateWithBusyTim
           return;
         }
         previous = current;
-        if (Must(count_stmt.statement->Step()) != ReadStep::kDone) {
+        if (Must(count_stmt.statement->Step()) != ReadStep::Done) {
           record_error("reader expected done");
           return;
         }
@@ -545,9 +545,9 @@ TEST(ConcurrencyLockingTest, InterruptAbortsLongRunningQueryAndKeepsSessionHealt
     const auto stepped = prepared.statement->Step();
     interrupter.join();
     ASSERT_FALSE(stepped.has_value());
-    EXPECT_EQ(ErrorCode::kInterrupted, stepped.error().code());
+    EXPECT_EQ(ErrorCode::Interrupted, stepped.error().code());
     EXPECT_FALSE(reader.is_interrupted());
-    EXPECT_EQ(DatabaseLock::kNone, reader.database_lock());
+    EXPECT_EQ(DatabaseLock::None, reader.database_lock());
     static_cast<void>(prepared.statement->Finalize());
 
     // Subsequent queries on the same ReadSession succeed normally.
@@ -567,9 +567,9 @@ TEST(ConcurrencyLockingTest, InterruptAbortsLongRunningQueryAndKeepsSessionHealt
     const auto stepped = prepared.statement->Step();
     interrupter.join();
     ASSERT_FALSE(stepped.has_value());
-    EXPECT_EQ(ErrorCode::kInterrupted, stepped.error().code());
+    EXPECT_EQ(ErrorCode::Interrupted, stepped.error().code());
     EXPECT_FALSE(writer.is_interrupted());
-    EXPECT_EQ(DatabaseLock::kNone, writer.database_lock());
+    EXPECT_EQ(DatabaseLock::None, writer.database_lock());
     static_cast<void>(prepared.statement->Finalize());
 
     // Subsequent writes and reads on the same WriteSession succeed normally.
@@ -602,10 +602,10 @@ TEST(ConcurrencyLockingTest, InterruptWakesBlockedBusyTimeoutImmediately) {
     interrupter.join();
 
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kInterrupted, result.error().code());
+    EXPECT_EQ(ErrorCode::Interrupted, result.error().code());
     EXPECT_LT(elapsed, std::chrono::milliseconds{1000});
     EXPECT_FALSE(conn_b.is_interrupted());
-    EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+    EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
   }
 
   Exec(conn_a, "COMMIT");
@@ -626,10 +626,10 @@ TEST(ConcurrencyLockingTest, InterruptWakesBlockedBusyTimeoutImmediately) {
     interrupter.join();
 
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kInterrupted, result.error().code());
+    EXPECT_EQ(ErrorCode::Interrupted, result.error().code());
     EXPECT_LT(elapsed, std::chrono::milliseconds{1000});
     EXPECT_FALSE(conn_b.is_interrupted());
-    EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+    EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
   }
   static_cast<void>(begin_b.statement->Finalize());
 
@@ -667,13 +667,13 @@ TEST(ConcurrencyLockingTest, InterruptedWriteTransactionRollsBackAtomically) {
   interrupter.join();
 
   ASSERT_FALSE(stepped.has_value());
-  EXPECT_EQ(ErrorCode::kInterrupted, stepped.error().code());
+  EXPECT_EQ(ErrorCode::Interrupted, stepped.error().code());
   EXPECT_FALSE(session.is_interrupted());
   static_cast<void>(heavy_write.statement->Finalize());
 
   // Interrupted write transaction rolls back to clean autocommit state.
   EXPECT_TRUE(session.autocommit());
-  EXPECT_EQ(DatabaseLock::kNone, session.database_lock());
+  EXPECT_EQ(DatabaseLock::None, session.database_lock());
   const auto rows = Query(session, "SELECT id FROM Items ORDER BY id");
   ASSERT_EQ(1U, rows.size());
   EXPECT_EQ(1, rows[0][0].integer_value());
@@ -693,8 +693,8 @@ TEST(ConcurrencyLockingTest, SharedToExclusiveHotJournalRecoveryContentionRestor
   {
     NativeVfs vfs;
     auto db_file = Must(vfs.Open(db.path_string(), FileOpenOptions{
-                                                       .kind = FileKind::kMainDatabase,
-                                                       .access = FileAccessMode::kReadWrite,
+                                                       .kind = FileKind::MainDatabase,
+                                                       .access = FileAccessMode::ReadWrite,
                                                    }));
     const FileProperties props = Must(db_file.file->Properties());
     const ByteCount sector_size = Must(ResolveRollbackJournalSectorSize(props));
@@ -725,10 +725,10 @@ TEST(ConcurrencyLockingTest, SharedToExclusiveHotJournalRecoveryContentionRestor
   // releases!
   NativeVfs blocker_vfs;
   auto blocker = Must(blocker_vfs.Open(db.path_string(), FileOpenOptions{
-                                                             .kind = FileKind::kMainDatabase,
-                                                             .access = FileAccessMode::kReadOnly,
+                                                             .kind = FileKind::MainDatabase,
+                                                             .access = FileAccessMode::ReadOnly,
                                                          }));
-  ASSERT_TRUE(blocker.file->Lock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(blocker.file->Lock(DatabaseLock::Shared).has_value());
 
   WriteSession recoverer = Must(WriteSession::Open(db.path_string()));
   std::uint32_t busy_calls = 0;
@@ -736,7 +736,7 @@ TEST(ConcurrencyLockingTest, SharedToExclusiveHotJournalRecoveryContentionRestor
     ++busy_calls;
     if (prior_invocations == 1U) {
       // Release the blocking SHARED lock so the next retry acquires EXCLUSIVE and recovers.
-      EXPECT_TRUE(blocker.file->Unlock(DatabaseLock::kNone).has_value());
+      EXPECT_TRUE(blocker.file->Unlock(DatabaseLock::None).has_value());
     }
     return prior_invocations < 5U;
   });
@@ -751,8 +751,8 @@ TEST(ConcurrencyLockingTest, SharedToExclusiveHotJournalRecoveryContentionRestor
   {
     NativeVfs verify_vfs;
     auto db_file = Must(verify_vfs.Open(db.path_string(), FileOpenOptions{
-                                                              .kind = FileKind::kMainDatabase,
-                                                              .access = FileAccessMode::kReadOnly,
+                                                              .kind = FileKind::MainDatabase,
+                                                              .access = FileAccessMode::ReadOnly,
                                                           }));
     ByteBuffer header{ByteCount{100}};
     const auto read = Must(db_file.file->ReadAt(header.mutable_view(), FileOffset{0}));
@@ -779,7 +779,7 @@ TEST(ConcurrencyLockingTest, SetBusyTimeoutNonPositiveClearsPriorBusyHandler) {
   conn_b.SetBusyTimeout(std::chrono::milliseconds{0});
   auto blocked = TryExec(conn_b, "BEGIN IMMEDIATE");
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
   EXPECT_EQ(0U, calls);
 
   conn_b.SetBusyHandler([&calls](std::uint32_t) {
@@ -789,7 +789,7 @@ TEST(ConcurrencyLockingTest, SetBusyTimeoutNonPositiveClearsPriorBusyHandler) {
   conn_b.SetBusyTimeout(std::chrono::milliseconds{-50});
   blocked = TryExec(conn_b, "BEGIN IMMEDIATE");
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
   EXPECT_EQ(0U, calls);
 
   Exec(conn_a, "COMMIT");
@@ -806,14 +806,14 @@ TEST(ConcurrencyLockingTest, BeginExclusiveWaitsOnActiveReaderWithBusyHandler) {
 
   auto select_a = Must(conn_a.Prepare(Utf8View{"SELECT id FROM Items"}));
   ASSERT_TRUE(select_a.statement.has_value());
-  ASSERT_EQ(WriteStep::kRow, Must(select_a.statement->Step()));
-  EXPECT_EQ(DatabaseLock::kShared, conn_a.database_lock());
+  ASSERT_EQ(WriteStep::Row, Must(select_a.statement->Step()));
+  EXPECT_EQ(DatabaseLock::Shared, conn_a.database_lock());
 
   std::vector<std::uint32_t> counts;
   conn_b.SetBusyHandler([&](std::uint32_t prior_invocations) {
     counts.push_back(prior_invocations);
     if (prior_invocations == 1U) {
-      EXPECT_EQ(WriteStep::kDone, Must(select_a.statement->Step()));
+      EXPECT_EQ(WriteStep::Done, Must(select_a.statement->Step()));
       EXPECT_TRUE(select_a.statement->Finalize().has_value());
     }
     return prior_invocations < 5U;
@@ -821,10 +821,10 @@ TEST(ConcurrencyLockingTest, BeginExclusiveWaitsOnActiveReaderWithBusyHandler) {
 
   Exec(conn_b, "BEGIN EXCLUSIVE");
   EXPECT_EQ((std::vector<std::uint32_t>{0U, 1U}), counts);
-  EXPECT_EQ(DatabaseLock::kExclusive, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::Exclusive, conn_b.database_lock());
   Exec(conn_b, "INSERT INTO Items VALUES(2, 20)");
   Exec(conn_b, "COMMIT");
-  EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
   EXPECT_EQ(2U, Query(conn_a, "SELECT id FROM Items").size());
 }
 
@@ -839,7 +839,7 @@ TEST(ConcurrencyLockingTest, ExplicitCommitBusyAllowsAdditionalWritesAndSavepoin
 
   auto select_a = Must(conn_a.Prepare(Utf8View{"SELECT id FROM Items"}));
   ASSERT_TRUE(select_a.statement.has_value());
-  ASSERT_EQ(WriteStep::kRow, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Row, Must(select_a.statement->Step()));
 
   Exec(conn_b, "BEGIN IMMEDIATE");
   Exec(conn_b, "INSERT INTO Items VALUES(2, 20)");
@@ -847,8 +847,8 @@ TEST(ConcurrencyLockingTest, ExplicitCommitBusyAllowsAdditionalWritesAndSavepoin
   // COMMIT hits kBusy while conn_a holds SHARED, but the transaction stays open and unsealed!
   auto busy_commit = TryExec(conn_b, "COMMIT");
   ASSERT_FALSE(busy_commit.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_commit.error().code());
-  EXPECT_EQ(DatabaseLock::kPending, conn_b.database_lock());
+  EXPECT_EQ(ErrorCode::Busy, busy_commit.error().code());
+  EXPECT_EQ(DatabaseLock::Pending, conn_b.database_lock());
   EXPECT_FALSE(conn_b.autocommit());
 
   // Further writes and savepoints inside the still-open transaction succeed cleanly.
@@ -860,12 +860,12 @@ TEST(ConcurrencyLockingTest, ExplicitCommitBusyAllowsAdditionalWritesAndSavepoin
   Exec(conn_b, "INSERT INTO Items VALUES(5, 50)");
 
   // Release conn_a's SHARED lock and retry COMMIT.
-  ASSERT_EQ(WriteStep::kDone, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(select_a.statement->Step()));
   ASSERT_TRUE(select_a.statement->Finalize().has_value());
 
   Exec(conn_b, "COMMIT");
   EXPECT_TRUE(conn_b.autocommit());
-  EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
 
   const auto rows = Query(conn_a, "SELECT id, v FROM Items ORDER BY id");
   ASSERT_EQ(3U, rows.size());
@@ -885,7 +885,7 @@ TEST(ConcurrencyLockingTest, InterruptDuringBlockedExplicitCommitRollsBackAndRel
 
   auto select_a = Must(conn_a.Prepare(Utf8View{"SELECT id FROM Items"}));
   ASSERT_TRUE(select_a.statement.has_value());
-  ASSERT_EQ(WriteStep::kRow, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Row, Must(select_a.statement->Step()));
 
   Exec(conn_b, "BEGIN IMMEDIATE");
   Exec(conn_b, "INSERT INTO Items VALUES(2, 20)");
@@ -902,12 +902,12 @@ TEST(ConcurrencyLockingTest, InterruptDuringBlockedExplicitCommitRollsBackAndRel
   static_cast<void>(commit_stmt.statement->Finalize());
 
   ASSERT_FALSE(stepped.has_value());
-  EXPECT_EQ(ErrorCode::kInterrupted, stepped.error().code());
+  EXPECT_EQ(ErrorCode::Interrupted, stepped.error().code());
   EXPECT_FALSE(conn_b.is_interrupted());
   EXPECT_TRUE(conn_b.autocommit());
-  EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
 
-  ASSERT_EQ(WriteStep::kDone, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(select_a.statement->Step()));
   ASSERT_TRUE(select_a.statement->Finalize().has_value());
 
   // Transaction was rolled back atomically and conn_b is immediately reusable.
@@ -927,7 +927,7 @@ TEST(ConcurrencyLockingTest, InterruptDuringAutocommitImplicitCommitRollsBackAnd
 
   auto select_a = Must(conn_a.Prepare(Utf8View{"SELECT id FROM Items"}));
   ASSERT_TRUE(select_a.statement.has_value());
-  ASSERT_EQ(WriteStep::kRow, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Row, Must(select_a.statement->Step()));
 
   // Autocommit INSERT acquires RESERVED cleanly while conn_a holds SHARED, then blocks inside
   // CompletePendingSuccess() -> Pager::Commit() -> EnsureExclusiveLock()!
@@ -944,12 +944,12 @@ TEST(ConcurrencyLockingTest, InterruptDuringAutocommitImplicitCommitRollsBackAnd
   static_cast<void>(insert_b.statement->Finalize());
 
   ASSERT_FALSE(stepped.has_value());
-  EXPECT_EQ(ErrorCode::kInterrupted, stepped.error().code());
+  EXPECT_EQ(ErrorCode::Interrupted, stepped.error().code());
   EXPECT_FALSE(conn_b.is_interrupted());
   EXPECT_TRUE(conn_b.autocommit());
-  EXPECT_EQ(DatabaseLock::kNone, conn_b.database_lock());
+  EXPECT_EQ(DatabaseLock::None, conn_b.database_lock());
 
-  ASSERT_EQ(WriteStep::kDone, Must(select_a.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(select_a.statement->Step()));
   ASSERT_TRUE(select_a.statement->Finalize().has_value());
 
   // Subsequent statements on conn_b succeed immediately (no leaked interrupt flag).
@@ -972,12 +972,12 @@ TEST(ConcurrencyLockingTest, RollbackSucceedsEvenWhenInterruptFlagIsPreSet) {
 
   session.Interrupt();
   EXPECT_TRUE(session.is_interrupted());
-  ASSERT_EQ(WriteStep::kDone, Must(rollback_stmt.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(rollback_stmt.statement->Step()));
   ASSERT_TRUE(rollback_stmt.statement->Finalize().has_value());
 
   EXPECT_FALSE(session.is_interrupted());
   EXPECT_TRUE(session.autocommit());
-  EXPECT_EQ(DatabaseLock::kNone, session.database_lock());
+  EXPECT_EQ(DatabaseLock::None, session.database_lock());
   EXPECT_TRUE(Query(session, "SELECT id FROM Items").empty());
 }
 

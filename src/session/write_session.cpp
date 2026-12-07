@@ -52,11 +52,11 @@ using session_detail::OptimizerFailure;
 using session_detail::ParseFailure;
 
 enum class StatementState : std::uint8_t {
-  kReady,
-  kRow,
-  kDone,
-  kError,
-  kFinalized,
+  Ready,
+  Row,
+  Done,
+  Error,
+  Finalized,
 };
 
 [[nodiscard]] Error SessionError(ErrorCode code, std::string message) {
@@ -64,11 +64,11 @@ enum class StatementState : std::uint8_t {
 }
 
 [[nodiscard]] Error Misuse(std::string message) {
-  return SessionError(ErrorCode::kMisuse, std::move(message));
+  return SessionError(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] Error Internal(std::string message) {
-  return SessionError(ErrorCode::kInternal, std::move(message));
+  return SessionError(ErrorCode::Internal, std::move(message));
 }
 
 using session_detail::CompiledStatement;
@@ -84,10 +84,10 @@ using session_detail::ToStatementAccess;
 }
 
 [[nodiscard]] Error SqlTransactionError(Error error) {
-  if (error.code() != ErrorCode::kMisuse) {
+  if (error.code() != ErrorCode::Misuse) {
     return error;
   }
-  return SessionError(ErrorCode::kGeneric, std::string{error.message()});
+  return SessionError(ErrorCode::Generic, std::string{error.message()});
 }
 
 }  // namespace
@@ -146,7 +146,7 @@ Status WriteSession::State::InitializePrepareCatalog() {
   }
   if (coordinator.statement_active()) {
     return std::unexpected(
-        SessionError(ErrorCode::kBusy, "catalog load is blocked by an active statement"));
+        SessionError(ErrorCode::Busy, "catalog load is blocked by an active statement"));
   }
   auto begun = prepare_read.Begin(*pager);
   if (!begun.has_value()) {
@@ -190,17 +190,17 @@ Status WriteSession::State::RefreshCatalog() {
     return catalog_initialized && catalog != nullptr
                ? Status{}
                : Status{std::unexpected(SessionError(
-                     ErrorCode::kBusy, "catalog load is blocked by an active statement"))};
+                     ErrorCode::Busy, "catalog load is blocked by an active statement"))};
   }
   auto statement =
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kRead});
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Read});
   if (!statement.has_value()) {
     return std::unexpected(std::move(statement.error()));
   }
   session_detail::ExtraStatementGroup extra_reads;
   if (!attached_dbs.empty()) {
-    if (auto ex = attached_dbs.BeginExtraStatements(std::nullopt, false,
-                                                    StatementRollbackMode::kStatement, extra_reads);
+    if (auto ex = attached_dbs.BeginExtraStatements(
+            std::nullopt, false, StatementRollbackMode::StatementScope, extra_reads);
         !ex.has_value()) {
       [[maybe_unused]] const Status rb = statement->Rollback(ex.error().code());
       return ex;
@@ -251,7 +251,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
   }
   if (!compile_allow_virtual_tables &&
       std::holds_alternative<CreateVirtualTableStatement>(tree.statement())) {
-    return std::unexpected(SessionError(ErrorCode::kGeneric, "unsafe use of virtual table"));
+    return std::unexpected(SessionError(ErrorCode::Generic, "unsafe use of virtual table"));
   }
   if (auto synced = registrations.SyncConnectedVirtualTables(*catalog); !synced.has_value()) {
     return std::unexpected(std::move(synced.error()));
@@ -264,7 +264,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
   }
   if (*maybe_vtab_mut != nullptr) {
     if (!compile_allow_virtual_tables) {
-      return std::unexpected(SessionError(ErrorCode::kGeneric, "unsafe use of virtual table"));
+      return std::unexpected(SessionError(ErrorCode::Generic, "unsafe use of virtual table"));
     }
     std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
     std::vector<SqlValue> vvals(vparams.size());
@@ -311,13 +311,13 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
     if (!auth.has_value()) {
       return std::unexpected(std::move(auth.error()));
     }
-    if (*auth == session_detail::AuthorizationOutcome::kIgnoreStatement) {
+    if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
       return CompiledStatement{.authorized_noop = true};
     }
   }
   const VmLimits vm_limits{
       .maximum_value_bytes =
-          static_cast<std::size_t>(std::max(0, limits.Get(WriteSession::LimitId::kLength))),
+          static_cast<std::size_t>(std::max(0, limits.Get(WriteSession::LimitId::Length))),
   };
   const auto compile_scalar_select =
       [&](BoundSelect query) -> Result<std::unique_ptr<StatementExecution>> {
@@ -398,7 +398,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
     return output;
   }
   if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
-      schema_ddl != nullptr && schema_ddl->scope == SchemaScope::kTemp) {
+      schema_ddl != nullptr && schema_ddl->scope == SchemaScope::Temp) {
     return CompiledStatement{
         .temp_ddl = *schema_ddl,
         .refreshes_catalog = !schema_ddl->no_op,
@@ -406,8 +406,8 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
   }
   std::optional<std::string> dropped_main_view_name;
   if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
-      schema_ddl != nullptr && schema_ddl->scope == SchemaScope::kMain &&
-      schema_ddl->kind == BoundSchemaDdlKind::kDropView && !schema_ddl->no_op) {
+      schema_ddl != nullptr && schema_ddl->scope == SchemaScope::Main &&
+      schema_ddl->kind == BoundSchemaDdlKind::DropView && !schema_ddl->no_op) {
     dropped_main_view_name = schema_ddl->object_name;
   }
   std::vector<std::optional<std::string>> parameter_names = ParameterNames(*bound);
@@ -580,7 +580,7 @@ struct WriteStatement::Impl final {
   ~Impl() { FinalizeNoThrow(); }
 
   void RefreshFastStepEligible() noexcept {
-    fast_step_eligible = lifecycle != StatementState::kFinalized && execution != nullptr &&
+    fast_step_eligible = lifecycle != StatementState::Finalized && execution != nullptr &&
                          !execution->program->uses_extra_databases() && !refreshes_catalog &&
                          !pragma.has_value() && !transaction.has_value() && triggered == nullptr &&
                          !alter.has_value() && !create_vtab.has_value() &&
@@ -590,7 +590,7 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] bool valid() const noexcept {
-    return lifecycle != StatementState::kFinalized &&
+    return lifecycle != StatementState::Finalized &&
            (execution != nullptr || triggered != nullptr || vtab_mutation != nullptr ||
             pragma.has_value() || alter.has_value() || create_vtab.has_value() ||
             drop_object.has_value() || temp_ddl.has_value() || reindex.has_value() ||
@@ -692,11 +692,11 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Result<WriteStep> Fail(Error error) {
-    if (error.code() == ErrorCode::kInterrupted && !state->coordinator.statement_active()) {
+    if (error.code() == ErrorCode::Interrupted && !state->coordinator.statement_active()) {
       state->interrupted.store(false, std::memory_order_release);
     }
     last_error = error;
-    lifecycle = StatementState::kError;
+    lifecycle = StatementState::Error;
     return std::unexpected(std::move(error));
   }
 
@@ -720,20 +720,20 @@ struct WriteStatement::Impl final {
       std::optional<StatementRollbackMode> mode_override = std::nullopt) {
     if (!HasActiveStatement()) {
       if (!transaction.has_value() ||
-          (cause != ErrorCode::kOutOfMemory && cause != ErrorCode::kFull &&
-           cause != ErrorCode::kIo && cause != ErrorCode::kInterrupted)) {
+          (cause != ErrorCode::OutOfMemory && cause != ErrorCode::Full && cause != ErrorCode::Io &&
+           cause != ErrorCode::Interrupted)) {
         return {};
       }
       const auto completion = state->coordinator.pending_completion();
       const auto pager_state = state->coordinator.pager_state();
       if (completion == TransactionCompletionKind::Rollback ||
           (completion == TransactionCompletionKind::Commit &&
-           (pager_state == PagerState::kWriterFinished || pager_state == PagerState::kReader ||
-            pager_state == PagerState::kOpen))) {
+           (pager_state == PagerState::WriterFinished || pager_state == PagerState::Reader ||
+            pager_state == PagerState::Open))) {
         return {};
       }
       if (!completion.has_value() && state->coordinator.autocommit() &&
-          !state->coordinator.statement_active() && pager_state == PagerState::kOpen) {
+          !state->coordinator.statement_active() && pager_state == PagerState::Open) {
         return {};
       }
       Status rolled = state->coordinator.Rollback();
@@ -744,7 +744,7 @@ struct WriteStatement::Impl final {
       }
       return rolled;
     }
-    Status ex_rolled = extra_statements.Rollback(cause.value_or(ErrorCode::kGeneric));
+    Status ex_rolled = extra_statements.Rollback(cause.value_or(ErrorCode::Generic));
     Status rolled_back;
     bool still_valid = false;
     if (active_fast_statement.has_value()) {
@@ -767,7 +767,7 @@ struct WriteStatement::Impl final {
     if (state->coordinator.autocommit() &&
         (state->explicit_transaction || !state->savepoint_fk_stack.empty() ||
          state->deferred_fk_violations != 0 || state->deferred_imm_fk_violations != 0 ||
-         mode_override == StatementRollbackMode::kTransaction ||
+         mode_override == StatementRollbackMode::TransactionScope ||
          (execution != nullptr && !execution->program->read_only()) || triggered != nullptr ||
          vtab_mutation != nullptr || alter.has_value() || create_vtab.has_value() ||
          drop_object.has_value() || temp_ddl.has_value() || reindex.has_value() ||
@@ -840,7 +840,7 @@ struct WriteStatement::Impl final {
     if (is_write_commit && state->coordinator.autocommit()) {
       if (auto commit_ok = session_detail::InvokeCommitHookIfSet(state->tx_hooks);
           !commit_ok.has_value()) {
-        [[maybe_unused]] const Status rb = RollbackActiveStatement(ErrorCode::kConstraint);
+        [[maybe_unused]] const Status rb = RollbackActiveStatement(ErrorCode::Constraint);
         session_detail::InvokeRollbackHookIfSet(state->tx_hooks);
         return commit_ok;
       }
@@ -891,7 +891,7 @@ struct WriteStatement::Impl final {
     }
     if (is_write_commit && state->coordinator.autocommit()) {
       state->ResetTransactionForeignKeyState();
-      if (state->pager->journal_mode() == JournalMode::kWal) {
+      if (state->pager->journal_mode() == JournalMode::Wal) {
         session_detail::InvokeWalHookIfSet(state->tx_hooks, "main",
                                            static_cast<int>(state->pager->page_count()));
       }
@@ -927,14 +927,14 @@ struct WriteStatement::Impl final {
     if (!valid()) {
       return std::unexpected(Misuse("cannot step a finalized writable statement"));
     }
-    if (lifecycle == StatementState::kRow && execution != nullptr && !pragma.has_value() &&
+    if (lifecycle == StatementState::Row && execution != nullptr && !pragma.has_value() &&
         triggered == nullptr && !alter.has_value() && !create_vtab.has_value() &&
         vtab_mutation == nullptr && !drop_object.has_value() && !temp_ddl.has_value() &&
         !reindex.has_value() && !ctas.has_value() && !attach_detach.has_value() &&
         !vacuum.has_value()) {
       return session_detail::StepDataStatement(*this, false);
     }
-    if (lifecycle == StatementState::kReady && execution != nullptr && !pragma.has_value() &&
+    if (lifecycle == StatementState::Ready && execution != nullptr && !pragma.has_value() &&
         !transaction.has_value() && triggered == nullptr && !alter.has_value() &&
         !create_vtab.has_value() && vtab_mutation == nullptr && !drop_object.has_value() &&
         !temp_ddl.has_value() && !reindex.has_value() && !ctas.has_value() &&
@@ -960,19 +960,17 @@ struct WriteStatement::Impl final {
     }
     bool retrying_transaction_cleanup = false;
     bool prepared_before_entry = false;
-    if (lifecycle != StatementState::kRow &&
-        (lifecycle == StatementState::kDone || lifecycle == StatementState::kError)) {
+    if (lifecycle != StatementState::Row &&
+        (lifecycle == StatementState::Done || lifecycle == StatementState::Error)) {
       const auto completion = state->coordinator.pending_completion();
-      if (lifecycle == StatementState::kError &&
-          completion == TransactionCompletionKind::Rollback &&
+      if (lifecycle == StatementState::Error && completion == TransactionCompletionKind::Rollback &&
           (!transaction.has_value() ||
            !std::holds_alternative<BoundRollbackTransaction>(*transaction))) {
         return ContinueFailedRollback();
       }
-      if (lifecycle == StatementState::kError && transaction.has_value() &&
-          completion.has_value()) {
+      if (lifecycle == StatementState::Error && transaction.has_value() && completion.has_value()) {
         last_error.reset();
-        lifecycle = StatementState::kReady;
+        lifecycle = StatementState::Ready;
         retrying_transaction_cleanup = true;
       } else {
         auto reset = ResetForReexecution(false);
@@ -981,7 +979,7 @@ struct WriteStatement::Impl final {
         }
       }
     }
-    if (lifecycle == StatementState::kReady) {
+    if (lifecycle == StatementState::Ready) {
       if (!retrying_transaction_cleanup) {
         auto cleaned = state->CleanupPreparation();
         if (!cleaned.has_value()) {
@@ -1095,8 +1093,8 @@ struct WriteStatement::Impl final {
         }
       }
       if (authorized_noop) {
-        lifecycle = StatementState::kDone;
-        return WriteStep::kDone;
+        lifecycle = StatementState::Done;
+        return WriteStep::Done;
       }
       if (execution == nullptr) {
         if (auto prog = session_detail::CheckNonVmProgressHook(state->progress_handler);
@@ -1107,9 +1105,9 @@ struct WriteStatement::Impl final {
       if (pragma.has_value()) {
         pragma_rows.clear();
         pragma_row_index = 0U;
-        if (pragma->has_argument && (pragma->kind == BoundPragmaKind::kUserVersion ||
-                                     pragma->kind == BoundPragmaKind::kSchemaVersion ||
-                                     pragma->kind == BoundPragmaKind::kApplicationId)) {
+        if (pragma->has_argument && (pragma->kind == BoundPragmaKind::UserVersion ||
+                                     pragma->kind == BoundPragmaKind::SchemaVersion ||
+                                     pragma->kind == BoundPragmaKind::ApplicationId)) {
           return StepPragmaHeaderWrite();
         }
         const auto reg_snap = state->registrations.snapshot();
@@ -1144,16 +1142,16 @@ struct WriteStatement::Impl final {
         }
         pragma_rows = std::move(*executed);
         if (pragma_rows.empty()) {
-          lifecycle = StatementState::kDone;
-          return WriteStep::kDone;
+          lifecycle = StatementState::Done;
+          return WriteStep::Done;
         }
-        lifecycle = StatementState::kRow;
-        return WriteStep::kRow;
+        lifecycle = StatementState::Row;
+        return WriteStep::Row;
       }
       if (transaction.has_value()) {
         const bool is_rollback = std::holds_alternative<BoundRollbackTransaction>(*transaction);
         if (!is_rollback && state->interrupted.load(std::memory_order_acquire)) {
-          return Fail(SessionError(ErrorCode::kInterrupted, "transaction command was interrupted"));
+          return Fail(SessionError(ErrorCode::Interrupted, "transaction command was interrupted"));
         }
         auto executed = ExecuteTransactionCommand();
         if (!executed.has_value()) {
@@ -1162,24 +1160,24 @@ struct WriteStatement::Impl final {
         if (is_rollback) {
           state->interrupted.store(false, std::memory_order_release);
         }
-        lifecycle = StatementState::kDone;
-        return WriteStep::kDone;
+        lifecycle = StatementState::Done;
+        return WriteStep::Done;
       }
     }
 
-    if (pragma.has_value() && lifecycle == StatementState::kRow) {
+    if (pragma.has_value() && lifecycle == StatementState::Row) {
       ++pragma_row_index;
       if (pragma_row_index < pragma_rows.size()) {
-        return WriteStep::kRow;
+        return WriteStep::Row;
       }
-      lifecycle = StatementState::kDone;
-      return WriteStep::kDone;
+      lifecycle = StatementState::Done;
+      return WriteStep::Done;
     }
     if (triggered != nullptr) {
-      if (lifecycle == StatementState::kRow) {
+      if (lifecycle == StatementState::Row) {
         ++returning_row_index;
         if (returning_row_index < returning_rows.size()) {
-          return WriteStep::kRow;
+          return WriteStep::Row;
         }
         if (success_pending) {
           auto completed = CompletePendingSuccess();
@@ -1187,8 +1185,8 @@ struct WriteStatement::Impl final {
             return Fail(std::move(completed.error()));
           }
         }
-        lifecycle = StatementState::kDone;
-        return WriteStep::kDone;
+        lifecycle = StatementState::Done;
+        return WriteStep::Done;
       }
       return StepTriggered(prepared_before_entry);
     }
@@ -1279,7 +1277,7 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Status ResetForReexecution(bool report_previous_error) {
-    if (lifecycle == StatementState::kDone && !HasActiveStatement() && !success_pending &&
+    if (lifecycle == StatementState::Done && !HasActiveStatement() && !success_pending &&
         execution != nullptr && pragma_rows.empty() && returning_rows.empty()) {
       if (!execution->vm.TryResetFast()) {
         auto reset = execution->vm.Reset();
@@ -1287,14 +1285,14 @@ struct WriteStatement::Impl final {
           return reset;
         }
       }
-      lifecycle = StatementState::kReady;
+      lifecycle = StatementState::Ready;
       candidate_generation.reset();
       return {};
     }
-    const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
+    const bool had_active = HasActiveStatement() || lifecycle == StatementState::Row;
     deferred_done_after_fast_step = false;
     std::optional<Error> previous;
-    if (lifecycle == StatementState::kError && last_error.has_value()) {
+    if (lifecycle == StatementState::Error && last_error.has_value()) {
       previous = std::move(last_error);
       last_error.reset();
     }
@@ -1326,7 +1324,7 @@ struct WriteStatement::Impl final {
     if (had_active && !state->coordinator.statement_active()) {
       state->interrupted.store(false, std::memory_order_release);
     }
-    lifecycle = StatementState::kReady;
+    lifecycle = StatementState::Ready;
     candidate_generation.reset();
     pragma_rows.clear();
     pragma_row_index = 0U;
@@ -1346,13 +1344,13 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Status Finalize() {
-    if (lifecycle == StatementState::kFinalized) {
+    if (lifecycle == StatementState::Finalized) {
       return {};
     }
-    const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
+    const bool had_active = HasActiveStatement() || lifecycle == StatementState::Row;
     deferred_done_after_fast_step = false;
     std::optional<Error> error;
-    if (lifecycle == StatementState::kError && last_error.has_value()) {
+    if (lifecycle == StatementState::Error && last_error.has_value()) {
       error = std::move(last_error);
       last_error.reset();
     }
@@ -1413,7 +1411,7 @@ struct WriteStatement::Impl final {
     vtab_parameters.clear();
     ctas_parameters.clear();
     sql.clear();
-    lifecycle = StatementState::kFinalized;
+    lifecycle = StatementState::Finalized;
     state.reset();
     if (error.has_value()) {
       return std::unexpected(std::move(*error));
@@ -1437,7 +1435,7 @@ struct WriteStatement::Impl final {
         [[maybe_unused]] const Status reset = execution->vm.Reset();
       }
       if (HasActiveStatement() || (executing_statement && transaction.has_value())) {
-        const Status rolled_back = RollbackActiveStatement(ErrorCode::kOutOfMemory);
+        const Status rolled_back = RollbackActiveStatement(ErrorCode::OutOfMemory);
         if (!rolled_back.has_value()) {
           error = CombineErrors(error, rolled_back.error(), "statement rollback");
         }
@@ -1454,15 +1452,15 @@ struct WriteStatement::Impl final {
     }
     returning_rows.clear();
     returning_row_index = 0U;
-    lifecycle = StatementState::kError;
+    lifecycle = StatementState::Error;
     return error;
   }
 
   void FinalizeNoThrow() noexcept {
-    if (lifecycle == StatementState::kFinalized) {
+    if (lifecycle == StatementState::Finalized) {
       return;
     }
-    const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
+    const bool had_active = HasActiveStatement() || lifecycle == StatementState::Row;
     deferred_done_after_fast_step = false;
     try {
       if (execution != nullptr) {
@@ -1472,7 +1470,7 @@ struct WriteStatement::Impl final {
         [[maybe_unused]] const Status completed = CompletePendingSuccess();
       } else {
         if (!extra_statements.empty()) {
-          [[maybe_unused]] const Status ex_rb = extra_statements.Rollback(ErrorCode::kGeneric);
+          [[maybe_unused]] const Status ex_rb = extra_statements.Rollback(ErrorCode::Generic);
         }
         if (active_fast_statement.has_value()) {
           [[maybe_unused]] const Status rolled_back =
@@ -1523,7 +1521,7 @@ struct WriteStatement::Impl final {
     ctas_parameters.clear();
     sql.clear();
     last_error.reset();
-    lifecycle = StatementState::kFinalized;
+    lifecycle = StatementState::Finalized;
     fast_step_eligible = false;
     state.reset();
   }
@@ -1565,7 +1563,7 @@ struct WriteStatement::Impl final {
   std::uint64_t compiled_registration_generation = 0;
   std::uint64_t metadata_version = 1U;
   std::size_t cache_slot = session_detail::PreparedReadCache::kNoSlot;
-  StatementState lifecycle = StatementState::kReady;
+  StatementState lifecycle = StatementState::Ready;
   bool allow_virtual_tables = true;
   bool refreshes_catalog = false;
   bool authorized_noop = false;
@@ -1623,20 +1621,20 @@ bool WriteStatement::read_only() const noexcept {
   }
   if (impl_->pragma.has_value()) {
     const BoundPragmaKind kind = impl_->pragma->kind;
-    if (kind == BoundPragmaKind::kWalCheckpoint) {
+    if (kind == BoundPragmaKind::WalCheckpoint) {
       return false;
     }
     if (!impl_->pragma->has_argument) {
       return true;
     }
-    return kind != BoundPragmaKind::kUserVersion && kind != BoundPragmaKind::kSchemaVersion &&
-           kind != BoundPragmaKind::kApplicationId && kind != BoundPragmaKind::kJournalMode;
+    return kind != BoundPragmaKind::UserVersion && kind != BoundPragmaKind::SchemaVersion &&
+           kind != BoundPragmaKind::ApplicationId && kind != BoundPragmaKind::JournalMode;
   }
   return true;
 }
 
 bool WriteStatement::busy() const noexcept {
-  return valid() && impl_->lifecycle == StatementState::kRow;
+  return valid() && impl_->lifecycle == StatementState::Row;
 }
 
 std::size_t WriteStatement::parameter_count() const noexcept {
@@ -1694,11 +1692,11 @@ std::span<const SqlValue> WriteStatement::row() const noexcept {
   if (impl_->execution != nullptr) {
     return impl_->execution->vm.row();
   }
-  if (impl_->triggered != nullptr && impl_->lifecycle == StatementState::kRow &&
+  if (impl_->triggered != nullptr && impl_->lifecycle == StatementState::Row &&
       impl_->returning_row_index < impl_->returning_rows.size()) {
     return impl_->returning_rows[impl_->returning_row_index];
   }
-  if (impl_->pragma.has_value() && impl_->lifecycle == StatementState::kRow &&
+  if (impl_->pragma.has_value() && impl_->lifecycle == StatementState::Row &&
       impl_->pragma_row_index < impl_->pragma_rows.size()) {
     return impl_->pragma_rows[impl_->pragma_row_index];
   }
@@ -1713,12 +1711,12 @@ Status WriteStatement::BindInt64(std::size_t parameter_index_value, std::int64_t
     if (!valid()) {
       return std::unexpected(Misuse("cannot bind a finalized writable statement"));
     }
-    if (impl_->lifecycle != StatementState::kReady) {
+    if (impl_->lifecycle != StatementState::Ready) {
       return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
-          SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
+          SessionError(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
     if (impl_->execution != nullptr && !impl_->ctas.has_value()) {
       return impl_->execution->vm.BindInt64(
@@ -1732,7 +1730,7 @@ Status WriteStatement::BindInt64(std::size_t parameter_index_value, std::int64_t
 
 bool WriteStatement::TryBindInt64Fast(std::size_t parameter_index_value,
                                       std::int64_t value) noexcept {
-  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::kReady ||
+  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::Ready ||
       impl_->execution == nullptr || impl_->ctas.has_value() || parameter_index_value == 0U ||
       parameter_index_value > impl_->parameter_names.size()) {
     return false;
@@ -1743,7 +1741,7 @@ bool WriteStatement::TryBindInt64Fast(std::size_t parameter_index_value,
 
 bool WriteStatement::TryBindTextFast(std::size_t parameter_index_value,
                                      std::string_view text) noexcept {
-  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::kReady ||
+  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::Ready ||
       impl_->execution == nullptr || impl_->ctas.has_value() || parameter_index_value == 0U ||
       parameter_index_value > impl_->parameter_names.size()) {
     return false;
@@ -1757,12 +1755,12 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
     if (!valid()) {
       return std::unexpected(Misuse("cannot bind a finalized writable statement"));
     }
-    if (impl_->lifecycle != StatementState::kReady) {
+    if (impl_->lifecycle != StatementState::Ready) {
       return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
-          SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
+          SessionError(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
     if (impl_->execution == nullptr && impl_->triggered == nullptr &&
         impl_->vtab_mutation == nullptr && !impl_->ctas.has_value()) {
@@ -1802,7 +1800,7 @@ Status WriteStatement::ClearBindings() {
     if (!valid()) {
       return std::unexpected(Misuse("cannot clear bindings on a finalized writable statement"));
     }
-    if (impl_->lifecycle != StatementState::kReady) {
+    if (impl_->lifecycle != StatementState::Ready) {
       return std::unexpected(Misuse("parameters can only be cleared while a statement is ready"));
     }
     if (impl_->vtab_mutation != nullptr) {
@@ -1844,7 +1842,7 @@ Result<WriteStep> WriteStatement::Step() {
     if (impl_->execution != nullptr && impl_->execution->vm.has_pending_fast_error()) {
       auto finished = impl_->FinishSteppedExecution(
           std::unexpected(impl_->execution->vm.TakePendingFastError()));
-      if (!finished.has_value() && finished.error().code() == ErrorCode::kSchemaChanged) {
+      if (!finished.has_value() && finished.error().code() == ErrorCode::SchemaChanged) {
         auto prepared = impl_->ReprepareAfterSchemaError(finished.error());
         if (!prepared.has_value()) {
           return impl_->Fail(std::move(prepared.error()));
@@ -1855,19 +1853,19 @@ Result<WriteStep> WriteStatement::Step() {
     }
     if (impl_->deferred_done_after_fast_step) {
       impl_->deferred_done_after_fast_step = false;
-      return impl_->FinishSteppedExecution(VmStep::kDone);
+      return impl_->FinishSteppedExecution(VmStep::Done);
     }
-    if (impl_->valid() && impl_->lifecycle == StatementState::kRow && impl_->execution != nullptr &&
+    if (impl_->valid() && impl_->lifecycle == StatementState::Row && impl_->execution != nullptr &&
         !impl_->pragma.has_value() && impl_->triggered == nullptr && !impl_->alter.has_value() &&
         !impl_->create_vtab.has_value() && impl_->vtab_mutation == nullptr &&
         !impl_->drop_object.has_value() && !impl_->reindex.has_value() &&
         !impl_->ctas.has_value()) {
       auto stepped = impl_->execution->vm.Step();
-      if (stepped.has_value() && *stepped == VmStep::kRow) {
-        return WriteStep::kRow;
+      if (stepped.has_value() && *stepped == VmStep::Row) {
+        return WriteStep::Row;
       }
       auto finished = impl_->FinishSteppedExecution(std::move(stepped));
-      if (!finished.has_value() && finished.error().code() == ErrorCode::kSchemaChanged) {
+      if (!finished.has_value() && finished.error().code() == ErrorCode::SchemaChanged) {
         auto prepared = impl_->ReprepareAfterSchemaError(finished.error());
         if (!prepared.has_value()) {
           return impl_->Fail(std::move(prepared.error()));
@@ -1900,7 +1898,7 @@ Status WriteStatement::Reset() {
 }
 
 bool WriteStatement::TryResetFast() noexcept {
-  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::kDone ||
+  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::Done ||
       impl_->HasActiveStatement() || impl_->success_pending || impl_->execution == nullptr ||
       impl_->deferred_done_after_fast_step || !impl_->pragma_rows.empty() ||
       !impl_->returning_rows.empty()) {
@@ -1909,7 +1907,7 @@ bool WriteStatement::TryResetFast() noexcept {
   if (!impl_->execution->vm.TryResetFast()) {
     return false;
   }
-  impl_->lifecycle = StatementState::kReady;
+  impl_->lifecycle = StatementState::Ready;
   impl_->candidate_generation.reset();
   return true;
 }
@@ -1929,7 +1927,7 @@ Status WriteStatement::Finalize() {
 Result<WriteSession> WriteSession::Open(std::string_view path, WriteSessionOptions options) {
   try {
     if (path == ":memory:" || path.empty()) {
-      options.temporary_storage.mode = TemporaryStoreMode::kMemory;
+      options.temporary_storage.mode = TemporaryStoreMode::Memory;
       return Open(std::make_unique<MemoryVfs>(), path, options);
     }
     return Open(std::make_unique<NativeVfs>(), path, options);
@@ -1946,7 +1944,7 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
     }
     const bool is_memory = (path == ":memory:" || path.empty());
     if (is_memory) {
-      options.temporary_storage.mode = TemporaryStoreMode::kMemory;
+      options.temporary_storage.mode = TemporaryStoreMode::Memory;
     }
     auto valid_options = ValidateTemporaryStorageOptions(options.temporary_storage);
     if (!valid_options.has_value()) {
@@ -1959,8 +1957,8 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
       if (is_memory) {
         // Touch empty in-memory slot so read-only Pager::Open sees a valid 0-byte image.
         auto created = vfs->Open(effective_path, FileOpenOptions{
-                                                     .kind = FileKind::kMainDatabase,
-                                                     .access = FileAccessMode::kReadWrite,
+                                                     .kind = FileKind::MainDatabase,
+                                                     .access = FileAccessMode::ReadWrite,
                                                      .create = true,
                                                  });
         if (!created.has_value()) {
@@ -1971,7 +1969,7 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
           BtreeDatabase::Open(*vfs, effective_path, PagerOptions{.exclusive_in_memory = is_memory});
     } else {
       RollbackJournalOptions journal_options;
-      if (options.temporary_storage.mode == TemporaryStoreMode::kMemory) {
+      if (options.temporary_storage.mode == TemporaryStoreMode::Memory) {
         journal_options.statement_journal_spill_threshold = std::nullopt;
       }
       database = BtreeDatabase::OpenWritable(*vfs, effective_path,
@@ -2039,9 +2037,9 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     if (state_->pending_deserialized_error.has_value()) {
       return std::unexpected(*state_->pending_deserialized_error);
     }
-    const int sql_limit = state_->limits.Get(LimitId::kSqlLength);
+    const int sql_limit = state_->limits.Get(LimitId::SqlLength);
     if (sql_limit >= 0 && source.size_bytes() > static_cast<std::size_t>(sql_limit)) {
-      return std::unexpected(SessionError(ErrorCode::kTooLarge, "statement too long"));
+      return std::unexpected(SessionError(ErrorCode::TooLarge, "statement too long"));
     }
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
     const auto make_cache_key = [&]() noexcept {
@@ -2122,7 +2120,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
                         : session_detail::CompilePreparedStatement(
                               *state_, std::move(*parsed->tree), Utf8View{retained_sql});
     if (!compiled.has_value()) {
-      if (compiled.error().code() == ErrorCode::kInterrupted &&
+      if (compiled.error().code() == ErrorCode::Interrupted &&
           !state_->coordinator.statement_active()) {
         state_->interrupted.store(false, std::memory_order_release);
       }
@@ -2176,21 +2174,21 @@ bool WriteSession::autocommit() const noexcept {
 
 WriteSession::TransactionState WriteSession::transaction_state() const noexcept {
   if (!valid()) {
-    return TransactionState::kNone;
+    return TransactionState::None;
   }
   switch (state_->pager->state()) {
-    case PagerState::kReader:
-      return TransactionState::kRead;
-    case PagerState::kWriterLocked:
-    case PagerState::kWriterCacheModified:
-    case PagerState::kWriterDatabaseModified:
-    case PagerState::kWriterFinished:
-      return TransactionState::kWrite;
-    case PagerState::kOpen:
-    case PagerState::kError:
-      return TransactionState::kNone;
+    case PagerState::Reader:
+      return TransactionState::Read;
+    case PagerState::WriterLocked:
+    case PagerState::WriterCacheModified:
+    case PagerState::WriterDatabaseModified:
+    case PagerState::WriterFinished:
+      return TransactionState::Write;
+    case PagerState::Open:
+    case PagerState::Error:
+      return TransactionState::None;
   }
-  return TransactionState::kNone;
+  return TransactionState::None;
 }
 
 bool WriteSession::foreign_keys() const noexcept { return valid() && state_->foreign_keys; }
@@ -2232,11 +2230,11 @@ bool WriteSession::is_interrupted() const noexcept {
 }
 
 DatabaseLock WriteSession::database_lock() const noexcept {
-  return valid() ? state_->coordinator.database_lock() : DatabaseLock::kNone;
+  return valid() ? state_->coordinator.database_lock() : DatabaseLock::None;
 }
 
 bool WriteSession::wal_mode() const noexcept {
-  return valid() && state_->coordinator.journal_mode() == JournalMode::kWal;
+  return valid() && state_->coordinator.journal_mode() == JournalMode::Wal;
 }
 
 Result<bool> WriteSession::SetWalMode(bool enabled) {
@@ -2252,15 +2250,15 @@ Result<bool> WriteSession::SetWalMode(bool enabled) {
       return std::unexpected(std::move(cleaned.error()));
     }
     auto switched =
-        state_->coordinator.SetJournalMode(enabled ? JournalMode::kWal : JournalMode::kDelete);
+        state_->coordinator.SetJournalMode(enabled ? JournalMode::Wal : JournalMode::Delete);
     if (!switched.has_value()) {
-      if (switched.error().code() == ErrorCode::kInterrupted &&
+      if (switched.error().code() == ErrorCode::Interrupted &&
           !state_->coordinator.statement_active()) {
         state_->interrupted.store(false, std::memory_order_release);
       }
       return std::unexpected(std::move(switched.error()));
     }
-    return *switched == JournalMode::kWal;
+    return *switched == JournalMode::Wal;
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -2278,27 +2276,27 @@ Result<WriteSession::CheckpointResult> WriteSession::CheckpointWal(CheckpointMod
     if (!cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
-    WalCheckpointMode internal_mode = WalCheckpointMode::kPassive;
+    WalCheckpointMode internal_mode = WalCheckpointMode::Passive;
     switch (mode) {
-      case CheckpointMode::kPassive:
-        internal_mode = WalCheckpointMode::kPassive;
+      case CheckpointMode::Passive:
+        internal_mode = WalCheckpointMode::Passive;
         break;
-      case CheckpointMode::kFull:
-        internal_mode = WalCheckpointMode::kFull;
+      case CheckpointMode::Full:
+        internal_mode = WalCheckpointMode::Full;
         break;
-      case CheckpointMode::kRestart:
-        internal_mode = WalCheckpointMode::kRestart;
+      case CheckpointMode::Restart:
+        internal_mode = WalCheckpointMode::Restart;
         break;
-      case CheckpointMode::kTruncate:
-        internal_mode = WalCheckpointMode::kTruncate;
+      case CheckpointMode::Truncate:
+        internal_mode = WalCheckpointMode::Truncate;
         break;
-      case CheckpointMode::kNoOp:
-        internal_mode = WalCheckpointMode::kNoOp;
+      case CheckpointMode::NoOp:
+        internal_mode = WalCheckpointMode::NoOp;
         break;
     }
     auto result = state_->coordinator.CheckpointWal(internal_mode);
     if (!result.has_value()) {
-      if (result.error().code() == ErrorCode::kInterrupted &&
+      if (result.error().code() == ErrorCode::Interrupted &&
           !state_->coordinator.statement_active()) {
         state_->interrupted.store(false, std::memory_order_release);
       }

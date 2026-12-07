@@ -17,7 +17,7 @@ namespace modern_sqlite::internal {
       continue;
     }
     if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload);
-        unary != nullptr && unary->op == UnaryOperator::kPositive) {
+        unary != nullptr && unary->op == UnaryOperator::Positive) {
       id = unary->operand;
       continue;
     }

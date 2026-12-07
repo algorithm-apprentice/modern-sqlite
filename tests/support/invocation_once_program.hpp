@@ -12,7 +12,7 @@ namespace modern_sqlite::test_support {
   input.constants.push_back(SqlValue{});
   input.constants.push_back(SqlValue::Integer(7));
   input.result_columns.push_back(ResultColumnMetadata{
-      .name = "value", .declared_type = "INTEGER", .affinity = TypeAffinity::kInteger});
+      .name = "value", .declared_type = "INTEGER", .affinity = TypeAffinity::Integer});
   input.subroutines.push_back(
       SubroutineDescriptor{.entry = InstructionAddress{18}, .end = InstructionAddress{21}});
   input.coroutines.push_back(CoroutineDescriptor{.entry = InstructionAddress{10},

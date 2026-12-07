@@ -11,8 +11,8 @@
 namespace modern_sqlite::session_detail {
 
 enum class AuthorizationOutcome : std::uint8_t {
-  kAllow,
-  kIgnoreStatement,
+  Allow,
+  IgnoreStatement,
 };
 
 [[nodiscard]] Result<AuthorizationOutcome> AuthorizeBoundStatement(

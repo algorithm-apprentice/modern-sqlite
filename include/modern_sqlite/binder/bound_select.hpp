@@ -69,44 +69,44 @@ using BoundQueryId = BoundId<BoundQueryIdTag>;
 using BoundValuesProducerId = BoundId<BoundValuesProducerIdTag>;
 
 enum class BoundSourceKind : std::uint8_t {
-  kCatalogTable,
-  kSchemaTable,
-  kSubquery,
-  kRecursiveWorkingTable,
-  kVirtualTable,
+  CatalogTable,
+  SchemaTable,
+  Subquery,
+  RecursiveWorkingTable,
+  VirtualTable,
 };
 
 enum class BoundUnaryOperation : std::uint8_t {
-  kPositive,
-  kNegative,
-  kBitwiseNot,
-  kLogicalNot,
+  Positive,
+  Negative,
+  BitwiseNot,
+  LogicalNot,
 };
 
 enum class BoundBinaryOperation : std::uint8_t {
-  kAdd,
-  kSubtract,
-  kMultiply,
-  kDivide,
-  kRemainder,
-  kShiftLeft,
-  kShiftRight,
-  kBitwiseAnd,
-  kBitwiseOr,
-  kConcatenate,
-  kLogicalAnd,
-  kLogicalOr,
+  Add,
+  Subtract,
+  Multiply,
+  Divide,
+  Remainder,
+  ShiftLeft,
+  ShiftRight,
+  BitwiseAnd,
+  BitwiseOr,
+  Concatenate,
+  LogicalAnd,
+  LogicalOr,
 };
 
 enum class BoundTruthValue : std::uint8_t {
-  kFalse,
-  kTrue,
+  False,
+  True,
 };
 
 enum class BoundTruthHint : std::uint8_t {
-  kNone,
-  kAlwaysFalse,
-  kAlwaysTrue,
+  None,
+  AlwaysFalse,
+  AlwaysTrue,
 };
 
 struct BoundVirtualArgument {
@@ -116,7 +116,7 @@ struct BoundVirtualArgument {
 
 struct BoundTableSource {
   BoundSourceId id{0};
-  BoundSourceKind kind = BoundSourceKind::kCatalogTable;
+  BoundSourceKind kind = BoundSourceKind::CatalogTable;
   std::optional<TableId> table{};
   std::optional<BoundQueryId> subquery{};
   std::optional<VirtualTableId> virtual_table{};
@@ -126,7 +126,7 @@ struct BoundTableSource {
   bool virtual_without_rowid = false;
   std::vector<BoundVirtualArgument> virtual_arguments{};
   SourceSpan span{};
-  SourceJoinKind join = SourceJoinKind::kFirst;
+  SourceJoinKind join = SourceJoinKind::First;
   bool not_indexed = false;
   std::optional<IndexId> indexed_by{};
   std::size_t source_column_begin = 0;
@@ -139,7 +139,7 @@ struct BoundSourceColumn {
   bool rowid_alias = false;
   std::string_view name{};
   std::optional<std::string_view> declared_type{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   std::string_view collation_name{};
   std::optional<ColumnId> catalog_column{};
   std::optional<TableId> catalog_table{};
@@ -163,16 +163,16 @@ struct BoundScalarFunction {
 };
 
 enum class BoundAggregateExtremumKind : std::uint8_t {
-  kNone,
-  kMinimum,
-  kMaximum,
+  None,
+  Minimum,
+  Maximum,
 };
 
 struct BoundAggregateFunction {
   std::string name{};
   bool deterministic = false;
   bool uses_collation = false;
-  BoundAggregateExtremumKind extremum = BoundAggregateExtremumKind::kNone;
+  BoundAggregateExtremumKind extremum = BoundAggregateExtremumKind::None;
 };
 
 struct BoundParameter {
@@ -209,7 +209,7 @@ class BoundOnOrigin final {
 };
 
 struct BoundExpressionProperties {
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   // Native construction properties, not semantic containment.
   bool has_subquery_flag : 1 = false;
   bool has_function_flag : 1 = false;
@@ -218,7 +218,7 @@ struct BoundExpressionProperties {
   std::optional<BoundOnOrigin> on_origin{};
   std::optional<BoundCollationId> collation{};
   bool has_explicit_collation = false;
-  BoundTruthHint truth_hint = BoundTruthHint::kNone;
+  BoundTruthHint truth_hint = BoundTruthHint::None;
   bool contains_aggregate = false;
   bool references_aggregate = false;
 };
@@ -231,7 +231,7 @@ struct BoundLiteralExpression {
 };
 
 struct BoundLiteralTokenExpression {
-  LiteralKind kind = LiteralKind::kInteger;
+  LiteralKind kind = LiteralKind::Integer;
   // Borrows the immutable SQL copy owned by BoundSelect.
   Utf8View token{};
 
@@ -251,28 +251,28 @@ struct BoundParameterExpression {
 };
 
 struct BoundCurrentTimeExpression {
-  LiteralKind kind = LiteralKind::kCurrentTimestamp;
+  LiteralKind kind = LiteralKind::CurrentTimestamp;
 };
 
 struct BoundRaiseExpression {
-  RaiseAction action = RaiseAction::kIgnore;
+  RaiseAction action = RaiseAction::Ignore;
   std::optional<BoundExpressionId> message{};
 };
 
 struct BoundUnaryExpression {
-  BoundUnaryOperation operation = BoundUnaryOperation::kPositive;
+  BoundUnaryOperation operation = BoundUnaryOperation::Positive;
   BoundExpressionId operand;
 };
 
 struct BoundBinaryExpression {
-  BoundBinaryOperation operation = BoundBinaryOperation::kAdd;
+  BoundBinaryOperation operation = BoundBinaryOperation::Add;
   BoundExpressionId left;
   BoundExpressionId right;
 };
 
 struct BoundComparisonExpression {
-  SqlComparison comparison = SqlComparison::kEqual;
-  TypeAffinity affinity = TypeAffinity::kNone;
+  SqlComparison comparison = SqlComparison::Equal;
+  TypeAffinity affinity = TypeAffinity::None;
   BoundCollationId collation;
   BoundExpressionId left;
   BoundExpressionId right;
@@ -280,7 +280,7 @@ struct BoundComparisonExpression {
 
 struct BoundTruthTestExpression {
   BoundExpressionId operand;
-  BoundTruthValue expected = BoundTruthValue::kTrue;
+  BoundTruthValue expected = BoundTruthValue::True;
   bool negated = false;
 };
 
@@ -332,12 +332,12 @@ struct BoundCollateExpression {
 
 struct BoundCastExpression {
   BoundExpressionId operand;
-  CastTarget target = CastTarget::kNumeric;
+  CastTarget target = CastTarget::Numeric;
 };
 
 struct BoundAffinityExpression {
   BoundExpressionId operand;
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   bool check_strict = false;
   TableId catalog_table{};
   ColumnId catalog_column{};
@@ -348,9 +348,9 @@ struct BoundBetweenExpression {
   BoundExpressionId operand;
   BoundExpressionId low;
   BoundExpressionId high;
-  TypeAffinity low_affinity = TypeAffinity::kNone;
+  TypeAffinity low_affinity = TypeAffinity::None;
   BoundCollationId low_collation;
-  TypeAffinity high_affinity = TypeAffinity::kNone;
+  TypeAffinity high_affinity = TypeAffinity::None;
   BoundCollationId high_collation;
   bool negated = false;
 };
@@ -358,7 +358,7 @@ struct BoundBetweenExpression {
 struct BoundCaseBranch {
   BoundExpressionId when;
   BoundExpressionId then;
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   BoundCollationId collation;
 };
 
@@ -372,7 +372,7 @@ struct BoundInExpression {
   BoundExpressionId operand;
   std::vector<BoundExpressionId> values{};
   std::optional<BoundQueryId> query{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   BoundCollationId collation;
   bool rhs_is_constant = false;
   bool negated = false;
@@ -422,8 +422,8 @@ using BoundQueryCapture =
     std::variant<BoundSourceCapture, BoundQueryContextCapture, BoundAggregateContextCapture>;
 
 enum class BoundSourceDependency : std::uint8_t {
-  kBinding,
-  kValue,
+  Binding,
+  Value,
 };
 
 [[nodiscard]] std::optional<BoundSourceLeafIdentity> BoundSourceLeafIdentityOf(
@@ -561,7 +561,7 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
           }
           for (const BoundQueryCapture& capture : *inputs) {
             const auto* source = std::get_if<BoundSourceCapture>(&capture);
-            if ((dependency == BoundSourceDependency::kBinding || source == nullptr ||
+            if ((dependency == BoundSourceDependency::Binding || source == nullptr ||
                  source->value.has_value()) &&
                 !visitor(capture)) {
               return ExpressionWalkControl::Abort;
@@ -576,7 +576,7 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
             }
             for (const BoundQueryCapture& capture : *inputs) {
               const auto* source = std::get_if<BoundSourceCapture>(&capture);
-              if ((dependency == BoundSourceDependency::kBinding || source == nullptr ||
+              if ((dependency == BoundSourceDependency::Binding || source == nullptr ||
                    source->value.has_value()) &&
                   !visitor(capture)) {
                 return ExpressionWalkControl::Abort;
@@ -678,37 +678,37 @@ template <typename CaptureLookup, typename Visitor>
     visitor(identity.source);
     return true;
   };
-  return VisitSourceLeaves(expressions, columns, id, captures, BoundSourceDependency::kBinding,
+  return VisitSourceLeaves(expressions, columns, id, captures, BoundSourceDependency::Binding,
                            owner);
 }
 }  // namespace binder_detail
 
 enum class BoundExpressionKind : std::uint8_t {
-  kLiteral,
-  kColumn,
-  kRowId,
-  kParameter,
-  kUnary,
-  kBinary,
-  kComparison,
-  kTruthTest,
-  kAliasReference,
-  kScalarCall,
-  kCoalesce,
-  kConditional,
-  kLikelihood,
-  kCollate,
-  kAggregateCall,
-  kWindowCall,
-  kSubquery,
+  Literal,
+  Column,
+  RowId,
+  Parameter,
+  Unary,
+  Binary,
+  Comparison,
+  TruthTest,
+  AliasReference,
+  ScalarCall,
+  Coalesce,
+  Conditional,
+  Likelihood,
+  Collate,
+  AggregateCall,
+  WindowCall,
+  Subquery,
   In,
   LiteralToken,
   Cast,
   Between,
   Case,
-  kCurrentTime,
-  kRaise,
-  kAffinity,
+  CurrentTime,
+  Raise,
+  Affinity,
 };
 
 [[nodiscard]] BoundExpressionKind BoundExpressionKindOf(const BoundExpression& expression) noexcept;
@@ -718,7 +718,7 @@ struct BoundResultColumn {
   BoundExpressionId expression;
   std::string name{};
   std::optional<std::string> declared_type{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
 };
 
 enum class BoundValuesGenerationPhase : std::uint8_t {
@@ -734,26 +734,26 @@ struct BoundValuesGenerationRoot {
 };
 
 enum class BoundValuesEvaluationSchedule : std::uint8_t {
-  kProducerEager,
-  kConsumerFiltered,
+  ProducerEager,
+  ConsumerFiltered,
 };
 
 struct BoundValuesChunk {
   std::size_t row_begin = 0;
   std::size_t row_count = 0;
-  BoundValuesEvaluationSchedule schedule = BoundValuesEvaluationSchedule::kConsumerFiltered;
+  BoundValuesEvaluationSchedule schedule = BoundValuesEvaluationSchedule::ConsumerFiltered;
 };
 
 enum class BoundNullPlacement : std::uint8_t {
-  kFirst,
-  kLast,
+  First,
+  Last,
 };
 
 struct BoundOrderingTerm {
   BoundExpressionId expression;
   BoundCollationId collation;
-  SortOrder order = SortOrder::kAscending;
-  BoundNullPlacement null_placement = BoundNullPlacement::kFirst;
+  SortOrder order = SortOrder::Ascending;
+  BoundNullPlacement null_placement = BoundNullPlacement::First;
   std::optional<std::size_t> result_column{};
   bool explicit_collation = false;
 
@@ -790,7 +790,7 @@ struct BoundAggregateProgram {
 };
 
 struct BoundSelectCore {
-  SelectQuantifier quantifier = SelectQuantifier::kDefault;
+  SelectQuantifier quantifier = SelectQuantifier::Default;
   std::vector<BoundTableSource> table_sources{};
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
@@ -804,7 +804,7 @@ struct BoundSelectCore {
 struct BoundValuesCore {
   std::vector<std::vector<BoundExpressionId>> rows{};
   std::vector<BoundResultColumn> result_columns{};
-  BoundValuesEvaluationSchedule schedule = BoundValuesEvaluationSchedule::kProducerEager;
+  BoundValuesEvaluationSchedule schedule = BoundValuesEvaluationSchedule::ProducerEager;
   std::vector<BoundValuesChunk> chunks{};
 };
 
@@ -818,18 +818,18 @@ struct BoundLimit {
 };
 
 enum class BoundQueryDestination : std::uint8_t {
-  kClient,
-  kScalar,
-  kExists,
-  kMembership,
-  kMaterialized,
+  Client,
+  Scalar,
+  Exists,
+  Membership,
+  Materialized,
 };
 
 struct BoundRecursiveOrderTerm {
   std::uint32_t column_index = 0;
   BoundCollationId collation;
-  SortOrder order = SortOrder::kAscending;
-  BoundNullPlacement null_placement = BoundNullPlacement::kFirst;
+  SortOrder order = SortOrder::Ascending;
+  BoundNullPlacement null_placement = BoundNullPlacement::First;
 
   constexpr auto operator<=>(const BoundRecursiveOrderTerm&) const noexcept = default;
 };
@@ -844,43 +844,43 @@ struct BoundRecursiveQuery {
 };
 
 enum class BoundWindowFunctionKind : std::uint8_t {
-  kAggregate,
-  kRowNumber,
-  kRank,
-  kDenseRank,
-  kPercentRank,
-  kCumeDist,
-  kNtile,
-  kFirstValue,
-  kLastValue,
-  kNthValue,
-  kLag,
-  kLead,
+  Aggregate,
+  RowNumber,
+  Rank,
+  DenseRank,
+  PercentRank,
+  CumeDist,
+  Ntile,
+  FirstValue,
+  LastValue,
+  NthValue,
+  Lag,
+  Lead,
 };
 
 struct BoundWindowColumnKey {
   std::uint32_t field_index = 0;
   BoundCollationId collation{0};
-  SortOrder order = SortOrder::kAscending;
-  BoundNullPlacement null_placement = BoundNullPlacement::kFirst;
+  SortOrder order = SortOrder::Ascending;
+  BoundNullPlacement null_placement = BoundNullPlacement::First;
 
   constexpr auto operator<=>(const BoundWindowColumnKey&) const noexcept = default;
 };
 
 struct BoundWindowInvocation {
-  BoundWindowFunctionKind kind = BoundWindowFunctionKind::kAggregate;
+  BoundWindowFunctionKind kind = BoundWindowFunctionKind::Aggregate;
   std::optional<BoundAggregateFunctionId> aggregate_function{};
   BoundCollationId aggregate_collation{0};
   std::vector<BoundWindowColumnKey> partition_by{};
   std::vector<BoundWindowColumnKey> order_by{};
   std::vector<std::uint32_t> argument_fields{};
   std::optional<std::uint32_t> filter_field{};
-  WindowFrameUnits frame_units = WindowFrameUnits::kRange;
-  WindowFrameBoundKind start_kind = WindowFrameBoundKind::kUnboundedPreceding;
+  WindowFrameUnits frame_units = WindowFrameUnits::Range;
+  WindowFrameBoundKind start_kind = WindowFrameBoundKind::UnboundedPreceding;
   std::optional<BoundExpressionId> start_offset{};
-  WindowFrameBoundKind end_kind = WindowFrameBoundKind::kCurrentRow;
+  WindowFrameBoundKind end_kind = WindowFrameBoundKind::CurrentRow;
   std::optional<BoundExpressionId> end_offset{};
-  WindowFrameExclude exclude = WindowFrameExclude::kNoOthers;
+  WindowFrameExclude exclude = WindowFrameExclude::NoOthers;
 };
 
 struct BoundWindowQuery {
@@ -893,7 +893,7 @@ struct BoundWindowQuery {
 struct BoundQuery {
   BoundQueryId id{0};
   std::optional<BoundQueryId> parent{};
-  BoundQueryDestination destination = BoundQueryDestination::kClient;
+  BoundQueryDestination destination = BoundQueryDestination::Client;
   std::vector<BoundQueryCapture> captures{};
   std::size_t core_begin = 0;
   std::size_t core_count = 0;
@@ -935,47 +935,47 @@ struct BoundQuery {
     std::span<const CompoundOperator> operations, bool merge) noexcept;
 
 enum class BindErrorCode : std::uint8_t {
-  kInvalidInput,
-  kUnsupportedFeature,
-  kNoSuchTable,
-  kNoSuchColumn,
-  kAmbiguousColumn,
-  kNoTablesSpecified,
-  kNoSuchFunction,
-  kWrongFunctionArity,
-  kAggregateMisuse,
-  kHavingWithoutAggregate,
-  kNoSuchCollation,
-  kOrderByTermOutOfRange,
-  kGroupByTermOutOfRange,
-  kCompoundOrderByTerm,
-  kCompoundColumnCount,
-  kValuesColumnCount,
-  kInvalidLiteral,
-  kInvalidVariableNumber,
-  kParameterLimitExceeded,
-  kFunctionArgumentLimitExceeded,
-  kAggregateTermLimitExceeded,
-  kResultColumnLimitExceeded,
-  kColumnCountMismatch,
-  kDuplicateColumn,
-  kTableAlreadyExists,
-  kIndexAlreadyExists,
-  kViewAlreadyExists,
-  kTriggerAlreadyExists,
-  kNoSuchIndex,
-  kNoSuchView,
-  kNoSuchTrigger,
-  kObjectNameReserved,
-  kIndexedTableUnsupported,
-  kJoinConditionScope,
-  kExpressionDepthExceeded,
-  kInternalInvariant,
+  InvalidInput,
+  UnsupportedFeature,
+  NoSuchTable,
+  NoSuchColumn,
+  AmbiguousColumn,
+  NoTablesSpecified,
+  NoSuchFunction,
+  WrongFunctionArity,
+  AggregateMisuse,
+  HavingWithoutAggregate,
+  NoSuchCollation,
+  OrderByTermOutOfRange,
+  GroupByTermOutOfRange,
+  CompoundOrderByTerm,
+  CompoundColumnCount,
+  ValuesColumnCount,
+  InvalidLiteral,
+  InvalidVariableNumber,
+  ParameterLimitExceeded,
+  FunctionArgumentLimitExceeded,
+  AggregateTermLimitExceeded,
+  ResultColumnLimitExceeded,
+  ColumnCountMismatch,
+  DuplicateColumn,
+  TableAlreadyExists,
+  IndexAlreadyExists,
+  ViewAlreadyExists,
+  TriggerAlreadyExists,
+  NoSuchIndex,
+  NoSuchView,
+  NoSuchTrigger,
+  ObjectNameReserved,
+  IndexedTableUnsupported,
+  JoinConditionScope,
+  ExpressionDepthExceeded,
+  InternalInvariant,
   InvalidDefault,
 };
 
 struct BindError {
-  BindErrorCode code = BindErrorCode::kInternalInvariant;
+  BindErrorCode code = BindErrorCode::InternalInvariant;
   SourceSpan span{};
   std::string detail{};
   bool requires_schema_check = false;

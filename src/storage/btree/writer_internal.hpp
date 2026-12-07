@@ -187,9 +187,9 @@ class BtreeWriteWorkspace final {
 };
 
 enum class CellLocatorFlags : std::uint8_t {
-  kBorrowed = 0,
-  kCopied = 1,
-  kStaged = 2,
+  Borrowed = 0,
+  Copied = 1,
+  Staged = 2,
 };
 
 struct CellLocator {
@@ -367,8 +367,8 @@ struct IndexSeekResult {
 };
 
 enum class BtreeInsertMode : std::uint8_t {
-  kInsertOnly,
-  kReplace,
+  InsertOnly,
+  Replace,
   KeepExisting,
 };
 

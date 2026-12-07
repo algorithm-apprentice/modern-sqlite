@@ -9,7 +9,7 @@
 namespace modern_sqlite::internal {
 
 enum class DequoteSqlTokenError {
-  kUnterminated,
+  Unterminated,
 };
 
 [[nodiscard]] inline std::expected<std::string, DequoteSqlTokenError> DequoteSqlToken(
@@ -31,7 +31,7 @@ enum class DequoteSqlTokenError {
       return std::string{token};
   }
   if (token.size() < 2U || token.back() != closing) {
-    return std::unexpected(DequoteSqlTokenError::kUnterminated);
+    return std::unexpected(DequoteSqlTokenError::Unterminated);
   }
 
   std::string value;

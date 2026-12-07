@@ -12,8 +12,8 @@ Status MutableBtreePage::BalanceQuick(MutableBtreePage& parent, MutableBtreePage
       parent.geometry_.usable_size() != page.geometry_.usable_size()) {
     return std::unexpected(Misuse("quick balance pages do not share one mutation owner"));
   }
-  if (parent.page_number_ == PageNumber{1} || parent.type_ != BtreePageType::kInteriorTable ||
-      page.type_ != BtreePageType::kLeafTable) {
+  if (parent.page_number_ == PageNumber{1} || parent.type_ != BtreePageType::InteriorTable ||
+      page.type_ != BtreePageType::LeafTable) {
     return std::unexpected(Misuse("quick balance requires a non-root table parent and leaf"));
   }
   if (parent.staged_count_ != 0U || page.cell_count_ == 0U || page.staged_count_ != 1U) {
@@ -109,7 +109,7 @@ Status MutableBtreePage::BalanceQuick(MutableBtreePage& parent, MutableBtreePage
   }
   const TemporaryOwnedPage new_page_lease{owner, allocated->page_number, true};
   auto new_page = MutableBtreePage::Initialize(owner, allocated->owner_slot, page.geometry_,
-                                               BtreePageType::kLeafTable);
+                                               BtreePageType::LeafTable);
   if (!new_page.has_value()) {
     return fail(std::move(new_page.error()));
   }
@@ -153,8 +153,8 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
       parent.geometry_.usable_size() != page.geometry_.usable_size()) {
     return std::unexpected(Misuse("non-root balance pages do not share one mutation owner"));
   }
-  if (parent.is_leaf() || parent.type_ != (page.is_table() ? BtreePageType::kInteriorTable
-                                                           : BtreePageType::kInteriorIndex)) {
+  if (parent.is_leaf() || parent.type_ != (page.is_table() ? BtreePageType::InteriorTable
+                                                           : BtreePageType::InteriorIndex)) {
     return std::unexpected(Misuse("non-root balance parent and child page kinds do not match"));
   }
   if (parent_overflow.size() != parent.geometry_.page_size().value()) {
@@ -413,7 +413,7 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
   if (!cells.has_value()) {
     return fail(std::move(cells.error()));
   }
-  const bool leaf_data = page.type_ == BtreePageType::kLeafTable;
+  const bool leaf_data = page.type_ == BtreePageType::LeafTable;
   const std::size_t leaf_correction = page.is_leaf() ? sizeof(std::uint32_t) : 0U;
   const std::size_t usable_space = page.geometry_.usable_size().value() - 12U + leaf_correction;
   const auto signed_usable_space = static_cast<std::int64_t>(usable_space);
@@ -979,10 +979,10 @@ Result<MutableBtreePage> MutableBtreePage::BalanceDeeper(MutableBtreePage& root)
   }
 
   BtreePageType replacement_type = root.type_;
-  if (replacement_type == BtreePageType::kLeafIndex) {
-    replacement_type = BtreePageType::kInteriorIndex;
-  } else if (replacement_type == BtreePageType::kLeafTable) {
-    replacement_type = BtreePageType::kInteriorTable;
+  if (replacement_type == BtreePageType::LeafIndex) {
+    replacement_type = BtreePageType::InteriorIndex;
+  } else if (replacement_type == BtreePageType::LeafTable) {
+    replacement_type = BtreePageType::InteriorTable;
   }
 
   MutationPageOwner& owner = *root.owner_;
@@ -1100,7 +1100,7 @@ Status MutableBtreePage::EditImpl(const CellArray& cells, std::size_t old_first,
           return std::unexpected(Corruption("staged B-tree cell state is inconsistent"));
         }
         if (candidate->index == logical) {
-          if (cells.locator(index).flags != static_cast<std::uint8_t>(CellLocatorFlags::kStaged) ||
+          if (cells.locator(index).flags != static_cast<std::uint8_t>(CellLocatorFlags::Staged) ||
               !std::ranges::equal(candidate->bytes, *listed)) {
             return std::unexpected(
                 Corruption("CellArray staged cell does not match the edited page"));
@@ -1125,7 +1125,7 @@ Status MutableBtreePage::EditImpl(const CellArray& cells, std::size_t old_first,
       }
       if (!listed_offset->has_value() || **listed_offset != expected_span->offset.value() ||
           cells.locator(index).size != expected_span->encoded_size.value() ||
-          cells.locator(index).flags != static_cast<std::uint8_t>(CellLocatorFlags::kBorrowed)) {
+          cells.locator(index).flags != static_cast<std::uint8_t>(CellLocatorFlags::Borrowed)) {
         return std::unexpected(
             Corruption("CellArray persisted cell does not match the edited page"));
       }
@@ -1420,11 +1420,11 @@ void MutableBtreePage::ClearStagedCells() noexcept {
 }
 
 bool MutableBtreePage::is_leaf() const noexcept {
-  return type_ == BtreePageType::kLeafIndex || type_ == BtreePageType::kLeafTable;
+  return type_ == BtreePageType::LeafIndex || type_ == BtreePageType::LeafTable;
 }
 
 bool MutableBtreePage::is_table() const noexcept {
-  return type_ == BtreePageType::kInteriorTable || type_ == BtreePageType::kLeafTable;
+  return type_ == BtreePageType::InteriorTable || type_ == BtreePageType::LeafTable;
 }
 
 std::optional<StagedCell> MutableBtreePage::staged_cell(std::size_t slot) const noexcept {
@@ -1634,7 +1634,7 @@ Status MutableBtreePage::ValidateCellImage(ByteView cell,
   }
 
   std::size_t cursor = is_leaf() ? 0U : 4U;
-  if (type_ == BtreePageType::kInteriorTable) {
+  if (type_ == BtreePageType::InteriorTable) {
     const auto rowid = DecodeSqliteVarintFast(cell.subspan(cursor));
     if (!rowid.has_value()) {
       return std::unexpected(Corruption("table interior cell rowid is truncated"));
@@ -1651,7 +1651,7 @@ Status MutableBtreePage::ValidateCellImage(ByteView cell,
     return std::unexpected(Corruption("B-tree cell payload size is invalid"));
   }
   cursor += payload->bytes_consumed.value();
-  if (type_ == BtreePageType::kLeafTable) {
+  if (type_ == BtreePageType::LeafTable) {
     const auto rowid = DecodeSqliteVarintFast(cell.subspan(cursor));
     if (!rowid.has_value()) {
       return std::unexpected(Corruption("table leaf cell rowid is truncated"));
@@ -1812,7 +1812,7 @@ Status CellArray::AppendPage(const MutableBtreePage& page) {
       return std::unexpected(std::move(span.error()));
     }
     auto appended = AppendLocator(*source_slot, span->offset.value(), span->encoded_size.value(),
-                                  CellLocatorFlags::kBorrowed);
+                                  CellLocatorFlags::Borrowed);
     if (!appended.has_value()) {
       return appended;
     }
@@ -1842,7 +1842,7 @@ Status CellArray::AppendPage(ByteView page, PageNumber page_number) {
       return std::unexpected(std::move(span.error()));
     }
     auto appended = AppendLocator(*source_slot, span->offset.value(), span->encoded_size.value(),
-                                  CellLocatorFlags::kBorrowed);
+                                  CellLocatorFlags::Borrowed);
     if (!appended.has_value()) {
       return appended;
     }
@@ -1855,7 +1855,7 @@ Status CellArray::AppendBorrowed(ByteView source, std::size_t offset, std::size_
   if (!slot.has_value()) {
     return std::unexpected(std::move(slot.error()));
   }
-  return AppendLocator(*slot, offset, size, CellLocatorFlags::kBorrowed);
+  return AppendLocator(*slot, offset, size, CellLocatorFlags::Borrowed);
 }
 
 Status CellArray::AppendCopied(ByteView cell) {
@@ -1864,7 +1864,7 @@ Status CellArray::AppendCopied(ByteView cell) {
   }
   std::memmove(copied_cells_.mutable_view().data() + static_cast<std::ptrdiff_t>(copied_size_),
                cell.data(), cell.size());
-  auto appended = AppendLocator(0U, copied_size_, cell.size(), CellLocatorFlags::kCopied);
+  auto appended = AppendLocator(0U, copied_size_, cell.size(), CellLocatorFlags::Copied);
   if (!appended.has_value()) {
     return appended;
   }
@@ -1878,7 +1878,7 @@ Result<ByteView> CellArray::Cell(std::size_t index) const {
   }
   const CellLocator& cell = cells_[index];
   ByteView source;
-  if (cell.flags == static_cast<std::uint8_t>(CellLocatorFlags::kStaged)) {
+  if (cell.flags == static_cast<std::uint8_t>(CellLocatorFlags::Staged)) {
     if (cell.source_slot >= staged_source_count_) {
       return std::unexpected(Corruption("CellArray staged source slot is invalid"));
     }
@@ -1902,7 +1902,7 @@ Result<std::optional<std::size_t>> CellArray::OffsetWithinTarget(std::size_t ind
     return std::unexpected(std::move(cell.error()));
   }
   const CellLocator& locator = cells_[index];
-  const ByteView source = locator.flags == static_cast<std::uint8_t>(CellLocatorFlags::kStaged)
+  const ByteView source = locator.flags == static_cast<std::uint8_t>(CellLocatorFlags::Staged)
                               ? staged_sources_[locator.source_slot]
                               : sources_[locator.source_slot];
   if (source.data() == target.data() && source.size() == target.size()) {
@@ -1949,7 +1949,7 @@ Status CellArray::AppendStaged(ByteView cell) {
         .offset = 0U,
         .size = static_cast<std::uint16_t>(cell.size()),
         .source_slot = source_slot,
-        .flags = static_cast<std::uint8_t>(CellLocatorFlags::kStaged),
+        .flags = static_cast<std::uint8_t>(CellLocatorFlags::Staged),
     });
     return {};
   } catch (const std::bad_alloc&) {
@@ -1965,7 +1965,7 @@ Status CellArray::AppendStaged(ByteView cell) {
 
 Status CellArray::AppendLocator(std::uint8_t source_slot, std::size_t offset, std::size_t size,
                                 CellLocatorFlags flags) {
-  if (flags == CellLocatorFlags::kStaged) {
+  if (flags == CellLocatorFlags::Staged) {
     return std::unexpected(Misuse("staged CellArray locators use dedicated bounded sources"));
   }
   if (source_slot >= source_count_ || size == 0U ||

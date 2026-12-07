@@ -123,7 +123,7 @@ template <typename Optional>
   if (const auto blob = value.blob_value(); blob.has_value()) {
     return AsStringView(*blob);
   }
-  converted.emplace(CastValue(value.Clone(), CastTarget::kText));
+  converted.emplace(CastValue(value.Clone(), CastTarget::Text));
   return converted->text_value().value_or(Utf8View{}).bytes();
 }
 
@@ -187,36 +187,36 @@ struct ShiftArguments {
 [[nodiscard]] inline SqlTruthValue LogicalBinary(SqlTruthValue left, SqlTruthValue right,
                                                  bool is_and) noexcept {
   if (is_and) {
-    if (left == SqlTruthValue::kFalse || right == SqlTruthValue::kFalse) {
-      return SqlTruthValue::kFalse;
+    if (left == SqlTruthValue::False || right == SqlTruthValue::False) {
+      return SqlTruthValue::False;
     }
-    if (left == SqlTruthValue::kNull || right == SqlTruthValue::kNull) {
-      return SqlTruthValue::kNull;
+    if (left == SqlTruthValue::Null || right == SqlTruthValue::Null) {
+      return SqlTruthValue::Null;
     }
-    return SqlTruthValue::kTrue;
+    return SqlTruthValue::True;
   }
 
-  if (left == SqlTruthValue::kTrue || right == SqlTruthValue::kTrue) {
-    return SqlTruthValue::kTrue;
+  if (left == SqlTruthValue::True || right == SqlTruthValue::True) {
+    return SqlTruthValue::True;
   }
-  if (left == SqlTruthValue::kNull || right == SqlTruthValue::kNull) {
-    return SqlTruthValue::kNull;
+  if (left == SqlTruthValue::Null || right == SqlTruthValue::Null) {
+    return SqlTruthValue::Null;
   }
-  return SqlTruthValue::kFalse;
+  return SqlTruthValue::False;
 }
 
 [[nodiscard]] inline std::optional<std::int64_t> LosslessRowId(const SqlValue& value) {
-  if (value.type() == SqlValueType::kInteger) {
+  if (value.type() == SqlValueType::Integer) {
     return value.integer_value();
   }
-  if (value.type() == SqlValueType::kNull || value.type() == SqlValueType::kBlob) {
+  if (value.type() == SqlValueType::Null || value.type() == SqlValueType::Blob) {
     return std::nullopt;
   }
 
-  const SqlValue numeric = value.type() == SqlValueType::kText
-                               ? ApplyAffinity(value.Clone(), TypeAffinity::kNumeric)
+  const SqlValue numeric = value.type() == SqlValueType::Text
+                               ? ApplyAffinity(value.Clone(), TypeAffinity::Numeric)
                                : value.Clone();
-  if (numeric.type() == SqlValueType::kInteger) {
+  if (numeric.type() == SqlValueType::Integer) {
     return numeric.integer_value();
   }
   const auto real = numeric.real_value();
@@ -236,77 +236,77 @@ struct ShiftArguments {
 }
 
 enum class RowIdSeekDisposition : std::uint8_t {
-  kSeek,
-  kFirst,
-  kLast,
-  kMissing,
+  Seek,
+  First,
+  Last,
+  Missing,
 };
 
 struct RowIdSeekTarget {
-  RowIdSeekDisposition disposition = RowIdSeekDisposition::kMissing;
+  RowIdSeekDisposition disposition = RowIdSeekDisposition::Missing;
   std::int64_t rowid = 0;
-  BtreeSeekMode mode = BtreeSeekMode::kEqual;
+  BtreeSeekMode mode = BtreeSeekMode::Equal;
 };
 
 [[nodiscard]] inline RowIdSeekTarget NonNumericRowIdSeek(RowIdSeekMode mode) noexcept {
   switch (mode) {
-    case RowIdSeekMode::kEqual:
-    case RowIdSeekMode::kGreaterOrEqual:
-    case RowIdSeekMode::kGreater:
+    case RowIdSeekMode::Equal:
+    case RowIdSeekMode::GreaterOrEqual:
+    case RowIdSeekMode::Greater:
       return {};
-    case RowIdSeekMode::kLessOrEqual:
-    case RowIdSeekMode::kLess:
-      return RowIdSeekTarget{.disposition = RowIdSeekDisposition::kLast};
+    case RowIdSeekMode::LessOrEqual:
+    case RowIdSeekMode::Less:
+      return RowIdSeekTarget{.disposition = RowIdSeekDisposition::Last};
   }
   return {};
 }
 
 [[nodiscard]] inline BtreeSeekMode BtreeMode(RowIdSeekMode mode) noexcept {
   switch (mode) {
-    case RowIdSeekMode::kEqual:
-      return BtreeSeekMode::kEqual;
-    case RowIdSeekMode::kGreaterOrEqual:
-      return BtreeSeekMode::kGreaterOrEqual;
-    case RowIdSeekMode::kGreater:
-      return BtreeSeekMode::kGreater;
-    case RowIdSeekMode::kLessOrEqual:
-      return BtreeSeekMode::kLessOrEqual;
-    case RowIdSeekMode::kLess:
-      return BtreeSeekMode::kLess;
+    case RowIdSeekMode::Equal:
+      return BtreeSeekMode::Equal;
+    case RowIdSeekMode::GreaterOrEqual:
+      return BtreeSeekMode::GreaterOrEqual;
+    case RowIdSeekMode::Greater:
+      return BtreeSeekMode::Greater;
+    case RowIdSeekMode::LessOrEqual:
+      return BtreeSeekMode::LessOrEqual;
+    case RowIdSeekMode::Less:
+      return BtreeSeekMode::Less;
   }
-  return BtreeSeekMode::kEqual;
+  return BtreeSeekMode::Equal;
 }
 
 [[nodiscard]] inline RowIdSeekTarget ConvertRowIdSeek(const SqlValue& value, RowIdSeekMode mode) {
-  if (mode == RowIdSeekMode::kEqual) {
+  if (mode == RowIdSeekMode::Equal) {
     const std::optional<std::int64_t> rowid = LosslessRowId(value);
     return rowid.has_value()
                ? RowIdSeekTarget{
-                     .disposition = RowIdSeekDisposition::kSeek,
+                     .disposition = RowIdSeekDisposition::Seek,
                      .rowid = *rowid,
-                     .mode = BtreeSeekMode::kEqual,
+                     .mode = BtreeSeekMode::Equal,
                  }
                : RowIdSeekTarget{};
   }
-  if (value.type() == SqlValueType::kNull) {
+  if (value.type() == SqlValueType::Null) {
     return {};
   }
 
-  const SqlValue numeric = value.type() == SqlValueType::kText
-                               ? ApplyAffinity(value.Clone(), TypeAffinity::kNumeric)
+  const SqlValue numeric = value.type() == SqlValueType::Text
+                               ? ApplyAffinity(value.Clone(), TypeAffinity::Numeric)
                                : value.Clone();
-  if (numeric.type() == SqlValueType::kInteger) {
+  if (numeric.type() == SqlValueType::Integer) {
     const auto integer = numeric.integer_value();
     if (!integer.has_value()) {
       std::terminate();
     }
     return RowIdSeekTarget{
-        .disposition = RowIdSeekDisposition::kSeek,
+        .disposition = RowIdSeekDisposition::Seek,
         .rowid = *integer,
         .mode = BtreeMode(mode),
     };
   }
-  if (numeric.type() != SqlValueType::kReal) {
+  if (numeric.type() != SqlValueType::Real) {
     return NonNumericRowIdSeek(mode);
   }
   const auto real_value = numeric.real_value();
@@ -321,20 +321,20 @@ struct RowIdSeekTarget {
   const std::strong_ordering comparison = CompareSqlIntegerAndReal(rowid, real);
   RowIdSeekMode adjusted = mode;
   if (comparison == std::strong_ordering::greater) {
-    if (adjusted == RowIdSeekMode::kGreater) {
-      adjusted = RowIdSeekMode::kGreaterOrEqual;
-    } else if (adjusted == RowIdSeekMode::kLessOrEqual) {
-      adjusted = RowIdSeekMode::kLess;
+    if (adjusted == RowIdSeekMode::Greater) {
+      adjusted = RowIdSeekMode::GreaterOrEqual;
+    } else if (adjusted == RowIdSeekMode::LessOrEqual) {
+      adjusted = RowIdSeekMode::Less;
     }
   } else if (comparison == std::strong_ordering::less) {
-    if (adjusted == RowIdSeekMode::kGreaterOrEqual) {
-      adjusted = RowIdSeekMode::kGreater;
-    } else if (adjusted == RowIdSeekMode::kLess) {
-      adjusted = RowIdSeekMode::kLessOrEqual;
+    if (adjusted == RowIdSeekMode::GreaterOrEqual) {
+      adjusted = RowIdSeekMode::Greater;
+    } else if (adjusted == RowIdSeekMode::Less) {
+      adjusted = RowIdSeekMode::LessOrEqual;
     }
   }
   return RowIdSeekTarget{
-      .disposition = RowIdSeekDisposition::kSeek,
+      .disposition = RowIdSeekDisposition::Seek,
       .rowid = rowid,
       .mode = BtreeMode(adjusted),
   };
@@ -343,12 +343,12 @@ struct RowIdSeekTarget {
 [[nodiscard]] inline Result<SqlValue> ApplyTableRecordAffinity(SqlValue value,
                                                                TypeAffinity affinity,
                                                                RecordCodecOptions options) {
-  if (affinity == TypeAffinity::kReal) {
-    if (value.type() == SqlValueType::kReal && !std::isfinite(value.real_value().value_or(0.0))) {
+  if (affinity == TypeAffinity::Real) {
+    if (value.type() == SqlValueType::Real && !std::isfinite(value.real_value().value_or(0.0))) {
       return value;
     }
-    value = ApplyAffinity(std::move(value), TypeAffinity::kNumeric);
-    if (value.type() == SqlValueType::kInteger) {
+    value = ApplyAffinity(std::move(value), TypeAffinity::Numeric);
+    if (value.type() == SqlValueType::Integer) {
       auto serial_type = SelectRecordSerialType(value, options);
       if (!serial_type.has_value()) {
         return std::unexpected(std::move(serial_type.error()));
@@ -363,11 +363,11 @@ struct RowIdSeekTarget {
 }
 
 [[nodiscard]] inline SqlValue ApplyRealStorageAffinity(SqlValue value) {
-  if (value.type() == SqlValueType::kReal && !std::isfinite(value.real_value().value_or(0.0))) {
+  if (value.type() == SqlValueType::Real && !std::isfinite(value.real_value().value_or(0.0))) {
     return value;
   }
-  value = ApplyAffinity(std::move(value), TypeAffinity::kNumeric);
-  if (value.type() == SqlValueType::kInteger) {
+  value = ApplyAffinity(std::move(value), TypeAffinity::Numeric);
+  if (value.type() == SqlValueType::Integer) {
     return SqlValue::Real(static_cast<double>(value.integer_value().value_or(std::int64_t{0})));
   }
   return value;
@@ -501,16 +501,16 @@ struct Stat1Accumulator {
 
   [[nodiscard]] Status Push(std::size_t first_changed) {
     if (first_changed >= distinct_less.size()) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "ANALYZE change boundary is invalid"));
+      return std::unexpected(VmError(ErrorCode::Misuse, "ANALYZE change boundary is invalid"));
     }
     if (rows == std::numeric_limits<std::uint64_t>::max()) {
-      return std::unexpected(VmError(ErrorCode::kTooLarge, "ANALYZE row count is exhausted"));
+      return std::unexpected(VmError(ErrorCode::TooLarge, "ANALYZE row count is exhausted"));
     }
     if (rows != 0U) {
       for (std::size_t field = first_changed; field < distinct_less.size(); ++field) {
         if (distinct_less[field] == std::numeric_limits<std::uint64_t>::max()) {
           return std::unexpected(
-              VmError(ErrorCode::kTooLarge, "ANALYZE distinct count is exhausted"));
+              VmError(ErrorCode::TooLarge, "ANALYZE distinct count is exhausted"));
         }
         ++distinct_less[field];
       }
@@ -529,12 +529,12 @@ struct Stat1Accumulator {
       if (key_count > (maximum_bytes > 0U ? (maximum_bytes - 1U) / 2U : 0U) ||
           maximum_bytes == 0U) {
         return std::unexpected(
-            VmError(ErrorCode::kTooLarge, "ANALYZE stat text exceeds the VM limit"));
+            VmError(ErrorCode::TooLarge, "ANALYZE stat text exceeds the VM limit"));
       }
     } else if (maximum_bytes < kMaximumStat1NumberBytes ||
                key_count + 1U > maximum_bytes / kMaximumStat1NumberBytes) {
       return std::unexpected(
-          VmError(ErrorCode::kTooLarge, "ANALYZE stat text exceeds the VM limit"));
+          VmError(ErrorCode::TooLarge, "ANALYZE stat text exceeds the VM limit"));
     }
     std::string stat = std::to_string(rows);
     for (std::size_t field = 0; field < key_count; ++field) {
@@ -548,7 +548,7 @@ struct Stat1Accumulator {
         auto left = CheckedMultiply(static_cast<std::int64_t>(rows), kNearUniqueRowScale);
         auto right = CheckedMultiply(static_cast<std::int64_t>(distinct), kNearUniqueDistinctScale);
         if (!left.has_value() || !right.has_value()) {
-          return std::unexpected(VmError(ErrorCode::kTooLarge, "ANALYZE normalization overflow"));
+          return std::unexpected(VmError(ErrorCode::TooLarge, "ANALYZE normalization overflow"));
         }
         if (*left <= *right) {
           estimate = 1U;
@@ -568,14 +568,14 @@ struct Stat1Accumulator {
     const RecordPrefixView& record, std::span<Stat1PreviousField> previous,
     std::span<const IndexColumnOrder> columns, bool first_row) {
   if (record.field_count() < previous.size() || columns.size() < previous.size()) {
-    return std::unexpected(VmError(ErrorCode::kCorruption, "ANALYZE index row has too few fields"));
+    return std::unexpected(VmError(ErrorCode::Corruption, "ANALYZE index row has too few fields"));
   }
   std::size_t first_changed = first_row ? 0U : previous.size();
   RecordCursor current = record.cursor();
   for (std::size_t field = 0; field < previous.size(); ++field) {
     const auto value = current.Next();
     if (!value.has_value()) {
-      return std::unexpected(VmError(ErrorCode::kCorruption, "ANALYZE index field is missing"));
+      return std::unexpected(VmError(ErrorCode::Corruption, "ANALYZE index field is missing"));
     }
     if (first_changed == previous.size() &&
         CompareRecordFields(previous[field].value, *value, columns[field].collation()) ==
@@ -651,17 +651,17 @@ struct Vm::Impl {
       pending_fast_error_.reset();
       return err;
     }
-    return vm_detail::VmError(ErrorCode::kInternal, "missing pending VM error");
+    return vm_detail::VmError(ErrorCode::Internal, "missing pending VM error");
   }
   [[nodiscard]] bool FailFast(Error error) noexcept {
     ClearExecution();
-    state_ = VmState::kError;
+    state_ = VmState::Error;
     pending_fast_error_ = std::move(error);
     return false;
   }
   void FailForExceptionWithOom() noexcept {
     ClearExecution();
-    state_ = VmState::kError;
+    state_ = VmState::Error;
     pending_fast_error_ = Error::OutOfMemory();
   }
 
@@ -1193,13 +1193,13 @@ struct Vm::Impl {
 
   struct FastKernelOutcome {
     enum class Kind : std::uint8_t {
-      kFallback = 0,
-      kJumpToPc = 1,
-      kReturnStep = 2,
+      Fallback = 0,
+      JumpToPc = 1,
+      ReturnStep = 2,
     };
-    Kind kind = Kind::kFallback;
+    Kind kind = Kind::Fallback;
     std::uint32_t next_pc = 0;
-    VmStep step = VmStep::kDone;
+    VmStep step = VmStep::Done;
     bool disable_fast_entry = false;
   };
 
@@ -1251,8 +1251,8 @@ struct Vm::Impl {
   std::vector<const Collation*> resolved_collations_;
   std::vector<vm_detail::ResolvedCall> resolved_calls_;
   RecordCodecOptions record_options_;
-  VmState state_ = VmState::kReady;
-  VmFailureAction failure_action_ = VmFailureAction::kAbort;
+  VmState state_ = VmState::Ready;
+  VmFailureAction failure_action_ = VmFailureAction::Abort;
   bool schema_expired_ = false;
   std::uint32_t program_counter_ = 0;
   std::uint32_t invocation_epoch_ = 0;

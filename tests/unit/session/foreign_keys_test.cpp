@@ -59,7 +59,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   while (true) {
     auto step = prepared.statement->Step();
     ASSERT_TRUE(step.has_value()) << sql << " -> " << step.error().ToString();
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -80,7 +80,7 @@ void Exec(WriteSession& session, std::string_view sql) {
       static_cast<void>(prepared->statement->Finalize());
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -89,20 +89,20 @@ void Exec(WriteSession& session, std::string_view sql) {
 
 [[nodiscard]] std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       std::string s = std::to_string(value.real_value().value_or(0.0));
       while (s.size() > 3U && s.back() == '0' && s[s.size() - 2U] != '.') {
         s.pop_back();
       }
       return s;
     }
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return std::string{value.text_value()->bytes()};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return "<blob:" + std::to_string(value.blob_value()->size()) + ">";
   }
   return "?";
@@ -116,7 +116,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   }
   while (true) {
     auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::string line;
@@ -152,7 +152,7 @@ TEST(ForeignKeys, PragmaToggleNoOpInTransactionAndPreparedRecompile) {
   ASSERT_TRUE(prepared.statement.has_value());
   ASSERT_TRUE(prepared.statement->Bind(1, SqlValue::Integer(10)).has_value());
   ASSERT_TRUE(prepared.statement->Bind(2, SqlValue::Integer(999)).has_value());
-  ASSERT_EQ(WriteStep::kDone, Must(prepared.statement->Step()));  // Succeeds when OFF.
+  ASSERT_EQ(WriteStep::Done, Must(prepared.statement->Step()));  // Succeeds when OFF.
 
   // Toggling foreign_keys inside an active transaction is a no-op.
   Exec(session, "BEGIN");
@@ -168,7 +168,7 @@ TEST(ForeignKeys, PragmaToggleNoOpInTransactionAndPreparedRecompile) {
   ASSERT_TRUE(prepared.statement->Bind(2, SqlValue::Integer(999)).has_value());
   auto bad = prepared.statement->Step();
   ASSERT_FALSE(bad.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, bad.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, bad.error().code());
   static_cast<void>(prepared.statement->Finalize());
 
   // Toggling OFF inside transaction is also a no-op.
@@ -199,7 +199,7 @@ TEST(ForeignKeys, CompositeKeysNullExemptionParentAffinityAndCollation) {
 
   auto bad = TryExec(session, "INSERT INTO c VALUES (5, 10, 'world')");
   ASSERT_FALSE(bad.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, bad.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, bad.error().code());
 
   // INTEGER PRIMARY KEY parent accepts integer-coercible child values ('42', 42.0), rejects 'abc'.
   Exec(session, "CREATE TABLE ip(id INTEGER PRIMARY KEY)");
@@ -209,10 +209,10 @@ TEST(ForeignKeys, CompositeKeysNullExemptionParentAffinityAndCollation) {
   Exec(session, "INSERT INTO ic VALUES (42.0)");
   auto bad_text = TryExec(session, "INSERT INTO ic VALUES ('abc')");
   ASSERT_FALSE(bad_text.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, bad_text.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, bad_text.error().code());
   auto bad_real = TryExec(session, "INSERT INTO ic VALUES (42.5)");
   ASSERT_FALSE(bad_real.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, bad_real.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, bad_real.error().code());
 
   // BLOB (NONE) parent affinity rejects text '1' against integer 1.
   Exec(session, "CREATE TABLE bp(k BLOB UNIQUE)");
@@ -220,7 +220,7 @@ TEST(ForeignKeys, CompositeKeysNullExemptionParentAffinityAndCollation) {
   Exec(session, "INSERT INTO bp VALUES (1)");
   auto bad_blob = TryExec(session, "INSERT INTO bc VALUES ('1')");
   ASSERT_FALSE(bad_blob.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, bad_blob.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, bad_blob.error().code());
 }
 
 TEST(ForeignKeys, OnDeleteAndOnUpdateActionsAndChangesAccounting) {
@@ -281,7 +281,7 @@ TEST(ForeignKeys, OnDeleteAndOnUpdateActionsAndChangesAccounting) {
   Exec(session, "INSERT INTO c2 VALUES (1, 1)");
   auto set_null_fail = TryExec(session, "DELETE FROM p2 WHERE id = 1");
   ASSERT_FALSE(set_null_fail.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, set_null_fail.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, set_null_fail.error().code());
   EXPECT_EQ((std::vector<std::string>{"1"}), QueryRows(session, "SELECT id FROM p2"));
   EXPECT_EQ((std::vector<std::string>{"1|1"}), QueryRows(session, "SELECT id, pid FROM c2"));
 
@@ -343,7 +343,7 @@ TEST(ForeignKeys, SelfReferencingCyclesMultiRowUpdatesAndRestrictVsNoAction) {
   Exec(session, "INSERT INTO c_res VALUES (1)");
   auto restrict_fail = TryExec(session, "UPDATE p_res SET id = CASE WHEN id = 1 THEN 3 ELSE 1 END");
   ASSERT_FALSE(restrict_fail.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, restrict_fail.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, restrict_fail.error().code());
   EXPECT_EQ((std::vector<std::string>{"1", "2"}),
             QueryRows(session, "SELECT id FROM p_res ORDER BY id"));
 }
@@ -362,7 +362,7 @@ TEST(ForeignKeys, DeferrableInitiallyDeferredSavepointsAndDeferForeignKeysPragma
   // In autocommit, even DEFERRABLE INITIALLY DEFERRED fails immediately.
   auto auto_fail = TryExec(session, "INSERT INTO c_def VALUES (1, 100)");
   ASSERT_FALSE(auto_fail.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, auto_fail.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, auto_fail.error().code());
   EXPECT_TRUE(QueryRows(session, "SELECT id FROM c_def").empty());
 
   // Inside BEGIN ... COMMIT: orphan insert succeeds, COMMIT fails & leaves transaction OPEN,
@@ -371,7 +371,7 @@ TEST(ForeignKeys, DeferrableInitiallyDeferredSavepointsAndDeferForeignKeysPragma
   Exec(session, "INSERT INTO c_def VALUES (1, 100)");
   auto commit_fail = TryExec(session, "COMMIT");
   ASSERT_FALSE(commit_fail.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, commit_fail.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, commit_fail.error().code());
   // Transaction is still open! Fix the violation and COMMIT.
   Exec(session, "INSERT INTO p VALUES (100)");
   Exec(session, "COMMIT");
@@ -391,7 +391,7 @@ TEST(ForeignKeys, DeferrableInitiallyDeferredSavepointsAndDeferForeignKeysPragma
   Exec(session, "INSERT INTO c_def VALUES (3, 300)");
   auto rel_fail = TryExec(session, "RELEASE outer_sp");
   ASSERT_FALSE(rel_fail.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, rel_fail.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, rel_fail.error().code());
   Exec(session, "INSERT INTO p VALUES (300)");
   Exec(session, "RELEASE outer_sp");
   EXPECT_EQ((std::vector<std::string>{"1|100", "3|300"}),
@@ -404,7 +404,7 @@ TEST(ForeignKeys, DeferrableInitiallyDeferredSavepointsAndDeferForeignKeysPragma
   Exec(session, "INSERT INTO c_imm VALUES (1, 400)");
   auto def_commit_fail = TryExec(session, "COMMIT");
   ASSERT_FALSE(def_commit_fail.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, def_commit_fail.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, def_commit_fail.error().code());
   Exec(session, "INSERT INTO p VALUES (400)");
   Exec(session, "COMMIT");
   // Automatically reset to 0 after COMMIT.
@@ -462,7 +462,7 @@ TEST(ForeignKeys, TriggersAndOnConflictReplaceAndIgnoreInteractions) {
   // INSERT OR IGNORE does NOT ignore FK violation, but ignores UNIQUE conflict before FK check.
   auto ig_fk = TryExec(session, "INSERT OR IGNORE INTO cn VALUES (999)");
   ASSERT_FALSE(ig_fk.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, ig_fk.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, ig_fk.error().code());
 
   Exec(session, "CREATE TABLE cu(id INTEGER PRIMARY KEY, pid INT REFERENCES pn(id))");
   Exec(session, "INSERT INTO cu VALUES (1, 1)");
@@ -519,7 +519,7 @@ TEST(ForeignKeys, CreateValidationMismatchForeignKeyCheckReopenAndDeepCascade) {
     // Updating the FK column on an orphan row to an invalid value fails!
     auto bad_upd = TryExec(session, "UPDATE c_multi SET a = 999 WHERE id = 11");
     ASSERT_FALSE(bad_upd.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad_upd.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad_upd.error().code());
 
     // DML against non-unique parent fails with foreign key mismatch!
     auto mismatch_dml = TryExec(session, "INSERT INTO c_mismatch VALUES (1)");
@@ -548,7 +548,7 @@ TEST(ForeignKeys, CreateValidationMismatchForeignKeyCheckReopenAndDeepCascade) {
     EXPECT_NE(std::string_view::npos, missing_parent.error().message().find("no such table"));
     auto bad_after_reopen = TryExec(session, "INSERT INTO c_persist VALUES (99, 555)");
     ASSERT_FALSE(bad_after_reopen.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad_after_reopen.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad_after_reopen.error().code());
     Exec(session, "INSERT INTO c_persist VALUES (99, 1)");
   }
 }
@@ -576,7 +576,7 @@ TEST(ForeignKeys, AdversarialReviewRegressions) {
   Exec(session, "INSERT INTO c1_c VALUES (888)");
   auto c1_rel = TryExec(session, "RELEASE c1_s2");  // Must enforce deferred FK on outer RELEASE!
   ASSERT_FALSE(c1_rel.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, c1_rel.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, c1_rel.error().code());
   Exec(session, "ROLLBACK TO c1_s2");
   Exec(session, "RELEASE c1_s2");
 
@@ -587,7 +587,7 @@ TEST(ForeignKeys, AdversarialReviewRegressions) {
   Exec(session, "INSERT INTO c2_c VALUES (2, 1)");
   auto c2_imm = TryExec(session, "INSERT OR FAIL INTO c2_c VALUES (1, 999), (2, 1)");
   ASSERT_FALSE(c2_imm.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, c2_imm.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, c2_imm.error().code());
   EXPECT_EQ((std::vector<std::string>{"2|1"}), QueryRows(session, "SELECT id, pid FROM c2_c"));
 
   Exec(session,
@@ -599,7 +599,7 @@ TEST(ForeignKeys, AdversarialReviewRegressions) {
   ASSERT_FALSE(c2_def.has_value());
   auto c2_commit = TryExec(session, "COMMIT");
   ASSERT_FALSE(c2_commit.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, c2_commit.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, c2_commit.error().code());
   Exec(session, "ROLLBACK");
 
   // C3: Child tables named "OLD" and "NEW" must match exact parent key without lossy CAST.

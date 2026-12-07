@@ -14,91 +14,91 @@ namespace modern_sqlite {
 namespace {
 
 enum class CharacterClass : std::uint8_t {
-  kIllegal,
-  kSpace,
-  kMinus,
-  kLeftParenthesis,
-  kRightParenthesis,
-  kSemicolon,
-  kPlus,
-  kAsterisk,
-  kSlash,
-  kRemainder,
-  kEquality,
-  kLessThan,
-  kGreaterThan,
-  kBang,
-  kPipe,
-  kComma,
-  kBitwiseAnd,
-  kBitwiseNot,
-  kDot,
-  kDigit,
-  kQuoteString,
-  kQuoteIdentifier,
-  kVariableNumeric,
-  kVariableAlpha,
-  kKeyword,
-  kIdentifier,
-  kX,
-  kBom,
+  Illegal,
+  Space,
+  Minus,
+  LeftParenthesis,
+  RightParenthesis,
+  Semicolon,
+  Plus,
+  Asterisk,
+  Slash,
+  Remainder,
+  Equality,
+  LessThan,
+  GreaterThan,
+  Bang,
+  Pipe,
+  Comma,
+  BitwiseAnd,
+  BitwiseNot,
+  Dot,
+  Digit,
+  QuoteString,
+  QuoteIdentifier,
+  VariableNumeric,
+  VariableAlpha,
+  Keyword,
+  Identifier,
+  X,
+  Bom,
 };
 
 [[nodiscard]] consteval std::array<CharacterClass, 256> BuildCharacterClasses() {
   std::array<CharacterClass, 256> classes{};
-  classes.fill(CharacterClass::kIllegal);
+  classes.fill(CharacterClass::Illegal);
 
   for (std::size_t value = 0x80; value < classes.size(); ++value) {
-    classes[value] = CharacterClass::kIdentifier;
+    classes[value] = CharacterClass::Identifier;
   }
   for (auto value = static_cast<std::uint8_t>('A'); value <= static_cast<std::uint8_t>('Z');
        ++value) {
-    classes[value] = CharacterClass::kKeyword;
+    classes[value] = CharacterClass::Keyword;
   }
   for (auto value = static_cast<std::uint8_t>('a'); value <= static_cast<std::uint8_t>('z');
        ++value) {
-    classes[value] = CharacterClass::kKeyword;
+    classes[value] = CharacterClass::Keyword;
   }
   for (auto value = static_cast<std::uint8_t>('0'); value <= static_cast<std::uint8_t>('9');
        ++value) {
-    classes[value] = CharacterClass::kDigit;
+    classes[value] = CharacterClass::Digit;
   }
 
-  classes[static_cast<std::uint8_t>('\t')] = CharacterClass::kSpace;
-  classes[static_cast<std::uint8_t>('\n')] = CharacterClass::kSpace;
-  classes[static_cast<std::uint8_t>('\f')] = CharacterClass::kSpace;
-  classes[static_cast<std::uint8_t>('\r')] = CharacterClass::kSpace;
-  classes[static_cast<std::uint8_t>(' ')] = CharacterClass::kSpace;
-  classes[static_cast<std::uint8_t>('-')] = CharacterClass::kMinus;
-  classes[static_cast<std::uint8_t>('(')] = CharacterClass::kLeftParenthesis;
-  classes[static_cast<std::uint8_t>(')')] = CharacterClass::kRightParenthesis;
-  classes[static_cast<std::uint8_t>(';')] = CharacterClass::kSemicolon;
-  classes[static_cast<std::uint8_t>('+')] = CharacterClass::kPlus;
-  classes[static_cast<std::uint8_t>('*')] = CharacterClass::kAsterisk;
-  classes[static_cast<std::uint8_t>('/')] = CharacterClass::kSlash;
-  classes[static_cast<std::uint8_t>('%')] = CharacterClass::kRemainder;
-  classes[static_cast<std::uint8_t>('=')] = CharacterClass::kEquality;
-  classes[static_cast<std::uint8_t>('<')] = CharacterClass::kLessThan;
-  classes[static_cast<std::uint8_t>('>')] = CharacterClass::kGreaterThan;
-  classes[static_cast<std::uint8_t>('!')] = CharacterClass::kBang;
-  classes[static_cast<std::uint8_t>('|')] = CharacterClass::kPipe;
-  classes[static_cast<std::uint8_t>(',')] = CharacterClass::kComma;
-  classes[static_cast<std::uint8_t>('&')] = CharacterClass::kBitwiseAnd;
-  classes[static_cast<std::uint8_t>('~')] = CharacterClass::kBitwiseNot;
-  classes[static_cast<std::uint8_t>('.')] = CharacterClass::kDot;
-  classes[static_cast<std::uint8_t>('\'')] = CharacterClass::kQuoteString;
-  classes[static_cast<std::uint8_t>('"')] = CharacterClass::kQuoteIdentifier;
-  classes[static_cast<std::uint8_t>('`')] = CharacterClass::kQuoteIdentifier;
-  classes[static_cast<std::uint8_t>('[')] = CharacterClass::kQuoteIdentifier;
-  classes[static_cast<std::uint8_t>('?')] = CharacterClass::kVariableNumeric;
-  classes[static_cast<std::uint8_t>('$')] = CharacterClass::kVariableAlpha;
-  classes[static_cast<std::uint8_t>('@')] = CharacterClass::kVariableAlpha;
-  classes[static_cast<std::uint8_t>(':')] = CharacterClass::kVariableAlpha;
-  classes[static_cast<std::uint8_t>('#')] = CharacterClass::kVariableAlpha;
-  classes[static_cast<std::uint8_t>('_')] = CharacterClass::kIdentifier;
-  classes[static_cast<std::uint8_t>('x')] = CharacterClass::kX;
-  classes[static_cast<std::uint8_t>('X')] = CharacterClass::kX;
-  classes[0xef] = CharacterClass::kBom;
+  classes[static_cast<std::uint8_t>('\t')] = CharacterClass::Space;
+  classes[static_cast<std::uint8_t>('\n')] = CharacterClass::Space;
+  classes[static_cast<std::uint8_t>('\f')] = CharacterClass::Space;
+  classes[static_cast<std::uint8_t>('\r')] = CharacterClass::Space;
+  classes[static_cast<std::uint8_t>(' ')] = CharacterClass::Space;
+  classes[static_cast<std::uint8_t>('-')] = CharacterClass::Minus;
+  classes[static_cast<std::uint8_t>('(')] = CharacterClass::LeftParenthesis;
+  classes[static_cast<std::uint8_t>(')')] = CharacterClass::RightParenthesis;
+  classes[static_cast<std::uint8_t>(';')] = CharacterClass::Semicolon;
+  classes[static_cast<std::uint8_t>('+')] = CharacterClass::Plus;
+  classes[static_cast<std::uint8_t>('*')] = CharacterClass::Asterisk;
+  classes[static_cast<std::uint8_t>('/')] = CharacterClass::Slash;
+  classes[static_cast<std::uint8_t>('%')] = CharacterClass::Remainder;
+  classes[static_cast<std::uint8_t>('=')] = CharacterClass::Equality;
+  classes[static_cast<std::uint8_t>('<')] = CharacterClass::LessThan;
+  classes[static_cast<std::uint8_t>('>')] = CharacterClass::GreaterThan;
+  classes[static_cast<std::uint8_t>('!')] = CharacterClass::Bang;
+  classes[static_cast<std::uint8_t>('|')] = CharacterClass::Pipe;
+  classes[static_cast<std::uint8_t>(',')] = CharacterClass::Comma;
+  classes[static_cast<std::uint8_t>('&')] = CharacterClass::BitwiseAnd;
+  classes[static_cast<std::uint8_t>('~')] = CharacterClass::BitwiseNot;
+  classes[static_cast<std::uint8_t>('.')] = CharacterClass::Dot;
+  classes[static_cast<std::uint8_t>('\'')] = CharacterClass::QuoteString;
+  classes[static_cast<std::uint8_t>('"')] = CharacterClass::QuoteIdentifier;
+  classes[static_cast<std::uint8_t>('`')] = CharacterClass::QuoteIdentifier;
+  classes[static_cast<std::uint8_t>('[')] = CharacterClass::QuoteIdentifier;
+  classes[static_cast<std::uint8_t>('?')] = CharacterClass::VariableNumeric;
+  classes[static_cast<std::uint8_t>('$')] = CharacterClass::VariableAlpha;
+  classes[static_cast<std::uint8_t>('@')] = CharacterClass::VariableAlpha;
+  classes[static_cast<std::uint8_t>(':')] = CharacterClass::VariableAlpha;
+  classes[static_cast<std::uint8_t>('#')] = CharacterClass::VariableAlpha;
+  classes[static_cast<std::uint8_t>('_')] = CharacterClass::Identifier;
+  classes[static_cast<std::uint8_t>('x')] = CharacterClass::X;
+  classes[static_cast<std::uint8_t>('X')] = CharacterClass::X;
+  classes[0xef] = CharacterClass::Bom;
   return classes;
 }
 
@@ -110,153 +110,153 @@ struct KeywordEntry {
 };
 
 inline constexpr std::array kKeywords{
-    KeywordEntry{.text = "ABORT", .kind = TokenKind::kAbort},
-    KeywordEntry{.text = "ACTION", .kind = TokenKind::kAction},
-    KeywordEntry{.text = "ADD", .kind = TokenKind::kAdd},
-    KeywordEntry{.text = "AFTER", .kind = TokenKind::kAfter},
-    KeywordEntry{.text = "ALL", .kind = TokenKind::kAll},
-    KeywordEntry{.text = "ALTER", .kind = TokenKind::kAlter},
-    KeywordEntry{.text = "ALWAYS", .kind = TokenKind::kAlways},
-    KeywordEntry{.text = "ANALYZE", .kind = TokenKind::kAnalyze},
-    KeywordEntry{.text = "AND", .kind = TokenKind::kAnd},
-    KeywordEntry{.text = "AS", .kind = TokenKind::kAs},
-    KeywordEntry{.text = "ASC", .kind = TokenKind::kAsc},
-    KeywordEntry{.text = "ATTACH", .kind = TokenKind::kAttach},
-    KeywordEntry{.text = "AUTOINCREMENT", .kind = TokenKind::kAutoincrement},
-    KeywordEntry{.text = "BEFORE", .kind = TokenKind::kBefore},
-    KeywordEntry{.text = "BEGIN", .kind = TokenKind::kBegin},
-    KeywordEntry{.text = "BETWEEN", .kind = TokenKind::kBetween},
-    KeywordEntry{.text = "BY", .kind = TokenKind::kBy},
-    KeywordEntry{.text = "CASCADE", .kind = TokenKind::kCascade},
-    KeywordEntry{.text = "CASE", .kind = TokenKind::kCase},
-    KeywordEntry{.text = "CAST", .kind = TokenKind::kCast},
-    KeywordEntry{.text = "CHECK", .kind = TokenKind::kCheck},
-    KeywordEntry{.text = "COLLATE", .kind = TokenKind::kCollate},
-    KeywordEntry{.text = "COLUMN", .kind = TokenKind::kColumnKeyword},
-    KeywordEntry{.text = "COMMIT", .kind = TokenKind::kCommit},
-    KeywordEntry{.text = "CONFLICT", .kind = TokenKind::kConflict},
-    KeywordEntry{.text = "CONSTRAINT", .kind = TokenKind::kConstraint},
-    KeywordEntry{.text = "CREATE", .kind = TokenKind::kCreate},
-    KeywordEntry{.text = "CROSS", .kind = TokenKind::kJoinKeyword},
-    KeywordEntry{.text = "CURRENT", .kind = TokenKind::kCurrent},
-    KeywordEntry{.text = "CURRENT_DATE", .kind = TokenKind::kCurrentTimeKeyword},
-    KeywordEntry{.text = "CURRENT_TIME", .kind = TokenKind::kCurrentTimeKeyword},
-    KeywordEntry{.text = "CURRENT_TIMESTAMP", .kind = TokenKind::kCurrentTimeKeyword},
-    KeywordEntry{.text = "DATABASE", .kind = TokenKind::kDatabase},
-    KeywordEntry{.text = "DEFAULT", .kind = TokenKind::kDefault},
-    KeywordEntry{.text = "DEFERRABLE", .kind = TokenKind::kDeferrable},
-    KeywordEntry{.text = "DEFERRED", .kind = TokenKind::kDeferred},
-    KeywordEntry{.text = "DELETE", .kind = TokenKind::kDelete},
-    KeywordEntry{.text = "DESC", .kind = TokenKind::kDesc},
-    KeywordEntry{.text = "DETACH", .kind = TokenKind::kDetach},
-    KeywordEntry{.text = "DISTINCT", .kind = TokenKind::kDistinct},
-    KeywordEntry{.text = "DO", .kind = TokenKind::kDo},
-    KeywordEntry{.text = "DROP", .kind = TokenKind::kDrop},
-    KeywordEntry{.text = "EACH", .kind = TokenKind::kEach},
-    KeywordEntry{.text = "ELSE", .kind = TokenKind::kElse},
-    KeywordEntry{.text = "END", .kind = TokenKind::kEnd},
-    KeywordEntry{.text = "ESCAPE", .kind = TokenKind::kEscape},
-    KeywordEntry{.text = "EXCEPT", .kind = TokenKind::kExcept},
-    KeywordEntry{.text = "EXCLUDE", .kind = TokenKind::kExclude},
-    KeywordEntry{.text = "EXCLUSIVE", .kind = TokenKind::kExclusive},
-    KeywordEntry{.text = "EXISTS", .kind = TokenKind::kExists},
-    KeywordEntry{.text = "EXPLAIN", .kind = TokenKind::kExplain},
-    KeywordEntry{.text = "FAIL", .kind = TokenKind::kFail},
-    KeywordEntry{.text = "FILTER", .kind = TokenKind::kFilter},
-    KeywordEntry{.text = "FIRST", .kind = TokenKind::kFirst},
-    KeywordEntry{.text = "FOLLOWING", .kind = TokenKind::kFollowing},
-    KeywordEntry{.text = "FOR", .kind = TokenKind::kFor},
-    KeywordEntry{.text = "FOREIGN", .kind = TokenKind::kForeign},
-    KeywordEntry{.text = "FROM", .kind = TokenKind::kFrom},
-    KeywordEntry{.text = "FULL", .kind = TokenKind::kJoinKeyword},
-    KeywordEntry{.text = "GENERATED", .kind = TokenKind::kGenerated},
-    KeywordEntry{.text = "GLOB", .kind = TokenKind::kLikeKeyword},
-    KeywordEntry{.text = "GROUP", .kind = TokenKind::kGroup},
-    KeywordEntry{.text = "GROUPS", .kind = TokenKind::kGroups},
-    KeywordEntry{.text = "HAVING", .kind = TokenKind::kHaving},
-    KeywordEntry{.text = "IF", .kind = TokenKind::kIf},
-    KeywordEntry{.text = "IGNORE", .kind = TokenKind::kIgnore},
-    KeywordEntry{.text = "IMMEDIATE", .kind = TokenKind::kImmediate},
-    KeywordEntry{.text = "IN", .kind = TokenKind::kIn},
-    KeywordEntry{.text = "INDEX", .kind = TokenKind::kIndex},
-    KeywordEntry{.text = "INDEXED", .kind = TokenKind::kIndexed},
-    KeywordEntry{.text = "INITIALLY", .kind = TokenKind::kInitially},
-    KeywordEntry{.text = "INNER", .kind = TokenKind::kJoinKeyword},
-    KeywordEntry{.text = "INSERT", .kind = TokenKind::kInsert},
-    KeywordEntry{.text = "INSTEAD", .kind = TokenKind::kInstead},
-    KeywordEntry{.text = "INTERSECT", .kind = TokenKind::kIntersect},
-    KeywordEntry{.text = "INTO", .kind = TokenKind::kInto},
-    KeywordEntry{.text = "IS", .kind = TokenKind::kIs},
-    KeywordEntry{.text = "ISNULL", .kind = TokenKind::kIsNull},
-    KeywordEntry{.text = "JOIN", .kind = TokenKind::kJoin},
-    KeywordEntry{.text = "KEY", .kind = TokenKind::kKey},
-    KeywordEntry{.text = "LAST", .kind = TokenKind::kLast},
-    KeywordEntry{.text = "LEFT", .kind = TokenKind::kJoinKeyword},
-    KeywordEntry{.text = "LIKE", .kind = TokenKind::kLikeKeyword},
-    KeywordEntry{.text = "LIMIT", .kind = TokenKind::kLimit},
-    KeywordEntry{.text = "MATCH", .kind = TokenKind::kMatch},
-    KeywordEntry{.text = "MATERIALIZED", .kind = TokenKind::kMaterialized},
-    KeywordEntry{.text = "NATURAL", .kind = TokenKind::kJoinKeyword},
-    KeywordEntry{.text = "NO", .kind = TokenKind::kNo},
-    KeywordEntry{.text = "NOT", .kind = TokenKind::kNot},
-    KeywordEntry{.text = "NOTHING", .kind = TokenKind::kNothing},
-    KeywordEntry{.text = "NOTNULL", .kind = TokenKind::kNotNull},
-    KeywordEntry{.text = "NULL", .kind = TokenKind::kNull},
-    KeywordEntry{.text = "NULLS", .kind = TokenKind::kNulls},
-    KeywordEntry{.text = "OF", .kind = TokenKind::kOf},
-    KeywordEntry{.text = "OFFSET", .kind = TokenKind::kOffset},
-    KeywordEntry{.text = "ON", .kind = TokenKind::kOn},
-    KeywordEntry{.text = "OR", .kind = TokenKind::kOr},
-    KeywordEntry{.text = "ORDER", .kind = TokenKind::kOrder},
-    KeywordEntry{.text = "OTHERS", .kind = TokenKind::kOthers},
-    KeywordEntry{.text = "OUTER", .kind = TokenKind::kJoinKeyword},
-    KeywordEntry{.text = "OVER", .kind = TokenKind::kOver},
-    KeywordEntry{.text = "PARTITION", .kind = TokenKind::kPartition},
-    KeywordEntry{.text = "PLAN", .kind = TokenKind::kPlan},
-    KeywordEntry{.text = "PRAGMA", .kind = TokenKind::kPragma},
-    KeywordEntry{.text = "PRECEDING", .kind = TokenKind::kPreceding},
-    KeywordEntry{.text = "PRIMARY", .kind = TokenKind::kPrimary},
-    KeywordEntry{.text = "QUERY", .kind = TokenKind::kQuery},
-    KeywordEntry{.text = "RAISE", .kind = TokenKind::kRaise},
-    KeywordEntry{.text = "RANGE", .kind = TokenKind::kRange},
-    KeywordEntry{.text = "RECURSIVE", .kind = TokenKind::kRecursive},
-    KeywordEntry{.text = "REFERENCES", .kind = TokenKind::kReferences},
-    KeywordEntry{.text = "REGEXP", .kind = TokenKind::kLikeKeyword},
-    KeywordEntry{.text = "REINDEX", .kind = TokenKind::kReindex},
-    KeywordEntry{.text = "RELEASE", .kind = TokenKind::kRelease},
-    KeywordEntry{.text = "RENAME", .kind = TokenKind::kRename},
-    KeywordEntry{.text = "REPLACE", .kind = TokenKind::kReplace},
-    KeywordEntry{.text = "RESTRICT", .kind = TokenKind::kRestrict},
-    KeywordEntry{.text = "RETURNING", .kind = TokenKind::kReturning},
-    KeywordEntry{.text = "RIGHT", .kind = TokenKind::kJoinKeyword},
-    KeywordEntry{.text = "ROLLBACK", .kind = TokenKind::kRollback},
-    KeywordEntry{.text = "ROW", .kind = TokenKind::kRow},
-    KeywordEntry{.text = "ROWS", .kind = TokenKind::kRows},
-    KeywordEntry{.text = "SAVEPOINT", .kind = TokenKind::kSavepoint},
-    KeywordEntry{.text = "SELECT", .kind = TokenKind::kSelect},
-    KeywordEntry{.text = "SET", .kind = TokenKind::kSet},
-    KeywordEntry{.text = "TABLE", .kind = TokenKind::kTable},
-    KeywordEntry{.text = "TEMP", .kind = TokenKind::kTemp},
-    KeywordEntry{.text = "TEMPORARY", .kind = TokenKind::kTemp},
-    KeywordEntry{.text = "THEN", .kind = TokenKind::kThen},
-    KeywordEntry{.text = "TIES", .kind = TokenKind::kTies},
-    KeywordEntry{.text = "TO", .kind = TokenKind::kTo},
-    KeywordEntry{.text = "TRANSACTION", .kind = TokenKind::kTransaction},
-    KeywordEntry{.text = "TRIGGER", .kind = TokenKind::kTrigger},
-    KeywordEntry{.text = "UNBOUNDED", .kind = TokenKind::kUnbounded},
-    KeywordEntry{.text = "UNION", .kind = TokenKind::kUnion},
-    KeywordEntry{.text = "UNIQUE", .kind = TokenKind::kUnique},
-    KeywordEntry{.text = "UPDATE", .kind = TokenKind::kUpdate},
-    KeywordEntry{.text = "USING", .kind = TokenKind::kUsing},
-    KeywordEntry{.text = "VACUUM", .kind = TokenKind::kVacuum},
-    KeywordEntry{.text = "VALUES", .kind = TokenKind::kValues},
-    KeywordEntry{.text = "VIEW", .kind = TokenKind::kView},
-    KeywordEntry{.text = "VIRTUAL", .kind = TokenKind::kVirtual},
-    KeywordEntry{.text = "WHEN", .kind = TokenKind::kWhen},
-    KeywordEntry{.text = "WHERE", .kind = TokenKind::kWhere},
-    KeywordEntry{.text = "WINDOW", .kind = TokenKind::kWindow},
-    KeywordEntry{.text = "WITH", .kind = TokenKind::kWith},
-    KeywordEntry{.text = "WITHOUT", .kind = TokenKind::kWithout},
+    KeywordEntry{.text = "ABORT", .kind = TokenKind::Abort},
+    KeywordEntry{.text = "ACTION", .kind = TokenKind::Action},
+    KeywordEntry{.text = "ADD", .kind = TokenKind::Add},
+    KeywordEntry{.text = "AFTER", .kind = TokenKind::After},
+    KeywordEntry{.text = "ALL", .kind = TokenKind::All},
+    KeywordEntry{.text = "ALTER", .kind = TokenKind::Alter},
+    KeywordEntry{.text = "ALWAYS", .kind = TokenKind::Always},
+    KeywordEntry{.text = "ANALYZE", .kind = TokenKind::Analyze},
+    KeywordEntry{.text = "AND", .kind = TokenKind::And},
+    KeywordEntry{.text = "AS", .kind = TokenKind::As},
+    KeywordEntry{.text = "ASC", .kind = TokenKind::Asc},
+    KeywordEntry{.text = "ATTACH", .kind = TokenKind::Attach},
+    KeywordEntry{.text = "AUTOINCREMENT", .kind = TokenKind::Autoincrement},
+    KeywordEntry{.text = "BEFORE", .kind = TokenKind::Before},
+    KeywordEntry{.text = "BEGIN", .kind = TokenKind::Begin},
+    KeywordEntry{.text = "BETWEEN", .kind = TokenKind::Between},
+    KeywordEntry{.text = "BY", .kind = TokenKind::By},
+    KeywordEntry{.text = "CASCADE", .kind = TokenKind::Cascade},
+    KeywordEntry{.text = "CASE", .kind = TokenKind::Case},
+    KeywordEntry{.text = "CAST", .kind = TokenKind::Cast},
+    KeywordEntry{.text = "CHECK", .kind = TokenKind::Check},
+    KeywordEntry{.text = "COLLATE", .kind = TokenKind::Collate},
+    KeywordEntry{.text = "COLUMN", .kind = TokenKind::ColumnKeyword},
+    KeywordEntry{.text = "COMMIT", .kind = TokenKind::Commit},
+    KeywordEntry{.text = "CONFLICT", .kind = TokenKind::Conflict},
+    KeywordEntry{.text = "CONSTRAINT", .kind = TokenKind::Constraint},
+    KeywordEntry{.text = "CREATE", .kind = TokenKind::Create},
+    KeywordEntry{.text = "CROSS", .kind = TokenKind::JoinKeyword},
+    KeywordEntry{.text = "CURRENT", .kind = TokenKind::Current},
+    KeywordEntry{.text = "CURRENT_DATE", .kind = TokenKind::CurrentTimeKeyword},
+    KeywordEntry{.text = "CURRENT_TIME", .kind = TokenKind::CurrentTimeKeyword},
+    KeywordEntry{.text = "CURRENT_TIMESTAMP", .kind = TokenKind::CurrentTimeKeyword},
+    KeywordEntry{.text = "DATABASE", .kind = TokenKind::Database},
+    KeywordEntry{.text = "DEFAULT", .kind = TokenKind::Default},
+    KeywordEntry{.text = "DEFERRABLE", .kind = TokenKind::Deferrable},
+    KeywordEntry{.text = "DEFERRED", .kind = TokenKind::Deferred},
+    KeywordEntry{.text = "DELETE", .kind = TokenKind::Delete},
+    KeywordEntry{.text = "DESC", .kind = TokenKind::Desc},
+    KeywordEntry{.text = "DETACH", .kind = TokenKind::Detach},
+    KeywordEntry{.text = "DISTINCT", .kind = TokenKind::Distinct},
+    KeywordEntry{.text = "DO", .kind = TokenKind::Do},
+    KeywordEntry{.text = "DROP", .kind = TokenKind::Drop},
+    KeywordEntry{.text = "EACH", .kind = TokenKind::Each},
+    KeywordEntry{.text = "ELSE", .kind = TokenKind::Else},
+    KeywordEntry{.text = "END", .kind = TokenKind::End},
+    KeywordEntry{.text = "ESCAPE", .kind = TokenKind::Escape},
+    KeywordEntry{.text = "EXCEPT", .kind = TokenKind::Except},
+    KeywordEntry{.text = "EXCLUDE", .kind = TokenKind::Exclude},
+    KeywordEntry{.text = "EXCLUSIVE", .kind = TokenKind::Exclusive},
+    KeywordEntry{.text = "EXISTS", .kind = TokenKind::Exists},
+    KeywordEntry{.text = "EXPLAIN", .kind = TokenKind::Explain},
+    KeywordEntry{.text = "FAIL", .kind = TokenKind::Fail},
+    KeywordEntry{.text = "FILTER", .kind = TokenKind::Filter},
+    KeywordEntry{.text = "FIRST", .kind = TokenKind::First},
+    KeywordEntry{.text = "FOLLOWING", .kind = TokenKind::Following},
+    KeywordEntry{.text = "FOR", .kind = TokenKind::For},
+    KeywordEntry{.text = "FOREIGN", .kind = TokenKind::Foreign},
+    KeywordEntry{.text = "FROM", .kind = TokenKind::From},
+    KeywordEntry{.text = "FULL", .kind = TokenKind::JoinKeyword},
+    KeywordEntry{.text = "GENERATED", .kind = TokenKind::Generated},
+    KeywordEntry{.text = "GLOB", .kind = TokenKind::LikeKeyword},
+    KeywordEntry{.text = "GROUP", .kind = TokenKind::Group},
+    KeywordEntry{.text = "GROUPS", .kind = TokenKind::Groups},
+    KeywordEntry{.text = "HAVING", .kind = TokenKind::Having},
+    KeywordEntry{.text = "IF", .kind = TokenKind::If},
+    KeywordEntry{.text = "IGNORE", .kind = TokenKind::Ignore},
+    KeywordEntry{.text = "IMMEDIATE", .kind = TokenKind::Immediate},
+    KeywordEntry{.text = "IN", .kind = TokenKind::In},
+    KeywordEntry{.text = "INDEX", .kind = TokenKind::Index},
+    KeywordEntry{.text = "INDEXED", .kind = TokenKind::Indexed},
+    KeywordEntry{.text = "INITIALLY", .kind = TokenKind::Initially},
+    KeywordEntry{.text = "INNER", .kind = TokenKind::JoinKeyword},
+    KeywordEntry{.text = "INSERT", .kind = TokenKind::Insert},
+    KeywordEntry{.text = "INSTEAD", .kind = TokenKind::Instead},
+    KeywordEntry{.text = "INTERSECT", .kind = TokenKind::Intersect},
+    KeywordEntry{.text = "INTO", .kind = TokenKind::Into},
+    KeywordEntry{.text = "IS", .kind = TokenKind::Is},
+    KeywordEntry{.text = "ISNULL", .kind = TokenKind::IsNull},
+    KeywordEntry{.text = "JOIN", .kind = TokenKind::Join},
+    KeywordEntry{.text = "KEY", .kind = TokenKind::Key},
+    KeywordEntry{.text = "LAST", .kind = TokenKind::Last},
+    KeywordEntry{.text = "LEFT", .kind = TokenKind::JoinKeyword},
+    KeywordEntry{.text = "LIKE", .kind = TokenKind::LikeKeyword},
+    KeywordEntry{.text = "LIMIT", .kind = TokenKind::Limit},
+    KeywordEntry{.text = "MATCH", .kind = TokenKind::Match},
+    KeywordEntry{.text = "MATERIALIZED", .kind = TokenKind::Materialized},
+    KeywordEntry{.text = "NATURAL", .kind = TokenKind::JoinKeyword},
+    KeywordEntry{.text = "NO", .kind = TokenKind::No},
+    KeywordEntry{.text = "NOT", .kind = TokenKind::Not},
+    KeywordEntry{.text = "NOTHING", .kind = TokenKind::Nothing},
+    KeywordEntry{.text = "NOTNULL", .kind = TokenKind::NotNull},
+    KeywordEntry{.text = "NULL", .kind = TokenKind::Null},
+    KeywordEntry{.text = "NULLS", .kind = TokenKind::Nulls},
+    KeywordEntry{.text = "OF", .kind = TokenKind::Of},
+    KeywordEntry{.text = "OFFSET", .kind = TokenKind::Offset},
+    KeywordEntry{.text = "ON", .kind = TokenKind::On},
+    KeywordEntry{.text = "OR", .kind = TokenKind::Or},
+    KeywordEntry{.text = "ORDER", .kind = TokenKind::Order},
+    KeywordEntry{.text = "OTHERS", .kind = TokenKind::Others},
+    KeywordEntry{.text = "OUTER", .kind = TokenKind::JoinKeyword},
+    KeywordEntry{.text = "OVER", .kind = TokenKind::Over},
+    KeywordEntry{.text = "PARTITION", .kind = TokenKind::Partition},
+    KeywordEntry{.text = "PLAN", .kind = TokenKind::Plan},
+    KeywordEntry{.text = "PRAGMA", .kind = TokenKind::Pragma},
+    KeywordEntry{.text = "PRECEDING", .kind = TokenKind::Preceding},
+    KeywordEntry{.text = "PRIMARY", .kind = TokenKind::Primary},
+    KeywordEntry{.text = "QUERY", .kind = TokenKind::Query},
+    KeywordEntry{.text = "RAISE", .kind = TokenKind::Raise},
+    KeywordEntry{.text = "RANGE", .kind = TokenKind::Range},
+    KeywordEntry{.text = "RECURSIVE", .kind = TokenKind::Recursive},
+    KeywordEntry{.text = "REFERENCES", .kind = TokenKind::References},
+    KeywordEntry{.text = "REGEXP", .kind = TokenKind::LikeKeyword},
+    KeywordEntry{.text = "REINDEX", .kind = TokenKind::Reindex},
+    KeywordEntry{.text = "RELEASE", .kind = TokenKind::Release},
+    KeywordEntry{.text = "RENAME", .kind = TokenKind::Rename},
+    KeywordEntry{.text = "REPLACE", .kind = TokenKind::Replace},
+    KeywordEntry{.text = "RESTRICT", .kind = TokenKind::Restrict},
+    KeywordEntry{.text = "RETURNING", .kind = TokenKind::Returning},
+    KeywordEntry{.text = "RIGHT", .kind = TokenKind::JoinKeyword},
+    KeywordEntry{.text = "ROLLBACK", .kind = TokenKind::Rollback},
+    KeywordEntry{.text = "ROW", .kind = TokenKind::Row},
+    KeywordEntry{.text = "ROWS", .kind = TokenKind::Rows},
+    KeywordEntry{.text = "SAVEPOINT", .kind = TokenKind::Savepoint},
+    KeywordEntry{.text = "SELECT", .kind = TokenKind::Select},
+    KeywordEntry{.text = "SET", .kind = TokenKind::Set},
+    KeywordEntry{.text = "TABLE", .kind = TokenKind::Table},
+    KeywordEntry{.text = "TEMP", .kind = TokenKind::Temp},
+    KeywordEntry{.text = "TEMPORARY", .kind = TokenKind::Temp},
+    KeywordEntry{.text = "THEN", .kind = TokenKind::Then},
+    KeywordEntry{.text = "TIES", .kind = TokenKind::Ties},
+    KeywordEntry{.text = "TO", .kind = TokenKind::To},
+    KeywordEntry{.text = "TRANSACTION", .kind = TokenKind::Transaction},
+    KeywordEntry{.text = "TRIGGER", .kind = TokenKind::Trigger},
+    KeywordEntry{.text = "UNBOUNDED", .kind = TokenKind::Unbounded},
+    KeywordEntry{.text = "UNION", .kind = TokenKind::Union},
+    KeywordEntry{.text = "UNIQUE", .kind = TokenKind::Unique},
+    KeywordEntry{.text = "UPDATE", .kind = TokenKind::Update},
+    KeywordEntry{.text = "USING", .kind = TokenKind::Using},
+    KeywordEntry{.text = "VACUUM", .kind = TokenKind::Vacuum},
+    KeywordEntry{.text = "VALUES", .kind = TokenKind::Values},
+    KeywordEntry{.text = "VIEW", .kind = TokenKind::View},
+    KeywordEntry{.text = "VIRTUAL", .kind = TokenKind::Virtual},
+    KeywordEntry{.text = "WHEN", .kind = TokenKind::When},
+    KeywordEntry{.text = "WHERE", .kind = TokenKind::Where},
+    KeywordEntry{.text = "WINDOW", .kind = TokenKind::Window},
+    KeywordEntry{.text = "WITH", .kind = TokenKind::With},
+    KeywordEntry{.text = "WITHOUT", .kind = TokenKind::Without},
 };
 
 constexpr std::size_t kKeywordHashSize = 127;
@@ -300,7 +300,7 @@ inline constexpr auto kKeywordHashTable = BuildKeywordHashTable();
 
 [[nodiscard]] TokenKind LookupKeyword(std::string_view source) noexcept {
   if (source.size() < 2U) {
-    return TokenKind::kIdentifier;
+    return TokenKind::Identifier;
   }
   std::uint8_t entry = kKeywordHashTable.heads[KeywordHash(source)];
   while (entry != 0U) {
@@ -310,7 +310,7 @@ inline constexpr auto kKeywordHashTable = BuildKeywordHashTable();
     }
     entry = kKeywordHashTable.next[index];
   }
-  return TokenKind::kIdentifier;
+  return TokenKind::Identifier;
 }
 
 [[nodiscard]] Token MakeToken(TokenKind kind, std::size_t begin, std::size_t end) noexcept {
@@ -319,7 +319,7 @@ inline constexpr auto kKeywordHashTable = BuildKeywordHashTable();
   return Token{.kind = kind, .span = *span};
 }
 
-inline constexpr std::array<std::string_view, static_cast<std::size_t>(TokenKind::kWithout) + 1U>
+inline constexpr std::array<std::string_view, static_cast<std::size_t>(TokenKind::Without) + 1U>
     kTokenKindNames{
         "end_of_input",
         "illegal",
@@ -494,7 +494,7 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(TokenKind
 };
 
 static_assert(kKeywords.size() == 147U);
-static_assert(static_cast<std::size_t>(TokenKind::kWithout) <
+static_assert(static_cast<std::size_t>(TokenKind::Without) <
               static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()));
 
 }  // namespace
@@ -503,7 +503,7 @@ Token Lexer::Next() noexcept {
   const std::size_t start = position_.value();
   const std::uint8_t first = ByteAt(start);
   if (first == 0U) {
-    return MakeToken(TokenKind::kEndOfInput, start, start);
+    return MakeToken(TokenKind::EndOfInput, start, start);
   }
 
   const auto emit = [this, start](TokenKind kind, std::size_t end) noexcept {
@@ -520,37 +520,37 @@ Token Lexer::Next() noexcept {
   };
 
   switch (kCharacterClasses[first]) {
-    case CharacterClass::kSpace: {
+    case CharacterClass::Space: {
       std::size_t end = start + 1U;
       while (IsSqliteSpace(ByteAt(end))) {
         ++end;
       }
-      return emit(TokenKind::kWhitespace, end);
+      return emit(TokenKind::Whitespace, end);
     }
-    case CharacterClass::kMinus:
+    case CharacterClass::Minus:
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('-')) {
         std::size_t end = start + 2U;
         while (ByteAt(end) != 0U && ByteAt(end) != static_cast<std::uint8_t>('\n')) {
           ++end;
         }
-        return emit(TokenKind::kComment, end);
+        return emit(TokenKind::Comment, end);
       }
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('>')) {
         const std::size_t length = ByteAt(start + 2U) == static_cast<std::uint8_t>('>') ? 3U : 2U;
-        return emit(TokenKind::kPointer, start + length);
+        return emit(TokenKind::Pointer, start + length);
       }
-      return emit(TokenKind::kMinus, start + 1U);
-    case CharacterClass::kLeftParenthesis:
-      return emit(TokenKind::kLeftParenthesis, start + 1U);
-    case CharacterClass::kRightParenthesis:
-      return emit(TokenKind::kRightParenthesis, start + 1U);
-    case CharacterClass::kSemicolon:
-      return emit(TokenKind::kSemicolon, start + 1U);
-    case CharacterClass::kPlus:
-      return emit(TokenKind::kPlus, start + 1U);
-    case CharacterClass::kAsterisk:
-      return emit(TokenKind::kAsterisk, start + 1U);
-    case CharacterClass::kSlash:
+      return emit(TokenKind::Minus, start + 1U);
+    case CharacterClass::LeftParenthesis:
+      return emit(TokenKind::LeftParenthesis, start + 1U);
+    case CharacterClass::RightParenthesis:
+      return emit(TokenKind::RightParenthesis, start + 1U);
+    case CharacterClass::Semicolon:
+      return emit(TokenKind::Semicolon, start + 1U);
+    case CharacterClass::Plus:
+      return emit(TokenKind::Plus, start + 1U);
+    case CharacterClass::Asterisk:
+      return emit(TokenKind::Asterisk, start + 1U);
+    case CharacterClass::Slash:
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('*') && ByteAt(start + 2U) != 0U) {
         std::size_t end = start + 2U;
         while (ByteAt(end) != 0U && (ByteAt(end) != static_cast<std::uint8_t>('*') ||
@@ -560,56 +560,56 @@ Token Lexer::Next() noexcept {
         if (ByteAt(end) != 0U) {
           end += 2U;
         }
-        return emit(TokenKind::kComment, end);
+        return emit(TokenKind::Comment, end);
       }
-      return emit(TokenKind::kSlash, start + 1U);
-    case CharacterClass::kRemainder:
-      return emit(TokenKind::kRemainder, start + 1U);
-    case CharacterClass::kEquality:
-      return emit(TokenKind::kEquality,
+      return emit(TokenKind::Slash, start + 1U);
+    case CharacterClass::Remainder:
+      return emit(TokenKind::Remainder, start + 1U);
+    case CharacterClass::Equality:
+      return emit(TokenKind::Equality,
                   start + (ByteAt(start + 1U) == static_cast<std::uint8_t>('=') ? 2U : 1U));
-    case CharacterClass::kLessThan:
+    case CharacterClass::LessThan:
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('=')) {
-        return emit(TokenKind::kLessThanOrEqual, start + 2U);
+        return emit(TokenKind::LessThanOrEqual, start + 2U);
       }
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('>')) {
-        return emit(TokenKind::kNotEqual, start + 2U);
+        return emit(TokenKind::NotEqual, start + 2U);
       }
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('<')) {
-        return emit(TokenKind::kLeftShift, start + 2U);
+        return emit(TokenKind::LeftShift, start + 2U);
       }
-      return emit(TokenKind::kLessThan, start + 1U);
-    case CharacterClass::kGreaterThan:
+      return emit(TokenKind::LessThan, start + 1U);
+    case CharacterClass::GreaterThan:
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('=')) {
-        return emit(TokenKind::kGreaterThanOrEqual, start + 2U);
+        return emit(TokenKind::GreaterThanOrEqual, start + 2U);
       }
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('>')) {
-        return emit(TokenKind::kRightShift, start + 2U);
+        return emit(TokenKind::RightShift, start + 2U);
       }
-      return emit(TokenKind::kGreaterThan, start + 1U);
-    case CharacterClass::kBang:
+      return emit(TokenKind::GreaterThan, start + 1U);
+    case CharacterClass::Bang:
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('=')) {
-        return emit(TokenKind::kNotEqual, start + 2U);
+        return emit(TokenKind::NotEqual, start + 2U);
       }
-      return emit(TokenKind::kIllegal, start + 1U);
-    case CharacterClass::kPipe:
+      return emit(TokenKind::Illegal, start + 1U);
+    case CharacterClass::Pipe:
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('|')) {
-        return emit(TokenKind::kConcatenate, start + 2U);
+        return emit(TokenKind::Concatenate, start + 2U);
       }
-      return emit(TokenKind::kBitwiseOr, start + 1U);
-    case CharacterClass::kComma:
-      return emit(TokenKind::kComma, start + 1U);
-    case CharacterClass::kBitwiseAnd:
-      return emit(TokenKind::kBitwiseAnd, start + 1U);
-    case CharacterClass::kBitwiseNot:
-      return emit(TokenKind::kBitwiseNot, start + 1U);
-    case CharacterClass::kDot:
+      return emit(TokenKind::BitwiseOr, start + 1U);
+    case CharacterClass::Comma:
+      return emit(TokenKind::Comma, start + 1U);
+    case CharacterClass::BitwiseAnd:
+      return emit(TokenKind::BitwiseAnd, start + 1U);
+    case CharacterClass::BitwiseNot:
+      return emit(TokenKind::BitwiseNot, start + 1U);
+    case CharacterClass::Dot:
       if (!IsSqliteDigit(ByteAt(start + 1U))) {
-        return emit(TokenKind::kDot, start + 1U);
+        return emit(TokenKind::Dot, start + 1U);
       }
       [[fallthrough]];
-    case CharacterClass::kDigit: {
-      TokenKind kind = TokenKind::kInteger;
+    case CharacterClass::Digit: {
+      TokenKind kind = TokenKind::Integer;
       std::size_t end = start;
       if (first == static_cast<std::uint8_t>('0') &&
           (ByteAt(start + 1U) == static_cast<std::uint8_t>('x') ||
@@ -620,7 +620,7 @@ Token Lexer::Next() noexcept {
           if (IsSqliteHexDigit(ByteAt(end))) {
             ++end;
           } else if (ByteAt(end) == static_cast<std::uint8_t>('_')) {
-            kind = TokenKind::kQuotedNumber;
+            kind = TokenKind::QuotedNumber;
             ++end;
           } else {
             break;
@@ -631,22 +631,22 @@ Token Lexer::Next() noexcept {
           if (IsSqliteDigit(ByteAt(end))) {
             ++end;
           } else if (ByteAt(end) == static_cast<std::uint8_t>('_')) {
-            kind = TokenKind::kQuotedNumber;
+            kind = TokenKind::QuotedNumber;
             ++end;
           } else {
             break;
           }
         }
         if (ByteAt(end) == static_cast<std::uint8_t>('.')) {
-          if (kind == TokenKind::kInteger) {
-            kind = TokenKind::kFloat;
+          if (kind == TokenKind::Integer) {
+            kind = TokenKind::Float;
           }
           ++end;
           while (true) {
             if (IsSqliteDigit(ByteAt(end))) {
               ++end;
             } else if (ByteAt(end) == static_cast<std::uint8_t>('_')) {
-              kind = TokenKind::kQuotedNumber;
+              kind = TokenKind::QuotedNumber;
               ++end;
             } else {
               break;
@@ -659,15 +659,15 @@ Token Lexer::Next() noexcept {
              ((ByteAt(end + 1U) == static_cast<std::uint8_t>('+') ||
                ByteAt(end + 1U) == static_cast<std::uint8_t>('-')) &&
               IsSqliteDigit(ByteAt(end + 2U))))) {
-          if (kind == TokenKind::kInteger) {
-            kind = TokenKind::kFloat;
+          if (kind == TokenKind::Integer) {
+            kind = TokenKind::Float;
           }
           end += 2U;
           while (true) {
             if (IsSqliteDigit(ByteAt(end))) {
               ++end;
             } else if (ByteAt(end) == static_cast<std::uint8_t>('_')) {
-              kind = TokenKind::kQuotedNumber;
+              kind = TokenKind::QuotedNumber;
               ++end;
             } else {
               break;
@@ -676,13 +676,13 @@ Token Lexer::Next() noexcept {
         }
       }
       while (IsSqliteIdentifierByte(ByteAt(end))) {
-        kind = TokenKind::kIllegal;
+        kind = TokenKind::Illegal;
         ++end;
       }
       return emit(kind, end);
     }
-    case CharacterClass::kQuoteString:
-    case CharacterClass::kQuoteIdentifier: {
+    case CharacterClass::QuoteString:
+    case CharacterClass::QuoteIdentifier: {
       const bool bracket = first == static_cast<std::uint8_t>('[');
       const std::uint8_t delimiter = bracket ? static_cast<std::uint8_t>(']') : first;
       std::size_t end = start + 1U;
@@ -693,26 +693,26 @@ Token Lexer::Next() noexcept {
             ++end;
             continue;
           }
-          const TokenKind kind = kCharacterClasses[first] == CharacterClass::kQuoteString
-                                     ? TokenKind::kString
-                                     : TokenKind::kIdentifier;
+          const TokenKind kind = kCharacterClasses[first] == CharacterClass::QuoteString
+                                     ? TokenKind::String
+                                     : TokenKind::Identifier;
           return emit(kind, end);
         }
         ++end;
       }
-      return emit(TokenKind::kIllegal, end);
+      return emit(TokenKind::Illegal, end);
     }
-    case CharacterClass::kVariableNumeric: {
+    case CharacterClass::VariableNumeric: {
       std::size_t end = start + 1U;
       while (IsSqliteDigit(ByteAt(end))) {
         ++end;
       }
-      return emit(TokenKind::kVariable, end);
+      return emit(TokenKind::Variable, end);
     }
-    case CharacterClass::kVariableAlpha: {
+    case CharacterClass::VariableAlpha: {
       std::size_t end = start + 1U;
       std::size_t identifier_bytes = 0;
-      TokenKind kind = TokenKind::kVariable;
+      TokenKind kind = TokenKind::Variable;
       while (ByteAt(end) != 0U) {
         const std::uint8_t byte = ByteAt(end);
         if (IsSqliteIdentifierByte(byte)) {
@@ -726,7 +726,7 @@ Token Lexer::Next() noexcept {
           if (ByteAt(end) == static_cast<std::uint8_t>(')')) {
             ++end;
           } else {
-            kind = TokenKind::kIllegal;
+            kind = TokenKind::Illegal;
           }
           break;
         } else if (byte == static_cast<std::uint8_t>(':') &&
@@ -737,19 +737,19 @@ Token Lexer::Next() noexcept {
         }
       }
       if (identifier_bytes == 0U) {
-        kind = TokenKind::kIllegal;
+        kind = TokenKind::Illegal;
       }
       return emit(kind, end);
     }
-    case CharacterClass::kX:
+    case CharacterClass::X:
       if (ByteAt(start + 1U) == static_cast<std::uint8_t>('\'')) {
         std::size_t end = start + 2U;
         while (IsSqliteHexDigit(ByteAt(end))) {
           ++end;
         }
-        TokenKind kind = TokenKind::kBlob;
+        TokenKind kind = TokenKind::Blob;
         if (ByteAt(end) != static_cast<std::uint8_t>('\'') || ((end - start) % 2U) != 0U) {
-          kind = TokenKind::kIllegal;
+          kind = TokenKind::Illegal;
           while (ByteAt(end) != 0U && ByteAt(end) != static_cast<std::uint8_t>('\'')) {
             ++end;
           }
@@ -760,19 +760,19 @@ Token Lexer::Next() noexcept {
         return emit(kind, end);
       }
       return scan_identifier();
-    case CharacterClass::kBom:
+    case CharacterClass::Bom:
       if (ByteAt(start + 1U) == 0xbbU && ByteAt(start + 2U) == 0xbfU) {
-        return emit(TokenKind::kWhitespace, start + 3U);
+        return emit(TokenKind::Whitespace, start + 3U);
       }
       return scan_identifier();
-    case CharacterClass::kKeyword:
-    case CharacterClass::kIdentifier:
+    case CharacterClass::Keyword:
+    case CharacterClass::Identifier:
       return scan_identifier();
-    case CharacterClass::kIllegal:
-      return emit(TokenKind::kIllegal, start + 1U);
+    case CharacterClass::Illegal:
+      return emit(TokenKind::Illegal, start + 1U);
   }
 
-  return emit(TokenKind::kIllegal, start + 1U);
+  return emit(TokenKind::Illegal, start + 1U);
 }
 
 std::string_view TokenKindName(TokenKind kind) noexcept {
@@ -793,7 +793,7 @@ std::optional<std::string_view> SqliteKeywordName(std::size_t index) noexcept {
 }
 
 bool IsSqliteKeyword(std::string_view text) noexcept {
-  return LookupKeyword(text) != TokenKind::kIdentifier;
+  return LookupKeyword(text) != TokenKind::Identifier;
 }
 
 }  // namespace modern_sqlite

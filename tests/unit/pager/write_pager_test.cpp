@@ -87,7 +87,7 @@ struct MemoryFileState {
       .sector_size = ByteCount{kPageSize},
       .device_characteristics = {},
   };
-  DatabaseLock lock = DatabaseLock::kNone;
+  DatabaseLock lock = DatabaseLock::None;
   std::vector<DatabaseLock> locks;
   std::vector<DatabaseLock> unlocks;
   std::optional<DatabaseLock> failing_lock;
@@ -139,12 +139,12 @@ struct MemoryVfsState {
       static_cast<void>(path);
       file->bytes = file->durable_bytes;
       file->present = file->durable_present;
-      file->lock = DatabaseLock::kNone;
+      file->lock = DatabaseLock::None;
     }
     for (const std::shared_ptr<MemoryFileState>& file : temporary_files) {
       file->bytes = file->durable_bytes;
       file->present = file->durable_present;
-      file->lock = DatabaseLock::kNone;
+      file->lock = DatabaseLock::None;
     }
   }
 };
@@ -160,7 +160,7 @@ class MemoryFile final : public File {
         delete_on_close_(delete_on_close) {}
 
   ~MemoryFile() override {
-    state_->lock = DatabaseLock::kNone;
+    state_->lock = DatabaseLock::None;
     if (delete_on_close_) {
       state_->present = false;
       state_->bytes.clear();
@@ -174,10 +174,10 @@ class MemoryFile final : public File {
     if (state_->failing_read_attempt == state_->read_attempt_count) {
       state_->failing_read_attempt.reset();
       vfs_state_->trace.push_back("read-error:" + name_);
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected read failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected read failure"));
     }
     if (offset.value() > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "test offset is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "test offset is too large"));
     }
     const auto start = static_cast<std::size_t>(offset.value());
     if (start >= state_->bytes.size()) {
@@ -197,15 +197,15 @@ class MemoryFile final : public File {
   }
 
   [[nodiscard]] Status DoWriteAt(ByteView source, FileOffset offset) override {
-    if (access_ != FileAccessMode::kReadWrite) {
-      return std::unexpected(Error::Create(ErrorCode::kReadOnly, "test file is read-only"));
+    if (access_ != FileAccessMode::ReadWrite) {
+      return std::unexpected(Error::Create(ErrorCode::ReadOnly, "test file is read-only"));
     }
     if (offset.value() > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "test offset is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "test offset is too large"));
     }
     const auto start = static_cast<std::size_t>(offset.value());
     if (source.size() > std::numeric_limits<std::size_t>::max() - start) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "test write is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "test write is too large"));
     }
     const std::size_t end = start + source.size();
     ++state_->write_attempt_count;
@@ -226,7 +226,7 @@ class MemoryFile final : public File {
         }
       }
       vfs_state_->trace.push_back("write-error:" + name_);
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected write failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected write failure"));
     }
     if (end > state_->bytes.size()) {
       state_->bytes.resize(end);
@@ -240,22 +240,22 @@ class MemoryFile final : public File {
     ++state_->write_count;
     vfs_state_->trace.push_back("write:" + name_);
     if (vfs_state_->CutAfterMutation()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected crash after write"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected crash after write"));
     }
     return {};
   }
 
   [[nodiscard]] Status DoTruncate(FileSize size) override {
-    if (access_ != FileAccessMode::kReadWrite) {
-      return std::unexpected(Error::Create(ErrorCode::kReadOnly, "test file is read-only"));
+    if (access_ != FileAccessMode::ReadWrite) {
+      return std::unexpected(Error::Create(ErrorCode::ReadOnly, "test file is read-only"));
     }
     if (size.value() > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "test size is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "test size is too large"));
     }
     if (state_->truncate_failures_remaining > 0) {
       --state_->truncate_failures_remaining;
       vfs_state_->trace.push_back("truncate-error:" + name_);
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected truncate failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected truncate failure"));
     }
     state_->bytes.resize(static_cast<std::size_t>(size.value()));
     state_->present = true;
@@ -266,7 +266,7 @@ class MemoryFile final : public File {
     ++state_->truncate_count;
     vfs_state_->trace.push_back("truncate:" + name_);
     if (vfs_state_->CutAfterMutation()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected crash after truncate"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected crash after truncate"));
     }
     return {};
   }
@@ -275,14 +275,14 @@ class MemoryFile final : public File {
     if (state_->sync_failures_remaining > 0) {
       --state_->sync_failures_remaining;
       vfs_state_->trace.push_back("sync-error:" + name_);
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected sync failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected sync failure"));
     }
     ++state_->sync_count;
     state_->durable_bytes = state_->bytes;
     state_->durable_present = state_->present;
     vfs_state_->trace.push_back("sync:" + name_);
     if (vfs_state_->CutAfterMutation()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected crash after sync"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected crash after sync"));
     }
     return {};
   }
@@ -290,7 +290,7 @@ class MemoryFile final : public File {
   [[nodiscard]] Result<FileSize> DoSize() override {
     if (state_->size_failures_remaining > 0) {
       --state_->size_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected size failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected size failure"));
     }
     return FileSize{state_->bytes.size()};
   }
@@ -299,7 +299,7 @@ class MemoryFile final : public File {
     state_->locks.push_back(lock);
     if (state_->failing_lock == lock && state_->lock_failures_remaining > 0) {
       --state_->lock_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kBusy, "injected lock conflict"));
+      return std::unexpected(Error::Create(ErrorCode::Busy, "injected lock conflict"));
     }
     state_->lock = lock;
     return {};
@@ -309,14 +309,14 @@ class MemoryFile final : public File {
     state_->unlocks.push_back(lock);
     if (state_->failing_unlock == lock && state_->unlock_failures_remaining > 0) {
       --state_->unlock_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected unlock failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected unlock failure"));
     }
     state_->lock = lock;
     return {};
   }
 
   [[nodiscard]] Result<bool> DoHasReservedLock() override {
-    return state_->lock >= DatabaseLock::kReserved;
+    return state_->lock >= DatabaseLock::Reserved;
   }
 
   [[nodiscard]] FileProperties DoProperties() const noexcept override { return state_->properties; }
@@ -366,7 +366,7 @@ class MemoryVfs final : public Vfs {
       const auto existing = state_->files.find(*path);
       if (existing == state_->files.end()) {
         if (!options.create) {
-          return std::unexpected(Error::Create(ErrorCode::kNotFound, "test file is absent"));
+          return std::unexpected(Error::Create(ErrorCode::NotFound, "test file is absent"));
         }
         file_state = std::make_shared<MemoryFileState>();
         file_state->durable_present = false;
@@ -374,10 +374,10 @@ class MemoryVfs final : public Vfs {
       } else {
         file_state = existing->second;
         if (!file_state->present && !options.create) {
-          return std::unexpected(Error::Create(ErrorCode::kNotFound, "test file is absent"));
+          return std::unexpected(Error::Create(ErrorCode::NotFound, "test file is absent"));
         }
         if (options.exclusive_create && file_state->present) {
-          return std::unexpected(Error::Create(ErrorCode::kCannotOpen, "test file already exists"));
+          return std::unexpected(Error::Create(ErrorCode::CannotOpen, "test file already exists"));
         }
       }
     }
@@ -392,7 +392,7 @@ class MemoryVfs final : public Vfs {
   [[nodiscard]] Status DoDelete(std::string_view path, DirectorySync) override {
     const auto file = state_->files.find(path);
     if (file == state_->files.end() || !file->second->present) {
-      return std::unexpected(Error::Create(ErrorCode::kNotFound, "test file is absent"));
+      return std::unexpected(Error::Create(ErrorCode::NotFound, "test file is absent"));
     }
     if (state_->failing_delete == path && state_->delete_failures_remaining > 0) {
       --state_->delete_failures_remaining;
@@ -403,7 +403,7 @@ class MemoryVfs final : public Vfs {
         file->second->durable_bytes.clear();
       }
       state_->trace.push_back("delete-error:" + std::string{path});
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected delete failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected delete failure"));
     }
     file->second->present = false;
     file->second->bytes.clear();
@@ -411,7 +411,7 @@ class MemoryVfs final : public Vfs {
     file->second->durable_bytes.clear();
     state_->trace.push_back("delete:" + std::string{path});
     if (state_->CutAfterMutation()) {
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected crash after delete"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected crash after delete"));
     }
     return {};
   }
@@ -831,21 +831,21 @@ TEST(WritePager, OpensReadWriteAndTransitionsThroughAnEmptyWriteTransaction) {
   std::unique_ptr<Pager> pager = OpenWritable(environment);
   ASSERT_NE(nullptr, pager);
   ASSERT_FALSE(environment.state->opens.empty());
-  EXPECT_EQ(FileAccessMode::kReadWrite, environment.state->opens.front().second.access);
+  EXPECT_EQ(FileAccessMode::ReadWrite, environment.state->opens.front().second.access);
   EXPECT_TRUE(environment.state->opens.front().second.create);
   EXPECT_TRUE(pager->writable());
-  EXPECT_EQ(PagerState::kOpen, pager->state());
+  EXPECT_EQ(PagerState::Open, pager->state());
 
   ASSERT_TRUE(pager->BeginRead().has_value());
   ASSERT_TRUE(pager->BeginWrite().has_value());
-  EXPECT_EQ(PagerState::kWriterLocked, pager->state());
+  EXPECT_EQ(PagerState::WriterLocked, pager->state());
   ASSERT_EQ(2U, environment.main->locks.size());
-  EXPECT_EQ(DatabaseLock::kShared, environment.main->locks[0]);
-  EXPECT_EQ(DatabaseLock::kReserved, environment.main->locks[1]);
+  EXPECT_EQ(DatabaseLock::Shared, environment.main->locks[0]);
+  EXPECT_EQ(DatabaseLock::Reserved, environment.main->locks[1]);
   EXPECT_FALSE(environment.JournalPresent());
 
   ASSERT_TRUE(pager->Commit().has_value());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
   EXPECT_FALSE(environment.JournalPresent());
   EXPECT_TRUE(pager->EndRead().has_value());
 }
@@ -857,8 +857,8 @@ TEST(EphemeralPager, OpensOnePathlessTransientFileWithoutDurabilityProtocols) {
   ASSERT_EQ(1U, environment.state->opens.size());
   EXPECT_EQ("<temporary>", environment.state->opens[0].first);
   EXPECT_EQ((FileOpenOptions{
-                .kind = FileKind::kTransientDatabase,
-                .access = FileAccessMode::kReadWrite,
+                .kind = FileKind::TransientDatabase,
+                .access = FileAccessMode::ReadWrite,
                 .create = true,
                 .exclusive_create = true,
                 .delete_on_close = true,
@@ -871,28 +871,28 @@ TEST(EphemeralPager, OpensOnePathlessTransientFileWithoutDurabilityProtocols) {
   EXPECT_TRUE(pager->path().empty());
 
   ASSERT_TRUE(pager->BeginRead().has_value());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
   EXPECT_EQ(nullptr, pager->header());
   EXPECT_EQ(0U, pager->page_count());
   ASSERT_TRUE(pager->EndRead().has_value());
-  EXPECT_EQ(PagerState::kOpen, pager->state());
+  EXPECT_EQ(PagerState::Open, pager->state());
   ASSERT_TRUE(pager->BeginRead().has_value());
   ASSERT_TRUE(pager->BeginWrite().has_value());
-  EXPECT_EQ(PagerState::kWriterLocked, pager->state());
+  EXPECT_EQ(PagerState::WriterLocked, pager->state());
   EXPECT_TRUE(pager->ClaimWriteCoordinator().has_value());
   const auto duplicate = pager->ClaimWriteCoordinator();
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kLocked, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Locked, duplicate.error().code());
 
   const auto savepoint = pager->CreateSavepoint();
   ASSERT_FALSE(savepoint.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, savepoint.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, savepoint.error().code());
   const auto committed = pager->Commit();
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, committed.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, committed.error().code());
   const auto rolled_back = pager->Rollback();
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, rolled_back.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, rolled_back.error().code());
 
   EXPECT_TRUE(temporary->locks.empty());
   EXPECT_TRUE(temporary->unlocks.empty());
@@ -912,17 +912,17 @@ TEST(EphemeralPager, ValidatesBeforeVfsUseAndPropagatesPathlessOpenFailure) {
                                                 .cache_capacity_pages = 1,
                                             });
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid.error().code());
   EXPECT_TRUE(environment.state->opens.empty());
 
-  environment.state->failing_temporary_open = ErrorCode::kIo;
+  environment.state->failing_temporary_open = ErrorCode::Io;
   const auto failed =
       Pager::OpenEphemeral(environment.vfs, PagerOptions{
                                                 .empty_database_page_size = ByteCount{kPageSize},
                                                 .cache_capacity_pages = 1,
                                             });
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_EQ(1U, environment.state->opens.size());
   EXPECT_TRUE(environment.state->temporary_files.empty());
 }
@@ -950,7 +950,7 @@ TEST(EphemeralPager, MemoryModeRetainsDirtyPagesWithoutVfsAndEnforcesPageLimit) 
   }
   const auto exceeded = pager->AllocatePage();
   ASSERT_FALSE(exceeded.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, exceeded.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, exceeded.error().code());
 
   auto first = pager->ReadPage(PageNumber{1});
   ASSERT_TRUE(first.has_value());
@@ -973,21 +973,21 @@ TEST(EphemeralPager, MemoryModeRejectsInvalidPageGeometryBeforeVfsUse) {
                                                       .cache_capacity_pages = 2,
                                                   });
   ASSERT_FALSE(invalid_page.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_page.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_page.error().code());
   const auto zero_limit = Pager::OpenEphemeralMemory(
       environment.vfs, PagerOptions{
                            .empty_database_page_size = ByteCount{kPageSize},
                            .cache_capacity_pages = 0,
                        });
   ASSERT_FALSE(zero_limit.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, zero_limit.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, zero_limit.error().code());
   const auto oversized_limit = Pager::OpenEphemeralMemory(
       environment.vfs, PagerOptions{
                            .empty_database_page_size = ByteCount{kPageSize},
                            .cache_capacity_pages = std::numeric_limits<std::size_t>::max(),
                        });
   ASSERT_FALSE(oversized_limit.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, oversized_limit.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, oversized_limit.error().code());
   EXPECT_TRUE(environment.state->opens.empty());
 }
 
@@ -1048,7 +1048,7 @@ TEST(EphemeralPager, PropagatesSpilledPageReadFailureAndRemainsRetryable) {
 
   const auto failed = pager->ReadPage(PageNumber{1});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_FALSE(pager->write_failure_code().has_value());
 
   const auto retried = pager->ReadPage(PageNumber{1});
@@ -1118,11 +1118,11 @@ TEST(EphemeralPager, PoisonsTheWriteGenerationAfterDirectIoFailure) {
 
   const auto failed = pager->AllocatePage();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-  EXPECT_EQ(ErrorCode::kIo, pager->write_failure_code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, pager->write_failure_code());
   const auto blocked = pager->AllocatePage();
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kIo, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Io, blocked.error().code());
 
   pager.reset();
   EXPECT_FALSE(temporary->present);
@@ -1141,7 +1141,7 @@ TEST(WritePager, ClaimsOneWriteCoordinatorPerAdmittedGeneration) {
   ASSERT_TRUE(pager->ClaimWriteCoordinator().has_value());
   const auto duplicate = pager->ClaimWriteCoordinator();
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kLocked, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Locked, duplicate.error().code());
 
   const auto savepoint = pager->CreateSavepoint();
   ASSERT_TRUE(savepoint.has_value());
@@ -1177,26 +1177,26 @@ TEST(WritePager, FailedCommitKeepsTheWriteCoordinatorClaimLatched) {
   const auto first = pager->Commit();
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kIo, first.error().code());
+  EXPECT_EQ(ErrorCode::Io, first.error().code());
   EXPECT_GT(pager->write_transaction_generation(), transaction_generation);
   const auto reopened = pager->ClaimWriteCoordinator();
   ASSERT_FALSE(reopened.has_value());
-  EXPECT_EQ(ErrorCode::kLocked, reopened.error().code());
+  EXPECT_EQ(ErrorCode::Locked, reopened.error().code());
   const auto write = pager->WritePage(PageNumber{2});
   ASSERT_FALSE(write.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, write.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, write.error().code());
   const auto allocated = pager->AllocatePage();
   ASSERT_FALSE(allocated.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, allocated.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, allocated.error().code());
   const auto late_savepoint = pager->CreateSavepoint();
   ASSERT_FALSE(late_savepoint.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, late_savepoint.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, late_savepoint.error().code());
   const auto released = pager->ReleaseSavepoint(*savepoint);
   ASSERT_FALSE(released.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, released.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, released.error().code());
   const auto truncated = pager->TruncateImage(pager->page_count());
   ASSERT_FALSE(truncated.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, truncated.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, truncated.error().code());
 
   ASSERT_TRUE(pager->RollbackToSavepoint(*savepoint).has_value());
   ASSERT_TRUE(pager->ClaimWriteCoordinator().has_value());
@@ -1215,13 +1215,13 @@ TEST(WritePager, BusyExclusiveLockDuringCommitKeepsWriteTransactionUnsealed) {
     writable->mutable_bytes().value()[100] = std::byte{0x7f};
   }
   const std::uint64_t transaction_generation = pager->write_transaction_generation();
-  environment.main->failing_lock = DatabaseLock::kExclusive;
+  environment.main->failing_lock = DatabaseLock::Exclusive;
   environment.main->lock_failures_remaining = 1;
 
   const auto first = pager->Commit();
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, first.error().code());
+  EXPECT_EQ(ErrorCode::Busy, first.error().code());
   EXPECT_EQ(transaction_generation, pager->write_transaction_generation());
   {
     auto additional = pager->WritePage(PageNumber{2});
@@ -1249,7 +1249,7 @@ TEST(WritePager, CoordinatorFailurePoisonsTheGenerationAndRollsBackExactly) {
     ASSERT_TRUE(writable.has_value());
     writable->mutable_bytes().value()[100] = std::byte{0x5a};
   }
-  constexpr ErrorCode failure_code = ErrorCode::kBusy;
+  constexpr ErrorCode failure_code = ErrorCode::Busy;
   pager->ReportWriteCoordinatorFailure(failure_code);
   EXPECT_EQ(failure_code, pager->write_failure_code());
 
@@ -1282,11 +1282,11 @@ TEST(WritePager, EmptyInitializationRollbackCommitsAsANoOp) {
   const auto savepoint = pager->CreateSavepoint();
   ASSERT_TRUE(savepoint.has_value());
   ASSERT_TRUE(test::InitializeEmptyBtreeImage(*pager).has_value());
-  environment.main->failing_lock = DatabaseLock::kExclusive;
+  environment.main->failing_lock = DatabaseLock::Exclusive;
   environment.main->lock_failures_remaining = 1;
   const auto failed_commit = pager->Commit();
   ASSERT_FALSE(failed_commit.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, failed_commit.error().code());
+  EXPECT_EQ(ErrorCode::Busy, failed_commit.error().code());
 
   ASSERT_TRUE(pager->RollbackToSavepoint(*savepoint).has_value());
   EXPECT_EQ(0U, pager->page_count());
@@ -1308,9 +1308,9 @@ TEST(WritePager, RejectsUnsupportedWriteFormatsBeforeReservedLock) {
   const auto begun = pager->BeginWrite();
 
   ASSERT_FALSE(begun.has_value());
-  EXPECT_EQ(ErrorCode::kProtocol, begun.error().code());
+  EXPECT_EQ(ErrorCode::Protocol, begun.error().code());
   ASSERT_EQ(1U, environment.main->locks.size());
-  EXPECT_EQ(DatabaseLock::kShared, environment.main->locks.front());
+  EXPECT_EQ(DatabaseLock::Shared, environment.main->locks.front());
   EXPECT_FALSE(environment.JournalPresent());
 }
 
@@ -1330,7 +1330,7 @@ TEST(WritePager, GrantsExclusiveMutableAccessOnlyAfterJournalCapture) {
   }
   const auto busy = pager->WritePage(PageNumber{2});
   ASSERT_FALSE(busy.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy.error().code());
   reader.reset();
 
   {
@@ -1340,14 +1340,14 @@ TEST(WritePager, GrantsExclusiveMutableAccessOnlyAfterJournalCapture) {
     writable->mutable_bytes().value()[100] = std::byte{0x7f};
     const auto aliased_read = pager->ReadPage(PageNumber{2});
     ASSERT_FALSE(aliased_read.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, aliased_read.error().code());
+    EXPECT_EQ(ErrorCode::Busy, aliased_read.error().code());
   }
-  EXPECT_EQ(PagerState::kWriterCacheModified, pager->state());
+  EXPECT_EQ(PagerState::WriterCacheModified, pager->state());
 
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(original, environment.main->bytes[kPageSize + 100U]);
   EXPECT_FALSE(environment.JournalPresent());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, CommitsJournalBeforeDatabaseAndDatabaseBeforeJournalDeletion) {
@@ -1365,7 +1365,7 @@ TEST(WritePager, CommitsJournalBeforeDatabaseAndDatabaseBeforeJournalDeletion) {
   ASSERT_TRUE(pager->Commit().has_value());
 
   EXPECT_EQ(std::byte{0x7f}, environment.main->bytes[kPageSize + 100U]);
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
   EXPECT_FALSE(environment.JournalPresent());
   const std::string journal_name = std::string{kCanonicalPath} + "-journal";
   const std::size_t journal_sync = environment.TraceIndex("sync:" + journal_name);
@@ -1423,7 +1423,7 @@ TEST(WritePager, SpillsUnderPressureAndFullRollbackRestoresTheDatabase) {
     ASSERT_TRUE(trigger.has_value());
   }
 
-  EXPECT_EQ(PagerState::kWriterDatabaseModified, pager->state());
+  EXPECT_EQ(PagerState::WriterDatabaseModified, pager->state());
   EXPECT_EQ(std::byte{0x7f}, environment.main->bytes[kPageSize + 100U]);
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(std::byte{2}, environment.main->bytes[kPageSize + 100U]);
@@ -1462,7 +1462,7 @@ TEST(WritePager, FullRollbackDoesNotPublishANewerUnsynchronizedCohort) {
   ASSERT_TRUE(pager->BeginRead().has_value());
   ASSERT_TRUE(pager->BeginWrite().has_value());
   ASSERT_TRUE(DirtyFivePages(*pager, 0x10U));
-  ASSERT_EQ(PagerState::kWriterDatabaseModified, pager->state());
+  ASSERT_EQ(PagerState::WriterDatabaseModified, pager->state());
   const auto journal = environment.JournalFile();
   const std::uint32_t durable_records =
       LoadBigEndian<std::uint32_t>(std::span<const std::byte, sizeof(std::uint32_t)>{
@@ -1492,14 +1492,14 @@ TEST(WritePager, SavepointRollbackWritesOnlyItsDurableMainPrefixWithoutPublishin
     WritableEnvironment environment{MakeDatabaseImage(3)};
     if (safe_append) {
       environment.main->properties.device_characteristics =
-          DeviceCharacteristics{}.With(DeviceCapability::kSafeAppend);
+          DeviceCharacteristics{}.With(DeviceCapability::SafeAppend);
     }
     const ByteBuffer original = ByteBuffer::CopyOf(environment.main->bytes);
     std::optional<JournalSavepointId> savepoint;
     const std::unique_ptr<Pager> pager = PrepareMixedSavepointCohorts(environment, savepoint);
     ASSERT_NE(nullptr, pager);
     ASSERT_TRUE(savepoint.has_value());
-    ASSERT_EQ(PagerState::kWriterDatabaseModified, pager->state());
+    ASSERT_EQ(PagerState::WriterDatabaseModified, pager->state());
     const auto journal = environment.JournalFile();
     ASSERT_NE(nullptr, journal);
     const std::size_t syncs = journal->sync_count;
@@ -1535,7 +1535,7 @@ TEST(WritePager, SavepointRollbackKeepsUnsynchronizedStatementImagesOutOfTheData
     WritableEnvironment environment{MakeDatabaseImage(5)};
     if (safe_append) {
       environment.main->properties.device_characteristics =
-          DeviceCharacteristics{}.With(DeviceCapability::kSafeAppend);
+          DeviceCharacteristics{}.With(DeviceCapability::SafeAppend);
     }
     const ByteBuffer original = ByteBuffer::CopyOf(environment.main->bytes);
     const std::unique_ptr<Pager> pager = PrepareMixedJournalCohorts(environment);
@@ -1588,7 +1588,7 @@ TEST(WritePager, DontWriteRevokesAccessAndSkipsTheDatabaseWrite) {
     };
     const auto moved = pager->PermutePageNumbers(same_page);
     ASSERT_FALSE(moved.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, moved.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, moved.error().code());
   }
 
   ASSERT_TRUE(pager->Commit().has_value());
@@ -1618,7 +1618,7 @@ TEST(WritePager, DontWriteSpillPublishesWritebackReadinessWithoutRepublishingALa
   const std::size_t syncs = journal->sync_count;
   ASSERT_GT(syncs, 0U);
   EXPECT_EQ(0U, environment.main->write_count);
-  ASSERT_EQ(PagerState::kWriterDatabaseModified, pager->state());
+  ASSERT_EQ(PagerState::WriterDatabaseModified, pager->state());
   {
     auto page = pager->WritePage(PageNumber{4});
     ASSERT_TRUE(page.has_value());
@@ -1674,7 +1674,7 @@ TEST(WritePager, FullRollbackSkipsEqualSizeTruncationAndRetainsArmedFailure) {
     const auto trigger = pager->ReadPage(PageNumber{1});
     ASSERT_TRUE(trigger.has_value());
   }
-  ASSERT_EQ(PagerState::kWriterDatabaseModified, pager->state());
+  ASSERT_EQ(PagerState::WriterDatabaseModified, pager->state());
   ASSERT_EQ(0U, environment.main->write_count);
   environment.main->truncate_failures_remaining = 1;
 
@@ -1684,7 +1684,7 @@ TEST(WritePager, FullRollbackSkipsEqualSizeTruncationAndRetainsArmedFailure) {
   EXPECT_EQ(0U, environment.main->truncate_count);
   EXPECT_EQ(2U, environment.main->write_count);
   EXPECT_EQ(1U, environment.main->sync_count);
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
   EXPECT_TRUE(std::ranges::equal(original.view(), ByteView{environment.main->bytes}));
 }
 
@@ -1704,14 +1704,14 @@ TEST(WritePager, FullRollbackReportsActualSizeFailureBeforeRestoringImages) {
     const auto trigger = pager->ReadPage(PageNumber{1});
     ASSERT_TRUE(trigger.has_value());
   }
-  ASSERT_EQ(PagerState::kWriterDatabaseModified, pager->state());
+  ASSERT_EQ(PagerState::WriterDatabaseModified, pager->state());
   environment.main->size_failures_remaining = 1;
 
   const auto rolled_back = pager->Rollback();
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kIo, rolled_back.error().code());
-  EXPECT_EQ(PagerState::kError, pager->state());
+  EXPECT_EQ(ErrorCode::Io, rolled_back.error().code());
+  EXPECT_EQ(PagerState::Error, pager->state());
   EXPECT_TRUE(environment.JournalPresent());
   EXPECT_EQ(0, environment.main->size_failures_remaining);
   EXPECT_EQ(0U, environment.main->write_count);
@@ -1764,7 +1764,7 @@ TEST(WritePager, CacheOnlySavepointRollbackDoesNotConsumePendingJournalSynchroni
   EXPECT_EQ(0U, journal->sync_count);
   EXPECT_EQ(1, journal->sync_failures_remaining);
   EXPECT_EQ(locks, environment.main->locks.size());
-  EXPECT_EQ(PagerState::kWriterCacheModified, pager->state());
+  EXPECT_EQ(PagerState::WriterCacheModified, pager->state());
   {
     const auto restored = pager->ReadPage(PageNumber{2});
     ASSERT_TRUE(restored.has_value());
@@ -1776,11 +1776,11 @@ TEST(WritePager, CacheOnlySavepointRollbackDoesNotConsumePendingJournalSynchroni
 
   const auto committed = pager->Commit();
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, committed.error().code());
+  EXPECT_EQ(ErrorCode::Io, committed.error().code());
   EXPECT_EQ(0, journal->sync_failures_remaining);
   EXPECT_EQ(0U, environment.main->write_count);
   ASSERT_TRUE(pager->Rollback().has_value());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
   EXPECT_EQ(std::byte{2}, environment.main->bytes[kPageSize + 100U]);
 }
 
@@ -1848,13 +1848,13 @@ TEST(WritePager, MakesTruncationTerminalAndDurableBeforePhysicalCleanup) {
   retained.emplace(std::move(*retained_result));
   const auto pinned = pager->TruncateImage(2);
   ASSERT_FALSE(pinned.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, pinned.error().code());
+  EXPECT_EQ(ErrorCode::Busy, pinned.error().code());
   retained.reset();
 
   ASSERT_TRUE(pager->TruncateImage(2).has_value());
   const auto later_write = pager->WritePage(PageNumber{2});
   ASSERT_FALSE(later_write.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, later_write.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, later_write.error().code());
   ASSERT_TRUE(pager->Commit().has_value());
   EXPECT_EQ(kPageSize * 2U, environment.main->bytes.size());
   EXPECT_EQ(2U, LoadBigEndian<std::uint32_t>(
@@ -1927,11 +1927,11 @@ TEST(WritePager, RetainsHotJournalWhenTheRecoveryHeaderReadIsShort) {
 
   EXPECT_FALSE(recovered.has_value());
   if (!recovered.has_value()) {
-    EXPECT_EQ(ErrorCode::kIo, recovered.error().code());
+    EXPECT_EQ(ErrorCode::Io, recovered.error().code());
     EXPECT_EQ(10, recovered.error().primary_sqlite_code());
     EXPECT_EQ(10 | (2 << 8), recovered.error().sqlite_code());
   }
-  EXPECT_EQ(PagerState::kError, failed->state());
+  EXPECT_EQ(PagerState::Error, failed->state());
   EXPECT_FALSE(failed->in_read_transaction());
   EXPECT_EQ(nullptr, failed->header());
   EXPECT_TRUE(environment.JournalPresent());
@@ -1957,14 +1957,14 @@ TEST(WritePager, UpdatesTheChangeCounterOnlyOnceAcrossExclusiveLockRetry) {
     ASSERT_TRUE(writable.has_value());
     writable->mutable_bytes().value()[100] = std::byte{0x7f};
   }
-  environment.main->failing_lock = DatabaseLock::kExclusive;
+  environment.main->failing_lock = DatabaseLock::Exclusive;
   environment.main->lock_failures_remaining = 1;
 
   const auto first = pager->Commit();
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, first.error().code());
-  EXPECT_EQ(PagerState::kWriterCacheModified, pager->state());
+  EXPECT_EQ(ErrorCode::Busy, first.error().code());
+  EXPECT_EQ(PagerState::WriterCacheModified, pager->state());
   ASSERT_TRUE(pager->Commit().has_value());
   EXPECT_EQ(8U, LoadBigEndian<std::uint32_t>(
                     std::span<const std::byte, 4>{environment.main->bytes.data() + 24, 4}));
@@ -1990,11 +1990,11 @@ TEST(WritePager, RollsBackAfterAPartiallyFailedDatabaseWrite) {
   const auto committed = pager->Commit();
 
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, committed.error().code());
+  EXPECT_EQ(ErrorCode::Io, committed.error().code());
   ASSERT_NE(original, environment.main->bytes);
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(original, environment.main->bytes);
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, SavepointRollbackRetainsSpilledGrowthUntilCommit) {
@@ -2068,8 +2068,8 @@ TEST(WritePager, SavepointRollbackRetainsExtentFailureUntilFinalizedCleanup) {
     EXPECT_EQ(fail_size ? 0 : 1, environment.main->truncate_failures_remaining);
     const auto committed = pager->Commit();
     ASSERT_FALSE(committed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, committed.error().code());
-    EXPECT_EQ(PagerState::kWriterFinished, pager->state());
+    EXPECT_EQ(ErrorCode::Io, committed.error().code());
+    EXPECT_EQ(PagerState::WriterFinished, pager->state());
     EXPECT_FALSE(environment.JournalPresent());
     EXPECT_EQ(3U * kPageSize, environment.main->bytes.size());
     const std::size_t writes = environment.main->write_count;
@@ -2081,7 +2081,7 @@ TEST(WritePager, SavepointRollbackRetainsExtentFailureUntilFinalizedCleanup) {
     EXPECT_EQ(1U, environment.main->truncate_count);
     EXPECT_EQ(writes, environment.main->write_count);
     EXPECT_EQ(syncs, environment.main->sync_count);
-    EXPECT_EQ(PagerState::kReader, pager->state());
+    EXPECT_EQ(PagerState::Reader, pager->state());
   }
 }
 
@@ -2174,7 +2174,7 @@ TEST(WritePager, ReturnedToEmptySavepointCleansSpilledBytesDuringNoOpCommit) {
   EXPECT_TRUE(vfs.database_bytes().empty());
   EXPECT_EQ(writes, vfs.total_database_writes());
   EXPECT_EQ(syncs, vfs.total_database_syncs());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, WriterFinishedAllowsOnlyTheMatchingCleanupRetry) {
@@ -2188,22 +2188,22 @@ TEST(WritePager, WriterFinishedAllowsOnlyTheMatchingCleanupRetry) {
     ASSERT_TRUE(writable.has_value());
     writable->mutable_bytes().value()[100] = std::byte{0x7f};
   }
-  environment.main->failing_unlock = DatabaseLock::kShared;
+  environment.main->failing_unlock = DatabaseLock::Shared;
   environment.main->unlock_failures_remaining = 1;
 
   const auto committed = pager->Commit();
 
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, committed.error().code());
-  EXPECT_EQ(PagerState::kWriterFinished, pager->state());
+  EXPECT_EQ(ErrorCode::Io, committed.error().code());
+  EXPECT_EQ(PagerState::WriterFinished, pager->state());
   const auto read = pager->ReadPage(PageNumber{1});
   ASSERT_FALSE(read.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, read.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, read.error().code());
   const auto rollback = pager->Rollback();
   ASSERT_FALSE(rollback.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, rollback.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, rollback.error().code());
   ASSERT_TRUE(pager->Commit().has_value());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, CacheOnlyRollbackPerformsNoDatabaseIo) {
@@ -2285,7 +2285,7 @@ TEST(WritePager, SavepointReplayPreservesADirtyCachedImageAfterDatabaseWriteback
       const auto trigger = pager->ReadPage(PageNumber{1});
       ASSERT_TRUE(trigger.has_value());
     }
-    ASSERT_EQ(PagerState::kWriterDatabaseModified, pager->state());
+    ASSERT_EQ(PagerState::WriterDatabaseModified, pager->state());
     const auto savepoint = pager->CreateSavepoint();
     ASSERT_TRUE(savepoint.has_value());
     {
@@ -2302,7 +2302,7 @@ TEST(WritePager, SavepointReplayPreservesADirtyCachedImageAfterDatabaseWriteback
 
     if (fail_write) {
       ASSERT_FALSE(rolled_back.has_value());
-      EXPECT_EQ(ErrorCode::kIo, rolled_back.error().code());
+      EXPECT_EQ(ErrorCode::Io, rolled_back.error().code());
       EXPECT_EQ(writes, environment.main->write_count);
       EXPECT_EQ(std::byte{3}, environment.main->bytes[2U * kPageSize + 100U]);
     } else {
@@ -2333,12 +2333,12 @@ TEST(WritePager, SavepointReplayPreservesTheWriterLockedStateWhenNothingChanged)
 
   ASSERT_TRUE(pager->RollbackToSavepoint(*savepoint).has_value());
 
-  EXPECT_EQ(PagerState::kWriterLocked, pager->state());
+  EXPECT_EQ(PagerState::WriterLocked, pager->state());
   EXPECT_EQ(0U, environment.main->write_count);
   EXPECT_EQ(0U, environment.main->sync_count);
   EXPECT_EQ(0U, environment.main->truncate_count);
   ASSERT_TRUE(pager->Commit().has_value());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, JournalRecordFailureNeverGrantsMutableAccessAndRequiresRollback) {
@@ -2353,27 +2353,27 @@ TEST(WritePager, JournalRecordFailureNeverGrantsMutableAccessAndRequiresRollback
   const auto first = pager->WritePage(PageNumber{2});
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kIo, first.error().code());
-  EXPECT_EQ(PagerState::kWriterLocked, pager->state());
-  EXPECT_EQ(ErrorCode::kIo, pager->write_failure_code());
+  EXPECT_EQ(ErrorCode::Io, first.error().code());
+  EXPECT_EQ(PagerState::WriterLocked, pager->state());
+  EXPECT_EQ(ErrorCode::Io, pager->write_failure_code());
   const auto claimed = pager->ClaimWriteCoordinator();
   ASSERT_FALSE(claimed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, claimed.error().code());
+  EXPECT_EQ(ErrorCode::Io, claimed.error().code());
   const auto second = pager->WritePage(PageNumber{2});
   ASSERT_FALSE(second.has_value());
-  EXPECT_EQ(ErrorCode::kIo, second.error().code());
+  EXPECT_EQ(ErrorCode::Io, second.error().code());
   const auto allocated = pager->AllocatePage();
   ASSERT_FALSE(allocated.has_value());
-  EXPECT_EQ(ErrorCode::kIo, allocated.error().code());
+  EXPECT_EQ(ErrorCode::Io, allocated.error().code());
   const auto savepoint = pager->CreateSavepoint();
   ASSERT_FALSE(savepoint.has_value());
-  EXPECT_EQ(ErrorCode::kIo, savepoint.error().code());
+  EXPECT_EQ(ErrorCode::Io, savepoint.error().code());
   const auto truncated = pager->TruncateImage(1);
   ASSERT_FALSE(truncated.has_value());
-  EXPECT_EQ(ErrorCode::kIo, truncated.error().code());
+  EXPECT_EQ(ErrorCode::Io, truncated.error().code());
   const auto committed = pager->Commit();
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, committed.error().code());
+  EXPECT_EQ(ErrorCode::Io, committed.error().code());
   EXPECT_EQ(0U, environment.main->write_count);
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_FALSE(environment.JournalPresent());
@@ -2458,14 +2458,14 @@ TEST(WritePager, RejectsConsumedAndForeignWritePinHandoffs) {
     ASSERT_TRUE(read.has_value());
     const auto consumed = pager->ReadPage(std::move(*write));
     ASSERT_FALSE(consumed.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, consumed.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, consumed.error().code());
     auto wrong_owner = foreign->WritePage(PageNumber{2});
     ASSERT_TRUE(wrong_owner.has_value());
     const std::size_t events = environment.state->trace.size();
     const std::size_t foreign_events = foreign_environment.state->trace.size();
     const auto rejected = pager->ReadPage(std::move(*wrong_owner));
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
     EXPECT_EQ(events, environment.state->trace.size());
     EXPECT_EQ(foreign_events, foreign_environment.state->trace.size());
   }
@@ -2489,7 +2489,7 @@ TEST(WritePager, RePromotesAHandedOffFrameOnlyAfterItsReadPeerCloses) {
     ASSERT_TRUE(peer.has_value());
     const auto blocked = pager->WritePage(std::move(*read));
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+    EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
     auto promoted = pager->WritePage(std::move(*peer));
     ASSERT_TRUE(promoted.has_value());
     EXPECT_EQ(frame, &promoted->frame());
@@ -2514,7 +2514,7 @@ TEST(WritePager, RejectsReadPinPromotionWhileAnotherPinExists) {
     const auto promoted = pager->WritePage(std::move(*first));
 
     ASSERT_FALSE(promoted.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, promoted.error().code());
+    EXPECT_EQ(ErrorCode::Busy, promoted.error().code());
     EXPECT_EQ(PageNumber{2}, second->frame().page_number());
   }
   ASSERT_TRUE(pager->Rollback().has_value());
@@ -2540,7 +2540,7 @@ TEST(WritePager, PromotedReadPinJournalFailureReleasesTheCleanFrame) {
     const auto promoted = pager->WritePage(std::move(*read));
 
     ASSERT_FALSE(promoted.has_value());
-    EXPECT_EQ(ErrorCode::kIo, promoted.error().code());
+    EXPECT_EQ(ErrorCode::Io, promoted.error().code());
   }
   {
     auto read = pager->ReadPage(PageNumber{2});
@@ -2550,7 +2550,7 @@ TEST(WritePager, PromotedReadPinJournalFailureReleasesTheCleanFrame) {
     EXPECT_EQ(std::byte{2}, read->frame().bytes()[100]);
     EXPECT_EQ(reads, environment.main->read_count);
   }
-  EXPECT_EQ(ErrorCode::kIo, pager->write_failure_code());
+  EXPECT_EQ(ErrorCode::Io, pager->write_failure_code());
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_FALSE(environment.JournalPresent());
 }
@@ -2572,7 +2572,7 @@ TEST(WritePager, RejectsAConsumedReadPinWithoutDereferencingIt) {
   const auto repeated = pager->WritePage(std::move(*read));
 
   ASSERT_FALSE(repeated.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, repeated.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, repeated.error().code());
   ASSERT_TRUE(pager->Rollback().has_value());
 }
 
@@ -2601,7 +2601,7 @@ TEST(WritePager, RejectsForeignPermutationPinsBeforeOpeningTheJournal) {
     const auto permuted = pager->PermutePageNumbers(rekeys);
 
     ASSERT_FALSE(permuted.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, permuted.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, permuted.error().code());
     EXPECT_EQ(PageNumber{2}, second->frame().page_number());
     EXPECT_EQ(PageNumber{3}, third->frame().page_number());
     EXPECT_FALSE(environment.JournalPresent());
@@ -2630,7 +2630,7 @@ TEST(WritePager, RejectsInvalidPermutationWithoutChangingPageNumbers) {
     const auto permuted = pager->PermutePageNumbers(rekeys);
 
     ASSERT_FALSE(permuted.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, permuted.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, permuted.error().code());
     EXPECT_EQ(PageNumber{2}, second->frame().page_number());
     EXPECT_EQ(PageNumber{3}, third->frame().page_number());
   }
@@ -2654,7 +2654,7 @@ TEST(WritePager, RejectsASinglePageMoveThatIsNotAPermutation) {
     const auto permuted = pager->PermutePageNumbers(rekeys);
 
     ASSERT_FALSE(permuted.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, permuted.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, permuted.error().code());
     EXPECT_EQ(PageNumber{2}, second->frame().page_number());
   }
   ASSERT_TRUE(pager->Rollback().has_value());
@@ -2788,13 +2788,13 @@ TEST(WritePager, JournalSyncFailurePermitsOnlyRollbackAndDoesNotWriteTheDatabase
   const auto committed = pager->Commit();
 
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, committed.error().code());
+  EXPECT_EQ(ErrorCode::Io, committed.error().code());
   const auto write = pager->WritePage(PageNumber{1});
   ASSERT_FALSE(write.has_value());
-  EXPECT_EQ(ErrorCode::kIo, write.error().code());
+  EXPECT_EQ(ErrorCode::Io, write.error().code());
   EXPECT_EQ(0U, environment.main->write_count);
   ASSERT_TRUE(pager->Rollback().has_value());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, DatabaseSyncFailureRollsBackEveryWrittenPage) {
@@ -2814,11 +2814,11 @@ TEST(WritePager, DatabaseSyncFailureRollsBackEveryWrittenPage) {
   const auto committed = pager->Commit();
 
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, committed.error().code());
+  EXPECT_EQ(ErrorCode::Io, committed.error().code());
   ASSERT_NE(original, environment.main->bytes);
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(original, environment.main->bytes);
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, CommitJournalDeletionFailureEntersPersistentError) {
@@ -2838,12 +2838,12 @@ TEST(WritePager, CommitJournalDeletionFailureEntersPersistentError) {
   const auto committed = pager->Commit();
 
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, committed.error().code());
-  EXPECT_EQ(PagerState::kError, pager->state());
+  EXPECT_EQ(ErrorCode::Io, committed.error().code());
+  EXPECT_EQ(PagerState::Error, pager->state());
   EXPECT_TRUE(environment.JournalPresent());
   const auto rollback = pager->Rollback();
   ASSERT_FALSE(rollback.has_value());
-  EXPECT_EQ(ErrorCode::kIo, rollback.error().code());
+  EXPECT_EQ(ErrorCode::Io, rollback.error().code());
 }
 
 TEST(WritePager, RollbackJournalDeletionFailureEntersPersistentError) {
@@ -2863,8 +2863,8 @@ TEST(WritePager, RollbackJournalDeletionFailureEntersPersistentError) {
   const auto rolled_back = pager->Rollback();
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kIo, rolled_back.error().code());
-  EXPECT_EQ(PagerState::kError, pager->state());
+  EXPECT_EQ(ErrorCode::Io, rolled_back.error().code());
+  EXPECT_EQ(PagerState::Error, pager->state());
   EXPECT_TRUE(environment.JournalPresent());
 }
 
@@ -2886,8 +2886,8 @@ TEST(WritePager, PostCommitTruncateFailureRetriesOnlyCleanup) {
   const auto first = pager->Commit();
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kIo, first.error().code());
-  EXPECT_EQ(PagerState::kWriterFinished, pager->state());
+  EXPECT_EQ(ErrorCode::Io, first.error().code());
+  EXPECT_EQ(PagerState::WriterFinished, pager->state());
   EXPECT_FALSE(environment.JournalPresent());
   const std::size_t writes = environment.main->write_count;
   const std::size_t syncs = environment.main->sync_count;
@@ -2918,7 +2918,7 @@ TEST(WritePager, HotRecoveryContentionReleasesSharedLockBeforeRetry) {
       ASSERT_TRUE(trigger.has_value());
     }
   }
-  environment.main->failing_lock = DatabaseLock::kExclusive;
+  environment.main->failing_lock = DatabaseLock::Exclusive;
   environment.main->lock_failures_remaining = 1;
   std::unique_ptr<Pager> recovered = OpenWritable(environment);
   ASSERT_NE(nullptr, recovered);
@@ -2926,9 +2926,9 @@ TEST(WritePager, HotRecoveryContentionReleasesSharedLockBeforeRetry) {
   const auto first = recovered->BeginRead();
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, first.error().code());
-  EXPECT_EQ(DatabaseLock::kNone, environment.main->lock);
-  EXPECT_EQ(PagerState::kOpen, recovered->state());
+  EXPECT_EQ(ErrorCode::Busy, first.error().code());
+  EXPECT_EQ(DatabaseLock::None, environment.main->lock);
+  EXPECT_EQ(PagerState::Open, recovered->state());
   ASSERT_TRUE(recovered->BeginRead().has_value());
   EXPECT_FALSE(environment.JournalPresent());
   EXPECT_EQ(std::byte{2}, environment.main->bytes[kPageSize + 100U]);
@@ -3095,13 +3095,13 @@ TEST(WritePager, RecoversTheOriginalImageAfterAPartialZeroTailWriteFailure) {
   const auto committed = pager->Commit();
 
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, committed.error().code());
+  EXPECT_EQ(ErrorCode::Io, committed.error().code());
   EXPECT_TRUE(environment.JournalPresent());
   ASSERT_EQ(2U * kPageSize + kPageSize / 2U, environment.main->bytes.size());
   EXPECT_EQ(0U, environment.main->truncate_count);
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(1U, environment.main->truncate_count);
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
   EXPECT_FALSE(environment.JournalPresent());
   EXPECT_TRUE(std::ranges::equal(original.view(), ByteView{environment.main->bytes}));
 }
@@ -3130,7 +3130,7 @@ TEST(WritePager, DoesNotPhysicallyExtendTheLockingPageAtCommit) {
 
   EXPECT_EQ(1U, vfs.total_database_writes());
   EXPECT_EQ(kLockingPage, pager->page_count());
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, SpilledGrowthRollbackRestoresTheOriginalPhysicalImage) {
@@ -3186,9 +3186,9 @@ TEST(WritePager, ActualRollbackShrinkConsumesFailureAndLeavesTheJournalRecoverab
   const auto rolled_back = pager->Rollback();
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kIo, rolled_back.error().code());
+  EXPECT_EQ(ErrorCode::Io, rolled_back.error().code());
   EXPECT_EQ(0, environment.main->truncate_failures_remaining);
-  EXPECT_EQ(PagerState::kError, pager->state());
+  EXPECT_EQ(PagerState::Error, pager->state());
   EXPECT_TRUE(environment.JournalPresent());
   pager.reset();
   pager = OpenWritable(environment);
@@ -3246,17 +3246,17 @@ TEST(WritePager, FinalImageRejectsEveryOperationExceptCommitOrFullRollback) {
   const auto truncate = pager->TruncateImage(1);
 
   ASSERT_FALSE(write.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, write.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, write.error().code());
   ASSERT_FALSE(allocate.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, allocate.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, allocate.error().code());
   ASSERT_FALSE(create.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, create.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, create.error().code());
   ASSERT_FALSE(release.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, release.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, release.error().code());
   ASSERT_FALSE(savepoint_rollback.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, savepoint_rollback.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, savepoint_rollback.error().code());
   ASSERT_FALSE(truncate.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, truncate.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, truncate.error().code());
   ASSERT_TRUE(pager->Rollback().has_value());
 }
 
@@ -3280,11 +3280,11 @@ TEST(WritePager, LivePinsBlockCommitRollbackAndSavepointRollback) {
   const auto savepoint_rollback = pager->RollbackToSavepoint(*savepoint);
 
   ASSERT_FALSE(commit.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, commit.error().code());
+  EXPECT_EQ(ErrorCode::Busy, commit.error().code());
   ASSERT_FALSE(rollback.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, rollback.error().code());
+  EXPECT_EQ(ErrorCode::Busy, rollback.error().code());
   ASSERT_FALSE(savepoint_rollback.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, savepoint_rollback.error().code());
+  EXPECT_EQ(ErrorCode::Busy, savepoint_rollback.error().code());
   writable.reset();
   ASSERT_TRUE(pager->Rollback().has_value());
 }
@@ -3310,7 +3310,7 @@ TEST(WritePager, SavepointCreationAllowsReadPinsButRejectsWritePins) {
   const auto blocked = pager->CreateSavepoint();
 
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
   write.reset();
   ASSERT_TRUE(pager->CreateSavepoint().has_value());
   ASSERT_TRUE(pager->Rollback().has_value());
@@ -3371,7 +3371,7 @@ TEST(WritePager, SavepointRollbackReappliesOneChangeCounterUpdateAfterCommitRetr
   }
   const auto savepoint = pager->CreateSavepoint();
   ASSERT_TRUE(savepoint.has_value());
-  environment.main->failing_lock = DatabaseLock::kExclusive;
+  environment.main->failing_lock = DatabaseLock::Exclusive;
   environment.main->lock_failures_remaining = 1;
   ASSERT_FALSE(pager->Commit().has_value());
 
@@ -3393,24 +3393,24 @@ TEST(WritePager, RollbackCleanupFailureRetriesOnlyTheLockDowngrade) {
     ASSERT_TRUE(page.has_value());
     page->mutable_bytes().value()[100] = std::byte{0x7f};
   }
-  environment.main->failing_unlock = DatabaseLock::kShared;
+  environment.main->failing_unlock = DatabaseLock::Shared;
   environment.main->unlock_failures_remaining = 1;
 
   const auto first = pager->Rollback();
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kIo, first.error().code());
-  EXPECT_EQ(PagerState::kWriterFinished, pager->state());
+  EXPECT_EQ(ErrorCode::Io, first.error().code());
+  EXPECT_EQ(PagerState::WriterFinished, pager->state());
   EXPECT_FALSE(environment.JournalPresent());
   const std::size_t writes = environment.main->write_count;
   const std::size_t syncs = environment.main->sync_count;
   const auto commit = pager->Commit();
   ASSERT_FALSE(commit.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, commit.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, commit.error().code());
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(writes, environment.main->write_count);
   EXPECT_EQ(syncs, environment.main->sync_count);
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, CreatesAndCommitsAValidPageOneFromAnEmptyDatabase) {
@@ -3444,15 +3444,15 @@ TEST(WritePager, ReservedLockContentionLeavesTheReaderRetryable) {
   std::unique_ptr<Pager> pager = OpenWritable(environment);
   ASSERT_NE(nullptr, pager);
   ASSERT_TRUE(pager->BeginRead().has_value());
-  environment.main->failing_lock = DatabaseLock::kReserved;
+  environment.main->failing_lock = DatabaseLock::Reserved;
   environment.main->lock_failures_remaining = 1;
 
   const auto first = pager->BeginWrite();
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, first.error().code());
-  EXPECT_EQ(PagerState::kReader, pager->state());
-  EXPECT_EQ(DatabaseLock::kShared, environment.main->lock);
+  EXPECT_EQ(ErrorCode::Busy, first.error().code());
+  EXPECT_EQ(PagerState::Reader, pager->state());
+  EXPECT_EQ(DatabaseLock::Shared, environment.main->lock);
   EXPECT_FALSE(environment.JournalPresent());
   ASSERT_TRUE(pager->BeginWrite().has_value());
   ASSERT_TRUE(pager->Rollback().has_value());
@@ -3473,7 +3473,7 @@ TEST(WritePager, SavepointOnlyCommitFinalizesWithoutDatabaseIo) {
   EXPECT_EQ(0U, environment.main->write_count);
   EXPECT_EQ(0U, environment.main->sync_count);
   EXPECT_EQ(0U, environment.main->truncate_count);
-  EXPECT_EQ(PagerState::kReader, pager->state());
+  EXPECT_EQ(PagerState::Reader, pager->state());
 }
 
 TEST(WritePager, GrowthCommitMismatchSealsTheGenerationUntilRollback) {
@@ -3490,14 +3490,14 @@ TEST(WritePager, GrowthCommitMismatchSealsTheGenerationUntilRollback) {
   const auto invalid = pager->Commit();
 
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid.error().code());
   EXPECT_EQ(0U, environment.main->write_count);
   const auto header = pager->WritePage(PageNumber{1});
   ASSERT_FALSE(header.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, header.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, header.error().code());
   const auto retried = pager->Commit();
   ASSERT_FALSE(retried.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, retried.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, retried.error().code());
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(kPageSize * 2U, environment.main->bytes.size());
 }
@@ -3519,7 +3519,7 @@ TEST(WritePager, CommitRejectsPageSizeChangesOutsideTheActiveGeometry) {
   const auto committed = pager->Commit();
 
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, committed.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, committed.error().code());
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(original, environment.main->bytes);
 }
@@ -3548,7 +3548,7 @@ TEST(WritePager, SavepointRollbackRejectsAnIncompatibleRestoredPageSize) {
   const auto restored = pager->RollbackToSavepoint(*savepoint);
 
   ASSERT_FALSE(restored.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, restored.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, restored.error().code());
   ASSERT_TRUE(pager->Rollback().has_value());
   EXPECT_EQ(original, environment.main->bytes);
 }
@@ -3562,7 +3562,7 @@ TEST(WritePager, TruncateImageRejectsMissingOrMismatchedPageOneAndZeroSize) {
 
   const auto clean_header = pager->TruncateImage(2);
   ASSERT_FALSE(clean_header.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, clean_header.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, clean_header.error().code());
   {
     auto header = pager->WritePage(PageNumber{1});
     ASSERT_TRUE(header.has_value());
@@ -3571,10 +3571,10 @@ TEST(WritePager, TruncateImageRejectsMissingOrMismatchedPageOneAndZeroSize) {
   }
   const auto mismatch = pager->TruncateImage(2);
   ASSERT_FALSE(mismatch.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, mismatch.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, mismatch.error().code());
   const auto zero = pager->TruncateImage(0);
   ASSERT_FALSE(zero.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, zero.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, zero.error().code());
   ASSERT_TRUE(pager->Rollback().has_value());
 }
 
@@ -3743,8 +3743,8 @@ TEST(WritePager, PosixVfsHonorsSuperJournalExistenceDuringColdRecovery) {
     }
     {
       auto journal = vfs.Open(journal_path, FileOpenOptions{
-                                                .kind = FileKind::kMainJournal,
-                                                .access = FileAccessMode::kReadWrite,
+                                                .kind = FileKind::MainJournal,
+                                                .access = FileAccessMode::ReadWrite,
                                             });
       ASSERT_TRUE(journal.has_value());
       const auto size = journal->file->Size();
@@ -3769,8 +3769,8 @@ TEST(WritePager, PosixVfsHonorsSuperJournalExistenceDuringColdRecovery) {
     }
     if (master_size.has_value()) {
       auto master = vfs.Open(master_path, FileOpenOptions{
-                                              .kind = FileKind::kSuperJournal,
-                                              .access = FileAccessMode::kReadWrite,
+                                              .kind = FileKind::SuperJournal,
+                                              .access = FileAccessMode::ReadWrite,
                                               .create = true,
                                               .exclusive_create = true,
                                           });
@@ -4063,7 +4063,7 @@ TEST(WritePager, EveryMixedSavepointRollbackCrashCutRecoversTheOriginalImage) {
     baseline.main->writes_are_durable = true;
     if (safe_append) {
       baseline.main->properties.device_characteristics =
-          DeviceCharacteristics{}.With(DeviceCapability::kSafeAppend);
+          DeviceCharacteristics{}.With(DeviceCapability::SafeAppend);
     }
     ASSERT_TRUE(RollbackMixedSavepointCohorts(baseline));
     const std::size_t mutation_count = baseline.state->mutation_count;
@@ -4075,7 +4075,7 @@ TEST(WritePager, EveryMixedSavepointRollbackCrashCutRecoversTheOriginalImage) {
       environment.main->writes_are_durable = true;
       if (safe_append) {
         environment.main->properties.device_characteristics =
-            DeviceCharacteristics{}.With(DeviceCapability::kSafeAppend);
+            DeviceCharacteristics{}.With(DeviceCapability::SafeAppend);
       }
       environment.state->fail_after_mutation = cut;
 
@@ -4096,7 +4096,7 @@ TEST(WritePager, EveryMixedCohortHotRecoverySecondCrashCutRecoversTheOriginalIma
   {
     const std::unique_ptr<Pager> crashed = PrepareMixedJournalCohorts(baseline);
     ASSERT_NE(nullptr, crashed);
-    ASSERT_EQ(PagerState::kWriterDatabaseModified, crashed->state());
+    ASSERT_EQ(PagerState::WriterDatabaseModified, crashed->state());
   }
   baseline.Crash();
   baseline.state->mutation_count = 0;

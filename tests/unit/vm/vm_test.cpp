@@ -185,7 +185,7 @@ class TemporaryDatabase final {
 };
 
 [[nodiscard]] ResultColumnMetadata ResultColumn(std::string name = "value",
-                                                TypeAffinity affinity = TypeAffinity::kNone) {
+                                                TypeAffinity affinity = TypeAffinity::None) {
   return ResultColumnMetadata{
       .name = std::move(name),
       .declared_type = std::nullopt,
@@ -243,7 +243,7 @@ class TemporaryDatabase final {
 }
 
 [[nodiscard]] OrderingRecordDescriptor SorterDescriptor(
-    SymbolId collation = Symbol(0), BytecodeSortOrder order = BytecodeSortOrder::kAscending) {
+    SymbolId collation = Symbol(0), BytecodeSortOrder order = BytecodeSortOrder::Ascending) {
   return OrderingRecordDescriptor{
       .field_count = 2,
       .key_field_count = 1,
@@ -252,9 +252,9 @@ class TemporaryDatabase final {
               OrderingColumnMetadata{
                   .collation = collation,
                   .order = order,
-                  .null_placement = order == BytecodeSortOrder::kDescending
-                                        ? BytecodeNullPlacement::kLast
-                                        : BytecodeNullPlacement::kFirst,
+                  .null_placement = order == BytecodeSortOrder::Descending
+                                        ? BytecodeNullPlacement::Last
+                                        : BytecodeNullPlacement::First,
               },
           },
   };
@@ -282,12 +282,12 @@ class TemporaryDatabase final {
       ResultColumnMetadata{
           .name = "effect",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
       ResultColumnMetadata{
           .name = "sum",
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::kNone,
+          .affinity = TypeAffinity::None,
       },
   };
   input.instructions = {
@@ -334,7 +334,7 @@ class TemporaryDatabase final {
       ResultColumnMetadata{
           .name = "value",
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::kNone,
+          .affinity = TypeAffinity::None,
       },
   };
   input.instructions = {
@@ -380,7 +380,7 @@ class TemporaryDatabase final {
       ResultColumnMetadata{
           .name = "stepped",
           .declared_type = "TEXT",
-          .affinity = TypeAffinity::kText,
+          .affinity = TypeAffinity::Text,
       },
   };
   input.instructions = {
@@ -404,7 +404,7 @@ class TemporaryDatabase final {
 }
 
 [[nodiscard]] BytecodeProgram BuildSorterProgram(
-    const Pager& pager, BytecodeSortOrder order = BytecodeSortOrder::kAscending) {
+    const Pager& pager, BytecodeSortOrder order = BytecodeSortOrder::Ascending) {
   ProgramInput input;
   input.schema_version = CurrentSchema(pager);
   input.register_count = 2;
@@ -420,12 +420,12 @@ class TemporaryDatabase final {
       ResultColumnMetadata{
           .name = "key",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
       ResultColumnMetadata{
           .name = "payload",
           .declared_type = "TEXT",
-          .affinity = TypeAffinity::kText,
+          .affinity = TypeAffinity::Text,
       },
   };
   input.instructions = {
@@ -470,12 +470,12 @@ class TemporaryDatabase final {
       ResultColumnMetadata{
           .name = "key",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
       ResultColumnMetadata{
           .name = "payload",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
   };
   input.instructions = {
@@ -627,7 +627,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
     input.subroutines.push_back(SubroutineDescriptor{
         .entry = entry,
         .end = Address(static_cast<std::uint32_t>(input.instructions.size())),
-        .kind = SubroutineKind::kRead,
+        .kind = SubroutineKind::Read,
     });
   }
   return input;
@@ -647,16 +647,16 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
               {.collation = binary},
               {.collation = binary},
           },
-      .relation_purpose = RelationPurpose::kLookup,
+      .relation_purpose = RelationPurpose::Lookup,
   }));
   const CursorId cursor = TakeProgramValue(builder.AddCursor(ReadCursorDescriptor{
       .root_page = RootPageNumber(0),
-      .storage = CursorStorageKind::kEphemeralIndex,
+      .storage = CursorStorageKind::EphemeralIndex,
       .record_field_count = 3,
       .fields =
           {
-              CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1},
-              CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 2},
+              CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1},
+              CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 2},
           },
       .index_columns = {},
       .relation = relation,
@@ -694,7 +694,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       }
       const auto inserted = TakeProgramValue(builder.CreateLabel());
       RequireProgramResult(builder.EmitInsertRelation(relation, Reg(0), 3,
-                                                      RelationInsertMode::kKeepExisting, inserted));
+                                                      RelationInsertMode::KeepExisting, inserted));
       RequireProgramResult(builder.BindLabel(inserted));
     }
   }
@@ -746,12 +746,12 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       ResultColumnMetadata{
           .name = "key",
           .declared_type = "NUMERIC",
-          .affinity = TypeAffinity::kNumeric,
+          .affinity = TypeAffinity::Numeric,
       },
       ResultColumnMetadata{
           .name = "payload",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
   };
   input.instructions = {
@@ -762,7 +762,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = Address(4),
       },
       LoadConstantInstruction{.constant = Constant(2), .output = Reg(0)},
@@ -771,7 +771,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = Address(8),
       },
       HaltInstruction{},
@@ -780,7 +780,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kReplaceExisting,
+          .mode = RelationInsertMode::ReplaceExisting,
           .duplicate_target = Address(10),
       },
       LoadConstantInstruction{.constant = Constant(5), .output = Reg(0)},
@@ -789,7 +789,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = Address(13),
       },
       LoadConstantInstruction{.constant = Constant(7), .output = Reg(0)},
@@ -798,7 +798,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = Address(16),
       },
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -850,7 +850,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       ResultColumnMetadata{
           .name = "key",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
   };
   input.instructions.emplace_back(OpenRelationInstruction{.relation = Relation(0)});
@@ -865,7 +865,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
         .relation = Relation(0),
         .first_value = Reg(0),
         .value_count = 2,
-        .mode = RelationInsertMode::kKeepExisting,
+        .mode = RelationInsertMode::KeepExisting,
         .duplicate_target = next,
     });
   }
@@ -911,8 +911,8 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
               RecordComparisonColumnMetadata{
                   .field_index = 1,
                   .ordering = {.collation = Symbol(0),
-                               .order = BytecodeSortOrder::kDescending,
-                               .null_placement = BytecodeNullPlacement::kFirst}},
+                               .order = BytecodeSortOrder::Descending,
+                               .null_placement = BytecodeNullPlacement::First}},
           },
   };
   input.record_comparisons.push_back(std::move(descriptor));
@@ -942,17 +942,17 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       ResultColumnMetadata{
           .name = "less",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
       ResultColumnMetadata{
           .name = "greater",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
       ResultColumnMetadata{
           .name = "equal",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
   };
   input.instructions.emplace_back(ResultRowInstruction{.first = Reg(12), .count = 3});
@@ -975,7 +975,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       ResultColumnMetadata{
           .name = "replaced",
           .declared_type = "INTEGER",
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
   };
   input.instructions = {
@@ -986,7 +986,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = Address(4),
       },
       LoadConstantInstruction{.constant = Constant(2), .output = Reg(1)},
@@ -994,7 +994,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kReplaceExisting,
+          .mode = RelationInsertMode::ReplaceExisting,
           .duplicate_target = Address(8),
       },
       LoadConstantInstruction{.constant = Constant(3), .output = Reg(2)},
@@ -1019,7 +1019,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
 [[nodiscard]] ByteBuffer InitializedWriteDatabase(test::WritePagerFixedVfs& vfs) {
   TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   RequireStatus(statement.writer()->InitializeDatabase());
   RequireStatus(statement.Succeed());
   return ByteBuffer::CopyOf(vfs.database_bytes());
@@ -1027,11 +1027,11 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
 
 [[nodiscard]] BytecodeProgram IndexRefillProgram(
     std::span<const std::array<SqlValue, 2>> records, bool unique = false,
-    BytecodeSortOrder order = BytecodeSortOrder::kAscending) {
+    BytecodeSortOrder order = BytecodeSortOrder::Ascending) {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kCreateIndex;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::CreateIndex;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.write_effects = ProgramWriteEffects{.multi_write = true, .may_abort = true};
   input.register_count = 2;
   input.symbols.emplace_back("BINARY");
@@ -1041,12 +1041,12 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       .index_columns =
           {
               IndexColumnMetadata{.collation = Symbol(0), .order = order},
-              IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::kAscending},
+              IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::Ascending},
           },
       .key_term_count = 1,
       .unique = unique,
       .pending_root = true,
-      .storage = WriteCursorStorageKind::kIndex,
+      .storage = WriteCursorStorageKind::Index,
   });
   OrderingRecordDescriptor sorter = SorterDescriptor(Symbol(0), order);
   sorter.index_refill_cursor = WriteCursor(0);
@@ -1080,7 +1080,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
 [[nodiscard]] Result<VmStep> ExecuteIndexRefill(
     const BytecodeProgram& program, test::WritePagerFixedVfs& vfs,
     std::optional<TemporaryStorageOptions> temporary_options =
-        TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory},
+        TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory},
     VmLimits limits = {}) {
   std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
   Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
@@ -1091,7 +1091,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
   TransactionCoordinator coordinator =
       TakeValue(TransactionCoordinator::Open(std::move(pager_database)));
   TransactionStatement statement = TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::kWrite, .rollback = StatementRollbackMode::kStatement}));
+      .access = StatementAccess::Write, .rollback = StatementRollbackMode::StatementScope}));
   std::optional<TemporaryStorageFactory> temporary;
   if (temporary_options.has_value()) {
     temporary.emplace(
@@ -1115,8 +1115,8 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
                                                  bool not_null = true) {
   ProgramInput input;
   input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  input.statement_kind = ProgramStatementKind::kInsert;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
+  input.statement_kind = ProgramStatementKind::Insert;
+  input.transaction_access = ProgramTransactionAccess::Write;
   input.mutation_result = MutationResultMetadata{
       .publishes_changes = true,
       .publishes_last_insert_rowid = true,
@@ -1129,13 +1129,13 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = true,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = not_null,
                   .rowid_alias = false,
                   .default_value = std::nullopt,
@@ -1146,7 +1146,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -1177,8 +1177,8 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
 [[nodiscard]] BytecodeProgram TableDeleteProgram(SqlValue rowid) {
   ProgramInput input;
   input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  input.statement_kind = ProgramStatementKind::kDelete;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
+  input.statement_kind = ProgramStatementKind::Delete;
+  input.transaction_access = ProgramTransactionAccess::Write;
   input.mutation_result.publishes_changes = true;
   input.register_count = 1;
   input.constants.push_back(std::move(rowid));
@@ -1187,13 +1187,13 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = true,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = false,
                   .rowid_alias = false,
                   .default_value = std::nullopt,
@@ -1204,7 +1204,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -1219,13 +1219,13 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
 [[nodiscard]] BytecodeProgram TableDeleteScanProgram() {
   ProgramInput input;
   input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  input.statement_kind = ProgramStatementKind::kDelete;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Delete;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.mutation_result.publishes_changes = true;
   input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(1),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 2,
       .fields = {},
       .index_columns = {},
@@ -1251,9 +1251,9 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
                                                  SqlValue value) {
   ProgramInput input;
   input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  input.statement_kind = ProgramStatementKind::kUpdate;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Update;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.mutation_result.publishes_changes = true;
   input.register_count = 4;
   input.constants.push_back(std::move(old_rowid));
@@ -1264,13 +1264,13 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = true,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = true,
                   .rowid_alias = false,
                   .default_value = std::nullopt,
@@ -1281,7 +1281,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -1314,15 +1314,15 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
 [[nodiscard]] BytecodeProgram TableUpdateScanProgram(SqlValue record) {
   ProgramInput input;
   input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  input.statement_kind = ProgramStatementKind::kUpdate;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Update;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.mutation_result.publishes_changes = true;
   input.register_count = 1;
   input.constants.push_back(std::move(record));
   input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(1),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 2,
       .fields = {},
       .index_columns = {},
@@ -1351,9 +1351,9 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
 [[nodiscard]] BytecodeProgram CreateTablePrimitiveProgram(bool fail_after_cookie) {
   ProgramInput input;
   input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  input.statement_kind = ProgramStatementKind::kCreateTable;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::CreateTable;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.register_count = fail_after_cookie ? 3U : 2U;
   if (fail_after_cookie) {
     input.constants.emplace_back();
@@ -1382,7 +1382,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
   input.constants.push_back(std::move(key));
   input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(1),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 2,
       .fields = {},
       .index_columns = {},
@@ -1390,7 +1390,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
   input.result_columns.push_back(ResultColumnMetadata{
       .name = "rowid",
       .declared_type = "INTEGER",
-      .affinity = TypeAffinity::kInteger,
+      .affinity = TypeAffinity::Integer,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -1424,9 +1424,9 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*pager_database, 0}));
   const VmStep first = TakeValue(vm.Step());
   std::optional<std::int64_t> rowid;
-  if (first == VmStep::kRow) {
+  if (first == VmStep::Row) {
     rowid = vm.row()[0].integer_value();
-    if (!rowid.has_value() || TakeValue(vm.Step()) != VmStep::kDone) {
+    if (!rowid.has_value() || TakeValue(vm.Step()) != VmStep::Done) {
       throw std::runtime_error("rowid seek test returned an invalid row");
     }
   }
@@ -1438,7 +1438,7 @@ void AppendReusableMembershipBody(ProgramInput& input, bool empty) {
 void InsertDirectWriteRow(test::WritePagerFixedVfs& vfs, std::int64_t rowid, std::string value) {
   TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
   std::vector<SqlValue> fields;
   fields.emplace_back();
@@ -1472,18 +1472,18 @@ void InsertDirectWriteRow(test::WritePagerFixedVfs& vfs, std::int64_t rowid, std
 }
 
 void ExpectInteger(const SqlValue& value, std::int64_t expected) {
-  EXPECT_EQ(value.type(), SqlValueType::kInteger);
+  EXPECT_EQ(value.type(), SqlValueType::Integer);
   EXPECT_EQ(value.integer_value(), expected);
 }
 
 void ExpectReal(const SqlValue& value, double expected) {
-  EXPECT_EQ(value.type(), SqlValueType::kReal);
+  EXPECT_EQ(value.type(), SqlValueType::Real);
   ASSERT_TRUE(value.real_value().has_value());
   EXPECT_DOUBLE_EQ(*value.real_value(), expected);
 }
 
 void ExpectText(const SqlValue& value, std::string_view expected) {
-  EXPECT_EQ(value.type(), SqlValueType::kText);
+  EXPECT_EQ(value.type(), SqlValueType::Text);
   ASSERT_TRUE(value.text_value().has_value());
   EXPECT_EQ(value.text_value()->bytes(), expected);
 }
@@ -1492,7 +1492,7 @@ void ExpectText(const SqlValue& value, std::string_view expected) {
                                                    std::uint32_t record_field_count = 7) {
   return ReadCursorDescriptor{
       .root_page = RootPageNumber(2),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = record_field_count,
       .fields = std::move(fields),
       .index_columns = {},
@@ -1502,16 +1502,16 @@ void ExpectText(const SqlValue& value, std::string_view expected) {
 [[nodiscard]] ReadCursorDescriptor BinaryIndexDescriptor() {
   return ReadCursorDescriptor{
       .root_page = RootPageNumber(76),
-      .storage = CursorStorageKind::kIndex,
+      .storage = CursorStorageKind::Index,
       .record_field_count = 2,
       .fields =
           {
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRecordField,
+                  .kind = CursorFieldSourceKind::RecordField,
                   .record_field = 0,
               },
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRecordField,
+                  .kind = CursorFieldSourceKind::RecordField,
                   .record_field = 1,
               },
           },
@@ -1519,11 +1519,11 @@ void ExpectText(const SqlValue& value, std::string_view expected) {
           {
               IndexColumnMetadata{
                   .collation = Symbol(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
               IndexColumnMetadata{
                   .collation = Symbol(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
           },
       .index_key_field_count = 2,
@@ -1562,7 +1562,7 @@ class VmTest : public ::testing::Test {
   input.constants.push_back(SqlValue::Integer(0));
   const ReadCursorDescriptor cursor{
       .root_page = RootPageNumber(1),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 2,
       .fields = {},
       .index_columns = {},
@@ -1570,7 +1570,7 @@ class VmTest : public ::testing::Test {
   input.cursors = {cursor, cursor};
   input.result_columns = {ResultColumn("callee"), ResultColumn("caller")};
   input.subroutines.push_back(
-      SubroutineDescriptor{.entry = Address(7), .end = Address(15), .kind = SubroutineKind::kRead});
+      SubroutineDescriptor{.entry = Address(7), .end = Address(15), .kind = SubroutineKind::Read});
   input.instructions = {
       OpenReadCursorInstruction{.cursor = Cursor(0)},
       NullRowInstruction{.cursor = Cursor(0)},
@@ -1607,11 +1607,11 @@ TEST(VmReadSubroutine, PreservesCallerRowsAcrossNormalEmptyAndRepeatedPrivateRea
     const auto program = PrivateReadSubroutineProgram(*pager);
     Vm vm = CreateAttachedVm(program, *pager_database, 0);
     for (std::size_t iteration = 0; iteration < 3U; ++iteration) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ASSERT_EQ(2U, vm.row().size());
       ExpectInteger(vm.row()[0], populated ? 9 : 0);
-      EXPECT_EQ(SqlValueType::kNull, vm.row()[1].type());
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(SqlValueType::Null, vm.row()[1].type());
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       RequireStatus(vm.Reset());
       RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*pager_database, 0}));
     }
@@ -1629,17 +1629,17 @@ TEST(VmReadSubroutine, RecoversPrivateCursorIoFailureWithoutRetainingContinuatio
   RequireStatus(pager->BeginRead());
   const auto program = PrivateReadSubroutineProgram(*pager);
   Vm vm = CreateAttachedVm(program, *pager_database, 0);
-  vfs.FailDatabaseReadAfter(0U, ErrorCode::kIo);
+  vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*pager_database, 0}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(vm.row()[0], 9);
-  EXPECT_EQ(SqlValueType::kNull, vm.row()[1].type());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(SqlValueType::Null, vm.row()[1].type());
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(pager->EndRead());
 }
 
@@ -1652,7 +1652,7 @@ TEST(VmReadSubroutine, PreservesParentCapabilitiesAcrossNestedReadCalls) {
   RequireStatus(pager->BeginRead());
   const ReadCursorDescriptor cursor{
       .root_page = RootPageNumber(1),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 2,
       .fields = {},
       .index_columns = {},
@@ -1683,15 +1683,15 @@ TEST(VmReadSubroutine, PreservesParentCapabilitiesAcrossNestedReadCalls) {
       input.subroutines.push_back(SubroutineDescriptor{
           .entry = Address(entry),
           .end = Address(static_cast<std::uint32_t>(input.instructions.size())),
-          .kind = SubroutineKind::kRead,
+          .kind = SubroutineKind::Read,
       });
     }
     const auto program = TakeProgramValue(BytecodeProgram::Create(input));
     EXPECT_EQ(count, program.verification_metrics().maximum_subroutine_depth);
     Vm vm = CreateAttachedVm(program, *pager_database, 0);
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-    EXPECT_EQ(SqlValueType::kNull, OnlyRowValue(vm).type());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+    EXPECT_EQ(SqlValueType::Null, OnlyRowValue(vm).type());
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
   RequireStatus(pager->EndRead());
 }
@@ -1699,7 +1699,7 @@ TEST(VmReadSubroutine, PreservesParentCapabilitiesAcrossNestedReadCalls) {
 TEST_F(VmTest, ExecutesPrivateReadTemporaryAndAggregateLifecycles) {
   const TemporaryStorageFactory factory = TakeValue(TemporaryStorageFactory::Create(
       vfs_, *pager_,
-      TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory,
+      TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory,
                               .sorter_memory_threshold = ByteCount{1U << 20U}}));
   for (const std::uint32_t family : {0U, 1U, 2U, 3U}) {
     SCOPED_TRACE(family);
@@ -1743,7 +1743,7 @@ TEST_F(VmTest, ExecutesPrivateReadTemporaryAndAggregateLifecycles) {
     input.subroutines.push_back(SubroutineDescriptor{
         .entry = Address(4),
         .end = Address(static_cast<std::uint32_t>(input.instructions.size())),
-        .kind = SubroutineKind::kRead,
+        .kind = SubroutineKind::Read,
     });
     const auto program = TakeProgramValue(BytecodeProgram::Create(input));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
@@ -1751,9 +1751,9 @@ TEST_F(VmTest, ExecutesPrivateReadTemporaryAndAggregateLifecycles) {
         vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
     for (const std::int64_t value : {1, 3}) {
       RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(value)));
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ExpectInteger(OnlyRowValue(vm), value);
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       RequireStatus(vm.Reset());
       RequireStatus(
           vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
@@ -1781,7 +1781,7 @@ TEST(VmReadSubroutine, RecoversPrivateSorterFactoryAndPmaWriteFailures) {
       .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
   });
   input.subroutines.push_back(
-      SubroutineDescriptor{.entry = Address(5), .end = Address(16), .kind = SubroutineKind::kRead});
+      SubroutineDescriptor{.entry = Address(5), .end = Address(16), .kind = SubroutineKind::Read});
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
       LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
@@ -1790,11 +1790,11 @@ TEST(VmReadSubroutine, RecoversPrivateSorterFactoryAndPmaWriteFailures) {
       HaltInstruction{},
       OpenSorterInstruction{.sorter = SorterId{0}},
       InsertSorterInstruction{.sorter = SorterId{0}, .first_value = Reg(0), .value_count = 1},
-      BinaryInstruction{.operation = BinaryOperation::kSubtract,
+      BinaryInstruction{.operation = BinaryOperation::Subtract,
                         .left = Reg(0),
                         .right = Reg(1),
                         .output = Reg(0)},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue, .input = Reg(0), .target = Address(6)},
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(0), .target = Address(6)},
       RewindSorterInstruction{.sorter = SorterId{0}, .empty_target = Address(13)},
       ReadSorterFieldInstruction{.sorter = SorterId{0}, .field = 0, .output = Reg(0)},
       CloseSorterInstruction{.sorter = SorterId{0}},
@@ -1806,27 +1806,27 @@ TEST(VmReadSubroutine, RecoversPrivateSorterFactoryAndPmaWriteFailures) {
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   const auto factory = TakeValue(TemporaryStorageFactory::Create(
       vfs, *pager,
-      TemporaryStorageOptions{.mode = TemporaryStoreMode::kFile,
+      TemporaryStorageOptions{.mode = TemporaryStoreMode::File,
                               .sorter_memory_threshold = ByteCount{32U << 10U}}));
   Vm vm = CreateAttachedVm(program, *pager_database, kCatalogGeneration);
   const auto missing = vm.Step();
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing.error().code());
   RequireStatus(vm.Reset());
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
-  vfs.FailPathlessWriteAfter(0U, ErrorCode::kIo);
+  vfs.FailPathlessWriteAfter(0U, ErrorCode::Io);
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_GT(vfs.pathless_open_count(), 0U);
   EXPECT_FALSE(vfs.pathless_file_present());
   RequireStatus(vm.Reset());
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 1);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   EXPECT_FALSE(vfs.pathless_file_present());
   RequireStatus(pager->EndRead());
 }
@@ -1872,9 +1872,9 @@ TEST_F(VmTest, TransfersOwnedBindingsWithoutCopyingTheirBacking) {
   ASSERT_EQ(5U, source->bindings().size());
   ASSERT_EQ(5U, destination.bindings().size());
   for (const SqlValue& value : source->bindings()) {
-    EXPECT_EQ(SqlValueType::kNull, value.type());
+    EXPECT_EQ(SqlValueType::Null, value.type());
   }
-  EXPECT_EQ(SqlValueType::kNull, destination.bindings()[0].type());
+  EXPECT_EQ(SqlValueType::Null, destination.bindings()[0].type());
   EXPECT_EQ(-42, destination.bindings()[1].integer_value());
   EXPECT_EQ(3.125, destination.bindings()[2].real_value());
   const auto destination_text = destination.bindings()[3].text_value();
@@ -1891,7 +1891,7 @@ TEST_F(VmTest, TransfersOwnedBindingsWithoutCopyingTheirBacking) {
 
   RequireStatus(
       destination.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(destination.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(destination.Step()));
   ASSERT_EQ(5U, destination.row().size());
   const auto row_text = destination.row()[3].text_value();
   const auto row_blob = destination.row()[4].blob_value();
@@ -1901,7 +1901,7 @@ TEST_F(VmTest, TransfersOwnedBindingsWithoutCopyingTheirBacking) {
   EXPECT_EQ(owned_text, row_text->data());
   EXPECT_EQ(owned_blob, row_blob->data());
   EXPECT_EQ(std::string_view{text}, row_text->bytes());
-  EXPECT_EQ(VmStep::kDone, TakeValue(destination.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(destination.Step()));
   RequireStatus(destination.Reset());
   const auto reset_text = destination.bindings()[3].text_value();
   if (!reset_text.has_value()) {
@@ -1909,7 +1909,7 @@ TEST_F(VmTest, TransfersOwnedBindingsWithoutCopyingTheirBacking) {
   }
   EXPECT_EQ(owned_text, reset_text->data());
   RequireStatus(destination.ClearBindings());
-  EXPECT_EQ(SqlValueType::kNull, destination.bindings()[4].type());
+  EXPECT_EQ(SqlValueType::Null, destination.bindings()[4].type());
 }
 
 TEST_F(VmTest, RejectsInvalidBindingTransfersBeforeChangingEitherOwner) {
@@ -1939,11 +1939,11 @@ TEST_F(VmTest, RejectsInvalidBindingTransfersBeforeChangingEitherOwner) {
     }
     EXPECT_EQ(source_bytes, preserved_blob->data());
     EXPECT_EQ(99, destination.bindings()[0].integer_value());
-    EXPECT_EQ(SqlValueType::kNull, destination.bindings()[1].type());
+    EXPECT_EQ(SqlValueType::Null, destination.bindings()[1].type());
   };
   const auto self = source.TransferBindingsFrom(source);
   ASSERT_FALSE(self.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, self.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, self.error().code());
   expect_unchanged();
 
   const BytecodeProgram one_parameter =
@@ -1952,7 +1952,7 @@ TEST_F(VmTest, RejectsInvalidBindingTransfersBeforeChangingEitherOwner) {
   RequireStatus(mismatched.Bind(Parameter(0), SqlValue::Integer(99)));
   const auto count = mismatched.TransferBindingsFrom(source);
   ASSERT_FALSE(count.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, count.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, count.error().code());
   EXPECT_EQ(99, mismatched.bindings()[0].integer_value());
   expect_unchanged();
 
@@ -1961,57 +1961,57 @@ TEST_F(VmTest, RejectsInvalidBindingTransfersBeforeChangingEitherOwner) {
   RequireStatus(limited.Bind(Parameter(0), SqlValue::Integer(99)));
   const auto limit = limited.TransferBindingsFrom(source);
   ASSERT_FALSE(limit.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, limit.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, limit.error().code());
   EXPECT_EQ(99, limited.bindings()[0].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, limited.bindings()[1].type());
+  EXPECT_EQ(SqlValueType::Null, limited.bindings()[1].type());
   expect_unchanged();
 
   Vm moved_source = std::move(source);
   // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   const auto invalid_source = destination.TransferBindingsFrom(source);
   ASSERT_FALSE(invalid_source.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_source.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_source.error().code());
   source = std::move(moved_source);
   Vm moved_destination = std::move(destination);
   const auto invalid_destination = destination.TransferBindingsFrom(source);
   ASSERT_FALSE(invalid_destination.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_destination.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_destination.error().code());
   destination = std::move(moved_destination);
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   expect_unchanged();
 
-  for (const VmState state : {VmState::kReady, VmState::kRow, VmState::kDone, VmState::kError}) {
+  for (const VmState state : {VmState::Ready, VmState::Row, VmState::Done, VmState::Error}) {
     SCOPED_TRACE(static_cast<int>(state));
     const auto advance = [&](Vm& vm) {
       RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-      if (state == VmState::kError) {
+      if (state == VmState::Error) {
         const auto failed = vm.Step();
         ASSERT_FALSE(failed.has_value());
-        EXPECT_EQ(ErrorCode::kInterrupted, failed.error().code());
+        EXPECT_EQ(ErrorCode::Interrupted, failed.error().code());
         RequireStatus(vm.DetachExecutionContext());
-      } else if (state != VmState::kReady) {
-        EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-        if (state == VmState::kDone) {
-          EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      } else if (state != VmState::Ready) {
+        EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
+        if (state == VmState::Done) {
+          EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
           RequireStatus(vm.DetachExecutionContext());
         }
       }
     };
     const VmLimits limits{
         .maximum_instructions_per_step =
-            state == VmState::kError ? 0U : std::numeric_limits<std::uint64_t>::max(),
+            state == VmState::Error ? 0U : std::numeric_limits<std::uint64_t>::max(),
     };
     Vm active = TakeValue(Vm::Create(program, VmEnvironment::Core(), limits));
     RequireStatus(active.Bind(Parameter(0), SqlValue::Integer(11)));
     advance(active);
     const auto from_active = destination.TransferBindingsFrom(active);
     ASSERT_FALSE(from_active.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, from_active.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, from_active.error().code());
     EXPECT_EQ(11, active.bindings()[0].integer_value());
     expect_unchanged();
     const auto into_active = active.TransferBindingsFrom(source);
     ASSERT_FALSE(into_active.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, into_active.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, into_active.error().code());
     EXPECT_EQ(11, active.bindings()[0].integer_value());
     expect_unchanged();
     RequireStatus(active.Reset());
@@ -2027,7 +2027,7 @@ TEST_F(VmTest, ExecutesBindingsRowsHaltAndReset) {
                        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
                        LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(1)},
                        BinaryInstruction{
-                           .operation = BinaryOperation::kAdd,
+                           .operation = BinaryOperation::Add,
                            .left = Reg(0),
                            .right = Reg(1),
                            .output = Reg(2),
@@ -2037,38 +2037,38 @@ TEST_F(VmTest, ExecutesBindingsRowsHaltAndReset) {
                    });
 
   Vm vm = CreateCoreVm(program);
-  EXPECT_EQ(vm.state(), VmState::kReady);
+  EXPECT_EQ(vm.state(), VmState::Ready);
 
   const SqlValue binding = SqlValue::Integer(2);
   RequireStatus(vm.Bind(Parameter(0), binding));
-  EXPECT_EQ(TakeValue(vm.Step()), VmStep::kRow);
-  EXPECT_EQ(vm.state(), VmState::kRow);
+  EXPECT_EQ(TakeValue(vm.Step()), VmStep::Row);
+  EXPECT_EQ(vm.state(), VmState::Row);
   ExpectInteger(OnlyRowValue(vm), 42);
   EXPECT_EQ(vm.executed_instruction_count(), 4U);
   const Status rebound_while_suspended = vm.Bind(Parameter(0), binding);
   ASSERT_FALSE(rebound_while_suspended.has_value());
-  EXPECT_EQ(rebound_while_suspended.error().code(), ErrorCode::kMisuse);
+  EXPECT_EQ(rebound_while_suspended.error().code(), ErrorCode::Misuse);
 
-  EXPECT_EQ(TakeValue(vm.Step()), VmStep::kDone);
-  EXPECT_EQ(vm.state(), VmState::kDone);
+  EXPECT_EQ(TakeValue(vm.Step()), VmStep::Done);
+  EXPECT_EQ(vm.state(), VmState::Done);
   EXPECT_TRUE(vm.row().empty());
   EXPECT_EQ(vm.executed_instruction_count(), 5U);
   const auto repeated = vm.Step();
   ASSERT_FALSE(repeated.has_value());
-  EXPECT_EQ(repeated.error().code(), ErrorCode::kMisuse);
+  EXPECT_EQ(repeated.error().code(), ErrorCode::Misuse);
 
   RequireStatus(vm.Reset());
-  EXPECT_EQ(vm.state(), VmState::kReady);
+  EXPECT_EQ(vm.state(), VmState::Ready);
   EXPECT_EQ(vm.executed_instruction_count(), 0U);
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  EXPECT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ExpectInteger(OnlyRowValue(vm), 42);
 
   RequireStatus(vm.Reset());
   RequireStatus(vm.ClearBindings());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(TakeValue(vm.Step()), VmStep::kRow);
-  EXPECT_EQ(OnlyRowValue(vm).type(), SqlValueType::kNull);
+  EXPECT_EQ(TakeValue(vm.Step()), VmStep::Row);
+  EXPECT_EQ(OnlyRowValue(vm).type(), SqlValueType::Null);
 }
 
 TEST_F(VmTest, ExecutesNestedTypedSubroutinesAndRebindsWithoutLosingContinuations) {
@@ -2094,7 +2094,7 @@ TEST_F(VmTest, ExecutesNestedTypedSubroutinesAndRebindsWithoutLosingContinuation
             CallSubroutineInstruction{.subroutine = SubroutineId{index + 1U}});
       }
       input.instructions.push_back(BinaryInstruction{
-          .operation = BinaryOperation::kAdd, .left = Reg(0), .right = Reg(1), .output = Reg(0)});
+          .operation = BinaryOperation::Add, .left = Reg(0), .right = Reg(1), .output = Reg(0)});
       input.instructions.push_back(ReturnSubroutineInstruction{.subroutine = SubroutineId{index}});
       input.subroutines.push_back(SubroutineDescriptor{
           .entry = Address(entry),
@@ -2105,18 +2105,18 @@ TEST_F(VmTest, ExecutesNestedTypedSubroutinesAndRebindsWithoutLosingContinuation
     EXPECT_EQ(count, program.verification_metrics().maximum_subroutine_depth);
     Vm vm = CreateCoreVm(program);
     RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(10)));
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 10 + count);
     EXPECT_EQ(3U * count + 3U, vm.executed_instruction_count());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(vm.Reset());
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 10 + count);
     RequireStatus(vm.Reset());
     RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(20)));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 20 + count);
   }
 }
@@ -2131,7 +2131,7 @@ TEST_F(VmTest, ResetsInterruptedSubroutineContinuationsBeforeAnotherExecution) {
   input.subroutines.push_back(SubroutineDescriptor{.entry = Address(8), .end = Address(11)});
   input.instructions = {
       LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(0)},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue, .input = Reg(0), .target = Address(5)},
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(0), .target = Address(5)},
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
       ResultRowInstruction{.first = Reg(1), .count = 1},
       HaltInstruction{},
@@ -2147,14 +2147,14 @@ TEST_F(VmTest, ResetsInterruptedSubroutineContinuationsBeforeAnotherExecution) {
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(1)));
   const auto interrupted = vm.Step();
   ASSERT_FALSE(interrupted.has_value());
-  EXPECT_EQ(ErrorCode::kInterrupted, interrupted.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Interrupted, interrupted.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   RequireStatus(vm.Reset());
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(0)));
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 42);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, RecoversTypedScalarErrorsFromSubroutinesWithoutLosingBindings) {
@@ -2182,14 +2182,14 @@ TEST_F(VmTest, RecoversTypedScalarErrorsFromSubroutinesWithoutLosingBindings) {
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   RequireStatus(vm.Reset());
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(-7)));
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 7);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, MatchesIndependentSharedSubroutineDagModel) {
@@ -2240,7 +2240,7 @@ TEST_F(VmTest, MatchesIndependentSharedSubroutineDagModel) {
             CallSubroutineInstruction{.subroutine = SubroutineId{*extra_targets[index]}});
       }
       input.instructions.push_back(BinaryInstruction{
-          .operation = BinaryOperation::kAdd, .left = Reg(0), .right = Reg(1), .output = Reg(0)});
+          .operation = BinaryOperation::Add, .left = Reg(0), .right = Reg(1), .output = Reg(0)});
       input.instructions.push_back(ReturnSubroutineInstruction{.subroutine = SubroutineId{index}});
       input.subroutines.push_back(SubroutineDescriptor{
           .entry = Address(entry),
@@ -2252,9 +2252,9 @@ TEST_F(VmTest, MatchesIndependentSharedSubroutineDagModel) {
     Vm vm = CreateCoreVm(program);
     for (const std::int64_t seed : {-1, 0, 10}) {
       RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(seed)));
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ExpectInteger(OnlyRowValue(vm), seed + 1 + contributions.front());
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       RequireStatus(vm.Reset());
       RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
     }
@@ -2279,21 +2279,21 @@ TEST_F(VmTest, ExecutesLoopingSubroutineThroughTheCanonicalRegisterLattice) {
       ResultRowInstruction{.first = Reg(0), .count = 1},
       HaltInstruction{},
       BinaryInstruction{
-          .operation = BinaryOperation::kAdd, .left = Reg(0), .right = Reg(1), .output = Reg(0)},
-      CompareInstruction{.comparison = SqlComparison::kLess,
-                         .affinity = TypeAffinity::kNumeric,
+          .operation = BinaryOperation::Add, .left = Reg(0), .right = Reg(1), .output = Reg(0)},
+      CompareInstruction{.comparison = SqlComparison::Less,
+                         .affinity = TypeAffinity::Numeric,
                          .collation = Symbol(0),
                          .left = Reg(0),
                          .right = Reg(2),
                          .output = Reg(3)},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue, .input = Reg(3), .target = Address(6)},
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(3), .target = Address(6)},
       ReturnSubroutineInstruction{.subroutine = SubroutineId{0}},
   };
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm vm = CreateCoreVm(program);
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 3);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, CollectsAndIteratesBoundedRowidLists) {
@@ -2325,17 +2325,17 @@ TEST_F(VmTest, CollectsAndIteratesBoundedRowidLists) {
                    });
 
   Vm vm = CreateCoreVm(program);
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(3, OnlyRowValue(vm).integer_value());
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(1, OnlyRowValue(vm).integer_value());
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(2, OnlyRowValue(vm).integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(3, OnlyRowValue(vm).integer_value());
   RequireStatus(vm.Reset());
 
@@ -2358,7 +2358,7 @@ TEST_F(VmTest, CollectsAndIteratesBoundedRowidLists) {
   Vm limited = CreateCoreVm(overflow, VmLimits{.maximum_value_bytes = 16});
   const auto too_large = limited.Step();
   ASSERT_FALSE(too_large.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, too_large.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, too_large.error().code());
   RequireStatus(limited.DetachExecutionContext());
 
   std::vector<SqlValue> invalid_constants;
@@ -2374,7 +2374,7 @@ TEST_F(VmTest, CollectsAndIteratesBoundedRowidLists) {
   Vm invalid_vm = CreateCoreVm(invalid);
   const auto mismatch = invalid_vm.Step();
   ASSERT_FALSE(mismatch.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, mismatch.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, mismatch.error().code());
   RequireStatus(invalid_vm.DetachExecutionContext());
 }
 
@@ -2393,24 +2393,24 @@ TEST_F(VmTest, AttachesAndDetachesExecutionContextsExplicitly) {
   EXPECT_FALSE(vm.has_execution_context());
   const auto detached_step = vm.Step();
   ASSERT_FALSE(detached_step.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, detached_step.error().code());
-  EXPECT_EQ(VmState::kReady, vm.state());
+  EXPECT_EQ(ErrorCode::Misuse, detached_step.error().code());
+  EXPECT_EQ(VmState::Ready, vm.state());
 
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
   EXPECT_TRUE(vm.has_execution_context());
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   const Status suspended_detach = vm.DetachExecutionContext();
   ASSERT_FALSE(suspended_detach.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, suspended_detach.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, suspended_detach.error().code());
 
   RequireStatus(vm.Reset());
   EXPECT_FALSE(vm.has_execution_context());
-  EXPECT_EQ(VmState::kReady, vm.state());
+  EXPECT_EQ(VmState::Ready, vm.state());
 
   ProgramInput write_input;
   write_input.schema_version = CurrentSchema(*pager_);
-  write_input.statement_kind = ProgramStatementKind::kUpdate;
-  write_input.transaction_access = ProgramTransactionAccess::kWrite;
+  write_input.statement_kind = ProgramStatementKind::Update;
+  write_input.transaction_access = ProgramTransactionAccess::Write;
   write_input.mutation_result.publishes_changes = true;
   write_input.instructions.emplace_back(HaltInstruction{});
   const BytecodeProgram write_program = TakeProgramValue(BytecodeProgram::Create(write_input));
@@ -2418,7 +2418,7 @@ TEST_F(VmTest, AttachesAndDetachesExecutionContextsExplicitly) {
   const Status missing_writer =
       write_vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration});
   ASSERT_FALSE(missing_writer.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_writer.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_writer.error().code());
   EXPECT_FALSE(write_vm.has_execution_context());
 }
 
@@ -2427,13 +2427,13 @@ TEST(VmWriteTest, InsertsGeneratedRowidRecordAndPublishesMutationResults) {
   static_cast<void>(InitializedWriteDatabase(vfs));
   TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   ASSERT_NE(nullptr, statement.writer());
 
   const BytecodeProgram program = TableInsertProgram(SqlValue{}, SqlValue::Integer(42));
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   EXPECT_EQ(1U, vm.change_count());
   EXPECT_EQ(std::optional<std::int64_t>{1}, vm.last_insert_rowid_event());
   RequireStatus(vm.DetachExecutionContext());
@@ -2443,7 +2443,7 @@ TEST(VmWriteTest, InsertsGeneratedRowidRecordAndPublishesMutationResults) {
   ASSERT_EQ(1U, rows.size());
   EXPECT_EQ(1, rows[0].first);
   ASSERT_EQ(2U, rows[0].second.size());
-  EXPECT_EQ(SqlValueType::kNull, rows[0].second[0].type());
+  EXPECT_EQ(SqlValueType::Null, rows[0].second[0].type());
   ExpectText(rows[0].second[1], "42");
 }
 
@@ -2453,11 +2453,11 @@ TEST(VmWriteTest, RejectsDuplicateRowidAndNotNullBeforePublishingChanges) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram seed = TableInsertProgram(SqlValue::Integer(1), SqlValue::Text("seed"));
     Vm vm = TakeValue(Vm::Create(seed, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Succeed());
   }
@@ -2465,14 +2465,14 @@ TEST(VmWriteTest, RejectsDuplicateRowidAndNotNullBeforePublishingChanges) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram duplicate =
         TableInsertProgram(SqlValue::Text("1"), SqlValue::Text("duplicate"));
     Vm vm = TakeValue(Vm::Create(duplicate, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const auto inserted = vm.Step();
     ASSERT_FALSE(inserted.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, inserted.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, inserted.error().code());
     EXPECT_EQ(0U, vm.change_count());
     EXPECT_FALSE(vm.last_insert_rowid_event().has_value());
     RequireStatus(vm.DetachExecutionContext());
@@ -2482,14 +2482,14 @@ TEST(VmWriteTest, RejectsDuplicateRowidAndNotNullBeforePublishingChanges) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram fractional =
         TableInsertProgram(SqlValue::Text("1.5"), SqlValue::Text("fractional"));
     Vm vm = TakeValue(Vm::Create(fractional, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const auto inserted = vm.Step();
     ASSERT_FALSE(inserted.has_value());
-    EXPECT_EQ(ErrorCode::kTypeMismatch, inserted.error().code());
+    EXPECT_EQ(ErrorCode::TypeMismatch, inserted.error().code());
     EXPECT_EQ(0U, vm.change_count());
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Rollback());
@@ -2498,13 +2498,13 @@ TEST(VmWriteTest, RejectsDuplicateRowidAndNotNullBeforePublishingChanges) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram not_null = TableInsertProgram(SqlValue{}, SqlValue{});
     Vm vm = TakeValue(Vm::Create(not_null, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const auto inserted = vm.Step();
     ASSERT_FALSE(inserted.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, inserted.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, inserted.error().code());
     EXPECT_EQ(0U, vm.change_count());
     EXPECT_FALSE(vm.last_insert_rowid_event().has_value());
     RequireStatus(vm.DetachExecutionContext());
@@ -2549,8 +2549,8 @@ TEST(VmWriteTest, RetainsEquivalentAnalyzePrefixesAndNativeComparedWidths) {
   const TraceCollation tail{"STAT1_TAIL"};
   const std::array<const Collation*, 3> collations{&BinaryCollation(), &head, &tail};
   const std::array<ScalarFunction, 1> functions{
-      ScalarFunction{"check_stat1", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone,
+      ScalarFunction{"check_stat1", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None,
                      [](const ScalarFunctionContext&,
                         std::span<const SqlValue> arguments) -> Result<SqlValue> {
                        ExpectText(arguments[0], "3 3 1");
@@ -2563,7 +2563,7 @@ TEST(VmWriteTest, RetainsEquivalentAnalyzePrefixesAndNativeComparedWidths) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(statement.writer()->InitializeDatabase());
     const std::array<IndexColumnOrder, 3> columns{IndexColumnOrder{head}, IndexColumnOrder{tail},
                                                   IndexColumnOrder{BinaryCollation()}};
@@ -2587,21 +2587,21 @@ TEST(VmWriteTest, RetainsEquivalentAnalyzePrefixesAndNativeComparedWidths) {
     head.Reset();
     tail.Reset();
     ProgramInput input;
-    input.statement_kind = ProgramStatementKind::kAnalyze;
-    input.transaction_access = ProgramTransactionAccess::kWrite;
-    input.rollback_mode = ProgramRollbackMode::kStatement;
+    input.statement_kind = ProgramStatementKind::Analyze;
+    input.transaction_access = ProgramTransactionAccess::Write;
+    input.rollback_mode = ProgramRollbackMode::StatementScope;
     input.register_count = 2;
     input.symbols = {"BINARY", "STAT1_HEAD", "STAT1_TAIL", "check_stat1"};
     input.cursors.push_back(ReadCursorDescriptor{
         .root_page = RootPageNumber(root.value()),
-        .storage = CursorStorageKind::kIndex,
+        .storage = CursorStorageKind::Index,
         .record_field_count = 3,
         .fields = {},
         .index_columns =
             {
-                IndexColumnMetadata{.collation = Symbol(1), .order = BytecodeSortOrder::kAscending},
-                IndexColumnMetadata{.collation = Symbol(2), .order = BytecodeSortOrder::kAscending},
-                IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::kAscending},
+                IndexColumnMetadata{.collation = Symbol(1), .order = BytecodeSortOrder::Ascending},
+                IndexColumnMetadata{.collation = Symbol(2), .order = BytecodeSortOrder::Ascending},
+                IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::Ascending},
             },
         .index_key_field_count = policy == Stat1IndexPolicy::UniqueNotNull ||
                                          policy == Stat1IndexPolicy::PrimaryWithoutRowid
@@ -2622,10 +2622,10 @@ TEST(VmWriteTest, RetainsEquivalentAnalyzePrefixesAndNativeComparedWidths) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite, .rollback = StatementRollbackMode::kStatement}));
+            .access = StatementAccess::Write, .rollback = StatementRollbackMode::StatementScope}));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment{registry, collations}));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(2U, head.comparisons);
     EXPECT_EQ((std::array{std::pair{'A', 'a'}, std::pair{'A', 'a'}}), head.arguments);
     EXPECT_EQ(policy == Stat1IndexPolicy::Ordinary ? 2U : 0U, tail.comparisons);
@@ -2640,7 +2640,7 @@ TEST(VmWriteTest, PreflightsMaintainsAndValidatesIndexEntries) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(statement.writer()->InitializeDatabase());
     const std::array<IndexColumnOrder, 2> columns{
         IndexColumnOrder{BinaryCollation()},
@@ -2657,10 +2657,10 @@ TEST(VmWriteTest, PreflightsMaintainsAndValidatesIndexEntries) {
   }
 
   enum class IndexAction : std::uint8_t {
-    kCheck,
-    kInsert,
-    kInsertUnchecked,
-    kDelete,
+    Check,
+    Insert,
+    InsertUnchecked,
+    Delete,
   };
   const auto program = [&](ProgramStatementKind statement_kind, SqlValue key, std::int64_t rowid,
                            IndexAction action,
@@ -2668,10 +2668,10 @@ TEST(VmWriteTest, PreflightsMaintainsAndValidatesIndexEntries) {
     ProgramInput input;
     input.schema_version = SchemaVersionRequirement{};
     input.statement_kind = statement_kind;
-    input.transaction_access = ProgramTransactionAccess::kWrite;
-    input.rollback_mode = ProgramRollbackMode::kStatement;
+    input.transaction_access = ProgramTransactionAccess::Write;
+    input.rollback_mode = ProgramRollbackMode::StatementScope;
     input.mutation_result =
-        statement_kind == ProgramStatementKind::kInsert
+        statement_kind == ProgramStatementKind::Insert
             ? MutationResultMetadata{
                   .publishes_changes = true,
                   .publishes_last_insert_rowid = true,
@@ -2692,24 +2692,24 @@ TEST(VmWriteTest, PreflightsMaintainsAndValidatesIndexEntries) {
             {
                 IndexColumnMetadata{
                     .collation = Symbol(0),
-                    .order = BytecodeSortOrder::kAscending,
+                    .order = BytecodeSortOrder::Ascending,
                 },
                 IndexColumnMetadata{
                     .collation = Symbol(0),
-                    .order = BytecodeSortOrder::kAscending,
+                    .order = BytecodeSortOrder::Ascending,
                 },
             },
         .key_term_count = 1,
         .unique = true,
         .unique_not_null = false,
-        .storage = WriteCursorStorageKind::kIndex,
+        .storage = WriteCursorStorageKind::Index,
     });
     input.instructions = {
         LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
         LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
         OpenWriteCursorInstruction{.cursor = WriteCursor(0)},
     };
-    if (action != IndexAction::kDelete && action != IndexAction::kInsertUnchecked) {
+    if (action != IndexAction::Delete && action != IndexAction::InsertUnchecked) {
       input.instructions.emplace_back(CheckUniqueIndexInstruction{
           .cursor = WriteCursor(0),
           .first_key = Reg(0),
@@ -2718,13 +2718,13 @@ TEST(VmWriteTest, PreflightsMaintainsAndValidatesIndexEntries) {
               ignored_rowid.has_value() ? std::optional<RegisterId>{Reg(1)} : std::nullopt,
       });
     }
-    if (action == IndexAction::kInsert || action == IndexAction::kInsertUnchecked) {
+    if (action == IndexAction::Insert || action == IndexAction::InsertUnchecked) {
       input.instructions.emplace_back(InsertIndexInstruction{
           .cursor = WriteCursor(0),
           .first_value = Reg(0),
           .value_count = 2,
       });
-    } else if (action == IndexAction::kDelete) {
+    } else if (action == IndexAction::Delete) {
       input.instructions.emplace_back(DeleteIndexInstruction{
           .cursor = WriteCursor(0),
           .first_value = Reg(0),
@@ -2740,8 +2740,8 @@ TEST(VmWriteTest, PreflightsMaintainsAndValidatesIndexEntries) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     Vm vm = TakeValue(Vm::Create(bytecode, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
@@ -2756,37 +2756,37 @@ TEST(VmWriteTest, PreflightsMaintainsAndValidatesIndexEntries) {
   };
 
   const BytecodeProgram duplicate =
-      program(ProgramStatementKind::kInsert, SqlValue::Text("key"), 9, IndexAction::kInsert);
+      program(ProgramStatementKind::Insert, SqlValue::Text("key"), 9, IndexAction::Insert);
   const auto duplicate_result = execute(duplicate);
   ASSERT_FALSE(duplicate_result.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate_result.error().code());
-  const BytecodeProgram unchecked_duplicate = program(
-      ProgramStatementKind::kInsert, SqlValue::Text("key"), 9, IndexAction::kInsertUnchecked);
+  EXPECT_EQ(ErrorCode::Constraint, duplicate_result.error().code());
+  const BytecodeProgram unchecked_duplicate =
+      program(ProgramStatementKind::Insert, SqlValue::Text("key"), 9, IndexAction::InsertUnchecked);
   const auto unchecked_result = execute(unchecked_duplicate);
   ASSERT_FALSE(unchecked_result.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, unchecked_result.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, unchecked_result.error().code());
 
   const BytecodeProgram ignored =
-      program(ProgramStatementKind::kUpdate, SqlValue::Text("key"), 7, IndexAction::kCheck, 7);
-  EXPECT_EQ(VmStep::kDone, TakeValue(execute(ignored)));
+      program(ProgramStatementKind::Update, SqlValue::Text("key"), 7, IndexAction::Check, 7);
+  EXPECT_EQ(VmStep::Done, TakeValue(execute(ignored)));
 
   const BytecodeProgram first_null =
-      program(ProgramStatementKind::kInsert, SqlValue{}, 8, IndexAction::kInsert);
+      program(ProgramStatementKind::Insert, SqlValue{}, 8, IndexAction::Insert);
   const BytecodeProgram second_null =
-      program(ProgramStatementKind::kInsert, SqlValue{}, 9, IndexAction::kInsert);
-  EXPECT_EQ(VmStep::kDone, TakeValue(execute(first_null)));
-  EXPECT_EQ(VmStep::kDone, TakeValue(execute(second_null)));
+      program(ProgramStatementKind::Insert, SqlValue{}, 9, IndexAction::Insert);
+  EXPECT_EQ(VmStep::Done, TakeValue(execute(first_null)));
+  EXPECT_EQ(VmStep::Done, TakeValue(execute(second_null)));
 
   const BytecodeProgram deletion =
-      program(ProgramStatementKind::kDelete, SqlValue::Text("key"), 7, IndexAction::kDelete);
-  EXPECT_EQ(VmStep::kDone, TakeValue(execute(deletion)));
+      program(ProgramStatementKind::Delete, SqlValue::Text("key"), 7, IndexAction::Delete);
+  EXPECT_EQ(VmStep::Done, TakeValue(execute(deletion)));
   const auto missing_delete = execute(deletion);
   ASSERT_FALSE(missing_delete.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, missing_delete.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, missing_delete.error().code());
 
   TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   const std::array<IndexColumnOrder, 2> columns{
       IndexColumnOrder{BinaryCollation()},
       IndexColumnOrder{BinaryCollation()},
@@ -2812,18 +2812,17 @@ TEST(VmWriteTest, RefillsStablePhysicalKeysWithReusableRecordsInMemoryAndFileMod
       std::array{SqlValue::Text("c"), SqlValue::Integer(0)},
   };
   const BytecodeProgram program = IndexRefillProgram(records);
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<int>(mode));
     test::WritePagerFixedVfs vfs{false};
     static_cast<void>(InitializedWriteDatabase(vfs));
     const TemporaryStorageOptions options{
         .mode = mode,
-        .sorter_memory_threshold =
-            ByteCount{mode == TemporaryStoreMode::kMemory ? 1U << 20U : 128U},
+        .sorter_memory_threshold = ByteCount{mode == TemporaryStoreMode::Memory ? 1U << 20U : 128U},
     };
-    EXPECT_EQ(VmStep::kDone, TakeValue(ExecuteIndexRefill(program, vfs, options)));
+    EXPECT_EQ(VmStep::Done, TakeValue(ExecuteIndexRefill(program, vfs, options)));
     EXPECT_FALSE(vfs.pathless_file_present());
-    if (mode == TemporaryStoreMode::kFile) {
+    if (mode == TemporaryStoreMode::File) {
       EXPECT_GT(vfs.pathless_open_count(), 0U);
     }
     std::unique_ptr<BtreeDatabase> pager_database =
@@ -2871,14 +2870,14 @@ TEST(VmWriteTest, RejectsInvalidPhysicalRefillOrderIncludingNullableUniqueKeys) 
     EXPECT_FALSE(vfs.pathless_file_present());
   };
   rejects(SqlValue::Text("same"), SqlValue::Integer(9), SqlValue::Integer(3), false,
-          ErrorCode::kMisuse);
+          ErrorCode::Misuse);
   rejects(SqlValue::Text("same"), SqlValue::Integer(3), SqlValue::Integer(3), false,
-          ErrorCode::kMisuse);
-  rejects(SqlValue{}, SqlValue::Integer(9), SqlValue::Integer(3), true, ErrorCode::kMisuse);
+          ErrorCode::Misuse);
+  rejects(SqlValue{}, SqlValue::Integer(9), SqlValue::Integer(3), true, ErrorCode::Misuse);
   rejects(SqlValue::Text("same"), SqlValue::Integer(9), SqlValue::Integer(3), true,
-          ErrorCode::kConstraint);
+          ErrorCode::Constraint);
   rejects(SqlValue::Text("same"), SqlValue::Integer(1), SqlValue::Real(2.0), true,
-          ErrorCode::kConstraint);
+          ErrorCode::Constraint);
 }
 
 TEST(VmWriteTest, EnforcesIntegerSuffixAndEncodedRefillValueLimit) {
@@ -2889,15 +2888,15 @@ TEST(VmWriteTest, EnforcesIntegerSuffixAndEncodedRefillValueLimit) {
     const BytecodeProgram program =
         IndexRefillProgram(std::span<const std::array<SqlValue, 2>>{&record, 1});
     const auto rejected = ExecuteIndexRefill(
-        program, vfs, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}, limits);
+        program, vfs, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}, limits);
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(expected, rejected.error().code());
     EXPECT_TRUE(std::ranges::equal(original.view(), vfs.database_bytes()));
   };
-  rejects({SqlValue::Text("key"), SqlValue::Real(1.0)}, {}, ErrorCode::kMisuse);
+  rejects({SqlValue::Text("key"), SqlValue::Real(1.0)}, {}, ErrorCode::Misuse);
   rejects({SqlValue::Text(std::string(32, 'x')),
            SqlValue::Integer(std::numeric_limits<std::int64_t>::max())},
-          VmLimits{.maximum_value_bytes = 33}, ErrorCode::kTooLarge);
+          VmLimits{.maximum_value_bytes = 33}, ErrorCode::TooLarge);
 }
 
 TEST(VmWriteTest, RollsBackRefillFactoryAndSpillFailuresWithoutRetainedPins) {
@@ -2910,16 +2909,16 @@ TEST(VmWriteTest, RollsBackRefillFactoryAndSpillFailuresWithoutRetainedPins) {
     test::WritePagerFixedVfs vfs{false};
     const ByteBuffer original = InitializedWriteDatabase(vfs);
     if (fail_read) {
-      vfs.FailPathlessReadAfter(0, ErrorCode::kIo);
+      vfs.FailPathlessReadAfter(0, ErrorCode::Io);
     } else {
-      vfs.FailPathlessWriteAfter(0, ErrorCode::kIo);
+      vfs.FailPathlessWriteAfter(0, ErrorCode::Io);
     }
     const auto rejected =
         ExecuteIndexRefill(program, vfs,
-                           TemporaryStorageOptions{.mode = TemporaryStoreMode::kFile,
+                           TemporaryStorageOptions{.mode = TemporaryStoreMode::File,
                                                    .sorter_memory_threshold = ByteCount{128}});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kIo, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Io, rejected.error().code());
     EXPECT_GT(vfs.pathless_open_count(), 0U);
     EXPECT_FALSE(vfs.pathless_file_present());
     EXPECT_TRUE(std::ranges::equal(original.view(), vfs.database_bytes()));
@@ -2928,7 +2927,7 @@ TEST(VmWriteTest, RollsBackRefillFactoryAndSpillFailuresWithoutRetainedPins) {
   const ByteBuffer original = InitializedWriteDatabase(vfs);
   const auto missing_factory = ExecuteIndexRefill(program, vfs, std::nullopt);
   ASSERT_FALSE(missing_factory.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_factory.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_factory.error().code());
   EXPECT_TRUE(std::ranges::equal(original.view(), vfs.database_bytes()));
 }
 
@@ -2939,15 +2938,15 @@ TEST(VmWriteTest, IgnoresLegacyIndexDescendingWithoutChangingQueryOrdering) {
   StoreBigEndian<std::uint32_t>(
       std::span<std::byte, sizeof(std::uint32_t)>{
           original.mutable_view().data() + kSchemaFormatOffset, sizeof(std::uint32_t)},
-      static_cast<std::uint32_t>(DatabaseSchemaFormat::kThree));
+      static_cast<std::uint32_t>(DatabaseSchemaFormat::Three));
   vfs.LoadDatabase(original.view());
   const std::array records{
       std::array{SqlValue::Integer(3), SqlValue::Integer(1)},
       std::array{SqlValue{}, SqlValue::Integer(2)},
       std::array{SqlValue::Integer(1), SqlValue::Integer(3)},
   };
-  const BytecodeProgram refill = IndexRefillProgram(records, false, BytecodeSortOrder::kDescending);
-  EXPECT_EQ(VmStep::kDone, TakeValue(ExecuteIndexRefill(refill, vfs)));
+  const BytecodeProgram refill = IndexRefillProgram(records, false, BytecodeSortOrder::Descending);
+  EXPECT_EQ(VmStep::Done, TakeValue(ExecuteIndexRefill(refill, vfs)));
   std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
   Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
   ASSERT_NE(nullptr, pager);
@@ -2962,31 +2961,31 @@ TEST(VmWriteTest, IgnoresLegacyIndexDescendingWithoutChangingQueryOrdering) {
     ASSERT_TRUE(TakeValue(cursor.First()));
     ByteBuffer payload = TakeValue(cursor.CopyPayload());
     auto fields = TakeValue(DecodeRecord(
-        payload.view(), RecordCodecOptions{.schema_format = DatabaseSchemaFormat::kThree}));
-    EXPECT_EQ(SqlValueType::kNull, fields[0].type());
+        payload.view(), RecordCodecOptions{.schema_format = DatabaseSchemaFormat::Three}));
+    EXPECT_EQ(SqlValueType::Null, fields[0].type());
     ASSERT_TRUE(TakeValue(cursor.Next()));
     payload = TakeValue(cursor.CopyPayload());
     fields = TakeValue(DecodeRecord(
-        payload.view(), RecordCodecOptions{.schema_format = DatabaseSchemaFormat::kThree}));
+        payload.view(), RecordCodecOptions{.schema_format = DatabaseSchemaFormat::Three}));
     ExpectInteger(fields[0], 1);
     ASSERT_TRUE(TakeValue(cursor.Next()));
     payload = TakeValue(cursor.CopyPayload());
     fields = TakeValue(DecodeRecord(
-        payload.view(), RecordCodecOptions{.schema_format = DatabaseSchemaFormat::kThree}));
+        payload.view(), RecordCodecOptions{.schema_format = DatabaseSchemaFormat::Three}));
     ExpectInteger(fields[0], 3);
     EXPECT_FALSE(TakeValue(cursor.Next()));
   }
-  const auto query = BuildSorterProgram(*pager, BytecodeSortOrder::kDescending);
+  const auto query = BuildSorterProgram(*pager, BytecodeSortOrder::Descending);
   const auto temporary = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   Vm vm = TakeValue(Vm::Create(query, VmEnvironment::Core()));
   RequireStatus(vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, kCatalogGeneration, temporary}));
   for (std::int64_t expected = 3; expected > 0; --expected) {
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(vm.row()[0], expected);
   }
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(pager->EndRead());
 }
 
@@ -2997,11 +2996,11 @@ TEST(VmWriteTest, GeneratesRowidsAcrossNegativeAndRandomBoundaries) {
     InsertDirectWriteRow(vfs, -1, "negative");
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram program = TableInsertProgram(SqlValue{}, SqlValue::Text("zero"));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(std::optional<std::int64_t>{0}, vm.last_insert_rowid_event());
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Succeed());
@@ -3014,12 +3013,12 @@ TEST(VmWriteTest, GeneratesRowidsAcrossNegativeAndRandomBoundaries) {
     vfs.SetRandomByte(std::byte{0});
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram program = TableInsertProgram(SqlValue{}, SqlValue::Text("random"));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const std::size_t random_calls_before = vfs.random_call_count();
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(std::optional<std::int64_t>{1}, vm.last_insert_rowid_event());
     EXPECT_GE(vfs.random_call_count() - random_calls_before, 1U);
     RequireStatus(vm.DetachExecutionContext());
@@ -3034,14 +3033,14 @@ TEST(VmWriteTest, GeneratesRowidsAcrossNegativeAndRandomBoundaries) {
     vfs.SetRandomByte(std::byte{0});
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram program = TableInsertProgram(SqlValue{}, SqlValue::Text("full"));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const std::size_t random_calls_before = vfs.random_call_count();
     const auto inserted = vm.Step();
     ASSERT_FALSE(inserted.has_value());
-    EXPECT_EQ(ErrorCode::kFull, inserted.error().code());
+    EXPECT_EQ(ErrorCode::Full, inserted.error().code());
     EXPECT_EQ(100U, vfs.random_call_count() - random_calls_before);
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Rollback());
@@ -3057,11 +3056,11 @@ TEST(VmWriteTest, DeletesRowsAndSeeksStrictlyGreaterRowids) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram program = TableDeleteProgram(SqlValue::Integer(1));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(1U, vm.change_count());
     EXPECT_FALSE(vm.last_insert_rowid_event().has_value());
     RequireStatus(vm.DetachExecutionContext());
@@ -3071,11 +3070,11 @@ TEST(VmWriteTest, DeletesRowsAndSeeksStrictlyGreaterRowids) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram program = TableDeleteProgram(SqlValue::Integer(2));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(0U, vm.change_count());
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Succeed());
@@ -3084,13 +3083,13 @@ TEST(VmWriteTest, DeletesRowsAndSeeksStrictlyGreaterRowids) {
   {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     const BytecodeProgram program = TableDeleteProgram(SqlValue::Text("not-rowid"));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const auto deleted = vm.Step();
     ASSERT_FALSE(deleted.has_value());
-    EXPECT_EQ(ErrorCode::kTypeMismatch, deleted.error().code());
+    EXPECT_EQ(ErrorCode::TypeMismatch, deleted.error().code());
     EXPECT_EQ(0U, vm.change_count());
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Rollback());
@@ -3102,13 +3101,13 @@ TEST(VmWriteTest, DeletesRowsAndSeeksStrictlyGreaterRowids) {
     Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
     ASSERT_NE(nullptr, pager);
     RequireStatus(pager->BeginRead());
-    const BytecodeProgram program = TableSeekProgram(SqlValue::Integer(1), RowIdSeekMode::kGreater);
+    const BytecodeProgram program = TableSeekProgram(SqlValue::Integer(1), RowIdSeekMode::Greater);
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*pager_database, 0}));
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ASSERT_EQ(1U, vm.row().size());
     EXPECT_EQ(3, vm.row()[0].integer_value());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(pager->EndRead());
   }
@@ -3129,20 +3128,20 @@ TEST(VmWriteTest, SeeksRowIdRangesUsingSqliteNumericBoundaryRules) {
   const auto expect = [&](SqlValue key, RowIdSeekMode mode, std::optional<std::int64_t> expected) {
     EXPECT_EQ(expected, ExecuteTableSeek(vfs, std::move(key), mode));
   };
-  expect(SqlValue::Integer(1), RowIdSeekMode::kGreaterOrEqual, 1);
-  expect(SqlValue::Integer(1), RowIdSeekMode::kGreater, 3);
-  expect(SqlValue::Integer(1), RowIdSeekMode::kLessOrEqual, 1);
-  expect(SqlValue::Integer(1), RowIdSeekMode::kLess, -3);
-  expect(SqlValue::Real(1.5), RowIdSeekMode::kGreater, 3);
-  expect(SqlValue::Real(1.5), RowIdSeekMode::kLessOrEqual, 1);
-  expect(SqlValue::Real(-1.5), RowIdSeekMode::kGreaterOrEqual, 1);
-  expect(SqlValue::Real(-1.5), RowIdSeekMode::kLess, -3);
-  expect(SqlValue::Text("1.5"), RowIdSeekMode::kGreaterOrEqual, 3);
-  expect(SqlValue::Text("not-numeric"), RowIdSeekMode::kGreaterOrEqual, std::nullopt);
-  expect(SqlValue::Text("not-numeric"), RowIdSeekMode::kLessOrEqual, 3);
-  expect(SqlValue::Blob(ByteBuffer{ByteCount{1}}), RowIdSeekMode::kGreater, std::nullopt);
-  expect(SqlValue::Blob(ByteBuffer{ByteCount{1}}), RowIdSeekMode::kLess, 3);
-  expect(SqlValue{}, RowIdSeekMode::kLessOrEqual, std::nullopt);
+  expect(SqlValue::Integer(1), RowIdSeekMode::GreaterOrEqual, 1);
+  expect(SqlValue::Integer(1), RowIdSeekMode::Greater, 3);
+  expect(SqlValue::Integer(1), RowIdSeekMode::LessOrEqual, 1);
+  expect(SqlValue::Integer(1), RowIdSeekMode::Less, -3);
+  expect(SqlValue::Real(1.5), RowIdSeekMode::Greater, 3);
+  expect(SqlValue::Real(1.5), RowIdSeekMode::LessOrEqual, 1);
+  expect(SqlValue::Real(-1.5), RowIdSeekMode::GreaterOrEqual, 1);
+  expect(SqlValue::Real(-1.5), RowIdSeekMode::Less, -3);
+  expect(SqlValue::Text("1.5"), RowIdSeekMode::GreaterOrEqual, 3);
+  expect(SqlValue::Text("not-numeric"), RowIdSeekMode::GreaterOrEqual, std::nullopt);
+  expect(SqlValue::Text("not-numeric"), RowIdSeekMode::LessOrEqual, 3);
+  expect(SqlValue::Blob(ByteBuffer{ByteCount{1}}), RowIdSeekMode::Greater, std::nullopt);
+  expect(SqlValue::Blob(ByteBuffer{ByteCount{1}}), RowIdSeekMode::Less, 3);
+  expect(SqlValue{}, RowIdSeekMode::LessOrEqual, std::nullopt);
 }
 
 TEST(VmWriteTest, SeeksRowIdRangeSignedEndpointsAndInfinities) {
@@ -3153,27 +3152,27 @@ TEST(VmWriteTest, SeeksRowIdRangeSignedEndpointsAndInfinities) {
 
   const double infinity = std::numeric_limits<double>::infinity();
   EXPECT_EQ(std::numeric_limits<std::int64_t>::min(),
-            ExecuteTableSeek(vfs, SqlValue::Real(-infinity), RowIdSeekMode::kGreaterOrEqual));
+            ExecuteTableSeek(vfs, SqlValue::Real(-infinity), RowIdSeekMode::GreaterOrEqual));
   EXPECT_EQ(std::numeric_limits<std::int64_t>::max(),
-            ExecuteTableSeek(vfs, SqlValue::Real(infinity), RowIdSeekMode::kLessOrEqual));
+            ExecuteTableSeek(vfs, SqlValue::Real(infinity), RowIdSeekMode::LessOrEqual));
   EXPECT_EQ(std::numeric_limits<std::int64_t>::max(),
-            ExecuteTableSeek(vfs, SqlValue::Text("not-numeric"), RowIdSeekMode::kLess));
+            ExecuteTableSeek(vfs, SqlValue::Text("not-numeric"), RowIdSeekMode::Less));
   EXPECT_EQ(std::numeric_limits<std::int64_t>::min(),
             ExecuteTableSeek(
                 vfs, SqlValue::Real(static_cast<double>(std::numeric_limits<std::int64_t>::min())),
-                RowIdSeekMode::kGreaterOrEqual));
+                RowIdSeekMode::GreaterOrEqual));
   EXPECT_EQ(std::numeric_limits<std::int64_t>::max(),
             ExecuteTableSeek(
                 vfs, SqlValue::Real(static_cast<double>(std::numeric_limits<std::int64_t>::max())),
-                RowIdSeekMode::kLessOrEqual));
+                RowIdSeekMode::LessOrEqual));
 
   const auto expect_two_to_63 = [&](SqlValue key) {
-    EXPECT_EQ(std::nullopt, ExecuteTableSeek(vfs, key.Clone(), RowIdSeekMode::kGreaterOrEqual));
-    EXPECT_EQ(std::nullopt, ExecuteTableSeek(vfs, key.Clone(), RowIdSeekMode::kGreater));
+    EXPECT_EQ(std::nullopt, ExecuteTableSeek(vfs, key.Clone(), RowIdSeekMode::GreaterOrEqual));
+    EXPECT_EQ(std::nullopt, ExecuteTableSeek(vfs, key.Clone(), RowIdSeekMode::Greater));
     EXPECT_EQ(std::numeric_limits<std::int64_t>::max(),
-              ExecuteTableSeek(vfs, key.Clone(), RowIdSeekMode::kLessOrEqual));
+              ExecuteTableSeek(vfs, key.Clone(), RowIdSeekMode::LessOrEqual));
     EXPECT_EQ(std::numeric_limits<std::int64_t>::max(),
-              ExecuteTableSeek(vfs, std::move(key), RowIdSeekMode::kLess));
+              ExecuteTableSeek(vfs, std::move(key), RowIdSeekMode::Less));
   };
   expect_two_to_63(SqlValue::Real(9223372036854775808.0));
   expect_two_to_63(SqlValue::Text("9223372036854775808.0"));
@@ -3190,12 +3189,12 @@ TEST(VmWriteTest, DeletesAllRowsThroughOnePassMutationCursor) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
+            .access = StatementAccess::Write,
         }));
     const BytecodeProgram program = TableDeleteScanProgram();
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(3U, vm.change_count());
     EXPECT_FALSE(vm.last_insert_rowid_event().has_value());
     RequireStatus(vm.DetachExecutionContext());
@@ -3208,12 +3207,12 @@ TEST(VmWriteTest, DeletesAllRowsThroughOnePassMutationCursor) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
+            .access = StatementAccess::Write,
         }));
     const BytecodeProgram program = TableDeleteScanProgram();
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(0U, vm.change_count());
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Succeed());
@@ -3238,12 +3237,12 @@ TEST(VmWriteTest, UpdatesAllRowsThroughOnePassMutationCursor) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(3U, vm.change_count());
     EXPECT_FALSE(vm.last_insert_rowid_event().has_value());
     RequireStatus(vm.DetachExecutionContext());
@@ -3267,12 +3266,12 @@ TEST(VmWriteTest, UpdatesAllRowsThroughOnePassMutationCursor) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(empty_vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(0U, vm.change_count());
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Succeed());
@@ -3282,15 +3281,15 @@ TEST(VmWriteTest, UpdatesAllRowsThroughOnePassMutationCursor) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     const BytecodeProgram malformed = TableUpdateScanProgram(SqlValue::Text("not-a-record"));
     Vm vm = TakeValue(Vm::Create(malformed, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const auto updated = vm.Step();
     ASSERT_FALSE(updated.has_value());
-    EXPECT_EQ(ErrorCode::kTypeMismatch, updated.error().code());
+    EXPECT_EQ(ErrorCode::TypeMismatch, updated.error().code());
     EXPECT_EQ(0U, vm.change_count());
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Rollback());
@@ -3307,8 +3306,8 @@ TEST(VmWriteTest, ReplacesAndMovesUpdatedRowsAtomically) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
@@ -3334,7 +3333,7 @@ TEST(VmWriteTest, ReplacesAndMovesUpdatedRowsAtomically) {
   const auto duplicate = execute(
       TableUpdateProgram(SqlValue::Integer(2), SqlValue::Integer(3), SqlValue::Text("duplicate")));
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
 
   EXPECT_EQ(0U, TakeValue(execute(TableUpdateProgram(SqlValue::Integer(99), SqlValue::Integer(100),
                                                      SqlValue::Text("missing")))));
@@ -3342,7 +3341,7 @@ TEST(VmWriteTest, ReplacesAndMovesUpdatedRowsAtomically) {
   const auto null_rowid =
       execute(TableUpdateProgram(SqlValue::Integer(2), SqlValue{}, SqlValue::Text("invalid")));
   ASSERT_FALSE(null_rowid.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, null_rowid.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, null_rowid.error().code());
 
   const auto rows = ReadWriteTableRows(vfs);
   ASSERT_EQ(2U, rows.size());
@@ -3358,13 +3357,13 @@ TEST(VmWriteTest, CreatesTableRootsAndIncrementsSchemaCookieAtomically) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     const BytecodeProgram program = CreateTablePrimitiveProgram(false);
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(0U, vm.change_count());
     EXPECT_FALSE(vm.last_insert_rowid_event().has_value());
     RequireStatus(vm.DetachExecutionContext());
@@ -3392,15 +3391,15 @@ TEST(VmWriteTest, CreatesTableRootsAndIncrementsSchemaCookieAtomically) {
     TransactionCoordinator coordinator = OpenWriteCoordinator(rollback_vfs);
     TransactionStatement statement =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     const BytecodeProgram program = CreateTablePrimitiveProgram(true);
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const auto failed = vm.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kTypeMismatch, failed.error().code());
+    EXPECT_EQ(ErrorCode::TypeMismatch, failed.error().code());
     RequireStatus(vm.DetachExecutionContext());
     RequireStatus(statement.Rollback());
   }
@@ -3423,20 +3422,20 @@ TEST_F(VmTest, InvalidatesSuspendedRowsWhenTheReadSnapshotEnds) {
       },
       std::nullopt, true);
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ExpectInteger(OnlyRowValue(vm), 7);
   RequireStatus(pager_->EndRead());
 
   const auto resumed = vm.Step();
   ASSERT_FALSE(resumed.has_value());
-  EXPECT_EQ(resumed.error().code(), ErrorCode::kMisuse);
-  EXPECT_EQ(vm.state(), VmState::kError);
+  EXPECT_EQ(resumed.error().code(), ErrorCode::Misuse);
+  EXPECT_EQ(vm.state(), VmState::Error);
   EXPECT_TRUE(vm.row().empty());
 
   RequireStatus(vm.Reset());
   RequireStatus(pager_->BeginRead());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ExpectInteger(OnlyRowValue(vm), 7);
 }
 
@@ -3454,7 +3453,7 @@ TEST_F(VmTest, InvalidatesSuspendedRowsWhenTheReadSnapshotEnds) {
                        HaltInstruction{},
                    });
   Vm vm = CreateAttachedVm(program, database, kCatalogGeneration);
-  if (TakeValue(vm.Step()) != VmStep::kRow) {
+  if (TakeValue(vm.Step()) != VmStep::Row) {
     throw std::runtime_error("unary VM program did not yield a row");
   }
   return OnlyRowValue(vm).Clone();
@@ -3481,7 +3480,7 @@ TEST_F(VmTest, InvalidatesSuspendedRowsWhenTheReadSnapshotEnds) {
                        HaltInstruction{},
                    });
   Vm vm = CreateAttachedVm(program, database, kCatalogGeneration);
-  if (TakeValue(vm.Step()) != VmStep::kRow) {
+  if (TakeValue(vm.Step()) != VmStep::Row) {
     throw std::runtime_error("binary VM program did not yield a row");
   }
   return OnlyRowValue(vm).Clone();
@@ -3532,15 +3531,15 @@ TEST_F(VmTest, InvalidatesSuspendedRowsWhenTheReadSnapshotEnds) {
 TEST_F(VmTest, ResumesValueCoroutinesAcrossClientRowsAndReset) {
   const auto program = ValueCoroutineProgram(*pager_, false);
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 42);
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 42);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 43);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, TransfersYieldedValuesIntoTheCallerDestinationAndClearsProducerSlots) {
@@ -3573,12 +3572,12 @@ TEST_F(VmTest, TransfersYieldedValuesIntoTheCallerDestinationAndClearsProducerSl
       RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
     }
     for (const std::int64_t expected : {42, 43}) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ASSERT_EQ(2U, vm.row().size());
-      EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
+      EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
       ExpectInteger(vm.row()[1], expected);
     }
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 }
 
@@ -3591,15 +3590,15 @@ TEST_F(VmTest, KeepsPrivateCacheConstructionOutsideCoroutineReinitialization) {
     for (const bool move_output : {false, true}) {
       SCOPED_TRACE(move_output);
       for (const SqlValueType type :
-           {SqlValueType::kInteger, SqlValueType::kText, SqlValueType::kBlob}) {
+           {SqlValueType::Integer, SqlValueType::Text, SqlValueType::Blob}) {
         SCOPED_TRACE(static_cast<int>(type));
         ProgramInput input;
         input.schema_version = CurrentSchema(*pager_);
         input.register_count = 3;
         for (const std::size_t index : {0U, 1U}) {
-          if (type == SqlValueType::kInteger) {
+          if (type == SqlValueType::Integer) {
             input.constants.push_back(SqlValue::Integer(42 + static_cast<std::int64_t>(index)));
-          } else if (type == SqlValueType::kText) {
+          } else if (type == SqlValueType::Text) {
             input.constants.push_back(SqlValue::Text(bytes[index]));
           } else {
             input.constants.push_back(SqlValue::Blob(ByteBuffer::CopyOf(AsBytes(bytes[index]))));
@@ -3644,19 +3643,19 @@ TEST_F(VmTest, KeepsPrivateCacheConstructionOutsideCoroutineReinitialization) {
                 vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
           }
           for (const std::size_t index : {0U, 1U}) {
-            ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+            ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
             const SqlValue& value = OnlyRowValue(vm);
-            if (type == SqlValueType::kInteger) {
+            if (type == SqlValueType::Integer) {
               ExpectInteger(value, 42 + static_cast<std::int64_t>(index));
-            } else if (type == SqlValueType::kText) {
+            } else if (type == SqlValueType::Text) {
               ExpectText(value, bytes[index]);
             } else {
-              ASSERT_EQ(SqlValueType::kBlob, value.type());
+              ASSERT_EQ(SqlValueType::Blob, value.type());
               ASSERT_TRUE(value.blob_value().has_value());
               EXPECT_TRUE(std::ranges::equal(*value.blob_value(), AsBytes(bytes[index])));
             }
           }
-          EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+          EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
         }
       }
     }
@@ -3666,11 +3665,11 @@ TEST_F(VmTest, KeepsPrivateCacheConstructionOutsideCoroutineReinitialization) {
 TEST_F(VmTest, CancelsSuspendedValueCoroutinesBeforeReinitialization) {
   const auto program = ValueCoroutineProgram(*pager_, true);
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 42);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 42);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, KeepsIndependentValueCoroutineContinuationSlots) {
@@ -3713,10 +3712,10 @@ TEST_F(VmTest, KeepsIndependentValueCoroutineContinuationSlots) {
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
   for (const std::int64_t expected : {10, 20, 11, 21}) {
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), expected);
   }
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, CancelsAndReinitializesReadCoroutineWithItsOwnedCursor) {
@@ -3754,12 +3753,12 @@ TEST_F(VmTest, CancelsAndReinitializesReadCoroutineWithItsOwnedCursor) {
   };
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   const auto first = OnlyRowValue(vm).integer_value();
   ASSERT_TRUE(first.has_value());
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), *first);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, CoroutineCancellationPreservesCallerLogicalNullCursor) {
@@ -3798,11 +3797,11 @@ TEST_F(VmTest, CoroutineCancellationPreservesCallerLogicalNullCursor) {
   };
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
-  EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
+  EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
   EXPECT_TRUE(vm.row()[1].integer_value().has_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, BorrowedCoroutineReadsPreserveTheCallerCursorAcrossCancellation) {
@@ -3840,11 +3839,11 @@ TEST_F(VmTest, BorrowedCoroutineReadsPreserveTheCallerCursorAcrossCancellation) 
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   EXPECT_FALSE(program.coroutine_owner(Cursor(0)).has_value());
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
   ASSERT_TRUE(vm.row()[0].integer_value().has_value());
   EXPECT_EQ(vm.row()[0].integer_value(), vm.row()[1].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, KeepsBorrowedColumnAcquisitionAtTheReachedConditionalSite) {
@@ -3856,7 +3855,7 @@ TEST_F(VmTest, KeepsBorrowedColumnAcquisitionAtTheReachedConditionalSite) {
   input.constants.push_back(SqlValue::Integer(44));
   input.constants.push_back(SqlValue::Integer(1));
   input.cursors.push_back(TableDescriptor({
-      CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 6},
+      CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 6},
   }));
   input.result_columns.push_back(ResultColumn());
   input.coroutines.push_back(CoroutineDescriptor{
@@ -3882,7 +3881,7 @@ TEST_F(VmTest, KeepsBorrowedColumnAcquisitionAtTheReachedConditionalSite) {
       HaltInstruction{},
       LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(2)},
       JumpIfInstruction{
-          .condition = JumpCondition::kIfFalseOrNull, .input = Reg(2), .target = Address(17)},
+          .condition = JumpCondition::IfFalseOrNull, .input = Reg(2), .target = Address(17)},
       ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(0)},
       JumpInstruction{.target = Address(18)},
       LoadConstantInstruction{.constant = Constant(1), .output = Reg(0)},
@@ -3896,13 +3895,13 @@ TEST_F(VmTest, KeepsBorrowedColumnAcquisitionAtTheReachedConditionalSite) {
     const auto stepped = vm.Step();
     if (acquired) {
       ASSERT_FALSE(stepped.has_value());
-      EXPECT_EQ(ErrorCode::kTooLarge, stepped.error().code());
+      EXPECT_EQ(ErrorCode::TooLarge, stepped.error().code());
       EXPECT_TRUE(vm.row().empty());
     } else {
       ASSERT_TRUE(stepped.has_value());
-      ASSERT_EQ(VmStep::kRow, *stepped);
+      ASSERT_EQ(VmStep::Row, *stepped);
       ExpectInteger(OnlyRowValue(vm), 1);
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     }
   }
 }
@@ -3952,18 +3951,18 @@ TEST_F(VmTest, CancelsNestedReadCoroutineSubtreeBeforeReinitialization) {
   EXPECT_TRUE(program.coroutine_contains(CoroutineId{0}, CoroutineId{1}));
   EXPECT_FALSE(program.coroutine_contains(CoroutineId{1}, CoroutineId{0}));
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   const auto first = OnlyRowValue(vm).integer_value();
   ASSERT_TRUE(first.has_value());
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), *first);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, CancelsCoroutineTemporaryAndAggregateOwnersThroughCanonicalCleanup) {
   const auto factory = TakeValue(TemporaryStorageFactory::Create(
       vfs_, *pager_,
-      TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory,
+      TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory,
                               .sorter_memory_threshold = ByteCount{1U << 20U}}));
   for (const std::uint32_t family : {0U, 1U, 2U, 3U}) {
     SCOPED_TRACE(family);
@@ -4028,11 +4027,11 @@ TEST_F(VmTest, CancelsCoroutineTemporaryAndAggregateOwnersThroughCanonicalCleanu
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(
         vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 42);
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 42);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 }
 
@@ -4061,7 +4060,7 @@ TEST_F(VmTest, CoroutineInstructionFailureClosesOwnedCursorAndPermitsReset) {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
       LoadConstantInstruction{.constant = Constant(1), .output = Reg(0)},
       YieldCoroutineInstruction{.coroutine = CoroutineId{0}},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue, .input = Reg(1), .target = Address(9)},
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(1), .target = Address(9)},
       CloseCursorInstruction{.cursor = Cursor(0)},
       EndCoroutineInstruction{.coroutine = CoroutineId{0}},
   };
@@ -4070,62 +4069,62 @@ TEST_F(VmTest, CoroutineInstructionFailureClosesOwnedCursorAndPermitsReset) {
   limits.maximum_instructions_per_step = 9;
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core(), limits));
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 42);
   const auto rejected = vm.Step();
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kInterrupted, rejected.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Interrupted, rejected.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   EXPECT_TRUE(vm.row().empty());
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 42);
 }
 
 TEST_F(VmTest, MatchesPinnedSqliteUnaryAndArithmeticSemantics) {
-  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::kNegate, SqlValue::Text("5")), -5);
-  ExpectReal(EvaluateUnary(*database_, UnaryOperation::kNegate, SqlValue::Text("1.5")), -1.5);
-  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::kNegate, SqlValue::Text("abc")), 0);
-  ExpectReal(EvaluateUnary(*database_, UnaryOperation::kNegate,
+  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::Negate, SqlValue::Text("5")), -5);
+  ExpectReal(EvaluateUnary(*database_, UnaryOperation::Negate, SqlValue::Text("1.5")), -1.5);
+  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::Negate, SqlValue::Text("abc")), 0);
+  ExpectReal(EvaluateUnary(*database_, UnaryOperation::Negate,
                            SqlValue::Integer(std::numeric_limits<std::int64_t>::min())),
              9223372036854775808.0);
-  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::kBitwiseNot, SqlValue::Text("3.9")), -4);
-  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::kLogicalNot, SqlValue::Text("2x")), 0);
-  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::kLogicalNot, SqlValue::Text("abc")), 1);
-  EXPECT_EQ(EvaluateUnary(*database_, UnaryOperation::kLogicalNot, SqlValue{}).type(),
-            SqlValueType::kNull);
+  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::BitwiseNot, SqlValue::Text("3.9")), -4);
+  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::LogicalNot, SqlValue::Text("2x")), 0);
+  ExpectInteger(EvaluateUnary(*database_, UnaryOperation::LogicalNot, SqlValue::Text("abc")), 1);
+  EXPECT_EQ(EvaluateUnary(*database_, UnaryOperation::LogicalNot, SqlValue{}).type(),
+            SqlValueType::Null);
 
   ExpectInteger(
-      EvaluateBinary(*database_, BinaryOperation::kAdd, SqlValue::Integer(2), SqlValue::Integer(3)),
+      EvaluateBinary(*database_, BinaryOperation::Add, SqlValue::Integer(2), SqlValue::Integer(3)),
       5);
-  ExpectReal(EvaluateBinary(*database_, BinaryOperation::kAdd, SqlValue::Text("1.0"),
-                            SqlValue::Integer(2)),
-             3.0);
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kAdd, SqlValue::Text("abc"),
-                               SqlValue::Integer(2)),
-                2);
-  ExpectReal(EvaluateBinary(*database_, BinaryOperation::kAdd,
+  ExpectReal(
+      EvaluateBinary(*database_, BinaryOperation::Add, SqlValue::Text("1.0"), SqlValue::Integer(2)),
+      3.0);
+  ExpectInteger(
+      EvaluateBinary(*database_, BinaryOperation::Add, SqlValue::Text("abc"), SqlValue::Integer(2)),
+      2);
+  ExpectReal(EvaluateBinary(*database_, BinaryOperation::Add,
                             SqlValue::Integer(std::numeric_limits<std::int64_t>::max()),
                             SqlValue::Integer(1)),
              9223372036854775808.0);
-  ExpectReal(EvaluateBinary(*database_, BinaryOperation::kMultiply, SqlValue::Integer(3037000500),
+  ExpectReal(EvaluateBinary(*database_, BinaryOperation::Multiply, SqlValue::Integer(3037000500),
                             SqlValue::Integer(3037000500)),
              9.2233720370002493e18);
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kDivide, SqlValue::Integer(7),
+  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::Divide, SqlValue::Integer(7),
                                SqlValue::Integer(2)),
                 3);
-  ExpectReal(EvaluateBinary(*database_, BinaryOperation::kDivide, SqlValue::Integer(7),
+  ExpectReal(EvaluateBinary(*database_, BinaryOperation::Divide, SqlValue::Integer(7),
                             SqlValue::Real(2.0)),
              3.5);
-  EXPECT_EQ(EvaluateBinary(*database_, BinaryOperation::kDivide, SqlValue::Integer(7),
+  EXPECT_EQ(EvaluateBinary(*database_, BinaryOperation::Divide, SqlValue::Integer(7),
                            SqlValue::Integer(0))
                 .type(),
-            SqlValueType::kNull);
-  ExpectReal(EvaluateBinary(*database_, BinaryOperation::kRemainder, SqlValue::Real(7.9),
+            SqlValueType::Null);
+  ExpectReal(EvaluateBinary(*database_, BinaryOperation::Remainder, SqlValue::Real(7.9),
                             SqlValue::Real(2.1)),
              1.0);
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kRemainder,
+  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::Remainder,
                                SqlValue::Integer(std::numeric_limits<std::int64_t>::min()),
                                SqlValue::Integer(-1)),
                 0);
@@ -4134,142 +4133,139 @@ TEST_F(VmTest, MatchesPinnedSqliteUnaryAndArithmeticSemantics) {
 TEST_F(VmTest, ComputesBorrowedArithmeticBeforePublishingAliasedOutputs) {
   for (const auto output : {Reg(0), Reg(1), Reg(2)}) {
     SCOPED_TRACE(output.value());
-    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kAdd, SqlValue::Integer(2),
+    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::Add, SqlValue::Integer(2),
                                  SqlValue::Integer(3), output),
                   5);
-    ExpectReal(EvaluateBinary(*database_, BinaryOperation::kAdd, SqlValue::Text("1.0"),
+    ExpectReal(EvaluateBinary(*database_, BinaryOperation::Add, SqlValue::Text("1.0"),
                               SqlValue::Integer(2), output),
                3.0);
-    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kSubtract,
+    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::Subtract,
                                  SqlValue::Blob(ByteBuffer::CopyOf(AsBytes("8tail"))),
                                  SqlValue::Integer(3), output),
                   5);
-    const auto zero = EvaluateBinary(*database_, BinaryOperation::kSubtract, SqlValue::Integer(0),
+    const auto zero = EvaluateBinary(*database_, BinaryOperation::Subtract, SqlValue::Integer(0),
                                      SqlValue::Text("0.0"), output);
     const auto zero_value = zero.real_value();
     ASSERT_TRUE(zero_value.has_value());
     EXPECT_FALSE(std::signbit(*zero_value));
-    ExpectReal(EvaluateBinary(*database_, BinaryOperation::kSubtract, SqlValue::Integer(0),
+    ExpectReal(EvaluateBinary(*database_, BinaryOperation::Subtract, SqlValue::Integer(0),
                               SqlValue::Integer(std::numeric_limits<std::int64_t>::min()), output),
                9223372036854775808.0);
     const auto infinity = std::numeric_limits<double>::infinity();
-    EXPECT_EQ(SqlValueType::kNull,
-              EvaluateBinary(*database_, BinaryOperation::kSubtract, SqlValue::Real(infinity),
+    EXPECT_EQ(SqlValueType::Null,
+              EvaluateBinary(*database_, BinaryOperation::Subtract, SqlValue::Real(infinity),
                              SqlValue::Real(infinity), output)
                   .type());
-    ExpectReal(EvaluateBinary(*database_, BinaryOperation::kDivide,
+    ExpectReal(EvaluateBinary(*database_, BinaryOperation::Divide,
                               SqlValue::Integer(std::numeric_limits<std::int64_t>::min()),
                               SqlValue::Integer(-1), output),
                9223372036854775808.0);
-    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kRemainder,
+    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::Remainder,
                                  SqlValue::Integer(std::numeric_limits<std::int64_t>::min()),
                                  SqlValue::Integer(-1), output),
                   0);
-    EXPECT_EQ(SqlValueType::kNull, EvaluateBinary(*database_, BinaryOperation::kAdd, SqlValue{},
-                                                  SqlValue::Text("not numeric"), output)
-                                       .type());
-    EXPECT_EQ(SqlValueType::kNull, EvaluateBinary(*database_, BinaryOperation::kAdd,
-                                                  SqlValue::Text("not numeric"), SqlValue{}, output)
-                                       .type());
-    EXPECT_EQ(SqlValueType::kNull, EvaluateBinary(*database_, BinaryOperation::kSubtract,
-                                                  SqlValue{}, SqlValue::Text("not numeric"), output)
-                                       .type());
+    EXPECT_EQ(SqlValueType::Null, EvaluateBinary(*database_, BinaryOperation::Add, SqlValue{},
+                                                 SqlValue::Text("not numeric"), output)
+                                      .type());
+    EXPECT_EQ(SqlValueType::Null, EvaluateBinary(*database_, BinaryOperation::Add,
+                                                 SqlValue::Text("not numeric"), SqlValue{}, output)
+                                      .type());
+    EXPECT_EQ(SqlValueType::Null, EvaluateBinary(*database_, BinaryOperation::Subtract, SqlValue{},
+                                                 SqlValue::Text("not numeric"), output)
+                                      .type());
   }
   for (const auto output : {Reg(0), Reg(1)}) {
-    ExpectReal(EvaluateUnary(*database_, UnaryOperation::kNegate, SqlValue::Text("1.5"), output),
+    ExpectReal(EvaluateUnary(*database_, UnaryOperation::Negate, SqlValue::Text("1.5"), output),
                -1.5);
-    ExpectReal(EvaluateUnary(*database_, UnaryOperation::kNegate,
+    ExpectReal(EvaluateUnary(*database_, UnaryOperation::Negate,
                              SqlValue::Integer(std::numeric_limits<std::int64_t>::min()), output),
                9223372036854775808.0);
-    EXPECT_EQ(SqlValueType::kNull,
-              EvaluateUnary(*database_, UnaryOperation::kNegate, SqlValue{}, output).type());
+    EXPECT_EQ(SqlValueType::Null,
+              EvaluateUnary(*database_, UnaryOperation::Negate, SqlValue{}, output).type());
   }
 }
 
 TEST_F(VmTest, PublishesPrimitiveResultsWithAliasedInputsAndNativeNullRules) {
   for (const auto output : {Reg(0), Reg(1), Reg(2)}) {
     SCOPED_TRACE(output.value());
-    const SqlValue zero = EvaluateBinary(*database_, BinaryOperation::kMultiply,
+    const SqlValue zero = EvaluateBinary(*database_, BinaryOperation::Multiply,
                                          SqlValue::Real(-0.0), SqlValue::Integer(2), output);
     ExpectReal(zero, -0.0);
     ASSERT_TRUE(zero.real_value().has_value());
     EXPECT_TRUE(std::signbit(*zero.real_value()));
-    EXPECT_EQ(SqlValueType::kNull,
-              EvaluateBinary(*database_, BinaryOperation::kAdd,
+    EXPECT_EQ(SqlValueType::Null,
+              EvaluateBinary(*database_, BinaryOperation::Add,
                              SqlValue::Real(std::numeric_limits<double>::infinity()),
                              SqlValue::Real(-std::numeric_limits<double>::infinity()), output)
                   .type());
-    ExpectReal(EvaluateBinary(*database_, BinaryOperation::kAdd,
+    ExpectReal(EvaluateBinary(*database_, BinaryOperation::Add,
                               SqlValue::Integer(std::numeric_limits<std::int64_t>::max()),
                               SqlValue::Integer(1), output),
                9223372036854775808.0);
-    EXPECT_EQ(SqlValueType::kNull,
-              EvaluateBinary(*database_, BinaryOperation::kDivide, SqlValue::Integer(7),
-                             SqlValue::Integer(0), output)
-                  .type());
-    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kBitwiseAnd, SqlValue::Integer(6),
+    EXPECT_EQ(SqlValueType::Null, EvaluateBinary(*database_, BinaryOperation::Divide,
+                                                 SqlValue::Integer(7), SqlValue::Integer(0), output)
+                                      .type());
+    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::BitwiseAnd, SqlValue::Integer(6),
                                  SqlValue::Integer(3), output),
                   2);
-    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kShiftRight, SqlValue::Integer(8),
+    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::ShiftRight, SqlValue::Integer(8),
                                  SqlValue::Integer(-1), output),
                   16);
-    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kLogicalAnd, SqlValue{},
+    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::LogicalAnd, SqlValue{},
                                  SqlValue::Integer(0), output),
                   0);
-    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kLogicalOr, SqlValue{},
+    ExpectInteger(EvaluateBinary(*database_, BinaryOperation::LogicalOr, SqlValue{},
                                  SqlValue::Integer(1), output),
                   1);
-    EXPECT_EQ(SqlValueType::kNull, EvaluateBinary(*database_, BinaryOperation::kLogicalOr,
-                                                  SqlValue{}, SqlValue::Integer(0), output)
-                                       .type());
-    EXPECT_EQ(SqlValueType::kNull, EvaluateBinary(*database_, BinaryOperation::kConcatenate,
-                                                  SqlValue{}, SqlValue::Text("unused"), output)
-                                       .type());
+    EXPECT_EQ(SqlValueType::Null, EvaluateBinary(*database_, BinaryOperation::LogicalOr, SqlValue{},
+                                                 SqlValue::Integer(0), output)
+                                      .type());
+    EXPECT_EQ(SqlValueType::Null, EvaluateBinary(*database_, BinaryOperation::Concatenate,
+                                                 SqlValue{}, SqlValue::Text("unused"), output)
+                                      .type());
   }
   for (const auto output : {Reg(0), Reg(1)}) {
     ExpectInteger(
-        EvaluateUnary(*database_, UnaryOperation::kBitwiseNot, SqlValue::Text("3.9"), output), -4);
+        EvaluateUnary(*database_, UnaryOperation::BitwiseNot, SqlValue::Text("3.9"), output), -4);
     ExpectInteger(
-        EvaluateUnary(*database_, UnaryOperation::kLogicalNot, SqlValue::Text("abc"), output), 1);
+        EvaluateUnary(*database_, UnaryOperation::LogicalNot, SqlValue::Text("abc"), output), 1);
   }
 }
 
 TEST_F(VmTest, MatchesPinnedSqliteConcatenationBitwiseAndLogicalSemantics) {
-  ExpectText(EvaluateBinary(*database_, BinaryOperation::kConcatenate, SqlValue::Integer(12),
+  ExpectText(EvaluateBinary(*database_, BinaryOperation::Concatenate, SqlValue::Integer(12),
                             SqlValue::Real(3.5)),
              "123.5");
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kBitwiseAnd, SqlValue::Integer(6),
+  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::BitwiseAnd, SqlValue::Integer(6),
                                SqlValue::Integer(3)),
                 2);
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kShiftLeft, SqlValue::Integer(8),
+  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::ShiftLeft, SqlValue::Integer(8),
                                SqlValue::Integer(-1)),
                 4);
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kShiftRight, SqlValue::Integer(8),
+  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::ShiftRight, SqlValue::Integer(8),
                                SqlValue::Integer(-1)),
                 16);
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kShiftLeft, SqlValue::Integer(-1),
+  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::ShiftLeft, SqlValue::Integer(-1),
                                SqlValue::Integer(64)),
                 0);
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kShiftRight, SqlValue::Integer(-1),
+  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::ShiftRight, SqlValue::Integer(-1),
                                SqlValue::Integer(64)),
                 -1);
-  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::kShiftLeft, SqlValue::Integer(1),
+  ExpectInteger(EvaluateBinary(*database_, BinaryOperation::ShiftLeft, SqlValue::Integer(1),
                                SqlValue::Integer(std::numeric_limits<std::int64_t>::min())),
                 0);
 
   ExpectInteger(
-      EvaluateBinary(*database_, BinaryOperation::kLogicalAnd, SqlValue{}, SqlValue::Integer(0)),
-      0);
+      EvaluateBinary(*database_, BinaryOperation::LogicalAnd, SqlValue{}, SqlValue::Integer(0)), 0);
   EXPECT_EQ(
-      EvaluateBinary(*database_, BinaryOperation::kLogicalAnd, SqlValue{}, SqlValue::Integer(1))
+      EvaluateBinary(*database_, BinaryOperation::LogicalAnd, SqlValue{}, SqlValue::Integer(1))
           .type(),
-      SqlValueType::kNull);
-  EXPECT_EQ(
-      EvaluateBinary(*database_, BinaryOperation::kLogicalOr, SqlValue{}, SqlValue::Integer(0))
-          .type(),
-      SqlValueType::kNull);
+      SqlValueType::Null);
+  EXPECT_EQ(EvaluateBinary(*database_, BinaryOperation::LogicalOr, SqlValue{}, SqlValue::Integer(0))
+                .type(),
+            SqlValueType::Null);
   ExpectInteger(
-      EvaluateBinary(*database_, BinaryOperation::kLogicalOr, SqlValue{}, SqlValue::Integer(1)), 1);
+      EvaluateBinary(*database_, BinaryOperation::LogicalOr, SqlValue{}, SqlValue::Integer(1)), 1);
 }
 
 [[nodiscard]] SqlValue EvaluateJump(BtreeDatabase& database, JumpCondition condition,
@@ -4295,7 +4291,7 @@ TEST_F(VmTest, MatchesPinnedSqliteConcatenationBitwiseAndLogicalSemantics) {
                        HaltInstruction{},
                    });
   Vm vm = CreateAttachedVm(program, database, kCatalogGeneration);
-  if (TakeValue(vm.Step()) != VmStep::kRow) {
+  if (TakeValue(vm.Step()) != VmStep::Row) {
     throw std::runtime_error("conditional VM program did not yield a row");
   }
   return OnlyRowValue(vm).Clone();
@@ -4312,36 +4308,36 @@ TEST_F(VmTest, ExecutesCopyAffinityCastAndConditionalJumps) {
                        CopyInstruction{.input = Reg(0), .output = Reg(1)},
                        ApplyAffinityInstruction{
                            .input = Reg(1),
-                           .affinity = TypeAffinity::kNumeric,
+                           .affinity = TypeAffinity::Numeric,
                            .output = Reg(1),
                        },
                        CastInstruction{
                            .input = Reg(1),
-                           .target = CastTarget::kInteger,
+                           .target = CastTarget::Integer,
                            .output = Reg(2),
                        },
                        ResultRowInstruction{.first = Reg(0), .count = 3},
                        HaltInstruction{},
                    });
   Vm conversion_vm = CreateCoreVm(conversion);
-  ASSERT_EQ(TakeValue(conversion_vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(conversion_vm.Step()), VmStep::Row);
   ASSERT_EQ(conversion_vm.row().size(), 3U);
   ExpectText(conversion_vm.row()[0], "42.5");
   ExpectReal(conversion_vm.row()[1], 42.5);
   ExpectInteger(conversion_vm.row()[2], 42);
 
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfTrue, SqlValue::Integer(1)), 1);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfTrue, SqlValue{}), 0);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfFalse, SqlValue::Integer(0)), 1);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfTrueOrNull, SqlValue::Integer(1)), 1);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfTrueOrNull, SqlValue::Integer(0)), 0);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfTrueOrNull, SqlValue{}), 1);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfFalseOrNull, SqlValue::Integer(0)), 1);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfFalseOrNull, SqlValue::Integer(1)), 0);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfFalseOrNull, SqlValue{}), 1);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfNull, SqlValue{}), 1);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfNotNull, SqlValue::Integer(0)), 1);
-  ExpectInteger(EvaluateJump(*database_, JumpCondition::kIfNotNull, SqlValue{}), 0);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfTrue, SqlValue::Integer(1)), 1);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfTrue, SqlValue{}), 0);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfFalse, SqlValue::Integer(0)), 1);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfTrueOrNull, SqlValue::Integer(1)), 1);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfTrueOrNull, SqlValue::Integer(0)), 0);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfTrueOrNull, SqlValue{}), 1);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfFalseOrNull, SqlValue::Integer(0)), 1);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfFalseOrNull, SqlValue::Integer(1)), 0);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfFalseOrNull, SqlValue{}), 1);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfNull, SqlValue{}), 1);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfNotNull, SqlValue::Integer(0)), 1);
+  ExpectInteger(EvaluateJump(*database_, JumpCondition::IfNotNull, SqlValue{}), 0);
 }
 
 TEST_F(VmTest, ExecutesStrictIntegerAndIntegerOnlyRealAffinity) {
@@ -4363,7 +4359,7 @@ TEST_F(VmTest, ExecutesStrictIntegerAndIntegerOnlyRealAffinity) {
           HaltInstruction{},
       });
   Vm conversion_vm = CreateCoreVm(conversion);
-  ASSERT_EQ(TakeValue(conversion_vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(conversion_vm.Step()), VmStep::Row);
   ExpectInteger(conversion_vm.row()[0], 7);
   ExpectReal(conversion_vm.row()[1], 8.0);
   ExpectText(conversion_vm.row()[2], "9");
@@ -4381,7 +4377,7 @@ TEST_F(VmTest, ExecutesStrictIntegerAndIntegerOnlyRealAffinity) {
   Vm invalid_vm = CreateCoreVm(invalid);
   const auto failed = invalid_vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, failed.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, failed.error().code());
   EXPECT_EQ("datatype mismatch", failed.error().message());
 
   std::vector<SqlValue> nan_constants;
@@ -4397,7 +4393,7 @@ TEST_F(VmTest, ExecutesStrictIntegerAndIntegerOnlyRealAffinity) {
   Vm nan_vm = CreateCoreVm(nan);
   const auto nan_failed = nan_vm.Step();
   ASSERT_FALSE(nan_failed.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, nan_failed.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, nan_failed.error().code());
 }
 
 TEST_F(VmTest, NormalizesRealStorageAffinityBeforePersistentRecords) {
@@ -4429,7 +4425,7 @@ TEST_F(VmTest, NormalizesRealStorageAffinityBeforePersistentRecords) {
           HaltInstruction{},
       });
   Vm vm = CreateCoreVm(conversion);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ExpectReal(vm.row()[0], 9007199254740992.0);
   ExpectReal(vm.row()[1], 1.5);
   ExpectReal(vm.row()[2], 9007199254740992.0);
@@ -4453,8 +4449,8 @@ TEST_F(VmTest, AppliesComparisonAndScalarCallsWithAliasedOutputs) {
                        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
                        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
                        CompareInstruction{
-                           .comparison = SqlComparison::kLess,
-                           .affinity = TypeAffinity::kText,
+                           .comparison = SqlComparison::Less,
+                           .affinity = TypeAffinity::Text,
                            .collation = Symbol(0),
                            .left = Reg(0),
                            .right = Reg(1),
@@ -4474,10 +4470,10 @@ TEST_F(VmTest, AppliesComparisonAndScalarCallsWithAliasedOutputs) {
                    });
 
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ASSERT_EQ(vm.row().size(), 2U);
   ExpectInteger(vm.row()[0], 1);
-  EXPECT_EQ(vm.row()[1].type(), SqlValueType::kNull);
+  EXPECT_EQ(vm.row()[1].type(), SqlValueType::Null);
 
   const BytecodeProgram text_comparison =
       BuildProgram(*pager_, 3, 0,
@@ -4492,8 +4488,8 @@ TEST_F(VmTest, AppliesComparisonAndScalarCallsWithAliasedOutputs) {
                        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
                        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
                        CompareInstruction{
-                           .comparison = SqlComparison::kLess,
-                           .affinity = TypeAffinity::kText,
+                           .comparison = SqlComparison::Less,
+                           .affinity = TypeAffinity::Text,
                            .collation = Symbol(0),
                            .left = Reg(0),
                            .right = Reg(1),
@@ -4503,7 +4499,7 @@ TEST_F(VmTest, AppliesComparisonAndScalarCallsWithAliasedOutputs) {
                        HaltInstruction{},
                    });
   Vm comparison_vm = CreateCoreVm(text_comparison);
-  ASSERT_EQ(TakeValue(comparison_vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(comparison_vm.Step()), VmStep::Row);
   ExpectInteger(OnlyRowValue(comparison_vm), 0);
 }
 
@@ -4526,8 +4522,8 @@ TEST_F(VmTest, ResolvesCustomCollationsAndRejectsMissingRuntimeRegistrations) {
                        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
                        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
                        CompareInstruction{
-                           .comparison = SqlComparison::kLess,
-                           .affinity = TypeAffinity::kNone,
+                           .comparison = SqlComparison::Less,
+                           .affinity = TypeAffinity::None,
                            .collation = Symbol(0),
                            .left = Reg(0),
                            .right = Reg(1),
@@ -4540,7 +4536,7 @@ TEST_F(VmTest, ResolvesCustomCollationsAndRejectsMissingRuntimeRegistrations) {
   const std::array<const Collation*, 1> collations{&length};
   Vm custom_vm = CreateAttachedVm(custom, *database_, kCatalogGeneration,
                                   VmEnvironment{CoreFunctionRegistry(), collations});
-  ASSERT_EQ(TakeValue(custom_vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(custom_vm.Step()), VmStep::Row);
   ExpectInteger(OnlyRowValue(custom_vm), 1);
 
   const BytecodeProgram missing_collation =
@@ -4556,8 +4552,8 @@ TEST_F(VmTest, ResolvesCustomCollationsAndRejectsMissingRuntimeRegistrations) {
                        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
                        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
                        CompareInstruction{
-                           .comparison = SqlComparison::kLess,
-                           .affinity = TypeAffinity::kNone,
+                           .comparison = SqlComparison::Less,
+                           .affinity = TypeAffinity::None,
                            .collation = Symbol(0),
                            .left = Reg(0),
                            .right = Reg(1),
@@ -4568,7 +4564,7 @@ TEST_F(VmTest, ResolvesCustomCollationsAndRejectsMissingRuntimeRegistrations) {
                    });
   const auto unresolved_collation = Vm::Create(missing_collation, VmEnvironment::Core());
   ASSERT_FALSE(unresolved_collation.has_value());
-  EXPECT_EQ(unresolved_collation.error().code(), ErrorCode::kGeneric);
+  EXPECT_EQ(unresolved_collation.error().code(), ErrorCode::Generic);
 
   const BytecodeProgram missing_function =
       BuildProgram(*pager_, 1, 0, {}, {"missing", "BINARY"}, {}, {ResultColumn()},
@@ -4585,7 +4581,7 @@ TEST_F(VmTest, ResolvesCustomCollationsAndRejectsMissingRuntimeRegistrations) {
                    });
   const auto unresolved_function = Vm::Create(missing_function, VmEnvironment::Core());
   ASSERT_FALSE(unresolved_function.has_value());
-  EXPECT_EQ(unresolved_function.error().code(), ErrorCode::kGeneric);
+  EXPECT_EQ(unresolved_function.error().code(), ErrorCode::Generic);
 }
 
 TEST_F(VmTest, EnforcesSchemaIdentityAndInstructionBudgets) {
@@ -4596,7 +4592,7 @@ TEST_F(VmTest, EnforcesSchemaIdentityAndInstructionBudgets) {
   const Status generation_attach = generation_mismatch.AttachExecutionContext(
       VmExecutionContext{*database_, kCatalogGeneration + 1U});
   ASSERT_FALSE(generation_attach.has_value());
-  EXPECT_EQ(generation_attach.error().code(), ErrorCode::kSchemaChanged);
+  EXPECT_EQ(generation_attach.error().code(), ErrorCode::SchemaChanged);
 
   SchemaVersionRequirement wrong_cookie = CurrentSchema(*pager_);
   ++wrong_cookie.schema_cookie;
@@ -4606,7 +4602,7 @@ TEST_F(VmTest, EnforcesSchemaIdentityAndInstructionBudgets) {
   const Status cookie_attach =
       cookie_mismatch.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration});
   ASSERT_FALSE(cookie_attach.has_value());
-  EXPECT_EQ(cookie_attach.error().code(), ErrorCode::kSchemaChanged);
+  EXPECT_EQ(cookie_attach.error().code(), ErrorCode::SchemaChanged);
   EXPECT_TRUE(cookie_mismatch.schema_expired());
   RequireStatus(cookie_mismatch.Reset());
   EXPECT_TRUE(cookie_mismatch.schema_expired());
@@ -4616,12 +4612,12 @@ TEST_F(VmTest, EnforcesSchemaIdentityAndInstructionBudgets) {
   const Status inactive_attach =
       inactive.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration});
   ASSERT_FALSE(inactive_attach.has_value());
-  EXPECT_EQ(inactive_attach.error().code(), ErrorCode::kMisuse);
+  EXPECT_EQ(inactive_attach.error().code(), ErrorCode::Misuse);
   Vm inactive_stale = TakeValue(Vm::Create(halt, VmEnvironment::Core()));
   const Status inactive_stale_attach = inactive_stale.AttachExecutionContext(
       VmExecutionContext{*database_, kCatalogGeneration + 1U});
   ASSERT_FALSE(inactive_stale_attach.has_value());
-  EXPECT_EQ(inactive_stale_attach.error().code(), ErrorCode::kMisuse);
+  EXPECT_EQ(inactive_stale_attach.error().code(), ErrorCode::Misuse);
   EXPECT_FALSE(inactive_stale.schema_expired());
   RequireStatus(pager_->BeginRead());
 
@@ -4633,8 +4629,8 @@ TEST_F(VmTest, EnforcesSchemaIdentityAndInstructionBudgets) {
                              });
   const auto interrupted = vm.Step();
   ASSERT_FALSE(interrupted.has_value());
-  EXPECT_EQ(interrupted.error().code(), ErrorCode::kInterrupted);
-  EXPECT_EQ(vm.state(), VmState::kError);
+  EXPECT_EQ(interrupted.error().code(), ErrorCode::Interrupted);
+  EXPECT_EQ(vm.state(), VmState::Error);
   EXPECT_EQ(vm.executed_instruction_count(), 10U);
   EXPECT_FALSE(vm.schema_expired());
 }
@@ -4660,10 +4656,10 @@ TEST_F(VmTest, RetainsGenerationGuardExpirationAcrossResetAndMoves) {
 
     const auto failed = original.AttachExecutionContext(VmExecutionContext{*database_, generation});
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kSchemaChanged, failed.error().code());
+    EXPECT_EQ(ErrorCode::SchemaChanged, failed.error().code());
     EXPECT_TRUE(original.schema_expired());
     EXPECT_FALSE(original.has_execution_context());
-    EXPECT_EQ(VmState::kReady, original.state());
+    EXPECT_EQ(VmState::Ready, original.state());
     EXPECT_EQ(0U, original.executed_instruction_count());
     RequireStatus(original.Reset());
     EXPECT_TRUE(original.schema_expired());
@@ -4674,7 +4670,7 @@ TEST_F(VmTest, RetainsGenerationGuardExpirationAcrossResetAndMoves) {
     EXPECT_TRUE(moved.schema_expired());
     RequireStatus(moved.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
     EXPECT_FALSE(moved.schema_expired());
-    EXPECT_EQ(VmStep::kRow, TakeValue(moved.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(moved.Step()));
     const auto value = moved.row()[0].text_value();
     if (!value.has_value()) {
       FAIL() << "the retried row is absent";
@@ -4684,9 +4680,9 @@ TEST_F(VmTest, RetainsGenerationGuardExpirationAcrossResetAndMoves) {
     const auto suspended =
         moved.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration + 1U});
     ASSERT_FALSE(suspended.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, suspended.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, suspended.error().code());
     EXPECT_FALSE(moved.schema_expired());
-    EXPECT_EQ(VmStep::kDone, TakeValue(moved.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(moved.Step()));
     RequireStatus(moved.Reset());
     EXPECT_FALSE(moved.schema_expired());
   }
@@ -4712,8 +4708,8 @@ TEST(VmSnapshotTest, ResetCanAttachToANewDataOnlySnapshot) {
                    },
                    std::nullopt, true);
   Vm vm = CreateAttachedVm(program, *pager_database, kCatalogGeneration);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kDone);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Done);
   RequireStatus(vm.Reset());
   RequireStatus(pager->EndRead());
 
@@ -4724,7 +4720,7 @@ TEST(VmSnapshotTest, ResetCanAttachToANewDataOnlySnapshot) {
 
   RequireStatus(pager->BeginRead());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration}));
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ExpectInteger(OnlyRowValue(vm), 9);
   RequireStatus(vm.Reset());
   RequireStatus(pager->EndRead());
@@ -4736,16 +4732,16 @@ TEST(VmSnapshotTest, ResetCanAttachToANewDataOnlySnapshot) {
       {
           TableDescriptor({
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRowId,
+                  .kind = CursorFieldSourceKind::RowId,
                   .record_field = 0,
               },
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRecordField,
+                  .kind = CursorFieldSourceKind::RecordField,
                   .record_field = 1,
               },
           }),
       },
-      {ResultColumn("id", TypeAffinity::kInteger), ResultColumn("binary_key", TypeAffinity::kText)},
+      {ResultColumn("id", TypeAffinity::Integer), ResultColumn("binary_key", TypeAffinity::Text)},
       {
           OpenReadCursorInstruction{.cursor = Cursor(0)},
           RewindInstruction{.cursor = Cursor(0), .empty_target = Address(6)},
@@ -4766,7 +4762,7 @@ TEST_F(VmTest, RetainsFieldStorageAcrossScalarAndNullRegisterStores) {
   const BytecodeProgram program = BuildProgram(
       *pager_, 1, 0, std::move(constants), {},
       {TableDescriptor({
-          CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1},
+          CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1},
       })},
       {ResultColumn()},
       {
@@ -4788,29 +4784,29 @@ TEST_F(VmTest, RetainsFieldStorageAcrossScalarAndNullRegisterStores) {
           HaltInstruction{},
       });
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_TRUE(OnlyRowValue(vm).text_value().has_value());
   const std::string text{OnlyRowValue(vm).text_value()->bytes()};
   const std::size_t capacity = OnlyRowValue(vm).owned_capacity_bytes();
   ASSERT_GT(capacity, 0U);
   for (const SqlValueType expected :
-       {SqlValueType::kInteger, SqlValueType::kReal, SqlValueType::kNull}) {
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+       {SqlValueType::Integer, SqlValueType::Real, SqlValueType::Null}) {
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(expected, OnlyRowValue(vm).type());
     EXPECT_GE(OnlyRowValue(vm).owned_capacity_bytes(), capacity);
   }
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectText(OnlyRowValue(vm), text);
   EXPECT_GE(OnlyRowValue(vm).owned_capacity_bytes(), capacity);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, PublishesNullRowsThenRepositionsTheOwnedTableCursor) {
   const BytecodeProgram program = BuildProgram(
       *pager_, 2, 0, {}, {},
       {TableDescriptor({
-          CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0},
-          CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1},
+          CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0},
+          CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1},
       })},
       {ResultColumn("id"), ResultColumn("key")},
       {
@@ -4830,25 +4826,25 @@ TEST_F(VmTest, PublishesNullRowsThenRepositionsTheOwnedTableCursor) {
           HaltInstruction{},
       });
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-  EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
-  EXPECT_EQ(SqlValueType::kNull, vm.row()[1].type());
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-  EXPECT_EQ(SqlValueType::kInteger, vm.row()[0].type());
-  EXPECT_EQ(SqlValueType::kText, vm.row()[1].type());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+  EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
+  EXPECT_EQ(SqlValueType::Null, vm.row()[1].type());
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+  EXPECT_EQ(SqlValueType::Integer, vm.row()[0].type());
+  EXPECT_EQ(SqlValueType::Text, vm.row()[1].type());
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, NullPublicationDiscardsCachedRecordsAndIgnoresMissingFieldDefaults) {
   CursorFieldSource missing{
-      .kind = CursorFieldSourceKind::kRecordField,
+      .kind = CursorFieldSourceKind::RecordField,
       .record_field = 31,
-      .missing_value_kind = MissingFieldValueKind::kConstant,
+      .missing_value_kind = MissingFieldValueKind::Constant,
       .missing_value = Constant(0),
   };
   auto descriptor = TableDescriptor(
       {
-          CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1},
+          CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1},
           missing,
       },
       32);
@@ -4874,16 +4870,16 @@ TEST_F(VmTest, NullPublicationDiscardsCachedRecordsAndIgnoresMissingFieldDefault
           HaltInstruction{},
       });
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-  EXPECT_EQ(SqlValueType::kText, vm.row()[0].type());
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+  EXPECT_EQ(SqlValueType::Text, vm.row()[0].type());
   ExpectInteger(vm.row()[1], 42);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-  EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
-  EXPECT_EQ(SqlValueType::kNull, vm.row()[1].type());
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+  EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
+  EXPECT_EQ(SqlValueType::Null, vm.row()[1].type());
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-  EXPECT_EQ(SqlValueType::kText, vm.row()[0].type());
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+  EXPECT_EQ(SqlValueType::Text, vm.row()[0].type());
 }
 
 TEST_F(VmTest, ConsumesVirtualRowsWithoutAdvancingPhysicalTableOrIndexStorage) {
@@ -4891,7 +4887,7 @@ TEST_F(VmTest, ConsumesVirtualRowsWithoutAdvancingPhysicalTableOrIndexStorage) {
     for (const bool previous : {false, true}) {
       auto descriptor = index ? BinaryIndexDescriptor()
                               : TableDescriptor({
-                                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                                    CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                                       .record_field = 1},
                                 });
       const std::vector<std::string> symbols =
@@ -4912,9 +4908,9 @@ TEST_F(VmTest, ConsumesVirtualRowsWithoutAdvancingPhysicalTableOrIndexStorage) {
               HaltInstruction{},
           });
       Vm vm = CreateCoreVm(program);
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-      EXPECT_EQ(SqlValueType::kNull, OnlyRowValue(vm).type());
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+      EXPECT_EQ(SqlValueType::Null, OnlyRowValue(vm).type());
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       EXPECT_EQ(7U, vm.executed_instruction_count());
     }
   }
@@ -4930,15 +4926,15 @@ TEST_F(VmTest, ScansTableRowsAndClosesCursorsAtHalt) {
   std::string first_key;
   while (true) {
     const VmStep step = TakeValue(vm.Step());
-    if (step == VmStep::kDone) {
+    if (step == VmStep::Done) {
       break;
     }
     ASSERT_EQ(vm.row().size(), 2U);
-    ASSERT_EQ(vm.row()[0].type(), SqlValueType::kInteger);
+    ASSERT_EQ(vm.row()[0].type(), SqlValueType::Integer);
     const std::int64_t rowid = vm.row()[0].integer_value().value_or(0);
     if (rows == 0) {
       first_rowid = rowid;
-      ASSERT_EQ(vm.row()[1].type(), SqlValueType::kText);
+      ASSERT_EQ(vm.row()[1].type(), SqlValueType::Text);
       first_key = std::string{vm.row()[1].text_value().value_or(Utf8View{}).bytes()};
     }
     last_rowid = rowid;
@@ -4955,11 +4951,11 @@ TEST_F(VmTest, ScansTableRowsAndClosesCursorsAtHalt) {
 TEST_F(VmTest, KeepsCursorPinsAcrossRowsAndReleasesThemOnReset) {
   const BytecodeProgram program = TableScanProgram(*pager_);
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
 
   const Status pinned = pager_->EndRead();
   ASSERT_FALSE(pinned.has_value());
-  EXPECT_EQ(pinned.error().code(), ErrorCode::kBusy);
+  EXPECT_EQ(pinned.error().code(), ErrorCode::Busy);
 
   RequireStatus(vm.Reset());
   RequireStatus(pager_->EndRead());
@@ -4967,10 +4963,10 @@ TEST_F(VmTest, KeepsCursorPinsAcrossRowsAndReleasesThemOnReset) {
   RequireStatus(pager_->BeginRead());
   {
     Vm scoped_vm = CreateCoreVm(program);
-    ASSERT_EQ(TakeValue(scoped_vm.Step()), VmStep::kRow);
+    ASSERT_EQ(TakeValue(scoped_vm.Step()), VmStep::Row);
     const Status scoped_pin = pager_->EndRead();
     ASSERT_FALSE(scoped_pin.has_value());
-    EXPECT_EQ(scoped_pin.error().code(), ErrorCode::kBusy);
+    EXPECT_EQ(scoped_pin.error().code(), ErrorCode::Busy);
   }
   RequireStatus(pager_->EndRead());
 }
@@ -5005,66 +5001,66 @@ TEST_F(VmTest, KeepsCursorPinsAcrossRowsAndReleasesThemOnReset) {
 TEST_F(VmTest, SeeksRowidsReadsOverflowFieldsAndReturnsNullForMissingFields) {
   const BytecodeProgram payload_program =
       SeekFieldProgram(*pager_, CursorFieldSource{
-                                    .kind = CursorFieldSourceKind::kRecordField,
+                                    .kind = CursorFieldSourceKind::RecordField,
                                     .record_field = 6,
                                 });
   Vm payload_vm = CreateCoreVm(payload_program);
   const SqlValue key = SqlValue::Text("44.0");
   RequireStatus(payload_vm.Bind(Parameter(0), key));
-  ASSERT_EQ(TakeValue(payload_vm.Step()), VmStep::kRow);
-  ASSERT_EQ(OnlyRowValue(payload_vm).type(), SqlValueType::kBlob);
+  ASSERT_EQ(TakeValue(payload_vm.Step()), VmStep::Row);
+  ASSERT_EQ(OnlyRowValue(payload_vm).type(), SqlValueType::Blob);
   EXPECT_EQ(OnlyRowValue(payload_vm).blob_value().value_or(ByteView{}).size(), 3000U);
-  EXPECT_EQ(TakeValue(payload_vm.Step()), VmStep::kDone);
+  EXPECT_EQ(TakeValue(payload_vm.Step()), VmStep::Done);
 
   const BytecodeProgram missing_program =
       SeekFieldProgram(*pager_,
                        CursorFieldSource{
-                           .kind = CursorFieldSourceKind::kRecordField,
+                           .kind = CursorFieldSourceKind::RecordField,
                            .record_field = 7,
                        },
                        8);
   Vm missing_vm = CreateCoreVm(missing_program);
   const SqlValue integer_key = SqlValue::Integer(44);
   RequireStatus(missing_vm.Bind(Parameter(0), integer_key));
-  ASSERT_EQ(TakeValue(missing_vm.Step()), VmStep::kRow);
-  EXPECT_EQ(OnlyRowValue(missing_vm).type(), SqlValueType::kNull);
+  ASSERT_EQ(TakeValue(missing_vm.Step()), VmStep::Row);
+  EXPECT_EQ(OnlyRowValue(missing_vm).type(), SqlValueType::Null);
 
   std::vector<SqlValue> default_constants;
   default_constants.push_back(SqlValue::Text("legacy"));
   const BytecodeProgram default_program =
       SeekFieldProgram(*pager_,
                        CursorFieldSource{
-                           .kind = CursorFieldSourceKind::kRecordField,
+                           .kind = CursorFieldSourceKind::RecordField,
                            .record_field = 7,
-                           .missing_value_kind = MissingFieldValueKind::kConstant,
+                           .missing_value_kind = MissingFieldValueKind::Constant,
                            .missing_value = Constant(0),
                        },
                        8, std::move(default_constants));
   Vm default_vm = CreateCoreVm(default_program);
   RequireStatus(default_vm.Bind(Parameter(0), integer_key));
-  ASSERT_EQ(TakeValue(default_vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(default_vm.Step()), VmStep::Row);
   ExpectText(OnlyRowValue(default_vm), "legacy");
 
   const BytecodeProgram unsupported_program =
       SeekFieldProgram(*pager_,
                        CursorFieldSource{
-                           .kind = CursorFieldSourceKind::kRecordField,
+                           .kind = CursorFieldSourceKind::RecordField,
                            .record_field = 7,
-                           .missing_value_kind = MissingFieldValueKind::kUnsupported,
+                           .missing_value_kind = MissingFieldValueKind::Unsupported,
                        },
                        8);
   Vm unsupported_vm = CreateCoreVm(unsupported_program);
   RequireStatus(unsupported_vm.Bind(Parameter(0), integer_key));
   const auto unsupported = unsupported_vm.Step();
   ASSERT_FALSE(unsupported.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, unsupported.error().code());
+  EXPECT_EQ(ErrorCode::Generic, unsupported.error().code());
 
   RequireStatus(missing_vm.Reset());
   const SqlValue fractional = SqlValue::Real(44.5);
   RequireStatus(missing_vm.Bind(Parameter(0), fractional));
   RequireStatus(
       missing_vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(TakeValue(missing_vm.Step()), VmStep::kDone);
+  EXPECT_EQ(TakeValue(missing_vm.Step()), VmStep::Done);
 
   RequireStatus(missing_vm.Reset());
   const SqlValue rounded_past_max =
@@ -5072,7 +5068,7 @@ TEST_F(VmTest, SeeksRowidsReadsOverflowFieldsAndReturnsNullForMissingFields) {
   RequireStatus(missing_vm.Bind(Parameter(0), rounded_past_max));
   RequireStatus(
       missing_vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(TakeValue(missing_vm.Step()), VmStep::kDone);
+  EXPECT_EQ(TakeValue(missing_vm.Step()), VmStep::Done);
 
   RequireStatus(missing_vm.Reset());
   const SqlValue minimum =
@@ -5080,15 +5076,15 @@ TEST_F(VmTest, SeeksRowidsReadsOverflowFieldsAndReturnsNullForMissingFields) {
   RequireStatus(missing_vm.Bind(Parameter(0), minimum));
   RequireStatus(
       missing_vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  ASSERT_EQ(TakeValue(missing_vm.Step()), VmStep::kRow);
-  EXPECT_EQ(OnlyRowValue(missing_vm).type(), SqlValueType::kNull);
+  ASSERT_EQ(TakeValue(missing_vm.Step()), VmStep::Row);
+  EXPECT_EQ(OnlyRowValue(missing_vm).type(), SqlValueType::Null);
 }
 
 TEST_F(VmTest, AppliesValueLimitsToTheSelectedColumnInsteadOfTheOverflowRecord) {
   constexpr std::size_t kValueLimit = 64U;
   const BytecodeProgram small_program =
       SeekFieldProgram(*pager_, CursorFieldSource{
-                                    .kind = CursorFieldSourceKind::kRecordField,
+                                    .kind = CursorFieldSourceKind::RecordField,
                                     .record_field = 1,
                                 });
   Vm small_vm = CreateCoreVm(small_program, VmLimits{.maximum_value_bytes = kValueLimit});
@@ -5096,20 +5092,20 @@ TEST_F(VmTest, AppliesValueLimitsToTheSelectedColumnInsteadOfTheOverflowRecord) 
   RequireStatus(small_vm.Bind(Parameter(0), key));
   const auto small = small_vm.Step();
   ASSERT_TRUE(small.has_value()) << small.error().ToString();
-  EXPECT_EQ(VmStep::kRow, *small);
+  EXPECT_EQ(VmStep::Row, *small);
   ExpectText(OnlyRowValue(small_vm), "bin-05");
-  EXPECT_EQ(VmStep::kDone, TakeValue(small_vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(small_vm.Step()));
 
   const BytecodeProgram large_program =
       SeekFieldProgram(*pager_, CursorFieldSource{
-                                    .kind = CursorFieldSourceKind::kRecordField,
+                                    .kind = CursorFieldSourceKind::RecordField,
                                     .record_field = 6,
                                 });
   Vm large_vm = CreateCoreVm(large_program, VmLimits{.maximum_value_bytes = kValueLimit});
   RequireStatus(large_vm.Bind(Parameter(0), key));
   const auto large = large_vm.Step();
   ASSERT_FALSE(large.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, large.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, large.error().code());
 }
 
 [[nodiscard]] BytecodeProgram RepeatedColumnProgram(const Pager& pager,
@@ -5152,7 +5148,7 @@ TEST(VmColumn, SharesRepeatedNonlocalTableBytesOnlyAboveTheNativeThreshold) {
       const ByteBuffer record = TakeValue(EncodeRecord(values));
       RequireStatus(table.Insert(1, record.view()));
       auto descriptor = TableDescriptor(
-          {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0}}, 1);
+          {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0}}, 1);
       descriptor.root_page = RootPageNumber(table.root_page().value());
       const BytecodeProgram program = RepeatedColumnProgram(pager, descriptor);
       Vm vm = CreateAttachedVm(program, *database, kCatalogGeneration);
@@ -5161,15 +5157,15 @@ TEST(VmColumn, SharesRepeatedNonlocalTableBytesOnlyAboveTheNativeThreshold) {
       {
         const instrumentation::ScopedCounterCollection collect{work};
 #endif
-        ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+        ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
       }
       EXPECT_EQ(size * (size > 4'000U ? 1U : 2U),
-                work.Value(instrumentation::Counter::kBytesCopied));
+                work.Value(instrumentation::Counter::BytesCopied));
 #endif
       const auto row = vm.row();
       ASSERT_EQ(2U, row.size());
-      const auto type = blob ? SqlValueType::kBlob : SqlValueType::kText;
+      const auto type = blob ? SqlValueType::Blob : SqlValueType::Text;
       ASSERT_EQ(type, row[0].type());
       ASSERT_EQ(type, row[1].type());
       const ByteView first = blob ? *row[0].blob_value() : AsBytes(row[0].text_value()->bytes());
@@ -5177,7 +5173,7 @@ TEST(VmColumn, SharesRepeatedNonlocalTableBytesOnlyAboveTheNativeThreshold) {
       EXPECT_TRUE(std::ranges::equal(bytes.view(), first));
       EXPECT_TRUE(std::ranges::equal(bytes.view(), second));
       EXPECT_EQ(size > 4'000U, first.data() == second.data());
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       RequireStatus(pager.Rollback());
     }
   }
@@ -5211,23 +5207,23 @@ TEST(VmColumn, DoesNotPublishSharedBytesAfterALatePayloadReadFailure) {
   Pager& pager = database->pager();
   RequireStatus(pager.BeginRead());
   auto descriptor = TableDescriptor(
-      {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0}}, 1);
+      {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0}}, 1);
   descriptor.root_page = RootPageNumber(root.value());
   const auto program = RepeatedColumnProgram(pager, descriptor);
   Vm vm = CreateAttachedVm(program, *database, kCatalogGeneration);
   const auto pins = pager.cache_pin_count();
   const auto reads = vfs.total_database_reads();
-  vfs.FailDatabaseReadAfter(2U, ErrorCode::kIo);
+  vfs.FailDatabaseReadAfter(2U, ErrorCode::Io);
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   EXPECT_TRUE(vm.row().empty());
   EXPECT_EQ(pins, pager.cache_pin_count());
   EXPECT_EQ(reads + 3U, vfs.total_database_reads());
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database, kCatalogGeneration}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   const auto row = vm.row();
   ASSERT_EQ(2U, row.size());
   ASSERT_TRUE(row[0].blob_value().has_value());
@@ -5235,7 +5231,7 @@ TEST(VmColumn, DoesNotPublishSharedBytesAfterALatePayloadReadFailure) {
   EXPECT_TRUE(std::ranges::equal(bytes.view(), *row[0].blob_value()));
   EXPECT_TRUE(std::ranges::equal(bytes.view(), *row[1].blob_value()));
   EXPECT_EQ(row[0].blob_value()->data(), row[1].blob_value()->data());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(vm.DetachExecutionContext());
   RequireStatus(pager.EndRead());
 }
@@ -5259,7 +5255,7 @@ TEST(VmColumn, DoesNotShareNonlocalIndexValuesOrFullyLocalLargeTableValues) {
     ByteBuffer bytes{ByteCount{kBytes}};
     std::ranges::fill(bytes.mutable_view(), std::byte{0x5a});
     auto descriptor = TableDescriptor(
-        {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0}}, 1);
+        {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0}}, 1);
     std::vector<std::string> symbols;
     if (index_source) {
       const std::array orders{IndexColumnOrder{}, IndexColumnOrder{}};
@@ -5268,12 +5264,12 @@ TEST(VmColumn, DoesNotShareNonlocalIndexValuesOrFullyLocalLargeTableValues) {
       const std::array values{SqlValue::Blob(bytes.Clone()), SqlValue::Integer(1)};
       RequireStatus(index.Insert(values));
       descriptor.root_page = RootPageNumber(index.root_page().value());
-      descriptor.storage = CursorStorageKind::kIndex;
+      descriptor.storage = CursorStorageKind::Index;
       descriptor.record_field_count = 2U;
       descriptor.index_key_field_count = 1U;
       descriptor.index_columns = {
-          IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::kAscending},
-          IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::kAscending},
+          IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::Ascending},
+          IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::Ascending},
       };
       symbols = {"BINARY"};
     } else {
@@ -5284,7 +5280,7 @@ TEST(VmColumn, DoesNotShareNonlocalIndexValuesOrFullyLocalLargeTableValues) {
     }
     const auto program = RepeatedColumnProgram(pager, descriptor, std::move(symbols));
     Vm vm = CreateAttachedVm(program, *database, kCatalogGeneration);
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     const auto row = vm.row();
     ASSERT_EQ(2U, row.size());
     ASSERT_TRUE(row[0].blob_value().has_value());
@@ -5292,7 +5288,7 @@ TEST(VmColumn, DoesNotShareNonlocalIndexValuesOrFullyLocalLargeTableValues) {
     EXPECT_TRUE(std::ranges::equal(bytes.view(), *row[0].blob_value()));
     EXPECT_TRUE(std::ranges::equal(bytes.view(), *row[1].blob_value()));
     EXPECT_NE(row[0].blob_value()->data(), row[1].blob_value()->data());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     if (index_source) {
       RequireStatus(pager.Rollback());
     }
@@ -5322,7 +5318,7 @@ TEST(VmColumn, KeysSharedValuesByPhysicalPositionAndResultSuspension) {
     RequireStatus(table.Insert(1, first_record.view()));
     RequireStatus(table.Insert(2, second_record.view()));
     auto descriptor = TableDescriptor(
-        {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0}}, 1);
+        {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0}}, 1);
     descriptor.root_page = RootPageNumber(table.root_page().value());
     Instruction between = RewindInstruction{.cursor = Cursor(0), .empty_target = Address(10)};
     if (transition == Transition::Move) {
@@ -5352,10 +5348,10 @@ TEST(VmColumn, KeysSharedValuesByPhysicalPositionAndResultSuspension) {
             HaltInstruction{},
         });
     Vm vm = CreateAttachedVm(program, *database, kCatalogGeneration);
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     if (transition == Transition::Suspend) {
-      EXPECT_EQ(SqlValueType::kNull, vm.row()[1].type());
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      EXPECT_EQ(SqlValueType::Null, vm.row()[1].type());
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     }
     const auto row = vm.row();
     ASSERT_EQ(2U, row.size());
@@ -5366,7 +5362,7 @@ TEST(VmColumn, KeysSharedValuesByPhysicalPositionAndResultSuspension) {
                                    *row[1].blob_value()));
     EXPECT_EQ(transition == Transition::Reseek,
               row[0].blob_value()->data() == row[1].blob_value()->data());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(pager.Rollback());
   }
 }
@@ -5391,10 +5387,10 @@ class ColumnWriteCacheProbe final {
   [[nodiscard]] static Result<SqlValue> Nested(const ScalarFunctionContext&,
                                                std::span<const SqlValue>) {
     if (vm_ == nullptr) {
-      return std::unexpected(Error::Create(ErrorCode::kInternal, "column cache probe is inactive"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "column cache probe is inactive"));
     }
     const auto nested = vm_->Step();
-    nested_rejected_ = !nested.has_value() && nested.error().code() == ErrorCode::kMisuse &&
+    nested_rejected_ = !nested.has_value() && nested.error().code() == ErrorCode::Misuse &&
                        vm_->state() == VmState::Running;
     return SqlValue::Integer(1);
   }
@@ -5403,7 +5399,7 @@ class ColumnWriteCacheProbe final {
                                                 std::span<const SqlValue> arguments) {
     if (arguments.size() != 3U) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "column cache probe width is invalid"));
+          Error::Create(ErrorCode::Internal, "column cache probe width is invalid"));
     }
     const auto before = arguments[0].blob_value();
     const auto after = arguments[1].blob_value();
@@ -5453,18 +5449,18 @@ TEST(VmColumn, InvalidatesSharedValuesAfterWritesToAnUnrelatedTable) {
     }
     auto coordinator = OpenWriteCoordinator(vfs);
     auto statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     ProgramInput input;
     input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-    input.statement_kind = ProgramStatementKind::kUpdate;
-    input.transaction_access = ProgramTransactionAccess::kWrite;
+    input.statement_kind = ProgramStatementKind::Update;
+    input.transaction_access = ProgramTransactionAccess::Write;
     input.mutation_result.publishes_changes = true;
     input.register_count = 5;
     input.constants.push_back(SqlValue::Integer(1));
     input.constants.push_back(
         SqlValue::Blob(TakeValue(EncodeRecord(std::array{SqlValue::Integer(7)}))));
     auto source = TableDescriptor(
-        {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0}}, 1);
+        {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0}}, 1);
     source.root_page = RootPageNumber(source_root.value());
     input.cursors.push_back(std::move(source));
     input.write_cursors.push_back(WriteCursorDescriptor{
@@ -5505,10 +5501,10 @@ TEST(VmColumn, InvalidatesSharedValuesAfterWritesToAnUnrelatedTable) {
     const auto program = TakeProgramValue(BytecodeProgram::Create(input));
     const std::array functions{
         ScalarFunction{"nested_column_step", FunctionArity::Exact(0),
-                       FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
+                       FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                        ColumnWriteCacheProbe::Nested},
         ScalarFunction{"observe_column_cache", FunctionArity::Exact(3),
-                       FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
+                       FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                        ColumnWriteCacheProbe::Observe},
     };
     const FunctionRegistry registry{functions};
@@ -5516,7 +5512,7 @@ TEST(VmColumn, InvalidatesSharedValuesAfterWritesToAnUnrelatedTable) {
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment{registry, collations}));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 0}));
     const ColumnWriteCacheProbe probe{vm, bytes.view()};
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_TRUE(probe.valid());
     EXPECT_EQ(1U, vm.change_count());
     RequireStatus(vm.DetachExecutionContext());
@@ -5544,8 +5540,8 @@ TEST(VmColumn, KeepsDifferentSharedColumnsAliveAfterTheirCursorCloses) {
   RequireStatus(table.Insert(1, record.view()));
   const auto pins = pager.cache_pin_count();
   auto descriptor = TableDescriptor(
-      {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0},
-       CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1}},
+      {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0},
+       CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1}},
       2);
   descriptor.root_page = RootPageNumber(table.root_page().value());
   const auto program = BuildProgram(
@@ -5562,7 +5558,7 @@ TEST(VmColumn, KeepsDifferentSharedColumnsAliveAfterTheirCursorCloses) {
           HaltInstruction{},
       });
   Vm vm = CreateAttachedVm(program, *database, kCatalogGeneration);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   const auto row = vm.row();
   ASSERT_EQ(2U, row.size());
   ASSERT_TRUE(row[0].blob_value().has_value());
@@ -5571,7 +5567,7 @@ TEST(VmColumn, KeepsDifferentSharedColumnsAliveAfterTheirCursorCloses) {
   EXPECT_TRUE(std::ranges::equal(second.view(), *row[1].blob_value()));
   EXPECT_NE(row[0].blob_value()->data(), row[1].blob_value()->data());
   EXPECT_EQ(pins, pager.cache_pin_count());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(pager.Rollback());
 }
 
@@ -5590,7 +5586,7 @@ TEST_F(VmTest, ScansIndexRecordsWithResolvedOrderingMetadata) {
           HaltInstruction{},
       });
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ASSERT_EQ(vm.row().size(), 2U);
   ExpectText(vm.row()[0], "bin-00");
   ExpectInteger(vm.row()[1], 13);
@@ -5611,7 +5607,7 @@ TEST_F(VmTest, ScansIndexRecordsInReverse) {
           HaltInstruction{},
       });
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ASSERT_EQ(vm.row().size(), 2U);
   ExpectText(vm.row()[0], "bin-zero");
   ExpectInteger(vm.row()[1], 0);
@@ -5632,7 +5628,7 @@ TEST_F(VmTest, SeeksAndBoundsDuplicateIndexPrefixes) {
                 .first_key = Reg(0),
                 .key_count = 1,
                 .missing_target = Address(8),
-                .mode = IndexSeekMode::kGreaterOrEqual,
+                .mode = IndexSeekMode::GreaterOrEqual,
             },
             CheckIndexRangeInstruction{
                 .cursor = Cursor(0),
@@ -5653,30 +5649,30 @@ TEST_F(VmTest, SeeksAndBoundsDuplicateIndexPrefixes) {
   };
 
   {
-    const BytecodeProgram inclusive = build("bin-05", IndexRangeEndMode::kInclusive);
+    const BytecodeProgram inclusive = build("bin-05", IndexRangeEndMode::Inclusive);
     Vm vm = CreateCoreVm(inclusive);
     constexpr std::array<std::int64_t, 12> kExpectedRowIds{
         5, 18, 31, 44, 57, 70, 83, 96, 109, 122, 135, 148,
     };
     for (const std::int64_t expected_rowid : kExpectedRowIds) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ASSERT_EQ(2U, vm.row().size());
       ExpectText(vm.row()[0], "bin-05");
       ExpectInteger(vm.row()[1], expected_rowid);
     }
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 
   {
-    const BytecodeProgram exclusive = build("bin-05", IndexRangeEndMode::kExclusive);
+    const BytecodeProgram exclusive = build("bin-05", IndexRangeEndMode::Exclusive);
     Vm vm = CreateCoreVm(exclusive);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 
   {
-    const BytecodeProgram missing = build("zzz", IndexRangeEndMode::kInclusive);
+    const BytecodeProgram missing = build("zzz", IndexRangeEndMode::Inclusive);
     Vm vm = CreateCoreVm(missing);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 
   const auto build_reverse = [&](IndexRangeEndMode end_mode) {
@@ -5693,7 +5689,7 @@ TEST_F(VmTest, SeeksAndBoundsDuplicateIndexPrefixes) {
                 .first_key = Reg(0),
                 .key_count = 1,
                 .missing_target = Address(8),
-                .mode = IndexSeekMode::kLessOrEqual,
+                .mode = IndexSeekMode::LessOrEqual,
             },
             CheckIndexRangeInstruction{
                 .cursor = Cursor(0),
@@ -5714,24 +5710,24 @@ TEST_F(VmTest, SeeksAndBoundsDuplicateIndexPrefixes) {
   };
 
   {
-    const BytecodeProgram inclusive = build_reverse(IndexRangeEndMode::kReverseInclusive);
+    const BytecodeProgram inclusive = build_reverse(IndexRangeEndMode::ReverseInclusive);
     Vm vm = CreateCoreVm(inclusive);
     constexpr std::array<std::int64_t, 12> kExpectedRowIds{
         148, 135, 122, 109, 96, 83, 70, 57, 44, 31, 18, 5,
     };
     for (const std::int64_t expected_rowid : kExpectedRowIds) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ASSERT_EQ(2U, vm.row().size());
       ExpectText(vm.row()[0], "bin-05");
       ExpectInteger(vm.row()[1], expected_rowid);
     }
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 
   {
-    const BytecodeProgram exclusive = build_reverse(IndexRangeEndMode::kReverseExclusive);
+    const BytecodeProgram exclusive = build_reverse(IndexRangeEndMode::ReverseExclusive);
     Vm vm = CreateCoreVm(exclusive);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 }
 
@@ -5742,7 +5738,7 @@ TEST_F(VmTest, ReadsIndexRowidsAndRequiresMatchingTableRows) {
           BinaryIndexDescriptor(),
           TableDescriptor({
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRowId,
+                  .kind = CursorFieldSourceKind::RowId,
                   .record_field = 0,
               },
           }),
@@ -5760,11 +5756,11 @@ TEST_F(VmTest, ReadsIndexRowidsAndRequiresMatchingTableRows) {
           HaltInstruction{},
       });
   Vm lookup_vm = CreateCoreVm(lookup);
-  ASSERT_EQ(VmStep::kRow, TakeValue(lookup_vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(lookup_vm.Step()));
   ASSERT_EQ(2U, lookup_vm.row().size());
   ExpectInteger(lookup_vm.row()[0], 13);
   ExpectInteger(lookup_vm.row()[1], 13);
-  EXPECT_EQ(VmStep::kDone, TakeValue(lookup_vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(lookup_vm.Step()));
 
   const auto failing_lookup = [&](SqlValue key) {
     std::vector<SqlValue> constants;
@@ -5773,7 +5769,7 @@ TEST_F(VmTest, ReadsIndexRowidsAndRequiresMatchingTableRows) {
                         {
                             TableDescriptor({
                                 CursorFieldSource{
-                                    .kind = CursorFieldSourceKind::kRowId,
+                                    .kind = CursorFieldSourceKind::RowId,
                                     .record_field = 0,
                                 },
                             }),
@@ -5791,14 +5787,14 @@ TEST_F(VmTest, ReadsIndexRowidsAndRequiresMatchingTableRows) {
   Vm invalid_type = CreateCoreVm(invalid_type_program);
   const auto invalid_type_step = invalid_type.Step();
   ASSERT_FALSE(invalid_type_step.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, invalid_type_step.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, invalid_type_step.error().code());
 
   const BytecodeProgram missing_program =
       failing_lookup(SqlValue::Integer(std::numeric_limits<std::int64_t>::max() - 1));
   Vm missing = CreateCoreVm(missing_program);
   const auto missing_step = missing.Step();
   ASSERT_FALSE(missing_step.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, missing_step.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, missing_step.error().code());
 }
 
 TEST_F(VmTest, ReadsRowidsThroughDedicatedAndDescriptorInstructions) {
@@ -5807,7 +5803,7 @@ TEST_F(VmTest, ReadsRowidsThroughDedicatedAndDescriptorInstructions) {
       {
           TableDescriptor({
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRowId,
+                  .kind = CursorFieldSourceKind::RowId,
                   .record_field = 0,
               },
           }),
@@ -5823,11 +5819,11 @@ TEST_F(VmTest, ReadsRowidsThroughDedicatedAndDescriptorInstructions) {
           HaltInstruction{},
       });
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(TakeValue(vm.Step()), VmStep::kRow);
+  ASSERT_EQ(TakeValue(vm.Step()), VmStep::Row);
   ASSERT_EQ(vm.row().size(), 2U);
   ExpectInteger(vm.row()[0], std::numeric_limits<std::int64_t>::min());
   ExpectInteger(vm.row()[1], std::numeric_limits<std::int64_t>::min());
-  EXPECT_EQ(TakeValue(vm.Step()), VmStep::kDone);
+  EXPECT_EQ(TakeValue(vm.Step()), VmStep::Done);
 }
 
 enum class IndexPeerMutation : std::uint8_t {
@@ -5857,7 +5853,7 @@ class IndexPeerMutationProbe final {
   [[nodiscard]] static Result<SqlValue> Invoke(const ScalarFunctionContext&,
                                                std::span<const SqlValue>) {
     if (table_ == nullptr || index_ == nullptr) {
-      return std::unexpected(Error::Create(ErrorCode::kInternal, "index peer probe is not active"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "index peer probe is not active"));
     }
     if (calls_++ != 0U) {
       return SqlValue::Integer(0);
@@ -5867,7 +5863,7 @@ class IndexPeerMutationProbe final {
       return std::unexpected(std::move(removed.error()));
     }
     if (!*removed) {
-      return std::unexpected(Error::Create(ErrorCode::kNotFound, "index peer key is absent"));
+      return std::unexpected(Error::Create(ErrorCode::NotFound, "index peer key is absent"));
     }
     if (mutation_ == IndexPeerMutation::Erase) {
       auto erased = table_->Delete(1);
@@ -5876,7 +5872,7 @@ class IndexPeerMutationProbe final {
       }
       if (!*erased) {
         return std::unexpected(
-            Error::Create(ErrorCode::kNotFound, "index peer table row is absent"));
+            Error::Create(ErrorCode::NotFound, "index peer table row is absent"));
       }
     } else {
       const std::int64_t key = mutation_ == IndexPeerMutation::MoveKey ? 3 : 2;
@@ -5885,7 +5881,7 @@ class IndexPeerMutationProbe final {
       if (!record.has_value()) {
         return std::unexpected(std::move(record.error()));
       }
-      auto replaced = table_->Insert(1, record->view(), BtreeInsertMode::kReplace);
+      auto replaced = table_->Insert(1, record->view(), BtreeInsertMode::Replace);
       if (!replaced.has_value()) {
         return std::unexpected(std::move(replaced.error()));
       }
@@ -5949,7 +5945,7 @@ TEST(VmIndexPeer, MatchesNativeCallbackRecordAndRowidTraces) {
     }
     const std::array functions{
         ScalarFunction{"mutate_index_peer", FunctionArity::Exact(0),
-                       FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
+                       FunctionDeterminism::NonDeterministic, FunctionCollationUse::None,
                        IndexPeerMutationProbe::Invoke},
     };
     const FunctionRegistry registry{functions};
@@ -5957,21 +5953,21 @@ TEST(VmIndexPeer, MatchesNativeCallbackRecordAndRowidTraces) {
     std::vector<ReadCursorDescriptor> cursors{
         ReadCursorDescriptor{
             .root_page = RootPageNumber(index.root_page().value()),
-            .storage = CursorStorageKind::kIndex,
+            .storage = CursorStorageKind::Index,
             .record_field_count = 2,
             .fields =
                 {
-                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                    CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                       .record_field = 0},
-                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                    CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                       .record_field = 1},
                 },
             .index_columns =
                 {
                     IndexColumnMetadata{.collation = Symbol(1),
-                                        .order = BytecodeSortOrder::kAscending},
+                                        .order = BytecodeSortOrder::Ascending},
                     IndexColumnMetadata{.collation = Symbol(1),
-                                        .order = BytecodeSortOrder::kAscending},
+                                        .order = BytecodeSortOrder::Ascending},
                 },
             .index_key_field_count = 2,
         },
@@ -5979,7 +5975,7 @@ TEST(VmIndexPeer, MatchesNativeCallbackRecordAndRowidTraces) {
     std::vector<Instruction> instructions{OpenReadCursorInstruction{.cursor = Cursor(0)}};
     if (!item.covering) {
       auto descriptor = TableDescriptor(
-          {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 2}}, 3);
+          {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 2}}, 3);
       descriptor.root_page = RootPageNumber(table.root_page().value());
       cursors.push_back(std::move(descriptor));
       instructions.emplace_back(OpenReadCursorInstruction{.cursor = Cursor(1)});
@@ -6021,17 +6017,17 @@ TEST(VmIndexPeer, MatchesNativeCallbackRecordAndRowidTraces) {
                              VmEnvironment{registry, collations});
     const IndexPeerMutationProbe probe{table, index, item.mutation};
     for (const auto& expected : item.rows) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ASSERT_EQ(expected.size(), vm.row().size());
       for (std::size_t field = 0; field < expected.size(); ++field) {
         if (expected[field].has_value()) {
           ExpectInteger(vm.row()[field], *expected[field]);
         } else {
-          EXPECT_EQ(SqlValueType::kNull, vm.row()[field].type());
+          EXPECT_EQ(SqlValueType::Null, vm.row()[field].type());
         }
       }
     }
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     EXPECT_EQ(item.rows.size(), IndexPeerMutationProbe::calls());
     RequireStatus(pager.Rollback());
   }
@@ -6047,8 +6043,7 @@ class CursorTripProbe final {
   [[nodiscard]] static Result<SqlValue> Invoke(const ScalarFunctionContext&,
                                                std::span<const SqlValue>) {
     if (database_ == nullptr) {
-      return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "cursor trip probe is not active"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "cursor trip probe is not active"));
     }
     auto tripped = database_->TripCursors(BtreeCursorTripMode::All);
     if (!tripped.has_value()) {
@@ -6083,22 +6078,22 @@ TEST(VmCursorTrip, PropagatesNativeAbortBeforeReusingCachedFieldsOrRowids) {
       RequireStatus(index.Insert(std::array{SqlValue::Text("first"), SqlValue::Integer(1)}));
       const std::array functions{
           ScalarFunction{"trip_cursors", FunctionArity::Exact(0),
-                         FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
+                         FunctionDeterminism::NonDeterministic, FunctionCollationUse::None,
                          CursorTripProbe::Invoke},
       };
       const FunctionRegistry registry{functions};
       const std::array<const Collation*, 1> collations{&BinaryCollation()};
       auto descriptor = TableDescriptor(
-          {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0}}, 1);
+          {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0}}, 1);
       descriptor.root_page = RootPageNumber(table.root_page().value());
       if (index_cursor) {
         descriptor.root_page = RootPageNumber(index.root_page().value());
-        descriptor.storage = CursorStorageKind::kIndex;
+        descriptor.storage = CursorStorageKind::Index;
         descriptor.record_field_count = 2;
         descriptor.fields.front().record_field = rowid ? 1U : 0U;
         descriptor.index_columns = {
-            IndexColumnMetadata{.collation = Symbol(1), .order = BytecodeSortOrder::kAscending},
-            IndexColumnMetadata{.collation = Symbol(1), .order = BytecodeSortOrder::kAscending},
+            IndexColumnMetadata{.collation = Symbol(1), .order = BytecodeSortOrder::Ascending},
+            IndexColumnMetadata{.collation = Symbol(1), .order = BytecodeSortOrder::Ascending},
         };
         descriptor.index_key_field_count = 2;
       }
@@ -6135,7 +6130,7 @@ TEST(VmCursorTrip, PropagatesNativeAbortBeforeReusingCachedFieldsOrRowids) {
       const auto fault = vm.Step();
 
       ASSERT_FALSE(fault.has_value());
-      EXPECT_EQ(ErrorCode::kAborted, fault.error().code());
+      EXPECT_EQ(ErrorCode::Aborted, fault.error().code());
       EXPECT_EQ(kSqliteAbortRollback, fault.error().sqlite_code());
       EXPECT_TRUE(vm.row().empty());
       EXPECT_EQ(0U, pager.cache_pin_count());
@@ -6159,7 +6154,7 @@ class TablePeerMutationProbe final {
   [[nodiscard]] static Result<SqlValue> Invoke(const ScalarFunctionContext&,
                                                std::span<const SqlValue>) {
     if (table_ == nullptr) {
-      return std::unexpected(Error::Create(ErrorCode::kInternal, "table peer probe is not active"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "table peer probe is not active"));
     }
     if (erase_) {
       auto removed = table_->Delete(1);
@@ -6168,10 +6163,10 @@ class TablePeerMutationProbe final {
       }
       if (!*removed) {
         return std::unexpected(
-            Error::Create(ErrorCode::kNotFound, "table peer probe row is absent"));
+            Error::Create(ErrorCode::NotFound, "table peer probe row is absent"));
       }
     } else {
-      auto replaced = table_->Insert(1, replacement_, BtreeInsertMode::kReplace);
+      auto replaced = table_->Insert(1, replacement_, BtreeInsertMode::Replace);
       if (!replaced.has_value()) {
         return std::unexpected(std::move(replaced.error()));
       }
@@ -6197,30 +6192,29 @@ void ExpectPeerSavedCurrentMutation(bool erase_current) {
         TakeValue(EncodeRecord(std::array{SqlValue{}, SqlValue::Text("final")}));
     {
       TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
-      TransactionStatement statement =
-          TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-              .access = StatementAccess::kWrite, .rollback = StatementRollbackMode::kStatement}));
+      TransactionStatement statement = TakeValue(coordinator.BeginStatement(
+          TransactionStatementOptions{.access = StatementAccess::Write,
+                                      .rollback = StatementRollbackMode::StatementScope}));
       TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
       const std::array functions{
-          ScalarFunction{"mutate_peer", FunctionArity::Exact(0),
-                         FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                         TablePeerMutationProbe::Invoke},
+          ScalarFunction{"mutate_peer", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                         FunctionCollationUse::None, TablePeerMutationProbe::Invoke},
       };
       const FunctionRegistry registry{functions};
       const std::array<const Collation*, 1> collations{&BinaryCollation()};
       ProgramInput input;
       input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
       input.statement_kind =
-          erase_current ? ProgramStatementKind::kDelete : ProgramStatementKind::kUpdate;
-      input.transaction_access = ProgramTransactionAccess::kWrite;
-      input.rollback_mode = ProgramRollbackMode::kStatement;
+          erase_current ? ProgramStatementKind::Delete : ProgramStatementKind::Update;
+      input.transaction_access = ProgramTransactionAccess::Write;
+      input.rollback_mode = ProgramRollbackMode::StatementScope;
       input.mutation_result.publishes_changes = true;
       input.register_count = 2;
       input.constants.push_back(SqlValue::Blob(ByteBuffer::CopyOf(final.view())));
       input.symbols = {"mutate_peer", "BINARY"};
       input.cursors.push_back(ReadCursorDescriptor{
           .root_page = RootPageNumber(1),
-          .storage = CursorStorageKind::kRowIdTable,
+          .storage = CursorStorageKind::RowIdTable,
           .record_field_count = 2,
           .fields = {},
           .index_columns = {},
@@ -6250,13 +6244,13 @@ void ExpectPeerSavedCurrentMutation(bool erase_current) {
       const auto mutated = vm.Step();
       if (erase_peer) {
         ASSERT_FALSE(mutated.has_value());
-        EXPECT_EQ(ErrorCode::kNotFound, mutated.error().code());
+        EXPECT_EQ(ErrorCode::NotFound, mutated.error().code());
         EXPECT_EQ(0U, vm.change_count());
         RequireStatus(vm.DetachExecutionContext());
         RequireStatus(statement.Rollback());
       } else {
         ASSERT_TRUE(mutated.has_value()) << mutated.error().ToString();
-        EXPECT_EQ(VmStep::kDone, *mutated);
+        EXPECT_EQ(VmStep::Done, *mutated);
         EXPECT_EQ(1U, vm.change_count());
         RequireStatus(vm.DetachExecutionContext());
         RequireStatus(statement.Succeed());
@@ -6295,13 +6289,13 @@ TEST(VmColumn, RetiresSharedBytesWhenAPeerRestoresTheSamePhysicalRow) {
   const auto replacement = TakeValue(EncodeRecord(std::array{SqlValue::Blob(after.Clone())}));
   RequireStatus(table.Insert(1, original.view()));
   const std::array functions{
-      ScalarFunction{"mutate_peer", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, TablePeerMutationProbe::Invoke},
+      ScalarFunction{"mutate_peer", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, TablePeerMutationProbe::Invoke},
   };
   const FunctionRegistry registry{functions};
   const std::array<const Collation*, 1> collations{&BinaryCollation()};
   auto descriptor = TableDescriptor(
-      {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0}}, 1);
+      {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0}}, 1);
   descriptor.root_page = RootPageNumber(table.root_page().value());
   const auto program = BuildProgram(
       pager, 3, 0, {}, {"mutate_peer", "BINARY"}, {descriptor},
@@ -6323,7 +6317,7 @@ TEST(VmColumn, RetiresSharedBytesWhenAPeerRestoresTheSamePhysicalRow) {
   Vm vm =
       CreateAttachedVm(program, *database, kCatalogGeneration, VmEnvironment{registry, collations});
   const TablePeerMutationProbe probe{table, replacement.view()};
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   const auto row = vm.row();
   ASSERT_EQ(2U, row.size());
   ASSERT_TRUE(row[0].blob_value().has_value());
@@ -6331,7 +6325,7 @@ TEST(VmColumn, RetiresSharedBytesWhenAPeerRestoresTheSamePhysicalRow) {
   EXPECT_TRUE(std::ranges::equal(before.view(), *row[0].blob_value()));
   EXPECT_TRUE(std::ranges::equal(after.view(), *row[1].blob_value()));
   EXPECT_NE(row[0].blob_value()->data(), row[1].blob_value()->data());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(pager.Rollback());
 }
 
@@ -6355,16 +6349,16 @@ TEST(VmTablePeer, InvalidatesDecodedFieldsAfterARealCallbackReplacesTheCurrentRo
       TakeValue(EncodeRecord(std::array{SqlValue::Integer(100), SqlValue::Integer(200)}));
   RequireStatus(table.Insert(1, original.view()));
   const std::array functions{
-      ScalarFunction{"mutate_peer", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, TablePeerMutationProbe::Invoke},
+      ScalarFunction{"mutate_peer", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, TablePeerMutationProbe::Invoke},
   };
   const FunctionRegistry registry{functions};
   const std::array<const Collation*, 1> collations{&BinaryCollation()};
   const BytecodeProgram program = BuildProgram(
       pager, 3, 0, {}, {"mutate_peer", "BINARY"},
       {TableDescriptor(
-          {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0},
-           CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1}},
+          {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0},
+           CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1}},
           2)},
       {ResultColumn("before"), ResultColumn("after")},
       {
@@ -6384,11 +6378,11 @@ TEST(VmTablePeer, InvalidatesDecodedFieldsAfterARealCallbackReplacesTheCurrentRo
   Vm vm =
       CreateAttachedVm(program, *database, kCatalogGeneration, VmEnvironment{registry, collations});
   const TablePeerMutationProbe probe{table, replacement.view()};
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
   ExpectInteger(vm.row()[0], 10);
   ExpectInteger(vm.row()[1], 200);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(pager.Rollback());
 }
 
@@ -6416,17 +6410,17 @@ TEST(VmTablePeer, PublishesDeletedOriginalNullsThenResumesAtTheSuccessor) {
     RequireStatus(table.Insert(1, original.view()));
     RequireStatus(table.Insert(3, successor.view()));
     const std::array functions{
-        ScalarFunction{"mutate_peer", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                       FunctionCollationUse::kNone, TablePeerMutationProbe::Invoke},
+        ScalarFunction{"mutate_peer", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                       FunctionCollationUse::None, TablePeerMutationProbe::Invoke},
     };
     const FunctionRegistry registry{functions};
     const std::array<const Collation*, 1> collations{&BinaryCollation()};
     const BytecodeProgram program = BuildProgram(
         pager, 5, 0, {}, {"mutate_peer", "BINARY"},
         {TableDescriptor(
-            {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0},
-             CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1},
-             CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0}},
+            {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0},
+             CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1},
+             CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0}},
             2)},
         {ResultColumn("before"), ResultColumn("after"), ResultColumn("mapped_rowid"),
          ResultColumn("direct_rowid")},
@@ -6456,20 +6450,20 @@ TEST(VmTablePeer, PublishesDeletedOriginalNullsThenResumesAtTheSuccessor) {
     Vm vm = CreateAttachedVm(program, *database, kCatalogGeneration,
                              VmEnvironment{registry, collations});
     const TablePeerMutationProbe probe{table, {}, true};
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ASSERT_EQ(4U, vm.row().size());
     ExpectInteger(vm.row()[0], 10);
-    EXPECT_EQ(SqlValueType::kNull, vm.row()[1].type());
-    EXPECT_EQ(SqlValueType::kNull, vm.row()[2].type());
-    EXPECT_EQ(SqlValueType::kNull, vm.row()[3].type());
+    EXPECT_EQ(SqlValueType::Null, vm.row()[1].type());
+    EXPECT_EQ(SqlValueType::Null, vm.row()[2].type());
+    EXPECT_EQ(SqlValueType::Null, vm.row()[3].type());
     RequireStatus(table.Insert(2, original.view()));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ASSERT_EQ(4U, vm.row().size());
     ExpectInteger(vm.row()[0], 30);
     ExpectInteger(vm.row()[1], 40);
     ExpectInteger(vm.row()[2], 3);
     ExpectInteger(vm.row()[3], 3);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(pager.Rollback());
   }
 }
@@ -6494,29 +6488,29 @@ class BindingMutationProbe final {
   [[nodiscard]] static Result<SqlValue> Invoke(const ScalarFunctionContext&,
                                                std::span<const SqlValue>) {
     if (active_vm_ == nullptr) {
-      return std::unexpected(Error::Create(ErrorCode::kInternal, "binding probe has no VM"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "binding probe has no VM"));
     }
     if (operation_ != Operation::Bindings) {
       if (operation_ == Operation::Step) {
         const auto stepped = active_vm_->Step();
-        if (!stepped.has_value() && stepped.error().code() == ErrorCode::kMisuse) {
+        if (!stepped.has_value() && stepped.error().code() == ErrorCode::Misuse) {
           return SqlValue::Integer(1);
         }
       } else {
         const auto status = operation_ == Operation::Reset ? active_vm_->Reset()
                                                            : active_vm_->DetachExecutionContext();
-        if (!status.has_value() && status.error().code() == ErrorCode::kMisuse) {
+        if (!status.has_value() && status.error().code() == ErrorCode::Misuse) {
           return SqlValue::Integer(1);
         }
       }
       return std::unexpected(
-          Error::Create(ErrorCode::kAborted, "active callback mutation was not rejected"));
+          Error::Create(ErrorCode::Aborted, "active callback mutation was not rejected"));
     }
     const SqlValue replacement = SqlValue::Text("changed");
     const auto bound = active_vm_->Bind(Parameter(0), replacement);
     const auto cleared = active_vm_->ClearBindings();
-    const bool rejected = !bound.has_value() && bound.error().code() == ErrorCode::kMisuse &&
-                          !cleared.has_value() && cleared.error().code() == ErrorCode::kMisuse;
+    const bool rejected = !bound.has_value() && bound.error().code() == ErrorCode::Misuse &&
+                          !cleared.has_value() && cleared.error().code() == ErrorCode::Misuse;
     return SqlValue::Integer(rejected ? 1 : 0);
   }
 
@@ -6527,9 +6521,8 @@ class BindingMutationProbe final {
 
 TEST_F(VmTest, RejectsBindingMutationFromActiveCallback) {
   const std::array functions{
-      ScalarFunction{"mutate_bindings", FunctionArity::Exact(0),
-                     FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                     BindingMutationProbe::Invoke},
+      ScalarFunction{"mutate_bindings", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, BindingMutationProbe::Invoke},
   };
   const FunctionRegistry registry{functions};
   const std::array<const Collation*, 1> collations{&BinaryCollation()};
@@ -6551,19 +6544,19 @@ TEST_F(VmTest, RejectsBindingMutationFromActiveCallback) {
   const std::string original(256, 'b');
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Text(original)));
   const BindingMutationProbe probe{vm};
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
   ExpectText(vm.row()[0], original);
   ExpectInteger(vm.row()[1], 1);
   ASSERT_TRUE(vm.bindings()[0].text_value().has_value());
   EXPECT_EQ(original, vm.bindings()[0].text_value()->bytes());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, RejectsLifecycleMutationFromActiveCallbacks) {
   const std::array functions{
-      ScalarFunction{"mutate_vm", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, BindingMutationProbe::Invoke},
+      ScalarFunction{"mutate_vm", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, BindingMutationProbe::Invoke},
   };
   const FunctionRegistry registry{functions};
   const std::array<const Collation*, 1> collations{&BinaryCollation()};
@@ -6588,18 +6581,18 @@ TEST_F(VmTest, RejectsLifecycleMutationFromActiveCallbacks) {
     Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration,
                              VmEnvironment{registry, collations});
     const BindingMutationProbe probe{vm, operation};
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ASSERT_EQ(2U, vm.row().size());
     ExpectInteger(vm.row()[0], 42);
     ExpectInteger(vm.row()[1], 1);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 }
 
 TEST_F(VmTest, CleansUpCursorsBeforeRethrowingForeignExceptions) {
   const std::array<ScalarFunction, 1> functions{
-      ScalarFunction{"throwing", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ThrowingFunction},
+      ScalarFunction{"throwing", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ThrowingFunction},
   };
   const FunctionRegistry registry{functions};
   const std::array<const Collation*, 1> collations{&BinaryCollation()};
@@ -6633,7 +6626,7 @@ TEST_F(VmTest, CleansUpCursorsBeforeRethrowingForeignExceptions) {
         EXPECT_FALSE(result.has_value());
       },
       std::runtime_error);
-  EXPECT_EQ(vm.state(), VmState::kError);
+  EXPECT_EQ(vm.state(), VmState::Error);
   RequireStatus(pager_->EndRead());
 }
 
@@ -6650,7 +6643,7 @@ TEST_F(VmTest, EnforcesValueLimitsAtCreationBindingAndExecution) {
   const auto oversized_constant =
       Vm::Create(constant_program, VmEnvironment::Core(), VmLimits{.maximum_value_bytes = 3});
   ASSERT_FALSE(oversized_constant.has_value());
-  EXPECT_EQ(oversized_constant.error().code(), ErrorCode::kTooLarge);
+  EXPECT_EQ(oversized_constant.error().code(), ErrorCode::TooLarge);
 
   const BytecodeProgram parameter_program =
       BuildProgram(*pager_, 1, 1, {}, {}, {}, {ResultColumn()},
@@ -6663,7 +6656,7 @@ TEST_F(VmTest, EnforcesValueLimitsAtCreationBindingAndExecution) {
   const SqlValue oversized_binding = SqlValue::Text("abcd");
   const Status bound = parameter_vm.Bind(Parameter(0), oversized_binding);
   ASSERT_FALSE(bound.has_value());
-  EXPECT_EQ(bound.error().code(), ErrorCode::kTooLarge);
+  EXPECT_EQ(bound.error().code(), ErrorCode::TooLarge);
 
   std::vector<SqlValue> concat_constants;
   concat_constants.push_back(SqlValue::Text("ab"));
@@ -6674,7 +6667,7 @@ TEST_F(VmTest, EnforcesValueLimitsAtCreationBindingAndExecution) {
                        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
                        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
                        BinaryInstruction{
-                           .operation = BinaryOperation::kConcatenate,
+                           .operation = BinaryOperation::Concatenate,
                            .left = Reg(0),
                            .right = Reg(1),
                            .output = Reg(2),
@@ -6685,8 +6678,8 @@ TEST_F(VmTest, EnforcesValueLimitsAtCreationBindingAndExecution) {
   Vm concat_vm = CreateCoreVm(concat_program, VmLimits{.maximum_value_bytes = 3});
   const auto concatenated = concat_vm.Step();
   ASSERT_FALSE(concatenated.has_value());
-  EXPECT_EQ(concatenated.error().code(), ErrorCode::kTooLarge);
-  EXPECT_EQ(concat_vm.state(), VmState::kError);
+  EXPECT_EQ(concatenated.error().code(), ErrorCode::TooLarge);
+  EXPECT_EQ(concat_vm.state(), VmState::Error);
 }
 
 TEST_F(VmTest, UsesSharedDatabaseFormatNormalization) {
@@ -6711,7 +6704,7 @@ TEST_F(VmTest, UsesSharedDatabaseFormatNormalization) {
                                                    HaltInstruction{},
                                                });
   Vm vm = CreateAttachedVm(program, *pager_database, kCatalogGeneration);
-  EXPECT_EQ(TakeValue(vm.Step()), VmStep::kDone);
+  EXPECT_EQ(TakeValue(vm.Step()), VmStep::Done);
   RequireStatus(pager->EndRead());
 }
 
@@ -6721,16 +6714,16 @@ TEST_F(VmTest, MovedFromMachinesRejectOperations) {
   Vm destination = std::move(source);
 
   // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
-  EXPECT_EQ(source.state(), VmState::kInvalid);
+  EXPECT_EQ(source.state(), VmState::Invalid);
   const auto stepped = source.Step();
   ASSERT_FALSE(stepped.has_value());
-  EXPECT_EQ(stepped.error().code(), ErrorCode::kMisuse);
+  EXPECT_EQ(stepped.error().code(), ErrorCode::Misuse);
   const Status reset = source.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(reset.error().code(), ErrorCode::kMisuse);
+  EXPECT_EQ(reset.error().code(), ErrorCode::Misuse);
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
 
-  EXPECT_EQ(TakeValue(destination.Step()), VmStep::kDone);
+  EXPECT_EQ(TakeValue(destination.Step()), VmStep::Done);
 }
 
 TEST(Vm, ExecutesSnapshotFreeProgramsAndPublishesBindingsWithoutAReadTransaction) {
@@ -6755,9 +6748,9 @@ TEST(Vm, ExecutesSnapshotFreeProgramsAndPublishesBindingsWithoutAReadTransaction
   RequireStatus(pager->EndRead());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration}));
 
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 41);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(vm.Reset());
   ASSERT_EQ(1U, vm.bindings().size());
   ExpectInteger(vm.bindings().front(), 41);
@@ -6780,8 +6773,8 @@ TEST(Vm, RejectsSnapshotRequiredProgramsWithoutAReadTransaction) {
   const Status attached =
       vm.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration});
   ASSERT_FALSE(attached.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, attached.error().code());
-  EXPECT_EQ(VmState::kReady, vm.state());
+  EXPECT_EQ(ErrorCode::Misuse, attached.error().code());
+  EXPECT_EQ(VmState::Ready, vm.state());
 }
 
 TEST(Vm, RejectsTemporaryStorageFactoryForDifferentPager) {
@@ -6801,7 +6794,7 @@ TEST(Vm, RejectsTemporaryStorageFactoryForDifferentPager) {
   const Status attached = vm.AttachExecutionContext(
       VmExecutionContext{*first_database, kCatalogGeneration, second_factory});
   ASSERT_FALSE(attached.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, attached.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, attached.error().code());
   EXPECT_FALSE(vm.has_execution_context());
 }
 
@@ -6809,22 +6802,22 @@ TEST_F(VmTest, ExecutesAggregateLifecycleAndResetReuse) {
   const BytecodeProgram program = BuildAggregateSumProgram(*pager_);
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
 
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
-  ExpectInteger(vm.row()[0], static_cast<std::int64_t>(
-                                 BytecodeAggregateStepEffect::kNoRepresentativePreference));
+  ExpectInteger(vm.row()[0],
+                static_cast<std::int64_t>(BytecodeAggregateStepEffect::NoRepresentativePreference));
   ExpectInteger(vm.row()[1], 5);
 
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
-  ExpectInteger(vm.row()[0], static_cast<std::int64_t>(
-                                 BytecodeAggregateStepEffect::kNoRepresentativePreference));
+  ExpectInteger(vm.row()[0],
+                static_cast<std::int64_t>(BytecodeAggregateStepEffect::NoRepresentativePreference));
   ExpectInteger(vm.row()[1], 4);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(vm.row()[1], 5);
 }
 
@@ -6833,26 +6826,26 @@ TEST_F(VmTest, PublishesMinMaxRepresentativeEffectsAndCleansAbortedState) {
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
 
   const std::array expected{
-      BytecodeAggregateStepEffect::kReplaceRepresentative,
-      BytecodeAggregateStepEffect::kKeepRepresentative,
-      BytecodeAggregateStepEffect::kReplaceRepresentative,
+      BytecodeAggregateStepEffect::ReplaceRepresentative,
+      BytecodeAggregateStepEffect::KeepRepresentative,
+      BytecodeAggregateStepEffect::ReplaceRepresentative,
   };
   for (const BytecodeAggregateStepEffect effect : expected) {
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), static_cast<std::int64_t>(effect));
   }
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 1);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   RequireStatus(vm.Reset());
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm),
-                static_cast<std::int64_t>(BytecodeAggregateStepEffect::kReplaceRepresentative));
+                static_cast<std::int64_t>(BytecodeAggregateStepEffect::ReplaceRepresentative));
 }
 
 TEST_F(VmTest, ResolvesAggregateDescriptorsAtCreation) {
@@ -6870,17 +6863,17 @@ TEST_F(VmTest, ResolvesAggregateDescriptorsAtCreation) {
   const BytecodeProgram unknown = program_with("missing", 1, "BINARY");
   const auto unknown_vm = Vm::Create(unknown, VmEnvironment::Core());
   ASSERT_FALSE(unknown_vm.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, unknown_vm.error().code());
+  EXPECT_EQ(ErrorCode::Generic, unknown_vm.error().code());
 
   const BytecodeProgram wrong_arity = program_with("sum", 0, "BINARY");
   const auto wrong_arity_vm = Vm::Create(wrong_arity, VmEnvironment::Core());
   ASSERT_FALSE(wrong_arity_vm.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, wrong_arity_vm.error().code());
+  EXPECT_EQ(ErrorCode::Generic, wrong_arity_vm.error().code());
 
   const BytecodeProgram missing_collation = program_with("sum", 1, "missing");
   const auto missing_collation_vm = Vm::Create(missing_collation, VmEnvironment::Core());
   ASSERT_FALSE(missing_collation_vm.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, missing_collation_vm.error().code());
+  EXPECT_EQ(ErrorCode::Generic, missing_collation_vm.error().code());
 }
 
 TEST_F(VmTest, FinalizesEmptyAggregateAndReportsDelayedErrors) {
@@ -6893,7 +6886,7 @@ TEST_F(VmTest, FinalizesEmptyAggregateAndReportsDelayedErrors) {
       ResultColumnMetadata{
           .name = "count",
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::kNone,
+          .affinity = TypeAffinity::None,
       },
   };
   empty_input.instructions = {
@@ -6904,24 +6897,24 @@ TEST_F(VmTest, FinalizesEmptyAggregateAndReportsDelayedErrors) {
   };
   const BytecodeProgram empty_program = TakeProgramValue(BytecodeProgram::Create(empty_input));
   Vm empty = CreateAttachedVm(empty_program, *database_, kCatalogGeneration);
-  EXPECT_EQ(VmStep::kRow, TakeValue(empty.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(empty.Step()));
   ExpectInteger(OnlyRowValue(empty), 0);
-  EXPECT_EQ(VmStep::kDone, TakeValue(empty.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(empty.Step()));
 
   const BytecodeProgram delayed_program = BuildAggregateConcatErrorProgram(*pager_);
   Vm delayed = TakeValue(
       Vm::Create(delayed_program, VmEnvironment::Core(), VmLimits{.maximum_value_bytes = 5}));
   RequireStatus(delayed.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(delayed.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(delayed.Step()));
   EXPECT_EQ("def", OnlyRowValue(delayed).text_value().value_or(Utf8View{}).bytes());
   const auto finalized = delayed.Step();
   ASSERT_FALSE(finalized.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, finalized.error().code());
-  EXPECT_EQ(VmState::kError, delayed.state());
+  EXPECT_EQ(ErrorCode::TooLarge, finalized.error().code());
+  EXPECT_EQ(VmState::Error, delayed.state());
 
   RequireStatus(delayed.Reset());
   RequireStatus(delayed.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(delayed.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(delayed.Step()));
 }
 
 TEST_F(VmTest, EncodesRecordAndMovesRegisterOwners) {
@@ -6942,10 +6935,10 @@ TEST_F(VmTest, EncodesRecordAndMovesRegisterOwners) {
   };
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm vm = CreateCoreVm(program);
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(5U, vm.row().size());
-  EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
-  EXPECT_EQ(SqlValueType::kNull, vm.row()[1].type());
+  EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
+  EXPECT_EQ(SqlValueType::Null, vm.row()[1].type());
   const auto record = vm.row()[2].blob_value();
   ASSERT_TRUE(record.has_value());
   constexpr std::array<std::byte, 5> kGolden{std::byte{0x03}, std::byte{0x01}, std::byte{0x0f},
@@ -6953,15 +6946,15 @@ TEST_F(VmTest, EncodesRecordAndMovesRegisterOwners) {
   EXPECT_TRUE(std::ranges::equal(kGolden, *record));
   EXPECT_EQ(42, vm.row()[3].integer_value());
   EXPECT_EQ("X", vm.row()[4].text_value().value_or(Utf8View{}).bytes());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 
   VmLimits limits;
   limits.maximum_value_bytes = kGolden.size() - 1U;
   auto limited = CreateCoreVm(program, limits);
   const auto too_large = limited.Step();
   ASSERT_FALSE(too_large.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, too_large.error().code());
-  EXPECT_EQ(VmState::kError, limited.state());
+  EXPECT_EQ(ErrorCode::TooLarge, too_large.error().code());
+  EXPECT_EQ(VmState::Error, limited.state());
   EXPECT_TRUE(limited.row().empty());
 }
 
@@ -7041,7 +7034,7 @@ enum class EncodedOrderingInput {
 TEST_F(VmTest, EncodedOrderingOwnsInsertedBytesBeforeRegisterReuse) {
   const auto factory = TakeValue(TemporaryStorageFactory::Create(
       vfs_, *pager_,
-      TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory,
+      TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory,
                               .sorter_memory_threshold = ByteCount{1U << 20U}}));
   for (const bool bounded : {false, true}) {
     SCOPED_TRACE(bounded);
@@ -7049,18 +7042,18 @@ TEST_F(VmTest, EncodedOrderingOwnsInsertedBytesBeforeRegisterReuse) {
     auto vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(
         vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ASSERT_EQ(2U, vm.row().size());
     EXPECT_EQ(42, vm.row()[0].integer_value());
     EXPECT_EQ("X", vm.row()[1].text_value().value_or(Utf8View{}).bytes());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 }
 
 TEST_F(VmTest, EncodedOrderingRejectsWrongTypesAndMalformedRecords) {
   const auto factory = TakeValue(TemporaryStorageFactory::Create(
       vfs_, *pager_,
-      TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory,
+      TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory,
                               .sorter_memory_threshold = ByteCount{1U << 20U}}));
   for (const bool bounded : {false, true}) {
     for (const auto input : {EncodedOrderingInput::WrongType, EncodedOrderingInput::Malformed}) {
@@ -7070,10 +7063,10 @@ TEST_F(VmTest, EncodedOrderingRejectsWrongTypesAndMalformedRecords) {
           vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
       const auto failed = vm.Step();
       ASSERT_FALSE(failed.has_value());
-      EXPECT_EQ(input == EncodedOrderingInput::WrongType ? ErrorCode::kTypeMismatch
-                                                         : ErrorCode::kCorruption,
+      EXPECT_EQ(input == EncodedOrderingInput::WrongType ? ErrorCode::TypeMismatch
+                                                         : ErrorCode::Corruption,
                 failed.error().code());
-      EXPECT_EQ(VmState::kError, vm.state());
+      EXPECT_EQ(VmState::Error, vm.state());
       EXPECT_TRUE(vm.row().empty());
     }
   }
@@ -7084,7 +7077,7 @@ TEST_F(VmTest, ExecutesSorterBytecodeAndCanResetForAnotherRun) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs_, *pager_,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{1U << 20U},
                                                 }));
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
@@ -7093,18 +7086,18 @@ TEST_F(VmTest, ExecutesSorterBytecodeAndCanResetForAnotherRun) {
 
   const std::array<std::string_view, 3> payloads{"one", "two", "three"};
   for (std::int64_t expected = 1; expected <= 3; ++expected) {
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ASSERT_EQ(2U, vm.row().size());
     EXPECT_EQ(expected, vm.row()[0].integer_value());
     EXPECT_EQ(payloads[static_cast<std::size_t>(expected - 1)],
               vm.row()[1].text_value().value_or(Utf8View{}).bytes());
   }
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 
   RequireStatus(vm.Reset());
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(1, vm.row()[0].integer_value());
 }
 
@@ -7118,16 +7111,16 @@ TEST(Vm, SpillsSorterBytecodeAndDeletesTemporaryFilesAtHalt) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{128},
                                                 }));
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
 
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_TRUE(vfs.pathless_file_present());
-  while (TakeValue(vm.Step()) == VmStep::kRow) {
+  while (TakeValue(vm.Step()) == VmStep::Row) {
   }
   EXPECT_FALSE(vfs.pathless_file_present());
   RequireStatus(pager->EndRead());
@@ -7146,21 +7139,21 @@ TEST(Vm, SorterBytecodeRequiresTemporaryStorageFactoryAndCleansIoFailures) {
       missing.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration}));
   const auto missing_factory = missing.Step();
   ASSERT_FALSE(missing_factory.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_factory.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_factory.error().code());
 
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{128},
                                                 }));
-  vfs.FailPathlessWriteAfter(0, ErrorCode::kIo);
+  vfs.FailPathlessWriteAfter(0, ErrorCode::Io);
   Vm failing = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(failing.AttachExecutionContext(
       VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
   const auto failed = failing.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_FALSE(vfs.pathless_file_present());
   RequireStatus(pager->EndRead());
 }
@@ -7178,7 +7171,7 @@ TEST_F(VmTest, ResolvesOrderingCapabilityCollations) {
       TakeProgramValue(BytecodeProgram::Create(missing_collation));
   const auto unresolved = Vm::Create(missing_program, VmEnvironment::Core());
   ASSERT_FALSE(unresolved.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, unresolved.error().code());
+  EXPECT_EQ(ErrorCode::Generic, unresolved.error().code());
 
   ProgramInput missing_relation;
   missing_relation.schema_version = CurrentSchema(*pager_);
@@ -7192,7 +7185,7 @@ TEST_F(VmTest, ResolvesOrderingCapabilityCollations) {
       TakeProgramValue(BytecodeProgram::Create(missing_relation));
   const auto unresolved_relation = Vm::Create(missing_relation_program, VmEnvironment::Core());
   ASSERT_FALSE(unresolved_relation.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, unresolved_relation.error().code());
+  EXPECT_EQ(ErrorCode::Generic, unresolved_relation.error().code());
 
   ProgramInput missing_comparison;
   missing_comparison.schema_version = CurrentSchema(*pager_);
@@ -7209,7 +7202,7 @@ TEST_F(VmTest, ResolvesOrderingCapabilityCollations) {
       TakeProgramValue(BytecodeProgram::Create(missing_comparison));
   const auto unresolved_comparison = Vm::Create(missing_comparison_program, VmEnvironment::Core());
   ASSERT_FALSE(unresolved_comparison.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, unresolved_comparison.error().code());
+  EXPECT_EQ(ErrorCode::Generic, unresolved_comparison.error().code());
 }
 
 TEST_F(VmTest, ExecutesBoundedTopNAdmissionAndSkipsRejectedPayloadWork) {
@@ -7219,14 +7212,14 @@ TEST_F(VmTest, ExecutesBoundedTopNAdmissionAndSkipsRejectedPayloadWork) {
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
 
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
   EXPECT_EQ(1, vm.row()[0].integer_value());
   EXPECT_EQ(10, vm.row()[1].integer_value());
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(2, vm.row()[0].integer_value());
   EXPECT_EQ(20, vm.row()[1].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   EXPECT_EQ(28U, vm.executed_instruction_count());
 }
 
@@ -7236,9 +7229,9 @@ TEST_F(VmTest, ValidatesTheRuntimeResidualBoundBeforeResettingATopNBlock) {
     std::optional<ErrorCode> error;
   };
   const std::array cases{
-      Case{SqlValue::Text("not an integer"), ErrorCode::kTypeMismatch},
-      Case{SqlValue::Integer(-1), ErrorCode::kTypeMismatch},
-      Case{SqlValue::Integer(3), ErrorCode::kMisuse},
+      Case{SqlValue::Text("not an integer"), ErrorCode::TypeMismatch},
+      Case{SqlValue::Integer(-1), ErrorCode::TypeMismatch},
+      Case{SqlValue::Integer(3), ErrorCode::Misuse},
       Case{SqlValue::Integer(1), std::nullopt},
       Case{SqlValue::Integer(0), std::nullopt},
   };
@@ -7269,7 +7262,7 @@ TEST_F(VmTest, ValidatesTheRuntimeResidualBoundBeforeResettingATopNBlock) {
       EXPECT_EQ(*test.error, stepped.error().code());
     } else {
       ASSERT_TRUE(stepped.has_value());
-      EXPECT_EQ(VmStep::kDone, *stepped);
+      EXPECT_EQ(VmStep::Done, *stepped);
     }
   }
 }
@@ -7288,16 +7281,16 @@ TEST(Vm, ExecutesFileBackedTopNAndDeletesTransientFilesOnHaltAndFailure) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
 
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_TRUE(vfs.pathless_file_present());
-  while (TakeValue(vm.Step()) == VmStep::kRow) {
+  while (TakeValue(vm.Step()) == VmStep::Row) {
   }
   EXPECT_FALSE(vfs.pathless_file_present());
 
@@ -7305,18 +7298,18 @@ TEST(Vm, ExecutesFileBackedTopNAndDeletesTransientFilesOnHaltAndFailure) {
     Vm abandoned = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(abandoned.AttachExecutionContext(
         VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
-    EXPECT_EQ(VmStep::kRow, TakeValue(abandoned.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(abandoned.Step()));
     EXPECT_TRUE(vfs.pathless_file_present());
   }
   EXPECT_FALSE(vfs.pathless_file_present());
 
-  vfs.FailPathlessWriteAfter(0, ErrorCode::kIo);
+  vfs.FailPathlessWriteAfter(0, ErrorCode::Io);
   Vm failing = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(failing.AttachExecutionContext(
       VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
   const auto failed = failing.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_FALSE(vfs.pathless_file_present());
   RequireStatus(pager->EndRead());
 }
@@ -7328,18 +7321,18 @@ TEST_F(VmTest, HandlesZeroBoundAndTopNMemoryFailures) {
   RequireStatus(missing.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
   const auto missing_factory = missing.Step();
   ASSERT_FALSE(missing_factory.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_factory.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_factory.error().code());
 
   Vm zero = TakeValue(Vm::Create(zero_program, VmEnvironment::Core()));
   RequireStatus(
       zero.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, normal}));
-  EXPECT_EQ(VmStep::kDone, TakeValue(zero.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(zero.Step()));
 
   const BytecodeProgram bounded_program = BuildTopNProgram(*pager_);
   const TemporaryStorageFactory tiny =
       TakeValue(TemporaryStorageFactory::Create(vfs_, *pager_,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{1},
                                                 }));
   Vm failing = TakeValue(Vm::Create(bounded_program, VmEnvironment::Core()));
@@ -7347,7 +7340,7 @@ TEST_F(VmTest, HandlesZeroBoundAndTopNMemoryFailures) {
       failing.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, tiny}));
   const auto failed = failing.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, failed.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, failed.error().code());
 
   const BytecodeProgram negative_program = BuildTopNProgram(*pager_, -1);
   Vm negative = TakeValue(Vm::Create(negative_program, VmEnvironment::Core()));
@@ -7355,7 +7348,7 @@ TEST_F(VmTest, HandlesZeroBoundAndTopNMemoryFailures) {
       negative.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, normal}));
   const auto rejected_bound = negative.Step();
   ASSERT_FALSE(rejected_bound.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, rejected_bound.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, rejected_bound.error().code());
 }
 
 TEST_F(VmTest, ExecutesRelationBytecodeAndCanResetForAnotherRun) {
@@ -7363,33 +7356,33 @@ TEST_F(VmTest, ExecutesRelationBytecodeAndCanResetForAnotherRun) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs_, *pager_,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
 
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(2U, vm.row().size());
-  EXPECT_EQ(SqlValueType::kReal, vm.row()[0].type());
+  EXPECT_EQ(SqlValueType::Real, vm.row()[0].type());
   EXPECT_EQ(2.0, vm.row()[0].real_value());
   EXPECT_EQ(22, vm.row()[1].integer_value());
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(3, vm.row()[0].integer_value());
   EXPECT_EQ(30, vm.row()[1].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 
   RequireStatus(vm.Reset());
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(2.0, vm.row()[0].real_value());
 }
 
 TEST_F(VmTest, PreservesFrozenMembershipAcrossPrivateCallsAndClearsItOnResetRebind) {
   const auto program =
       TakeProgramValue(BytecodeProgram::Create(ReusableMembershipProgramInput(*pager_)));
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     const auto factory = TakeValue(
         TemporaryStorageFactory::Create(vfs_, *pager_, TemporaryStorageOptions{.mode = mode}));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
@@ -7401,17 +7394,17 @@ TEST_F(VmTest, PreservesFrozenMembershipAcrossPrivateCallsAndClearsItOnResetRebi
       RequireStatus(
           vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
       for (const std::int64_t key : {3, 5}) {
-        ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+        ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
         ASSERT_EQ(1U, vm.row().size());
         if (value.has_value()) {
           ExpectInteger(vm.row()[0], *value == key ? 1 : 0);
         } else {
-          EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
+          EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
         }
       }
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-      EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+      EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       RequireStatus(vm.Reset());
     }
   }
@@ -7420,18 +7413,18 @@ TEST_F(VmTest, PreservesFrozenMembershipAcrossPrivateCallsAndClearsItOnResetRebi
 TEST_F(VmTest, PreservesFrozenMembershipWhenACoroutineIsCancelledAndReinitialized) {
   const auto program = TakeProgramValue(
       BytecodeProgram::Create(ReusableMembershipProgramInput(*pager_, false, true)));
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     const auto factory = TakeValue(
         TemporaryStorageFactory::Create(vfs_, *pager_, TemporaryStorageOptions{.mode = mode}));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(3)));
     RequireStatus(
         vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(vm.row()[0], 1);
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(vm.row()[0], 0);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 }
 
@@ -7444,10 +7437,10 @@ TEST_F(VmTest, TreatsNullAsANonmatchInEmptyFrozenMembership) {
       vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
   RequireStatus(vm.Bind(Parameter(0), SqlValue{}));
   for (std::size_t row = 0; row < 3U; ++row) {
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(vm.row()[0], 0);
   }
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, RequiresTemporaryStorageOnlyWhenLazyMembershipIsReached) {
@@ -7455,8 +7448,7 @@ TEST_F(VmTest, RequiresTemporaryStorageOnlyWhenLazyMembershipIsReached) {
   input.subroutines.clear();
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(3), .output = Reg(0)},
-      JumpIfInstruction{
-          .condition = JumpCondition::kIfFalse, .input = Reg(0), .target = Address(6)},
+      JumpIfInstruction{.condition = JumpCondition::IfFalse, .input = Reg(0), .target = Address(6)},
       CheckRelationMembershipInstruction{.relation = Relation(0), .ready_target = Address(5)},
       InsertRelationInstruction{.relation = Relation(0),
                                 .first_value = Reg(0),
@@ -7472,19 +7464,19 @@ TEST_F(VmTest, RequiresTemporaryStorageOnlyWhenLazyMembershipIsReached) {
   };
   const auto skipped_program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm skipped = CreateCoreVm(skipped_program);
-  EXPECT_EQ(VmStep::kDone, TakeValue(skipped.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(skipped.Step()));
   const auto reached_program =
       TakeProgramValue(BytecodeProgram::Create(ReusableMembershipProgramInput(*pager_)));
   Vm reached = CreateCoreVm(reached_program);
   RequireStatus(reached.Bind(Parameter(0), SqlValue::Integer(3)));
   const auto failed = reached.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, failed.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, failed.error().code());
 }
 
 TEST_F(VmTest, ReprobesBorrowedLookupRecordsAndInvalidatesDecodedViewsBeforeMovement) {
   const BytecodeProgram program = BuildLookupRelationProgram(*pager_);
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     const auto factory = TakeValue(
         TemporaryStorageFactory::Create(vfs_, *pager_, TemporaryStorageOptions{.mode = mode}));
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
@@ -7496,7 +7488,7 @@ TEST_F(VmTest, ReprobesBorrowedLookupRecordsAndInvalidatesDecodedViewsBeforeMove
            {std::optional<std::int64_t>{}, std::optional<std::int64_t>{1},
             std::optional<std::int64_t>{2}, std::optional<std::int64_t>{},
             std::optional<std::int64_t>{1}, std::optional<std::int64_t>{2}}) {
-        ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+        ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
         ASSERT_EQ(2U, vm.row().size());
         if (rowid.has_value()) {
           ASSERT_TRUE(vm.row()[0].text_value().has_value());
@@ -7504,18 +7496,18 @@ TEST_F(VmTest, ReprobesBorrowedLookupRecordsAndInvalidatesDecodedViewsBeforeMove
                     vm.row()[0].text_value()->bytes());
           EXPECT_EQ(*rowid, vm.row()[1].integer_value());
         } else {
-          EXPECT_EQ(SqlValueType::kNull, vm.row()[0].type());
-          EXPECT_EQ(SqlValueType::kNull, vm.row()[1].type());
+          EXPECT_EQ(SqlValueType::Null, vm.row()[0].type());
+          EXPECT_EQ(SqlValueType::Null, vm.row()[1].type());
         }
       }
-      EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
       RequireStatus(vm.Reset());
     }
     RequireStatus(
         vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
     RequireStatus(vm.Bind(Parameter(0), SqlValue{}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(4, vm.row()[1].integer_value());
     RequireStatus(vm.Reset());
   }
@@ -7531,16 +7523,16 @@ TEST(Vm, EmptyLookupRemainsFileLazyAndPositionedResetDropsBorrowedViewsFirst) {
   RequireStatus(pager->BeginRead());
   const auto factory = TakeValue(TemporaryStorageFactory::Create(
       vfs, *pager,
-      TemporaryStorageOptions{.mode = TemporaryStoreMode::kFile,
+      TemporaryStorageOptions{.mode = TemporaryStoreMode::File,
                               .sorter_memory_threshold = ByteCount{64}}));
   const BytecodeProgram empty = BuildLookupRelationProgram(*pager, true);
   Vm empty_vm = TakeValue(Vm::Create(empty, VmEnvironment::Core()));
   RequireStatus(empty_vm.AttachExecutionContext(
       VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(empty_vm.Step()));
-  EXPECT_EQ(SqlValueType::kNull, empty_vm.row()[0].type());
+  EXPECT_EQ(VmStep::Row, TakeValue(empty_vm.Step()));
+  EXPECT_EQ(SqlValueType::Null, empty_vm.row()[0].type());
   EXPECT_FALSE(vfs.pathless_file_present());
-  EXPECT_EQ(VmStep::kDone, TakeValue(empty_vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(empty_vm.Step()));
   EXPECT_FALSE(vfs.pathless_file_present());
 
   const BytecodeProgram populated = BuildLookupRelationProgram(*pager);
@@ -7548,8 +7540,8 @@ TEST(Vm, EmptyLookupRemainsFileLazyAndPositionedResetDropsBorrowedViewsFirst) {
   RequireStatus(positioned.AttachExecutionContext(
       VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
   RequireStatus(positioned.Bind(Parameter(0), SqlValue::Text("a")));
-  EXPECT_EQ(VmStep::kRow, TakeValue(positioned.Step()));
-  EXPECT_EQ(VmStep::kRow, TakeValue(positioned.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(positioned.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(positioned.Step()));
   EXPECT_TRUE(vfs.pathless_file_present());
   EXPECT_EQ(1, positioned.row()[1].integer_value());
   RequireStatus(positioned.Reset());
@@ -7568,24 +7560,24 @@ TEST(Vm, BorrowedLookupPropagatesConstructionAndPositionedReadFailuresWithCleanu
     RequireStatus(pager->BeginRead());
     const auto factory = TakeValue(TemporaryStorageFactory::Create(
         vfs, *pager,
-        TemporaryStorageOptions{.mode = TemporaryStoreMode::kFile,
+        TemporaryStorageOptions{.mode = TemporaryStoreMode::File,
                                 .sorter_memory_threshold = ByteCount{64}}));
     const BytecodeProgram program = BuildLookupRelationProgram(*pager);
     Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
     RequireStatus(vm.AttachExecutionContext(
         VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
     RequireStatus(vm.Bind(Parameter(0), SqlValue::Text("A")));
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     if (after_position) {
-      EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
       EXPECT_EQ(1, vm.row()[1].integer_value());
-      vfs.FailPathlessReadAfter(0, ErrorCode::kIo);
+      vfs.FailPathlessReadAfter(0, ErrorCode::Io);
     } else {
-      vfs.FailPathlessWriteAfter(0, ErrorCode::kIo);
+      vfs.FailPathlessWriteAfter(0, ErrorCode::Io);
     }
     const auto failed = vm.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_FALSE(vfs.pathless_file_present());
     RequireStatus(pager->EndRead());
   }
@@ -7605,14 +7597,14 @@ TEST(Vm, FileBackedRelationCleansUpAtHaltResetAndIoFailure) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{64},
                                                 }));
 
   Vm reset = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(reset.AttachExecutionContext(
       VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(reset.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(reset.Step()));
   EXPECT_TRUE(vfs.pathless_file_present());
   RequireStatus(reset.Reset());
   EXPECT_FALSE(vfs.pathless_file_present());
@@ -7620,7 +7612,7 @@ TEST(Vm, FileBackedRelationCleansUpAtHaltResetAndIoFailure) {
   Vm halted = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(halted.AttachExecutionContext(
       VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
-  while (TakeValue(halted.Step()) == VmStep::kRow) {
+  while (TakeValue(halted.Step()) == VmStep::Row) {
   }
   EXPECT_FALSE(vfs.pathless_file_present());
 
@@ -7629,15 +7621,15 @@ TEST(Vm, FileBackedRelationCleansUpAtHaltResetAndIoFailure) {
       missing.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration}));
   const auto missing_factory = missing.Step();
   ASSERT_FALSE(missing_factory.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_factory.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_factory.error().code());
 
-  vfs.FailPathlessWriteAfter(0, ErrorCode::kIo);
+  vfs.FailPathlessWriteAfter(0, ErrorCode::Io);
   Vm failing = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(failing.AttachExecutionContext(
       VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
   const auto failed = failing.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_FALSE(vfs.pathless_file_present());
   RequireStatus(pager->EndRead());
 }
@@ -7656,27 +7648,27 @@ TEST(Vm, RelationDrainCanFailAfterRowsAndStillDeletesItsTransientFile) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{1024},
                                                 }));
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*pager_database, kCatalogGeneration, factory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   EXPECT_EQ(0, vm.row()[0].integer_value());
   EXPECT_TRUE(vfs.pathless_file_present());
 
-  vfs.FailPathlessReadAfter(0, ErrorCode::kIo);
+  vfs.FailPathlessReadAfter(0, ErrorCode::Io);
   std::size_t rows_seen = 1;
-  Result<VmStep> stepped = VmStep::kRow;
-  while (stepped.has_value() && *stepped == VmStep::kRow) {
+  Result<VmStep> stepped = VmStep::Row;
+  while (stepped.has_value() && *stepped == VmStep::Row) {
     stepped = vm.Step();
-    if (stepped.has_value() && *stepped == VmStep::kRow) {
+    if (stepped.has_value() && *stepped == VmStep::Row) {
       ++rows_seen;
     }
   }
   ASSERT_FALSE(stepped.has_value());
-  EXPECT_EQ(ErrorCode::kIo, stepped.error().code());
+  EXPECT_EQ(ErrorCode::Io, stepped.error().code());
   EXPECT_GT(rows_seen, 0U);
   EXPECT_LT(rows_seen, 24U);
   EXPECT_FALSE(vfs.pathless_file_present());
@@ -7686,12 +7678,12 @@ TEST(Vm, RelationDrainCanFailAfterRowsAndStillDeletesItsTransientFile) {
 TEST_F(VmTest, ComparesConsecutiveRecordRangesWithOrderingMetadata) {
   const BytecodeProgram program = BuildRecordComparisonProgram(*pager_);
   Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(3U, vm.row().size());
   EXPECT_EQ(-1, vm.row()[0].integer_value());
   EXPECT_EQ(1, vm.row()[1].integer_value());
   EXPECT_EQ(0, vm.row()[2].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, ComparesSelectedRowFieldsWithRepeatedKeysAndAliasedOutputs) {
@@ -7712,7 +7704,7 @@ TEST_F(VmTest, ComparesSelectedRowFieldsWithRepeatedKeysAndAliasedOutputs) {
                                                .ordering = {.collation = Symbol(0)}},
                 RecordComparisonColumnMetadata{
                     .field_index = 1,
-                    .ordering = {.collation = Symbol(0), .order = BytecodeSortOrder::kDescending}},
+                    .ordering = {.collation = Symbol(0), .order = BytecodeSortOrder::Descending}},
                 RecordComparisonColumnMetadata{.field_index = 2,
                                                .ordering = {.collation = Symbol(0)}},
                 RecordComparisonColumnMetadata{.field_index = 1,
@@ -7734,9 +7726,9 @@ TEST_F(VmTest, ComparesSelectedRowFieldsWithRepeatedKeysAndAliasedOutputs) {
     input.result_columns = {ResultColumn()};
     const auto program = TakeProgramValue(BytecodeProgram::Create(input));
     Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration);
-    EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
     EXPECT_EQ(-1, vm.row()[0].integer_value());
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   }
 }
 
@@ -7745,15 +7737,15 @@ TEST_F(VmTest, ReplaceRelationBranchesWhenAnEquivalentKeyAlreadyExists) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs_, *pager_,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                 }));
   Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
   RequireStatus(
       vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
-  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ASSERT_EQ(1U, vm.row().size());
   EXPECT_EQ(1, vm.row()[0].integer_value());
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
@@ -7775,10 +7767,10 @@ TEST_F(VmTest, RecordsExecutedInstructionsWhenInstrumentationIsEnabled) {
   instrumentation::CounterCollection counters;
   const instrumentation::ScopedCounterCollection collection(counters);
 
-  EXPECT_EQ(TakeValue(vm.Step()), VmStep::kRow);
-  EXPECT_EQ(counters.Value(instrumentation::Counter::kVmInstructions), 2U);
-  EXPECT_EQ(TakeValue(vm.Step()), VmStep::kDone);
-  EXPECT_EQ(counters.Value(instrumentation::Counter::kVmInstructions), 3U);
+  EXPECT_EQ(TakeValue(vm.Step()), VmStep::Row);
+  EXPECT_EQ(counters.Value(instrumentation::Counter::VmInstructions), 2U);
+  EXPECT_EQ(TakeValue(vm.Step()), VmStep::Done);
+  EXPECT_EQ(counters.Value(instrumentation::Counter::VmInstructions), 3U);
 }
 #endif
 
@@ -7797,7 +7789,7 @@ TEST_F(VmTest, RunsTypedOnceSitesPerInvocationAcrossRowsAndReset) {
     const auto after = TakeProgramValue(builder.CreateLabel());
     RequireProgramResult(builder.EmitOnce(index == 2U ? distinct : shared, after));
     RequireProgramResult(builder.Append(BinaryInstruction{
-        .operation = BinaryOperation::kAdd,
+        .operation = BinaryOperation::Add,
         .left = Reg(0),
         .right = index == 2U ? Reg(2) : Reg(1),
         .output = Reg(0),
@@ -7810,10 +7802,10 @@ TEST_F(VmTest, RunsTypedOnceSitesPerInvocationAcrossRowsAndReset) {
   const auto run = [](Vm& vm, std::int64_t parameter) {
     RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(parameter)));
     for (const std::int64_t expected : {parameter, parameter, parameter + 1}) {
-      EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      EXPECT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ExpectInteger(OnlyRowValue(vm), expected);
     }
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   };
   Vm first = CreateCoreVm(program);
   run(first, 7);
@@ -7867,17 +7859,17 @@ TEST_F(VmTest, ReexecutesOnceBodiesAfterScalarErrorRetirement) {
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   RequireStatus(vm.DetachExecutionContext());
   for (const std::int64_t value : {-7, -9}) {
     RequireStatus(vm.Reset());
     RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(value)));
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), -value);
   }
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, ReexecutesOnceBodiesAfterInstructionBudgetFailure) {
@@ -7892,7 +7884,7 @@ TEST_F(VmTest, ReexecutesOnceBodiesAfterInstructionBudgetFailure) {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
       OnceInstruction{.site = OnceId{0}, .already_seen_target = Address(4)},
       LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(0)},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue, .input = Reg(0), .target = Address(3)},
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(0), .target = Address(3)},
       ResultRowInstruction{.first = Reg(0), .count = 1},
       HaltInstruction{},
   };
@@ -7901,18 +7893,18 @@ TEST_F(VmTest, ReexecutesOnceBodiesAfterInstructionBudgetFailure) {
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(1)));
   const auto interrupted = vm.Step();
   ASSERT_FALSE(interrupted.has_value());
-  EXPECT_EQ(ErrorCode::kInterrupted, interrupted.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Interrupted, interrupted.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   EXPECT_TRUE(vm.row().empty());
   const auto repeated = vm.Step();
   ASSERT_FALSE(repeated.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, repeated.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, repeated.error().code());
   RequireStatus(vm.Reset());
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(0)));
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
-  ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
   ExpectInteger(OnlyRowValue(vm), 0);
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, KeepsOnceEpochsAcrossCoroutineCancellationAndReinitialization) {
@@ -7943,11 +7935,11 @@ TEST_F(VmTest, KeepsOnceEpochsAcrossCoroutineCancellationAndReinitialization) {
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm vm = CreateCoreVm(program);
   for (std::size_t invocation = 0; invocation < 2U; ++invocation) {
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 42);
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 0);
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(vm.Reset());
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
   }
@@ -7985,17 +7977,17 @@ TEST_F(VmTest, ExecutesSharedInvocationBodyOnceAcrossDistinctAndRestartedCorouti
       *pager_,
       {LoadConstantInstruction{.constant = Constant(1), .output = Reg(4)},
        BinaryInstruction{
-           .operation = BinaryOperation::kAdd, .left = Reg(0), .right = Reg(4), .output = Reg(0)}});
+           .operation = BinaryOperation::Add, .left = Reg(0), .right = Reg(4), .output = Reg(0)}});
   input.constants[0] = SqlValue::Integer(0);
   input.constants[1] = SqlValue::Integer(1);
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm vm = CreateCoreVm(program);
   for (std::size_t invocation = 0; invocation < 2U; ++invocation) {
     for (std::size_t row = 0; row < 3U; ++row) {
-      ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+      ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
       ExpectInteger(OnlyRowValue(vm), 1);
     }
-    EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
     RequireStatus(vm.Reset());
     RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
   }
@@ -8016,21 +8008,21 @@ TEST_F(VmTest, RetainsInvocationOwnedBytesAcrossMovedOutputsIndependentVmsAndReb
       input.instructions.emplace_back(JumpInstruction{.target = Address(1)});
     }
     const auto program = TakeProgramValue(BytecodeProgram::Create(input));
-    for (const auto type : {SqlValueType::kText, SqlValueType::kBlob}) {
+    for (const auto type : {SqlValueType::Text, SqlValueType::Blob}) {
       SCOPED_TRACE(out_of_line);
       SCOPED_TRACE(static_cast<int>(type));
       const auto bind = [&](Vm& vm, std::size_t index) {
-        const auto value = type == SqlValueType::kText
+        const auto value = type == SqlValueType::Text
                                ? SqlValue::Text(bytes[index])
                                : SqlValue::Blob(ByteBuffer::CopyOf(AsBytes(bytes[index])));
         RequireStatus(vm.Bind(Parameter(0), value));
       };
       const auto expect = [&](const Vm& vm, std::size_t index) {
         const auto& value = OnlyRowValue(vm);
-        if (type == SqlValueType::kText) {
+        if (type == SqlValueType::Text) {
           ExpectText(value, bytes[index]);
         } else {
-          ASSERT_EQ(SqlValueType::kBlob, value.type());
+          ASSERT_EQ(SqlValueType::Blob, value.type());
           ASSERT_TRUE(value.blob_value().has_value());
           EXPECT_TRUE(std::ranges::equal(*value.blob_value(), AsBytes(bytes[index])));
         }
@@ -8040,22 +8032,22 @@ TEST_F(VmTest, RetainsInvocationOwnedBytesAcrossMovedOutputsIndependentVmsAndReb
       bind(first, 0);
       bind(independent, 1);
       for (std::size_t row = 0; row < 3U; ++row) {
-        ASSERT_EQ(VmStep::kRow, TakeValue(first.Step()));
+        ASSERT_EQ(VmStep::Row, TakeValue(first.Step()));
         expect(first, 0);
-        ASSERT_EQ(VmStep::kRow, TakeValue(independent.Step()));
+        ASSERT_EQ(VmStep::Row, TakeValue(independent.Step()));
         expect(independent, 1);
       }
-      EXPECT_EQ(VmStep::kDone, TakeValue(first.Step()));
-      EXPECT_EQ(VmStep::kDone, TakeValue(independent.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(first.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(independent.Step()));
       RequireStatus(first.Reset());
       RequireStatus(
           first.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
       bind(first, 1);
       for (std::size_t row = 0; row < 3U; ++row) {
-        ASSERT_EQ(VmStep::kRow, TakeValue(first.Step()));
+        ASSERT_EQ(VmStep::Row, TakeValue(first.Step()));
         expect(first, 1);
       }
-      EXPECT_EQ(VmStep::kDone, TakeValue(first.Step()));
+      EXPECT_EQ(VmStep::Done, TakeValue(first.Step()));
     }
   }
 }
@@ -8074,41 +8066,41 @@ TEST_F(VmTest, ReexecutesSharedInvocationBodiesAfterTypedScalarFailure) {
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   EXPECT_TRUE(vm.row().empty());
   RequireStatus(vm.Reset());
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(-7)));
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
   for (std::size_t row = 0; row < 3U; ++row) {
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 7);
   }
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 TEST_F(VmTest, ReexecutesSharedInvocationBodiesAfterInstructionBudgetFailure) {
   auto input = SharedInvocationRuntimeInput(
       *pager_, {LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(4)},
                 JumpIfInstruction{
-                    .condition = JumpCondition::kIfTrue, .input = Reg(4), .target = Address(20)},
+                    .condition = JumpCondition::IfTrue, .input = Reg(4), .target = Address(20)},
                 CopyInstruction{.input = Reg(4), .output = Reg(0)}});
   const auto program = TakeProgramValue(BytecodeProgram::Create(input));
   Vm vm = CreateCoreVm(program, VmLimits{.maximum_instructions_per_step = 16});
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(1)));
   const auto failed = vm.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kInterrupted, failed.error().code());
-  EXPECT_EQ(VmState::kError, vm.state());
+  EXPECT_EQ(ErrorCode::Interrupted, failed.error().code());
+  EXPECT_EQ(VmState::Error, vm.state());
   EXPECT_TRUE(vm.row().empty());
   RequireStatus(vm.Reset());
   RequireStatus(vm.Bind(Parameter(0), SqlValue::Integer(0)));
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration}));
   for (std::size_t row = 0; row < 3U; ++row) {
-    ASSERT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
     ExpectInteger(OnlyRowValue(vm), 0);
   }
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
 }  // namespace

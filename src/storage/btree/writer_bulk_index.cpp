@@ -152,7 +152,7 @@ void WriteLeafIndexPageBytes(MutableByteView page, BtreePageGeometry geometry,
   if (usable_size < page.size()) {
     std::memset(data + usable_size, 0, page.size() - usable_size);
   }
-  data[0] = std::byte{static_cast<std::uint8_t>(BtreePageType::kLeafIndex)};
+  data[0] = std::byte{static_cast<std::uint8_t>(BtreePageType::LeafIndex)};
   WriteU16Be(data + 1U, 0U);
   WriteU16Be(data + 3U, static_cast<std::uint16_t>(cells.size()));
   WriteU16Be(data + 5U, content_off == 65536U ? 0U : static_cast<std::uint16_t>(content_off));
@@ -186,7 +186,7 @@ void WriteInteriorIndexPageBytes(MutableByteView page, BtreePageGeometry geometr
   if (usable_size < page.size()) {
     std::memset(data + usable_size, 0, page.size() - usable_size);
   }
-  data[0] = std::byte{static_cast<std::uint8_t>(BtreePageType::kInteriorIndex)};
+  data[0] = std::byte{static_cast<std::uint8_t>(BtreePageType::InteriorIndex)};
   WriteU16Be(data + 1U, 0U);
   WriteU16Be(data + 3U, static_cast<std::uint16_t>(cells.size()));
   WriteU16Be(data + 5U, content_off == 65536U ? 0U : static_cast<std::uint16_t>(content_off));
@@ -217,7 +217,7 @@ Result<bool> TryBulkBuildSortedInt64Index(Pager& pager, PageNumber root_page,
     if (!parsed.has_value()) {
       return std::unexpected(std::move(parsed.error()));
     }
-    if (parsed->type() != BtreePageType::kLeafIndex || parsed->cell_count() != 0U ||
+    if (parsed->type() != BtreePageType::LeafIndex || parsed->cell_count() != 0U ||
         parsed->first_freeblock() != 0U || parsed->fragmented_free_bytes().value() != 0U) {
       return false;
     }

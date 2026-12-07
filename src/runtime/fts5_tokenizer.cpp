@@ -325,7 +325,7 @@ void ReplaceSuffixIfM(std::string& word,
       }
       if (!closed) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "unterminated string in fts5 tokenizer spec"));
+            Error::Create(ErrorCode::Generic, "unterminated string in fts5 tokenizer spec"));
       }
       args.push_back(std::move(token));
     } else {
@@ -358,14 +358,14 @@ Result<Fts5TokenizerConfig> ParseFts5TokenizerSpec(std::string_view spec) {
   }
   if (idx < args->size()) {
     if (AsciiEqualNoCase((*args)[idx], "unicode61")) {
-      cfg.base = Fts5BaseTokenizerKind::kUnicode61;
+      cfg.base = Fts5BaseTokenizerKind::Unicode61;
       ++idx;
     } else if (AsciiEqualNoCase((*args)[idx], "ascii")) {
-      cfg.base = Fts5BaseTokenizerKind::kAscii;
+      cfg.base = Fts5BaseTokenizerKind::Ascii;
       ++idx;
     } else if (!cfg.use_porter) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "no such tokenizer: " + (*args)[idx]));
+          Error::Create(ErrorCode::Generic, "no such tokenizer: " + (*args)[idx]));
     }
   }
 
@@ -373,7 +373,7 @@ Result<Fts5TokenizerConfig> ParseFts5TokenizerSpec(std::string_view spec) {
     const std::string_view opt = (*args)[idx++];
     if (idx >= args->size()) {
       return std::unexpected(Error::Create(
-          ErrorCode::kGeneric, "fts5 tokenizer option missing value: " + std::string{opt}));
+          ErrorCode::Generic, "fts5 tokenizer option missing value: " + std::string{opt}));
     }
     const std::string_view val = (*args)[idx++];
     if (AsciiEqualNoCase(opt, "remove_diacritics")) {
@@ -385,7 +385,7 @@ Result<Fts5TokenizerConfig> ParseFts5TokenizerSpec(std::string_view spec) {
         cfg.remove_diacritics = 2;
       } else {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "invalid remove_diacritics value"));
+            Error::Create(ErrorCode::Generic, "invalid remove_diacritics value"));
       }
     } else if (AsciiEqualNoCase(opt, "tokenchars")) {
       cfg.tokenchars = std::string{val};
@@ -393,7 +393,7 @@ Result<Fts5TokenizerConfig> ParseFts5TokenizerSpec(std::string_view spec) {
       cfg.separators = std::string{val};
     } else {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "unknown fts5 tokenizer option: " + std::string{opt}));
+          Error::Create(ErrorCode::Generic, "unknown fts5 tokenizer option: " + std::string{opt}));
     }
   }
   return cfg;
@@ -516,7 +516,7 @@ std::vector<Fts5Token> TokenizeFts5Text(const Fts5TokenizerConfig& config, std::
   std::vector<Fts5Token> tokens;
   std::uint32_t next_pos = 0U;
 
-  if (config.base == Fts5BaseTokenizerKind::kAscii) {
+  if (config.base == Fts5BaseTokenizerKind::Ascii) {
     std::size_t i = 0U;
     while (i < text.size()) {
       while (i < text.size() && !IsAsciiTokenChar(config, static_cast<unsigned char>(text[i]))) {

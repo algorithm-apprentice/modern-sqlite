@@ -6,7 +6,7 @@ LoweringResult<RegisterId> PlanLowerer::AllocateRegisters(std::size_t count) {
   if (count >
       static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) - next_register_) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::RegisterLimitExceeded},
                        "lowering register count exceeds the bytecode identity range"));
   }
   const RegisterId first{static_cast<std::uint32_t>(next_register_)};
@@ -21,7 +21,7 @@ LoweringResult<void> PlanLowerer::BeginExpressionRegisterLayout() {
   const std::size_t expression_count = expressions_.size();
   if (expression_count > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::RegisterLimitExceeded},
                        "bound expression count exceeds the bytecode identity range"));
   }
   next_register_ = expression_count;
@@ -49,13 +49,13 @@ LoweringResult<void> PlanLowerer::BeginExpressionRegisterLayout() {
 LoweringResult<void> PlanLowerer::FinishRegisterLayout() {
   if (next_register_ > limits_.maximum_registers) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::RegisterLimitExceeded},
                        "lowering register count exceeds the configured limit"));
   }
   if (parameters_.size() > std::numeric_limits<std::uint32_t>::max() ||
       parameters_.size() > limits_.maximum_parameters) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kParameterLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::ParameterLimitExceeded},
                        "lowering parameter count exceeds the configured limit"));
   }
 
@@ -287,10 +287,10 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
                                                      core.index_scan->two_pass_null_order ||
                                                      core.index_scan->like_blob_fallback);
     if (core.aggregate != nullptr &&
-        core.aggregate->strategy == PhysicalAggregateStrategy::kIndexedMinMax &&
+        core.aggregate->strategy == PhysicalAggregateStrategy::IndexedMinMax &&
         core.aggregate->min_max.has_value() &&
         AssumeValue(core.aggregate->min_max).null_strategy ==
-            PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback) {
+            PhysicalMinMaxNullStrategy::NonNullFirstWithSingleNullFallback) {
       key_count = std::max(key_count, core.index_scan->equalities.size() + 1U);
     }
     maximum_keys = std::max(maximum_keys, key_count);
@@ -309,8 +309,8 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
 }
 
 bool PlanLowerer::RowIdRangeHasEnd(const PhysicalRowIdRangeNode& range) noexcept {
-  return range.direction == PhysicalScanDirection::kForward ? range.upper.has_value()
-                                                            : range.lower.has_value();
+  return range.direction == PhysicalScanDirection::Forward ? range.upper.has_value()
+                                                           : range.lower.has_value();
 }
 
 bool PlanLowerer::HasRowIdRangeEndAccess(std::span<const StreamingCorePlan> cores) const noexcept {
@@ -370,10 +370,10 @@ LoweringResult<void> PlanLowerer::BuildGlobalAggregateRegisterLayout() {
     return limit;
   }
   const bool nullable_indexed_min_max =
-      aggregate_ != nullptr && aggregate_->strategy == PhysicalAggregateStrategy::kIndexedMinMax &&
+      aggregate_ != nullptr && aggregate_->strategy == PhysicalAggregateStrategy::IndexedMinMax &&
       aggregate_->min_max.has_value() &&
       aggregate_->min_max->null_strategy ==
-          PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback;
+          PhysicalMinMaxNullStrategy::NonNullFirstWithSingleNullFallback;
   if (auto access = AllocateAccessRegisters(nullable_indexed_min_max); !access.has_value()) {
     return access;
   }
@@ -446,7 +446,7 @@ bool PlanLowerer::HasAggregateRepresentativeController() const {
       aggregate_program_->invocations, [this](BoundAggregateInvocationId invocation_id) {
         const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
         return aggregate_functions_[invocation.function.value()].extremum !=
-               BoundAggregateExtremumKind::kNone;
+               BoundAggregateExtremumKind::None;
       });
 }
 
@@ -468,9 +468,9 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
     }
     const BoundAggregateFunction& function = aggregate_functions_[invocation.function.value()];
     const bool controller =
-        uses_representatives && function.extremum != BoundAggregateExtremumKind::kNone;
+        uses_representatives && function.extremum != BoundAggregateExtremumKind::None;
     const bool has_effective_order =
-        function.extremum == BoundAggregateExtremumKind::kNone && !invocation.order_by.empty();
+        function.extremum == BoundAggregateExtremumKind::None && !invocation.order_by.empty();
     if (invocation.argument_reuses_single_order_key &&
         (invocation.arguments.size() != 1U || invocation.order_by.size() != 1U)) {
       return std::unexpected(InternalFailure("aggregate argument/order reuse metadata is invalid"));
@@ -492,7 +492,7 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
       if (invocation.order_by.size() > std::numeric_limits<std::uint32_t>::max() ||
           field_count > std::numeric_limits<std::uint32_t>::max()) {
         return std::unexpected(
-            ProgramFailure(ProgramError{.code = ProgramErrorCode::kOwnedBytesLimitExceeded},
+            ProgramFailure(ProgramError{.code = ProgramErrorCode::OwnedBytesLimitExceeded},
                            "aggregate modifier record exceeds bytecode field identities"));
       }
       auto record = AllocateRegisters(field_count);
@@ -699,7 +699,7 @@ LoweringResult<void> PlanLowerer::AllocateGroupedLimitRegisters() {
     read_registers_->comparison_register = *comparison_register;
   }
 
-  if (!HasOrdering() || sort_->strategy != PhysicalSortStrategy::kRuntimeLimit) {
+  if (!HasOrdering() || sort_->strategy != PhysicalSortStrategy::RuntimeLimit) {
     return {};
   }
   auto top_n_bound = AllocateRegisters(1);
@@ -784,7 +784,7 @@ LoweringResult<void> PlanLowerer::AllocateGroupedRepresentativeRegisters() {
 }
 
 LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
-  if (aggregate_->strategy != PhysicalAggregateStrategy::kSortedGroup) {
+  if (aggregate_->strategy != PhysicalAggregateStrategy::SortedGroup) {
     return {};
   }
   if (auto retained = BuildGroupedRetainedLeaves(); !retained.has_value()) {
@@ -944,7 +944,7 @@ LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
       read_registers_->negative_limit_register = *negative_register;
     }
 
-    if (HasOrdering() && sort_->strategy == PhysicalSortStrategy::kRuntimeLimit) {
+    if (HasOrdering() && sort_->strategy == PhysicalSortStrategy::RuntimeLimit) {
       auto top_n_bound = AllocateRegisters(1);
       if (!top_n_bound.has_value()) {
         return std::unexpected(std::move(top_n_bound.error()));
@@ -989,7 +989,7 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
   }
   read_registers_->result_block_first = *result_block;
 
-  if (distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream) {
+  if (distinct_->strategy == PhysicalDistinctStrategy::OrderedStream) {
     auto previous_block = AllocateRegisters(bound_select_->result_columns().size());
     if (!previous_block.has_value()) {
       return std::unexpected(std::move(previous_block.error()));
@@ -1144,7 +1144,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
                      std::get_if<PhysicalAutomaticIndexNode>(&source.access->payload);
                  automatic != nullptr) {
         if (automatic->equalities.empty() ||
-            automatic->direction != PhysicalScanDirection::kForward) {
+            automatic->direction != PhysicalScanDirection::Forward) {
           return std::unexpected(InternalFailure("automatic index prefix metadata is invalid"));
         }
         auto keys = AllocateRegisters(automatic->equalities.size());
@@ -1277,12 +1277,12 @@ LoweringResult<void> PlanLowerer::PrepareNativeProducerScopes() {
     const PhysicalCompoundNode* merge = nullptr;
     while (const auto* compound =
                std::get_if<PhysicalCompoundNode>(&read_plan_->node(node).payload)) {
-      if (compound->strategy == PhysicalCompoundStrategy::kOrderedMerge) {
+      if (compound->strategy == PhysicalCompoundStrategy::OrderedMerge) {
         merge = compound;
         break;
       }
-      if (compound->strategy != PhysicalCompoundStrategy::kConcatenate &&
-          compound->strategy != PhysicalCompoundStrategy::kUnionLimitOne) {
+      if (compound->strategy != PhysicalCompoundStrategy::Concatenate &&
+          compound->strategy != PhysicalCompoundStrategy::UnionLimitOne) {
         return std::unexpected(InternalFailure("native producer contains an eager compound"));
       }
       if (std::holds_alternative<PhysicalCompoundNode>(read_plan_->node(compound->right).payload)) {
@@ -1304,8 +1304,8 @@ LoweringResult<void> PlanLowerer::PrepareNativeProducerScopes() {
       const bool bounded =
           index == 0U ? !wrapper && limit_ != nullptr : native_producers_[index].has_input_limit;
       const bool share =
-          bounded && (merge->operation == CompoundOperator::kUnionAll ||
-                      (merge->operation == CompoundOperator::kUnion && index == 0U && one));
+          bounded && (merge->operation == CompoundOperator::UnionAll ||
+                      (merge->operation == CompoundOperator::Union && index == 0U && one));
       const std::size_t left = native_producers_.size();
       NativeProducer left_producer{.root = merge->left, .parent = index, .has_input_limit = share};
       NativeProducer right_producer{
@@ -1333,9 +1333,9 @@ LoweringResult<void> PlanLowerer::PrepareNativeProducerScopes() {
           std::get<PhysicalCompoundNode>(read_plan_->node(*producer.merge).payload).operation;
       const bool left = native_producers_[*producer.left].emits_rows;
       const bool right = native_producers_[*producer.right].emits_rows;
-      rows = rows || (operation == CompoundOperator::kIntersect ? left && right
-                      : operation == CompoundOperator::kExcept  ? left
-                                                                : left || right);
+      rows = rows || (operation == CompoundOperator::Intersect ? left && right
+                      : operation == CompoundOperator::Except  ? left
+                                                               : left || right);
     }
     producer.emits_rows = rows;
   }
@@ -1347,7 +1347,7 @@ LoweringResult<void> PlanLowerer::PrepareNativeProducerScopes() {
       native_producers_[*producer.right].required =
           producer.required &&
           (native_producers_[*producer.left].emits_rows ||
-           operation == CompoundOperator::kUnionAll || operation == CompoundOperator::kUnion);
+           operation == CompoundOperator::UnionAll || operation == CompoundOperator::Union);
     }
   }
   for (std::size_t index = 0; index < native_producers_.size(); ++index) {
@@ -1465,7 +1465,7 @@ LoweringResult<void> PlanLowerer::BuildNativeRegisterLayout() {
         if (auto constants = AllocateReadConstantRegisters(); !constants.has_value()) {
           return constants;
         }
-        if (merge.operation != CompoundOperator::kUnionAll) {
+        if (merge.operation != CompoundOperator::UnionAll) {
           if (auto row = assign(read_registers_->compound_previous_first,
                                 bound_select_->result_columns().size());
               !row.has_value()) {
@@ -1492,8 +1492,8 @@ LoweringResult<void> PlanLowerer::BuildNativeRegisterLayout() {
         }
       }
       const bool sort_bound =
-          (ordered && active_core_order_->strategy == PhysicalSortStrategy::kRuntimeLimit) ||
-          (outer_order && advanced_order_->final_strategy == PhysicalSortStrategy::kRuntimeLimit);
+          (ordered && active_core_order_->strategy == PhysicalSortStrategy::RuntimeLimit) ||
+          (outer_order && advanced_order_->final_strategy == PhysicalSortStrategy::RuntimeLimit);
       const bool shared_bound =
           producer.left.has_value() && native_producers_[*producer.left].has_input_limit;
       if (sort_bound || shared_bound) {
@@ -1645,7 +1645,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
           std::max(maximum_grouped_representatives, program.representative_leaves.size());
       maximum_grouped_retained =
           std::max(maximum_grouped_retained, core.grouped_retained_leaves.size());
-      if (core.aggregate->strategy == PhysicalAggregateStrategy::kSortedGroup) {
+      if (core.aggregate->strategy == PhysicalAggregateStrategy::SortedGroup) {
         maximum_grouped_sorter_fields =
             std::max(maximum_grouped_sorter_fields,
                      program.group_by.size() + core.grouped_retained_leaves.size());
@@ -1837,7 +1837,7 @@ LoweringResult<void> PlanLowerer::BuildDeleteRegisterLayout(
   if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
     return expressions;
   }
-  if (delete_plan.access.kind == MutationAccessKind::kEmpty) {
+  if (delete_plan.access.kind == MutationAccessKind::Empty) {
     return FinishRegisterLayout();
   }
   if (auto snapshot = AllocateSourceSnapshotRegisters(); !snapshot.has_value()) {
@@ -1854,7 +1854,7 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
   if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
     return expressions;
   }
-  if (update.access.kind == MutationAccessKind::kEmpty) {
+  if (update.access.kind == MutationAccessKind::Empty) {
     return FinishRegisterLayout();
   }
   if (auto snapshot = AllocateSourceSnapshotRegisters(); !snapshot.has_value()) {
@@ -1882,15 +1882,15 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
       return is_leaf_expr(u->operand);
     }
     if (const auto* b = std::get_if<BoundBinaryExpression>(&p); b != nullptr) {
-      return b->operation != BoundBinaryOperation::kLogicalAnd &&
-             b->operation != BoundBinaryOperation::kLogicalOr && is_leaf_expr(b->left) &&
+      return b->operation != BoundBinaryOperation::LogicalAnd &&
+             b->operation != BoundBinaryOperation::LogicalOr && is_leaf_expr(b->left) &&
              is_leaf_expr(b->right);
     }
     return false;
   };
 
   bool can_update_in_place =
-      !rowid_assigned && bound_update_->conflict_action() != ConflictAction::kReplace &&
+      !rowid_assigned && bound_update_->conflict_action() != ConflictAction::Replace &&
       target.generated_columns.empty() && !source_snapshot_registers_.empty() &&
       source_snapshot_registers_.size() == target.columns.size() && assignments.size() == 1U &&
       is_single_write_expr(assignments[0].expression);

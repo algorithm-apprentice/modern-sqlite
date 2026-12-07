@@ -80,7 +80,7 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
     failing_allocation = failure;
     const auto rejected = modern_sqlite::Vm::Create(program, modern_sqlite::VmEnvironment::Core());
     failing_allocation.reset();
-    if (rejected.has_value() || rejected.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+    if (rejected.has_value() || rejected.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
       return false;
     }
   }
@@ -92,14 +92,13 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
     std::span<const modern_sqlite::SqlValue> arguments) {
   using namespace modern_sqlite;
   if (callback_vm == nullptr || arguments.size() != 1U) {
-    return std::unexpected(Error::Create(ErrorCode::kInternal, "nested Step probe is incomplete"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "nested Step probe is incomplete"));
   }
   fail_allocations = true;
   const auto rejected = callback_vm->Step();
   fail_allocations = false;
   const auto preserved = arguments[0].text_value();
-  const bool correct = !rejected.has_value() &&
-                       rejected.error().code() == ErrorCode::kOutOfMemory &&
+  const bool correct = !rejected.has_value() && rejected.error().code() == ErrorCode::OutOfMemory &&
                        callback_vm->state() == VmState::Running && preserved.has_value() &&
                        preserved->size_bytes() == kNestedCallbackTextBytes;
   return SqlValue::Integer(correct ? 1 : 0);
@@ -109,9 +108,8 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
                                                 modern_sqlite::SchemaVersionRequirement schema) {
   using namespace modern_sqlite;
   const std::array functions{
-      ScalarFunction{"nested_step_oom", FunctionArity::Exact(1),
-                     FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                     NestedStepDiagnosticOom},
+      ScalarFunction{"nested_step_oom", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, NestedStepDiagnosticOom},
   };
   const FunctionRegistry registry{functions};
   const std::array<const Collation*, 1> collations{&BinaryCollation()};
@@ -121,9 +119,9 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   input.constants.push_back(SqlValue::Text(std::string(kNestedCallbackTextBytes, 'x')));
   input.symbols = {"nested_step_oom", "BINARY"};
   input.result_columns = {
-      ResultColumnMetadata{.name = "value", .declared_type = {}, .affinity = TypeAffinity::kText},
+      ResultColumnMetadata{.name = "value", .declared_type = {}, .affinity = TypeAffinity::Text},
       ResultColumnMetadata{
-          .name = "preserved", .declared_type = {}, .affinity = TypeAffinity::kInteger},
+          .name = "preserved", .declared_type = {}, .affinity = TypeAffinity::Integer},
   };
   input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
@@ -147,14 +145,14 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   callback_vm = &*vm;
   const auto row = vm->Step();
   callback_vm = nullptr;
-  if (!row.has_value() || *row != VmStep::kRow || vm->row().size() != 2U ||
+  if (!row.has_value() || *row != VmStep::Row || vm->row().size() != 2U ||
       vm->row()[1].integer_value() != 1 ||
       vm->row()[0].text_value().value_or(Utf8View{}).size_bytes() != kNestedCallbackTextBytes) {
     std::fprintf(stderr, "nested Step diagnostic OOM changed its outer execution\n");
     return false;
   }
   const auto done = vm->Step();
-  return done.has_value() && *done == VmStep::kDone;
+  return done.has_value() && *done == VmStep::Done;
 }
 
 [[nodiscard]] bool CheckLargeColumnAllocationFailures(bool metadata_only = false) {
@@ -190,18 +188,18 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   }
   input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(table->root_page().value()),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 2,
       .fields =
           {
-              CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0},
-              CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1},
+              CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0},
+              CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1},
           },
       .index_columns = {},
   });
   input.result_columns = {
-      ResultColumnMetadata{.name = "first", .declared_type = {}, .affinity = TypeAffinity::kBlob},
-      ResultColumnMetadata{.name = "second", .declared_type = {}, .affinity = TypeAffinity::kBlob},
+      ResultColumnMetadata{.name = "first", .declared_type = {}, .affinity = TypeAffinity::Blob},
+      ResultColumnMetadata{.name = "second", .declared_type = {}, .affinity = TypeAffinity::Blob},
   };
   input.instructions = {
       OpenReadCursorInstruction{.cursor = CursorId(0)},
@@ -255,12 +253,12 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   allocation_index = 0;
   const auto row = baseline->Step();
   const auto allocations = allocation_index;
-  if (!row.has_value() || *row != VmStep::kRow || allocations == 0U || allocations > 128U ||
+  if (!row.has_value() || *row != VmStep::Row || allocations == 0U || allocations > 128U ||
       database->pager().cache_pin_count() != pins) {
     return false;
   }
   const auto done = baseline->Step();
-  if (!done.has_value() || *done != VmStep::kDone) {
+  if (!done.has_value() || *done != VmStep::Done) {
     return false;
   }
   for (std::size_t failure = 0; failure < allocations; ++failure) {
@@ -272,14 +270,14 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
     failing_allocation = failure;
     const auto rejected = vm->Step();
     failing_allocation.reset();
-    if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory ||
-        vm->state() != VmState::kError || !vm->row().empty() ||
+    if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
+        vm->state() != VmState::Error || !vm->row().empty() ||
         database->pager().cache_pin_count() != pins || !vm->Reset().has_value() ||
         !vm->AttachExecutionContext(VmExecutionContext{*database, 0}).has_value()) {
       return false;
     }
     const auto retried = vm->Step();
-    if (!retried.has_value() || *retried != VmStep::kRow || vm->row().size() != 2U) {
+    if (!retried.has_value() || *retried != VmStep::Row || vm->row().size() != 2U) {
       return false;
     }
     if (metadata_only) {
@@ -292,7 +290,7 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
       return false;
     }
     const auto completed = vm->Step();
-    if (!completed.has_value() || *completed != VmStep::kDone) {
+    if (!completed.has_value() || *completed != VmStep::Done) {
       return false;
     }
   }
@@ -310,7 +308,7 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   input.register_count = 1;
   input.result_columns = {
       ResultColumnMetadata{
-          .name = "bound", .declared_type = std::nullopt, .affinity = TypeAffinity::kText},
+          .name = "bound", .declared_type = std::nullopt, .affinity = TypeAffinity::Text},
   };
   input.instructions = {
       LoadParameterInstruction{.parameter = ParameterId(0), .output = RegisterId(0)},
@@ -344,14 +342,14 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   fail_allocations = false;
   const auto retained = vm->bindings()[0].text_value();
   const bool correct = !escaped && code == 7 && !vm->has_execution_context() &&
-                       vm->state() == VmState::kReady && vm->schema_expired() &&
+                       vm->state() == VmState::Ready && vm->schema_expired() &&
                        retained.has_value() && retained->bytes() == bytes &&
                        retained->data() == backing;
   if (!correct) {
     std::fprintf(stderr, "attachment diagnostic OOM escaped=%u code=%d attached=%u ready=%u\n",
                  static_cast<unsigned>(escaped), code,
                  static_cast<unsigned>(vm->has_execution_context()),
-                 static_cast<unsigned>(vm->state() == VmState::kReady));
+                 static_cast<unsigned>(vm->state() == VmState::Ready));
     return false;
   }
   if (!vm->Reset().has_value() || !vm->schema_expired() ||
@@ -363,13 +361,13 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   const auto already_attached =
       vm->AttachExecutionContext(VmExecutionContext{database, schema.generation});
   fail_allocations = false;
-  if (already_attached.has_value() || already_attached.error().code() != ErrorCode::kOutOfMemory ||
-      !vm->has_execution_context() || vm->state() != VmState::kReady || vm->schema_expired()) {
+  if (already_attached.has_value() || already_attached.error().code() != ErrorCode::OutOfMemory ||
+      !vm->has_execution_context() || vm->state() != VmState::Ready || vm->schema_expired()) {
     std::fprintf(stderr, "rejected attachment OOM cleared the existing ready context\n");
     return false;
   }
   const auto row = vm->Step();
-  if (!row.has_value() || *row != VmStep::kRow || vm->row().size() != 1U) {
+  if (!row.has_value() || *row != VmStep::Row || vm->row().size() != 1U) {
     return false;
   }
   const auto value = vm->row()[0].text_value();
@@ -380,14 +378,14 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   const auto suspended =
       vm->AttachExecutionContext(VmExecutionContext{database, schema.generation});
   fail_allocations = false;
-  if (suspended.has_value() || suspended.error().code() != ErrorCode::kOutOfMemory ||
-      !vm->has_execution_context() || vm->state() != VmState::kRow || vm->row().size() != 1U ||
+  if (suspended.has_value() || suspended.error().code() != ErrorCode::OutOfMemory ||
+      !vm->has_execution_context() || vm->state() != VmState::Row || vm->row().size() != 1U ||
       vm->schema_expired()) {
     std::fprintf(stderr, "rejected attachment OOM changed the suspended execution\n");
     return false;
   }
   const auto done = vm->Step();
-  if (!done.has_value() || *done != VmStep::kDone || !vm->Reset().has_value()) {
+  if (!done.has_value() || *done != VmStep::Done || !vm->Reset().has_value()) {
     return false;
   }
 
@@ -404,14 +402,14 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   const auto cookie =
       stale->AttachExecutionContext(VmExecutionContext{database, schema.generation});
   fail_allocations = false;
-  if (cookie.has_value() || cookie.error().code() != ErrorCode::kOutOfMemory ||
-      stale->has_execution_context() || stale->state() != VmState::kReady ||
+  if (cookie.has_value() || cookie.error().code() != ErrorCode::OutOfMemory ||
+      stale->has_execution_context() || stale->state() != VmState::Ready ||
       !stale->schema_expired() || !stale->Reset().has_value() || !stale->schema_expired()) {
     std::fprintf(stderr, "schema-cookie diagnostic OOM published a partial context\n");
     return false;
   }
   if (!vm->TransferBindingsFrom(*stale).has_value() ||
-      stale->bindings()[0].type() != SqlValueType::kNull) {
+      stale->bindings()[0].type() != SqlValueType::Null) {
     return false;
   }
   Vm survivor = std::move(*vm);
@@ -420,13 +418,13 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
   const auto moved = vm->AttachExecutionContext(VmExecutionContext{database, schema.generation});
   fail_allocations = false;
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
-  if (moved.has_value() || moved.error().code() != ErrorCode::kOutOfMemory ||
+  if (moved.has_value() || moved.error().code() != ErrorCode::OutOfMemory ||
       !survivor.AttachExecutionContext(VmExecutionContext{database, schema.generation})
            .has_value()) {
     return false;
   }
   const auto retried = survivor.Step();
-  if (!retried.has_value() || *retried != VmStep::kRow || survivor.row().size() != 1U) {
+  if (!retried.has_value() || *retried != VmStep::Row || survivor.row().size() != 1U) {
     return false;
   }
   const auto transferred = survivor.row()[0].text_value();
@@ -434,7 +432,7 @@ constexpr std::size_t kNestedCallbackTextBytes = 256;
     return false;
   }
   const auto completed = survivor.Step();
-  return completed.has_value() && *completed == VmStep::kDone && survivor.Reset().has_value();
+  return completed.has_value() && *completed == VmStep::Done && survivor.Reset().has_value();
 }
 // NOLINTEND(modernize-use-std-print)
 
@@ -509,7 +507,7 @@ int main() try {
   input.result_columns.push_back(ResultColumnMetadata{
       .name = "value",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kText,
+      .affinity = TypeAffinity::Text,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
@@ -529,7 +527,7 @@ int main() try {
   fail_allocations = true;
   const auto create_failure = Vm::Create(*program, VmEnvironment::Core());
   fail_allocations = false;
-  if (create_failure.has_value() || create_failure.error().code() != ErrorCode::kOutOfMemory) {
+  if (create_failure.has_value() || create_failure.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
 
@@ -546,16 +544,16 @@ int main() try {
   fail_allocations = true;
   const Status bind_failure = vm.Bind(ParameterId(0), binding);
   fail_allocations = false;
-  if (bind_failure.has_value() || bind_failure.error().code() != ErrorCode::kOutOfMemory ||
-      vm.state() != VmState::kReady) {
+  if (bind_failure.has_value() || bind_failure.error().code() != ErrorCode::OutOfMemory ||
+      vm.state() != VmState::Ready) {
     return 1;
   }
 
   fail_allocations = true;
   const auto step_failure = vm.Step();
   fail_allocations = false;
-  if (step_failure.has_value() || step_failure.error().code() != ErrorCode::kOutOfMemory ||
-      vm.state() != VmState::kError) {
+  if (step_failure.has_value() || step_failure.error().code() != ErrorCode::OutOfMemory ||
+      vm.state() != VmState::Error) {
     return 1;
   }
 
@@ -567,7 +565,7 @@ int main() try {
   subroutine_input.result_columns.push_back(ResultColumnMetadata{
       .name = "value",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kText,
+      .affinity = TypeAffinity::Text,
   });
   subroutine_input.subroutines.push_back(
       SubroutineDescriptor{.entry = InstructionAddress(3), .end = InstructionAddress(6)});
@@ -599,19 +597,19 @@ int main() try {
   const auto subroutine_failure = subroutine_vm->Step();
   fail_allocations = false;
   if (subroutine_failure.has_value() ||
-      subroutine_failure.error().code() != ErrorCode::kOutOfMemory ||
-      subroutine_vm->state() != VmState::kError || !subroutine_vm->Reset().has_value() ||
+      subroutine_failure.error().code() != ErrorCode::OutOfMemory ||
+      subroutine_vm->state() != VmState::Error || !subroutine_vm->Reset().has_value() ||
       !subroutine_vm->AttachExecutionContext(VmExecutionContext{**opened, 17}).has_value()) {
     return 1;
   }
   const auto recovered_subroutine = subroutine_vm->Step();
-  if (!recovered_subroutine.has_value() || *recovered_subroutine != VmStep::kRow ||
+  if (!recovered_subroutine.has_value() || *recovered_subroutine != VmStep::Row ||
       subroutine_vm->row().size() != 1U ||
       subroutine_vm->row()[0].text_value().value_or(Utf8View{}).size_bytes() != 256U) {
     return 1;
   }
   const auto finished_subroutine = subroutine_vm->Step();
-  if (!finished_subroutine.has_value() || *finished_subroutine != VmStep::kDone) {
+  if (!finished_subroutine.has_value() || *finished_subroutine != VmStep::Done) {
     return 1;
   }
 
@@ -620,7 +618,7 @@ int main() try {
   read_subroutine_input.register_count = 1;
   read_subroutine_input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(2),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 1,
       .fields = {},
       .index_columns = {},
@@ -628,12 +626,12 @@ int main() try {
   read_subroutine_input.result_columns.push_back(ResultColumnMetadata{
       .name = "rowid",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kInteger,
+      .affinity = TypeAffinity::Integer,
   });
   read_subroutine_input.subroutines.push_back(SubroutineDescriptor{
       .entry = InstructionAddress(3),
       .end = InstructionAddress(8),
-      .kind = SubroutineKind::kRead,
+      .kind = SubroutineKind::Read,
   });
   read_subroutine_input.instructions = {
       CallSubroutineInstruction{.subroutine = SubroutineId(0)},
@@ -657,19 +655,19 @@ int main() try {
   fail_allocations = true;
   const auto read_failure = read_subroutine_vm->Step();
   fail_allocations = false;
-  if (read_failure.has_value() || read_failure.error().code() != ErrorCode::kOutOfMemory ||
-      read_subroutine_vm->state() != VmState::kError || !read_subroutine_vm->Reset().has_value() ||
+  if (read_failure.has_value() || read_failure.error().code() != ErrorCode::OutOfMemory ||
+      read_subroutine_vm->state() != VmState::Error || !read_subroutine_vm->Reset().has_value() ||
       !read_subroutine_vm->AttachExecutionContext(VmExecutionContext{**opened, 17}).has_value()) {
     return 1;
   }
   const auto read_recovery = read_subroutine_vm->Step();
-  if (!read_recovery.has_value() || *read_recovery != VmStep::kRow ||
+  if (!read_recovery.has_value() || *read_recovery != VmStep::Row ||
       read_subroutine_vm->row().size() != 1U ||
-      read_subroutine_vm->row()[0].type() != SqlValueType::kNull) {
+      read_subroutine_vm->row()[0].type() != SqlValueType::Null) {
     return 1;
   }
   const auto read_finished = read_subroutine_vm->Step();
-  if (!read_finished.has_value() || *read_finished != VmStep::kDone) {
+  if (!read_finished.has_value() || *read_finished != VmStep::Done) {
     return 1;
   }
 
@@ -678,15 +676,15 @@ int main() try {
   null_input.register_count = 1;
   null_input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(2),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 1,
-      .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0}},
+      .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0}},
       .index_columns = {},
   });
   null_input.result_columns.push_back(ResultColumnMetadata{
       .name = "rowid",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kInteger,
+      .affinity = TypeAffinity::Integer,
   });
   null_input.instructions = {
       OpenReadCursorInstruction{.cursor = CursorId(0)},
@@ -712,21 +710,21 @@ int main() try {
     return 1;
   }
   const auto physical = null_vm->Step();
-  if (!physical.has_value() || *physical != VmStep::kRow ||
-      null_vm->row()[0].type() != SqlValueType::kInteger) {
+  if (!physical.has_value() || *physical != VmStep::Row ||
+      null_vm->row()[0].type() != SqlValueType::Integer) {
     return 1;
   }
   fail_allocations = true;
   const auto virtual_row = null_vm->Step();
-  const bool virtual_null = virtual_row.has_value() && *virtual_row == VmStep::kRow &&
-                            null_vm->row()[0].type() == SqlValueType::kNull;
+  const bool virtual_null = virtual_row.has_value() && *virtual_row == VmStep::Row &&
+                            null_vm->row()[0].type() == SqlValueType::Null;
   if (!virtual_null) {
     fail_allocations = false;
     return 1;
   }
   const auto virtual_done = null_vm->Step();
   fail_allocations = false;
-  if (!virtual_done.has_value() || *virtual_done != VmStep::kDone) {
+  if (!virtual_done.has_value() || *virtual_done != VmStep::Done) {
     return 1;
   }
 
@@ -739,17 +737,17 @@ int main() try {
   fail_allocations = true;
   const auto moved_step = movable->Step();
   fail_allocations = false;
-  if (moved_step.has_value() || moved_step.error().code() != ErrorCode::kOutOfMemory) {
+  if (moved_step.has_value() || moved_step.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
   fail_allocations = true;
   const Status moved_bind = movable->Bind(ParameterId(0), binding);
   fail_allocations = false;
-  if (moved_bind.has_value() || moved_bind.error().code() != ErrorCode::kOutOfMemory) {
+  if (moved_bind.has_value() || moved_bind.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
-  if (destination.state() != VmState::kReady) {
+  if (destination.state() != VmState::Ready) {
     return 1;
   }
 
@@ -786,14 +784,13 @@ int main() try {
   fail_allocations = true;
   const auto aggregate_failure = aggregate_vm->Step();
   fail_allocations = false;
-  if (aggregate_failure.has_value() ||
-      aggregate_failure.error().code() != ErrorCode::kOutOfMemory ||
-      aggregate_vm->state() != VmState::kError || !aggregate_vm->Reset().has_value() ||
+  if (aggregate_failure.has_value() || aggregate_failure.error().code() != ErrorCode::OutOfMemory ||
+      aggregate_vm->state() != VmState::Error || !aggregate_vm->Reset().has_value() ||
       !aggregate_vm->AttachExecutionContext(VmExecutionContext{**opened, 17}).has_value()) {
     return 1;
   }
   const auto aggregate_recovered = aggregate_vm->Step();
-  if (!aggregate_recovered.has_value() || *aggregate_recovered != VmStep::kDone) {
+  if (!aggregate_recovered.has_value() || *aggregate_recovered != VmStep::Done) {
     return 1;
   }
 
@@ -804,13 +801,13 @@ int main() try {
   branch_input.result_columns.push_back(ResultColumnMetadata{
       .name = "value",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kText,
+      .affinity = TypeAffinity::Text,
   });
   branch_input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
       ResultRowInstruction{.first = RegisterId(0), .count = 1},
       JumpIfInstruction{
-          .condition = JumpCondition::kIfTrue,
+          .condition = JumpCondition::IfTrue,
           .input = RegisterId(0),
           .target = InstructionAddress(4),
       },
@@ -830,7 +827,7 @@ int main() try {
   fail_allocations = true;
   const auto branch_done = branch_vm->Step();
   fail_allocations = false;
-  if (!branch_done.has_value() || *branch_done != VmStep::kDone) {
+  if (!branch_done.has_value() || *branch_done != VmStep::Done) {
     return 1;
   }
 
@@ -843,12 +840,12 @@ int main() try {
       ResultColumnMetadata{
           .name = "text",
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::kText,
+          .affinity = TypeAffinity::Text,
       },
       ResultColumnMetadata{
           .name = "mask",
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::kInteger,
+          .affinity = TypeAffinity::Integer,
       },
   };
   bitwise_input.instructions = {
@@ -856,7 +853,7 @@ int main() try {
       LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(1)},
       ResultRowInstruction{.first = RegisterId(0), .count = 2},
       BinaryInstruction{
-          .operation = BinaryOperation::kBitwiseAnd,
+          .operation = BinaryOperation::BitwiseAnd,
           .left = RegisterId(0),
           .right = RegisterId(1),
           .output = RegisterId(1),
@@ -876,7 +873,7 @@ int main() try {
   fail_allocations = true;
   const auto bitwise_done = bitwise_vm->Step();
   fail_allocations = false;
-  if (!bitwise_done.has_value() || *bitwise_done != VmStep::kDone) {
+  if (!bitwise_done.has_value() || *bitwise_done != VmStep::Done) {
     return 1;
   }
 
@@ -889,12 +886,12 @@ int main() try {
       ResultColumnMetadata{
           .name = "left",
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::kText,
+          .affinity = TypeAffinity::Text,
       },
       ResultColumnMetadata{
           .name = "right",
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::kText,
+          .affinity = TypeAffinity::Text,
       },
   };
   concatenate_input.instructions = {
@@ -902,7 +899,7 @@ int main() try {
       LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(1)},
       ResultRowInstruction{.first = RegisterId(0), .count = 2},
       BinaryInstruction{
-          .operation = BinaryOperation::kConcatenate,
+          .operation = BinaryOperation::Concatenate,
           .left = RegisterId(0),
           .right = RegisterId(1),
           .output = RegisterId(2),
@@ -926,7 +923,7 @@ int main() try {
   fail_allocations = false;
   minimum_failing_size = 1;
   if (concatenate_failure.has_value() ||
-      concatenate_failure.error().code() != ErrorCode::kTooLarge) {
+      concatenate_failure.error().code() != ErrorCode::TooLarge) {
     return 1;
   }
 
@@ -956,7 +953,7 @@ int main() try {
   const auto rowid_list_failure = rowid_list_vm->Step();
   fail_allocations = false;
   if (rowid_list_failure.has_value() ||
-      rowid_list_failure.error().code() != ErrorCode::kOutOfMemory) {
+      rowid_list_failure.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
   if (!rowid_list_vm->DetachExecutionContext().has_value()) {
@@ -976,8 +973,8 @@ int main() try {
           {
               OrderingColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
-                  .null_placement = BytecodeNullPlacement::kFirst,
+                  .order = BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
               },
           },
   });
@@ -999,7 +996,7 @@ int main() try {
   auto sorter_factory_result =
       TemporaryStorageFactory::Create(vfs, (*opened)->pager(),
                                       TemporaryStorageOptions{
-                                          .mode = TemporaryStoreMode::kMemory,
+                                          .mode = TemporaryStoreMode::Memory,
                                           .sorter_memory_threshold = ByteCount{1U << 20U},
                                       });
   if (!sorter_factory_result.has_value()) {
@@ -1015,8 +1012,8 @@ int main() try {
   fail_allocations = true;
   const auto sorter_failure = sorter_vm->Step();
   fail_allocations = false;
-  if (sorter_failure.has_value() || sorter_failure.error().code() != ErrorCode::kOutOfMemory ||
-      sorter_vm->state() != VmState::kError) {
+  if (sorter_failure.has_value() || sorter_failure.error().code() != ErrorCode::OutOfMemory ||
+      sorter_vm->state() != VmState::Error) {
     return 1;
   }
 
@@ -1033,8 +1030,8 @@ int main() try {
           {
               OrderingColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
-                  .null_placement = BytecodeNullPlacement::kFirst,
+                  .order = BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
               },
           },
   });
@@ -1046,7 +1043,7 @@ int main() try {
           .relation = RelationId(0),
           .first_value = RegisterId(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = InstructionAddress(4),
       },
       HaltInstruction{},
@@ -1064,8 +1061,8 @@ int main() try {
   fail_allocations = true;
   const auto relation_failure = relation_vm->Step();
   fail_allocations = false;
-  if (relation_failure.has_value() || relation_failure.error().code() != ErrorCode::kOutOfMemory ||
-      relation_vm->state() != VmState::kError) {
+  if (relation_failure.has_value() || relation_failure.error().code() != ErrorCode::OutOfMemory ||
+      relation_vm->state() != VmState::Error) {
     return 1;
   }
 
@@ -1075,7 +1072,7 @@ int main() try {
   constexpr std::size_t kStagedRecordBytes = 512;
   staged_record_input.constants.push_back(SqlValue::Text(std::string(kStagedRecordBytes, 'r')));
   staged_record_input.result_columns.push_back(
-      ResultColumnMetadata{.name = "record", .declared_type = {}, .affinity = TypeAffinity::kNone});
+      ResultColumnMetadata{.name = "record", .declared_type = {}, .affinity = TypeAffinity::None});
   staged_record_input.instructions = {
       LoadConstantInstruction{.constant = ConstantId{0}, .output = RegisterId{0}},
       ResultRowInstruction{.first = RegisterId{0}, .count = 1},
@@ -1094,14 +1091,14 @@ int main() try {
     return 1;
   }
   const auto initial_record_row = staged_record_vm->Step();
-  if (!initial_record_row.has_value() || *initial_record_row != VmStep::kRow) {
+  if (!initial_record_row.has_value() || *initial_record_row != VmStep::Row) {
     return 1;
   }
   fail_allocations = true;
   const auto record_failure = staged_record_vm->Step();
   fail_allocations = false;
-  if (record_failure.has_value() || record_failure.error().code() != ErrorCode::kOutOfMemory ||
-      staged_record_vm->state() != VmState::kError || !staged_record_vm->row().empty()) {
+  if (record_failure.has_value() || record_failure.error().code() != ErrorCode::OutOfMemory ||
+      staged_record_vm->state() != VmState::Error || !staged_record_vm->row().empty()) {
     return 1;
   }
   if (!staged_record_vm->Reset().has_value() ||
@@ -1110,13 +1107,13 @@ int main() try {
   }
   const auto reset_record_row = staged_record_vm->Step();
   const auto encoded_record_row = staged_record_vm->Step();
-  if (!reset_record_row.has_value() || *reset_record_row != VmStep::kRow ||
-      !encoded_record_row.has_value() || *encoded_record_row != VmStep::kRow ||
-      staged_record_vm->row()[0].type() != SqlValueType::kBlob) {
+  if (!reset_record_row.has_value() || *reset_record_row != VmStep::Row ||
+      !encoded_record_row.has_value() || *encoded_record_row != VmStep::Row ||
+      staged_record_vm->row()[0].type() != SqlValueType::Blob) {
     return 1;
   }
   const auto encoded_done = staged_record_vm->Step();
-  if (!encoded_done.has_value() || *encoded_done != VmStep::kDone) {
+  if (!encoded_done.has_value() || *encoded_done != VmStep::Done) {
     return 1;
   }
 
@@ -1152,7 +1149,7 @@ int main() try {
   fail_allocations = true;
   const auto coroutine_done = coroutine_vm->Step();
   fail_allocations = false;
-  if (!coroutine_done.has_value() || *coroutine_done != VmStep::kDone) {
+  if (!coroutine_done.has_value() || *coroutine_done != VmStep::Done) {
     return 1;
   }
   ProgramInput read_coroutine_input;
@@ -1160,13 +1157,13 @@ int main() try {
   read_coroutine_input.register_count = 1;
   read_coroutine_input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(2),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 1,
       .fields = {},
       .index_columns = {},
   });
   read_coroutine_input.result_columns.push_back(ResultColumnMetadata{
-      .name = "value", .declared_type = {}, .affinity = TypeAffinity::kInteger});
+      .name = "value", .declared_type = {}, .affinity = TypeAffinity::Integer});
   read_coroutine_input.coroutines.push_back(CoroutineDescriptor{
       .entry = InstructionAddress(5),
       .end = InstructionAddress(11),
@@ -1199,13 +1196,13 @@ int main() try {
     return 1;
   }
   const auto read_coroutine_row = read_coroutine_vm->Step();
-  if (!read_coroutine_row.has_value() || *read_coroutine_row != VmStep::kRow) {
+  if (!read_coroutine_row.has_value() || *read_coroutine_row != VmStep::Row) {
     return 1;
   }
   fail_allocations = true;
   const auto read_coroutine_done = read_coroutine_vm->Step();
   fail_allocations = false;
-  if (!read_coroutine_done.has_value() || *read_coroutine_done != VmStep::kDone) {
+  if (!read_coroutine_done.has_value() || *read_coroutine_done != VmStep::Done) {
     return 1;
   }
 
@@ -1217,7 +1214,7 @@ int main() try {
   }
   comparison_input.symbols.emplace_back("BINARY");
   comparison_input.result_columns.push_back(ResultColumnMetadata{
-      .name = "comparison", .declared_type = {}, .affinity = TypeAffinity::kInteger});
+      .name = "comparison", .declared_type = {}, .affinity = TypeAffinity::Integer});
   comparison_input.record_comparisons.push_back(RecordComparisonDescriptor{
       .field_count = 2,
       .key_columns =
@@ -1227,8 +1224,8 @@ int main() try {
                   .ordering =
                       {
                           .collation = SymbolId(0),
-                          .order = BytecodeSortOrder::kAscending,
-                          .null_placement = BytecodeNullPlacement::kFirst,
+                          .order = BytecodeSortOrder::Ascending,
+                          .null_placement = BytecodeNullPlacement::First,
                       },
               },
               RecordComparisonColumnMetadata{
@@ -1236,8 +1233,8 @@ int main() try {
                   .ordering =
                       {
                           .collation = SymbolId(0),
-                          .order = BytecodeSortOrder::kAscending,
-                          .null_placement = BytecodeNullPlacement::kFirst,
+                          .order = BytecodeSortOrder::Ascending,
+                          .null_placement = BytecodeNullPlacement::First,
                       },
               },
           },
@@ -1268,30 +1265,30 @@ int main() try {
   fail_allocations = true;
   const auto comparison_row = comparison_vm->Step();
   fail_allocations = false;
-  if (!comparison_row.has_value() || *comparison_row != VmStep::kRow ||
+  if (!comparison_row.has_value() || *comparison_row != VmStep::Row ||
       comparison_vm->row().size() != 1U || comparison_vm->row()[0].integer_value() != -1) {
     return 1;
   }
   const auto comparison_done = comparison_vm->Step();
-  if (!comparison_done.has_value() || *comparison_done != VmStep::kDone) {
+  if (!comparison_done.has_value() || *comparison_done != VmStep::Done) {
     return 1;
   }
 
   const auto overflow_index_descriptor = [] {
     return ReadCursorDescriptor{
         .root_page = RootPageNumber(102),
-        .storage = CursorStorageKind::kIndex,
+        .storage = CursorStorageKind::Index,
         .record_field_count = 2,
         .fields = {},
         .index_columns =
             {
                 IndexColumnMetadata{
                     .collation = SymbolId(0),
-                    .order = BytecodeSortOrder::kAscending,
+                    .order = BytecodeSortOrder::Ascending,
                 },
                 IndexColumnMetadata{
                     .collation = SymbolId(0),
-                    .order = BytecodeSortOrder::kAscending,
+                    .order = BytecodeSortOrder::Ascending,
                 },
             },
         .index_key_field_count = 2,
@@ -1301,7 +1298,7 @@ int main() try {
     return ResultColumnMetadata{
         .name = "key",
         .declared_type = std::nullopt,
-        .affinity = TypeAffinity::kText,
+        .affinity = TypeAffinity::Text,
     };
   };
 
@@ -1321,7 +1318,7 @@ int main() try {
           .first_key = RegisterId(0),
           .key_count = 1,
           .missing_target = InstructionAddress(6),
-          .mode = IndexSeekMode::kGreaterOrEqual,
+          .mode = IndexSeekMode::GreaterOrEqual,
       },
       CloseCursorInstruction{.cursor = CursorId(0)},
       HaltInstruction{},
@@ -1338,15 +1335,15 @@ int main() try {
     return 1;
   }
   const auto index_seek_setup = index_seek_vm->Step();
-  if (!index_seek_setup.has_value() || *index_seek_setup != VmStep::kRow) {
+  if (!index_seek_setup.has_value() || *index_seek_setup != VmStep::Row) {
     return 1;
   }
   fail_allocations = true;
   const auto index_seek_failure = index_seek_vm->Step();
   fail_allocations = false;
   if (index_seek_failure.has_value() ||
-      index_seek_failure.error().code() != ErrorCode::kOutOfMemory ||
-      index_seek_vm->state() != VmState::kError) {
+      index_seek_failure.error().code() != ErrorCode::OutOfMemory ||
+      index_seek_vm->state() != VmState::Error) {
     return 1;
   }
 
@@ -1370,7 +1367,7 @@ int main() try {
           .first_key = RegisterId(0),
           .key_count = 1,
           .end_target = InstructionAddress(7),
-          .mode = IndexRangeEndMode::kInclusive,
+          .mode = IndexRangeEndMode::Inclusive,
       },
       CloseCursorInstruction{.cursor = CursorId(0)},
       HaltInstruction{},
@@ -1387,15 +1384,15 @@ int main() try {
     return 1;
   }
   const auto index_range_setup = index_range_vm->Step();
-  if (!index_range_setup.has_value() || *index_range_setup != VmStep::kRow) {
+  if (!index_range_setup.has_value() || *index_range_setup != VmStep::Row) {
     return 1;
   }
   fail_allocations = true;
   const auto index_range_failure = index_range_vm->Step();
   fail_allocations = false;
   if (index_range_failure.has_value() ||
-      index_range_failure.error().code() != ErrorCode::kOutOfMemory ||
-      index_range_vm->state() != VmState::kError) {
+      index_range_failure.error().code() != ErrorCode::OutOfMemory ||
+      index_range_vm->state() != VmState::Error) {
     return 1;
   }
 
@@ -1415,15 +1412,15 @@ int main() try {
     return 1;
   }
   auto statement =
-      coordinator->BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite});
+      coordinator->BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write});
   if (!statement.has_value() || statement->writer() == nullptr ||
       !statement->writer()->InitializeDatabase().has_value()) {
     return 1;
   }
   ProgramInput insert_input;
   insert_input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  insert_input.statement_kind = ProgramStatementKind::kInsert;
-  insert_input.transaction_access = ProgramTransactionAccess::kWrite;
+  insert_input.statement_kind = ProgramStatementKind::Insert;
+  insert_input.transaction_access = ProgramTransactionAccess::Write;
   insert_input.mutation_result = MutationResultMetadata{
       .publishes_changes = true,
       .publishes_last_insert_rowid = true,
@@ -1436,13 +1433,13 @@ int main() try {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = false,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = true,
                   .rowid_alias = false,
                   .default_value = std::nullopt,
@@ -1453,7 +1450,7 @@ int main() try {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   insert_input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
@@ -1489,7 +1486,7 @@ int main() try {
   fail_allocations = true;
   const auto insert_failure = insert_vm->Step();
   fail_allocations = false;
-  if (insert_failure.has_value() || insert_failure.error().code() != ErrorCode::kOutOfMemory ||
+  if (insert_failure.has_value() || insert_failure.error().code() != ErrorCode::OutOfMemory ||
       insert_vm->change_count() != 0U) {
     return 1;
   }
@@ -1510,14 +1507,14 @@ int main() try {
     return 1;
   }
   auto initialize_statement = delete_coordinator->BeginStatement(
-      TransactionStatementOptions{.access = StatementAccess::kWrite});
+      TransactionStatementOptions{.access = StatementAccess::Write});
   if (!initialize_statement.has_value() || initialize_statement->writer() == nullptr ||
       !initialize_statement->writer()->InitializeDatabase().has_value() ||
       !initialize_statement->Succeed().has_value()) {
     return 1;
   }
   auto seed_statement = delete_coordinator->BeginStatement(
-      TransactionStatementOptions{.access = StatementAccess::kWrite});
+      TransactionStatementOptions{.access = StatementAccess::Write});
   if (!seed_statement.has_value() || seed_statement->writer() == nullptr) {
     return 1;
   }
@@ -1528,15 +1525,15 @@ int main() try {
     return 1;
   }
   const auto seeded = seed_vm->Step();
-  if (!seeded.has_value() || *seeded != VmStep::kDone ||
+  if (!seeded.has_value() || *seeded != VmStep::Done ||
       !seed_vm->DetachExecutionContext().has_value() || !seed_statement->Succeed().has_value()) {
     return 1;
   }
 
   ProgramInput delete_input;
   delete_input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  delete_input.statement_kind = ProgramStatementKind::kDelete;
-  delete_input.transaction_access = ProgramTransactionAccess::kWrite;
+  delete_input.statement_kind = ProgramStatementKind::Delete;
+  delete_input.transaction_access = ProgramTransactionAccess::Write;
   delete_input.mutation_result.publishes_changes = true;
   delete_input.register_count = 1;
   delete_input.constants.push_back(SqlValue::Integer(1));
@@ -1545,13 +1542,13 @@ int main() try {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = false,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = true,
                   .rowid_alias = false,
                   .default_value = std::nullopt,
@@ -1562,7 +1559,7 @@ int main() try {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   delete_input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
@@ -1572,7 +1569,7 @@ int main() try {
   };
   auto delete_program = BytecodeProgram::Create(delete_input);
   auto delete_statement = delete_coordinator->BeginStatement(
-      TransactionStatementOptions{.access = StatementAccess::kWrite});
+      TransactionStatementOptions{.access = StatementAccess::Write});
   if (!delete_program.has_value() || !delete_statement.has_value() ||
       delete_statement->writer() == nullptr) {
     return 1;
@@ -1586,7 +1583,7 @@ int main() try {
   fail_allocations = true;
   const auto delete_failure = delete_vm->Step();
   fail_allocations = false;
-  if (delete_failure.has_value() || delete_failure.error().code() != ErrorCode::kOutOfMemory ||
+  if (delete_failure.has_value() || delete_failure.error().code() != ErrorCode::OutOfMemory ||
       delete_vm->change_count() != 0U) {
     return 1;
   }
@@ -1604,9 +1601,9 @@ int main() try {
   }
   ProgramInput update_input;
   update_input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  update_input.statement_kind = ProgramStatementKind::kUpdate;
-  update_input.transaction_access = ProgramTransactionAccess::kWrite;
-  update_input.rollback_mode = ProgramRollbackMode::kStatement;
+  update_input.statement_kind = ProgramStatementKind::Update;
+  update_input.transaction_access = ProgramTransactionAccess::Write;
+  update_input.rollback_mode = ProgramRollbackMode::StatementScope;
   update_input.mutation_result.publishes_changes = true;
   update_input.register_count = 3;
   update_input.constants.push_back(SqlValue::Integer(1));
@@ -1617,13 +1614,13 @@ int main() try {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = false,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = true,
                   .rowid_alias = false,
                   .default_value = std::nullopt,
@@ -1634,7 +1631,7 @@ int main() try {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   update_input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
@@ -1667,8 +1664,8 @@ int main() try {
     return 1;
   }
   auto update_statement = update_coordinator->BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::kWrite,
-      .rollback = StatementRollbackMode::kStatement,
+      .access = StatementAccess::Write,
+      .rollback = StatementRollbackMode::StatementScope,
   });
   if (!update_program.has_value() || !update_statement.has_value() ||
       update_statement->writer() == nullptr) {
@@ -1683,7 +1680,7 @@ int main() try {
   fail_allocations = true;
   const auto update_failure = update_vm->Step();
   fail_allocations = false;
-  if (update_failure.has_value() || update_failure.error().code() != ErrorCode::kOutOfMemory ||
+  if (update_failure.has_value() || update_failure.error().code() != ErrorCode::OutOfMemory ||
       update_vm->change_count() != 0U) {
     return 1;
   }
@@ -1706,9 +1703,9 @@ int main() try {
   }
   ProgramInput create_input;
   create_input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  create_input.statement_kind = ProgramStatementKind::kCreateTable;
-  create_input.transaction_access = ProgramTransactionAccess::kWrite;
-  create_input.rollback_mode = ProgramRollbackMode::kStatement;
+  create_input.statement_kind = ProgramStatementKind::CreateTable;
+  create_input.transaction_access = ProgramTransactionAccess::Write;
+  create_input.rollback_mode = ProgramRollbackMode::StatementScope;
   create_input.register_count = 2;
   create_input.instructions = {
       EnsureDatabaseInitializedInstruction{},
@@ -1718,8 +1715,8 @@ int main() try {
   };
   auto create_program = BytecodeProgram::Create(create_input);
   auto create_statement = create_coordinator->BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::kWrite,
-      .rollback = StatementRollbackMode::kStatement,
+      .access = StatementAccess::Write,
+      .rollback = StatementRollbackMode::StatementScope,
   });
   if (!create_program.has_value() || !create_statement.has_value() ||
       create_statement->writer() == nullptr) {
@@ -1735,7 +1732,7 @@ int main() try {
   const auto create_step_failure = create_vm->Step();
   fail_allocations = false;
   if (create_step_failure.has_value() ||
-      create_step_failure.error().code() != ErrorCode::kOutOfMemory) {
+      create_step_failure.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
   if (!create_vm->DetachExecutionContext().has_value() ||
@@ -1759,9 +1756,9 @@ int main() try {
   }
   ProgramInput create_index_input;
   create_index_input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  create_index_input.statement_kind = ProgramStatementKind::kCreateIndex;
-  create_index_input.transaction_access = ProgramTransactionAccess::kWrite;
-  create_index_input.rollback_mode = ProgramRollbackMode::kStatement;
+  create_index_input.statement_kind = ProgramStatementKind::CreateIndex;
+  create_index_input.transaction_access = ProgramTransactionAccess::Write;
+  create_index_input.rollback_mode = ProgramRollbackMode::StatementScope;
   create_index_input.register_count = 1;
   create_index_input.symbols.emplace_back("BINARY");
   create_index_input.write_cursors.push_back(WriteCursorDescriptor{
@@ -1772,18 +1769,18 @@ int main() try {
           {
               IndexColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
               IndexColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
           },
       .key_term_count = 1,
       .unique = false,
       .unique_not_null = false,
       .pending_root = true,
-      .storage = WriteCursorStorageKind::kIndex,
+      .storage = WriteCursorStorageKind::Index,
   });
   create_index_input.instructions = {
       CreateIndexRootInstruction{
@@ -1796,8 +1793,8 @@ int main() try {
   auto create_index_program = BytecodeProgram::Create(create_index_input);
   auto create_index_statement =
       create_index_coordinator->BeginStatement(TransactionStatementOptions{
-          .access = StatementAccess::kWrite,
-          .rollback = StatementRollbackMode::kStatement,
+          .access = StatementAccess::Write,
+          .rollback = StatementRollbackMode::StatementScope,
       });
   if (!create_index_program.has_value() || !create_index_statement.has_value() ||
       create_index_statement->writer() == nullptr) {
@@ -1814,7 +1811,7 @@ int main() try {
   const auto create_index_failure = create_index_vm->Step();
   fail_allocations = false;
   if (create_index_failure.has_value() ||
-      create_index_failure.error().code() != ErrorCode::kOutOfMemory) {
+      create_index_failure.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
   if (!create_index_vm->DetachExecutionContext().has_value() ||
@@ -1824,7 +1821,7 @@ int main() try {
   }
 
   auto refill_initialization = create_index_coordinator->BeginStatement(
-      TransactionStatementOptions{.access = StatementAccess::kWrite});
+      TransactionStatementOptions{.access = StatementAccess::Write});
   if (!refill_initialization.has_value() ||
       !refill_initialization->writer()->InitializeDatabase().has_value() ||
       !refill_initialization->Succeed().has_value()) {
@@ -1832,7 +1829,7 @@ int main() try {
   }
   const ByteBuffer refill_original = ByteBuffer::CopyOf(create_index_vfs.database_bytes());
   auto refill_factory = TemporaryStorageFactory::Create(
-      create_index_vfs, refill_pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory});
+      create_index_vfs, refill_pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory});
   if (!refill_factory.has_value()) {
     return 1;
   }
@@ -1880,7 +1877,7 @@ int main() try {
   const auto attempt_refill =
       [&](std::optional<std::size_t> failure) -> std::optional<std::size_t> {
     auto statement_result = create_index_coordinator->BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite, .rollback = StatementRollbackMode::kStatement});
+        .access = StatementAccess::Write, .rollback = StatementRollbackMode::StatementScope});
     auto runtime = Vm::Create(*refill_program, VmEnvironment::Core());
     if (!statement_result.has_value() || !runtime.has_value() ||
         !runtime
@@ -1895,9 +1892,9 @@ int main() try {
     const std::size_t count = allocation_index;
     failing_allocation.reset();
     if (failure.has_value()
-            ? stepped.has_value() || stepped.error().code() != ErrorCode::kOutOfMemory ||
-                  runtime->state() != VmState::kError
-            : !stepped.has_value() || *stepped != VmStep::kDone) {
+            ? stepped.has_value() || stepped.error().code() != ErrorCode::OutOfMemory ||
+                  runtime->state() != VmState::Error
+            : !stepped.has_value() || *stepped != VmStep::Done) {
       return std::nullopt;
     }
     if (!runtime->DetachExecutionContext().has_value() ||
@@ -1932,7 +1929,7 @@ int main() try {
     return 1;
   }
   auto index_initialization = index_coordinator->BeginStatement(
-      TransactionStatementOptions{.access = StatementAccess::kWrite});
+      TransactionStatementOptions{.access = StatementAccess::Write});
   if (!index_initialization.has_value() || index_initialization->writer() == nullptr ||
       !index_initialization->writer()->InitializeDatabase().has_value()) {
     return 1;
@@ -1955,9 +1952,9 @@ int main() try {
 
   ProgramInput index_input;
   index_input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  index_input.statement_kind = ProgramStatementKind::kInsert;
-  index_input.transaction_access = ProgramTransactionAccess::kWrite;
-  index_input.rollback_mode = ProgramRollbackMode::kStatement;
+  index_input.statement_kind = ProgramStatementKind::Insert;
+  index_input.transaction_access = ProgramTransactionAccess::Write;
+  index_input.rollback_mode = ProgramRollbackMode::StatementScope;
   index_input.mutation_result = MutationResultMetadata{
       .publishes_changes = true,
       .publishes_last_insert_rowid = true,
@@ -1974,17 +1971,17 @@ int main() try {
           {
               IndexColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
               IndexColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
           },
       .key_term_count = 1,
       .unique = true,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kIndex,
+      .storage = WriteCursorStorageKind::Index,
   });
   index_input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
@@ -2005,8 +2002,8 @@ int main() try {
   };
   auto index_program = BytecodeProgram::Create(index_input);
   auto index_statement = index_coordinator->BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::kWrite,
-      .rollback = StatementRollbackMode::kStatement,
+      .access = StatementAccess::Write,
+      .rollback = StatementRollbackMode::StatementScope,
   });
   if (!index_program.has_value() || !index_statement.has_value() ||
       index_statement->writer() == nullptr) {
@@ -2021,8 +2018,8 @@ int main() try {
   fail_allocations = true;
   const auto index_failure = index_vm->Step();
   fail_allocations = false;
-  if (index_failure.has_value() || index_failure.error().code() != ErrorCode::kOutOfMemory ||
-      index_vm->state() != VmState::kError) {
+  if (index_failure.has_value() || index_failure.error().code() != ErrorCode::OutOfMemory ||
+      index_vm->state() != VmState::Error) {
     return 1;
   }
   if (!index_vm->DetachExecutionContext().has_value() || !index_statement->Rollback().has_value()) {
@@ -2030,7 +2027,7 @@ int main() try {
   }
 
   auto analyze_seed = index_coordinator->BeginStatement(
-      TransactionStatementOptions{.access = StatementAccess::kWrite});
+      TransactionStatementOptions{.access = StatementAccess::Write});
   if (!analyze_seed.has_value() || analyze_seed->writer() == nullptr) {
     return 1;
   }
@@ -2054,25 +2051,25 @@ int main() try {
   const ByteBuffer analyze_original = ByteBuffer::CopyOf(index_vfs.database_bytes());
   ProgramInput analyze_input;
   analyze_input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 0};
-  analyze_input.statement_kind = ProgramStatementKind::kAnalyze;
-  analyze_input.transaction_access = ProgramTransactionAccess::kWrite;
-  analyze_input.rollback_mode = ProgramRollbackMode::kStatement;
+  analyze_input.statement_kind = ProgramStatementKind::Analyze;
+  analyze_input.transaction_access = ProgramTransactionAccess::Write;
+  analyze_input.rollback_mode = ProgramRollbackMode::StatementScope;
   analyze_input.register_count = 1;
   analyze_input.symbols.emplace_back("BINARY");
   analyze_input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(index_root.value()),
-      .storage = CursorStorageKind::kIndex,
+      .storage = CursorStorageKind::Index,
       .record_field_count = 2,
       .fields = {},
       .index_columns =
           {
               IndexColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
               IndexColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
           },
       .index_key_field_count = 2,
@@ -2093,7 +2090,7 @@ int main() try {
   const auto attempt_analyze =
       [&](std::optional<std::size_t> failure) -> std::optional<std::size_t> {
     auto statement_result = index_coordinator->BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite, .rollback = StatementRollbackMode::kStatement});
+        .access = StatementAccess::Write, .rollback = StatementRollbackMode::StatementScope});
     auto runtime = Vm::Create(*analyze_program, VmEnvironment::Core());
     if (!statement_result.has_value() || !runtime.has_value() ||
         !runtime->AttachExecutionContext(VmExecutionContext{*statement_result->writer(), 0})
@@ -2106,9 +2103,9 @@ int main() try {
     const std::size_t count = allocation_index;
     failing_allocation.reset();
     if (failure.has_value()
-            ? stepped.has_value() || stepped.error().code() != ErrorCode::kOutOfMemory ||
-                  runtime->state() != VmState::kError
-            : !stepped.has_value() || *stepped != VmStep::kDone) {
+            ? stepped.has_value() || stepped.error().code() != ErrorCode::OutOfMemory ||
+                  runtime->state() != VmState::Error
+            : !stepped.has_value() || *stepped != VmStep::Done) {
       return std::nullopt;
     }
     if (!runtime->DetachExecutionContext().has_value() ||
@@ -2136,7 +2133,7 @@ int main() try {
     VmLimits limits;
     limits.maximum_value_bytes = 1024;
     auto statement_result = index_coordinator->BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite, .rollback = StatementRollbackMode::kStatement});
+        .access = StatementAccess::Write, .rollback = StatementRollbackMode::StatementScope});
     auto runtime = Vm::Create(*analyze_program, VmEnvironment::Core(), limits);
     if (!statement_result.has_value() || !runtime.has_value() ||
         !runtime->AttachExecutionContext(VmExecutionContext{*statement_result->writer(), 0})
@@ -2144,8 +2141,8 @@ int main() try {
       return 1;
     }
     const auto limited = runtime->Step();
-    if (limited.has_value() || limited.error().code() != ErrorCode::kTooLarge ||
-        runtime->state() != VmState::kError || !runtime->DetachExecutionContext().has_value() ||
+    if (limited.has_value() || limited.error().code() != ErrorCode::TooLarge ||
+        runtime->state() != VmState::Error || !runtime->DetachExecutionContext().has_value() ||
         !statement_result->Rollback().has_value() ||
         !std::ranges::equal(analyze_original.view(), index_vfs.database_bytes())) {
       return 1;

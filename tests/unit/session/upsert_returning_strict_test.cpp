@@ -59,7 +59,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   while (true) {
     auto step = prepared.statement->Step();
     ASSERT_TRUE(step.has_value()) << sql << " -> " << step.error().ToString();
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -80,7 +80,7 @@ void Exec(WriteSession& session, std::string_view sql) {
       static_cast<void>(prepared->statement->Finalize());
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -89,20 +89,20 @@ void Exec(WriteSession& session, std::string_view sql) {
 
 [[nodiscard]] std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       std::string s = std::to_string(value.real_value().value_or(0.0));
       while (s.size() > 3U && s.back() == '0' && s[s.size() - 2U] != '.') {
         s.pop_back();
       }
       return s;
     }
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return std::string{value.text_value()->bytes()};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return "<blob:" + std::to_string(value.blob_value()->size()) + ">";
   }
   return "?";
@@ -116,7 +116,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   }
   while (true) {
     auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::string line;
@@ -160,37 +160,37 @@ TEST(UpsertReturningStrict, StrictTableCreationValidationAndRuntimeEnforcement) 
                         "SELECT id, typeof(i), i, typeof(r), r, typeof(t), t, typeof(b), "
                         "typeof(a), a FROM st ORDER BY id"));
 
-    // Type violations fail with ErrorCode::kConstraint even under OR IGNORE!
+    // Type violations fail with ErrorCode::Constraint even under OR IGNORE!
     auto bad_int = TryExec(session, "INSERT INTO st(id, i) VALUES (3, 'not_an_int')");
     ASSERT_FALSE(bad_int.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad_int.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad_int.error().code());
 
     auto bad_int_ignore = TryExec(session, "INSERT OR IGNORE INTO st(id, i) VALUES (3, 'nope')");
     ASSERT_FALSE(bad_int_ignore.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad_int_ignore.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad_int_ignore.error().code());
 
     auto bad_real = TryExec(session, "INSERT INTO st(id, r) VALUES (3, 'abc')");
     ASSERT_FALSE(bad_real.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad_real.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad_real.error().code());
 
     auto bad_text = TryExec(session, "INSERT INTO st(id, t) VALUES (3, X'0102')");
     ASSERT_FALSE(bad_text.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad_text.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad_text.error().code());
 
     auto bad_blob = TryExec(session, "INSERT INTO st(id, b) VALUES (3, 'not_blob')");
     ASSERT_FALSE(bad_blob.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad_blob.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad_blob.error().code());
 
     // UPDATE also enforces STRICT types.
     auto bad_upd = TryExec(session, "UPDATE st SET i = 'bad' WHERE id = 1");
     ASSERT_FALSE(bad_upd.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad_upd.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad_upd.error().code());
 
     // Non-rowid PRIMARY KEY on STRICT table is implicitly NOT NULL.
     Exec(session, "CREATE TABLE spk(k INT PRIMARY KEY, v TEXT) STRICT");
     auto pk_null = TryExec(session, "INSERT INTO spk VALUES (NULL, 'x')");
     ASSERT_FALSE(pk_null.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, pk_null.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, pk_null.error().code());
     Exec(session, "INSERT INTO spk VALUES (1, 'ok')");
   }
 
@@ -199,7 +199,7 @@ TEST(UpsertReturningStrict, StrictTableCreationValidationAndRuntimeEnforcement) 
     auto session = Must(WriteSession::Open(db.path().string()));
     auto bad = TryExec(session, "INSERT INTO st(id, b) VALUES (10, 123)");
     ASSERT_FALSE(bad.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, bad.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, bad.error().code());
   }
 }
 
@@ -279,7 +279,7 @@ TEST(UpsertReturningStrict, UpsertDoNothingDoUpdateChainedAliasPartialAndTrigger
       session,
       "INSERT INTO child VALUES (1, 999, 30) ON CONFLICT(id) DO UPDATE SET pid = excluded.pid");
   ASSERT_FALSE(bad_fk.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, bad_fk.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, bad_fk.error().code());
   EXPECT_EQ((std::vector<std::string>{"1|2|25"}),
             QueryRows(session, "SELECT id, pid, val FROM child"));
 
@@ -310,7 +310,7 @@ TEST(UpsertReturningStrict, ReturningOnInsertUpdateDeleteUpsertViewsAndValidatio
     std::vector<std::string> out;
     while (true) {
       const auto step = Must(prep.statement->Step());
-      if (step == WriteStep::kDone) {
+      if (step == WriteStep::Done) {
         break;
       }
       const auto r = prep.statement->row();
@@ -346,10 +346,10 @@ TEST(UpsertReturningStrict, ReturningOnInsertUpdateDeleteUpsertViewsAndValidatio
     ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Text("ten")).has_value());
     ASSERT_TRUE(prep.statement->Bind(3, SqlValue::Integer(7)).has_value());
     ASSERT_TRUE(prep.statement->Bind(4, SqlValue::Integer(3)).has_value());
-    ASSERT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, Must(prep.statement->Step()));
     EXPECT_EQ(10, prep.statement->row()[0].integer_value().value_or(0));
     EXPECT_EQ(10, prep.statement->row()[1].integer_value().value_or(0));
-    ASSERT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, Must(prep.statement->Step()));
     ASSERT_TRUE(prep.statement->Finalize().has_value());
   }
 
@@ -384,7 +384,7 @@ TEST(UpsertReturningStrict, AdversarialReviewRegressions) {
   Exec(session, "BEGIN");
   auto c1_fail = TryExec(session, "UPDATE c1 SET x = CASE WHEN id = 1 THEN 100 ELSE 'bad' END");
   ASSERT_FALSE(c1_fail.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, c1_fail.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, c1_fail.error().code());
   EXPECT_EQ((std::vector<std::string>{"1|10", "2|20"}),
             QueryRows(session, "SELECT id, x FROM c1 ORDER BY id"));
   Exec(session, "COMMIT");
@@ -464,12 +464,12 @@ TEST(UpsertReturningStrict, AdversarialReviewRegressions) {
   Exec(session, "CREATE TRIGGER c6_bu BEFORE UPDATE ON c6 BEGIN SELECT RAISE(IGNORE); END");
   auto c6_ins = TryExec(session, "INSERT INTO c6 VALUES (1, 'not_int')");
   ASSERT_FALSE(c6_ins.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, c6_ins.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, c6_ins.error().code());
   Exec(session, "DROP TRIGGER c6_bi");
   Exec(session, "INSERT INTO c6 VALUES (1, 5)");
   auto c6_upd = TryExec(session, "UPDATE c6 SET x = 'not_int' WHERE id = 1");
   ASSERT_FALSE(c6_upd.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, c6_upd.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, c6_upd.error().code());
 
   // H1: INSERT DEFAULT VALUES ON CONFLICT rejected by parser.
   Exec(session, "CREATE TABLE h1(a INT PRIMARY KEY DEFAULT 1)");
@@ -549,10 +549,10 @@ TEST(UpsertReturningStrict, AdversarialReviewRegressions) {
   {
     auto prep =
         Must(session.Prepare(Utf8View{"INSERT INTO m3 VALUES (2, 2), (3, 3) RETURNING id"}));
-    ASSERT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, Must(prep.statement->Step()));
     EXPECT_EQ(1U, session.changes());  // Not yet published while iterating rows.
-    ASSERT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
-    ASSERT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, Must(prep.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, Must(prep.statement->Step()));
     EXPECT_EQ(2U, session.changes());  // Published on kDone.
     ASSERT_TRUE(prep.statement->Finalize().has_value());
   }

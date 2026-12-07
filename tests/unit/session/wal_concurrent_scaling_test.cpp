@@ -56,7 +56,7 @@ void ExecSql(WriteSession& session, std::string_view sql) {
     while (true) {
       auto step = prep->statement->Step();
       ASSERT_TRUE(step.has_value()) << step.error().ToString();
-      if (*step == WriteStep::kDone) {
+      if (*step == WriteStep::Done) {
         break;
       }
     }
@@ -100,7 +100,7 @@ void ExecSql(WriteSession& session, std::string_view sql) {
       (void)stmt.Bind(1U, SqlValue::Integer(1));
       while (true) {
         auto s = stmt.Step();
-        if (!s.has_value() || *s == WriteStep::kDone) {
+        if (!s.has_value() || *s == WriteStep::Done) {
           break;
         }
       }
@@ -119,7 +119,7 @@ void ExecSql(WriteSession& session, std::string_view sql) {
           break;
         }
         auto s = stmt.Step();
-        if (!s.has_value() || *s != WriteStep::kRow) {
+        if (!s.has_value() || *s != WriteStep::Row) {
           errors.fetch_add(1U, std::memory_order_relaxed);
           break;
         }
@@ -130,7 +130,7 @@ void ExecSql(WriteSession& session, std::string_view sql) {
         }
         local_sum += static_cast<std::uint64_t>(*v);
         auto s2 = stmt.Step();
-        if (!s2.has_value() || *s2 != WriteStep::kDone) {
+        if (!s2.has_value() || *s2 != WriteStep::Done) {
           errors.fetch_add(1U, std::memory_order_relaxed);
           break;
         }
@@ -170,7 +170,7 @@ TEST(WalConcurrentScalingTest, MultiCoreReadScalingWithActiveWalFramesAndCheckpo
     for (std::int64_t i = 1; i <= 1000; ++i) {
       ASSERT_TRUE(prep->statement->Bind(1U, SqlValue::Integer(i)).has_value());
       ASSERT_TRUE(prep->statement->Bind(2U, SqlValue::Integer(i * 10)).has_value());
-      ASSERT_EQ(*prep->statement->Step(), WriteStep::kDone);
+      ASSERT_EQ(*prep->statement->Step(), WriteStep::Done);
       ASSERT_TRUE(prep->statement->Reset().has_value());
     }
     ASSERT_TRUE(prep->statement->Finalize().has_value());
@@ -198,10 +198,10 @@ TEST(WalConcurrentScalingTest, MultiCoreReadScalingWithActiveWalFramesAndCheckpo
     ASSERT_TRUE(opened.has_value());
     auto prep = opened->Prepare(Utf8View{"PRAGMA wal_checkpoint(TRUNCATE);"});
     ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
-    ASSERT_EQ(*prep->statement->Step(), WriteStep::kRow);
+    ASSERT_EQ(*prep->statement->Step(), WriteStep::Row);
     // busy == 0 proves all prior reader locks were cleanly released back to the OS!
     EXPECT_EQ(*prep->statement->row()[0].integer_value(), 0);
-    ASSERT_EQ(*prep->statement->Step(), WriteStep::kDone);
+    ASSERT_EQ(*prep->statement->Step(), WriteStep::Done);
     ASSERT_TRUE(prep->statement->Finalize().has_value());
   }
 
@@ -247,7 +247,7 @@ TEST(WalConcurrentScalingTest, ConcurrentReadersWithActiveWriterAndCheckpointsPr
       WriteStatement& stmt = *prep->statement;
       while (!stop.load(std::memory_order_acquire)) {
         auto s = stmt.Step();
-        if (!s.has_value() || *s != WriteStep::kRow) {
+        if (!s.has_value() || *s != WriteStep::Row) {
           reader_errors.fetch_add(1U, std::memory_order_relaxed);
           break;
         }
@@ -304,9 +304,9 @@ TEST(WalConcurrentScalingTest, ConcurrentReadersWithActiveWriterAndCheckpointsPr
     ASSERT_TRUE(opened.has_value());
     auto prep = opened->Prepare(Utf8View{"PRAGMA wal_checkpoint(TRUNCATE);"});
     ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
-    ASSERT_EQ(*prep->statement->Step(), WriteStep::kRow);
+    ASSERT_EQ(*prep->statement->Step(), WriteStep::Row);
     EXPECT_EQ(*prep->statement->row()[0].integer_value(), 0);
-    ASSERT_EQ(*prep->statement->Step(), WriteStep::kDone);
+    ASSERT_EQ(*prep->statement->Step(), WriteStep::Done);
     ASSERT_TRUE(prep->statement->Finalize().has_value());
   }
 }

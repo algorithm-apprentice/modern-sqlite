@@ -439,23 +439,23 @@ Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
     EnterFault();
     return std::unexpected(std::move(reset.error()));
   }
-  const bool fast_int_key = key.size() == 1U && key[0].type() == SqlValueType::kInteger &&
-                            (columns[0].direction() == IndexSortDirection::kAscending ||
-                             columns[0].direction() == IndexSortDirection::kDescending);
-  const bool fast_two_int_key = key.size() == 2U && key[0].type() == SqlValueType::kInteger &&
-                                key[1].type() == SqlValueType::kInteger &&
-                                (columns[0].direction() == IndexSortDirection::kAscending ||
-                                 columns[0].direction() == IndexSortDirection::kDescending) &&
-                                (columns[1].direction() == IndexSortDirection::kAscending ||
-                                 columns[1].direction() == IndexSortDirection::kDescending);
+  const bool fast_int_key = key.size() == 1U && key[0].type() == SqlValueType::Integer &&
+                            (columns[0].direction() == IndexSortDirection::Ascending ||
+                             columns[0].direction() == IndexSortDirection::Descending);
+  const bool fast_two_int_key = key.size() == 2U && key[0].type() == SqlValueType::Integer &&
+                                key[1].type() == SqlValueType::Integer &&
+                                (columns[0].direction() == IndexSortDirection::Ascending ||
+                                 columns[0].direction() == IndexSortDirection::Descending) &&
+                                (columns[1].direction() == IndexSortDirection::Ascending ||
+                                 columns[1].direction() == IndexSortDirection::Descending);
   const std::int64_t target_int =
       (fast_int_key || fast_two_int_key) ? key[0].integer_value().value_or(0) : 0;
   const std::int64_t target_int1 = fast_two_int_key ? key[1].integer_value().value_or(0) : 0;
   const bool descending = (fast_int_key || fast_two_int_key) &&
-                          columns[0].direction() == IndexSortDirection::kDescending;
+                          columns[0].direction() == IndexSortDirection::Descending;
   const bool descending1 =
-      fast_two_int_key && columns[1].direction() == IndexSortDirection::kDescending;
-  const bool allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::kFour;
+      fast_two_int_key && columns[1].direction() == IndexSortDirection::Descending;
+  const bool allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::Four;
   while (true) {
     auto page = CurrentPage();
     if (!page.has_value()) {
@@ -486,7 +486,7 @@ Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
             ByteView local_payload{};
             if (page->TryDecodeIndexLocalCell(index, local_payload)) {
               auto comparison = CompareEncodedIndexRecord(
-                  local_payload, key, columns, EqualPrefixResult::kEquivalent, record_options_);
+                  local_payload, key, columns, EqualPrefixResult::Equivalent, record_options_);
               if (!comparison.has_value()) {
                 return std::unexpected(std::move(comparison.error()));
               }
@@ -706,9 +706,8 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
     MutableBtreePage parent = std::move(*opened_parent);
 
     const std::optional<StagedCell>& first_staged = current->staged_cells_[0];
-    const bool quick = current->type_ == BtreePageType::kLeafTable &&
-                       current->staged_count_ == 1U && first_staged.has_value() &&
-                       first_staged->index == current->cell_count_ &&
+    const bool quick = current->type_ == BtreePageType::LeafTable && current->staged_count_ == 1U &&
+                       first_staged.has_value() && first_staged->index == current->cell_count_ &&
                        parent.page_number_ != PageNumber{1} && parent.staged_count_ == 0U &&
                        parent.cell_count_ == child_index;
     Status balanced;
@@ -781,7 +780,7 @@ Status WritableCursor::InsertTable(std::int64_t rowid, ByteView payload, BtreeIn
   if (!seek.has_value()) {
     return std::unexpected(std::move(seek.error()));
   }
-  if (seek->exact && mode == BtreeInsertMode::kInsertOnly) {
+  if (seek->exact && mode == BtreeInsertMode::InsertOnly) {
     return std::unexpected(Constraint("table rowid already exists"));
   }
 
@@ -1004,7 +1003,7 @@ Result<bool> WritableCursor::InsertIndexRecord(ByteView record, BtreeInsertMode 
     }
   }
   auto inserted = InsertIndexAt(
-      record, *seek, mode == BtreeInsertMode::KeepExisting ? BtreeInsertMode::kInsertOnly : mode,
+      record, *seek, mode == BtreeInsertMode::KeepExisting ? BtreeInsertMode::InsertOnly : mode,
       workspace);
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
@@ -1049,7 +1048,7 @@ Result<bool> WritableCursor::TryFastAppendIndexLeaf(ByteView record) {
   const std::size_t hdr = page_number == PageNumber{1} ? 100U : 0U;
   const std::size_t usable_size = geometry_.usable_size().value();
   if (ro_bytes.size() < usable_size || hdr + 8U > usable_size ||
-      ro_bytes[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::kLeafIndex)}) {
+      ro_bytes[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::LeafIndex)}) {
     return false;
   }
   if (Load16(ro_bytes, hdr + 1U) != 0U) {
@@ -1096,7 +1095,7 @@ Result<bool> WritableCursor::TryFastAppendIndexLeaf(ByteView record) {
     const auto encoded =
         EncodeSqliteVarint(record.size(), writable.subspan(new_offset, varint_len));
     if (!encoded.has_value()) {
-      owner_->MarkRollbackRequiredAfter(ErrorCode::kMisuse, checkpoint);
+      owner_->MarkRollbackRequiredAfter(ErrorCode::Misuse, checkpoint);
       EnterFault();
       return std::unexpected(Misuse("index payload size cannot be encoded"));
     }
@@ -1171,12 +1170,12 @@ Status WritableCursor::AppendIndexRecord(const RecordView& record, BtreeWriteWor
                                        .comparison = kAppendSeekResult,
                                        .exact = false,
                                        .tree_depth = frame_count_},
-                       BtreeInsertMode::kInsertOnly, workspace);
+                       BtreeInsertMode::InsertOnly, workspace);
 }
 
 Status WritableCursor::InsertIndexAt(ByteView record, const IndexSeekResult& seek,
                                      BtreeInsertMode mode, BtreeWriteWorkspace& workspace) {
-  if (seek.exact && mode == BtreeInsertMode::kInsertOnly) {
+  if (seek.exact && mode == BtreeInsertMode::InsertOnly) {
     return std::unexpected(Constraint("index key already exists"));
   }
 

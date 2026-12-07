@@ -42,8 +42,8 @@ class ByteCount {
 };
 
 enum class ByteError {
-  kOutOfRange,
-  kDestinationTooSmall,
+  OutOfRange,
+  DestinationTooSmall,
 };
 
 [[nodiscard]] inline ByteView AsBytes(std::string_view value) noexcept {
@@ -70,7 +70,7 @@ enum class ByteError {
 [[nodiscard]] inline std::expected<ByteView, ByteError> Slice(ByteView value, ByteOffset offset,
                                                               ByteCount count) noexcept {
   if (offset.value() > value.size() || count.value() > value.size() - offset.value()) {
-    return std::unexpected(ByteError::kOutOfRange);
+    return std::unexpected(ByteError::OutOfRange);
   }
   return value.subspan(offset.value(), count.value());
 }
@@ -79,7 +79,7 @@ enum class ByteError {
                                                                      ByteOffset offset,
                                                                      ByteCount count) noexcept {
   if (offset.value() > value.size() || count.value() > value.size() - offset.value()) {
-    return std::unexpected(ByteError::kOutOfRange);
+    return std::unexpected(ByteError::OutOfRange);
   }
   return value.subspan(offset.value(), count.value());
 }
@@ -113,7 +113,7 @@ class ByteBuffer {
 [[nodiscard]] inline std::expected<void, ByteError> CopyBytes(MutableByteView destination,
                                                               ByteView source) noexcept {
   if (destination.size() < source.size()) {
-    return std::unexpected(ByteError::kDestinationTooSmall);
+    return std::unexpected(ByteError::DestinationTooSmall);
   }
   if (!source.empty()) {
     std::memmove(destination.data(), source.data(), source.size());

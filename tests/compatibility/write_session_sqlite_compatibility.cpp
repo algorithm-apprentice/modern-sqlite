@@ -203,7 +203,7 @@ void ExecuteSqlite(sqlite3* database, std::string_view sql) {
 
 void ExecuteModern(modern_sqlite::WriteSession& session, std::string_view sql) {
   modern_sqlite::WriteStatement statement = Prepare(session, sql);
-  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::kDone) {
+  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::Done) {
     throw std::runtime_error{"Modern write statement produced a row"};
   }
 }
@@ -385,18 +385,18 @@ struct TraceCase {
 
 [[nodiscard]] TraceValue CopyModernValue(const modern_sqlite::SqlValue& value) {
   switch (value.type()) {
-    case modern_sqlite::SqlValueType::kNull:
+    case modern_sqlite::SqlValueType::Null:
       return TraceValue{};
-    case modern_sqlite::SqlValueType::kInteger:
+    case modern_sqlite::SqlValueType::Integer:
       return TraceValue{.storage =
                             TakeOptional(value.integer_value(), "Modern INTEGER has no payload")};
-    case modern_sqlite::SqlValueType::kReal:
+    case modern_sqlite::SqlValueType::Real:
       return TraceValue{.storage = TakeOptional(value.real_value(), "Modern REAL has no payload")};
-    case modern_sqlite::SqlValueType::kText:
+    case modern_sqlite::SqlValueType::Text:
       return TraceValue{
           .storage =
               std::string{TakeOptional(value.text_value(), "Modern TEXT has no payload").bytes()}};
-    case modern_sqlite::SqlValueType::kBlob: {
+    case modern_sqlite::SqlValueType::Blob: {
       const modern_sqlite::ByteView bytes =
           TakeOptional(value.blob_value(), "Modern BLOB has no payload");
       std::vector<unsigned char> copy;
@@ -481,7 +481,7 @@ void CaptureSqliteState(sqlite3* database, TraceOutcome& outcome) {
       outcome.primary_code = stepped.error().primary_sqlite_code();
       break;
     }
-    if (*stepped == modern_sqlite::WriteStep::kDone) {
+    if (*stepped == modern_sqlite::WriteStep::Done) {
       break;
     }
     TraceRow row;
@@ -911,7 +911,7 @@ void InsertBoundValues(modern_sqlite::WriteSession& session) {
   RequireStatus(statement.Bind(3, modern_sqlite::SqlValue::Integer(7)));
   RequireStatus(
       statement.Bind(4, modern_sqlite::SqlValue::Blob(modern_sqlite::ByteBuffer::CopyOf(payload))));
-  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::kDone) {
+  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::Done) {
     throw std::runtime_error{"bound compatibility INSERT produced a row"};
   }
   RequireStatus(statement.Finalize());
@@ -922,7 +922,7 @@ void InsertNamedRow(modern_sqlite::WriteSession& session, std::int64_t rowid, st
       Prepare(session, "INSERT INTO Items(id,Name) VALUES(?1,?2)");
   RequireStatus(statement.Bind(1, modern_sqlite::SqlValue::Integer(rowid)));
   RequireStatus(statement.Bind(2, modern_sqlite::SqlValue::Text(std::move(name))));
-  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::kDone) {
+  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::Done) {
     throw std::runtime_error{"boundary compatibility INSERT produced a row"};
   }
   RequireStatus(statement.Finalize());
@@ -933,7 +933,7 @@ void VerifyModernEmbeddedValue(const std::filesystem::path& path) {
   modern_sqlite::WriteStatement statement = Prepare(session,
                                                     "SELECT Name,Score,Payload FROM Items "
                                                     "WHERE id=30");
-  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::kRow ||
+  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::Row ||
       statement.row().size() != 3U) {
     throw std::runtime_error{"Modern did not return the embedded compatibility row"};
   }
@@ -944,7 +944,7 @@ void VerifyModernEmbeddedValue(const std::filesystem::path& path) {
           std::string_view{"nul\0text", 8} ||
       TakeOptional(statement.row()[1].real_value(), "embedded score is missing") != 7.0 ||
       !std::ranges::equal(actual_payload, expected_payload) ||
-      TakeValue(statement.Step()) != modern_sqlite::WriteStep::kDone) {
+      TakeValue(statement.Step()) != modern_sqlite::WriteStep::Done) {
     throw std::runtime_error{"Modern disagrees after the page-size handoff"};
   }
   RequireStatus(statement.Finalize());
@@ -1096,7 +1096,7 @@ void VerifyUnsupportedMutationBoundaries(const std::filesystem::path& path) {
     ExecuteModern(session, "DELETE FROM Indexed WHERE id=2");
     const auto prepared =
         session.Prepare(modern_sqlite::Utf8View{"DELETE FROM Wr WHERE key='key'"});
-    if (prepared.has_value() || prepared.error().code() != modern_sqlite::ErrorCode::kGeneric) {
+    if (prepared.has_value() || prepared.error().code() != modern_sqlite::ErrorCode::Generic) {
       throw std::runtime_error{"Modern accepted an unsupported WITHOUT ROWID mutation"};
     }
   }
@@ -1358,12 +1358,12 @@ class ChildLockWorker final {
     return std::unexpected(std::move(prepared.error()));
   }
   if (!prepared->statement.has_value()) {
-    return modern_sqlite::WriteStep::kDone;
+    return modern_sqlite::WriteStep::Done;
   }
-  modern_sqlite::Result<modern_sqlite::WriteStep> step = modern_sqlite::WriteStep::kDone;
+  modern_sqlite::Result<modern_sqlite::WriteStep> step = modern_sqlite::WriteStep::Done;
   while (true) {
     step = prepared->statement->Step();
-    if (!step.has_value() || *step == modern_sqlite::WriteStep::kDone) {
+    if (!step.has_value() || *step == modern_sqlite::WriteStep::Done) {
       break;
     }
   }
@@ -1562,8 +1562,8 @@ void VerifyConcurrentLocking(const std::filesystem::path& path, const TemporaryD
     modern_sqlite::WriteSession writer =
         TakeValue(modern_sqlite::WriteSession::Open(path.string()));
     const auto blocked = TryExecuteModern(writer, "BEGIN IMMEDIATE");
-    if (blocked.has_value() || blocked.error().code() != modern_sqlite::ErrorCode::kBusy ||
-        writer.database_lock() != modern_sqlite::DatabaseLock::kNone) {
+    if (blocked.has_value() || blocked.error().code() != modern_sqlite::ErrorCode::Busy ||
+        writer.database_lock() != modern_sqlite::DatabaseLock::None) {
       throw std::runtime_error{
           "Modern BEGIN IMMEDIATE must fail with kBusy against SQLite RESERVED"};
     }
@@ -1571,11 +1571,11 @@ void VerifyConcurrentLocking(const std::filesystem::path& path, const TemporaryD
     modern_sqlite::ReadSession reader = TakeValue(modern_sqlite::ReadSession::Open(path.string()));
     auto select = TakeValue(reader.Prepare(modern_sqlite::Utf8View{"SELECT count(*) FROM Items"}));
     if (!select.statement.has_value() ||
-        TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::kRow ||
+        TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::Row ||
         select.statement->row()[0].integer_value() != 1) {
       throw std::runtime_error{"Modern ReadSession must read concurrently against SQLite RESERVED"};
     }
-    if (TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::kDone) {
+    if (TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::Done) {
       throw std::runtime_error{"unexpected extra row during SQLite RESERVED read"};
     }
     RequireStatus(select.statement->Finalize());
@@ -1609,8 +1609,8 @@ void VerifyConcurrentLocking(const std::filesystem::path& path, const TemporaryD
     ExecuteModern(writer, "BEGIN IMMEDIATE");
     ExecuteModern(writer, "INSERT INTO Items VALUES(11, 'modern-pending')");
     const auto busy_commit = TryExecuteModern(writer, "COMMIT");
-    if (busy_commit.has_value() || busy_commit.error().code() != modern_sqlite::ErrorCode::kBusy ||
-        writer.database_lock() != modern_sqlite::DatabaseLock::kPending || writer.autocommit()) {
+    if (busy_commit.has_value() || busy_commit.error().code() != modern_sqlite::ErrorCode::Busy ||
+        writer.database_lock() != modern_sqlite::DatabaseLock::Pending || writer.autocommit()) {
       throw std::runtime_error{"Modern COMMIT must hold PENDING and stay open on SQLite SHARED"};
     }
 
@@ -1626,7 +1626,7 @@ void VerifyConcurrentLocking(const std::filesystem::path& path, const TemporaryD
       throw std::runtime_error{"sqlite-hold-shared worker failed"};
     }
     ExecuteModern(writer, "COMMIT");
-    if (!writer.autocommit() || writer.database_lock() != modern_sqlite::DatabaseLock::kNone) {
+    if (!writer.autocommit() || writer.database_lock() != modern_sqlite::DatabaseLock::None) {
       throw std::runtime_error{"Modern retry COMMIT did not release locks cleanly"};
     }
   }
@@ -1640,7 +1640,7 @@ void VerifyConcurrentLocking(const std::filesystem::path& path, const TemporaryD
 
     modern_sqlite::ReadSession reader = TakeValue(modern_sqlite::ReadSession::Open(path.string()));
     const auto blocked = reader.Prepare(modern_sqlite::Utf8View{"SELECT count(*) FROM Items"});
-    if (blocked.has_value() || blocked.error().code() != modern_sqlite::ErrorCode::kBusy) {
+    if (blocked.has_value() || blocked.error().code() != modern_sqlite::ErrorCode::Busy) {
       throw std::runtime_error{"Modern ReadSession must see kBusy against SQLite EXCLUSIVE"};
     }
     TouchSignalFile(release);
@@ -1683,7 +1683,7 @@ void VerifyWalInterop(const std::filesystem::path& sqlite_wal_path,
         TakeValue(modern_sqlite::ReadSession::Open(sqlite_wal_path.string()));
     auto select = TakeValue(reader.Prepare(modern_sqlite::Utf8View{"SELECT count(*) FROM Items"}));
     if (!select.statement.has_value() ||
-        TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::kRow ||
+        TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::Row ||
         select.statement->row()[0].integer_value() != 2 || !reader.wal_mode()) {
       throw std::runtime_error{"Modern ReadSession failed to read live SQLite WAL snapshot"};
     }
@@ -1728,7 +1728,7 @@ void VerifyWalInterop(const std::filesystem::path& sqlite_wal_path,
       auto select =
           TakeValue(modern.Prepare(modern_sqlite::Utf8View{"SELECT count(*) FROM Items"}));
       if (!select.statement.has_value() ||
-          TakeValue(select.statement->Step()) != modern_sqlite::WriteStep::kRow ||
+          TakeValue(select.statement->Step()) != modern_sqlite::WriteStep::Row ||
           select.statement->row()[0].integer_value() != 3) {
         throw std::runtime_error{"Modern did not observe SQLite WAL commit on Modern WAL"};
       }
@@ -1754,7 +1754,7 @@ void VerifyWalInterop(const std::filesystem::path& sqlite_wal_path,
       ExecuteModern(modern, "INSERT INTO Items VALUES(6, 'after-sqlite-snap-6')");
 
       const auto passive =
-          TakeValue(modern.CheckpointWal(modern_sqlite::WriteSession::CheckpointMode::kPassive));
+          TakeValue(modern.CheckpointWal(modern_sqlite::WriteSession::CheckpointMode::Passive));
       if (!passive.busy || passive.checkpointed_frames >= passive.log_frames) {
         throw std::runtime_error{
             "Modern PASSIVE checkpoint did not respect SQLite live -shm read mark"};
@@ -1766,7 +1766,7 @@ void VerifyWalInterop(const std::filesystem::path& sqlite_wal_path,
       }
 
       const auto trunc =
-          TakeValue(modern.CheckpointWal(modern_sqlite::WriteSession::CheckpointMode::kTruncate));
+          TakeValue(modern.CheckpointWal(modern_sqlite::WriteSession::CheckpointMode::Truncate));
       if (trunc.busy || trunc.log_frames != 0U ||
           std::filesystem::file_size(modern_wal_path.string() + "-wal") != 0U) {
         throw std::runtime_error{"Modern TRUNCATE checkpoint did not truncate WAL to 0 bytes"};
@@ -1830,21 +1830,21 @@ void VerifyWalInterop(const std::filesystem::path& sqlite_wal_path,
 
 [[nodiscard]] std::string FormatModernCell(const modern_sqlite::SqlValue& val) {
   switch (val.type()) {
-    case modern_sqlite::SqlValueType::kNull:
+    case modern_sqlite::SqlValueType::Null:
       return "NULL";
-    case modern_sqlite::SqlValueType::kInteger:
+    case modern_sqlite::SqlValueType::Integer:
       return "I:" + std::to_string(val.integer_value().value_or(0));
-    case modern_sqlite::SqlValueType::kReal: {
+    case modern_sqlite::SqlValueType::Real: {
       std::array<char, 64> buf{};
       static_cast<void>(
           std::snprintf(buf.data(), buf.size(), "R:%.12g", val.real_value().value_or(0.0)));
       return std::string{buf.data()};
     }
-    case modern_sqlite::SqlValueType::kText: {
+    case modern_sqlite::SqlValueType::Text: {
       const auto text = val.text_value();
       return "T:" + std::string{text.has_value() ? text->bytes() : std::string_view{}};
     }
-    case modern_sqlite::SqlValueType::kBlob: {
+    case modern_sqlite::SqlValueType::Blob: {
       const auto blob = val.blob_value();
       return "B:" + std::to_string(blob.has_value() ? blob->size_bytes() : std::size_t{0});
     }
@@ -1916,7 +1916,7 @@ void VerifyWindowFunctionsDifferential(const std::filesystem::path& path) {
         static_cast<void>(ignored_fin);
         return std::nullopt;
       }
-      if (*step != modern_sqlite::WriteStep::kRow) {
+      if (*step != modern_sqlite::WriteStep::Row) {
         break;
       }
       std::string line;
@@ -2236,7 +2236,7 @@ void VerifyConstraintsAndInsertSelectDifferential(
           ok = false;
           break;
         }
-        if (*step != modern_sqlite::WriteStep::kRow) {
+        if (*step != modern_sqlite::WriteStep::Row) {
           break;
         }
         std::string line;
@@ -2759,7 +2759,7 @@ void VerifyViewsAndTriggersDifferential(const std::filesystem::path& modern_path
           ok = false;
           break;
         }
-        if (*step != modern_sqlite::WriteStep::kRow) {
+        if (*step != modern_sqlite::WriteStep::Row) {
           break;
         }
         std::string line;
@@ -3087,7 +3087,7 @@ void VerifyForeignKeysDifferential(const std::filesystem::path& modern_path,
           out.error = step.error().ToString();
           break;
         }
-        if (*step != modern_sqlite::WriteStep::kRow) {
+        if (*step != modern_sqlite::WriteStep::Row) {
           break;
         }
         std::string line;
@@ -3381,7 +3381,7 @@ void VerifyUpsertReturningStrictDifferential(const std::filesystem::path& modern
           out.error = step.error().ToString();
           break;
         }
-        if (*step != modern_sqlite::WriteStep::kRow) {
+        if (*step != modern_sqlite::WriteStep::Row) {
           break;
         }
         std::string line;
@@ -3462,7 +3462,7 @@ void VerifyUpsertReturningStrictDifferential(const std::filesystem::path& modern
     std::vector<std::string> returned;
     while (true) {
       const auto step = TakeValue(prep.statement->Step());
-      if (step == modern_sqlite::WriteStep::kDone) {
+      if (step == modern_sqlite::WriteStep::Done) {
         break;
       }
       const auto r = prep.statement->row();
@@ -3719,7 +3719,7 @@ void VerifyGeneratedColumnsDifferential(const std::filesystem::path& modern_path
           out.error = step.error().ToString();
           break;
         }
-        if (*step != modern_sqlite::WriteStep::kRow) {
+        if (*step != modern_sqlite::WriteStep::Row) {
           break;
         }
         std::string line;
@@ -3811,7 +3811,7 @@ void VerifyGeneratedColumnsDifferential(const std::filesystem::path& modern_path
     std::vector<std::string> wr_rows;
     while (true) {
       const auto step = TakeValue(read_wr.statement->Step());
-      if (step == modern_sqlite::WriteStep::kDone) {
+      if (step == modern_sqlite::WriteStep::Done) {
         break;
       }
       const auto r = read_wr.statement->row();
@@ -3830,7 +3830,7 @@ void VerifyGeneratedColumnsDifferential(const std::filesystem::path& modern_path
     std::vector<std::string> short_rows;
     while (true) {
       const auto step = TakeValue(read_short.statement->Step());
-      if (step == modern_sqlite::WriteStep::kDone) {
+      if (step == modern_sqlite::WriteStep::Done) {
         break;
       }
       const auto r = read_short.statement->row();
@@ -4147,7 +4147,7 @@ void VerifyAlterTableDifferential(const std::filesystem::path& modern_path,
           out.error = step.error().ToString();
           break;
         }
-        if (*step != modern_sqlite::WriteStep::kRow) {
+        if (*step != modern_sqlite::WriteStep::Row) {
           break;
         }
         std::string line;
@@ -4583,7 +4583,7 @@ void VerifyDropTableAndCtasDifferential(const std::filesystem::path& modern_path
           out.error = step.error().ToString();
           break;
         }
-        if (*step == modern_sqlite::WriteStep::kDone) {
+        if (*step == modern_sqlite::WriteStep::Done) {
           break;
         }
         std::string line;
@@ -4593,20 +4593,20 @@ void VerifyDropTableAndCtasDifferential(const std::filesystem::path& modern_path
             line.push_back('|');
           }
           switch (row[c].type()) {
-            case modern_sqlite::SqlValueType::kNull:
+            case modern_sqlite::SqlValueType::Null:
               line.append("NULL");
               break;
-            case modern_sqlite::SqlValueType::kInteger:
+            case modern_sqlite::SqlValueType::Integer:
               line.append("I:" + std::to_string(*row[c].integer_value()));
               break;
-            case modern_sqlite::SqlValueType::kReal:
+            case modern_sqlite::SqlValueType::Real:
               line.append("R:" + std::to_string(*row[c].real_value()));
               break;
-            case modern_sqlite::SqlValueType::kText:
+            case modern_sqlite::SqlValueType::Text:
               line.append("T:");
               line.append(row[c].text_value()->bytes());
               break;
-            case modern_sqlite::SqlValueType::kBlob:
+            case modern_sqlite::SqlValueType::Blob:
               line.append("B:" + std::to_string(row[c].blob_value()->size()));
               break;
           }
@@ -4977,7 +4977,7 @@ void VerifyCorePragmasDifferential(const std::filesystem::path& modern_path,
           out.error = step.error().ToString();
           break;
         }
-        if (*step == modern_sqlite::WriteStep::kDone) {
+        if (*step == modern_sqlite::WriteStep::Done) {
           break;
         }
         std::string line;
@@ -4987,20 +4987,20 @@ void VerifyCorePragmasDifferential(const std::filesystem::path& modern_path,
             line.push_back('|');
           }
           switch (row[c].type()) {
-            case modern_sqlite::SqlValueType::kNull:
+            case modern_sqlite::SqlValueType::Null:
               line.append("NULL");
               break;
-            case modern_sqlite::SqlValueType::kInteger:
+            case modern_sqlite::SqlValueType::Integer:
               line.append("I:" + std::to_string(*row[c].integer_value()));
               break;
-            case modern_sqlite::SqlValueType::kReal:
+            case modern_sqlite::SqlValueType::Real:
               line.append("R:" + std::to_string(*row[c].real_value()));
               break;
-            case modern_sqlite::SqlValueType::kText:
+            case modern_sqlite::SqlValueType::Text:
               line.append("T:");
               line.append(row[c].text_value()->bytes());
               break;
-            case modern_sqlite::SqlValueType::kBlob:
+            case modern_sqlite::SqlValueType::Blob:
               line.append("B:" + std::to_string(row[c].blob_value()->size()));
               break;
           }
@@ -5080,7 +5080,7 @@ void VerifyCorePragmasDifferential(const std::filesystem::path& modern_path,
       std::string result;
       while (true) {
         const auto step = TakeValue(prep.statement->Step());
-        if (step == modern_sqlite::WriteStep::kDone) {
+        if (step == modern_sqlite::WriteStep::Done) {
           break;
         }
         if (!result.empty()) {
@@ -5091,9 +5091,9 @@ void VerifyCorePragmasDifferential(const std::filesystem::path& modern_path,
           if (i > 0U) {
             result.push_back('|');
           }
-          if (row[i].type() == modern_sqlite::SqlValueType::kInteger) {
+          if (row[i].type() == modern_sqlite::SqlValueType::Integer) {
             result.append(std::to_string(*row[i].integer_value()));
-          } else if (row[i].type() == modern_sqlite::SqlValueType::kText) {
+          } else if (row[i].type() == modern_sqlite::SqlValueType::Text) {
             result.append(row[i].text_value()->bytes());
           } else {
             result.append("NULL");

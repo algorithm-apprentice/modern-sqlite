@@ -55,12 +55,12 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
   return CatalogIndexTerm{
       .target = ColumnId{column},
       .collation_name = "BINARY",
-      .order = SortOrder::kAscending,
+      .order = SortOrder::Ascending,
   };
 }
 
 [[nodiscard]] CatalogIndexTerm ColumnTerm(std::size_t column, std::string collation,
-                                          SortOrder order = SortOrder::kAscending) {
+                                          SortOrder order = SortOrder::Ascending) {
   return CatalogIndexTerm{
       .target = ColumnId{column},
       .collation_name = std::move(collation),
@@ -72,7 +72,7 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
   return CatalogIndexTerm{
       .target = RowIdIndexTerm{},
       .collation_name = "BINARY",
-      .order = SortOrder::kAscending,
+      .order = SortOrder::Ascending,
   };
 }
 
@@ -154,9 +154,9 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
       .name = "sqlite_autoindex_wr_1",
       .table = TableId{2},
       .root_page = RootPageId{4},
-      .origin = IndexOrigin::kPrimaryKey,
+      .origin = IndexOrigin::PrimaryKey,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -211,7 +211,7 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
       .name = "items_name",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
@@ -286,7 +286,7 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
               CatalogColumnInput{
                   .name = "Code",
                   .declared_type = "TEXT",
-                  .not_null_conflict = ConflictAction::kDefault,
+                  .not_null_conflict = ConflictAction::Default,
               },
               CatalogColumnInput{
                   .name = "Payload",
@@ -306,12 +306,12 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
       .name = "items_category_score",
       .table = TableId{0},
       .root_page = RootPageId{10},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 2,
       .terms =
           {
               ColumnTerm(1, "NOCASE"),
-              ColumnTerm(2, "BINARY", SortOrder::kDescending),
+              ColumnTerm(2, "BINARY", SortOrder::Descending),
               RowIdTerm(),
           },
       .statistics =
@@ -326,11 +326,11 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
       .name = "items_score_desc",
       .table = TableId{0},
       .root_page = RootPageId{11},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
-              ColumnTerm(2, "BINARY", SortOrder::kDescending),
+              ColumnTerm(2, "BINARY", SortOrder::Descending),
               RowIdTerm(),
           },
       .statistics =
@@ -345,7 +345,7 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
       .name = "items_flag",
       .table = TableId{0},
       .root_page = RootPageId{12},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
@@ -364,9 +364,9 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
       .name = "items_code_unique",
       .table = TableId{0},
       .root_page = RootPageId{13},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -386,7 +386,7 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
       .name = "items_partial",
       .table = TableId{0},
       .root_page = RootPageId{14},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
@@ -404,7 +404,7 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
       .name = "items_expression",
       .table = TableId{0},
       .root_page = RootPageId{15},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
@@ -415,7 +415,7 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
                           .expression = expression_term,
                       },
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
               RowIdTerm(),
           },
@@ -433,11 +433,10 @@ static_assert(!std::is_convertible_v<PhysicalNodeId, BoundExpressionId>);
 
 [[nodiscard]] BindEnvironment TestEnvironment() {
   static const std::array<ScalarFunction, 2> functions{{
-      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnOne},
-      ScalarFunction{"volatile_key", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
-                     ReturnOne},
+      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnOne},
+      ScalarFunction{"volatile_key", FunctionArity::Exact(0), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, ReturnOne},
   }};
   static const FunctionRegistry registry{functions, CoreFunctionRegistry().aggregate_functions()};
   static const std::array<const Collation*, 3> collations{
@@ -514,7 +513,7 @@ class ReverseCollation final : public Collation {
       .name = "custom_value",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
@@ -620,46 +619,46 @@ class ReverseCollation final : public Collation {
 }
 
 TEST(PhysicalPlanApi, ExposesStableKindsErrorsAndOwnership) {
-  EXPECT_EQ("single_row", PhysicalAccessKindName(PhysicalAccessKind::kSingleRow));
-  EXPECT_EQ("empty", PhysicalAccessKindName(PhysicalAccessKind::kEmpty));
-  EXPECT_EQ("table_scan", PhysicalAccessKindName(PhysicalAccessKind::kTableScan));
-  EXPECT_EQ("rowid_lookup", PhysicalAccessKindName(PhysicalAccessKind::kRowIdLookup));
-  EXPECT_EQ("index_scan", PhysicalAccessKindName(PhysicalAccessKind::kIndexScan));
+  EXPECT_EQ("single_row", PhysicalAccessKindName(PhysicalAccessKind::SingleRow));
+  EXPECT_EQ("empty", PhysicalAccessKindName(PhysicalAccessKind::Empty));
+  EXPECT_EQ("table_scan", PhysicalAccessKindName(PhysicalAccessKind::TableScan));
+  EXPECT_EQ("rowid_lookup", PhysicalAccessKindName(PhysicalAccessKind::RowIdLookup));
+  EXPECT_EQ("index_scan", PhysicalAccessKindName(PhysicalAccessKind::IndexScan));
   EXPECT_EQ("unknown",
             PhysicalAccessKindName(static_cast<PhysicalAccessKind>(255)));  // NOLINT
-  EXPECT_EQ("empty", MutationAccessKindName(MutationAccessKind::kEmpty));
-  EXPECT_EQ("rowid_lookup", MutationAccessKindName(MutationAccessKind::kRowIdLookup));
+  EXPECT_EQ("empty", MutationAccessKindName(MutationAccessKind::Empty));
+  EXPECT_EQ("rowid_lookup", MutationAccessKindName(MutationAccessKind::RowIdLookup));
   EXPECT_EQ("unknown",
             MutationAccessKindName(static_cast<MutationAccessKind>(255)));  // NOLINT
-  EXPECT_EQ("statement", MutationAtomicityName(MutationAtomicity::kStatement));
+  EXPECT_EQ("statement", MutationAtomicityName(MutationAtomicity::StatementScope));
   EXPECT_EQ("unknown",
             MutationAtomicityName(static_cast<MutationAtomicity>(255)));  // NOLINT
 
-  EXPECT_EQ("index_scan", PhysicalNodeKindName(PhysicalNodeKind::kIndexScan));
-  EXPECT_EQ("guard", PhysicalNodeKindName(PhysicalNodeKind::kGuard));
-  EXPECT_EQ("projection", PhysicalNodeKindName(PhysicalNodeKind::kProjection));
-  EXPECT_EQ("sort", PhysicalNodeKindName(PhysicalNodeKind::kSort));
-  EXPECT_EQ("output", PhysicalNodeKindName(PhysicalNodeKind::kOutput));
-  EXPECT_EQ("values", PhysicalNodeKindName(PhysicalNodeKind::kValues));
-  EXPECT_EQ("distinct", PhysicalNodeKindName(PhysicalNodeKind::kDistinct));
-  EXPECT_EQ("compound", PhysicalNodeKindName(PhysicalNodeKind::kCompound));
-  EXPECT_EQ("advanced_order", PhysicalNodeKindName(PhysicalNodeKind::kAdvancedOrder));
-  EXPECT_EQ("aggregate", PhysicalNodeKindName(PhysicalNodeKind::kAggregate));
-  EXPECT_EQ("having", PhysicalNodeKindName(PhysicalNodeKind::kHaving));
+  EXPECT_EQ("index_scan", PhysicalNodeKindName(PhysicalNodeKind::IndexScan));
+  EXPECT_EQ("guard", PhysicalNodeKindName(PhysicalNodeKind::Guard));
+  EXPECT_EQ("projection", PhysicalNodeKindName(PhysicalNodeKind::Projection));
+  EXPECT_EQ("sort", PhysicalNodeKindName(PhysicalNodeKind::Sort));
+  EXPECT_EQ("output", PhysicalNodeKindName(PhysicalNodeKind::Output));
+  EXPECT_EQ("values", PhysicalNodeKindName(PhysicalNodeKind::Values));
+  EXPECT_EQ("distinct", PhysicalNodeKindName(PhysicalNodeKind::Distinct));
+  EXPECT_EQ("compound", PhysicalNodeKindName(PhysicalNodeKind::Compound));
+  EXPECT_EQ("advanced_order", PhysicalNodeKindName(PhysicalNodeKind::AdvancedOrder));
+  EXPECT_EQ("aggregate", PhysicalNodeKindName(PhysicalNodeKind::Aggregate));
+  EXPECT_EQ("having", PhysicalNodeKindName(PhysicalNodeKind::Having));
   EXPECT_EQ("unknown",
             PhysicalNodeKindName(static_cast<PhysicalNodeKind>(255)));  // NOLINT
 
-  EXPECT_EQ("invalid_input", OptimizerErrorCodeName(OptimizerErrorCode::kInvalidInput));
-  EXPECT_EQ("unsupported_feature", OptimizerErrorCodeName(OptimizerErrorCode::kUnsupportedFeature));
-  EXPECT_EQ("internal_invariant", OptimizerErrorCodeName(OptimizerErrorCode::kInternalInvariant));
+  EXPECT_EQ("invalid_input", OptimizerErrorCodeName(OptimizerErrorCode::InvalidInput));
+  EXPECT_EQ("unsupported_feature", OptimizerErrorCodeName(OptimizerErrorCode::UnsupportedFeature));
+  EXPECT_EQ("internal_invariant", OptimizerErrorCodeName(OptimizerErrorCode::InternalInvariant));
   EXPECT_EQ("unknown",
             OptimizerErrorCodeName(static_cast<OptimizerErrorCode>(255)));  // NOLINT
-  EXPECT_EQ(ErrorCode::kMisuse,
-            OptimizerError{.code = OptimizerErrorCode::kInvalidInput}.base_error_code());
-  EXPECT_EQ(ErrorCode::kGeneric,
-            OptimizerError{.code = OptimizerErrorCode::kUnsupportedFeature}.base_error_code());
-  EXPECT_EQ(ErrorCode::kInternal,
-            OptimizerError{.code = OptimizerErrorCode::kInternalInvariant}.base_error_code());
+  EXPECT_EQ(ErrorCode::Misuse,
+            OptimizerError{.code = OptimizerErrorCode::InvalidInput}.base_error_code());
+  EXPECT_EQ(ErrorCode::Generic,
+            OptimizerError{.code = OptimizerErrorCode::UnsupportedFeature}.base_error_code());
+  EXPECT_EQ(ErrorCode::Internal,
+            OptimizerError{.code = OptimizerErrorCode::InternalInvariant}.base_error_code());
 }
 
 TEST(PhysicalPlan, PlansAndExplainsLexicallyOwnedScalarAndExistsQueries) {
@@ -706,7 +705,7 @@ TEST(PhysicalPlan, AdmitsAncestorProbeKeysAndGuardsButNotTheProducersOwnRow) {
     SCOPED_TRACE(sql);
     const PhysicalPlan self = OptimizeOrThrow(sql, TestCatalog());
     ASSERT_NE(nullptr, self.selected_candidate());
-    EXPECT_EQ(PhysicalAccessKind::kTableScan, self.selected_candidate()->kind);
+    EXPECT_EQ(PhysicalAccessKind::TableScan, self.selected_candidate()->kind);
   }
 }
 
@@ -894,18 +893,18 @@ TEST(PhysicalPlan, PlansGlobalAggregate) {
   OptimizeLogicalPlanResult physical = OptimizeLogicalPlan(std::move(*logical));
   ASSERT_TRUE(physical.has_value()) << physical.error().detail;
   ASSERT_EQ(3U, physical->nodes().size());
-  EXPECT_EQ(PhysicalNodeKind::kTableScan, PhysicalNodeKindOf(physical->nodes()[0]));
-  EXPECT_EQ(PhysicalNodeKind::kAggregate, PhysicalNodeKindOf(physical->nodes()[1]));
-  EXPECT_EQ(PhysicalNodeKind::kProjection, PhysicalNodeKindOf(physical->nodes()[2]));
+  EXPECT_EQ(PhysicalNodeKind::TableScan, PhysicalNodeKindOf(physical->nodes()[0]));
+  EXPECT_EQ(PhysicalNodeKind::Aggregate, PhysicalNodeKindOf(physical->nodes()[1]));
+  EXPECT_EQ(PhysicalNodeKind::Projection, PhysicalNodeKindOf(physical->nodes()[2]));
   const auto& aggregate = std::get<PhysicalAggregateNode>(physical->nodes()[1].payload);
   EXPECT_EQ(PhysicalNodeId{0}, aggregate.input);
   EXPECT_EQ(0U, aggregate.core_index);
-  EXPECT_EQ(PhysicalAggregateStrategy::kGlobal, aggregate.strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::Global, aggregate.strategy);
   EXPECT_FALSE(aggregate.min_max.has_value());
   EXPECT_TRUE(aggregate.grouping_order.empty());
   EXPECT_TRUE(aggregate.at_most_one_row);
   ASSERT_EQ(1U, physical->candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kTableScan, physical->selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::TableScan, physical->selected_candidate()->kind);
   EXPECT_EQ(
       "CORE 0 SCAN \"Items\"\n"
       "AGGREGATE CORE 0 GLOBAL",
@@ -930,12 +929,12 @@ TEST(PhysicalPlan, PlansStableSortedGrouping) {
   ASSERT_TRUE(physical.has_value()) << physical.error().detail;
   ASSERT_EQ(3U, physical->nodes().size());
   const auto& aggregate = std::get<PhysicalAggregateNode>(physical->nodes()[1].payload);
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, aggregate.strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, aggregate.strategy);
   EXPECT_FALSE(aggregate.min_max.has_value());
   ASSERT_EQ(1U, aggregate.grouping_order.size());
   EXPECT_EQ(0U, aggregate.grouping_order[0].group_term_index);
-  EXPECT_EQ(SortOrder::kAscending, aggregate.grouping_order[0].order);
-  EXPECT_EQ(BoundNullPlacement::kFirst, aggregate.grouping_order[0].null_placement);
+  EXPECT_EQ(SortOrder::Ascending, aggregate.grouping_order[0].order);
+  EXPECT_EQ(BoundNullPlacement::First, aggregate.grouping_order[0].null_placement);
   EXPECT_FALSE(aggregate.at_most_one_row);
   EXPECT_EQ(
       "CORE 0 SCAN \"Items\"\n"
@@ -948,13 +947,13 @@ TEST(PhysicalPlan, PreservesEmptyAndSingleRowAggregateInputs) {
 
   const PhysicalPlan empty_global = OptimizeOrThrow("SELECT count() FROM Items WHERE 0", catalog);
   EXPECT_TRUE(std::holds_alternative<PhysicalTableScanNode>(empty_global.nodes().front().payload));
-  EXPECT_EQ(PhysicalAggregateStrategy::kGlobal, AggregateNode(empty_global).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::Global, AggregateNode(empty_global).strategy);
   EXPECT_TRUE(AggregateNode(empty_global).at_most_one_row);
 
   const PhysicalPlan empty_group =
       OptimizeOrThrow("SELECT Name,count() FROM Items WHERE 0 GROUP BY Name", catalog);
   EXPECT_TRUE(std::holds_alternative<PhysicalTableScanNode>(empty_group.nodes().front().payload));
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, AggregateNode(empty_group).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(empty_group).strategy);
   EXPECT_FALSE(AggregateNode(empty_group).at_most_one_row);
   for (const PhysicalPlan* plan : {&empty_global, &empty_group}) {
     EXPECT_TRUE(std::ranges::any_of(plan->nodes(), [](const PhysicalNode& node) {
@@ -965,7 +964,7 @@ TEST(PhysicalPlan, PreservesEmptyAndSingleRowAggregateInputs) {
 
   const PhysicalPlan single = OptimizeOrThrow("SELECT 1,count() GROUP BY 1", catalog);
   EXPECT_TRUE(std::holds_alternative<PhysicalSingleRowNode>(single.nodes().front().payload));
-  EXPECT_EQ(PhysicalAggregateStrategy::kOrderedGroup, AggregateNode(single).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::OrderedGroup, AggregateNode(single).strategy);
   EXPECT_TRUE(AggregateNode(single).at_most_one_row);
 
   const PhysicalPlan ordered_single =
@@ -988,8 +987,8 @@ TEST(PhysicalPlan, PlansAggregateDistinctAndCompoundCores) {
     }
   }
   EXPECT_EQ((std::vector{
-                PhysicalAggregateStrategy::kGlobal,
-                PhysicalAggregateStrategy::kSortedGroup,
+                PhysicalAggregateStrategy::Global,
+                PhysicalAggregateStrategy::SortedGroup,
             }),
             strategies);
 
@@ -1017,7 +1016,7 @@ TEST(PhysicalPlan, PlansAggregateDistinctAndCompoundCores) {
         return aggregate != nullptr && aggregate->core_index == 1U;
       });
   ASSERT_NE(constrained.nodes().end(), second_aggregate);
-  EXPECT_EQ(PhysicalAggregateStrategy::kOrderedGroup,
+  EXPECT_EQ(PhysicalAggregateStrategy::OrderedGroup,
             std::get<PhysicalAggregateNode>(second_aggregate->payload).strategy);
 }
 
@@ -1082,7 +1081,7 @@ TEST(PhysicalPlan, PublishesDeclaredJoinOrderAndEarliestReadyPredicateOwners) {
       EXPECT_EQ(BoundSourceId{static_cast<std::uint32_t>(scans++)}, scan->source);
     } else if (const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
                join != nullptr) {
-      EXPECT_EQ(SourceJoinKind::kCross, join->join);
+      EXPECT_EQ(SourceJoinKind::Cross, join->join);
       EXPECT_EQ(PhysicalNodeId{0}, join->left);
       EXPECT_EQ(PhysicalNodeId{1}, join->right);
       ++joins;
@@ -1097,8 +1096,8 @@ TEST(PhysicalPlan, PublishesDeclaredJoinOrderAndEarliestReadyPredicateOwners) {
   EXPECT_EQ((std::vector{BoundSourceId{0}, BoundSourceId{1}, BoundSourceId{1}}),
             filter->predicate_sources);
   EXPECT_EQ(filter->predicates.size(), filter->predicate_sources.size());
-  EXPECT_EQ("nested_loop_join", PhysicalNodeKindName(PhysicalNodeKind::kNestedLoopJoin));
-  EXPECT_EQ("join", LogicalNodeKindName(LogicalNodeKind::kJoin));
+  EXPECT_EQ("nested_loop_join", PhysicalNodeKindName(PhysicalNodeKind::NestedLoopJoin));
+  EXPECT_EQ("join", LogicalNodeKindName(LogicalNodeKind::Join));
   EXPECT_EQ(
       "CORE 0 SCAN \"Items\" SOURCE 0\nCORE 0 SCAN \"Items\" SOURCE 1\n"
       "CORE 0 NESTED LOOP CROSS JOIN",
@@ -1108,14 +1107,14 @@ TEST(PhysicalPlan, PublishesDeclaredJoinOrderAndEarliestReadyPredicateOwners) {
 TEST(PhysicalPlan, PlansJoinedAggregationWithoutClaimingFirstSourceAccessOrOrder) {
   const PhysicalPlan global = OptimizeOrThrow(
       "SELECT min(a.id),count() FROM Items a CROSS JOIN Items b ORDER BY 1", TestCatalog());
-  EXPECT_EQ(PhysicalAggregateStrategy::kGlobal, AggregateNode(global).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::Global, AggregateNode(global).strategy);
   EXPECT_TRUE(AggregateNode(global).at_most_one_row);
   EXPECT_FALSE(AggregateNode(global).min_max.has_value());
   EXPECT_TRUE(global.candidates().empty());
   const PhysicalPlan grouped = OptimizeOrThrow(
       "SELECT b.id,count() FROM Items a CROSS JOIN Items b GROUP BY b.id ORDER BY b.id",
       TestCatalog());
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, AggregateNode(grouped).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(grouped).strategy);
   EXPECT_FALSE(AggregateNode(grouped).at_most_one_row);
   EXPECT_TRUE(grouped.candidates().empty());
 }
@@ -1147,14 +1146,14 @@ TEST(PhysicalPlan, UsesNativeTinyJoinScanAndSingleSourceRowidShortcut) {
 
   const PhysicalPlan single = OptimizeOrThrow("SELECT id FROM Tiny WHERE rowid=?", catalog);
   ASSERT_NE(nullptr, single.selected_candidate());
-  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, single.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdLookup, single.selected_candidate()->kind);
 }
 
 TEST(PhysicalPlan, PreservesNativeShortcutsAcrossAdvancedAndAggregatePlanning) {
   const PhysicalPlan distinct =
       OptimizeOrThrow("SELECT DISTINCT Code FROM Items WHERE Code=?", IndexedCatalog());
   ASSERT_NE(nullptr, distinct.selected_candidate());
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, distinct.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, distinct.selected_candidate()->kind);
   EXPECT_EQ(IndexId{3}, distinct.selected_candidate()->index);
 
   for (const std::string_view sql : {"SELECT min(id) FROM Tiny WHERE rowid=?",
@@ -1162,7 +1161,7 @@ TEST(PhysicalPlan, PreservesNativeShortcutsAcrossAdvancedAndAggregatePlanning) {
     SCOPED_TRACE(sql);
     const PhysicalPlan aggregate = OptimizeOrThrow(sql, TestCatalog());
     ASSERT_NE(nullptr, aggregate.selected_candidate());
-    EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, aggregate.selected_candidate()->kind);
+    EXPECT_EQ(PhysicalAccessKind::RowIdLookup, aggregate.selected_candidate()->kind);
   }
 }
 
@@ -1170,7 +1169,7 @@ TEST(PhysicalPlan, AppliesNativeTableFloorForIndexesWithoutStatistics) {
   const auto catalog = IndexedMutationCatalog(1);
   const PhysicalPlan plan = OptimizeOrThrow("SELECT id,Name FROM Items WHERE Name=?", catalog);
   ASSERT_NE(nullptr, plan.selected_candidate());
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, plan.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, plan.selected_candidate()->kind);
   EXPECT_EQ(IndexId{0}, plan.selected_candidate()->index);
   const PhysicalPlan scan = OptimizeOrThrow("SELECT Value FROM Items", catalog);
   EXPECT_EQ((AccessPathCost{.run_log_est = 115, .output_log_est = 99}),
@@ -1226,9 +1225,9 @@ TEST(PhysicalPlan, PublishesCompleteJoinedOrderAndMixedLoopDirections) {
               plan.core_access_plans()[0].source_order);
     ASSERT_TRUE(std::holds_alternative<PhysicalTableScanNode>(plan.nodes()[0].payload));
     ASSERT_TRUE(std::holds_alternative<PhysicalTableScanNode>(plan.nodes()[1].payload));
-    EXPECT_EQ(PhysicalScanDirection::kReverse,
+    EXPECT_EQ(PhysicalScanDirection::Reverse,
               std::get<PhysicalTableScanNode>(plan.nodes()[0].payload).direction);
-    EXPECT_EQ(PhysicalScanDirection::kForward,
+    EXPECT_EQ(PhysicalScanDirection::Forward,
               std::get<PhysicalTableScanNode>(plan.nodes()[1].payload).direction);
     EXPECT_TRUE(AdvancedOrderNode(plan).input_order_satisfied());
     EXPECT_NE(std::string::npos, ExplainPhysicalPlan(plan).find("ORDER USING INPUT ORDER"));
@@ -1245,7 +1244,7 @@ TEST(PhysicalPlan, AppliesReverseBitsBySelectedDepthAfterJoinReordering) {
   const auto* scan = std::get_if<PhysicalTableScanNode>(&plan.nodes()[1].payload);
   ASSERT_NE(nullptr, scan);
   EXPECT_EQ(BoundSourceId{1}, scan->source);
-  EXPECT_EQ(PhysicalScanDirection::kReverse, scan->direction);
+  EXPECT_EQ(PhysicalScanDirection::Reverse, scan->direction);
   EXPECT_TRUE(AdvancedOrderNode(plan).input_order_satisfied());
 }
 
@@ -1322,7 +1321,7 @@ TEST(PhysicalPlan, PreservesStarSourceScheduleThroughBothOrderSolverPasses) {
   EXPECT_TRUE(AdvancedOrderNode(plan).input_order_satisfied());
   const auto* scan = std::get_if<PhysicalTableScanNode>(&plan.nodes()[0].payload);
   ASSERT_NE(nullptr, scan);
-  EXPECT_EQ(PhysicalScanDirection::kReverse, scan->direction);
+  EXPECT_EQ(PhysicalScanDirection::Reverse, scan->direction);
 }
 
 TEST(PhysicalPlan, ProvesOnlyTheInnermostOrderWithoutClaimingACompleteJoinedStream) {
@@ -1336,7 +1335,7 @@ TEST(PhysicalPlan, ProvesOnlyTheInnermostOrderWithoutClaimingACompleteJoinedStre
     EXPECT_FALSE(AdvancedOrderNode(plan).input_order_satisfied());
     const auto* scan = std::get_if<PhysicalTableScanNode>(&plan.nodes()[1].payload);
     ASSERT_NE(nullptr, scan);
-    EXPECT_EQ(order == "b.id" ? PhysicalScanDirection::kForward : PhysicalScanDirection::kReverse,
+    EXPECT_EQ(order == "b.id" ? PhysicalScanDirection::Forward : PhysicalScanDirection::Reverse,
               scan->direction);
     EXPECT_NE(std::string::npos, ExplainPhysicalPlan(plan).find("ORDERED INNER LOOP"));
   }
@@ -1364,7 +1363,7 @@ TEST(PhysicalPlan, UsesSelectedInnerDepthAfterReorderingTheDeclaredSources) {
   EXPECT_TRUE(plan.core_access_plans()[0].ordered_inner_loop);
   const auto* scan = std::get_if<PhysicalTableScanNode>(&plan.nodes()[1].payload);
   ASSERT_NE(nullptr, scan);
-  EXPECT_EQ(PhysicalScanDirection::kReverse, scan->direction);
+  EXPECT_EQ(PhysicalScanDirection::Reverse, scan->direction);
   EXPECT_EQ(0U, AdvancedOrderNode(plan).ordered_prefix);
 }
 
@@ -1394,8 +1393,8 @@ TEST(PhysicalPlan, MapsVisiblePrefixFieldsIntoTheCanonicalSortPayload) {
   EXPECT_EQ(results[0].expression, sort.payload_expressions[0]);
   EXPECT_EQ(results[1].expression, sort.payload_expressions[1]);
   EXPECT_EQ((std::vector{
-                SortOutputField{.kind = SortOutputFieldKind::kPayload, .field_index = 0},
-                SortOutputField{.kind = SortOutputFieldKind::kPayload, .field_index = 1},
+                SortOutputField{.kind = SortOutputFieldKind::Payload, .field_index = 0},
+                SortOutputField{.kind = SortOutputFieldKind::Payload, .field_index = 1},
             }),
             sort.output_fields);
 }
@@ -1474,17 +1473,17 @@ TEST(PhysicalPlan, SelectsAutomaticCoveringEqualityWithCompleteSourceMetadata) {
   EXPECT_EQ(BoundSourceId{1}, automatic->source);
   EXPECT_EQ(TableId{0}, automatic->table);
   EXPECT_EQ(RootPageId{2}, automatic->table_root_page);
-  EXPECT_EQ(PhysicalScanDirection::kForward, automatic->direction);
+  EXPECT_EQ(PhysicalScanDirection::Forward, automatic->direction);
   ASSERT_EQ(1U, automatic->equalities.size());
   const PhysicalIndexEquality& equality = automatic->equalities.front();
   EXPECT_EQ(ColumnId{1}, equality.column);
-  EXPECT_EQ(TypeAffinity::kText, equality.affinity);
+  EXPECT_EQ(TypeAffinity::Text, equality.affinity);
   EXPECT_EQ("NOCASE", equality.collation_name);
-  EXPECT_EQ(SortOrder::kAscending, equality.order);
+  EXPECT_EQ(SortOrder::Ascending, equality.order);
   EXPECT_TRUE(equality.reject_null);
   EXPECT_EQ((std::vector{ColumnId{2}}), automatic->covering_columns);
   EXPECT_EQ("automatic_index", PhysicalNodeKindName(PhysicalNodeKindOf(plan.nodes()[1])));
-  EXPECT_EQ("automatic_index", PhysicalAccessKindName(PhysicalAccessKind::kAutomaticIndex));
+  EXPECT_EQ("automatic_index", PhysicalAccessKindName(PhysicalAccessKind::AutomaticIndex));
   EXPECT_NE(std::string::npos, ExplainPhysicalPlan(plan).find("USING AUTOMATIC COVERING INDEX"));
 }
 
@@ -1942,7 +1941,7 @@ TEST(PhysicalPlan, SelectsCoveringStoredIndexPrefixesForJoinedSources) {
   ASSERT_EQ(2U, index->equalities.size());
   EXPECT_EQ(ColumnId{1}, index->equalities[0].column);
   EXPECT_EQ(ColumnId{2}, index->equalities[1].column);
-  EXPECT_EQ(SortOrder::kDescending, index->equalities[1].order);
+  EXPECT_EQ(SortOrder::Descending, index->equalities[1].order);
   const BoundSelect& bound = plan.logical_plan().bound_select();
   for (const PhysicalIndexEquality& equality : index->equalities) {
     const auto& key = std::get<BoundColumnExpression>(bound.expression(equality.key).payload);
@@ -2003,35 +2002,35 @@ TEST(PhysicalPlan, SelectsParameterizedJoinedRangesWithAndWithoutEqualityPrefixe
            .index = IndexId{0},
            .column = ColumnId{1},
            .equalities = 0,
-           .order = SortOrder::kAscending,
+           .order = SortOrder::Ascending,
            .lower = true,
            .upper = true},
       Case{.predicate = "a.Score<b.Score",
            .index = IndexId{1},
            .column = ColumnId{2},
            .equalities = 0,
-           .order = SortOrder::kDescending,
+           .order = SortOrder::Descending,
            .lower = false,
            .upper = std::nullopt},
       Case{.predicate = "b.Score<=a.Score",
            .index = IndexId{1},
            .column = ColumnId{2},
            .equalities = 0,
-           .order = SortOrder::kDescending,
+           .order = SortOrder::Descending,
            .lower = std::nullopt,
            .upper = true},
       Case{.predicate = "b.Category IS a.Category AND a.Score<b.Score AND b.Score<=?2",
            .index = IndexId{0},
            .column = ColumnId{2},
            .equalities = 1,
-           .order = SortOrder::kDescending,
+           .order = SortOrder::Descending,
            .lower = false,
            .upper = true},
       Case{.predicate = "b.Category IS a.Category AND b.Score<?2",
            .index = IndexId{0},
            .column = ColumnId{2},
            .equalities = 1,
-           .order = SortOrder::kDescending,
+           .order = SortOrder::Descending,
            .lower = std::nullopt,
            .upper = false},
   };
@@ -2051,7 +2050,7 @@ TEST(PhysicalPlan, SelectsParameterizedJoinedRangesWithAndWithoutEqualityPrefixe
         EXPECT_EQ(BoundSourceId{1}, index->source);
         EXPECT_EQ(test_case.index, index->index);
         EXPECT_EQ(covering, index->covering);
-        EXPECT_EQ(PhysicalScanDirection::kForward, index->direction);
+        EXPECT_EQ(PhysicalScanDirection::Forward, index->direction);
         EXPECT_EQ(test_case.equalities, index->equalities.size());
         ASSERT_TRUE(index->range.has_value());
         const PhysicalIndexRange& range = *index->range;
@@ -2347,7 +2346,7 @@ TEST(PhysicalPlan, SelectsComputedJoinedRowidProbesInValueOnlyOnContexts) {
   const auto* arithmetic = std::get_if<BoundBinaryExpression>(
       &plan.logical_plan().bound_select().expression(key).payload);
   ASSERT_NE(nullptr, arithmetic);
-  EXPECT_EQ(BoundBinaryOperation::kAdd, arithmetic->operation);
+  EXPECT_EQ(BoundBinaryOperation::Add, arithmetic->operation);
 }
 
 TEST(PhysicalPlan, SelectsOnOriginDeterministicScalarRowidProbes) {
@@ -2453,7 +2452,7 @@ TEST(PhysicalPlan, AdmitsNumericJoinedRowidShapesAndPreservesOriginOrdering) {
       TestCatalog());
   const auto fenced_join = std::ranges::find_if(fenced.nodes(), [](const PhysicalNode& node) {
     const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
-    return join != nullptr && join->join == SourceJoinKind::kInner;
+    return join != nullptr && join->join == SourceJoinKind::Inner;
   });
   ASSERT_NE(fenced.nodes().end(), fenced_join);
   const auto& fenced_predicates =
@@ -2513,7 +2512,7 @@ TEST(PhysicalPlan, RetainsOnConditionsAndPinsLeftReadinessToItsOwnSource) {
       "SELECT a.id FROM Items a JOIN Items b ON b.id=abs(c.id) "
       "LEFT JOIN Items c ON a.id>0 INNER JOIN Items d ON 1",
       TestCatalog());
-  const std::array kinds{SourceJoinKind::kInner, SourceJoinKind::kLeft, SourceJoinKind::kInner};
+  const std::array kinds{SourceJoinKind::Inner, SourceJoinKind::Left, SourceJoinKind::Inner};
   const std::array<std::optional<BoundSourceId>, 3> ready{
       BoundSourceId{2},
       BoundSourceId{2},
@@ -2550,7 +2549,7 @@ TEST(PhysicalPlan, RetainsOnConditionsAndPinsLeftReadinessToItsOwnSource) {
   for (const PhysicalNode& node : reduced.nodes()) {
     if (const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
         join != nullptr) {
-      EXPECT_EQ(SourceJoinKind::kInner, join->join);
+      EXPECT_EQ(SourceJoinKind::Inner, join->join);
       if (reduced_joins == 1U) {
         ASSERT_EQ(1U, join->predicates.size());
         EXPECT_EQ(std::optional{BoundSourceId{0}}, join->predicates[0].source);
@@ -2593,23 +2592,23 @@ TEST(PhysicalPlan, MatchesNativeJoinReductionRootsAndDeliberateProofMisses) {
     SourceJoinKind expected;
   };
   const std::array cases{
-      Case{"LEFT", "", SourceJoinKind::kLeft},
-      Case{"LEFT", " WHERE b.id IS NOT NULL", SourceJoinKind::kInner},
-      Case{"LEFT", " WHERE b.id>0", SourceJoinKind::kInner},
-      Case{"LEFT", " WHERE abs(b.id)>0", SourceJoinKind::kLeft},
-      Case{"LEFT", " WHERE b.id=2 OR b.id=4", SourceJoinKind::kInner},
-      Case{"LEFT", " WHERE b.id=2 OR a.id=1", SourceJoinKind::kLeft},
-      Case{"LEFT", " WHERE b.id IS NOT NULL OR b.id=4", SourceJoinKind::kLeft},
-      Case{"LEFT", " WHERE NOT(b.id=2 AND a.id=2)", SourceJoinKind::kLeft},
-      Case{"LEFT", " WHERE b.id IS NOT NULL AND 1", SourceJoinKind::kInner},
-      Case{"LEFT", " WHERE 1 AND b.id IS NOT NULL", SourceJoinKind::kLeft},
-      Case{"RIGHT", " WHERE a.id IS NOT NULL", SourceJoinKind::kInner},
-      Case{"RIGHT", " WHERE b.id IS NOT NULL", SourceJoinKind::kRight},
-      Case{"FULL", " WHERE b.id IS NOT NULL", SourceJoinKind::kRight},
-      Case{"FULL", " WHERE a.id IS NOT NULL", SourceJoinKind::kLeft},
-      Case{"FULL", " WHERE a.id IS NOT NULL AND b.id IS NOT NULL", SourceJoinKind::kLeft},
-      Case{"FULL", " WHERE b.id IS NOT NULL AND a.id IS NOT NULL", SourceJoinKind::kRight},
-      Case{"FULL", " WHERE a.id>0 AND b.id>0", SourceJoinKind::kInner},
+      Case{"LEFT", "", SourceJoinKind::Left},
+      Case{"LEFT", " WHERE b.id IS NOT NULL", SourceJoinKind::Inner},
+      Case{"LEFT", " WHERE b.id>0", SourceJoinKind::Inner},
+      Case{"LEFT", " WHERE abs(b.id)>0", SourceJoinKind::Left},
+      Case{"LEFT", " WHERE b.id=2 OR b.id=4", SourceJoinKind::Inner},
+      Case{"LEFT", " WHERE b.id=2 OR a.id=1", SourceJoinKind::Left},
+      Case{"LEFT", " WHERE b.id IS NOT NULL OR b.id=4", SourceJoinKind::Left},
+      Case{"LEFT", " WHERE NOT(b.id=2 AND a.id=2)", SourceJoinKind::Left},
+      Case{"LEFT", " WHERE b.id IS NOT NULL AND 1", SourceJoinKind::Inner},
+      Case{"LEFT", " WHERE 1 AND b.id IS NOT NULL", SourceJoinKind::Left},
+      Case{"RIGHT", " WHERE a.id IS NOT NULL", SourceJoinKind::Inner},
+      Case{"RIGHT", " WHERE b.id IS NOT NULL", SourceJoinKind::Right},
+      Case{"FULL", " WHERE b.id IS NOT NULL", SourceJoinKind::Right},
+      Case{"FULL", " WHERE a.id IS NOT NULL", SourceJoinKind::Left},
+      Case{"FULL", " WHERE a.id IS NOT NULL AND b.id IS NOT NULL", SourceJoinKind::Left},
+      Case{"FULL", " WHERE b.id IS NOT NULL AND a.id IS NOT NULL", SourceJoinKind::Right},
+      Case{"FULL", " WHERE a.id>0 AND b.id>0", SourceJoinKind::Inner},
   };
   const auto catalog = TestCatalog();
   for (const Case& test : cases) {
@@ -2629,9 +2628,9 @@ TEST(PhysicalPlan, MatchesNativeJoinReductionRootsAndDeliberateProofMisses) {
         plan.core_access_plans().front().outer_on_owners);
     const auto cores = plan.logical_plan().bound_select().query_cores();
     const auto& declared = std::get<BoundSelectCore>(cores.front()).table_sources[1];
-    EXPECT_EQ(test.join == "LEFT"    ? SourceJoinKind::kLeft
-              : test.join == "RIGHT" ? SourceJoinKind::kRight
-                                     : SourceJoinKind::kFull,
+    EXPECT_EQ(test.join == "LEFT"    ? SourceJoinKind::Left
+              : test.join == "RIGHT" ? SourceJoinKind::Right
+                                     : SourceJoinKind::Full,
               declared.join);
   }
 }
@@ -2644,16 +2643,16 @@ TEST(PhysicalPlan, ReducesBeforeHavingTransferAndRetiresOnlyEffectiveOuterOwners
   const std::array cases{
       Case{"SELECT b.id AS rid FROM Items a LEFT JOIN Items b ON b.id=a.id "
            "WHERE rid IS NOT NULL",
-           SourceJoinKind::kInner},
+           SourceJoinKind::Inner},
       Case{"SELECT b.id,count() FROM Items a LEFT JOIN Items b ON b.id=a.id "
            "GROUP BY b.id HAVING b.id IS NOT NULL",
-           SourceJoinKind::kLeft},
+           SourceJoinKind::Left},
       Case{"SELECT a.id,b.id FROM Items a LEFT JOIN Items b ON b.id=a.id "
            "JOIN Items c ON b.id=c.id",
-           SourceJoinKind::kInner},
+           SourceJoinKind::Inner},
       Case{"SELECT a.id,b.id FROM Items a RIGHT JOIN Items b ON b.id=a.id "
            "JOIN Items c ON a.id=c.id",
-           SourceJoinKind::kRight},
+           SourceJoinKind::Right},
   };
   for (const Case& test : cases) {
     SCOPED_TRACE(test.sql);
@@ -2681,7 +2680,7 @@ TEST(PhysicalPlan, PreservesThePinnedNullRowProofDepthOnTheDefaultStack) {
       return std::holds_alternative<PhysicalNestedLoopJoinNode>(node.payload);
     });
     ASSERT_NE(plan.nodes().end(), found);
-    EXPECT_EQ(SourceJoinKind::kInner, std::get<PhysicalNestedLoopJoinNode>(found->payload).join);
+    EXPECT_EQ(SourceJoinKind::Inner, std::get<PhysicalNestedLoopJoinNode>(found->payload).join);
     ASSERT_EQ(1U, plan.core_access_plans().size());
     EXPECT_EQ(0U, plan.core_access_plans().front().outer_on_owners);
   }
@@ -2694,12 +2693,12 @@ TEST(PhysicalPlan, PreservesThePinnedNullRowProofDepthOnTheDefaultStack) {
       " LIMIT 0";
   auto parsed = ParseOne(Utf8View{rejected_sql});
   if (!parsed.has_value()) {
-    EXPECT_EQ(ParseErrorCode::kExpressionDepthExceeded, parsed.error().code);
+    EXPECT_EQ(ParseErrorCode::ExpressionDepthExceeded, parsed.error().code);
   } else {
     ASSERT_TRUE(parsed->tree.has_value());
     const auto rejected = BindSelectStatement(std::move(*parsed->tree), catalog);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, rejected.error().code);
   }
 }
 
@@ -2726,7 +2725,7 @@ TEST(PhysicalPlan, PublishesExactJoinedPredicatePhasesAndConsumedOnIdentity) {
   ASSERT_NE(inner.nodes().end(), inner_lookup);
   const auto& inner_lookup_access = std::get<PhysicalRowIdLookupNode>(inner_lookup->payload);
   ASSERT_TRUE(inner_lookup_access.constraint.has_value());
-  EXPECT_EQ(PhysicalPredicateOrigin::kOn, inner_lookup_access.constraint->origin);
+  EXPECT_EQ(PhysicalPredicateOrigin::On, inner_lookup_access.constraint->origin);
   EXPECT_EQ(inner_predicates[2].predicate, inner_lookup_access.constraint->predicate);
 
   const PhysicalPlan outer = OptimizeOrThrow(
@@ -2863,11 +2862,11 @@ TEST(PhysicalPlan, SelectsIndexedMinMaxDirectionsAndFallbacks) {
       std::get<PhysicalIndexScanNode>(minimum.node(PhysicalNodeId{0}).payload);
   EXPECT_EQ(IndexId{1}, minimum_scan.index);
   EXPECT_TRUE(minimum_scan.covering);
-  EXPECT_EQ(PhysicalScanDirection::kReverse, minimum_scan.direction);
+  EXPECT_EQ(PhysicalScanDirection::Reverse, minimum_scan.direction);
   const PhysicalAggregateNode& minimum_aggregate = AggregateNode(minimum);
-  EXPECT_EQ(PhysicalAggregateStrategy::kIndexedMinMax, minimum_aggregate.strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::IndexedMinMax, minimum_aggregate.strategy);
   ASSERT_TRUE(minimum_aggregate.min_max.has_value());
-  EXPECT_EQ(PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback,
+  EXPECT_EQ(PhysicalMinMaxNullStrategy::NonNullFirstWithSingleNullFallback,
             minimum_aggregate.min_max->null_strategy);
   EXPECT_FALSE(minimum_aggregate.min_max->argument_fixed_by_equality);
   ASSERT_NE(nullptr, minimum.selected_candidate());
@@ -2878,12 +2877,12 @@ TEST(PhysicalPlan, SelectsIndexedMinMaxDirectionsAndFallbacks) {
       ExplainPhysicalPlan(minimum));
 
   const PhysicalPlan maximum = OptimizeOrThrow("SELECT max(Score) FROM Items", catalog);
-  EXPECT_EQ(PhysicalScanDirection::kForward,
+  EXPECT_EQ(PhysicalScanDirection::Forward,
             std::get<PhysicalIndexScanNode>(maximum.nodes().front().payload).direction);
 
   const PhysicalPlan noncovering = OptimizeOrThrow("SELECT min(Score),Payload FROM Items", catalog);
   EXPECT_FALSE(std::get<PhysicalIndexScanNode>(noncovering.nodes().front().payload).covering);
-  EXPECT_EQ(PhysicalAggregateStrategy::kIndexedMinMax, AggregateNode(noncovering).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::IndexedMinMax, AggregateNode(noncovering).strategy);
 
   const PhysicalPlan fixed =
       OptimizeOrThrow("SELECT min(Score) FROM Items WHERE Score=?1", catalog);
@@ -2896,13 +2895,13 @@ TEST(PhysicalPlan, SelectsIndexedMinMaxDirectionsAndFallbacks) {
   const PhysicalAggregateNode& fixed_null_aggregate = AggregateNode(fixed_null);
   ASSERT_TRUE(fixed_null_aggregate.min_max.has_value());
   EXPECT_TRUE(fixed_null_aggregate.min_max->argument_fixed_by_equality);
-  EXPECT_EQ(PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback,
+  EXPECT_EQ(PhysicalMinMaxNullStrategy::NonNullFirstWithSingleNullFallback,
             fixed_null_aggregate.min_max->null_strategy);
 
   const PhysicalPlan ranged =
       OptimizeOrThrow("SELECT min(Score) FROM Items WHERE Score>=?1 AND Score<?2", catalog);
   const auto& ranged_scan = std::get<PhysicalIndexScanNode>(ranged.node(PhysicalNodeId{0}).payload);
-  EXPECT_EQ(PhysicalScanDirection::kReverse, ranged_scan.direction);
+  EXPECT_EQ(PhysicalScanDirection::Reverse, ranged_scan.direction);
   ASSERT_TRUE(ranged_scan.range.has_value());
   EXPECT_TRUE(ranged_scan.range->lower.has_value());
   EXPECT_TRUE(ranged_scan.range->upper.has_value());
@@ -2914,19 +2913,19 @@ TEST(PhysicalPlan, SelectsIndexedMinMaxDirectionsAndFallbacks) {
            "SELECT min(Category COLLATE BINARY) FROM Items",
        }) {
     SCOPED_TRACE(sql);
-    EXPECT_EQ(PhysicalAggregateStrategy::kGlobal,
+    EXPECT_EQ(PhysicalAggregateStrategy::Global,
               AggregateNode(OptimizeOrThrow(sql, catalog)).strategy);
   }
 
   const CatalogSnapshotPtr rowid_catalog = TestCatalog();
   const PhysicalPlan rowid_min = OptimizeOrThrow("SELECT min(id) FROM Items", rowid_catalog);
-  EXPECT_EQ(PhysicalScanDirection::kForward,
+  EXPECT_EQ(PhysicalScanDirection::Forward,
             std::get<PhysicalTableScanNode>(rowid_min.nodes().front().payload).direction);
   const PhysicalAggregateNode& rowid_min_aggregate = AggregateNode(rowid_min);
   ASSERT_TRUE(rowid_min_aggregate.min_max.has_value());
-  EXPECT_EQ(PhysicalMinMaxNullStrategy::kNone, rowid_min_aggregate.min_max->null_strategy);
+  EXPECT_EQ(PhysicalMinMaxNullStrategy::None, rowid_min_aggregate.min_max->null_strategy);
   const PhysicalPlan rowid_max = OptimizeOrThrow("SELECT max(_rowid_) FROM Items", rowid_catalog);
-  EXPECT_EQ(PhysicalScanDirection::kReverse,
+  EXPECT_EQ(PhysicalScanDirection::Reverse,
             std::get<PhysicalTableScanNode>(rowid_max.nodes().front().payload).direction);
 }
 
@@ -2938,50 +2937,50 @@ TEST(PhysicalPlan, SelectsOrderedGroupingAndPreservesDeliveredTermOrder) {
   const auto& scan = std::get<PhysicalIndexScanNode>(permuted.node(PhysicalNodeId{0}).payload);
   EXPECT_EQ(IndexId{0}, scan.index);
   const PhysicalAggregateNode& aggregate = AggregateNode(permuted);
-  EXPECT_EQ(PhysicalAggregateStrategy::kOrderedGroup, aggregate.strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::OrderedGroup, aggregate.strategy);
   ASSERT_EQ(2U, aggregate.grouping_order.size());
   EXPECT_EQ(1U, aggregate.grouping_order[0].group_term_index);
-  EXPECT_EQ(SortOrder::kAscending, aggregate.grouping_order[0].order);
-  EXPECT_EQ(BoundNullPlacement::kFirst, aggregate.grouping_order[0].null_placement);
+  EXPECT_EQ(SortOrder::Ascending, aggregate.grouping_order[0].order);
+  EXPECT_EQ(BoundNullPlacement::First, aggregate.grouping_order[0].null_placement);
   EXPECT_EQ(0U, aggregate.grouping_order[1].group_term_index);
-  EXPECT_EQ(SortOrder::kDescending, aggregate.grouping_order[1].order);
-  EXPECT_EQ(BoundNullPlacement::kLast, aggregate.grouping_order[1].null_placement);
+  EXPECT_EQ(SortOrder::Descending, aggregate.grouping_order[1].order);
+  EXPECT_EQ(BoundNullPlacement::Last, aggregate.grouping_order[1].null_placement);
 
   const PhysicalPlan equality_prefix =
       OptimizeOrThrow("SELECT Score,count() FROM Items WHERE Category=?1 GROUP BY Score", catalog);
-  EXPECT_EQ(PhysicalAggregateStrategy::kOrderedGroup, AggregateNode(equality_prefix).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::OrderedGroup, AggregateNode(equality_prefix).strategy);
   ASSERT_EQ(1U, AggregateNode(equality_prefix).grouping_order.size());
-  EXPECT_EQ(SortOrder::kDescending, AggregateNode(equality_prefix).grouping_order[0].order);
+  EXPECT_EQ(SortOrder::Descending, AggregateNode(equality_prefix).grouping_order[0].order);
 
   const PhysicalPlan noncovering =
       OptimizeOrThrow("SELECT Category,Payload,count() FROM Items GROUP BY Category", catalog);
   EXPECT_FALSE(std::get<PhysicalIndexScanNode>(noncovering.nodes().front().payload).covering);
-  EXPECT_EQ(PhysicalAggregateStrategy::kOrderedGroup, AggregateNode(noncovering).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::OrderedGroup, AggregateNode(noncovering).strategy);
 
   const PhysicalPlan mismatch = OptimizeOrThrow(
       "SELECT Category COLLATE BINARY,count() FROM Items "
       "GROUP BY Category COLLATE BINARY",
       catalog);
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, AggregateNode(mismatch).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(mismatch).strategy);
 
   const PhysicalPlan equality_mismatch = OptimizeOrThrow(
       "SELECT Category COLLATE BINARY,count() FROM Items WHERE Category=?1 "
       "GROUP BY Category COLLATE BINARY",
       catalog);
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, AggregateNode(equality_mismatch).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(equality_mismatch).strategy);
 
   const PhysicalPlan unordered =
       OptimizeOrThrow("SELECT Code,count() FROM Items GROUP BY Code", catalog);
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, AggregateNode(unordered).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(unordered).strategy);
 
   const PhysicalPlan expression = OptimizeOrThrow(
       "SELECT lower(Category),count() FROM Items GROUP BY lower(Category)", catalog);
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, AggregateNode(expression).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(expression).strategy);
 
   const PhysicalPlan volatile_group =
       OptimizeOrThrow("SELECT volatile_key(),count() FROM Items GROUP BY volatile_key()", catalog,
                       TestEnvironment());
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, AggregateNode(volatile_group).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(volatile_group).strategy);
 }
 
 TEST(PhysicalPlan, EliminatesOnlyProvenAggregateOrdering) {
@@ -3009,10 +3008,10 @@ TEST(PhysicalPlan, EliminatesOnlyProvenAggregateOrdering) {
       "SELECT Name || '',count() FROM Items "
       "GROUP BY Name || '' ORDER BY Name || '' DESC",
       unordered_catalog);
-  EXPECT_EQ(PhysicalAggregateStrategy::kSortedGroup, AggregateNode(sorted).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(sorted).strategy);
   ASSERT_EQ(1U, AggregateNode(sorted).grouping_order.size());
-  EXPECT_EQ(SortOrder::kDescending, AggregateNode(sorted).grouping_order[0].order);
-  EXPECT_EQ(BoundNullPlacement::kLast, AggregateNode(sorted).grouping_order[0].null_placement);
+  EXPECT_EQ(SortOrder::Descending, AggregateNode(sorted).grouping_order[0].order);
+  EXPECT_EQ(BoundNullPlacement::Last, AggregateNode(sorted).grouping_order[0].null_placement);
   EXPECT_TRUE(SortNode(sorted).input_order_satisfied());
 
   const PhysicalPlan nondefault_nulls = OptimizeOrThrow(
@@ -3023,11 +3022,11 @@ TEST(PhysicalPlan, EliminatesOnlyProvenAggregateOrdering) {
 
   const PhysicalPlan reversed = OptimizeOrThrow(
       "SELECT Category,count() FROM Items GROUP BY Category ORDER BY Category DESC", catalog);
-  EXPECT_EQ(PhysicalAggregateStrategy::kOrderedGroup, AggregateNode(reversed).strategy);
-  EXPECT_EQ(PhysicalScanDirection::kReverse,
+  EXPECT_EQ(PhysicalAggregateStrategy::OrderedGroup, AggregateNode(reversed).strategy);
+  EXPECT_EQ(PhysicalScanDirection::Reverse,
             std::get<PhysicalIndexScanNode>(reversed.nodes().front().payload).direction);
-  EXPECT_EQ(SortOrder::kDescending, AggregateNode(reversed).grouping_order[0].order);
-  EXPECT_EQ(BoundNullPlacement::kLast, AggregateNode(reversed).grouping_order[0].null_placement);
+  EXPECT_EQ(SortOrder::Descending, AggregateNode(reversed).grouping_order[0].order);
+  EXPECT_EQ(BoundNullPlacement::Last, AggregateNode(reversed).grouping_order[0].null_placement);
   EXPECT_TRUE(SortNode(reversed).input_order_satisfied());
 
   const PhysicalPlan permutation = OptimizeOrThrow(
@@ -3045,7 +3044,7 @@ TEST(PhysicalPlan, EliminatesOnlyProvenAggregateOrdering) {
   const CatalogSnapshotPtr rowid_catalog = TestCatalog();
   const PhysicalPlan rowid_alias = OptimizeOrThrow(
       "SELECT id,count() FROM Items GROUP BY _rowid_ ORDER BY id DESC", rowid_catalog);
-  EXPECT_EQ(PhysicalScanDirection::kReverse,
+  EXPECT_EQ(PhysicalScanDirection::Reverse,
             std::get<PhysicalTableScanNode>(rowid_alias.nodes().front().payload).direction);
   EXPECT_TRUE(SortNode(rowid_alias).input_order_satisfied());
 }
@@ -3086,11 +3085,11 @@ TEST(PhysicalPlan, PublishesCanonicalAdvancedAccessAndMembership) {
   EXPECT_TRUE(std::holds_alternative<PhysicalFilterNode>(distinct.nodes()[1].payload));
   EXPECT_TRUE(std::holds_alternative<PhysicalProjectionNode>(distinct.nodes()[2].payload));
   const auto& node = std::get<PhysicalDistinctNode>(distinct.nodes()[3].payload);
-  EXPECT_EQ(PhysicalDistinctStrategy::kEphemeralMembership, node.strategy);
+  EXPECT_EQ(PhysicalDistinctStrategy::EphemeralMembership, node.strategy);
   ASSERT_EQ(1U, distinct.core_access_plans().size());
   EXPECT_EQ(0U, distinct.core_access_plans()[0].core_index);
   ASSERT_NE(nullptr, distinct.selected_candidate());
-  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, distinct.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdLookup, distinct.selected_candidate()->kind);
   EXPECT_EQ(
       "SEARCH \"Items\" USING INTEGER PRIMARY KEY (rowid=?)\n"
       "DISTINCT CORE 0 USING EPHEMERAL RELATION",
@@ -3117,7 +3116,7 @@ TEST(PhysicalPlan, SelectsOrderedStreamDistinctOnlyWhenInputOrderGroupsDuplicate
     });
     if (distinct == plan.nodes().end()) {
       ADD_FAILURE() << "missing PhysicalDistinctNode for: " << sql;
-      return PhysicalDistinctStrategy::kEphemeralMembership;
+      return PhysicalDistinctStrategy::EphemeralMembership;
     }
     return std::get<PhysicalDistinctNode>(distinct->payload).strategy;
   };
@@ -3140,7 +3139,7 @@ TEST(PhysicalPlan, SelectsOrderedStreamDistinctOnlyWhenInputOrderGroupsDuplicate
            "SELECT DISTINCT Flag FROM Items ORDER BY Flag DESC LIMIT 10",
        }) {
     SCOPED_TRACE(sql);
-    EXPECT_EQ(PhysicalDistinctStrategy::kOrderedStream, strategy_of(sql));
+    EXPECT_EQ(PhysicalDistinctStrategy::OrderedStream, strategy_of(sql));
   }
 
   // Verify EXPLAIN text publishes INPUT ORDER for kOrderedStream.
@@ -3163,7 +3162,7 @@ TEST(PhysicalPlan, SelectsOrderedStreamDistinctOnlyWhenInputOrderGroupsDuplicate
            "SELECT DISTINCT Category, Payload FROM Items WHERE Category='a'",
        }) {
     SCOPED_TRACE(sql);
-    EXPECT_EQ(PhysicalDistinctStrategy::kEphemeralMembership, strategy_of(sql));
+    EXPECT_EQ(PhysicalDistinctStrategy::EphemeralMembership, strategy_of(sql));
   }
 }
 
@@ -3174,30 +3173,29 @@ TEST(PhysicalPlan, SelectsUnorderedCompoundStrategies) {
     PhysicalCompoundStrategy strategy;
   };
   constexpr std::array cases{
-      Case{.sql = "SELECT 1 UNION ALL SELECT 2",
-           .strategy = PhysicalCompoundStrategy::kConcatenate},
-      Case{.sql = "SELECT 1 UNION SELECT 2", .strategy = PhysicalCompoundStrategy::kOrderedMerge},
-      Case{.sql = "SELECT 1 EXCEPT SELECT 2", .strategy = PhysicalCompoundStrategy::kOrderedMerge},
+      Case{.sql = "SELECT 1 UNION ALL SELECT 2", .strategy = PhysicalCompoundStrategy::Concatenate},
+      Case{.sql = "SELECT 1 UNION SELECT 2", .strategy = PhysicalCompoundStrategy::OrderedMerge},
+      Case{.sql = "SELECT 1 EXCEPT SELECT 2", .strategy = PhysicalCompoundStrategy::OrderedMerge},
       Case{.sql = "SELECT 1 INTERSECT SELECT 2",
-           .strategy = PhysicalCompoundStrategy::kOrderedMerge},
+           .strategy = PhysicalCompoundStrategy::OrderedMerge},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT +1",
-           .strategy = PhysicalCompoundStrategy::kUnionLimitOne},
+           .strategy = PhysicalCompoundStrategy::UnionLimitOne},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT (1)",
-           .strategy = PhysicalCompoundStrategy::kUnionLimitOne},
+           .strategy = PhysicalCompoundStrategy::UnionLimitOne},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT -(-1)",
-           .strategy = PhysicalCompoundStrategy::kUnionLimitOne},
+           .strategy = PhysicalCompoundStrategy::UnionLimitOne},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT 1+0",
-           .strategy = PhysicalCompoundStrategy::kOrderedMerge},
+           .strategy = PhysicalCompoundStrategy::OrderedMerge},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT 1.0",
-           .strategy = PhysicalCompoundStrategy::kOrderedMerge},
+           .strategy = PhysicalCompoundStrategy::OrderedMerge},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT ?1",
-           .strategy = PhysicalCompoundStrategy::kOrderedMerge},
+           .strategy = PhysicalCompoundStrategy::OrderedMerge},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT TRUE",
-           .strategy = PhysicalCompoundStrategy::kOrderedMerge},
+           .strategy = PhysicalCompoundStrategy::OrderedMerge},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT +TRUE",
-           .strategy = PhysicalCompoundStrategy::kOrderedMerge},
+           .strategy = PhysicalCompoundStrategy::OrderedMerge},
       Case{.sql = "SELECT 1 UNION SELECT 2 LIMIT -(-TRUE)",
-           .strategy = PhysicalCompoundStrategy::kOrderedMerge},
+           .strategy = PhysicalCompoundStrategy::OrderedMerge},
   };
   for (const Case& test_case : cases) {
     SCOPED_TRACE(test_case.sql);
@@ -3207,7 +3205,7 @@ TEST(PhysicalPlan, SelectsUnorderedCompoundStrategies) {
     });
     ASSERT_NE(plan.nodes().end(), compound);
     EXPECT_EQ(test_case.strategy, std::get<PhysicalCompoundNode>(compound->payload).strategy);
-    if (test_case.strategy == PhysicalCompoundStrategy::kOrderedMerge) {
+    if (test_case.strategy == PhysicalCompoundStrategy::OrderedMerge) {
       ASSERT_EQ(2U, plan.core_order_plans().size());
       for (const auto& core : plan.core_order_plans()) {
         ASSERT_EQ(1U, core.terms.size());
@@ -3227,8 +3225,8 @@ TEST(PhysicalPlan, SelectsUnorderedCompoundStrategies) {
     }
   }
   EXPECT_EQ((std::vector{
-                PhysicalCompoundStrategy::kOrderedMerge,
-                PhysicalCompoundStrategy::kOrderedMerge,
+                PhysicalCompoundStrategy::OrderedMerge,
+                PhysicalCompoundStrategy::OrderedMerge,
             }),
             blocked_strategies);
 
@@ -3242,8 +3240,8 @@ TEST(PhysicalPlan, SelectsUnorderedCompoundStrategies) {
     }
   }
   EXPECT_EQ((std::vector{
-                PhysicalCompoundStrategy::kOrderedMerge,
-                PhysicalCompoundStrategy::kUnionLimitOne,
+                PhysicalCompoundStrategy::OrderedMerge,
+                PhysicalCompoundStrategy::UnionLimitOne,
             }),
             resumed_strategies);
 }
@@ -3260,8 +3258,8 @@ TEST(PhysicalPlan, SelectsArmLocalOrderingAndSetThenOrder) {
   ASSERT_NE(mixed.nodes().end(), mixed_order);
   const auto mixed_plans = mixed.core_order_plans();
   ASSERT_EQ(2U, mixed_plans.size());
-  EXPECT_EQ(PhysicalSortStrategy::kRuntimeLimit, mixed_plans[0].strategy);
-  EXPECT_EQ(PhysicalSortStrategy::kRuntimeLimit, mixed_plans[1].strategy);
+  EXPECT_EQ(PhysicalSortStrategy::RuntimeLimit, mixed_plans[0].strategy);
+  EXPECT_EQ(PhysicalSortStrategy::RuntimeLimit, mixed_plans[1].strategy);
 
   const PhysicalPlan ordered_union =
       OptimizeOrThrow("SELECT 3 UNION SELECT 1 ORDER BY 1 LIMIT +1", catalog);
@@ -3271,7 +3269,7 @@ TEST(PhysicalPlan, SelectsArmLocalOrderingAndSetThenOrder) {
       });
   ASSERT_NE(ordered_union.nodes().end(), union_order);
   for (const PhysicalCoreOrderPlan& core : ordered_union.core_order_plans()) {
-    EXPECT_EQ(PhysicalSortStrategy::kRuntimeLimit, core.strategy);
+    EXPECT_EQ(PhysicalSortStrategy::RuntimeLimit, core.strategy);
   }
 
   const PhysicalPlan ordered_mixed = OptimizeOrThrow(
@@ -3285,9 +3283,9 @@ TEST(PhysicalPlan, SelectsArmLocalOrderingAndSetThenOrder) {
   ASSERT_NE(ordered_mixed.nodes().end(), ordered_mixed_order);
   const auto ordered_mixed_plans = ordered_mixed.core_order_plans();
   ASSERT_EQ(3U, ordered_mixed_plans.size());
-  EXPECT_EQ(PhysicalSortStrategy::kExternal, ordered_mixed_plans[0].strategy);
-  EXPECT_EQ(PhysicalSortStrategy::kExternal, ordered_mixed_plans[1].strategy);
-  EXPECT_EQ(PhysicalSortStrategy::kRuntimeLimit, ordered_mixed_plans[2].strategy);
+  EXPECT_EQ(PhysicalSortStrategy::External, ordered_mixed_plans[0].strategy);
+  EXPECT_EQ(PhysicalSortStrategy::External, ordered_mixed_plans[1].strategy);
+  EXPECT_EQ(PhysicalSortStrategy::RuntimeLimit, ordered_mixed_plans[2].strategy);
 
   const PhysicalPlan collated = OptimizeOrThrow(
       "SELECT Name FROM Items UNION SELECT Name FROM Items "
@@ -3301,16 +3299,16 @@ TEST(PhysicalPlan, SelectsArmLocalOrderingAndSetThenOrder) {
   });
   ASSERT_NE(collated.nodes().end(), set_node);
   ASSERT_NE(collated.nodes().end(), set_order);
-  EXPECT_EQ(PhysicalCompoundStrategy::kOrderedMerge,
+  EXPECT_EQ(PhysicalCompoundStrategy::OrderedMerge,
             std::get<PhysicalCompoundNode>(set_node->payload).strategy);
   const auto& final_order = std::get<PhysicalAdvancedOrderNode>(set_order->payload);
   EXPECT_TRUE(final_order.set_then_order);
-  EXPECT_EQ(PhysicalSortStrategy::kRuntimeLimit, final_order.final_strategy);
+  EXPECT_EQ(PhysicalSortStrategy::RuntimeLimit, final_order.final_strategy);
   EXPECT_NE(final_order.terms[0].collation,
             std::get<PhysicalCompoundNode>(set_node->payload).order_by[0].collation);
   for (const auto& core : collated.core_order_plans()) {
     EXPECT_FALSE(core.syntax_limit.has_value());
-    EXPECT_EQ(PhysicalSortStrategy::kExternal, core.strategy);
+    EXPECT_EQ(PhysicalSortStrategy::External, core.strategy);
   }
 }
 
@@ -3338,12 +3336,12 @@ TEST(PhysicalPlan, BalancesNativeHomogeneousSuffixesWithoutRegroupingMixedPrefix
     }
   }
   ASSERT_EQ(4U, nodes.size());
-  EXPECT_EQ(CompoundOperator::kExcept, nodes.front()->operation);
+  EXPECT_EQ(CompoundOperator::Except, nodes.front()->operation);
   const auto& left = std::get<PhysicalCompoundNode>(mixed.node(nodes.back()->left).payload);
-  EXPECT_EQ(CompoundOperator::kUnion, left.operation);
-  EXPECT_EQ(CompoundOperator::kExcept,
+  EXPECT_EQ(CompoundOperator::Union, left.operation);
+  EXPECT_EQ(CompoundOperator::Except,
             std::get<PhysicalCompoundNode>(mixed.node(left.left).payload).operation);
-  EXPECT_EQ(CompoundOperator::kUnion,
+  EXPECT_EQ(CompoundOperator::Union,
             std::get<PhysicalCompoundNode>(mixed.node(nodes.back()->right).payload).operation);
 }
 
@@ -3354,49 +3352,49 @@ TEST(PhysicalMutationPlan, ChoosesDeterministicUpdateAndDeleteAccess) {
       OptimizeStatementOrThrow("UPDATE Items SET Name=?1 WHERE id=?2", catalog);
   const auto& exact_update_plan = std::get<PhysicalMutationPlan>(exact_update_statement);
   const auto& exact_update = std::get<PhysicalUpdateMutation>(exact_update_plan.payload());
-  EXPECT_EQ(MutationAccessKind::kRowIdLookup, exact_update.access.kind);
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, exact_update.access.kind);
   EXPECT_TRUE(exact_update.access.key.has_value());
   EXPECT_TRUE(exact_update.access.residuals.empty());
-  EXPECT_EQ(MutationAtomicity::kStatement, exact_update.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, exact_update.atomicity);
   EXPECT_FALSE(exact_update.collect_original_rowids);
 
   PhysicalStatementPlan exact_moving_update_statement =
       OptimizeStatementOrThrow("UPDATE Items SET id=id+1 WHERE id=?1", catalog);
   const auto& exact_moving_update = std::get<PhysicalUpdateMutation>(
       std::get<PhysicalMutationPlan>(exact_moving_update_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kRowIdLookup, exact_moving_update.access.kind);
-  EXPECT_EQ(MutationAtomicity::kStatement, exact_moving_update.atomicity);
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, exact_moving_update.access.kind);
+  EXPECT_EQ(MutationAtomicity::StatementScope, exact_moving_update.atomicity);
   EXPECT_FALSE(exact_moving_update.collect_original_rowids);
 
   PhysicalStatementPlan scan_update_statement =
       OptimizeStatementOrThrow("UPDATE Items SET Name=?1 WHERE Name=?2", catalog);
   const auto& scan_update = std::get<PhysicalUpdateMutation>(
       std::get<PhysicalMutationPlan>(scan_update_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kTableScan, scan_update.access.kind);
-  EXPECT_EQ(MutationAtomicity::kStatement, scan_update.atomicity);
+  EXPECT_EQ(MutationAccessKind::TableScan, scan_update.access.kind);
+  EXPECT_EQ(MutationAtomicity::StatementScope, scan_update.atomicity);
   EXPECT_FALSE(scan_update.collect_original_rowids);
 
   PhysicalStatementPlan moving_update_statement =
       OptimizeStatementOrThrow("UPDATE Items SET id=id+1 WHERE Name=?1", catalog);
   const auto& moving_update = std::get<PhysicalUpdateMutation>(
       std::get<PhysicalMutationPlan>(moving_update_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kTableScan, moving_update.access.kind);
-  EXPECT_EQ(MutationAtomicity::kStatement, moving_update.atomicity);
+  EXPECT_EQ(MutationAccessKind::TableScan, moving_update.access.kind);
+  EXPECT_EQ(MutationAtomicity::StatementScope, moving_update.atomicity);
   EXPECT_TRUE(moving_update.collect_original_rowids);
 
   PhysicalStatementPlan exact_delete_statement =
       OptimizeStatementOrThrow("DELETE FROM Items WHERE rowid=?1", catalog);
   const auto& exact_delete = std::get<PhysicalDeleteMutation>(
       std::get<PhysicalMutationPlan>(exact_delete_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kRowIdLookup, exact_delete.access.kind);
-  EXPECT_EQ(MutationAtomicity::kStatement, exact_delete.atomicity);
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, exact_delete.access.kind);
+  EXPECT_EQ(MutationAtomicity::StatementScope, exact_delete.atomicity);
 
   PhysicalStatementPlan scan_delete_statement =
       OptimizeStatementOrThrow("DELETE FROM Items WHERE Name=?1", catalog);
   const auto& scan_delete = std::get<PhysicalDeleteMutation>(
       std::get<PhysicalMutationPlan>(scan_delete_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kTableScan, scan_delete.access.kind);
-  EXPECT_EQ(MutationAtomicity::kStatement, scan_delete.atomicity);
+  EXPECT_EQ(MutationAccessKind::TableScan, scan_delete.access.kind);
+  EXPECT_EQ(MutationAtomicity::StatementScope, scan_delete.atomicity);
   EXPECT_FALSE(scan_delete.collect_original_rowids);
 }
 
@@ -3420,11 +3418,11 @@ TEST(PhysicalMutationPlan, PreservesDeepScanMutationQueryChecksOnTheDefaultStack
       const auto& plan = std::get<PhysicalMutationPlan>(statement);
       if (update) {
         const auto& mutation = std::get<PhysicalUpdateMutation>(plan.payload());
-        EXPECT_EQ(MutationAccessKind::kTableScan, mutation.access.kind);
+        EXPECT_EQ(MutationAccessKind::TableScan, mutation.access.kind);
         EXPECT_EQ(query, mutation.collect_original_rowids);
       } else {
         const auto& mutation = std::get<PhysicalDeleteMutation>(plan.payload());
-        EXPECT_EQ(MutationAccessKind::kTableScan, mutation.access.kind);
+        EXPECT_EQ(MutationAccessKind::TableScan, mutation.access.kind);
         EXPECT_EQ(query, mutation.collect_original_rowids);
       }
     }
@@ -3438,28 +3436,28 @@ TEST(PhysicalMutationPlan, CollectsIndexedTableScansBeforeMutation) {
       OptimizeStatementOrThrow("UPDATE Items SET Name=?1 WHERE id=?2", catalog);
   const auto& exact_update = std::get<PhysicalUpdateMutation>(
       std::get<PhysicalMutationPlan>(exact_update_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kRowIdLookup, exact_update.access.kind);
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, exact_update.access.kind);
   EXPECT_FALSE(exact_update.collect_original_rowids);
 
   PhysicalStatementPlan scan_update_statement =
       OptimizeStatementOrThrow("UPDATE Items SET Value=Value+1 WHERE Name>=?1", catalog);
   const auto& scan_update = std::get<PhysicalUpdateMutation>(
       std::get<PhysicalMutationPlan>(scan_update_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kTableScan, scan_update.access.kind);
+  EXPECT_EQ(MutationAccessKind::TableScan, scan_update.access.kind);
   EXPECT_TRUE(scan_update.collect_original_rowids);
 
   PhysicalStatementPlan exact_delete_statement =
       OptimizeStatementOrThrow("DELETE FROM Items WHERE id=?1", catalog);
   const auto& exact_delete = std::get<PhysicalDeleteMutation>(
       std::get<PhysicalMutationPlan>(exact_delete_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kRowIdLookup, exact_delete.access.kind);
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, exact_delete.access.kind);
   EXPECT_FALSE(exact_delete.collect_original_rowids);
 
   PhysicalStatementPlan scan_delete_statement =
       OptimizeStatementOrThrow("DELETE FROM Items WHERE Name>=?1", catalog);
   const auto& scan_delete = std::get<PhysicalDeleteMutation>(
       std::get<PhysicalMutationPlan>(scan_delete_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kTableScan, scan_delete.access.kind);
+  EXPECT_EQ(MutationAccessKind::TableScan, scan_delete.access.kind);
   EXPECT_TRUE(scan_delete.collect_original_rowids);
 }
 
@@ -3470,7 +3468,7 @@ TEST(PhysicalMutationPlan, PreservesGuardsResidualsAndEmptyPredicates) {
                                catalog, TestEnvironment());
   const auto& guarded =
       std::get<PhysicalDeleteMutation>(std::get<PhysicalMutationPlan>(guarded_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kRowIdLookup, guarded.access.kind);
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, guarded.access.kind);
   ASSERT_EQ(1U, guarded.access.guards.size());
   ASSERT_EQ(1U, guarded.access.residuals.size());
 
@@ -3478,31 +3476,31 @@ TEST(PhysicalMutationPlan, PreservesGuardsResidualsAndEmptyPredicates) {
       OptimizeStatementOrThrow("UPDATE Items SET Name='x' WHERE 0", catalog);
   const auto& empty =
       std::get<PhysicalUpdateMutation>(std::get<PhysicalMutationPlan>(empty_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kTableScan, empty.access.kind);
+  EXPECT_EQ(MutationAccessKind::TableScan, empty.access.kind);
   EXPECT_EQ(1U, empty.access.guards.size());
   EXPECT_TRUE(empty.access.residuals.empty());
   EXPECT_FALSE(empty.collect_original_rowids);
-  EXPECT_EQ(MutationAtomicity::kStatement, empty.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, empty.atomicity);
 
   PhysicalStatementPlan empty_delete_statement =
       OptimizeStatementOrThrow("DELETE FROM Items WHERE 0", catalog);
   const auto& empty_delete = std::get<PhysicalDeleteMutation>(
       std::get<PhysicalMutationPlan>(empty_delete_statement).payload());
-  EXPECT_EQ(MutationAccessKind::kTableScan, empty_delete.access.kind);
+  EXPECT_EQ(MutationAccessKind::TableScan, empty_delete.access.kind);
   EXPECT_EQ(1U, empty_delete.access.guards.size());
   EXPECT_TRUE(empty_delete.access.residuals.empty());
   EXPECT_FALSE(empty_delete.collect_original_rowids);
-  EXPECT_EQ(MutationAtomicity::kStatement, empty_delete.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, empty_delete.atomicity);
   const PhysicalStatementPlan guarded_point = OptimizeStatementOrThrow(
       "UPDATE Items SET id=id+1 WHERE NULL AND id=?1 AND Name=?2", catalog);
   const auto& point =
       std::get<PhysicalUpdateMutation>(std::get<PhysicalMutationPlan>(guarded_point).payload());
-  EXPECT_EQ(MutationAccessKind::kRowIdLookup, point.access.kind);
+  EXPECT_EQ(MutationAccessKind::RowIdLookup, point.access.kind);
   EXPECT_EQ(1U, point.access.guards.size());
   EXPECT_EQ(1U, point.access.residuals.size());
   EXPECT_FALSE(point.collect_original_rowids);
-  EXPECT_EQ(MutationAtomicity::kStatement, PhysicalUpdateMutation{}.atomicity);
-  EXPECT_EQ(MutationAtomicity::kStatement, PhysicalDeleteMutation{}.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, PhysicalUpdateMutation{}.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, PhysicalDeleteMutation{}.atomicity);
 }
 
 TEST(PhysicalMutationPlan, PlansInsertCreateSelectAndTransactionStatements) {
@@ -3512,28 +3510,28 @@ TEST(PhysicalMutationPlan, PlansInsertCreateSelectAndTransactionStatements) {
       OptimizeStatementOrThrow("INSERT INTO Items(Name,id,Value) VALUES(?1,?2,?3)", catalog);
   const auto& insert =
       std::get<PhysicalInsertMutation>(std::get<PhysicalMutationPlan>(insert_statement).payload());
-  EXPECT_EQ(MutationAtomicity::kStatement, insert.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, insert.atomicity);
 
   PhysicalStatementPlan create_statement =
       OptimizeStatementOrThrow("CREATE TABLE NewItems(id INTEGER PRIMARY KEY)", catalog);
   const auto& create = std::get<PhysicalCreateTableMutation>(
       std::get<PhysicalMutationPlan>(create_statement).payload());
   EXPECT_FALSE(create.no_op);
-  EXPECT_EQ(MutationAtomicity::kStatement, create.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, create.atomicity);
 
   PhysicalStatementPlan no_op_statement =
       OptimizeStatementOrThrow("CREATE TABLE IF NOT EXISTS Items(a UNIQUE)", catalog);
   const auto& no_op = std::get<PhysicalCreateTableMutation>(
       std::get<PhysicalMutationPlan>(no_op_statement).payload());
   EXPECT_TRUE(no_op.no_op);
-  EXPECT_EQ(MutationAtomicity::kStatement, no_op.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, no_op.atomicity);
 
   PhysicalStatementPlan create_index_statement =
       OptimizeStatementOrThrow("CREATE UNIQUE INDEX items_value ON Items(Value DESC)", catalog);
   const auto& create_index = std::get<PhysicalCreateIndexMutation>(
       std::get<PhysicalMutationPlan>(create_index_statement).payload());
   EXPECT_FALSE(create_index.no_op);
-  EXPECT_EQ(MutationAtomicity::kStatement, create_index.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, create_index.atomicity);
 
   const CatalogSnapshotPtr indexed = IndexedMutationCatalog();
   PhysicalStatementPlan no_op_index_statement =
@@ -3541,13 +3539,13 @@ TEST(PhysicalMutationPlan, PlansInsertCreateSelectAndTransactionStatements) {
   const auto& no_op_index = std::get<PhysicalCreateIndexMutation>(
       std::get<PhysicalMutationPlan>(no_op_index_statement).payload());
   EXPECT_TRUE(no_op_index.no_op);
-  EXPECT_EQ(MutationAtomicity::kStatement, no_op_index.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, no_op_index.atomicity);
 
   PhysicalStatementPlan analyze_statement = OptimizeStatementOrThrow("ANALYZE Items", catalog);
   const auto& analyze = std::get<PhysicalAnalyzeMutation>(
       std::get<PhysicalMutationPlan>(analyze_statement).payload());
   EXPECT_TRUE(analyze.creates_stat1);
-  EXPECT_EQ(MutationAtomicity::kStatement, analyze.atomicity);
+  EXPECT_EQ(MutationAtomicity::StatementScope, analyze.atomicity);
 
   EXPECT_TRUE(std::holds_alternative<PhysicalPlan>(
       OptimizeStatementOrThrow("SELECT Name FROM Items", catalog)));
@@ -3568,7 +3566,7 @@ TEST(PhysicalMutationPlan, RejectsMovedFromLogicalMutationAndMovesOwnership) {
   OptimizeLogicalStatementPlanResult rejected = OptimizeLogicalStatementPlan(std::move(retained));
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(OptimizerErrorCode::kInvalidInput, rejected.error().code);
+  EXPECT_EQ(OptimizerErrorCode::InvalidInput, rejected.error().code);
 
   OptimizeLogicalStatementPlanResult built = OptimizeLogicalStatementPlan(std::move(source));
   ASSERT_TRUE(built.has_value());
@@ -3595,7 +3593,7 @@ TEST(PhysicalPlan, BuildsConstantRowAndMovesRetainedLogicalPlan) {
   EXPECT_EQ(LogicalNodeId{1},
             std::get<PhysicalProjectionNode>(plan.nodes()[1].payload).logical_projection);
   ASSERT_EQ(1U, plan.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kSingleRow, plan.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::SingleRow, plan.selected_candidate()->kind);
   EXPECT_EQ(AccessPathCost{}, plan.selected_candidate()->cost);
   EXPECT_EQ("SCAN CONSTANT ROW", ExplainPhysicalPlan(plan));
   EXPECT_EQ(identity, plan.logical_plan().bound_select().catalog());
@@ -3615,7 +3613,7 @@ TEST(PhysicalPlan, ChoosesFullScanWithExplicitCostAndResidualFilter) {
 
   ASSERT_EQ(3U, plan.nodes().size());
   const auto& scan = std::get<PhysicalTableScanNode>(plan.nodes()[0].payload);
-  EXPECT_EQ(BoundSourceKind::kCatalogTable, scan.source_kind);
+  EXPECT_EQ(BoundSourceKind::CatalogTable, scan.source_kind);
   EXPECT_EQ(TableId{0}, scan.table);
   EXPECT_EQ(RootPageId{2}, scan.root_page);
 
@@ -3628,7 +3626,7 @@ TEST(PhysicalPlan, ChoosesFullScanWithExplicitCostAndResidualFilter) {
   ASSERT_TRUE(plan.selected_candidate_index().has_value());
   EXPECT_EQ(0U, *plan.selected_candidate_index());
   ASSERT_NE(nullptr, plan.selected_candidate());
-  EXPECT_EQ(PhysicalAccessKind::kTableScan, plan.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::TableScan, plan.selected_candidate()->kind);
   EXPECT_EQ((AccessPathCost{.run_log_est = 82, .output_log_est = 66}),
             plan.selected_candidate()->cost);
   EXPECT_EQ("SCAN \"Items\"", ExplainPhysicalPlan(plan));
@@ -3640,14 +3638,14 @@ TEST(PhysicalPlan, PublishesNativeRowIdShortcutWithoutDominatedScan) {
 
   ASSERT_EQ(2U, plan.nodes().size());
   const auto& lookup = std::get<PhysicalRowIdLookupNode>(plan.nodes()[0].payload);
-  EXPECT_EQ(BoundSourceKind::kCatalogTable, lookup.source_kind);
+  EXPECT_EQ(BoundSourceKind::CatalogTable, lookup.source_kind);
   EXPECT_EQ(TableId{0}, lookup.table);
   EXPECT_EQ(RootPageId{2}, lookup.root_page);
   EXPECT_TRUE(std::holds_alternative<BoundParameterExpression>(
       plan.logical_plan().bound_select().expression(lookup.key).payload));
 
   ASSERT_EQ(1U, plan.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, plan.candidates()[0].kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdLookup, plan.candidates()[0].kind);
   EXPECT_EQ((AccessPathCost{.run_log_est = 33, .output_log_est = 1}), plan.candidates()[0].cost);
   ASSERT_TRUE(plan.selected_candidate_index().has_value());
   EXPECT_EQ(0U, *plan.selected_candidate_index());
@@ -3675,7 +3673,7 @@ TEST(PhysicalPlan, RecognizesCompatibleRowIdSpellingsAndTieBreaksLookup) {
   const PhysicalPlan tiny = OptimizeOrThrow("SELECT id FROM Tiny WHERE rowid=?", catalog);
   ASSERT_EQ(1U, tiny.candidates().size());
   EXPECT_EQ(33, tiny.candidates()[0].cost.run_log_est);
-  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, tiny.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdLookup, tiny.selected_candidate()->kind);
 }
 
 TEST(PhysicalPlan, SelectsRowIdRangeBeforeResidualPredicates) {
@@ -3735,7 +3733,7 @@ TEST(PhysicalPlan, NormalizesAndPublishesRowIdRangeBounds) {
     EXPECT_EQ(test.lower, range.lower.has_value());
     EXPECT_EQ(!test.lower, range.upper.has_value());
     ASSERT_NE(nullptr, plan.selected_candidate());
-    EXPECT_EQ(PhysicalAccessKind::kRowIdRange, plan.selected_candidate()->kind);
+    EXPECT_EQ(PhysicalAccessKind::RowIdRange, plan.selected_candidate()->kind);
     EXPECT_EQ(1U, plan.selected_candidate()->range_bound_count);
     EXPECT_EQ(test.explain, ExplainPhysicalPlan(plan));
     ASSERT_EQ(1U, plan.core_access_plans().size());
@@ -3767,7 +3765,7 @@ TEST(PhysicalPlan, NormalizesAndPublishesRowIdRangeBounds) {
   EXPECT_EQ((AccessPathCost{.run_log_est = 19, .output_log_est = -1}),
             zero_estimate.candidates()[1].cost);
   ASSERT_NE(nullptr, zero_estimate.selected_candidate());
-  EXPECT_EQ(PhysicalAccessKind::kTableScan, zero_estimate.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::TableScan, zero_estimate.selected_candidate()->kind);
 }
 
 TEST(PhysicalPlan, PublishesJoinedRowIdDirectionsAndConsumesOnlySelectedBounds) {
@@ -3782,9 +3780,9 @@ TEST(PhysicalPlan, PublishesJoinedRowIdDirectionsAndConsumesOnlySelectedBounds) 
     if (const auto* range = std::get_if<PhysicalRowIdRangeNode>(&node.payload); range != nullptr) {
       EXPECT_EQ(BoundSourceId{static_cast<std::uint32_t>(ranges)}, range->source);
       ASSERT_TRUE(range->upper.has_value());
-      EXPECT_EQ(PhysicalPredicateOrigin::kWhere, range->upper->origin);
+      EXPECT_EQ(PhysicalPredicateOrigin::Where, range->upper->origin);
       EXPECT_EQ(ranges == 1U, range->lower.has_value());
-      EXPECT_EQ(ranges == 0U ? PhysicalScanDirection::kForward : PhysicalScanDirection::kReverse,
+      EXPECT_EQ(ranges == 0U ? PhysicalScanDirection::Forward : PhysicalScanDirection::Reverse,
                 range->direction);
       ++ranges;
     } else if (const auto* predicates = std::get_if<PhysicalFilterNode>(&node.payload);
@@ -3836,7 +3834,7 @@ TEST(PhysicalPlan, PublishesRowIdRangesForEveryNonjoinedCoreAndAggregateDirectio
     EXPECT_EQ(core, compound.core_access_plans()[core].core_index);
     const auto& selected = compound.core_access_plans()[core];
     ASSERT_LT(selected.selected_candidate, selected.candidates.size());
-    EXPECT_EQ(PhysicalAccessKind::kRowIdRange,
+    EXPECT_EQ(PhysicalAccessKind::RowIdRange,
               selected.candidates[selected.selected_candidate].kind);
   }
   EXPECT_TRUE(
@@ -3844,7 +3842,7 @@ TEST(PhysicalPlan, PublishesRowIdRangesForEveryNonjoinedCoreAndAggregateDirectio
 
   const PhysicalPlan maximum = OptimizeOrThrow("SELECT max(id) FROM Items WHERE id<3", catalog);
   const auto& reverse = std::get<PhysicalRowIdRangeNode>(maximum.nodes()[0].payload);
-  EXPECT_EQ(PhysicalScanDirection::kReverse, reverse.direction);
+  EXPECT_EQ(PhysicalScanDirection::Reverse, reverse.direction);
   EXPECT_EQ(
       "SEARCH \"Items\" USING INTEGER PRIMARY KEY (rowid<?) REVERSE\n"
       "AGGREGATE CORE 0 INDEXED MIN/MAX",
@@ -3856,7 +3854,7 @@ TEST(PhysicalPlan, PublishesRowIdRangesForEveryNonjoinedCoreAndAggregateDirectio
       "GROUP BY id ORDER BY id",
       catalog);
   EXPECT_TRUE(std::holds_alternative<PhysicalRowIdRangeNode>(grouped.nodes()[0].payload));
-  EXPECT_EQ(PhysicalAggregateStrategy::kOrderedGroup, AggregateNode(grouped).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::OrderedGroup, AggregateNode(grouped).strategy);
 
   const PhysicalPlan schema =
       OptimizeOrThrow("SELECT name FROM main.sqlite_schema WHERE rowid<3", catalog);
@@ -3957,17 +3955,17 @@ TEST(PhysicalPlan, MapsOrderedLogicalMetadataAndRuntimeLimitStrategy) {
 
   const auto& sort = std::get<PhysicalSortNode>(plan.nodes()[1].payload);
   EXPECT_EQ(PhysicalNodeId{0}, sort.input);
-  EXPECT_EQ(OrderEvaluationSchedule::kKeysThenAdmissionThenPayload, sort.schedule);
-  EXPECT_EQ(PhysicalSortStrategy::kRuntimeLimit, sort.strategy);
+  EXPECT_EQ(OrderEvaluationSchedule::KeysThenAdmissionThenPayload, sort.schedule);
+  EXPECT_EQ(PhysicalSortStrategy::RuntimeLimit, sort.strategy);
   EXPECT_FALSE(sort.input_order_satisfied());
   ASSERT_EQ(1U, sort.terms.size());
-  EXPECT_EQ(SortOrder::kDescending, sort.terms[0].order);
-  EXPECT_EQ(BoundNullPlacement::kFirst, sort.terms[0].null_placement);
+  EXPECT_EQ(SortOrder::Descending, sort.terms[0].order);
+  EXPECT_EQ(BoundNullPlacement::First, sort.terms[0].null_placement);
   ASSERT_EQ(1U, sort.payload_expressions.size());
   ASSERT_EQ(2U, sort.output_fields.size());
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kKey, .field_index = 0}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Key, .field_index = 0}),
             sort.output_fields[0]);
-  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::kPayload, .field_index = 0}),
+  EXPECT_EQ((SortOutputField{.kind = SortOutputFieldKind::Payload, .field_index = 0}),
             sort.output_fields[1]);
 
   const auto& logical_order = std::get<LogicalOrderNode>(plan.logical_plan().nodes()[2].payload);
@@ -3989,12 +3987,12 @@ TEST(PhysicalPlan, UsesMatchingIndexOrderAndExplainsTerms) {
       "ORDER BY Score DESC LIMIT ?2",
       catalog);
 
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, plan.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, plan.selected_candidate()->kind);
   ASSERT_EQ(4U, plan.nodes().size());
   EXPECT_TRUE(std::holds_alternative<PhysicalIndexScanNode>(plan.nodes()[0].payload));
   const auto& sort = std::get<PhysicalSortNode>(plan.nodes()[1].payload);
   EXPECT_EQ(PhysicalNodeId{0}, sort.input);
-  EXPECT_EQ(PhysicalSortStrategy::kRuntimeLimit, sort.strategy);
+  EXPECT_EQ(PhysicalSortStrategy::RuntimeLimit, sort.strategy);
   EXPECT_TRUE(sort.input_order_satisfied());
   EXPECT_EQ(
       "SEARCH \"Items\" USING COVERING INDEX \"items_category_score\" (\"Category\"=?)\n"
@@ -4011,7 +4009,7 @@ TEST(PhysicalPlan, PublishesNativeTwoPassNullIndexOrdering) {
                         catalog);
     const auto& scan = std::get<PhysicalIndexScanNode>(plan.nodes()[0].payload);
     EXPECT_TRUE(scan.two_pass_null_order);
-    EXPECT_EQ(reverse ? PhysicalScanDirection::kReverse : PhysicalScanDirection::kForward,
+    EXPECT_EQ(reverse ? PhysicalScanDirection::Reverse : PhysicalScanDirection::Forward,
               scan.direction);
     EXPECT_TRUE(std::get<PhysicalSortNode>(plan.nodes()[1].payload).input_order_satisfied());
     EXPECT_NE(std::string::npos, ExplainPhysicalPlan(plan).find("TWO-PASS NULL ORDER"));
@@ -4050,8 +4048,8 @@ TEST(PhysicalPlan, UsesExternalStrategyWithoutSyntacticLimit) {
 
   ASSERT_EQ(3U, plan.nodes().size());
   const auto& sort = std::get<PhysicalSortNode>(plan.nodes()[1].payload);
-  EXPECT_EQ(PhysicalSortStrategy::kExternal, sort.strategy);
-  EXPECT_EQ(OrderEvaluationSchedule::kPayloadThenKeys, sort.schedule);
+  EXPECT_EQ(PhysicalSortStrategy::External, sort.strategy);
+  EXPECT_EQ(OrderEvaluationSchedule::PayloadThenKeys, sort.schedule);
   EXPECT_FALSE(sort.input_order_satisfied());
   EXPECT_TRUE(std::holds_alternative<PhysicalOutputNode>(plan.nodes()[2].payload));
   EXPECT_EQ(
@@ -4067,7 +4065,7 @@ TEST(PhysicalPlan, IncludesOrderingExpressionsInCoveringIndexRequirements) {
       OptimizeOrThrow("SELECT id,Score FROM Items ORDER BY Category,id", catalog);
 
   ASSERT_EQ(4U, plan.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, plan.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, plan.selected_candidate()->kind);
   EXPECT_EQ(IndexId{0}, plan.selected_candidate()->index);
   EXPECT_TRUE(plan.selected_candidate()->covering);
   EXPECT_EQ(
@@ -4085,7 +4083,7 @@ TEST(PhysicalPlan, SelectsCoveringIndexRangesWithStat1Costs) {
       catalog);
 
   ASSERT_EQ(1U, plan.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, plan.candidates()[0].kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, plan.candidates()[0].kind);
   EXPECT_EQ(IndexId{0}, plan.candidates()[0].index);
   EXPECT_TRUE(plan.candidates()[0].covering);
   EXPECT_EQ(1U, plan.candidates()[0].equality_term_count);
@@ -4103,10 +4101,10 @@ TEST(PhysicalPlan, SelectsCoveringIndexRangesWithStat1Costs) {
   ASSERT_EQ(1U, index.equalities.size());
   EXPECT_EQ(ColumnId{1}, index.equalities[0].column);
   EXPECT_TRUE(index.equalities[0].reject_null);
-  EXPECT_EQ(SortOrder::kAscending, index.equalities[0].order);
+  EXPECT_EQ(SortOrder::Ascending, index.equalities[0].order);
   ASSERT_TRUE(index.range.has_value());
   EXPECT_EQ(ColumnId{2}, index.range->column);
-  EXPECT_EQ(SortOrder::kDescending, index.range->order);
+  EXPECT_EQ(SortOrder::Descending, index.range->order);
   ASSERT_TRUE(index.range->lower.has_value());
   EXPECT_TRUE(index.range->lower->inclusive);
   ASSERT_TRUE(index.range->upper.has_value());
@@ -4138,7 +4136,7 @@ TEST(PhysicalPlan, CostsCoveringAndNoncoveringIndexes) {
 
   const PhysicalPlan full = OptimizeOrThrow("SELECT Category, Score FROM Items", catalog);
   ASSERT_EQ(1U, full.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, full.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, full.selected_candidate()->kind);
   EXPECT_EQ(IndexId{0}, full.selected_candidate()->index);
   EXPECT_EQ((AccessPathCost{.run_log_est = 129, .output_log_est = 120}),
             full.selected_candidate()->cost);
@@ -4146,7 +4144,7 @@ TEST(PhysicalPlan, CostsCoveringAndNoncoveringIndexes) {
             ExplainPhysicalPlan(full));
 
   const PhysicalPlan unique = OptimizeOrThrow("SELECT Code FROM Items WHERE Code IS ?1", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, unique.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, unique.selected_candidate()->kind);
   EXPECT_EQ(IndexId{3}, unique.selected_candidate()->index);
   EXPECT_EQ(1, unique.selected_candidate()->cost.output_log_est);
   EXPECT_EQ(39, unique.selected_candidate()->cost.run_log_est);
@@ -4157,10 +4155,10 @@ TEST(PhysicalPlan, CostsCoveringAndNoncoveringIndexes) {
             ExplainPhysicalPlan(unique));
 
   const PhysicalPlan unordered_full = OptimizeOrThrow("SELECT Code FROM Items", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kTableScan, unordered_full.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::TableScan, unordered_full.selected_candidate()->kind);
 
   const PhysicalPlan unselective = OptimizeOrThrow("SELECT id FROM Items WHERE Flag=?1", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, unselective.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, unselective.selected_candidate()->kind);
   EXPECT_EQ(IndexId{2}, unselective.selected_candidate()->index);
   EXPECT_EQ(119, unselective.selected_candidate()->cost.output_log_est);
   EXPECT_EQ(126, unselective.selected_candidate()->cost.run_log_est);
@@ -4168,7 +4166,7 @@ TEST(PhysicalPlan, CostsCoveringAndNoncoveringIndexes) {
   const PhysicalPlan selective_noncovering =
       OptimizeOrThrow("SELECT Payload FROM Items WHERE Category=?1", catalog);
   ASSERT_EQ(1U, selective_noncovering.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, selective_noncovering.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, selective_noncovering.selected_candidate()->kind);
   EXPECT_EQ(IndexId{0}, selective_noncovering.selected_candidate()->index);
   EXPECT_FALSE(selective_noncovering.selected_candidate()->covering);
   EXPECT_EQ((AccessPathCost{.run_log_est = 65, .output_log_est = 40}),
@@ -4182,7 +4180,7 @@ TEST(PhysicalPlan, CostsCoveringAndNoncoveringIndexes) {
   const PhysicalPlan unselective_noncovering =
       OptimizeOrThrow("SELECT Payload FROM Items WHERE Flag=?1", catalog);
   ASSERT_EQ(1U, unselective_noncovering.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kTableScan, unselective_noncovering.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::TableScan, unselective_noncovering.selected_candidate()->kind);
   const auto flag_index = std::ranges::find(unselective_noncovering.candidates(),
                                             std::optional{IndexId{2}}, &AccessPathCandidate::index);
   EXPECT_EQ(unselective_noncovering.candidates().end(), flag_index);
@@ -4194,10 +4192,10 @@ TEST(PhysicalPlan, GivesNativeRowidShortcutPriorityBeforeLoopEnumeration) {
       OptimizeOrThrow("SELECT id, Score FROM Items WHERE id=?1 AND Category=?2", catalog);
 
   ASSERT_EQ(1U, plan.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, plan.candidates()[0].kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdLookup, plan.candidates()[0].kind);
   ASSERT_TRUE(plan.selected_candidate_index().has_value());
   EXPECT_EQ(0U, *plan.selected_candidate_index());
-  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, plan.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdLookup, plan.selected_candidate()->kind);
 }
 
 TEST(PhysicalPlan, AppliesDefaultNullAndRangeEstimates) {
@@ -4205,20 +4203,20 @@ TEST(PhysicalPlan, AppliesDefaultNullAndRangeEstimates) {
 
   const PhysicalPlan collated_null =
       OptimizeOrThrow("SELECT id, Category FROM Items WHERE Category IS NULL", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, collated_null.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, collated_null.selected_candidate()->kind);
   EXPECT_EQ(IndexId{0}, collated_null.selected_candidate()->index);
   EXPECT_EQ(50, collated_null.selected_candidate()->cost.output_log_est);
 
   const PhysicalPlan null_equality =
       OptimizeOrThrow("SELECT id, Score FROM Items WHERE Score IS NULL", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, null_equality.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, null_equality.selected_candidate()->kind);
   EXPECT_EQ(IndexId{1}, null_equality.selected_candidate()->index);
   EXPECT_EQ(43, null_equality.selected_candidate()->cost.output_log_est);
   EXPECT_EQ(54, null_equality.selected_candidate()->cost.run_log_est);
 
   const PhysicalPlan two_sided_range =
       OptimizeOrThrow("SELECT id, Score FROM Items WHERE Score>=?1 AND Score<?2", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, two_sided_range.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, two_sided_range.selected_candidate()->kind);
   EXPECT_EQ(IndexId{1}, two_sided_range.selected_candidate()->index);
   EXPECT_EQ(60, two_sided_range.selected_candidate()->cost.output_log_est);
   EXPECT_EQ(68, two_sided_range.selected_candidate()->cost.run_log_est);
@@ -4228,7 +4226,7 @@ TEST(PhysicalPlan, KeepsIneligibleConstraintsAsCoveringScanResiduals) {
   const CatalogSnapshotPtr catalog = IndexedCatalog();
   const PhysicalPlan alternate =
       OptimizeOrThrow("SELECT Category, Score FROM Items WHERE Score=?1", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, alternate.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, alternate.selected_candidate()->kind);
   EXPECT_EQ(IndexId{1}, alternate.selected_candidate()->index);
   EXPECT_FALSE(alternate.selected_candidate()->covering);
   EXPECT_EQ(1U, alternate.selected_candidate()->equality_term_count);
@@ -4245,7 +4243,7 @@ TEST(PhysicalPlan, KeepsIneligibleConstraintsAsCoveringScanResiduals) {
   for (const std::string_view sql : queries) {
     SCOPED_TRACE(sql);
     const PhysicalPlan plan = OptimizeOrThrow(sql, catalog);
-    EXPECT_EQ(PhysicalAccessKind::kIndexScan, plan.selected_candidate()->kind);
+    EXPECT_EQ(PhysicalAccessKind::IndexScan, plan.selected_candidate()->kind);
     EXPECT_EQ(IndexId{0}, plan.selected_candidate()->index);
     EXPECT_EQ(0U, plan.selected_candidate()->equality_term_count);
     EXPECT_EQ(0U, plan.selected_candidate()->range_bound_count);
@@ -4265,7 +4263,7 @@ TEST(PhysicalPlan, FollowsTransparentIndexPredicateWrappers) {
   for (const std::string_view sql : queries) {
     SCOPED_TRACE(sql);
     const PhysicalPlan plan = OptimizeOrThrow(sql, catalog);
-    EXPECT_EQ(PhysicalAccessKind::kIndexScan, plan.selected_candidate()->kind);
+    EXPECT_EQ(PhysicalAccessKind::IndexScan, plan.selected_candidate()->kind);
     EXPECT_EQ(IndexId{0}, plan.selected_candidate()->index);
     EXPECT_EQ(1U, plan.selected_candidate()->equality_term_count);
     EXPECT_FALSE(std::ranges::any_of(plan.nodes(), [](const PhysicalNode& node) {
@@ -4279,16 +4277,16 @@ TEST(PhysicalPlan, SelectsOnlyIndexesWhoseCollationsAreRegistered) {
 
   const PhysicalPlan unavailable = OptimizeOrThrow("SELECT id, Value FROM Custom", catalog);
   ASSERT_EQ(1U, unavailable.candidates().size());
-  EXPECT_EQ(PhysicalAccessKind::kTableScan, unavailable.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::TableScan, unavailable.selected_candidate()->kind);
 
   const PhysicalPlan full =
       OptimizeOrThrow("SELECT id, Value FROM Custom", catalog, CustomCollationEnvironment());
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, full.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, full.selected_candidate()->kind);
   EXPECT_EQ(IndexId{0}, full.selected_candidate()->index);
 
   const PhysicalPlan constrained = OptimizeOrThrow("SELECT id FROM Custom WHERE Value=?1", catalog,
                                                    CustomCollationEnvironment());
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, constrained.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, constrained.selected_candidate()->kind);
   EXPECT_EQ(31, constrained.selected_candidate()->cost.run_log_est);
 }
 
@@ -4298,21 +4296,21 @@ TEST(PhysicalPlan, HonorsIndexedByAndNotIndexedHints) {
   // Baseline query uses items_category_score (IndexId{0}); NOT INDEXED forces a full table scan.
   const PhysicalPlan natural =
       OptimizeOrThrow("SELECT Category FROM Items WHERE Category=?1", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, natural.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, natural.selected_candidate()->kind);
 
   const PhysicalPlan unindexed =
       OptimizeOrThrow("SELECT Category FROM Items NOT INDEXED WHERE Category=?1", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kTableScan, unindexed.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::TableScan, unindexed.selected_candidate()->kind);
 
   // NOT INDEXED still permits INTEGER PRIMARY KEY rowid lookup (matching SQLite).
   const PhysicalPlan unindexed_pk =
       OptimizeOrThrow("SELECT Category FROM Items NOT INDEXED WHERE id=?1", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, unindexed_pk.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdLookup, unindexed_pk.selected_candidate()->kind);
 
   // INDEXED BY forces the named index even when no WHERE predicate targets it.
   const PhysicalPlan forced =
       OptimizeOrThrow("SELECT id, Flag FROM Items INDEXED BY items_flag", catalog);
-  EXPECT_EQ(PhysicalAccessKind::kIndexScan, forced.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, forced.selected_candidate()->kind);
   EXPECT_EQ(IndexId{2}, forced.selected_candidate()->index);
 
   // INDEXED BY targeting an unsupported partial index fails optimization cleanly.
@@ -4340,7 +4338,7 @@ TEST(PhysicalPlan, PreservesPriorGuardsWhenPredicateBecomesEmpty) {
       guarded_empty.logical_plan().bound_select().expression(guard.predicates[1]);
   EXPECT_EQ(0, std::get<BoundLiteralExpression>(false_term.payload).value.integer_value());
   EXPECT_TRUE(std::holds_alternative<PhysicalProjectionNode>(guarded_empty.nodes()[2].payload));
-  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, guarded_empty.selected_candidate()->kind);
+  EXPECT_EQ(PhysicalAccessKind::RowIdLookup, guarded_empty.selected_candidate()->kind);
   const PhysicalPlan ordinary =
       OptimizeOrThrow("SELECT Name FROM Items WHERE stable_guard(?)=1 AND rowid=volatile_key()",
                       catalog, TestEnvironment());
@@ -4363,7 +4361,7 @@ TEST(PhysicalPlan, PreservesPriorGuardsWhenPredicateBecomesEmpty) {
   ASSERT_EQ(1U, null_guard.predicates.size());
   const auto& null_term =
       null_empty.logical_plan().bound_select().expression(null_guard.predicates[0]);
-  EXPECT_EQ(SqlValueType::kNull, std::get<BoundLiteralExpression>(null_term.payload).value.type());
+  EXPECT_EQ(SqlValueType::Null, std::get<BoundLiteralExpression>(null_term.payload).value.type());
 
   const PhysicalPlan true_scan = OptimizeOrThrow("SELECT Name FROM Items WHERE 1", catalog);
   ASSERT_EQ(2U, true_scan.nodes().size());
@@ -4435,7 +4433,7 @@ TEST(PhysicalPlan, SupportsSchemaRowIdAndCanonicalExplainEscaping) {
   const PhysicalPlan schema =
       OptimizeOrThrow("SELECT name FROM main.sqlite_schema WHERE rowid=?", catalog);
   const auto& lookup = std::get<PhysicalRowIdLookupNode>(schema.nodes()[0].payload);
-  EXPECT_EQ(BoundSourceKind::kSchemaTable, lookup.source_kind);
+  EXPECT_EQ(BoundSourceKind::SchemaTable, lookup.source_kind);
   EXPECT_FALSE(lookup.table.has_value());
   EXPECT_EQ(RootPageId{1}, lookup.root_page);
   EXPECT_EQ((AccessPathCost{.run_log_est = 33, .output_log_est = 1}),
@@ -4466,8 +4464,8 @@ TEST(PhysicalPlan, RejectsMovedFromLogicalInput) {
   OptimizeLogicalPlanResult rejected = OptimizeLogicalPlan(std::move(source));
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(OptimizerErrorCode::kInvalidInput, rejected.error().code);
-  EXPECT_EQ(ErrorCode::kMisuse, rejected.error().base_error_code());
+  EXPECT_EQ(OptimizerErrorCode::InvalidInput, rejected.error().code);
+  EXPECT_EQ(ErrorCode::Misuse, rejected.error().base_error_code());
   EXPECT_EQ("logical plan is invalid", rejected.error().detail);
 
   const OptimizeLogicalPlanResult recovered = OptimizeLogicalPlan(std::move(retained));

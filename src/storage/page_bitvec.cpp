@@ -21,7 +21,7 @@ constexpr std::size_t kPointerSlots = kUnionBytes / sizeof(void*);
 
 [[nodiscard]] Error Misuse(const char* message) {
   try {
-    return Error::Create(ErrorCode::kMisuse, message);
+    return Error::Create(ErrorCode::Misuse, message);
   } catch (const std::bad_alloc&) {
     return Error::OutOfMemory();
   }
@@ -29,7 +29,7 @@ constexpr std::size_t kPointerSlots = kUnionBytes / sizeof(void*);
 
 [[nodiscard]] Error OutOfRange(const char* message) {
   try {
-    return Error::Create(ErrorCode::kOutOfRange, message);
+    return Error::Create(ErrorCode::OutOfRange, message);
   } catch (const std::bad_alloc&) {
     return Error::OutOfMemory();
   }
@@ -37,7 +37,7 @@ constexpr std::size_t kPointerSlots = kUnionBytes / sizeof(void*);
 
 [[nodiscard]] Error Internal(const char* message) {
   try {
-    return Error::Create(ErrorCode::kInternal, message);
+    return Error::Create(ErrorCode::Internal, message);
   } catch (const std::bad_alloc&) {
     return Error::OutOfMemory();
   }

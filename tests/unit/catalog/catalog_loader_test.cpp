@@ -258,8 +258,8 @@ TEST(CatalogLoaderDefaultTest, OwnsUnaryLiteralValuesAfterTheLoadingDatabaseIsRe
   EXPECT_EQ("-5", TakeOptional(MissingDefault(*catalog, unary, "negative_blob").text_value(),
                                "expected numerified blob")
                       .bytes());
-  EXPECT_EQ(SqlValueType::kNull, MissingDefault(*catalog, unary, "positive_null").type());
-  EXPECT_EQ(SqlValueType::kNull, MissingDefault(*catalog, unary, "negative_null").type());
+  EXPECT_EQ(SqlValueType::Null, MissingDefault(*catalog, unary, "positive_null").type());
+  EXPECT_EQ(SqlValueType::Null, MissingDefault(*catalog, unary, "negative_null").type());
   EXPECT_EQ("a long immutable default value",
             TakeOptional(MissingDefault(*catalog, unary, "owned_text").text_value(),
                          "expected owned text")
@@ -291,7 +291,7 @@ TEST(CatalogLoaderDefaultTest, RejectsInvalidStrictTypesWithoutAFallbackAffinity
   TakeStatus(database->pager().BeginRead());
   const auto catalog = LoadCatalog(*database);
   ASSERT_FALSE(catalog.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, catalog.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, catalog.error().code());
   EXPECT_NE(std::string_view::npos, catalog.error().message().find("STRICT column"));
   TakeStatus(database->pager().EndRead());
 }
@@ -327,7 +327,7 @@ TEST(CatalogLoaderDefaultTest, RejectsQuotedBooleanIdentifiersInDefaults) {
   TakeStatus(database->pager().BeginRead());
   const auto catalog = LoadCatalog(*database);
   ASSERT_FALSE(catalog.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, catalog.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, catalog.error().code());
   EXPECT_NE(std::string_view::npos,
             catalog.error().message().find("DEFAULT expression contains a column reference"));
   TakeStatus(database->pager().EndRead());
@@ -357,7 +357,7 @@ TEST_F(CatalogLoaderTest, LoadsPinnedSqliteSchemaIntoCanonicalSnapshot) {
   const CatalogColumn& name = catalog->column(items_id, ColumnId{1});
   EXPECT_EQ("TEXT", name.declared_type);
   EXPECT_EQ("NOCASE", name.collation_name);
-  EXPECT_EQ(ConflictAction::kFail, name.effective_not_null_conflict);
+  EXPECT_EQ(ConflictAction::Fail, name.effective_not_null_conflict);
   ASSERT_TRUE(name.default_expression.has_value());
   ASSERT_NE(nullptr, name.missing_record_value);
   ASSERT_TRUE(name.missing_record_value->text_value().has_value());
@@ -370,7 +370,7 @@ TEST_F(CatalogLoaderTest, LoadsPinnedSqliteSchemaIntoCanonicalSnapshot) {
   EXPECT_EQ(items_id, score_index.table);
   EXPECT_EQ(2U, score_index.key_term_count);
   ASSERT_EQ(3U, score_index.terms.size());
-  EXPECT_EQ(SortOrder::kDescending, score_index.terms[0].order);
+  EXPECT_EQ(SortOrder::Descending, score_index.terms[0].order);
   EXPECT_TRUE(std::holds_alternative<SchemaExpression>(score_index.terms[1].target));
   EXPECT_TRUE(std::holds_alternative<RowIdIndexTerm>(score_index.terms[2].target));
   EXPECT_TRUE(score_index.partial_predicate.has_value());
@@ -389,29 +389,29 @@ TEST_F(CatalogLoaderTest, LoadsPinnedSqliteSchemaIntoCanonicalSnapshot) {
   const CatalogIndex& wr_primary = catalog->index(wr_primary_id);
   EXPECT_EQ("sqlite_autoindex_wr_1", wr_primary.name);
   EXPECT_EQ(wr.root_page, wr_primary.root_page);
-  EXPECT_EQ(IndexOrigin::kPrimaryKey, wr_primary.origin);
+  EXPECT_EQ(IndexOrigin::PrimaryKey, wr_primary.origin);
   EXPECT_EQ(2U, wr_primary.key_term_count);
   ASSERT_EQ(4U, wr_primary.terms.size());
-  EXPECT_EQ(SortOrder::kDescending, wr_primary.terms[0].order);
+  EXPECT_EQ(SortOrder::Descending, wr_primary.terms[0].order);
   EXPECT_EQ((std::vector<std::uint64_t>{2, 1, 1}), wr_primary.statistics.rows_per_prefix);
 
   const CatalogIndex& wr_automatic = catalog->index(
       TakeOptional(catalog->FindIndex("sqlite_autoindex_wr_2"), "missing wr automatic index"));
   ASSERT_EQ(3U, wr_automatic.terms.size());
-  EXPECT_EQ(SortOrder::kAscending, wr_automatic.terms[1].order);
+  EXPECT_EQ(SortOrder::Ascending, wr_automatic.terms[1].order);
 
   const CatalogIndex& wr_explicit =
       catalog->index(TakeOptional(catalog->FindIndex("wr_c_idx"), "missing wr explicit index"));
   ASSERT_EQ(3U, wr_explicit.terms.size());
-  EXPECT_EQ(SortOrder::kDescending, wr_explicit.terms[1].order);
+  EXPECT_EQ(SortOrder::Descending, wr_explicit.terms[1].order);
 
   const TableId descending_id =
       TakeOptional(catalog->FindTable("descending_pk"), "missing descending_pk table");
   EXPECT_FALSE(catalog->table(descending_id).rowid_alias.has_value());
   const CatalogIndex& descending_index = catalog->index(TakeOptional(
       catalog->FindIndex("sqlite_autoindex_descending_pk_1"), "missing descending primary key"));
-  EXPECT_EQ(IndexOrigin::kPrimaryKey, descending_index.origin);
-  EXPECT_EQ(SortOrder::kDescending, descending_index.terms[0].order);
+  EXPECT_EQ(IndexOrigin::PrimaryKey, descending_index.origin);
+  EXPECT_EQ(SortOrder::Descending, descending_index.terms[0].order);
 
   const TableId folded_id = TakeOptional(catalog->FindTable("folded"), "missing folded table");
   EXPECT_EQ(1U, catalog->table_indexes(folded_id).size());
@@ -444,7 +444,7 @@ TEST_F(CatalogLoaderTest, EnforcesIndependentResourceLimits) {
        }) {
     const Result<CatalogSnapshotPtr> result = LoadCatalog(*database_, options);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kTooLarge, result.error().code());
+    EXPECT_EQ(ErrorCode::TooLarge, result.error().code());
   }
 }
 
@@ -486,8 +486,8 @@ TEST(CatalogLoaderCompatibilityTest, IgnoresDescendingFlagsBeforeSchemaFormatFou
         TakeOptional(catalog->FindIndex("items_score_idx"), "missing items_score_idx"));
     const CatalogIndex& primary_index = catalog->index(TakeOptional(
         catalog->FindIndex("sqlite_autoindex_descending_pk_1"), "missing descending primary key"));
-    EXPECT_EQ(SortOrder::kAscending, explicit_index.terms.front().order);
-    EXPECT_EQ(SortOrder::kAscending, primary_index.terms.front().order);
+    EXPECT_EQ(SortOrder::Ascending, explicit_index.terms.front().order);
+    EXPECT_EQ(SortOrder::Ascending, primary_index.terms.front().order);
     EXPECT_FALSE(catalog
                      ->table(TakeOptional(catalog->FindTable("descending_pk"),
                                           "missing descending_pk table"))
@@ -508,7 +508,7 @@ TEST(CatalogLoaderCompatibilityTest, NormalizesLegacyDefaultVariablesAndPreserve
   const CatalogColumn& column = catalog->column(table_id, ColumnId{1});
   ASSERT_TRUE(column.default_expression.has_value());
   ASSERT_NE(nullptr, column.missing_record_value);
-  EXPECT_EQ(SqlValueType::kNull, column.missing_record_value->type());
+  EXPECT_EQ(SqlValueType::Null, column.missing_record_value->type());
   const Expression& default_expression = catalog->expression(*column.default_expression);
   const auto* parenthesized = std::get_if<ParenthesizedExpression>(&default_expression.payload);
   ASSERT_NE(nullptr, parenthesized);
@@ -517,7 +517,7 @@ TEST(CatalogLoaderCompatibilityTest, NormalizesLegacyDefaultVariablesAndPreserve
                                           .expression(parenthesized->inner)
                                           .payload);
   ASSERT_NE(nullptr, literal);
-  EXPECT_EQ(LiteralKind::kNull, literal->kind);
+  EXPECT_EQ(LiteralKind::Null, literal->kind);
 
   const CatalogColumn& deferred_arity_column = catalog->column(table_id, ColumnId{2});
   ASSERT_TRUE(deferred_arity_column.default_expression.has_value());
@@ -595,7 +595,7 @@ TEST(CatalogLoaderValidationTest, RejectsMissingSchemaExpressionColumns) {
 
   const Result<CatalogSnapshotPtr> result = LoadCatalog(*pager_database);
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, result.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, result.error().code());
 }
 
 TEST(CatalogLoaderValidationTest, RejectsKnownFunctionsWithInvalidArity) {
@@ -607,7 +607,7 @@ TEST(CatalogLoaderValidationTest, RejectsKnownFunctionsWithInvalidArity) {
 
   const Result<CatalogSnapshotPtr> result = LoadCatalog(*pager_database);
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, result.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, result.error().code());
 }
 
 TEST(CatalogLoaderValidationTest, LoadsPersistentViewsAndTriggersFromPinnedFixture) {
@@ -626,8 +626,8 @@ TEST(CatalogLoaderValidationTest, LoadsPersistentViewsAndTriggersFromPinnedFixtu
   ASSERT_TRUE(catalog.FindTrigger("alpha_trigger").has_value());
   const CatalogTrigger& trig = catalog.trigger(*catalog.FindTrigger("alpha_trigger"));
   EXPECT_EQ("alpha", trig.target_name);
-  EXPECT_EQ(TriggerTiming::kAfter, trig.timing);
-  EXPECT_EQ(TriggerEvent::kInsert, trig.event);
+  EXPECT_EQ(TriggerTiming::After, trig.timing);
+  EXPECT_EQ(TriggerEvent::Insert, trig.event);
 }
 
 TEST(CatalogLoaderReloadTest, DetectsASchemaCookieChangeAcrossSnapshots) {
@@ -658,14 +658,14 @@ TEST(CatalogLoaderTransactionTest, RequiresAnActiveReadTransaction) {
 
   const Result<CatalogSnapshotPtr> load = LoadCatalog(*pager_database);
   ASSERT_FALSE(load.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, load.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, load.error().code());
 
   CatalogInput input{.schema_name = "main"};
   const CatalogSnapshotResult empty = CatalogSnapshot::Create(std::move(input));
   ASSERT_TRUE(empty.has_value());
   const Result<bool> reload = CatalogRequiresReload(*pager, **empty);
   ASSERT_FALSE(reload.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, reload.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, reload.error().code());
 }
 
 }  // namespace

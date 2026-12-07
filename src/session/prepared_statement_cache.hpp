@@ -50,13 +50,12 @@ inline void CopyParameterNames(const Statement& statement,
 }
 
 [[nodiscard]] inline StatementAccess ToStatementAccess(ProgramTransactionAccess access) noexcept {
-  return access == ProgramTransactionAccess::kWrite ? StatementAccess::kWrite
-                                                    : StatementAccess::kRead;
+  return access == ProgramTransactionAccess::Write ? StatementAccess::Write : StatementAccess::Read;
 }
 
 [[nodiscard]] inline StatementRollbackMode ToRollbackMode(ProgramRollbackMode mode) noexcept {
-  return mode == ProgramRollbackMode::kStatement ? StatementRollbackMode::kStatement
-                                                 : StatementRollbackMode::kTransaction;
+  return mode == ProgramRollbackMode::StatementScope ? StatementRollbackMode::StatementScope
+                                                     : StatementRollbackMode::TransactionScope;
 }
 
 struct PreparedStatementExecution {
@@ -113,13 +112,13 @@ class PreparedReadCache final {
   }
 
   [[nodiscard]] static bool IsCacheableReadProgram(const BytecodeProgram& prog) noexcept {
-    if (prog.statement_kind() != ProgramStatementKind::kSelect ||
-        prog.transaction_access() != ProgramTransactionAccess::kRead ||
+    if (prog.statement_kind() != ProgramStatementKind::Select ||
+        prog.transaction_access() != ProgramTransactionAccess::Read ||
         prog.register_count() > kMaxCachedRegisters) {
       return false;
     }
     for (const ReadCursorDescriptor& c : prog.cursors()) {
-      if (c.storage == CursorStorageKind::kVirtualTable) {
+      if (c.storage == CursorStorageKind::VirtualTable) {
         return false;
       }
     }
@@ -251,7 +250,7 @@ class PreparedReadCache final {
         entry.catalog_generation != catalog_generation ||
         entry.registration_generation != registration_generation ||
         entry.program.get() != exec->program.get() || exec->vm.schema_expired() ||
-        exec->vm.state() != VmState::kReady) {
+        exec->vm.state() != VmState::Ready) {
       return;
     }
     if (!exec->vm.ClearBindings().has_value()) {

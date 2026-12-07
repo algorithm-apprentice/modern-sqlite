@@ -31,7 +31,7 @@ using RecordSchemaFormat = DatabaseSchemaFormat;
 inline constexpr std::uint32_t kVariableSerialTypeBase = 12U;
 
 struct RecordCodecOptions {
-  RecordSchemaFormat schema_format = RecordSchemaFormat::kFour;
+  RecordSchemaFormat schema_format = RecordSchemaFormat::Four;
 };
 
 class RecordSerialType final {
@@ -190,17 +190,17 @@ struct RecordColumnField {
 };
 
 enum class FastRecordScalarKind : std::uint8_t {
-  kFallback,
-  kMissing,
-  kNull,
-  kInteger,
-  kReal,
-  kText,
-  kBlob,
+  Fallback,
+  Missing,
+  Null,
+  Integer,
+  Real,
+  Text,
+  Blob,
 };
 
 struct FastRecordScalar {
-  FastRecordScalarKind kind = FastRecordScalarKind::kFallback;
+  FastRecordScalarKind kind = FastRecordScalarKind::Fallback;
   std::int64_t integer_value = 0;
   double real_value = 0.0;
   ByteView bytes_value{};
@@ -299,16 +299,16 @@ class RecordColumnLayout final {
       parsed_fields_ = parsed;
     }
     if (parsed_fields_ <= index) {
-      return FastRecordScalar{.kind = FastRecordScalarKind::kMissing};
+      return FastRecordScalar{.kind = FastRecordScalarKind::Missing};
     }
     const Entry& e = fields_[index];
     const std::uint32_t st = e.serial_type;
     if (st == 0U) {
-      return FastRecordScalar{.kind = FastRecordScalarKind::kNull};
+      return FastRecordScalar{.kind = FastRecordScalarKind::Null};
     }
     if (st == 8U || st == 9U) {
       return FastRecordScalar{
-          .kind = FastRecordScalarKind::kInteger,
+          .kind = FastRecordScalarKind::Integer,
           .integer_value = static_cast<std::int64_t>(st - 8U),
       };
     }
@@ -320,7 +320,7 @@ class RecordColumnLayout final {
         v = static_cast<std::int64_t>((static_cast<std::uint64_t>(v) << 8U) |
                                       std::to_integer<std::uint8_t>(p[i]));
       }
-      return FastRecordScalar{.kind = FastRecordScalarKind::kInteger, .integer_value = v};
+      return FastRecordScalar{.kind = FastRecordScalarKind::Integer, .integer_value = v};
     }
     if (st == 7U) {
       const std::byte* const p = base + e.offset;
@@ -330,14 +330,14 @@ class RecordColumnLayout final {
       }
       const double dv = std::bit_cast<double>(bits);
       if (dv != dv) {
-        return FastRecordScalar{.kind = FastRecordScalarKind::kNull};
+        return FastRecordScalar{.kind = FastRecordScalarKind::Null};
       }
-      return FastRecordScalar{.kind = FastRecordScalarKind::kReal, .real_value = dv};
+      return FastRecordScalar{.kind = FastRecordScalarKind::Real, .real_value = dv};
     }
     if (st >= 12U) {
       const auto byte_len = static_cast<std::size_t>((st - 12U) >> 1U);
       return FastRecordScalar{
-          .kind = (st & 1U) != 0U ? FastRecordScalarKind::kText : FastRecordScalarKind::kBlob,
+          .kind = (st & 1U) != 0U ? FastRecordScalarKind::Text : FastRecordScalarKind::Blob,
           .bytes_value = ByteView{base + e.offset, byte_len},
       };
     }
@@ -430,7 +430,7 @@ class RecordColumnLayout final {
           break;
         }
       }
-      return FastRecordScalar{.kind = FastRecordScalarKind::kInteger, .integer_value = v};
+      return FastRecordScalar{.kind = FastRecordScalarKind::Integer, .integer_value = v};
     }
   }
   std::size_t pos = 1U;
@@ -453,11 +453,11 @@ class RecordColumnLayout final {
     }
     if (field == index) {
       if (st == 0U) {
-        return FastRecordScalar{.kind = FastRecordScalarKind::kNull};
+        return FastRecordScalar{.kind = FastRecordScalarKind::Null};
       }
       if (st == 8U || st == 9U) {
         return FastRecordScalar{
-            .kind = FastRecordScalarKind::kInteger,
+            .kind = FastRecordScalarKind::Integer,
             .integer_value = static_cast<std::int64_t>(st - 8U),
         };
       }
@@ -517,7 +517,7 @@ class RecordColumnLayout final {
             break;
           }
         }
-        return FastRecordScalar{.kind = FastRecordScalarKind::kInteger, .integer_value = v};
+        return FastRecordScalar{.kind = FastRecordScalarKind::Integer, .integer_value = v};
       }
       if (st == 7U) {
         std::uint64_t raw = 0U;
@@ -526,12 +526,12 @@ class RecordColumnLayout final {
             std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
         const double dv = std::bit_cast<double>(bits);
         if (dv != dv) {
-          return FastRecordScalar{.kind = FastRecordScalarKind::kNull};
+          return FastRecordScalar{.kind = FastRecordScalarKind::Null};
         }
-        return FastRecordScalar{.kind = FastRecordScalarKind::kReal, .real_value = dv};
+        return FastRecordScalar{.kind = FastRecordScalarKind::Real, .real_value = dv};
       }
       return FastRecordScalar{
-          .kind = (st & 1U) != 0U ? FastRecordScalarKind::kText : FastRecordScalarKind::kBlob,
+          .kind = (st & 1U) != 0U ? FastRecordScalarKind::Text : FastRecordScalarKind::Blob,
           .bytes_value = ByteView{base + offset, sz},
       };
     }
@@ -595,13 +595,13 @@ class RecordColumnLayout final {
                                                          RecordCodecOptions options = {});
 
 enum class IndexSortDirection : std::uint8_t {
-  kAscending,
-  kDescending,
+  Ascending,
+  Descending,
 };
 
 enum class IndexNullPlacement : std::uint8_t {
-  kFirst,
-  kLast,
+  First,
+  Last,
 };
 
 class IndexColumnOrder final {
@@ -609,8 +609,8 @@ class IndexColumnOrder final {
   IndexColumnOrder() noexcept : IndexColumnOrder(BinaryCollation()) {}
 
   explicit IndexColumnOrder(const Collation& collation,
-                            IndexSortDirection direction = IndexSortDirection::kAscending,
-                            IndexNullPlacement null_placement = IndexNullPlacement::kFirst) noexcept
+                            IndexSortDirection direction = IndexSortDirection::Ascending,
+                            IndexNullPlacement null_placement = IndexNullPlacement::First) noexcept
       : collation_(&collation), direction_(direction), null_placement_(null_placement) {}
 
   [[nodiscard]] const Collation& collation() const noexcept { return *collation_; }
@@ -702,9 +702,9 @@ class UnpackedIndexRecord final {
 
 enum class EqualPrefixResult : std::uint8_t {
   // Ordering of the encoded record relative to an equivalent search prefix.
-  kLess,
-  kEquivalent,
-  kGreater,
+  Less,
+  Equivalent,
+  Greater,
 };
 
 struct IndexKeyComparison {
@@ -724,27 +724,27 @@ struct IndexKeyComparison {
 [[nodiscard]] Result<IndexKeyComparison> CompareIndexRecord(
     const RecordView& record, std::span<const SqlValue> search_key,
     std::span<const IndexColumnOrder> columns,
-    EqualPrefixResult equal_prefix_result = EqualPrefixResult::kEquivalent);
+    EqualPrefixResult equal_prefix_result = EqualPrefixResult::Equivalent);
 
 [[nodiscard]] Result<IndexKeyComparison> CompareIndexRecord(
     const RecordPrefixView& record, std::span<const SqlValue> search_key,
     std::span<const IndexColumnOrder> columns,
-    EqualPrefixResult equal_prefix_result = EqualPrefixResult::kEquivalent);
+    EqualPrefixResult equal_prefix_result = EqualPrefixResult::Equivalent);
 
 [[nodiscard]] Result<IndexKeyComparison> CompareIndexRecord(
     const RecordView& record, std::span<const RecordFieldView> search_key,
     std::span<const IndexColumnOrder> columns,
-    EqualPrefixResult equal_prefix_result = EqualPrefixResult::kEquivalent);
+    EqualPrefixResult equal_prefix_result = EqualPrefixResult::Equivalent);
 
 [[nodiscard]] Result<IndexKeyComparison> CompareIndexRecord(
     const RecordPrefixView& record, std::span<const RecordFieldView> search_key,
     std::span<const IndexColumnOrder> columns,
-    EqualPrefixResult equal_prefix_result = EqualPrefixResult::kEquivalent);
+    EqualPrefixResult equal_prefix_result = EqualPrefixResult::Equivalent);
 
 [[nodiscard]] Result<IndexKeyComparison> CompareEncodedIndexRecord(
     ByteView encoded, std::span<const SqlValue> search_key,
     std::span<const IndexColumnOrder> columns,
-    EqualPrefixResult equal_prefix_result = EqualPrefixResult::kEquivalent,
+    EqualPrefixResult equal_prefix_result = EqualPrefixResult::Equivalent,
     RecordCodecOptions options = {});
 
 }  // namespace modern_sqlite

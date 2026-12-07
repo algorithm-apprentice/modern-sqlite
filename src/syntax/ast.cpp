@@ -187,8 +187,8 @@ Status AstValidator::ValidateWindowFrameBound(const WindowFrameBound& bound, Sou
   if (!span_status.has_value()) {
     return span_status;
   }
-  const bool needs_offset = bound.kind == WindowFrameBoundKind::kPreceding ||
-                            bound.kind == WindowFrameBoundKind::kFollowing;
+  const bool needs_offset = bound.kind == WindowFrameBoundKind::Preceding ||
+                            bound.kind == WindowFrameBoundKind::Following;
   if (needs_offset != bound.offset.has_value()) {
     return Misuse("window frame bound offset presence does not match its kind");
   }
@@ -636,8 +636,8 @@ Status AstValidator::ValidateExpression(std::size_t index) {
             return Status{};
           },
           [this, &expression, index](const SubqueryExpression& subquery) {
-            if ((subquery.kind != SubqueryKind::kScalar && subquery.kind != SubqueryKind::kExists &&
-                 subquery.kind != SubqueryKind::kMembership) ||
+            if ((subquery.kind != SubqueryKind::Scalar && subquery.kind != SubqueryKind::Exists &&
+                 subquery.kind != SubqueryKind::Membership) ||
                 subquery.query.value >= select_queries_.size()) {
               return Misuse("subquery reference or kind is invalid");
             }
@@ -646,7 +646,7 @@ Status AstValidator::ValidateExpression(std::size_t index) {
             }
             const SelectStatement& query = select_queries_[subquery.query.value];
             if (!Contains(expression.span, query.span) ||
-                (subquery.kind != SubqueryKind::kMembership &&
+                (subquery.kind != SubqueryKind::Membership &&
                  (expression.span.begin() >= query.span.begin() ||
                   expression.span.end() <= query.span.end()))) {
               return Misuse("subquery expression must strictly contain its query");
@@ -664,7 +664,7 @@ Status AstValidator::ValidateExpression(std::size_t index) {
             if (!IsValid(raise.action)) {
               return Misuse("RAISE action is invalid");
             }
-            if (raise.action == RaiseAction::kIgnore) {
+            if (raise.action == RaiseAction::Ignore) {
               if (raise.message.has_value()) {
                 return Misuse("RAISE(IGNORE) must not carry a message");
               }
@@ -702,7 +702,7 @@ Status AstValidator::ValidateResultColumn(const ResultColumn& column, SourceSpan
 
 Status AstValidator::ValidateIndexHint(const IndexHint& hint, SourceSpan owner,
                                        ByteOffset& previous_end) const {
-  if (hint.kind == IndexHintKind::kNone) {
+  if (hint.kind == IndexHintKind::None) {
     if (!hint.span.empty() || hint.index_name.has_value()) {
       return Misuse("empty index hint must not specify a span or index name");
     }
@@ -715,11 +715,11 @@ Status AstValidator::ValidateIndexHint(const IndexHint& hint, SourceSpan owner,
   if (hint.span.begin() < previous_end) {
     return Misuse("index hint must follow its table");
   }
-  if (hint.kind == IndexHintKind::kNotIndexed) {
+  if (hint.kind == IndexHintKind::NotIndexed) {
     if (hint.index_name.has_value()) {
       return Misuse("NOT INDEXED must not specify an index name");
     }
-  } else if (hint.kind == IndexHintKind::kIndexedBy) {
+  } else if (hint.kind == IndexHintKind::IndexedBy) {
     if (!hint.index_name.has_value()) {
       return Misuse("INDEXED BY requires an index name");
     }
@@ -839,7 +839,7 @@ Status AstValidator::ValidateLimit(const LimitClause& limit, SourceSpan statemen
   if (!IsValid(limit.syntax)) {
     return Misuse("limit syntax is invalid");
   }
-  if ((limit.syntax == LimitSyntax::kLimitOnly) != !limit.offset.has_value()) {
+  if ((limit.syntax == LimitSyntax::LimitOnly) != !limit.offset.has_value()) {
     return Misuse("limit syntax and offset presence disagree");
   }
 
@@ -854,11 +854,11 @@ Status AstValidator::ValidateLimit(const LimitClause& limit, SourceSpan statemen
     }
     const SourceSpan limit_expression = expressions_[limit.limit.value].span;
     const SourceSpan offset_expression = expressions_[limit.offset->value].span;
-    if (limit.syntax == LimitSyntax::kOffsetKeyword &&
+    if (limit.syntax == LimitSyntax::OffsetKeyword &&
         limit_expression.end() > offset_expression.begin()) {
       return Misuse("OFFSET expression must follow the LIMIT expression");
     }
-    if (limit.syntax == LimitSyntax::kComma && offset_expression.end() > limit_expression.begin()) {
+    if (limit.syntax == LimitSyntax::Comma && offset_expression.end() > limit_expression.begin()) {
       return Misuse("comma LIMIT offset must precede the normalized limit");
     }
   }
@@ -913,13 +913,13 @@ Status AstValidator::ValidateSelectCore(const SelectCore& core, SourceSpan owner
       return Misuse("select FROM clause is out of order");
     }
     if (index == 0U) {
-      if (source.join != SourceJoinKind::kFirst || source.join_span.has_value() || source.natural) {
+      if (source.join != SourceJoinKind::First || source.join_span.has_value() || source.natural) {
         return Misuse("first select source has a join operator");
       }
     } else {
-      if ((source.join != SourceJoinKind::kComma && source.join != SourceJoinKind::kCross &&
-           source.join != SourceJoinKind::kInner && source.join != SourceJoinKind::kLeft &&
-           source.join != SourceJoinKind::kRight && source.join != SourceJoinKind::kFull) ||
+      if ((source.join != SourceJoinKind::Comma && source.join != SourceJoinKind::Cross &&
+           source.join != SourceJoinKind::Inner && source.join != SourceJoinKind::Left &&
+           source.join != SourceJoinKind::Right && source.join != SourceJoinKind::Full) ||
           !source.join_span.has_value()) {
         return Misuse("joined select source has an invalid operator");
       }
@@ -1080,9 +1080,9 @@ SourceSpan AstValidator::CoreSpan(const QueryCore& core) {
 
 bool AstValidator::IsValidMaterialization(CteMaterialization materialization) noexcept {
   switch (materialization) {
-    case CteMaterialization::kDefault:
-    case CteMaterialization::kMaterialized:
-    case CteMaterialization::kNotMaterialized:
+    case CteMaterialization::Default:
+    case CteMaterialization::Materialized:
+    case CteMaterialization::NotMaterialized:
       return true;
   }
   return false;
@@ -1225,14 +1225,14 @@ namespace modern_sqlite {
 
 bool IsPatternOperation(BinaryOperator operation) noexcept {
   switch (operation) {
-    case BinaryOperator::kLike:
-    case BinaryOperator::kNotLike:
-    case BinaryOperator::kGlob:
-    case BinaryOperator::kNotGlob:
-    case BinaryOperator::kRegexp:
-    case BinaryOperator::kNotRegexp:
-    case BinaryOperator::kMatch:
-    case BinaryOperator::kNotMatch:
+    case BinaryOperator::Like:
+    case BinaryOperator::NotLike:
+    case BinaryOperator::Glob:
+    case BinaryOperator::NotGlob:
+    case BinaryOperator::Regexp:
+    case BinaryOperator::NotRegexp:
+    case BinaryOperator::Match:
+    case BinaryOperator::NotMatch:
       return true;
     default:
       return false;

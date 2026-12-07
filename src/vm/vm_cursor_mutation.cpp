@@ -25,11 +25,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
   const ReadCursorDescriptor& descriptor = program_->cursor(operation.cursor);
   runtime.ClearRecordCache();
   runtime.column_cache.bytes.reset();
-  if (descriptor.storage == CursorStorageKind::kRowIdTable) {
+  if (descriptor.storage == CursorStorageKind::RowIdTable) {
     BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+          VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
     if (runtime.reusable_table_cursor.has_value()) {
       auto reopened =
@@ -46,12 +46,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
       }
       runtime.storage = std::move(*cursor);
     }
-  } else if (descriptor.storage == CursorStorageKind::kEphemeralIndex ||
-             descriptor.storage == CursorStorageKind::kEphemeralTable) {
+  } else if (descriptor.storage == CursorStorageKind::EphemeralIndex ||
+             descriptor.storage == CursorStorageKind::EphemeralTable) {
     const RelationId relation_id = VerifiedOpen(descriptor.relation);
     static_cast<void>(Relation(relation_id));
     runtime.storage = relation_id;
-  } else if (descriptor.storage == CursorStorageKind::kVirtualTable) {
+  } else if (descriptor.storage == CursorStorageKind::VirtualTable) {
     const auto& vinfo = VerifiedOpen(descriptor.virtual_table);
     const VirtualTableRegistry* reg =
         virtual_tables_ != nullptr ? virtual_tables_ : &CoreVirtualTableRegistry();
@@ -60,7 +60,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
                         : reg->FindConnectedTable(program_->symbol(vinfo.table_name));
     if (vtab == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kGeneric,
+          VmError(ErrorCode::Generic,
                   "no such module: " + std::string{program_->symbol(vinfo.module_name)}));
     }
     auto vcursor = vtab->OpenCursor();
@@ -73,7 +73,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
     BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+          VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
     auto info = RuntimeIndexInfo(descriptor.index_columns, descriptor.index_key_field_count);
     if (!info.has_value()) {
@@ -108,9 +108,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenMutationCursorInstruct
   TransactionWriter* const target_writer = WriterFor(descriptor.database_index);
   if (target_writer == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "mutation cursor requires a transaction writer"));
+        VmError(ErrorCode::Misuse, "mutation cursor requires a transaction writer"));
   }
-  assert(descriptor.storage == CursorStorageKind::kRowIdTable);
+  assert(descriptor.storage == CursorStorageKind::RowIdTable);
   runtime.ClearRecordCache();
   runtime.column_cache.bytes.reset();
   auto table = target_writer->OpenTableBtree(PageNumber(descriptor.root_page.value()));
@@ -171,11 +171,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenWriteCursorInstruction
   TransactionWriter* const target_writer = WriterFor(descriptor.database_index);
   if (target_writer == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "write cursor requires a transaction writer"));
+        VmError(ErrorCode::Misuse, "write cursor requires a transaction writer"));
   }
   assert(!descriptor.pending_root);
   RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
-  if (descriptor.storage == WriteCursorStorageKind::kRowIdTable) {
+  if (descriptor.storage == WriteCursorStorageKind::RowIdTable) {
     if (!target_writer->TryOpenTableBtreeFast(PageNumber(descriptor.root_page.value()),
                                               runtime.table)) {
       auto table = target_writer->OpenTableBtree(PageNumber(descriptor.root_page.value()));
@@ -209,19 +209,19 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseWriteCursorInstructio
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruction& operation) {
   const SqlValue& input = Register(operation.input);
-  if (input.type() == SqlValueType::kInteger && !operation.autoinc_max.has_value()) {
+  if (input.type() == SqlValueType::Integer && !operation.autoinc_max.has_value()) {
     SqlValueAccess::SetInteger(registers_[operation.output.value()],
                                SqlValueAccess::Integer(input));
     return std::nullopt;
   }
-  if (input.type() != SqlValueType::kNull) {
+  if (input.type() != SqlValueType::Null) {
     const std::optional<std::int64_t> rowid = LosslessRowId(input);
     if (!rowid.has_value()) {
-      return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+      return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
     }
     if (operation.autoinc_max.has_value()) {
       const std::int64_t current =
-          CastValue(Register(*operation.autoinc_max).Clone(), CastTarget::kInteger)
+          CastValue(Register(*operation.autoinc_max).Clone(), CastTarget::Integer)
               .integer_value()
               .value_or(0);
       if (*rowid > current) {
@@ -257,7 +257,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
   BtreeDatabase* const target_db = DatabaseFor(target_desc.database_index);
   if (target_db == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+        VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
   }
   auto cursor = TableBtreeCursor::Open(*target_db, root_page);
   if (!cursor.has_value()) {
@@ -275,16 +275,16 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
         return std::unexpected(std::move(maximum.error()));
       }
       if (*maximum >= std::numeric_limits<std::int64_t>::max()) {
-        return std::unexpected(VmError(ErrorCode::kFull, "database or disk is full"));
+        return std::unexpected(VmError(ErrorCode::Full, "database or disk is full"));
       }
       next = *maximum + 1;
     }
     const std::int64_t seq_max =
-        CastValue(Register(*operation.autoinc_max).Clone(), CastTarget::kInteger)
+        CastValue(Register(*operation.autoinc_max).Clone(), CastTarget::Integer)
             .integer_value()
             .value_or(0);
     if (seq_max >= std::numeric_limits<std::int64_t>::max()) {
-      return std::unexpected(VmError(ErrorCode::kFull, "database or disk is full"));
+      return std::unexpected(VmError(ErrorCode::Full, "database or disk is full"));
     }
     if (next < seq_max + 1) {
       next = seq_max + 1;
@@ -311,7 +311,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
     std::array<std::byte, sizeof(std::uint64_t)> random{};
     TransactionWriter* const target_writer = WriterFor(target_desc.database_index);
     if (target_writer == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "random rowid requires a writer"));
+      return std::unexpected(VmError(ErrorCode::Misuse, "random rowid requires a writer"));
     }
     Status generated = target_writer->RandomBytes(MutableByteView{random});
     if (!generated.has_value()) {
@@ -319,7 +319,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
     }
     const auto bits = std::bit_cast<std::uint64_t>(random);
     const auto candidate = static_cast<std::int64_t>((bits & kRandomRowIdMask) + 1U);
-    auto found = cursor->Seek(candidate, BtreeSeekMode::kEqual);
+    auto found = cursor->Seek(candidate, BtreeSeekMode::Equal);
     if (!found.has_value()) {
       return std::unexpected(std::move(found.error()));
     }
@@ -327,17 +327,17 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
       return SetRegister(operation.output, candidate);
     }
   }
-  return std::unexpected(VmError(ErrorCode::kFull, "database or disk is full"));
+  return std::unexpected(VmError(ErrorCode::Full, "database or disk is full"));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRowIdExistsInstruction& operation) {
   const std::optional<std::int64_t> rowid = LosslessRowId(Register(operation.rowid));
   if (!rowid.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   if (operation.ignored_rowid.has_value()) {
     const std::optional<std::int64_t> ignored = LosslessRowId(Register(*operation.ignored_rowid));
     if (!ignored.has_value()) {
-      return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+      return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
     }
     if (*rowid == *ignored) {
       program_counter_ = operation.not_found_target.value();
@@ -359,13 +359,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRowIdExistsInstructio
   BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
   if (db == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+        VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
   }
   auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
-  auto found = cursor->Seek(*rowid, BtreeSeekMode::kEqual);
+  auto found = cursor->Seek(*rowid, BtreeSeekMode::Equal);
   if (!found.has_value()) {
     return std::unexpected(std::move(found.error()));
   }
@@ -381,7 +381,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t,
   const std::span<const SqlValue> key =
       std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(), key_count);
   if (std::ranges::any_of(
-          key, [](const SqlValue& value) { return value.type() == SqlValueType::kNull; })) {
+          key, [](const SqlValue& value) { return value.type() == SqlValueType::Null; })) {
     program_counter_ = operation.no_conflict_target.value();
     return std::nullopt;
   }
@@ -397,7 +397,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t,
     const std::optional<std::int64_t> ignored = Register(*operation.ignored_rowid).integer_value();
     if (!ignored.has_value()) {
       return std::unexpected(
-          VmError(ErrorCode::kInternal, "unique conflict check ignored rowid is not an integer"));
+          VmError(ErrorCode::Internal, "unique conflict check ignored rowid is not an integer"));
     }
     if (**matched == *ignored) {
       program_counter_ = operation.no_conflict_target.value();
@@ -409,7 +409,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t,
 DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstruction& operation) {
   const std::optional<std::int64_t> target_rowid = LosslessRowId(Register(operation.rowid));
   if (!target_rowid.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   const ConflictDeleteDescriptor& desc = program_->conflict_delete(operation.descriptor);
   TableBtreeWriter& table = VerifiedOpen(WriteCursor(desc.table_cursor).table);
@@ -420,13 +420,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
     BtreeDatabase* const db = DatabaseFor(table_desc.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+          VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
     auto cursor = TableBtreeCursor::Open(*db, PageNumber(table_desc.root_page.value()));
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
     }
-    auto found = cursor->Seek(*target_rowid, BtreeSeekMode::kEqual);
+    auto found = cursor->Seek(*target_rowid, BtreeSeekMode::Equal);
     if (!found.has_value()) {
       return std::unexpected(std::move(found.error()));
     }
@@ -438,7 +438,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
       }
       if (payload->size().value() > limits_.maximum_value_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::kTooLarge, "conflicting row payload exceeds VM value limit"));
+            VmError(ErrorCode::TooLarge, "conflicting row payload exceeds VM value limit"));
       }
       auto decoded = DecodeRecord(payload->view(), record_options_);
       if (!decoded.has_value()) {
@@ -466,7 +466,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
               : (!table_desc.columns[*col].is_virtual ? col : std::nullopt);
       if (sidx.has_value() && *sidx < decoded_fields.size()) {
         field_value = decoded_fields[*sidx].Clone();
-        if (table_desc.columns[*col].affinity == TypeAffinity::kReal) {
+        if (table_desc.columns[*col].affinity == TypeAffinity::Real) {
           field_value = vm_detail::ApplyRealStorageAffinity(std::move(field_value));
         }
       } else if (const std::optional<ConstantId> missing_const =
@@ -482,7 +482,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
     }
     if (!*deleted) {
       return std::unexpected(
-          VmError(ErrorCode::kCorruption, "conflicting index key does not exist"));
+          VmError(ErrorCode::Corruption, "conflicting index key does not exist"));
     }
   }
   auto deleted = table.Delete(*target_rowid);
@@ -496,12 +496,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const LoadAutoIncrementInstructi
   const WriteCursorDescriptor& seq_desc = program_->write_cursor(operation.sequence_cursor);
   const auto table_name = program_->constant(operation.table_name).text_value();
   if (!table_name.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kInternal, "autoincrement table name is not text"));
+    return std::unexpected(VmError(ErrorCode::Internal, "autoincrement table name is not text"));
   }
   BtreeDatabase* const seq_db = DatabaseFor(seq_desc.database_index);
   if (seq_db == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+        VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
   }
   auto cursor = TableBtreeCursor::Open(*seq_db, PageNumber(seq_desc.root_page.value()));
   if (!cursor.has_value()) {
@@ -521,7 +521,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const LoadAutoIncrementInstructi
     }
     if (payload->size().value() > limits_.maximum_value_bytes) {
       return std::unexpected(
-          VmError(ErrorCode::kTooLarge, "sqlite_sequence row exceeds VM value limit"));
+          VmError(ErrorCode::TooLarge, "sqlite_sequence row exceeds VM value limit"));
     }
     auto fields = DecodeRecord(payload->view(), record_options_);
     if (!fields.has_value()) {
@@ -535,7 +535,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const LoadAutoIncrementInstructi
           return std::unexpected(std::move(seq_rowid.error()));
         }
         const std::int64_t seq_val =
-            CastValue((*fields)[1].Clone(), CastTarget::kInteger).integer_value().value_or(0);
+            CastValue((*fields)[1].Clone(), CastTarget::Integer).integer_value().value_or(0);
         if (auto s = SetRegister(max_reg, seq_val); !s.has_value()) {
           return s;
         }
@@ -561,7 +561,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const LoadAutoIncrementInstructi
 DispatchResult Vm::Impl::Execute(std::uint32_t,
                                  const UpdateAutoIncrementMaxInstruction& operation) {
   const std::int64_t current =
-      CastValue(Register(operation.max_register).Clone(), CastTarget::kInteger)
+      CastValue(Register(operation.max_register).Clone(), CastTarget::Integer)
           .integer_value()
           .value_or(0);
   const std::optional<std::int64_t> candidate = LosslessRowId(Register(operation.candidate_rowid));
@@ -576,8 +576,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
   const RegisterId orig_reg{operation.first_state.value() + 2U};
   const std::int64_t max_val = Register(max_reg).integer_value().value_or(0);
   const SqlValue& orig_val = Register(orig_reg);
-  if (orig_val.type() == SqlValueType::kInteger &&
-      max_val <= orig_val.integer_value().value_or(0)) {
+  if (orig_val.type() == SqlValueType::Integer && max_val <= orig_val.integer_value().value_or(0)) {
     return std::nullopt;
   }
   TableBtreeWriter& seq_table = VerifiedOpen(WriteCursor(operation.sequence_cursor).table);
@@ -589,7 +588,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
     BtreeDatabase* const seq_db = DatabaseFor(seq_desc.database_index);
     if (seq_db == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+          VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
     auto cursor = TableBtreeCursor::Open(*seq_db, PageNumber(seq_desc.root_page.value()));
     if (!cursor.has_value()) {
@@ -605,7 +604,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
         return std::unexpected(std::move(last_id.error()));
       }
       if (*last_id >= std::numeric_limits<std::int64_t>::max()) {
-        return std::unexpected(VmError(ErrorCode::kFull, "database or disk is full"));
+        return std::unexpected(VmError(ErrorCode::Full, "database or disk is full"));
       }
       target_rowid = *last_id + 1;
     }
@@ -618,7 +617,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
   if (!encoded.has_value()) {
     return std::unexpected(std::move(encoded.error()));
   }
-  Status written = seq_table.Insert(target_rowid, encoded->view(), BtreeInsertMode::kReplace);
+  Status written = seq_table.Insert(target_rowid, encoded->view(), BtreeInsertMode::Replace);
   ++column_write_counter_;
   if (!written.has_value()) {
     return std::unexpected(std::move(written.error()));
@@ -628,7 +627,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
 DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstruction& operation) {
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
   const bool apply_affinity =
-      operation.affinity_mode == TableRecordAffinityMode::kApplyColumnAffinity;
+      operation.affinity_mode == TableRecordAffinityMode::ApplyColumnAffinity;
   constexpr std::size_t kSmallBuildBuffer = 1024U;
   constexpr std::size_t kMaxFastColumns = 16U;
   const std::size_t col_count = descriptor.columns.size();
@@ -640,7 +639,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
         return std::unexpected(Error::OutOfMemory());
       }
     }
-    const bool allow_const_ints = record_options_.schema_format >= RecordSchemaFormat::kFour;
+    const bool allow_const_ints = record_options_.schema_format >= RecordSchemaFormat::Four;
     std::byte* const dst = record_build_buffer_.mutable_view().data();
     const std::size_t header_size = 1U + col_count;
     dst[0] = static_cast<std::byte>(header_size);
@@ -660,23 +659,23 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
       const SqlValue& src = base_regs[index];
       const SqlValueType src_type = src.type();
       const bool noop_affinity =
-          !apply_affinity || src_type == SqlValueType::kNull || src_type == SqlValueType::kBlob ||
-          column.affinity == TypeAffinity::kNone || column.affinity == TypeAffinity::kBlob ||
-          (src_type == SqlValueType::kInteger && (column.affinity == TypeAffinity::kInteger ||
-                                                  column.affinity == TypeAffinity::kNumeric)) ||
-          (src_type == SqlValueType::kText && column.affinity == TypeAffinity::kText);
+          !apply_affinity || src_type == SqlValueType::Null || src_type == SqlValueType::Blob ||
+          column.affinity == TypeAffinity::None || column.affinity == TypeAffinity::Blob ||
+          (src_type == SqlValueType::Integer && (column.affinity == TypeAffinity::Integer ||
+                                                 column.affinity == TypeAffinity::Numeric)) ||
+          (src_type == SqlValueType::Text && column.affinity == TypeAffinity::Text);
       if (!noop_affinity) {
         fast_ok = false;
         break;
       }
-      if (column.not_null && src_type == SqlValueType::kNull) {
-        return std::unexpected(VmError(ErrorCode::kConstraint, "NOT NULL constraint failed"));
+      if (column.not_null && src_type == SqlValueType::Null) {
+        return std::unexpected(VmError(ErrorCode::Constraint, "NOT NULL constraint failed"));
       }
       switch (src_type) {
-        case SqlValueType::kNull:
+        case SqlValueType::Null:
           dst[1U + index] = std::byte{0};
           break;
-        case SqlValueType::kInteger: {
+        case SqlValueType::Integer: {
           const std::int64_t v = SqlValueAccess::Integer(src);
           if (v == 0 && allow_const_ints) {
             dst[1U + index] = std::byte{8};
@@ -750,7 +749,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
           }
           break;
         }
-        case SqlValueType::kReal: {
+        case SqlValueType::Real: {
           if (pos + 8U > kSmallBuildBuffer) {
             fast_ok = false;
             break;
@@ -763,7 +762,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
           pos += 8U;
           break;
         }
-        case SqlValueType::kText: {
+        case SqlValueType::Text: {
           const std::string_view sv = SqlValueAccess::Text(src).bytes();
           if (sv.size() > 57U || pos + sv.size() > kSmallBuildBuffer) {
             fast_ok = false;
@@ -776,7 +775,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
           }
           break;
         }
-        case SqlValueType::kBlob: {
+        case SqlValueType::Blob: {
           const ByteView bv = SqlValueAccess::Blob(src);
           if (bv.size() > 57U || pos + bv.size() > kSmallBuildBuffer) {
             fast_ok = false;
@@ -796,7 +795,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
     }
     if (fast_ok) {
       if (pos > limits_.maximum_value_bytes) {
-        return std::unexpected(VmError(ErrorCode::kTooLarge, "encoded record exceeds value limit"));
+        return std::unexpected(VmError(ErrorCode::TooLarge, "encoded record exceeds value limit"));
       }
       SqlValueAccess::BorrowStableBlob(registers_[operation.output.value()],
                                        record_build_buffer_.view().first(pos));
@@ -819,11 +818,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
           Register(RegisterId(operation.first_value.value() + static_cast<std::uint32_t>(index)));
       const SqlValueType src_type = src.type();
       const bool noop_affinity =
-          !apply_affinity || src_type == SqlValueType::kNull || src_type == SqlValueType::kBlob ||
-          column.affinity == TypeAffinity::kNone || column.affinity == TypeAffinity::kBlob ||
-          (src_type == SqlValueType::kInteger && (column.affinity == TypeAffinity::kInteger ||
-                                                  column.affinity == TypeAffinity::kNumeric)) ||
-          (src_type == SqlValueType::kText && column.affinity == TypeAffinity::kText);
+          !apply_affinity || src_type == SqlValueType::Null || src_type == SqlValueType::Blob ||
+          column.affinity == TypeAffinity::None || column.affinity == TypeAffinity::Blob ||
+          (src_type == SqlValueType::Integer && (column.affinity == TypeAffinity::Integer ||
+                                                 column.affinity == TypeAffinity::Numeric)) ||
+          (src_type == SqlValueType::Text && column.affinity == TypeAffinity::Text);
       if (noop_affinity) {
         SqlValueAccess::BorrowStable(dst, src);
       } else {
@@ -834,9 +833,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
         }
         dst = std::move(*applied);
       }
-      if (column.not_null && dst.type() == SqlValueType::kNull) {
+      if (column.not_null && dst.type() == SqlValueType::Null) {
         record_build_scratch_.clear();
-        return std::unexpected(VmError(ErrorCode::kConstraint, "NOT NULL constraint failed"));
+        return std::unexpected(VmError(ErrorCode::Constraint, "NOT NULL constraint failed"));
       }
     }
   }
@@ -847,7 +846,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
   }
   if (layout->encoded_size > limits_.maximum_value_bytes) {
     record_build_scratch_.clear();
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "encoded record exceeds value limit"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "encoded record exceeds value limit"));
   }
   if (layout->encoded_size <= kSmallBuildBuffer) {
     if (record_build_buffer_.size().value() < kSmallBuildBuffer) {
@@ -875,13 +874,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
   record_codec_detail::EncodeMeasuredRecordInto(record_build_scratch_, *layout, *destination,
                                                 record_options_);
   record_build_scratch_.clear();
-  SqlValueAccess::CommitBytes(output, ByteCount{layout->encoded_size}, SqlValueType::kBlob);
+  SqlValueAccess::CommitBytes(output, ByteCount{layout->encoded_size}, SqlValueType::Blob);
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckInsertRowIdInstruction& operation) {
   const std::optional<std::int64_t> rowid = Register(operation.rowid).integer_value();
   if (!rowid.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kInternal, "INSERT rowid is not an integer"));
+    return std::unexpected(VmError(ErrorCode::Internal, "INSERT rowid is not an integer"));
   }
   RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
   if (runtime.table.has_value()) {
@@ -890,7 +889,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckInsertRowIdInstructio
       return std::unexpected(std::move(found.error()));
     }
     if (*found) {
-      return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+      return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
     }
     return std::nullopt;
   }
@@ -898,18 +897,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckInsertRowIdInstructio
   BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
   if (db == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+        VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
   }
   auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
-  auto found = cursor->Seek(*rowid, BtreeSeekMode::kEqual);
+  auto found = cursor->Seek(*rowid, BtreeSeekMode::Equal);
   if (!found.has_value()) {
     return std::unexpected(std::move(found.error()));
   }
   if (*found) {
-    return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+    return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
   }
   return std::nullopt;
 }
@@ -917,7 +916,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUpdateRowIdInstructio
   const std::optional<std::int64_t> old_rowid = LosslessRowId(Register(operation.old_rowid));
   const std::optional<std::int64_t> new_rowid = LosslessRowId(Register(operation.new_rowid));
   if (!old_rowid.has_value() || !new_rowid.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   if (*old_rowid == *new_rowid) {
     return std::nullopt;
@@ -929,7 +928,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUpdateRowIdInstructio
       return std::unexpected(std::move(found.error()));
     }
     if (*found) {
-      return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+      return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
     }
     return std::nullopt;
   }
@@ -937,18 +936,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUpdateRowIdInstructio
   BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
   if (db == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+        VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
   }
   auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
-  auto found = cursor->Seek(*new_rowid, BtreeSeekMode::kEqual);
+  auto found = cursor->Seek(*new_rowid, BtreeSeekMode::Equal);
   if (!found.has_value()) {
     return std::unexpected(std::move(found.error()));
   }
   if (*found) {
-    return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+    return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
   }
   return std::nullopt;
 }
@@ -957,7 +956,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUniqueIndexInstructio
   const std::span<const SqlValue> key = std::span<const SqlValue>{registers_}.subspan(
       operation.first_key.value(), operation.key_count);
   if (std::ranges::any_of(
-          key, [](const SqlValue& value) { return value.type() == SqlValueType::kNull; })) {
+          key, [](const SqlValue& value) { return value.type() == SqlValueType::Null; })) {
     return std::nullopt;
   }
   auto matched = index.FindPrefixRowId(key);
@@ -971,13 +970,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUniqueIndexInstructio
     const std::optional<std::int64_t> ignored = Register(*operation.ignored_rowid).integer_value();
     if (!ignored.has_value()) {
       return std::unexpected(
-          VmError(ErrorCode::kInternal, "unique check ignored rowid is not an integer"));
+          VmError(ErrorCode::Internal, "unique check ignored rowid is not an integer"));
     }
     if (**matched == *ignored) {
       return std::nullopt;
     }
   }
-  return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+  return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertIndexInstruction& operation) {
   IndexBtreeWriter& index = VerifiedOpen(WriteCursor(operation.cursor).index);
@@ -987,13 +986,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertIndexInstruction& op
   if (descriptor.unique) {
     const std::span<const SqlValue> key = values.first(descriptor.key_term_count);
     if (!std::ranges::any_of(
-            key, [](const SqlValue& value) { return value.type() == SqlValueType::kNull; })) {
+            key, [](const SqlValue& value) { return value.type() == SqlValueType::Null; })) {
       auto matched = index.FindPrefixRowId(key);
       if (!matched.has_value()) {
         return std::unexpected(std::move(matched.error()));
       }
       if (matched->has_value()) {
-        return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+        return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
       }
     }
   }
@@ -1007,11 +1006,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
   std::optional<RecordSorter>& sorter = sorters_[operation.sorter.value()];
   const OrderingRecordDescriptor& ordering = program_->sorter(operation.sorter);
   if (!sorter.has_value() || !ordering.index_refill_cursor.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "index refill sorter is not open"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "index refill sorter is not open"));
   }
   RuntimeWriteCursor& runtime = WriteCursor(*ordering.index_refill_cursor);
   if (!runtime.index_refill.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "index append cursor is not open"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "index append cursor is not open"));
   }
   RuntimeIndexRefill& refill = *runtime.index_refill;
   const WriteCursorDescriptor& descriptor = program_->write_cursor(*ordering.index_refill_cursor);
@@ -1022,28 +1021,28 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
     ByteView raw{};
     std::int64_t key_val = 0;
     std::int64_t rowid_val = 0;
-    const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::kFour;
+    const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
     if (sorter->TryBorrowCurrentBytes(raw) &&
         TryDecodeTwoInt64Record(raw, key_val, rowid_val, allow_format4)) {
       if (raw.size() > limits_.maximum_value_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::kTooLarge, "index refill record exceeds the VM value limit"));
+            VmError(ErrorCode::TooLarge, "index refill record exceeds the VM value limit"));
       }
       if (refill.has_previous_int_key) {
-        const bool desc = ordering.key_columns[0].order == BytecodeSortOrder::kDescending;
+        const bool desc = ordering.key_columns[0].order == BytecodeSortOrder::Descending;
         const bool key_less =
             desc ? (key_val > refill.previous_int_key) : (key_val < refill.previous_int_key);
         if (key_less) {
           return std::unexpected(
-              VmError(ErrorCode::kMisuse, "index refill logical keys are not increasing"));
+              VmError(ErrorCode::Misuse, "index refill logical keys are not increasing"));
         }
         if (key_val == refill.previous_int_key) {
           if (descriptor.unique) {
-            return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+            return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
           }
           if (rowid_val <= refill.previous_rowid) {
             return std::unexpected(
-                VmError(ErrorCode::kMisuse, "index refill physical keys are not increasing"));
+                VmError(ErrorCode::Misuse, "index refill physical keys are not increasing"));
           }
         }
       }
@@ -1068,30 +1067,30 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
     RecordCursor rc = current->cursor();
     const auto f0 = rc.Next();
     const auto f1 = rc.Next();
-    if (f0.has_value() && f1.has_value() && f0->type() == SqlValueType::kInteger &&
-        f1->type() == SqlValueType::kInteger) {
+    if (f0.has_value() && f1.has_value() && f0->type() == SqlValueType::Integer &&
+        f1->type() == SqlValueType::Integer) {
       const std::int64_t key_val = f0->integer_value().value_or(0);
       const std::int64_t rowid_val = f1->integer_value().value_or(0);
       const ByteView encoded = current->encoded();
       if (encoded.size() > limits_.maximum_value_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::kTooLarge, "index refill record exceeds the VM value limit"));
+            VmError(ErrorCode::TooLarge, "index refill record exceeds the VM value limit"));
       }
       if (refill.has_previous_int_key) {
-        const bool desc = ordering.key_columns[0].order == BytecodeSortOrder::kDescending;
+        const bool desc = ordering.key_columns[0].order == BytecodeSortOrder::Descending;
         const bool key_less =
             desc ? (key_val > refill.previous_int_key) : (key_val < refill.previous_int_key);
         if (key_less) {
           return std::unexpected(
-              VmError(ErrorCode::kMisuse, "index refill logical keys are not increasing"));
+              VmError(ErrorCode::Misuse, "index refill logical keys are not increasing"));
         }
         if (key_val == refill.previous_int_key) {
           if (descriptor.unique) {
-            return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+            return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
           }
           if (rowid_val <= refill.previous_rowid) {
             return std::unexpected(
-                VmError(ErrorCode::kMisuse, "index refill physical keys are not increasing"));
+                VmError(ErrorCode::Misuse, "index refill physical keys are not increasing"));
           }
         }
         refill.previous_int_key = key_val;
@@ -1153,12 +1152,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
           const std::optional<RecordFieldView> field = fields.Next();
           if (!field.has_value()) {
             return std::unexpected(
-                VmError(ErrorCode::kCorruption, "index refill key field is missing"));
+                VmError(ErrorCode::Corruption, "index refill key field is missing"));
           }
-          contains_null = contains_null || field->type() == SqlValueType::kNull;
+          contains_null = contains_null || field->type() == SqlValueType::Null;
         }
         if (!contains_null) {
-          return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+          return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
         }
       }
       auto previous_rowid = previous->field(descriptor.key_term_count);
@@ -1168,20 +1167,20 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
       const std::optional<std::int64_t> previous_integer = previous_rowid->integer_value();
       if (!rowid.has_value() || !previous_integer.has_value() || *rowid <= *previous_integer) {
         return std::unexpected(
-            VmError(ErrorCode::kMisuse, "index refill physical keys are not increasing"));
+            VmError(ErrorCode::Misuse, "index refill physical keys are not increasing"));
       }
     } else if (*compared == std::weak_ordering::less) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "index refill logical keys are not increasing"));
+          VmError(ErrorCode::Misuse, "index refill logical keys are not increasing"));
     }
   }
   if (!rowid.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "index refill rowid is not an integer"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "index refill rowid is not an integer"));
   }
   const ByteView encoded = current->encoded();
   if (encoded.size() > limits_.maximum_value_bytes) {
     return std::unexpected(
-        VmError(ErrorCode::kTooLarge, "index refill record exceeds the VM value limit"));
+        VmError(ErrorCode::TooLarge, "index refill record exceeds the VM value limit"));
   }
   auto retained = SqlValueAccess::RetainBytes(refill.previous_record, encoded);
   if (!retained.has_value()) {
@@ -1203,7 +1202,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteIndexInstruction& op
     return std::unexpected(std::move(deleted.error()));
   }
   if (!*deleted) {
-    return std::unexpected(VmError(ErrorCode::kCorruption, "old index key does not exist"));
+    return std::unexpected(VmError(ErrorCode::Corruption, "old index key does not exist"));
   }
   return std::nullopt;
 }
@@ -1213,24 +1212,24 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTableInstruction& op
   const SqlValue& record_reg = Register(operation.record);
   std::int64_t rowid_val = 0;
   ByteView record_val{};
-  if (rowid_reg.type() == SqlValueType::kInteger && record_reg.type() == SqlValueType::kBlob) {
+  if (rowid_reg.type() == SqlValueType::Integer && record_reg.type() == SqlValueType::Blob) {
     rowid_val = SqlValueAccess::Integer(rowid_reg);
     record_val = SqlValueAccess::Blob(record_reg);
   } else {
     const std::optional<std::int64_t> rowid = LosslessRowId(rowid_reg);
     const std::optional<ByteView> record = record_reg.blob_value();
     if (!rowid.has_value() || !record.has_value()) {
-      return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+      return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
     }
     rowid_val = *rowid;
     record_val = *record;
   }
   if (!table.TryInsertRightmostFast(rowid_val, record_val)) {
-    Status inserted = table.Insert(rowid_val, record_val, BtreeInsertMode::kInsertOnly);
+    Status inserted = table.Insert(rowid_val, record_val, BtreeInsertMode::InsertOnly);
     ++column_write_counter_;
     if (!inserted.has_value()) {
-      if (inserted.error().code() == ErrorCode::kConstraint) {
-        return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+      if (inserted.error().code() == ErrorCode::Constraint) {
+        return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
       }
       return std::unexpected(std::move(inserted.error()));
     }
@@ -1239,7 +1238,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTableInstruction& op
   }
   if (program_->mutation_result().publishes_changes) {
     if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-      return std::unexpected(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+      return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
     }
     ++change_count_;
   }
@@ -1252,7 +1251,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteTableInstruction& op
   TableBtreeWriter& table = VerifiedOpen(WriteCursor(operation.cursor).table);
   const std::optional<std::int64_t> rowid = LosslessRowId(Register(operation.rowid));
   if (!rowid.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   auto deleted = table.Delete(*rowid);
   if (!deleted.has_value()) {
@@ -1263,7 +1262,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteTableInstruction& op
   }
   ++column_write_counter_;
   if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
   }
   ++change_count_;
   return std::nullopt;
@@ -1278,7 +1277,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteCurrentTableInstruct
     return std::unexpected(std::move(has_next.error()));
   }
   if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
   }
   ++change_count_;
   if (!*has_next) {
@@ -1292,7 +1291,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateCurrentTableInstruct
   auto& cursor = runtime.VerifiedStorage<TableBtreeMutationCursor>();
   const std::optional<ByteView> record = Register(operation.record).blob_value();
   if (!record.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   Status updated = cursor.ReplaceCurrent(*record);
   ++column_write_counter_;
@@ -1300,7 +1299,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateCurrentTableInstruct
     return std::unexpected(std::move(updated.error()));
   }
   if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
   }
   ++change_count_;
   return std::nullopt;
@@ -1313,8 +1312,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
   std::int64_t old_rowid_val = 0;
   std::int64_t new_rowid_val = 0;
   ByteView record_val{};
-  if (old_reg.type() == SqlValueType::kInteger && new_reg.type() == SqlValueType::kInteger &&
-      rec_reg.type() == SqlValueType::kBlob) {
+  if (old_reg.type() == SqlValueType::Integer && new_reg.type() == SqlValueType::Integer &&
+      rec_reg.type() == SqlValueType::Blob) {
     old_rowid_val = SqlValueAccess::Integer(old_reg);
     new_rowid_val = SqlValueAccess::Integer(new_reg);
     record_val = SqlValueAccess::Blob(rec_reg);
@@ -1323,7 +1322,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
     const std::optional<std::int64_t> new_rowid = LosslessRowId(new_reg);
     const std::optional<ByteView> record = rec_reg.blob_value();
     if (!old_rowid.has_value() || !new_rowid.has_value() || !record.has_value()) {
-      return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+      return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
     }
     old_rowid_val = *old_rowid;
     new_rowid_val = *new_rowid;
@@ -1340,7 +1339,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
       if (table.TryUpdateExistingInPlaceFast(old_rowid_val, record_val, leaf_hint)) {
         ++column_write_counter_;
         if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-          return std::unexpected(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+          return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
         }
         ++change_count_;
         return std::nullopt;
@@ -1360,26 +1359,26 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
     BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
     if (db == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+          VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
     {
       auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
       }
-      auto old_exists = cursor->Seek(old_rowid_val, BtreeSeekMode::kEqual);
+      auto old_exists = cursor->Seek(old_rowid_val, BtreeSeekMode::Equal);
       if (!old_exists.has_value()) {
         return std::unexpected(std::move(old_exists.error()));
       }
       if (!*old_exists) {
         return std::nullopt;
       }
-      auto new_exists = cursor->Seek(new_rowid_val, BtreeSeekMode::kEqual);
+      auto new_exists = cursor->Seek(new_rowid_val, BtreeSeekMode::Equal);
       if (!new_exists.has_value()) {
         return std::unexpected(std::move(new_exists.error()));
       }
       if (*new_exists) {
-        return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+        return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
       }
     }
     auto deleted = table.Delete(old_rowid_val);
@@ -1390,14 +1389,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
       return std::nullopt;
     }
     ++column_write_counter_;
-    Status inserted = table.Insert(new_rowid_val, record_val, BtreeInsertMode::kInsertOnly);
+    Status inserted = table.Insert(new_rowid_val, record_val, BtreeInsertMode::InsertOnly);
     ++column_write_counter_;
     if (!inserted.has_value()) {
       return std::unexpected(std::move(inserted.error()));
     }
   }
   if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
   }
   ++change_count_;
   return std::nullopt;
@@ -1408,7 +1407,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t,
   const Pager* const target_pager = PagerFor(operation.database_index);
   if (target_writer == nullptr || target_pager == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "database initialization requires a transaction writer"));
+        VmError(ErrorCode::Misuse, "database initialization requires a transaction writer"));
   }
   if (target_pager->page_count() != 0U) {
     return std::nullopt;
@@ -1417,14 +1416,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t,
   if (!initialized.has_value()) {
     return std::unexpected(std::move(initialized.error()));
   }
-  record_options_.schema_format = DatabaseSchemaFormat::kFour;
+  record_options_.schema_format = DatabaseSchemaFormat::Four;
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CreateTableRootInstruction& operation) {
   TransactionWriter* const target_writer = WriterFor(operation.database_index);
   if (target_writer == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "table root creation requires a transaction writer"));
+        VmError(ErrorCode::Misuse, "table root creation requires a transaction writer"));
   }
   auto table = target_writer->CreateTableBtree();
   if (!table.has_value()) {
@@ -1440,7 +1439,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CreateIndexRootInstruction
   TransactionWriter* const target_writer = WriterFor(operation.database_index);
   if (target_writer == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "index root creation requires a transaction writer"));
+        VmError(ErrorCode::Misuse, "index root creation requires a transaction writer"));
   }
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
   const std::size_t native_key_count =
@@ -1459,7 +1458,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CreateIndexRootInstruction
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ClearStat1Instruction& operation) {
   TableBtreeWriter& table = VerifiedOpen(WriteCursor(operation.cursor).table);
-  if (operation.scope == Stat1ClearScope::kDatabase) {
+  if (operation.scope == Stat1ClearScope::Database) {
     auto cleared = table.Clear();
     if (!cleared.has_value()) {
       return std::unexpected(std::move(cleared.error()));
@@ -1468,14 +1467,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ClearStat1Instruction& ope
   }
   const std::optional<Utf8View> name = Register(VerifiedOpen(operation.name)).text_value();
   if (!name.has_value()) {
-    return std::unexpected(
-        VmError(ErrorCode::kTypeMismatch, "sqlite_stat1 clear name is not text"));
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "sqlite_stat1 clear name is not text"));
   }
   const WriteCursorDescriptor& stat_desc = program_->write_cursor(operation.cursor);
   BtreeDatabase* const stat_db = DatabaseFor(stat_desc.database_index);
   if (stat_db == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+        VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
   }
   std::vector<std::int64_t> rowids;
   {
@@ -1493,7 +1491,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ClearStat1Instruction& ope
         return std::unexpected(std::move(payload.error()));
       }
       if (payload->size().value() > limits_.maximum_value_bytes) {
-        return std::unexpected(VmError(ErrorCode::kTooLarge, "sqlite_stat1 row is too large"));
+        return std::unexpected(VmError(ErrorCode::TooLarge, "sqlite_stat1 row is too large"));
       }
       auto fields = DecodeRecord(payload->view(), record_options_);
       if (!fields.has_value()) {
@@ -1501,14 +1499,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ClearStat1Instruction& ope
       }
       if (fields->size() < 2U) {
         return std::unexpected(
-            VmError(ErrorCode::kCorruption, "sqlite_stat1 row has too few fields"));
+            VmError(ErrorCode::Corruption, "sqlite_stat1 row has too few fields"));
       }
-      const std::size_t field = operation.scope == Stat1ClearScope::kTable ? 0U : 1U;
+      const std::size_t field = operation.scope == Stat1ClearScope::Table ? 0U : 1U;
       const std::optional<Utf8View> value = (*fields)[field].text_value();
       if (value.has_value() && value->bytes() == name->bytes()) {
         if (rowids.size() >= limits_.maximum_value_bytes / sizeof(std::int64_t)) {
           return std::unexpected(
-              VmError(ErrorCode::kTooLarge, "sqlite_stat1 clear rowids exceed the VM limit"));
+              VmError(ErrorCode::TooLarge, "sqlite_stat1 clear rowids exceed the VM limit"));
         }
         auto rowid = cursor->rowid();
         if (!rowid.has_value()) {
@@ -1529,7 +1527,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ClearStat1Instruction& ope
     }
     if (!*deleted) {
       return std::unexpected(
-          VmError(ErrorCode::kCorruption, "sqlite_stat1 row disappeared during clear"));
+          VmError(ErrorCode::Corruption, "sqlite_stat1 row disappeared during clear"));
     }
     ++column_write_counter_;
   }
@@ -1541,7 +1539,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeIndexStat1Instructi
       limits_.maximum_value_bytes /
           (sizeof(IndexColumnOrder) + SqlValueAccess::kOwnedStorageBytes)) {
     return std::unexpected(
-        VmError(ErrorCode::kTooLarge, "ANALYZE index metadata exceeds the VM limit"));
+        VmError(ErrorCode::TooLarge, "ANALYZE index metadata exceeds the VM limit"));
   }
   auto info = RuntimeIndexInfo(descriptor.index_columns, descriptor.index_key_field_count);
   if (!info.has_value()) {
@@ -1551,7 +1549,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeIndexStat1Instructi
   BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
   if (db == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+        VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
   }
   auto cursor = IndexBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()), *info);
   if (!cursor.has_value()) {
@@ -1580,7 +1578,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeIndexStat1Instructi
       key_count > limits_.maximum_value_bytes /
                       (sizeof(std::uint64_t) + 2U * SqlValueAccess::kOwnedStorageBytes)) {
     return std::unexpected(
-        VmError(ErrorCode::kTooLarge, "ANALYZE prefix state exceeds the VM limit"));
+        VmError(ErrorCode::TooLarge, "ANALYZE prefix state exceeds the VM limit"));
   }
   std::vector<Stat1PreviousField> previous(*has_row ? tested_columns : 0U);
   ByteBuffer scratch;
@@ -1593,11 +1591,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeIndexStat1Instructi
       }
       if (current->complete_field_count() < key_count) {
         return std::unexpected(
-            VmError(ErrorCode::kCorruption, "ANALYZE index row has too few fields"));
+            VmError(ErrorCode::Corruption, "ANALYZE index row has too few fields"));
       }
       const bool unique_shortcut = operation.policy == Stat1IndexPolicy::UniqueNullable &&
                                    key_count == 1U && tested_columns == 1U && state.rows != 0U &&
-                                   previous.front().value.type() != SqlValueType::kNull;
+                                   previous.front().value.type() != SqlValueType::Null;
       std::size_t first_changed = 0;
       if (!unique_shortcut) {
         auto retained = RetainStat1ChangedSuffix(*current, previous, columns, state.rows == 0U);
@@ -1628,7 +1626,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeTableStat1Instructi
   BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
   if (db == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+        VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
   }
   auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
@@ -1647,7 +1645,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const IncrementSchemaCookieInstr
   TransactionWriter* const target_writer = WriterFor(operation.database_index);
   if (target_writer == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "schema cookie increment requires a transaction writer"));
+        VmError(ErrorCode::Misuse, "schema cookie increment requires a transaction writer"));
   }
   auto cookie = target_writer->IncrementSchemaCookie();
   if (!cookie.has_value()) {
@@ -1833,10 +1831,10 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const AppendRowIdListInstruction
   assert(!rowid_list_positioned_);
   const std::optional<std::int64_t> rowid = LosslessRowId(Register(operation.input));
   if (!rowid.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   if (rowid_list_.size() >= limits_.maximum_value_bytes / sizeof(std::int64_t)) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "rowid list exceeds the VM value limit"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "rowid list exceeds the VM value limit"));
   }
   rowid_list_.push_back(*rowid);
   return std::nullopt;
@@ -1870,19 +1868,19 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekRowIdInstruction& oper
   runtime.ClearRecordCache();
   auto& cursor = runtime.VerifiedStorage<TableBtreeCursor>();
   const RowIdSeekTarget target = ConvertRowIdSeek(Register(operation.key), operation.mode);
-  if (target.disposition == RowIdSeekDisposition::kMissing) {
+  if (target.disposition == RowIdSeekDisposition::Missing) {
     program_counter_ = operation.missing_target.value();
     return std::nullopt;
   }
   const auto position = [&]() -> Result<bool> {
     switch (target.disposition) {
-      case RowIdSeekDisposition::kSeek:
+      case RowIdSeekDisposition::Seek:
         return cursor.Seek(target.rowid, target.mode);
-      case RowIdSeekDisposition::kFirst:
+      case RowIdSeekDisposition::First:
         return cursor.First();
-      case RowIdSeekDisposition::kLast:
+      case RowIdSeekDisposition::Last:
         return cursor.Last();
-      case RowIdSeekDisposition::kMissing:
+      case RowIdSeekDisposition::Missing:
         break;
     }
     return false;
@@ -1903,15 +1901,15 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction&
   const std::optional<std::int64_t> rowid = Register(operation.key).integer_value();
   if (!rowid.has_value()) {
     return std::unexpected(
-        VmError(ErrorCode::kCorruption, "index record contains a non-integer table rowid"));
+        VmError(ErrorCode::Corruption, "index record contains a non-integer table rowid"));
   }
-  auto found = cursor.Seek(*rowid, BtreeSeekMode::kEqual);
+  auto found = cursor.Seek(*rowid, BtreeSeekMode::Equal);
   if (!found.has_value()) {
     return std::unexpected(std::move(found.error()));
   }
   if (!*found) {
     return std::unexpected(
-        VmError(ErrorCode::kCorruption, "index rowid does not resolve to a table record"));
+        VmError(ErrorCode::Corruption, "index rowid does not resolve to a table record"));
   }
   return std::nullopt;
 }
@@ -1919,21 +1917,21 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekIndexInstruction& oper
   RuntimeCursor& runtime = Cursor(operation.cursor);
   runtime.ClearRecordCache();
   auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();
-  BtreeSeekMode mode = BtreeSeekMode::kEqual;
+  BtreeSeekMode mode = BtreeSeekMode::Equal;
   switch (operation.mode) {
-    case IndexSeekMode::kEqual:
+    case IndexSeekMode::Equal:
       break;
-    case IndexSeekMode::kGreaterOrEqual:
-      mode = BtreeSeekMode::kGreaterOrEqual;
+    case IndexSeekMode::GreaterOrEqual:
+      mode = BtreeSeekMode::GreaterOrEqual;
       break;
-    case IndexSeekMode::kGreater:
-      mode = BtreeSeekMode::kGreater;
+    case IndexSeekMode::Greater:
+      mode = BtreeSeekMode::Greater;
       break;
-    case IndexSeekMode::kLessOrEqual:
-      mode = BtreeSeekMode::kLessOrEqual;
+    case IndexSeekMode::LessOrEqual:
+      mode = BtreeSeekMode::LessOrEqual;
       break;
-    case IndexSeekMode::kLess:
-      mode = BtreeSeekMode::kLess;
+    case IndexSeekMode::Less:
+      mode = BtreeSeekMode::Less;
       break;
     default:
       assert(false && "BytecodeProgram::Build validates IndexSeekMode");
@@ -1967,16 +1965,16 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckIndexRangeInstruction
   }
   bool ended = false;
   switch (operation.mode) {
-    case IndexRangeEndMode::kInclusive:
+    case IndexRangeEndMode::Inclusive:
       ended = *comparison == std::weak_ordering::greater;
       break;
-    case IndexRangeEndMode::kExclusive:
+    case IndexRangeEndMode::Exclusive:
       ended = *comparison != std::weak_ordering::less;
       break;
-    case IndexRangeEndMode::kReverseInclusive:
+    case IndexRangeEndMode::ReverseInclusive:
       ended = *comparison == std::weak_ordering::less;
       break;
-    case IndexRangeEndMode::kReverseExclusive:
+    case IndexRangeEndMode::ReverseExclusive:
       ended = *comparison != std::weak_ordering::greater;
       break;
     default:
@@ -2000,10 +1998,10 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& oper
   }
   const ReadCursorDescriptor& descriptor = program_->cursor(operation.cursor);
   const CursorFieldSource& source = descriptor.fields[operation.field.value()];
-  if (source.kind == CursorFieldSourceKind::kNull) {
+  if (source.kind == CursorFieldSourceKind::Null) {
     return SetNullRegister(operation.output);
   }
-  if (source.kind == CursorFieldSourceKind::kRowId) {
+  if (source.kind == CursorFieldSourceKind::RowId) {
     if (const auto* read_cursor = std::get_if<TableBtreeCursor>(&runtime.storage);
         read_cursor != nullptr) {
       assert(read_cursor->valid());
@@ -2039,14 +2037,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& oper
   }
   SqlValue value;
   switch (source.missing_value_kind) {
-    case MissingFieldValueKind::kNull:
+    case MissingFieldValueKind::Null:
       break;
-    case MissingFieldValueKind::kConstant:
+    case MissingFieldValueKind::Constant:
       value = program_->constant(VerifiedOpen(source.missing_value)).Clone();
       break;
-    case MissingFieldValueKind::kUnsupported:
+    case MissingFieldValueKind::Unsupported:
       return std::unexpected(
-          VmError(ErrorCode::kGeneric, "unsupported default for physically missing record field"));
+          VmError(ErrorCode::Generic, "unsupported default for physically missing record field"));
   }
   if (operation.missing_value_affinity.has_value()) {
     auto applied = ApplyTableRecordAffinity(std::move(value), *operation.missing_value_affinity,
@@ -2095,14 +2093,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadRowIdInstruction& oper
     return SetRegister(operation.output, *rowid);
   }
   assert(std::holds_alternative<RelationId>(runtime.storage) &&
-         program_->cursor(operation.cursor).storage == CursorStorageKind::kEphemeralTable);
+         program_->cursor(operation.cursor).storage == CursorStorageKind::EphemeralTable);
   auto field = ReadRecordField(runtime, 0U, operation.output);
   if (!field.has_value()) {
     return std::unexpected(std::move(field.error()));
   }
   if (!*field) {
     return std::unexpected(
-        VmError(ErrorCode::kCorruption, "materialized row is missing its sequence key"));
+        VmError(ErrorCode::Corruption, "materialized row is missing its sequence key"));
   }
   return std::nullopt;
 }

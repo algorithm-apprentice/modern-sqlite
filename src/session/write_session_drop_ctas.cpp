@@ -32,8 +32,7 @@ using trigger_internal::QualifiedTargetSql;
 
 [[nodiscard]] Status CheckInterrupted(const std::atomic<bool>* interrupted) {
   if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(
-        DdlError(ErrorCode::kInterrupted, "statement execution was interrupted"));
+    return std::unexpected(DdlError(ErrorCode::Interrupted, "statement execution was interrupted"));
   }
   return {};
 }
@@ -151,7 +150,7 @@ struct StatTableClearFilter {
   const auto pk_id = catalog.primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
-        DdlError(ErrorCode::kCorruption, "WITHOUT ROWID table missing primary key index"));
+        DdlError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = catalog.index(*pk_id);
   std::vector<IndexColumnOrder> orders;
@@ -159,10 +158,9 @@ struct StatTableClearFilter {
   for (std::size_t t = 0U; t < pk_idx.key_term_count; ++t) {
     const std::string_view cname = pk_idx.terms[t].collation_name;
     const Collation& coll = ResolveSessionCollation(CollationsOrEmpty(registrations), cname);
-    const bool desc = pk_idx.terms[t].order == SortOrder::kDescending;
-    orders.emplace_back(coll,
-                        desc ? IndexSortDirection::kDescending : IndexSortDirection::kAscending,
-                        desc ? IndexNullPlacement::kLast : IndexNullPlacement::kFirst);
+    const bool desc = pk_idx.terms[t].order == SortOrder::Descending;
+    orders.emplace_back(coll, desc ? IndexSortDirection::Descending : IndexSortDirection::Ascending,
+                        desc ? IndexNullPlacement::Last : IndexNullPlacement::First);
   }
   auto comp_info = IndexComparisonInfo::CopyOf(
       orders, IndexKeyShape{
@@ -228,7 +226,7 @@ struct StatTableClearFilter {
 
   bool has_deferred_child_fk = false;
   for (const CatalogForeignKey& fk : tbl.foreign_keys) {
-    if (fk.deferrable == ForeignKeyDeferrable::kDeferrableInitiallyDeferred ||
+    if (fk.deferrable == ForeignKeyDeferrable::DeferrableInitiallyDeferred ||
         ctx.defer_foreign_keys) {
       has_deferred_child_fk = true;
       break;
@@ -289,7 +287,7 @@ struct StatTableClearFilter {
       return outcome;
     }
     return std::unexpected(DdlError(
-        ErrorCode::kGeneric,
+        ErrorCode::Generic,
         "DROP TABLE with active foreign keys on non-empty WITHOUT ROWID table is not supported"));
   }
 
@@ -349,7 +347,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
   DropExecutionOutcome outcome{};
   std::optional<std::string> shadow_table_to_drop;
   std::optional<RootPageId> shadow_root_to_drop;
-  if (drop.kind == BoundDropObjectKind::kTable && drop.is_virtual_table) {
+  if (drop.kind == BoundDropObjectKind::Table && drop.is_virtual_table) {
     const VirtualTableRegistry* reg = ctx.registrations != nullptr
                                           ? ctx.registrations->virtual_table_registry()
                                           : &CoreVirtualTableRegistry();
@@ -360,13 +358,13 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
         mod_name = ctx.current_catalog->virtual_table(*drop.virtual_table_id).module_name;
       }
       return std::unexpected(
-          DdlError(ErrorCode::kGeneric, mod_name.empty()
-                                            ? "no such module for virtual table " + drop.object_name
-                                            : "no such module: " + mod_name));
+          DdlError(ErrorCode::Generic, mod_name.empty()
+                                           ? "no such module for virtual table " + drop.object_name
+                                           : "no such module: " + mod_name));
     }
     if (vtab->has_open_cursors()) {
       return std::unexpected(
-          DdlError(ErrorCode::kLocked, "database table is locked: " + drop.object_name));
+          DdlError(ErrorCode::Locked, "database table is locked: " + drop.object_name));
     }
     const VirtualTableShadowPersistence shadow = vtab->shadow_persistence();
     if (shadow.uses_content_shadow_table && !shadow.content_table_name.empty()) {
@@ -377,7 +375,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
         shadow_root_to_drop = ctx.current_catalog->table(*shadow_id).root_page;
       }
     }
-  } else if (drop.kind == BoundDropObjectKind::kTable) {
+  } else if (drop.kind == BoundDropObjectKind::Table) {
     if (drop.database_index == kMainDatabaseIndex) {
       auto fk_res = RunForeignKeyDropTableDelete(drop, ctx);
       if (!fk_res.has_value()) {
@@ -451,7 +449,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
         const auto row_name = (*decoded)[1].text_value();
         const auto row_tbl = (*decoded)[2].text_value();
         bool matches = false;
-        if (drop.kind == BoundDropObjectKind::kTable) {
+        if (drop.kind == BoundDropObjectKind::Table) {
           const bool tbl_match =
               row_tbl.has_value() && (CatalogNamesEqual(row_tbl->bytes(), drop.object_name) ||
                                       (shadow_table_to_drop.has_value() &&
@@ -518,7 +516,7 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
     return {};
   }
   if (select_vm == nullptr) {
-    return std::unexpected(DdlError(ErrorCode::kInternal, "CTAS requires a compiled SELECT VM"));
+    return std::unexpected(DdlError(ErrorCode::Internal, "CTAS requires a compiled SELECT VM"));
   }
   if (ctx.pager->page_count() == 0U) {
     if (auto init = ctx.writer->InitializeDatabase(); !init.has_value()) {
@@ -549,7 +547,7 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
         return std::unexpected(std::move(max_rid.error()));
       }
       if (*max_rid == (std::numeric_limits<std::int64_t>::max)()) {
-        return std::unexpected(DdlError(ErrorCode::kFull, "database or disk is full"));
+        return std::unexpected(DdlError(ErrorCode::Full, "database or disk is full"));
       }
       schema_rowid = *max_rid + 1;
     }
@@ -565,7 +563,7 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
       return std::unexpected(std::move(schema_writer.error()));
     }
     if (auto ins =
-            schema_writer->Insert(schema_rowid, encoded->view(), BtreeInsertMode::kInsertOnly);
+            schema_writer->Insert(schema_rowid, encoded->view(), BtreeInsertMode::InsertOnly);
         !ins.has_value()) {
       return std::unexpected(std::move(ins.error()));
     }
@@ -619,13 +617,13 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
     if (!step.has_value()) {
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == VmStep::kDone) {
+    if (*step == VmStep::Done) {
       break;
     }
     const std::span<const SqlValue> src_row = select_vm->row();
     if (src_row.size() != ctas.columns.size()) {
       return std::unexpected(
-          DdlError(ErrorCode::kInternal, "CTAS result column count mismatch during execution"));
+          DdlError(ErrorCode::Internal, "CTAS result column count mismatch during execution"));
     }
     coerced_row.clear();
     coerced_row.reserve(src_row.size());
@@ -633,8 +631,8 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
       const BoundCreateTableAsSelectColumn& col = ctas.columns[i];
       if (col.flex_numeric) {
         // SQLITE_AFF_FLEXNUM coerces TEXT to numeric but leaves REAL values (e.g. 50.0) intact.
-        if (src_row[i].type() == SqlValueType::kText) {
-          coerced_row.push_back(ApplyAffinity(src_row[i].Clone(), TypeAffinity::kNumeric));
+        if (src_row[i].type() == SqlValueType::Text) {
+          coerced_row.push_back(ApplyAffinity(src_row[i].Clone(), TypeAffinity::Numeric));
         } else {
           coerced_row.push_back(src_row[i].Clone());
         }
@@ -647,10 +645,10 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
       return std::unexpected(std::move(encoded.error()));
     }
     if (next_rowid == (std::numeric_limits<std::int64_t>::max)()) {
-      return std::unexpected(DdlError(ErrorCode::kFull, "database or disk is full"));
+      return std::unexpected(DdlError(ErrorCode::Full, "database or disk is full"));
     }
     ++next_rowid;
-    if (auto ins = dest_table->Insert(next_rowid, encoded->view(), BtreeInsertMode::kInsertOnly);
+    if (auto ins = dest_table->Insert(next_rowid, encoded->view(), BtreeInsertMode::InsertOnly);
         !ins.has_value()) {
       return std::unexpected(std::move(ins.error()));
     }
@@ -682,7 +680,7 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
       return std::unexpected(std::move(schema_writer.error()));
     }
     if (auto replaced =
-            schema_writer->Insert(schema_rowid, encoded->view(), BtreeInsertMode::kReplace);
+            schema_writer->Insert(schema_rowid, encoded->view(), BtreeInsertMode::Replace);
         !replaced.has_value()) {
       return std::unexpected(std::move(replaced.error()));
     }
@@ -718,7 +716,7 @@ namespace {
 
 Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& ctx) {
   if (ctx.database == nullptr || ctx.writer == nullptr || ctx.current_catalog == nullptr) {
-    return std::unexpected(DdlError(ErrorCode::kInternal, "REINDEX context is incomplete"));
+    return std::unexpected(DdlError(ErrorCode::Internal, "REINDEX context is incomplete"));
   }
   if (reindex.indexes.empty()) {
     return {};
@@ -743,10 +741,10 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
     orders.reserve(idx.terms.size());
     for (const CatalogIndexTerm& term : idx.terms) {
       const Collation& coll = ResolveReindexCollation(ctx.registrations, term.collation_name);
-      const bool desc = term.order == SortOrder::kDescending;
+      const bool desc = term.order == SortOrder::Descending;
       orders.emplace_back(coll,
-                          desc ? IndexSortDirection::kDescending : IndexSortDirection::kAscending,
-                          desc ? IndexNullPlacement::kLast : IndexNullPlacement::kFirst);
+                          desc ? IndexSortDirection::Descending : IndexSortDirection::Ascending,
+                          desc ? IndexNullPlacement::Last : IndexNullPlacement::First);
     }
     auto full_cmp = IndexComparisonInfo::CopyOf(orders, IndexKeyShape{
                                                             .key_field_count = idx.terms.size(),
@@ -855,7 +853,7 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
           } else if (col.missing_record_value != nullptr) {
             val = col.missing_record_value->Clone();
           }
-          if (col.affinity == TypeAffinity::kReal && val.type() == SqlValueType::kInteger) {
+          if (col.affinity == TypeAffinity::Real && val.type() == SqlValueType::Integer) {
             val = SqlValue::Real(static_cast<double>(*val.integer_value()));
           }
           row_vals.push_back(std::move(val));
@@ -873,7 +871,7 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
       for (std::size_t i = 0U; i < count; ++i) {
         const auto& ord = orders[i];
         std::weak_ordering c = CompareSqlValues(a[i], b[i], ord.collation());
-        if (ord.direction() == IndexSortDirection::kDescending) {
+        if (ord.direction() == IndexSortDirection::Descending) {
           if (c == std::weak_ordering::less) {
             c = std::weak_ordering::greater;
           } else if (c == std::weak_ordering::greater) {
@@ -902,14 +900,14 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
         const auto& curr = entries[entry_order[i]];
         bool any_null = false;
         for (std::size_t k = 0U; k < idx.key_term_count; ++k) {
-          if (curr[k].type() == SqlValueType::kNull || prev[k].type() == SqlValueType::kNull) {
+          if (curr[k].type() == SqlValueType::Null || prev[k].type() == SqlValueType::Null) {
             any_null = true;
             break;
           }
         }
         if (!any_null &&
             compare_entries(prev, curr, idx.key_term_count) == std::weak_ordering::equivalent) {
-          return std::unexpected(DdlError(ErrorCode::kConstraint,
+          return std::unexpected(DdlError(ErrorCode::Constraint,
                                           "UNIQUE constraint failed: index '" + idx.name + "'"));
         }
       }

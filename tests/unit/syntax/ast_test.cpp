@@ -64,7 +64,7 @@ TEST(SyntaxTree, OwnsInListReferencesAndRejectsMalformedSpansAndFunctionProvenan
     for (const auto span : {operand, first, second}) {
       expressions.push_back(Expression{
           .span = span,
-          .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = span},
+          .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = span},
       });
     }
     InExpression membership{
@@ -97,7 +97,7 @@ TEST(SyntaxTree, OwnsInListReferencesAndRejectsMalformedSpansAndFunctionProvenan
       ASSERT_TRUE(tree.has_value()) << tree.error().ToString();
     } else {
       ASSERT_FALSE(tree.has_value());
-      EXPECT_EQ(ErrorCode::kMisuse, tree.error().code());
+      EXPECT_EQ(ErrorCode::Misuse, tree.error().code());
     }
   }
 }
@@ -111,12 +111,12 @@ TEST(SyntaxTree, OwnsFlatNestedQueriesAndRejectsMalformedOwnership) {
     SCOPED_TRACE(fault);
     std::vector<Expression> expressions{
         Expression{.span = literal,
-                   .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = literal}},
+                   .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = literal}},
         Expression{
             .span = expression,
             .payload = SubqueryExpression{.query = SelectQueryId{fault == 1U ? 1U : 0U},
                                           .kind = fault == 4U ? static_cast<SubqueryKind>(255)
-                                                              : SubqueryKind::kScalar}},
+                                                              : SubqueryKind::Scalar}},
     };
     SelectStatement child{
         .span = fault == 5U ? Span(0, source.size()) : query_span,
@@ -146,7 +146,7 @@ TEST(SyntaxTree, OwnsFlatNestedQueriesAndRejectsMalformedOwnership) {
       EXPECT_EQ(query_span, tree->select_query(SelectQueryId{0}).span);
     } else {
       ASSERT_FALSE(tree.has_value());
-      EXPECT_EQ(ErrorCode::kMisuse, tree.error().code());
+      EXPECT_EQ(ErrorCode::Misuse, tree.error().code());
     }
   }
 }
@@ -167,28 +167,28 @@ TEST(SyntaxTree, RejectsInvalidJoinOwnershipAndOperatorOrdering) {
                 TableSource{.span = left, .name = Name(left, {left})},
                 TableSource{.span = right,
                             .name = Name(right, {right}),
-                            .join = SourceJoinKind::kComma,
+                            .join = SourceJoinKind::Comma,
                             .join_span = comma},
             },
     };
     if (fault == 0U) {
-      core.from[0].join = SourceJoinKind::kCross;
+      core.from[0].join = SourceJoinKind::Cross;
     } else if (fault == 1U) {
       core.from[1].join_span.reset();
     } else if (fault == 2U) {
-      core.from[1].join = SourceJoinKind::kFirst;
+      core.from[1].join = SourceJoinKind::First;
     } else {
       core.from[1].join_span = left;
     }
     std::vector<Expression> expressions{
         Expression{.span = number,
-                   .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = number}},
+                   .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = number}},
     };
     const auto rejected =
         SyntaxTree::Create(std::string{sql}, std::move(expressions),
                            SelectStatement{.span = Span(0, sql.size()), .first = std::move(core)});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   }
 }
 
@@ -210,16 +210,16 @@ TEST(SyntaxTree, ValidatesOwnedOnReferencesAndConditionOrdering) {
                 TableSource{.span = Span(right.begin().value(), condition.end().value()),
                             .name = Name(right, {right}),
                             .alias = alias,
-                            .join = SourceJoinKind::kLeft,
+                            .join = SourceJoinKind::Left,
                             .join_span = FindSpan(sql, "LEFT JOIN"),
                             .on = ExpressionId{1}},
             },
     };
     std::vector<Expression> expressions{
         Expression{.span = result,
-                   .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = result}},
+                   .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = result}},
         Expression{.span = condition,
-                   .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = condition}},
+                   .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = condition}},
     };
     if (fault == 1U) {
       core.from[1].on = ExpressionId{2};
@@ -236,7 +236,7 @@ TEST(SyntaxTree, ValidatesOwnedOnReferencesAndConditionOrdering) {
       ASSERT_TRUE(created.has_value()) << created.error().ToString();
     } else {
       ASSERT_FALSE(created.has_value());
-      EXPECT_EQ(ErrorCode::kMisuse, created.error().code());
+      EXPECT_EQ(ErrorCode::Misuse, created.error().code());
     }
   }
 }
@@ -259,7 +259,7 @@ TEST(SyntaxTree, ValidatesOwnedUsingNamesAndRejectsMixedJoinClauses) {
                 TableSource{.span = Span(right.begin().value(), sql.size()),
                             .name = Name(right, {right}),
                             .alias = alias,
-                            .join = SourceJoinKind::kLeft,
+                            .join = SourceJoinKind::Left,
                             .join_span = FindSpan(sql, "LEFT JOIN"),
                             .using_clause = JoinUsingClause{.span = using_span,
                                                             .columns = {FindSpan(sql, "id"),
@@ -282,7 +282,7 @@ TEST(SyntaxTree, ValidatesOwnedUsingNamesAndRejectsMixedJoinClauses) {
     }
     std::vector<Expression> expressions{
         Expression{.span = result,
-                   .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = result}},
+                   .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = result}},
     };
     const auto created =
         SyntaxTree::Create(std::string{sql}, std::move(expressions),
@@ -291,7 +291,7 @@ TEST(SyntaxTree, ValidatesOwnedUsingNamesAndRejectsMixedJoinClauses) {
       ASSERT_TRUE(created.has_value()) << created.error().ToString();
     } else {
       ASSERT_FALSE(created.has_value());
-      EXPECT_EQ(ErrorCode::kMisuse, created.error().code());
+      EXPECT_EQ(ErrorCode::Misuse, created.error().code());
     }
   }
 }
@@ -309,7 +309,7 @@ template <typename Enum>
       .first =
           SelectCore{
               .span = statement_span,
-              .quantifier = SelectQuantifier::kDefault,
+              .quantifier = SelectQuantifier::Default,
               .result_columns =
                   {
                       ResultColumn{
@@ -323,7 +323,7 @@ template <typename Enum>
 
 void ExpectMisuse(const Result<SyntaxTree>& result) {
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, result.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, result.error().code());
   EXPECT_FALSE(result.error().message().empty());
 }
 
@@ -356,7 +356,7 @@ TEST(SyntaxTree, OwnsExactRawSourceAndPreservesTokenSpellings) {
             .span = string_span,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kString,
+                    .kind = LiteralKind::String,
                     .token = string_span,
                 },
         },
@@ -364,7 +364,7 @@ TEST(SyntaxTree, OwnsExactRawSourceAndPreservesTokenSpellings) {
             .span = integer_span,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = integer_span,
                 },
         },
@@ -372,7 +372,7 @@ TEST(SyntaxTree, OwnsExactRawSourceAndPreservesTokenSpellings) {
             .span = blob_span,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kBlob,
+                    .kind = LiteralKind::Blob,
                     .token = blob_span,
                 },
         },
@@ -382,7 +382,7 @@ TEST(SyntaxTree, OwnsExactRawSourceAndPreservesTokenSpellings) {
         .first =
             SelectCore{
                 .span = statement_span,
-                .quantifier = SelectQuantifier::kDefault,
+                .quantifier = SelectQuantifier::Default,
                 .result_columns =
                     {
                         ResultColumn{.span = identifier_span, .expression = ExpressionId{0}},
@@ -435,7 +435,7 @@ TEST(SyntaxTree, UsesStatementLocalSpansForLaterStatements) {
           .span = literal_span,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kString,
+                  .kind = LiteralKind::String,
                   .token = literal_span,
               },
       },
@@ -460,16 +460,16 @@ TEST(SyntaxTree, RepresentsEveryLiteralKindWithoutDecoding) {
     std::string_view token;
   };
   constexpr std::array cases{
-      Case{.kind = LiteralKind::kNull, .token = "NULL"},
-      Case{.kind = LiteralKind::kInteger, .token = "0x7f"},
-      Case{.kind = LiteralKind::kReal, .token = "1_2.5e+2"},
-      Case{.kind = LiteralKind::kString, .token = "'text'"},
-      Case{.kind = LiteralKind::kBlob, .token = "x'CAFE'"},
-      Case{.kind = LiteralKind::kCurrentDate, .token = "CURRENT_DATE"},
-      Case{.kind = LiteralKind::kCurrentTime, .token = "CURRENT_TIME"},
-      Case{.kind = LiteralKind::kCurrentTimestamp, .token = "CURRENT_TIMESTAMP"},
-      Case{.kind = LiteralKind::kTrue, .token = "TRUE"},
-      Case{.kind = LiteralKind::kFalse, .token = "FALSE"},
+      Case{.kind = LiteralKind::Null, .token = "NULL"},
+      Case{.kind = LiteralKind::Integer, .token = "0x7f"},
+      Case{.kind = LiteralKind::Real, .token = "1_2.5e+2"},
+      Case{.kind = LiteralKind::String, .token = "'text'"},
+      Case{.kind = LiteralKind::Blob, .token = "x'CAFE'"},
+      Case{.kind = LiteralKind::CurrentDate, .token = "CURRENT_DATE"},
+      Case{.kind = LiteralKind::CurrentTime, .token = "CURRENT_TIME"},
+      Case{.kind = LiteralKind::CurrentTimestamp, .token = "CURRENT_TIMESTAMP"},
+      Case{.kind = LiteralKind::True, .token = "TRUE"},
+      Case{.kind = LiteralKind::False, .token = "FALSE"},
   };
 
   for (const Case& test_case : cases) {
@@ -534,7 +534,7 @@ TEST(SyntaxTree, RepresentsTypedExpressionPayloadsInPostorder) {
           .span = literal,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = literal,
               },
       },
@@ -561,7 +561,7 @@ TEST(SyntaxTree, RepresentsTypedExpressionPayloadsInPostorder) {
           .span = unary,
           .payload =
               UnaryExpression{
-                  .op = UnaryOperator::kNegative,
+                  .op = UnaryOperator::Negative,
                   .operator_span = Span(unary.begin().value(), unary.begin().value() + 1U),
                   .operand = ExpressionId{0},
               },
@@ -570,7 +570,7 @@ TEST(SyntaxTree, RepresentsTypedExpressionPayloadsInPostorder) {
           .span = binary,
           .payload =
               BinaryExpression{
-                  .op = BinaryOperator::kAdd,
+                  .op = BinaryOperator::Add,
                   .operator_span = FindSpan(source, "+"),
                   .left = ExpressionId{4},
                   .right = ExpressionId{1},
@@ -604,7 +604,7 @@ TEST(SyntaxTree, RepresentsTypedExpressionPayloadsInPostorder) {
       .first =
           SelectCore{
               .span = statement_span,
-              .quantifier = SelectQuantifier::kDefault,
+              .quantifier = SelectQuantifier::Default,
               .result_columns =
                   {
                       ResultColumn{.span = binary, .expression = ExpressionId{5}},
@@ -685,7 +685,7 @@ TEST(SyntaxTree, RepresentsSelectClausesAndNormalizesLimitOperands) {
           .span = where_literal,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = where_literal,
               },
       },
@@ -693,7 +693,7 @@ TEST(SyntaxTree, RepresentsSelectClausesAndNormalizesLimitOperands) {
           .span = where_expression,
           .payload =
               BinaryExpression{
-                  .op = BinaryOperator::kGreater,
+                  .op = BinaryOperator::Greater,
                   .operator_span = FindSpan(source, ">"),
                   .left = ExpressionId{1},
                   .right = ExpressionId{2},
@@ -703,7 +703,7 @@ TEST(SyntaxTree, RepresentsSelectClausesAndNormalizesLimitOperands) {
           .span = limit_value,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = limit_value,
               },
       },
@@ -711,7 +711,7 @@ TEST(SyntaxTree, RepresentsSelectClausesAndNormalizesLimitOperands) {
           .span = offset_value,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = offset_value,
               },
       },
@@ -721,7 +721,7 @@ TEST(SyntaxTree, RepresentsSelectClausesAndNormalizesLimitOperands) {
       .first =
           SelectCore{
               .span = FindSpan(source, "SELECT DISTINCT a AS x FROM main.t AS source WHERE a > 0"),
-              .quantifier = SelectQuantifier::kDistinct,
+              .quantifier = SelectQuantifier::Distinct,
               .result_columns =
                   {
                       ResultColumn{
@@ -742,7 +742,7 @@ TEST(SyntaxTree, RepresentsSelectClausesAndNormalizesLimitOperands) {
               .span = limit_clause,
               .limit = ExpressionId{4},
               .offset = ExpressionId{5},
-              .syntax = LimitSyntax::kOffsetKeyword,
+              .syntax = LimitSyntax::OffsetKeyword,
           },
   };
 
@@ -751,14 +751,14 @@ TEST(SyntaxTree, RepresentsSelectClausesAndNormalizesLimitOperands) {
   ASSERT_TRUE(result.has_value()) << result.error().ToString();
   const auto& select = std::get<SelectStatement>(result->statement());
   const auto& core = std::get<SelectCore>(select.first);
-  EXPECT_EQ(SelectQuantifier::kDistinct, core.quantifier);
+  EXPECT_EQ(SelectQuantifier::Distinct, core.quantifier);
   ASSERT_EQ(1U, core.from.size());
   EXPECT_EQ(table_alias, core.from.front().alias);
   EXPECT_EQ(ExpressionId{3}, core.where);
   ASSERT_TRUE(select.limit.has_value());
   EXPECT_EQ(ExpressionId{4}, select.limit->limit);
   EXPECT_EQ(ExpressionId{5}, select.limit->offset);
-  EXPECT_EQ(LimitSyntax::kOffsetKeyword, select.limit->syntax);
+  EXPECT_EQ(LimitSyntax::OffsetKeyword, select.limit->syntax);
 }
 
 TEST(SyntaxTree, RepresentsAggregateClausesAndFunctionModifiers) {
@@ -800,8 +800,8 @@ TEST(SyntaxTree, RepresentsAggregateClausesAndFunctionModifiers) {
                           OrderingTerm{
                               .span = ordering,
                               .expression = ExpressionId{1},
-                              .order = SortOrder::kDescending,
-                              .null_order = NullOrder::kLast,
+                              .order = SortOrder::Descending,
+                              .null_order = NullOrder::Last,
                           },
                       },
                   .filter = ExpressionId{2},
@@ -863,7 +863,7 @@ TEST(SyntaxTree, PreservesCommaLimitSyntaxWithNormalizedOperands) {
           .span = result_value,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = result_value,
               },
       },
@@ -871,7 +871,7 @@ TEST(SyntaxTree, PreservesCommaLimitSyntaxWithNormalizedOperands) {
           .span = source_offset,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = source_offset,
               },
       },
@@ -879,7 +879,7 @@ TEST(SyntaxTree, PreservesCommaLimitSyntaxWithNormalizedOperands) {
           .span = normalized_limit,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = normalized_limit,
               },
       },
@@ -899,7 +899,7 @@ TEST(SyntaxTree, PreservesCommaLimitSyntaxWithNormalizedOperands) {
               .span = FindSpan(source, "LIMIT 2, 3"),
               .limit = ExpressionId{2},
               .offset = ExpressionId{1},
-              .syntax = LimitSyntax::kComma,
+              .syntax = LimitSyntax::Comma,
           },
   };
 
@@ -911,7 +911,7 @@ TEST(SyntaxTree, PreservesCommaLimitSyntaxWithNormalizedOperands) {
   const auto& limit = *select.limit;
   EXPECT_EQ(ExpressionId{2}, limit.limit);
   EXPECT_EQ(ExpressionId{1}, limit.offset);
-  EXPECT_EQ(LimitSyntax::kComma, limit.syntax);
+  EXPECT_EQ(LimitSyntax::Comma, limit.syntax);
 }
 
 TEST(SyntaxTree, RepresentsValuesAndLeftAssociatedCompoundTerms) {
@@ -922,15 +922,15 @@ TEST(SyntaxTree, RepresentsValuesAndLeftAssociatedCompoundTerms) {
   std::vector<Expression> expressions{
       Expression{
           .span = first,
-          .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = first},
+          .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = first},
       },
       Expression{
           .span = second,
-          .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = second},
+          .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = second},
       },
       Expression{
           .span = third,
-          .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = third},
+          .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = third},
       },
   };
   Statement statement = SelectStatement{
@@ -944,7 +944,7 @@ TEST(SyntaxTree, RepresentsValuesAndLeftAssociatedCompoundTerms) {
           {
               CompoundTerm{
                   .span = FindSpan(source, "UNION SELECT 3"),
-                  .operation = CompoundOperator::kUnion,
+                  .operation = CompoundOperator::Union,
                   .core =
                       SelectCore{
                           .span = FindSpan(source, "SELECT 3"),
@@ -966,7 +966,7 @@ TEST(SyntaxTree, RepresentsValuesAndLeftAssociatedCompoundTerms) {
   const auto& select = std::get<SelectStatement>(result->statement());
   ASSERT_EQ(2U, std::get<ValuesCore>(select.first).rows.size());
   ASSERT_EQ(1U, select.compounds.size());
-  EXPECT_EQ(CompoundOperator::kUnion, select.compounds[0].operation);
+  EXPECT_EQ(CompoundOperator::Union, select.compounds[0].operation);
   EXPECT_TRUE(std::holds_alternative<SelectCore>(select.compounds[0].core));
 }
 
@@ -1029,7 +1029,7 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
           .span = default_literal,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kString,
+                  .kind = LiteralKind::String,
                   .token = default_literal,
               },
       },
@@ -1044,7 +1044,7 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
           .span = score_zero,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = score_zero,
               },
       },
@@ -1052,7 +1052,7 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
           .span = score_expression,
           .payload =
               BinaryExpression{
-                  .op = BinaryOperator::kGreater,
+                  .op = BinaryOperator::Greater,
                   .operator_span = FindSpan(source, ">", score_check_identifier.end().value()),
                   .left = ExpressionId{1},
                   .right = ExpressionId{2},
@@ -1076,7 +1076,7 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
           .span = check_zero,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = check_zero,
               },
       },
@@ -1084,7 +1084,7 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
           .span = check_expression,
           .payload =
               BinaryExpression{
-                  .op = BinaryOperator::kGreater,
+                  .op = BinaryOperator::Greater,
                   .operator_span = FindSpan(source, ">", check_id.end().value()),
                   .left = ExpressionId{5},
                   .right = ExpressionId{6},
@@ -1111,8 +1111,8 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
                               .name = pk_name,
                               .payload =
                                   PrimaryKeyColumnConstraint{
-                                      .order = SortOrder::kAscending,
-                                      .conflict = ConflictAction::kReplace,
+                                      .order = SortOrder::Ascending,
+                                      .conflict = ConflictAction::Replace,
                                       .autoincrement = true,
                                   },
                           },
@@ -1128,14 +1128,14 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
                               .span = not_null,
                               .payload =
                                   NotNullColumnConstraint{
-                                      .conflict = ConflictAction::kFail,
+                                      .conflict = ConflictAction::Fail,
                                   },
                           },
                           ColumnConstraint{
                               .span = unique_column,
                               .payload =
                                   UniqueColumnConstraint{
-                                      .conflict = ConflictAction::kIgnore,
+                                      .conflict = ConflictAction::Ignore,
                                   },
                           },
                           ColumnConstraint{
@@ -1164,7 +1164,7 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
                               .span = null_constraint,
                               .payload =
                                   NullColumnConstraint{
-                                      .conflict = ConflictAction::kAbort,
+                                      .conflict = ConflictAction::Abort,
                                   },
                           },
                       },
@@ -1198,10 +1198,10 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
                                       .span = unique_term,
                                       .expression = ExpressionId{4},
                                       .collation = second_nocase,
-                                      .order = SortOrder::kDescending,
+                                      .order = SortOrder::Descending,
                                   },
                               },
-                          .conflict = ConflictAction::kAbort,
+                          .conflict = ConflictAction::Abort,
                       },
               },
               TableConstraint{
@@ -1225,24 +1225,24 @@ TEST(SyntaxTree, RepresentsCreateTableColumnConstraints) {
   EXPECT_FALSE(table.without_rowid);
   ASSERT_EQ(4U, table.columns.size());
   const auto& key = std::get<PrimaryKeyColumnConstraint>(table.columns[0].constraints[0].payload);
-  EXPECT_EQ(SortOrder::kAscending, key.order);
-  EXPECT_EQ(ConflictAction::kReplace, key.conflict);
+  EXPECT_EQ(SortOrder::Ascending, key.order);
+  EXPECT_EQ(ConflictAction::Replace, key.conflict);
   EXPECT_TRUE(key.autoincrement);
-  EXPECT_EQ(ConflictAction::kFail,
+  EXPECT_EQ(ConflictAction::Fail,
             std::get<NotNullColumnConstraint>(table.columns[1].constraints[0].payload).conflict);
-  EXPECT_EQ(ConflictAction::kIgnore,
+  EXPECT_EQ(ConflictAction::Ignore,
             std::get<UniqueColumnConstraint>(table.columns[1].constraints[1].payload).conflict);
   EXPECT_EQ(first_nocase,
             std::get<CollateColumnConstraint>(table.columns[1].constraints[2].payload).collation);
   EXPECT_EQ(ExpressionId{0},
             std::get<DefaultColumnConstraint>(table.columns[1].constraints[3].payload).expression);
-  EXPECT_EQ(ConflictAction::kAbort,
+  EXPECT_EQ(ConflictAction::Abort,
             std::get<NullColumnConstraint>(table.columns[2].constraints[0].payload).conflict);
   ASSERT_EQ(2U, table.constraints.size());
   const auto& unique = std::get<UniqueTableConstraint>(table.constraints.front().payload);
   ASSERT_EQ(1U, unique.terms.size());
-  EXPECT_EQ(SortOrder::kDescending, unique.terms.front().order);
-  EXPECT_EQ(ConflictAction::kAbort, unique.conflict);
+  EXPECT_EQ(SortOrder::Descending, unique.terms.front().order);
+  EXPECT_EQ(ConflictAction::Abort, unique.conflict);
 }
 
 TEST(SyntaxTree, RepresentsCompositePrimaryKeysAndWithoutRowid) {
@@ -1313,15 +1313,15 @@ TEST(SyntaxTree, RepresentsCompositePrimaryKeysAndWithoutRowid) {
                                       .span = first_term,
                                       .expression = ExpressionId{0},
                                       .collation = collation,
-                                      .order = SortOrder::kDescending,
+                                      .order = SortOrder::Descending,
                                   },
                                   IndexedTerm{
                                       .span = second_term,
                                       .expression = ExpressionId{1},
-                                      .order = SortOrder::kAscending,
+                                      .order = SortOrder::Ascending,
                                   },
                               },
-                          .conflict = ConflictAction::kRollback,
+                          .conflict = ConflictAction::Rollback,
                       },
               },
           },
@@ -1335,9 +1335,9 @@ TEST(SyntaxTree, RepresentsCompositePrimaryKeysAndWithoutRowid) {
   EXPECT_TRUE(table.without_rowid);
   const auto& primary_key = std::get<PrimaryKeyTableConstraint>(table.constraints.front().payload);
   ASSERT_EQ(2U, primary_key.terms.size());
-  EXPECT_EQ(SortOrder::kDescending, primary_key.terms[0].order);
-  EXPECT_EQ(SortOrder::kAscending, primary_key.terms[1].order);
-  EXPECT_EQ(ConflictAction::kRollback, primary_key.conflict);
+  EXPECT_EQ(SortOrder::Descending, primary_key.terms[0].order);
+  EXPECT_EQ(SortOrder::Ascending, primary_key.terms[1].order);
+  EXPECT_EQ(ConflictAction::Rollback, primary_key.conflict);
   EXPECT_FALSE(primary_key.autoincrement);
 }
 
@@ -1386,7 +1386,7 @@ TEST(SyntaxTree, PreservesTablePrimaryKeyAutoincrement) {
                                       .expression = ExpressionId{0},
                                   },
                               },
-                          .conflict = ConflictAction::kReplace,
+                          .conflict = ConflictAction::Replace,
                           .autoincrement = true,
                       },
               },
@@ -1399,7 +1399,7 @@ TEST(SyntaxTree, PreservesTablePrimaryKeyAutoincrement) {
   const auto& table = std::get<CreateTableStatement>(result->statement());
   const auto& primary_key = std::get<PrimaryKeyTableConstraint>(table.constraints.front().payload);
   EXPECT_TRUE(primary_key.autoincrement);
-  EXPECT_EQ(ConflictAction::kReplace, primary_key.conflict);
+  EXPECT_EQ(ConflictAction::Replace, primary_key.conflict);
 }
 
 TEST(SyntaxTree, RepresentsCreateIndexTermsAndPartialPredicate) {
@@ -1456,7 +1456,7 @@ TEST(SyntaxTree, RepresentsCreateIndexTermsAndPartialPredicate) {
           .span = where_zero,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = where_zero,
               },
       },
@@ -1464,7 +1464,7 @@ TEST(SyntaxTree, RepresentsCreateIndexTermsAndPartialPredicate) {
           .span = where,
           .payload =
               BinaryExpression{
-                  .op = BinaryOperator::kGreater,
+                  .op = BinaryOperator::Greater,
                   .operator_span = FindSpan(source, ">", where.begin().value()),
                   .left = ExpressionId{3},
                   .right = ExpressionId{4},
@@ -1483,12 +1483,12 @@ TEST(SyntaxTree, RepresentsCreateIndexTermsAndPartialPredicate) {
                   .span = first_term,
                   .expression = ExpressionId{0},
                   .collation = collation,
-                  .order = SortOrder::kDescending,
+                  .order = SortOrder::Descending,
               },
               IndexedTerm{
                   .span = second_term,
                   .expression = ExpressionId{2},
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
           },
       .where = ExpressionId{5},
@@ -1515,7 +1515,7 @@ TEST(SyntaxTree, MovePreservesIdsAndSpansButRequiresReacquiredViews) {
           .span = literal_span,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = literal_span,
               },
       },
@@ -1543,7 +1543,7 @@ TEST(SyntaxTree, RejectsInvalidSpansAndQualifiedNames) {
             .span = literal,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = literal,
                 },
         },
@@ -1593,7 +1593,7 @@ TEST(SyntaxTree, RejectsInvalidSpansAndQualifiedNames) {
             .span = literal,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = literal,
                 },
         },
@@ -1628,7 +1628,7 @@ TEST(SyntaxTree, RejectsForwardDuplicateAndUnreferencedExpressionOwnership) {
             .span = Span(8, 9),
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = Span(8, 9),
                 },
         },
@@ -1643,7 +1643,7 @@ TEST(SyntaxTree, RejectsForwardDuplicateAndUnreferencedExpressionOwnership) {
             .span = Span(8, 9),
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = Span(8, 9),
                 },
         },
@@ -1651,7 +1651,7 @@ TEST(SyntaxTree, RejectsForwardDuplicateAndUnreferencedExpressionOwnership) {
             .span = Span(7, 9),
             .payload =
                 UnaryExpression{
-                    .op = UnaryOperator::kNegative,
+                    .op = UnaryOperator::Negative,
                     .operator_span = Span(7, 8),
                     .operand = ExpressionId{0},
                 },
@@ -1679,7 +1679,7 @@ TEST(SyntaxTree, RejectsForwardDuplicateAndUnreferencedExpressionOwnership) {
             .span = Span(7, 8),
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = Span(7, 8),
                 },
         },
@@ -1687,7 +1687,7 @@ TEST(SyntaxTree, RejectsForwardDuplicateAndUnreferencedExpressionOwnership) {
             .span = Span(7, 8),
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = Span(7, 8),
                 },
         },
@@ -1705,7 +1705,7 @@ TEST(SyntaxTree, RejectsChildAndComponentSpansOutsideTheirOwners) {
             .span = Span(0, source.size()),
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = Span(8, 9),
                 },
         },
@@ -1725,7 +1725,7 @@ TEST(SyntaxTree, RejectsChildAndComponentSpansOutsideTheirOwners) {
             .span = literal,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = literal,
                 },
         },
@@ -1754,7 +1754,7 @@ TEST(SyntaxTree, RejectsChildAndComponentSpansOutsideTheirOwners) {
             .span = Span(8, 9),
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = Span(8, 9),
                 },
         },
@@ -1762,7 +1762,7 @@ TEST(SyntaxTree, RejectsChildAndComponentSpansOutsideTheirOwners) {
             .span = Span(0, 9),
             .payload =
                 UnaryExpression{
-                    .op = UnaryOperator::kNegative,
+                    .op = UnaryOperator::Negative,
                     .operator_span = Span(7, 8),
                     .operand = ExpressionId{0},
                 },
@@ -1778,7 +1778,7 @@ TEST(SyntaxTree, RejectsChildAndComponentSpansOutsideTheirOwners) {
             .span = Span(7, 8),
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = Span(7, 8),
                 },
         },
@@ -1786,7 +1786,7 @@ TEST(SyntaxTree, RejectsChildAndComponentSpansOutsideTheirOwners) {
             .span = Span(11, 12),
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = Span(11, 12),
                 },
         },
@@ -1794,7 +1794,7 @@ TEST(SyntaxTree, RejectsChildAndComponentSpansOutsideTheirOwners) {
             .span = Span(0, 12),
             .payload =
                 BinaryExpression{
-                    .op = BinaryOperator::kAdd,
+                    .op = BinaryOperator::Add,
                     .operator_span = Span(9, 10),
                     .left = ExpressionId{0},
                     .right = ExpressionId{1},
@@ -1837,7 +1837,7 @@ TEST(SyntaxTree, RejectsQualifiedFormsForbiddenBySQLiteGrammar) {
             .span = argument,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = argument,
                 },
         },
@@ -2015,11 +2015,11 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
     std::vector<Expression> expressions{
         Expression{
             .span = value,
-            .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = value},
+            .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = value},
         },
         Expression{
             .span = ordering,
-            .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = ordering},
+            .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = ordering},
         },
     };
     Statement statement = SelectStatement{
@@ -2037,15 +2037,15 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
     std::vector<Expression> expressions{
         Expression{
             .span = first,
-            .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = first},
+            .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = first},
         },
         Expression{
             .span = second,
-            .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = second},
+            .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = second},
         },
         Expression{
             .span = limit,
-            .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = limit},
+            .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = limit},
         },
     };
     Statement statement = SelectStatement{
@@ -2059,7 +2059,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             {
                 CompoundTerm{
                     .span = FindSpan(source, "UNION VALUES(2)"),
-                    .operation = CompoundOperator::kUnion,
+                    .operation = CompoundOperator::Union,
                     .core = ValuesCore{.span = FindSpan(source, "VALUES(2)"),
                                        .rows = {{ExpressionId{1}}}},
                 },
@@ -2075,11 +2075,11 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
     std::vector<Expression> expressions{
         Expression{
             .span = first,
-            .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = first},
+            .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = first},
         },
         Expression{
             .span = second,
-            .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = second},
+            .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = second},
         },
     };
     Statement statement = SelectStatement{
@@ -2113,7 +2113,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             .span = result,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = result,
                 },
         },
@@ -2121,7 +2121,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             .span = ordering,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = ordering,
                 },
         },
@@ -2157,7 +2157,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             .span = result,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = result,
                 },
         },
@@ -2165,7 +2165,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             .span = limit,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = limit,
                 },
         },
@@ -2173,7 +2173,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             .span = ordering,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = ordering,
                 },
         },
@@ -2226,7 +2226,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             .span = first,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = first,
                 },
         },
@@ -2234,7 +2234,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             .span = limit,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = limit,
                 },
         },
@@ -2253,7 +2253,7 @@ TEST(SyntaxTree, RejectsInvalidStatementShapes) {
             LimitClause{
                 .span = FindSpan(source, "LIMIT 1"),
                 .limit = ExpressionId{1},
-                .syntax = LimitSyntax::kOffsetKeyword,
+                .syntax = LimitSyntax::OffsetKeyword,
             },
     };
     ExpectMisuse(
@@ -2287,7 +2287,7 @@ TEST(SyntaxTree, RejectsInvalidDmlAndTransactionStatementShapes) {
             .span = first,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = first,
                 },
         },
@@ -2295,7 +2295,7 @@ TEST(SyntaxTree, RejectsInvalidDmlAndTransactionStatementShapes) {
             .span = second,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = second,
                 },
         },
@@ -2332,7 +2332,7 @@ TEST(SyntaxTree, RejectsInvalidDmlAndTransactionStatementShapes) {
             .span = predicate,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = predicate,
                 },
         },
@@ -2340,7 +2340,7 @@ TEST(SyntaxTree, RejectsInvalidDmlAndTransactionStatementShapes) {
             .span = value,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = value,
                 },
         },
@@ -2369,7 +2369,7 @@ TEST(SyntaxTree, RejectsInvalidDmlAndTransactionStatementShapes) {
             .span = predicate,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = predicate,
                 },
         },
@@ -2415,7 +2415,7 @@ TEST(SyntaxTree, RejectsLimitOperandsThatDisagreeWithRetainedSyntax) {
             .span = result_value,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = result_value,
                 },
         },
@@ -2423,7 +2423,7 @@ TEST(SyntaxTree, RejectsLimitOperandsThatDisagreeWithRetainedSyntax) {
             .span = source_offset,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = source_offset,
                 },
         },
@@ -2431,7 +2431,7 @@ TEST(SyntaxTree, RejectsLimitOperandsThatDisagreeWithRetainedSyntax) {
             .span = normalized_limit,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = normalized_limit,
                 },
         },
@@ -2451,7 +2451,7 @@ TEST(SyntaxTree, RejectsLimitOperandsThatDisagreeWithRetainedSyntax) {
                 .span = FindSpan(source, "LIMIT 2, 3"),
                 .limit = ExpressionId{1},
                 .offset = ExpressionId{2},
-                .syntax = LimitSyntax::kComma,
+                .syntax = LimitSyntax::Comma,
             },
     };
     ExpectMisuse(
@@ -2467,7 +2467,7 @@ TEST(SyntaxTree, RejectsLimitOperandsThatDisagreeWithRetainedSyntax) {
             .span = result_value,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = result_value,
                 },
         },
@@ -2475,7 +2475,7 @@ TEST(SyntaxTree, RejectsLimitOperandsThatDisagreeWithRetainedSyntax) {
             .span = source_limit,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = source_limit,
                 },
         },
@@ -2483,7 +2483,7 @@ TEST(SyntaxTree, RejectsLimitOperandsThatDisagreeWithRetainedSyntax) {
             .span = source_offset,
             .payload =
                 LiteralExpression{
-                    .kind = LiteralKind::kInteger,
+                    .kind = LiteralKind::Integer,
                     .token = source_offset,
                 },
         },
@@ -2503,7 +2503,7 @@ TEST(SyntaxTree, RejectsLimitOperandsThatDisagreeWithRetainedSyntax) {
                 .span = FindSpan(source, "LIMIT 3 OFFSET 2"),
                 .limit = ExpressionId{2},
                 .offset = ExpressionId{1},
-                .syntax = LimitSyntax::kOffsetKeyword,
+                .syntax = LimitSyntax::OffsetKeyword,
             },
     };
     ExpectMisuse(
@@ -2521,7 +2521,7 @@ TEST(SyntaxTree, BuildsAndDestroysVeryDeepTreesWithoutRecursion) {
   const SourceSpan literal = Span(kDepth, kDepth + 1U);
   expressions[0].span = literal;
   expressions[0].payload.emplace<LiteralExpression>(LiteralExpression{
-      .kind = LiteralKind::kInteger,
+      .kind = LiteralKind::Integer,
       .token = literal,
   });
   for (std::size_t level = 1; level <= kDepth; ++level) {

@@ -30,17 +30,17 @@ inline constexpr std::size_t kMaxFormatWidth = 10000000U;
 
 [[nodiscard]] std::string ValueToText(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return {};
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(SqlValueAccess::Integer(value));
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return internal::FormatSqliteReal(SqlValueAccess::Real(value));
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const std::string_view sv = SqlValueAccess::Text(value).bytes();
       return {sv.data(), sv.size()};
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const ByteView bv = SqlValueAccess::Blob(value);
       return {reinterpret_cast<const char*>(bv.data()), bv.size()};
     }
@@ -144,11 +144,11 @@ inline constexpr std::size_t kMaxFormatWidth = 10000000U;
 
 [[nodiscard]] std::int64_t ValueToInt64(const SqlValue& value) noexcept {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return 0;
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return SqlValueAccess::Integer(value);
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const double rv = SqlValueAccess::Real(value);
       if (std::isnan(rv)) {
         return 0;
@@ -161,9 +161,9 @@ inline constexpr std::size_t kMaxFormatWidth = 10000000U;
       }
       return static_cast<std::int64_t>(rv);
     }
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return ParseLeadingInt64(SqlValueAccess::Text(value).bytes());
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const ByteView bv = SqlValueAccess::Blob(value);
       return ParseLeadingInt64(
           std::string_view{reinterpret_cast<const char*>(bv.data()), bv.size()});
@@ -174,15 +174,15 @@ inline constexpr std::size_t kMaxFormatWidth = 10000000U;
 
 [[nodiscard]] double ValueToReal(const SqlValue& value) noexcept {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return 0.0;
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return static_cast<double>(SqlValueAccess::Integer(value));
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return SqlValueAccess::Real(value);
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return ParseLeadingDouble(SqlValueAccess::Text(value).bytes());
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const ByteView bv = SqlValueAccess::Blob(value);
       return ParseLeadingDouble(
           std::string_view{reinterpret_cast<const char*>(bv.data()), bv.size()});
@@ -253,7 +253,7 @@ struct PrintfSink {
 
   [[nodiscard]] Status Append(std::string_view piece) {
     if (piece.size() > max_bytes || out.size() > max_bytes - piece.size()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
     }
     out.append(piece.data(), piece.size());
     return {};
@@ -261,7 +261,7 @@ struct PrintfSink {
 
   [[nodiscard]] Status AppendChars(std::size_t count, char ch) {
     if (count > max_bytes || out.size() > max_bytes - count) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
     }
     out.append(count, ch);
     return {};
@@ -366,7 +366,7 @@ struct FloatFormatArgs {
 
   const int needed = format_with_literal(nullptr, 0U);
   if (needed < 0) {
-    return std::unexpected(Error::Create(ErrorCode::kInternal, "printf float formatting failed"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "printf float formatting failed"));
   }
   std::string body(static_cast<std::size_t>(needed) + 1U, '\0');
   (void)format_with_literal(body.data(), body.size());
@@ -423,7 +423,7 @@ struct FloatFormatArgs {
 }  // namespace
 
 Result<SqlValue> PrintfFunction(const ScalarFunctionContext&, std::span<const SqlValue> arguments) {
-  if (arguments.empty() || arguments[0].type() == SqlValueType::kNull) {
+  if (arguments.empty() || arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   const std::string fmt_storage = ValueToText(arguments[0]);
@@ -658,7 +658,7 @@ Result<SqlValue> PrintfFunction(const ScalarFunctionContext&, std::span<const Sq
         const std::size_t repeat =
             (spec.has_precision && spec.precision > 1U) ? spec.precision : 1U;
         if (repeat > max_bytes || ch_piece.size() > max_bytes / repeat) {
-          return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+          return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
         }
         std::string repeated;
         repeated.reserve(ch_piece.size() * repeat);
@@ -685,7 +685,7 @@ Result<SqlValue> PrintfFunction(const ScalarFunctionContext&, std::span<const Sq
       case 'Q':
       case 'w': {
         const SqlValue& arg = next_arg();
-        if (arg.type() == SqlValueType::kNull) {
+        if (arg.type() == SqlValueType::Null) {
           const std::string_view null_txt = (conv == 'Q') ? "NULL" : "(NULL)";
           step_st = EmitPaddedText(sink, null_txt, spec, null_txt.size());
           break;

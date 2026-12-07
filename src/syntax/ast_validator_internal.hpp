@@ -23,7 +23,7 @@ template <class... Callables>
 Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] inline Status Misuse(std::string_view message) {
-  return std::unexpected(Error::Create(ErrorCode::kMisuse, std::string{message}));
+  return std::unexpected(Error::Create(ErrorCode::Misuse, std::string{message}));
 }
 
 [[nodiscard]] constexpr bool Contains(SourceSpan outer, SourceSpan inner) noexcept {
@@ -32,16 +32,16 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(LiteralKind value) noexcept {
   switch (value) {
-    case LiteralKind::kNull:
-    case LiteralKind::kInteger:
-    case LiteralKind::kReal:
-    case LiteralKind::kString:
-    case LiteralKind::kBlob:
-    case LiteralKind::kCurrentDate:
-    case LiteralKind::kCurrentTime:
-    case LiteralKind::kCurrentTimestamp:
-    case LiteralKind::kTrue:
-    case LiteralKind::kFalse:
+    case LiteralKind::Null:
+    case LiteralKind::Integer:
+    case LiteralKind::Real:
+    case LiteralKind::String:
+    case LiteralKind::Blob:
+    case LiteralKind::CurrentDate:
+    case LiteralKind::CurrentTime:
+    case LiteralKind::CurrentTimestamp:
+    case LiteralKind::True:
+    case LiteralKind::False:
       return true;
   }
   return false;
@@ -49,9 +49,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(WindowFrameUnits value) noexcept {
   switch (value) {
-    case WindowFrameUnits::kRange:
-    case WindowFrameUnits::kRows:
-    case WindowFrameUnits::kGroups:
+    case WindowFrameUnits::Range:
+    case WindowFrameUnits::Rows:
+    case WindowFrameUnits::Groups:
       return true;
   }
   return false;
@@ -59,11 +59,11 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(WindowFrameBoundKind value) noexcept {
   switch (value) {
-    case WindowFrameBoundKind::kUnboundedPreceding:
-    case WindowFrameBoundKind::kPreceding:
-    case WindowFrameBoundKind::kCurrentRow:
-    case WindowFrameBoundKind::kFollowing:
-    case WindowFrameBoundKind::kUnboundedFollowing:
+    case WindowFrameBoundKind::UnboundedPreceding:
+    case WindowFrameBoundKind::Preceding:
+    case WindowFrameBoundKind::CurrentRow:
+    case WindowFrameBoundKind::Following:
+    case WindowFrameBoundKind::UnboundedFollowing:
       return true;
   }
   return false;
@@ -71,10 +71,10 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(WindowFrameExclude value) noexcept {
   switch (value) {
-    case WindowFrameExclude::kNoOthers:
-    case WindowFrameExclude::kCurrentRow:
-    case WindowFrameExclude::kGroup:
-    case WindowFrameExclude::kTies:
+    case WindowFrameExclude::NoOthers:
+    case WindowFrameExclude::CurrentRow:
+    case WindowFrameExclude::Group:
+    case WindowFrameExclude::Ties:
       return true;
   }
   return false;
@@ -82,10 +82,10 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(UnaryOperator value) noexcept {
   switch (value) {
-    case UnaryOperator::kPositive:
-    case UnaryOperator::kNegative:
-    case UnaryOperator::kBitwiseNot:
-    case UnaryOperator::kNot:
+    case UnaryOperator::Positive:
+    case UnaryOperator::Negative:
+    case UnaryOperator::BitwiseNot:
+    case UnaryOperator::Not:
       return true;
   }
   return false;
@@ -93,36 +93,36 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(BinaryOperator value) noexcept {
   switch (value) {
-    case BinaryOperator::kOr:
-    case BinaryOperator::kAnd:
-    case BinaryOperator::kLess:
-    case BinaryOperator::kLessOrEqual:
-    case BinaryOperator::kGreater:
-    case BinaryOperator::kGreaterOrEqual:
-    case BinaryOperator::kEqual:
-    case BinaryOperator::kNotEqual:
-    case BinaryOperator::kIs:
-    case BinaryOperator::kIsNot:
-    case BinaryOperator::kAdd:
-    case BinaryOperator::kSubtract:
-    case BinaryOperator::kMultiply:
-    case BinaryOperator::kDivide:
-    case BinaryOperator::kRemainder:
-    case BinaryOperator::kLeftShift:
-    case BinaryOperator::kRightShift:
-    case BinaryOperator::kBitwiseAnd:
-    case BinaryOperator::kBitwiseOr:
-    case BinaryOperator::kConcatenate:
-    case BinaryOperator::kJsonExtract:
-    case BinaryOperator::kJsonExtractText:
-    case BinaryOperator::kLike:
-    case BinaryOperator::kNotLike:
-    case BinaryOperator::kGlob:
-    case BinaryOperator::kNotGlob:
-    case BinaryOperator::kRegexp:
-    case BinaryOperator::kNotRegexp:
-    case BinaryOperator::kMatch:
-    case BinaryOperator::kNotMatch:
+    case BinaryOperator::Or:
+    case BinaryOperator::And:
+    case BinaryOperator::Less:
+    case BinaryOperator::LessOrEqual:
+    case BinaryOperator::Greater:
+    case BinaryOperator::GreaterOrEqual:
+    case BinaryOperator::Equal:
+    case BinaryOperator::NotEqual:
+    case BinaryOperator::Is:
+    case BinaryOperator::IsNot:
+    case BinaryOperator::Add:
+    case BinaryOperator::Subtract:
+    case BinaryOperator::Multiply:
+    case BinaryOperator::Divide:
+    case BinaryOperator::Remainder:
+    case BinaryOperator::LeftShift:
+    case BinaryOperator::RightShift:
+    case BinaryOperator::BitwiseAnd:
+    case BinaryOperator::BitwiseOr:
+    case BinaryOperator::Concatenate:
+    case BinaryOperator::JsonExtract:
+    case BinaryOperator::JsonExtractText:
+    case BinaryOperator::Like:
+    case BinaryOperator::NotLike:
+    case BinaryOperator::Glob:
+    case BinaryOperator::NotGlob:
+    case BinaryOperator::Regexp:
+    case BinaryOperator::NotRegexp:
+    case BinaryOperator::Match:
+    case BinaryOperator::NotMatch:
       return true;
   }
   return false;
@@ -130,9 +130,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(SelectQuantifier value) noexcept {
   switch (value) {
-    case SelectQuantifier::kDefault:
-    case SelectQuantifier::kAll:
-    case SelectQuantifier::kDistinct:
+    case SelectQuantifier::Default:
+    case SelectQuantifier::All:
+    case SelectQuantifier::Distinct:
       return true;
   }
   return false;
@@ -140,10 +140,10 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(CompoundOperator value) noexcept {
   switch (value) {
-    case CompoundOperator::kUnion:
-    case CompoundOperator::kUnionAll:
-    case CompoundOperator::kIntersect:
-    case CompoundOperator::kExcept:
+    case CompoundOperator::Union:
+    case CompoundOperator::UnionAll:
+    case CompoundOperator::Intersect:
+    case CompoundOperator::Except:
       return true;
   }
   return false;
@@ -151,9 +151,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(SortOrder value) noexcept {
   switch (value) {
-    case SortOrder::kDefault:
-    case SortOrder::kAscending:
-    case SortOrder::kDescending:
+    case SortOrder::Default:
+    case SortOrder::Ascending:
+    case SortOrder::Descending:
       return true;
   }
   return false;
@@ -161,9 +161,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(NullOrder value) noexcept {
   switch (value) {
-    case NullOrder::kDefault:
-    case NullOrder::kFirst:
-    case NullOrder::kLast:
+    case NullOrder::Default:
+    case NullOrder::First:
+    case NullOrder::Last:
       return true;
   }
   return false;
@@ -171,12 +171,12 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(ConflictAction value) noexcept {
   switch (value) {
-    case ConflictAction::kDefault:
-    case ConflictAction::kRollback:
-    case ConflictAction::kAbort:
-    case ConflictAction::kFail:
-    case ConflictAction::kIgnore:
-    case ConflictAction::kReplace:
+    case ConflictAction::Default:
+    case ConflictAction::Rollback:
+    case ConflictAction::Abort:
+    case ConflictAction::Fail:
+    case ConflictAction::Ignore:
+    case ConflictAction::Replace:
       return true;
   }
   return false;
@@ -184,11 +184,11 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(ForeignKeyAction value) noexcept {
   switch (value) {
-    case ForeignKeyAction::kNoAction:
-    case ForeignKeyAction::kRestrict:
-    case ForeignKeyAction::kSetNull:
-    case ForeignKeyAction::kSetDefault:
-    case ForeignKeyAction::kCascade:
+    case ForeignKeyAction::NoAction:
+    case ForeignKeyAction::Restrict:
+    case ForeignKeyAction::SetNull:
+    case ForeignKeyAction::SetDefault:
+    case ForeignKeyAction::Cascade:
       return true;
   }
   return false;
@@ -196,9 +196,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(ForeignKeyDeferrable value) noexcept {
   switch (value) {
-    case ForeignKeyDeferrable::kNone:
-    case ForeignKeyDeferrable::kDeferrableInitiallyImmediate:
-    case ForeignKeyDeferrable::kDeferrableInitiallyDeferred:
+    case ForeignKeyDeferrable::None:
+    case ForeignKeyDeferrable::DeferrableInitiallyImmediate:
+    case ForeignKeyDeferrable::DeferrableInitiallyDeferred:
       return true;
   }
   return false;
@@ -206,9 +206,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(LimitSyntax value) noexcept {
   switch (value) {
-    case LimitSyntax::kLimitOnly:
-    case LimitSyntax::kOffsetKeyword:
-    case LimitSyntax::kComma:
+    case LimitSyntax::LimitOnly:
+    case LimitSyntax::OffsetKeyword:
+    case LimitSyntax::Comma:
       return true;
   }
   return false;
@@ -216,9 +216,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(BeginTransactionMode value) noexcept {
   switch (value) {
-    case BeginTransactionMode::kDeferred:
-    case BeginTransactionMode::kImmediate:
-    case BeginTransactionMode::kExclusive:
+    case BeginTransactionMode::Deferred:
+    case BeginTransactionMode::Immediate:
+    case BeginTransactionMode::Exclusive:
       return true;
   }
   return false;
@@ -226,8 +226,8 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(CommitTransactionSyntax value) noexcept {
   switch (value) {
-    case CommitTransactionSyntax::kCommit:
-    case CommitTransactionSyntax::kEnd:
+    case CommitTransactionSyntax::Commit:
+    case CommitTransactionSyntax::End:
       return true;
   }
   return false;
@@ -235,10 +235,10 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(RaiseAction value) noexcept {
   switch (value) {
-    case RaiseAction::kIgnore:
-    case RaiseAction::kRollback:
-    case RaiseAction::kAbort:
-    case RaiseAction::kFail:
+    case RaiseAction::Ignore:
+    case RaiseAction::Rollback:
+    case RaiseAction::Abort:
+    case RaiseAction::Fail:
       return true;
   }
   return false;
@@ -246,9 +246,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(TriggerTiming value) noexcept {
   switch (value) {
-    case TriggerTiming::kBefore:
-    case TriggerTiming::kAfter:
-    case TriggerTiming::kInsteadOf:
+    case TriggerTiming::Before:
+    case TriggerTiming::After:
+    case TriggerTiming::InsteadOf:
       return true;
   }
   return false;
@@ -256,9 +256,9 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(TriggerEvent value) noexcept {
   switch (value) {
-    case TriggerEvent::kInsert:
-    case TriggerEvent::kDelete:
-    case TriggerEvent::kUpdate:
+    case TriggerEvent::Insert:
+    case TriggerEvent::Delete:
+    case TriggerEvent::Update:
       return true;
   }
   return false;
@@ -266,10 +266,10 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
 
 [[nodiscard]] constexpr bool IsValid(DropObjectKind value) noexcept {
   switch (value) {
-    case DropObjectKind::kTable:
-    case DropObjectKind::kIndex:
-    case DropObjectKind::kView:
-    case DropObjectKind::kTrigger:
+    case DropObjectKind::Table:
+    case DropObjectKind::Index:
+    case DropObjectKind::View:
+    case DropObjectKind::Trigger:
       return true;
   }
   return false;

@@ -55,11 +55,11 @@ struct ByteRange {
 }
 
 [[nodiscard]] Error Misuse(std::string message) {
-  return MakeError(ErrorCode::kMisuse, std::move(message));
+  return MakeError(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] Error Protocol(std::string message) {
-  return MakeError(ErrorCode::kProtocol, std::move(message));
+  return MakeError(ErrorCode::Protocol, std::move(message));
 }
 
 [[nodiscard]] bool IsContinuation(std::uint8_t value) noexcept {
@@ -128,21 +128,21 @@ struct ByteRange {
 [[nodiscard]] StorageText CopyText(Utf8View text) { return CopyBytes(AsBytes(text.bytes())); }
 
 [[nodiscard]] StorageText CoerceSchemaText(const RecordFieldView& field) {
-  if (field.type() == SqlValueType::kText) {
+  if (field.type() == SqlValueType::Text) {
     const std::optional<Utf8View> text = field.text_value();
     if (!text.has_value()) {
       std::terminate();
     }
     return CopyText(*text);
   }
-  if (field.type() == SqlValueType::kBlob) {
+  if (field.type() == SqlValueType::Blob) {
     const std::optional<ByteView> blob = field.blob_value();
     if (!blob.has_value()) {
       std::terminate();
     }
     return CopyBytes(*blob);
   }
-  const SqlValue text = CastValue(field.ToOwned(), CastTarget::kText);
+  const SqlValue text = CastValue(field.ToOwned(), CastTarget::Text);
   const std::optional<Utf8View> value = text.text_value();
   if (!value.has_value()) {
     std::terminate();
@@ -151,10 +151,10 @@ struct ByteRange {
 }
 
 [[nodiscard]] std::optional<std::uint32_t> CoerceSchemaRoot(const RecordFieldView& field) {
-  if (field.type() == SqlValueType::kNull) {
+  if (field.type() == SqlValueType::Null) {
     return std::nullopt;
   }
-  const SqlValue text = CastValue(field.ToOwned(), CastTarget::kText);
+  const SqlValue text = CastValue(field.ToOwned(), CastTarget::Text);
   const std::optional<Utf8View> value = text.text_value();
   if (!value.has_value()) {
     std::terminate();
@@ -179,24 +179,24 @@ struct ByteRange {
 }
 
 [[nodiscard]] ByteCount CoercedSchemaTextSize(const RecordFieldView& field) {
-  if (field.type() == SqlValueType::kNull) {
+  if (field.type() == SqlValueType::Null) {
     return ByteCount{0};
   }
-  if (field.type() == SqlValueType::kText) {
+  if (field.type() == SqlValueType::Text) {
     const std::optional<Utf8View> text = field.text_value();
     if (!text.has_value()) {
       std::terminate();
     }
     return ByteCount{text->size_bytes()};
   }
-  if (field.type() == SqlValueType::kBlob) {
+  if (field.type() == SqlValueType::Blob) {
     const std::optional<ByteView> blob = field.blob_value();
     if (!blob.has_value()) {
       std::terminate();
     }
     return ByteCount{blob->size()};
   }
-  const SqlValue text = CastValue(field.ToOwned(), CastTarget::kText);
+  const SqlValue text = CastValue(field.ToOwned(), CastTarget::Text);
   const std::optional<Utf8View> value = text.text_value();
   if (!value.has_value()) {
     std::terminate();
@@ -210,29 +210,29 @@ struct ByteRange {
 
 [[nodiscard]] StorageSchemaObjectKind ClassifyObject(const StorageText& type) noexcept {
   if (TextEquals(type, "table")) {
-    return StorageSchemaObjectKind::kTable;
+    return StorageSchemaObjectKind::Table;
   }
   if (TextEquals(type, "index")) {
-    return StorageSchemaObjectKind::kIndex;
+    return StorageSchemaObjectKind::Index;
   }
   if (TextEquals(type, "view")) {
-    return StorageSchemaObjectKind::kView;
+    return StorageSchemaObjectKind::View;
   }
   if (TextEquals(type, "trigger")) {
-    return StorageSchemaObjectKind::kTrigger;
+    return StorageSchemaObjectKind::Trigger;
   }
-  return StorageSchemaObjectKind::kUnknown;
+  return StorageSchemaObjectKind::Unknown;
 }
 
 [[nodiscard]] std::string_view BtreePageTypeName(BtreePageType type) noexcept {
   switch (type) {
-    case BtreePageType::kInteriorIndex:
+    case BtreePageType::InteriorIndex:
       return "interior_index";
-    case BtreePageType::kInteriorTable:
+    case BtreePageType::InteriorTable:
       return "interior_table";
-    case BtreePageType::kLeafIndex:
+    case BtreePageType::LeafIndex:
       return "leaf_index";
-    case BtreePageType::kLeafTable:
+    case BtreePageType::LeafTable:
       return "leaf_table";
   }
   return "unknown";
@@ -240,15 +240,15 @@ struct ByteRange {
 
 [[nodiscard]] std::string_view SqlValueTypeName(SqlValueType type) noexcept {
   switch (type) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "null";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return "integer";
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return "real";
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return "text";
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return "blob";
   }
   return "unknown";
@@ -313,7 +313,7 @@ class Inspector final {
     }
 
     if (header_.incremental_vacuum() != 0 && !auto_vacuum_) {
-      AddIssue(StorageIssueCode::kHeaderInvariant, PageNumber{1}, std::nullopt, std::nullopt,
+      AddIssue(StorageIssueCode::HeaderInvariant, PageNumber{1}, std::nullopt, std::nullopt,
                "incremental vacuum is enabled while auto-vacuum is disabled");
     }
 
@@ -383,7 +383,7 @@ class Inspector final {
   void AddSchemaIssue(std::optional<PageNumber> page, std::optional<std::size_t> cell,
                       std::optional<PageNumber> related_page, std::string message) {
     report_.root_discovery_complete = false;
-    AddIssue(StorageIssueCode::kSchemaRecord, page, cell, related_page, std::move(message));
+    AddIssue(StorageIssueCode::SchemaRecord, page, cell, related_page, std::move(message));
   }
 
   [[nodiscard]] bool IsSnapshotPage(PageNumber page) const noexcept {
@@ -398,7 +398,7 @@ class Inspector final {
   void ClaimSpecial(PageNumber page, StoragePageRole role) {
     PageClaim& claim = claims_[page.value()];
     if (claim.claimed) {
-      AddIssue(StorageIssueCode::kDuplicatePageReference, page, std::nullopt, page,
+      AddIssue(StorageIssueCode::DuplicatePageReference, page, std::nullopt, page,
                "special page has more than one role");
       return;
     }
@@ -412,24 +412,24 @@ class Inspector final {
                                std::optional<PageNumber> source_page,
                                std::optional<std::size_t> source_cell) {
     if (!IsSnapshotPage(page)) {
-      AddIssue(StorageIssueCode::kInvalidPageReference, source_page, source_cell, page,
+      AddIssue(StorageIssueCode::InvalidPageReference, source_page, source_cell, page,
                "page reference is outside the snapshot");
       return false;
     }
     if (page == geometry_.locking_page()) {
-      AddIssue(StorageIssueCode::kInvalidPageReference, source_page, source_cell, page,
+      AddIssue(StorageIssueCode::InvalidPageReference, source_page, source_cell, page,
                "ordinary content references the locking page");
       return false;
     }
     if (auto_vacuum_ && IsPointerMap(page)) {
-      AddIssue(StorageIssueCode::kPointerMap, source_page, source_cell, page,
+      AddIssue(StorageIssueCode::PointerMap, source_page, source_cell, page,
                "ordinary content references a pointer-map page");
       return false;
     }
 
     PageClaim& claim = claims_[page.value()];
     if (claim.claimed) {
-      AddIssue(StorageIssueCode::kDuplicatePageReference, source_page, source_cell, page,
+      AddIssue(StorageIssueCode::DuplicatePageReference, source_page, source_cell, page,
                "page has more than one owner");
       return false;
     }
@@ -449,9 +449,9 @@ class Inspector final {
     if (pin.has_value()) {
       return std::optional<ReadPagePin>{std::move(*pin)};
     }
-    if (pin.error().code() == ErrorCode::kCorruption ||
-        pin.error().code() == ErrorCode::kOutOfRange ||
-        pin.error().code() == ErrorCode::kNotDatabase) {
+    if (pin.error().code() == ErrorCode::Corruption ||
+        pin.error().code() == ErrorCode::OutOfRange ||
+        pin.error().code() == ErrorCode::NotDatabase) {
       AddIssue(issue_code, issue_page, issue_cell, page, std::move(message));
       return std::optional<ReadPagePin>{};
     }
@@ -461,7 +461,7 @@ class Inspector final {
   [[nodiscard]] Result<void> ReserveSpecialPages() {
     const PageNumber locking_page = geometry_.locking_page();
     if (locking_page.value() <= pager_.page_count()) {
-      ClaimSpecial(locking_page, StoragePageRole::kLocking);
+      ClaimSpecial(locking_page, StoragePageRole::Locking);
     }
     if (!auto_vacuum_) {
       return {};
@@ -473,7 +473,7 @@ class Inspector final {
         return std::unexpected(std::move(is_map.error()));
       }
       if (*is_map) {
-        ClaimSpecial(page, StoragePageRole::kPointerMap);
+        ClaimSpecial(page, StoragePageRole::PointerMap);
       }
     }
     return {};
@@ -483,7 +483,7 @@ class Inspector final {
     if (!auto_vacuum_) {
       return std::nullopt;
     }
-    return PointerExpectation{.type = PointerMapType::kFreePage, .parent = std::nullopt};
+    return PointerExpectation{.type = PointerMapType::FreePage, .parent = std::nullopt};
   }
 
   [[nodiscard]] Result<void> InspectFreelist() {
@@ -491,12 +491,12 @@ class Inspector final {
     std::size_t observed_pages = 0;
     while (trunk.value() != 0 && !stopped_) {
       const PageNumber current = trunk;
-      if (!ClaimPage(current, StoragePageRole::kFreelistTrunk, std::nullopt, std::nullopt,
+      if (!ClaimPage(current, StoragePageRole::FreelistTrunk, std::nullopt, std::nullopt,
                      FreePageExpectation(), PageNumber{1}, std::nullopt)) {
         break;
       }
       ++observed_pages;
-      auto pin = ReadPageOrIssue(current, StorageIssueCode::kFreelist, current, std::nullopt,
+      auto pin = ReadPageOrIssue(current, StorageIssueCode::Freelist, current, std::nullopt,
                                  "unable to read freelist trunk");
       if (!pin.has_value()) {
         return std::unexpected(std::move(pin.error()));
@@ -506,18 +506,18 @@ class Inspector final {
       }
       auto view = FreelistTrunkView::Parse((*pin)->frame().bytes(), geometry_);
       if (!view.has_value()) {
-        AddIssue(StorageIssueCode::kFreelist, current, std::nullopt, std::nullopt,
+        AddIssue(StorageIssueCode::Freelist, current, std::nullopt, std::nullopt,
                  "freelist trunk is malformed");
         break;
       }
       for (std::size_t index = 0; index < view->leaf_count() && !stopped_; ++index) {
         auto leaf = view->leaf_page(index);
         if (!leaf.has_value()) {
-          AddIssue(StorageIssueCode::kFreelist, current, index, std::nullopt,
+          AddIssue(StorageIssueCode::Freelist, current, index, std::nullopt,
                    "freelist leaf reference is malformed");
           continue;
         }
-        if (ClaimPage(*leaf, StoragePageRole::kFreelistLeaf, std::nullopt, current,
+        if (ClaimPage(*leaf, StoragePageRole::FreelistLeaf, std::nullopt, current,
                       FreePageExpectation(), current, index)) {
           ++observed_pages;
         }
@@ -526,7 +526,7 @@ class Inspector final {
     }
 
     if (observed_pages != header_.freelist_page_count() && !stopped_) {
-      AddIssue(StorageIssueCode::kFreelist, PageNumber{1}, std::nullopt, std::nullopt,
+      AddIssue(StorageIssueCode::Freelist, PageNumber{1}, std::nullopt, std::nullopt,
                "observed freelist size differs from the header count");
     }
     return {};
@@ -538,9 +538,9 @@ class Inspector final {
       return std::nullopt;
     }
     if (!parent.has_value()) {
-      return PointerExpectation{.type = PointerMapType::kRootPage, .parent = std::nullopt};
+      return PointerExpectation{.type = PointerMapType::RootPage, .parent = std::nullopt};
     }
-    return PointerExpectation{.type = PointerMapType::kBtreeChild, .parent = parent};
+    return PointerExpectation{.type = PointerMapType::BtreeChild, .parent = parent};
   }
 
   [[nodiscard]] Result<std::optional<std::size_t>> VisitTree(
@@ -552,18 +552,18 @@ class Inspector final {
     }
     const std::optional<PageNumber> source_page =
         parent.has_value() ? parent : std::optional<PageNumber>{page_number};
-    if (!ClaimPage(page_number, StoragePageRole::kBtree, root_page, parent,
+    if (!ClaimPage(page_number, StoragePageRole::Btree, root_page, parent,
                    BtreeExpectation(page_number, parent), source_page, std::nullopt)) {
       return std::optional<std::size_t>{};
     }
     if (depth >= kMaximumBtreeDepth) {
-      AddIssue(StorageIssueCode::kDepthLimit, page_number, std::nullopt, std::nullopt,
+      AddIssue(StorageIssueCode::DepthLimit, page_number, std::nullopt, std::nullopt,
                "B-tree depth exceeds the supported limit");
       return std::optional<std::size_t>{};
     }
 
-    auto pin = ReadPageOrIssue(page_number, StorageIssueCode::kPageDecode, page_number,
-                               std::nullopt, "unable to read B-tree page");
+    auto pin = ReadPageOrIssue(page_number, StorageIssueCode::PageDecode, page_number, std::nullopt,
+                               "unable to read B-tree page");
     if (!pin.has_value()) {
       return std::unexpected(std::move(pin.error()));
     }
@@ -572,7 +572,7 @@ class Inspector final {
     }
     auto page = BtreePageView::Parse((*pin)->frame().bytes(), page_number, geometry_);
     if (!page.has_value()) {
-      AddIssue(StorageIssueCode::kPageDecode, page_number, std::nullopt, std::nullopt,
+      AddIssue(StorageIssueCode::PageDecode, page_number, std::nullopt, std::nullopt,
                "B-tree page is malformed");
       return std::optional<std::size_t>{};
     }
@@ -587,17 +587,17 @@ class Inspector final {
 
     const bool is_table = page->is_table();
     if (expected_table.has_value() && *expected_table != is_table) {
-      AddIssue(StorageIssueCode::kTreeKindMismatch, page_number, std::nullopt, root_page,
+      AddIssue(StorageIssueCode::TreeKindMismatch, page_number, std::nullopt, root_page,
                "B-tree page kind differs from its root");
       return std::optional<std::size_t>{};
     }
     if (!is_root && page->cell_count() == 0) {
-      AddIssue(StorageIssueCode::kEmptyChildPage, page_number, std::nullopt, parent,
+      AddIssue(StorageIssueCode::EmptyChildPage, page_number, std::nullopt, parent,
                "non-root B-tree page is empty");
       return std::optional<std::size_t>{};
     }
     if (!page->is_leaf() && page->cell_count() == 0 && !(is_root && page_number == PageNumber{1})) {
-      AddIssue(StorageIssueCode::kEmptyChildPage, page_number, std::nullopt, parent,
+      AddIssue(StorageIssueCode::EmptyChildPage, page_number, std::nullopt, parent,
                "empty interior B-tree page is not the page-one virtual root");
       return std::optional<std::size_t>{};
     }
@@ -616,7 +616,7 @@ class Inspector final {
       auto offset = page->cell_offset(index);
       auto cell = page->cell(index);
       if (!offset.has_value() || !cell.has_value()) {
-        AddIssue(StorageIssueCode::kPageDecode, page_number, index, std::nullopt,
+        AddIssue(StorageIssueCode::PageDecode, page_number, index, std::nullopt,
                  "B-tree cell is malformed");
         coverage_complete = false;
         continue;
@@ -636,28 +636,28 @@ class Inspector final {
 
       if (is_table) {
         if (!cell->rowid().has_value()) {
-          AddIssue(StorageIssueCode::kPageDecode, page_number, index, std::nullopt,
+          AddIssue(StorageIssueCode::PageDecode, page_number, index, std::nullopt,
                    "table B-tree cell is missing its rowid");
         } else {
           const std::int64_t key = *cell->rowid();
           table_keys.push_back(key);
           if (previous_key.has_value() && key <= *previous_key) {
-            AddIssue(StorageIssueCode::kTableKeyOrder, page_number, index, std::nullopt,
+            AddIssue(StorageIssueCode::TableKeyOrder, page_number, index, std::nullopt,
                      "table rowids are not strictly increasing");
           }
           if (lower_bound.has_value() && key <= *lower_bound) {
-            AddIssue(StorageIssueCode::kTableKeyOrder, page_number, index, std::nullopt,
+            AddIssue(StorageIssueCode::TableKeyOrder, page_number, index, std::nullopt,
                      "table rowid is not above its lower bound");
           }
           if (upper_bound.has_value() && key > *upper_bound) {
-            AddIssue(StorageIssueCode::kTableKeyOrder, page_number, index, std::nullopt,
+            AddIssue(StorageIssueCode::TableKeyOrder, page_number, index, std::nullopt,
                      "table rowid exceeds its upper bound");
           }
           previous_key = key;
         }
       }
 
-      if (page->type() != BtreePageType::kInteriorTable) {
+      if (page->type() != BtreePageType::InteriorTable) {
         auto payload = ReadPayload(*cell, page_number, root_page, index, cell_report);
         if (!payload.has_value()) {
           return std::unexpected(std::move(payload.error()));
@@ -689,7 +689,7 @@ class Inspector final {
         child = cells[index]->left_child();
       }
       if (!child.has_value()) {
-        AddIssue(StorageIssueCode::kPageDecode, page_number, index, std::nullopt,
+        AddIssue(StorageIssueCode::PageDecode, page_number, index, std::nullopt,
                  "interior B-tree page is missing a child");
         children_complete = false;
         continue;
@@ -713,7 +713,7 @@ class Inspector final {
         continue;
       }
       if (expected_child_height.has_value() && **child_height != *expected_child_height) {
-        AddIssue(StorageIssueCode::kUnequalChildDepth, page_number, index, child,
+        AddIssue(StorageIssueCode::UnequalChildDepth, page_number, index, child,
                  "B-tree child depth differs from its siblings");
       } else if (!expected_child_height.has_value()) {
         expected_child_height = *child_height;
@@ -729,7 +729,7 @@ class Inspector final {
                        std::vector<ByteRange> ranges, bool coverage_complete) {
     auto free_space = page.AnalyzeFreeSpace();
     if (!free_space.has_value()) {
-      AddIssue(StorageIssueCode::kPageCoverage, page_number, std::nullopt, std::nullopt,
+      AddIssue(StorageIssueCode::PageCoverage, page_number, std::nullopt, std::nullopt,
                "B-tree free-space metadata is malformed");
       return;
     }
@@ -754,12 +754,12 @@ class Inspector final {
     for (const ByteRange& range : ranges) {
       if (range.begin < page.cell_content_offset().value() || range.end > usable_size ||
           range.end < range.begin) {
-        AddIssue(StorageIssueCode::kPageCoverage, page_number, std::nullopt, std::nullopt,
+        AddIssue(StorageIssueCode::PageCoverage, page_number, std::nullopt, std::nullopt,
                  "B-tree content range is outside the cell-content area");
         return;
       }
       if (range.begin < cursor) {
-        AddIssue(StorageIssueCode::kPageCoverage, page_number, std::nullopt, std::nullopt,
+        AddIssue(StorageIssueCode::PageCoverage, page_number, std::nullopt, std::nullopt,
                  "B-tree cells or freeblocks overlap");
         return;
       }
@@ -768,7 +768,7 @@ class Inspector final {
     }
     fragmented += usable_size - cursor;
     if (fragmented != page.fragmented_free_bytes().value()) {
-      AddIssue(StorageIssueCode::kPageCoverage, page_number, std::nullopt, std::nullopt,
+      AddIssue(StorageIssueCode::PageCoverage, page_number, std::nullopt, std::nullopt,
                "B-tree fragmented-byte count is inconsistent");
     }
   }
@@ -779,7 +779,7 @@ class Inspector final {
       return std::nullopt;
     }
     return PointerExpectation{
-        .type = first ? PointerMapType::kFirstOverflow : PointerMapType::kLaterOverflow,
+        .type = first ? PointerMapType::FirstOverflow : PointerMapType::LaterOverflow,
         .parent = owner,
     };
   }
@@ -792,7 +792,7 @@ class Inspector final {
     const std::size_t payload_size = cell.payload_size().value();
     const std::size_t local_size = cell.local_payload().size();
     if (local_size > payload_size) {
-      AddIssue(StorageIssueCode::kOverflowChain, page_number, cell_index, std::nullopt,
+      AddIssue(StorageIssueCode::OverflowChain, page_number, cell_index, std::nullopt,
                "local payload exceeds the declared payload size");
       return std::optional<ByteBuffer>{};
     }
@@ -801,7 +801,7 @@ class Inspector final {
     const std::size_t required_pages =
         remaining_bytes == 0 ? 0 : 1U + (remaining_bytes - 1U) / capacity;
     if (required_pages > pager_.page_count()) {
-      AddIssue(StorageIssueCode::kOverflowChain, page_number, cell_index, std::nullopt,
+      AddIssue(StorageIssueCode::OverflowChain, page_number, cell_index, std::nullopt,
                "declared payload requires more overflow pages than the snapshot");
       return std::optional<ByteBuffer>{};
     }
@@ -812,13 +812,13 @@ class Inspector final {
     }
     if (required_pages == 0) {
       if (cell.first_overflow_page().has_value()) {
-        AddIssue(StorageIssueCode::kOverflowChain, page_number, cell_index,
+        AddIssue(StorageIssueCode::OverflowChain, page_number, cell_index,
                  cell.first_overflow_page(), "fully local payload has an overflow reference");
       }
       return std::optional<ByteBuffer>{std::move(payload)};
     }
     if (!cell.first_overflow_page().has_value()) {
-      AddIssue(StorageIssueCode::kOverflowChain, page_number, cell_index, std::nullopt,
+      AddIssue(StorageIssueCode::OverflowChain, page_number, cell_index, std::nullopt,
                "overflow-backed payload is missing its first overflow page");
       return std::optional<ByteBuffer>{};
     }
@@ -831,12 +831,12 @@ class Inspector final {
       const bool first = index == 0;
       const std::optional<PointerExpectation> optional_expectation =
           OverflowExpectation(first, previous);
-      if (!ClaimPage(current, StoragePageRole::kOverflow, root_page, previous, optional_expectation,
+      if (!ClaimPage(current, StoragePageRole::Overflow, root_page, previous, optional_expectation,
                      page_number, cell_index)) {
         return std::optional<ByteBuffer>{};
       }
       cell_report.overflow_pages.push_back(current);
-      auto pin = ReadPageOrIssue(current, StorageIssueCode::kOverflowChain, page_number, cell_index,
+      auto pin = ReadPageOrIssue(current, StorageIssueCode::OverflowChain, page_number, cell_index,
                                  "unable to read overflow page");
       if (!pin.has_value()) {
         return std::unexpected(std::move(pin.error()));
@@ -846,7 +846,7 @@ class Inspector final {
       }
       auto overflow = OverflowPageView::Parse((*pin)->frame().bytes(), geometry_);
       if (!overflow.has_value()) {
-        AddIssue(StorageIssueCode::kOverflowChain, page_number, cell_index, current,
+        AddIssue(StorageIssueCode::OverflowChain, page_number, cell_index, current,
                  "overflow page is malformed");
         return std::optional<ByteBuffer>{};
       }
@@ -859,14 +859,14 @@ class Inspector final {
 
       if (index + 1U < required_pages) {
         if (!overflow->next_page().has_value()) {
-          AddIssue(StorageIssueCode::kOverflowChain, page_number, cell_index, current,
+          AddIssue(StorageIssueCode::OverflowChain, page_number, cell_index, current,
                    "overflow chain terminates before the declared payload");
           return std::optional<ByteBuffer>{};
         }
         previous = current;
         current = *overflow->next_page();
       } else if (overflow->next_page().has_value()) {
-        AddIssue(StorageIssueCode::kOverflowChain, page_number, cell_index, overflow->next_page(),
+        AddIssue(StorageIssueCode::OverflowChain, page_number, cell_index, overflow->next_page(),
                  "overflow chain continues past the declared payload");
       }
     }
@@ -881,7 +881,7 @@ class Inspector final {
                      std::optional<std::int64_t> rowid) {
     auto record = RecordView::Parse(payload.view(), record_options_);
     if (!record.has_value()) {
-      AddIssue(StorageIssueCode::kRecordDecode, page_number, cell_index, std::nullopt,
+      AddIssue(StorageIssueCode::RecordDecode, page_number, cell_index, std::nullopt,
                "cell payload is not a valid SQLite record");
       if (schema_tree) {
         report_.root_discovery_complete = false;
@@ -918,8 +918,8 @@ class Inspector final {
       }
       fields[index] = *field;
     }
-    if (fields[0].type() == SqlValueType::kNull || fields[1].type() == SqlValueType::kNull ||
-        fields[2].type() == SqlValueType::kNull || fields[3].type() == SqlValueType::kNull) {
+    if (fields[0].type() == SqlValueType::Null || fields[1].type() == SqlValueType::Null ||
+        fields[2].type() == SqlValueType::Null || fields[3].type() == SqlValueType::Null) {
       AddSchemaIssue(page_number, cell_index, std::nullopt,
                      "sqlite_schema required fields are null");
       return;
@@ -934,12 +934,12 @@ class Inspector final {
 
     StorageObjectReport object{
         .schema_rowid = *rowid,
-        .kind = StorageSchemaObjectKind::kUnknown,
+        .kind = StorageSchemaObjectKind::Unknown,
         .declared_type = CoerceSchemaText(fields[0]),
         .name = CoerceSchemaText(fields[1]),
         .table_name = CoerceSchemaText(fields[2]),
         .root_page = *decoded_root,
-        .sql_is_null = fields[4].type() == SqlValueType::kNull,
+        .sql_is_null = fields[4].type() == SqlValueType::Null,
         .sql_bytes = CoercedSchemaTextSize(fields[4]),
     };
     object.kind = ClassifyObject(object.declared_type);
@@ -947,18 +947,18 @@ class Inspector final {
     const std::uint32_t root = object.root_page;
     report_.objects.push_back(object);
 
-    if (kind == StorageSchemaObjectKind::kUnknown) {
+    if (kind == StorageSchemaObjectKind::Unknown) {
       AddSchemaIssue(page_number, cell_index, std::nullopt,
                      "sqlite_schema object type is unsupported");
       return;
     }
-    if ((kind == StorageSchemaObjectKind::kView || kind == StorageSchemaObjectKind::kTrigger) &&
+    if ((kind == StorageSchemaObjectKind::View || kind == StorageSchemaObjectKind::Trigger) &&
         root != 0) {
       AddSchemaIssue(page_number, cell_index, PageNumber{root},
                      "view or trigger has a nonzero root page");
       return;
     }
-    if (kind == StorageSchemaObjectKind::kIndex && root == 0) {
+    if (kind == StorageSchemaObjectKind::Index && root == 0) {
       AddSchemaIssue(page_number, cell_index, std::nullopt, "index has a zero root page");
       return;
     }
@@ -970,11 +970,11 @@ class Inspector final {
                      "schema root is outside the snapshot");
       return;
     }
-    if (kind == StorageSchemaObjectKind::kTable || kind == StorageSchemaObjectKind::kIndex) {
+    if (kind == StorageSchemaObjectKind::Table || kind == StorageSchemaObjectKind::Index) {
       root_candidates_.push_back(RootCandidate{
           .page = PageNumber{root},
           .expected_table =
-              kind == StorageSchemaObjectKind::kIndex ? std::optional<bool>{false} : std::nullopt,
+              kind == StorageSchemaObjectKind::Index ? std::optional<bool>{false} : std::nullopt,
           .schema_rowid = *rowid,
       });
     }
@@ -987,7 +987,7 @@ class Inspector final {
     PageNumber previous{0};
     for (const RootCandidate& candidate : root_candidates_) {
       if (candidate.page == PageNumber{1} || candidate.page == previous) {
-        AddIssue(StorageIssueCode::kDuplicateRoot, PageNumber{1}, std::nullopt, candidate.page,
+        AddIssue(StorageIssueCode::DuplicateRoot, PageNumber{1}, std::nullopt, candidate.page,
                  "multiple schema objects claim the same root page");
         report_.root_discovery_complete = false;
         continue;
@@ -1007,7 +1007,7 @@ class Inspector final {
       maximum = std::max(maximum, root.page.value());
     }
     if (maximum != header_.largest_root_page().value()) {
-      AddIssue(StorageIssueCode::kHeaderInvariant, PageNumber{1}, std::nullopt,
+      AddIssue(StorageIssueCode::HeaderInvariant, PageNumber{1}, std::nullopt,
                header_.largest_root_page(),
                "largest root page differs from the complete schema root set");
     }
@@ -1025,11 +1025,11 @@ class Inspector final {
       }
       auto map_page = PointerMapPageFor(page, geometry_);
       if (!map_page.has_value()) {
-        AddIssue(StorageIssueCode::kPointerMap, page, std::nullopt, std::nullopt,
+        AddIssue(StorageIssueCode::PointerMap, page, std::nullopt, std::nullopt,
                  "page has no valid pointer-map location");
         continue;
       }
-      auto pin = ReadPageOrIssue(*map_page, StorageIssueCode::kPointerMap, page, std::nullopt,
+      auto pin = ReadPageOrIssue(*map_page, StorageIssueCode::PointerMap, page, std::nullopt,
                                  "unable to read pointer-map page");
       if (!pin.has_value()) {
         return std::unexpected(std::move(pin.error()));
@@ -1039,19 +1039,19 @@ class Inspector final {
       }
       auto map = PointerMapView::Parse((*pin)->frame().bytes(), *map_page, geometry_);
       if (!map.has_value()) {
-        AddIssue(StorageIssueCode::kPointerMap, page, std::nullopt, *map_page,
+        AddIssue(StorageIssueCode::PointerMap, page, std::nullopt, *map_page,
                  "pointer-map page is malformed");
         continue;
       }
       auto entry = map->entry(page);
       if (!entry.has_value()) {
-        AddIssue(StorageIssueCode::kPointerMap, page, std::nullopt, *map_page,
+        AddIssue(StorageIssueCode::PointerMap, page, std::nullopt, *map_page,
                  "pointer-map entry is malformed");
         continue;
       }
       const PointerExpectation& expected = *claim.pointer_expectation;
       if (entry->type != expected.type || entry->parent != expected.parent) {
-        AddIssue(StorageIssueCode::kPointerMap, page, std::nullopt, *map_page,
+        AddIssue(StorageIssueCode::PointerMap, page, std::nullopt, *map_page,
                  "pointer-map entry does not match the observed owner");
       }
     }
@@ -1064,7 +1064,7 @@ class Inspector final {
     }
     for (std::uint32_t page = 1; page <= pager_.page_count() && !stopped_; ++page) {
       if (!claims_[page].claimed) {
-        AddIssue(StorageIssueCode::kUnusedPage, PageNumber{page}, std::nullopt, std::nullopt,
+        AddIssue(StorageIssueCode::UnusedPage, PageNumber{page}, std::nullopt, std::nullopt,
                  "snapshot page is not referenced");
       }
     }
@@ -1127,25 +1127,25 @@ class Inspector final {
     summary.issue_count = report_.issues.size();
     for (const StoragePageReport& page : report_.pages) {
       switch (page.role) {
-        case StoragePageRole::kUnreferenced:
+        case StoragePageRole::Unreferenced:
           ++summary.unreferenced_pages;
           break;
-        case StoragePageRole::kBtree:
+        case StoragePageRole::Btree:
           ++summary.btree_pages;
           break;
-        case StoragePageRole::kOverflow:
+        case StoragePageRole::Overflow:
           ++summary.overflow_pages;
           break;
-        case StoragePageRole::kFreelistTrunk:
+        case StoragePageRole::FreelistTrunk:
           ++summary.freelist_trunk_pages;
           break;
-        case StoragePageRole::kFreelistLeaf:
+        case StoragePageRole::FreelistLeaf:
           ++summary.freelist_leaf_pages;
           break;
-        case StoragePageRole::kPointerMap:
+        case StoragePageRole::PointerMap:
           ++summary.pointer_map_pages;
           break;
-        case StoragePageRole::kLocking:
+        case StoragePageRole::Locking:
           ++summary.locking_pages;
           break;
       }
@@ -1526,7 +1526,7 @@ Result<StorageInspectionReport> InspectDatabase(Vfs& vfs, std::string_view path,
         const DatabaseHeader* header = (*pager)->header();
         if (header == nullptr) {
           return std::unexpected(
-              MakeError(ErrorCode::kInternal, "nonempty snapshot has no database header"));
+              MakeError(ErrorCode::Internal, "nonempty snapshot has no database header"));
         }
         auto schema_format = NormalizeSchemaFormat(header->schema_format());
         if (!schema_format.has_value()) {
@@ -1536,7 +1536,7 @@ Result<StorageInspectionReport> InspectDatabase(Vfs& vfs, std::string_view path,
         if (!text_encoding.has_value()) {
           return std::unexpected(std::move(text_encoding.error()));
         }
-        if (*text_encoding != DatabaseTextEncoding::kUtf8) {
+        if (*text_encoding != DatabaseTextEncoding::Utf8) {
           return std::unexpected(Protocol("UTF-16 storage inspection is not implemented"));
         }
         auto geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());

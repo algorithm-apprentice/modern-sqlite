@@ -82,8 +82,8 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
 
 [[nodiscard]] modern_sqlite::Result<modern_sqlite::SqlValue> FailingFunction(
     const modern_sqlite::ScalarFunctionContext&, std::span<const modern_sqlite::SqlValue>) {
-  return std::unexpected(modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kAborted,
-                                                      "expected callback failure"));
+  return std::unexpected(
+      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Aborted, "expected callback failure"));
 }
 
 [[nodiscard]] modern_sqlite::Result<modern_sqlite::SqlValue> ThrowingFunction(
@@ -96,12 +96,12 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
                                         RegisterCleanupEnd end) {
   using namespace modern_sqlite;
   const std::array functions{
-      ScalarFunction{"owned", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, OwnedText},
-      ScalarFunction{"failure", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, FailingFunction},
-      ScalarFunction{"throwing", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ThrowingFunction},
+      ScalarFunction{"owned", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, OwnedText},
+      ScalarFunction{"failure", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, FailingFunction},
+      ScalarFunction{"throwing", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ThrowingFunction},
   };
   const FunctionRegistry registry{functions};
   const std::array<const Collation*, 1> collations{&BinaryCollation()};
@@ -111,7 +111,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
   input.parameter_count = 1;
   input.symbols = {"owned", "failure", "throwing", "BINARY"};
   input.result_columns.push_back(
-      ResultColumnMetadata{.name = "value", .declared_type = {}, .affinity = TypeAffinity::kNone});
+      ResultColumnMetadata{.name = "value", .declared_type = {}, .affinity = TypeAffinity::None});
   input.instructions = {
       CallScalarInstruction{.function = SymbolId(0),
                             .collation = SymbolId(3),
@@ -143,7 +143,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
     }
     const std::size_t before_row = live_allocations.load(std::memory_order_relaxed);
     const auto row = vm->Step();
-    if (!row.has_value() || *row != VmStep::kRow || vm->row().size() != 1U ||
+    if (!row.has_value() || *row != VmStep::Row || vm->row().size() != 1U ||
         !vm->row()[0].text_value().has_value() ||
         vm->row()[0].text_value()->size_bytes() != kOwnedTextBytes ||
         live_allocations.load(std::memory_order_relaxed) <= before_row) {
@@ -151,7 +151,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
     }
     if (end == RegisterCleanupEnd::Halt) {
       const auto done = vm->Step();
-      if (!done.has_value() || *done != VmStep::kDone) {
+      if (!done.has_value() || *done != VmStep::Done) {
         return false;
       }
     } else if (end == RegisterCleanupEnd::Reset) {
@@ -160,8 +160,8 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
       }
     } else if (end == RegisterCleanupEnd::Failure) {
       const auto rejected = vm->Step();
-      if (rejected.has_value() || rejected.error().code() != ErrorCode::kAborted ||
-          vm->state() != VmState::kError) {
+      if (rejected.has_value() || rejected.error().code() != ErrorCode::Aborted ||
+          vm->state() != VmState::Error) {
         return false;
       }
     } else if (end == RegisterCleanupEnd::ForeignException) {
@@ -174,7 +174,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
       } catch (const CallbackException&) {
         caught = true;
       }
-      if (!caught || vm->state() != VmState::kError) {
+      if (!caught || vm->state() != VmState::Error) {
         return false;
       }
     }
@@ -209,15 +209,15 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
     input.once_site_count = sites;
     input.constants.push_back(SqlValue::Integer(0));
     input.constants.push_back(SqlValue::Integer(1));
-    input.result_columns.push_back(ResultColumnMetadata{
-        .name = "value", .declared_type = {}, .affinity = TypeAffinity::kNone});
+    input.result_columns.push_back(
+        ResultColumnMetadata{.name = "value", .declared_type = {}, .affinity = TypeAffinity::None});
     input.instructions = {
         LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
         LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(1)},
-        JumpIfInstruction{.condition = JumpCondition::kIfTrue,
+        JumpIfInstruction{.condition = JumpCondition::IfTrue,
                           .input = RegisterId(0),
                           .target = InstructionAddress(5)},
-        BinaryInstruction{.operation = BinaryOperation::kAdd,
+        BinaryInstruction{.operation = BinaryOperation::Add,
                           .left = RegisterId(0),
                           .right = RegisterId(1),
                           .output = RegisterId(0)},
@@ -250,12 +250,12 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
           return false;
         }
         const auto row = vm->Step();
-        if (!row.has_value() || *row != VmStep::kRow || vm->row().size() != 1U ||
+        if (!row.has_value() || *row != VmStep::Row || vm->row().size() != 1U ||
             vm->row()[0].integer_value() != 1) {
           return false;
         }
         const auto done = vm->Step();
-        if (!done.has_value() || *done != VmStep::kDone || !vm->Reset().has_value()) {
+        if (!done.has_value() || *done != VmStep::Done || !vm->Reset().has_value()) {
           return false;
         }
       }
@@ -311,7 +311,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
       return false;
     }
     const auto done = vm->Step();
-    if (!done.has_value() || *done != VmStep::kDone || !vm->Reset().has_value()) {
+    if (!done.has_value() || *done != VmStep::Done || !vm->Reset().has_value()) {
       return false;
     }
   }
@@ -327,13 +327,13 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
   input.constants.push_back(SqlValue::Text(std::string(kOwnedTextBytes, 'p')));
   input.constants.push_back(SqlValue::Text(""));
   input.result_columns = {
-      ResultColumnMetadata{.name = "first", .declared_type = {}, .affinity = TypeAffinity::kNone},
-      ResultColumnMetadata{.name = "second", .declared_type = {}, .affinity = TypeAffinity::kNone},
+      ResultColumnMetadata{.name = "first", .declared_type = {}, .affinity = TypeAffinity::None},
+      ResultColumnMetadata{.name = "second", .declared_type = {}, .affinity = TypeAffinity::None},
   };
   input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(4)},
       LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(5)},
-      BinaryInstruction{.operation = BinaryOperation::kConcatenate,
+      BinaryInstruction{.operation = BinaryOperation::Concatenate,
                         .left = RegisterId(4),
                         .right = RegisterId(5),
                         .output = RegisterId(0)},
@@ -357,24 +357,24 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
     return false;
   }
   const auto first = vm->Step();
-  if (!first.has_value() || *first != VmStep::kRow || vm->row().size() != 2U) {
+  if (!first.has_value() || *first != VmStep::Row || vm->row().size() != 2U) {
     return false;
   }
   const auto before = allocation_count.load(std::memory_order_relaxed);
   const auto moved = vm->Step();
-  if (!moved.has_value() || *moved != VmStep::kRow || vm->row()[0].type() != SqlValueType::kText ||
-      vm->row()[1].type() != SqlValueType::kBlob ||
+  if (!moved.has_value() || *moved != VmStep::Row || vm->row()[0].type() != SqlValueType::Text ||
+      vm->row()[1].type() != SqlValueType::Blob ||
       vm->row()[0].text_value().value_or(Utf8View{}).size_bytes() != kOwnedTextBytes ||
       vm->row()[1].blob_value().value_or(ByteView{}).size() <= kOwnedTextBytes) {
     return false;
   }
   const auto cleared = vm->Step();
-  if (!cleared.has_value() || *cleared != VmStep::kRow ||
-      vm->row()[0].type() != SqlValueType::kNull || vm->row()[1].type() != SqlValueType::kNull) {
+  if (!cleared.has_value() || *cleared != VmStep::Row ||
+      vm->row()[0].type() != SqlValueType::Null || vm->row()[1].type() != SqlValueType::Null) {
     return false;
   }
   const auto done = vm->Step();
-  return done.has_value() && *done == VmStep::kDone &&
+  return done.has_value() && *done == VmStep::Done &&
          allocation_count.load(std::memory_order_relaxed) == before;
 }
 
@@ -387,8 +387,8 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
   input.constants.push_back(SqlValue::Text(std::string(kOwnedTextBytes, 'p')));
   input.constants.push_back(SqlValue::Text(""));
   input.result_columns = {
-      ResultColumnMetadata{.name = "first", .declared_type = {}, .affinity = TypeAffinity::kNone},
-      ResultColumnMetadata{.name = "second", .declared_type = {}, .affinity = TypeAffinity::kNone},
+      ResultColumnMetadata{.name = "first", .declared_type = {}, .affinity = TypeAffinity::None},
+      ResultColumnMetadata{.name = "second", .declared_type = {}, .affinity = TypeAffinity::None},
   };
   input.coroutines.push_back(CoroutineDescriptor{
       .entry = InstructionAddress(8),
@@ -410,7 +410,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
       HaltInstruction{},
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(4)},
       LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(5)},
-      BinaryInstruction{.operation = BinaryOperation::kConcatenate,
+      BinaryInstruction{.operation = BinaryOperation::Concatenate,
                         .left = RegisterId(4),
                         .right = RegisterId(5),
                         .output = RegisterId(0)},
@@ -430,23 +430,23 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
     return false;
   }
   const auto first = vm->Step();
-  if (!first.has_value() || *first != VmStep::kRow || vm->row().size() != 2U) {
+  if (!first.has_value() || *first != VmStep::Row || vm->row().size() != 2U) {
     return false;
   }
   const auto before = allocation_count.load(std::memory_order_relaxed);
   const auto moved = vm->Step();
-  if (!moved.has_value() || *moved != VmStep::kRow ||
+  if (!moved.has_value() || *moved != VmStep::Row ||
       vm->row()[0].text_value().value_or(Utf8View{}).size_bytes() != kOwnedTextBytes ||
       vm->row()[1].blob_value().value_or(ByteView{}).size() <= kOwnedTextBytes) {
     return false;
   }
   const auto cleared = vm->Step();
-  if (!cleared.has_value() || *cleared != VmStep::kRow ||
-      vm->row()[0].type() != SqlValueType::kNull || vm->row()[1].type() != SqlValueType::kNull) {
+  if (!cleared.has_value() || *cleared != VmStep::Row ||
+      vm->row()[0].type() != SqlValueType::Null || vm->row()[1].type() != SqlValueType::Null) {
     return false;
   }
   const auto done = vm->Step();
-  return done.has_value() && *done == VmStep::kDone &&
+  return done.has_value() && *done == VmStep::Done &&
          allocation_count.load(std::memory_order_relaxed) == before;
 }
 
@@ -474,7 +474,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
                       .ordering =
                           {
                               .collation = SymbolId(1),
-                              .order = BytecodeSortOrder::kDescending,
+                              .order = BytecodeSortOrder::Descending,
                           },
                   },
               },
@@ -498,7 +498,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
           ResultRowInstruction{.first = RegisterId(output), .count = 1});
       input.instructions.emplace_back(HaltInstruction{});
       input.result_columns.push_back(ResultColumnMetadata{
-          .name = "comparison", .declared_type = {}, .affinity = TypeAffinity::kInteger});
+          .name = "comparison", .declared_type = {}, .affinity = TypeAffinity::Integer});
       const auto program = BytecodeProgram::Create(input);
       if (!program.has_value()) {
         return false;
@@ -515,12 +515,12 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
           return false;
         }
         const auto row = vm->Step();
-        if (!row.has_value() || *row != VmStep::kRow || vm->row().size() != 1U ||
+        if (!row.has_value() || *row != VmStep::Row || vm->row().size() != 1U ||
             vm->row()[0].integer_value() != -1) {
           return false;
         }
         const auto done = vm->Step();
-        if (!done.has_value() || *done != VmStep::kDone || !vm->Reset().has_value()) {
+        if (!done.has_value() || *done != VmStep::Done || !vm->Reset().has_value()) {
           return false;
         }
       }
@@ -543,8 +543,8 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
   input.parameter_count = 1;
   input.constants.push_back(SqlValue::Text(std::string(kOwnedTextBytes, 'c')));
   for (std::size_t column = 0; column < input.register_count; ++column) {
-    input.result_columns.push_back(ResultColumnMetadata{
-        .name = "value", .declared_type = {}, .affinity = TypeAffinity::kNone});
+    input.result_columns.push_back(
+        ResultColumnMetadata{.name = "value", .declared_type = {}, .affinity = TypeAffinity::None});
   }
   input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
@@ -568,7 +568,7 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
   const std::size_t before = allocation_count.load(std::memory_order_relaxed);
   const auto row = vm->Step();
   const std::size_t after = allocation_count.load(std::memory_order_relaxed);
-  if (!row.has_value() || *row != VmStep::kRow || after != before || vm->row().size() != 4U) {
+  if (!row.has_value() || *row != VmStep::Row || after != before || vm->row().size() != 4U) {
     std::fprintf(stderr, "static register loads/copies allocated %zu times\n", after - before);
     return false;
   }
@@ -588,13 +588,13 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
     return false;
   }
   const auto rebound = moved.Step();
-  if (!rebound.has_value() || *rebound != VmStep::kRow ||
+  if (!rebound.has_value() || *rebound != VmStep::Row ||
       AsStringView(*moved.row()[3].blob_value()) != "replacement" ||
       clone.blob_value()->size() != kOwnedTextBytes || !moved.Reset().has_value() ||
       !moved.ClearBindings().has_value()) {
     return false;
   }
-  return moved.bindings()[0].type() == SqlValueType::kNull;
+  return moved.bindings()[0].type() == SqlValueType::Null;
 }
 
 [[nodiscard]] bool CheckBindingOwnershipTransfer(modern_sqlite::SchemaVersionRequirement schema) {
@@ -638,8 +638,8 @@ void Deallocate(void* allocation, bool aligned = false) noexcept {
     const auto destination_blob = destination->bindings()[1].blob_value();
     if (!transferred.has_value() ||
         allocation_count.load(std::memory_order_relaxed) != transfer_before ||
-        source->bindings()[0].type() != SqlValueType::kNull ||
-        source->bindings()[1].type() != SqlValueType::kNull || !destination_text.has_value() ||
+        source->bindings()[0].type() != SqlValueType::Null ||
+        source->bindings()[1].type() != SqlValueType::Null || !destination_text.has_value() ||
         !destination_blob.has_value() || destination_text->data() != text_bytes ||
         destination_blob->data() != blob_bytes ||
         destination_text->bytes() != expected_text->bytes() ||
@@ -695,19 +695,19 @@ int main() try {
   input.result_columns.push_back(ResultColumnMetadata{
       .name = "value",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kInteger,
+      .affinity = TypeAffinity::Integer,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
       LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(1)},
       BinaryInstruction{
-          .operation = BinaryOperation::kSubtract,
+          .operation = BinaryOperation::Subtract,
           .left = RegisterId(0),
           .right = RegisterId(1),
           .output = RegisterId(0),
       },
       JumpIfInstruction{
-          .condition = JumpCondition::kIfTrue,
+          .condition = JumpCondition::IfTrue,
           .input = RegisterId(0),
           .target = InstructionAddress(2),
       },
@@ -731,12 +731,12 @@ int main() try {
       return 1;
     }
     const auto row = vm.Step();
-    if (!row.has_value() || *row != VmStep::kRow || vm.row().size() != 1U) {
+    if (!row.has_value() || *row != VmStep::Row || vm.row().size() != 1U) {
       return 1;
     }
     checksum += static_cast<std::uint64_t>(vm.row().front().integer_value().value_or(-1));
     const auto done = vm.Step();
-    if (!done.has_value() || *done != VmStep::kDone || !vm.Reset().has_value()) {
+    if (!done.has_value() || *done != VmStep::Done || !vm.Reset().has_value()) {
       return 1;
     }
   }
@@ -753,7 +753,7 @@ int main() try {
   subroutine_input.result_columns.push_back(ResultColumnMetadata{
       .name = "value",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kInteger,
+      .affinity = TypeAffinity::Integer,
   });
   subroutine_input.subroutines.push_back(
       SubroutineDescriptor{.entry = InstructionAddress(6), .end = InstructionAddress(8)});
@@ -761,12 +761,12 @@ int main() try {
       LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
       LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(1)},
       CallSubroutineInstruction{.subroutine = SubroutineId(0)},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue,
+      JumpIfInstruction{.condition = JumpCondition::IfTrue,
                         .input = RegisterId(0),
                         .target = InstructionAddress(2)},
       ResultRowInstruction{.first = RegisterId(0), .count = 1},
       HaltInstruction{},
-      BinaryInstruction{.operation = BinaryOperation::kSubtract,
+      BinaryInstruction{.operation = BinaryOperation::Subtract,
                         .left = RegisterId(0),
                         .right = RegisterId(1),
                         .output = RegisterId(0)},
@@ -786,12 +786,12 @@ int main() try {
       return 1;
     }
     const auto row = subroutine_vm->Step();
-    if (!row.has_value() || *row != VmStep::kRow || subroutine_vm->row().size() != 1U ||
+    if (!row.has_value() || *row != VmStep::Row || subroutine_vm->row().size() != 1U ||
         subroutine_vm->row()[0].integer_value() != 0) {
       return 1;
     }
     const auto done = subroutine_vm->Step();
-    if (!done.has_value() || *done != VmStep::kDone || !subroutine_vm->Reset().has_value()) {
+    if (!done.has_value() || *done != VmStep::Done || !subroutine_vm->Reset().has_value()) {
       return 1;
     }
   }
@@ -823,7 +823,7 @@ int main() try {
       return 1;
     }
     const auto done = rowid_list_vm->Step();
-    if (!done.has_value() || *done != VmStep::kDone || !rowid_list_vm->Reset().has_value()) {
+    if (!done.has_value() || *done != VmStep::Done || !rowid_list_vm->Reset().has_value()) {
       return 1;
     }
   }
@@ -865,7 +865,7 @@ int main() try {
       return 1;
     }
     const auto done = aggregate_vm->Step();
-    if (!done.has_value() || *done != VmStep::kDone || !aggregate_vm->Reset().has_value()) {
+    if (!done.has_value() || *done != VmStep::Done || !aggregate_vm->Reset().has_value()) {
       return 1;
     }
   }

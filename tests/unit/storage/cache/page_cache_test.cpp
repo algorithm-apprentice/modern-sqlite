@@ -66,7 +66,7 @@ TEST(PageCache, ValidatesOptionsPageNumbersSizesAndDuplicateInsertion) {
       .capacity_pages = 1,
   });
   ASSERT_FALSE(invalid_cache.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_cache.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_cache.error().code());
 
   auto cache = MakeCache(16, 2);
   ASSERT_NE(nullptr, cache);
@@ -75,11 +75,11 @@ TEST(PageCache, ValidatesOptionsPageNumbersSizesAndDuplicateInsertion) {
 
   const auto zero_page = cache->Insert(PageNumber{0}, MakePage(0x10, ByteCount{16}));
   ASSERT_FALSE(zero_page.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, zero_page.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, zero_page.error().code());
 
   const auto wrong_size = cache->Insert(PageNumber{1}, MakePage(0x20, ByteCount{15}));
   ASSERT_FALSE(wrong_size.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, wrong_size.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, wrong_size.error().code());
 
   {
     const auto inserted = cache->Insert(PageNumber{1}, MakePage(0x30, ByteCount{16}));
@@ -87,15 +87,15 @@ TEST(PageCache, ValidatesOptionsPageNumbersSizesAndDuplicateInsertion) {
   }
   const auto duplicate = cache->Insert(PageNumber{1}, MakePage(0x40, ByteCount{16}));
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, duplicate.error().code());
 
   const auto invalid_lookup = cache->Lookup(PageNumber{0});
   ASSERT_FALSE(invalid_lookup.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_lookup.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_lookup.error().code());
 
   const auto invalid_discard = cache->Discard(PageNumber{0});
   ASSERT_FALSE(invalid_discard.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_discard.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_discard.error().code());
 }
 
 TEST(PageCache, InsertsLooksUpAndPinsTypedFrames) {
@@ -217,7 +217,7 @@ TEST(PageCache, TracksDirtyStateAndRestrictsMutableAccess) {
 
   const auto clean_mutable = pin.mutable_bytes();
   ASSERT_FALSE(clean_mutable.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, clean_mutable.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, clean_mutable.error().code());
 
   EXPECT_TRUE(pin.MarkDirty().has_value());
   EXPECT_TRUE(pin.MarkDirty().has_value());
@@ -234,7 +234,7 @@ TEST(PageCache, TracksDirtyStateAndRestrictsMutableAccess) {
   EXPECT_EQ(0U, cache->dirty_page_count());
   const auto cleaned_mutable = pin.mutable_bytes();
   ASSERT_FALSE(cleaned_mutable.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, cleaned_mutable.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, cleaned_mutable.error().code());
 }
 
 TEST(PageCache, RequestsOldestUnpinnedDirtyPageUnderPressure) {
@@ -329,7 +329,7 @@ TEST(PageCache, DiscardsOnlyUnpinnedFramesAndMayDiscardDirtyDataExplicitly) {
     ASSERT_TRUE(pinned.has_value());
     const auto busy = cache->Discard(PageNumber{1});
     ASSERT_FALSE(busy.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
+    EXPECT_EQ(ErrorCode::Busy, busy.error().code());
   }
   EXPECT_TRUE(cache->Discard(PageNumber{1}).has_value());
   EXPECT_FALSE(Contains(*cache, PageNumber{1}));
@@ -358,7 +358,7 @@ TEST(PageCache, ExclusivePinsRejectAliasingReadsAndWrites) {
   ASSERT_TRUE(reader->has_value());
   const auto busy_writer = cache->LookupExclusive(PageNumber{1});
   ASSERT_FALSE(busy_writer.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_writer.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy_writer.error().code());
   reader->reset();
 
   auto writer = cache->LookupExclusive(PageNumber{1});
@@ -368,8 +368,8 @@ TEST(PageCache, ExclusivePinsRejectAliasingReadsAndWrites) {
   const auto second_writer = cache->LookupExclusive(PageNumber{1});
   ASSERT_FALSE(busy_reader.has_value());
   ASSERT_FALSE(second_writer.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_reader.error().code());
-  EXPECT_EQ(ErrorCode::kBusy, second_writer.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy_reader.error().code());
+  EXPECT_EQ(ErrorCode::Busy, second_writer.error().code());
 
   ASSERT_TRUE((**writer).MarkDirty().has_value());
   auto bytes = (**writer).mutable_bytes();
@@ -394,10 +394,10 @@ TEST(PageCache, InsertsAnExclusivelyPinnedPage) {
   EXPECT_EQ(1U, cache->exclusive_pin_count());
   const auto busy_lookup = cache->Lookup(PageNumber{2});
   ASSERT_FALSE(busy_lookup.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_lookup.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy_lookup.error().code());
   EXPECT_TRUE(inserted->MarkDirty().has_value());
   EXPECT_TRUE(inserted->mutable_bytes().has_value());
-  inserted = std::unexpected(Error::Create(ErrorCode::kGeneric, "release exclusive test pin"));
+  inserted = std::unexpected(Error::Create(ErrorCode::Generic, "release exclusive test pin"));
   EXPECT_EQ(0U, cache->exclusive_pin_count());
 }
 
@@ -436,14 +436,14 @@ TEST(PageCache, DiscardsARangeAtomicallyAndClearsOnlyWithoutPins) {
 
   const auto busy_discard = cache->DiscardAfter(1);
   ASSERT_FALSE(busy_discard.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_discard.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy_discard.error().code());
   EXPECT_TRUE(Contains(*cache, PageNumber{1}));
   EXPECT_TRUE(Contains(*cache, PageNumber{2}));
   EXPECT_TRUE(Contains(*cache, PageNumber{3}));
 
   const auto busy_clear = cache->Clear();
   ASSERT_FALSE(busy_clear.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_clear.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy_clear.error().code());
   third.reset();
 
   ASSERT_TRUE(cache->DiscardAfter(1).has_value());
@@ -551,7 +551,7 @@ TEST(PageCache, DontWriteRevokesMutableAccessUntilTheNextDirtyTransition) {
   EXPECT_TRUE(page->needs_sync());
   const auto blocked = page->mutable_bytes();
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, blocked.error().code());
 
   ASSERT_TRUE(page->MarkDirty().has_value());
   EXPECT_FALSE(page->dont_write());
@@ -600,7 +600,7 @@ TEST(PageCache, DemotesEveryExclusiveCapabilityWithoutChangingReferencesOrSyncFl
   EXPECT_EQ(first_frame, &(**peer).frame());
   const auto mutable_bytes = first->mutable_bytes();
   ASSERT_FALSE(mutable_bytes.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, mutable_bytes.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, mutable_bytes.error().code());
 }
 
 TEST(PageCache, RestoresExclusiveBytesWithoutChangingFrameFlagsOrIdentity) {
@@ -659,7 +659,7 @@ TEST(PageCache, RejectsReplayWithoutOwnedExclusivePageSizedBytes) {
   const auto reject = [&](PageCache::Pin& pin, ByteView bytes) {
     const auto rejected = PageCacheTestPeer::RestoreBytes(*cache, pin, bytes);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   };
 
   reject(*shared, image.view());
@@ -767,8 +767,8 @@ TEST(PageCacheInstrumentation, CountsOnlyValidHitAndMissLookups) {
     ASSERT_FALSE(invalid.has_value());
   }
 
-  EXPECT_EQ(1U, counters.Value(Counter::kCacheHits));
-  EXPECT_EQ(1U, counters.Value(Counter::kCacheMisses));
+  EXPECT_EQ(1U, counters.Value(Counter::CacheHits));
+  EXPECT_EQ(1U, counters.Value(Counter::CacheMisses));
 }
 #endif
 

@@ -56,7 +56,7 @@ void RequireStatus(Status status) {
 [[nodiscard]] ByteBuffer MakeTransactionFixture(test::WritePagerFixedVfs& vfs) {
   TransactionCoordinator coordinator = OpenCoordinator(vfs);
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   RequireStatus(statement.writer()->InitializeDatabase());
   TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
   const std::array payload{std::byte{0x01}};
@@ -69,10 +69,10 @@ void RequireStatus(Status status) {
                                                           ByteView fixture) {
   vfs.LoadDatabase(fixture);
   TransactionCoordinator coordinator = OpenCoordinator(vfs, 1U);
-  RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+  RequireStatus(coordinator.Begin(TransactionMode::Immediate));
   RequireStatus(coordinator.Savepoint(Utf8View{"s"}));
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
   ByteBuffer payload{ByteCount{2'000}};
   std::ranges::fill(payload.mutable_view(), std::byte{0x02});
@@ -82,17 +82,17 @@ void RequireStatus(Status status) {
 }
 
 enum class ModelActionKind : std::uint8_t {
-  kBeginDeferred,
-  kBeginImmediate,
-  kBeginRead,
-  kBeginWrite,
-  kSucceedStatement,
-  kRollbackStatement,
-  kSavepoint,
-  kRelease,
-  kRollbackTo,
-  kCommit,
-  kRollback,
+  BeginDeferred,
+  BeginImmediate,
+  BeginRead,
+  BeginWrite,
+  SucceedStatement,
+  RollbackStatement,
+  Savepoint,
+  Release,
+  RollbackTo,
+  Commit,
+  Rollback,
 };
 
 struct ModelAction {
@@ -105,8 +105,8 @@ struct ModelAction {
 
 // Admitting a write statement does not itself mutate a database page.
 struct ReferenceTransactionModel {
-  TransactionState transaction = TransactionState::kAutocommit;
-  PagerState pager = PagerState::kOpen;
+  TransactionState transaction = TransactionState::Autocommit;
+  PagerState pager = PagerState::Open;
   std::optional<StatementAccess> statement;
   std::vector<std::string> savepoints;
 
@@ -135,64 +135,64 @@ struct ReferenceTransactionModel {
 
   [[nodiscard]] std::optional<ErrorCode> Apply(const ModelAction& action) {
     switch (action.kind) {
-      case ModelActionKind::kBeginDeferred:
-      case ModelActionKind::kBeginImmediate:
+      case ModelActionKind::BeginDeferred:
+      case ModelActionKind::BeginImmediate:
         if (statement.has_value()) {
-          return ErrorCode::kBusy;
+          return ErrorCode::Busy;
         }
-        if (transaction != TransactionState::kAutocommit) {
-          return ErrorCode::kMisuse;
+        if (transaction != TransactionState::Autocommit) {
+          return ErrorCode::Misuse;
         }
-        transaction = TransactionState::kExplicit;
-        if (action.kind == ModelActionKind::kBeginImmediate) {
-          pager = PagerState::kWriterLocked;
+        transaction = TransactionState::Explicit;
+        if (action.kind == ModelActionKind::BeginImmediate) {
+          pager = PagerState::WriterLocked;
         }
         return std::nullopt;
-      case ModelActionKind::kBeginRead:
-      case ModelActionKind::kBeginWrite:
+      case ModelActionKind::BeginRead:
+      case ModelActionKind::BeginWrite:
         if (statement.has_value()) {
-          return ErrorCode::kBusy;
+          return ErrorCode::Busy;
         }
-        statement = action.kind == ModelActionKind::kBeginRead ? StatementAccess::kRead
-                                                               : StatementAccess::kWrite;
-        if (pager == PagerState::kOpen) {
-          pager = action.kind == ModelActionKind::kBeginRead ? PagerState::kReader
-                                                             : PagerState::kWriterLocked;
-        } else if (action.kind == ModelActionKind::kBeginWrite && pager == PagerState::kReader) {
-          pager = PagerState::kWriterLocked;
+        statement = action.kind == ModelActionKind::BeginRead ? StatementAccess::Read
+                                                              : StatementAccess::Write;
+        if (pager == PagerState::Open) {
+          pager = action.kind == ModelActionKind::BeginRead ? PagerState::Reader
+                                                            : PagerState::WriterLocked;
+        } else if (action.kind == ModelActionKind::BeginWrite && pager == PagerState::Reader) {
+          pager = PagerState::WriterLocked;
         }
         return std::nullopt;
-      case ModelActionKind::kSucceedStatement:
-      case ModelActionKind::kRollbackStatement:
+      case ModelActionKind::SucceedStatement:
+      case ModelActionKind::RollbackStatement:
         if (!statement.has_value()) {
-          return ErrorCode::kSchemaChanged;
+          return ErrorCode::SchemaChanged;
         }
-        if (transaction == TransactionState::kAutocommit) {
-          pager = PagerState::kOpen;
+        if (transaction == TransactionState::Autocommit) {
+          pager = PagerState::Open;
           savepoints.clear();
         }
         statement.reset();
         return std::nullopt;
-      case ModelActionKind::kSavepoint:
+      case ModelActionKind::Savepoint:
         if (statement.has_value()) {
-          return ErrorCode::kBusy;
+          return ErrorCode::Busy;
         }
         savepoints.emplace_back(action.name);
-        if (transaction == TransactionState::kAutocommit) {
-          transaction = TransactionState::kSavepoint;
+        if (transaction == TransactionState::Autocommit) {
+          transaction = TransactionState::Savepoint;
         }
         return std::nullopt;
-      case ModelActionKind::kRelease: {
+      case ModelActionKind::Release: {
         if (statement.has_value()) {
-          return ErrorCode::kBusy;
+          return ErrorCode::Busy;
         }
         const auto found = Find(action.name);
         if (!found.has_value()) {
-          return ErrorCode::kGeneric;
+          return ErrorCode::Generic;
         }
-        if (transaction == TransactionState::kSavepoint && *found == 0U) {
-          transaction = TransactionState::kAutocommit;
-          pager = PagerState::kOpen;
+        if (transaction == TransactionState::Savepoint && *found == 0U) {
+          transaction = TransactionState::Autocommit;
+          pager = PagerState::Open;
           savepoints.clear();
           return std::nullopt;
         }
@@ -200,41 +200,41 @@ struct ReferenceTransactionModel {
                          savepoints.end());
         return std::nullopt;
       }
-      case ModelActionKind::kRollbackTo: {
+      case ModelActionKind::RollbackTo: {
         if (statement.has_value()) {
-          return ErrorCode::kBusy;
+          return ErrorCode::Busy;
         }
         const auto found = Find(action.name);
         if (!found.has_value()) {
-          return ErrorCode::kGeneric;
+          return ErrorCode::Generic;
         }
         savepoints.erase(savepoints.begin() + static_cast<std::ptrdiff_t>(*found + 1U),
                          savepoints.end());
         return std::nullopt;
       }
-      case ModelActionKind::kCommit:
+      case ModelActionKind::Commit:
         if (statement.has_value()) {
-          return ErrorCode::kBusy;
+          return ErrorCode::Busy;
         }
-        if (transaction == TransactionState::kAutocommit) {
-          return ErrorCode::kMisuse;
+        if (transaction == TransactionState::Autocommit) {
+          return ErrorCode::Misuse;
         }
-        transaction = TransactionState::kAutocommit;
-        pager = PagerState::kOpen;
+        transaction = TransactionState::Autocommit;
+        pager = PagerState::Open;
         savepoints.clear();
         return std::nullopt;
-      case ModelActionKind::kRollback:
-        if (transaction == TransactionState::kAutocommit && !statement.has_value() &&
-            pager == PagerState::kOpen) {
-          return ErrorCode::kMisuse;
+      case ModelActionKind::Rollback:
+        if (transaction == TransactionState::Autocommit && !statement.has_value() &&
+            pager == PagerState::Open) {
+          return ErrorCode::Misuse;
         }
-        transaction = TransactionState::kAutocommit;
-        pager = PagerState::kOpen;
+        transaction = TransactionState::Autocommit;
+        pager = PagerState::Open;
         statement.reset();
         savepoints.clear();
         return std::nullopt;
     }
-    return ErrorCode::kInternal;
+    return ErrorCode::Internal;
   }
 };
 
@@ -252,11 +252,11 @@ TEST(TransactionCoordinator, OwnsPagerAndStartsDeferredOrImmediateTransactions) 
     test::WritePagerFixedVfs vfs{false};
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     EXPECT_TRUE(coordinator.autocommit());
-    EXPECT_EQ(TransactionState::kAutocommit, coordinator.state());
+    EXPECT_EQ(TransactionState::Autocommit, coordinator.state());
 
-    RequireStatus(coordinator.Begin(TransactionMode::kDeferred));
+    RequireStatus(coordinator.Begin(TransactionMode::Deferred));
     EXPECT_FALSE(coordinator.autocommit());
-    EXPECT_EQ(TransactionState::kExplicit, coordinator.state());
+    EXPECT_EQ(TransactionState::Explicit, coordinator.state());
     RequireStatus(coordinator.Rollback());
     EXPECT_TRUE(coordinator.autocommit());
   }
@@ -264,8 +264,8 @@ TEST(TransactionCoordinator, OwnsPagerAndStartsDeferredOrImmediateTransactions) 
   {
     test::WritePagerFixedVfs vfs{false};
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
-    RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
-    EXPECT_EQ(TransactionState::kExplicit, coordinator.state());
+    RequireStatus(coordinator.Begin(TransactionMode::Immediate));
+    EXPECT_EQ(TransactionState::Explicit, coordinator.state());
     RequireStatus(coordinator.Rollback());
     EXPECT_TRUE(coordinator.autocommit());
   }
@@ -275,13 +275,13 @@ TEST(TransactionCoordinator, SuppliesStatementScopedVmExecutionContext) {
   test::WritePagerFixedVfs vfs{false};
   TransactionCoordinator coordinator = OpenCoordinator(vfs);
   TransactionStatement statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   ASSERT_NE(nullptr, statement.writer());
 
   ProgramInput input;
   input.schema_version = SchemaVersionRequirement{.schema_cookie = 0, .generation = 5};
-  input.statement_kind = ProgramStatementKind::kUpdate;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
+  input.statement_kind = ProgramStatementKind::Update;
+  input.transaction_access = ProgramTransactionAccess::Write;
   input.mutation_result.publishes_changes = true;
   input.requires_database_snapshot = true;
   input.instructions.emplace_back(HaltInstruction{});
@@ -290,7 +290,7 @@ TEST(TransactionCoordinator, SuppliesStatementScopedVmExecutionContext) {
   Vm vm = TakeValue(Vm::Create(*program, VmEnvironment::Core()));
 
   RequireStatus(vm.AttachExecutionContext(VmExecutionContext{*statement.writer(), 5}));
-  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
   RequireStatus(vm.DetachExecutionContext());
   RequireStatus(statement.Rollback());
 }
@@ -298,7 +298,7 @@ TEST(TransactionCoordinator, SuppliesStatementScopedVmExecutionContext) {
 TEST(TransactionCoordinator, RejectsInvalidPagerOwnershipAndStatementOptions) {
   const auto null_pager = TransactionCoordinator::Open(std::unique_ptr<BtreeDatabase>{});
   ASSERT_FALSE(null_pager.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, null_pager.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, null_pager.error().code());
 
   {
     test::WritePagerFixedVfs vfs;
@@ -306,7 +306,7 @@ TEST(TransactionCoordinator, RejectsInvalidPagerOwnershipAndStatementOptions) {
     ASSERT_TRUE(read_only.has_value());
     const auto rejected = TransactionCoordinator::Open(std::move(*read_only));
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   }
   {
     test::WritePagerFixedVfs vfs;
@@ -317,24 +317,24 @@ TEST(TransactionCoordinator, RejectsInvalidPagerOwnershipAndStatementOptions) {
     RequireStatus(active->BeginRead());
     const auto rejected = TransactionCoordinator::Open(std::move(active_database));
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   }
   {
     test::WritePagerFixedVfs vfs{false};
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     const auto read_with_transaction_rollback =
         coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kRead,
-            .rollback = StatementRollbackMode::kTransaction,
+            .access = StatementAccess::Read,
+            .rollback = StatementRollbackMode::TransactionScope,
         });
     ASSERT_FALSE(read_with_transaction_rollback.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, read_with_transaction_rollback.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, read_with_transaction_rollback.error().code());
     const auto read_only_writer = coordinator.BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite,
+        .access = StatementAccess::Write,
         .read_only = true,
     });
     ASSERT_FALSE(read_only_writer.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, read_only_writer.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, read_only_writer.error().code());
     EXPECT_FALSE(coordinator.statement_active());
     EXPECT_EQ(0U, coordinator.work_counters().pager_write_begins);
     EXPECT_EQ(0U, coordinator.work_counters().btree_writer_opens);
@@ -346,18 +346,18 @@ TEST(TransactionCoordinator, CoordinatesImplicitReadAndAbandonedStatementRollbac
   TransactionCoordinator coordinator = OpenCoordinator(vfs);
   {
     TransactionStatement read = TakeValue(coordinator.BeginStatement());
-    EXPECT_EQ(StatementAccess::kRead, read.access());
+    EXPECT_EQ(StatementAccess::Read, read.access());
     EXPECT_EQ(nullptr, read.writer());
     EXPECT_TRUE(coordinator.statement_active());
     const auto concurrent = coordinator.BeginStatement();
     ASSERT_FALSE(concurrent.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, concurrent.error().code());
+    EXPECT_EQ(ErrorCode::Busy, concurrent.error().code());
     RequireStatus(read.Succeed());
     EXPECT_FALSE(coordinator.statement_active());
   }
   {
     TransactionStatement abandoned = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     ASSERT_NE(nullptr, abandoned.writer());
   }
   EXPECT_TRUE(coordinator.statement_active());
@@ -373,18 +373,18 @@ TEST(TransactionCoordinator, EnforcesExplicitTransactionStateAroundReadStatement
   const auto missing_rollback = coordinator.Rollback();
   ASSERT_FALSE(missing_commit.has_value());
   ASSERT_FALSE(missing_rollback.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_commit.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_rollback.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_commit.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_rollback.error().code());
 
   RequireStatus(coordinator.Begin());
   const auto nested = coordinator.Begin();
   ASSERT_FALSE(nested.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, nested.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, nested.error().code());
 
   TransactionStatement read = TakeValue(coordinator.BeginStatement());
   const auto busy_commit = coordinator.Commit();
   ASSERT_FALSE(busy_commit.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy_commit.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy_commit.error().code());
   RequireStatus(read.Succeed());
   EXPECT_FALSE(coordinator.autocommit());
   RequireStatus(coordinator.Commit());
@@ -402,7 +402,7 @@ TEST(TransactionCoordinator, CommitsImplicitWriteAndExpiresStatementHandles) {
   {
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     ASSERT_NE(nullptr, statement.writer());
     RequireStatus(statement.writer()->InitializeDatabase());
     stale.emplace(TakeValue(statement.writer()->OpenTableBtree(PageNumber{1})));
@@ -417,11 +417,11 @@ TEST(TransactionCoordinator, CommitsImplicitWriteAndExpiresStatementHandles) {
   }
   const auto stale_insert = stale->Insert(2, payload);
   ASSERT_FALSE(stale_insert.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, stale_insert.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, stale_insert.error().code());
   std::array<SqlValue, 1> stale_key{SqlValue::Integer(1)};
   const auto stale_index_insert = stale_index->Insert(stale_key);
   ASSERT_FALSE(stale_index_insert.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, stale_index_insert.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, stale_index_insert.error().code());
 
   std::unique_ptr<BtreeDatabase> pager_database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
   Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
@@ -441,26 +441,26 @@ TEST(TransactionCoordinator, RetriesCommittedImplicitStatementCleanupWithoutRoll
   {
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(statement.writer()->InitializeDatabase());
     TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
     const std::array payload{std::byte{0x49}};
     RequireStatus(table.Insert(1, payload));
 
-    vfs.FailNextDatabaseUnlock(DatabaseLock::kNone, ErrorCode::kIo);
+    vfs.FailNextDatabaseUnlock(DatabaseLock::None, ErrorCode::Io);
     const auto cleanup_failure = statement.Succeed();
     ASSERT_FALSE(cleanup_failure.has_value());
-    EXPECT_EQ(ErrorCode::kIo, cleanup_failure.error().code());
+    EXPECT_EQ(ErrorCode::Io, cleanup_failure.error().code());
     EXPECT_TRUE(statement.valid());
     EXPECT_TRUE(coordinator.statement_active());
 
     const auto forbidden_rollback = statement.Rollback();
     ASSERT_FALSE(forbidden_rollback.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, forbidden_rollback.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, forbidden_rollback.error().code());
     EXPECT_TRUE(statement.valid());
     const auto blocked_statement = coordinator.BeginStatement();
     ASSERT_FALSE(blocked_statement.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, blocked_statement.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, blocked_statement.error().code());
 
     RequireStatus(statement.Succeed());
     EXPECT_FALSE(statement.valid());
@@ -485,12 +485,12 @@ TEST(TransactionCoordinator, RollsBackImplicitWrite) {
   {
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     TransactionStatement initialize = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(initialize.writer()->InitializeDatabase());
     RequireStatus(initialize.Succeed());
 
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
     const std::array payload{std::byte{0x51}};
     RequireStatus(table.Insert(1, payload));
@@ -514,22 +514,22 @@ TEST(TransactionCoordinator, CommitsAndRollsBackSchemaCookieIncrements) {
   {
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     TransactionStatement initialize = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(initialize.writer()->InitializeDatabase());
     RequireStatus(initialize.Succeed());
 
     TransactionStatement rolled_back =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     EXPECT_EQ(1U, TakeValue(rolled_back.writer()->IncrementSchemaCookie()));
     RequireStatus(rolled_back.Rollback());
 
     TransactionStatement committed =
         TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = StatementRollbackMode::kStatement,
+            .access = StatementAccess::Write,
+            .rollback = StatementRollbackMode::StatementScope,
         }));
     EXPECT_EQ(1U, TakeValue(committed.writer()->IncrementSchemaCookie()));
     RequireStatus(committed.Succeed());
@@ -556,7 +556,7 @@ TEST(TransactionCoordinator, DeliversSchemaResetRequestsForFullAndNamedRollback)
     test::WritePagerFixedVfs vfs{false};
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     auto initialize = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(initialize.writer()->InitializeDatabase());
     RequireStatus(initialize.Succeed());
     RequireStatus(coordinator.Begin());
@@ -564,7 +564,7 @@ TEST(TransactionCoordinator, DeliversSchemaResetRequestsForFullAndNamedRollback)
       RequireStatus(coordinator.Savepoint(Utf8View{"s"}));
     }
     auto changed = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     EXPECT_EQ(1U, TakeValue(changed.writer()->IncrementSchemaCookie()));
     RequireStatus(changed.Succeed());
     if (named && save_after_schema_change) {
@@ -585,18 +585,18 @@ TEST(TransactionCoordinator, RetainsSchemaResetRequestsAcrossTerminalCleanup) {
   test::WritePagerFixedVfs vfs{false};
   TransactionCoordinator coordinator = OpenCoordinator(vfs);
   auto initialize = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   RequireStatus(initialize.writer()->InitializeDatabase());
   RequireStatus(initialize.Succeed());
   RequireStatus(coordinator.Begin());
   auto changed = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   EXPECT_EQ(1U, TakeValue(changed.writer()->IncrementSchemaCookie()));
   RequireStatus(changed.Succeed());
-  vfs.FailNextDatabaseUnlock(DatabaseLock::kNone, ErrorCode::kIo);
+  vfs.FailNextDatabaseUnlock(DatabaseLock::None, ErrorCode::Io);
   const auto failed = coordinator.Rollback();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   RequireStatus(coordinator.Rollback());
   EXPECT_TRUE(coordinator.autocommit());
   EXPECT_TRUE(coordinator.TakeSchemaResetRequest());
@@ -607,23 +607,23 @@ TEST(TransactionCoordinator, DoesNotResetSchemasForStatementAbortCommitOrDmlRoll
   test::WritePagerFixedVfs vfs{false};
   TransactionCoordinator coordinator = OpenCoordinator(vfs);
   auto initialize = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   RequireStatus(initialize.writer()->InitializeDatabase());
   RequireStatus(initialize.Succeed());
   RequireStatus(coordinator.Begin());
   auto changed = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   EXPECT_EQ(1U, TakeValue(changed.writer()->IncrementSchemaCookie()));
   RequireStatus(changed.Succeed());
   auto aborted = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
-  RequireStatus(aborted.Rollback(ErrorCode::kConstraint));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
+  RequireStatus(aborted.Rollback(ErrorCode::Constraint));
   EXPECT_FALSE(coordinator.TakeSchemaResetRequest());
   RequireStatus(coordinator.Commit());
   EXPECT_FALSE(coordinator.TakeSchemaResetRequest());
   RequireStatus(coordinator.Begin());
   auto unchanged = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   RequireStatus(unchanged.Succeed());
   RequireStatus(coordinator.Rollback());
   EXPECT_FALSE(coordinator.TakeSchemaResetRequest());
@@ -637,7 +637,7 @@ TEST(TransactionCoordinator, RollsBackOneStatementInsideExplicitTransaction) {
 
     std::optional<TableBtreeWriter> first_handle;
     TransactionStatement first = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(first.writer()->InitializeDatabase());
     first_handle.emplace(TakeValue(first.writer()->OpenTableBtree(PageNumber{1})));
     const std::array first_payload{std::byte{0x61}};
@@ -645,21 +645,21 @@ TEST(TransactionCoordinator, RollsBackOneStatementInsideExplicitTransaction) {
     RequireStatus(first.Succeed());
     const auto stale = first_handle->Insert(3, first_payload);
     ASSERT_FALSE(stale.has_value());
-    EXPECT_EQ(ErrorCode::kSchemaChanged, stale.error().code());
+    EXPECT_EQ(ErrorCode::SchemaChanged, stale.error().code());
 
     TransactionStatement second = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     TableBtreeWriter second_table = TakeValue(second.writer()->OpenTableBtree(PageNumber{1}));
     const std::array second_payload{std::byte{0x62}};
     RequireStatus(second_table.Insert(2, second_payload));
     RequireStatus(second.Rollback());
 
     TransactionStatement probe = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     TableBtreeWriter probe_table = TakeValue(probe.writer()->OpenTableBtree(PageNumber{1}));
     const auto duplicate = probe_table.Insert(1, first_payload);
     ASSERT_FALSE(duplicate.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, duplicate.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, duplicate.error().code());
     RequireStatus(probe_table.Insert(2, second_payload));
     RequireStatus(probe.Rollback());
 
@@ -686,7 +686,7 @@ TEST(TransactionCoordinator, JournalFreeWritesKeepEpochsAndNamedSavepoints) {
   TransactionCoordinator coordinator = OpenCoordinator(vfs);
   RequireStatus(coordinator.Begin());
   const TransactionStatementOptions options{
-      .access = StatementAccess::kWrite,
+      .access = StatementAccess::Write,
       .uses_statement_journal = false,
   };
   const std::array payload{std::byte{0x62}};
@@ -697,7 +697,7 @@ TEST(TransactionCoordinator, JournalFreeWritesKeepEpochsAndNamedSavepoints) {
   EXPECT_EQ(0U, coordinator.work_counters().pager_savepoint_creates);
   const auto escaped = stale.Insert(3, payload);
   ASSERT_FALSE(escaped.has_value());
-  EXPECT_EQ(ErrorCode::kSchemaChanged, escaped.error().code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, escaped.error().code());
 
   RequireStatus(coordinator.Savepoint(Utf8View{"kept"}));
   TransactionStatement second = TakeValue(coordinator.BeginStatement(options));
@@ -713,8 +713,8 @@ TEST(TransactionCoordinator, JournalFreeWritesKeepEpochsAndNamedSavepoints) {
 
 TEST(TransactionCoordinator, SelectsNativeErrorCompletionFromJournalAdmission) {
   for (const bool journal : {false, true}) {
-    for (const ErrorCode cause : {ErrorCode::kConstraint, ErrorCode::kIo, ErrorCode::kInterrupted,
-                                  ErrorCode::kOutOfMemory, ErrorCode::kFull}) {
+    for (const ErrorCode cause : {ErrorCode::Constraint, ErrorCode::Io, ErrorCode::Interrupted,
+                                  ErrorCode::OutOfMemory, ErrorCode::Full}) {
       SCOPED_TRACE(journal);
       SCOPED_TRACE(static_cast<int>(cause));
       test::WritePagerFixedVfs vfs{false};
@@ -723,12 +723,12 @@ TEST(TransactionCoordinator, SelectsNativeErrorCompletionFromJournalAdmission) {
       RequireStatus(coordinator.Begin());
       TransactionStatement statement =
           TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-              .access = StatementAccess::kWrite,
+              .access = StatementAccess::Write,
               .uses_statement_journal = journal,
           }));
       const bool full_rollback =
-          cause == ErrorCode::kIo || cause == ErrorCode::kInterrupted ||
-          (!journal && (cause == ErrorCode::kOutOfMemory || cause == ErrorCode::kFull));
+          cause == ErrorCode::Io || cause == ErrorCode::Interrupted ||
+          (!journal && (cause == ErrorCode::OutOfMemory || cause == ErrorCode::Full));
       RequireStatus(statement.Rollback(cause));
       EXPECT_EQ(full_rollback, coordinator.autocommit());
       EXPECT_FALSE(statement.valid());
@@ -743,8 +743,8 @@ TEST(TransactionCoordinator, SelectsNativeErrorCompletionFromJournalAdmission) {
 
 TEST(TransactionCoordinator, ReadResourceErrorsRetireTheOuterWriteTransaction) {
   for (const bool read_only : {false, true}) {
-    for (const ErrorCode cause : {ErrorCode::kGeneric, ErrorCode::kInterrupted,
-                                  ErrorCode::kOutOfMemory, ErrorCode::kIo, ErrorCode::kFull}) {
+    for (const ErrorCode cause : {ErrorCode::Generic, ErrorCode::Interrupted,
+                                  ErrorCode::OutOfMemory, ErrorCode::Io, ErrorCode::Full}) {
       SCOPED_TRACE(read_only);
       SCOPED_TRACE(static_cast<int>(cause));
       test::WritePagerFixedVfs vfs{false};
@@ -754,9 +754,9 @@ TEST(TransactionCoordinator, ReadResourceErrorsRetireTheOuterWriteTransaction) {
       auto& borrowed = *database;
       TransactionCoordinator coordinator =
           TakeValue(TransactionCoordinator::Open(std::move(database)));
-      RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+      RequireStatus(coordinator.Begin(TransactionMode::Immediate));
       {
-        auto prior = TakeValue(coordinator.BeginStatement({.access = StatementAccess::kWrite}));
+        auto prior = TakeValue(coordinator.BeginStatement({.access = StatementAccess::Write}));
         auto writer = TakeValue(prior.writer()->OpenTableBtree(PageNumber{1}));
         const std::array payload{std::byte{0x02}};
         RequireStatus(writer.Insert(2, payload));
@@ -773,7 +773,7 @@ TEST(TransactionCoordinator, ReadResourceErrorsRetireTheOuterWriteTransaction) {
                 coordinator.work_counters().pager_savepoint_creates);
       RequireStatus(statement.Rollback(cause));
       const bool full =
-          cause != ErrorCode::kGeneric && (cause != ErrorCode::kInterrupted || !read_only);
+          cause != ErrorCode::Generic && (cause != ErrorCode::Interrupted || !read_only);
       EXPECT_EQ(full, coordinator.autocommit());
       EXPECT_EQ(full ? 0U : 1U, coordinator.savepoint_count());
       EXPECT_FALSE(coordinator.pending_completion().has_value());
@@ -807,7 +807,7 @@ TEST(TransactionCoordinator, TransactionModeStatementRollbackEndsOuterTransactio
     RequireStatus(coordinator.Begin());
 
     TransactionStatement first = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(first.writer()->InitializeDatabase());
     TableBtreeWriter table = TakeValue(first.writer()->OpenTableBtree(PageNumber{1}));
     const std::array payload{std::byte{0x71}};
@@ -815,8 +815,8 @@ TEST(TransactionCoordinator, TransactionModeStatementRollbackEndsOuterTransactio
     RequireStatus(first.Succeed());
 
     TransactionStatement second = TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite,
-        .rollback = StatementRollbackMode::kTransaction,
+        .access = StatementAccess::Write,
+        .rollback = StatementRollbackMode::TransactionScope,
     }));
     TableBtreeWriter second_table = TakeValue(second.writer()->OpenTableBtree(PageNumber{1}));
     RequireStatus(second_table.Insert(2, payload));
@@ -838,7 +838,7 @@ TEST(TransactionCoordinator, TransactionModeStatementCannotLaunderRollbackRequir
   {
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     TransactionStatement initialize = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(initialize.writer()->InitializeDatabase());
     TableBtreeWriter table = TakeValue(initialize.writer()->OpenTableBtree(PageNumber{1}));
     ByteBuffer payload{ByteCount{380}};
@@ -851,21 +851,21 @@ TEST(TransactionCoordinator, TransactionModeStatementCannotLaunderRollbackRequir
   TransactionCoordinator coordinator = OpenCoordinator(vfs, 1U);
   RequireStatus(coordinator.Begin());
   TransactionStatement statement = TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::kWrite,
-      .rollback = StatementRollbackMode::kTransaction,
+      .access = StatementAccess::Write,
+      .rollback = StatementRollbackMode::TransactionScope,
   }));
   TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
   ByteBuffer payload{ByteCount{6'000}};
   std::ranges::fill(payload.mutable_view(), std::byte{0x32});
-  vfs.FailDatabaseWriteAfter(1U, ErrorCode::kIo);
+  vfs.FailDatabaseWriteAfter(1U, ErrorCode::Io);
   const auto mutation = table.Insert(2, payload.view());
   ASSERT_FALSE(mutation.has_value());
-  EXPECT_EQ(ErrorCode::kIo, mutation.error().code());
+  EXPECT_EQ(ErrorCode::Io, mutation.error().code());
   EXPECT_GT(vfs.database_write_count(), 0U);
 
   const auto finish = statement.Succeed();
   ASSERT_FALSE(finish.has_value());
-  EXPECT_EQ(ErrorCode::kIo, finish.error().code());
+  EXPECT_EQ(ErrorCode::Io, finish.error().code());
   EXPECT_FALSE(statement.valid());
   EXPECT_TRUE(coordinator.autocommit());
 }
@@ -875,11 +875,11 @@ TEST(TransactionCoordinator, NamedSavepointsUseNewestCaseInsensitiveMatch) {
   {
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     RequireStatus(coordinator.Savepoint(Utf8View{"Outer"}));
-    EXPECT_EQ(TransactionState::kSavepoint, coordinator.state());
+    EXPECT_EQ(TransactionState::Savepoint, coordinator.state());
     EXPECT_FALSE(coordinator.autocommit());
 
     TransactionStatement first = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(first.writer()->InitializeDatabase());
     TableBtreeWriter first_table = TakeValue(first.writer()->OpenTableBtree(PageNumber{1}));
     const std::array first_payload{std::byte{0x11}};
@@ -888,7 +888,7 @@ TEST(TransactionCoordinator, NamedSavepointsUseNewestCaseInsensitiveMatch) {
 
     RequireStatus(coordinator.Savepoint(Utf8View{"dup"}));
     TransactionStatement second = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     TableBtreeWriter second_table = TakeValue(second.writer()->OpenTableBtree(PageNumber{1}));
     const std::array second_payload{std::byte{0x22}};
     RequireStatus(second_table.Insert(2, second_payload));
@@ -896,7 +896,7 @@ TEST(TransactionCoordinator, NamedSavepointsUseNewestCaseInsensitiveMatch) {
 
     RequireStatus(coordinator.Savepoint(Utf8View{"DUP"}));
     TransactionStatement third = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     TableBtreeWriter third_table = TakeValue(third.writer()->OpenTableBtree(PageNumber{1}));
     const std::array third_payload{std::byte{0x33}};
     RequireStatus(third_table.Insert(3, third_payload));
@@ -907,7 +907,7 @@ TEST(TransactionCoordinator, NamedSavepointsUseNewestCaseInsensitiveMatch) {
     RequireStatus(coordinator.RollbackTo(Utf8View{"OUTER"}));
 
     TransactionStatement replacement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(replacement.writer()->InitializeDatabase());
     TableBtreeWriter replacement_table =
         TakeValue(replacement.writer()->OpenTableBtree(PageNumber{1}));
@@ -942,7 +942,7 @@ TEST(TransactionCoordinator, FullRollbackReleasesTableAndIndexPeersBeforePagerPl
   const std::array columns{IndexColumnOrder{}, IndexColumnOrder{}};
   const auto info = TakeValue(IndexComparisonInfo::CopyOf(columns));
   auto initial = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   auto table = TakeValue(initial.writer()->OpenTableBtree(PageNumber{1}));
   constexpr std::array payload{std::byte{0x01}};
   RequireStatus(table.Insert(3, payload));
@@ -951,9 +951,9 @@ TEST(TransactionCoordinator, FullRollbackReleasesTableAndIndexPeersBeforePagerPl
     RequireStatus(index.Insert(std::array{SqlValue::Integer(rowid), SqlValue::Integer(rowid)}));
   }
   RequireStatus(initial.Succeed());
-  RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+  RequireStatus(coordinator.Begin(TransactionMode::Immediate));
   auto changed = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   auto changed_table = TakeValue(changed.writer()->OpenTableBtree(PageNumber{1}));
   auto changed_index = TakeValue(changed.writer()->OpenIndexBtree(index.root_page(), info));
   RequireStatus(changed_table.Insert(2, payload));
@@ -963,9 +963,9 @@ TEST(TransactionCoordinator, FullRollbackReleasesTableAndIndexPeersBeforePagerPl
   {
     auto table_reader = TakeValue(TableBtreeCursor::Open(borrowed, PageNumber{1}));
     auto index_reader = TakeValue(IndexBtreeCursor::Open(borrowed, index.root_page(), info));
-    ASSERT_TRUE(TakeValue(table_reader.Seek(2, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(table_reader.Seek(2, BtreeSeekMode::Equal)));
     ASSERT_TRUE(TakeValue(index_reader.Seek(std::array{SqlValue::Integer(2), SqlValue::Integer(2)},
-                                            BtreeSeekMode::kEqual)));
+                                            BtreeSeekMode::Equal)));
 
     const auto rolled_back = coordinator.Rollback();
 
@@ -990,9 +990,8 @@ TEST(TransactionCoordinator, MatchesNativeFullRollbackPolicyAcrossJournalFlagsAn
   enum class Scope { Implicit, Explicit, Schema };
   for (const auto scope : {Scope::Implicit, Scope::Explicit, Scope::Schema}) {
     for (const bool journal : {false, true}) {
-      for (const auto cause :
-           {ErrorCode::kGeneric, ErrorCode::kConstraint, ErrorCode::kIo, ErrorCode::kInterrupted,
-            ErrorCode::kOutOfMemory, ErrorCode::kFull}) {
+      for (const auto cause : {ErrorCode::Generic, ErrorCode::Constraint, ErrorCode::Io,
+                               ErrorCode::Interrupted, ErrorCode::OutOfMemory, ErrorCode::Full}) {
         SCOPED_TRACE(static_cast<int>(scope));
         SCOPED_TRACE(journal);
         SCOPED_TRACE(static_cast<int>(cause));
@@ -1003,12 +1002,12 @@ TEST(TransactionCoordinator, MatchesNativeFullRollbackPolicyAcrossJournalFlagsAn
         BtreeDatabase& borrowed = *database;
         auto coordinator = TakeValue(TransactionCoordinator::Open(std::move(database)));
         if (scope != Scope::Implicit) {
-          RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+          RequireStatus(coordinator.Begin(TransactionMode::Immediate));
         }
         auto statement = TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-            .access = StatementAccess::kWrite,
-            .rollback = scope == Scope::Implicit ? StatementRollbackMode::kStatement
-                                                 : StatementRollbackMode::kTransaction,
+            .access = StatementAccess::Write,
+            .rollback = scope == Scope::Implicit ? StatementRollbackMode::StatementScope
+                                                 : StatementRollbackMode::TransactionScope,
             .uses_statement_journal = journal,
         }));
         if (scope == Scope::Schema) {
@@ -1023,9 +1022,9 @@ TEST(TransactionCoordinator, MatchesNativeFullRollbackPolicyAcrossJournalFlagsAn
 
           RequireStatus(statement.Rollback(cause));
 
-          const bool resource = cause == ErrorCode::kOutOfMemory || cause == ErrorCode::kFull;
-          const bool trips = scope != Scope::Implicit || cause == ErrorCode::kIo ||
-                             cause == ErrorCode::kInterrupted || (resource && !journal);
+          const bool resource = cause == ErrorCode::OutOfMemory || cause == ErrorCode::Full;
+          const bool trips = scope != Scope::Implicit || cause == ErrorCode::Io ||
+                             cause == ErrorCode::Interrupted || (resource && !journal);
           for (const auto& cursor : BtreeDatabaseTestPeer::Cursors(borrowed)) {
             const bool fault = scope == Scope::Schema ||
                                (trips && cursor.access == btree_internal::CursorAccess::Write);
@@ -1054,7 +1053,7 @@ TEST(TransactionCoordinator, PreservesImplicitSavePolicyAcrossAnExplicitRollback
   BtreeDatabase& borrowed = *database;
   auto coordinator = TakeValue(TransactionCoordinator::Open(std::move(database)));
   auto statement = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   auto table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
   {
     auto writer = TakeValue(table.OpenMutationCursor());
@@ -1064,10 +1063,10 @@ TEST(TransactionCoordinator, PreservesImplicitSavePolicyAcrossAnExplicitRollback
     {
       const auto raw_pin = TakeValue(borrowed.pager().ReadPage(PageNumber{1}));
 
-      const auto blocked = statement.Rollback(ErrorCode::kConstraint);
+      const auto blocked = statement.Rollback(ErrorCode::Constraint);
 
       ASSERT_FALSE(blocked.has_value());
-      EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+      EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
       EXPECT_EQ(TransactionCompletionKind::Rollback, coordinator.pending_completion());
       EXPECT_EQ(0U, coordinator.work_counters().pager_rollbacks);
       EXPECT_EQ(PageNumber{1}, raw_pin.frame().page_number());
@@ -1127,11 +1126,11 @@ TEST(TransactionCoordinator, SavepointRollbackSavesTableAndIndexReadersBeforePla
     ASSERT_NE(nullptr, database);
     BtreeDatabase& borrowed = *database;
     auto coordinator = TakeValue(TransactionCoordinator::Open(std::move(database)));
-    RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+    RequireStatus(coordinator.Begin(TransactionMode::Immediate));
     const std::array columns{IndexColumnOrder{}, IndexColumnOrder{}};
     const auto comparison_info = TakeValue(IndexComparisonInfo::CopyOf(columns));
     TransactionStatement initial = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(initial.writer()->InitializeDatabase());
     auto first_table = TakeValue(initial.writer()->CreateTableBtree());
     auto other_table = TakeValue(initial.writer()->CreateTableBtree());
@@ -1145,7 +1144,7 @@ TEST(TransactionCoordinator, SavepointRollbackSavesTableAndIndexReadersBeforePla
     RequireStatus(initial.Succeed());
     RequireStatus(coordinator.Savepoint(Utf8View{"kept"}));
     TransactionStatement changed = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     auto changed_first = TakeValue(changed.writer()->OpenTableBtree(first_table.root_page()));
     auto changed_other = TakeValue(changed.writer()->OpenTableBtree(other_table.root_page()));
     auto changed_index =
@@ -1161,13 +1160,13 @@ TEST(TransactionCoordinator, SavepointRollbackSavesTableAndIndexReadersBeforePla
       auto other = TakeValue(TableBtreeCursor::Open(borrowed, other_table.root_page()));
       auto index_reader =
           TakeValue(IndexBtreeCursor::Open(borrowed, index.root_page(), comparison_info));
-      ASSERT_TRUE(TakeValue(first.Seek(2, BtreeSeekMode::kEqual)));
-      ASSERT_TRUE(TakeValue(other.Seek(2, BtreeSeekMode::kEqual)));
+      ASSERT_TRUE(TakeValue(first.Seek(2, BtreeSeekMode::Equal)));
+      ASSERT_TRUE(TakeValue(other.Seek(2, BtreeSeekMode::Equal)));
       ASSERT_TRUE(TakeValue(index_reader.Seek(
-          std::array{SqlValue::Integer(2), SqlValue::Integer(2)}, BtreeSeekMode::kEqual)));
+          std::array{SqlValue::Integer(2), SqlValue::Integer(2)}, BtreeSeekMode::Equal)));
       const auto generation = borrowed.pager().write_transaction_generation();
 
-      const auto rolled_back = anonymous ? changed.Rollback(ErrorCode::kConstraint)
+      const auto rolled_back = anonymous ? changed.Rollback(ErrorCode::Constraint)
                                          : coordinator.RollbackTo(Utf8View{"kept"});
 
       ASSERT_TRUE(rolled_back.has_value())
@@ -1201,10 +1200,10 @@ TEST(TransactionCoordinator, SchemaSavepointRollbackTripsReadersAndRetainedWrite
   ASSERT_NE(nullptr, database);
   BtreeDatabase& borrowed = *database;
   auto coordinator = TakeValue(TransactionCoordinator::Open(std::move(database)));
-  RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+  RequireStatus(coordinator.Begin(TransactionMode::Immediate));
   RequireStatus(coordinator.Savepoint(Utf8View{"schema"}));
   auto changed = TakeValue(
-      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
   const std::array columns{IndexColumnOrder{}, IndexColumnOrder{}};
   const auto info = TakeValue(IndexComparisonInfo::CopyOf(columns));
   auto index = TakeValue(changed.writer()->CreateIndexBtree(info));
@@ -1233,15 +1232,15 @@ TEST(TransactionCoordinator, SchemaSavepointRollbackTripsReadersAndRetainedWrite
     }
     const auto table_fault = table_reader.First();
     ASSERT_FALSE(table_fault.has_value());
-    EXPECT_EQ(ErrorCode::kAborted, table_fault.error().code());
+    EXPECT_EQ(ErrorCode::Aborted, table_fault.error().code());
     EXPECT_EQ(kSqliteAbortRollback, table_fault.error().sqlite_code());
     const auto index_fault = index_reader.First();
     ASSERT_FALSE(index_fault.has_value());
-    EXPECT_EQ(ErrorCode::kAborted, index_fault.error().code());
+    EXPECT_EQ(ErrorCode::Aborted, index_fault.error().code());
     EXPECT_EQ(kSqliteAbortRollback, index_fault.error().sqlite_code());
     const auto writer_fault = writer.Next();
     ASSERT_FALSE(writer_fault.has_value());
-    EXPECT_EQ(ErrorCode::kAborted, writer_fault.error().code());
+    EXPECT_EQ(ErrorCode::Aborted, writer_fault.error().code());
     EXPECT_EQ(kSqliteAbortRollback, writer_fault.error().sqlite_code());
     EXPECT_FALSE(coordinator.autocommit());
     EXPECT_EQ(1U, coordinator.savepoint_count());
@@ -1258,18 +1257,18 @@ TEST(TransactionCoordinator, CookieAttemptTripPolicyStaysAcrossNamedRollbackAndC
     ASSERT_NE(nullptr, database);
     BtreeDatabase& borrowed = *database;
     auto coordinator = TakeValue(TransactionCoordinator::Open(std::move(database)));
-    RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+    RequireStatus(coordinator.Begin(TransactionMode::Immediate));
     RequireStatus(coordinator.Savepoint(Utf8View{"schema"}));
     auto changed = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     if (failed_cookie) {
       {
         const auto pin = TakeValue(borrowed.pager().ReadPage(PageNumber{1}));
         const auto rejected = changed.writer()->IncrementSchemaCookie();
         ASSERT_FALSE(rejected.has_value());
-        EXPECT_EQ(ErrorCode::kBusy, rejected.error().code());
+        EXPECT_EQ(ErrorCode::Busy, rejected.error().code());
       }
-      RequireStatus(changed.Rollback(ErrorCode::kBusy));
+      RequireStatus(changed.Rollback(ErrorCode::Busy));
     } else {
       static_cast<void>(TakeValue(changed.writer()->IncrementSchemaCookie()));
       RequireStatus(changed.Succeed());
@@ -1286,7 +1285,7 @@ TEST(TransactionCoordinator, CookieAttemptTripPolicyStaysAcrossNamedRollbackAndC
       EXPECT_EQ(kSqliteAbortRollback, fault.error().sqlite_code());
     }
     RequireStatus(coordinator.Commit());
-    RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+    RequireStatus(coordinator.Begin(TransactionMode::Immediate));
     RequireStatus(coordinator.Savepoint(Utf8View{"data"}));
     {
       auto reader = TakeValue(TableBtreeCursor::Open(borrowed, PageNumber{1}));
@@ -1317,7 +1316,7 @@ TEST(TransactionCoordinator, NamedReadOnlyRollbackTripsBeforeCheckingForAPagerSa
     ASSERT_TRUE(TakeValue(reader.First()));
     const auto missing = coordinator.RollbackTo(Utf8View{"absent"});
     ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, missing.error().code());
+    EXPECT_EQ(ErrorCode::Generic, missing.error().code());
     EXPECT_FALSE(reader.HasMoved());
     const auto generation = borrowed.pager().write_transaction_generation();
 
@@ -1340,22 +1339,22 @@ TEST(TransactionCoordinator, TransactionSavepointReleaseRetriesCommittedCleanup)
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     RequireStatus(coordinator.Savepoint(Utf8View{"outer"}));
     TransactionStatement statement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(statement.writer()->InitializeDatabase());
     TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
     const std::array payload{std::byte{0x45}};
     RequireStatus(table.Insert(1, payload));
     RequireStatus(statement.Succeed());
 
-    vfs.FailNextDatabaseUnlock(DatabaseLock::kNone, ErrorCode::kIo);
+    vfs.FailNextDatabaseUnlock(DatabaseLock::None, ErrorCode::Io);
     const auto cleanup_failure = coordinator.Release(Utf8View{"OUTER"});
     ASSERT_FALSE(cleanup_failure.has_value());
-    EXPECT_EQ(ErrorCode::kIo, cleanup_failure.error().code());
-    EXPECT_EQ(TransactionState::kSavepoint, coordinator.state());
+    EXPECT_EQ(ErrorCode::Io, cleanup_failure.error().code());
+    EXPECT_EQ(TransactionState::Savepoint, coordinator.state());
 
     const auto forbidden_rollback = coordinator.RollbackTo(Utf8View{"outer"});
     ASSERT_FALSE(forbidden_rollback.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, forbidden_rollback.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, forbidden_rollback.error().code());
 
     RequireStatus(coordinator.Release(Utf8View{"outer"}));
     EXPECT_TRUE(coordinator.autocommit());
@@ -1380,21 +1379,21 @@ TEST(TransactionCoordinator, RollbackToRecoversRetryableTransactionSavepointComm
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     RequireStatus(coordinator.Savepoint(Utf8View{"outer"}));
     TransactionStatement first = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(first.writer()->InitializeDatabase());
     TableBtreeWriter first_table = TakeValue(first.writer()->OpenTableBtree(PageNumber{1}));
     const std::array first_payload{std::byte{0x51}};
     RequireStatus(first_table.Insert(1, first_payload));
     RequireStatus(first.Succeed());
 
-    vfs.FailNextDatabaseLock(DatabaseLock::kExclusive, ErrorCode::kBusy);
+    vfs.FailNextDatabaseLock(DatabaseLock::Exclusive, ErrorCode::Busy);
     const auto commit_failure = coordinator.Release(Utf8View{"outer"});
     ASSERT_FALSE(commit_failure.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, commit_failure.error().code());
+    EXPECT_EQ(ErrorCode::Busy, commit_failure.error().code());
     RequireStatus(coordinator.RollbackTo(Utf8View{"OUTER"}));
 
     TransactionStatement replacement = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(replacement.writer()->InitializeDatabase());
     TableBtreeWriter replacement_table =
         TakeValue(replacement.writer()->OpenTableBtree(PageNumber{1}));
@@ -1427,7 +1426,7 @@ TEST(TransactionCoordinator, ReleaseRemovesMatchedAndNewerLogicalSavepoints) {
 
   const auto missing = coordinator.RollbackTo(Utf8View{"b"});
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, missing.error().code());
+  EXPECT_EQ(ErrorCode::Generic, missing.error().code());
   RequireStatus(coordinator.Rollback());
 }
 
@@ -1437,7 +1436,7 @@ TEST(TransactionCoordinator, ReleaseRemovesMatchedAndNewerMaterializedSavepoints
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     RequireStatus(coordinator.Begin());
     TransactionStatement first = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(first.writer()->InitializeDatabase());
     TableBtreeWriter first_table = TakeValue(first.writer()->OpenTableBtree(PageNumber{1}));
     const std::array payload{std::byte{0x55}};
@@ -1446,14 +1445,14 @@ TEST(TransactionCoordinator, ReleaseRemovesMatchedAndNewerMaterializedSavepoints
 
     RequireStatus(coordinator.Savepoint(Utf8View{"a"}));
     TransactionStatement second = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     TableBtreeWriter second_table = TakeValue(second.writer()->OpenTableBtree(PageNumber{1}));
     RequireStatus(second_table.Insert(2, payload));
     RequireStatus(second.Succeed());
 
     RequireStatus(coordinator.Savepoint(Utf8View{"b"}));
     TransactionStatement third = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     TableBtreeWriter third_table = TakeValue(third.writer()->OpenTableBtree(PageNumber{1}));
     RequireStatus(third_table.Insert(3, payload));
     RequireStatus(third.Succeed());
@@ -1461,7 +1460,7 @@ TEST(TransactionCoordinator, ReleaseRemovesMatchedAndNewerMaterializedSavepoints
     RequireStatus(coordinator.Release(Utf8View{"A"}));
     const auto missing = coordinator.RollbackTo(Utf8View{"b"});
     ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, missing.error().code());
+    EXPECT_EQ(ErrorCode::Generic, missing.error().code());
     RequireStatus(coordinator.Commit());
   }
 
@@ -1487,7 +1486,7 @@ TEST(TransactionCoordinator, RejectsMalformedSavepointNameBeforeStateChange) {
   const std::string malformed{"\xc0", 1U};
   const auto rejected = coordinator.Savepoint(Utf8View{malformed});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kFormat, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Format, rejected.error().code());
   EXPECT_TRUE(coordinator.autocommit());
 
   RequireStatus(coordinator.Savepoint(Utf8View{""}));
@@ -1503,7 +1502,7 @@ TEST(TransactionCoordinator, SavepointPublicationFailureFullyRollsBackTransactio
   {
     vfs.LoadDatabase(fixture.view());
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
-    RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+    RequireStatus(coordinator.Begin(TransactionMode::Immediate));
     vfs.ArmCrashCut(std::nullopt);
     RequireStatus(coordinator.Savepoint(Utf8View{"s"}));
     mutation_count = vfs.mutation_count();
@@ -1514,11 +1513,11 @@ TEST(TransactionCoordinator, SavepointPublicationFailureFullyRollsBackTransactio
   for (std::size_t cut = 1U; cut <= mutation_count; ++cut) {
     vfs.LoadDatabase(fixture.view());
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
-    RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+    RequireStatus(coordinator.Begin(TransactionMode::Immediate));
     vfs.ArmCrashCut(cut);
     const auto saved = coordinator.Savepoint(Utf8View{"s"});
     ASSERT_FALSE(saved.has_value());
-    EXPECT_EQ(ErrorCode::kIo, saved.error().code());
+    EXPECT_EQ(ErrorCode::Io, saved.error().code());
     EXPECT_TRUE(coordinator.autocommit());
     EXPECT_TRUE(std::ranges::equal(vfs.database_bytes(), fixture.view()));
   }
@@ -1541,10 +1540,10 @@ TEST(TransactionCoordinator, RecoverableSavepointRollbackFailureFullyRollsBackTr
 
   TransactionCoordinator coordinator = PrepareNamedMutation(vfs, fixture.view());
   EXPECT_GT(vfs.database_write_count(), 0U);
-  vfs.FailDatabaseWriteAfter(0U, ErrorCode::kIo);
+  vfs.FailDatabaseWriteAfter(0U, ErrorCode::Io);
   const auto rolled_back = coordinator.RollbackTo(Utf8View{"s"});
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kIo, rolled_back.error().code());
+  EXPECT_EQ(ErrorCode::Io, rolled_back.error().code());
   EXPECT_TRUE(coordinator.autocommit());
   EXPECT_TRUE(std::ranges::equal(vfs.database_bytes(), fixture.view()));
 }
@@ -1559,9 +1558,9 @@ TEST(TransactionCoordinator, NamedSavepointControlRejectsActiveStatement) {
   ASSERT_FALSE(savepoint.has_value());
   ASSERT_FALSE(release.has_value());
   ASSERT_FALSE(rollback_to.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, savepoint.error().code());
-  EXPECT_EQ(ErrorCode::kBusy, release.error().code());
-  EXPECT_EQ(ErrorCode::kBusy, rollback_to.error().code());
+  EXPECT_EQ(ErrorCode::Busy, savepoint.error().code());
+  EXPECT_EQ(ErrorCode::Busy, release.error().code());
+  EXPECT_EQ(ErrorCode::Busy, rollback_to.error().code());
   RequireStatus(statement.Rollback());
 }
 
@@ -1570,7 +1569,7 @@ TEST(TransactionCoordinatorModel, MixedTransactionsMatchReferenceMap) {
   {
     TransactionCoordinator coordinator = OpenCoordinator(vfs);
     TransactionStatement initialize = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(initialize.writer()->InitializeDatabase());
     RequireStatus(initialize.Succeed());
   }
@@ -1585,11 +1584,11 @@ TEST(TransactionCoordinatorModel, MixedTransactionsMatchReferenceMap) {
     const auto first_value = static_cast<std::byte>((cycle + 1U) & 0xffU);
     {
       TransactionStatement statement = TakeValue(coordinator.BeginStatement(
-          TransactionStatementOptions{.access = StatementAccess::kWrite}));
+          TransactionStatementOptions{.access = StatementAccess::Write}));
       TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
       std::array<std::byte, 8> payload{};
       std::ranges::fill(payload, first_value);
-      RequireStatus(table.Insert(first_key, payload, BtreeInsertMode::kReplace));
+      RequireStatus(table.Insert(first_key, payload, BtreeInsertMode::Replace));
       RequireStatus(statement.Succeed());
       working.insert_or_assign(first_key, first_value);
     }
@@ -1600,11 +1599,11 @@ TEST(TransactionCoordinatorModel, MixedTransactionsMatchReferenceMap) {
     const auto second_value = static_cast<std::byte>((cycle + 101U) & 0xffU);
     {
       TransactionStatement statement = TakeValue(coordinator.BeginStatement(
-          TransactionStatementOptions{.access = StatementAccess::kWrite}));
+          TransactionStatementOptions{.access = StatementAccess::Write}));
       TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
       std::array<std::byte, 8> payload{};
       std::ranges::fill(payload, second_value);
-      RequireStatus(table.Insert(second_key, payload, BtreeInsertMode::kReplace));
+      RequireStatus(table.Insert(second_key, payload, BtreeInsertMode::Replace));
       if (cycle % 3U == 0U) {
         RequireStatus(statement.Rollback());
       } else {
@@ -1624,7 +1623,7 @@ TEST(TransactionCoordinatorModel, MixedTransactionsMatchReferenceMap) {
     const std::int64_t delete_key = static_cast<std::int64_t>((cycle * 13U + 5U) % 31U) + 1;
     {
       TransactionStatement statement = TakeValue(coordinator.BeginStatement(
-          TransactionStatementOptions{.access = StatementAccess::kWrite}));
+          TransactionStatementOptions{.access = StatementAccess::Write}));
       TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
       EXPECT_EQ(working.erase(delete_key) != 0U, TakeValue(table.Delete(delete_key)));
       RequireStatus(statement.Succeed());
@@ -1668,36 +1667,36 @@ TEST(TransactionCoordinatorModel, StateMachineMatchesValidAndInvalidActions) {
   ReferenceTransactionModel model;
   std::optional<TransactionStatement> statement;
   const std::vector<ModelAction> actions{
-      {ModelActionKind::kCommit, {}},
-      {ModelActionKind::kBeginDeferred, {}},
-      {ModelActionKind::kBeginDeferred, {}},
-      {ModelActionKind::kSavepoint, "A"},
-      {ModelActionKind::kSavepoint, "a"},
-      {ModelActionKind::kBeginRead, {}},
-      {ModelActionKind::kSavepoint, "blocked"},
-      {ModelActionKind::kCommit, {}},
-      {ModelActionKind::kSucceedStatement, {}},
-      {ModelActionKind::kRollbackTo, "A"},
-      {ModelActionKind::kRelease, "a"},
-      {ModelActionKind::kBeginWrite, {}},
-      {ModelActionKind::kRelease, "A"},
-      {ModelActionKind::kSucceedStatement, {}},
-      {ModelActionKind::kSavepoint, "B"},
-      {ModelActionKind::kRollbackTo, "a"},
-      {ModelActionKind::kRelease, "A"},
-      {ModelActionKind::kCommit, {}},
-      {ModelActionKind::kSavepoint, "outer"},
-      {ModelActionKind::kBeginWrite, {}},
-      {ModelActionKind::kSucceedStatement, {}},
-      {ModelActionKind::kRelease, "OUTER"},
-      {ModelActionKind::kBeginRead, {}},
-      {ModelActionKind::kRollback, {}},
-      {ModelActionKind::kBeginImmediate, {}},
-      {ModelActionKind::kSavepoint, "s"},
-      {ModelActionKind::kBeginWrite, {}},
-      {ModelActionKind::kRollbackStatement, {}},
-      {ModelActionKind::kRollbackTo, "missing"},
-      {ModelActionKind::kRollback, {}},
+      {ModelActionKind::Commit, {}},
+      {ModelActionKind::BeginDeferred, {}},
+      {ModelActionKind::BeginDeferred, {}},
+      {ModelActionKind::Savepoint, "A"},
+      {ModelActionKind::Savepoint, "a"},
+      {ModelActionKind::BeginRead, {}},
+      {ModelActionKind::Savepoint, "blocked"},
+      {ModelActionKind::Commit, {}},
+      {ModelActionKind::SucceedStatement, {}},
+      {ModelActionKind::RollbackTo, "A"},
+      {ModelActionKind::Release, "a"},
+      {ModelActionKind::BeginWrite, {}},
+      {ModelActionKind::Release, "A"},
+      {ModelActionKind::SucceedStatement, {}},
+      {ModelActionKind::Savepoint, "B"},
+      {ModelActionKind::RollbackTo, "a"},
+      {ModelActionKind::Release, "A"},
+      {ModelActionKind::Commit, {}},
+      {ModelActionKind::Savepoint, "outer"},
+      {ModelActionKind::BeginWrite, {}},
+      {ModelActionKind::SucceedStatement, {}},
+      {ModelActionKind::Release, "OUTER"},
+      {ModelActionKind::BeginRead, {}},
+      {ModelActionKind::Rollback, {}},
+      {ModelActionKind::BeginImmediate, {}},
+      {ModelActionKind::Savepoint, "s"},
+      {ModelActionKind::BeginWrite, {}},
+      {ModelActionKind::RollbackStatement, {}},
+      {ModelActionKind::RollbackTo, "missing"},
+      {ModelActionKind::Rollback, {}},
   };
 
   for (std::size_t index = 0U; index < actions.size(); ++index) {
@@ -1706,13 +1705,13 @@ TEST(TransactionCoordinatorModel, StateMachineMatchesValidAndInvalidActions) {
     const std::optional<ErrorCode> expected = model.Apply(action);
     std::optional<ErrorCode> actual;
     switch (action.kind) {
-      case ModelActionKind::kBeginDeferred:
+      case ModelActionKind::BeginDeferred:
         actual = StatusCode(coordinator.Begin());
         break;
-      case ModelActionKind::kBeginImmediate:
-        actual = StatusCode(coordinator.Begin(TransactionMode::kImmediate));
+      case ModelActionKind::BeginImmediate:
+        actual = StatusCode(coordinator.Begin(TransactionMode::Immediate));
         break;
-      case ModelActionKind::kBeginRead: {
+      case ModelActionKind::BeginRead: {
         auto begun = coordinator.BeginStatement();
         actual = ResultCode(begun);
         if (begun.has_value()) {
@@ -1720,42 +1719,42 @@ TEST(TransactionCoordinatorModel, StateMachineMatchesValidAndInvalidActions) {
         }
         break;
       }
-      case ModelActionKind::kBeginWrite: {
+      case ModelActionKind::BeginWrite: {
         auto begun = coordinator.BeginStatement(
-            TransactionStatementOptions{.access = StatementAccess::kWrite});
+            TransactionStatementOptions{.access = StatementAccess::Write});
         actual = ResultCode(begun);
         if (begun.has_value()) {
           statement = std::move(*begun);
         }
         break;
       }
-      case ModelActionKind::kSucceedStatement:
+      case ModelActionKind::SucceedStatement:
         actual = statement.has_value() ? StatusCode(statement->Succeed())
-                                       : std::optional<ErrorCode>{ErrorCode::kSchemaChanged};
+                                       : std::optional<ErrorCode>{ErrorCode::SchemaChanged};
         if (!actual.has_value()) {
           statement.reset();
         }
         break;
-      case ModelActionKind::kRollbackStatement:
+      case ModelActionKind::RollbackStatement:
         actual = statement.has_value() ? StatusCode(statement->Rollback())
-                                       : std::optional<ErrorCode>{ErrorCode::kSchemaChanged};
+                                       : std::optional<ErrorCode>{ErrorCode::SchemaChanged};
         if (!actual.has_value()) {
           statement.reset();
         }
         break;
-      case ModelActionKind::kSavepoint:
+      case ModelActionKind::Savepoint:
         actual = StatusCode(coordinator.Savepoint(Utf8View{action.name}));
         break;
-      case ModelActionKind::kRelease:
+      case ModelActionKind::Release:
         actual = StatusCode(coordinator.Release(Utf8View{action.name}));
         break;
-      case ModelActionKind::kRollbackTo:
+      case ModelActionKind::RollbackTo:
         actual = StatusCode(coordinator.RollbackTo(Utf8View{action.name}));
         break;
-      case ModelActionKind::kCommit:
+      case ModelActionKind::Commit:
         actual = StatusCode(coordinator.Commit());
         break;
-      case ModelActionKind::kRollback:
+      case ModelActionKind::Rollback:
         actual = StatusCode(coordinator.Rollback());
         if (!actual.has_value()) {
           statement.reset();
@@ -1765,7 +1764,7 @@ TEST(TransactionCoordinatorModel, StateMachineMatchesValidAndInvalidActions) {
 
     EXPECT_EQ(expected, actual);
     EXPECT_EQ(model.transaction, coordinator.state());
-    EXPECT_EQ(model.transaction == TransactionState::kAutocommit, coordinator.autocommit());
+    EXPECT_EQ(model.transaction == TransactionState::Autocommit, coordinator.autocommit());
     EXPECT_EQ(model.statement.has_value(), coordinator.statement_active());
     EXPECT_EQ(model.savepoints.size(), coordinator.savepoint_count());
     ASSERT_TRUE(coordinator.pager_state().has_value());
@@ -1784,7 +1783,7 @@ TEST(TransactionCoordinatorBaseline, RecordsImplicitAndExplicitFixedWork) {
     TransactionCoordinator coordinator = OpenCoordinator(implicit_vfs);
     for (std::int64_t rowid = 2; rowid <= 4; ++rowid) {
       TransactionStatement statement = TakeValue(coordinator.BeginStatement(
-          TransactionStatementOptions{.access = StatementAccess::kWrite}));
+          TransactionStatementOptions{.access = StatementAccess::Write}));
       TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
       std::array<std::byte, 8> payload{};
       std::ranges::fill(payload, static_cast<std::byte>(rowid));
@@ -1802,7 +1801,7 @@ TEST(TransactionCoordinatorBaseline, RecordsImplicitAndExplicitFixedWork) {
     RequireStatus(coordinator.Begin());
     for (std::int64_t rowid = 2; rowid <= 4; ++rowid) {
       TransactionStatement statement = TakeValue(coordinator.BeginStatement(
-          TransactionStatementOptions{.access = StatementAccess::kWrite}));
+          TransactionStatementOptions{.access = StatementAccess::Write}));
       TableBtreeWriter table = TakeValue(statement.writer()->OpenTableBtree(PageNumber{1}));
       std::array<std::byte, 8> payload{};
       std::ranges::fill(payload, static_cast<std::byte>(rowid));

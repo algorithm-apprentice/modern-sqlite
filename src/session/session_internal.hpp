@@ -22,13 +22,13 @@
 namespace modern_sqlite::session_detail {
 
 enum class CatalogGenerationError {
-  kOverflow,
+  Overflow,
 };
 
 [[nodiscard]] constexpr std::expected<std::uint64_t, CatalogGenerationError> NextCatalogGeneration(
     std::uint64_t current) noexcept {
   if (current == std::numeric_limits<std::uint64_t>::max()) {
-    return std::unexpected(CatalogGenerationError::kOverflow);
+    return std::unexpected(CatalogGenerationError::Overflow);
   }
   return current + 1U;
 }
@@ -48,19 +48,19 @@ enum class CatalogGenerationError {
 }
 
 [[nodiscard]] inline Error ParseFailure(const ParseError& error) {
-  ErrorCode code = ErrorCode::kGeneric;
+  ErrorCode code = ErrorCode::Generic;
   switch (error.code) {
-    case ParseErrorCode::kResourceLimitExceeded:
-    case ParseErrorCode::kParserDepthExceeded:
-      code = ErrorCode::kTooLarge;
+    case ParseErrorCode::ResourceLimitExceeded:
+    case ParseErrorCode::ParserDepthExceeded:
+      code = ErrorCode::TooLarge;
       break;
-    case ParseErrorCode::kInternalInvariant:
-      code = ErrorCode::kInternal;
+    case ParseErrorCode::InternalInvariant:
+      code = ErrorCode::Internal;
       break;
-    case ParseErrorCode::kIllegalToken:
-    case ParseErrorCode::kUnexpectedToken:
-    case ParseErrorCode::kUnsupportedSyntax:
-    case ParseErrorCode::kExpressionDepthExceeded:
+    case ParseErrorCode::IllegalToken:
+    case ParseErrorCode::UnexpectedToken:
+    case ParseErrorCode::UnsupportedSyntax:
+    case ParseErrorCode::ExpressionDepthExceeded:
       break;
   }
   std::string message{"parse failed with "};
@@ -125,7 +125,7 @@ class PrepareReadScope final {
   [[nodiscard]] Status Begin(Pager& pager) {
     if (owned_) {
       return std::unexpected(
-          Error::Create(ErrorCode::kMisuse, "preparation read cleanup is unfinished"));
+          Error::Create(ErrorCode::Misuse, "preparation read cleanup is unfinished"));
     }
     if (pager.in_read_transaction()) {
       return {};
@@ -159,7 +159,7 @@ class PrepareReadScope final {
   Pager& pager = database.pager();
   if (!pager.in_read_transaction()) {
     return std::unexpected(
-        Error::Create(ErrorCode::kMisuse, "catalog refresh requires an active read transaction"));
+        Error::Create(ErrorCode::Misuse, "catalog refresh requires an active read transaction"));
   }
   bool reload = !initialized || catalog == nullptr;
   if (!reload) {
@@ -175,7 +175,7 @@ class PrepareReadScope final {
   initialized = false;
   const auto next = NextCatalogGeneration(generation);
   if (!next.has_value()) {
-    return std::unexpected(Error::Create(ErrorCode::kTooLarge, "catalog generation is exhausted"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "catalog generation is exhausted"));
   }
   auto loaded = LoadCatalog(database, CatalogLoadOptions{
                                           .generation = *next,
@@ -199,7 +199,7 @@ template <typename State>
   }
   if (state.catalog == nullptr) {
     return CombineErrors(
-        error, Error::Create(ErrorCode::kInternal, "an initialized catalog snapshot is absent"),
+        error, Error::Create(ErrorCode::Internal, "an initialized catalog snapshot is absent"),
         "schema guard catalog invalidation");
   }
   auto changed = CatalogRequiresReload(*state.pager, *state.catalog);
@@ -217,7 +217,7 @@ template <typename State>
                                                      bool& initialized, PrepareReadScope& scope) {
   if (catalog == nullptr) {
     return std::unexpected(
-        Error::Create(ErrorCode::kInternal, "schema validation requires a retained catalog"));
+        Error::Create(ErrorCode::Internal, "schema validation requires a retained catalog"));
   }
   auto begun = scope.Begin(pager);
   if (!begun.has_value()) {
@@ -273,8 +273,8 @@ template <typename State>
                                       state.prepare_read);
     if (!changed.has_value()) {
       const ErrorCode code = changed.error().code();
-      return (code == ErrorCode::kOutOfMemory || code == ErrorCode::kBusy ||
-              code == ErrorCode::kInterrupted)
+      return (code == ErrorCode::OutOfMemory || code == ErrorCode::Busy ||
+              code == ErrorCode::Interrupted)
                  ? CompilationResult{std::unexpected(std::move(changed.error()))}
                  : CompilationResult{std::unexpected(
                        CombineErrors(failure, changed.error(), "schema validation"))};
@@ -284,7 +284,7 @@ template <typename State>
     }
     if (attempt == kMaximumSchemaRetries) {
       return std::unexpected(
-          Error::Create(ErrorCode::kSchemaChanged, "database schema changed during preparation"));
+          Error::Create(ErrorCode::SchemaChanged, "database schema changed during preparation"));
     }
     auto retried = ParseOne(retained_sql);
     if (!retried.has_value()) {
@@ -292,7 +292,7 @@ template <typename State>
     }
     if (!retried->tree.has_value() || retried->next_offset.value() != retained_sql.size_bytes()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "retained preparation SQL did not reparse exactly"));
+          Error::Create(ErrorCode::Internal, "retained preparation SQL did not reparse exactly"));
     }
     tree = std::move(*retried->tree);
   }
@@ -315,7 +315,7 @@ template <typename Statement>
   constexpr std::size_t kMaximumRuntimeSchemaRetries = 50U;
   for (std::size_t attempt = prepared_before_entry ? 1U : 0U;; ++attempt) {
     auto stepped = statement.StepExecution();
-    if (stepped.has_value() || stepped.error().code() != ErrorCode::kSchemaChanged ||
+    if (stepped.has_value() || stepped.error().code() != ErrorCode::SchemaChanged ||
         attempt == kMaximumRuntimeSchemaRetries) {
       return stepped;
     }

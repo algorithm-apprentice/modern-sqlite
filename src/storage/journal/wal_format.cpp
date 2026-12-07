@@ -8,15 +8,15 @@ namespace modern_sqlite {
 namespace {
 
 [[nodiscard]] Error Misuse(const char* message) {
-  return Error::Create(ErrorCode::kMisuse, message);
+  return Error::Create(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] Error CannotOpen(const char* message) {
-  return Error::Create(ErrorCode::kCannotOpen, message);
+  return Error::Create(ErrorCode::CannotOpen, message);
 }
 
 [[nodiscard]] Error Internal(const char* message) {
-  return Error::Create(ErrorCode::kInternal, message);
+  return Error::Create(ErrorCode::Internal, message);
 }
 
 void EncodeWalIndexHeaderPrefix(const WalIndexHeader& header,
@@ -37,8 +37,8 @@ void EncodeWalIndexHeaderPrefix(const WalIndexHeader& header,
 }  // namespace
 
 WalChecksumByteOrder NativeWalChecksumOrder() noexcept {
-  return std::endian::native == std::endian::big ? WalChecksumByteOrder::kBigEndian
-                                                 : WalChecksumByteOrder::kLittleEndian;
+  return std::endian::native == std::endian::big ? WalChecksumByteOrder::BigEndian
+                                                 : WalChecksumByteOrder::LittleEndian;
 }
 
 std::uint32_t LoadNativeUint32(std::span<const std::byte, sizeof(std::uint32_t)> input) noexcept {
@@ -67,7 +67,7 @@ Status EncodeWalHeader(WalHeader& header, std::span<std::byte, kWalHeaderSize> o
   if (!IsValidWalPageSize(header.page_size)) {
     return std::unexpected(Misuse("WAL header requires a valid power-of-two page size"));
   }
-  const std::uint32_t magic = header.checksum_order == WalChecksumByteOrder::kBigEndian
+  const std::uint32_t magic = header.checksum_order == WalChecksumByteOrder::BigEndian
                                   ? kWalMagicBigEndian
                                   : kWalMagicLittleEndian;
   StoreBigEndian<std::uint32_t>(output.subspan<0U, 4U>(), magic);
@@ -94,8 +94,8 @@ Result<std::optional<WalHeader>> DecodeWalHeader(std::span<const std::byte, kWal
     return std::optional<WalHeader>{};
   }
   const WalChecksumByteOrder order = (magic & 0x00000001U) != 0U
-                                         ? WalChecksumByteOrder::kBigEndian
-                                         : WalChecksumByteOrder::kLittleEndian;
+                                         ? WalChecksumByteOrder::BigEndian
+                                         : WalChecksumByteOrder::LittleEndian;
   const auto page_size_raw = LoadBigEndian<std::uint32_t>(input.subspan<8U, 4U>());
   const ByteCount page_size{page_size_raw};
   if (!IsValidWalPageSize(page_size)) {

@@ -86,13 +86,13 @@ template <typename T>
 using BindExpected = std::expected<T, BindError>;
 
 struct ExpressionProperties {
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   bool has_subquery_flag : 1 = false;
   bool has_function_flag : 1 = false;
   std::optional<BoundOnOrigin> on_origin{};
   std::optional<BoundCollationId> collation;
   bool explicit_collation = false;
-  BoundTruthHint truth_hint = BoundTruthHint::kNone;
+  BoundTruthHint truth_hint = BoundTruthHint::None;
   bool contains_aggregate = false;
   bool references_aggregate = false;
   bool contains_window = false;
@@ -115,11 +115,11 @@ struct ParameterOccurrence {
 };
 
 enum class AggregatePermission : std::uint8_t {
-  kProhibited,
-  kAllowed,
-  kGrouping,
-  kOuterOnly,
-  kDiscardedLocalOrder,
+  Prohibited,
+  Allowed,
+  Grouping,
+  OuterOnly,
+  DiscardedLocalOrder,
 };
 
 enum class BindingPurpose : std::uint8_t {
@@ -129,16 +129,16 @@ enum class BindingPurpose : std::uint8_t {
 };
 
 enum class WindowPermission : std::uint8_t {
-  kProhibited,
-  kAllowed,
+  Prohibited,
+  Allowed,
 };
 
 struct BindScope {
   bool source_columns = true;
   bool result_aliases = false;
   bool outer_names = true;
-  AggregatePermission aggregates = AggregatePermission::kProhibited;
-  WindowPermission windows = WindowPermission::kProhibited;
+  AggregatePermission aggregates = AggregatePermission::Prohibited;
+  WindowPermission windows = WindowPermission::Prohibited;
   bool requires_value = true;
   bool requires_scalar_width = true;
   std::optional<BoundOnOrigin> on_origin{};
@@ -164,8 +164,8 @@ struct RestoreOrdinaryNames {
 };
 
 struct AliasAggregatePermissions {
-  AggregatePermission definition = AggregatePermission::kProhibited;
-  AggregatePermission consumer = AggregatePermission::kProhibited;
+  AggregatePermission definition = AggregatePermission::Prohibited;
+  AggregatePermission consumer = AggregatePermission::Prohibited;
 };
 
 struct CteRef {
@@ -246,9 +246,9 @@ struct SourceQualification {
 };
 
 enum class AggregateOccurrencePhase : std::uint8_t {
-  kResult,
-  kOrderBy,
-  kHaving,
+  Result,
+  OrderBy,
+  Having,
 };
 
 struct NameScopeView {
@@ -260,8 +260,8 @@ struct NameScopeView {
   const NameScopeView* outer = nullptr;
   BindScope scope{};
   std::size_t aggregate_core = 0;
-  AggregateOccurrencePhase aggregate_phase = AggregateOccurrencePhase::kResult;
-  AggregatePermission aggregate_permission = AggregatePermission::kProhibited;
+  AggregateOccurrencePhase aggregate_phase = AggregateOccurrencePhase::Result;
+  AggregatePermission aggregate_permission = AggregatePermission::Prohibited;
   bool aggregate_was_established = false;
 };
 
@@ -293,7 +293,7 @@ struct PendingAggregateInvocation {
   BoundQueryId owner_query{0};
   std::size_t owner_core = 0;
   BoundQueryId site_query{0};
-  AggregateOccurrencePhase phase = AggregateOccurrencePhase::kResult;
+  AggregateOccurrencePhase phase = AggregateOccurrencePhase::Result;
   bool finalized = false;
 };
 
@@ -303,8 +303,8 @@ struct DeferredAggregateReplay {
   BindScope scope;
   BoundQueryId owner_query{0};
   std::size_t owner_core = 0;
-  AggregateOccurrencePhase owner_phase = AggregateOccurrencePhase::kResult;
-  AggregatePermission owner_permission = AggregatePermission::kProhibited;
+  AggregateOccurrencePhase owner_phase = AggregateOccurrencePhase::Result;
+  AggregatePermission owner_permission = AggregatePermission::Prohibited;
   bool owner_was_established = false;
   BoundQueryId consumer_query{0};
 };
@@ -331,25 +331,25 @@ struct PendingWindowPartitionTerm {
 struct PendingWindowOrderTerm {
   BoundExpressionId expression;
   BoundCollationId collation;
-  SortOrder order = SortOrder::kAscending;
-  BoundNullPlacement null_placement = BoundNullPlacement::kFirst;
+  SortOrder order = SortOrder::Ascending;
+  BoundNullPlacement null_placement = BoundNullPlacement::First;
 };
 
 struct PendingWindowInvocation {
   SourceSpan span{};
-  BoundWindowFunctionKind kind = BoundWindowFunctionKind::kAggregate;
+  BoundWindowFunctionKind kind = BoundWindowFunctionKind::Aggregate;
   std::optional<BoundAggregateFunctionId> aggregate_function{};
   BoundCollationId aggregate_collation{0};
   std::vector<PendingWindowPartitionTerm> partition_by{};
   std::vector<PendingWindowOrderTerm> order_by{};
   std::vector<BoundExpressionId> arguments{};
   std::optional<BoundExpressionId> filter{};
-  WindowFrameUnits frame_units = WindowFrameUnits::kRange;
-  WindowFrameBoundKind start_kind = WindowFrameBoundKind::kUnboundedPreceding;
+  WindowFrameUnits frame_units = WindowFrameUnits::Range;
+  WindowFrameBoundKind start_kind = WindowFrameBoundKind::UnboundedPreceding;
   std::optional<BoundExpressionId> start_offset{};
-  WindowFrameBoundKind end_kind = WindowFrameBoundKind::kCurrentRow;
+  WindowFrameBoundKind end_kind = WindowFrameBoundKind::CurrentRow;
   std::optional<BoundExpressionId> end_offset{};
-  WindowFrameExclude exclude = WindowFrameExclude::kNoOthers;
+  WindowFrameExclude exclude = WindowFrameExclude::NoOthers;
 };
 
 struct QueryBindingScope {
@@ -360,7 +360,7 @@ struct QueryBindingScope {
   std::vector<BoundResultColumn> result_columns;
   std::vector<binder_detail::ResultDefinition> result_definitions;
   std::optional<BoundExpressionId> where;
-  AggregateOccurrencePhase aggregate_phase = AggregateOccurrencePhase::kResult;
+  AggregateOccurrencePhase aggregate_phase = AggregateOccurrencePhase::Result;
   bool is_aggregate = false;
   std::vector<BoundGroupingTerm> group_by;
   std::optional<BoundExpressionId> having;
@@ -461,11 +461,11 @@ struct PreparedQuerySources {
 };
 
 inline constexpr std::array<SchemaColumnDefinition, 5> kSchemaColumns = {{
-    {.name = "type", .declared_type = "TEXT", .affinity = TypeAffinity::kText},
-    {.name = "name", .declared_type = "TEXT", .affinity = TypeAffinity::kText},
-    {.name = "tbl_name", .declared_type = "TEXT", .affinity = TypeAffinity::kText},
-    {.name = "rootpage", .declared_type = "INT", .affinity = TypeAffinity::kInteger},
-    {.name = "sql", .declared_type = "TEXT", .affinity = TypeAffinity::kText},
+    {.name = "type", .declared_type = "TEXT", .affinity = TypeAffinity::Text},
+    {.name = "name", .declared_type = "TEXT", .affinity = TypeAffinity::Text},
+    {.name = "tbl_name", .declared_type = "TEXT", .affinity = TypeAffinity::Text},
+    {.name = "rootpage", .declared_type = "INT", .affinity = TypeAffinity::Integer},
+    {.name = "sql", .declared_type = "TEXT", .affinity = TypeAffinity::Text},
 }};
 
 enum class SpecialScalarKind : std::uint8_t {
@@ -570,8 +570,8 @@ static_assert(kMaximumExpressionConstructionDepth <= std::numeric_limits<std::ui
 }
 
 [[nodiscard]] inline bool IsValueLiteralKind(LiteralKind kind) noexcept {
-  return kind == LiteralKind::kInteger || kind == LiteralKind::kReal ||
-         kind == LiteralKind::kString || kind == LiteralKind::kBlob;
+  return kind == LiteralKind::Integer || kind == LiteralKind::Real || kind == LiteralKind::String ||
+         kind == LiteralKind::Blob;
 }
 
 [[nodiscard]] inline auto NumericTokenCharacters(std::string_view token) noexcept {
@@ -683,7 +683,7 @@ class NativeExpressionComparison final {
   };
 
   struct NativeLiteralIdentity {
-    LiteralKind kind = LiteralKind::kNull;
+    LiteralKind kind = LiteralKind::Null;
     std::optional<std::int32_t> integer{};
     std::string_view token{};
     SourceSpan span{};
@@ -772,12 +772,12 @@ struct BoundSelect::Impl final {
       BoundExpressionId left_id, BoundExpressionId right_id) const {
     if (left_id.value() >= expressions.size() || right_id.value() >= expressions.size()) {
       return std::unexpected(
-          binder_detail::BinderError(BindErrorCode::kInvalidInput, {},
+          binder_detail::BinderError(BindErrorCode::InvalidInput, {},
                                      "native comparison requires a valid owner and expressions"));
     }
     if (expression_origins.size() != expressions.size()) {
       return std::unexpected(binder_detail::BinderError(
-          BindErrorCode::kInternalInvariant, {}, "bound expression origin arena is inconsistent"));
+          BindErrorCode::InternalInvariant, {}, "bound expression origin arena is inconsistent"));
     }
     return {};
   }
@@ -798,7 +798,7 @@ struct BoundSelect::Impl final {
 struct BoundInsert::Impl final {
   std::optional<BoundSelect> query_owner;
   BoundMutationTarget target;
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
   std::vector<BoundInsertValue> values;
   std::optional<BoundQueryId> source_query;
   std::vector<BoundInsertTargetField> target_fields;
@@ -809,7 +809,7 @@ struct BoundInsert::Impl final {
 struct BoundUpdate::Impl final {
   std::optional<BoundSelect> query_owner;
   BoundMutationTarget target;
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
   std::vector<BoundUpdateAssignment> assignments;
   std::optional<BoundExpressionId> where;
   bool changes_rowid = false;
@@ -859,7 +859,7 @@ struct BoundCreateIndex::Impl final {
 struct BoundAnalyze::Impl final {
   std::string source;
   CatalogSnapshotPtr catalog;
-  BoundAnalyzeScope scope = BoundAnalyzeScope::kDatabase;
+  BoundAnalyzeScope scope = BoundAnalyzeScope::Database;
   std::string scope_name;
   std::optional<RootPageId> stat1_root_page;
   std::vector<BoundAnalyzeIndex> indexes;
@@ -1613,7 +1613,7 @@ class StatementBinder final {
       }
       if (!PreparedColumnIsMerged(sources[index], *column)) {
         return std::unexpected(
-            BinderError(BindErrorCode::kJoinConditionScope, span,
+            BinderError(BindErrorCode::JoinConditionScope, span,
                         "ambiguous reference to " + std::string{name} + " in USING()"));
       }
       if (auto visited = visitor(PreparedColumnPosition{.source = index, .column = *column});
@@ -1672,8 +1672,8 @@ class StatementBinder final {
             if constexpr (std::is_same_v<Payload, UnaryExpression>) {
               height = expression_height(payload.operand);
               if (!syntax_normalization_.empty() &&
-                  (payload.op == UnaryOperator::kPositive ||
-                   payload.op == UnaryOperator::kNegative) &&
+                  (payload.op == UnaryOperator::Positive ||
+                   payload.op == UnaryOperator::Negative) &&
                   syntax_normalization_[payload.operand.value].unary_positive) {
                 return height;
               }
@@ -2045,7 +2045,7 @@ class StatementBinder final {
     if (result.has_value()) {
       return {};
     }
-    if (result.error().code == BindErrorCode::kInternalInvariant ||
+    if (result.error().code == BindErrorCode::InternalInvariant ||
         result.error().value_requirement) {
       return std::unexpected(std::move(result.error()));
     }
@@ -2312,7 +2312,7 @@ class StatementBinder final {
                                                                  ExpressionFlagSource flag_source) {
     if (impl_->expressions.size() >= std::numeric_limits<std::uint32_t>::max()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kInternalInvariant, span, "bound expression ID overflow"));
+          BinderError(BindErrorCode::InternalInvariant, span, "bound expression ID overflow"));
     }
     const ConstructionProperties construction =
         flag_source == ExpressionFlagSource::ExplicitProperties
@@ -2433,7 +2433,7 @@ class StatementBinder final {
   std::uint32_t* next_source_id_ = &owned_next_source_id_;
   std::vector<ViewId> owned_active_views_;
   std::vector<ViewId>* active_views_ = &owned_active_views_;
-  AggregateOccurrencePhase active_aggregate_phase_ = AggregateOccurrencePhase::kResult;
+  AggregateOccurrencePhase active_aggregate_phase_ = AggregateOccurrencePhase::Result;
   bool active_core_is_aggregate_ = false;
   std::vector<BoundGroupingTerm> active_group_by_;
   std::optional<BoundExpressionId> active_having_;

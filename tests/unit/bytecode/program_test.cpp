@@ -51,7 +51,7 @@ using test_support::InvocationOnceCallableProgramInput;
   return ResultColumnMetadata{
       .name = std::move(name),
       .declared_type = "INTEGER",
-      .affinity = TypeAffinity::kInteger,
+      .affinity = TypeAffinity::Integer,
   };
 }
 
@@ -105,13 +105,13 @@ TEST(BytecodeProgramTest, RejectsEmptyOverlappingAndOutOfBoundsRecordMoveRanges)
         instruction;
     const auto rejected = VerifyProgram(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, rejected.error().code);
   }
   auto undefined = StagedRecordProgramInput();
   undefined.instructions[1] = CopyInstruction{.input = Reg(0), .output = Reg(2)};
   const auto rejected = VerifyProgram(undefined);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, SummarizesRecordStageAndMoveWritesThroughValueCalls) {
@@ -261,7 +261,7 @@ TEST(BytecodeProgramTest, RequiresCoroutineInitializationAndCompleteYieldOutputs
   undefined.instructions[5] = JumpInstruction{.target = Address(6)};
   const auto missing_output = VerifyProgram(undefined);
   ASSERT_FALSE(missing_output.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, missing_output.error().code);
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, missing_output.error().code);
   auto reinitialized = ValueCoroutineProgramInput();
   reinitialized.coroutines[0].entry = Address(6);
   reinitialized.coroutines[0].end = Address(11);
@@ -290,7 +290,7 @@ TEST(BytecodeProgramTest, KeepsUninitializedCoroutineAlternativesAtControlMerges
   input.coroutines[0].end = Address(10);
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue, .input = Reg(1), .target = Address(3)},
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(1), .target = Address(3)},
       InitCoroutineInstruction{.coroutine = CoroutineId{0}},
       ResumeCoroutineInstruction{.coroutine = CoroutineId{0}, .exhausted_target = Address(6)},
       ResultRowInstruction{.first = Reg(0), .count = 1},
@@ -349,7 +349,7 @@ TEST(BytecodeProgramTest, RejectsReadingThePreviousYieldAtAnExhaustionTarget) {
   };
   const auto rejected = VerifyProgram(input);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, VerifiesEndOnlyCoroutineWithoutInventingAYieldingEdge) {
@@ -388,12 +388,12 @@ TEST(BytecodeProgramTest, ChargesCoroutineAnalysisToExistingBudgets) {
   memory.maximum_analysis_words = baseline->analysis_words - 1U;
   const auto bounded_memory = VerifyProgram(input, memory);
   ASSERT_FALSE(bounded_memory.has_value());
-  EXPECT_EQ(ProgramErrorCode::kAnalysisLimitExceeded, bounded_memory.error().code);
+  EXPECT_EQ(ProgramErrorCode::AnalysisLimitExceeded, bounded_memory.error().code);
   ProgramLimits work;
   work.maximum_analysis_edge_words = baseline->processed_edge_words - 1U;
   const auto bounded_work = VerifyProgram(input, work);
   ASSERT_FALSE(bounded_work.has_value());
-  EXPECT_EQ(ProgramErrorCode::kAnalysisWorkLimitExceeded, bounded_work.error().code);
+  EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, bounded_work.error().code);
 }
 
 TEST(BytecodeProgramTest, ResolvesCoroutineLabelsThroughTheCanonicalBuilder) {
@@ -458,16 +458,16 @@ TEST(BytecodeProgramTest, ResolvesOwnedCoroutineDestinationsThroughTheCanonicalB
 [[nodiscard]] ReadCursorDescriptor RowIdCursorDescriptor() {
   return ReadCursorDescriptor{
       .root_page = RootPageNumber(2),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 2,
       .fields =
           {
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRecordField,
+                  .kind = CursorFieldSourceKind::RecordField,
                   .record_field = 0,
               },
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRowId,
+                  .kind = CursorFieldSourceKind::RowId,
                   .record_field = 0,
               },
           },
@@ -481,7 +481,7 @@ TEST(BytecodeProgramTest, KeepsCoroutineStorageAdmissionBehindItsReadCapabilityG
   input.instructions[5] = OpenReadCursorInstruction{.cursor = Cursor(0)};
   const auto rejected = VerifyProgram(input);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
 }
 
 [[nodiscard]] ProgramInput ReadCoroutineProgramInput() {
@@ -563,7 +563,7 @@ TEST(BytecodeProgramTest, RequiresPositionedCursorInputsAndForbidsBorrowedMutati
   unpositioned.instructions[1] = NullRowInstruction{.cursor = Cursor(0), .enabled = false};
   const auto missing = VerifyProgram(unpositioned);
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, missing.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, missing.error().code);
   const std::array<Instruction, 4> mutations{
       CloseCursorInstruction{.cursor = Cursor(0)},
       NullRowInstruction{.cursor = Cursor(0), .enabled = false},
@@ -571,21 +571,21 @@ TEST(BytecodeProgramTest, RequiresPositionedCursorInputsAndForbidsBorrowedMutati
       SeekRowIdInstruction{.cursor = Cursor(0),
                            .key = Reg(0),
                            .missing_target = Address(12),
-                           .mode = RowIdSeekMode::kEqual},
+                           .mode = RowIdSeekMode::Equal},
   };
   for (const Instruction& mutation : mutations) {
     auto input = BorrowingReadCoroutineProgramInput();
     input.instructions[10] = mutation;
     const auto rejected = VerifyProgram(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
   }
 }
 
 TEST(BytecodeProgramTest, PropagatesBorrowedCursorInputsThroughReadCalls) {
   auto input = BorrowingReadCoroutineProgramInput();
-  input.subroutines.push_back(SubroutineDescriptor{
-      .entry = Address(13), .end = Address(15), .kind = SubroutineKind::kRead});
+  input.subroutines.push_back(
+      SubroutineDescriptor{.entry = Address(13), .end = Address(15), .kind = SubroutineKind::Read});
   input.instructions[10] = CallSubroutineInstruction{.subroutine = SubroutineId{0}};
   input.instructions.emplace_back(ReadRowIdInstruction{.cursor = Cursor(0), .output = Reg(0)});
   input.instructions.emplace_back(ReturnSubroutineInstruction{.subroutine = SubroutineId{0}});
@@ -593,7 +593,7 @@ TEST(BytecodeProgramTest, PropagatesBorrowedCursorInputsThroughReadCalls) {
   input.instructions[1] = NullRowInstruction{.cursor = Cursor(0), .enabled = false};
   const auto rejected = VerifyProgram(input);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, DoesNotExportPrivateCursorsToSiblingProducers) {
@@ -634,7 +634,7 @@ TEST(BytecodeProgramTest, DoesNotExportPrivateCursorsToSiblingProducers) {
   };
   const auto rejected = VerifyProgram(input);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, AdmitsReadOnlyColumnAndDirectFunctionCursorInputs) {
@@ -698,8 +698,8 @@ TEST(BytecodeProgramTest, RequiresPrivateCaptureOwnershipOnEveryHelperActivation
       CoroutineDescriptor{
           .entry = Address(16), .end = Address(19), .first_output = Reg(2), .output_count = 1},
   };
-  input.subroutines.push_back(SubroutineDescriptor{
-      .entry = Address(11), .end = Address(16), .kind = SubroutineKind::kRead});
+  input.subroutines.push_back(
+      SubroutineDescriptor{.entry = Address(11), .end = Address(16), .kind = SubroutineKind::Read});
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
       InitCoroutineInstruction{.coroutine = CoroutineId{0}},
@@ -728,8 +728,8 @@ TEST(BytecodeProgramTest, RequiresPrivateCaptureOwnershipOnEveryHelperActivation
   input.instructions[3] = ResultRowInstruction{.first = Reg(0), .count = 1};
   EXPECT_TRUE(VerifyProgram(input).has_value());
 
-  input.subroutines.push_back(SubroutineDescriptor{
-      .entry = Address(19), .end = Address(22), .kind = SubroutineKind::kRead});
+  input.subroutines.push_back(
+      SubroutineDescriptor{.entry = Address(19), .end = Address(22), .kind = SubroutineKind::Read});
   input.instructions[8] = CallSubroutineInstruction{.subroutine = SubroutineId{1}};
   input.instructions.emplace_back(CallSubroutineInstruction{.subroutine = SubroutineId{0}});
   input.instructions.emplace_back(
@@ -832,7 +832,7 @@ TEST(BytecodeProgramTest, VerifiesInvocationOwnedOnceCallableAcrossCoroutineCall
       ResumeCoroutineInstruction{.coroutine = CoroutineId{0}, .exhausted_target = Address(6)},
       ResultRowInstruction{.first = Reg(0), .count = 1},
       CancelCoroutineInstruction{.coroutine = CoroutineId{0}},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue, .input = Reg(2), .target = Address(1)},
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(2), .target = Address(1)},
       HaltInstruction{},
       CopyInstruction{.input = Reg(1), .output = Reg(0)},
       LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
@@ -976,7 +976,7 @@ TEST(BytecodeProgramTest, PreservesLegacyMainOnlyInvocationFallbacks) {
       input.instructions.emplace_back(
           LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(4)});
       input.instructions.emplace_back(JumpIfInstruction{
-          .condition = JumpCondition::kIfTrue, .input = Reg(4), .target = Address(0)});
+          .condition = JumpCondition::IfTrue, .input = Reg(4), .target = Address(0)});
       input.instructions.emplace_back(HaltInstruction{});
     }
     const auto verified = VerifyProgram(input);
@@ -992,8 +992,8 @@ TEST(BytecodeProgramTest, RejectsReentryIntoSharedInvocationConstruction) {
   input.instructions[9] = JumpInstruction{.target = Address(21)};
   input.instructions.emplace_back(
       LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(4)});
-  input.instructions.emplace_back(JumpIfInstruction{
-      .condition = JumpCondition::kIfTrue, .input = Reg(4), .target = Address(0)});
+  input.instructions.emplace_back(
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(4), .target = Address(0)});
   input.instructions.emplace_back(HaltInstruction{});
   const auto rejected = VerifyProgram(input);
   ASSERT_FALSE(rejected.has_value());
@@ -1035,7 +1035,7 @@ TEST(BytecodeProgramTest, KeepsMovingAndNestedInvocationBodiesUnderOrdinaryOwner
           LoadConstantInstruction{.constant = Constant(1), .output = Reg(0)});
       input.instructions.emplace_back(ReturnSubroutineInstruction{.subroutine = SubroutineId{1}});
     } else {
-      input.subroutines[0].kind = SubroutineKind::kRead;
+      input.subroutines[0].kind = SubroutineKind::Read;
       input.subroutines[0].end = Address(23);
       input.coroutines[0].kind = CoroutineKind::Read;
       input.coroutines[1].kind = CoroutineKind::Read;
@@ -1062,7 +1062,7 @@ TEST(BytecodeProgramTest, InvocationOwnershipDoesNotInitializeValuesOrGrantPriva
   undefined.instructions[0] = LoadConstantInstruction{.constant = Constant(0), .output = Reg(3)};
   const auto missing = VerifyProgram(undefined);
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, missing.error().code);
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, missing.error().code);
 
   auto captured = OutOfLineEntryConstants(InvocationOnceCallableProgramInput());
   captured.register_count = 6;
@@ -1077,7 +1077,7 @@ TEST(BytecodeProgramTest, InvocationOwnershipDoesNotInitializeValuesOrGrantPriva
 
 TEST(BytecodeProgramTest, PreservesPrivateReadCapabilityReturnsForInvocationCallables) {
   auto input = InvocationOnceCallableProgramInput();
-  input.subroutines[0].kind = SubroutineKind::kRead;
+  input.subroutines[0].kind = SubroutineKind::Read;
   input.subroutines[0].end = Address(24);
   input.coroutines[0].kind = CoroutineKind::Read;
   input.coroutines[1].kind = CoroutineKind::Read;
@@ -1093,7 +1093,7 @@ TEST(BytecodeProgramTest, PreservesPrivateReadCapabilityReturnsForInvocationCall
   input.instructions[22] = CopyInstruction{.input = Reg(0), .output = Reg(0)};
   const auto unclosed = VerifyProgram(input);
   ASSERT_FALSE(unclosed.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorStateConflict, unclosed.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorStateConflict, unclosed.error().code);
 }
 
 TEST(BytecodeProgramTest, KeepsInvocationSitesAndRegisterEffectsAcrossBitmapWords) {
@@ -1129,14 +1129,14 @@ TEST(BytecodeProgramTest, ChargesInvocationProofAndOrdinaryFallbackToExistingBud
     --memory.maximum_analysis_words;
     const auto memory_failure = VerifyProgram(input, memory);
     ASSERT_FALSE(memory_failure.has_value());
-    EXPECT_EQ(ProgramErrorCode::kAnalysisLimitExceeded, memory_failure.error().code);
+    EXPECT_EQ(ProgramErrorCode::AnalysisLimitExceeded, memory_failure.error().code);
     ProgramLimits work;
     work.maximum_analysis_edge_words = baseline->processed_edge_words;
     EXPECT_TRUE(VerifyProgram(input, work).has_value());
     --work.maximum_analysis_edge_words;
     const auto work_failure = VerifyProgram(input, work);
     ASSERT_FALSE(work_failure.has_value());
-    EXPECT_EQ(ProgramErrorCode::kAnalysisWorkLimitExceeded, work_failure.error().code);
+    EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, work_failure.error().code);
   }
 }
 
@@ -1215,7 +1215,7 @@ TEST(BytecodeProgramTest, RequiresConstantConstructionAndTheCanonicalReturn) {
   private_target.instructions[0] = JumpInstruction{.target = private_target.coroutines[0].entry};
   const auto rejected = VerifyProgram(private_target);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, ChargesWorkForUnrecognizedOutOfLineCandidates) {
@@ -1242,7 +1242,7 @@ TEST(BytecodeProgramTest, ChargesWorkForUnrecognizedOutOfLineCandidates) {
   EXPECT_TRUE(VerifyProgram(parameter, limits).has_value());
   const auto rejected = VerifyProgram(constants, limits);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kAnalysisWorkLimitExceeded, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, ConstructsNestedCoroutineCachesWithoutOutsidePrivateReads) {
@@ -1342,7 +1342,7 @@ TEST(BytecodeProgramTest, RejectsOwnedDestinationAliasesAndProducerPrivateWrites
     std::get<ResumeCoroutineInstruction>(input.instructions[1]).first_destination = destination;
     const auto rejected = VerifyProgram(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, rejected.error().code);
   }
   auto private_write = ValueCoroutineProgramInput();
   private_write.register_count = 3;
@@ -1361,8 +1361,8 @@ TEST(BytecodeProgramTest, NeverResurrectsAnOwnedDestinationAtPrivateExhaustion) 
     input.parameter_count = constant ? 0U : 1U;
     input.coroutines[0].entry = Address(9);
     input.coroutines[0].end = Address(12);
-    input.subroutines.push_back(SubroutineDescriptor{
-        .entry = Address(4), .end = Address(9), .kind = SubroutineKind::kRead});
+    input.subroutines.push_back(
+        SubroutineDescriptor{.entry = Address(4), .end = Address(9), .kind = SubroutineKind::Read});
     input.instructions = {
         LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
         CallSubroutineInstruction{.subroutine = SubroutineId{0}},
@@ -1385,7 +1385,7 @@ TEST(BytecodeProgramTest, NeverResurrectsAnOwnedDestinationAtPrivateExhaustion) 
     }
     const auto rejected = VerifyProgram(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::UninitializedRegister, rejected.error().code);
   }
 }
 
@@ -1416,7 +1416,7 @@ TEST(BytecodeProgramTest, KeepsConstructorAssumptionsOutOfReturnedDefinitions) {
     const auto rejected = VerifyProgram(input);
     EXPECT_FALSE(rejected.has_value());
     if (!rejected.has_value()) {
-      EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, rejected.error().code);
+      EXPECT_EQ(ProgramErrorCode::UninitializedRegister, rejected.error().code);
     }
   }
 }
@@ -1429,8 +1429,8 @@ TEST(BytecodeProgramTest, PropagatesReceiverExhaustionThroughOrdinaryCalls) {
     input.parameter_count = 1;
     input.coroutines[0].entry = Address(8);
     input.coroutines[0].end = Address(11);
-    input.subroutines.push_back(SubroutineDescriptor{
-        .entry = Address(4), .end = Address(8), .kind = SubroutineKind::kRead});
+    input.subroutines.push_back(
+        SubroutineDescriptor{.entry = Address(4), .end = Address(8), .kind = SubroutineKind::Read});
     input.instructions = {
         LoadParameterInstruction{.parameter = ParameterId{0}, .output = Reg(1)},
         CallSubroutineInstruction{.subroutine = SubroutineId{0}},
@@ -1448,14 +1448,14 @@ TEST(BytecodeProgramTest, PropagatesReceiverExhaustionThroughOrdinaryCalls) {
     };
     if (nested_call) {
       input.subroutines.push_back(SubroutineDescriptor{
-          .entry = Address(11), .end = Address(13), .kind = SubroutineKind::kRead});
+          .entry = Address(11), .end = Address(13), .kind = SubroutineKind::Read});
       input.instructions[1] = CallSubroutineInstruction{.subroutine = SubroutineId{1}};
       input.instructions.emplace_back(CallSubroutineInstruction{.subroutine = SubroutineId{0}});
       input.instructions.emplace_back(ReturnSubroutineInstruction{.subroutine = SubroutineId{1}});
     }
     const auto rejected = VerifyProgram(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::UninitializedRegister, rejected.error().code);
 
     input.instructions = {
         LoadParameterInstruction{.parameter = ParameterId{0}, .output = Reg(1)},
@@ -1503,7 +1503,7 @@ TEST(BytecodeProgramTest, KeepsAnEndOnlyOwnedDestinationUndefined) {
   };
   const auto rejected = VerifyProgram(input);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, AllowsAnEmptyOwnedDestinationForAnEndOnlyStream) {
@@ -1530,7 +1530,7 @@ TEST(BytecodeProgramTest, ChargesRetainedCoroutineCancellationOwnershipToOwnedBy
   --exact.maximum_owned_bytes;
   const auto rejected = BytecodeProgram::Create(input, exact);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kOwnedBytesLimitExceeded, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::OwnedBytesLimitExceeded, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, RejectsCoroutineResourceEscapeAndUnclosedEnd) {
@@ -1538,12 +1538,12 @@ TEST(BytecodeProgramTest, RejectsCoroutineResourceEscapeAndUnclosedEnd) {
   escaped.instructions[2] = CloseCursorInstruction{.cursor = Cursor(0)};
   const auto cross_owner = VerifyProgram(escaped);
   ASSERT_FALSE(cross_owner.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, cross_owner.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, cross_owner.error().code);
   auto open = ReadCoroutineProgramInput();
   open.instructions[10] = JumpInstruction{.target = Address(11)};
   const auto unclosed = VerifyProgram(open);
   ASSERT_FALSE(unclosed.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorStateConflict, unclosed.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorStateConflict, unclosed.error().code);
 }
 
 TEST(BytecodeProgramTest, ReusesValueCallEffectsInsideCoroutineRegisterOwnership) {
@@ -1575,7 +1575,7 @@ TEST(BytecodeProgramTest, RequiresPrivateReadCallsToStopTheirOwnedCoroutines) {
   input.coroutines[0].entry = Address(10);
   input.coroutines[0].end = Address(13);
   input.subroutines.push_back(
-      SubroutineDescriptor{.entry = Address(3), .end = Address(10), .kind = SubroutineKind::kRead});
+      SubroutineDescriptor{.entry = Address(3), .end = Address(10), .kind = SubroutineKind::Read});
   input.instructions = {
       CallSubroutineInstruction{.subroutine = SubroutineId{0}},
       ResultRowInstruction{.first = Reg(1), .count = 1},
@@ -1731,7 +1731,7 @@ TEST(BytecodeProgramTest, DoesNotTreatOrdinaryReadCalleeCoroutineOwnersAsLexical
       CoroutineDescriptor{Address(9), Address(10), Reg(0), 0},
   };
   input.subroutines.push_back(
-      SubroutineDescriptor{.entry = Address(5), .end = Address(9), .kind = SubroutineKind::kRead});
+      SubroutineDescriptor{.entry = Address(5), .end = Address(9), .kind = SubroutineKind::Read});
   input.instructions = {
       InitCoroutineInstruction{.coroutine = CoroutineId{0}},
       ResumeCoroutineInstruction{.coroutine = CoroutineId{0}, .exhausted_target = Address(2)},
@@ -1755,12 +1755,12 @@ TEST(BytecodeProgramTest, DoesNotTreatOrdinaryReadCalleeCoroutineOwnersAsLexical
 [[nodiscard]] ReadCursorDescriptor IndexCursorDescriptor() {
   return ReadCursorDescriptor{
       .root_page = RootPageNumber(3),
-      .storage = CursorStorageKind::kIndex,
+      .storage = CursorStorageKind::Index,
       .record_field_count = 2,
       .fields =
           {
               CursorFieldSource{
-                  .kind = CursorFieldSourceKind::kRecordField,
+                  .kind = CursorFieldSourceKind::RecordField,
                   .record_field = 0,
               },
           },
@@ -1768,11 +1768,11 @@ TEST(BytecodeProgramTest, DoesNotTreatOrdinaryReadCalleeCoroutineOwnersAsLexical
           {
               IndexColumnMetadata{
                   .collation = Symbol(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
               IndexColumnMetadata{
                   .collation = Symbol(0),
-                  .order = BytecodeSortOrder::kDescending,
+                  .order = BytecodeSortOrder::Descending,
               },
           },
       .index_key_field_count = 2,
@@ -1791,7 +1791,7 @@ TEST(BytecodeProgramTest, DoesNotTreatOrdinaryReadCalleeCoroutineOwnersAsLexical
   input.instructions = {
       LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(0)},
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
-      JumpIfInstruction{.condition = JumpCondition::kIfTrue, .input = Reg(0), .target = Address(7)},
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(0), .target = Address(7)},
       LoadConstantInstruction{.constant = Constant(1), .output = Reg(2)},
       CallSubroutineInstruction{.subroutine = SubroutineId{0}},
       ResultRowInstruction{.first = Reg(2), .count = 1},
@@ -1825,13 +1825,13 @@ TEST(BytecodeProgramTest, RejectsMalformedSubroutineRegionsAndReferences) {
     input.subroutines[0] = region;
     const auto rejected = BytecodeProgram::Create(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineDescriptor, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidSubroutineDescriptor, rejected.error().code);
   }
   auto overlap = SharedValueSubroutineInput();
   overlap.subroutines.push_back(overlap.subroutines[0]);
   const auto overlapping = BytecodeProgram::Create(overlap);
   ASSERT_FALSE(overlapping.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineDescriptor, overlapping.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineDescriptor, overlapping.error().code);
   for (const Instruction instruction :
        {Instruction{CallSubroutineInstruction{.subroutine = SubroutineId{1}}},
         Instruction{ReturnSubroutineInstruction{.subroutine = SubroutineId{1}}}}) {
@@ -1839,7 +1839,7 @@ TEST(BytecodeProgramTest, RejectsMalformedSubroutineRegionsAndReferences) {
     input.instructions[4] = instruction;
     const auto rejected = BytecodeProgram::Create(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidSubroutine, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidSubroutine, rejected.error().code);
   }
 }
 
@@ -1853,18 +1853,18 @@ TEST(BytecodeProgramTest, RejectsCrossRegionControlAndSubroutineCapabilityUse) {
     input.instructions[11] = instruction;
     const auto rejected = BytecodeProgram::Create(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
   }
   auto entered = SharedValueSubroutineInput();
   entered.instructions[6] = JumpInstruction{.target = Address(11)};
   const auto cross_entry = BytecodeProgram::Create(entered);
   ASSERT_FALSE(cross_entry.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, cross_entry.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, cross_entry.error().code);
   auto main_return = SharedValueSubroutineInput();
   main_return.instructions[4] = ReturnSubroutineInstruction{.subroutine = SubroutineId{0}};
   const auto returned = BytecodeProgram::Create(main_return);
   ASSERT_FALSE(returned.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, returned.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, returned.error().code);
 }
 
 TEST(BytecodeProgramTest, RequiresSubroutineInputsAndOnlyPublishesDefiniteOutputs) {
@@ -1872,13 +1872,13 @@ TEST(BytecodeProgramTest, RequiresSubroutineInputsAndOnlyPublishesDefiniteOutput
   missing.instructions[1] = LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)};
   const auto input_rejected = BytecodeProgram::Create(missing);
   ASSERT_FALSE(input_rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, input_rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, input_rejected.error().code);
   EXPECT_EQ(1U, input_rejected.error().detail);
 
   auto conditional = SharedValueSubroutineInput();
   conditional.subroutines[0].end = Address(15);
-  conditional.instructions[11] = JumpIfInstruction{
-      .condition = JumpCondition::kIfTrue, .input = Reg(0), .target = Address(14)};
+  conditional.instructions[11] =
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(0), .target = Address(14)};
   conditional.instructions[12] = CopyInstruction{.input = Reg(1), .output = Reg(4)};
   conditional.instructions.push_back(ReturnSubroutineInstruction{.subroutine = SubroutineId{0}});
   conditional.instructions.push_back(ReturnSubroutineInstruction{.subroutine = SubroutineId{0}});
@@ -1887,7 +1887,7 @@ TEST(BytecodeProgramTest, RequiresSubroutineInputsAndOnlyPublishesDefiniteOutput
   conditional.instructions[9] = ResultRowInstruction{.first = Reg(4), .count = 1};
   const auto output_rejected = BytecodeProgram::Create(conditional);
   ASSERT_FALSE(output_rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, output_rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, output_rejected.error().code);
   EXPECT_EQ(4U, output_rejected.error().detail);
 }
 
@@ -1896,20 +1896,20 @@ TEST(BytecodeProgramTest, RejectsRecursiveUncalledAndNonreturningSubroutines) {
   recursive.instructions[11] = CallSubroutineInstruction{.subroutine = SubroutineId{0}};
   const auto cycle = BytecodeProgram::Create(recursive);
   ASSERT_FALSE(cycle.has_value());
-  EXPECT_EQ(ProgramErrorCode::kRecursiveSubroutine, cycle.error().code);
+  EXPECT_EQ(ProgramErrorCode::RecursiveSubroutine, cycle.error().code);
   auto uncalled = SharedValueSubroutineInput();
   uncalled.instructions[4] = CopyInstruction{.input = Reg(1), .output = Reg(4)};
   uncalled.instructions[8] = CopyInstruction{.input = Reg(1), .output = Reg(4)};
   const auto unused = BytecodeProgram::Create(uncalled);
   ASSERT_FALSE(unused.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUnreachableInstruction, unused.error().code);
+  EXPECT_EQ(ProgramErrorCode::UnreachableInstruction, unused.error().code);
   auto looping = SharedValueSubroutineInput();
   looping.subroutines[0].end = Address(12);
   looping.instructions.pop_back();
   looping.instructions[11] = JumpInstruction{.target = Address(11)};
   const auto no_return = BytecodeProgram::Create(looping);
   ASSERT_FALSE(no_return.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, no_return.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, no_return.error().code);
 }
 
 TEST(BytecodeProgramTest, ChargesSubroutineSummariesToExistingAnalysisBudgets) {
@@ -1922,14 +1922,14 @@ TEST(BytecodeProgramTest, ChargesSubroutineSummariesToExistingAnalysisBudgets) {
   --memory.maximum_analysis_words;
   const auto exhausted_memory = VerifyProgram(input, memory);
   ASSERT_FALSE(exhausted_memory.has_value());
-  EXPECT_EQ(ProgramErrorCode::kAnalysisLimitExceeded, exhausted_memory.error().code);
+  EXPECT_EQ(ProgramErrorCode::AnalysisLimitExceeded, exhausted_memory.error().code);
   ProgramLimits work;
   work.maximum_analysis_edge_words = baseline->processed_edge_words;
   EXPECT_TRUE(VerifyProgram(input, work).has_value());
   --work.maximum_analysis_edge_words;
   const auto exhausted_work = VerifyProgram(input, work);
   ASSERT_FALSE(exhausted_work.has_value());
-  EXPECT_EQ(ProgramErrorCode::kAnalysisWorkLimitExceeded, exhausted_work.error().code);
+  EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, exhausted_work.error().code);
 }
 
 TEST(BytecodeProgramTest, RejectsMutualCallsAndMismatchedReturns) {
@@ -1948,11 +1948,11 @@ TEST(BytecodeProgramTest, RejectsMutualCallsAndMismatchedReturns) {
   };
   const auto cycle = BytecodeProgram::Create(input);
   ASSERT_FALSE(cycle.has_value());
-  EXPECT_EQ(ProgramErrorCode::kRecursiveSubroutine, cycle.error().code);
+  EXPECT_EQ(ProgramErrorCode::RecursiveSubroutine, cycle.error().code);
   input.instructions[3] = ReturnSubroutineInstruction{.subroutine = SubroutineId{1}};
   const auto returned = BytecodeProgram::Create(input);
   ASSERT_FALSE(returned.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, returned.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, returned.error().code);
 }
 
 TEST(BytecodeProgramTest, ResolvesSubroutineLabelsWithoutRelaxingBranchOwnership) {
@@ -1978,15 +1978,15 @@ TEST(BytecodeProgramTest, ResolvesSubroutineLabelsWithoutRelaxingBranchOwnership
   ASSERT_TRUE(program.has_value());
   EXPECT_EQ((SubroutineDescriptor{.entry = Address(3), .end = Address(5)}),
             program->subroutine(*routine));
-  EXPECT_EQ("call_subroutine", InstructionKindName(InstructionKind::kCallSubroutine));
-  EXPECT_EQ("return_subroutine", InstructionKindName(InstructionKind::kReturnSubroutine));
+  EXPECT_EQ("call_subroutine", InstructionKindName(InstructionKind::CallSubroutine));
+  EXPECT_EQ("return_subroutine", InstructionKindName(InstructionKind::ReturnSubroutine));
   auto foreign_builder = ProgramBuilder::Create({}, Resources(0));
   ASSERT_TRUE(foreign_builder.has_value());
   const auto foreign = foreign_builder->CreateLabel();
   ASSERT_TRUE(foreign.has_value());
   const auto rejected = foreign_builder->AddSubroutine(*foreign, *entry);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kForeignLabel, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::ForeignLabel, rejected.error().code);
 }
 
 [[nodiscard]] ProgramInput PrivateReadSubroutineInput() {
@@ -1997,7 +1997,7 @@ TEST(BytecodeProgramTest, ResolvesSubroutineLabelsWithoutRelaxingBranchOwnership
   input.cursors.push_back(RowIdCursorDescriptor());
   input.result_columns = {IntegerResultColumn("callee"), IntegerResultColumn("caller")};
   input.subroutines.push_back(
-      SubroutineDescriptor{.entry = Address(7), .end = Address(15), .kind = SubroutineKind::kRead});
+      SubroutineDescriptor{.entry = Address(7), .end = Address(15), .kind = SubroutineKind::Read});
   input.instructions = {
       OpenReadCursorInstruction{.cursor = Cursor(0)},
       NullRowInstruction{.cursor = Cursor(0)},
@@ -2046,22 +2046,22 @@ TEST(BytecodeProgramTest, VerifiesColumnCallsAsPositionedReadsWithTwoRegisterOut
   std::get<CallColumnScalarInstruction>(rejected.instructions[9]).field = Field(2);
   const auto field = BytecodeProgram::Create(rejected);
   ASSERT_FALSE(field.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidField, field.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidField, field.error().code);
   rejected = make_input();
   std::get<CallColumnScalarInstruction>(rejected.instructions[9]).function = Symbol(1);
   const auto symbol = BytecodeProgram::Create(rejected);
   ASSERT_FALSE(symbol.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSymbol, symbol.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSymbol, symbol.error().code);
   rejected = make_input();
   std::get<CallColumnScalarInstruction>(rejected.instructions[9]).argument = Reg(3);
   const auto argument = BytecodeProgram::Create(rejected);
   ASSERT_FALSE(argument.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegister, argument.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidRegister, argument.error().code);
   rejected = make_input();
   rejected.instructions[8] = input.instructions[9];
   const auto position = BytecodeProgram::Create(rejected);
   ASSERT_FALSE(position.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, position.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, position.error().code);
 }
 
 TEST(BytecodeProgramTest, RejectsCrossOwnerCursorUse) {
@@ -2072,13 +2072,13 @@ TEST(BytecodeProgramTest, RejectsCrossOwnerCursorUse) {
                       : Instruction{ReadRowIdInstruction{.cursor = Cursor(0), .output = Reg(1)}};
     const auto rejected = BytecodeProgram::Create(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
   }
   auto closed_caller = PrivateReadSubroutineInput();
   closed_caller.instructions[4] = CloseCursorInstruction{.cursor = Cursor(1)};
   const auto caller_use = BytecodeProgram::Create(closed_caller);
   ASSERT_FALSE(caller_use.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, caller_use.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, caller_use.error().code);
 }
 
 TEST(BytecodeProgramTest, RequiresEveryReadSubroutineReturnToCloseItsCursor) {
@@ -2087,17 +2087,17 @@ TEST(BytecodeProgramTest, RequiresEveryReadSubroutineReturnToCloseItsCursor) {
     input.instructions[address] = CopyInstruction{.input = Reg(1), .output = Reg(1)};
     const auto rejected = BytecodeProgram::Create(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kCursorStateConflict, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::CursorStateConflict, rejected.error().code);
   }
   auto unknown = PrivateReadSubroutineInput();
   unknown.subroutines[0].kind = static_cast<SubroutineKind>(255);
   const auto invalid_kind = BytecodeProgram::Create(unknown);
   ASSERT_FALSE(invalid_kind.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, invalid_kind.error().code);
-  unknown.subroutines[0].kind = SubroutineKind::kValue;
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, invalid_kind.error().code);
+  unknown.subroutines[0].kind = SubroutineKind::Value;
   const auto not_opted_in = BytecodeProgram::Create(unknown);
   ASSERT_FALSE(not_opted_in.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, not_opted_in.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, not_opted_in.error().code);
 }
 
 TEST(BytecodeProgramTest, RejectsIndirectReadEffectsThroughValueOnlySubroutines) {
@@ -2108,7 +2108,7 @@ TEST(BytecodeProgramTest, RejectsIndirectReadEffectsThroughValueOnlySubroutines)
   input.instructions.push_back(ReturnSubroutineInstruction{.subroutine = SubroutineId{1}});
   const auto rejected = BytecodeProgram::Create(input);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, VerifiesNullRowsAsLogicalRowsAndRejectsClosedOrDisabledReads) {
@@ -2125,27 +2125,27 @@ TEST(BytecodeProgramTest, VerifiesNullRowsAsLogicalRowsAndRejectsClosedOrDisable
       HaltInstruction{},
   };
   EXPECT_TRUE(BytecodeProgram::Create(input).has_value());
-  EXPECT_EQ("null_row", InstructionKindName(InstructionKind::kNullRow));
+  EXPECT_EQ("null_row", InstructionKindName(InstructionKind::NullRow));
   input.instructions[1] = NullRowInstruction{.cursor = Cursor(0), .enabled = false};
   const auto disabled = BytecodeProgram::Create(input);
   ASSERT_FALSE(disabled.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, disabled.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, disabled.error().code);
   input.instructions[0] = NullRowInstruction{.cursor = Cursor(0)};
   const auto closed = BytecodeProgram::Create(input);
   ASSERT_FALSE(closed.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorNotOpen, closed.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorNotOpen, closed.error().code);
   input.instructions[0] = OpenReadCursorInstruction{.cursor = Cursor(0)};
   input.instructions[1] = NullRowInstruction{.cursor = Cursor(99)};
   const auto invalid = BytecodeProgram::Create(input);
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidCursor, invalid.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidCursor, invalid.error().code);
 }
 
 TEST(BytecodeProgramTest, RejectsNullPublicationForAnyMutationCursorUse) {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kDelete;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Delete;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.mutation_result.publishes_changes = true;
   input.cursors.push_back(RowIdCursorDescriptor());
   input.instructions = {
@@ -2158,7 +2158,7 @@ TEST(BytecodeProgramTest, RejectsNullPublicationForAnyMutationCursorUse) {
                             NullRowInstruction{.cursor = Cursor(0)});
   const auto rejected = BytecodeProgram::Create(input);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, rejected.error().code);
   input.cursors.push_back(RowIdCursorDescriptor());
   input.instructions = {
       OpenReadCursorInstruction{.cursor = Cursor(0)},
@@ -2180,7 +2180,7 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
   input.instructions = {
       LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(0)},
       OpenReadCursorInstruction{.cursor = Cursor(0)},
-      JumpIfInstruction{.condition = JumpCondition::kIfNull, .input = Reg(0), .target = Address(6)},
+      JumpIfInstruction{.condition = JumpCondition::IfNull, .input = Reg(0), .target = Address(6)},
       RewindInstruction{.cursor = Cursor(0), .empty_target = Address(6)},
       ReadRowIdInstruction{.cursor = Cursor(0), .output = Reg(1)},
       JumpInstruction{.target = Address(8)},
@@ -2194,7 +2194,7 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
   input.instructions[6] = NullRowInstruction{.cursor = Cursor(0), .enabled = false};
   const auto disabled = BytecodeProgram::Create(input);
   ASSERT_FALSE(disabled.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, disabled.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, disabled.error().code);
 }
 
 [[nodiscard]] WriteCursorDescriptor IndexWriteCursorDescriptor() {
@@ -2206,17 +2206,17 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
           {
               IndexColumnMetadata{
                   .collation = Symbol(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
               IndexColumnMetadata{
                   .collation = Symbol(0),
-                  .order = BytecodeSortOrder::kAscending,
+                  .order = BytecodeSortOrder::Ascending,
               },
           },
       .key_term_count = 1,
       .unique = true,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kIndex,
+      .storage = WriteCursorStorageKind::Index,
   };
 }
 
@@ -2228,8 +2228,8 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
           {
               OrderingColumnMetadata{
                   .collation = Symbol(0),
-                  .order = BytecodeSortOrder::kAscending,
-                  .null_placement = BytecodeNullPlacement::kFirst,
+                  .order = BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
               },
           },
   };
@@ -2237,9 +2237,9 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
 
 [[nodiscard]] ProgramInput IndexRefillProgramInput() {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kCreateIndex;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::CreateIndex;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.write_effects = ProgramWriteEffects{.multi_write = true, .may_abort = true};
   input.register_count = 2;
   input.symbols.emplace_back("BINARY");
@@ -2290,7 +2290,7 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
   input.subroutines.push_back(SubroutineDescriptor{
       .entry = Address(entry),
       .end = Address(static_cast<std::uint32_t>(input.instructions.size())),
-      .kind = SubroutineKind::kRead,
+      .kind = SubroutineKind::Read,
   });
   return input;
 }
@@ -2316,13 +2316,13 @@ TEST(BytecodeProgramTest, AppliesPrivateOwnershipAndClosedReturnToEveryTemporary
     const auto shared = PrivateCapabilitySubroutineInput(body, body);
     const auto cross_owner = BytecodeProgram::Create(shared);
     ASSERT_FALSE(cross_owner.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, cross_owner.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, cross_owner.error().code);
 
     const auto unclosed = PrivateCapabilitySubroutineInput(
         std::span<const Instruction>{body}.first(body.size() - 1U));
     const auto retained = BytecodeProgram::Create(unclosed);
     ASSERT_FALSE(retained.has_value());
-    EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, retained.error().code);
+    EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, retained.error().code);
   }
 }
 
@@ -2338,7 +2338,7 @@ TEST(BytecodeProgramTest, RejectsReadBodyGlobalAndClientControlOperations) {
     }
     const auto rejected = BytecodeProgram::Create(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
   }
 }
 
@@ -2352,7 +2352,7 @@ TEST(BytecodeProgramTest, ChargesPrivateCapabilityOwnershipToExistingAnalysisLim
   --limits.maximum_analysis_words;
   const auto rejected = VerifyProgram(input, limits);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kAnalysisLimitExceeded, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::AnalysisLimitExceeded, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, PublishesReadKindThroughBuilderAndDoesNotConsumeInvalidDeclarations) {
@@ -2364,8 +2364,8 @@ TEST(BytecodeProgramTest, PublishesReadKindThroughBuilderAndDoesNotConsumeInvali
   ASSERT_TRUE(last.has_value());
   const auto invalid = builder->AddSubroutine(*entry, *last, static_cast<SubroutineKind>(255));
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, invalid.error().code);
-  const auto routine = builder->AddSubroutine(*entry, *last, SubroutineKind::kRead);
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, invalid.error().code);
+  const auto routine = builder->AddSubroutine(*entry, *last, SubroutineKind::Read);
   ASSERT_TRUE(routine.has_value());
   EXPECT_EQ(0U, routine->value());
   ASSERT_TRUE(builder->AddSymbol("BINARY").has_value());
@@ -2380,21 +2380,21 @@ TEST(BytecodeProgramTest, PublishesReadKindThroughBuilderAndDoesNotConsumeInvali
   ASSERT_TRUE(builder->Append(ReturnSubroutineInstruction{.subroutine = *routine}).has_value());
   const auto program = std::move(*builder).Build({});
   ASSERT_TRUE(program.has_value());
-  EXPECT_EQ(SubroutineKind::kRead, program->subroutine(*routine).kind);
+  EXPECT_EQ(SubroutineKind::Read, program->subroutine(*routine).kind);
 }
 
 TEST(BytecodeProgramTest, RejectsReadBodyPersistentMutationEvenInAWritableMainProgram) {
   auto input = PrivateReadSubroutineInput();
-  input.statement_kind = ProgramStatementKind::kDelete;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Delete;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.mutation_result.publishes_changes = true;
   input.result_columns.clear();
   input.instructions[5] = CopyInstruction{.input = Reg(1), .output = Reg(2)};
   input.instructions[7] = OpenMutationCursorInstruction{.cursor = Cursor(1)};
   const auto rejected = BytecodeProgram::Create(input);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, RetainsMainHaltCleanupPolicyOutsidePrivateReadRegions) {
@@ -2402,7 +2402,7 @@ TEST(BytecodeProgramTest, RetainsMainHaltCleanupPolicyOutsidePrivateReadRegions)
   input.symbols = {"BINARY"};
   input.sorters = {OrderingDescriptor(), OrderingDescriptor()};
   input.subroutines = {
-      SubroutineDescriptor{.entry = Address(3), .end = Address(6), .kind = SubroutineKind::kRead}};
+      SubroutineDescriptor{.entry = Address(3), .end = Address(6), .kind = SubroutineKind::Read}};
   input.instructions = {
       OpenSorterInstruction{.sorter = Sorter(0)},
       CallSubroutineInstruction{.subroutine = SubroutineId{0}},
@@ -2419,8 +2419,8 @@ TEST(BytecodeProgramTest, RetainsMainHaltCleanupPolicyOutsidePrivateReadRegions)
   descriptor.key_field_count = 2;
   descriptor.key_columns.push_back(OrderingColumnMetadata{
       .collation = Symbol(0),
-      .order = BytecodeSortOrder::kDescending,
-      .null_placement = BytecodeNullPlacement::kLast,
+      .order = BytecodeSortOrder::Descending,
+      .null_placement = BytecodeNullPlacement::Last,
   });
   return descriptor;
 }
@@ -2477,13 +2477,13 @@ TEST(BytecodeProgramTest, OwnsExplicitComparisonFieldsAndRejectsMalformedMapping
     } else {
       descriptor.key_columns.clear();
     }
-    EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(invalid));
+    EXPECT_EQ(ProgramErrorCode::InvalidOrderingDescriptor, VerifyError(invalid));
   }
   const auto baseline = VerifyProgram(input);
   ASSERT_TRUE(baseline.has_value());
   ProgramLimits limits;
   limits.maximum_owned_bytes = baseline->owned_bytes - 1U;
-  EXPECT_EQ(ProgramErrorCode::kOwnedBytesLimitExceeded, VerifyError(input, limits));
+  EXPECT_EQ(ProgramErrorCode::OwnedBytesLimitExceeded, VerifyError(input, limits));
 }
 
 TEST(BytecodeProgramTest, ChargesEveryRepeatedComparisonKeyToAnalysisWork) {
@@ -2510,7 +2510,7 @@ TEST(BytecodeProgramTest, ChargesEveryRepeatedComparisonKeyToAnalysisWork) {
   ASSERT_TRUE(VerifyProgram(input).has_value());
   ProgramLimits limits;
   limits.maximum_analysis_edge_words = kAnalysisWordBudget;
-  EXPECT_EQ(ProgramErrorCode::kAnalysisWorkLimitExceeded, VerifyError(input, limits));
+  EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, VerifyError(input, limits));
 }
 
 [[nodiscard]] OrderingRecordDescriptor ReusableMembershipDescriptor(bool track_nulls = true) {
@@ -2530,7 +2530,7 @@ TEST(BytecodeProgramTest, ChargesEveryRepeatedComparisonKeyToAnalysisWork) {
   input.subroutines.push_back(SubroutineDescriptor{
       .entry = Address(5),
       .end = Address(9),
-      .kind = SubroutineKind::kRead,
+      .kind = SubroutineKind::Read,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -2579,7 +2579,7 @@ TEST(BytecodeProgramTest, RejectsUnpublishedMembershipAndMutationAfterSealing) {
 
 TEST(BytecodeProgramTest, KeepsMembershipOwnershipLexicalAndValueSubroutinesResourceFree) {
   auto value = ReusableMembershipCallInput();
-  value.subroutines[0].kind = SubroutineKind::kValue;
+  value.subroutines[0].kind = SubroutineKind::Value;
   EXPECT_FALSE(VerifyProgram(value).has_value());
   auto escaped = ReusableMembershipCallInput();
   escaped.instructions[3] = CloseRelationInstruction{.relation = Relation(0)};
@@ -2655,7 +2655,7 @@ TEST(BytecodeProgramTest, RejectsMembershipWithoutReadinessTrackingOrInitialized
 }
 
 TEST(BytecodeProgramTest, RejectsWrongPurposeAndNoncanonicalReusableMembershipShape) {
-  for (const RelationPurpose purpose : {RelationPurpose::kMembership, RelationPurpose::kLookup}) {
+  for (const RelationPurpose purpose : {RelationPurpose::Membership, RelationPurpose::Lookup}) {
     auto input = MembershipProbeInput();
     input.relations[0].relation_purpose = purpose;
     input.relations[0].track_nulls = false;
@@ -2665,10 +2665,10 @@ TEST(BytecodeProgramTest, RejectsWrongPurposeAndNoncanonicalReusableMembershipSh
   input.relations[0].field_count = 2;
   EXPECT_FALSE(VerifyProgram(input).has_value());
   input = MembershipProbeInput();
-  input.relations[0].key_columns[0].order = BytecodeSortOrder::kDescending;
+  input.relations[0].key_columns[0].order = BytecodeSortOrder::Descending;
   EXPECT_FALSE(VerifyProgram(input).has_value());
   input = MembershipProbeInput();
-  input.relations[0].key_columns[0].null_placement = BytecodeNullPlacement::kLast;
+  input.relations[0].key_columns[0].null_placement = BytecodeNullPlacement::Last;
   EXPECT_FALSE(VerifyProgram(input).has_value());
   input = MembershipProbeInput();
   input.sorters.push_back(input.relations[0]);
@@ -2709,7 +2709,7 @@ TEST(BytecodeProgramTest, RequiresMembershipPublicationBeforeCoroutineYieldAndEn
   std::get<CheckRelationMembershipInstruction>(input.instructions[6]).ready_target = Address(11);
   const auto pending_yield = VerifyProgram(input);
   ASSERT_FALSE(pending_yield.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, pending_yield.error().code);
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, pending_yield.error().code);
   EXPECT_EQ(10U, pending_yield.error().instruction);
   input.instructions[10] = CopyInstruction{.input = Reg(0), .output = Reg(0)};
   EXPECT_FALSE(VerifyProgram(input).has_value());
@@ -2751,7 +2751,7 @@ TEST(BytecodeProgramTest, ResolvesOwnedMembershipLabelsAndRejectsForeignOrNumeri
   ASSERT_TRUE(first->AddRelation(ReusableMembershipDescriptor()).has_value());
   ASSERT_TRUE(first->Append(LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)}));
   ASSERT_TRUE(first->EmitCheckRelationMembership(Relation(0), *ready));
-  ASSERT_TRUE(first->EmitInsertRelation(Relation(0), Reg(0), 1, RelationInsertMode::kKeepExisting,
+  ASSERT_TRUE(first->EmitInsertRelation(Relation(0), Reg(0), 1, RelationInsertMode::KeepExisting,
                                         *inserted));
   ASSERT_TRUE(first->BindLabel(*inserted));
   ASSERT_TRUE(first->Append(SealRelationInstruction{.relation = Relation(0)}));
@@ -2769,19 +2769,19 @@ TEST(BytecodeProgramTest, ResolvesOwnedMembershipLabelsAndRejectsForeignOrNumeri
 
 [[nodiscard]] OrderingRecordDescriptor LookupRelationDescriptor() {
   OrderingRecordDescriptor descriptor = FullOrderingDescriptor();
-  descriptor.relation_purpose = RelationPurpose::kLookup;
+  descriptor.relation_purpose = RelationPurpose::Lookup;
   return descriptor;
 }
 
 [[nodiscard]] ReadCursorDescriptor LookupCursorDescriptor() {
   return ReadCursorDescriptor{
       .root_page = RootPageNumber(0),
-      .storage = CursorStorageKind::kEphemeralIndex,
+      .storage = CursorStorageKind::EphemeralIndex,
       .record_field_count = 2,
       .fields =
           {
-              CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 0},
-              CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField, .record_field = 1},
+              CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 0},
+              CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1},
           },
       .index_columns = {},
       .relation = Relation(0),
@@ -2806,7 +2806,7 @@ TEST(BytecodeProgramTest, ResolvesOwnedMembershipLabelsAndRejectsForeignOrNumeri
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = Address(6),
       },
       SealRelationInstruction{.relation = Relation(0)},
@@ -2828,13 +2828,13 @@ TEST(BytecodeProgramTest, DoesNotRequirePersistentSnapshotForLookupOnlyProgram) 
   auto program = BytecodeProgram::Create(LookupRelationInput());
   ASSERT_TRUE(program.has_value());
   EXPECT_FALSE(program->requires_database_snapshot());
-  EXPECT_EQ(RelationPurpose::kLookup, program->relation(Relation(0)).relation_purpose);
+  EXPECT_EQ(RelationPurpose::Lookup, program->relation(Relation(0)).relation_purpose);
   EXPECT_EQ(Relation(0), program->cursor(Cursor(0)).relation);
   EXPECT_EQ(Cursor(0), program->relation_borrower(Relation(0)));
-  EXPECT_EQ("check_relation_lookup", InstructionKindName(InstructionKind::kCheckRelationLookup));
-  EXPECT_EQ("seal_relation", InstructionKindName(InstructionKind::kSealRelation));
-  EXPECT_EQ("seek_relation_prefix", InstructionKindName(InstructionKind::kSeekRelationPrefix));
-  EXPECT_EQ("next_relation_prefix", InstructionKindName(InstructionKind::kNextRelationPrefix));
+  EXPECT_EQ("check_relation_lookup", InstructionKindName(InstructionKind::CheckRelationLookup));
+  EXPECT_EQ("seal_relation", InstructionKindName(InstructionKind::SealRelation));
+  EXPECT_EQ("seek_relation_prefix", InstructionKindName(InstructionKind::SeekRelationPrefix));
+  EXPECT_EQ("next_relation_prefix", InstructionKindName(InstructionKind::NextRelationPrefix));
 }
 
 TEST(BytecodeProgramTest, KeepsBorrowedLookupDescriptorsAndCapabilitiesConsistent) {
@@ -2861,17 +2861,17 @@ TEST(BytecodeProgramTest, KeepsBorrowedLookupDescriptorsAndCapabilitiesConsisten
   reject(shape);
 
   auto rowid = LookupRelationInput();
-  rowid.cursors[0].fields[1].kind = CursorFieldSourceKind::kRowId;
+  rowid.cursors[0].fields[1].kind = CursorFieldSourceKind::RowId;
   rowid.cursors[0].fields[1].record_field = 0;
   reject(rowid);
 
   auto metadata = LookupRelationInput();
   metadata.cursors[0].index_columns.push_back(
-      IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::kAscending});
+      IndexColumnMetadata{.collation = Symbol(0), .order = BytecodeSortOrder::Ascending});
   reject(metadata);
 
   auto purpose = LookupRelationInput();
-  purpose.relations[0].relation_purpose = RelationPurpose::kMembership;
+  purpose.relations[0].relation_purpose = RelationPurpose::Membership;
   reject(purpose);
   purpose.relations[0].relation_purpose = static_cast<RelationPurpose>(255);
   reject(purpose);
@@ -2881,10 +2881,10 @@ TEST(BytecodeProgramTest, KeepsBorrowedLookupDescriptorsAndCapabilitiesConsisten
   prefix_only.relations[0].key_columns.pop_back();
   reject(prefix_only);
 
-  for (const CursorStorageKind kind : {CursorStorageKind::kRowIdTable, CursorStorageKind::kIndex}) {
+  for (const CursorStorageKind kind : {CursorStorageKind::RowIdTable, CursorStorageKind::Index}) {
     auto persistent = LookupRelationInput();
     persistent.cursors[0] =
-        kind == CursorStorageKind::kRowIdTable ? RowIdCursorDescriptor() : IndexCursorDescriptor();
+        kind == CursorStorageKind::RowIdTable ? RowIdCursorDescriptor() : IndexCursorDescriptor();
     persistent.cursors[0].relation = Relation(0);
     reject(persistent);
   }
@@ -2908,36 +2908,36 @@ TEST(BytecodeProgramTest, KeepsBorrowedLookupDescriptorsAndCapabilitiesConsisten
 TEST(BytecodeProgramTest, RejectsUnsafeBorrowedLookupOperationsAndUninitializedKeys) {
   const std::array<std::pair<Instruction, ProgramErrorCode>, 10> invalid{
       std::pair{Instruction{ResetRelationInstruction{.relation = Relation(0)}},
-                ProgramErrorCode::kCursorStateConflict},
+                ProgramErrorCode::CursorStateConflict},
       std::pair{Instruction{CloseRelationInstruction{.relation = Relation(0)}},
-                ProgramErrorCode::kCursorStateConflict},
+                ProgramErrorCode::CursorStateConflict},
       std::pair{Instruction{SealRelationInstruction{.relation = Relation(0)}},
-                ProgramErrorCode::kCapabilityNotWriting},
+                ProgramErrorCode::CapabilityNotWriting},
       std::pair{Instruction{ContainsRelationInstruction{.relation = Relation(0),
                                                         .first_key = Reg(0),
                                                         .key_count = 2,
                                                         .found_target = Address(12)}},
-                ProgramErrorCode::kCapabilityNotWriting},
+                ProgramErrorCode::CapabilityNotWriting},
       std::pair{Instruction{DeleteRelationInstruction{
                     .relation = Relation(0), .first_key = Reg(0), .key_count = 2}},
-                ProgramErrorCode::kCapabilityNotWriting},
+                ProgramErrorCode::CapabilityNotWriting},
       std::pair{Instruction{RewindRelationInstruction{.relation = Relation(0),
                                                       .empty_target = Address(12)}},
-                ProgramErrorCode::kInvalidOrderingDescriptor},
+                ProgramErrorCode::InvalidOrderingDescriptor},
       std::pair{Instruction{RewindInstruction{.cursor = Cursor(0), .empty_target = Address(12)}},
-                ProgramErrorCode::kInvalidCursorDescriptor},
+                ProgramErrorCode::InvalidCursorDescriptor},
       std::pair{Instruction{
                     ReadFieldInstruction{.cursor = Cursor(0), .field = Field(1), .output = Reg(2)}},
-                ProgramErrorCode::kCursorNotPositioned},
+                ProgramErrorCode::CursorNotPositioned},
       std::pair{
           Instruction{NextRelationPrefixInstruction{
               .cursor = Cursor(0), .first_key = Reg(0), .key_count = 1, .next_target = Address(9)}},
-          ProgramErrorCode::kCursorNotPositioned},
+          ProgramErrorCode::CursorNotPositioned},
       std::pair{Instruction{SeekRelationPrefixInstruction{.cursor = Cursor(0),
                                                           .first_key = Reg(2),
                                                           .key_count = 1,
                                                           .missing_target = Address(12)}},
-                ProgramErrorCode::kUninitializedRegister},
+                ProgramErrorCode::UninitializedRegister},
   };
   for (const auto& [instruction, expected] : invalid) {
     SCOPED_TRACE(InstructionKindName(InstructionKindOf(instruction)));
@@ -2952,13 +2952,13 @@ TEST(BytecodeProgramTest, RejectsUnsafeBorrowedLookupOperationsAndUninitializedK
     std::get<SeekRelationPrefixInstruction>(input.instructions[8]).key_count = width;
     const auto rejected = VerifyProgram(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, rejected.error().code);
   }
   auto before_owner = LookupRelationInput();
   std::swap(before_owner.instructions[2], before_owner.instructions[3]);
   const auto rejected = VerifyProgram(before_owner);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCapabilityNotOpen, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::CapabilityNotOpen, rejected.error().code);
 }
 
 TEST(BytecodeProgramTest, VerifiesWritingLookupNullRowsAndRequiresOnePrivateOwner) {
@@ -2991,7 +2991,7 @@ TEST(BytecodeProgramTest, VerifiesWritingLookupNullRowsAndRequiresOnePrivateOwne
     input.cursors.push_back(LookupCursorDescriptor());
     const auto rejected = BytecodeProgram::Create(input);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, rejected.error().code);
   }
 }
 
@@ -3003,12 +3003,12 @@ TEST(BytecodeProgramTest, ChargesBorrowerMapAndLookupFlowToExistingAnalysisLimit
   memory.maximum_analysis_words = measured->analysis_words;
   EXPECT_TRUE(VerifyProgram(input, memory).has_value());
   --memory.maximum_analysis_words;
-  EXPECT_EQ(ProgramErrorCode::kAnalysisLimitExceeded, VerifyError(input, memory));
+  EXPECT_EQ(ProgramErrorCode::AnalysisLimitExceeded, VerifyError(input, memory));
   ProgramLimits work;
   work.maximum_analysis_edge_words = measured->processed_edge_words;
   EXPECT_TRUE(VerifyProgram(input, work).has_value());
   --work.maximum_analysis_edge_words;
-  EXPECT_EQ(ProgramErrorCode::kAnalysisWorkLimitExceeded, VerifyError(input, work));
+  EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, VerifyError(input, work));
 }
 
 TEST(BytecodeProgramTest, BuilderResolvesLookupBranchesWithoutAcceptingNumericTargets) {
@@ -3031,7 +3031,7 @@ TEST(BytecodeProgramTest, BuilderResolvesLookupBranchesWithoutAcceptingNumericTa
   ASSERT_TRUE(builder->Append(OpenReadCursorInstruction{.cursor = Cursor(0)}));
   ASSERT_TRUE(builder->BindLabel(*check));
   ASSERT_TRUE(builder->EmitCheckRelationLookup(Relation(0), *ready, *done));
-  ASSERT_TRUE(builder->EmitInsertRelation(Relation(0), Reg(0), 2, RelationInsertMode::kKeepExisting,
+  ASSERT_TRUE(builder->EmitInsertRelation(Relation(0), Reg(0), 2, RelationInsertMode::KeepExisting,
                                           *inserted));
   ASSERT_TRUE(builder->BindLabel(*inserted));
   ASSERT_TRUE(builder->Append(SealRelationInstruction{.relation = Relation(0)}));
@@ -3072,7 +3072,7 @@ TEST(BytecodeProgramTest, BuilderResolvesLookupBranchesWithoutAcceptingNumericTa
     ASSERT_TRUE(numeric.has_value());
     const auto rejected = numeric->Append(instruction);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ProgramErrorCode::kBranchRequiresLabel, rejected.error().code);
+    EXPECT_EQ(ProgramErrorCode::BranchRequiresLabel, rejected.error().code);
   }
 }
 
@@ -3088,19 +3088,19 @@ TEST(BytecodeProgramTest, UsesStrongIdsAndStableInstructionMetadata) {
       LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(0)},
       CopyInstruction{.input = Reg(0), .output = Reg(1)},
       UnaryInstruction{
-          .operation = UnaryOperation::kNegate,
+          .operation = UnaryOperation::Negate,
           .input = Reg(0),
           .output = Reg(1),
       },
       BinaryInstruction{
-          .operation = BinaryOperation::kAdd,
+          .operation = BinaryOperation::Add,
           .left = Reg(0),
           .right = Reg(1),
           .output = Reg(2),
       },
       ApplyAffinityInstruction{
           .input = Reg(0),
-          .affinity = TypeAffinity::kNumeric,
+          .affinity = TypeAffinity::Numeric,
           .output = Reg(1),
       },
       MustBeIntegerInstruction{.input = Reg(0), .output = Reg(1)},
@@ -3108,7 +3108,7 @@ TEST(BytecodeProgramTest, UsesStrongIdsAndStableInstructionMetadata) {
       RealStorageAffinityInstruction{.input = Reg(0), .output = Reg(1)},
       CastInstruction{
           .input = Reg(0),
-          .target = CastTarget::kText,
+          .target = CastTarget::Text,
           .output = Reg(1),
       },
       OpenReadCursorInstruction{.cursor = Cursor(0)},
@@ -3129,8 +3129,8 @@ TEST(BytecodeProgramTest, UsesStrongIdsAndStableInstructionMetadata) {
       },
       ReadRowIdInstruction{.cursor = Cursor(0), .output = Reg(0)},
       CompareInstruction{
-          .comparison = SqlComparison::kEqual,
-          .affinity = TypeAffinity::kNumeric,
+          .comparison = SqlComparison::Equal,
+          .affinity = TypeAffinity::Numeric,
           .collation = Symbol(0),
           .left = Reg(0),
           .right = Reg(1),
@@ -3145,7 +3145,7 @@ TEST(BytecodeProgramTest, UsesStrongIdsAndStableInstructionMetadata) {
       },
       JumpInstruction{.target = Address(1)},
       JumpIfInstruction{
-          .condition = JumpCondition::kIfTrue,
+          .condition = JumpCondition::IfTrue,
           .input = Reg(0),
           .target = Address(1),
       },
@@ -3201,8 +3201,8 @@ TEST(BytecodeProgramTest, VerifiesTypedTableInsertInstructions) {
   }
 
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kInsert;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
+  input.statement_kind = ProgramStatementKind::Insert;
+  input.transaction_access = ProgramTransactionAccess::Write;
   input.mutation_result = MutationResultMetadata{
       .publishes_changes = true,
       .publishes_last_insert_rowid = true,
@@ -3213,13 +3213,13 @@ TEST(BytecodeProgramTest, VerifiesTypedTableInsertInstructions) {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = false,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = true,
                   .rowid_alias = false,
                   .default_value = std::nullopt,
@@ -3230,7 +3230,7 @@ TEST(BytecodeProgramTest, VerifiesTypedTableInsertInstructions) {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.constants.emplace_back();
   input.constants.push_back(SqlValue::Text("value"));
@@ -3247,30 +3247,30 @@ TEST(BytecodeProgramTest, VerifiesTypedTableInsertInstructions) {
   EXPECT_TRUE(VerifyProgram(input).has_value());
 
   input.instructions[2] = OpenWriteCursorInstruction{.cursor = WriteCursor(1)};
-  EXPECT_EQ(ProgramErrorCode::kInvalidCursor, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidCursor, VerifyError(input));
   input.instructions[2] = instructions[0];
 
   std::get<BuildTableRecordInstruction>(input.instructions[4]).value_count = 1;
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(input));
   input.instructions[4] = instructions[2];
 
   std::get<BuildTableRecordInstruction>(input.instructions[4]).affinity_mode =
       static_cast<TableRecordAffinityMode>(255);  // NOLINT
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, VerifyError(input));
   input.instructions[4] = instructions[2];
 
   std::get<ResolveInsertRowIdInstruction>(input.instructions[3]).input = Reg(3);
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, VerifyError(input));
   input.instructions[3] = instructions[1];
 
   input.instructions.erase(input.instructions.begin() + 2);
-  EXPECT_EQ(ProgramErrorCode::kCursorNotOpen, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::CursorNotOpen, VerifyError(input));
 }
 
 TEST(BytecodeProgramTest, VerifiesTypedTableDeleteAndRowidSeekModes) {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kDelete;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
+  input.statement_kind = ProgramStatementKind::Delete;
+  input.transaction_access = ProgramTransactionAccess::Write;
   input.mutation_result.publishes_changes = true;
   input.register_count = 1;
   input.constants.push_back(SqlValue::Integer(7));
@@ -3279,7 +3279,7 @@ TEST(BytecodeProgramTest, VerifiesTypedTableDeleteAndRowidSeekModes) {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = false,
                   .rowid_alias = false,
                   .default_value = std::nullopt,
@@ -3290,7 +3290,7 @@ TEST(BytecodeProgramTest, VerifiesTypedTableDeleteAndRowidSeekModes) {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -3303,12 +3303,12 @@ TEST(BytecodeProgramTest, VerifiesTypedTableDeleteAndRowidSeekModes) {
   EXPECT_EQ("delete_table", InstructionKindName(InstructionKindOf(input.instructions[2])));
 
   input.instructions.erase(input.instructions.begin() + 1);
-  EXPECT_EQ(ProgramErrorCode::kCursorNotOpen, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::CursorNotOpen, VerifyError(input));
 
   ProgramInput scan;
-  scan.statement_kind = ProgramStatementKind::kDelete;
-  scan.transaction_access = ProgramTransactionAccess::kWrite;
-  scan.rollback_mode = ProgramRollbackMode::kStatement;
+  scan.statement_kind = ProgramStatementKind::Delete;
+  scan.transaction_access = ProgramTransactionAccess::Write;
+  scan.rollback_mode = ProgramRollbackMode::StatementScope;
   scan.mutation_result.publishes_changes = true;
   scan.cursors.push_back(RowIdCursorDescriptor());
   scan.instructions = {
@@ -3331,7 +3331,7 @@ TEST(BytecodeProgramTest, VerifiesTypedTableDeleteAndRowidSeekModes) {
 
   scan.instructions.erase(scan.instructions.begin() + 1);
   std::get<DeleteCurrentTableInstruction>(scan.instructions[1]).exhausted_target = Address(3);
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, VerifyError(scan));
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, VerifyError(scan));
 
   ProgramInput seek;
   seek.register_count = 1;
@@ -3344,7 +3344,7 @@ TEST(BytecodeProgramTest, VerifiesTypedTableDeleteAndRowidSeekModes) {
           .cursor = Cursor(0),
           .key = Reg(0),
           .missing_target = Address(5),
-          .mode = RowIdSeekMode::kGreater,
+          .mode = RowIdSeekMode::Greater,
       },
       CloseCursorInstruction{.cursor = Cursor(0)},
       HaltInstruction{},
@@ -3352,8 +3352,8 @@ TEST(BytecodeProgramTest, VerifiesTypedTableDeleteAndRowidSeekModes) {
       HaltInstruction{},
   };
   constexpr std::array modes{
-      RowIdSeekMode::kEqual,       RowIdSeekMode::kGreaterOrEqual, RowIdSeekMode::kGreater,
-      RowIdSeekMode::kLessOrEqual, RowIdSeekMode::kLess,
+      RowIdSeekMode::Equal,       RowIdSeekMode::GreaterOrEqual, RowIdSeekMode::Greater,
+      RowIdSeekMode::LessOrEqual, RowIdSeekMode::Less,
   };
   for (const RowIdSeekMode mode : modes) {
     std::get<SeekRowIdInstruction>(seek.instructions[2]).mode = mode;
@@ -3362,14 +3362,14 @@ TEST(BytecodeProgramTest, VerifiesTypedTableDeleteAndRowidSeekModes) {
 
   std::get<SeekRowIdInstruction>(seek.instructions[2]).mode =
       static_cast<RowIdSeekMode>(255);  // NOLINT
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, VerifyError(seek));
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, VerifyError(seek));
 }
 
 TEST(BytecodeProgramTest, VerifiesTypedTableUpdateInstruction) {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kUpdate;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Update;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.mutation_result.publishes_changes = true;
   input.register_count = 3;
   input.constants.push_back(SqlValue::Integer(7));
@@ -3381,7 +3381,7 @@ TEST(BytecodeProgramTest, VerifiesTypedTableUpdateInstruction) {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = false,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
@@ -3392,7 +3392,7 @@ TEST(BytecodeProgramTest, VerifiesTypedTableUpdateInstruction) {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -3418,12 +3418,12 @@ TEST(BytecodeProgramTest, VerifiesTypedTableUpdateInstruction) {
   EXPECT_EQ("update_table", InstructionKindName(InstructionKindOf(input.instructions[5])));
 
   input.instructions.erase(input.instructions.begin() + 3);
-  EXPECT_EQ(ProgramErrorCode::kCursorNotOpen, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::CursorNotOpen, VerifyError(input));
 
   ProgramInput scan;
-  scan.statement_kind = ProgramStatementKind::kUpdate;
-  scan.transaction_access = ProgramTransactionAccess::kWrite;
-  scan.rollback_mode = ProgramRollbackMode::kStatement;
+  scan.statement_kind = ProgramStatementKind::Update;
+  scan.transaction_access = ProgramTransactionAccess::Write;
+  scan.rollback_mode = ProgramRollbackMode::StatementScope;
   scan.mutation_result.publishes_changes = true;
   scan.register_count = 1;
   scan.constants.push_back(SqlValue::Blob(ByteBuffer::CopyOf(record_bytes)));
@@ -3450,14 +3450,14 @@ TEST(BytecodeProgramTest, VerifiesTypedTableUpdateInstruction) {
   EXPECT_EQ("update_current_table", InstructionKindName(InstructionKindOf(scan.instructions[3])));
 
   scan.instructions.erase(scan.instructions.begin() + 2);
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, VerifyError(scan));
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, VerifyError(scan));
 }
 
 TEST(BytecodeProgramTest, VerifiesTypedIndexWriteInstructions) {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kInsert;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Insert;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.mutation_result = MutationResultMetadata{
       .publishes_changes = true,
       .publishes_last_insert_rowid = true,
@@ -3490,15 +3490,15 @@ TEST(BytecodeProgramTest, VerifiesTypedIndexWriteInstructions) {
   EXPECT_EQ("insert_index", InstructionKindName(InstructionKindOf(input.instructions[4])));
 
   std::get<CheckUniqueIndexInstruction>(input.instructions[3]).key_count = 2;
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(input));
   std::get<CheckUniqueIndexInstruction>(input.instructions[3]).key_count = 1;
   std::get<InsertIndexInstruction>(input.instructions[4]).value_count = 1;
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(input));
 
   ProgramInput deletion;
-  deletion.statement_kind = ProgramStatementKind::kDelete;
-  deletion.transaction_access = ProgramTransactionAccess::kWrite;
-  deletion.rollback_mode = ProgramRollbackMode::kStatement;
+  deletion.statement_kind = ProgramStatementKind::Delete;
+  deletion.transaction_access = ProgramTransactionAccess::Write;
+  deletion.rollback_mode = ProgramRollbackMode::StatementScope;
   deletion.mutation_result.publishes_changes = true;
   deletion.register_count = 2;
   deletion.constants.push_back(SqlValue::Text("key"));
@@ -3528,7 +3528,7 @@ TEST(BytecodeProgramTest, VerifiesTypedIndexSeekAndRangeInstructions) {
   input.symbols.emplace_back("BINARY");
   auto descriptor = IndexCursorDescriptor();
   descriptor.fields.push_back(CursorFieldSource{
-      .kind = CursorFieldSourceKind::kRecordField,
+      .kind = CursorFieldSourceKind::RecordField,
       .record_field = 1,
   });
   input.cursors.push_back(std::move(descriptor));
@@ -3544,14 +3544,14 @@ TEST(BytecodeProgramTest, VerifiesTypedIndexSeekAndRangeInstructions) {
           .first_key = Reg(0),
           .key_count = 1,
           .missing_target = Address(8),
-          .mode = IndexSeekMode::kGreaterOrEqual,
+          .mode = IndexSeekMode::GreaterOrEqual,
       },
       CheckIndexRangeInstruction{
           .cursor = Cursor(0),
           .first_key = Reg(0),
           .key_count = 1,
           .end_target = Address(10),
-          .mode = IndexRangeEndMode::kInclusive,
+          .mode = IndexRangeEndMode::Inclusive,
       },
       ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(1)},
       ReadFieldInstruction{.cursor = Cursor(0), .field = Field(1), .output = Reg(2)},
@@ -3568,7 +3568,7 @@ TEST(BytecodeProgramTest, VerifiesTypedIndexSeekAndRangeInstructions) {
 
   for (const std::uint32_t count : {0U, 3U, 65'535U}) {
     input.cursors[0].index_key_field_count = count;
-    EXPECT_EQ(ProgramErrorCode::kInvalidCursorDescriptor, VerifyError(input));
+    EXPECT_EQ(ProgramErrorCode::InvalidCursorDescriptor, VerifyError(input));
   }
   input.cursors[0].index_key_field_count = 1U;
   const auto owned = BytecodeProgram::Create(input);
@@ -3579,28 +3579,28 @@ TEST(BytecodeProgramTest, VerifiesTypedIndexSeekAndRangeInstructions) {
 
   std::get<ReadFieldInstruction>(input.instructions[4]).missing_value_affinity =
       static_cast<TypeAffinity>(255);  // NOLINT
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, VerifyError(input));
   std::get<ReadFieldInstruction>(input.instructions[4]).missing_value_affinity = std::nullopt;
 
   std::get<SeekIndexInstruction>(input.instructions[2]).key_count = 0;
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(input));
   std::get<SeekIndexInstruction>(input.instructions[2]).key_count = 3;
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(input));
   std::get<SeekIndexInstruction>(input.instructions[2]).key_count = 1;
   std::get<SeekIndexInstruction>(input.instructions[2]).mode =
       static_cast<IndexSeekMode>(255);  // NOLINT
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, VerifyError(input));
-  std::get<SeekIndexInstruction>(input.instructions[2]).mode = IndexSeekMode::kGreaterOrEqual;
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, VerifyError(input));
+  std::get<SeekIndexInstruction>(input.instructions[2]).mode = IndexSeekMode::GreaterOrEqual;
   std::get<CheckIndexRangeInstruction>(input.instructions[3]).key_count = 3;
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(input));
   std::get<CheckIndexRangeInstruction>(input.instructions[3]).key_count = 1;
   std::get<CheckIndexRangeInstruction>(input.instructions[3]).mode =
       static_cast<IndexRangeEndMode>(255);  // NOLINT
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, VerifyError(input));
-  std::get<CheckIndexRangeInstruction>(input.instructions[3]).mode = IndexRangeEndMode::kInclusive;
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, VerifyError(input));
+  std::get<CheckIndexRangeInstruction>(input.instructions[3]).mode = IndexRangeEndMode::Inclusive;
 
   input.instructions.erase(input.instructions.begin() + 2);
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, VerifyError(input));
 }
 
 TEST(BytecodeProgramTest, TreatsIndexRangeEndAsUnpositioned) {
@@ -3618,7 +3618,7 @@ TEST(BytecodeProgramTest, TreatsIndexRangeEndAsUnpositioned) {
           .first_key = Reg(0),
           .key_count = 1,
           .end_target = Address(6),
-          .mode = IndexRangeEndMode::kInclusive,
+          .mode = IndexRangeEndMode::Inclusive,
       },
       CloseCursorInstruction{.cursor = Cursor(0)},
       HaltInstruction{},
@@ -3628,7 +3628,7 @@ TEST(BytecodeProgramTest, TreatsIndexRangeEndAsUnpositioned) {
   };
   const auto rejected = VerifyProgram(invalid);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kCursorNotPositioned, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::CursorNotPositioned, rejected.error().code);
 
   ProgramInput merged;
   merged.register_count = 2;
@@ -3643,14 +3643,14 @@ TEST(BytecodeProgramTest, TreatsIndexRangeEndAsUnpositioned) {
           .first_key = Reg(0),
           .key_count = 1,
           .missing_target = Address(7),
-          .mode = IndexSeekMode::kGreaterOrEqual,
+          .mode = IndexSeekMode::GreaterOrEqual,
       },
       CheckIndexRangeInstruction{
           .cursor = Cursor(0),
           .first_key = Reg(0),
           .key_count = 1,
           .end_target = Address(7),
-          .mode = IndexRangeEndMode::kInclusive,
+          .mode = IndexRangeEndMode::Inclusive,
       },
       ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(1)},
       CloseCursorInstruction{.cursor = Cursor(0)},
@@ -3668,7 +3668,7 @@ TEST(BytecodeProgramTest, VerifiesIndexRowidTableLookupInstructions) {
   input.symbols.emplace_back("BINARY");
   auto index = IndexCursorDescriptor();
   index.fields.push_back(CursorFieldSource{
-      .kind = CursorFieldSourceKind::kRecordField,
+      .kind = CursorFieldSourceKind::RecordField,
       .record_field = 1,
   });
   input.cursors.push_back(std::move(index));
@@ -3692,7 +3692,7 @@ TEST(BytecodeProgramTest, VerifiesIndexRowidTableLookupInstructions) {
   EXPECT_EQ("seek_table_rowid", InstructionKindName(InstructionKindOf(input.instructions[4])));
 
   std::get<SeekTableRowIdInstruction>(input.instructions[4]).cursor = Cursor(0);
-  EXPECT_EQ(ProgramErrorCode::kRowIdOperationRequiresRowIdTable, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::RowIdOperationRequiresRowIdTable, VerifyError(input));
 }
 
 TEST(BytecodeProgramTest, VerifiesRowidListLifecycleAndBranches) {
@@ -3721,7 +3721,7 @@ TEST(BytecodeProgramTest, VerifiesRowidListLifecycleAndBranches) {
   EXPECT_EQ("next_rowid_list", InstructionKindName(InstructionKindOf(input.instructions[4])));
 
   input.instructions[0] = LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)};
-  EXPECT_EQ(ProgramErrorCode::kCursorNotOpen, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::CursorNotOpen, VerifyError(input));
 
   ProgramInput conflict;
   conflict.register_count = 1;
@@ -3729,21 +3729,21 @@ TEST(BytecodeProgramTest, VerifiesRowidListLifecycleAndBranches) {
   conflict.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
       JumpIfInstruction{
-          .condition = JumpCondition::kIfTrue,
+          .condition = JumpCondition::IfTrue,
           .input = Reg(0),
           .target = Address(3),
       },
       ClearRowIdListInstruction{},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCursorStateConflict, VerifyError(conflict));
+  EXPECT_EQ(ProgramErrorCode::CursorStateConflict, VerifyError(conflict));
 }
 
 TEST(BytecodeProgramTest, VerifiesCreateTableStorageInstructions) {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kCreateTable;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::CreateTable;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.register_count = 2;
   input.instructions = {
       EnsureDatabaseInitializedInstruction{},
@@ -3758,17 +3758,17 @@ TEST(BytecodeProgramTest, VerifiesCreateTableStorageInstructions) {
   EXPECT_EQ("increment_schema_cookie",
             InstructionKindName(InstructionKindOf(input.instructions[2])));
 
-  input.statement_kind = ProgramStatementKind::kSelect;
-  input.transaction_access = ProgramTransactionAccess::kRead;
-  input.rollback_mode = ProgramRollbackMode::kTransaction;
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
+  input.statement_kind = ProgramStatementKind::Select;
+  input.transaction_access = ProgramTransactionAccess::Read;
+  input.rollback_mode = ProgramRollbackMode::TransactionScope;
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
 }
 
 TEST(BytecodeProgramTest, VerifiesDynamicCreateIndexRootInstruction) {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kCreateIndex;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::CreateIndex;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.register_count = 1;
   input.symbols.emplace_back("BINARY");
   auto descriptor = IndexWriteCursorDescriptor();
@@ -3790,20 +3790,20 @@ TEST(BytecodeProgramTest, VerifiesDynamicCreateIndexRootInstruction) {
   EXPECT_TRUE(created->write_cursor(WriteCursor(0)).pending_root);
 
   input.write_cursors[0].pending_root = false;
-  EXPECT_EQ(ProgramErrorCode::kInvalidRootPage, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRootPage, VerifyError(input));
   input.write_cursors[0].pending_root = true;
   input.write_cursors[0].root_page = RootPageNumber(3);
-  EXPECT_EQ(ProgramErrorCode::kInvalidRootPage, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRootPage, VerifyError(input));
   input.write_cursors[0].root_page = RootPageNumber(0);
   input.instructions[0] = OpenWriteCursorInstruction{.cursor = WriteCursor(0)};
-  EXPECT_EQ(ProgramErrorCode::kInvalidCursorDescriptor, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidCursorDescriptor, VerifyError(input));
 }
 
 TEST(BytecodeProgramTest, VerifiesTypedAnalyzeInstructions) {
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kAnalyze;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Analyze;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.register_count = 3;
   input.constants.push_back(SqlValue::Text("Items"));
   input.symbols.emplace_back("BINARY");
@@ -3813,9 +3813,9 @@ TEST(BytecodeProgramTest, VerifiesTypedAnalyzeInstructions) {
       .root_page = RootPageNumber(0),
       .columns =
           {
-              WriteColumnDescriptor{.affinity = TypeAffinity::kBlob},
-              WriteColumnDescriptor{.affinity = TypeAffinity::kBlob},
-              WriteColumnDescriptor{.affinity = TypeAffinity::kBlob},
+              WriteColumnDescriptor{.affinity = TypeAffinity::Blob},
+              WriteColumnDescriptor{.affinity = TypeAffinity::Blob},
+              WriteColumnDescriptor{.affinity = TypeAffinity::Blob},
           },
       .rowid_alias = std::nullopt,
       .index_columns = {},
@@ -3823,7 +3823,7 @@ TEST(BytecodeProgramTest, VerifiesTypedAnalyzeInstructions) {
       .unique = false,
       .unique_not_null = false,
       .pending_root = true,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -3833,7 +3833,7 @@ TEST(BytecodeProgramTest, VerifiesTypedAnalyzeInstructions) {
       },
       ClearStat1Instruction{
           .cursor = WriteCursor(0),
-          .scope = Stat1ClearScope::kTable,
+          .scope = Stat1ClearScope::Table,
           .name = Reg(0),
       },
       ComputeIndexStat1Instruction{
@@ -3863,11 +3863,11 @@ TEST(BytecodeProgramTest, VerifiesTypedAnalyzeInstructions) {
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   std::get<ComputeIndexStat1Instruction>(input.instructions[3]).policy =
       static_cast<Stat1IndexPolicy>(255);
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, VerifyError(input));
   std::get<ComputeIndexStat1Instruction>(input.instructions[3]).policy = Stat1IndexPolicy::Ordinary;
   std::get<ClearStat1Instruction>(input.instructions[2]).scope =
       static_cast<Stat1ClearScope>(255);  // NOLINT
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
 }
 
 TEST(BytecodeProgramTest, VerifiesSorterBackedIndexRefillAssociationAndAppendPhase) {
@@ -3884,7 +3884,7 @@ TEST(BytecodeProgramTest, RejectsRefillAssociationsOutsideOneMatchingPendingInde
   const auto rejects = [](const auto& mutate) {
     ProgramInput input = IndexRefillProgramInput();
     mutate(input);
-    EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(input));
+    EXPECT_EQ(ProgramErrorCode::InvalidOrderingDescriptor, VerifyError(input));
   };
   rejects([](ProgramInput& input) { input.sorters[0].index_refill_cursor = WriteCursor(1); });
   rejects([](ProgramInput& input) {
@@ -3897,14 +3897,14 @@ TEST(BytecodeProgramTest, RejectsRefillAssociationsOutsideOneMatchingPendingInde
     input.sorters[0].key_columns[0].collation = Symbol(1);
   });
   rejects([](ProgramInput& input) {
-    input.sorters[0].key_columns[0].order = BytecodeSortOrder::kDescending;
-    input.sorters[0].key_columns[0].null_placement = BytecodeNullPlacement::kLast;
+    input.sorters[0].key_columns[0].order = BytecodeSortOrder::Descending;
+    input.sorters[0].key_columns[0].null_placement = BytecodeNullPlacement::Last;
   });
   rejects([](ProgramInput& input) {
-    input.sorters[0].key_columns[0].null_placement = BytecodeNullPlacement::kLast;
+    input.sorters[0].key_columns[0].null_placement = BytecodeNullPlacement::Last;
   });
   rejects([](ProgramInput& input) {
-    input.write_cursors[0].index_columns.back().order = BytecodeSortOrder::kDescending;
+    input.write_cursors[0].index_columns.back().order = BytecodeSortOrder::Descending;
   });
   rejects([](ProgramInput& input) { input.sorters.push_back(input.sorters[0]); });
   rejects([](ProgramInput& input) { input.top_ns.push_back(input.sorters[0]); });
@@ -3915,7 +3915,7 @@ TEST(BytecodeProgramTest, RejectsRefillAssociationsOutsideOneMatchingPendingInde
     input.record_comparisons.push_back(std::move(comparison));
     input.sorters.clear();
   });
-  rejects([](ProgramInput& input) { input.statement_kind = ProgramStatementKind::kAnalyze; });
+  rejects([](ProgramInput& input) { input.statement_kind = ProgramStatementKind::Analyze; });
   rejects([](ProgramInput& input) { input.write_effects.multi_write = false; });
   rejects([](ProgramInput& input) { input.write_effects.may_abort = false; });
 }
@@ -3926,26 +3926,26 @@ TEST(BytecodeProgramTest, RejectsIndexRefillSorterAndWriterPhaseViolations) {
     mutate(input);
     EXPECT_EQ(expected, VerifyError(input));
   };
-  rejects(ProgramErrorCode::kInvalidOrderingDescriptor,
+  rejects(ProgramErrorCode::InvalidOrderingDescriptor,
           [](ProgramInput& input) { input.sorters[0].index_refill_cursor.reset(); });
-  rejects(ProgramErrorCode::kCursorNotOpen, [](ProgramInput& input) {
+  rejects(ProgramErrorCode::CursorNotOpen, [](ProgramInput& input) {
     input.instructions[0] = LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)};
   });
-  rejects(ProgramErrorCode::kCapabilityNotPositioned, [](ProgramInput& input) {
+  rejects(ProgramErrorCode::CapabilityNotPositioned, [](ProgramInput& input) {
     input.instructions[5] = InsertSorterIndexInstruction{.sorter = Sorter(0)};
   });
-  rejects(ProgramErrorCode::kCursorStateConflict, [](ProgramInput& input) {
+  rejects(ProgramErrorCode::CursorStateConflict, [](ProgramInput& input) {
     input.instructions[6] =
         InsertIndexInstruction{.cursor = WriteCursor(0), .first_value = Reg(0), .value_count = 2};
   });
-  rejects(ProgramErrorCode::kCursorStateConflict, [](ProgramInput& input) {
+  rejects(ProgramErrorCode::CursorStateConflict, [](ProgramInput& input) {
     input.instructions[6] =
         CheckUniqueIndexInstruction{.cursor = WriteCursor(0), .first_key = Reg(0), .key_count = 1};
   });
-  rejects(ProgramErrorCode::kCursorStateConflict, [](ProgramInput& input) {
+  rejects(ProgramErrorCode::CursorStateConflict, [](ProgramInput& input) {
     input.instructions[6] = ResetSorterInstruction{.sorter = Sorter(0)};
   });
-  rejects(ProgramErrorCode::kCursorStateConflict, [](ProgramInput& input) {
+  rejects(ProgramErrorCode::CursorStateConflict, [](ProgramInput& input) {
     input.instructions[6] = CloseWriteCursorInstruction{.cursor = WriteCursor(0)};
     input.instructions[7] = InsertSorterIndexInstruction{.sorter = Sorter(0)};
   });
@@ -3954,7 +3954,7 @@ TEST(BytecodeProgramTest, RejectsIndexRefillSorterAndWriterPhaseViolations) {
 TEST(BytecodeProgramTest, RejectsPrivateSorterRefillOfAnOuterIndexWriter) {
   ProgramInput input = IndexRefillProgramInput();
   input.subroutines.push_back(
-      SubroutineDescriptor{.entry = Address(3), .end = Address(8), .kind = SubroutineKind::kRead});
+      SubroutineDescriptor{.entry = Address(3), .end = Address(8), .kind = SubroutineKind::Read});
   input.instructions = {
       CreateIndexRootInstruction{.cursor = WriteCursor(0), .output = Reg(0)},
       CallSubroutineInstruction{.subroutine = SubroutineId{0}},
@@ -3965,7 +3965,7 @@ TEST(BytecodeProgramTest, RejectsPrivateSorterRefillOfAnOuterIndexWriter) {
       CloseSorterInstruction{.sorter = Sorter(0)},
       ReturnSubroutineInstruction{.subroutine = SubroutineId{0}},
   };
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, VerifyError(input));
 }
 
 TEST(BytecodeProgramTest, VerifiesTypedSorterLifecycleAndDataflow) {
@@ -4079,14 +4079,14 @@ TEST(BytecodeProgramTest, RejectsInvalidAggregateDescriptorsRangesAndLifecycle) 
       .argument_count = 0,
   });
   invalid_descriptor.instructions = {HaltInstruction{}};
-  EXPECT_EQ(ProgramErrorCode::kInvalidAggregateDescriptor, VerifyError(invalid_descriptor));
+  EXPECT_EQ(ProgramErrorCode::InvalidAggregateDescriptor, VerifyError(invalid_descriptor));
 
   ProgramInput invalid_id;
   invalid_id.instructions = {
       OpenAggregateInstruction{.aggregate = Aggregate(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kInvalidAggregate, VerifyError(invalid_id));
+  EXPECT_EQ(ProgramErrorCode::InvalidAggregate, VerifyError(invalid_id));
 
   ProgramInput uninitialized;
   uninitialized.register_count = 1;
@@ -4105,7 +4105,7 @@ TEST(BytecodeProgramTest, RejectsInvalidAggregateDescriptorsRangesAndLifecycle) 
       FinalizeAggregateInstruction{.aggregate = Aggregate(0), .output = Reg(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, VerifyError(uninitialized));
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, VerifyError(uninitialized));
 
   ProgramInput zero_argument;
   zero_argument.register_count = 1;
@@ -4145,7 +4145,7 @@ TEST(BytecodeProgramTest, RejectsInvalidAggregateDescriptorsRangesAndLifecycle) 
       ResetAggregateInstruction{.aggregate = Aggregate(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, VerifyError(reset_accumulating));
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(reset_accumulating));
 
   ProgramInput close_accumulating = lifecycle_input();
   close_accumulating.instructions = {
@@ -4153,14 +4153,14 @@ TEST(BytecodeProgramTest, RejectsInvalidAggregateDescriptorsRangesAndLifecycle) 
       CloseAggregateInstruction{.aggregate = Aggregate(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, VerifyError(close_accumulating));
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(close_accumulating));
 
   ProgramInput halt_accumulating = lifecycle_input();
   halt_accumulating.instructions = {
       OpenAggregateInstruction{.aggregate = Aggregate(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, VerifyError(halt_accumulating));
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(halt_accumulating));
 
   ProgramInput step_finalized = lifecycle_input();
   step_finalized.instructions = {
@@ -4172,7 +4172,7 @@ TEST(BytecodeProgramTest, RejectsInvalidAggregateDescriptorsRangesAndLifecycle) 
       },
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, VerifyError(step_finalized));
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(step_finalized));
 
   ProgramInput branch_conflict = lifecycle_input();
   branch_conflict.constants.push_back(SqlValue::Integer(1));
@@ -4180,7 +4180,7 @@ TEST(BytecodeProgramTest, RejectsInvalidAggregateDescriptorsRangesAndLifecycle) 
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
       OpenAggregateInstruction{.aggregate = Aggregate(0)},
       JumpIfInstruction{
-          .condition = JumpCondition::kIfTrue,
+          .condition = JumpCondition::IfTrue,
           .input = Reg(0),
           .target = Address(5),
       },
@@ -4189,7 +4189,7 @@ TEST(BytecodeProgramTest, RejectsInvalidAggregateDescriptorsRangesAndLifecycle) 
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, VerifyError(branch_conflict));
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(branch_conflict));
 
   ProgramInput finalized_halt = lifecycle_input();
   finalized_halt.instructions = {
@@ -4251,9 +4251,9 @@ TEST(BytecodeProgramTest, RequiresAnInitializedValidResidualBoundForTopNBlockRes
       CloseTopNInstruction{.top_n = TopN(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, VerifyError(input));
   input.instructions[2] = ResetTopNInstruction{.top_n = TopN(0), .residual_bound = Reg(2)};
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegister, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidRegister, VerifyError(input));
   input.instructions[2] = ResetTopNInstruction{.top_n = TopN(0), .residual_bound = Reg(0)};
   EXPECT_TRUE(VerifyProgram(input).has_value());
 }
@@ -4278,7 +4278,7 @@ TEST(BytecodeProgramTest, VerifiesTypedRelationLifecycleBranchesAndRecordCompari
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = Address(6),
       },
       ContainsRelationInstruction{
@@ -4326,7 +4326,7 @@ TEST(BytecodeProgramTest, RejectsInvalidRelationDescriptorsRangesEnumsAndLifecyc
       OpenRelationInstruction{.relation = Relation(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kInvalidRelation, VerifyError(invalid_relation));
+  EXPECT_EQ(ProgramErrorCode::InvalidRelation, VerifyError(invalid_relation));
 
   ProgramInput invalid_comparison;
   invalid_comparison.register_count = 1;
@@ -4339,14 +4339,14 @@ TEST(BytecodeProgramTest, RejectsInvalidRelationDescriptorsRangesEnumsAndLifecyc
       },
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kInvalidRecordComparison, VerifyError(invalid_comparison));
+  EXPECT_EQ(ProgramErrorCode::InvalidRecordComparison, VerifyError(invalid_comparison));
 
   ProgramInput malformed_comparison;
   malformed_comparison.symbols.emplace_back("BINARY");
   malformed_comparison.record_comparisons.push_back(RecordComparisonFixtureDescriptor());
   malformed_comparison.record_comparisons.back().key_columns[0].field_index = 2;
   malformed_comparison.instructions = {HaltInstruction{}};
-  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(malformed_comparison));
+  EXPECT_EQ(ProgramErrorCode::InvalidOrderingDescriptor, VerifyError(malformed_comparison));
 
   ProgramInput invalid_mode;
   invalid_mode.register_count = 2;
@@ -4366,7 +4366,7 @@ TEST(BytecodeProgramTest, RejectsInvalidRelationDescriptorsRangesEnumsAndLifecyc
       },
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, VerifyError(invalid_mode));
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, VerifyError(invalid_mode));
 
   ProgramInput read_before_rewind;
   read_before_rewind.register_count = 1;
@@ -4377,7 +4377,7 @@ TEST(BytecodeProgramTest, RejectsInvalidRelationDescriptorsRangesEnumsAndLifecyc
       ReadRelationFieldInstruction{.relation = Relation(0), .field = 0, .output = Reg(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCapabilityNotPositioned, VerifyError(read_before_rewind));
+  EXPECT_EQ(ProgramErrorCode::CapabilityNotPositioned, VerifyError(read_before_rewind));
 
   ProgramInput write_after_rewind;
   write_after_rewind.register_count = 2;
@@ -4393,12 +4393,12 @@ TEST(BytecodeProgramTest, RejectsInvalidRelationDescriptorsRangesEnumsAndLifecyc
           .relation = Relation(0),
           .first_value = Reg(0),
           .value_count = 2,
-          .mode = RelationInsertMode::kKeepExisting,
+          .mode = RelationInsertMode::KeepExisting,
           .duplicate_target = Address(5),
       },
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCapabilityNotWriting, VerifyError(write_after_rewind));
+  EXPECT_EQ(ProgramErrorCode::CapabilityNotWriting, VerifyError(write_after_rewind));
 
   ProgramInput state_conflict;
   state_conflict.symbols.emplace_back("BINARY");
@@ -4410,7 +4410,7 @@ TEST(BytecodeProgramTest, RejectsInvalidRelationDescriptorsRangesEnumsAndLifecyc
       CloseRelationInstruction{.relation = Relation(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, VerifyError(state_conflict));
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(state_conflict));
 }
 
 TEST(BytecodeProgramTest, RejectsInvalidOrderingDescriptorsAndIds) {
@@ -4418,7 +4418,7 @@ TEST(BytecodeProgramTest, RejectsInvalidOrderingDescriptorsAndIds) {
   invalid_descriptor.symbols.emplace_back("BINARY");
   invalid_descriptor.sorters.push_back(OrderingRecordDescriptor{});
   invalid_descriptor.instructions = {HaltInstruction{}};
-  EXPECT_EQ(VerifyError(invalid_descriptor), ProgramErrorCode::kInvalidOrderingDescriptor);
+  EXPECT_EQ(VerifyError(invalid_descriptor), ProgramErrorCode::InvalidOrderingDescriptor);
 
   ProgramInput invalid_column;
   invalid_column.symbols.emplace_back("BINARY");
@@ -4426,14 +4426,14 @@ TEST(BytecodeProgramTest, RejectsInvalidOrderingDescriptorsAndIds) {
   descriptor.key_columns[0].null_placement = static_cast<BytecodeNullPlacement>(2);  // NOLINT
   invalid_column.top_ns.push_back(std::move(descriptor));
   invalid_column.instructions = {HaltInstruction{}};
-  EXPECT_EQ(VerifyError(invalid_column), ProgramErrorCode::kInvalidOrderingDescriptor);
+  EXPECT_EQ(VerifyError(invalid_column), ProgramErrorCode::InvalidOrderingDescriptor);
 
   ProgramInput invalid_sorter;
   invalid_sorter.instructions = {
       OpenSorterInstruction{.sorter = Sorter(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(invalid_sorter), ProgramErrorCode::kInvalidSorter);
+  EXPECT_EQ(VerifyError(invalid_sorter), ProgramErrorCode::InvalidSorter);
 
   ProgramInput invalid_top_n;
   invalid_top_n.register_count = 1;
@@ -4443,7 +4443,7 @@ TEST(BytecodeProgramTest, RejectsInvalidOrderingDescriptorsAndIds) {
       OpenTopNInstruction{.top_n = TopN(0), .bound = Reg(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(invalid_top_n), ProgramErrorCode::kInvalidTopN);
+  EXPECT_EQ(VerifyError(invalid_top_n), ProgramErrorCode::InvalidTopN);
 }
 
 TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
@@ -4456,7 +4456,7 @@ TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
       InsertSorterInstruction{.sorter = Sorter(0), .first_value = Reg(0), .value_count = 2},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(uninitialized_sorter), ProgramErrorCode::kUninitializedRegister);
+  EXPECT_EQ(VerifyError(uninitialized_sorter), ProgramErrorCode::UninitializedRegister);
 
   ProgramInput wrong_sorter_range;
   wrong_sorter_range.register_count = 2;
@@ -4470,7 +4470,7 @@ TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
       InsertSorterInstruction{.sorter = Sorter(0), .first_value = Reg(0), .value_count = 1},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(wrong_sorter_range), ProgramErrorCode::kInvalidRegisterRange);
+  EXPECT_EQ(VerifyError(wrong_sorter_range), ProgramErrorCode::InvalidRegisterRange);
 
   ProgramInput read_before_rewind;
   read_before_rewind.register_count = 1;
@@ -4481,7 +4481,7 @@ TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
       ReadSorterFieldInstruction{.sorter = Sorter(0), .field = 0, .output = Reg(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(read_before_rewind), ProgramErrorCode::kCapabilityNotPositioned);
+  EXPECT_EQ(VerifyError(read_before_rewind), ProgramErrorCode::CapabilityNotPositioned);
 
   ProgramInput pending_required;
   pending_required.register_count = 3;
@@ -4496,7 +4496,7 @@ TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
       InsertTopNInstruction{.top_n = TopN(0), .first_value = Reg(1), .value_count = 2},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(pending_required), ProgramErrorCode::kTopNCandidateRequired);
+  EXPECT_EQ(VerifyError(pending_required), ProgramErrorCode::TopNCandidateRequired);
 
   ProgramInput pending_conflict = std::move(pending_required);
   pending_conflict.instructions[4] = CheckTopNInstruction{
@@ -4507,7 +4507,7 @@ TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
   };
   pending_conflict.instructions[5] = JumpInstruction{.target = Address(6)};
   pending_conflict.instructions.emplace_back(HaltInstruction{});
-  EXPECT_EQ(VerifyError(pending_conflict), ProgramErrorCode::kCapabilityStateConflict);
+  EXPECT_EQ(VerifyError(pending_conflict), ProgramErrorCode::CapabilityStateConflict);
 
   ProgramInput sorter_open_twice;
   sorter_open_twice.symbols.emplace_back("BINARY");
@@ -4517,7 +4517,7 @@ TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
       OpenSorterInstruction{.sorter = Sorter(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(sorter_open_twice), ProgramErrorCode::kCapabilityAlreadyOpen);
+  EXPECT_EQ(VerifyError(sorter_open_twice), ProgramErrorCode::CapabilityAlreadyOpen);
 
   ProgramInput sorter_close_closed;
   sorter_close_closed.symbols.emplace_back("BINARY");
@@ -4526,7 +4526,7 @@ TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
       CloseSorterInstruction{.sorter = Sorter(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(sorter_close_closed), ProgramErrorCode::kCapabilityAlreadyClosed);
+  EXPECT_EQ(VerifyError(sorter_close_closed), ProgramErrorCode::CapabilityAlreadyClosed);
 
   ProgramInput top_n_pending;
   top_n_pending.register_count = 2;
@@ -4551,7 +4551,7 @@ TEST(BytecodeProgramTest, RejectsSorterAndTopNRegisterAndLifecycleViolations) {
       },
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(top_n_pending), ProgramErrorCode::kTopNCandidatePending);
+  EXPECT_EQ(VerifyError(top_n_pending), ProgramErrorCode::TopNCandidatePending);
 }
 
 TEST(BytecodeProgramTest, BuilderResolvesSorterAndTopNBranchLabels) {
@@ -4640,7 +4640,7 @@ TEST(BytecodeProgramTest, BuilderResolvesRelationBranchLabelsAndDescriptors) {
   ASSERT_TRUE(builder.Append(OpenRelationInstruction{.relation = Relation(0)}));
   ASSERT_TRUE(
       builder
-          .EmitInsertRelation(Relation(0), Reg(0), 2, RelationInsertMode::kKeepExisting, *duplicate)
+          .EmitInsertRelation(Relation(0), Reg(0), 2, RelationInsertMode::KeepExisting, *duplicate)
           .has_value());
   ASSERT_TRUE(builder.BindLabel(*duplicate).has_value());
   ASSERT_TRUE(builder.EmitContainsRelation(Relation(0), Reg(0), 1, *found).has_value());
@@ -4687,7 +4687,7 @@ TEST(BytecodeProgramTest, PublishesDirectInputAsImmutableContiguousStorage) {
   EXPECT_EQ(program.result_columns().front().name, "value");
   const auto integer = program.constant(Constant(0)).integer_value();
   EXPECT_EQ(integer.value_or(0), 42);
-  EXPECT_EQ(InstructionKindOf(program.instruction(Address(1))), InstructionKind::kResultRow);
+  EXPECT_EQ(InstructionKindOf(program.instruction(Address(1))), InstructionKind::ResultRow);
   EXPECT_GT(program.verification_metrics().owned_bytes, 0U);
   static_assert(std::is_same_v<decltype(program.instructions()), std::span<const Instruction>>);
 }
@@ -4696,9 +4696,9 @@ TEST(BytecodeProgramTest, PublishesExecutionAndWriteMetadata) {
   static_assert(!std::is_convertible_v<CursorId, WriteCursorId>);
 
   ProgramInput input;
-  input.statement_kind = ProgramStatementKind::kUpdate;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
-  input.rollback_mode = ProgramRollbackMode::kStatement;
+  input.statement_kind = ProgramStatementKind::Update;
+  input.transaction_access = ProgramTransactionAccess::Write;
+  input.rollback_mode = ProgramRollbackMode::StatementScope;
   input.write_effects = {.multi_write = true, .may_abort = true};
   input.mutation_result = MutationResultMetadata{
       .publishes_changes = true,
@@ -4710,13 +4710,13 @@ TEST(BytecodeProgramTest, PublishesExecutionAndWriteMetadata) {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kInteger,
+                  .affinity = TypeAffinity::Integer,
                   .not_null = true,
                   .rowid_alias = true,
                   .default_value = std::nullopt,
               },
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = false,
                   .rowid_alias = false,
                   .default_value = Constant(0),
@@ -4727,16 +4727,16 @@ TEST(BytecodeProgramTest, PublishesExecutionAndWriteMetadata) {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.instructions = {HaltInstruction{}};
 
   auto created = BytecodeProgram::Create(input);
   ASSERT_TRUE(created.has_value());
   const BytecodeProgram& program = *created;
-  EXPECT_EQ(ProgramStatementKind::kUpdate, program.statement_kind());
-  EXPECT_EQ(ProgramTransactionAccess::kWrite, program.transaction_access());
-  EXPECT_EQ(ProgramRollbackMode::kStatement, program.rollback_mode());
+  EXPECT_EQ(ProgramStatementKind::Update, program.statement_kind());
+  EXPECT_EQ(ProgramTransactionAccess::Write, program.transaction_access());
+  EXPECT_EQ(ProgramRollbackMode::StatementScope, program.rollback_mode());
   EXPECT_EQ(input.write_effects, program.write_effects());
   EXPECT_TRUE(program.uses_statement_journal());
   EXPECT_TRUE(program.requires_database_snapshot());
@@ -4744,103 +4744,103 @@ TEST(BytecodeProgramTest, PublishesExecutionAndWriteMetadata) {
   ASSERT_EQ(1U, program.write_cursors().size());
   EXPECT_EQ(RootPageNumber(2), program.write_cursor(WriteCursor(0)).root_page);
 
-  input.statement_kind = ProgramStatementKind::kSelect;
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
+  input.statement_kind = ProgramStatementKind::Select;
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
 
-  input.statement_kind = ProgramStatementKind::kUpdate;
+  input.statement_kind = ProgramStatementKind::Update;
   input.write_cursors.front().columns[1].default_value = Constant(1);
-  EXPECT_EQ(ProgramErrorCode::kInvalidCursorDescriptor, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidCursorDescriptor, VerifyError(input));
 
   input.write_cursors.front().columns[1].default_value = Constant(0);
   input.transaction_access = static_cast<ProgramTransactionAccess>(255);  // NOLINT
-  EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, VerifyError(input));
 }
 
 TEST(BytecodeProgramTest, RequiresCanonicalMutationResultMetadataForEachStatementKind) {
   const auto input_for = [](ProgramStatementKind kind, MutationResultMetadata mutation_result) {
     ProgramInput input;
     input.statement_kind = kind;
-    input.transaction_access = kind == ProgramStatementKind::kSelect
-                                   ? ProgramTransactionAccess::kRead
-                                   : ProgramTransactionAccess::kWrite;
+    input.transaction_access = kind == ProgramStatementKind::Select
+                                   ? ProgramTransactionAccess::Read
+                                   : ProgramTransactionAccess::Write;
     input.mutation_result = mutation_result;
     input.instructions.emplace_back(HaltInstruction{});
     return input;
   };
 
-  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::kSelect, {})).has_value());
-  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::kInsert,
+  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::Select, {})).has_value());
+  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::Insert,
                                       MutationResultMetadata{
                                           .publishes_changes = true,
                                           .publishes_last_insert_rowid = true,
                                       }))
                   .has_value());
-  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::kUpdate,
+  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::Update,
                                       MutationResultMetadata{
                                           .publishes_changes = true,
                                           .publishes_last_insert_rowid = false,
                                       }))
                   .has_value());
-  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::kDelete,
+  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::Delete,
                                       MutationResultMetadata{
                                           .publishes_changes = true,
                                           .publishes_last_insert_rowid = false,
                                       }))
                   .has_value());
-  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::kCreateTable, {})).has_value());
-  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::kCreateIndex, {})).has_value());
-  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::kAnalyze, {})).has_value());
+  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::CreateTable, {})).has_value());
+  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::CreateIndex, {})).has_value());
+  EXPECT_TRUE(VerifyProgram(input_for(ProgramStatementKind::Analyze, {})).has_value());
 
   EXPECT_EQ(
-      ProgramErrorCode::kInvalidExecutionMetadata,
-      VerifyError(input_for(ProgramStatementKind::kSelect, MutationResultMetadata{
-                                                               .publishes_changes = true,
-                                                               .publishes_last_insert_rowid = false,
-                                                           })));
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata,
-            VerifyError(input_for(ProgramStatementKind::kInsert, {})));
-  EXPECT_EQ(
-      ProgramErrorCode::kInvalidExecutionMetadata,
-      VerifyError(input_for(ProgramStatementKind::kUpdate, MutationResultMetadata{
-                                                               .publishes_changes = true,
-                                                               .publishes_last_insert_rowid = true,
-                                                           })));
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata,
-            VerifyError(input_for(ProgramStatementKind::kDelete, {})));
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata,
-            VerifyError(input_for(ProgramStatementKind::kCreateTable,
-                                  MutationResultMetadata{
-                                      .publishes_changes = true,
-                                      .publishes_last_insert_rowid = false,
-                                  })));
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata,
-            VerifyError(input_for(ProgramStatementKind::kCreateIndex,
-                                  MutationResultMetadata{
-                                      .publishes_changes = true,
-                                      .publishes_last_insert_rowid = false,
-                                  })));
-  EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata,
-            VerifyError(
-                input_for(ProgramStatementKind::kAnalyze, MutationResultMetadata{
+      ProgramErrorCode::InvalidExecutionMetadata,
+      VerifyError(input_for(ProgramStatementKind::Select, MutationResultMetadata{
                                                               .publishes_changes = true,
                                                               .publishes_last_insert_rowid = false,
                                                           })));
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata,
+            VerifyError(input_for(ProgramStatementKind::Insert, {})));
+  EXPECT_EQ(
+      ProgramErrorCode::InvalidExecutionMetadata,
+      VerifyError(input_for(ProgramStatementKind::Update, MutationResultMetadata{
+                                                              .publishes_changes = true,
+                                                              .publishes_last_insert_rowid = true,
+                                                          })));
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata,
+            VerifyError(input_for(ProgramStatementKind::Delete, {})));
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata,
+            VerifyError(input_for(ProgramStatementKind::CreateTable,
+                                  MutationResultMetadata{
+                                      .publishes_changes = true,
+                                      .publishes_last_insert_rowid = false,
+                                  })));
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata,
+            VerifyError(input_for(ProgramStatementKind::CreateIndex,
+                                  MutationResultMetadata{
+                                      .publishes_changes = true,
+                                      .publishes_last_insert_rowid = false,
+                                  })));
+  EXPECT_EQ(
+      ProgramErrorCode::InvalidExecutionMetadata,
+      VerifyError(input_for(ProgramStatementKind::Analyze, MutationResultMetadata{
+                                                               .publishes_changes = true,
+                                                               .publishes_last_insert_rowid = false,
+                                                           })));
 }
 
 TEST(BytecodeProgramTest, AdmitsNonReadOnlyDdlWithReadSnapshotAccess) {
-  for (const auto kind : {ProgramStatementKind::kCreateTable, ProgramStatementKind::kCreateIndex}) {
+  for (const auto kind : {ProgramStatementKind::CreateTable, ProgramStatementKind::CreateIndex}) {
     auto builder = ProgramBuilder::Create({}, Resources(0));
     ASSERT_TRUE(builder.has_value());
     ASSERT_TRUE(builder
-                    ->SetExecutionMetadata(kind, ProgramTransactionAccess::kRead,
-                                           ProgramRollbackMode::kStatement)
+                    ->SetExecutionMetadata(kind, ProgramTransactionAccess::Read,
+                                           ProgramRollbackMode::StatementScope)
                     .has_value());
     ASSERT_TRUE(builder->RequireDatabaseSnapshot().has_value());
     ASSERT_TRUE(builder->Append(HaltInstruction{}).has_value());
     auto program = std::move(*builder).Build({});
     ASSERT_TRUE(program.has_value());
     EXPECT_FALSE(program->read_only());
-    EXPECT_EQ(ProgramTransactionAccess::kRead, program->transaction_access());
+    EXPECT_EQ(ProgramTransactionAccess::Read, program->transaction_access());
     EXPECT_TRUE(program->requires_database_snapshot());
     EXPECT_FALSE(program->uses_statement_journal());
     EXPECT_TRUE(program->write_cursors().empty());
@@ -4851,29 +4851,29 @@ TEST(BytecodeProgramTest, AdmitsNonReadOnlyDdlWithReadSnapshotAccess) {
 }
 
 TEST(BytecodeProgramTest, RejectsReadDdlWithoutItsVerifiedSnapshotContract) {
-  for (const auto kind : {ProgramStatementKind::kCreateTable, ProgramStatementKind::kCreateIndex}) {
+  for (const auto kind : {ProgramStatementKind::CreateTable, ProgramStatementKind::CreateIndex}) {
     ProgramInput input;
     input.statement_kind = kind;
-    input.rollback_mode = ProgramRollbackMode::kStatement;
+    input.rollback_mode = ProgramRollbackMode::StatementScope;
     input.instructions.emplace_back(HaltInstruction{});
-    EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
+    EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
     input.requires_database_snapshot = true;
     ASSERT_TRUE(VerifyProgram(input).has_value());
     input.write_effects.multi_write = true;
-    EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
+    EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
     input.write_effects = {};
     input.write_effects.may_abort = true;
-    EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
+    EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
     input.write_effects = {};
-    input.rollback_mode = ProgramRollbackMode::kTransaction;
-    EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
-    input.rollback_mode = ProgramRollbackMode::kStatement;
+    input.rollback_mode = ProgramRollbackMode::TransactionScope;
+    EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
+    input.rollback_mode = ProgramRollbackMode::StatementScope;
     input.register_count = 1U;
     input.instructions = {
         IncrementSchemaCookieInstruction{.output = Reg(0)},
         HaltInstruction{},
     };
-    EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
+    EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
   }
 }
 
@@ -4882,13 +4882,13 @@ TEST(BytecodeProgramTest, RejectsInstructionsOutsideTheirStatementFamily) {
                                   Instruction instruction) {
     ProgramInput input;
     input.statement_kind = kind;
-    input.transaction_access = kind == ProgramStatementKind::kSelect
-                                   ? ProgramTransactionAccess::kRead
-                                   : ProgramTransactionAccess::kWrite;
+    input.transaction_access = kind == ProgramStatementKind::Select
+                                   ? ProgramTransactionAccess::Read
+                                   : ProgramTransactionAccess::Write;
     input.mutation_result = mutation_result;
     input.register_count = 4;
     input.instructions.push_back(instruction);
-    EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, VerifyError(input));
+    EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
   };
   constexpr MutationResultMetadata kInsertResults{
       .publishes_changes = true,
@@ -4899,46 +4899,46 @@ TEST(BytecodeProgramTest, RejectsInstructionsOutsideTheirStatementFamily) {
       .publishes_last_insert_rowid = false,
   };
 
-  expect_rejected(ProgramStatementKind::kDelete, kMutationResults,
+  expect_rejected(ProgramStatementKind::Delete, kMutationResults,
                   ResolveInsertRowIdInstruction{
                       .cursor = WriteCursor(0),
                       .input = Reg(0),
                       .output = Reg(1),
                   });
-  expect_rejected(ProgramStatementKind::kDelete, kMutationResults,
+  expect_rejected(ProgramStatementKind::Delete, kMutationResults,
                   CheckUpdateRowIdInstruction{
                       .cursor = WriteCursor(0),
                       .old_rowid = Reg(0),
                       .new_rowid = Reg(1),
                   });
-  expect_rejected(ProgramStatementKind::kInsert, kInsertResults,
+  expect_rejected(ProgramStatementKind::Insert, kInsertResults,
                   CreateIndexRootInstruction{
                       .cursor = WriteCursor(0),
                       .output = Reg(0),
                   });
-  expect_rejected(ProgramStatementKind::kSelect, {},
+  expect_rejected(ProgramStatementKind::Select, {},
                   BuildTableRecordInstruction{
                       .cursor = WriteCursor(0),
                       .first_value = Reg(0),
                       .value_count = 1,
                       .output = Reg(1),
                   });
-  expect_rejected(ProgramStatementKind::kUpdate, kMutationResults,
+  expect_rejected(ProgramStatementKind::Update, kMutationResults,
                   InsertTableInstruction{
                       .cursor = WriteCursor(0),
                       .rowid = Reg(0),
                       .record = Reg(1),
                   });
-  expect_rejected(ProgramStatementKind::kInsert, kInsertResults,
+  expect_rejected(ProgramStatementKind::Insert, kInsertResults,
                   DeleteTableInstruction{.cursor = WriteCursor(0), .rowid = Reg(0)});
-  expect_rejected(ProgramStatementKind::kDelete, kMutationResults,
+  expect_rejected(ProgramStatementKind::Delete, kMutationResults,
                   UpdateTableInstruction{
                       .cursor = WriteCursor(0),
                       .old_rowid = Reg(0),
                       .new_rowid = Reg(1),
                       .record = Reg(2),
                   });
-  expect_rejected(ProgramStatementKind::kUpdate, kMutationResults,
+  expect_rejected(ProgramStatementKind::Update, kMutationResults,
                   ResultRowInstruction{.first = Reg(0), .count = 1});
 }
 
@@ -4961,7 +4961,7 @@ TEST(BytecodeProgramTest, CanonicalizesCallerStorageBeforePublication) {
   input.constants.front() = SqlValue::Integer(99);
   input.symbols.front() = "changed";
   input.cursors.front().root_page = RootPageNumber(99);
-  EXPECT_EQ(InstructionKindOf(created->instructions().front()), InstructionKind::kLoadConstant);
+  EXPECT_EQ(InstructionKindOf(created->instructions().front()), InstructionKind::LoadConstant);
   EXPECT_EQ(created->cursors().front().root_page, RootPageNumber(2));
   EXPECT_EQ(created->constant(Constant(0)).integer_value().value_or(0), 42);
   EXPECT_EQ(created->symbol(Symbol(0)), "BINARY");
@@ -4974,7 +4974,7 @@ TEST(BytecodeProgramTest, CanonicalizationDropsExcessCallerCapacity) {
 
   ProgramLimits limits;
   limits.maximum_owned_bytes = sizeof(Instruction) * 8;
-  EXPECT_EQ(VerifyError(input, limits), ProgramErrorCode::kOwnedBytesLimitExceeded);
+  EXPECT_EQ(VerifyError(input, limits), ProgramErrorCode::OwnedBytesLimitExceeded);
 
   auto created = BytecodeProgram::Create(input, limits);
   ASSERT_TRUE(created.has_value());
@@ -4995,7 +4995,7 @@ TEST(BytecodeProgramTest, BuilderResolvesOwnedForwardAndBackwardLabels) {
   ASSERT_TRUE(done.has_value());
   ASSERT_TRUE(builder.BindLabel(*loop).has_value());
   ASSERT_TRUE(builder.Append(LoadConstantInstruction{.constant = *constant, .output = Reg(0)}));
-  ASSERT_TRUE(builder.EmitJumpIf(Reg(0), JumpCondition::kIfTrue, *done));
+  ASSERT_TRUE(builder.EmitJumpIf(Reg(0), JumpCondition::IfTrue, *done));
   ASSERT_TRUE(builder.EmitJump(*loop));
   ASSERT_TRUE(builder.BindLabel(*done).has_value());
   ASSERT_TRUE(builder.Append(ResultRowInstruction{.first = Reg(0), .count = 1}));
@@ -5028,9 +5028,9 @@ TEST(BytecodeProgramTest, BuilderPublishesWriteExecutionMetadata) {
   auto default_value = builder.AddConstant(SqlValue::Text("default"));
   ASSERT_TRUE(default_value.has_value());
   ASSERT_TRUE(builder
-                  .SetExecutionMetadata(ProgramStatementKind::kInsert,
-                                        ProgramTransactionAccess::kWrite,
-                                        ProgramRollbackMode::kTransaction,
+                  .SetExecutionMetadata(ProgramStatementKind::Insert,
+                                        ProgramTransactionAccess::Write,
+                                        ProgramRollbackMode::TransactionScope,
                                         MutationResultMetadata{
                                             .publishes_changes = true,
                                             .publishes_last_insert_rowid = true,
@@ -5045,7 +5045,7 @@ TEST(BytecodeProgramTest, BuilderPublishesWriteExecutionMetadata) {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = false,
                   .rowid_alias = false,
                   .default_value = *default_value,
@@ -5056,7 +5056,7 @@ TEST(BytecodeProgramTest, BuilderPublishesWriteExecutionMetadata) {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   ASSERT_TRUE(cursor.has_value());
   ASSERT_TRUE(builder.Append(HaltInstruction{}).has_value());
@@ -5064,8 +5064,8 @@ TEST(BytecodeProgramTest, BuilderPublishesWriteExecutionMetadata) {
   auto program = std::move(builder).Build({});
   ASSERT_TRUE(program.has_value());
   EXPECT_EQ(WriteCursorId(0), *cursor);
-  EXPECT_EQ(ProgramStatementKind::kInsert, program->statement_kind());
-  EXPECT_EQ(ProgramTransactionAccess::kWrite, program->transaction_access());
+  EXPECT_EQ(ProgramStatementKind::Insert, program->statement_kind());
+  EXPECT_EQ(ProgramTransactionAccess::Write, program->transaction_access());
   EXPECT_TRUE(program->requires_database_snapshot());
   EXPECT_EQ(1U, program->write_cursors().size());
 }
@@ -5080,16 +5080,16 @@ TEST(BytecodeProgramTest, BuilderRejectsDirectNumericBranchesAndForeignLabels) {
   ASSERT_TRUE(label.has_value());
   auto direct = first->Append(JumpInstruction{.target = Address(0)});
   ASSERT_FALSE(direct.has_value());
-  EXPECT_EQ(direct.error().code, ProgramErrorCode::kBranchRequiresLabel);
+  EXPECT_EQ(direct.error().code, ProgramErrorCode::BranchRequiresLabel);
   auto direct_index = first->Append(SeekIndexInstruction{
       .cursor = Cursor(0),
       .first_key = Reg(0),
       .key_count = 1,
       .missing_target = Address(0),
-      .mode = IndexSeekMode::kEqual,
+      .mode = IndexSeekMode::Equal,
   });
   ASSERT_FALSE(direct_index.has_value());
-  EXPECT_EQ(direct_index.error().code, ProgramErrorCode::kBranchRequiresLabel);
+  EXPECT_EQ(direct_index.error().code, ProgramErrorCode::BranchRequiresLabel);
   auto direct_index_range = first->Append(CheckIndexRangeInstruction{
       .cursor = Cursor(0),
       .first_key = Reg(0),
@@ -5097,19 +5097,19 @@ TEST(BytecodeProgramTest, BuilderRejectsDirectNumericBranchesAndForeignLabels) {
       .end_target = Address(0),
   });
   ASSERT_FALSE(direct_index_range.has_value());
-  EXPECT_EQ(direct_index_range.error().code, ProgramErrorCode::kBranchRequiresLabel);
+  EXPECT_EQ(direct_index_range.error().code, ProgramErrorCode::BranchRequiresLabel);
   const auto direct_last =
       first->Append(LastInstruction{.cursor = Cursor(0), .empty_target = Address(0)});
   ASSERT_FALSE(direct_last.has_value());
-  EXPECT_EQ(direct_last.error().code, ProgramErrorCode::kBranchRequiresLabel);
+  EXPECT_EQ(direct_last.error().code, ProgramErrorCode::BranchRequiresLabel);
   const auto direct_previous =
       first->Append(PreviousInstruction{.cursor = Cursor(0), .previous_target = Address(0)});
   ASSERT_FALSE(direct_previous.has_value());
-  EXPECT_EQ(direct_previous.error().code, ProgramErrorCode::kBranchRequiresLabel);
+  EXPECT_EQ(direct_previous.error().code, ProgramErrorCode::BranchRequiresLabel);
   const auto direct_sorter =
       first->Append(RewindSorterInstruction{.sorter = Sorter(0), .empty_target = Address(0)});
   ASSERT_FALSE(direct_sorter.has_value());
-  EXPECT_EQ(direct_sorter.error().code, ProgramErrorCode::kBranchRequiresLabel);
+  EXPECT_EQ(direct_sorter.error().code, ProgramErrorCode::BranchRequiresLabel);
   const auto direct_top_n = first->Append(CheckTopNInstruction{
       .top_n = TopN(0),
       .first_key = Reg(0),
@@ -5117,11 +5117,11 @@ TEST(BytecodeProgramTest, BuilderRejectsDirectNumericBranchesAndForeignLabels) {
       .rejected_target = Address(0),
   });
   ASSERT_FALSE(direct_top_n.has_value());
-  EXPECT_EQ(direct_top_n.error().code, ProgramErrorCode::kBranchRequiresLabel);
+  EXPECT_EQ(direct_top_n.error().code, ProgramErrorCode::BranchRequiresLabel);
 
   auto foreign = second->EmitJump(*label);
   ASSERT_FALSE(foreign.has_value());
-  EXPECT_EQ(foreign.error().code, ProgramErrorCode::kForeignLabel);
+  EXPECT_EQ(foreign.error().code, ProgramErrorCode::ForeignLabel);
 }
 
 TEST(BytecodeProgramTest, BuilderRejectsDoubleBoundAndUnboundLabels) {
@@ -5136,12 +5136,12 @@ TEST(BytecodeProgramTest, BuilderRejectsDoubleBoundAndUnboundLabels) {
   ASSERT_TRUE(builder.BindLabel(*bound).has_value());
   auto rebound = builder.BindLabel(*bound);
   ASSERT_FALSE(rebound.has_value());
-  EXPECT_EQ(rebound.error().code, ProgramErrorCode::kLabelAlreadyBound);
+  EXPECT_EQ(rebound.error().code, ProgramErrorCode::LabelAlreadyBound);
   ASSERT_TRUE(builder.Append(HaltInstruction{}));
 
   auto program = std::move(builder).Build({});
   ASSERT_FALSE(program.has_value());
-  EXPECT_EQ(program.error().code, ProgramErrorCode::kUnboundLabel);
+  EXPECT_EQ(program.error().code, ProgramErrorCode::UnboundLabel);
 }
 
 TEST(BytecodeProgramTest, MovingBuilderTransfersAndInvalidatesLabelOwner) {
@@ -5156,11 +5156,11 @@ TEST(BytecodeProgramTest, MovingBuilderTransfersAndInvalidatesLabelOwner) {
   // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   auto source_label = source.CreateLabel();
   ASSERT_FALSE(source_label.has_value());
-  EXPECT_EQ(source_label.error().code, ProgramErrorCode::kInvalidBuilder);
+  EXPECT_EQ(source_label.error().code, ProgramErrorCode::InvalidBuilder);
   auto source_append = source.Append(HaltInstruction{});
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(source_append.has_value());
-  EXPECT_EQ(source_append.error().code, ProgramErrorCode::kInvalidBuilder);
+  EXPECT_EQ(source_append.error().code, ProgramErrorCode::InvalidBuilder);
 
   ASSERT_TRUE(destination.BindLabel(*label).has_value());
   ASSERT_TRUE(destination.Append(HaltInstruction{}));
@@ -5234,7 +5234,7 @@ TEST(BytecodeProgramTest, BuilderResolvesSeekSuccessAndMissingPaths) {
   ASSERT_TRUE(done.has_value());
   ASSERT_TRUE(builder.Append(LoadConstantInstruction{.constant = *constant, .output = Reg(0)}));
   ASSERT_TRUE(builder.Append(OpenReadCursorInstruction{.cursor = *cursor}));
-  ASSERT_TRUE(builder.EmitSeekRowId(*cursor, Reg(0), *missing, RowIdSeekMode::kGreater));
+  ASSERT_TRUE(builder.EmitSeekRowId(*cursor, Reg(0), *missing, RowIdSeekMode::Greater));
   ASSERT_TRUE(builder.Append(CloseCursorInstruction{.cursor = *cursor}));
   ASSERT_TRUE(builder.EmitJump(*done));
   ASSERT_TRUE(builder.BindLabel(*missing).has_value());
@@ -5247,7 +5247,7 @@ TEST(BytecodeProgramTest, BuilderResolvesSeekSuccessAndMissingPaths) {
   ASSERT_TRUE(program.has_value());
   EXPECT_EQ(std::get<SeekRowIdInstruction>(program->instructions()[2]).missing_target, Address(5));
   EXPECT_EQ(std::get<SeekRowIdInstruction>(program->instructions()[2]).mode,
-            RowIdSeekMode::kGreater);
+            RowIdSeekMode::Greater);
 }
 
 TEST(BytecodeProgramTest, BuilderResolvesIndexRangeControlFlow) {
@@ -5270,11 +5270,11 @@ TEST(BytecodeProgramTest, BuilderResolvesIndexRangeControlFlow) {
 
   ASSERT_TRUE(builder.Append(LoadConstantInstruction{.constant = *key, .output = Reg(0)}));
   ASSERT_TRUE(builder.Append(OpenReadCursorInstruction{.cursor = *cursor}));
-  ASSERT_TRUE(builder.EmitSeekIndex(*cursor, Reg(0), 1, *unpositioned_done,
-                                    IndexSeekMode::kGreaterOrEqual));
+  ASSERT_TRUE(
+      builder.EmitSeekIndex(*cursor, Reg(0), 1, *unpositioned_done, IndexSeekMode::GreaterOrEqual));
   ASSERT_TRUE(builder.BindLabel(*loop));
   ASSERT_TRUE(builder.EmitCheckIndexRange(*cursor, Reg(0), 1, *positioned_done,
-                                          IndexRangeEndMode::kInclusive));
+                                          IndexRangeEndMode::Inclusive));
   ASSERT_TRUE(builder.EmitNext(*cursor, *loop));
   ASSERT_TRUE(builder.BindLabel(*unpositioned_done));
   ASSERT_TRUE(builder.Append(CloseCursorInstruction{.cursor = *cursor}));
@@ -5288,10 +5288,10 @@ TEST(BytecodeProgramTest, BuilderResolvesIndexRangeControlFlow) {
   ASSERT_EQ(9U, program->instructions().size());
   const auto& seek = std::get<SeekIndexInstruction>(program->instructions()[2]);
   EXPECT_EQ(Address(5), seek.missing_target);
-  EXPECT_EQ(IndexSeekMode::kGreaterOrEqual, seek.mode);
+  EXPECT_EQ(IndexSeekMode::GreaterOrEqual, seek.mode);
   const auto& range = std::get<CheckIndexRangeInstruction>(program->instructions()[3]);
   EXPECT_EQ(Address(7), range.end_target);
-  EXPECT_EQ(IndexRangeEndMode::kInclusive, range.mode);
+  EXPECT_EQ(IndexRangeEndMode::Inclusive, range.mode);
 }
 
 TEST(BytecodeProgramTest, BuilderResolvesRowidListIterationLabels) {
@@ -5356,7 +5356,7 @@ TEST(BytecodeProgramTest, RejectsReadFromUnpositionedCursor) {
       HaltInstruction{},
   };
 
-  EXPECT_EQ(VerifyError(input), ProgramErrorCode::kCursorNotPositioned);
+  EXPECT_EQ(VerifyError(input), ProgramErrorCode::CursorNotPositioned);
 }
 
 TEST(BytecodeProgramTest, RejectsIncompatibleCursorStatesAtControlFlowJoin) {
@@ -5370,7 +5370,7 @@ TEST(BytecodeProgramTest, RejectsIncompatibleCursorStatesAtControlFlowJoin) {
       HaltInstruction{},
   };
 
-  EXPECT_EQ(VerifyError(input), ProgramErrorCode::kCursorStateConflict);
+  EXPECT_EQ(VerifyError(input), ProgramErrorCode::CursorStateConflict);
 }
 
 TEST(BytecodeProgramTest, MergesRegisterInitializationByIntersection) {
@@ -5381,7 +5381,7 @@ TEST(BytecodeProgramTest, MergesRegisterInitializationByIntersection) {
   input.instructions = {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
       JumpIfInstruction{
-          .condition = JumpCondition::kIfTrue,
+          .condition = JumpCondition::IfTrue,
           .input = Reg(0),
           .target = Address(3),
       },
@@ -5390,7 +5390,7 @@ TEST(BytecodeProgramTest, MergesRegisterInitializationByIntersection) {
       HaltInstruction{},
   };
 
-  EXPECT_EQ(VerifyError(input), ProgramErrorCode::kUninitializedRegister);
+  EXPECT_EQ(VerifyError(input), ProgramErrorCode::UninitializedRegister);
 }
 
 TEST(BytecodeProgramTest, RejectsInvalidDescriptorAndStorageSpecificOperations) {
@@ -5398,26 +5398,26 @@ TEST(BytecodeProgramTest, RejectsInvalidDescriptorAndStorageSpecificOperations) 
   auto root_zero = RowIdCursorDescriptor();
   root_zero.root_page = RootPageNumber(0);
   bad_root.cursors.push_back(std::move(root_zero));
-  EXPECT_EQ(VerifyError(bad_root), ProgramErrorCode::kInvalidRootPage);
+  EXPECT_EQ(VerifyError(bad_root), ProgramErrorCode::InvalidRootPage);
 
   ProgramInput bad_descriptor = ScalarProgramInput();
   bad_descriptor.symbols.emplace_back("BINARY");
   auto descriptor = IndexCursorDescriptor();
   descriptor.index_columns.pop_back();
   bad_descriptor.cursors.push_back(std::move(descriptor));
-  EXPECT_EQ(VerifyError(bad_descriptor), ProgramErrorCode::kInvalidCursorDescriptor);
+  EXPECT_EQ(VerifyError(bad_descriptor), ProgramErrorCode::InvalidCursorDescriptor);
 
   ProgramInput missing_constant = ScalarProgramInput();
   auto constant_descriptor = RowIdCursorDescriptor();
-  constant_descriptor.fields[0].missing_value_kind = MissingFieldValueKind::kConstant;
+  constant_descriptor.fields[0].missing_value_kind = MissingFieldValueKind::Constant;
   missing_constant.cursors.push_back(std::move(constant_descriptor));
-  EXPECT_EQ(VerifyError(missing_constant), ProgramErrorCode::kInvalidCursorDescriptor);
+  EXPECT_EQ(VerifyError(missing_constant), ProgramErrorCode::InvalidCursorDescriptor);
 
   ProgramInput forbidden_rowid_default = ScalarProgramInput();
   auto rowid_descriptor = RowIdCursorDescriptor();
-  rowid_descriptor.fields[1].missing_value_kind = MissingFieldValueKind::kUnsupported;
+  rowid_descriptor.fields[1].missing_value_kind = MissingFieldValueKind::Unsupported;
   forbidden_rowid_default.cursors.push_back(std::move(rowid_descriptor));
-  EXPECT_EQ(VerifyError(forbidden_rowid_default), ProgramErrorCode::kInvalidCursorDescriptor);
+  EXPECT_EQ(VerifyError(forbidden_rowid_default), ProgramErrorCode::InvalidCursorDescriptor);
 
   ProgramInput bad_seek;
   bad_seek.register_count = 1;
@@ -5435,7 +5435,7 @@ TEST(BytecodeProgramTest, RejectsInvalidDescriptorAndStorageSpecificOperations) 
       CloseCursorInstruction{.cursor = Cursor(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(bad_seek), ProgramErrorCode::kRowIdOperationRequiresRowIdTable);
+  EXPECT_EQ(VerifyError(bad_seek), ProgramErrorCode::RowIdOperationRequiresRowIdTable);
 
   ProgramInput bad_index_seek;
   bad_index_seek.register_count = 1;
@@ -5453,7 +5453,7 @@ TEST(BytecodeProgramTest, RejectsInvalidDescriptorAndStorageSpecificOperations) 
       CloseCursorInstruction{.cursor = Cursor(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(bad_index_seek), ProgramErrorCode::kIndexOperationRequiresIndex);
+  EXPECT_EQ(VerifyError(bad_index_seek), ProgramErrorCode::IndexOperationRequiresIndex);
 
   bad_index_seek.instructions[2] = CheckIndexRangeInstruction{
       .cursor = Cursor(0),
@@ -5461,18 +5461,18 @@ TEST(BytecodeProgramTest, RejectsInvalidDescriptorAndStorageSpecificOperations) 
       .key_count = 1,
       .end_target = Address(4),
   };
-  EXPECT_EQ(VerifyError(bad_index_seek), ProgramErrorCode::kIndexOperationRequiresIndex);
+  EXPECT_EQ(VerifyError(bad_index_seek), ProgramErrorCode::IndexOperationRequiresIndex);
 }
 
 TEST(BytecodeProgramTest, RejectsInvalidOperandsResultShapeAndText) {
   auto invalid_register = ScalarProgramInput();
   invalid_register.instructions[0] =
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)};
-  EXPECT_EQ(VerifyError(invalid_register), ProgramErrorCode::kInvalidRegister);
+  EXPECT_EQ(VerifyError(invalid_register), ProgramErrorCode::InvalidRegister);
 
   auto invalid_target = ScalarProgramInput();
   invalid_target.instructions[0] = JumpInstruction{.target = Address(9)};
-  EXPECT_EQ(VerifyError(invalid_target), ProgramErrorCode::kInvalidBranchTarget);
+  EXPECT_EQ(VerifyError(invalid_target), ProgramErrorCode::InvalidBranchTarget);
 
   auto invalid_condition = ScalarProgramInput();
   invalid_condition.instructions = {
@@ -5485,15 +5485,15 @@ TEST(BytecodeProgramTest, RejectsInvalidOperandsResultShapeAndText) {
       ResultRowInstruction{.first = Reg(0), .count = 1},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(invalid_condition), ProgramErrorCode::kInvalidEnumValue);
+  EXPECT_EQ(VerifyError(invalid_condition), ProgramErrorCode::InvalidEnumValue);
 
   auto invalid_shape = ScalarProgramInput();
   invalid_shape.instructions[1] = ResultRowInstruction{.first = Reg(0), .count = 0};
-  EXPECT_EQ(VerifyError(invalid_shape), ProgramErrorCode::kResultShapeMismatch);
+  EXPECT_EQ(VerifyError(invalid_shape), ProgramErrorCode::ResultShapeMismatch);
 
   auto invalid_symbol = ScalarProgramInput();
   invalid_symbol.symbols.emplace_back("bad\0symbol", 10);
-  EXPECT_EQ(VerifyError(invalid_symbol), ProgramErrorCode::kInvalidText);
+  EXPECT_EQ(VerifyError(invalid_symbol), ProgramErrorCode::InvalidText);
 }
 
 TEST(BytecodeProgramTest, RejectsUnreachableAndFallthroughPastEndInstructions) {
@@ -5503,13 +5503,13 @@ TEST(BytecodeProgramTest, RejectsUnreachableAndFallthroughPastEndInstructions) {
       HaltInstruction{},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(unreachable), ProgramErrorCode::kUnreachableInstruction);
+  EXPECT_EQ(VerifyError(unreachable), ProgramErrorCode::UnreachableInstruction);
 
   ProgramInput fallthrough;
   fallthrough.constants.push_back(SqlValue::Integer(1));
   fallthrough.instructions = {LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)}};
   fallthrough.register_count = 1;
-  EXPECT_EQ(VerifyError(fallthrough), ProgramErrorCode::kFallthroughPastEnd);
+  EXPECT_EQ(VerifyError(fallthrough), ProgramErrorCode::FallthroughPastEnd);
 }
 
 TEST(BytecodeProgramTest, EnforcesBuilderCountAndOwnedByteLimitsIncrementally) {
@@ -5526,17 +5526,17 @@ TEST(BytecodeProgramTest, EnforcesBuilderCountAndOwnedByteLimitsIncrementally) {
   ASSERT_TRUE(builder.AddSymbol("bin").has_value());
   auto second_symbol = builder.AddSymbol("more");
   ASSERT_FALSE(second_symbol.has_value());
-  EXPECT_EQ(second_symbol.error().code, ProgramErrorCode::kSymbolLimitExceeded);
+  EXPECT_EQ(second_symbol.error().code, ProgramErrorCode::SymbolLimitExceeded);
 
   ASSERT_TRUE(builder.CreateLabel().has_value());
   auto second_label = builder.CreateLabel();
   ASSERT_FALSE(second_label.has_value());
-  EXPECT_EQ(second_label.error().code, ProgramErrorCode::kLabelLimitExceeded);
+  EXPECT_EQ(second_label.error().code, ProgramErrorCode::LabelLimitExceeded);
 
   ASSERT_TRUE(builder.Append(HaltInstruction{}));
   auto second_instruction = builder.Append(HaltInstruction{});
   ASSERT_FALSE(second_instruction.has_value());
-  EXPECT_EQ(second_instruction.error().code, ProgramErrorCode::kInstructionLimitExceeded);
+  EXPECT_EQ(second_instruction.error().code, ProgramErrorCode::InstructionLimitExceeded);
 
   ProgramLimits ordering_limits;
   ordering_limits.maximum_sorters = 0;
@@ -5559,11 +5559,11 @@ TEST(BytecodeProgramTest, EnforcesBuilderCountAndOwnedByteLimitsIncrementally) {
   });
   ASSERT_FALSE(sorter_limit.has_value());
   ASSERT_FALSE(top_n_limit.has_value());
-  EXPECT_EQ(sorter_limit.error().code, ProgramErrorCode::kSorterLimitExceeded);
-  EXPECT_EQ(top_n_limit.error().code, ProgramErrorCode::kTopNLimitExceeded);
-  EXPECT_EQ(relation_limit.error().code, ProgramErrorCode::kRelationLimitExceeded);
-  EXPECT_EQ(comparison_limit.error().code, ProgramErrorCode::kRecordComparisonLimitExceeded);
-  EXPECT_EQ(aggregate_limit.error().code, ProgramErrorCode::kAggregateLimitExceeded);
+  EXPECT_EQ(sorter_limit.error().code, ProgramErrorCode::SorterLimitExceeded);
+  EXPECT_EQ(top_n_limit.error().code, ProgramErrorCode::TopNLimitExceeded);
+  EXPECT_EQ(relation_limit.error().code, ProgramErrorCode::RelationLimitExceeded);
+  EXPECT_EQ(comparison_limit.error().code, ProgramErrorCode::RecordComparisonLimitExceeded);
+  EXPECT_EQ(aggregate_limit.error().code, ProgramErrorCode::AggregateLimitExceeded);
 }
 
 TEST(BytecodeProgramTest, ReservesEmissionStorageWithoutPublishingResources) {
@@ -5592,19 +5592,19 @@ TEST(BytecodeProgramTest, RejectsInvalidEmissionCapacityAndMovedBuilders) {
   ProgramBuilder builder = std::move(*created);
   const auto instructions = builder.ReserveInstructionCapacity(3);
   ASSERT_FALSE(instructions.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInstructionLimitExceeded, instructions.error().code);
+  EXPECT_EQ(ProgramErrorCode::InstructionLimitExceeded, instructions.error().code);
   const auto labels = builder.ReserveLabelCapacity(3);
   ASSERT_FALSE(labels.has_value());
-  EXPECT_EQ(ProgramErrorCode::kLabelLimitExceeded, labels.error().code);
+  EXPECT_EQ(ProgramErrorCode::LabelLimitExceeded, labels.error().code);
   ASSERT_TRUE(builder.ReserveInstructionCapacity(2).has_value());
   ASSERT_TRUE(builder.ReserveLabelCapacity(2).has_value());
   ProgramBuilder moved = std::move(builder);
   const auto invalid_instructions = builder.ReserveInstructionCapacity(0);
   ASSERT_FALSE(invalid_instructions.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidBuilder, invalid_instructions.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidBuilder, invalid_instructions.error().code);
   const auto invalid_labels = builder.ReserveLabelCapacity(0);
   ASSERT_FALSE(invalid_labels.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidBuilder, invalid_labels.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidBuilder, invalid_labels.error().code);
   ASSERT_TRUE(moved.ReserveInstructionCapacity(0).has_value());
   ASSERT_TRUE(moved.ReserveLabelCapacity(0).has_value());
 
@@ -5615,27 +5615,27 @@ TEST(BytecodeProgramTest, RejectsInvalidEmissionCapacityAndMovedBuilders) {
   const auto too_many_instructions =
       wide->ReserveInstructionCapacity(std::numeric_limits<std::size_t>::max());
   ASSERT_FALSE(too_many_instructions.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInstructionLimitExceeded, too_many_instructions.error().code);
+  EXPECT_EQ(ProgramErrorCode::InstructionLimitExceeded, too_many_instructions.error().code);
   const auto too_many_labels = wide->ReserveLabelCapacity(std::numeric_limits<std::size_t>::max());
   ASSERT_FALSE(too_many_labels.has_value());
-  EXPECT_EQ(ProgramErrorCode::kLabelLimitExceeded, too_many_labels.error().code);
+  EXPECT_EQ(ProgramErrorCode::LabelLimitExceeded, too_many_labels.error().code);
 }
 
 TEST(BytecodeProgramTest, EnforcesOwnedAndAnalysisMemoryForDirectInput) {
   const auto owned = ScalarProgramInput();
   ProgramLimits owned_limits;
   owned_limits.maximum_owned_bytes = 1;
-  EXPECT_EQ(VerifyError(owned, owned_limits), ProgramErrorCode::kOwnedBytesLimitExceeded);
+  EXPECT_EQ(VerifyError(owned, owned_limits), ProgramErrorCode::OwnedBytesLimitExceeded);
 
   const auto analysis = ScalarProgramInput();
   ProgramLimits analysis_limits;
   analysis_limits.maximum_analysis_words = 1;
-  EXPECT_EQ(VerifyError(analysis, analysis_limits), ProgramErrorCode::kAnalysisLimitExceeded);
+  EXPECT_EQ(VerifyError(analysis, analysis_limits), ProgramErrorCode::AnalysisLimitExceeded);
 
   const auto work = ScalarProgramInput();
   ProgramLimits work_limits;
   work_limits.maximum_analysis_edge_words = 1;
-  EXPECT_EQ(VerifyError(work, work_limits), ProgramErrorCode::kAnalysisWorkLimitExceeded);
+  EXPECT_EQ(VerifyError(work, work_limits), ProgramErrorCode::AnalysisWorkLimitExceeded);
 
   ProgramInput maximum_register_id;
   maximum_register_id.register_count = std::numeric_limits<std::uint32_t>::max();
@@ -5648,20 +5648,20 @@ TEST(BytecodeProgramTest, EnforcesOwnedAndAnalysisMemoryForDirectInput) {
   overflow_limits.maximum_registers = std::numeric_limits<std::uint32_t>::max();
   overflow_limits.maximum_analysis_words = 3;
   EXPECT_EQ(VerifyError(maximum_register_id, overflow_limits),
-            ProgramErrorCode::kAnalysisLimitExceeded);
+            ProgramErrorCode::AnalysisLimitExceeded);
 }
 
 TEST(BytecodeProgramTest, MapsResourceAndValidationFailuresToBaseErrors) {
-  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::kOwnedBytesLimitExceeded}.base_error_code(),
-            ErrorCode::kTooLarge);
-  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::kAggregateLimitExceeded}.base_error_code(),
-            ErrorCode::kTooLarge);
-  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::kUninitializedRegister}.base_error_code(),
-            ErrorCode::kMisuse);
-  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::kInvalidExecutionMetadata}.base_error_code(),
-            ErrorCode::kMisuse);
-  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::kInvalidAggregate}.base_error_code(),
-            ErrorCode::kMisuse);
+  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::OwnedBytesLimitExceeded}.base_error_code(),
+            ErrorCode::TooLarge);
+  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::AggregateLimitExceeded}.base_error_code(),
+            ErrorCode::TooLarge);
+  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::UninitializedRegister}.base_error_code(),
+            ErrorCode::Misuse);
+  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::InvalidExecutionMetadata}.base_error_code(),
+            ErrorCode::Misuse);
+  EXPECT_EQ(ProgramError{.code = ProgramErrorCode::InvalidAggregate}.base_error_code(),
+            ErrorCode::Misuse);
 }
 
 TEST(BytecodeProgramTest, CarriesAffinityAndSelectedCollationInOperations) {
@@ -5675,8 +5675,8 @@ TEST(BytecodeProgramTest, CarriesAffinityAndSelectedCollationInOperations) {
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
       LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
       CompareInstruction{
-          .comparison = SqlComparison::kEqual,
-          .affinity = TypeAffinity::kText,
+          .comparison = SqlComparison::Equal,
+          .affinity = TypeAffinity::Text,
           .collation = Symbol(0),
           .left = Reg(0),
           .right = Reg(1),
@@ -5707,29 +5707,29 @@ TEST(BytecodeProgramTest, VerifiesParameterAndScalarExpressionOperations) {
       LoadParameterInstruction{.parameter = Parameter(0), .output = Reg(0)},
       LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
       UnaryInstruction{
-          .operation = UnaryOperation::kNegate,
+          .operation = UnaryOperation::Negate,
           .input = Reg(1),
           .output = Reg(2),
       },
       BinaryInstruction{
-          .operation = BinaryOperation::kAdd,
+          .operation = BinaryOperation::Add,
           .left = Reg(0),
           .right = Reg(2),
           .output = Reg(3),
       },
       ApplyAffinityInstruction{
           .input = Reg(3),
-          .affinity = TypeAffinity::kNumeric,
+          .affinity = TypeAffinity::Numeric,
           .output = Reg(3),
       },
       CastInstruction{
           .input = Reg(3),
-          .target = CastTarget::kInteger,
+          .target = CastTarget::Integer,
           .output = Reg(4),
       },
       CompareInstruction{
-          .comparison = SqlComparison::kGreater,
-          .affinity = TypeAffinity::kNumeric,
+          .comparison = SqlComparison::Greater,
+          .affinity = TypeAffinity::Numeric,
           .collation = Symbol(0),
           .left = Reg(4),
           .right = Reg(1),
@@ -5758,12 +5758,12 @@ TEST(BytecodeProgramTest, PreservesAbsentAndEmptyDeclaredTypes) {
       ResultColumnMetadata{
           .name = "absent",
           .declared_type = std::nullopt,
-          .affinity = TypeAffinity::kNone,
+          .affinity = TypeAffinity::None,
       },
       ResultColumnMetadata{
           .name = "empty",
           .declared_type = std::string{},
-          .affinity = TypeAffinity::kNone,
+          .affinity = TypeAffinity::None,
       },
   };
   input.instructions = {
@@ -5788,7 +5788,7 @@ TEST(BytecodeProgramTest, RejectsInvalidCursorLifetimeTransitions) {
       CloseCursorInstruction{.cursor = Cursor(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(close_closed), ProgramErrorCode::kCursorAlreadyClosed);
+  EXPECT_EQ(VerifyError(close_closed), ProgramErrorCode::CursorAlreadyClosed);
 
   ProgramInput open_twice;
   open_twice.cursors.push_back(RowIdCursorDescriptor());
@@ -5797,7 +5797,7 @@ TEST(BytecodeProgramTest, RejectsInvalidCursorLifetimeTransitions) {
       OpenReadCursorInstruction{.cursor = Cursor(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(open_twice), ProgramErrorCode::kCursorAlreadyOpen);
+  EXPECT_EQ(VerifyError(open_twice), ProgramErrorCode::CursorAlreadyOpen);
 
   ProgramInput rewind_closed;
   rewind_closed.cursors.push_back(RowIdCursorDescriptor());
@@ -5805,7 +5805,7 @@ TEST(BytecodeProgramTest, RejectsInvalidCursorLifetimeTransitions) {
       RewindInstruction{.cursor = Cursor(0), .empty_target = Address(1)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(rewind_closed), ProgramErrorCode::kCursorNotOpen);
+  EXPECT_EQ(VerifyError(rewind_closed), ProgramErrorCode::CursorNotOpen);
 
   ProgramInput next_unpositioned;
   next_unpositioned.cursors.push_back(RowIdCursorDescriptor());
@@ -5814,7 +5814,7 @@ TEST(BytecodeProgramTest, RejectsInvalidCursorLifetimeTransitions) {
       NextInstruction{.cursor = Cursor(0), .next_target = Address(1)},
       HaltInstruction{},
   };
-  EXPECT_EQ(VerifyError(next_unpositioned), ProgramErrorCode::kCursorNotPositioned);
+  EXPECT_EQ(VerifyError(next_unpositioned), ProgramErrorCode::CursorNotPositioned);
 }
 
 TEST(BytecodeProgramTest, AllocatesRegistersAfterInstructionEmission) {
@@ -5847,7 +5847,7 @@ TEST(BytecodeProgramTest, RejectsRegisterGrowthWithoutConsumingTheRange) {
   ASSERT_TRUE(builder.has_value());
   const auto overflow = builder->AllocateRegisters(std::numeric_limits<std::size_t>::max());
   ASSERT_FALSE(overflow.has_value());
-  EXPECT_EQ(ProgramErrorCode::kRegisterLimitExceeded, overflow.error().code);
+  EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, overflow.error().code);
   const auto empty = builder->AllocateRegisters(0);
   ASSERT_TRUE(empty.has_value());
   EXPECT_EQ(Reg(1), *empty);
@@ -5856,7 +5856,7 @@ TEST(BytecodeProgramTest, RejectsRegisterGrowthWithoutConsumingTheRange) {
   EXPECT_EQ(Reg(1), *remaining);
   const auto exhausted = builder->AllocateRegisters(1);
   ASSERT_FALSE(exhausted.has_value());
-  EXPECT_EQ(ProgramErrorCode::kRegisterLimitExceeded, exhausted.error().code);
+  EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, exhausted.error().code);
   ASSERT_TRUE(builder->Append(HaltInstruction{}));
   const auto program = std::move(*builder).Build({});
   ASSERT_TRUE(program.has_value());
@@ -5868,13 +5868,13 @@ TEST(BytecodeProgramTest, RejectsRegisterGrowthWithoutConsumingTheRange) {
   ASSERT_TRUE(wide.has_value());
   const auto beyond_identity = wide->AllocateRegisters(2);
   ASSERT_FALSE(beyond_identity.has_value());
-  EXPECT_EQ(ProgramErrorCode::kRegisterLimitExceeded, beyond_identity.error().code);
+  EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, beyond_identity.error().code);
   const auto final_register = wide->AllocateRegisters(1);
   ASSERT_TRUE(final_register.has_value());
   EXPECT_EQ(Reg(maximum - 1U), *final_register);
   const auto wrapped = wide->AllocateRegisters(1);
   ASSERT_FALSE(wrapped.has_value());
-  EXPECT_EQ(ProgramErrorCode::kRegisterLimitExceeded, wrapped.error().code);
+  EXPECT_EQ(ProgramErrorCode::RegisterLimitExceeded, wrapped.error().code);
   const auto end = wide->AllocateRegisters(0);
   ASSERT_TRUE(end.has_value());
   EXPECT_EQ(Reg(maximum), *end);
@@ -5888,7 +5888,7 @@ TEST(BytecodeProgramTest, PreservesRegisterGrowthAcrossBuilderMovesAndVerificati
   ProgramBuilder builder = std::move(*created);
   const auto invalid = created->AllocateRegisters(0);
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidBuilder, invalid.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidBuilder, invalid.error().code);
   const auto second = builder.AllocateRegisters(1);
   ASSERT_TRUE(second.has_value());
   EXPECT_EQ(Reg(1), *second);
@@ -5900,7 +5900,7 @@ TEST(BytecodeProgramTest, PreservesRegisterGrowthAcrossBuilderMovesAndVerificati
 
   const auto program = std::move(builder).Build({IntegerResultColumn()});
   ASSERT_FALSE(program.has_value());
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, program.error().code);
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, program.error().code);
 }
 
 TEST(BytecodeProgramTest, PreservesBoundedOnceSitesAndLabelOwnershipAcrossBuilderMoves) {
@@ -5917,16 +5917,16 @@ TEST(BytecodeProgramTest, PreservesBoundedOnceSitesAndLabelOwnershipAcrossBuilde
   ProgramBuilder moved = std::move(*created);
   const auto invalid = created->AddOnceSite();
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidBuilder, invalid.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidBuilder, invalid.error().code);
   const auto invalid_emit = created->EmitOnce(*first, *done);
   ASSERT_FALSE(invalid_emit.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInvalidBuilder, invalid_emit.error().code);
+  EXPECT_EQ(ProgramErrorCode::InvalidBuilder, invalid_emit.error().code);
   const auto second = moved.AddOnceSite();
   ASSERT_TRUE(second.has_value());
   EXPECT_EQ(OnceId{1}, *second);
   const auto exhausted = moved.AddOnceSite();
   ASSERT_FALSE(exhausted.has_value());
-  EXPECT_EQ(ProgramErrorCode::kInstructionLimitExceeded, exhausted.error().code);
+  EXPECT_EQ(ProgramErrorCode::InstructionLimitExceeded, exhausted.error().code);
 
   auto destination = ProgramBuilder::Create({}, Resources(0));
   ASSERT_TRUE(destination.has_value());
@@ -5935,11 +5935,11 @@ TEST(BytecodeProgramTest, PreservesBoundedOnceSitesAndLabelOwnershipAcrossBuilde
   *destination = std::move(moved);
   const auto rejected_label = destination->EmitOnce(*second, *foreign);
   ASSERT_FALSE(rejected_label.has_value());
-  EXPECT_EQ(ProgramErrorCode::kForeignLabel, rejected_label.error().code);
+  EXPECT_EQ(ProgramErrorCode::ForeignLabel, rejected_label.error().code);
   const auto numeric =
       destination->Append(OnceInstruction{.site = *second, .already_seen_target = Address(1)});
   ASSERT_FALSE(numeric.has_value());
-  EXPECT_EQ(ProgramErrorCode::kBranchRequiresLabel, numeric.error().code);
+  EXPECT_EQ(ProgramErrorCode::BranchRequiresLabel, numeric.error().code);
 
   ASSERT_TRUE(destination->EmitOnce(*second, *done).has_value());
   ASSERT_TRUE(destination->BindLabel(*done).has_value());
@@ -5966,7 +5966,7 @@ TEST(BytecodeProgramTest, RejectsInvalidOnceSitesCountsAndTargetsBeforePublicati
     EXPECT_EQ(site, rejected.error().detail);
   }
   input.instructions[0] = OnceInstruction{.site = OnceId{0}, .already_seen_target = Address(2)};
-  EXPECT_EQ(ProgramErrorCode::kInvalidBranchTarget, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::InvalidBranchTarget, VerifyError(input));
   input.instructions[0] = OnceInstruction{.site = OnceId{0}, .already_seen_target = Address(1)};
   input.once_site_count = 0;
   EXPECT_EQ(ProgramErrorCode::InvalidOnceSite, VerifyError(input));
@@ -5986,7 +5986,7 @@ TEST(BytecodeProgramTest, KeepsOnceBranchesConservativeForValuesResourcesAndPriv
       ResultRowInstruction{.first = Reg(0), .count = 1},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kUninitializedRegister, VerifyError(input));
+  EXPECT_EQ(ProgramErrorCode::UninitializedRegister, VerifyError(input));
 
   ProgramInput cursor;
   cursor.once_site_count = 1;
@@ -5996,18 +5996,18 @@ TEST(BytecodeProgramTest, KeepsOnceBranchesConservativeForValuesResourcesAndPriv
       OpenReadCursorInstruction{.cursor = Cursor(0)},
       HaltInstruction{},
   };
-  EXPECT_EQ(ProgramErrorCode::kCursorStateConflict, VerifyError(cursor));
+  EXPECT_EQ(ProgramErrorCode::CursorStateConflict, VerifyError(cursor));
 
   auto scoped = SharedValueSubroutineInput();
   scoped.once_site_count = 1;
   scoped.instructions[11] = OnceInstruction{.site = OnceId{0}, .already_seen_target = Address(12)};
   ASSERT_TRUE(VerifyProgram(scoped).has_value());
   scoped.instructions[11] = OnceInstruction{.site = OnceId{0}, .already_seen_target = Address(10)};
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, VerifyError(scoped));
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, VerifyError(scoped));
   auto entered = SharedValueSubroutineInput();
   entered.once_site_count = 1;
   entered.instructions[6] = OnceInstruction{.site = OnceId{0}, .already_seen_target = Address(11)};
-  EXPECT_EQ(ProgramErrorCode::kInvalidSubroutineControl, VerifyError(entered));
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, VerifyError(entered));
 }
 
 TEST(BytecodeProgramTest, ChargesBothOnceSuccessorsToTheExistingAnalysisBudget) {
@@ -6022,7 +6022,7 @@ TEST(BytecodeProgramTest, ChargesBothOnceSuccessorsToTheExistingAnalysisBudget) 
   EXPECT_EQ(linear->processed_edge_words + 1U, branched->processed_edge_words);
   ProgramLimits limits;
   limits.maximum_analysis_edge_words = linear->processed_edge_words;
-  EXPECT_EQ(ProgramErrorCode::kAnalysisWorkLimitExceeded, VerifyError(input, limits));
+  EXPECT_EQ(ProgramErrorCode::AnalysisWorkLimitExceeded, VerifyError(input, limits));
   limits.maximum_analysis_edge_words = branched->processed_edge_words;
   EXPECT_TRUE(VerifyProgram(input, limits).has_value());
 }
@@ -6037,13 +6037,13 @@ TEST(BytecodeProgramTest, VerifiesMaterializedTableCursorsAndRejectsInvalidLifec
         .field_count = 1,
         .key_field_count = 1,
         .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
-        .relation_purpose = RelationPurpose::kMaterialized,
+        .relation_purpose = RelationPurpose::Materialized,
     });
     input.cursors.push_back(ReadCursorDescriptor{
         .root_page = RootPageNumber(0),
-        .storage = CursorStorageKind::kEphemeralTable,
+        .storage = CursorStorageKind::EphemeralTable,
         .record_field_count = 2,
-        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                      .record_field = 1}},
         .index_columns = {},
         .relation = Relation(0),
@@ -6054,7 +6054,7 @@ TEST(BytecodeProgramTest, VerifiesMaterializedTableCursorsAndRejectsInvalidLifec
         InsertRelationInstruction{.relation = Relation(0),
                                   .first_value = Reg(0),
                                   .value_count = 1,
-                                  .mode = RelationInsertMode::kKeepExisting,
+                                  .mode = RelationInsertMode::KeepExisting,
                                   .duplicate_target = Address(3)},
         SealRelationInstruction{.relation = Relation(0)},
         OpenReadCursorInstruction{.cursor = Cursor(0)},
@@ -6076,25 +6076,25 @@ TEST(BytecodeProgramTest, VerifiesMaterializedTableCursorsAndRejectsInvalidLifec
   // Rewind before SealRelation must be rejected.
   auto unsealed = make_materialized();
   unsealed.instructions[3] = LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)};
-  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, VerifyError(unsealed));
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(unsealed));
 
   // Mismatched cursor record_field_count (must equal owner.field_count + 1) must be rejected.
   auto bad_width = make_materialized();
   bad_width.cursors[0].record_field_count = 1;
   bad_width.cursors[0].fields[0].record_field = 0;
-  EXPECT_EQ(ProgramErrorCode::kInvalidCursorDescriptor, VerifyError(bad_width));
+  EXPECT_EQ(ProgramErrorCode::InvalidCursorDescriptor, VerifyError(bad_width));
 
   // ContainsRelation on a kMaterialized relation must be rejected.
   auto bad_contains = make_materialized();
   bad_contains.instructions[2] = ContainsRelationInstruction{
       .relation = Relation(0), .first_key = Reg(0), .key_count = 1, .found_target = Address(3)};
-  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_contains));
+  EXPECT_EQ(ProgramErrorCode::InvalidOrderingDescriptor, VerifyError(bad_contains));
 
   // InsertRelation with kReplaceExisting on a kMaterialized relation must be rejected.
   auto bad_mode = make_materialized();
   std::get<InsertRelationInstruction>(bad_mode.instructions[2]).mode =
-      RelationInsertMode::kReplaceExisting;
-  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_mode));
+      RelationInsertMode::ReplaceExisting;
+  EXPECT_EQ(ProgramErrorCode::InvalidOrderingDescriptor, VerifyError(bad_mode));
 }
 
 TEST(BytecodeProgramTest, VerifiesQueueRelationsAndPopRelationDataflow) {
@@ -6111,13 +6111,13 @@ TEST(BytecodeProgramTest, VerifiesQueueRelationsAndPopRelationDataflow) {
         .key_columns =
             {
                 OrderingColumnMetadata{.collation = Symbol(0),
-                                       .order = BytecodeSortOrder::kDescending,
-                                       .null_placement = BytecodeNullPlacement::kLast},
+                                       .order = BytecodeSortOrder::Descending,
+                                       .null_placement = BytecodeNullPlacement::Last},
                 OrderingColumnMetadata{.collation = Symbol(0),
-                                       .order = BytecodeSortOrder::kAscending,
-                                       .null_placement = BytecodeNullPlacement::kFirst},
+                                       .order = BytecodeSortOrder::Ascending,
+                                       .null_placement = BytecodeNullPlacement::First},
             },
-        .relation_purpose = RelationPurpose::kQueue,
+        .relation_purpose = RelationPurpose::Queue,
     });
     input.instructions = {
         LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
@@ -6126,7 +6126,7 @@ TEST(BytecodeProgramTest, VerifiesQueueRelationsAndPopRelationDataflow) {
         InsertRelationInstruction{.relation = Relation(0),
                                   .first_value = Reg(0),
                                   .value_count = 2,
-                                  .mode = RelationInsertMode::kKeepExisting,
+                                  .mode = RelationInsertMode::KeepExisting,
                                   .duplicate_target = Address(4)},
         PopRelationInstruction{.relation = Relation(0),
                                .first_output = Reg(2),
@@ -6146,25 +6146,25 @@ TEST(BytecodeProgramTest, VerifiesQueueRelationsAndPopRelationDataflow) {
   // Wrong output_count must be rejected.
   auto bad_output_count = make_queue();
   std::get<PopRelationInstruction>(bad_output_count.instructions[4]).output_count = 2;
-  EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, VerifyError(bad_output_count));
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(bad_output_count));
 
   // PopRelation on non-queue relation must be rejected.
   auto bad_purpose = make_queue();
-  bad_purpose.relations[0].relation_purpose = RelationPurpose::kMaterialized;
+  bad_purpose.relations[0].relation_purpose = RelationPurpose::Materialized;
   bad_purpose.relations[0].key_field_count = 1;
   bad_purpose.relations[0].key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}};
-  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_purpose));
+  EXPECT_EQ(ProgramErrorCode::InvalidOrderingDescriptor, VerifyError(bad_purpose));
 
   // ContainsRelation on kQueue must be rejected.
   auto bad_contains = make_queue();
   bad_contains.instructions[3] = ContainsRelationInstruction{
       .relation = Relation(0), .first_key = Reg(0), .key_count = 2, .found_target = Address(4)};
-  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_contains));
+  EXPECT_EQ(ProgramErrorCode::InvalidOrderingDescriptor, VerifyError(bad_contains));
 
   // Trailing sequence key with DESC order must be rejected.
   auto bad_seq = make_queue();
-  bad_seq.relations[0].key_columns.back().order = BytecodeSortOrder::kDescending;
-  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_seq));
+  bad_seq.relations[0].key_columns.back().order = BytecodeSortOrder::Descending;
+  EXPECT_EQ(ProgramErrorCode::InvalidOrderingDescriptor, VerifyError(bad_seq));
 }
 
 TEST(BytecodeProgramTest, MoveCreateMatchesCopyCreateAndNormalizesSnapshotRequirement) {
@@ -6178,9 +6178,9 @@ TEST(BytecodeProgramTest, MoveCreateMatchesCopyCreateAndNormalizesSnapshotRequir
     input.symbols.emplace_back("BINARY");
     input.cursors.push_back(ReadCursorDescriptor{
         .root_page = RootPageNumber(2),
-        .storage = CursorStorageKind::kRowIdTable,
+        .storage = CursorStorageKind::RowIdTable,
         .record_field_count = 1,
-        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0}},
+        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0}},
         .index_columns = {},
     });
     input.instructions = {
@@ -6190,7 +6190,7 @@ TEST(BytecodeProgramTest, MoveCreateMatchesCopyCreateAndNormalizesSnapshotRequir
     input.result_columns.push_back(ResultColumnMetadata{
         .name = "c0",
         .declared_type = std::nullopt,
-        .affinity = TypeAffinity::kNone,
+        .affinity = TypeAffinity::None,
     });
     return input;
   };
@@ -6214,7 +6214,7 @@ TEST(BytecodeProgramTest, MoveCreateMatchesCopyCreateAndNormalizesSnapshotRequir
   ProgramInput invalid{};
   const auto rejected = BytecodeProgram::Create(std::move(invalid));
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ProgramErrorCode::kEmptyProgram, rejected.error().code);
+  EXPECT_EQ(ProgramErrorCode::EmptyProgram, rejected.error().code);
 }
 
 }  // namespace

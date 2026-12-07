@@ -47,7 +47,7 @@ void BeforeAllocation(std::size_t size) {
     const std::size_t index = query_allocation++;
     if (query_failure == index || query_failure_size == size ||
         (query_lock_observer != nullptr &&
-         query_lock_observer->database_lock() == modern_sqlite::DatabaseLock::kShared)) {
+         query_lock_observer->database_lock() == modern_sqlite::DatabaseLock::Shared)) {
       query_lock_observer = nullptr;
       query_failure_size.reset();
       query_failure_observed = true;
@@ -101,7 +101,7 @@ void BeforeAllocation(std::size_t size) {
 void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
   auto statement = Prepare(session, sql);
   const auto result = statement.Step();
-  if (!result.has_value() || *result != modern_sqlite::WriteStep::kDone) {
+  if (!result.has_value() || *result != modern_sqlite::WriteStep::Done) {
     throw std::runtime_error("write-session OOM setup did not complete");
   }
 }
@@ -126,7 +126,7 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
     if (!observed_vfs.journal_present()) {
       return false;
     }
-    observed_vfs.FailNextDatabaseUnlock(DatabaseLock::kShared, ErrorCode::kIo);
+    observed_vfs.FailNextDatabaseUnlock(DatabaseLock::Shared, ErrorCode::Io);
     savepoint_allocation = 0U;
     savepoint_name_copied = false;
     savepoint_failure_observed = false;
@@ -137,12 +137,12 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
     savepoint_failure.reset();
     const bool pending_rollback = savepoint_failure_observed && !first.has_value() &&
                                   !session.autocommit() && !observed_vfs.journal_present() &&
-                                  observed_vfs.database_lock() != DatabaseLock::kNone &&
-                                  observed_vfs.database_lock() != DatabaseLock::kShared;
+                                  observed_vfs.database_lock() != DatabaseLock::None &&
+                                  observed_vfs.database_lock() != DatabaseLock::Shared;
     if (!pending_rollback) {
       continue;
     }
-    if (!savepoint_name_copied || first.error().code() != ErrorCode::kOutOfMemory) {
+    if (!savepoint_name_copied || first.error().code() != ErrorCode::OutOfMemory) {
       return false;
     }
     const auto deletes = observed_vfs.total_journal_deletes();
@@ -151,25 +151,25 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
 
     // Allocation-fault diagnostics must remain independent of C++ formatting allocations.
     // NOLINTBEGIN(modernize-use-std-print)
-    if (completed.has_value() || completed.error().code() != ErrorCode::kOutOfMemory ||
-        !session.autocommit() || observed_vfs.database_lock() != DatabaseLock::kNone ||
+    if (completed.has_value() || completed.error().code() != ErrorCode::OutOfMemory ||
+        !session.autocommit() || observed_vfs.database_lock() != DatabaseLock::None ||
         observed_vfs.total_journal_deletes() != deletes) {
       std::fprintf(stderr, "failed SAVEPOINT did not retain its error through rollback cleanup\n");
       return false;
     }
     auto query = Prepare(session, "SELECT id FROM Items");
     const auto empty = query.Step();
-    if (!empty.has_value() || *empty != WriteStep::kDone) {
+    if (!empty.has_value() || *empty != WriteStep::Done) {
       std::fprintf(stderr, "failed SAVEPOINT rollback did not restore the explicit write\n");
       return false;
     }
     const auto reset = savepoint.Reset();
-    if (reset.has_value() || reset.error().code() != ErrorCode::kOutOfMemory) {
+    if (reset.has_value() || reset.error().code() != ErrorCode::OutOfMemory) {
       std::fprintf(stderr, "failed SAVEPOINT Reset did not report its original error\n");
       return false;
     }
     const auto fresh = savepoint.Step();
-    if (!fresh.has_value() || *fresh != WriteStep::kDone || session.autocommit()) {
+    if (!fresh.has_value() || *fresh != WriteStep::Done || session.autocommit()) {
       std::fprintf(stderr, "failed SAVEPOINT could not execute freshly after cleanup\n");
       return false;
     }
@@ -210,25 +210,25 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
   query_failure.reset();
   const std::size_t allocations = query_allocation;
   if (!failure.has_value()) {
-    if (!result.has_value() || *result != WriteStep::kDone || session.changes() != 2U ||
+    if (!result.has_value() || *result != WriteStep::Done || session.changes() != 2U ||
         !session.autocommit() || observed_vfs.pathless_file_present()) {
       return std::nullopt;
     }
     return allocations;
   }
   if (!query_failure_observed || result.has_value() ||
-      result.error().code() != ErrorCode::kOutOfMemory || !session.autocommit() ||
-      observed_vfs.pathless_file_present() || observed_vfs.database_lock() != DatabaseLock::kNone) {
+      result.error().code() != ErrorCode::OutOfMemory || !session.autocommit() ||
+      observed_vfs.pathless_file_present() || observed_vfs.database_lock() != DatabaseLock::None) {
     return std::nullopt;
   }
   const auto reset = statement.Reset();
-  if (reset.has_value() || reset.error().code() != ErrorCode::kOutOfMemory) {
+  if (reset.has_value() || reset.error().code() != ErrorCode::OutOfMemory) {
     return std::nullopt;
   }
   auto query = Prepare(session, "SELECT id,Name FROM Items ORDER BY id");
   for (std::int64_t id = 1; id <= 2; ++id) {
     const auto row = query.Step();
-    if (!row.has_value() || *row != WriteStep::kRow || query.row()[0].integer_value() != id) {
+    if (!row.has_value() || *row != WriteStep::Row || query.row()[0].integer_value() != id) {
       return std::nullopt;
     }
     const auto text = query.row()[1].text_value();
@@ -238,8 +238,8 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
   }
   const auto done = query.Step();
   const auto retried = statement.Step();
-  if (!done.has_value() || *done != WriteStep::kDone || !retried.has_value() ||
-      *retried != WriteStep::kDone || session.changes() != 2U ||
+  if (!done.has_value() || *done != WriteStep::Done || !retried.has_value() ||
+      *retried != WriteStep::Done || session.changes() != 2U ||
       observed_vfs.pathless_file_present()) {
     return std::nullopt;
   }
@@ -248,7 +248,7 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
 
 [[nodiscard]] bool CheckMutationQueryAllocationFailures() {
   using namespace modern_sqlite;
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     const auto baseline = CheckMutationQueryFailure(mode, std::nullopt);
     if (!baseline.has_value() || *baseline == 0U || *baseline > 512U) {
       std::fprintf(stderr, "mutation query allocation baseline is invalid\n");
@@ -297,21 +297,21 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
     query_failure.reset();
 
     if (!query_failure_observed || failed.has_value() ||
-        failed.error().code() != ErrorCode::kOutOfMemory || session.autocommit() != reads_table ||
+        failed.error().code() != ErrorCode::OutOfMemory || session.autocommit() != reads_table ||
         session.changes() != 1U || session.last_insert_rowid() != 2) {
       std::fprintf(stderr, "function OOM changed transaction state: reads_table=%u autocommit=%u\n",
                    static_cast<unsigned>(reads_table), static_cast<unsigned>(session.autocommit()));
       return false;
     }
     const auto reset = scalar.Reset();
-    if (reset.has_value() || reset.error().code() != ErrorCode::kOutOfMemory ||
+    if (reset.has_value() || reset.error().code() != ErrorCode::OutOfMemory ||
         session.autocommit() != reads_table) {
       std::fprintf(stderr, "function OOM reset changed transaction state: reads_table=%u\n",
                    static_cast<unsigned>(reads_table));
       return false;
     }
     const auto retried = scalar.Step();
-    if (!retried.has_value() || *retried != WriteStep::kRow || scalar.row().size() != 1U) {
+    if (!retried.has_value() || *retried != WriteStep::Row || scalar.row().size() != 1U) {
       if (!retried.has_value()) {
         std::fprintf(stderr, "function OOM retry failed: reads_table=%u error=%s\n",
                      static_cast<unsigned>(reads_table), retried.error().ToString().c_str());
@@ -323,7 +323,7 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
       return false;
     }
     const auto completed = scalar.Step();
-    if (!completed.has_value() || *completed != WriteStep::kDone) {
+    if (!completed.has_value() || *completed != WriteStep::Done) {
       return false;
     }
 
@@ -331,23 +331,23 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
     const std::int64_t expected_rows = reads_table ? 1 : 2;
     for (std::int64_t id = 1; id <= expected_rows; ++id) {
       const auto row = rows.Step();
-      if (!row.has_value() || *row != WriteStep::kRow || rows.row()[0].integer_value() != id) {
+      if (!row.has_value() || *row != WriteStep::Row || rows.row()[0].integer_value() != id) {
         return false;
       }
     }
     const auto done = rows.Step();
-    if (!done.has_value() || *done != WriteStep::kDone) {
+    if (!done.has_value() || *done != WriteStep::Done) {
       return false;
     }
     if (!reads_table) {
       ExecuteDone(session, "ROLLBACK");
       auto original = Prepare(session, "SELECT id FROM Items");
       const auto row = original.Step();
-      if (!row.has_value() || *row != WriteStep::kRow || original.row()[0].integer_value() != 1) {
+      if (!row.has_value() || *row != WriteStep::Row || original.row()[0].integer_value() != 1) {
         return false;
       }
       const auto end = original.Step();
-      if (!end.has_value() || *end != WriteStep::kDone) {
+      if (!end.has_value() || *end != WriteStep::Done) {
         return false;
       }
     }
@@ -372,7 +372,7 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
   ExecuteDone(session, "INSERT INTO Items VALUES(2)");
   auto command = Prepare(session, sql);
   if (fail_cleanup) {
-    observed.FailNextDatabaseUnlock(DatabaseLock::kNone, ErrorCode::kIo);
+    observed.FailNextDatabaseUnlock(DatabaseLock::None, ErrorCode::Io);
   }
   query_allocation = 0U;
   query_failure_observed = false;
@@ -386,13 +386,13 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
   const std::size_t allocations = query_allocation;
   if (!failure.has_value()) {
     if (session.autocommit() || result.has_value() != completes ||
-        (completes && *result != WriteStep::kDone) ||
-        (!completes && result.error().code() != ErrorCode::kGeneric)) {
+        (completes && *result != WriteStep::Done) ||
+        (!completes && result.error().code() != ErrorCode::Generic)) {
       return std::nullopt;
     }
   } else {
     if (!query_failure_observed || result.has_value() ||
-        result.error().code() != ErrorCode::kOutOfMemory || session.autocommit() == fail_cleanup) {
+        result.error().code() != ErrorCode::OutOfMemory || session.autocommit() == fail_cleanup) {
       return std::nullopt;
     }
     const std::string original_error = result.error().ToString();
@@ -403,7 +403,7 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
       const auto deletes = observed.total_journal_deletes();
       const auto writes = observed.total_database_writes();
       const auto continued = command.Step();
-      if (continued.has_value() || continued.error().code() != ErrorCode::kOutOfMemory ||
+      if (continued.has_value() || continued.error().code() != ErrorCode::OutOfMemory ||
           continued.error().ToString() != original_error || !session.autocommit() ||
           deletes != observed.total_journal_deletes() ||
           writes != observed.total_database_writes()) {
@@ -411,7 +411,7 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
       }
     }
     const auto reset = command.Reset();
-    if (reset.has_value() || reset.error().code() != ErrorCode::kOutOfMemory ||
+    if (reset.has_value() || reset.error().code() != ErrorCode::OutOfMemory ||
         reset.error().ToString() != original_error) {
       return std::nullopt;
     }
@@ -420,12 +420,12 @@ void ExecuteDone(modern_sqlite::WriteSession& session, std::string_view sql) {
   const std::int64_t expected_rows = failure.has_value() ? 1 : 2;
   for (std::int64_t id = 1; id <= expected_rows; ++id) {
     const auto row = rows.Step();
-    if (!row.has_value() || *row != WriteStep::kRow || rows.row()[0].integer_value() != id) {
+    if (!row.has_value() || *row != WriteStep::Row || rows.row()[0].integer_value() != id) {
       return std::nullopt;
     }
   }
   const auto done = rows.Step();
-  if (!done.has_value() || *done != WriteStep::kDone) {
+  if (!done.has_value() || *done != WriteStep::Done) {
     return std::nullopt;
   }
   if (!failure.has_value()) {
@@ -505,7 +505,7 @@ template <typename Session>
   }();
   std::string bytes(kBindingBytes, 'b');
   bytes[kBindingBytes / 2U] = '\0';
-  const SqlValue binding = type == SqlValueType::kText
+  const SqlValue binding = type == SqlValueType::Text
                                ? SqlValue::Text(bytes)
                                : SqlValue::Blob(ByteBuffer::CopyOf(AsBytes(bytes)));
   query_allocation = 0U;
@@ -557,12 +557,12 @@ template <typename Session>
   fail_binding_copy = false;
   binding_copy_size.reset();
   using Step = typename decltype(first)::value_type;
-  const bool first_row = first.has_value() && *first == Step::kRow &&
-                         statement.row().size() == 2U && matches_binding(statement.row()[0]) &&
+  const bool first_row = first.has_value() && *first == Step::Row && statement.row().size() == 2U &&
+                         matches_binding(statement.row()[0]) &&
                          statement.row()[1].integer_value() == 1;
   const bool copy_free_fault = !inject_copy_failure || binding_copy_attempts == 0U;
   const bool first_correct =
-      missing_table ? (!first.has_value() && first.error().code() == ErrorCode::kGeneric &&
+      missing_table ? (!first.has_value() && first.error().code() == ErrorCode::Generic &&
                        binding_copy_attempts == 0U)
                     : first_row;
   const int code = first.has_value() ? 0 : static_cast<int>(first.error().code());
@@ -592,24 +592,24 @@ template <typename Session>
   const auto retried = statement.Step();
   fail_binding_copy = false;
   binding_copy_size.reset();
-  if (!retried.has_value() || *retried != Step::kRow || statement.row().size() != 2U ||
+  if (!retried.has_value() || *retried != Step::Row || statement.row().size() != 2U ||
       !matches_binding(statement.row()[0]) || statement.row()[1].integer_value() != 1 ||
       binding_copy_attempts != 0U) {
     std::fprintf(stderr, "reprepare facade=%s lost binding ownership across reset/retry\n", facade);
     return false;
   }
   const auto done = statement.Step();
-  if (!done.has_value() || *done != Step::kDone || !statement.Reset().has_value()) {
+  if (!done.has_value() || *done != Step::Done || !statement.Reset().has_value()) {
     return false;
   }
-  const SqlValue rebound = type == SqlValueType::kText
+  const SqlValue rebound = type == SqlValueType::Text
                                ? SqlValue::Text("rebound")
                                : SqlValue::Blob(ByteBuffer::CopyOf(AsBytes("rebound")));
   if (!statement.Bind(1, rebound).has_value()) {
     return false;
   }
   const auto fresh = statement.Step();
-  if (!fresh.has_value() || *fresh != Step::kRow || statement.row().size() != 2U) {
+  if (!fresh.has_value() || *fresh != Step::Row || statement.row().size() != 2U) {
     return false;
   }
   if (const auto expected = rebound.text_value(); expected.has_value()) {
@@ -631,7 +631,7 @@ template <typename Session>
 [[nodiscard]] bool CheckReprepareBindingOwners() {
   using namespace modern_sqlite;
   bool correct = true;
-  for (const SqlValueType type : {SqlValueType::kText, SqlValueType::kBlob}) {
+  for (const SqlValueType type : {SqlValueType::Text, SqlValueType::Blob}) {
     for (const bool failure : {false, true}) {
       const bool read = CheckReprepareBindingOwnership<ReadSession>("read", type, failure);
       const bool write = CheckReprepareBindingOwnership<WriteSession>("write", type, failure);
@@ -686,9 +686,9 @@ template <typename Session>
   count_query_allocations = false;
   query_failure.reset();
   const bool expected_result =
-      inject ? (!first.has_value() && first.error().code() == ErrorCode::kOutOfMemory &&
+      inject ? (!first.has_value() && first.error().code() == ErrorCode::OutOfMemory &&
                 query_failure_observed)
-             : (first.has_value() && *first == WriteStep::kDone);
+             : (first.has_value() && *first == WriteStep::Done);
   const bool unchanged_storage = !inject || (observed.total_database_writes() == writes &&
                                              observed.total_database_syncs() == syncs &&
                                              observed.total_journal_deletes() == deletes);
@@ -701,7 +701,7 @@ template <typename Session>
     if (!row.has_value()) {
       return false;
     }
-    if (*row == WriteStep::kDone) {
+    if (*row == WriteStep::Done) {
       break;
     }
     ++rows;
@@ -726,7 +726,7 @@ template <typename Session>
     return false;
   }
   const auto reset = statement.Reset();
-  if (inject ? (reset.has_value() || reset.error().code() != ErrorCode::kOutOfMemory)
+  if (inject ? (reset.has_value() || reset.error().code() != ErrorCode::OutOfMemory)
              : !reset.has_value()) {
     return false;
   }
@@ -734,7 +734,7 @@ template <typename Session>
     return false;
   }
   const auto retry = statement.Step();
-  if (!retry.has_value() || *retry != WriteStep::kDone || session.autocommit() != full_rollback ||
+  if (!retry.has_value() || *retry != WriteStep::Done || session.autocommit() != full_rollback ||
       statement.parameter_name(1) != parameter_name || !statement.Finalize().has_value()) {
     return false;
   }
@@ -789,25 +789,25 @@ template <typename Session>
   count_query_allocations = false;
   query_lock_observer = nullptr;
   if (!query_failure_observed || failed.has_value() ||
-      failed.error().code() != ErrorCode::kOutOfMemory || !session.autocommit() ||
-      observed.database_lock() != DatabaseLock::kNone ||
+      failed.error().code() != ErrorCode::OutOfMemory || !session.autocommit() ||
+      observed.database_lock() != DatabaseLock::None ||
       observed.total_database_writes() != writes || observed.total_database_syncs() != syncs) {
     std::fprintf(stderr,
                  "expired preparation did not retire its owned read after allocation OOM\n");
     return false;
   }
   const auto reset = statement.Reset();
-  if (reset.has_value() || reset.error().code() != ErrorCode::kOutOfMemory) {
+  if (reset.has_value() || reset.error().code() != ErrorCode::OutOfMemory) {
     return false;
   }
   const auto row = statement.Step();
-  if (!row.has_value() || *row != WriteStep::kRow || statement.row().size() != 1U ||
+  if (!row.has_value() || *row != WriteStep::Row || statement.row().size() != 1U ||
       statement.row()[0].integer_value() != 1) {
     return false;
   }
   const auto done = statement.Step();
-  if (!done.has_value() || *done != WriteStep::kDone ||
-      observed.database_lock() != DatabaseLock::kNone || !statement.Finalize().has_value()) {
+  if (!done.has_value() || *done != WriteStep::Done ||
+      observed.database_lock() != DatabaseLock::None || !statement.Finalize().has_value()) {
     return false;
   }
   std::printf("expired preparation owned-read OOM and bound retry verified\n");
@@ -848,9 +848,9 @@ template <typename Session>
   count_query_allocations = false;
   query_failure.reset();
   const bool result_correct =
-      inject ? (!first.has_value() && first.error().code() == ErrorCode::kOutOfMemory &&
+      inject ? (!first.has_value() && first.error().code() == ErrorCode::OutOfMemory &&
                 query_failure_observed)
-             : (first.has_value() && *first == WriteStep::kDone);
+             : (first.has_value() && *first == WriteStep::Done);
   const bool expected_autocommit = inject && !journaled;
   const bool scope_correct = session.autocommit() == expected_autocommit;
   // When journaled=false, steady-state BeginStatement reuses pooled statement state with zero
@@ -868,7 +868,7 @@ template <typename Session>
     if (!row.has_value()) {
       return false;
     }
-    if (*row == WriteStep::kDone) {
+    if (*row == WriteStep::Done) {
       break;
     }
     ++rows;
@@ -891,7 +891,7 @@ template <typename Session>
     return false;
   }
   const auto reset = statement.Reset();
-  if (inject ? (reset.has_value() || reset.error().code() != ErrorCode::kOutOfMemory)
+  if (inject ? (reset.has_value() || reset.error().code() != ErrorCode::OutOfMemory)
              : !reset.has_value()) {
     return false;
   }
@@ -899,7 +899,7 @@ template <typename Session>
     return false;
   }
   const auto retry = statement.Step();
-  if (!retry.has_value() || *retry != WriteStep::kDone ||
+  if (!retry.has_value() || *retry != WriteStep::Done ||
       session.autocommit() != expected_autocommit || !statement.Finalize().has_value()) {
     return false;
   }
@@ -964,13 +964,13 @@ template <typename Session>
   count_query_allocations = false;
   query_failure_size.reset();
   if (!query_failure_observed || guard_failure.has_value() ||
-      guard_failure.error().code() != ErrorCode::kOutOfMemory || session.changes() != 1U ||
+      guard_failure.error().code() != ErrorCode::OutOfMemory || session.changes() != 1U ||
       session.last_insert_rowid() != 2 || session.autocommit() == journaled) {
     std::fprintf(stderr, "guard diagnostic OOM did not preserve its change-publication phase\n");
     return false;
   }
   const auto first_reset = statement.Reset();
-  if (first_reset.has_value() || first_reset.error().code() != ErrorCode::kOutOfMemory) {
+  if (first_reset.has_value() || first_reset.error().code() != ErrorCode::OutOfMemory) {
     return false;
   }
   const auto writes = observed.total_database_writes();
@@ -986,7 +986,7 @@ template <typename Session>
   count_query_allocations = false;
   query_failure.reset();
   if (!query_failure_observed || preparation_failure.has_value() ||
-      preparation_failure.error().code() != ErrorCode::kOutOfMemory || session.changes() != 1U ||
+      preparation_failure.error().code() != ErrorCode::OutOfMemory || session.changes() != 1U ||
       session.autocommit() == journaled || observed.total_database_writes() != writes ||
       observed.total_database_syncs() != syncs || observed.total_journal_deletes() != deletes) {
     std::fprintf(stderr, "Reset lost guard expiration before failed replacement preparation\n");
@@ -996,7 +996,7 @@ template <typename Session>
   const std::size_t expected_rows = journaled ? 2U : 1U;
   for (std::size_t index = 1U; index <= expected_rows; ++index) {
     const auto row = query.Step();
-    if (!row.has_value() || *row != WriteStep::kRow ||
+    if (!row.has_value() || *row != WriteStep::Row ||
         query.row()[0].integer_value() != static_cast<std::int64_t>(index)) {
       return false;
     }
@@ -1007,13 +1007,13 @@ template <typename Session>
   }
   const auto done = query.Step();
   const auto reset = statement.Reset();
-  if (!done.has_value() || *done != WriteStep::kDone || reset.has_value() ||
-      reset.error().code() != ErrorCode::kOutOfMemory ||
+  if (!done.has_value() || *done != WriteStep::Done || reset.has_value() ||
+      reset.error().code() != ErrorCode::OutOfMemory ||
       !statement.Bind(1, SqlValue::Text("-retry")).has_value()) {
     return false;
   }
   const auto retry = statement.Step();
-  if (!retry.has_value() || *retry != WriteStep::kDone ||
+  if (!retry.has_value() || *retry != WriteStep::Done ||
       session.changes() != (journaled ? 2U : 0U) || session.last_insert_rowid() != 2 ||
       session.autocommit() == journaled || !statement.Finalize().has_value()) {
     return false;
@@ -1067,7 +1067,7 @@ struct AllocationPhaseObservation {
   ExecuteDone(session, "SAVEPOINT kept");
   ExecuteDone(session, "CREATE TABLE marker(id INTEGER PRIMARY KEY)");
   if (pending_cleanup) {
-    observed.FailNextDatabaseUnlock(DatabaseLock::kShared, ErrorCode::kIo);
+    observed.FailNextDatabaseUnlock(DatabaseLock::Shared, ErrorCode::Io);
   }
   query_allocation = 0U;
   query_failure_observed = false;
@@ -1080,41 +1080,41 @@ struct AllocationPhaseObservation {
   query_failure.reset();
   observation.allocations = query_allocation;
   if (!failure.has_value()) {
-    return first.has_value() && *first == WriteStep::kDone && !session.autocommit() &&
+    return first.has_value() && *first == WriteStep::Done && !session.autocommit() &&
            session.changes() == 2U;
   }
   if (!query_failure_observed) {
     return false;
   }
   if (first.has_value()) {
-    observation.matched = !pending_cleanup && *first == WriteStep::kDone && session.autocommit();
+    observation.matched = !pending_cleanup && *first == WriteStep::Done && session.autocommit();
     if (!observation.matched) {
       return false;
     }
   } else {
     observation.matched =
-        pending_cleanup && first.error().code() == ErrorCode::kSchemaChanged &&
+        pending_cleanup && first.error().code() == ErrorCode::SchemaChanged &&
         first.error().message().find("statement rollback") != std::string_view::npos &&
-        first.error().message().find(ErrorCodeName(ErrorCode::kOutOfMemory)) !=
+        first.error().message().find(ErrorCodeName(ErrorCode::OutOfMemory)) !=
             std::string_view::npos;
     if (!observation.matched) {
-      return first.error().code() == ErrorCode::kOutOfMemory;
+      return first.error().code() == ErrorCode::OutOfMemory;
     }
     if (session.autocommit() || observed.journal_present() ||
-        observed.database_lock() == DatabaseLock::kNone ||
-        observed.database_lock() == DatabaseLock::kShared || session.changes() != 1U) {
+        observed.database_lock() == DatabaseLock::None ||
+        observed.database_lock() == DatabaseLock::Shared || session.changes() != 1U) {
       return false;
     }
     const auto writes = observed.total_database_writes();
     const auto deletes = observed.total_journal_deletes();
     const auto blocked = scalar.Step();
-    if (blocked.has_value() || blocked.error().code() != ErrorCode::kMisuse ||
+    if (blocked.has_value() || blocked.error().code() != ErrorCode::Misuse ||
         observed.total_database_writes() != writes || observed.total_journal_deletes() != deletes) {
       return false;
     }
     const auto continued = statement.Step();
     if (continued.has_value() || continued.error().ToString() != first.error().ToString() ||
-        !session.autocommit() || observed.database_lock() != DatabaseLock::kNone ||
+        !session.autocommit() || observed.database_lock() != DatabaseLock::None ||
         observed.total_database_writes() != writes || observed.total_journal_deletes() != deletes) {
       return false;
     }
@@ -1124,7 +1124,7 @@ struct AllocationPhaseObservation {
       return false;
     }
     const auto retry = statement.Step();
-    if (!retry.has_value() || *retry != WriteStep::kDone) {
+    if (!retry.has_value() || *retry != WriteStep::Done) {
       return false;
     }
   }
@@ -1134,7 +1134,7 @@ struct AllocationPhaseObservation {
   }
   auto query = Prepare(session, "SELECT id,v FROM t");
   const auto row = query.Step();
-  if (!row.has_value() || *row != WriteStep::kRow || query.row()[0].integer_value() != 1) {
+  if (!row.has_value() || *row != WriteStep::Row || query.row()[0].integer_value() != 1) {
     return false;
   }
   const auto text = query.row()[1].text_value();
@@ -1142,8 +1142,8 @@ struct AllocationPhaseObservation {
     return false;
   }
   const auto done = query.Step();
-  if (!done.has_value() || *done != WriteStep::kDone ||
-      observed.database_lock() != DatabaseLock::kNone) {
+  if (!done.has_value() || *done != WriteStep::Done ||
+      observed.database_lock() != DatabaseLock::None) {
     return false;
   }
   std::printf("old schema cleanup pending=%u failure_prefix=%zu verified\n",
@@ -1221,11 +1221,11 @@ struct AllocationPhaseObservation {
   query_failure.reset();
   observation.allocations = query_allocation;
   if (!failure.has_value()) {
-    return first.has_value() && *first == WriteStep::kDone && !session.autocommit() &&
+    return first.has_value() && *first == WriteStep::Done && !session.autocommit() &&
            session.changes() == 1U;
   }
   if (!query_failure_observed || first.has_value() ||
-      first.error().code() != ErrorCode::kOutOfMemory) {
+      first.error().code() != ErrorCode::OutOfMemory) {
     return false;
   }
   const bool old_entry = *failure == 0U;
@@ -1244,7 +1244,7 @@ struct AllocationPhaseObservation {
   auto query = Prepare(session, "SELECT id,v FROM t ORDER BY id");
   for (std::size_t index = 1U; index <= (old_entry ? 1U : 2U); ++index) {
     const auto row = query.Step();
-    if (!row.has_value() || *row != WriteStep::kRow ||
+    if (!row.has_value() || *row != WriteStep::Row ||
         query.row()[0].integer_value() != static_cast<std::int64_t>(index)) {
       return false;
     }
@@ -1255,13 +1255,13 @@ struct AllocationPhaseObservation {
   }
   const auto done = query.Step();
   const auto reset = statement.Reset();
-  if (!done.has_value() || *done != WriteStep::kDone || reset.has_value() ||
-      reset.error().code() != ErrorCode::kOutOfMemory ||
+  if (!done.has_value() || *done != WriteStep::Done || reset.has_value() ||
+      reset.error().code() != ErrorCode::OutOfMemory ||
       !statement.Bind(1, SqlValue::Text("-retry")).has_value()) {
     return false;
   }
   const auto retry = statement.Step();
-  if (!retry.has_value() || *retry != WriteStep::kDone || session.autocommit() != old_entry ||
+  if (!retry.has_value() || *retry != WriteStep::Done || session.autocommit() != old_entry ||
       session.changes() != 1U || !statement.Finalize().has_value()) {
     return false;
   }
@@ -1326,7 +1326,7 @@ struct AllocationPhaseObservation {
   // no-op DDL inside an active write transaction performs zero allocations and completes cleanly
   // without aborting prior transaction work.
   if (query_allocation != 0U || query_failure_observed || !first.has_value() ||
-      *first != WriteStep::kDone || session.autocommit() || session.changes() != 1U ||
+      *first != WriteStep::Done || session.autocommit() || session.changes() != 1U ||
       session.last_insert_rowid() != 2 || !statement.Reset().has_value()) {
     std::fprintf(stderr,
                  "no-op DDL did not execute allocation-free inside an active transaction\n");
@@ -1336,12 +1336,12 @@ struct AllocationPhaseObservation {
     ExecuteDone(session, "ROLLBACK TO kept");
   }
   ExecuteDone(session, "ROLLBACK");
-  if (!session.autocommit() || observed.database_lock() != DatabaseLock::kNone) {
+  if (!session.autocommit() || observed.database_lock() != DatabaseLock::None) {
     return false;
   }
   auto query = Prepare(session, "SELECT id,v FROM t");
   const auto row = query.Step();
-  if (!row.has_value() || *row != WriteStep::kRow || query.row()[0].integer_value() != 1) {
+  if (!row.has_value() || *row != WriteStep::Row || query.row()[0].integer_value() != 1) {
     return false;
   }
   const auto text = query.row()[1].text_value();
@@ -1349,11 +1349,11 @@ struct AllocationPhaseObservation {
     return false;
   }
   const auto done = query.Step();
-  if (!done.has_value() || *done != WriteStep::kDone) {
+  if (!done.has_value() || *done != WriteStep::Done) {
     return false;
   }
   const auto retried = statement.Step();
-  return retried.has_value() && *retried == WriteStep::kDone && statement.Finalize().has_value() &&
+  return retried.has_value() && *retried == WriteStep::Done && statement.Finalize().has_value() &&
          session.changes() == 1U && session.last_insert_rowid() == 2;
 }
 
@@ -1407,7 +1407,7 @@ int main() try {
 
   WriteStatement create = Prepare(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY, Name TEXT)");
   const auto created = create.Step();
-  if (!created.has_value() || *created != WriteStep::kDone) {
+  if (!created.has_value() || *created != WriteStep::Done) {
     return 1;
   }
 
@@ -1419,46 +1419,46 @@ int main() try {
   fail_allocations = true;
   const auto failed = insert.Step();
   fail_allocations = false;
-  if (failed.has_value() || failed.error().code() != ErrorCode::kOutOfMemory) {
+  if (failed.has_value() || failed.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
   const Status reset = insert.Reset();
-  if (reset.has_value() || reset.error().code() != ErrorCode::kOutOfMemory) {
+  if (reset.has_value() || reset.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
 
   fail_allocations = true;
   const auto prepare_failure = session.Prepare(Utf8View{"SELECT id FROM Items"});
   fail_allocations = false;
-  if (prepare_failure.has_value() || prepare_failure.error().code() != ErrorCode::kOutOfMemory) {
+  if (prepare_failure.has_value() || prepare_failure.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
 
   WriteStatement select = Prepare(session, "SELECT id FROM Items");
   const auto done = select.Step();
-  if (!done.has_value() || *done != WriteStep::kDone) {
+  if (!done.has_value() || *done != WriteStep::Done) {
     return 1;
   }
   WriteStatement first = Prepare(session, "INSERT INTO Items VALUES(1,'first')");
   const auto inserted = first.Step();
-  if (!inserted.has_value() || *inserted != WriteStep::kDone || session.changes() != 1U) {
+  if (!inserted.has_value() || *inserted != WriteStep::Done || session.changes() != 1U) {
     return 1;
   }
   WriteStatement rolled_back = Prepare(session, "INSERT INTO Items VALUES(2,'rolled back')");
-  test_vfs.FailNextDatabaseLock(DatabaseLock::kExclusive, ErrorCode::kBusy);
+  test_vfs.FailNextDatabaseLock(DatabaseLock::Exclusive, ErrorCode::Busy);
   const auto commit_failure = rolled_back.Step();
-  if (commit_failure.has_value() || commit_failure.error().code() != ErrorCode::kBusy) {
+  if (commit_failure.has_value() || commit_failure.error().code() != ErrorCode::Busy) {
     return 1;
   }
   fail_allocations = true;
   const Status retired_reset = rolled_back.Reset();
   fail_allocations = false;
-  if (retired_reset.has_value() || retired_reset.error().code() != ErrorCode::kBusy ||
+  if (retired_reset.has_value() || retired_reset.error().code() != ErrorCode::Busy ||
       session.changes() != 0U || !session.autocommit()) {
     return 1;
   }
   const auto retried = rolled_back.Step();
-  if (!retried.has_value() || *retried != WriteStep::kDone || session.changes() != 1U) {
+  if (!retried.has_value() || *retried != WriteStep::Done || session.changes() != 1U) {
     return 1;
   }
   return CheckFailedSavepointRollbackContinuation() && CheckMutationQueryAllocationFailures() &&

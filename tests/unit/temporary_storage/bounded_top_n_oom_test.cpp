@@ -91,7 +91,7 @@ void RequireStatus(modern_sqlite::Status status) {
 struct FileOutcome {
   std::size_t allocations = 0;
   bool succeeded = false;
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool cleaned = false;
 };
 
@@ -103,7 +103,7 @@ template <typename Runner>
   }
   for (std::size_t failure = 0; failure < baseline.allocations; ++failure) {
     const FileOutcome outcome = runner(failure);
-    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::kOutOfMemory ||
+    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::OutOfMemory ||
         !outcome.cleaned) {
       return false;
     }
@@ -124,7 +124,7 @@ template <typename Runner>
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
@@ -139,7 +139,7 @@ template <typename Runner>
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
   const bool succeeded = created.has_value();
-  const ErrorCode error = succeeded ? ErrorCode::kGeneric : created.error().code();
+  const ErrorCode error = succeeded ? ErrorCode::Generic : created.error().code();
   if (created.has_value()) {
     created->Close();
   }
@@ -165,7 +165,7 @@ template <typename Runner>
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{1U << 20U},
                                                 }));
   RequireStatus(pager->BeginRead());
@@ -181,7 +181,7 @@ template <typename Runner>
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
   const bool succeeded = created.has_value();
-  const ErrorCode error = succeeded ? ErrorCode::kGeneric : created.error().code();
+  const ErrorCode error = succeeded ? ErrorCode::Generic : created.error().code();
   if (created.has_value()) {
     created->Close();
   }
@@ -207,13 +207,13 @@ template <typename Runner>
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
   storage.emplace(TakeValue(factory.CreateStatementStorage()));
   BoundedTopN top_n = TakeValue(storage->CreateTopN(Descriptor(), 1));
-  if (TakeValue(top_n.CheckCandidate(Key(1))) != TopNCheckResult::kAccepted) {
+  if (TakeValue(top_n.CheckCandidate(Key(1))) != TopNCheckResult::Accepted) {
     return {};
   }
   ByteBuffer row = Row(1);
@@ -227,7 +227,7 @@ template <typename Runner>
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
   const bool succeeded = inserted.has_value();
-  const ErrorCode error = succeeded ? ErrorCode::kGeneric : inserted.error().code();
+  const ErrorCode error = succeeded ? ErrorCode::Generic : inserted.error().code();
   if (top_n.valid()) {
     top_n.Close();
   }
@@ -253,14 +253,14 @@ template <typename Runner>
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
   storage.emplace(TakeValue(factory.CreateStatementStorage()));
   BoundedTopN top_n = TakeValue(storage->CreateTopN(Descriptor(), 4));
   for (std::int64_t key = 4; key >= 1; --key) {
-    if (TakeValue(top_n.CheckCandidate(Key(key))) != TopNCheckResult::kAccepted ||
+    if (TakeValue(top_n.CheckCandidate(Key(key))) != TopNCheckResult::Accepted ||
         !top_n.Insert(Row(key)).has_value()) {
       return {};
     }
@@ -275,7 +275,7 @@ template <typename Runner>
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
   const bool succeeded = rewound.has_value();
-  const ErrorCode error = succeeded ? ErrorCode::kGeneric : rewound.error().code();
+  const ErrorCode error = succeeded ? ErrorCode::Generic : rewound.error().code();
   if (top_n.valid()) {
     top_n.Close();
   }
@@ -301,13 +301,13 @@ template <typename Runner>
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
   storage.emplace(TakeValue(factory.CreateStatementStorage()));
   BoundedTopN top_n = TakeValue(storage->CreateTopN(Descriptor(), 1));
-  if (TakeValue(top_n.CheckCandidate(Key(2))) != TopNCheckResult::kAccepted ||
+  if (TakeValue(top_n.CheckCandidate(Key(2))) != TopNCheckResult::Accepted ||
       !top_n.Insert(Row(2)).has_value()) {
     return {};
   }
@@ -321,8 +321,8 @@ template <typename Runner>
   const Result<TopNCheckResult> checked = top_n.CheckCandidate(std::move(candidate));
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
-  const bool succeeded = checked.has_value() && *checked == TopNCheckResult::kAccepted;
-  const ErrorCode error = checked.has_value() ? ErrorCode::kGeneric : checked.error().code();
+  const bool succeeded = checked.has_value() && *checked == TopNCheckResult::Accepted;
+  const ErrorCode error = checked.has_value() ? ErrorCode::Generic : checked.error().code();
   if (top_n.valid()) {
     top_n.Close();
   }
@@ -348,14 +348,14 @@ template <typename Runner>
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
   storage.emplace(TakeValue(factory.CreateStatementStorage()));
   BoundedTopN top_n = TakeValue(storage->CreateTopN(Descriptor(), 4));
   for (std::int64_t key = 4; key >= 1; --key) {
-    if (TakeValue(top_n.CheckCandidate(Key(key))) != TopNCheckResult::kAccepted ||
+    if (TakeValue(top_n.CheckCandidate(Key(key))) != TopNCheckResult::Accepted ||
         !top_n.Insert(Row(key)).has_value()) {
       return {};
     }
@@ -373,7 +373,7 @@ template <typename Runner>
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
   const bool succeeded = advanced.has_value() && *advanced;
-  const ErrorCode error = advanced.has_value() ? ErrorCode::kGeneric : advanced.error().code();
+  const ErrorCode error = advanced.has_value() ? ErrorCode::Generic : advanced.error().code();
   if (top_n.valid()) {
     top_n.Close();
   }
@@ -422,7 +422,7 @@ int main() try {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{1U << 20U},
                                                 }));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -437,7 +437,7 @@ int main() try {
   fail_all_allocations = true;
   const auto checked = insertion.CheckCandidate(std::move(key));
   fail_all_allocations = false;
-  if (!checked.has_value() || *checked != TopNCheckResult::kAccepted ||
+  if (!checked.has_value() || *checked != TopNCheckResult::Accepted ||
       !insertion.has_pending_candidate()) {
     return 1;
   }
@@ -447,14 +447,14 @@ int main() try {
   inject_failure = true;
   const Status failed_insert = insertion.Insert(std::move(row));
   inject_failure = false;
-  if (failed_insert.has_value() || failed_insert.error().code() != ErrorCode::kOutOfMemory ||
+  if (failed_insert.has_value() || failed_insert.error().code() != ErrorCode::OutOfMemory ||
       insertion.valid()) {
     return 1;
   }
 
   BoundedTopN iteration = TakeValue(storage.CreateTopN(descriptor, 32));
   for (std::int64_t key_value = 32; key_value >= 1; --key_value) {
-    if (TakeValue(iteration.CheckCandidate(Key(key_value))) != TopNCheckResult::kAccepted ||
+    if (TakeValue(iteration.CheckCandidate(Key(key_value))) != TopNCheckResult::Accepted ||
         !iteration.Insert(Row(key_value)).has_value()) {
       return 1;
     }

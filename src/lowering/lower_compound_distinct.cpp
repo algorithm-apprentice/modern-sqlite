@@ -15,7 +15,7 @@ LoweringResult<void> PlanLowerer::EmitNativeOutputRow(RegisterId row, Label skip
       return std::unexpected(std::move(unique.error()));
     }
     if (auto first =
-            EmitJumpIf(*read_registers_->compound_has_previous, JumpCondition::kIfFalse, *unique);
+            EmitJumpIf(*read_registers_->compound_has_previous, JumpCondition::IfFalse, *unique);
         !first.has_value()) {
       return first;
     }
@@ -29,7 +29,7 @@ LoweringResult<void> PlanLowerer::EmitNativeOutputRow(RegisterId row, Label skip
       return compared;
     }
     if (auto duplicate = EmitJumpIf(*read_registers_->ordered_comparison_register,
-                                    JumpCondition::kIfFalse, skipped);
+                                    JumpCondition::IfFalse, skipped);
         !duplicate.has_value()) {
       return duplicate;
     }
@@ -83,7 +83,7 @@ LoweringResult<void> PlanLowerer::EmitNativeComparisonBranch(SqlComparison condi
   }
   if (auto compared = Append(CompareInstruction{
           .comparison = condition,
-          .affinity = TypeAffinity::kNumeric,
+          .affinity = TypeAffinity::Numeric,
           .collation = *binary,
           .left = *read_registers_->ordered_comparison_register,
           .right = *read_registers_->zero_register,
@@ -92,7 +92,7 @@ LoweringResult<void> PlanLowerer::EmitNativeComparisonBranch(SqlComparison condi
       !compared.has_value()) {
     return compared;
   }
-  return EmitJumpIf(*read_registers_->ordered_predicate_register, JumpCondition::kIfTrue, target);
+  return EmitJumpIf(*read_registers_->ordered_predicate_register, JumpCondition::IfTrue, target);
 }
 
 LoweringResult<void> PlanLowerer::EmitNativeDrain(Label loop, CoroutineId coroutine, RegisterId row,
@@ -132,7 +132,7 @@ LoweringResult<void> PlanLowerer::EmitNativeEndOnlyMerge(std::size_t index, Coro
   const bool a_rows = native_producers_[*producer.left].emits_rows;
   const bool b_rows = native_producers_[*producer.right].emits_rows;
   const bool outputs_b =
-      operation == CompoundOperator::kUnionAll || operation == CompoundOperator::kUnion;
+      operation == CompoundOperator::UnionAll || operation == CompoundOperator::Union;
   const RegisterId row_a = *read_registers_->ordered_left_first;
   const RegisterId row_b = *read_registers_->ordered_right_first;
   auto a_eof = CreateLabel();
@@ -145,7 +145,7 @@ LoweringResult<void> PlanLowerer::EmitNativeEndOnlyMerge(std::size_t index, Coro
   }
   std::optional<Label> drain_a;
   std::optional<Label> drain_b;
-  if (a_rows && operation != CompoundOperator::kIntersect) {
+  if (a_rows && operation != CompoundOperator::Intersect) {
     auto label = CreateLabel();
     if (!label.has_value()) {
       return std::unexpected(std::move(label.error()));
@@ -320,8 +320,8 @@ LoweringResult<void> PlanLowerer::EmitNativeMerge(std::size_t index) {
   const RegisterId row_a = *read_registers_->ordered_left_first;
   const RegisterId row_b = *read_registers_->ordered_right_first;
   const bool outputs_b =
-      node.operation == CompoundOperator::kUnionAll || node.operation == CompoundOperator::kUnion;
-  const bool drains_a = node.operation != CompoundOperator::kIntersect;
+      node.operation == CompoundOperator::UnionAll || node.operation == CompoundOperator::Union;
+  const bool drains_a = node.operation != CompoundOperator::Intersect;
   auto compare = CreateLabel();
   auto output_a = CreateLabel();
   auto next_a = CreateLabel();
@@ -413,17 +413,16 @@ LoweringResult<void> PlanLowerer::EmitNativeMerge(std::size_t index) {
     return compared;
   }
   const Label equal =
-      node.operation == CompoundOperator::kUnion || node.operation == CompoundOperator::kExcept
+      node.operation == CompoundOperator::Union || node.operation == CompoundOperator::Except
           ? *next_a
           : *output_a;
   if (auto jumped =
-          EmitJumpIf(*read_registers_->ordered_comparison_register, JumpCondition::kIfFalse, equal);
+          EmitJumpIf(*read_registers_->ordered_comparison_register, JumpCondition::IfFalse, equal);
       !jumped.has_value()) {
     return jumped;
   }
   if (auto less = EmitNativeComparisonBranch(
-          SqlComparison::kLess,
-          node.operation == CompoundOperator::kIntersect ? *next_a : *output_a);
+          SqlComparison::Less, node.operation == CompoundOperator::Intersect ? *next_a : *output_a);
       !less.has_value()) {
     return less;
   }
@@ -541,7 +540,7 @@ LoweringResult<void> PlanLowerer::EmitNativeProducerBody(std::size_t index) {
           !read_registers_->row_destination->final_completion.has_value()) {
         return std::unexpected(InternalFailure("native source has no closed completion target"));
       }
-      if (!HasOrdering() || active_core_order_->strategy != PhysicalSortStrategy::kRuntimeLimit) {
+      if (!HasOrdering() || active_core_order_->strategy != PhysicalSortStrategy::RuntimeLimit) {
         if (auto limit =
                 EmitLimitInitialization(read_registers_->row_destination->final_completion);
             !limit.has_value()) {
@@ -567,12 +566,12 @@ LoweringResult<void> PlanLowerer::EmitNativeProducerBody(std::size_t index) {
           return std::unexpected(std::move(remaining.error()));
         }
         if (auto unlimited = EmitJumpIf(*read_registers_->negative_limit_register,
-                                        JumpCondition::kIfTrue, *remaining);
+                                        JumpCondition::IfTrue, *remaining);
             !unlimited.has_value()) {
           return unlimited;
         }
         if (auto exhausted =
-                EmitJumpIf(*read_registers_->limit_register, JumpCondition::kIfFalse, *completed);
+                EmitJumpIf(*read_registers_->limit_register, JumpCondition::IfFalse, *completed);
             !exhausted.has_value()) {
           return exhausted;
         }
@@ -657,10 +656,10 @@ LoweringResult<void> PlanLowerer::EmitNativeWrapperInput() {
       .sink =
           OrderedOutputSink{
               .layout = wrapper_order_layout_,
-              .sorter = read_registers_->ordering_runtime == OrderingRuntime::kSorter
+              .sorter = read_registers_->ordering_runtime == OrderingRuntime::Sorter
                             ? read_registers_->sorter
                             : std::nullopt,
-              .top_n = read_registers_->ordering_runtime == OrderingRuntime::kTopN
+              .top_n = read_registers_->ordering_runtime == OrderingRuntime::TopN
                            ? read_registers_->top_n
                            : std::nullopt,
               .record_first = *read_registers_->sorter_record_first,
@@ -715,7 +714,7 @@ LoweringResult<void> PlanLowerer::EmitNativeCompoundPlan() {
 bool PlanLowerer::OrderedLayoutUsesInputFields(
     const LogicalCoreOrderLayout& layout) const noexcept {
   const auto uses_input = [](const LogicalOrderValue& value) {
-    return value.kind == LogicalOrderValueKind::kInputField;
+    return value.kind == LogicalOrderValueKind::InputField;
   };
   return std::ranges::any_of(layout.key_values, uses_input) ||
          std::ranges::any_of(layout.payload_values, uses_input);
@@ -723,7 +722,7 @@ bool PlanLowerer::OrderedLayoutUsesInputFields(
 
 LoweringResult<void> PlanLowerer::EmitOrderedLayoutValue(const LogicalOrderValue& value,
                                                          RegisterId destination) {
-  if (value.kind == LogicalOrderValueKind::kInputField) {
+  if (value.kind == LogicalOrderValueKind::InputField) {
     if (value.expression.has_value() ||
         value.field_index >= bound_select_->result_columns().size()) {
       return std::unexpected(InternalFailure("ordered compound input field is invalid"));
@@ -778,7 +777,7 @@ LoweringResult<void> PlanLowerer::EmitOrderedCandidate(const LogicalCoreOrderLay
     return {};
   };
   if (HasBlockOrdering()) {
-    if (layout.schedule == OrderEvaluationSchedule::kPayloadThenKeys) {
+    if (layout.schedule == OrderEvaluationSchedule::PayloadThenKeys) {
       if (auto payload = emit_payload(); !payload.has_value()) {
         return payload;
       }
@@ -798,7 +797,7 @@ LoweringResult<void> PlanLowerer::EmitOrderedCandidate(const LogicalCoreOrderLay
         static_cast<std::uint32_t>(layout.key_values.size() + layout.payload_values.size()),
         rejected);
   }
-  if (layout.schedule == OrderEvaluationSchedule::kPayloadThenKeys) {
+  if (layout.schedule == OrderEvaluationSchedule::PayloadThenKeys) {
     if (auto payload = emit_payload(); !payload.has_value()) {
       return payload;
     }
@@ -1061,7 +1060,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctProjection() {
 }
 
 LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
-  if (distinct_ != nullptr && distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream) {
+  if (distinct_ != nullptr && distinct_->strategy == PhysicalDistinctStrategy::OrderedStream) {
     if (!read_registers_->distinct_comparison.has_value() ||
         !read_registers_->distinct_stream_registers.has_value()) {
       return std::unexpected(InternalFailure("DISTINCT ordered stream state is incomplete"));
@@ -1071,7 +1070,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
     if (!unique.has_value()) {
       return std::unexpected(std::move(unique.error()));
     }
-    if (auto first = EmitJumpIf(stream_regs.has_previous, JumpCondition::kIfFalse, *unique);
+    if (auto first = EmitJumpIf(stream_regs.has_previous, JumpCondition::IfFalse, *unique);
         !first.has_value()) {
       return first;
     }
@@ -1084,7 +1083,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
         !compared.has_value()) {
       return compared;
     }
-    if (auto dup = EmitJumpIf(stream_regs.comparison, JumpCondition::kIfFalse, duplicate);
+    if (auto dup = EmitJumpIf(stream_regs.comparison, JumpCondition::IfFalse, duplicate);
         !dup.has_value()) {
       return dup;
     }
@@ -1118,7 +1117,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
       AssumeValue(builder_).EmitInsertRelation(
           *read_registers_->distinct_relation, read_registers_->result_block_first,
           static_cast<std::uint32_t>(bound_select_->result_columns().size()),
-          RelationInsertMode::kKeepExisting, duplicate),
+          RelationInsertMode::KeepExisting, duplicate),
       "unable to emit DISTINCT membership insertion");
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
@@ -1128,7 +1127,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
 
 LoweringResult<void> PlanLowerer::EmitDistinctOrderValue(const LogicalOrderValue& value,
                                                          RegisterId destination) {
-  if (value.kind == LogicalOrderValueKind::kInputField) {
+  if (value.kind == LogicalOrderValueKind::InputField) {
     if (value.expression.has_value() ||
         value.field_index >= bound_select_->result_columns().size()) {
       return std::unexpected(InternalFailure("DISTINCT order input field is invalid"));
@@ -1159,7 +1158,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctOrderedCandidate() {
     return std::unexpected(InternalFailure("DISTINCT ordered candidate is incomplete"));
   }
   const LogicalCoreOrderLayout& layout = read_plan_->core_order_plans()[0].layout;
-  if (layout.schedule != OrderEvaluationSchedule::kPayloadThenKeys ||
+  if (layout.schedule != OrderEvaluationSchedule::PayloadThenKeys ||
       layout.key_values.size() != advanced_order_->terms.size()) {
     return std::unexpected(InternalFailure("DISTINCT order schedule is invalid"));
   }
@@ -1201,12 +1200,12 @@ LoweringResult<void> PlanLowerer::EmitDistinctLimitAfterRow(DistinctLimitTargets
   const RegisterId negative = AssumeValue(read_registers_->negative_limit_register);
   const RegisterId limit = AssumeValue(read_registers_->limit_register);
   const RegisterId one = AssumeValue(read_registers_->one_register);
-  if (auto jumped = EmitJumpIf(negative, JumpCondition::kIfTrue, targets.advance);
+  if (auto jumped = EmitJumpIf(negative, JumpCondition::IfTrue, targets.advance);
       !jumped.has_value()) {
     return jumped;
   }
   if (auto decremented = Append(BinaryInstruction{
-          .operation = BinaryOperation::kSubtract,
+          .operation = BinaryOperation::Subtract,
           .left = limit,
           .right = one,
           .output = limit,
@@ -1214,7 +1213,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctLimitAfterRow(DistinctLimitTargets
       !decremented.has_value()) {
     return decremented;
   }
-  return EmitJumpIf(limit, JumpCondition::kIfFalse, targets.completion);
+  return EmitJumpIf(limit, JumpCondition::IfFalse, targets.completion);
 }
 
 LoweringResult<void> PlanLowerer::EmitDistinctSorterDrain() {
@@ -1264,7 +1263,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctSorterDrain() {
   for (std::size_t index = 0; index < layout.output_fields.size(); ++index) {
     const SortOutputField& output = layout.output_fields[index];
     const std::uint32_t field =
-        output.kind == SortOutputFieldKind::kKey
+        output.kind == SortOutputFieldKind::Key
             ? output.field_index
             : static_cast<std::uint32_t>(layout.key_values.size()) + output.field_index;
     if (auto read = Append(ReadSorterFieldInstruction{
@@ -1294,11 +1293,11 @@ LoweringResult<void> PlanLowerer::EmitDistinctSorterDrain() {
     const RegisterId limit = AssumeValue(read_registers_->limit_register);
     const RegisterId one = AssumeValue(read_registers_->one_register);
     const Label completion = AssumeValue(positioned_completion);
-    if (auto jumped = EmitJumpIf(negative, JumpCondition::kIfTrue, *advance); !jumped.has_value()) {
+    if (auto jumped = EmitJumpIf(negative, JumpCondition::IfTrue, *advance); !jumped.has_value()) {
       return jumped;
     }
     if (auto decremented = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
+            .operation = BinaryOperation::Subtract,
             .left = limit,
             .right = one,
             .output = limit,
@@ -1306,7 +1305,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctSorterDrain() {
         !decremented.has_value()) {
       return decremented;
     }
-    if (auto jumped = EmitJumpIf(limit, JumpCondition::kIfFalse, completion); !jumped.has_value()) {
+    if (auto jumped = EmitJumpIf(limit, JumpCondition::IfFalse, completion); !jumped.has_value()) {
       return jumped;
     }
   }
@@ -1345,7 +1344,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctOpenedCompletion(const StreamingCo
       return closed;
     }
   }
-  if (distinct_ == nullptr || distinct_->strategy != PhysicalDistinctStrategy::kOrderedStream) {
+  if (distinct_ == nullptr || distinct_->strategy != PhysicalDistinctStrategy::OrderedStream) {
     if (!read_registers_->distinct_relation.has_value()) {
       return std::unexpected(InternalFailure("DISTINCT completion has no relation"));
     }
@@ -1377,7 +1376,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctEmpty() {
 
 LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
   const bool ordered_stream =
-      distinct_ != nullptr && distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream;
+      distinct_ != nullptr && distinct_->strategy == PhysicalDistinctStrategy::OrderedStream;
   if (!IsCursorAccess() || !read_registers_->cursor.has_value() ||
       (!ordered_stream && !read_registers_->distinct_relation.has_value()) ||
       (ordered_stream && (!read_registers_->distinct_comparison.has_value() ||
@@ -1637,10 +1636,10 @@ LoweringResult<void> PlanLowerer::EmitAccessPlan() {
     const Label completion = *read_registers_->row_destination->final_completion;
     const StreamingCorePlan& core = streaming_cores_[core_index];
     if (HasOrdering()) {
-      const auto sorter = read_registers_->ordering_runtime == OrderingRuntime::kSorter
+      const auto sorter = read_registers_->ordering_runtime == OrderingRuntime::Sorter
                               ? read_registers_->sorter
                               : std::nullopt;
-      const auto top_n = read_registers_->ordering_runtime == OrderingRuntime::kTopN
+      const auto top_n = read_registers_->ordering_runtime == OrderingRuntime::TopN
                              ? read_registers_->top_n
                              : std::nullopt;
       if (auto rows = EmitOrderedCoreRows(core, sorter, top_n); !rows.has_value()) {
@@ -1687,7 +1686,7 @@ LoweringResult<void> PlanLowerer::EmitFiniteLimitBound(Label unbounded) {
     return std::unexpected(InternalFailure("finite row bound has incomplete counters"));
   }
   if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                               JumpCondition::kIfTrue, unbounded);
+                               JumpCondition::IfTrue, unbounded);
       !jumped.has_value()) {
     return jumped;
   }
@@ -1711,7 +1710,7 @@ LoweringResult<void> PlanLowerer::EmitFiniteLimitBound(Label unbounded) {
       return loaded;
     }
     if (auto room = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
+            .operation = BinaryOperation::Subtract,
             .left = AssumeValue(read_registers_->maximum_integer_register),
             .right = AssumeValue(read_registers_->offset_register),
             .output = AssumeValue(read_registers_->bound_room_register),
@@ -1724,8 +1723,8 @@ LoweringResult<void> PlanLowerer::EmitFiniteLimitBound(Label unbounded) {
       return std::unexpected(std::move(binary.error()));
     }
     if (auto overflow = Append(CompareInstruction{
-            .comparison = SqlComparison::kLess,
-            .affinity = TypeAffinity::kNumeric,
+            .comparison = SqlComparison::Less,
+            .affinity = TypeAffinity::Numeric,
             .collation = *binary,
             .left = AssumeValue(read_registers_->bound_room_register),
             .right = AssumeValue(read_registers_->limit_register),
@@ -1735,12 +1734,12 @@ LoweringResult<void> PlanLowerer::EmitFiniteLimitBound(Label unbounded) {
       return overflow;
     }
     if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->comparison_register),
-                                 JumpCondition::kIfTrue, unbounded);
+                                 JumpCondition::IfTrue, unbounded);
         !jumped.has_value()) {
       return jumped;
     }
     if (auto bound = Append(BinaryInstruction{
-            .operation = BinaryOperation::kAdd,
+            .operation = BinaryOperation::Add,
             .left = AssumeValue(read_registers_->limit_register),
             .right = AssumeValue(read_registers_->offset_register),
             .output = AssumeValue(read_registers_->top_n_bound_register),
@@ -1782,7 +1781,7 @@ LoweringResult<void> PlanLowerer::EmitNativeInputBound() {
     return bound;
   }
   if (auto unlimited = Append(BinaryInstruction{
-          .operation = BinaryOperation::kSubtract,
+          .operation = BinaryOperation::Subtract,
           .left = *read_registers_->zero_register,
           .right = *read_registers_->one_register,
           .output = *read_registers_->top_n_bound_register,
@@ -1798,10 +1797,10 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
   const auto top_n = read_registers_->top_n;
   const bool runtime_limit =
       active_core_order_ != nullptr
-          ? active_core_order_->strategy == PhysicalSortStrategy::kRuntimeLimit
+          ? active_core_order_->strategy == PhysicalSortStrategy::RuntimeLimit
       : wrapper_order_layout_ != nullptr
-          ? advanced_order_->final_strategy == PhysicalSortStrategy::kRuntimeLimit
-          : sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::kRuntimeLimit;
+          ? advanced_order_->final_strategy == PhysicalSortStrategy::RuntimeLimit
+          : sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::RuntimeLimit;
   if (!runtime_limit || !HasLimit() || !sorter.has_value() || !top_n.has_value() ||
       !read_registers_->top_n_bound_register.has_value() ||
       !read_registers_->limit_register.has_value() ||
@@ -1824,7 +1823,7 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
     return bound;
   }
 
-  read_registers_->ordering_runtime = OrderingRuntime::kTopN;
+  read_registers_->ordering_runtime = OrderingRuntime::TopN;
   if (auto opened = Append(OpenTopNInstruction{
           .top_n = *top_n,
           .bound = AssumeValue(read_registers_->top_n_bound_register),
@@ -1839,7 +1838,7 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
   if (auto bound = BindLabel(*external); !bound.has_value()) {
     return bound;
   }
-  read_registers_->ordering_runtime = OrderingRuntime::kSorter;
+  read_registers_->ordering_runtime = OrderingRuntime::Sorter;
   if (auto opened = Append(OpenSorterInstruction{.sorter = *sorter}); !opened.has_value()) {
     return opened;
   }
@@ -2027,7 +2026,7 @@ LoweringResult<void> PlanLowerer::PrepareGroupedAggregateConstants() {
   if (read_registers_->grouped_representative_replace_register.has_value() &&
       !grouped_representative_replace_constant_.has_value()) {
     auto replacement = AddConstant(SqlValue::Integer(
-        static_cast<std::int64_t>(BytecodeAggregateStepEffect::kReplaceRepresentative)));
+        static_cast<std::int64_t>(BytecodeAggregateStepEffect::ReplaceRepresentative)));
     if (!replacement.has_value()) {
       return std::unexpected(std::move(replacement.error()));
     }
@@ -2044,7 +2043,7 @@ lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput(
          read_registers_->grouped_comparison_register.has_value() && zero_constant_.has_value() &&
          one_constant_.has_value() && binary_symbol_.has_value());
   lowering_internal::GroupedAggregateMode mode = lowering_internal::OrderedGroupMode{};
-  if (aggregate_->strategy == PhysicalAggregateStrategy::kSortedGroup) {
+  if (aggregate_->strategy == PhysicalAggregateStrategy::SortedGroup) {
     assert(read_registers_->grouped_sorter.has_value() &&
            read_registers_->grouped_sorter_record_first.has_value());
     mode = lowering_internal::SortedGroupMode{
@@ -2052,7 +2051,7 @@ lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput(
         .record_first = AssumeValue(read_registers_->grouped_sorter_record_first),
     };
   } else {
-    assert(aggregate_->strategy == PhysicalAggregateStrategy::kOrderedGroup);
+    assert(aggregate_->strategy == PhysicalAggregateStrategy::OrderedGroup);
   }
   std::optional<lowering_internal::GroupedRepresentativeController> representative_controller;
   if (read_registers_->grouped_representative_replace_register.has_value()) {
@@ -2098,14 +2097,13 @@ LoweringResult<void> PlanLowerer::EmitGroupedAggregatePlan() {
     return EmitAccessPlan();
   }
   if (HasOrdering()) {
-    if (sort_->strategy == PhysicalSortStrategy::kRuntimeLimit) {
+    if (sort_->strategy == PhysicalSortStrategy::RuntimeLimit) {
       return EmitRuntimeLimitOrderedPlan();
     }
-    if (sort_->strategy != PhysicalSortStrategy::kExternal ||
-        !read_registers_->sorter.has_value()) {
+    if (sort_->strategy != PhysicalSortStrategy::External || !read_registers_->sorter.has_value()) {
       return std::unexpected(InternalFailure("grouped external ordering resources are incomplete"));
     }
-    read_registers_->ordering_runtime = OrderingRuntime::kSorter;
+    read_registers_->ordering_runtime = OrderingRuntime::Sorter;
     if (auto opened = Append(OpenSorterInstruction{.sorter = *read_registers_->sorter});
         !opened.has_value()) {
       return opened;
@@ -2143,13 +2141,13 @@ LoweringResult<void> PlanLowerer::EmitPlan() {
   const auto strategy = active_core_order_ != nullptr ? active_core_order_->strategy
                         : sort_ != nullptr            ? sort_->strategy
                                                       : advanced_order_->final_strategy;
-  if (strategy == PhysicalSortStrategy::kRuntimeLimit) {
+  if (strategy == PhysicalSortStrategy::RuntimeLimit) {
     return EmitRuntimeLimitOrderedPlan();
   }
   if (!read_registers_->sorter.has_value()) {
     return std::unexpected(InternalFailure("external ORDER BY has no sorter descriptor"));
   }
-  read_registers_->ordering_runtime = OrderingRuntime::kSorter;
+  read_registers_->ordering_runtime = OrderingRuntime::Sorter;
   if (auto opened = Append(OpenSorterInstruction{.sorter = AssumeValue(read_registers_->sorter)});
       !opened.has_value()) {
     return opened;

@@ -41,16 +41,16 @@ constexpr std::int64_t kNonRootTargetRowid = 10;
 constexpr std::int64_t kReuseTargetRowid = 99;
 
 enum class CrashOperation : std::uint8_t {
-  kLocalInsert,
-  kOverflowInsert,
-  kQuickBalance,
-  kNonRootBalance,
-  kRootDeepening,
-  kRootShallowing,
-  kInteriorPredecessorDelete,
-  kFreelistReuse,
-  kClear,
-  kDrop,
+  LocalInsert,
+  OverflowInsert,
+  QuickBalance,
+  NonRootBalance,
+  RootDeepening,
+  RootShallowing,
+  InteriorPredecessorDelete,
+  FreelistReuse,
+  Clear,
+  Drop,
 };
 
 struct CrashFixture {
@@ -83,25 +83,25 @@ void RequireStatus(Status status) {
 
 [[nodiscard]] std::string_view OperationName(CrashOperation operation) noexcept {
   switch (operation) {
-    case CrashOperation::kLocalInsert:
+    case CrashOperation::LocalInsert:
       return "local-insert";
-    case CrashOperation::kOverflowInsert:
+    case CrashOperation::OverflowInsert:
       return "overflow-insert";
-    case CrashOperation::kQuickBalance:
+    case CrashOperation::QuickBalance:
       return "quick-balance";
-    case CrashOperation::kNonRootBalance:
+    case CrashOperation::NonRootBalance:
       return "non-root-balance";
-    case CrashOperation::kRootDeepening:
+    case CrashOperation::RootDeepening:
       return "root-deepening";
-    case CrashOperation::kRootShallowing:
+    case CrashOperation::RootShallowing:
       return "root-shallowing";
-    case CrashOperation::kInteriorPredecessorDelete:
+    case CrashOperation::InteriorPredecessorDelete:
       return "interior-predecessor-delete";
-    case CrashOperation::kFreelistReuse:
+    case CrashOperation::FreelistReuse:
       return "freelist-reuse";
-    case CrashOperation::kClear:
+    case CrashOperation::Clear:
       return "clear";
-    case CrashOperation::kDrop:
+    case CrashOperation::Drop:
       return "drop";
   }
   return "unknown";
@@ -109,19 +109,19 @@ void RequireStatus(Status status) {
 
 [[nodiscard]] std::size_t TargetPayloadSize(CrashOperation operation) noexcept {
   switch (operation) {
-    case CrashOperation::kLocalInsert:
+    case CrashOperation::LocalInsert:
       return 8U;
-    case CrashOperation::kOverflowInsert:
-    case CrashOperation::kFreelistReuse:
+    case CrashOperation::OverflowInsert:
+    case CrashOperation::FreelistReuse:
       return 2'000U;
-    case CrashOperation::kQuickBalance:
-    case CrashOperation::kNonRootBalance:
-    case CrashOperation::kRootDeepening:
-    case CrashOperation::kRootShallowing:
+    case CrashOperation::QuickBalance:
+    case CrashOperation::NonRootBalance:
+    case CrashOperation::RootDeepening:
+    case CrashOperation::RootShallowing:
       return 380U;
-    case CrashOperation::kInteriorPredecessorDelete:
-    case CrashOperation::kClear:
-    case CrashOperation::kDrop:
+    case CrashOperation::InteriorPredecessorDelete:
+    case CrashOperation::Clear:
+    case CrashOperation::Drop:
       return 0U;
   }
   return 0U;
@@ -279,8 +279,8 @@ void ConfigureFixture(sqlite3* database) {
     const Database database{path, kCreateFlags};
     ConfigureFixture(database.get());
     switch (operation) {
-      case CrashOperation::kLocalInsert:
-      case CrashOperation::kOverflowInsert:
+      case CrashOperation::LocalInsert:
+      case CrashOperation::OverflowInsert:
         Execute(database.get(), "CREATE TABLE items(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         Execute(database.get(), "INSERT INTO items VALUES(1,zeroblob(8))");
         table_root = QueryPageNumber(database.get(),
@@ -289,7 +289,7 @@ void ConfigureFixture(sqlite3* database) {
         old_row_count = 1;
         committed_row_count = 2;
         break;
-      case CrashOperation::kQuickBalance:
+      case CrashOperation::QuickBalance:
         Execute(database.get(), "CREATE TABLE items(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         Execute(database.get(), "BEGIN");
         for (std::int64_t rowid = 1; rowid <= 6; ++rowid) {
@@ -303,7 +303,7 @@ void ConfigureFixture(sqlite3* database) {
         old_row_count = 6;
         committed_row_count = 7;
         break;
-      case CrashOperation::kNonRootBalance:
+      case CrashOperation::NonRootBalance:
         Execute(database.get(), "CREATE TABLE items(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         Execute(database.get(), "BEGIN");
         for (std::int64_t rowid = 1; rowid <= 17; rowid += 2) {
@@ -317,7 +317,7 @@ void ConfigureFixture(sqlite3* database) {
         old_row_count = 9;
         committed_row_count = 10;
         break;
-      case CrashOperation::kRootDeepening:
+      case CrashOperation::RootDeepening:
         Execute(database.get(), "CREATE TABLE items(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         Execute(database.get(), "INSERT INTO items VALUES(1,zeroblob(380))");
         table_root = QueryPageNumber(database.get(),
@@ -326,7 +326,7 @@ void ConfigureFixture(sqlite3* database) {
         old_row_count = 1;
         committed_row_count = 2;
         break;
-      case CrashOperation::kRootShallowing:
+      case CrashOperation::RootShallowing:
         Execute(database.get(), "CREATE TABLE items(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         Execute(database.get(), "INSERT INTO items VALUES(1,zeroblob(380)),(2,zeroblob(380))");
         table_root = QueryPageNumber(database.get(),
@@ -335,7 +335,7 @@ void ConfigureFixture(sqlite3* database) {
         old_row_count = 2;
         committed_row_count = 1;
         break;
-      case CrashOperation::kInteriorPredecessorDelete:
+      case CrashOperation::InteriorPredecessorDelete:
         Execute(database.get(), "CREATE TABLE items(id INTEGER PRIMARY KEY, key BLOB NOT NULL)");
         Execute(database.get(), "CREATE INDEX idx_items_key ON items(key)");
         Execute(database.get(), "BEGIN");
@@ -352,7 +352,7 @@ void ConfigureFixture(sqlite3* database) {
         old_row_count = 24;
         committed_row_count = 23;
         break;
-      case CrashOperation::kFreelistReuse:
+      case CrashOperation::FreelistReuse:
         Execute(database.get(), "CREATE TABLE items(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         Execute(database.get(), "INSERT INTO items VALUES(1,zeroblob(8))");
         Execute(database.get(), "CREATE TABLE scratch(value)");
@@ -363,7 +363,7 @@ void ConfigureFixture(sqlite3* database) {
         old_row_count = 1;
         committed_row_count = 2;
         break;
-      case CrashOperation::kClear:
+      case CrashOperation::Clear:
         Execute(database.get(), "CREATE TABLE items(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         Execute(database.get(),
                 "INSERT INTO items VALUES(1,zeroblob(380)),(2,zeroblob(380)),"
@@ -373,7 +373,7 @@ void ConfigureFixture(sqlite3* database) {
         old_row_count = 3;
         committed_row_count = 0;
         break;
-      case CrashOperation::kDrop:
+      case CrashOperation::Drop:
         Execute(database.get(), "CREATE TABLE keeper(id INTEGER PRIMARY KEY)");
         Execute(database.get(), "CREATE TABLE doomed(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         Execute(database.get(), "INSERT INTO doomed VALUES(1,zeroblob(8))");
@@ -389,27 +389,27 @@ void ConfigureFixture(sqlite3* database) {
       throw std::runtime_error("SQLite rejected a generated crash fixture");
     }
     old_freelist_count = QueryInteger(database.get(), "PRAGMA freelist_count");
-    const std::int64_t expected_old_freelist = operation == CrashOperation::kFreelistReuse ? 1 : 0;
+    const std::int64_t expected_old_freelist = operation == CrashOperation::FreelistReuse ? 1 : 0;
     if (old_freelist_count != expected_old_freelist) {
       throw std::runtime_error("generated crash fixture has the wrong freelist count");
     }
     switch (operation) {
-      case CrashOperation::kRootShallowing:
-      case CrashOperation::kClear:
+      case CrashOperation::RootShallowing:
+      case CrashOperation::Clear:
         committed_freelist_count = QueryInteger(database.get(), "PRAGMA page_count") - 2;
         break;
-      case CrashOperation::kFreelistReuse:
+      case CrashOperation::FreelistReuse:
         committed_freelist_count = 0;
         break;
-      case CrashOperation::kDrop:
+      case CrashOperation::Drop:
         committed_freelist_count = old_freelist_count + 1;
         break;
-      case CrashOperation::kLocalInsert:
-      case CrashOperation::kOverflowInsert:
-      case CrashOperation::kQuickBalance:
-      case CrashOperation::kNonRootBalance:
-      case CrashOperation::kRootDeepening:
-      case CrashOperation::kInteriorPredecessorDelete:
+      case CrashOperation::LocalInsert:
+      case CrashOperation::OverflowInsert:
+      case CrashOperation::QuickBalance:
+      case CrashOperation::NonRootBalance:
+      case CrashOperation::RootDeepening:
+      case CrashOperation::InteriorPredecessorDelete:
         committed_freelist_count = old_freelist_count;
         break;
     }
@@ -447,7 +447,7 @@ void ValidateNonRootFixture(const CrashFixture& fixture) {
     const auto root_pin = TakeValue(pager->ReadPage(fixture.table_root));
     const BtreePageView root =
         TakeValue(BtreePageView::Parse(root_pin.frame().bytes(), fixture.table_root, geometry));
-    if (root.type() != BtreePageType::kInteriorTable || root.cell_count() < 3U) {
+    if (root.type() != BtreePageType::InteriorTable || root.cell_count() < 3U) {
       throw std::runtime_error("non-root crash fixture does not have enough root children");
     }
     std::size_t child_index = root.cell_count();
@@ -469,13 +469,13 @@ void ValidateNonRootFixture(const CrashFixture& fixture) {
 }
 
 void ValidateTableFixture(const CrashFixture& fixture) {
-  if (fixture.operation == CrashOperation::kNonRootBalance) {
+  if (fixture.operation == CrashOperation::NonRootBalance) {
     ValidateNonRootFixture(fixture);
     return;
   }
-  if (fixture.operation == CrashOperation::kInteriorPredecessorDelete ||
-      fixture.operation == CrashOperation::kFreelistReuse ||
-      fixture.operation == CrashOperation::kDrop) {
+  if (fixture.operation == CrashOperation::InteriorPredecessorDelete ||
+      fixture.operation == CrashOperation::FreelistReuse ||
+      fixture.operation == CrashOperation::Drop) {
     return;
   }
 
@@ -497,39 +497,39 @@ void ValidateTableFixture(const CrashFixture& fixture) {
     const BtreePageView root =
         TakeValue(BtreePageView::Parse(root_pin.frame().bytes(), fixture.table_root, geometry));
     switch (fixture.operation) {
-      case CrashOperation::kLocalInsert:
-      case CrashOperation::kOverflowInsert:
-      case CrashOperation::kRootDeepening:
-        if (root.type() != BtreePageType::kLeafTable) {
+      case CrashOperation::LocalInsert:
+      case CrashOperation::OverflowInsert:
+      case CrashOperation::RootDeepening:
+        if (root.type() != BtreePageType::LeafTable) {
           throw std::runtime_error("table crash fixture expected a leaf root");
         }
         break;
-      case CrashOperation::kQuickBalance: {
+      case CrashOperation::QuickBalance: {
         const std::optional<PageNumber> rightmost_child = root.rightmost_child();
-        if (root.type() != BtreePageType::kInteriorTable || !rightmost_child.has_value()) {
+        if (root.type() != BtreePageType::InteriorTable || !rightmost_child.has_value()) {
           throw std::runtime_error("quick-balance fixture expected an interior table root");
         }
         const PageNumber rightmost = *rightmost_child;
         const auto leaf_pin = TakeValue(pager->ReadPage(rightmost));
         const BtreePageView leaf =
             TakeValue(BtreePageView::Parse(leaf_pin.frame().bytes(), rightmost, geometry));
-        if (leaf.type() != BtreePageType::kLeafTable || leaf.cell_count() == 0U ||
+        if (leaf.type() != BtreePageType::LeafTable || leaf.cell_count() == 0U ||
             TakeValue(leaf.cell(leaf.cell_count() - 1U)).rowid() !=
                 std::optional<std::int64_t>{kQuickTargetRowid - 1}) {
           throw std::runtime_error("quick-balance fixture has the wrong rightmost leaf");
         }
         break;
       }
-      case CrashOperation::kRootShallowing:
-      case CrashOperation::kClear:
-        if (root.type() != BtreePageType::kInteriorTable) {
+      case CrashOperation::RootShallowing:
+      case CrashOperation::Clear:
+        if (root.type() != BtreePageType::InteriorTable) {
           throw std::runtime_error("table crash fixture expected an interior root");
         }
         break;
-      case CrashOperation::kNonRootBalance:
-      case CrashOperation::kInteriorPredecessorDelete:
-      case CrashOperation::kFreelistReuse:
-      case CrashOperation::kDrop:
+      case CrashOperation::NonRootBalance:
+      case CrashOperation::InteriorPredecessorDelete:
+      case CrashOperation::FreelistReuse:
+      case CrashOperation::Drop:
         break;
     }
   }
@@ -554,7 +554,7 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
     const auto root_pin = TakeValue(pager->ReadPage(fixture.index_root));
     const BtreePageView root =
         TakeValue(BtreePageView::Parse(root_pin.frame().bytes(), fixture.index_root, geometry));
-    if (root.type() != BtreePageType::kInteriorIndex || root.cell_count() == 0U) {
+    if (root.type() != BtreePageType::InteriorIndex || root.cell_count() == 0U) {
       throw std::runtime_error("interior-delete crash fixture has no interior index record");
     }
     const BtreeCellView divider = TakeValue(root.cell(root.cell_count() / 2U));
@@ -623,19 +623,19 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
     return fail("session open failed: " + session.error().ToString());
   }
   switch (fixture.operation) {
-    case CrashOperation::kLocalInsert:
-    case CrashOperation::kOverflowInsert:
-    case CrashOperation::kQuickBalance:
-    case CrashOperation::kNonRootBalance:
-    case CrashOperation::kRootDeepening: {
+    case CrashOperation::LocalInsert:
+    case CrashOperation::OverflowInsert:
+    case CrashOperation::QuickBalance:
+    case CrashOperation::NonRootBalance:
+    case CrashOperation::RootDeepening: {
       auto table = session->OpenTableBtree(fixture.table_root);
       if (!table.has_value()) {
         return fail("table open failed: " + table.error().ToString());
       }
       std::size_t payload_size = 380U;
-      if (fixture.operation == CrashOperation::kLocalInsert) {
+      if (fixture.operation == CrashOperation::LocalInsert) {
         payload_size = 8U;
-      } else if (fixture.operation == CrashOperation::kOverflowInsert) {
+      } else if (fixture.operation == CrashOperation::OverflowInsert) {
         payload_size = 2'000U;
       }
       const ByteBuffer payload = TableBlobRecord(
@@ -646,7 +646,7 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
       }
       break;
     }
-    case CrashOperation::kRootShallowing: {
+    case CrashOperation::RootShallowing: {
       auto table = session->OpenTableBtree(fixture.table_root);
       if (!table.has_value()) {
         return fail("table open failed: " + table.error().ToString());
@@ -658,7 +658,7 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
       }
       break;
     }
-    case CrashOperation::kInteriorPredecessorDelete: {
+    case CrashOperation::InteriorPredecessorDelete: {
       auto table = session->OpenTableBtree(fixture.table_root);
       const auto columns = IndexColumns();
       auto index = modern_sqlite::test::OpenIndexBtree(
@@ -677,7 +677,7 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
       }
       break;
     }
-    case CrashOperation::kFreelistReuse: {
+    case CrashOperation::FreelistReuse: {
       auto table = session->OpenTableBtree(fixture.table_root);
       if (!table.has_value()) {
         return fail("table open failed: " + table.error().ToString());
@@ -689,7 +689,7 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
       }
       break;
     }
-    case CrashOperation::kClear: {
+    case CrashOperation::Clear: {
       auto table = session->OpenTableBtree(fixture.table_root);
       if (!table.has_value()) {
         return fail("table open failed: " + table.error().ToString());
@@ -700,7 +700,7 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
       }
       break;
     }
-    case CrashOperation::kDrop: {
+    case CrashOperation::Drop: {
       auto schema = session->OpenTableBtree(PageNumber{1});
       auto table = session->OpenTableBtree(fixture.table_root);
       if (!schema.has_value() || !table.has_value()) {
@@ -720,7 +720,7 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
     }
   }
   for (std::size_t attempt = 0U;
-       attempt < 2U && pager->state() != PagerState::kWriterDatabaseModified; ++attempt) {
+       attempt < 2U && pager->state() != PagerState::WriterDatabaseModified; ++attempt) {
     {
       const auto spill_trigger = pager->ReadPage(PageNumber{1});
       if (!spill_trigger.has_value()) {
@@ -728,7 +728,7 @@ void DiscoverInteriorDeleteTarget(CrashFixture& fixture) {
       }
     }
   }
-  if (pager->state() != PagerState::kWriterDatabaseModified) {
+  if (pager->state() != PagerState::WriterDatabaseModified) {
     return fail("mutation did not force a pre-commit database spill");
   }
   const Status committed = pager->Commit();
@@ -765,19 +765,19 @@ void VerifyModernState(const CrashFixture& fixture, ByteView image, bool committ
   }
 
   switch (fixture.operation) {
-    case CrashOperation::kLocalInsert:
-    case CrashOperation::kOverflowInsert:
-    case CrashOperation::kQuickBalance:
-    case CrashOperation::kNonRootBalance:
-    case CrashOperation::kRootDeepening:
-    case CrashOperation::kRootShallowing:
-    case CrashOperation::kFreelistReuse:
-    case CrashOperation::kClear: {
+    case CrashOperation::LocalInsert:
+    case CrashOperation::OverflowInsert:
+    case CrashOperation::QuickBalance:
+    case CrashOperation::NonRootBalance:
+    case CrashOperation::RootDeepening:
+    case CrashOperation::RootShallowing:
+    case CrashOperation::FreelistReuse:
+    case CrashOperation::Clear: {
       TableBtreeCursor table = TakeValue(TableBtreeCursor::Open(*database, fixture.table_root));
       if (fixture.target_rowid != 0) {
         const bool expected_target =
-            fixture.operation == CrashOperation::kRootShallowing ? !committed : committed;
-        if (TakeValue(table.Seek(fixture.target_rowid, BtreeSeekMode::kEqual)) != expected_target) {
+            fixture.operation == CrashOperation::RootShallowing ? !committed : committed;
+        if (TakeValue(table.Seek(fixture.target_rowid, BtreeSeekMode::Equal)) != expected_target) {
           throw std::runtime_error("Modern SQLite read the wrong recovered table target");
         }
       }
@@ -794,17 +794,17 @@ void VerifyModernState(const CrashFixture& fixture, ByteView image, bool committ
       }
       break;
     }
-    case CrashOperation::kInteriorPredecessorDelete: {
+    case CrashOperation::InteriorPredecessorDelete: {
       TableBtreeCursor table = TakeValue(TableBtreeCursor::Open(*database, fixture.table_root));
       const bool table_has_target =
-          TakeValue(table.Seek(fixture.target_rowid, BtreeSeekMode::kEqual));
+          TakeValue(table.Seek(fixture.target_rowid, BtreeSeekMode::Equal));
       const auto columns = IndexColumns();
       IndexBtreeCursor index = TakeValue(modern_sqlite::test::OpenIndexCursor(
           *database, fixture.index_root, columns,
           modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                        .all_field_count = (columns).size()}));
       auto target = InteriorTarget(fixture);
-      const bool index_has_target = TakeValue(index.Seek(target, BtreeSeekMode::kEqual));
+      const bool index_has_target = TakeValue(index.Seek(target, BtreeSeekMode::Equal));
       if (table_has_target == committed || index_has_target == committed) {
         throw std::runtime_error("Modern SQLite read a partial interior-delete state");
       }
@@ -827,9 +827,9 @@ void VerifyModernState(const CrashFixture& fixture, ByteView image, bool committ
       }
       break;
     }
-    case CrashOperation::kDrop: {
+    case CrashOperation::Drop: {
       TableBtreeCursor schema = TakeValue(TableBtreeCursor::Open(*database, PageNumber{1}));
-      if (TakeValue(schema.Seek(fixture.schema_rowid, BtreeSeekMode::kEqual)) == committed) {
+      if (TakeValue(schema.Seek(fixture.schema_rowid, BtreeSeekMode::Equal)) == committed) {
         throw std::runtime_error("Modern SQLite read the wrong recovered schema state");
       }
       const auto dropped = TableBtreeCursor::Open(*database, fixture.table_root);
@@ -858,14 +858,14 @@ void VerifySqliteState(const std::filesystem::path& directory, const CrashFixtur
   }
 
   switch (fixture.operation) {
-    case CrashOperation::kLocalInsert:
-    case CrashOperation::kOverflowInsert:
-    case CrashOperation::kQuickBalance:
-    case CrashOperation::kNonRootBalance:
-    case CrashOperation::kRootDeepening:
-    case CrashOperation::kRootShallowing:
-    case CrashOperation::kFreelistReuse:
-    case CrashOperation::kClear: {
+    case CrashOperation::LocalInsert:
+    case CrashOperation::OverflowInsert:
+    case CrashOperation::QuickBalance:
+    case CrashOperation::NonRootBalance:
+    case CrashOperation::RootDeepening:
+    case CrashOperation::RootShallowing:
+    case CrashOperation::FreelistReuse:
+    case CrashOperation::Clear: {
       const std::int64_t expected_rows =
           committed ? fixture.committed_row_count : fixture.old_row_count;
       if (QueryInteger(database.get(), "SELECT count(*) FROM items") != expected_rows) {
@@ -873,7 +873,7 @@ void VerifySqliteState(const std::filesystem::path& directory, const CrashFixtur
       }
       if (fixture.target_rowid != 0) {
         const bool expected_target =
-            fixture.operation == CrashOperation::kRootShallowing ? !committed : committed;
+            fixture.operation == CrashOperation::RootShallowing ? !committed : committed;
         const std::string target_query =
             "SELECT count(*) FROM items WHERE id=" + std::to_string(fixture.target_rowid) +
             " AND length(data)=" + std::to_string(TargetPayloadSize(fixture.operation));
@@ -883,7 +883,7 @@ void VerifySqliteState(const std::filesystem::path& directory, const CrashFixtur
       }
       break;
     }
-    case CrashOperation::kInteriorPredecessorDelete:
+    case CrashOperation::InteriorPredecessorDelete:
       if (QueryInteger(database.get(), "SELECT count(*) FROM items INDEXED BY idx_items_key") !=
               (committed ? fixture.committed_row_count : fixture.old_row_count) ||
           QueryInteger(database.get(),
@@ -892,7 +892,7 @@ void VerifySqliteState(const std::filesystem::path& directory, const CrashFixtur
         throw std::runtime_error("SQLite read the wrong recovered interior-delete state");
       }
       break;
-    case CrashOperation::kDrop:
+    case CrashOperation::Drop:
       if (QueryInteger(database.get(), "SELECT count(*) FROM sqlite_schema WHERE name='doomed'") !=
           (committed ? 0 : 1)) {
         throw std::runtime_error("SQLite read the wrong recovered drop state");
@@ -974,23 +974,23 @@ void RunBtreeWriterCrashCompatibility(const std::filesystem::path& directory, st
       worker >= worker_count) {
     throw std::invalid_argument{"invalid B-tree crash worker identity"};
   }
-  constexpr std::array operations{CrashOperation::kLocalInsert,
-                                  CrashOperation::kOverflowInsert,
-                                  CrashOperation::kQuickBalance,
-                                  CrashOperation::kNonRootBalance,
-                                  CrashOperation::kRootDeepening,
-                                  CrashOperation::kRootShallowing,
-                                  CrashOperation::kInteriorPredecessorDelete,
-                                  CrashOperation::kFreelistReuse,
-                                  CrashOperation::kClear,
-                                  CrashOperation::kDrop};
+  constexpr std::array operations{CrashOperation::LocalInsert,
+                                  CrashOperation::OverflowInsert,
+                                  CrashOperation::QuickBalance,
+                                  CrashOperation::NonRootBalance,
+                                  CrashOperation::RootDeepening,
+                                  CrashOperation::RootShallowing,
+                                  CrashOperation::InteriorPredecessorDelete,
+                                  CrashOperation::FreelistReuse,
+                                  CrashOperation::Clear,
+                                  CrashOperation::Drop};
   for (std::size_t index = worker; index < operations.size(); index += worker_count) {
     const CrashOperation operation = operations[index];
     ReportCrashPhase(operation, "fixture-create");
     CrashFixture fixture = CreateFixtureFile(directory, operation);
     ReportCrashPhase(operation, "fixture-validate");
     ValidateTableFixture(fixture);
-    if (operation == CrashOperation::kInteriorPredecessorDelete) {
+    if (operation == CrashOperation::InteriorPredecessorDelete) {
       DiscoverInteriorDeleteTarget(fixture);
     }
     ReportCrashPhase(operation, "fixture-modern-verify");

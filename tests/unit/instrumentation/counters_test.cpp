@@ -14,16 +14,16 @@ namespace {
 static_assert(MODERN_SQLITE_ENABLE_INSTRUMENTATION == 1);
 
 constexpr std::array<std::pair<Counter, std::string_view>, 10> kCounters{{
-    {Counter::kAllocations, "allocations"},
-    {Counter::kBytesCopied, "bytes_copied"},
-    {Counter::kVfsCalls, "vfs_calls"},
-    {Counter::kPagesRead, "pages_read"},
-    {Counter::kPagesWritten, "pages_written"},
-    {Counter::kCacheHits, "cache_hits"},
-    {Counter::kCacheMisses, "cache_misses"},
-    {Counter::kBtreeComparisons, "btree_comparisons"},
-    {Counter::kVmInstructions, "vm_instructions"},
-    {Counter::kPlannerWork, "planner_work"},
+    {Counter::Allocations, "allocations"},
+    {Counter::BytesCopied, "bytes_copied"},
+    {Counter::VfsCalls, "vfs_calls"},
+    {Counter::PagesRead, "pages_read"},
+    {Counter::PagesWritten, "pages_written"},
+    {Counter::CacheHits, "cache_hits"},
+    {Counter::CacheMisses, "cache_misses"},
+    {Counter::BtreeComparisons, "btree_comparisons"},
+    {Counter::VmInstructions, "vm_instructions"},
+    {Counter::PlannerWork, "planner_work"},
 }};
 
 TEST(Instrumentation, CollectionsStartAtZeroWithStableCounterNames) {
@@ -38,16 +38,16 @@ TEST(Instrumentation, CollectionsStartAtZeroWithStableCounterNames) {
 TEST(Instrumentation, RecordsCountersOnlyInsideActiveScope) {
   CounterCollection counters;
 
-  MODERN_SQLITE_RECORD_COUNTER(Counter::kVfsCalls, 100);
+  MODERN_SQLITE_RECORD_COUNTER(Counter::VfsCalls, 100);
   {
     const ScopedCounterCollection scope{counters};
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kVfsCalls, 2);
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kBytesCopied, 4096);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::VfsCalls, 2);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::BytesCopied, 4096);
   }
-  MODERN_SQLITE_RECORD_COUNTER(Counter::kVfsCalls, 100);
+  MODERN_SQLITE_RECORD_COUNTER(Counter::VfsCalls, 100);
 
-  EXPECT_EQ(2U, counters.Value(Counter::kVfsCalls));
-  EXPECT_EQ(4096U, counters.Value(Counter::kBytesCopied));
+  EXPECT_EQ(2U, counters.Value(Counter::VfsCalls));
+  EXPECT_EQ(4096U, counters.Value(Counter::BytesCopied));
 }
 
 TEST(Instrumentation, RecordsProbeCallsOnlyInsideActiveScope) {
@@ -148,16 +148,16 @@ TEST(Instrumentation, RestoresNestedCollection) {
 
   {
     const ScopedCounterCollection outer_scope{outer};
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kPlannerWork, 1);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::PlannerWork, 1);
     {
       const ScopedCounterCollection inner_scope{inner};
-      MODERN_SQLITE_RECORD_COUNTER(Counter::kPlannerWork, 2);
+      MODERN_SQLITE_RECORD_COUNTER(Counter::PlannerWork, 2);
     }
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kPlannerWork, 3);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::PlannerWork, 3);
   }
 
-  EXPECT_EQ(4U, outer.Value(Counter::kPlannerWork));
-  EXPECT_EQ(2U, inner.Value(Counter::kPlannerWork));
+  EXPECT_EQ(4U, outer.Value(Counter::PlannerWork));
+  EXPECT_EQ(2U, inner.Value(Counter::PlannerWork));
 }
 
 TEST(Instrumentation, RestoresAggregateCollectionAcrossNestedModes) {
@@ -184,16 +184,16 @@ TEST(Instrumentation, DoesNotLeakAcrossSequentialOperations) {
 
   {
     const ScopedCounterCollection scope{first};
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kPagesRead, 3);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::PagesRead, 3);
   }
-  MODERN_SQLITE_RECORD_COUNTER(Counter::kPagesRead, 100);
+  MODERN_SQLITE_RECORD_COUNTER(Counter::PagesRead, 100);
   {
     const ScopedCounterCollection scope{second};
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kPagesRead, 5);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::PagesRead, 5);
   }
 
-  EXPECT_EQ(3U, first.Value(Counter::kPagesRead));
-  EXPECT_EQ(5U, second.Value(Counter::kPagesRead));
+  EXPECT_EQ(3U, first.Value(Counter::PagesRead));
+  EXPECT_EQ(5U, second.Value(Counter::PagesRead));
 }
 
 TEST(Instrumentation, KeepsActiveCollectionsThreadLocal) {
@@ -202,26 +202,26 @@ TEST(Instrumentation, KeepsActiveCollectionsThreadLocal) {
 
   {
     const ScopedCounterCollection main_scope{main_thread};
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kVmInstructions, 1);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::VmInstructions, 1);
 
     std::thread worker{[&worker_thread] {
-      MODERN_SQLITE_RECORD_COUNTER(Counter::kVmInstructions, 100);
+      MODERN_SQLITE_RECORD_COUNTER(Counter::VmInstructions, 100);
       const ScopedCounterCollection worker_scope{worker_thread};
-      MODERN_SQLITE_RECORD_COUNTER(Counter::kVmInstructions, 2);
+      MODERN_SQLITE_RECORD_COUNTER(Counter::VmInstructions, 2);
     }};
     worker.join();
   }
 
-  EXPECT_EQ(1U, main_thread.Value(Counter::kVmInstructions));
-  EXPECT_EQ(2U, worker_thread.Value(Counter::kVmInstructions));
+  EXPECT_EQ(1U, main_thread.Value(Counter::VmInstructions));
+  EXPECT_EQ(2U, worker_thread.Value(Counter::VmInstructions));
 }
 
 TEST(Instrumentation, ResetsCollectionExplicitly) {
   CounterCollection counters;
   {
     const ScopedCounterCollection scope{counters};
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kCacheHits, 7);
-    MODERN_SQLITE_RECORD_COUNTER(Counter::kCacheMisses, 2);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::CacheHits, 7);
+    MODERN_SQLITE_RECORD_COUNTER(Counter::CacheMisses, 2);
   }
 
   counters.Reset();

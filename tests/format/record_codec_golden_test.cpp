@@ -102,7 +102,7 @@ TEST(RecordCodecGolden, MatchesSQLite354SchemaFormatOneAndFourConstants) {
   values.push_back(SqlValue::Integer(0));
   values.push_back(SqlValue::Integer(1));
   const RecordCodecOptions legacy_options{
-      .schema_format = RecordSchemaFormat::kOne,
+      .schema_format = RecordSchemaFormat::One,
   };
 
   const auto legacy_encoded = EncodeRecord(values, legacy_options);

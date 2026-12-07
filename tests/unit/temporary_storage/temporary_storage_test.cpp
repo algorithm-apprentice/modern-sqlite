@@ -69,7 +69,7 @@ class TestSpillTarget final : public TemporaryStorageSpillTarget {
       nested_account_ = nullptr;
     }
     if (account_ == nullptr) {
-      return std::unexpected(Error::Create(ErrorCode::kInternal, "spill target is unattached"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "spill target is unattached"));
     }
     const ByteCount released = reclaimable_;
     reclaimable_ = ByteCount{0};
@@ -117,7 +117,7 @@ TEST(TemporaryStorageFactory, DerivesSQLiteAlignedThresholdFromCurrentPagerFacts
   EXPECT_TRUE(capped_pager->EndRead().has_value());
 
   const TemporaryStorageOptions overridden_options{
-      .mode = TemporaryStoreMode::kMemory,
+      .mode = TemporaryStoreMode::Memory,
       .sorter_memory_threshold = ByteCount{1234},
   };
   const TemporaryStorageFactory overridden =
@@ -150,12 +150,12 @@ TEST(TemporaryStorageFactory, RejectsInvalidConfiguration) {
   ASSERT_FALSE(invalid_mode.has_value());
   ASSERT_FALSE(zero_threshold.has_value());
   ASSERT_FALSE(oversized_threshold.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_mode.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, zero_threshold.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, oversized_threshold.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_mode.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, zero_threshold.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, oversized_threshold.error().code());
   const auto mismatched = TemporaryStorageFactory::Create(unrelated_vfs, *pager, {});
   ASSERT_FALSE(mismatched.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, mismatched.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, mismatched.error().code());
 }
 
 TEST(StatementTemporaryStorage, TracksIndependentOwnerReservationsAndPeaks) {
@@ -164,7 +164,7 @@ TEST(StatementTemporaryStorage, TracksIndependentOwnerReservationsAndPeaks) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{64},
                                                 }));
   StatementTemporaryStorage first = TakeValue(factory.CreateStatementStorage());
@@ -188,7 +188,7 @@ TEST(StatementTemporaryStorage, TracksIndependentOwnerReservationsAndPeaks) {
 
     const auto exceeded = second_owner.Reserve(ByteCount{1});
     ASSERT_FALSE(exceeded.has_value());
-    EXPECT_EQ(ErrorCode::kTooLarge, exceeded.error().code());
+    EXPECT_EQ(ErrorCode::TooLarge, exceeded.error().code());
     EXPECT_EQ(ByteCount{64}, first.retained_bytes());
 
     ASSERT_TRUE(first_owner.Release(ByteCount{16}).has_value());
@@ -208,7 +208,7 @@ TEST(StatementTemporaryStorage, SpillsLargestOwnerAndUsesOrdinalForTies) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{100},
                                                 }));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -256,7 +256,7 @@ TEST(StatementTemporaryStorage, MemoryModeRejectsPressureAndSpillFailurePoisonsS
   const TemporaryStorageFactory memory_factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{8},
                                                 }));
   StatementTemporaryStorage memory = TakeValue(memory_factory.CreateStatementStorage());
@@ -267,14 +267,14 @@ TEST(StatementTemporaryStorage, MemoryModeRejectsPressureAndSpillFailurePoisonsS
   ASSERT_TRUE(ignored.Reserve(ByteCount{8}).has_value());
   const auto memory_exceeded = ignored.Reserve(ByteCount{1});
   ASSERT_FALSE(memory_exceeded.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, memory_exceeded.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, memory_exceeded.error().code());
   EXPECT_EQ(0U, ignored_target.calls());
   EXPECT_FALSE(memory.failed());
 
   const TemporaryStorageFactory file_factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{8},
                                                 }));
   StatementTemporaryStorage file = TakeValue(file_factory.CreateStatementStorage());
@@ -283,21 +283,21 @@ TEST(StatementTemporaryStorage, MemoryModeRejectsPressureAndSpillFailurePoisonsS
   TemporaryMemoryAccount requester = TakeValue(file.RegisterMemoryOwner());
   failing_target.Attach(failing);
   failing_target.SetReclaimable(8);
-  failing_target.FailNext(ErrorCode::kIo);
+  failing_target.FailNext(ErrorCode::Io);
   ASSERT_TRUE(failing.Reserve(ByteCount{8}).has_value());
   const auto failed = requester.Reserve(ByteCount{1});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_TRUE(file.failed());
   const auto after_failure = requester.Reserve(ByteCount{1});
   ASSERT_FALSE(after_failure.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, after_failure.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, after_failure.error().code());
   const auto registration_after_failure = file.RegisterMemoryOwner();
   ASSERT_FALSE(registration_after_failure.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, registration_after_failure.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, registration_after_failure.error().code());
   const auto file_after_failure = file.AcquireFileLease();
   ASSERT_FALSE(file_after_failure.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, file_after_failure.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, file_after_failure.error().code());
   EXPECT_TRUE(failing.Release(ByteCount{8}).has_value());
   EXPECT_EQ(ByteCount{0}, file.retained_bytes());
 }
@@ -308,7 +308,7 @@ TEST(StatementTemporaryStorage, RejectsInvalidAccountingAndMalformedSpillTargets
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{8},
                                                 }));
 
@@ -317,13 +317,13 @@ TEST(StatementTemporaryStorage, RejectsInvalidAccountingAndMalformedSpillTargets
   ASSERT_TRUE(owner.Reserve(ByteCount{1}).has_value());
   const auto underflow = owner.Release(ByteCount{2});
   ASSERT_FALSE(underflow.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, underflow.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, underflow.error().code());
   const auto overflow = owner.Reserve(ByteCount{std::numeric_limits<std::size_t>::max()});
   ASSERT_FALSE(overflow.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, overflow.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, overflow.error().code());
   const auto no_spill_target = owner.Reserve(ByteCount{8});
   ASSERT_FALSE(no_spill_target.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, no_spill_target.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, no_spill_target.error().code());
   EXPECT_EQ(ByteCount{1}, owner.retained_bytes());
   EXPECT_EQ(ByteCount{1}, accounting.retained_bytes());
   EXPECT_FALSE(accounting.failed());
@@ -337,7 +337,7 @@ TEST(StatementTemporaryStorage, RejectsInvalidAccountingAndMalformedSpillTargets
   malformed_target.SetReclaimable(9);
   const auto failed = requester.Reserve(ByteCount{1});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, failed.error().code());
+  EXPECT_EQ(ErrorCode::Internal, failed.error().code());
   EXPECT_EQ(0U, malformed_target.calls());
   EXPECT_TRUE(malformed.failed());
   EXPECT_TRUE(spillable.Release(ByteCount{8}).has_value());
@@ -349,7 +349,7 @@ TEST(StatementTemporaryStorage, PoisonsStorageWhenPressureSpillMakesNoProgress) 
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{8},
                                                 }));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -363,7 +363,7 @@ TEST(StatementTemporaryStorage, PoisonsStorageWhenPressureSpillMakesNoProgress) 
 
   const auto failed = requester.Reserve(ByteCount{1});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, failed.error().code());
+  EXPECT_EQ(ErrorCode::Internal, failed.error().code());
   EXPECT_EQ(1U, target.calls());
   EXPECT_TRUE(storage.failed());
   EXPECT_TRUE(spillable.Release(ByteCount{8}).has_value());
@@ -375,7 +375,7 @@ TEST(StatementTemporaryStorage, ExcludesActiveTargetDuringReentrantPressure) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{8},
                                                 }));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -391,15 +391,15 @@ TEST(StatementTemporaryStorage, ExcludesActiveTargetDuringReentrantPressure) {
   first_target.SetReclaimable(4);
   first_target.ReserveDuringNextSpill(requester, ByteCount{1});
   second_target.SetReclaimable(3);
-  second_target.FailNext(ErrorCode::kIo);
+  second_target.FailNext(ErrorCode::Io);
 
   const auto failed = requester.Reserve(ByteCount{1});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, failed.error().code());
+  EXPECT_EQ(ErrorCode::Internal, failed.error().code());
   EXPECT_EQ(1U, first_target.calls());
   EXPECT_EQ(1U, second_target.calls());
   ASSERT_TRUE(first_target.nested_error().has_value());
-  EXPECT_EQ(ErrorCode::kIo, *first_target.nested_error());
+  EXPECT_EQ(ErrorCode::Io, *first_target.nested_error());
   EXPECT_TRUE(storage.failed());
   EXPECT_EQ(ByteCount{4}, storage.retained_bytes());
 }
@@ -422,7 +422,7 @@ TEST(StatementTemporaryStorage, PreservesRegistrationsAndLeasesAcrossMoves) {
   EXPECT_EQ(ByteCount{3}, moved.retained_bytes());
   const auto moved_from_registration = original.RegisterMemoryOwner();
   ASSERT_FALSE(moved_from_registration.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, moved_from_registration.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, moved_from_registration.error().code());
 
   TemporaryMemoryAccount moved_account{std::move(account)};
   // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
@@ -468,7 +468,7 @@ TEST(StatementTemporaryStorage, BoundsAndReleasesTemporaryFileLeases) {
   EXPECT_EQ(2U, storage.peak_live_file_count());
   const auto exceeded = storage.AcquireFileLease();
   ASSERT_FALSE(exceeded.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, exceeded.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, exceeded.error().code());
 
   second.reset();
   EXPECT_EQ(1U, storage.live_file_count());
@@ -476,11 +476,11 @@ TEST(StatementTemporaryStorage, BoundsAndReleasesTemporaryFileLeases) {
   EXPECT_EQ(2U, storage.live_file_count());
 
   const TemporaryStorageFactory memory_factory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   StatementTemporaryStorage memory = TakeValue(memory_factory.CreateStatementStorage());
   const auto memory_file = memory.AcquireFileLease();
   ASSERT_FALSE(memory_file.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, memory_file.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, memory_file.error().code());
 }
 
 TEST(StatementTemporaryStorage, TracksBoundedFileWorkingSetsBeyondTheSpillBudget) {
@@ -489,7 +489,7 @@ TEST(StatementTemporaryStorage, TracksBoundedFileWorkingSetsBeyondTheSpillBudget
   const TemporaryStorageFactory file_factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{8},
                                                 }));
   StatementTemporaryStorage file = TakeValue(file_factory.CreateStatementStorage());
@@ -504,14 +504,14 @@ TEST(StatementTemporaryStorage, TracksBoundedFileWorkingSetsBeyondTheSpillBudget
   const TemporaryStorageFactory memory_factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{8},
                                                 }));
   StatementTemporaryStorage memory = TakeValue(memory_factory.CreateStatementStorage());
   TemporaryMemoryAccount memory_owner = TakeValue(memory.RegisterMemoryOwner());
   const auto rejected = memory_owner.ReserveWorkingSet(ByteCount{1});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, rejected.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, rejected.error().code());
   EXPECT_EQ(ByteCount{0}, memory.retained_bytes());
 }
 

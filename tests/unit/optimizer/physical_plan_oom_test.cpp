@@ -96,19 +96,19 @@ thread_local FixturePhaseTiming compound_fixture_timing;
         .name = "items_name",
         .table = TableId{0},
         .root_page = RootPageId{3},
-        .origin = IndexOrigin::kCreateIndex,
+        .origin = IndexOrigin::CreateIndex,
         .key_term_count = 1,
         .terms =
             {
                 CatalogIndexTerm{
                     .target = ColumnId{1},
                     .collation_name = "BINARY",
-                    .order = SortOrder::kAscending,
+                    .order = SortOrder::Ascending,
                 },
                 CatalogIndexTerm{
                     .target = RowIdIndexTerm{},
                     .collation_name = "BINARY",
-                    .order = SortOrder::kAscending,
+                    .order = SortOrder::Ascending,
                 },
             },
     });
@@ -128,11 +128,10 @@ thread_local FixturePhaseTiming compound_fixture_timing;
 [[nodiscard]] modern_sqlite::BindEnvironment TestEnvironment() {
   using namespace modern_sqlite;
   static const std::array<ScalarFunction, 2> functions{{
-      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnOne},
-      ScalarFunction{"volatile_key", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
-                     ReturnOne},
+      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnOne},
+      ScalarFunction{"volatile_key", FunctionArity::Exact(0), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, ReturnOne},
   }};
   static const FunctionRegistry registry{functions};
   static const std::array<const Collation*, 1> collations{&BinaryCollation()};
@@ -344,7 +343,7 @@ int main(int argc, char* argv[]) try {
   const OptimizeLogicalPlanResult index_baseline =
       OptimizeLogicalPlan(std::move(index_baseline_logical));
   if (!index_baseline.has_value() || index_baseline->selected_candidate() == nullptr ||
-      index_baseline->selected_candidate()->kind != PhysicalAccessKind::kIndexScan) {
+      index_baseline->selected_candidate()->kind != PhysicalAccessKind::IndexScan) {
     return 1;
   }
   const std::size_t index_allocation_count = allocation_index.load(std::memory_order_relaxed);
@@ -375,7 +374,7 @@ int main(int argc, char* argv[]) try {
   const OptimizeLogicalPlanResult noncovering_baseline =
       OptimizeLogicalPlan(std::move(noncovering_baseline_logical));
   if (!noncovering_baseline.has_value() || noncovering_baseline->selected_candidate() == nullptr ||
-      noncovering_baseline->selected_candidate()->kind != PhysicalAccessKind::kIndexScan ||
+      noncovering_baseline->selected_candidate()->kind != PhysicalAccessKind::IndexScan ||
       noncovering_baseline->selected_candidate()->covering) {
     return 1;
   }

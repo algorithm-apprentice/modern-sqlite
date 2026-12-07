@@ -75,8 +75,8 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
 
   [[nodiscard]] ByteCount reclaimable_bytes() const noexcept override {
     if (!physical_file_mode || !memory.has_value() ||
-        (state != EphemeralRelationState::kWriting &&
-         state != EphemeralRelationState::kLookupReady)) {
+        (state != EphemeralRelationState::Writing &&
+         state != EphemeralRelationState::LookupReady)) {
       return ByteCount{0};
     }
     return ByteCount{memory->accounted_bytes};
@@ -84,8 +84,8 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
 
   [[nodiscard]] Status SpillForPressure() override {
     if (!physical_file_mode || !memory.has_value() ||
-        (state != EphemeralRelationState::kWriting &&
-         state != EphemeralRelationState::kLookupReady)) {
+        (state != EphemeralRelationState::Writing &&
+         state != EphemeralRelationState::LookupReady)) {
       return std::unexpected(Misuse("ephemeral relation cannot spill in its current state"));
     }
     return SpillMemoryToBtree();
@@ -160,7 +160,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     }
     auto reserved = ReserveMemoryDelta(mem, slab_size);
     if (!reserved.has_value()) {
-      if (reserved.error().code() == ErrorCode::kTooLarge && slab_size > size) {
+      if (reserved.error().code() == ErrorCode::TooLarge && slab_size > size) {
         slab_size = size;
         reserved = ReserveMemoryDelta(mem, slab_size);
       }
@@ -339,10 +339,10 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     const std::size_t mask = mem.buckets.size() - 1U;
     std::size_t slot = static_cast<std::size_t>(hash) & mask;
     std::optional<std::size_t> first_tombstone;
-    const bool single_int_key = key.size() == 1U && key[0].type() == SqlValueType::kInteger;
-    const bool single_bin_text_key = key.size() == 1U && key[0].type() == SqlValueType::kText &&
+    const bool single_int_key = key.size() == 1U && key[0].type() == SqlValueType::Integer;
+    const bool single_bin_text_key = key.size() == 1U && key[0].type() == SqlValueType::Text &&
                                      !hash_collations.empty() &&
-                                     hash_collations[0] == BuiltinHashCollation::kBinary;
+                                     hash_collations[0] == BuiltinHashCollation::Binary;
     while (true) {
       const std::uint32_t entry_idx = mem.buckets[slot];
       if (entry_idx == kEmptyBucket) {
@@ -365,7 +365,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
       if (entry.hash == hash) {
         if (single_int_key) {
           const FastRecordScalar fast = TryReadInlineRecordField(entry.bytes, 0U, true);
-          if (fast.kind == FastRecordScalarKind::kInteger) {
+          if (fast.kind == FastRecordScalarKind::Integer) {
             if (fast.integer_value == SqlValueAccess::Integer(key[0])) {
               result.found_entry = entry_idx;
               result.insert_slot = slot;
@@ -376,7 +376,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
           }
         } else if (single_bin_text_key) {
           const FastRecordScalar fast = TryReadInlineRecordField(entry.bytes, 0U, true);
-          if (fast.kind == FastRecordScalarKind::kText) {
+          if (fast.kind == FastRecordScalarKind::Text) {
             if (AsStringView(fast.bytes_value) == SqlValueAccess::Text(key[0]).bytes()) {
               result.found_entry = entry_idx;
               result.insert_slot = slot;
@@ -420,8 +420,8 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
       return std::unexpected(std::move(probed.error()));
     }
     if (probed->found_entry.has_value()) {
-      if (mode == EphemeralInsertMode::kKeepExisting) {
-        return EphemeralInsertResult::kDuplicate;
+      if (mode == EphemeralInsertMode::KeepExisting) {
+        return EphemeralInsertResult::Duplicate;
       }
       auto encoded_size = EncodedRecordSize(values, descriptor.record_options);
       if (!encoded_size.has_value()) {
@@ -436,7 +436,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
         return std::unexpected(std::move(written.error()));
       }
       mem.entries[*probed->found_entry].bytes = ByteView{*dst}.first(written->value());
-      return EphemeralInsertResult::kReplaced;
+      return EphemeralInsertResult::Replaced;
     }
     auto encoded_size = EncodedRecordSize(values, descriptor.record_options);
     if (!encoded_size.has_value()) {
@@ -494,7 +494,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
       mem.buckets[slot] = new_idx;
     }
     ++count;
-    return EphemeralInsertResult::kInserted;
+    return EphemeralInsertResult::Inserted;
   }
 
   [[nodiscard]] Result<EphemeralInsertResult> InsertMemory(ByteView record, const RecordView& view,
@@ -512,8 +512,8 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
       return std::unexpected(std::move(probed.error()));
     }
     if (probed->found_entry.has_value()) {
-      if (mode == EphemeralInsertMode::kKeepExisting) {
-        return EphemeralInsertResult::kDuplicate;
+      if (mode == EphemeralInsertMode::KeepExisting) {
+        return EphemeralInsertResult::Duplicate;
       }
       auto dst = AllocateInSlab(mem, record.size());
       if (!dst.has_value()) {
@@ -523,7 +523,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
         std::memcpy(dst->data(), record.data(), record.size());
       }
       mem.entries[*probed->found_entry].bytes = ByteView{*dst};
-      return EphemeralInsertResult::kReplaced;
+      return EphemeralInsertResult::Replaced;
     }
     const std::size_t old_entries_cap = mem.entries.capacity();
     auto cap = EnsureHashTableCapacity(mem);
@@ -563,7 +563,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     }
     mem.buckets[slot] = new_idx;
     ++count;
-    return EphemeralInsertResult::kInserted;
+    return EphemeralInsertResult::Inserted;
   }
 
   [[nodiscard]] Status LoadMemoryCurrent(ByteView bytes) {
@@ -631,7 +631,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
       return {};
     }
     const std::size_t extra_fields =
-        (descriptor.purpose == EphemeralRelationPurpose::kMembership ||
+        (descriptor.purpose == EphemeralRelationPurpose::Membership ||
          descriptor.purpose == EphemeralRelationPurpose::ReusableMembership)
             ? 1U
             : 0U;
@@ -697,7 +697,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     if (new_bytes > old_bytes) {
       auto reserved = ReserveMemoryDelta(mem, new_bytes - old_bytes);
       if (!reserved.has_value()) {
-        if (reserved.error().code() == ErrorCode::kTooLarge) {
+        if (reserved.error().code() == ErrorCode::TooLarge) {
           return false;
         }
         return std::unexpected(std::move(reserved.error()));
@@ -714,15 +714,15 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   [[nodiscard]] Result<bool> MatchMemoryLookupPrefix(ByteView entry_bytes,
                                                      std::span<const SqlValue> key) const {
     if (key.size() == 1U) {
-      if (key[0].type() == SqlValueType::kInteger) {
+      if (key[0].type() == SqlValueType::Integer) {
         const FastRecordScalar fast = TryReadInlineRecordField(entry_bytes, 0U, true);
-        if (fast.kind == FastRecordScalarKind::kInteger) {
+        if (fast.kind == FastRecordScalarKind::Integer) {
           return fast.integer_value == SqlValueAccess::Integer(key[0]);
         }
-      } else if (key[0].type() == SqlValueType::kText && !hash_collations.empty() &&
-                 hash_collations[0] == BuiltinHashCollation::kBinary) {
+      } else if (key[0].type() == SqlValueType::Text && !hash_collations.empty() &&
+                 hash_collations[0] == BuiltinHashCollation::Binary) {
         const FastRecordScalar fast = TryReadInlineRecordField(entry_bytes, 0U, true);
-        if (fast.kind == FastRecordScalarKind::kText) {
+        if (fast.kind == FastRecordScalarKind::Text) {
           return AsStringView(fast.bytes_value) == SqlValueAccess::Text(key[0]).bytes();
         }
       }
@@ -768,7 +768,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     const std::size_t copied_bytes = copied->capacity().value();
     auto reserved = Account().Reserve(ByteCount{copied_bytes});
     if (!reserved.has_value() && physical_file_mode &&
-        reserved.error().code() == ErrorCode::kTooLarge) {
+        reserved.error().code() == ErrorCode::TooLarge) {
       reserved = Account().ReserveWorkingSet(ByteCount{copied_bytes});
     }
     if (!reserved.has_value()) {
@@ -838,7 +838,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     if (!opened.has_value()) {
       return std::unexpected(std::move(opened.error()));
     }
-    auto positioned = (*opened)->Seek(key, BtreeSeekMode::kGreaterOrEqual);
+    auto positioned = (*opened)->Seek(key, BtreeSeekMode::GreaterOrEqual);
     if (!positioned.has_value()) {
       return std::unexpected(std::move(positioned.error()));
     }
@@ -884,7 +884,7 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
                                                           EphemeralInsertMode mode) {
     BtreeBackend& backend = Btree();
     if (count != std::numeric_limits<std::size_t>::max()) {
-      auto inserted = mode == EphemeralInsertMode::kKeepExisting
+      auto inserted = mode == EphemeralInsertMode::KeepExisting
                           ? backend.root.writer().InsertIfAbsentEncoded(record)
                           : backend.root.writer().InsertOrReplaceEncoded(record);
       if (!inserted.has_value()) {
@@ -893,10 +893,10 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
       }
       if (*inserted) {
         ++count;
-        return EphemeralInsertResult::kInserted;
+        return EphemeralInsertResult::Inserted;
       }
-      return mode == EphemeralInsertMode::kKeepExisting ? EphemeralInsertResult::kDuplicate
-                                                        : EphemeralInsertResult::kReplaced;
+      return mode == EphemeralInsertMode::KeepExisting ? EphemeralInsertResult::Duplicate
+                                                       : EphemeralInsertResult::Replaced;
     }
     auto contained = backend.root.writer().ContainsEncoded(record);
     if (!contained.has_value()) {
@@ -904,15 +904,15 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
       return std::unexpected(std::move(contained.error()));
     }
     if (*contained) {
-      if (mode == EphemeralInsertMode::kKeepExisting) {
-        return EphemeralInsertResult::kDuplicate;
+      if (mode == EphemeralInsertMode::KeepExisting) {
+        return EphemeralInsertResult::Duplicate;
       }
       auto replaced = backend.root.writer().ReplaceEncoded(record);
       if (!replaced.has_value()) {
         MarkBtreeFailure();
         return std::unexpected(std::move(replaced.error()));
       }
-      return EphemeralInsertResult::kReplaced;
+      return EphemeralInsertResult::Replaced;
     }
     return std::unexpected(TooLarge("ephemeral relation record count is exhausted"));
   }
@@ -929,23 +929,23 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   std::size_t count = 0;
   std::int64_t next_sequence = 0;
   bool has_null_key = false;
-  EphemeralRelationState state = EphemeralRelationState::kWriting;
+  EphemeralRelationState state = EphemeralRelationState::Writing;
   std::optional<TemporaryMemoryAccount> memory_account;
 };
 
 std::string_view EphemeralRelationStateName(EphemeralRelationState state) noexcept {
   switch (state) {
-    case EphemeralRelationState::kWriting:
+    case EphemeralRelationState::Writing:
       return "writing";
-    case EphemeralRelationState::kPositioned:
+    case EphemeralRelationState::Positioned:
       return "positioned";
-    case EphemeralRelationState::kExhausted:
+    case EphemeralRelationState::Exhausted:
       return "exhausted";
-    case EphemeralRelationState::kClosed:
+    case EphemeralRelationState::Closed:
       return "closed";
-    case EphemeralRelationState::kLookupReady:
+    case EphemeralRelationState::LookupReady:
       return "lookup-ready";
-    case EphemeralRelationState::kLookupPositioned:
+    case EphemeralRelationState::LookupPositioned:
       return "lookup-positioned";
   }
   return "unknown";
@@ -974,11 +974,11 @@ Result<EphemeralRelation> EphemeralRelation::Create(const EphemeralRelationDescr
     }
     impl->memory_account.emplace(std::move(*account));
     if (descriptor.prefer_in_memory_hash) {
-      if (descriptor.purpose == EphemeralRelationPurpose::kMaterialized) {
+      if (descriptor.purpose == EphemeralRelationPurpose::Materialized) {
         impl->memory_eligible = true;
-      } else if (descriptor.purpose == EphemeralRelationPurpose::kMembership ||
+      } else if (descriptor.purpose == EphemeralRelationPurpose::Membership ||
                  descriptor.purpose == EphemeralRelationPurpose::ReusableMembership ||
-                 descriptor.purpose == EphemeralRelationPurpose::kLookup) {
+                 descriptor.purpose == EphemeralRelationPurpose::Lookup) {
         bool all_builtin = true;
         impl->hash_collations.reserve(descriptor.key_columns.size());
         for (const IndexColumnOrder& column : descriptor.key_columns) {
@@ -1004,7 +1004,7 @@ Result<EphemeralRelation> EphemeralRelation::Create(const EphemeralRelationDescr
 bool EphemeralRelation::valid() const noexcept { return impl_ != nullptr; }
 
 EphemeralRelationState EphemeralRelation::state() const noexcept {
-  return impl_ == nullptr ? EphemeralRelationState::kClosed : impl_->state;
+  return impl_ == nullptr ? EphemeralRelationState::Closed : impl_->state;
 }
 
 std::size_t EphemeralRelation::record_count() const noexcept {
@@ -1026,9 +1026,9 @@ Result<EphemeralInsertResult> EphemeralRelation::Insert(ByteBuffer record,
 
 Result<EphemeralInsertResult> EphemeralRelation::InsertEncoded(ByteView record,
                                                                EphemeralInsertMode mode) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
     return std::unexpected(Misuse("ephemeral relation insertion requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -1057,7 +1057,7 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertEncoded(ByteView record,
     if (inserted.has_value()) {
       return *inserted;
     }
-    if (inserted.error().code() != ErrorCode::kTooLarge) {
+    if (inserted.error().code() != ErrorCode::TooLarge) {
       Error error = std::move(inserted.error());
       Close();
       return std::unexpected(std::move(error));
@@ -1087,9 +1087,9 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertEncoded(ByteView record,
 
 Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const SqlValue> values,
                                                               EphemeralInsertMode mode) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
     return std::unexpected(Misuse("ephemeral relation insertion requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -1112,7 +1112,7 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
     if (inserted.has_value()) {
       return *inserted;
     }
-    if (inserted.error().code() != ErrorCode::kTooLarge) {
+    if (inserted.error().code() != ErrorCode::TooLarge) {
       Error error = std::move(inserted.error());
       Close();
       return std::unexpected(std::move(error));
@@ -1171,8 +1171,8 @@ Result<EphemeralInsertResult> EphemeralRelation::InsertValues(std::span<const Sq
 }
 
 Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized) {
     return std::unexpected(
         Misuse("ephemeral materialized append requires a writing materialized relation"));
   }
@@ -1218,7 +1218,7 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
       auto dst = impl_->AllocateInSlab(mem, encoded_size->value());
       bool need_spill = false;
       if (!dst.has_value()) {
-        if (dst.error().code() == ErrorCode::kTooLarge) {
+        if (dst.error().code() == ErrorCode::TooLarge) {
           need_spill = true;
         } else {
           Error error = std::move(dst.error());
@@ -1232,7 +1232,7 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
         auto entry_res =
             impl_->ReserveMemoryDelta(mem, (next_cap - old_cap) * sizeof(Impl::MemoryEntry));
         if (!entry_res.has_value()) {
-          if (entry_res.error().code() == ErrorCode::kTooLarge) {
+          if (entry_res.error().code() == ErrorCode::TooLarge) {
             need_spill = true;
           } else {
             Error error = std::move(entry_res.error());
@@ -1301,13 +1301,13 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
       Close();
       return std::unexpected(std::move(error));
     }
-    auto inserted = impl_->InsertBtree(encoded->view(), EphemeralInsertMode::kKeepExisting);
+    auto inserted = impl_->InsertBtree(encoded->view(), EphemeralInsertMode::KeepExisting);
     if (!inserted.has_value()) {
       Error error = std::move(inserted.error());
       Close();
       return std::unexpected(std::move(error));
     }
-    if (*inserted != EphemeralInsertResult::kInserted) {
+    if (*inserted != EphemeralInsertResult::Inserted) {
       impl_->MarkBtreeFailure();
       Close();
       return std::unexpected(
@@ -1327,8 +1327,8 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
 }
 
 Status EphemeralRelation::EnqueueRow(std::span<const SqlValue> values) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose != EphemeralRelationPurpose::kQueue) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose != EphemeralRelationPurpose::Queue) {
     return std::unexpected(Misuse("ephemeral queue enqueue requires a writing queue relation"));
   }
   auto usable = impl_->CheckStorage();
@@ -1376,13 +1376,13 @@ Status EphemeralRelation::EnqueueRow(std::span<const SqlValue> values) {
       Close();
       return std::unexpected(std::move(error));
     }
-    auto inserted = impl_->InsertBtree(encoded->view(), EphemeralInsertMode::kKeepExisting);
+    auto inserted = impl_->InsertBtree(encoded->view(), EphemeralInsertMode::KeepExisting);
     if (!inserted.has_value()) {
       Error error = std::move(inserted.error());
       Close();
       return std::unexpected(std::move(error));
     }
-    if (*inserted != EphemeralInsertResult::kInserted) {
+    if (*inserted != EphemeralInsertResult::Inserted) {
       impl_->MarkBtreeFailure();
       Close();
       return std::unexpected(Internal("queue relation encountered a duplicate sequence key"));
@@ -1401,8 +1401,8 @@ Status EphemeralRelation::EnqueueRow(std::span<const SqlValue> values) {
 }
 
 Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose != EphemeralRelationPurpose::kQueue) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose != EphemeralRelationPurpose::Queue) {
     return std::unexpected(Misuse("ephemeral queue pop requires a writing queue relation"));
   }
   auto usable = impl_->CheckStorage();
@@ -1460,7 +1460,7 @@ Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
     const std::size_t copied_bytes = copied->capacity().value();
     auto reserved = impl_->Account().Reserve(ByteCount{copied_bytes});
     if (!reserved.has_value() && impl_->physical_file_mode &&
-        reserved.error().code() == ErrorCode::kTooLarge) {
+        reserved.error().code() == ErrorCode::TooLarge) {
       reserved = impl_->Account().ReserveWorkingSet(ByteCount{copied_bytes});
     }
     if (!reserved.has_value()) {
@@ -1545,9 +1545,9 @@ Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
 }
 
 Result<bool> EphemeralRelation::Contains(ByteView key) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
     return std::unexpected(Misuse("ephemeral relation membership requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -1591,7 +1591,7 @@ Result<bool> EphemeralRelation::Contains(ByteView key) {
 }
 
 Result<bool> EphemeralRelation::Contains(std::span<const SqlValue> key) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kLookupReady ||
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::LookupReady ||
       impl_->descriptor.purpose != EphemeralRelationPurpose::ReusableMembership) {
     return std::unexpected(Misuse("borrowed membership requires a sealed reusable relation"));
   }
@@ -1634,7 +1634,7 @@ Result<bool> EphemeralRelation::Contains(std::span<const SqlValue> key) {
 }
 
 Result<bool> EphemeralRelation::HasNullKey() const {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kLookupReady ||
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::LookupReady ||
       impl_->descriptor.purpose != EphemeralRelationPurpose::ReusableMembership ||
       !impl_->descriptor.track_nulls) {
     return std::unexpected(Misuse("null presence requires a tracked sealed membership relation"));
@@ -1647,9 +1647,9 @@ Result<bool> EphemeralRelation::HasNullKey() const {
 }
 
 Result<bool> EphemeralRelation::Erase(ByteView key) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Materialized ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
     return std::unexpected(Misuse("ephemeral relation erase requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -1714,9 +1714,9 @@ Result<bool> EphemeralRelation::Erase(ByteView key) {
 }
 
 Status EphemeralRelation::SealForLookup() {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMembership ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Membership ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::Queue) {
     return std::unexpected(Misuse("ephemeral lookup sealing requires a writing lookup relation"));
   }
   auto usable = impl_->CheckStorage();
@@ -1738,7 +1738,7 @@ Status EphemeralRelation::SealForLookup() {
       }
       impl_->has_null_key = *found_null;
     }
-    impl_->state = EphemeralRelationState::kLookupReady;
+    impl_->state = EphemeralRelationState::LookupReady;
     return {};
   }
   try {
@@ -1749,7 +1749,7 @@ Status EphemeralRelation::SealForLookup() {
       Close();
       return std::unexpected(std::move(error));
     }
-    impl_->state = EphemeralRelationState::kLookupReady;
+    impl_->state = EphemeralRelationState::LookupReady;
     return {};
   } catch (const std::bad_alloc&) {
     impl_->MarkBtreeFailure();
@@ -1763,9 +1763,9 @@ Status EphemeralRelation::SealForLookup() {
 }
 
 Result<bool> EphemeralRelation::SeekPrefix(std::span<const SqlValue> key) {
-  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kLookup ||
-      (impl_->state != EphemeralRelationState::kLookupReady &&
-       impl_->state != EphemeralRelationState::kLookupPositioned)) {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Lookup ||
+      (impl_->state != EphemeralRelationState::LookupReady &&
+       impl_->state != EphemeralRelationState::LookupPositioned)) {
     return std::unexpected(Misuse("ephemeral prefix seek requires a sealed lookup relation"));
   }
   auto usable = impl_->CheckStorage();
@@ -1775,7 +1775,7 @@ Result<bool> EphemeralRelation::SeekPrefix(std::span<const SqlValue> key) {
     return std::unexpected(std::move(error));
   }
   impl_->ClearPosition();
-  impl_->state = EphemeralRelationState::kLookupReady;
+  impl_->state = EphemeralRelationState::LookupReady;
   if (key.empty() || key.size() > impl_->descriptor.key_field_count) {
     return std::unexpected(Misuse("ephemeral prefix key has an invalid width"));
   }
@@ -1813,7 +1813,7 @@ Result<bool> EphemeralRelation::SeekPrefix(std::span<const SqlValue> key) {
               return std::unexpected(std::move(error));
             }
             mem.lookup_cursor = idx;
-            impl_->state = EphemeralRelationState::kLookupPositioned;
+            impl_->state = EphemeralRelationState::LookupPositioned;
             return true;
           }
         }
@@ -1844,7 +1844,7 @@ Result<bool> EphemeralRelation::SeekPrefix(std::span<const SqlValue> key) {
       Close();
       return std::unexpected(std::move(error));
     }
-    impl_->state = EphemeralRelationState::kLookupPositioned;
+    impl_->state = EphemeralRelationState::LookupPositioned;
     return true;
   } catch (const std::bad_alloc&) {
     impl_->MarkBtreeFailure();
@@ -1858,8 +1858,8 @@ Result<bool> EphemeralRelation::SeekPrefix(std::span<const SqlValue> key) {
 }
 
 Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
-  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kLookup ||
-      impl_->state != EphemeralRelationState::kLookupPositioned) {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Lookup ||
+      impl_->state != EphemeralRelationState::LookupPositioned) {
     return std::unexpected(Misuse("ephemeral prefix next requires a current lookup record"));
   }
   auto usable = impl_->CheckStorage();
@@ -1870,7 +1870,7 @@ Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
   }
   if (key.empty() || key.size() > impl_->descriptor.key_field_count) {
     impl_->ClearPosition();
-    impl_->state = EphemeralRelationState::kLookupReady;
+    impl_->state = EphemeralRelationState::LookupReady;
     return std::unexpected(Misuse("ephemeral prefix key has an invalid width"));
   }
   try {
@@ -1879,7 +1879,7 @@ Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
       impl_->current_view.reset();
       if (mem.lookup_cursor == Impl::kEmptyBucket || mem.lookup_prefix_width != key.size()) {
         impl_->ClearPosition();
-        impl_->state = EphemeralRelationState::kLookupReady;
+        impl_->state = EphemeralRelationState::LookupReady;
         return false;
       }
       for (std::uint32_t idx = mem.lookup_next[mem.lookup_cursor]; idx != Impl::kEmptyBucket;
@@ -1902,7 +1902,7 @@ Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
         }
       }
       impl_->ClearPosition();
-      impl_->state = EphemeralRelationState::kLookupReady;
+      impl_->state = EphemeralRelationState::LookupReady;
       return false;
     }
     auto advanced = impl_->AdvancePosition();
@@ -1913,7 +1913,7 @@ Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
       return std::unexpected(std::move(error));
     }
     if (!*advanced) {
-      impl_->state = EphemeralRelationState::kLookupReady;
+      impl_->state = EphemeralRelationState::LookupReady;
       return false;
     }
     auto comparison = impl_->CompareCurrentPrefix(key);
@@ -1925,7 +1925,7 @@ Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
     }
     if (*comparison != std::weak_ordering::equivalent) {
       impl_->ClearPosition();
-      impl_->state = EphemeralRelationState::kLookupReady;
+      impl_->state = EphemeralRelationState::LookupReady;
       return false;
     }
     auto loaded = impl_->LoadBtreeCurrent();
@@ -1948,9 +1948,9 @@ Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
 }
 
 Result<bool> EphemeralRelation::First() {
-  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized ||
-      (impl_->state != EphemeralRelationState::kLookupReady &&
-       impl_->state != EphemeralRelationState::kLookupPositioned)) {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized ||
+      (impl_->state != EphemeralRelationState::LookupReady &&
+       impl_->state != EphemeralRelationState::LookupPositioned)) {
     return std::unexpected(Misuse("materialized scan requires a sealed materialized relation"));
   }
   auto usable = impl_->CheckStorage();
@@ -1960,7 +1960,7 @@ Result<bool> EphemeralRelation::First() {
     return std::unexpected(std::move(error));
   }
   impl_->ClearBtreeCurrent();
-  impl_->state = EphemeralRelationState::kLookupReady;
+  impl_->state = EphemeralRelationState::LookupReady;
   if (impl_->count == 0U) {
     impl_->ClearPosition();
     return false;
@@ -1974,7 +1974,7 @@ Result<bool> EphemeralRelation::First() {
       Close();
       return std::unexpected(std::move(error));
     }
-    impl_->state = EphemeralRelationState::kLookupPositioned;
+    impl_->state = EphemeralRelationState::LookupPositioned;
     return true;
   }
   if (!impl_->has_btree()) {
@@ -2009,7 +2009,7 @@ Result<bool> EphemeralRelation::First() {
       Close();
       return std::unexpected(std::move(error));
     }
-    impl_->state = EphemeralRelationState::kLookupPositioned;
+    impl_->state = EphemeralRelationState::LookupPositioned;
     return true;
   } catch (const std::bad_alloc&) {
     impl_->MarkBtreeFailure();
@@ -2023,9 +2023,9 @@ Result<bool> EphemeralRelation::First() {
 }
 
 Result<bool> EphemeralRelation::Last() {
-  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized ||
-      (impl_->state != EphemeralRelationState::kLookupReady &&
-       impl_->state != EphemeralRelationState::kLookupPositioned)) {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized ||
+      (impl_->state != EphemeralRelationState::LookupReady &&
+       impl_->state != EphemeralRelationState::LookupPositioned)) {
     return std::unexpected(Misuse("materialized scan requires a sealed materialized relation"));
   }
   auto usable = impl_->CheckStorage();
@@ -2035,7 +2035,7 @@ Result<bool> EphemeralRelation::Last() {
     return std::unexpected(std::move(error));
   }
   impl_->ClearBtreeCurrent();
-  impl_->state = EphemeralRelationState::kLookupReady;
+  impl_->state = EphemeralRelationState::LookupReady;
   if (impl_->count == 0U) {
     impl_->ClearPosition();
     return false;
@@ -2049,7 +2049,7 @@ Result<bool> EphemeralRelation::Last() {
       Close();
       return std::unexpected(std::move(error));
     }
-    impl_->state = EphemeralRelationState::kLookupPositioned;
+    impl_->state = EphemeralRelationState::LookupPositioned;
     return true;
   }
   if (!impl_->has_btree()) {
@@ -2084,7 +2084,7 @@ Result<bool> EphemeralRelation::Last() {
       Close();
       return std::unexpected(std::move(error));
     }
-    impl_->state = EphemeralRelationState::kLookupPositioned;
+    impl_->state = EphemeralRelationState::LookupPositioned;
     return true;
   } catch (const std::bad_alloc&) {
     impl_->MarkBtreeFailure();
@@ -2098,8 +2098,8 @@ Result<bool> EphemeralRelation::Last() {
 }
 
 Result<bool> EphemeralRelation::Advance() {
-  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized ||
-      impl_->state != EphemeralRelationState::kLookupPositioned) {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized ||
+      impl_->state != EphemeralRelationState::LookupPositioned) {
     return std::unexpected(
         Misuse("materialized advance requires a positioned materialized relation"));
   }
@@ -2113,7 +2113,7 @@ Result<bool> EphemeralRelation::Advance() {
     Impl::MemoryBackend& mem = impl_->Memory();
     impl_->current_view.reset();
     if (mem.scan_pos + 1U >= mem.entries.size()) {
-      impl_->state = EphemeralRelationState::kLookupReady;
+      impl_->state = EphemeralRelationState::LookupReady;
       return false;
     }
     ++mem.scan_pos;
@@ -2134,7 +2134,7 @@ Result<bool> EphemeralRelation::Advance() {
       return std::unexpected(std::move(error));
     }
     if (!*advanced) {
-      impl_->state = EphemeralRelationState::kLookupReady;
+      impl_->state = EphemeralRelationState::LookupReady;
       return false;
     }
     auto loaded = impl_->LoadBtreeCurrent();
@@ -2157,8 +2157,8 @@ Result<bool> EphemeralRelation::Advance() {
 }
 
 Result<bool> EphemeralRelation::Previous() {
-  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized ||
-      impl_->state != EphemeralRelationState::kLookupPositioned) {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::Materialized ||
+      impl_->state != EphemeralRelationState::LookupPositioned) {
     return std::unexpected(
         Misuse("materialized previous requires a positioned materialized relation"));
   }
@@ -2172,7 +2172,7 @@ Result<bool> EphemeralRelation::Previous() {
     Impl::MemoryBackend& mem = impl_->Memory();
     impl_->current_view.reset();
     if (mem.scan_pos == 0U) {
-      impl_->state = EphemeralRelationState::kLookupReady;
+      impl_->state = EphemeralRelationState::LookupReady;
       return false;
     }
     --mem.scan_pos;
@@ -2203,7 +2203,7 @@ Result<bool> EphemeralRelation::Previous() {
     }
     if (!*moved) {
       impl_->ClearPosition();
-      impl_->state = EphemeralRelationState::kLookupReady;
+      impl_->state = EphemeralRelationState::LookupReady;
       return false;
     }
     auto loaded = impl_->LoadBtreeCurrent();
@@ -2236,17 +2236,17 @@ Status EphemeralRelation::ClearPosition() {
     return std::unexpected(std::move(error));
   }
   impl_->ClearPosition();
-  if (impl_->state == EphemeralRelationState::kLookupPositioned) {
-    impl_->state = EphemeralRelationState::kLookupReady;
-  } else if (impl_->state == EphemeralRelationState::kPositioned) {
-    impl_->state = EphemeralRelationState::kExhausted;
+  if (impl_->state == EphemeralRelationState::LookupPositioned) {
+    impl_->state = EphemeralRelationState::LookupReady;
+  } else if (impl_->state == EphemeralRelationState::Positioned) {
+    impl_->state = EphemeralRelationState::Exhausted;
   }
   return {};
 }
 
 Status EphemeralRelation::Rewind() {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose != EphemeralRelationPurpose::kMembership) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Writing ||
+      impl_->descriptor.purpose != EphemeralRelationPurpose::Membership) {
     return std::unexpected(Misuse("ephemeral relation rewind requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -2257,7 +2257,7 @@ Status EphemeralRelation::Rewind() {
   }
   impl_->ClearPosition();
   if (impl_->count == 0U) {
-    impl_->state = EphemeralRelationState::kExhausted;
+    impl_->state = EphemeralRelationState::Exhausted;
     return {};
   }
   if (impl_->has_memory()) {
@@ -2307,7 +2307,7 @@ Status EphemeralRelation::Rewind() {
         Close();
         return std::unexpected(std::move(error));
       }
-      impl_->state = EphemeralRelationState::kPositioned;
+      impl_->state = EphemeralRelationState::Positioned;
       return {};
     } catch (const std::bad_alloc&) {
       Close();
@@ -2351,7 +2351,7 @@ Status EphemeralRelation::Rewind() {
       Close();
       return std::unexpected(std::move(error));
     }
-    impl_->state = EphemeralRelationState::kPositioned;
+    impl_->state = EphemeralRelationState::Positioned;
     return {};
   } catch (const std::bad_alloc&) {
     impl_->MarkBtreeFailure();
@@ -2366,8 +2366,8 @@ Status EphemeralRelation::Rewind() {
 
 Result<RecordView> EphemeralRelation::current_record() const {
   if (impl_ == nullptr ||
-      (impl_->state != EphemeralRelationState::kPositioned &&
-       impl_->state != EphemeralRelationState::kLookupPositioned) ||
+      (impl_->state != EphemeralRelationState::Positioned &&
+       impl_->state != EphemeralRelationState::LookupPositioned) ||
       !impl_->current_view.has_value()) {
     return std::unexpected(Misuse("ephemeral relation has no current record"));
   }
@@ -2379,7 +2379,7 @@ Result<RecordView> EphemeralRelation::current_record() const {
 }
 
 Result<bool> EphemeralRelation::Next() {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kPositioned) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::Positioned) {
     return std::unexpected(Misuse("ephemeral relation next requires a current record"));
   }
   auto usable = impl_->CheckStorage();
@@ -2392,7 +2392,7 @@ Result<bool> EphemeralRelation::Next() {
     Impl::MemoryBackend& mem = impl_->Memory();
     impl_->current_view.reset();
     if (mem.scan_pos + 1U >= mem.sorted_order.size()) {
-      impl_->state = EphemeralRelationState::kExhausted;
+      impl_->state = EphemeralRelationState::Exhausted;
       return false;
     }
     ++mem.scan_pos;
@@ -2413,7 +2413,7 @@ Result<bool> EphemeralRelation::Next() {
       return std::unexpected(std::move(error));
     }
     if (!*advanced) {
-      impl_->state = EphemeralRelationState::kExhausted;
+      impl_->state = EphemeralRelationState::Exhausted;
       return false;
     }
     auto loaded = impl_->LoadBtreeCurrent();
@@ -2440,7 +2440,7 @@ Status EphemeralRelation::Reset() {
     return std::unexpected(Misuse("cannot reset a closed ephemeral relation"));
   }
   if (impl_->descriptor.purpose == EphemeralRelationPurpose::ReusableMembership &&
-      impl_->state != EphemeralRelationState::kWriting) {
+      impl_->state != EphemeralRelationState::Writing) {
     return std::unexpected(Misuse("cannot reset a sealed reusable membership relation"));
   }
   auto usable = impl_->CheckStorage();
@@ -2464,7 +2464,7 @@ Status EphemeralRelation::Reset() {
   }
   impl_->count = 0;
   impl_->next_sequence = 0;
-  impl_->state = EphemeralRelationState::kWriting;
+  impl_->state = EphemeralRelationState::Writing;
   return {};
 }
 

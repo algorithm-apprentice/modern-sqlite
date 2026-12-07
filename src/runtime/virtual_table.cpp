@@ -81,7 +81,7 @@ struct SchemaToken {
       }
       if (i + 1U >= sql.size()) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "unterminated comment in virtual table schema"));
+            Error::Create(ErrorCode::Generic, "unterminated comment in virtual table schema"));
       }
       i += 2U;
       continue;
@@ -105,7 +105,7 @@ struct SchemaToken {
       }
       if (!closed) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "unterminated quoted identifier in vtab schema"));
+            Error::Create(ErrorCode::Generic, "unterminated quoted identifier in vtab schema"));
       }
       tokens.push_back(SchemaToken{.text = std::move(content), .quoted = true, .punct = '\0'});
       continue;
@@ -118,7 +118,7 @@ struct SchemaToken {
       }
       if (i >= sql.size()) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "unterminated bracketed identifier in vtab schema"));
+            Error::Create(ErrorCode::Generic, "unterminated bracketed identifier in vtab schema"));
       }
       tokens.push_back(SchemaToken{
           .text = std::string{sql.substr(start, i - start)},
@@ -184,14 +184,14 @@ constexpr std::uint32_t kGsHasValLt = 256U;
 constexpr std::uint32_t kGsAsc = 512U;
 
 [[nodiscard]] std::optional<std::int64_t> CoerceToInteger(const SqlValue& val) noexcept {
-  if (val.type() == SqlValueType::kNull) {
+  if (val.type() == SqlValueType::Null) {
     return std::nullopt;
   }
   if (const auto iv = val.integer_value(); iv.has_value()) {
     return iv;
   }
   try {
-    const SqlValue coerced = CastValue(val.Clone(), CastTarget::kInteger);
+    const SqlValue coerced = CastValue(val.Clone(), CastTarget::Integer);
     return coerced.integer_value();
   } catch (...) {
     return std::nullopt;
@@ -208,38 +208,38 @@ void ApplyValueRangeBound(const SqlValue& val, VirtualTableConstraintOp op,
     max_bound = max_bound.has_value() ? std::min(*max_bound, bound) : bound;
   };
 
-  if (val.type() == SqlValueType::kNull) {
+  if (val.type() == SqlValueType::Null) {
     eof = true;
     return;
   }
   // In SQLite's storage-class ordering, every INTEGER is strictly less than every TEXT/BLOB.
-  if (val.type() == SqlValueType::kText || val.type() == SqlValueType::kBlob) {
-    if (op == VirtualTableConstraintOp::kEq || op == VirtualTableConstraintOp::kGt ||
-        op == VirtualTableConstraintOp::kGe) {
+  if (val.type() == SqlValueType::Text || val.type() == SqlValueType::Blob) {
+    if (op == VirtualTableConstraintOp::Eq || op == VirtualTableConstraintOp::Gt ||
+        op == VirtualTableConstraintOp::Ge) {
       eof = true;
     }
     return;
   }
   if (const auto iv = val.integer_value(); iv.has_value()) {
     switch (op) {
-      case VirtualTableConstraintOp::kEq:
+      case VirtualTableConstraintOp::Eq:
         update_min(*iv);
         update_max(*iv);
         break;
-      case VirtualTableConstraintOp::kGe:
+      case VirtualTableConstraintOp::Ge:
         update_min(*iv);
         break;
-      case VirtualTableConstraintOp::kGt:
+      case VirtualTableConstraintOp::Gt:
         if (*iv == (std::numeric_limits<std::int64_t>::max)()) {
           eof = true;
         } else {
           update_min(*iv + 1);
         }
         break;
-      case VirtualTableConstraintOp::kLe:
+      case VirtualTableConstraintOp::Le:
         update_max(*iv);
         break;
-      case VirtualTableConstraintOp::kLt:
+      case VirtualTableConstraintOp::Lt:
         if (*iv == (std::numeric_limits<std::int64_t>::min)()) {
           eof = true;
         } else {
@@ -261,15 +261,15 @@ void ApplyValueRangeBound(const SqlValue& val, VirtualTableConstraintOp op,
   constexpr double kMinInt64AsDouble = -9223372036854775808.0;  // -2^63 (exact)
   constexpr double kMaxInt64PlusOne = 9223372036854775808.0;    // +2^63 (exact)
   if (d >= kMaxInt64PlusOne) {
-    if (op == VirtualTableConstraintOp::kEq || op == VirtualTableConstraintOp::kGt ||
-        op == VirtualTableConstraintOp::kGe) {
+    if (op == VirtualTableConstraintOp::Eq || op == VirtualTableConstraintOp::Gt ||
+        op == VirtualTableConstraintOp::Ge) {
       eof = true;
     }
     return;
   }
   if (d < kMinInt64AsDouble) {
-    if (op == VirtualTableConstraintOp::kEq || op == VirtualTableConstraintOp::kLt ||
-        op == VirtualTableConstraintOp::kLe) {
+    if (op == VirtualTableConstraintOp::Eq || op == VirtualTableConstraintOp::Lt ||
+        op == VirtualTableConstraintOp::Le) {
       eof = true;
     }
     return;
@@ -279,16 +279,16 @@ void ApplyValueRangeBound(const SqlValue& val, VirtualTableConstraintOp op,
   const double ceiled = std::ceil(d);
   const bool is_exact_int = (floored == d);
   const auto floor_i = static_cast<std::int64_t>(floored);
-  if (op == VirtualTableConstraintOp::kEq) {
+  if (op == VirtualTableConstraintOp::Eq) {
     if (!is_exact_int) {
       eof = true;
     } else {
       update_min(floor_i);
       update_max(floor_i);
     }
-  } else if (op == VirtualTableConstraintOp::kLe) {
+  } else if (op == VirtualTableConstraintOp::Le) {
     update_max(floor_i);
-  } else if (op == VirtualTableConstraintOp::kLt) {
+  } else if (op == VirtualTableConstraintOp::Lt) {
     if (is_exact_int) {
       if (floor_i == (std::numeric_limits<std::int64_t>::min)()) {
         eof = true;
@@ -298,13 +298,13 @@ void ApplyValueRangeBound(const SqlValue& val, VirtualTableConstraintOp op,
     } else {
       update_max(floor_i);
     }
-  } else if (op == VirtualTableConstraintOp::kGe) {
+  } else if (op == VirtualTableConstraintOp::Ge) {
     if (ceiled >= kMaxInt64PlusOne) {
       eof = true;
     } else {
       update_min(static_cast<std::int64_t>(ceiled));
     }
-  } else if (op == VirtualTableConstraintOp::kGt) {
+  } else if (op == VirtualTableConstraintOp::Gt) {
     if (floor_i == (std::numeric_limits<std::int64_t>::max)()) {
       eof = true;
     } else {
@@ -332,7 +332,7 @@ class GenerateSeriesCursor final : public VirtualTableCursor {
         return std::nullopt;
       }
       const SqlValue& v = args[arg_pos++];
-      if (v.type() == SqlValueType::kNull) {
+      if (v.type() == SqlValueType::Null) {
         has_null_arg_ = true;
         return std::nullopt;
       }
@@ -365,27 +365,27 @@ class GenerateSeriesCursor final : public VirtualTableCursor {
     std::optional<std::int64_t> max_bound;
     if ((flags & kGsHasValEq) != 0U) {
       if (const SqlValue* v = next_val(); v != nullptr) {
-        ApplyValueRangeBound(*v, VirtualTableConstraintOp::kEq, min_bound, max_bound, eof_);
+        ApplyValueRangeBound(*v, VirtualTableConstraintOp::Eq, min_bound, max_bound, eof_);
       }
     }
     if ((flags & kGsHasValGe) != 0U) {
       if (const SqlValue* v = next_val(); v != nullptr) {
-        ApplyValueRangeBound(*v, VirtualTableConstraintOp::kGe, min_bound, max_bound, eof_);
+        ApplyValueRangeBound(*v, VirtualTableConstraintOp::Ge, min_bound, max_bound, eof_);
       }
     }
     if ((flags & kGsHasValGt) != 0U) {
       if (const SqlValue* v = next_val(); v != nullptr) {
-        ApplyValueRangeBound(*v, VirtualTableConstraintOp::kGt, min_bound, max_bound, eof_);
+        ApplyValueRangeBound(*v, VirtualTableConstraintOp::Gt, min_bound, max_bound, eof_);
       }
     }
     if ((flags & kGsHasValLe) != 0U) {
       if (const SqlValue* v = next_val(); v != nullptr) {
-        ApplyValueRangeBound(*v, VirtualTableConstraintOp::kLe, min_bound, max_bound, eof_);
+        ApplyValueRangeBound(*v, VirtualTableConstraintOp::Le, min_bound, max_bound, eof_);
       }
     }
     if ((flags & kGsHasValLt) != 0U) {
       if (const SqlValue* v = next_val(); v != nullptr) {
-        ApplyValueRangeBound(*v, VirtualTableConstraintOp::kLt, min_bound, max_bound, eof_);
+        ApplyValueRangeBound(*v, VirtualTableConstraintOp::Lt, min_bound, max_bound, eof_);
       }
     }
 
@@ -575,12 +575,12 @@ class GenerateSeriesTable final : public VirtualTable {
     for (std::size_t i = 0U; i < info.constraints.size(); ++i) {
       const auto& c = info.constraints[i];
       if (!c.usable) {
-        if (c.column >= 1 && c.column <= 3 && c.op == VirtualTableConstraintOp::kEq) {
+        if (c.column >= 1 && c.column <= 3 && c.op == VirtualTableConstraintOp::Eq) {
           has_unusable_hidden = true;
         }
         continue;
       }
-      if (c.op == VirtualTableConstraintOp::kEq) {
+      if (c.op == VirtualTableConstraintOp::Eq) {
         if (c.column == 1 && start_idx < 0) {
           start_idx = static_cast<int>(i);
         } else if (c.column == 2 && stop_idx < 0) {
@@ -591,13 +591,13 @@ class GenerateSeriesTable final : public VirtualTable {
           val_eq_idx = static_cast<int>(i);
         }
       } else if (c.column == 0) {
-        if (c.op == VirtualTableConstraintOp::kGe && val_ge_idx < 0) {
+        if (c.op == VirtualTableConstraintOp::Ge && val_ge_idx < 0) {
           val_ge_idx = static_cast<int>(i);
-        } else if (c.op == VirtualTableConstraintOp::kGt && val_gt_idx < 0) {
+        } else if (c.op == VirtualTableConstraintOp::Gt && val_gt_idx < 0) {
           val_gt_idx = static_cast<int>(i);
-        } else if (c.op == VirtualTableConstraintOp::kLe && val_le_idx < 0) {
+        } else if (c.op == VirtualTableConstraintOp::Le && val_le_idx < 0) {
           val_le_idx = static_cast<int>(i);
-        } else if (c.op == VirtualTableConstraintOp::kLt && val_lt_idx < 0) {
+        } else if (c.op == VirtualTableConstraintOp::Lt && val_lt_idx < 0) {
           val_lt_idx = static_cast<int>(i);
         }
       }
@@ -605,7 +605,7 @@ class GenerateSeriesTable final : public VirtualTable {
 
     if (has_unusable_hidden) {
       return std::unexpected(
-          Error::Create(ErrorCode::kConstraint, "generate_series hidden constraint is not usable"));
+          Error::Create(ErrorCode::Constraint, "generate_series hidden constraint is not usable"));
     }
 
     std::uint32_t idx_flags = 0U;
@@ -669,7 +669,7 @@ class GenerateSeriesModule final : public VirtualTableModule {
   [[nodiscard]] Result<std::shared_ptr<VirtualTable>> Create(
       std::string_view, std::string_view, std::span<const std::string_view>) override {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "generate_series is an eponymous-only virtual table"));
+        Error::Create(ErrorCode::Generic, "generate_series is an eponymous-only virtual table"));
   }
 
   [[nodiscard]] Result<std::shared_ptr<VirtualTable>> Connect(
@@ -693,7 +693,7 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
   std::size_t pos = 0U;
   if (pos >= tokens.size() || tokens[pos].quoted || !AsciiEqualNoCase(tokens[pos].text, "CREATE")) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "virtual table schema must begin with CREATE TABLE"));
+        Error::Create(ErrorCode::Generic, "virtual table schema must begin with CREATE TABLE"));
   }
   ++pos;
   if (pos < tokens.size() && !tokens[pos].quoted &&
@@ -703,7 +703,7 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
   }
   if (pos >= tokens.size() || tokens[pos].quoted || !AsciiEqualNoCase(tokens[pos].text, "TABLE")) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "virtual table schema must declare CREATE TABLE"));
+        Error::Create(ErrorCode::Generic, "virtual table schema must declare CREATE TABLE"));
   }
   ++pos;
   if (pos + 2U < tokens.size() && !tokens[pos].quoted && AsciiEqualNoCase(tokens[pos].text, "IF") &&
@@ -721,20 +721,20 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
   };
   if (pos >= tokens.size() || !is_valid_ident_tok(tokens[pos])) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "virtual table schema missing table name"));
+        Error::Create(ErrorCode::Generic, "virtual table schema missing table name"));
   }
   ++pos;
   if (pos < tokens.size() && tokens[pos].punct == '.') {
     ++pos;
     if (pos >= tokens.size() || !is_valid_ident_tok(tokens[pos])) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "virtual table schema has invalid qualified name"));
+          Error::Create(ErrorCode::Generic, "virtual table schema has invalid qualified name"));
     }
     ++pos;
   }
   if (pos >= tokens.size() || tokens[pos].punct != '(') {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "virtual table schema missing column list"));
+        Error::Create(ErrorCode::Generic, "virtual table schema missing column list"));
   }
   ++pos;
 
@@ -744,7 +744,7 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
   const auto flush_item = [&]() -> Status {
     if (item_tokens.empty()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "empty column definition in virtual table schema"));
+          Error::Create(ErrorCode::Generic, "empty column definition in virtual table schema"));
     }
     if (IsTableConstraintStart(item_tokens.front())) {
       item_tokens.clear();
@@ -752,14 +752,14 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
     }
     if (!is_valid_ident_tok(item_tokens.front())) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "invalid column name in virtual table schema"));
+          Error::Create(ErrorCode::Generic, "invalid column name in virtual table schema"));
     }
     VirtualTableColumnSpec col;
     col.name = item_tokens.front().text;
     for (const VirtualTableColumnSpec& existing : schema.columns) {
       if (AsciiEqualNoCase(existing.name, col.name)) {
         return std::unexpected(Error::Create(
-            ErrorCode::kGeneric, "duplicate column name in virtual table schema: " + col.name));
+            ErrorCode::Generic, "duplicate column name in virtual table schema: " + col.name));
       }
     }
 
@@ -787,13 +787,13 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
       if (nested == 0 && !tok.quoted && tok.punct == '\0') {
         if (AsciiEqualNoCase(tok.text, "GENERATED") || AsciiEqualNoCase(tok.text, "AS")) {
           return std::unexpected(Error::Create(
-              ErrorCode::kGeneric, "generated columns are not allowed in virtual tables"));
+              ErrorCode::Generic, "generated columns are not allowed in virtual tables"));
         }
         if (AsciiEqualNoCase(tok.text, "COLLATE")) {
           collecting_type = false;
           if (k + 1U >= item_tokens.size() || !is_valid_ident_tok(item_tokens[k + 1U])) {
             return std::unexpected(
-                Error::Create(ErrorCode::kGeneric, "COLLATE requires a collation name"));
+                Error::Create(ErrorCode::Generic, "COLLATE requires a collation name"));
           }
           col.collation_name = item_tokens[++k].text;
           continue;
@@ -864,11 +864,11 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
 
   if (paren_depth != 0) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "unbalanced parentheses in virtual table schema"));
+        Error::Create(ErrorCode::Generic, "unbalanced parentheses in virtual table schema"));
   }
   if (schema.columns.empty()) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "virtual table schema must define at least one column"));
+        Error::Create(ErrorCode::Generic, "virtual table schema must define at least one column"));
   }
 
   // Validate optional trailing table options (WITHOUT ROWID, STRICT, optional trailing ';').
@@ -893,12 +893,12 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
       continue;
     }
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric,
+        Error::Create(ErrorCode::Generic,
                       "unexpected trailing token in virtual table schema: " + tokens[pos].text));
   }
   if (pos < tokens.size()) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "unexpected trailing SQL in virtual table schema"));
+        Error::Create(ErrorCode::Generic, "unexpected trailing SQL in virtual table schema"));
   }
 
   return schema;

@@ -225,12 +225,12 @@ class CountingFile final : public File {
 
   [[nodiscard]] Status DoWriteAt(ByteView, FileOffset) override {
     ++state_->writes;
-    return std::unexpected(Error::Create(ErrorCode::kReadOnly, "counting file is read-only"));
+    return std::unexpected(Error::Create(ErrorCode::ReadOnly, "counting file is read-only"));
   }
 
   [[nodiscard]] Status DoTruncate(FileSize) override {
     ++state_->truncates;
-    return std::unexpected(Error::Create(ErrorCode::kReadOnly, "counting file is read-only"));
+    return std::unexpected(Error::Create(ErrorCode::ReadOnly, "counting file is read-only"));
   }
 
   [[nodiscard]] Status DoSync(SyncOptions) override {
@@ -244,7 +244,7 @@ class CountingFile final : public File {
     ++state_->unlocks;
     if (state_->unlock_failures_remaining > 0) {
       --state_->unlock_failures_remaining;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected unlock failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected unlock failure"));
     }
     return {};
   }
@@ -326,7 +326,7 @@ TEST(StorageInspector, ReportsPinnedDatabaseStructureDeterministically) {
   EXPECT_EQ(14U, report.header->header_page_count);
   EXPECT_EQ(ByteCount{512}, report.header->page_size);
   EXPECT_EQ(6U, report.header->freelist_page_count);
-  EXPECT_EQ(RecordSchemaFormat::kFour, report.header->effective_schema_format);
+  EXPECT_EQ(RecordSchemaFormat::Four, report.header->effective_schema_format);
   EXPECT_EQ(1U, report.header->effective_text_encoding);
   EXPECT_EQ(5U, report.objects.size());
   EXPECT_EQ(14U, report.pages.size());
@@ -338,19 +338,19 @@ TEST(StorageInspector, ReportsPinnedDatabaseStructureDeterministically) {
   EXPECT_EQ(5U, report.summary.freelist_leaf_pages);
 
   const StorageObjectReport& alpha = FindObject(report, 1);
-  EXPECT_EQ(StorageSchemaObjectKind::kTable, alpha.kind);
+  EXPECT_EQ(StorageSchemaObjectKind::Table, alpha.kind);
   EXPECT_EQ("alpha", BytesToString(alpha.name));
   EXPECT_EQ(2U, alpha.root_page);
   EXPECT_FALSE(alpha.sql_is_null);
   EXPECT_GT(alpha.sql_bytes.value(), 0U);
 
   const StorageObjectReport& without_rowid = FindObject(report, 3);
-  EXPECT_EQ(StorageSchemaObjectKind::kTable, without_rowid.kind);
+  EXPECT_EQ(StorageSchemaObjectKind::Table, without_rowid.kind);
   EXPECT_EQ(7U, without_rowid.root_page);
-  EXPECT_EQ(BtreePageType::kLeafIndex, FindPage(report, PageNumber{7}).btree_type);
+  EXPECT_EQ(BtreePageType::LeafIndex, FindPage(report, PageNumber{7}).btree_type);
 
-  EXPECT_EQ(StoragePageRole::kBtree, FindPage(report, PageNumber{1}).role);
-  EXPECT_EQ(StoragePageRole::kOverflow, FindPage(report, PageNumber{3}).role);
+  EXPECT_EQ(StoragePageRole::Btree, FindPage(report, PageNumber{1}).role);
+  EXPECT_EQ(StoragePageRole::Overflow, FindPage(report, PageNumber{3}).role);
   EXPECT_FALSE(FindPage(report, PageNumber{9}).root_page.has_value());
   EXPECT_EQ(PageNumber{10}, FindPage(report, PageNumber{9}).parent_page);
   EXPECT_FALSE(FindPage(report, PageNumber{10}).root_page.has_value());
@@ -371,7 +371,7 @@ TEST(StorageInspector, ValidatesAutoVacuumPointerMaps) {
   ASSERT_TRUE(report.header.has_value());
   EXPECT_TRUE(report.ok());
   EXPECT_TRUE(report.header->auto_vacuum);
-  EXPECT_EQ(StoragePageRole::kPointerMap, FindPage(report, PageNumber{2}).role);
+  EXPECT_EQ(StoragePageRole::PointerMap, FindPage(report, PageNumber{2}).role);
   EXPECT_EQ(1U, report.summary.pointer_map_pages);
   EXPECT_EQ(4U, report.header->freelist_page_count);
 }
@@ -401,7 +401,7 @@ TEST(StorageInspector, UsesSQLiteCompatibleZeroHeaderValuesAndSnapshotPageCount)
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
     ASSERT_TRUE(report.header.has_value());
     EXPECT_EQ(0U, report.header->raw_schema_format);
-    EXPECT_EQ(RecordSchemaFormat::kOne, report.header->effective_schema_format);
+    EXPECT_EQ(RecordSchemaFormat::One, report.header->effective_schema_format);
     EXPECT_EQ(0U, report.header->raw_text_encoding);
     EXPECT_EQ(1U, report.header->effective_text_encoding);
   }
@@ -437,7 +437,7 @@ TEST(StorageInspector, RejectsUnsupportedEffectiveHeaderPolicy) {
     NativeVfs vfs;
     const auto report = InspectDatabase(vfs, database.Utf8Path());
     ASSERT_FALSE(report.has_value());
-    EXPECT_EQ(ErrorCode::kNotDatabase, report.error().code());
+    EXPECT_EQ(ErrorCode::NotDatabase, report.error().code());
   }
 
   {
@@ -447,7 +447,7 @@ TEST(StorageInspector, RejectsUnsupportedEffectiveHeaderPolicy) {
     NativeVfs vfs;
     const auto report = InspectDatabase(vfs, database.Utf8Path());
     ASSERT_FALSE(report.has_value());
-    EXPECT_EQ(ErrorCode::kProtocol, report.error().code());
+    EXPECT_EQ(ErrorCode::Protocol, report.error().code());
   }
 }
 
@@ -511,8 +511,8 @@ TEST(StorageInspector, ValidatesSchemaRootKindsAndSuppressesIncompleteReachabili
     SCOPED_TRACE(TakeValue(RenderStorageInspectionJson(report)));
     EXPECT_FALSE(report.ok());
     EXPECT_FALSE(report.root_discovery_complete);
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kTreeKindMismatch));
-    EXPECT_FALSE(HasIssue(report, StorageIssueCode::kUnusedPage));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::TreeKindMismatch));
+    EXPECT_FALSE(HasIssue(report, StorageIssueCode::UnusedPage));
   }
 
   {
@@ -528,8 +528,8 @@ TEST(StorageInspector, ValidatesSchemaRootKindsAndSuppressesIncompleteReachabili
     SCOPED_TRACE(TakeValue(RenderStorageInspectionJson(report)));
     EXPECT_FALSE(report.ok());
     EXPECT_FALSE(report.root_discovery_complete);
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kSchemaRecord));
-    EXPECT_FALSE(HasIssue(report, StorageIssueCode::kUnusedPage));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::SchemaRecord));
+    EXPECT_FALSE(HasIssue(report, StorageIssueCode::UnusedPage));
   }
 }
 
@@ -550,7 +550,7 @@ TEST(StorageInspector, AcceptsSQLiteSchemaBlobTextCoercion) {
   const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
 
   EXPECT_TRUE(report.ok());
-  EXPECT_EQ(StorageSchemaObjectKind::kTable, FindObject(report, 1).kind);
+  EXPECT_EQ(StorageSchemaObjectKind::Table, FindObject(report, 1).kind);
   EXPECT_EQ("table", BytesToString(FindObject(report, 1).declared_type));
 }
 
@@ -565,8 +565,8 @@ TEST(StorageInspector, MarksSchemaDiscoveryIncompleteWhenCellsCannotBeDecoded) {
   const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
 
   EXPECT_FALSE(report.root_discovery_complete);
-  EXPECT_TRUE(HasIssue(report, StorageIssueCode::kPageDecode));
-  EXPECT_FALSE(HasIssue(report, StorageIssueCode::kUnusedPage));
+  EXPECT_TRUE(HasIssue(report, StorageIssueCode::PageDecode));
+  EXPECT_FALSE(HasIssue(report, StorageIssueCode::UnusedPage));
 }
 
 TEST(StorageInspector, RejectsZeroLengthRecordPayloads) {
@@ -583,8 +583,8 @@ TEST(StorageInspector, RejectsZeroLengthRecordPayloads) {
   const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
 
   EXPECT_FALSE(report.root_discovery_complete);
-  EXPECT_TRUE(HasIssue(report, StorageIssueCode::kRecordDecode));
-  EXPECT_FALSE(HasIssue(report, StorageIssueCode::kUnusedPage));
+  EXPECT_TRUE(HasIssue(report, StorageIssueCode::RecordDecode));
+  EXPECT_FALSE(HasIssue(report, StorageIssueCode::UnusedPage));
 }
 
 TEST(StorageInspector, DetectsCellOverlapAndFragmentationMismatch) {
@@ -596,7 +596,7 @@ TEST(StorageInspector, DetectsCellOverlapAndFragmentationMismatch) {
     const TemporaryDatabase database(bytes);
     NativeVfs vfs;
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kPageCoverage));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::PageCoverage));
   }
 
   {
@@ -605,7 +605,7 @@ TEST(StorageInspector, DetectsCellOverlapAndFragmentationMismatch) {
     const TemporaryDatabase database(bytes);
     NativeVfs vfs;
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kPageCoverage));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::PageCoverage));
   }
 }
 
@@ -617,7 +617,7 @@ TEST(StorageInspector, ReportsFreelistOverflowPointerMapAndUnusedPageCorruption)
     NativeVfs vfs;
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
     EXPECT_FALSE(report.ok());
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kFreelist));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::Freelist));
   }
 
   {
@@ -627,7 +627,7 @@ TEST(StorageInspector, ReportsFreelistOverflowPointerMapAndUnusedPageCorruption)
     NativeVfs vfs;
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
     EXPECT_FALSE(report.ok());
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kOverflowChain));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::OverflowChain));
   }
 
   {
@@ -636,7 +636,7 @@ TEST(StorageInspector, ReportsFreelistOverflowPointerMapAndUnusedPageCorruption)
     const TemporaryDatabase database(bytes);
     NativeVfs vfs;
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kOverflowChain));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::OverflowChain));
   }
 
   {
@@ -645,7 +645,7 @@ TEST(StorageInspector, ReportsFreelistOverflowPointerMapAndUnusedPageCorruption)
     const TemporaryDatabase database(bytes);
     NativeVfs vfs;
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kInvalidPageReference));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::InvalidPageReference));
   }
 
   {
@@ -654,7 +654,7 @@ TEST(StorageInspector, ReportsFreelistOverflowPointerMapAndUnusedPageCorruption)
     const TemporaryDatabase database(bytes);
     NativeVfs vfs;
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kDuplicatePageReference));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::DuplicatePageReference));
   }
 
   {
@@ -664,7 +664,7 @@ TEST(StorageInspector, ReportsFreelistOverflowPointerMapAndUnusedPageCorruption)
     NativeVfs vfs;
     const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
     EXPECT_FALSE(report.ok());
-    EXPECT_TRUE(HasIssue(report, StorageIssueCode::kPointerMap));
+    EXPECT_TRUE(HasIssue(report, StorageIssueCode::PointerMap));
   }
 
   {
@@ -678,7 +678,7 @@ TEST(StorageInspector, ReportsFreelistOverflowPointerMapAndUnusedPageCorruption)
     EXPECT_FALSE(report.ok());
     EXPECT_TRUE(report.issues_truncated);
     ASSERT_EQ(1U, report.issues.size());
-    EXPECT_EQ(StorageIssueCode::kUnusedPage, report.issues.front().code);
+    EXPECT_EQ(StorageIssueCode::UnusedPage, report.issues.front().code);
   }
 }
 
@@ -704,7 +704,7 @@ TEST(StorageInspector, ReportsInvalidUnusedFinalOverflowLinks) {
   const TemporaryDatabase database(bytes);
   const StorageInspectionReport report = TakeValue(InspectDatabase(vfs, database.Utf8Path()));
   EXPECT_FALSE(report.ok());
-  EXPECT_TRUE(HasIssue(report, StorageIssueCode::kOverflowChain));
+  EXPECT_TRUE(HasIssue(report, StorageIssueCode::OverflowChain));
 }
 
 TEST(StorageInspector, ReturnsUnlockFailureInsteadOfCompletedInspection) {
@@ -716,7 +716,7 @@ TEST(StorageInspector, ReturnsUnlockFailureInsteadOfCompletedInspection) {
   const auto report = InspectDatabase(vfs, "database.db");
 
   ASSERT_FALSE(report.has_value());
-  EXPECT_EQ(ErrorCode::kIo, report.error().code());
+  EXPECT_EQ(ErrorCode::Io, report.error().code());
 }
 
 TEST(StorageInspector, CleansUpAfterAllocationFailureAndPrioritizesUnlockFailure) {
@@ -729,7 +729,7 @@ TEST(StorageInspector, CleansUpAfterAllocationFailureAndPrioritizesUnlockFailure
     const auto report = InspectDatabase(vfs, "database.db");
 
     ASSERT_FALSE(report.has_value());
-    EXPECT_EQ(ErrorCode::kOutOfMemory, report.error().code());
+    EXPECT_EQ(ErrorCode::OutOfMemory, report.error().code());
     EXPECT_EQ(1U, state->unlocks);
   }
 
@@ -743,14 +743,14 @@ TEST(StorageInspector, CleansUpAfterAllocationFailureAndPrioritizesUnlockFailure
     const auto report = InspectDatabase(vfs, "database.db");
 
     ASSERT_FALSE(report.has_value());
-    EXPECT_EQ(ErrorCode::kIo, report.error().code());
+    EXPECT_EQ(ErrorCode::Io, report.error().code());
     EXPECT_EQ(1U, state->unlocks);
   }
 }
 
 TEST(StorageInspector, RendersStablePathFreeFatalErrors) {
   EXPECT_EQ("{\"format_version\":1,\"ok\":false,\"fatal_error\":{\"code\":\"cannot_open\"}}",
-            TakeValue(RenderStorageInspectionErrorJson(ErrorCode::kCannotOpen)));
+            TakeValue(RenderStorageInspectionErrorJson(ErrorCode::CannotOpen)));
 }
 
 }  // namespace

@@ -37,14 +37,14 @@ constexpr int kSqliteDone = 101;
 constexpr std::string_view kHexDigits = "0123456789abcdef";
 
 enum class OperationKind : std::uint8_t {
-  kBind,
-  kStep,
-  kReset,
-  kFinalize,
+  Bind,
+  Step,
+  Reset,
+  Finalize,
 };
 
 struct Operation {
-  OperationKind kind = OperationKind::kStep;
+  OperationKind kind = OperationKind::Step;
   std::size_t parameter_index = 0;
   modern_sqlite::SqlValue value{};
 };
@@ -254,7 +254,7 @@ template <typename Integer>
       return std::unexpected("NULL BIND must not contain a payload");
     }
     return Operation{
-        .kind = OperationKind::kBind,
+        .kind = OperationKind::Bind,
         .parameter_index = parameter_index,
         .value = modern_sqlite::SqlValue{},
     };
@@ -269,7 +269,7 @@ template <typename Integer>
       return std::unexpected("INTEGER payload is not canonical signed decimal");
     }
     return Operation{
-        .kind = OperationKind::kBind,
+        .kind = OperationKind::Bind,
         .parameter_index = parameter_index,
         .value = modern_sqlite::SqlValue::Integer(value),
     };
@@ -283,7 +283,7 @@ template <typename Integer>
       return std::unexpected("REAL payload is not a 16-digit hexadecimal bit pattern");
     }
     return Operation{
-        .kind = OperationKind::kBind,
+        .kind = OperationKind::Bind,
         .parameter_index = parameter_index,
         .value = modern_sqlite::SqlValue::Real(std::bit_cast<double>(bits)),
     };
@@ -297,7 +297,7 @@ template <typename Integer>
       return std::unexpected("TEXT payload is not valid UTF-8");
     }
     return Operation{
-        .kind = OperationKind::kBind,
+        .kind = OperationKind::Bind,
         .parameter_index = parameter_index,
         .value = modern_sqlite::SqlValue::Text(std::move(*decoded)),
     };
@@ -308,7 +308,7 @@ template <typename Integer>
       return std::unexpected(std::move(decoded.error()));
     }
     return Operation{
-        .kind = OperationKind::kBind,
+        .kind = OperationKind::Bind,
         .parameter_index = parameter_index,
         .value = modern_sqlite::SqlValue::Blob(
             modern_sqlite::ByteBuffer::CopyOf(modern_sqlite::AsBytes(*decoded))),
@@ -367,11 +367,11 @@ template <typename Integer>
       return std::unexpected("non-BIND operation has unexpected fields");
     }
     if (fields.front() == "STEP") {
-      request.operations.push_back(Operation{.kind = OperationKind::kStep});
+      request.operations.push_back(Operation{.kind = OperationKind::Step});
     } else if (fields.front() == "RESET") {
-      request.operations.push_back(Operation{.kind = OperationKind::kReset});
+      request.operations.push_back(Operation{.kind = OperationKind::Reset});
     } else if (fields.front() == "FINALIZE") {
-      request.operations.push_back(Operation{.kind = OperationKind::kFinalize});
+      request.operations.push_back(Operation{.kind = OperationKind::Finalize});
       saw_finalize = true;
     } else {
       return std::unexpected("unknown operation");
@@ -436,10 +436,10 @@ void AppendColumns(JsonBuffer& json, std::span<const modern_sqlite::ResultColumn
 void AppendValue(JsonBuffer& json, const modern_sqlite::SqlValue& value) {
   using modern_sqlite::SqlValueType;
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       json.Append(R"({"type":"null"})");
       return;
-    case SqlValueType::kInteger: {
+    case SqlValueType::Integer: {
       const std::optional<std::int64_t> integer = value.integer_value();
       if (!integer.has_value()) {
         json.Invalidate();
@@ -450,7 +450,7 @@ void AppendValue(JsonBuffer& json, const modern_sqlite::SqlValue& value) {
       json.Append("\"}");
       return;
     }
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const std::optional<double> real = value.real_value();
       if (!real.has_value()) {
         json.Invalidate();
@@ -461,7 +461,7 @@ void AppendValue(JsonBuffer& json, const modern_sqlite::SqlValue& value) {
       json.Append("}");
       return;
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const std::optional<modern_sqlite::Utf8View> text = value.text_value();
       if (!text.has_value()) {
         json.Invalidate();
@@ -472,7 +472,7 @@ void AppendValue(JsonBuffer& json, const modern_sqlite::SqlValue& value) {
       json.Append("}");
       return;
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const std::optional<modern_sqlite::ByteView> blob = value.blob_value();
       if (!blob.has_value()) {
         json.Invalidate();
@@ -564,7 +564,7 @@ void AppendRow(JsonBuffer& json, std::span<const modern_sqlite::SqlValue> row) {
     json.AppendUnsigned(operation_index);
 
     switch (operation.kind) {
-      case OperationKind::kBind: {
+      case OperationKind::Bind: {
         json.Append(R"(,"op":"bind","index":)");
         json.AppendUnsigned(operation.parameter_index);
         const modern_sqlite::Status status =
@@ -574,7 +574,7 @@ void AppendRow(JsonBuffer& json, std::span<const modern_sqlite::SqlValue> row) {
         json.Append("}");
         break;
       }
-      case OperationKind::kStep: {
+      case OperationKind::Step: {
         json.Append(R"(,"op":"step")");
         const modern_sqlite::Result<modern_sqlite::ReadStep> result = statement.Step();
         if (!result.has_value()) {
@@ -583,7 +583,7 @@ void AppendRow(JsonBuffer& json, std::span<const modern_sqlite::SqlValue> row) {
           json.Append("}");
           break;
         }
-        if (*result == modern_sqlite::ReadStep::kDone) {
+        if (*result == modern_sqlite::ReadStep::Done) {
           json.Append(R"(,"result":"done","return_code":)");
           json.AppendSigned(kSqliteDone);
           json.Append("}");
@@ -607,14 +607,14 @@ void AppendRow(JsonBuffer& json, std::span<const modern_sqlite::SqlValue> row) {
         json.Append("}");
         break;
       }
-      case OperationKind::kReset: {
+      case OperationKind::Reset: {
         json.Append(R"(,"op":"reset","status":)");
         const modern_sqlite::Status status = statement.Reset();
         AppendStatus(json, status.has_value() ? nullptr : &status.error());
         json.Append("}");
         break;
       }
-      case OperationKind::kFinalize: {
+      case OperationKind::Finalize: {
         json.Append(R"(,"op":"finalize","status":)");
         const modern_sqlite::Status status = statement.Finalize();
         AppendStatus(json, status.has_value() ? nullptr : &status.error());

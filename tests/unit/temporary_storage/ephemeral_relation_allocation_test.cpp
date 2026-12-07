@@ -119,7 +119,7 @@ int main() try {
   test::WritePagerFixedVfs vfs;
   const std::unique_ptr<Pager> pager = TakeValue(Pager::Open(vfs, test::kWritePagerInputPath));
   const TemporaryStorageFactory memory_factory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   StatementTemporaryStorage memory_storage = TakeValue(memory_factory.CreateStatementStorage());
 
   allocation_count.store(0, std::memory_order_relaxed);
@@ -139,9 +139,9 @@ int main() try {
   allocation_count.store(0, std::memory_order_relaxed);
   count_allocations = true;
   Result<EphemeralInsertResult> inserted =
-      memory.Insert(std::move(first), EphemeralInsertMode::kKeepExisting);
+      memory.Insert(std::move(first), EphemeralInsertMode::KeepExisting);
   count_allocations = false;
-  if (!inserted.has_value() || *inserted != EphemeralInsertResult::kInserted) {
+  if (!inserted.has_value() || *inserted != EphemeralInsertResult::Inserted) {
     return 1;
   }
   const std::size_t memory_insert_allocations = allocation_count.load(std::memory_order_relaxed);
@@ -153,15 +153,15 @@ int main() try {
   allocation_count.store(0, std::memory_order_relaxed);
   count_allocations = true;
   Result<EphemeralInsertResult> kept =
-      memory.Insert(std::move(duplicate), EphemeralInsertMode::kKeepExisting);
+      memory.Insert(std::move(duplicate), EphemeralInsertMode::KeepExisting);
   count_allocations = false;
-  if (!kept.has_value() || *kept != EphemeralInsertResult::kDuplicate ||
+  if (!kept.has_value() || *kept != EphemeralInsertResult::Duplicate ||
       allocation_count.load(std::memory_order_relaxed) != 0U) {
     return 1;
   }
 
   ByteBuffer second = Row(2);
-  if (!memory.Insert(std::move(second), EphemeralInsertMode::kKeepExisting).has_value()) {
+  if (!memory.Insert(std::move(second), EphemeralInsertMode::KeepExisting).has_value()) {
     return 1;
   }
   ByteBuffer replacement = Row(1);
@@ -171,15 +171,15 @@ int main() try {
       TakeValue(EncodeRecord(std::array<SqlValue, 1>{SqlValue::Integer(2)}));
   fail_allocations = true;
   const Result<EphemeralInsertResult> replaced =
-      memory.Insert(std::move(replacement), EphemeralInsertMode::kReplaceExisting);
+      memory.Insert(std::move(replacement), EphemeralInsertMode::ReplaceExisting);
   const Result<bool> contained = memory.Contains(first_key.view());
   const Result<bool> erased = memory.Erase(second_key.view());
   fail_allocations = false;
-  if (!replaced.has_value() || *replaced != EphemeralInsertResult::kReplaced ||
+  if (!replaced.has_value() || *replaced != EphemeralInsertResult::Replaced ||
       !contained.has_value() || !*contained || !erased.has_value() || !*erased) {
     return 1;
   }
-  if (!memory.Insert(Row(2), EphemeralInsertMode::kKeepExisting).has_value()) {
+  if (!memory.Insert(Row(2), EphemeralInsertMode::KeepExisting).has_value()) {
     return 1;
   }
   RequireStatus(memory.Rewind());
@@ -217,7 +217,7 @@ int main() try {
   const TemporaryStorageFactory file_factory =
       TakeValue(TemporaryStorageFactory::Create(file_vfs, *file_pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{16},
                                                 }));
   std::optional<StatementTemporaryStorage> file_storage;
@@ -239,9 +239,9 @@ int main() try {
   allocation_count.store(0, std::memory_order_relaxed);
   count_allocations = true;
   const Result<EphemeralInsertResult> file_inserted =
-      file.Insert(std::move(file_row), EphemeralInsertMode::kKeepExisting);
+      file.Insert(std::move(file_row), EphemeralInsertMode::KeepExisting);
   count_allocations = false;
-  if (!file_inserted.has_value() || *file_inserted != EphemeralInsertResult::kInserted) {
+  if (!file_inserted.has_value() || *file_inserted != EphemeralInsertResult::Inserted) {
     return 1;
   }
   const std::size_t file_insert_allocations = allocation_count.load(std::memory_order_relaxed);
@@ -265,7 +265,7 @@ int main() try {
   file_storage.reset();
   fail_allocations = false;
 
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     const auto factory = TakeValue(TemporaryStorageFactory::Create(
         file_vfs, *file_pager, TemporaryStorageOptions{.mode = mode}));
     auto storage = TakeValue(factory.CreateStatementStorage());
@@ -278,7 +278,7 @@ int main() try {
     }));
     const std::array<SqlValue, 1> found{SqlValue::Integer(7)};
     const std::array<SqlValue, 1> missing{SqlValue::Integer(8)};
-    if (!reusable.Insert(TakeValue(EncodeRecord(found)), EphemeralInsertMode::kKeepExisting)
+    if (!reusable.Insert(TakeValue(EncodeRecord(found)), EphemeralInsertMode::KeepExisting)
              .has_value()) {
       return 1;
     }

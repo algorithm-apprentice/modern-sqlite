@@ -13,12 +13,12 @@ struct DirectSourceIdentity {
 
 struct AggregateMinMaxChoice {
   PhysicalMinMaxPlan plan;
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
 };
 
 struct AggregateGroupingChoice {
   std::vector<PhysicalGroupingOrderTerm> order{};
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   bool at_most_one_row = false;
 };
 
@@ -67,16 +67,16 @@ struct AggregateGroupingChoice {
     return false;
   }
   switch (left.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return true;
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return left.integer_value() == right.integer_value();
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return left.real_value() == right.real_value();
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return left.text_value().value_or(Utf8View{}).bytes() ==
              right.text_value().value_or(Utf8View{}).bytes();
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return std::ranges::equal(left.blob_value().value_or(ByteView{}),
                                 right.blob_value().value_or(ByteView{}));
   }
@@ -247,8 +247,8 @@ struct AggregateGroupingChoice {
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
 [[nodiscard]] bool UsesDefaultNullPlacement(const BoundOrderingTerm& term) noexcept {
-  return term.null_placement == (term.order == SortOrder::kDescending ? BoundNullPlacement::kLast
-                                                                      : BoundNullPlacement::kFirst);
+  return term.null_placement == (term.order == SortOrder::Descending ? BoundNullPlacement::Last
+                                                                     : BoundNullPlacement::First);
 }
 
 [[nodiscard]] bool OrderMatchesGrouping(const BoundQueryView& bound_select,
@@ -332,14 +332,14 @@ struct AggregateGroupingChoice {
                                              const ReadAccessCandidate& candidate);
 
 void ConfigureSortedGrouping(const BoundAggregateProgram& aggregate, AggregateCorePlan& plan) {
-  plan.strategy = PhysicalAggregateStrategy::kSortedGroup;
+  plan.strategy = PhysicalAggregateStrategy::SortedGroup;
   plan.grouping_order.clear();
   plan.grouping_order.reserve(aggregate.group_by.size());
   for (std::size_t term = 0; term < aggregate.group_by.size(); ++term) {
     plan.grouping_order.push_back(PhysicalGroupingOrderTerm{
         .group_term_index = static_cast<std::uint32_t>(term),
-        .order = SortOrder::kAscending,
-        .null_placement = BoundNullPlacement::kFirst,
+        .order = SortOrder::Ascending,
+        .null_placement = BoundNullPlacement::First,
     });
   }
 }
@@ -353,8 +353,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
       terms.empty()) {
     return;
   }
-  if (plan->strategy == PhysicalAggregateStrategy::kGlobal ||
-      plan->strategy == PhysicalAggregateStrategy::kIndexedMinMax) {
+  if (plan->strategy == PhysicalAggregateStrategy::Global ||
+      plan->strategy == PhysicalAggregateStrategy::IndexedMinMax) {
     plan->order_satisfied = true;
     return;
   }
@@ -365,7 +365,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     plan->order_satisfied = true;
     return;
   }
-  if (plan->strategy == PhysicalAggregateStrategy::kSortedGroup) {
+  if (plan->strategy == PhysicalAggregateStrategy::SortedGroup) {
     plan->grouping_order.clear();
     plan->grouping_order.reserve(aggregate.group_by.size());
     for (std::size_t term = 0; term < aggregate.group_by.size(); ++term) {
@@ -379,7 +379,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     plan->order_satisfied = true;
     return;
   }
-  if (plan->strategy != PhysicalAggregateStrategy::kOrderedGroup ||
+  if (plan->strategy != PhysicalAggregateStrategy::OrderedGroup ||
       !plan->selected_access.has_value()) {
     return;
   }
@@ -410,22 +410,22 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     forward = forward && delivered.order == requested.order &&
               delivered.null_placement == requested.null_placement;
     const SortOrder reverse_order =
-        delivered.order == SortOrder::kDescending ? SortOrder::kAscending : SortOrder::kDescending;
-    const BoundNullPlacement reverse_nulls = reverse_order == SortOrder::kDescending
-                                                 ? BoundNullPlacement::kLast
-                                                 : BoundNullPlacement::kFirst;
+        delivered.order == SortOrder::Descending ? SortOrder::Ascending : SortOrder::Descending;
+    const BoundNullPlacement reverse_nulls = reverse_order == SortOrder::Descending
+                                                 ? BoundNullPlacement::Last
+                                                 : BoundNullPlacement::First;
     reverse =
         reverse && reverse_order == requested.order && reverse_nulls == requested.null_placement;
   }
   if (forward) {
     plan->order_satisfied = true;
   } else if (reverse) {
-    plan->direction = PhysicalScanDirection::kReverse;
+    plan->direction = PhysicalScanDirection::Reverse;
     for (PhysicalGroupingOrderTerm& term : plan->grouping_order) {
       term.order =
-          term.order == SortOrder::kDescending ? SortOrder::kAscending : SortOrder::kDescending;
-      term.null_placement = term.order == SortOrder::kDescending ? BoundNullPlacement::kLast
-                                                                 : BoundNullPlacement::kFirst;
+          term.order == SortOrder::Descending ? SortOrder::Ascending : SortOrder::Descending;
+      term.null_placement = term.order == SortOrder::Descending ? BoundNullPlacement::Last
+                                                                : BoundNullPlacement::First;
     }
     plan->order_satisfied = true;
   }
@@ -493,7 +493,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   if (all_fixed || CandidateHasExactOneRow(bound_select, candidate)) {
     return AggregateGroupingChoice{
         .order = {},
-        .direction = PhysicalScanDirection::kForward,
+        .direction = PhysicalScanDirection::Forward,
         .at_most_one_row = true,
     };
   }
@@ -506,8 +506,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     }
   }
 
-  if (candidate.published.kind == PhysicalAccessKind::kTableScan ||
-      candidate.published.kind == PhysicalAccessKind::kRowIdRange) {
+  if (candidate.published.kind == PhysicalAccessKind::TableScan ||
+      candidate.published.kind == PhysicalAccessKind::RowIdRange) {
     if (remaining.size() != 1U) {
       return std::nullopt;
     }
@@ -521,11 +521,11 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             {
                 PhysicalGroupingOrderTerm{
                     .group_term_index = static_cast<std::uint32_t>(remaining.front()),
-                    .order = SortOrder::kAscending,
-                    .null_placement = BoundNullPlacement::kFirst,
+                    .order = SortOrder::Ascending,
+                    .null_placement = BoundNullPlacement::First,
                 },
             },
-        .direction = PhysicalScanDirection::kForward,
+        .direction = PhysicalScanDirection::Forward,
         .at_most_one_row = false,
     };
   }
@@ -576,16 +576,16 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
       return std::nullopt;
     }
     matched[*selected_group] = true;
-    const bool descending = catalog_term.order == SortOrder::kDescending;
+    const bool descending = catalog_term.order == SortOrder::Descending;
     order.push_back(PhysicalGroupingOrderTerm{
         .group_term_index = static_cast<std::uint32_t>(*selected_group),
-        .order = descending ? SortOrder::kDescending : SortOrder::kAscending,
-        .null_placement = descending ? BoundNullPlacement::kLast : BoundNullPlacement::kFirst,
+        .order = descending ? SortOrder::Descending : SortOrder::Ascending,
+        .null_placement = descending ? BoundNullPlacement::Last : BoundNullPlacement::First,
     });
   }
   return AggregateGroupingChoice{
       .order = std::move(order),
-      .direction = PhysicalScanDirection::kForward,
+      .direction = PhysicalScanDirection::Forward,
       .at_most_one_row = false,
   };
 }
@@ -601,7 +601,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
       bound_select.aggregate_invocations()[invocation_id.value()];
   const BoundAggregateFunction& function =
       bound_select.aggregate_functions()[invocation.function.value()];
-  if (function.extremum == BoundAggregateExtremumKind::kNone || invocation.arguments.size() != 1U ||
+  if (function.extremum == BoundAggregateExtremumKind::None || invocation.arguments.size() != 1U ||
       invocation.distinct || !invocation.order_by.empty() || invocation.filter.has_value()) {
     return std::nullopt;
   }
@@ -610,17 +610,17 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   if (!identity.has_value()) {
     return std::nullopt;
   }
-  const bool minimum = function.extremum == BoundAggregateExtremumKind::kMinimum;
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  const bool minimum = function.extremum == BoundAggregateExtremumKind::Minimum;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   bool fixed = false;
 
   if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload);
       rowid != nullptr && !rowid->in_source.has_value() && identity->rowid) {
     fixed = true;
-  } else if (identity->rowid && (candidate.published.kind == PhysicalAccessKind::kRowIdRange ||
-                                 (candidate.published.kind == PhysicalAccessKind::kTableScan &&
+  } else if (identity->rowid && (candidate.published.kind == PhysicalAccessKind::RowIdRange ||
+                                 (candidate.published.kind == PhysicalAccessKind::TableScan &&
                                   source.rowid_eligible))) {
-    direction = minimum ? PhysicalScanDirection::kForward : PhysicalScanDirection::kReverse;
+    direction = minimum ? PhysicalScanDirection::Forward : PhysicalScanDirection::Reverse;
   } else {
     const auto* index_plan = std::get_if<IndexCandidatePlan>(&candidate.payload);
     if (index_plan == nullptr || !identity->column.has_value() ||
@@ -648,19 +648,19 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
           !CatalogNamesEqual(term.collation_name, invocation_collation)) {
         return std::nullopt;
       }
-      const bool physical_descending = term.order == SortOrder::kDescending;
+      const bool physical_descending = term.order == SortOrder::Descending;
       const bool desired_descending = !minimum;
-      direction = physical_descending != desired_descending ? PhysicalScanDirection::kReverse
-                                                            : PhysicalScanDirection::kForward;
+      direction = physical_descending != desired_descending ? PhysicalScanDirection::Reverse
+                                                            : PhysicalScanDirection::Forward;
     }
   }
 
-  PhysicalMinMaxNullStrategy null_strategy = PhysicalMinMaxNullStrategy::kNone;
+  PhysicalMinMaxNullStrategy null_strategy = PhysicalMinMaxNullStrategy::None;
   if (!identity->rowid && identity->column.has_value() && source.table.has_value()) {
     const CatalogColumn& column =
         bound_select.catalog()->table(*source.table).columns[identity->column->value];
     if (!column.effective_not_null_conflict.has_value()) {
-      null_strategy = PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback;
+      null_strategy = PhysicalMinMaxNullStrategy::NonNullFirstWithSingleNullFallback;
     }
   }
   return AggregateMinMaxChoice{
@@ -676,38 +676,38 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 
 [[nodiscard]] PhysicalAccessKind AccessKindOf(const PhysicalNode& node) noexcept {
   switch (PhysicalNodeKindOf(node)) {
-    case PhysicalNodeKind::kSingleRow:
-      return PhysicalAccessKind::kSingleRow;
-    case PhysicalNodeKind::kEmpty:
-      return PhysicalAccessKind::kEmpty;
-    case PhysicalNodeKind::kTableScan:
-      return PhysicalAccessKind::kTableScan;
-    case PhysicalNodeKind::kRowIdLookup:
-      return PhysicalAccessKind::kRowIdLookup;
-    case PhysicalNodeKind::kRowIdRange:
-      return PhysicalAccessKind::kRowIdRange;
-    case PhysicalNodeKind::kIndexScan:
-      return PhysicalAccessKind::kIndexScan;
-    case PhysicalNodeKind::kAutomaticIndex:
-      return PhysicalAccessKind::kAutomaticIndex;
-    case PhysicalNodeKind::kGuard:
-    case PhysicalNodeKind::kFilter:
-    case PhysicalNodeKind::kLimit:
-    case PhysicalNodeKind::kProjection:
-    case PhysicalNodeKind::kSort:
-    case PhysicalNodeKind::kOutput:
-    case PhysicalNodeKind::kValues:
-    case PhysicalNodeKind::kDistinct:
-    case PhysicalNodeKind::kCompound:
-    case PhysicalNodeKind::kAdvancedOrder:
-    case PhysicalNodeKind::kAggregate:
-    case PhysicalNodeKind::kHaving:
-    case PhysicalNodeKind::kNestedLoopJoin:
-    case PhysicalNodeKind::kRecursive:
-    case PhysicalNodeKind::kWindow:
+    case PhysicalNodeKind::SingleRow:
+      return PhysicalAccessKind::SingleRow;
+    case PhysicalNodeKind::Empty:
+      return PhysicalAccessKind::Empty;
+    case PhysicalNodeKind::TableScan:
+      return PhysicalAccessKind::TableScan;
+    case PhysicalNodeKind::RowIdLookup:
+      return PhysicalAccessKind::RowIdLookup;
+    case PhysicalNodeKind::RowIdRange:
+      return PhysicalAccessKind::RowIdRange;
+    case PhysicalNodeKind::IndexScan:
+      return PhysicalAccessKind::IndexScan;
+    case PhysicalNodeKind::AutomaticIndex:
+      return PhysicalAccessKind::AutomaticIndex;
+    case PhysicalNodeKind::Guard:
+    case PhysicalNodeKind::Filter:
+    case PhysicalNodeKind::Limit:
+    case PhysicalNodeKind::Projection:
+    case PhysicalNodeKind::Sort:
+    case PhysicalNodeKind::Output:
+    case PhysicalNodeKind::Values:
+    case PhysicalNodeKind::Distinct:
+    case PhysicalNodeKind::Compound:
+    case PhysicalNodeKind::AdvancedOrder:
+    case PhysicalNodeKind::Aggregate:
+    case PhysicalNodeKind::Having:
+    case PhysicalNodeKind::NestedLoopJoin:
+    case PhysicalNodeKind::Recursive:
+    case PhysicalNodeKind::Window:
       break;
   }
-  return PhysicalAccessKind::kEmpty;
+  return PhysicalAccessKind::Empty;
 }
 
 [[nodiscard]] std::expected<void, OptimizerError> ValidateAdvancedPhysicalPlan(
@@ -935,8 +935,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             const std::uint32_t ordered_prefix =
                 InputOrderedPrefix(logical_plan.bound_select(), aggregate_plans, joined_plans);
             const PhysicalSortStrategy strategy = logical_plan.bound_select().limit() == nullptr
-                                                      ? PhysicalSortStrategy::kExternal
-                                                      : PhysicalSortStrategy::kRuntimeLimit;
+                                                      ? PhysicalSortStrategy::External
+                                                      : PhysicalSortStrategy::RuntimeLimit;
             if (value == nullptr || value->input.value() != node.input.value() ||
                 value->payload_expressions != node.payload_expressions ||
                 value->output_fields != node.output_fields || value->schedule != node.schedule ||
@@ -979,14 +979,13 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
                 value->collations != node.collations) {
               return false;
             }
-            if (node.operation != CompoundOperator::kUnionAll &&
+            if (node.operation != CompoundOperator::UnionAll &&
                 !UsesUnionLimitOne(logical_plan.bound_select(), current_compound)) {
               return false;
             }
-            const PhysicalCompoundStrategy expected =
-                node.operation == CompoundOperator::kUnionAll
-                    ? PhysicalCompoundStrategy::kConcatenate
-                    : PhysicalCompoundStrategy::kUnionLimitOne;
+            const PhysicalCompoundStrategy expected = node.operation == CompoundOperator::UnionAll
+                                                          ? PhysicalCompoundStrategy::Concatenate
+                                                          : PhysicalCompoundStrategy::UnionLimitOne;
             return value->strategy == expected;
           } else if constexpr (std::is_same_v<Node, LogicalAdvancedOrderNode>) {
             const auto* value = std::get_if<PhysicalAdvancedOrderNode>(&physical);
@@ -1008,7 +1007,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
                  ++core) {
               const bool bounded = ordered_union_all_runtime_limit ||
                                    node.core_layouts[core].schedule ==
-                                       OrderEvaluationSchedule::kKeysThenAdmissionThenPayload ||
+                                       OrderEvaluationSchedule::KeysThenAdmissionThenPayload ||
                                    (ordered_union_limit_one_core.has_value() &&
                                     core >= *ordered_union_limit_one_core);
               const auto& layout = node.core_layouts[core];
@@ -1022,8 +1021,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
               } else if (core_orders[core].layout != layout) {
                 return false;
               }
-              if (core_orders[core].strategy != (bounded ? PhysicalSortStrategy::kRuntimeLimit
-                                                         : PhysicalSortStrategy::kExternal)) {
+              if (core_orders[core].strategy !=
+                  (bounded ? PhysicalSortStrategy::RuntimeLimit : PhysicalSortStrategy::External)) {
                 return false;
               }
               const BoundLimit* limit = logical_plan.bound_select().limit();
@@ -1037,8 +1036,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             }
             const PhysicalSortStrategy final_strategy =
                 node.set_then_order && logical_plan.bound_select().limit() != nullptr
-                    ? PhysicalSortStrategy::kRuntimeLimit
-                    : PhysicalSortStrategy::kExternal;
+                    ? PhysicalSortStrategy::RuntimeLimit
+                    : PhysicalSortStrategy::External;
             return value->final_strategy == final_strategy;
           } else if constexpr (std::is_same_v<Node, LogicalAggregateNode>) {
             const auto* value = std::get_if<PhysicalAggregateNode>(&physical);
@@ -1086,7 +1085,7 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
   if (core.table_sources.size() > 1U) {
     plan.joined = true;
     if (aggregate.group_by.empty()) {
-      plan.strategy = PhysicalAggregateStrategy::kGlobal;
+      plan.strategy = PhysicalAggregateStrategy::Global;
     } else {
       ConfigureSortedGrouping(aggregate, plan);
     }
@@ -1106,8 +1105,8 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
   plan.search_limited = access.search_limited;
   plan.access_candidates = std::move(access.access_candidates);
   if (plan.source.single_row) {
-    plan.strategy = aggregate.group_by.empty() ? PhysicalAggregateStrategy::kGlobal
-                                               : PhysicalAggregateStrategy::kOrderedGroup;
+    plan.strategy = aggregate.group_by.empty() ? PhysicalAggregateStrategy::Global
+                                               : PhysicalAggregateStrategy::OrderedGroup;
     plan.at_most_one_row = true;
     ConfigureAggregateOrder(bound_select, aggregate, core_index, order, &plan);
     return plan;
@@ -1132,13 +1131,13 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
       }
     }
     if (selected_ordered.has_value()) {
-      plan.strategy = PhysicalAggregateStrategy::kIndexedMinMax;
+      plan.strategy = PhysicalAggregateStrategy::IndexedMinMax;
       const AggregateMinMaxChoice& selected_min_max = AssumePresent(min_max);
       plan.min_max = selected_min_max.plan;
       plan.direction = selected_min_max.direction;
       plan.at_most_one_row = true;
     } else {
-      plan.strategy = PhysicalAggregateStrategy::kGlobal;
+      plan.strategy = PhysicalAggregateStrategy::Global;
       plan.at_most_one_row = true;
     }
   } else {
@@ -1161,7 +1160,7 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
         std::terminate();
       }
       AggregateGroupingChoice& selected_grouping = *grouping;
-      plan.strategy = PhysicalAggregateStrategy::kOrderedGroup;
+      plan.strategy = PhysicalAggregateStrategy::OrderedGroup;
       plan.grouping_order = std::move(selected_grouping.order);
       plan.direction = selected_grouping.direction;
       plan.at_most_one_row = selected_grouping.at_most_one_row;
@@ -1209,7 +1208,7 @@ std::uint32_t InputOrderedPrefix(
   }
   const auto* core = std::get_if<BoundSelectCore>(&bound.query_cores().front());
   return core != nullptr && !core->aggregate.has_value() &&
-                 core->quantifier != SelectQuantifier::kDistinct
+                 core->quantifier != SelectQuantifier::Distinct
              ? AssumePresent(joined_plans.front()).plan.ordered_prefix
              : 0U;
 }
@@ -1222,45 +1221,45 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
       node.core_index != 0U || node.core_index >= nonjoined_plans.size() ||
       !nonjoined_plans[node.core_index].has_value() ||
       (node.core_index < aggregate_plans.size() && aggregate_plans[node.core_index].has_value())) {
-    return PhysicalDistinctStrategy::kEphemeralMembership;
+    return PhysicalDistinctStrategy::EphemeralMembership;
   }
   const auto* core = std::get_if<BoundSelectCore>(&bound_select.query_cores()[node.core_index]);
   if (core == nullptr || core->aggregate.has_value() || core->table_sources.size() != 1U) {
-    return PhysicalDistinctStrategy::kEphemeralMembership;
+    return PhysicalDistinctStrategy::EphemeralMembership;
   }
   const auto results = bound_select.result_columns();
   if (results.empty() || results.size() != node.collations.size()) {
-    return PhysicalDistinctStrategy::kEphemeralMembership;
+    return PhysicalDistinctStrategy::EphemeralMembership;
   }
   const NonjoinedCoreAccessAnalysis& access = AssumePresent(nonjoined_plans[node.core_index]);
   if (access.source.single_row || access.selected_access >= access.access_candidates.size()) {
-    return PhysicalDistinctStrategy::kEphemeralMembership;
+    return PhysicalDistinctStrategy::EphemeralMembership;
   }
   const ReadAccessCandidate& selected = access.access_candidates[access.selected_access];
   const PhysicalAccessKind kind = selected.published.kind;
 
-  if (kind == PhysicalAccessKind::kTableScan || kind == PhysicalAccessKind::kRowIdRange) {
+  if (kind == PhysicalAccessKind::TableScan || kind == PhysicalAccessKind::RowIdRange) {
     if (!access.source.rowid_eligible) {
-      return PhysicalDistinctStrategy::kEphemeralMembership;
+      return PhysicalDistinctStrategy::EphemeralMembership;
     }
     for (const BoundResultColumn& result : results) {
       const std::optional<DirectSourceIdentity> identity =
           ResolveDirectSourceIdentity(bound_select, access.source, result.expression);
       if (identity.has_value() && identity->rowid) {
-        return PhysicalDistinctStrategy::kOrderedStream;
+        return PhysicalDistinctStrategy::OrderedStream;
       }
     }
-    return PhysicalDistinctStrategy::kEphemeralMembership;
+    return PhysicalDistinctStrategy::EphemeralMembership;
   }
 
   const auto* index_plan = std::get_if<IndexCandidatePlan>(&selected.payload);
   if (index_plan == nullptr) {
-    return PhysicalDistinctStrategy::kEphemeralMembership;
+    return PhysicalDistinctStrategy::EphemeralMembership;
   }
   const CatalogIndex& index = bound_select.catalog()->index(index_plan->node.index);
   if (index.statistics.unordered || index_plan->node.two_pass_null_order ||
       index_plan->node.like_blob_fallback || IndexHasInSource(index_plan->node)) {
-    return PhysicalDistinctStrategy::kEphemeralMembership;
+    return PhysicalDistinctStrategy::EphemeralMembership;
   }
 
   std::vector<ColumnId> column_ids(results.size());
@@ -1270,7 +1269,7 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
     const BoundExpressionId expr = results[i].expression;
     if (!ExpressionDependsOnSource(bound_select, expr)) {
       if (!ExpressionIsDeterministic(bound_select, expr)) {
-        return PhysicalDistinctStrategy::kEphemeralMembership;
+        return PhysicalDistinctStrategy::EphemeralMembership;
       }
       fixed[i] = true;
       continue;
@@ -1278,16 +1277,16 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
     const std::optional<DirectSourceIdentity> identity =
         ResolveDirectSourceIdentity(bound_select, access.source, expr);
     if (!identity.has_value()) {
-      return PhysicalDistinctStrategy::kEphemeralMembership;
+      return PhysicalDistinctStrategy::EphemeralMembership;
     }
     if (identity->rowid) {
       if (access.source.rowid_eligible) {
-        return PhysicalDistinctStrategy::kOrderedStream;
+        return PhysicalDistinctStrategy::OrderedStream;
       }
-      return PhysicalDistinctStrategy::kEphemeralMembership;
+      return PhysicalDistinctStrategy::EphemeralMembership;
     }
     if (!identity->column.has_value()) {
-      return PhysicalDistinctStrategy::kEphemeralMembership;
+      return PhysicalDistinctStrategy::EphemeralMembership;
     }
     const ColumnId col = *identity->column;
     column_ids[i] = col;
@@ -1311,8 +1310,8 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
     }
   }
   if (remaining.empty()) {
-    return fixed_by_equality ? PhysicalDistinctStrategy::kOrderedStream
-                             : PhysicalDistinctStrategy::kEphemeralMembership;
+    return fixed_by_equality ? PhysicalDistinctStrategy::OrderedStream
+                             : PhysicalDistinctStrategy::EphemeralMembership;
   }
 
   const std::size_t prefix = index_plan->node.equalities.size();
@@ -1321,12 +1320,12 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
   for (std::size_t offset = 0; matched_count < remaining.size(); ++offset) {
     const std::size_t index_term = prefix + offset;
     if (index_term >= index.key_term_count) {
-      return PhysicalDistinctStrategy::kEphemeralMembership;
+      return PhysicalDistinctStrategy::EphemeralMembership;
     }
     const CatalogIndexTerm& catalog_term = index.terms[index_term];
     const auto* column = std::get_if<ColumnId>(&catalog_term.target);
     if (column == nullptr) {
-      return PhysicalDistinctStrategy::kEphemeralMembership;
+      return PhysicalDistinctStrategy::EphemeralMembership;
     }
     bool matched_this_term = false;
     for (const std::size_t col_idx : remaining) {
@@ -1343,10 +1342,10 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
       }
     }
     if (!matched_this_term) {
-      return PhysicalDistinctStrategy::kEphemeralMembership;
+      return PhysicalDistinctStrategy::EphemeralMembership;
     }
   }
-  return PhysicalDistinctStrategy::kOrderedStream;
+  return PhysicalDistinctStrategy::OrderedStream;
 }
 
 std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
@@ -1359,8 +1358,8 @@ std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
       .input = input,
       .terms = logical.terms,
       .schedule = logical.schedule,
-      .strategy = bound.limit() == nullptr ? PhysicalSortStrategy::kExternal
-                                           : PhysicalSortStrategy::kRuntimeLimit,
+      .strategy = bound.limit() == nullptr ? PhysicalSortStrategy::External
+                                           : PhysicalSortStrategy::RuntimeLimit,
       .ordered_prefix = ordered_prefix,
   };
   if (ordered_prefix == 0U || node.input_order_satisfied()) {
@@ -1376,7 +1375,7 @@ std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
   node.output_fields = std::move(*fields);
   node.payload_expressions.reserve(results.size());
   for (std::size_t column = 0; column < results.size(); ++column) {
-    if (node.output_fields[column].kind == SortOutputFieldKind::kPayload) {
+    if (node.output_fields[column].kind == SortOutputFieldKind::Payload) {
       node.payload_expressions.push_back(results[column].expression);
     }
   }
@@ -1408,9 +1407,9 @@ std::expected<LogicalCoreOrderLayout, OptimizerError> BuildPhysicalOrderLayout(
   };
   layout.payload_values.reserve(core->result_columns.size());
   for (std::size_t column = 0; column < core->result_columns.size(); ++column) {
-    if (layout.output_fields[column].kind == SortOutputFieldKind::kPayload) {
+    if (layout.output_fields[column].kind == SortOutputFieldKind::Payload) {
       const SortOutputField& original = logical.output_fields[column];
-      layout.payload_values.push_back(original.kind == SortOutputFieldKind::kKey
+      layout.payload_values.push_back(original.kind == SortOutputFieldKind::Key
                                           ? logical.key_values[original.field_index]
                                           : logical.payload_values[original.field_index]);
     }
@@ -1485,7 +1484,7 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
     std::size_t phase = 0;
     std::size_t middle = 0;
     bool merge = false;
-    CompoundOperator operation = CompoundOperator::kUnionAll;
+    CompoundOperator operation = CompoundOperator::UnionAll;
     PhysicalNodeId left{0};
     std::vector<BoundCollationId> collations{};
   };
@@ -1513,8 +1512,8 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
       plan.layout.core_index = core;
       plan.terms = std::move(frame.order);
       plan.syntax_limit = frame.syntax_limit;
-      plan.strategy = frame.runtime_bound ? PhysicalSortStrategy::kRuntimeLimit
-                                          : PhysicalSortStrategy::kExternal;
+      plan.strategy =
+          frame.runtime_bound ? PhysicalSortStrategy::RuntimeLimit : PhysicalSortStrategy::External;
       const auto results = BoundCoreResultColumns(cores[core]);
       for (BoundOrderingTerm& term : plan.terms) {
         if (!term.result_column.has_value() || *term.result_column >= results.size()) {
@@ -1525,12 +1524,12 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
       if (!plan.terms.empty()) {
         const auto* select = std::get_if<BoundSelectCore>(&cores[core]);
         const bool complete_rows =
-            select == nullptr || select->quantifier == SelectQuantifier::kDistinct;
+            select == nullptr || select->quantifier == SelectQuantifier::Distinct;
         auto layout = planner_detail::BuildCoreOrderLayout(
             core, results, plan.terms,
             frame.runtime_bound && !complete_rows
-                ? OrderEvaluationSchedule::kKeysThenAdmissionThenPayload
-                : OrderEvaluationSchedule::kPayloadThenKeys,
+                ? OrderEvaluationSchedule::KeysThenAdmissionThenPayload
+                : OrderEvaluationSchedule::PayloadThenKeys,
             complete_rows);
         if (!layout.has_value()) {
           return std::unexpected(InvariantFailure(layout.error().detail));
@@ -1546,7 +1545,7 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
       const bool one = frame.syntax_limit.has_value() && !frame.syntax_limit->offset.has_value() &&
                        BoundExpressionIsIntegerOne(bound.expressions(), frame.syntax_limit->limit);
       frame.merge = BoundCompoundRequiresMerge(frame.operation, !frame.order.empty(), one);
-      if (frame.merge && frame.operation != CompoundOperator::kUnionAll) {
+      if (frame.merge && frame.operation != CompoundOperator::UnionAll) {
         auto collations = local_collations(frame.first, frame.last);
         if (!collations.has_value()) {
           return std::unexpected(std::move(collations.error()));
@@ -1583,10 +1582,10 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
           .operation = frame.operation,
           .collations = std::move(frame.collations),
           .order_by = std::move(frame.order),
-          .strategy = frame.merge ? PhysicalCompoundStrategy::kOrderedMerge
-                      : frame.operation == CompoundOperator::kUnion
-                          ? PhysicalCompoundStrategy::kUnionLimitOne
-                          : PhysicalCompoundStrategy::kConcatenate,
+          .strategy = frame.merge ? PhysicalCompoundStrategy::OrderedMerge
+                      : frame.operation == CompoundOperator::Union
+                          ? PhysicalCompoundStrategy::UnionLimitOne
+                          : PhysicalCompoundStrategy::Concatenate,
       });
       completed = id;
       stack.pop_back();
@@ -1599,9 +1598,9 @@ std::expected<std::optional<NativeCompoundPlan>, OptimizerError> NativeCompoundP
         .last = frame.phase == 1U ? frame.middle - 1U : frame.last,
         .order = frame.merge ? frame.order : std::vector<BoundOrderingTerm>{},
         .syntax_limit = frame.merge ? std::nullopt : frame.syntax_limit,
-        .runtime_bound = frame.runtime_bound &&
-                         (!frame.merge || frame.operation == CompoundOperator::kUnionAll ||
-                          (frame.operation == CompoundOperator::kUnion && one)),
+        .runtime_bound =
+            frame.runtime_bound && (!frame.merge || frame.operation == CompoundOperator::UnionAll ||
+                                    (frame.operation == CompoundOperator::Union && one)),
     });
   }
   if (result.compounds.size() != operations.size()) {
@@ -1755,8 +1754,8 @@ std::expected<void, OptimizerError> ValidatePhysicalPlan(
     }
     const auto* sort = std::get_if<PhysicalSortNode>(&nodes[index].payload);
     const PhysicalSortStrategy expected_strategy = bound_select.limit() == nullptr
-                                                       ? PhysicalSortStrategy::kExternal
-                                                       : PhysicalSortStrategy::kRuntimeLimit;
+                                                       ? PhysicalSortStrategy::External
+                                                       : PhysicalSortStrategy::RuntimeLimit;
     if (sort == nullptr || sort->input != input ||
         sort->terms.size() != logical_order->terms.size() ||
         sort->schedule != logical_order->schedule || sort->strategy != expected_strategy ||

@@ -13,76 +13,76 @@ namespace {
 [[nodiscard]] BytecodeWindowFunctionKind ToBytecodeWindowFunctionKind(
     BoundWindowFunctionKind kind) noexcept {
   switch (kind) {
-    case BoundWindowFunctionKind::kAggregate:
-      return BytecodeWindowFunctionKind::kAggregate;
-    case BoundWindowFunctionKind::kRowNumber:
-      return BytecodeWindowFunctionKind::kRowNumber;
-    case BoundWindowFunctionKind::kRank:
-      return BytecodeWindowFunctionKind::kRank;
-    case BoundWindowFunctionKind::kDenseRank:
-      return BytecodeWindowFunctionKind::kDenseRank;
-    case BoundWindowFunctionKind::kPercentRank:
-      return BytecodeWindowFunctionKind::kPercentRank;
-    case BoundWindowFunctionKind::kCumeDist:
-      return BytecodeWindowFunctionKind::kCumeDist;
-    case BoundWindowFunctionKind::kNtile:
-      return BytecodeWindowFunctionKind::kNtile;
-    case BoundWindowFunctionKind::kFirstValue:
-      return BytecodeWindowFunctionKind::kFirstValue;
-    case BoundWindowFunctionKind::kLastValue:
-      return BytecodeWindowFunctionKind::kLastValue;
-    case BoundWindowFunctionKind::kNthValue:
-      return BytecodeWindowFunctionKind::kNthValue;
-    case BoundWindowFunctionKind::kLag:
-      return BytecodeWindowFunctionKind::kLag;
-    case BoundWindowFunctionKind::kLead:
-      return BytecodeWindowFunctionKind::kLead;
+    case BoundWindowFunctionKind::Aggregate:
+      return BytecodeWindowFunctionKind::Aggregate;
+    case BoundWindowFunctionKind::RowNumber:
+      return BytecodeWindowFunctionKind::RowNumber;
+    case BoundWindowFunctionKind::Rank:
+      return BytecodeWindowFunctionKind::Rank;
+    case BoundWindowFunctionKind::DenseRank:
+      return BytecodeWindowFunctionKind::DenseRank;
+    case BoundWindowFunctionKind::PercentRank:
+      return BytecodeWindowFunctionKind::PercentRank;
+    case BoundWindowFunctionKind::CumeDist:
+      return BytecodeWindowFunctionKind::CumeDist;
+    case BoundWindowFunctionKind::Ntile:
+      return BytecodeWindowFunctionKind::Ntile;
+    case BoundWindowFunctionKind::FirstValue:
+      return BytecodeWindowFunctionKind::FirstValue;
+    case BoundWindowFunctionKind::LastValue:
+      return BytecodeWindowFunctionKind::LastValue;
+    case BoundWindowFunctionKind::NthValue:
+      return BytecodeWindowFunctionKind::NthValue;
+    case BoundWindowFunctionKind::Lag:
+      return BytecodeWindowFunctionKind::Lag;
+    case BoundWindowFunctionKind::Lead:
+      return BytecodeWindowFunctionKind::Lead;
   }
-  return BytecodeWindowFunctionKind::kAggregate;
+  return BytecodeWindowFunctionKind::Aggregate;
 }
 
 [[nodiscard]] BytecodeWindowFrameUnits ToBytecodeWindowFrameUnits(WindowFrameUnits units) noexcept {
   switch (units) {
-    case WindowFrameUnits::kRange:
-      return BytecodeWindowFrameUnits::kRange;
-    case WindowFrameUnits::kRows:
-      return BytecodeWindowFrameUnits::kRows;
-    case WindowFrameUnits::kGroups:
-      return BytecodeWindowFrameUnits::kGroups;
+    case WindowFrameUnits::Range:
+      return BytecodeWindowFrameUnits::Range;
+    case WindowFrameUnits::Rows:
+      return BytecodeWindowFrameUnits::Rows;
+    case WindowFrameUnits::Groups:
+      return BytecodeWindowFrameUnits::Groups;
   }
-  return BytecodeWindowFrameUnits::kRange;
+  return BytecodeWindowFrameUnits::Range;
 }
 
 [[nodiscard]] BytecodeWindowFrameBoundKind ToBytecodeWindowFrameBoundKind(
     WindowFrameBoundKind kind) noexcept {
   switch (kind) {
-    case WindowFrameBoundKind::kUnboundedPreceding:
-      return BytecodeWindowFrameBoundKind::kUnboundedPreceding;
-    case WindowFrameBoundKind::kPreceding:
-      return BytecodeWindowFrameBoundKind::kPreceding;
-    case WindowFrameBoundKind::kCurrentRow:
-      return BytecodeWindowFrameBoundKind::kCurrentRow;
-    case WindowFrameBoundKind::kFollowing:
-      return BytecodeWindowFrameBoundKind::kFollowing;
-    case WindowFrameBoundKind::kUnboundedFollowing:
-      return BytecodeWindowFrameBoundKind::kUnboundedFollowing;
+    case WindowFrameBoundKind::UnboundedPreceding:
+      return BytecodeWindowFrameBoundKind::UnboundedPreceding;
+    case WindowFrameBoundKind::Preceding:
+      return BytecodeWindowFrameBoundKind::Preceding;
+    case WindowFrameBoundKind::CurrentRow:
+      return BytecodeWindowFrameBoundKind::CurrentRow;
+    case WindowFrameBoundKind::Following:
+      return BytecodeWindowFrameBoundKind::Following;
+    case WindowFrameBoundKind::UnboundedFollowing:
+      return BytecodeWindowFrameBoundKind::UnboundedFollowing;
   }
-  return BytecodeWindowFrameBoundKind::kCurrentRow;
+  return BytecodeWindowFrameBoundKind::CurrentRow;
 }
 
 [[nodiscard]] BytecodeWindowFrameExclude ToBytecodeWindowFrameExclude(
     WindowFrameExclude exclude) noexcept {
   switch (exclude) {
-    case WindowFrameExclude::kNoOthers:
-      return BytecodeWindowFrameExclude::kNoOthers;
-    case WindowFrameExclude::kCurrentRow:
-      return BytecodeWindowFrameExclude::kCurrentRow;
-    case WindowFrameExclude::kGroup:
-      return BytecodeWindowFrameExclude::kGroup;
-    case WindowFrameExclude::kTies:
-      return BytecodeWindowFrameExclude::kTies;
+    case WindowFrameExclude::NoOthers:
+      return BytecodeWindowFrameExclude::NoOthers;
+    case WindowFrameExclude::CurrentRow:
+      return BytecodeWindowFrameExclude::CurrentRow;
+    case WindowFrameExclude::Group:
+      return BytecodeWindowFrameExclude::Group;
+    case WindowFrameExclude::Ties:
+      return BytecodeWindowFrameExclude::Ties;
   }
-  return BytecodeWindowFrameExclude::kNoOthers;
+  return BytecodeWindowFrameExclude::NoOthers;
 }
 
 }  // namespace
@@ -146,7 +146,7 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
         .field_count = win.input_column_count,
         .key_field_count = 1U,
         .key_columns = {OrderingColumnMetadata{.collation = *binary}},
-        .relation_purpose = RelationPurpose::kMaterialized,
+        .relation_purpose = RelationPurpose::Materialized,
     };
     auto added_input =
         ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(input_desc)),
@@ -168,7 +168,7 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
         return std::unexpected(std::move(agg_coll.error()));
       }
       std::optional<SymbolId> agg_fn_sym;
-      if (inv.kind == BoundWindowFunctionKind::kAggregate) {
+      if (inv.kind == BoundWindowFunctionKind::Aggregate) {
         if (!inv.aggregate_function.has_value() ||
             inv.aggregate_function->value() >= aggregate_function_symbols_.size()) {
           return std::unexpected(InternalFailure("aggregate window invocation has no function"));
@@ -201,11 +201,11 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
         inv_desc.partition_by.push_back(WindowColumnKeyDescriptor{
             .field_index = key.field_index,
             .collation = *sym,
-            .order = key.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                         : BytecodeSortOrder::kAscending,
-            .null_placement = key.null_placement == BoundNullPlacement::kLast
-                                  ? BytecodeNullPlacement::kLast
-                                  : BytecodeNullPlacement::kFirst,
+            .order = key.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                        : BytecodeSortOrder::Ascending,
+            .null_placement = key.null_placement == BoundNullPlacement::Last
+                                  ? BytecodeNullPlacement::Last
+                                  : BytecodeNullPlacement::First,
         });
       }
       inv_desc.order_by.reserve(inv.order_by.size());
@@ -217,11 +217,11 @@ LoweringResult<void> PlanLowerer::EmitWindowMaterialization(PlanLowerer& parent,
         inv_desc.order_by.push_back(WindowColumnKeyDescriptor{
             .field_index = key.field_index,
             .collation = *sym,
-            .order = key.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                         : BytecodeSortOrder::kAscending,
-            .null_placement = key.null_placement == BoundNullPlacement::kLast
-                                  ? BytecodeNullPlacement::kLast
-                                  : BytecodeNullPlacement::kFirst,
+            .order = key.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                        : BytecodeSortOrder::Ascending,
+            .null_placement = key.null_placement == BoundNullPlacement::Last
+                                  ? BytecodeNullPlacement::Last
+                                  : BytecodeNullPlacement::First,
         });
       }
       win_desc.invocations.push_back(std::move(inv_desc));

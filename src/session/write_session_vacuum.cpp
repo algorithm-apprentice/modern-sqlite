@@ -37,7 +37,7 @@ constexpr std::string_view kStagingFilename = "vacuum_stage.db";
 
 [[nodiscard]] Status CheckInterrupted(const std::atomic<bool>* interrupted) {
   if (interrupted != nullptr && interrupted->load(std::memory_order_acquire)) {
-    return std::unexpected(VacuumError(ErrorCode::kInterrupted, "VACUUM was interrupted"));
+    return std::unexpected(VacuumError(ErrorCode::Interrupted, "VACUUM was interrupted"));
   }
   return {};
 }
@@ -115,7 +115,7 @@ class RetainedMemoryVfs final : public Vfs {
       [[maybe_unused]] const Status fin = prepared->statement->Finalize();
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -158,7 +158,7 @@ struct CapturedSourceSnapshot {
                                    const std::atomic<bool>* interrupted) {
   if (table.without_rowid) {
     return std::unexpected(
-        VacuumError(ErrorCode::kGeneric, "VACUUM on WITHOUT ROWID table is unsupported"));
+        VacuumError(ErrorCode::Generic, "VACUUM on WITHOUT ROWID table is unsupported"));
   }
   if (table.root_page.value < 2U) {
     return {};
@@ -201,7 +201,7 @@ struct CapturedSourceSnapshot {
     return std::unexpected(std::move(prepared.error()));
   }
   if (!prepared->statement.has_value()) {
-    return std::unexpected(VacuumError(ErrorCode::kInternal, "VACUUM INSERT preparation failed"));
+    return std::unexpected(VacuumError(ErrorCode::Internal, "VACUUM INSERT preparation failed"));
   }
   WriteStatement insert_stmt = std::move(*prepared->statement);
 
@@ -287,7 +287,7 @@ struct CapturedSourceSnapshot {
   std::optional<TransactionStatement> read_stmt;
   if (ctx.source_coordinator != nullptr) {
     auto begun = ctx.source_coordinator->BeginStatement(
-        TransactionStatementOptions{.access = StatementAccess::kRead});
+        TransactionStatementOptions{.access = StatementAccess::Read});
     if (!begun.has_value()) {
       return std::unexpected(std::move(begun.error()));
     }
@@ -526,7 +526,7 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into, std::stri
       if (!ec && existed_before) {
         const auto sz = std::filesystem::file_size(target_fs_path, ec);
         if (!ec && sz > 0U) {
-          return std::unexpected(VacuumError(ErrorCode::kGeneric, "output file already exists"));
+          return std::unexpected(VacuumError(ErrorCode::Generic, "output file already exists"));
         }
       }
     }
@@ -552,7 +552,7 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into, std::stri
   // In-place VACUUM.
   if (ctx.source_read_only) {
     return std::unexpected(
-        VacuumError(ErrorCode::kReadOnly, "attempt to write a readonly database"));
+        VacuumError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
   }
   if (ctx.source_database == nullptr || ctx.source_pager == nullptr ||
       ctx.source_coordinator == nullptr) {
@@ -575,8 +575,8 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into, std::stri
 
   // Read the committed compacted database image back out of MemoryVfs.
   auto opened_file = mem_vfs->Open(kStagingFilename, FileOpenOptions{
-                                                         .kind = FileKind::kMainDatabase,
-                                                         .access = FileAccessMode::kReadOnly,
+                                                         .kind = FileKind::MainDatabase,
+                                                         .access = FileAccessMode::ReadOnly,
                                                          .create = false,
                                                          .exclusive_create = false,
                                                          .delete_on_close = false,
@@ -591,7 +591,7 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into, std::stri
   const std::size_t total_bytes = file_size->value();
   if (total_bytes == 0U || (total_bytes % page_size) != 0U) {
     return std::unexpected(
-        VacuumError(ErrorCode::kInternal, "VACUUM produced an invalid compacted database image"));
+        VacuumError(ErrorCode::Internal, "VACUUM produced an invalid compacted database image"));
   }
   ByteBuffer image{ByteCount{total_bytes}};
   auto read_st = opened_file->file->ReadAt(image.mutable_view(), FileOffset{0U});
@@ -599,7 +599,7 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into, std::stri
     return std::unexpected(std::move(read_st.error()));
   }
   if (read_st->bytes_read().value() != total_bytes) {
-    return std::unexpected(VacuumError(ErrorCode::kIo, "short read reading VACUUM staging image"));
+    return std::unexpected(VacuumError(ErrorCode::Io, "short read reading VACUUM staging image"));
   }
 
   const std::size_t num_pages = total_bytes / page_size;
@@ -611,8 +611,8 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into, std::stri
 
   // Atomically replace the target database pages within a single write transaction.
   auto write_tx = ctx.source_coordinator->BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::kWrite,
-      .rollback = StatementRollbackMode::kTransaction,
+      .access = StatementAccess::Write,
+      .rollback = StatementRollbackMode::TransactionScope,
       .uses_statement_journal = false,
       .read_only = false,
   });
@@ -621,9 +621,9 @@ Status ExecuteVacuum(const VacuumExecutionContext& ctx, bool has_into, std::stri
   }
   TransactionWriter* const writer = write_tx->writer();
   if (writer == nullptr) {
-    [[maybe_unused]] const Status rb = write_tx->Rollback(ErrorCode::kInternal);
+    [[maybe_unused]] const Status rb = write_tx->Rollback(ErrorCode::Internal);
     return std::unexpected(
-        VacuumError(ErrorCode::kInternal, "VACUUM requires a transaction writer"));
+        VacuumError(ErrorCode::Internal, "VACUUM requires a transaction writer"));
   }
   if (auto replaced = writer->ReplaceDatabasePages(page_views); !replaced.has_value()) {
     [[maybe_unused]] const Status rb = write_tx->Rollback(replaced.error().code());

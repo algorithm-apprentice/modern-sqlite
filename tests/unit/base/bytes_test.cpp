@@ -71,11 +71,11 @@ TEST(Bytes, CheckedSliceRejectsInvalidAndOverflowingRanges) {
       Slice(bytes, ByteOffset{std::numeric_limits<std::size_t>::max()}, ByteCount{2});
 
   ASSERT_FALSE(past_end.has_value());
-  EXPECT_EQ(ByteError::kOutOfRange, past_end.error());
+  EXPECT_EQ(ByteError::OutOfRange, past_end.error());
   ASSERT_FALSE(too_long.has_value());
-  EXPECT_EQ(ByteError::kOutOfRange, too_long.error());
+  EXPECT_EQ(ByteError::OutOfRange, too_long.error());
   ASSERT_FALSE(overflowing.has_value());
-  EXPECT_EQ(ByteError::kOutOfRange, overflowing.error());
+  EXPECT_EQ(ByteError::OutOfRange, overflowing.error());
 }
 
 TEST(Bytes, MutableSliceUpdatesOriginalStorage) {
@@ -167,7 +167,7 @@ TEST(CopyBytes, RejectsSmallDestinationWithoutMutation) {
   const auto result = CopyBytes(destination, AsBytes("abcd"));
 
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(ByteError::kDestinationTooSmall, result.error());
+  EXPECT_EQ(ByteError::DestinationTooSmall, result.error());
   EXPECT_EQ(original, destination);
 }
 

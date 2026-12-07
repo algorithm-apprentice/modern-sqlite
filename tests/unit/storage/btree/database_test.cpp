@@ -102,7 +102,7 @@ TEST(BtreeDatabase, OwnsBothEphemeralPagerModesAndClosesTheirResources) {
       EXPECT_EQ(memory_only ? 0U : 1U, vfs.pathless_open_count());
       const auto rolled_back = pager.Rollback();
       ASSERT_FALSE(rolled_back.has_value());
-      EXPECT_EQ(ErrorCode::kMisuse, rolled_back.error().code());
+      EXPECT_EQ(ErrorCode::Misuse, rolled_back.error().code());
     }
     EXPECT_FALSE(vfs.pathless_file_present());
   }
@@ -110,10 +110,10 @@ TEST(BtreeDatabase, OwnsBothEphemeralPagerModesAndClosesTheirResources) {
 
 TEST(BtreeDatabase, ReturnsTheUnderlyingOpenErrorWithoutLeavingAFile) {
   test::WritePagerFixedVfs vfs{false};
-  vfs.FailNextPathlessOpen(ErrorCode::kIo);
+  vfs.FailNextPathlessOpen(ErrorCode::Io);
   const auto rejected = BtreeDatabase::OpenEphemeral(vfs);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kIo, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Io, rejected.error().code());
   EXPECT_FALSE(vfs.pathless_file_present());
   const auto retried = BtreeDatabase::OpenEphemeral(vfs);
   ASSERT_TRUE(retried.has_value());
@@ -302,7 +302,7 @@ TEST_F(BtreeCursorOwnership, SavepointSaveFailureKeepsEarlierSavesWithoutPlaying
   const auto rejected = database_->RollbackToSavepoint(savepoint);
 
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, rejected.error().code());
   const auto cursors = BtreeDatabaseTestPeer::Cursors(*database_);
   ASSERT_EQ(3U, cursors.size());
   EXPECT_EQ(btree_internal::BtreeCursorPhase::RequireSeek, cursors[0].phase);
@@ -331,7 +331,7 @@ TEST_F(BtreeCursorOwnership, SavepointFencePreservesRawPinAdmissionAndAnAlreadyS
     const auto rejected = database_->RollbackToSavepoint(savepoint);
 
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Busy, rejected.error().code());
     EXPECT_TRUE(cursor.HasMoved());
     EXPECT_EQ(1U, database_->pager().cache_pin_count());
     EXPECT_EQ(generation, database_->pager().write_transaction_generation());
@@ -360,7 +360,7 @@ TEST_F(BtreeCursorOwnership, RejectsSavepointRollbackOutsideAWriteWithoutMovingR
   const auto rejected = database_->RollbackToSavepoint(savepoint);
 
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   EXPECT_FALSE(cursor.HasMoved());
   EXPECT_EQ(pins, database_->pager().cache_pin_count());
   EXPECT_EQ(1, TakeValue(cursor.rowid()));
@@ -427,10 +427,10 @@ TEST_F(BtreeCursorOwnership,
   ASSERT_TRUE(TakeValue(writer.First()));
   ASSERT_TRUE(TakeValue(reader.First()));
   ASSERT_TRUE(TakeValue(index_reader.First()));
-  database_->pager().ReportWriteCoordinatorFailure(ErrorCode::kIo);
+  database_->pager().ReportWriteCoordinatorFailure(ErrorCode::Io);
   const auto sealed = writer.Next();
   ASSERT_FALSE(sealed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, sealed.error().code());
+  EXPECT_EQ(ErrorCode::Io, sealed.error().code());
   const auto reads = vfs_.total_database_reads();
 
   RequireStatus(database_->PrepareRollbackCursors(std::nullopt));
@@ -443,7 +443,7 @@ TEST_F(BtreeCursorOwnership,
   }
   const auto still_sealed = writer.RestorePosition();
   ASSERT_FALSE(still_sealed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, still_sealed.error().code());
+  EXPECT_EQ(ErrorCode::Io, still_sealed.error().code());
 }
 
 TEST_F(BtreeCursorOwnership, TripCauseSurvivesClearCountExplicitPositioningAndRepeatedAccess) {
@@ -466,7 +466,7 @@ TEST_F(BtreeCursorOwnership, TripCauseSurvivesClearCountExplicitPositioningAndRe
 
   const auto expect_trip = [](const auto& result) {
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ErrorCode::kAborted, result.error().code());
+    EXPECT_EQ(ErrorCode::Aborted, result.error().code());
     EXPECT_EQ(kSqliteAbortRollback, result.error().sqlite_code());
   };
   RequireStatus(table_reader.ClearPosition());
@@ -486,8 +486,8 @@ TEST_F(BtreeCursorOwnership, TripCauseSurvivesClearCountExplicitPositioningAndRe
     expect_trip(moved_index.First());
     expect_trip(moved_table.Last());
     expect_trip(moved_index.Last());
-    expect_trip(moved_table.Seek(1, BtreeSeekMode::kEqual));
-    expect_trip(moved_index.Seek(key, BtreeSeekMode::kEqual));
+    expect_trip(moved_table.Seek(1, BtreeSeekMode::Equal));
+    expect_trip(moved_index.Seek(key, BtreeSeekMode::Equal));
     expect_trip(moved_table.RestorePosition());
     expect_trip(moved_index.RestorePosition());
     expect_trip(moved_table.rowid());
@@ -516,7 +516,7 @@ TEST_F(BtreeCursorOwnership, MovesATrippedPhysicalCursorWithoutRevivingItsCauseO
   EXPECT_EQ(kSqliteAbortRollback, fault.error().sqlite_code());
   const auto moved_from = cursor.CheckActive();
   ASSERT_FALSE(moved_from.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, moved_from.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, moved_from.error().code());
   EXPECT_EQ(0U, database_->pager().cache_pin_count());
 }
 
@@ -532,14 +532,14 @@ TEST_F(BtreeCursorOwnership, RejectsAnInvalidTripModeWithoutMovingAnyCursor) {
   const auto rejected = database_->TripCursors(invalid_mode);
 
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   EXPECT_FALSE(cursor.HasMoved());
   EXPECT_EQ(1, TakeValue(cursor.rowid()));
   EXPECT_EQ(pins, database_->pager().cache_pin_count());
   EXPECT_EQ(reads, vfs_.total_database_reads());
   const auto invalid_rollback = database_->PrepareRollbackCursors(invalid_mode);
   ASSERT_FALSE(invalid_rollback.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_rollback.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_rollback.error().code());
   EXPECT_FALSE(cursor.HasMoved());
   EXPECT_EQ(pins, database_->pager().cache_pin_count());
 }
@@ -560,10 +560,10 @@ TEST_F(BtreeCursorOwnership, ReadSaveFailureOverwritesEarlierWriterFaultsAndSave
   const auto failed = database_->TripCursors(BtreeCursorTripMode::WriteOnly);
 
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, failed.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, failed.error().code());
   for (const auto& cursor : BtreeDatabaseTestPeer::Cursors(*database_)) {
     EXPECT_EQ(btree_internal::BtreeCursorPhase::Fault, cursor.phase);
-    EXPECT_EQ(ToSqlitePrimaryCode(ErrorCode::kCorruption),
+    EXPECT_EQ(ToSqlitePrimaryCode(ErrorCode::Corruption),
               BtreeDatabaseTestPeer::TripCode(*cursor.identity));
   }
   EXPECT_EQ(0U, database_->pager().cache_pin_count());
@@ -632,7 +632,7 @@ TEST_F(BtreeCursorOwnership, RelocatesAValueCursorWithoutReorderingOrDuplicating
   const PageNumber root = CreatePopulatedTable();
   auto authority = TakeValue(session_->OpenTableBtree(root));
   ByteBuffer payload{ByteCount{test::kWritePagerPageSize * 3U}};
-  RequireStatus(authority.Insert(1, payload.view(), modern_sqlite::BtreeInsertMode::kReplace));
+  RequireStatus(authority.Insert(1, payload.view(), modern_sqlite::BtreeInsertMode::Replace));
   {
     MutationPageOwner first_owner{database_->pager()};
     MutationPageOwner middle_owner{database_->pager()};
@@ -664,7 +664,7 @@ TEST_F(BtreeCursorOwnership, RelocatesAValueCursorWithoutReorderingOrDuplicating
     EXPECT_FALSE(BtreeDatabaseTestPeer::OverflowPages(middle).valid);
     const auto detached = middle.CheckActive();
     ASSERT_FALSE(detached.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, detached.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, detached.error().code());
     EXPECT_EQ(1, TakeValue(moved.CurrentTableRow(scratch)).rowid);
   }
   EXPECT_TRUE(BtreeDatabaseTestPeer::Cursors(*database_).empty());
@@ -683,7 +683,7 @@ TEST_F(BtreeCursorOwnership, RejectsAWritePageOwnerFromAnotherDatabaseBeforeAcqu
   const auto rejected =
       btree_internal::WritableCursor::OpenTable(*database_, foreign_owner, PageNumber{1});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   EXPECT_TRUE(BtreeDatabaseTestPeer::Cursors(*database_).empty());
   EXPECT_TRUE(BtreeDatabaseTestPeer::Cursors(*foreign).empty());
   EXPECT_EQ(0U, database_->pager().cache_pin_count());
@@ -709,7 +709,7 @@ TEST_F(BtreeCursorOwnership, PreservesNativeListOrderOnAPreMutationSaveError) {
   const auto rejected = table.Insert(7, payload);
 
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, rejected.error().code());
   const auto cursors = BtreeDatabaseTestPeer::Cursors(*database_);
   ASSERT_EQ(3U, cursors.size());
   EXPECT_EQ(BtreeCursorPhase::RequireSeek, cursors[0].phase);
@@ -732,7 +732,7 @@ TEST_F(BtreeCursorOwnership, DoesNotRetryASavedNearestMoveAfterMalformedData) {
   const auto failed = cursor.RestorePosition();
 
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, failed.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, failed.error().code());
   EXPECT_FALSE(cursor.HasPosition());
   EXPECT_FALSE(TakeValue(cursor.RestorePosition()));
   ASSERT_TRUE(TakeValue(cursor.First()));

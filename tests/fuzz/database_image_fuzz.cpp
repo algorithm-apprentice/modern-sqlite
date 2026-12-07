@@ -21,7 +21,7 @@ void ConsumePrepared(Result<ReadPrepareOutput> prepared) {
   ReadStatement statement = std::move(*prepared->statement);
   for (std::size_t row = 0; row < kMaximumRows; ++row) {
     const Result<ReadStep> step = statement.Step();
-    if (!step.has_value() || *step == ReadStep::kDone) {
+    if (!step.has_value() || *step == ReadStep::Done) {
       break;
     }
   }

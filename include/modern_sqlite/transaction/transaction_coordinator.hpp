@@ -29,15 +29,15 @@ class CoordinatorState;
 }
 
 enum class TransactionMode : std::uint8_t {
-  kDeferred,
-  kImmediate,
-  kExclusive,
+  Deferred,
+  Immediate,
+  Exclusive,
 };
 
 enum class TransactionState : std::uint8_t {
-  kAutocommit,
-  kExplicit,
-  kSavepoint,
+  Autocommit,
+  Explicit,
+  Savepoint,
 };
 
 enum class TransactionCompletionKind : std::uint8_t {
@@ -46,20 +46,20 @@ enum class TransactionCompletionKind : std::uint8_t {
 };
 
 enum class StatementAccess : std::uint8_t {
-  kRead,
-  kWrite,
+  Read,
+  Write,
 };
 
 enum class StatementRollbackMode : std::uint8_t {
-  kTransaction,
-  kStatement,
+  TransactionScope,
+  StatementScope,
 };
 
 struct TransactionStatementOptions {
-  StatementAccess access = StatementAccess::kRead;
-  StatementRollbackMode rollback = StatementRollbackMode::kStatement;
+  StatementAccess access = StatementAccess::Read;
+  StatementRollbackMode rollback = StatementRollbackMode::StatementScope;
   bool uses_statement_journal = true;
-  bool read_only = access == StatementAccess::kRead;
+  bool read_only = access == StatementAccess::Read;
 };
 
 struct TransactionWorkCounters {
@@ -169,7 +169,7 @@ class TransactionCoordinator final {
   [[nodiscard]] JournalMode journal_mode() const noexcept;
   [[nodiscard]] Result<JournalMode> SetJournalMode(JournalMode mode);
   [[nodiscard]] Result<WalCheckpointResult> CheckpointWal(
-      WalCheckpointMode mode = WalCheckpointMode::kPassive);
+      WalCheckpointMode mode = WalCheckpointMode::Passive);
   void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept;
   [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
   [[nodiscard]] Status SetEmptyDatabasePageSize(ByteCount page_size);
@@ -184,7 +184,7 @@ class TransactionCoordinator final {
   void SetBusyTimeout(std::chrono::milliseconds timeout);
   void SetInterruptFlag(const std::atomic<bool>* flag) noexcept;
 
-  [[nodiscard]] Status Begin(TransactionMode mode = TransactionMode::kDeferred);
+  [[nodiscard]] Status Begin(TransactionMode mode = TransactionMode::Deferred);
   [[nodiscard]] Status Commit();
   [[nodiscard]] Status Rollback();
   [[nodiscard]] Status Savepoint(Utf8View name);
@@ -196,7 +196,7 @@ class TransactionCoordinator final {
 
   struct FastStatementToken {
     std::uint64_t token = 0U;
-    StatementAccess access = StatementAccess::kRead;
+    StatementAccess access = StatementAccess::Read;
     TransactionWriter* writer = nullptr;
   };
   // Lightweight statement lifecycle for callers that already own this coordinator's lifetime.

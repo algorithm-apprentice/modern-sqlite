@@ -19,78 +19,78 @@
 namespace modern_sqlite {
 
 enum class StorageIssueCode : std::uint8_t {
-  kHeaderInvariant,
-  kSchemaRecord,
-  kDuplicateRoot,
-  kInvalidPageReference,
-  kDuplicatePageReference,
-  kPageDecode,
-  kTreeKindMismatch,
-  kEmptyChildPage,
-  kDepthLimit,
-  kUnequalChildDepth,
-  kTableKeyOrder,
-  kPageCoverage,
-  kRecordDecode,
-  kOverflowChain,
-  kFreelist,
-  kPointerMap,
-  kUnusedPage,
+  HeaderInvariant,
+  SchemaRecord,
+  DuplicateRoot,
+  InvalidPageReference,
+  DuplicatePageReference,
+  PageDecode,
+  TreeKindMismatch,
+  EmptyChildPage,
+  DepthLimit,
+  UnequalChildDepth,
+  TableKeyOrder,
+  PageCoverage,
+  RecordDecode,
+  OverflowChain,
+  Freelist,
+  PointerMap,
+  UnusedPage,
 };
 
 enum class StoragePageRole : std::uint8_t {
-  kUnreferenced,
-  kBtree,
-  kOverflow,
-  kFreelistTrunk,
-  kFreelistLeaf,
-  kPointerMap,
-  kLocking,
+  Unreferenced,
+  Btree,
+  Overflow,
+  FreelistTrunk,
+  FreelistLeaf,
+  PointerMap,
+  Locking,
 };
 
 enum class StorageSchemaObjectKind : std::uint8_t {
-  kUnknown,
-  kTable,
-  kIndex,
-  kView,
-  kTrigger,
+  Unknown,
+  Table,
+  Index,
+  View,
+  Trigger,
 };
 
 [[nodiscard]] constexpr std::string_view StorageIssueCodeName(StorageIssueCode code) noexcept {
   switch (code) {
-    case StorageIssueCode::kHeaderInvariant:
+    case StorageIssueCode::HeaderInvariant:
       return "header_invariant";
-    case StorageIssueCode::kSchemaRecord:
+    case StorageIssueCode::SchemaRecord:
       return "schema_record";
-    case StorageIssueCode::kDuplicateRoot:
+    case StorageIssueCode::DuplicateRoot:
       return "duplicate_root";
-    case StorageIssueCode::kInvalidPageReference:
+    case StorageIssueCode::InvalidPageReference:
       return "invalid_page_reference";
-    case StorageIssueCode::kDuplicatePageReference:
+    case StorageIssueCode::DuplicatePageReference:
       return "duplicate_page_reference";
-    case StorageIssueCode::kPageDecode:
+    case StorageIssueCode::PageDecode:
       return "page_decode";
-    case StorageIssueCode::kTreeKindMismatch:
+    case StorageIssueCode::TreeKindMismatch:
       return "tree_kind_mismatch";
-    case StorageIssueCode::kEmptyChildPage:
+    case StorageIssueCode::EmptyChildPage:
       return "empty_child_page";
-    case StorageIssueCode::kDepthLimit:
+    case StorageIssueCode::DepthLimit:
       return "depth_limit";
-    case StorageIssueCode::kUnequalChildDepth:
+    case StorageIssueCode::UnequalChildDepth:
       return "unequal_child_depth";
-    case StorageIssueCode::kTableKeyOrder:
+    case StorageIssueCode::TableKeyOrder:
       return "table_key_order";
-    case StorageIssueCode::kPageCoverage:
+    case StorageIssueCode::PageCoverage:
       return "page_coverage";
-    case StorageIssueCode::kRecordDecode:
+    case StorageIssueCode::RecordDecode:
       return "record_decode";
-    case StorageIssueCode::kOverflowChain:
+    case StorageIssueCode::OverflowChain:
       return "overflow_chain";
-    case StorageIssueCode::kFreelist:
+    case StorageIssueCode::Freelist:
       return "freelist";
-    case StorageIssueCode::kPointerMap:
+    case StorageIssueCode::PointerMap:
       return "pointer_map";
-    case StorageIssueCode::kUnusedPage:
+    case StorageIssueCode::UnusedPage:
       return "unused_page";
   }
   return "unknown";
@@ -98,19 +98,19 @@ enum class StorageSchemaObjectKind : std::uint8_t {
 
 [[nodiscard]] constexpr std::string_view StoragePageRoleName(StoragePageRole role) noexcept {
   switch (role) {
-    case StoragePageRole::kUnreferenced:
+    case StoragePageRole::Unreferenced:
       return "unreferenced";
-    case StoragePageRole::kBtree:
+    case StoragePageRole::Btree:
       return "btree";
-    case StoragePageRole::kOverflow:
+    case StoragePageRole::Overflow:
       return "overflow";
-    case StoragePageRole::kFreelistTrunk:
+    case StoragePageRole::FreelistTrunk:
       return "freelist_trunk";
-    case StoragePageRole::kFreelistLeaf:
+    case StoragePageRole::FreelistLeaf:
       return "freelist_leaf";
-    case StoragePageRole::kPointerMap:
+    case StoragePageRole::PointerMap:
       return "pointer_map";
-    case StoragePageRole::kLocking:
+    case StoragePageRole::Locking:
       return "locking";
   }
   return "unknown";
@@ -119,15 +119,15 @@ enum class StorageSchemaObjectKind : std::uint8_t {
 [[nodiscard]] constexpr std::string_view StorageSchemaObjectKindName(
     StorageSchemaObjectKind kind) noexcept {
   switch (kind) {
-    case StorageSchemaObjectKind::kUnknown:
+    case StorageSchemaObjectKind::Unknown:
       return "unknown";
-    case StorageSchemaObjectKind::kTable:
+    case StorageSchemaObjectKind::Table:
       return "table";
-    case StorageSchemaObjectKind::kIndex:
+    case StorageSchemaObjectKind::Index:
       return "index";
-    case StorageSchemaObjectKind::kView:
+    case StorageSchemaObjectKind::View:
       return "view";
-    case StorageSchemaObjectKind::kTrigger:
+    case StorageSchemaObjectKind::Trigger:
       return "trigger";
   }
   return "unknown";
@@ -151,7 +151,7 @@ struct StorageHeaderReport {
   std::uint32_t freelist_page_count = 0;
   std::uint32_t schema_cookie = 0;
   std::uint32_t raw_schema_format = 0;
-  RecordSchemaFormat effective_schema_format = RecordSchemaFormat::kOne;
+  RecordSchemaFormat effective_schema_format = RecordSchemaFormat::One;
   std::int32_t suggested_cache_size = 0;
   PageNumber largest_root_page;
   std::uint32_t raw_text_encoding = 0;
@@ -166,7 +166,7 @@ struct StorageHeaderReport {
 
 struct StorageObjectReport {
   std::int64_t schema_rowid = 0;
-  StorageSchemaObjectKind kind = StorageSchemaObjectKind::kUnknown;
+  StorageSchemaObjectKind kind = StorageSchemaObjectKind::Unknown;
   StorageText declared_type;
   StorageText name;
   StorageText table_name;
@@ -191,7 +191,7 @@ struct StorageCellReport {
 
 struct StoragePageReport {
   PageNumber page_number;
-  StoragePageRole role = StoragePageRole::kUnreferenced;
+  StoragePageRole role = StoragePageRole::Unreferenced;
   std::optional<PageNumber> root_page;
   std::optional<PageNumber> parent_page;
   std::optional<BtreePageType> btree_type;
@@ -204,7 +204,7 @@ struct StoragePageReport {
 };
 
 struct StorageIssue {
-  StorageIssueCode code = StorageIssueCode::kHeaderInvariant;
+  StorageIssueCode code = StorageIssueCode::HeaderInvariant;
   std::optional<PageNumber> page;
   std::optional<std::size_t> cell;
   std::optional<PageNumber> related_page;

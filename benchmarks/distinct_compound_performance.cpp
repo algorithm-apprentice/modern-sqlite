@@ -459,7 +459,7 @@ int RunCommand(int argc, char** argv) {
     std::vector<std::uint64_t> observed_probe_counts;
     std::optional<std::uint64_t> sorter_spill_writes;
     DiagnosticRun run;
-    if (engine == EngineKind::kModern) {
+    if (engine == EngineKind::Modern) {
       modern_sqlite::instrumentation::ProbeCounterCollection probes{
           modern_sqlite::instrumentation::ProbeCollectionKind::AggregateWork};
       run = RunDistinctModernDiagnostic(database_path, diagnostic_definition, permutation, probes);
@@ -487,7 +487,7 @@ int RunCommand(int argc, char** argv) {
     }
     const bool smoke = run_kind == "smoke";
     TimingRun run;
-    if (engine == EngineKind::kModern) {
+    if (engine == EngineKind::Modern) {
       ModernEngine modern = ModernEngine::Open(database_path, definition);
       run = RunTiming(modern, definition, smoke, permutation);
     } else {
@@ -507,7 +507,7 @@ int RunCommand(int argc, char** argv) {
     const std::uint64_t iterations = ParseIterations(argv[5]);
     WorkResult work;
     Completion completion;
-    if (engine == EngineKind::kModern) {
+    if (engine == EngineKind::Modern) {
       ModernEngine modern = ModernEngine::Open(database_path, definition);
       std::tie(work, completion) = RunProfile(modern, definition, iterations, permutation);
     } else {

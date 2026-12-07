@@ -60,7 +60,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   while (true) {
     auto step = prepared.statement->Step();
     ASSERT_TRUE(step.has_value()) << sql << " -> " << step.error().ToString();
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -81,7 +81,7 @@ void Exec(WriteSession& session, std::string_view sql) {
       [[maybe_unused]] const Status fin = prepared->statement->Finalize();
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -90,15 +90,15 @@ void Exec(WriteSession& session, std::string_view sql) {
 
 [[nodiscard]] std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return std::to_string(value.real_value().value_or(0.0));
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return std::string{value.text_value().value_or(Utf8View{}).bytes()};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return "<blob:" + std::to_string(value.blob_value().value_or(ByteView{}).size()) + ">";
   }
   return "?";
@@ -114,7 +114,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   std::vector<std::string> rows;
   while (true) {
     const auto step = Must(stmt.Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::string line;
@@ -169,7 +169,7 @@ TEST(ViewsAndTriggers, CreateDropAndQueryViews) {
     auto prep = Must(read_session.Prepare(Utf8View{"SELECT c, total FROM v_agg ORDER BY c"}));
     ASSERT_TRUE(prep.statement.has_value());
     std::vector<std::string> rows;
-    while (Must(prep.statement->Step()) == ReadStep::kRow) {
+    while (Must(prep.statement->Step()) == ReadStep::Row) {
       rows.push_back(FormatValue(prep.statement->row()[0]) + "|" +
                      FormatValue(prep.statement->row()[1]));
     }
@@ -379,14 +379,14 @@ TEST(ViewsAndTriggers, RaiseModesIgnoreAbortFailRollbackAndDynamicMsg) {
   Exec(session, "INSERT INTO r VALUES (10)");
   auto ab = TryExec(session, "INSERT INTO r VALUES (20), (1)");
   ASSERT_FALSE(ab.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, ab.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, ab.error().code());
   EXPECT_NE(std::string_view::npos, ab.error().message().find("abort_msg"));
   EXPECT_EQ(0U, session.changes());
   EXPECT_EQ((std::vector<std::string>{"10"}), QueryRows(session, "SELECT x FROM r ORDER BY x"));
 
   auto fa = TryExec(session, "INSERT INTO r VALUES (30), (2)");
   ASSERT_FALSE(fa.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, fa.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, fa.error().code());
   EXPECT_NE(std::string_view::npos, fa.error().message().find("fail_msg"));
   EXPECT_EQ(1U, session.changes());
   EXPECT_EQ((std::vector<std::string>{"10", "30"}),
@@ -394,7 +394,7 @@ TEST(ViewsAndTriggers, RaiseModesIgnoreAbortFailRollbackAndDynamicMsg) {
 
   auto rb = TryExec(session, "INSERT INTO r VALUES (40), (3)");
   ASSERT_FALSE(rb.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, rb.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, rb.error().code());
   EXPECT_NE(std::string_view::npos, rb.error().message().find("rb_msg"));
   EXPECT_TRUE(session.autocommit());
   EXPECT_TRUE(QueryRows(session, "SELECT x FROM r").empty());
@@ -483,7 +483,7 @@ TEST(ViewsAndTriggers, ConflictPropagationParameterizedDmlAndReprepare) {
   ASSERT_TRUE(upd.statement.has_value());
   ASSERT_TRUE(upd.statement->Bind(1, SqlValue::Text("aa")).has_value());
   ASSERT_TRUE(upd.statement->Bind(2, SqlValue::Integer(1)).has_value());
-  EXPECT_EQ(WriteStep::kDone, Must(upd.statement->Step()));
+  EXPECT_EQ(WriteStep::Done, Must(upd.statement->Step()));
   ASSERT_TRUE(upd.statement->Finalize().has_value());
   EXPECT_EQ((std::vector<std::string>{"a->aa"}), QueryRows(session, "SELECT msg FROM plog"));
 
@@ -495,7 +495,7 @@ TEST(ViewsAndTriggers, ConflictPropagationParameterizedDmlAndReprepare) {
   ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(99)).has_value());
   Exec(session,
        "CREATE TRIGGER rp_tr AFTER INSERT ON rp BEGIN INSERT INTO rplog VALUES (NEW.x); END");
-  EXPECT_EQ(WriteStep::kDone, Must(ins.statement->Step()));
+  EXPECT_EQ(WriteStep::Done, Must(ins.statement->Step()));
   ASSERT_TRUE(ins.statement->Finalize().has_value());
   EXPECT_EQ((std::vector<std::string>{"99"}), QueryRows(session, "SELECT x FROM rplog"));
 
@@ -551,14 +551,14 @@ TEST(ViewsAndTriggers, AdversarialReviewRegressions) {
   Exec(session, "CREATE TRIGGER c1_bu BEFORE UPDATE ON c1 BEGIN SELECT 1; END");
   auto c1_u1 = TryExec(session, "UPDATE c1 SET id = 'not_an_int' WHERE id = 1");
   ASSERT_FALSE(c1_u1.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, c1_u1.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, c1_u1.error().code());
   auto c1_u2 = TryExec(session, "UPDATE c1 SET id = NULL WHERE id = 1");
   ASSERT_FALSE(c1_u2.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, c1_u2.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, c1_u2.error().code());
   Exec(session, "CREATE TRIGGER c1_bi BEFORE INSERT ON c1 BEGIN SELECT RAISE(IGNORE); END");
   auto c1_i = TryExec(session, "INSERT INTO c1 VALUES ('not_an_int', 20)");
   ASSERT_FALSE(c1_i.has_value());
-  EXPECT_EQ(ErrorCode::kTypeMismatch, c1_i.error().code());
+  EXPECT_EQ(ErrorCode::TypeMismatch, c1_i.error().code());
 
   // C2: Phase A IGNORE before Phase B REPLACE + RAISE(IGNORE) in BEFORE DELETE + UNIQUE REPLACE.
   Exec(session, "PRAGMA recursive_triggers = ON");
@@ -576,7 +576,7 @@ TEST(ViewsAndTriggers, AdversarialReviewRegressions) {
   Exec(session, "INSERT INTO c2c VALUES (1, 10)");
   auto c2c_rep = TryExec(session, "INSERT OR REPLACE INTO c2c VALUES (1, 20)");
   ASSERT_FALSE(c2c_rep.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, c2c_rep.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, c2c_rep.error().code());
   EXPECT_EQ((std::vector<std::string>{"1|10"}), QueryRows(session, "SELECT id, v FROM c2c"));
 
   // C3: RAISE inside scalar subquery inside trigger body (EnterQueryDependencyNode).
@@ -586,7 +586,7 @@ TEST(ViewsAndTriggers, AdversarialReviewRegressions) {
        "BEGIN SELECT (SELECT RAISE(ABORT, 'from_subquery')); END");
   auto c3_res = TryExec(session, "INSERT INTO c3 VALUES (1)");
   ASSERT_FALSE(c3_res.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, c3_res.error().code()) << c3_res.error().ToString();
+  EXPECT_EQ(ErrorCode::Constraint, c3_res.error().code()) << c3_res.error().ToString();
   EXPECT_NE(std::string_view::npos, c3_res.error().message().find("from_subquery"))
       << c3_res.error().ToString();
 

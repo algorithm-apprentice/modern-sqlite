@@ -65,7 +65,7 @@ template <typename T>
 void Exec(WriteSession& session, std::string_view sql) {
   auto prepared = Must(session.Prepare(Utf8View{sql}));
   ASSERT_TRUE(prepared.statement.has_value());
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
   }
   ASSERT_TRUE(prepared.statement->Finalize().has_value());
 }
@@ -76,12 +76,12 @@ void Exec(WriteSession& session, std::string_view sql) {
     return std::unexpected(std::move(prepared.error()));
   }
   if (!prepared->statement.has_value()) {
-    return WriteStep::kDone;
+    return WriteStep::Done;
   }
-  Result<WriteStep> step = WriteStep::kDone;
+  Result<WriteStep> step = WriteStep::Done;
   while (true) {
     step = prepared->statement->Step();
-    if (!step.has_value() || *step == WriteStep::kDone) {
+    if (!step.has_value() || *step == WriteStep::Done) {
       break;
     }
   }
@@ -96,7 +96,7 @@ void Exec(WriteSession& session, std::string_view sql) {
     throw std::runtime_error("expected statement");
   }
   std::vector<std::vector<SqlValue>> rows;
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
     std::vector<SqlValue> row;
     row.reserve(prepared.statement->row().size());
     for (const SqlValue& cell : prepared.statement->row()) {
@@ -117,7 +117,7 @@ void Exec(WriteSession& session, std::string_view sql) {
     throw std::runtime_error("expected statement");
   }
   std::vector<std::vector<SqlValue>> rows;
-  while (Must(prepared.statement->Step()) == ReadStep::kRow) {
+  while (Must(prepared.statement->Step()) == ReadStep::Row) {
     std::vector<SqlValue> row;
     row.reserve(prepared.statement->row().size());
     for (const SqlValue& cell : prepared.statement->row()) {
@@ -196,7 +196,7 @@ TEST(WalModeTest, ConcurrentReaderAndWriterMvccSnapshotIsolation) {
   // reader_a starts a SELECT and suspends after row 1, pinning the v1 WAL snapshot.
   auto select_a = Must(reader_a.Prepare(Utf8View{"SELECT id, v FROM Items ORDER BY id"}));
   ASSERT_TRUE(select_a.statement.has_value());
-  ASSERT_EQ(ReadStep::kRow, Must(select_a.statement->Step()));
+  ASSERT_EQ(ReadStep::Row, Must(select_a.statement->Step()));
   EXPECT_EQ(10, select_a.statement->row()[1].integer_value());
 
   // While reader_a is suspended, writer commits multiple mutations without blocking!
@@ -210,9 +210,9 @@ TEST(WalModeTest, ConcurrentReaderAndWriterMvccSnapshotIsolation) {
   EXPECT_EQ(300, rows_b[2][1].integer_value());
 
   // Suspended reader_a STILL sees its isolated v1 snapshot (v = 20, no row 3)!
-  ASSERT_EQ(ReadStep::kRow, Must(select_a.statement->Step()));
+  ASSERT_EQ(ReadStep::Row, Must(select_a.statement->Step()));
   EXPECT_EQ(20, select_a.statement->row()[1].integer_value());
-  ASSERT_EQ(ReadStep::kDone, Must(select_a.statement->Step()));
+  ASSERT_EQ(ReadStep::Done, Must(select_a.statement->Step()));
   ASSERT_TRUE(select_a.statement->Finalize().has_value());
 
   // After finishing, reader_a's next query picks up the v2 snapshot.
@@ -246,7 +246,7 @@ TEST(WalModeTest, StaleDeferredSnapshotUpgradeReturnsBusyImmediately) {
   // with kBusy (SQLITE_BUSY_SNAPSHOT) without invoking busy handler!
   const auto upgrade = TryExec(conn_a, "INSERT INTO Items VALUES(3, 30)");
   ASSERT_FALSE(upgrade.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, upgrade.error().code());
+  EXPECT_EQ(ErrorCode::Busy, upgrade.error().code());
   EXPECT_EQ(0U, busy_calls);
   EXPECT_FALSE(conn_a.autocommit());
 
@@ -313,7 +313,7 @@ TEST(WalModeTest, SavepointsRollbackAndSmallCacheSpillInWalMode) {
     spill_options.pager.cache_capacity_pages = 3U;
     auto pager = Must(Pager::OpenWritable(vfs, spill_db.path_string(), spill_options));
     ASSERT_TRUE(pager->BeginRead().has_value());
-    EXPECT_EQ(JournalMode::kWal, pager->journal_mode());
+    EXPECT_EQ(JournalMode::Wal, pager->journal_mode());
     const std::uint32_t initial_pages = pager->page_count();
     ASSERT_GE(initial_pages, 6U);
     ASSERT_TRUE(pager->BeginWrite().has_value());
@@ -323,7 +323,7 @@ TEST(WalModeTest, SavepointsRollbackAndSmallCacheSpillInWalMode) {
       auto bytes = Must(pin.mutable_bytes());
       bytes[0] = std::byte{0xab};
     }
-    EXPECT_EQ(PagerState::kWriterDatabaseModified, pager->state());
+    EXPECT_EQ(PagerState::WriterDatabaseModified, pager->state());
     // Rollback must discard uncommitted spilled frames cleanly!
     ASSERT_TRUE(pager->Rollback().has_value());
     ASSERT_TRUE(pager->EndRead().has_value());
@@ -347,7 +347,7 @@ TEST(WalModeTest, CheckpointModesRespectActiveReadersAndTruncateWal) {
   ReadSession reader_a = Must(ReadSession::Open(db.path_string()));
   auto select_a = Must(reader_a.Prepare(Utf8View{"SELECT id, v FROM Items ORDER BY id"}));
   ASSERT_TRUE(select_a.statement.has_value());
-  ASSERT_EQ(ReadStep::kRow, Must(select_a.statement->Step()));
+  ASSERT_EQ(ReadStep::Row, Must(select_a.statement->Step()));
 
   // Append more committed frames after reader_a's read mark.
   Exec(writer, "INSERT INTO Items VALUES(2, 20)");
@@ -355,23 +355,23 @@ TEST(WalModeTest, CheckpointModesRespectActiveReadersAndTruncateWal) {
   ASSERT_GT(std::filesystem::file_size(db.wal_path()), 0U);
 
   // PASSIVE checkpoint cannot backfill past reader_a's read mark.
-  const auto passive = Must(writer.CheckpointWal(WriteSession::CheckpointMode::kPassive));
+  const auto passive = Must(writer.CheckpointWal(WriteSession::CheckpointMode::Passive));
   EXPECT_TRUE(passive.busy);
   EXPECT_GT(passive.log_frames, 0U);
   EXPECT_LT(passive.checkpointed_frames, passive.log_frames);
 
   // Drain reader_a so its read-mark lock is released.
-  ASSERT_EQ(ReadStep::kDone, Must(select_a.statement->Step()));
+  ASSERT_EQ(ReadStep::Done, Must(select_a.statement->Step()));
   ASSERT_TRUE(select_a.statement->Finalize().has_value());
 
   // FULL checkpoint backfills every remaining frame.
-  const auto full = Must(writer.CheckpointWal(WriteSession::CheckpointMode::kFull));
+  const auto full = Must(writer.CheckpointWal(WriteSession::CheckpointMode::Full));
   EXPECT_FALSE(full.busy);
   EXPECT_EQ(full.log_frames, full.checkpointed_frames);
 
   // Write one more row and run TRUNCATE checkpoint: -wal must shrink to 0 bytes!
   Exec(writer, "INSERT INTO Items VALUES(4, 40)");
-  const auto trunc = Must(writer.CheckpointWal(WriteSession::CheckpointMode::kTruncate));
+  const auto trunc = Must(writer.CheckpointWal(WriteSession::CheckpointMode::Truncate));
   EXPECT_FALSE(trunc.busy);
   EXPECT_EQ(0U, trunc.log_frames);
   EXPECT_EQ(0U, trunc.checkpointed_frames);
@@ -398,7 +398,7 @@ TEST(WalModeTest, AutoCheckpointTriggersAtConfiguredThreshold) {
 
   // Auto-checkpoint already backfilled frames, so a passive check finds all frames checkpointed
   // or nearly checkpointed (at most the trailing frames after the last threshold trigger).
-  const auto ckpt = Must(writer.CheckpointWal(WriteSession::CheckpointMode::kPassive));
+  const auto ckpt = Must(writer.CheckpointWal(WriteSession::CheckpointMode::Passive));
   EXPECT_FALSE(ckpt.busy);
   EXPECT_EQ(ckpt.log_frames, ckpt.checkpointed_frames);
   EXPECT_EQ(6U, Query(writer, "SELECT id FROM Items").size());
@@ -449,8 +449,8 @@ TEST(WalModeTest, CrashRecoveryRebuildsMissingShmAndIgnoresTornTrailingFrames) {
   {
     NativeVfs vfs;
     auto wal_file = Must(vfs.Open(db.wal_path().string(), FileOpenOptions{
-                                                              .kind = FileKind::kWriteAheadLog,
-                                                              .access = FileAccessMode::kReadWrite,
+                                                              .kind = FileKind::WriteAheadLog,
+                                                              .access = FileAccessMode::ReadWrite,
                                                           }));
     const FileSize cur = Must(wal_file.file->Size());
     std::vector<std::byte> junk(512U, std::byte{0xee});
@@ -495,7 +495,7 @@ TEST(WalModeTest, SwitchingBackToDeleteModeRequiresExclusiveAccessAndRemovesSide
     // While reader is attached to WAL, switching back to DELETE mode fails with kBusy!
     const auto blocked = conn_a.SetWalMode(false);
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+    EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
     EXPECT_TRUE(conn_a.wal_mode());
   }
 
@@ -520,11 +520,11 @@ TEST(WalModeTest, MultiRegionWalIndexOver4062FramesRecoversAndCheckpoints) {
 
   NativeVfs vfs;
   auto db_open = Must(vfs.Open(db.path_string(), FileOpenOptions{
-                                                     .kind = FileKind::kMainDatabase,
-                                                     .access = FileAccessMode::kReadWrite,
+                                                     .kind = FileKind::MainDatabase,
+                                                     .access = FileAccessMode::ReadWrite,
                                                      .create = true,
                                                  }));
-  ASSERT_TRUE(db_open.file->Lock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(db_open.file->Lock(DatabaseLock::Shared).has_value());
 
   {
     auto wal = Must(Wal::Open(vfs, *db_open.file, db.path_string(), ByteCount{kPageSize}, false));
@@ -556,7 +556,7 @@ TEST(WalModeTest, MultiRegionWalIndexOver4062FramesRecoversAndCheckpoints) {
     ASSERT_TRUE(wal->EndReadTransaction().has_value());
 
     // Wipe -shm and force full multi-region recovery from -wal!
-    ASSERT_TRUE(db_open.file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value());
+    ASSERT_TRUE(db_open.file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value());
   }
 
   // Reopen WAL without -shm -> RecoverIndex rebuilds regions 0 and 1, then TRUNCATE checkpoints!
@@ -571,7 +571,7 @@ TEST(WalModeTest, MultiRegionWalIndexOver4062FramesRecoversAndCheckpoints) {
     ASSERT_TRUE(wal->EndReadTransaction().has_value());
 
     const auto ckpt =
-        Must(wal->Checkpoint(WalCheckpointMode::kTruncate, nullptr, nullptr, SyncMode::kNormal));
+        Must(wal->Checkpoint(WalCheckpointMode::Truncate, nullptr, nullptr, SyncMode::Normal));
     EXPECT_FALSE(ckpt.busy);
     EXPECT_EQ(0U, ckpt.log_frames);
     ASSERT_TRUE(wal->Close(true).has_value());
@@ -600,7 +600,7 @@ TEST(WalModeTest, CrossConnectionSchemaRefreshAndMultiThreadedReadersWriters) {
     ASSERT_TRUE(insert_b.statement->Bind(2, SqlValue::Integer(1)).has_value());
     const auto dup = insert_b.statement->Step();
     ASSERT_FALSE(dup.has_value());
-    EXPECT_EQ(ErrorCode::kConstraint, dup.error().code());
+    EXPECT_EQ(ErrorCode::Constraint, dup.error().code());
     static_cast<void>(insert_b.statement->Finalize());
     Exec(conn_a, "DELETE FROM Log");
   }
@@ -632,7 +632,7 @@ TEST(WalModeTest, CrossConnectionSchemaRefreshAndMultiThreadedReadersWriters) {
         for (int seq = 0; seq < kRowsPerWriter; ++seq) {
           if (!stmt.statement->Bind(1, SqlValue::Integer(w)).has_value() ||
               !stmt.statement->Bind(2, SqlValue::Integer(seq)).has_value() ||
-              Must(stmt.statement->Step()) != WriteStep::kDone ||
+              Must(stmt.statement->Step()) != WriteStep::Done ||
               !stmt.statement->Reset().has_value()) {
             record_error("writer execution failed");
             return;
@@ -658,7 +658,7 @@ TEST(WalModeTest, CrossConnectionSchemaRefreshAndMultiThreadedReadersWriters) {
         }
         std::int64_t previous = 0;
         while (!writers_done.load(std::memory_order_acquire) || total_reads.load() == 0) {
-          if (Must(stmt.statement->Step()) != ReadStep::kRow) {
+          if (Must(stmt.statement->Step()) != ReadStep::Row) {
             record_error("reader expected row");
             return;
           }
@@ -668,7 +668,7 @@ TEST(WalModeTest, CrossConnectionSchemaRefreshAndMultiThreadedReadersWriters) {
             return;
           }
           previous = cur;
-          if (Must(stmt.statement->Step()) != ReadStep::kDone ||
+          if (Must(stmt.statement->Step()) != ReadStep::Done ||
               !stmt.statement->Reset().has_value()) {
             record_error("reader finish failed");
             return;
@@ -746,7 +746,7 @@ TEST(WalModeTest, ReadLockUpgradeAfterCheckpointAndPostCommitReadWithReadLockZer
 
     Exec(conn_a, "BEGIN DEFERRED");
     ASSERT_EQ(2U, Query(conn_a, "SELECT id FROM Items").size());
-    const auto ckpt = Must(conn_b.CheckpointWal(WriteSession::CheckpointMode::kPassive));
+    const auto ckpt = Must(conn_b.CheckpointWal(WriteSession::CheckpointMode::Passive));
     EXPECT_EQ(ckpt.log_frames, ckpt.checkpointed_frames);
 
     Exec(conn_a, "INSERT INTO Items VALUES(3, 30)");
@@ -760,7 +760,7 @@ TEST(WalModeTest, ReadLockUpgradeAfterCheckpointAndPostCommitReadWithReadLockZer
     NativeVfs vfs;
     auto pager = Must(Pager::OpenWritable(vfs, db.path_string()));
     ASSERT_TRUE(pager->BeginRead().has_value());
-    EXPECT_EQ(JournalMode::kWal, pager->journal_mode());
+    EXPECT_EQ(JournalMode::Wal, pager->journal_mode());
     ASSERT_TRUE(pager->BeginWrite().has_value());
     {
       auto pin = Must(pager->WritePage(PageNumber{2}));
@@ -768,7 +768,7 @@ TEST(WalModeTest, ReadLockUpgradeAfterCheckpointAndPostCommitReadWithReadLockZer
       bytes[4095] = std::byte{0x5e};
     }
     ASSERT_TRUE(pager->Commit().has_value());
-    // Still in PagerState::kReader: read page 2 immediately from WAL!
+    // Still in PagerState::Reader: read page 2 immediately from WAL!
     {
       auto check = Must(pager->ReadPage(PageNumber{2}));
       EXPECT_EQ(std::byte{0x5e}, check->bytes()[4095]);
@@ -784,11 +784,11 @@ TEST(WalModeTest, SavepointRollbackAcrossWalRestartAndConcurrentCleanupHash) {
     constexpr std::size_t kPageSize = 512U;
     NativeVfs vfs;
     auto db_file = Must(vfs.Open(db.path_string(), FileOpenOptions{
-                                                       .kind = FileKind::kMainDatabase,
-                                                       .access = FileAccessMode::kReadWrite,
+                                                       .kind = FileKind::MainDatabase,
+                                                       .access = FileAccessMode::ReadWrite,
                                                        .create = true,
                                                    }));
-    ASSERT_TRUE(db_file.file->Lock(DatabaseLock::kShared).has_value());
+    ASSERT_TRUE(db_file.file->Lock(DatabaseLock::Shared).has_value());
     auto wal = Must(Wal::Open(vfs, *db_file.file, db.path_string(), ByteCount{kPageSize}, false));
 
     bool changed = false;
@@ -800,11 +800,11 @@ TEST(WalModeTest, SavepointRollbackAcrossWalRestartAndConcurrentCleanupHash) {
     ASSERT_TRUE(wal->BeginReadTransaction(changed).has_value());
     ASSERT_TRUE(wal->BeginWriteTransaction().has_value());
     const WalFrameWrite f1{.page_number = PageNumber{1}, .bytes = p1};
-    ASSERT_TRUE(wal->AppendFrames(std::span{&f1, 1U}, 1U, SyncMode::kNormal).has_value());
+    ASSERT_TRUE(wal->AppendFrames(std::span{&f1, 1U}, 1U, SyncMode::Normal).has_value());
     ASSERT_TRUE(wal->EndWriteTransaction().has_value());
     ASSERT_TRUE(wal->EndReadTransaction().has_value());
     const auto ckpt =
-        Must(wal->Checkpoint(WalCheckpointMode::kPassive, nullptr, nullptr, SyncMode::kNormal));
+        Must(wal->Checkpoint(WalCheckpointMode::Passive, nullptr, nullptr, SyncMode::Normal));
     EXPECT_EQ(1U, ckpt.checkpointed_frames);
 
     // Next transaction starts at READ_LOCK(0) with mxFrame == 1 == nBackfill; take savepoint
@@ -819,15 +819,15 @@ TEST(WalModeTest, SavepointRollbackAcrossWalRestartAndConcurrentCleanupHash) {
     EXPECT_EQ(0U, wal->max_frame());
     // Now commit p3 cleanly and verify it survives -shm deletion & recovery!
     const WalFrameWrite f3{.page_number = PageNumber{1}, .bytes = p3};
-    ASSERT_TRUE(wal->AppendFrames(std::span{&f3, 1U}, 1U, SyncMode::kNormal).has_value());
+    ASSERT_TRUE(wal->AppendFrames(std::span{&f3, 1U}, 1U, SyncMode::Normal).has_value());
     ASSERT_TRUE(wal->EndWriteTransaction().has_value());
     ASSERT_TRUE(wal->EndReadTransaction().has_value());
-    ASSERT_TRUE(db_file.file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value());
+    ASSERT_TRUE(db_file.file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value());
     wal->Detach();
     wal.reset();
 
     // Recover from -wal without -shm -> must recover p3 with valid checksum!
-    ASSERT_TRUE(db_file.file->Lock(DatabaseLock::kShared).has_value());
+    ASSERT_TRUE(db_file.file->Lock(DatabaseLock::Shared).has_value());
     auto recovered =
         Must(Wal::Open(vfs, *db_file.file, db.path_string(), ByteCount{kPageSize}, false));
     ASSERT_TRUE(recovered->BeginReadTransaction(changed).has_value());
@@ -898,13 +898,13 @@ TEST(WalModeTest, CheckpointFullFallsBackToPassiveWhenWriteLockIsHeld) {
   // ckpt_conn runs FULL checkpoint with no busy handler: WAL_WRITE_LOCK is busy, so it must fall
   // back to PASSIVE, backfill previously committed frames (up to writer's read mark), and report
   // busy = true!
-  const auto res = Must(ckpt_conn.CheckpointWal(WriteSession::CheckpointMode::kFull));
+  const auto res = Must(ckpt_conn.CheckpointWal(WriteSession::CheckpointMode::Full));
   EXPECT_TRUE(res.busy);
   EXPECT_GT(res.log_frames, 0U);
   EXPECT_GT(res.checkpointed_frames, 0U);
 
   Exec(writer, "COMMIT");
-  const auto full = Must(ckpt_conn.CheckpointWal(WriteSession::CheckpointMode::kTruncate));
+  const auto full = Must(ckpt_conn.CheckpointWal(WriteSession::CheckpointMode::Truncate));
   EXPECT_FALSE(full.busy);
   EXPECT_EQ(0U, full.log_frames);
 }
@@ -976,9 +976,9 @@ class SyncCountingVfs final : public Vfs {
       return opened;
     }
     std::atomic<std::size_t>* counter = nullptr;
-    if (options.kind == FileKind::kMainDatabase) {
+    if (options.kind == FileKind::MainDatabase) {
       counter = &db_syncs;
-    } else if (options.kind == FileKind::kWriteAheadLog) {
+    } else if (options.kind == FileKind::WriteAheadLog) {
       counter = &wal_syncs;
     }
     opened->file = std::make_unique<SyncCountingFile>(std::move(opened->file), counter);
@@ -1020,7 +1020,7 @@ TEST(WalModeTest, SynchronousModesControlCommitAndCheckpointSyncsAndSkipUnmodifi
     EXPECT_TRUE(Must(setup.SetWalMode(true)));
     Exec(setup, "CREATE TABLE T(id INTEGER PRIMARY KEY, pad BLOB)");
     Exec(setup, "INSERT INTO T VALUES(1, zeroblob(100))");
-    (void)Must(setup.CheckpointWal(WriteSession::CheckpointMode::kTruncate));
+    (void)Must(setup.CheckpointWal(WriteSession::CheckpointMode::Truncate));
   }
 
   SyncCountingVfs vfs;
@@ -1029,7 +1029,7 @@ TEST(WalModeTest, SynchronousModesControlCommitAndCheckpointSyncsAndSkipUnmodifi
 
   const auto mutate_page2_and_commit = [&](std::byte tag) {
     ASSERT_TRUE(pager->BeginRead().has_value());
-    EXPECT_EQ(JournalMode::kWal, pager->journal_mode());
+    EXPECT_EQ(JournalMode::Wal, pager->journal_mode());
     ASSERT_TRUE(pager->BeginWrite().has_value());
     {
       auto pin = Must(pager->WritePage(PageNumber{2}));
@@ -1041,44 +1041,44 @@ TEST(WalModeTest, SynchronousModesControlCommitAndCheckpointSyncsAndSkipUnmodifi
   };
 
   // FULL: commits sync the -wal file; checkpoint syncs both -wal and main .db.
-  pager->SetSynchronousMode(SynchronousMode::kFull);
+  pager->SetSynchronousMode(SynchronousMode::Full);
   vfs.db_syncs.store(0U);
   vfs.wal_syncs.store(0U);
   mutate_page2_and_commit(std::byte{0x11});
   EXPECT_EQ(1U, vfs.wal_syncs.load());
   EXPECT_EQ(0U, vfs.db_syncs.load());
-  const auto full_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::kPassive));
+  const auto full_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::Passive));
   // Only page 2 was modified (page 1 was not touched), so only 1 WAL frame was written!
   EXPECT_EQ(1U, full_ckpt.log_frames);
   EXPECT_EQ(1U, full_ckpt.checkpointed_frames);
   EXPECT_GE(vfs.wal_syncs.load(), 2U);
   EXPECT_GE(vfs.db_syncs.load(), 1U);
-  (void)Must(pager->CheckpointWal(WalCheckpointMode::kTruncate));
+  (void)Must(pager->CheckpointWal(WalCheckpointMode::Truncate));
 
   // NORMAL: commits do NOT sync -wal or .db; checkpoint syncs both -wal and main .db.
-  pager->SetSynchronousMode(SynchronousMode::kNormal);
+  pager->SetSynchronousMode(SynchronousMode::Normal);
   vfs.db_syncs.store(0U);
   vfs.wal_syncs.store(0U);
   mutate_page2_and_commit(std::byte{0x22});
   mutate_page2_and_commit(std::byte{0x23});
   EXPECT_EQ(0U, vfs.wal_syncs.load());
   EXPECT_EQ(0U, vfs.db_syncs.load());
-  const auto normal_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::kPassive));
+  const auto normal_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::Passive));
   EXPECT_EQ(2U, normal_ckpt.log_frames);
   EXPECT_EQ(2U, normal_ckpt.checkpointed_frames);
   EXPECT_GE(vfs.wal_syncs.load(), 1U);
   EXPECT_GE(vfs.db_syncs.load(), 1U);
-  (void)Must(pager->CheckpointWal(WalCheckpointMode::kTruncate));
+  (void)Must(pager->CheckpointWal(WalCheckpointMode::Truncate));
 
   // OFF: neither commit nor checkpoint syncs either file.
-  pager->SetSynchronousMode(SynchronousMode::kOff);
+  pager->SetSynchronousMode(SynchronousMode::Off);
   vfs.db_syncs.store(0U);
   vfs.wal_syncs.store(0U);
   mutate_page2_and_commit(std::byte{0x33});
-  const auto off_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::kPassive));
+  const auto off_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::Passive));
   EXPECT_EQ(1U, off_ckpt.log_frames);
   EXPECT_EQ(1U, off_ckpt.checkpointed_frames);
-  (void)Must(pager->CheckpointWal(WalCheckpointMode::kTruncate));
+  (void)Must(pager->CheckpointWal(WalCheckpointMode::Truncate));
   EXPECT_EQ(0U, vfs.wal_syncs.load());
   EXPECT_EQ(0U, vfs.db_syncs.load());
 
@@ -1119,7 +1119,7 @@ TEST(WalModeTest, FastWalReadsPointUpdatesSavepointsAndColdCacheLookups) {
       ASSERT_TRUE(ins.BindInt64(1, i).has_value());
       ASSERT_TRUE(ins.BindInt64(2, i * 13).has_value());
       ASSERT_TRUE(ins.BindInt64(3, i * 100).has_value());
-      EXPECT_EQ(WriteStep::kDone, Must(ins.Step()));
+      EXPECT_EQ(WriteStep::Done, Must(ins.Step()));
       ASSERT_TRUE(ins.Reset().has_value());
     }
   }
@@ -1129,18 +1129,18 @@ TEST(WalModeTest, FastWalReadsPointUpdatesSavepointsAndColdCacheLookups) {
   WriteStatement sel_k = prepare_stmt(conn_a, "SELECT v FROM T WHERE k = ?1");
   const auto query_one = [](WriteStatement& st, std::int64_t param) -> std::int64_t {
     EXPECT_TRUE(st.BindInt64(1, param).has_value());
-    WriteStep step = WriteStep::kDone;
+    WriteStep step = WriteStep::Done;
     if (!st.TryStepFast(step)) {
       step = Must(st.Step());
     }
-    EXPECT_EQ(WriteStep::kRow, step);
+    EXPECT_EQ(WriteStep::Row, step);
     const std::optional<std::int64_t> maybe_value = st.row()[0].integer_value();
     EXPECT_TRUE(maybe_value.has_value());
     const std::int64_t value = maybe_value.value_or(0);
     if (!st.TryStepFast(step)) {
       step = Must(st.Step());
     }
-    EXPECT_EQ(WriteStep::kDone, step);
+    EXPECT_EQ(WriteStep::Done, step);
     EXPECT_TRUE(st.Reset().has_value());
     return value;
   };
@@ -1156,7 +1156,7 @@ TEST(WalModeTest, FastWalReadsPointUpdatesSavepointsAndColdCacheLookups) {
   WriteStatement upd_b = prepare_stmt(conn_b, "UPDATE T SET v = v + 7 WHERE id = ?1");
   for (std::int64_t id : {10, 1500, 2999}) {
     ASSERT_TRUE(upd_b.BindInt64(1, id).has_value());
-    EXPECT_EQ(WriteStep::kDone, Must(upd_b.Step()));
+    EXPECT_EQ(WriteStep::Done, Must(upd_b.Step()));
     ASSERT_TRUE(upd_b.Reset().has_value());
     EXPECT_EQ((id * 100) + 7, query_one(sel_id, id));
     EXPECT_EQ((id * 100) + 7, query_one(sel_k, id * 13));
@@ -1173,7 +1173,7 @@ TEST(WalModeTest, FastWalReadsPointUpdatesSavepointsAndColdCacheLookups) {
   EXPECT_EQ(1008, query_one(sel_id, 10));
 
   // Checkpoint both sequential and scattered WAL frames and verify cold-cache tiny-buffer reads.
-  const auto ckpt = Must(conn_a.CheckpointWal(WriteSession::CheckpointMode::kTruncate));
+  const auto ckpt = Must(conn_a.CheckpointWal(WriteSession::CheckpointMode::Truncate));
   EXPECT_FALSE(ckpt.busy);
   EXPECT_EQ(0U, ckpt.log_frames);
 

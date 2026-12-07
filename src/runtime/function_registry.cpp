@@ -103,7 +103,7 @@ namespace {
   constexpr auto kMaximumLength =
       static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
   if (length > kMaximumLength) {
-    return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   return SqlValue::Integer(static_cast<std::int64_t>(length));
 }
@@ -134,16 +134,16 @@ namespace {
 
 [[nodiscard]] std::string TextRepresentation(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return {};
-    case SqlValueType::kInteger:
-    case SqlValueType::kReal: {
-      const SqlValue text = CastValue(value.Clone(), CastTarget::kText);
+    case SqlValueType::Integer:
+    case SqlValueType::Real: {
+      const SqlValue text = CastValue(value.Clone(), CastTarget::Text);
       return std::string{RequiredText(text)};
     }
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return std::string{RequiredText(value)};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return std::string{AsStringView(RequiredBlob(value))};
   }
   std::terminate();
@@ -157,13 +157,13 @@ struct AggregateTextRepresentation {
     if (owned.has_value()) {
       return *owned;
     }
-    if (borrowed == nullptr || borrowed->type() == SqlValueType::kNull) {
+    if (borrowed == nullptr || borrowed->type() == SqlValueType::Null) {
       return {};
     }
-    if (borrowed->type() == SqlValueType::kText) {
+    if (borrowed->type() == SqlValueType::Text) {
       return RequiredText(*borrowed);
     }
-    if (borrowed->type() == SqlValueType::kBlob) {
+    if (borrowed->type() == SqlValueType::Blob) {
       return AsStringView(RequiredBlob(*borrowed));
     }
     std::terminate();
@@ -171,8 +171,8 @@ struct AggregateTextRepresentation {
 };
 
 [[nodiscard]] AggregateTextRepresentation AggregateText(const SqlValue& value) {
-  if (value.type() == SqlValueType::kText || value.type() == SqlValueType::kBlob ||
-      value.type() == SqlValueType::kNull) {
+  if (value.type() == SqlValueType::Text || value.type() == SqlValueType::Blob ||
+      value.type() == SqlValueType::Null) {
     return AggregateTextRepresentation{
         .borrowed = &value,
         .owned = std::nullopt,
@@ -261,14 +261,14 @@ void InitializeKahanBabuskaNeumaier(NumericAggregateState& state, std::int64_t v
 
 [[nodiscard]] Result<AggregateStepEffect> StepCount(CountAggregateState& state,
                                                     std::span<const SqlValue> arguments) {
-  if (!arguments.empty() && arguments.front().type() == SqlValueType::kNull) {
-    return AggregateStepEffect::kNoRepresentativePreference;
+  if (!arguments.empty() && arguments.front().type() == SqlValueType::Null) {
+    return AggregateStepEffect::NoRepresentativePreference;
   }
   if (state.count == std::numeric_limits<std::int64_t>::max()) {
-    return std::unexpected(Error::Create(ErrorCode::kTooLarge, "count overflow"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "count overflow"));
   }
   ++state.count;
-  return AggregateStepEffect::kNoRepresentativePreference;
+  return AggregateStepEffect::NoRepresentativePreference;
 }
 
 [[nodiscard]] Result<AggregateStepEffect> StepNumeric(NumericAggregateState& state,
@@ -276,63 +276,63 @@ void InitializeKahanBabuskaNeumaier(NumericAggregateState& state, std::int64_t v
   std::optional<SqlValue> converted;
   const SqlValue& value = SqlValueAccess::NumericOperand(
       arguments.front(), converted, SqlValueAccess::NumericOperandPolicy::Function);
-  if (value.type() == SqlValueType::kNull) {
-    return AggregateStepEffect::kNoRepresentativePreference;
+  if (value.type() == SqlValueType::Null) {
+    return AggregateStepEffect::NoRepresentativePreference;
   }
   if (state.count == std::numeric_limits<std::int64_t>::max()) {
-    return std::unexpected(Error::Create(ErrorCode::kTooLarge, "aggregate count overflow"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "aggregate count overflow"));
   }
   ++state.count;
 
   if (!state.approximate) {
-    if (value.type() == SqlValueType::kInteger) {
+    if (value.type() == SqlValueType::Integer) {
       const std::int64_t integer = RequiredInteger(value);
       std::int64_t sum = 0;
       if (AddInt64(state.integer_sum, integer, sum)) {
         state.integer_sum = sum;
-        return AggregateStepEffect::kNoRepresentativePreference;
+        return AggregateStepEffect::NoRepresentativePreference;
       }
       state.overflow = true;
       InitializeKahanBabuskaNeumaier(state, state.integer_sum);
       state.approximate = true;
       KahanBabuskaNeumaierStepInt64(state, integer);
-      return AggregateStepEffect::kNoRepresentativePreference;
+      return AggregateStepEffect::NoRepresentativePreference;
     }
     InitializeKahanBabuskaNeumaier(state, state.integer_sum);
     state.approximate = true;
     KahanBabuskaNeumaierStep(state, SqlValueAccess::RealNumber(value));
-    return AggregateStepEffect::kNoRepresentativePreference;
+    return AggregateStepEffect::NoRepresentativePreference;
   }
 
-  if (value.type() == SqlValueType::kInteger) {
+  if (value.type() == SqlValueType::Integer) {
     KahanBabuskaNeumaierStepInt64(state, RequiredInteger(value));
   } else {
     state.overflow = false;
     KahanBabuskaNeumaierStep(state, SqlValueAccess::RealNumber(value));
   }
-  return AggregateStepEffect::kNoRepresentativePreference;
+  return AggregateStepEffect::NoRepresentativePreference;
 }
 
 [[nodiscard]] Result<AggregateStepEffect> StepMinMax(MinMaxAggregateState& state,
                                                      const AggregateFunctionContext& context,
                                                      const SqlValue& value, bool select_minimum) {
-  if (value.type() == SqlValueType::kNull) {
-    return state.best.has_value() ? AggregateStepEffect::kKeepRepresentative
-                                  : AggregateStepEffect::kReplaceRepresentative;
+  if (value.type() == SqlValueType::Null) {
+    return state.best.has_value() ? AggregateStepEffect::KeepRepresentative
+                                  : AggregateStepEffect::ReplaceRepresentative;
   }
   if (!state.best.has_value()) {
     state.best.emplace(value.Clone());
-    return AggregateStepEffect::kReplaceRepresentative;
+    return AggregateStepEffect::ReplaceRepresentative;
   }
   const std::weak_ordering ordering = CompareSqlValues(*state.best, value, context.collation());
   const bool replace = select_minimum ? ordering == std::weak_ordering::greater
                                       : ordering == std::weak_ordering::less;
   if (!replace) {
-    return AggregateStepEffect::kKeepRepresentative;
+    return AggregateStepEffect::KeepRepresentative;
   }
   SqlValue replacement = value.Clone();
   state.best = std::move(replacement);
-  return AggregateStepEffect::kReplaceRepresentative;
+  return AggregateStepEffect::ReplaceRepresentative;
 }
 
 void LatchAggregateError(GroupConcatAggregateState& state, Error error) noexcept {
@@ -346,7 +346,7 @@ void LatchTooLarge(GroupConcatAggregateState& state) noexcept {
     return;
   }
   try {
-    state.error.emplace(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+    state.error.emplace(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   } catch (const std::bad_alloc&) {
     state.error.emplace(Error::OutOfMemory());
   } catch (const std::length_error&) {
@@ -376,8 +376,8 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
 [[nodiscard]] Result<AggregateStepEffect> StepGroupConcat(GroupConcatAggregateState& state,
                                                           const AggregateFunctionContext& context,
                                                           std::span<const SqlValue> arguments) {
-  if (arguments.front().type() == SqlValueType::kNull) {
-    return AggregateStepEffect::kNoRepresentativePreference;
+  if (arguments.front().type() == SqlValueType::Null) {
+    return AggregateStepEffect::NoRepresentativePreference;
   }
 
   const bool first = !state.has_value;
@@ -395,7 +395,7 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
   const AggregateTextRepresentation value = AggregateText(arguments.front());
   AppendAggregateText(state, value.bytes(), context.maximum_value_bytes());
   state.has_value = true;
-  return AggregateStepEffect::kNoRepresentativePreference;
+  return AggregateStepEffect::NoRepresentativePreference;
 }
 
 [[nodiscard]] double NumericAggregateResult(const NumericAggregateState& state) noexcept {
@@ -408,19 +408,19 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
 [[nodiscard]] Result<SqlValue> TypeofResult(SqlValueType type) {
   std::string_view type_name;
   switch (type) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       type_name = "null";
       break;
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       type_name = "integer";
       break;
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       type_name = "real";
       break;
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       type_name = "text";
       break;
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       type_name = "blob";
       break;
   }
@@ -436,15 +436,15 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
                                               std::span<const SqlValue> arguments) {
   const SqlValue& value = arguments.front();
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return SqlValue{};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return LengthResult(RequiredBlob(value).size());
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return LengthResult(CountSqliteUtf8Characters(RequiredText(value)));
-    case SqlValueType::kInteger:
-    case SqlValueType::kReal: {
-      const SqlValue text = CastValue(value.Clone(), CastTarget::kText);
+    case SqlValueType::Integer:
+    case SqlValueType::Real: {
+      const SqlValue text = CastValue(value.Clone(), CastTarget::Text);
       return LengthResult(RequiredText(text).size());
     }
   }
@@ -454,13 +454,13 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
 [[nodiscard]] Result<SqlValue> AbsFunction(const ScalarFunctionContext&,
                                            std::span<const SqlValue> arguments) {
   const SqlValue& value = arguments.front();
-  if (value.type() == SqlValueType::kNull) {
+  if (value.type() == SqlValueType::Null) {
     return SqlValue{};
   }
-  if (value.type() == SqlValueType::kInteger) {
+  if (value.type() == SqlValueType::Integer) {
     const std::int64_t integer = RequiredInteger(value);
     if (integer == std::numeric_limits<std::int64_t>::min()) {
-      return std::unexpected(Error::Create(ErrorCode::kGeneric, "integer overflow"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
     }
     return SqlValue::Integer(integer < 0 ? -integer : integer);
   }
@@ -471,7 +471,7 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
 
 [[nodiscard]] Result<SqlValue> ConvertAsciiCase(std::span<const SqlValue> arguments,
                                                 bool uppercase) {
-  if (arguments.front().type() == SqlValueType::kNull) {
+  if (arguments.front().type() == SqlValueType::Null) {
     return SqlValue{};
   }
 
@@ -498,11 +498,11 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
   std::optional<SqlValue> converted;
   const SqlValue& numeric = SqlValueAccess::NumericOperand(
       arguments.front(), converted, SqlValueAccess::NumericOperandPolicy::Function);
-  if (numeric.type() == SqlValueType::kInteger) {
+  if (numeric.type() == SqlValueType::Integer) {
     const std::int64_t integer = RequiredInteger(numeric);
     return SqlValue::Integer(integer < 0 ? -1 : integer > 0 ? 1 : 0);
   }
-  if (numeric.type() == SqlValueType::kReal) {
+  if (numeric.type() == SqlValueType::Real) {
     const double real = RequiredReal(numeric);
     return SqlValue::Integer(real < 0.0 ? -1 : real > 0.0 ? 1 : 0);
   }
@@ -522,11 +522,11 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
                                               std::span<const SqlValue> arguments,
                                               bool select_minimum) {
   std::size_t best = 0;
-  if (arguments.front().type() == SqlValueType::kNull) {
+  if (arguments.front().type() == SqlValueType::Null) {
     return SqlValue{};
   }
   for (std::size_t index = 1; index < arguments.size(); ++index) {
-    if (arguments[index].type() == SqlValueType::kNull) {
+    if (arguments[index].type() == SqlValueType::Null) {
       return SqlValue{};
     }
     const std::weak_ordering ordering =
@@ -560,10 +560,10 @@ constexpr std::size_t kDefaultMaximumScalarBytes = 1'000'000'000U;
 }
 
 [[nodiscard]] std::int64_t ArgumentAsInteger(const SqlValue& value) noexcept {
-  if (value.type() == SqlValueType::kInteger) {
+  if (value.type() == SqlValueType::Integer) {
     return RequiredInteger(value);
   }
-  if (value.type() == SqlValueType::kNull) {
+  if (value.type() == SqlValueType::Null) {
     return 0;
   }
   return CoerceIntegerForBitwise(value);
@@ -690,7 +690,7 @@ struct SubstrSliceArgs {
 [[nodiscard]] Result<SqlValue> SubstrFunction(const ScalarFunctionContext&,
                                               std::span<const SqlValue> arguments) {
   for (const SqlValue& argument : arguments) {
-    if (argument.type() == SqlValueType::kNull) {
+    if (argument.type() == SqlValueType::Null) {
       return SqlValue{};
     }
   }
@@ -699,7 +699,7 @@ struct SubstrSliceArgs {
       arguments.size() == 3U ? std::optional<std::int64_t>{ArgumentAsInteger(arguments[2])}
                              : std::nullopt;
 
-  if (arguments[0].type() == SqlValueType::kBlob) {
+  if (arguments[0].type() == SqlValueType::Blob) {
     const ByteView bytes = RequiredBlob(arguments[0]);
     const auto [begin, end] = ComputeSubstrSlice(
         SubstrSliceArgs{.total_units = bytes.size(), .start = start, .length = length});
@@ -728,7 +728,7 @@ struct SubstrSliceArgs {
 [[nodiscard]] Result<SqlValue> TrimImpl(std::span<const SqlValue> arguments, bool trim_left,
                                         bool trim_right) {
   for (const SqlValue& argument : arguments) {
-    if (argument.type() == SqlValueType::kNull) {
+    if (argument.type() == SqlValueType::Null) {
       return SqlValue{};
     }
   }
@@ -799,7 +799,7 @@ struct SubstrSliceArgs {
 [[nodiscard]] Result<SqlValue> ReplaceFunction(const ScalarFunctionContext&,
                                                std::span<const SqlValue> arguments) {
   for (const SqlValue& argument : arguments) {
-    if (argument.type() == SqlValueType::kNull) {
+    if (argument.type() == SqlValueType::Null) {
       return SqlValue{};
     }
   }
@@ -818,7 +818,7 @@ struct SubstrSliceArgs {
     if (found == std::string::npos) {
       const std::size_t tail = source.size() - position;
       if (tail > kDefaultMaximumScalarBytes - output.size()) {
-        return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       output.append(source, position, tail);
       break;
@@ -826,7 +826,7 @@ struct SubstrSliceArgs {
     const std::size_t prefix = found - position;
     if (prefix > kDefaultMaximumScalarBytes - output.size() ||
         replacement.size() > kDefaultMaximumScalarBytes - output.size() - prefix) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
     }
     output.append(source, position, prefix);
     output.append(replacement);
@@ -837,10 +837,10 @@ struct SubstrSliceArgs {
 
 [[nodiscard]] Result<SqlValue> InstrFunction(const ScalarFunctionContext&,
                                              std::span<const SqlValue> arguments) {
-  if (arguments[0].type() == SqlValueType::kNull || arguments[1].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null || arguments[1].type() == SqlValueType::Null) {
     return SqlValue{};
   }
-  if (arguments[0].type() == SqlValueType::kBlob && arguments[1].type() == SqlValueType::kBlob) {
+  if (arguments[0].type() == SqlValueType::Blob && arguments[1].type() == SqlValueType::Blob) {
     const std::string_view haystack = AsStringView(RequiredBlob(arguments[0]));
     const std::string_view needle = AsStringView(RequiredBlob(arguments[1]));
     if (needle.empty()) {
@@ -878,12 +878,12 @@ struct SubstrSliceArgs {
 
 [[nodiscard]] Result<SqlValue> RoundFunction(const ScalarFunctionContext&,
                                              std::span<const SqlValue> arguments) {
-  if (arguments[0].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   int digits = 0;
   if (arguments.size() == 2U) {
-    if (arguments[1].type() == SqlValueType::kNull) {
+    if (arguments[1].type() == SqlValueType::Null) {
       return SqlValue{};
     }
     const std::int64_t raw_digits = ArgumentAsInteger(arguments[1]);
@@ -914,19 +914,19 @@ struct SubstrSliceArgs {
 [[nodiscard]] Result<SqlValue> HexFunction(const ScalarFunctionContext&,
                                            std::span<const SqlValue> arguments) {
   const SqlValue& value = arguments[0];
-  if (value.type() == SqlValueType::kNull) {
+  if (value.type() == SqlValueType::Null) {
     return SqlValue::Text(std::string{});
   }
-  if (value.type() == SqlValueType::kBlob) {
+  if (value.type() == SqlValueType::Blob) {
     const ByteView bytes = RequiredBlob(value);
     if (bytes.size() > kDefaultMaximumScalarBytes / 2U) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
     }
     return SqlValue::Text(EncodeUpperHex(AsStringView(bytes)));
   }
   const std::string text = TextRepresentation(value);
   if (text.size() > kDefaultMaximumScalarBytes / 2U) {
-    return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   return SqlValue::Text(EncodeUpperHex(text));
 }
@@ -935,11 +935,11 @@ struct SubstrSliceArgs {
                                              std::span<const SqlValue> arguments) {
   const SqlValue& value = arguments[0];
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return SqlValue::Text(std::string{"NULL"});
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return SqlValue::Text(TextRepresentation(value));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const double real = RequiredReal(value);
       if (std::isinf(real)) {
         return SqlValue::Text(std::string{real < 0.0 ? "-9.0e+999" : "9.0e+999"});
@@ -949,10 +949,10 @@ struct SubstrSliceArgs {
       }
       return SqlValue::Text(TextRepresentation(value));
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const ByteView bytes = RequiredBlob(value);
       if (bytes.size() > (kDefaultMaximumScalarBytes - 3U) / 2U) {
-        return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       std::string output;
       output.reserve(bytes.size() * 2U + 3U);
@@ -961,7 +961,7 @@ struct SubstrSliceArgs {
       output.push_back('\'');
       return SqlValue::Text(std::move(output));
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const std::string_view text = TruncateAtNul(RequiredText(value));
       std::size_t extra_quotes = 0;
       for (const char ch : text) {
@@ -971,7 +971,7 @@ struct SubstrSliceArgs {
       }
       if (text.size() > kDefaultMaximumScalarBytes - 2U ||
           extra_quotes > kDefaultMaximumScalarBytes - 2U - text.size()) {
-        return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+        return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
       }
       std::string output;
       output.reserve(text.size() + extra_quotes + 2U);
@@ -996,14 +996,14 @@ struct SubstrSliceArgs {
     return SqlValue::Blob(ByteBuffer{});
   }
   if (std::cmp_greater(count, kDefaultMaximumScalarBytes)) {
-    return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+    return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
   return SqlValue::Blob(ByteBuffer{ByteCount{static_cast<std::size_t>(count)}});
 }
 
 [[nodiscard]] Result<SqlValue> UnicodeFunction(const ScalarFunctionContext&,
                                                std::span<const SqlValue> arguments) {
-  if (arguments[0].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   const std::string text = TextRepresentation(arguments[0]);
@@ -1024,7 +1024,7 @@ struct SubstrSliceArgs {
         (raw < 0 || raw > 0x10FFFF) ? 0xFFFDU : static_cast<std::uint32_t>(raw);
     const std::size_t bytes_needed = cp < 0x80U ? 1U : cp < 0x800U ? 2U : cp < 0x10000U ? 3U : 4U;
     if (bytes_needed > kDefaultMaximumScalarBytes - output.size()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
     }
     if (cp < 0x80U) {
       output.push_back(static_cast<char>(cp));
@@ -1049,15 +1049,15 @@ struct SubstrSliceArgs {
                                                    std::span<const SqlValue> arguments) {
   const SqlValue& value = arguments[0];
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return SqlValue{};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return LengthResult(RequiredBlob(value).size());
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return LengthResult(RequiredText(value).size());
-    case SqlValueType::kInteger:
-    case SqlValueType::kReal: {
-      const SqlValue text = CastValue(value.Clone(), CastTarget::kText);
+    case SqlValueType::Integer:
+    case SqlValueType::Real: {
+      const SqlValue text = CastValue(value.Clone(), CastTarget::Text);
       return LengthResult(RequiredText(text).size());
     }
   }
@@ -1069,26 +1069,26 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
 [[nodiscard]] Result<SqlValue> LikeFunction(const ScalarFunctionContext&,
                                             std::span<const SqlValue> arguments) {
   for (const SqlValue& argument : arguments) {
-    if (argument.type() == SqlValueType::kNull) {
+    if (argument.type() == SqlValueType::Null) {
       return SqlValue{};
     }
   }
   std::string owned_pattern;
   std::string_view pattern_text;
-  if (arguments[0].type() == SqlValueType::kText) [[likely]] {
+  if (arguments[0].type() == SqlValueType::Text) [[likely]] {
     pattern_text = TruncateAtNul(SqlValueAccess::Text(arguments[0]).bytes());
   } else {
     owned_pattern = TextRepresentation(arguments[0]);
     pattern_text = TruncateAtNul(owned_pattern);
   }
   if (pattern_text.size() > kMaximumPatternBytes) {
-    return std::unexpected(Error::Create(ErrorCode::kGeneric, "LIKE or GLOB pattern too complex"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "LIKE or GLOB pattern too complex"));
   }
   std::optional<std::uint32_t> escape;
   if (arguments.size() == 3U) {
     std::string owned_escape;
     std::string_view escape_text;
-    if (arguments[2].type() == SqlValueType::kText) {
+    if (arguments[2].type() == SqlValueType::Text) {
       escape_text = TruncateAtNul(SqlValueAccess::Text(arguments[2]).bytes());
     } else {
       owned_escape = TextRepresentation(arguments[2]);
@@ -1097,18 +1097,18 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
     std::size_t esc_off = 0U;
     if (escape_text.empty()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "ESCAPE expression must be a single character"));
+          Error::Create(ErrorCode::Generic, "ESCAPE expression must be a single character"));
     }
     const std::uint32_t esc_cp = runtime_detail::NextPatternCodepoint(escape_text, esc_off);
     if (esc_off != escape_text.size()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "ESCAPE expression must be a single character"));
+          Error::Create(ErrorCode::Generic, "ESCAPE expression must be a single character"));
     }
     escape = esc_cp;
   }
   std::string owned_target;
   std::string_view target_text;
-  if (arguments[1].type() == SqlValueType::kText) [[likely]] {
+  if (arguments[1].type() == SqlValueType::Text) [[likely]] {
     target_text = TruncateAtNul(SqlValueAccess::Text(arguments[1]).bytes());
   } else {
     owned_target = TextRepresentation(arguments[1]);
@@ -1120,23 +1120,23 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
 
 [[nodiscard]] Result<SqlValue> GlobFunction(const ScalarFunctionContext&,
                                             std::span<const SqlValue> arguments) {
-  if (arguments[0].type() == SqlValueType::kNull || arguments[1].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null || arguments[1].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   std::string owned_pattern;
   std::string_view pattern_text;
-  if (arguments[0].type() == SqlValueType::kText) [[likely]] {
+  if (arguments[0].type() == SqlValueType::Text) [[likely]] {
     pattern_text = TruncateAtNul(SqlValueAccess::Text(arguments[0]).bytes());
   } else {
     owned_pattern = TextRepresentation(arguments[0]);
     pattern_text = TruncateAtNul(owned_pattern);
   }
   if (pattern_text.size() > kMaximumPatternBytes) {
-    return std::unexpected(Error::Create(ErrorCode::kGeneric, "LIKE or GLOB pattern too complex"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "LIKE or GLOB pattern too complex"));
   }
   std::string owned_target;
   std::string_view target_text;
-  if (arguments[1].type() == SqlValueType::kText) [[likely]] {
+  if (arguments[1].type() == SqlValueType::Text) [[likely]] {
     target_text = TruncateAtNul(SqlValueAccess::Text(arguments[1]).bytes());
   } else {
     owned_target = TextRepresentation(arguments[1]);
@@ -1151,7 +1151,7 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
   const std::optional<std::int64_t> tag = arguments[0].integer_value();
   if (!tag.has_value() || *tag <= 0 ||
       static_cast<std::uint64_t>(*tag) >= instrumentation::kProbeTagCount) {
-    return std::unexpected(Error::Create(ErrorCode::kMisuse, "modern_sqlite_probe tag is invalid"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "modern_sqlite_probe tag is invalid"));
   }
   MODERN_SQLITE_RECORD_PROBE_CALL(static_cast<std::size_t>(*tag));
   return arguments[1].Clone();
@@ -1159,149 +1159,147 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
 #endif
 
 constexpr std::array kCoreFunctions{
-    ScalarFunction{"typeof", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, TypeofFunction},
-    ScalarFunction{"length", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, LengthFunction},
-    ScalarFunction{"abs", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, AbsFunction},
-    ScalarFunction{"lower", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, LowerFunction},
-    ScalarFunction{"upper", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, UpperFunction},
-    ScalarFunction{"sign", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, SignFunction},
-    ScalarFunction{"nullif", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kRequired, NullifFunction},
-    ScalarFunction{"min", FunctionArity::AtLeast(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kRequired, MinFunction},
-    ScalarFunction{"max", FunctionArity::AtLeast(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kRequired, MaxFunction},
-    ScalarFunction{"substr", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, SubstrFunction},
-    ScalarFunction{"substr", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, SubstrFunction},
-    ScalarFunction{"substring", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, SubstrFunction},
-    ScalarFunction{"substring", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, SubstrFunction},
-    ScalarFunction{"trim", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, TrimFunction},
-    ScalarFunction{"trim", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, TrimFunction},
-    ScalarFunction{"ltrim", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, LtrimFunction},
-    ScalarFunction{"ltrim", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, LtrimFunction},
-    ScalarFunction{"rtrim", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, RtrimFunction},
-    ScalarFunction{"rtrim", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, RtrimFunction},
-    ScalarFunction{"replace", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, ReplaceFunction},
-    ScalarFunction{"instr", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, InstrFunction},
-    ScalarFunction{"round", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, RoundFunction},
-    ScalarFunction{"round", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, RoundFunction},
-    ScalarFunction{"hex", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, HexFunction},
-    ScalarFunction{"quote", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, QuoteFunction},
-    ScalarFunction{"zeroblob", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, ZeroblobFunction},
-    ScalarFunction{"unicode", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, UnicodeFunction},
-    ScalarFunction{"char", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, CharFunction},
-    ScalarFunction{"octet_length", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, OctetLengthFunction},
-    ScalarFunction{"like", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, LikeFunction},
-    ScalarFunction{"like", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, LikeFunction},
-    ScalarFunction{"glob", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, GlobFunction},
-    ScalarFunction{"json", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonFunction},
-    ScalarFunction{"json_valid", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonValidFunction},
-    ScalarFunction{"json_valid", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonValidFunction},
+    ScalarFunction{"typeof", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, TypeofFunction},
+    ScalarFunction{"length", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, LengthFunction},
+    ScalarFunction{"abs", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, AbsFunction},
+    ScalarFunction{"lower", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, LowerFunction},
+    ScalarFunction{"upper", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, UpperFunction},
+    ScalarFunction{"sign", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, SignFunction},
+    ScalarFunction{"nullif", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::Required, NullifFunction},
+    ScalarFunction{"min", FunctionArity::AtLeast(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::Required, MinFunction},
+    ScalarFunction{"max", FunctionArity::AtLeast(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::Required, MaxFunction},
+    ScalarFunction{"substr", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, SubstrFunction},
+    ScalarFunction{"substr", FunctionArity::Exact(3), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, SubstrFunction},
+    ScalarFunction{"substring", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, SubstrFunction},
+    ScalarFunction{"substring", FunctionArity::Exact(3), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, SubstrFunction},
+    ScalarFunction{"trim", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, TrimFunction},
+    ScalarFunction{"trim", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, TrimFunction},
+    ScalarFunction{"ltrim", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, LtrimFunction},
+    ScalarFunction{"ltrim", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, LtrimFunction},
+    ScalarFunction{"rtrim", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, RtrimFunction},
+    ScalarFunction{"rtrim", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, RtrimFunction},
+    ScalarFunction{"replace", FunctionArity::Exact(3), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, ReplaceFunction},
+    ScalarFunction{"instr", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, InstrFunction},
+    ScalarFunction{"round", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, RoundFunction},
+    ScalarFunction{"round", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, RoundFunction},
+    ScalarFunction{"hex", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, HexFunction},
+    ScalarFunction{"quote", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, QuoteFunction},
+    ScalarFunction{"zeroblob", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, ZeroblobFunction},
+    ScalarFunction{"unicode", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, UnicodeFunction},
+    ScalarFunction{"char", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, CharFunction},
+    ScalarFunction{"octet_length", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, OctetLengthFunction},
+    ScalarFunction{"like", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, LikeFunction},
+    ScalarFunction{"like", FunctionArity::Exact(3), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, LikeFunction},
+    ScalarFunction{"glob", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, GlobFunction},
+    ScalarFunction{"json", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonFunction},
+    ScalarFunction{"json_valid", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonValidFunction},
+    ScalarFunction{"json_valid", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonValidFunction},
     ScalarFunction{"json_error_position", FunctionArity::Exact(1),
-                   FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
+                   FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                    json1::JsonErrorPositionFunction},
-    ScalarFunction{"json_pretty", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonPrettyFunction},
-    ScalarFunction{"json_pretty", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonPrettyFunction},
-    ScalarFunction{"json_array", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonArrayFunction},
-    ScalarFunction{"json_object", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonObjectFunction},
-    ScalarFunction{"json_array_length", FunctionArity::Exact(1),
-                   FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                   json1::JsonArrayLengthFunction},
-    ScalarFunction{"json_array_length", FunctionArity::Exact(2),
-                   FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                   json1::JsonArrayLengthFunction},
-    ScalarFunction{"json_type", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonTypeFunction},
-    ScalarFunction{"json_type", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonTypeFunction},
-    ScalarFunction{"json_quote", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonQuoteFunction},
-    ScalarFunction{"json_extract", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonExtractFunction},
-    ScalarFunction{"->", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonArrowFunction},
-    ScalarFunction{"->>", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonDoubleArrowFunction},
-    ScalarFunction{"json_insert", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonInsertFunction},
-    ScalarFunction{"json_replace", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonReplaceFunction},
-    ScalarFunction{"json_set", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonSetFunction},
+    ScalarFunction{"json_pretty", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonPrettyFunction},
+    ScalarFunction{"json_pretty", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonPrettyFunction},
+    ScalarFunction{"json_array", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonArrayFunction},
+    ScalarFunction{"json_object", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonObjectFunction},
+    ScalarFunction{"json_array_length", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonArrayLengthFunction},
+    ScalarFunction{"json_array_length", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonArrayLengthFunction},
+    ScalarFunction{"json_type", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonTypeFunction},
+    ScalarFunction{"json_type", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonTypeFunction},
+    ScalarFunction{"json_quote", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonQuoteFunction},
+    ScalarFunction{"json_extract", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonExtractFunction},
+    ScalarFunction{"->", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonArrowFunction},
+    ScalarFunction{"->>", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonDoubleArrowFunction},
+    ScalarFunction{"json_insert", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonInsertFunction},
+    ScalarFunction{"json_replace", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonReplaceFunction},
+    ScalarFunction{"json_set", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonSetFunction},
     ScalarFunction{"json_array_insert", FunctionArity::AtLeast(0),
-                   FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
+                   FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                    json1::JsonArrayInsertFunction},
-    ScalarFunction{"json_remove", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonRemoveFunction},
-    ScalarFunction{"json_patch", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, json1::JsonPatchFunction},
-    ScalarFunction{"printf", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, printf_fn::PrintfFunction},
-    ScalarFunction{"format", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, printf_fn::PrintfFunction},
-    ScalarFunction{"match", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, fts5_detail::Fts5MatchFallbackFunction},
-    ScalarFunction{"bm25", FunctionArity::AtLeast(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, fts5_detail::Fts5Bm25Function},
-    ScalarFunction{"highlight", FunctionArity::Exact(4), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, fts5_detail::Fts5HighlightFunction},
-    ScalarFunction{"snippet", FunctionArity::Exact(6), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, fts5_detail::Fts5SnippetFunction},
-    ScalarFunction{"fts5_source_id", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, fts5_detail::Fts5SourceIdFunction},
-    ScalarFunction{"date", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, datetime::DateFunction},
-    ScalarFunction{"time", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, datetime::TimeFunction},
-    ScalarFunction{"datetime", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, datetime::DateTimeFunction},
-    ScalarFunction{"julianday", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, datetime::JulianDayFunction},
-    ScalarFunction{"unixepoch", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, datetime::UnixEpochFunction},
-    ScalarFunction{"strftime", FunctionArity::AtLeast(1), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, datetime::StrftimeFunction},
-    ScalarFunction{"timediff", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                   FunctionCollationUse::kNone, datetime::TimeDiffFunction},
+    ScalarFunction{"json_remove", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonRemoveFunction},
+    ScalarFunction{"json_patch", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonPatchFunction},
+    ScalarFunction{"printf", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, printf_fn::PrintfFunction},
+    ScalarFunction{"format", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, printf_fn::PrintfFunction},
+    ScalarFunction{"match", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, fts5_detail::Fts5MatchFallbackFunction},
+    ScalarFunction{"bm25", FunctionArity::AtLeast(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, fts5_detail::Fts5Bm25Function},
+    ScalarFunction{"highlight", FunctionArity::Exact(4), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, fts5_detail::Fts5HighlightFunction},
+    ScalarFunction{"snippet", FunctionArity::Exact(6), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, fts5_detail::Fts5SnippetFunction},
+    ScalarFunction{"fts5_source_id", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, fts5_detail::Fts5SourceIdFunction},
+    ScalarFunction{"date", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, datetime::DateFunction},
+    ScalarFunction{"time", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, datetime::TimeFunction},
+    ScalarFunction{"datetime", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, datetime::DateTimeFunction},
+    ScalarFunction{"julianday", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, datetime::JulianDayFunction},
+    ScalarFunction{"unixepoch", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, datetime::UnixEpochFunction},
+    ScalarFunction{"strftime", FunctionArity::AtLeast(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, datetime::StrftimeFunction},
+    ScalarFunction{"timediff", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, datetime::TimeDiffFunction},
 #if MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE
     ScalarFunction{"modern_sqlite_probe", FunctionArity::Exact(2),
-                   FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
+                   FunctionDeterminism::NonDeterministic, FunctionCollationUse::None,
                    InstrumentationProbe},
 #endif
 };
@@ -1360,23 +1358,23 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
                                                     std::span<const SqlValue> arguments) const {
   try {
     if (!state.valid()) {
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is invalid"));
     }
     if (state.function_ != this) {
       return std::unexpected(
-          Error::Create(ErrorCode::kMisuse, "aggregate state belongs to another function"));
+          Error::Create(ErrorCode::Misuse, "aggregate state belongs to another function"));
     }
     if (state.finalized_) {
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is finalized"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is finalized"));
     }
     if (!arity_.Accepts(arguments.size())) {
       return std::unexpected(Error::Create(
-          ErrorCode::kGeneric,
+          ErrorCode::Generic,
           FunctionErrorMessage("wrong number of arguments to function ", name_, "()")));
     }
 
-    if (kind_ == Kind::kGroupConcat && arguments.front().type() == SqlValueType::kNull) {
-      return AggregateStepEffect::kNoRepresentativePreference;
+    if (kind_ == Kind::GroupConcat && arguments.front().type() == SqlValueType::Null) {
+      return AggregateStepEffect::NoRepresentativePreference;
     }
 
     const auto ensure_state = [&state]<typename State>() -> Result<State*> {
@@ -1403,61 +1401,61 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
       auto* const payload = std::get_if<State>(&state.impl_->payload);
       if (payload == nullptr) {
         return std::unexpected(
-            Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+            Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
       }
       return payload;
     };
 
     switch (kind_) {
-      case Kind::kCount: {
+      case Kind::Count: {
         auto payload = ensure_state.template operator()<CountAggregateState>();
         if (!payload.has_value()) {
           return std::unexpected(std::move(payload.error()));
         }
         return StepCount(**payload, arguments);
       }
-      case Kind::kSum:
-      case Kind::kTotal:
-      case Kind::kAverage: {
+      case Kind::Sum:
+      case Kind::Total:
+      case Kind::Average: {
         auto payload = ensure_state.template operator()<NumericAggregateState>();
         if (!payload.has_value()) {
           return std::unexpected(std::move(payload.error()));
         }
         return StepNumeric(**payload, arguments);
       }
-      case Kind::kMinimum:
-      case Kind::kMaximum: {
+      case Kind::Minimum:
+      case Kind::Maximum: {
         auto payload = ensure_state.template operator()<MinMaxAggregateState>();
         if (!payload.has_value()) {
           return std::unexpected(std::move(payload.error()));
         }
-        return StepMinMax(**payload, context, arguments.front(), kind_ == Kind::kMinimum);
+        return StepMinMax(**payload, context, arguments.front(), kind_ == Kind::Minimum);
       }
-      case Kind::kGroupConcat: {
+      case Kind::GroupConcat: {
         auto payload = ensure_state.template operator()<GroupConcatAggregateState>();
         if (!payload.has_value()) {
           return std::unexpected(std::move(payload.error()));
         }
         return StepGroupConcat(**payload, context, arguments);
       }
-      case Kind::kJsonGroupArray:
-      case Kind::kJsonGroupObject: {
+      case Kind::JsonGroupArray:
+      case Kind::JsonGroupObject: {
         auto payload = ensure_state.template operator()<json1::JsonGroupAggregateState>();
         if (!payload.has_value()) {
           return std::unexpected(std::move(payload.error()));
         }
-        const Status st = kind_ == Kind::kJsonGroupObject
+        const Status st = kind_ == Kind::JsonGroupObject
                               ? json1::StepJsonGroupObject(**payload, context, arguments)
                               : json1::StepJsonGroupArray(**payload, context, arguments);
         if (!st.has_value()) {
           return std::unexpected(st.error());
         }
-        return AggregateStepEffect::kNoRepresentativePreference;
+        return AggregateStepEffect::NoRepresentativePreference;
       }
-      case Kind::kCustom: {
+      case Kind::Custom: {
         if (custom_hooks_.step == nullptr) {
           return std::unexpected(
-              Error::Create(ErrorCode::kInternal, "custom aggregate has no step callback"));
+              Error::Create(ErrorCode::Internal, "custom aggregate has no step callback"));
         }
         auto payload = ensure_state.template operator()<CustomAggregateState>();
         if (!payload.has_value()) {
@@ -1468,7 +1466,7 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
             !st.has_value()) {
           return std::unexpected(std::move(st.error()));
         }
-        return AggregateStepEffect::kNoRepresentativePreference;
+        return AggregateStepEffect::NoRepresentativePreference;
       }
     }
   } catch (const std::bad_alloc&) {
@@ -1476,20 +1474,20 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
   } catch (const std::length_error&) {
     return std::unexpected(Error::OutOfMemory());
   }
-  return std::unexpected(Error::Create(ErrorCode::kInternal, "aggregate function kind is invalid"));
+  return std::unexpected(Error::Create(ErrorCode::Internal, "aggregate function kind is invalid"));
 }
 
 Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
   try {
     if (!state.valid()) {
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is invalid"));
     }
     if (state.function_ != this) {
       return std::unexpected(
-          Error::Create(ErrorCode::kMisuse, "aggregate state belongs to another function"));
+          Error::Create(ErrorCode::Misuse, "aggregate state belongs to another function"));
     }
     if (state.finalized_) {
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is finalized"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is finalized"));
     }
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
@@ -1502,93 +1500,93 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
     if (state.impl_ == nullptr) {
       if (state.fast_.active) {
         switch (kind_) {
-          case Kind::kCount:
+          case Kind::Count:
             result = SqlValue::Integer(state.fast_.count);
             break;
-          case Kind::kSum:
+          case Kind::Sum:
             result = state.fast_.count == 0 ? SqlValue{} : SqlValue::Integer(state.fast_.value);
             break;
-          case Kind::kTotal:
+          case Kind::Total:
             result = SqlValue::Real(
                 state.fast_.count == 0 ? 0.0 : static_cast<double>(state.fast_.value));
             break;
-          case Kind::kAverage:
+          case Kind::Average:
             result = state.fast_.count == 0
                          ? SqlValue{}
                          : SqlValue::Real(static_cast<double>(state.fast_.value) /
                                           static_cast<double>(state.fast_.count));
             break;
-          case Kind::kMinimum:
-          case Kind::kMaximum:
+          case Kind::Minimum:
+          case Kind::Maximum:
             result = state.fast_.has_value ? SqlValue::Integer(state.fast_.value) : SqlValue{};
             break;
           default:
             break;
         }
-      } else if (kind_ == Kind::kCount) {
+      } else if (kind_ == Kind::Count) {
         result = SqlValue::Integer(0);
-      } else if (kind_ == Kind::kTotal) {
+      } else if (kind_ == Kind::Total) {
         result = SqlValue::Real(0.0);
-      } else if (kind_ == Kind::kJsonGroupArray || kind_ == Kind::kJsonGroupObject) {
-        SqlValue empty = SqlValue::Text(kind_ == Kind::kJsonGroupObject ? "{}" : "[]");
+      } else if (kind_ == Kind::JsonGroupArray || kind_ == Kind::JsonGroupObject) {
+        SqlValue empty = SqlValue::Text(kind_ == Kind::JsonGroupObject ? "{}" : "[]");
         empty.set_subtype(kJsonSqlValueSubtype);
         result = std::move(empty);
-      } else if (kind_ == Kind::kCustom && custom_hooks_.finalize != nullptr) {
+      } else if (kind_ == Kind::Custom && custom_hooks_.finalize != nullptr) {
         std::optional<ByteBuffer> empty_storage;
         result = custom_hooks_.finalize(empty_storage, custom_hooks_.user_data);
       }
     } else {
       switch (kind_) {
-        case Kind::kCount: {
+        case Kind::Count: {
           const auto* payload = std::get_if<CountAggregateState>(&state.impl_->payload);
           if (payload == nullptr) {
             result = std::unexpected(
-                Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+                Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
           } else {
             result = SqlValue::Integer(payload->count);
           }
           break;
         }
-        case Kind::kSum:
-        case Kind::kTotal:
-        case Kind::kAverage: {
+        case Kind::Sum:
+        case Kind::Total:
+        case Kind::Average: {
           const auto* payload = std::get_if<NumericAggregateState>(&state.impl_->payload);
           if (payload == nullptr) {
             result = std::unexpected(
-                Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+                Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
             break;
           }
-          if (payload->count == 0 && (kind_ == Kind::kSum || kind_ == Kind::kAverage)) {
+          if (payload->count == 0 && (kind_ == Kind::Sum || kind_ == Kind::Average)) {
             result = SqlValue{};
-          } else if (kind_ == Kind::kSum && payload->approximate && payload->overflow) {
-            result = std::unexpected(Error::Create(ErrorCode::kGeneric, "integer overflow"));
-          } else if (kind_ == Kind::kSum && !payload->approximate) {
+          } else if (kind_ == Kind::Sum && payload->approximate && payload->overflow) {
+            result = std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
+          } else if (kind_ == Kind::Sum && !payload->approximate) {
             result = SqlValue::Integer(payload->integer_sum);
           } else {
             double numeric = NumericAggregateResult(*payload);
-            if (kind_ == Kind::kAverage) {
+            if (kind_ == Kind::Average) {
               numeric /= static_cast<double>(payload->count);
             }
             result = SqlValue::Real(numeric);
           }
           break;
         }
-        case Kind::kMinimum:
-        case Kind::kMaximum: {
+        case Kind::Minimum:
+        case Kind::Maximum: {
           auto* payload = std::get_if<MinMaxAggregateState>(&state.impl_->payload);
           if (payload == nullptr) {
             result = std::unexpected(
-                Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+                Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
           } else if (payload->best.has_value()) {
             result = std::move(*payload->best);
           }
           break;
         }
-        case Kind::kGroupConcat: {
+        case Kind::GroupConcat: {
           auto* payload = std::get_if<GroupConcatAggregateState>(&state.impl_->payload);
           if (payload == nullptr) {
             result = std::unexpected(
-                Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+                Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
           } else if (payload->error.has_value()) {
             result = std::unexpected(std::move(*payload->error));
           } else if (payload->has_value) {
@@ -1596,22 +1594,22 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
           }
           break;
         }
-        case Kind::kJsonGroupArray:
-        case Kind::kJsonGroupObject: {
+        case Kind::JsonGroupArray:
+        case Kind::JsonGroupObject: {
           const auto* payload = std::get_if<json1::JsonGroupAggregateState>(&state.impl_->payload);
           if (payload == nullptr) {
             result = std::unexpected(
-                Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+                Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
           } else {
-            result = json1::ValueJsonGroupAggregate(*payload, kind_ == Kind::kJsonGroupObject);
+            result = json1::ValueJsonGroupAggregate(*payload, kind_ == Kind::JsonGroupObject);
           }
           break;
         }
-        case Kind::kCustom: {
+        case Kind::Custom: {
           auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
           if (payload == nullptr) {
             result = std::unexpected(
-                Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+                Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
           } else if (custom_hooks_.finalize != nullptr) {
             result = custom_hooks_.finalize(payload->storage, custom_hooks_.user_data);
           }
@@ -1640,22 +1638,22 @@ Status AggregateFunction::Inverse(AggregateState& state, const AggregateFunction
                                   std::span<const SqlValue> arguments) const {
   try {
     if (!state.valid()) {
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is invalid"));
     }
     if (state.function_ != this) {
       return std::unexpected(
-          Error::Create(ErrorCode::kMisuse, "aggregate state belongs to another function"));
+          Error::Create(ErrorCode::Misuse, "aggregate state belongs to another function"));
     }
     if (state.finalized_) {
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is finalized"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is finalized"));
     }
     if (!arity_.Accepts(arguments.size())) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "wrong number of arguments to function"));
+          Error::Create(ErrorCode::Generic, "wrong number of arguments to function"));
     }
-    if (kind_ != Kind::kCustom || custom_hooks_.inverse == nullptr) {
+    if (kind_ != Kind::Custom || custom_hooks_.inverse == nullptr) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "aggregate function has no inverse callback"));
+          Error::Create(ErrorCode::Internal, "aggregate function has no inverse callback"));
     }
     if (state.impl_ == nullptr) {
       state.impl_ = std::make_unique<AggregateState::Impl>();
@@ -1664,7 +1662,7 @@ Status AggregateFunction::Inverse(AggregateState& state, const AggregateFunction
     auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
     if (payload == nullptr) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+          Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
     }
     return custom_hooks_.inverse(payload->storage, context, arguments, custom_hooks_.user_data);
   } catch (const std::bad_alloc&) {
@@ -1677,46 +1675,46 @@ Status AggregateFunction::Inverse(AggregateState& state, const AggregateFunction
 Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
   try {
     if (state.function_ == nullptr) {
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is invalid"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is invalid"));
     }
     if (state.function_ != this) {
       return std::unexpected(
-          Error::Create(ErrorCode::kMisuse, "aggregate state belongs to another function"));
+          Error::Create(ErrorCode::Misuse, "aggregate state belongs to another function"));
     }
     if (state.finalized_) {
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is finalized"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "aggregate state is finalized"));
     }
     if (state.impl_ == nullptr) {
       if (state.fast_.active) {
         switch (kind_) {
-          case Kind::kCount:
+          case Kind::Count:
             return SqlValue::Integer(state.fast_.count);
-          case Kind::kSum:
+          case Kind::Sum:
             return state.fast_.count == 0 ? SqlValue{} : SqlValue::Integer(state.fast_.value);
-          case Kind::kTotal:
+          case Kind::Total:
             return SqlValue::Real(state.fast_.count == 0 ? 0.0
                                                          : static_cast<double>(state.fast_.value));
-          case Kind::kAverage:
+          case Kind::Average:
             return state.fast_.count == 0 ? SqlValue{}
                                           : SqlValue::Real(static_cast<double>(state.fast_.value) /
                                                            static_cast<double>(state.fast_.count));
-          case Kind::kMinimum:
-          case Kind::kMaximum:
+          case Kind::Minimum:
+          case Kind::Maximum:
             return state.fast_.has_value ? SqlValue::Integer(state.fast_.value) : SqlValue{};
           default:
             break;
         }
       }
-      if (kind_ == Kind::kCount) {
+      if (kind_ == Kind::Count) {
         return SqlValue::Integer(0);
       }
-      if (kind_ == Kind::kTotal) {
+      if (kind_ == Kind::Total) {
         return SqlValue::Real(0.0);
       }
-      if (kind_ == Kind::kJsonGroupArray || kind_ == Kind::kJsonGroupObject) {
-        return json1::MakeJsonTextValue(kind_ == Kind::kJsonGroupObject ? "{}" : "[]");
+      if (kind_ == Kind::JsonGroupArray || kind_ == Kind::JsonGroupObject) {
+        return json1::MakeJsonTextValue(kind_ == Kind::JsonGroupObject ? "{}" : "[]");
       }
-      if (kind_ == Kind::kCustom && custom_hooks_.value != nullptr) {
+      if (kind_ == Kind::Custom && custom_hooks_.value != nullptr) {
         state.impl_ = std::make_unique<AggregateState::Impl>();
         auto& payload = state.impl_->payload.emplace<CustomAggregateState>();
         return custom_hooks_.value(payload.storage, custom_hooks_.user_data);
@@ -1724,54 +1722,54 @@ Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
       return SqlValue{};
     }
     switch (kind_) {
-      case Kind::kCount: {
+      case Kind::Count: {
         const auto* payload = std::get_if<CountAggregateState>(&state.impl_->payload);
         if (payload == nullptr) {
           return std::unexpected(
-              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+              Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
         }
         return SqlValue::Integer(payload->count);
       }
-      case Kind::kSum:
-      case Kind::kTotal:
-      case Kind::kAverage: {
+      case Kind::Sum:
+      case Kind::Total:
+      case Kind::Average: {
         const auto* payload = std::get_if<NumericAggregateState>(&state.impl_->payload);
         if (payload == nullptr) {
           return std::unexpected(
-              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+              Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
         }
-        if (payload->count == 0 && (kind_ == Kind::kSum || kind_ == Kind::kAverage)) {
+        if (payload->count == 0 && (kind_ == Kind::Sum || kind_ == Kind::Average)) {
           return SqlValue{};
         }
-        if (kind_ == Kind::kSum && payload->approximate && payload->overflow) {
-          return std::unexpected(Error::Create(ErrorCode::kGeneric, "integer overflow"));
+        if (kind_ == Kind::Sum && payload->approximate && payload->overflow) {
+          return std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
         }
-        if (kind_ == Kind::kSum && !payload->approximate) {
+        if (kind_ == Kind::Sum && !payload->approximate) {
           return SqlValue::Integer(payload->integer_sum);
         }
         double numeric = NumericAggregateResult(*payload);
-        if (kind_ == Kind::kAverage) {
+        if (kind_ == Kind::Average) {
           numeric /= static_cast<double>(payload->count);
         }
         return SqlValue::Real(numeric);
       }
-      case Kind::kMinimum:
-      case Kind::kMaximum: {
+      case Kind::Minimum:
+      case Kind::Maximum: {
         const auto* payload = std::get_if<MinMaxAggregateState>(&state.impl_->payload);
         if (payload == nullptr) {
           return std::unexpected(
-              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+              Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
         }
         if (payload->best.has_value()) {
           return payload->best->Clone();
         }
         return SqlValue{};
       }
-      case Kind::kGroupConcat: {
+      case Kind::GroupConcat: {
         const auto* payload = std::get_if<GroupConcatAggregateState>(&state.impl_->payload);
         if (payload == nullptr) {
           return std::unexpected(
-              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+              Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
         }
         if (payload->error.has_value()) {
           return std::unexpected(*payload->error);
@@ -1781,20 +1779,20 @@ Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
         }
         return SqlValue{};
       }
-      case Kind::kJsonGroupArray:
-      case Kind::kJsonGroupObject: {
+      case Kind::JsonGroupArray:
+      case Kind::JsonGroupObject: {
         const auto* payload = std::get_if<json1::JsonGroupAggregateState>(&state.impl_->payload);
         if (payload == nullptr) {
           return std::unexpected(
-              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+              Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
         }
-        return json1::ValueJsonGroupAggregate(*payload, kind_ == Kind::kJsonGroupObject);
+        return json1::ValueJsonGroupAggregate(*payload, kind_ == Kind::JsonGroupObject);
       }
-      case Kind::kCustom: {
+      case Kind::Custom: {
         auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
         if (payload == nullptr) {
           return std::unexpected(
-              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+              Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
         }
         if (custom_hooks_.value != nullptr) {
           return custom_hooks_.value(payload->storage, custom_hooks_.user_data);
@@ -1823,18 +1821,18 @@ ColumnArgumentUse ScalarFunction::column_argument_use() const noexcept {
 Result<std::optional<SqlValue>> ScalarFunction::InvokeColumnMetadata(SqlValueType type,
                                                                      ByteCount size) const {
   switch (type) {
-    case SqlValueType::kNull:
-    case SqlValueType::kInteger:
-    case SqlValueType::kReal:
-    case SqlValueType::kText:
-    case SqlValueType::kBlob:
+    case SqlValueType::Null:
+    case SqlValueType::Integer:
+    case SqlValueType::Real:
+    case SqlValueType::Text:
+    case SqlValueType::Blob:
       break;
     default:
-      return std::unexpected(Error::Create(ErrorCode::kMisuse, "invalid column storage class"));
+      return std::unexpected(Error::Create(ErrorCode::Misuse, "invalid column storage class"));
   }
   const ColumnArgumentUse use = column_argument_use();
   if (use == ColumnArgumentUse::StorageType ||
-      (use == ColumnArgumentUse::BlobLength && type == SqlValueType::kBlob)) {
+      (use == ColumnArgumentUse::BlobLength && type == SqlValueType::Blob)) {
     auto result =
         use == ColumnArgumentUse::StorageType ? TypeofResult(type) : LengthResult(size.value());
     if (!result.has_value()) {
@@ -1850,7 +1848,7 @@ Result<SqlValue> ScalarFunction::Invoke(const ScalarFunctionContext& context,
   try {
     if (!arity_.Accepts(arguments.size())) {
       return std::unexpected(Error::Create(
-          ErrorCode::kGeneric,
+          ErrorCode::Generic,
           FunctionErrorMessage("wrong number of arguments to function ", name_, "()")));
     }
     if (custom_callback_ != nullptr) {
@@ -1858,7 +1856,7 @@ Result<SqlValue> ScalarFunction::Invoke(const ScalarFunctionContext& context,
     }
     if (callback_ == nullptr) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal,
+          Error::Create(ErrorCode::Internal,
                         FunctionErrorMessage("function has no scalar implementation: ", name_)));
     }
     return callback_(context, arguments);
@@ -1891,11 +1889,11 @@ Result<const ScalarFunction*> FunctionRegistry::Resolve(std::string_view name,
   }
   if (name_found) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric,
+        Error::Create(ErrorCode::Generic,
                       FunctionErrorMessage("wrong number of arguments to function ", name, "()")));
   }
   return std::unexpected(
-      Error::Create(ErrorCode::kGeneric, FunctionErrorMessage("no such function: ", name)));
+      Error::Create(ErrorCode::Generic, FunctionErrorMessage("no such function: ", name)));
 }
 
 Result<const AggregateFunction*> FunctionRegistry::ResolveAggregate(
@@ -1928,51 +1926,51 @@ Result<const AggregateFunction*> FunctionRegistry::ResolveAggregate(
   }
   if (name_found) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric,
+        Error::Create(ErrorCode::Generic,
                       FunctionErrorMessage("wrong number of arguments to function ", name, "()")));
   }
   return std::unexpected(
-      Error::Create(ErrorCode::kGeneric, FunctionErrorMessage("no such function: ", name)));
+      Error::Create(ErrorCode::Generic, FunctionErrorMessage("no such function: ", name)));
 }
 
 const FunctionRegistry& CoreFunctionRegistry() noexcept {
   static constexpr std::array kCoreAggregateFunctions{
-      AggregateFunction{"count", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
-                        FunctionCollationUse::kNone, AggregateExtremumKind::kNone,
-                        AggregateFunction::Kind::kCount},
-      AggregateFunction{"count", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                        FunctionCollationUse::kNone, AggregateExtremumKind::kNone,
-                        AggregateFunction::Kind::kCount},
-      AggregateFunction{"sum", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                        FunctionCollationUse::kNone, AggregateExtremumKind::kNone,
-                        AggregateFunction::Kind::kSum},
-      AggregateFunction{"total", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                        FunctionCollationUse::kNone, AggregateExtremumKind::kNone,
-                        AggregateFunction::Kind::kTotal},
-      AggregateFunction{"avg", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                        FunctionCollationUse::kNone, AggregateExtremumKind::kNone,
-                        AggregateFunction::Kind::kAverage},
-      AggregateFunction{"min", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                        FunctionCollationUse::kRequired, AggregateExtremumKind::kMinimum,
-                        AggregateFunction::Kind::kMinimum},
-      AggregateFunction{"max", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                        FunctionCollationUse::kRequired, AggregateExtremumKind::kMaximum,
-                        AggregateFunction::Kind::kMaximum},
-      AggregateFunction{"group_concat", FunctionArity::Exact(1),
-                        FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                        AggregateExtremumKind::kNone, AggregateFunction::Kind::kGroupConcat},
-      AggregateFunction{"group_concat", FunctionArity::Exact(2),
-                        FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                        AggregateExtremumKind::kNone, AggregateFunction::Kind::kGroupConcat},
-      AggregateFunction{"string_agg", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                        FunctionCollationUse::kNone, AggregateExtremumKind::kNone,
-                        AggregateFunction::Kind::kGroupConcat},
+      AggregateFunction{"count", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::None, AggregateExtremumKind::None,
+                        AggregateFunction::Kind::Count},
+      AggregateFunction{"count", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::None, AggregateExtremumKind::None,
+                        AggregateFunction::Kind::Count},
+      AggregateFunction{"sum", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::None, AggregateExtremumKind::None,
+                        AggregateFunction::Kind::Sum},
+      AggregateFunction{"total", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::None, AggregateExtremumKind::None,
+                        AggregateFunction::Kind::Total},
+      AggregateFunction{"avg", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::None, AggregateExtremumKind::None,
+                        AggregateFunction::Kind::Average},
+      AggregateFunction{"min", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::Required, AggregateExtremumKind::Minimum,
+                        AggregateFunction::Kind::Minimum},
+      AggregateFunction{"max", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::Required, AggregateExtremumKind::Maximum,
+                        AggregateFunction::Kind::Maximum},
+      AggregateFunction{"group_concat", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::None, AggregateExtremumKind::None,
+                        AggregateFunction::Kind::GroupConcat},
+      AggregateFunction{"group_concat", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::None, AggregateExtremumKind::None,
+                        AggregateFunction::Kind::GroupConcat},
+      AggregateFunction{"string_agg", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                        FunctionCollationUse::None, AggregateExtremumKind::None,
+                        AggregateFunction::Kind::GroupConcat},
       AggregateFunction{"json_group_array", FunctionArity::Exact(1),
-                        FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                        AggregateExtremumKind::kNone, AggregateFunction::Kind::kJsonGroupArray},
+                        FunctionDeterminism::Deterministic, FunctionCollationUse::None,
+                        AggregateExtremumKind::None, AggregateFunction::Kind::JsonGroupArray},
       AggregateFunction{"json_group_object", FunctionArity::Exact(2),
-                        FunctionDeterminism::kDeterministic, FunctionCollationUse::kNone,
-                        AggregateExtremumKind::kNone, AggregateFunction::Kind::kJsonGroupObject},
+                        FunctionDeterminism::Deterministic, FunctionCollationUse::None,
+                        AggregateExtremumKind::None, AggregateFunction::Kind::JsonGroupObject},
   };
   static constexpr FunctionRegistry kCoreRegistry{
       std::span<const ScalarFunction>{kCoreFunctions},

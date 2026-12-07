@@ -8,16 +8,16 @@
 namespace modern_sqlite {
 
 enum class DatabaseSchemaFormat : std::uint8_t {
-  kOne = 1,
-  kTwo = 2,
-  kThree = 3,
-  kFour = 4,
+  One = 1,
+  Two = 2,
+  Three = 3,
+  Four = 4,
 };
 
 enum class DatabaseTextEncoding : std::uint8_t {
-  kUtf8 = 1,
-  kUtf16LittleEndian = 2,
-  kUtf16BigEndian = 3,
+  Utf8 = 1,
+  Utf16LittleEndian = 2,
+  Utf16BigEndian = 3,
 };
 
 [[nodiscard]] Result<DatabaseSchemaFormat> NormalizeSchemaFormat(std::uint32_t raw);

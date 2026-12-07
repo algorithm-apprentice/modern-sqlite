@@ -112,8 +112,8 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
   }
 
   [[nodiscard]] ByteCount reclaimable_bytes() const noexcept override {
-    if (!heap.has_value() || state == BoundedTopNState::kPositioned ||
-        state == BoundedTopNState::kCandidatePending) {
+    if (!heap.has_value() || state == BoundedTopNState::Positioned ||
+        state == BoundedTopNState::CandidatePending) {
       return ByteCount{0};
     }
     return ByteCount{heap->retained_bytes};
@@ -147,8 +147,8 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
       return {};
     }
     std::vector<IndexColumnOrder> columns = descriptor.key_columns;
-    columns.emplace_back(BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst);
+    columns.emplace_back(BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First);
     auto comparison_info = IndexComparisonInfo::CopyOf(
         columns, IndexKeyShape{
                      .key_field_count = descriptor.key_field_count,
@@ -387,7 +387,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
       const std::size_t copied_bytes = copied->capacity().value();
       auto reserved = Account().Reserve(ByteCount{copied_bytes});
       if (!reserved.has_value() && physical_file_mode &&
-          reserved.error().code() == ErrorCode::kTooLarge &&
+          reserved.error().code() == ErrorCode::TooLarge &&
           !temporary_storage_detail::StatementStorageAccess::Failed(*statement_state)) {
         reserved = Account().ReserveWorkingSet(ByteCount{copied_bytes});
       }
@@ -449,7 +449,7 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
   std::optional<std::int64_t> pending_sequence;
   std::size_t pending_bytes = 0;
   std::size_t count = 0;
-  BoundedTopNState state = BoundedTopNState::kWriting;
+  BoundedTopNState state = BoundedTopNState::Writing;
   bool pending_after_eviction = false;
   bool pending_heap_candidate = false;
   std::optional<HeapBackend> heap;
@@ -458,15 +458,15 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
 
 std::string_view BoundedTopNStateName(BoundedTopNState state) noexcept {
   switch (state) {
-    case BoundedTopNState::kWriting:
+    case BoundedTopNState::Writing:
       return "writing";
-    case BoundedTopNState::kCandidatePending:
+    case BoundedTopNState::CandidatePending:
       return "candidate_pending";
-    case BoundedTopNState::kPositioned:
+    case BoundedTopNState::Positioned:
       return "positioned";
-    case BoundedTopNState::kExhausted:
+    case BoundedTopNState::Exhausted:
       return "exhausted";
-    case BoundedTopNState::kClosed:
+    case BoundedTopNState::Closed:
       return "closed";
   }
   return "unknown";
@@ -532,7 +532,7 @@ Result<BoundedTopN> BoundedTopN::Create(const RecordSorterDescriptor& descriptor
         impl->heap->entries.reserve(std::min<std::size_t>(bound, 256U));
         impl->heap->single_key = (descriptor.key_field_count == 1U);
         impl->heap->single_int_desc =
-            descriptor.key_columns[0].direction() == IndexSortDirection::kDescending;
+            descriptor.key_columns[0].direction() == IndexSortDirection::Descending;
         impl->heap->comparison_keys.reserve(descriptor.key_field_count);
         for (std::size_t index = 0U; index < descriptor.key_field_count; ++index) {
           impl->heap->comparison_keys.push_back(RecordValueComparisonKey{
@@ -558,7 +558,7 @@ Result<BoundedTopN> BoundedTopN::Create(const RecordSorterDescriptor& descriptor
 bool BoundedTopN::valid() const noexcept { return impl_ != nullptr; }
 
 BoundedTopNState BoundedTopN::state() const noexcept {
-  return impl_ == nullptr ? BoundedTopNState::kClosed : impl_->state;
+  return impl_ == nullptr ? BoundedTopNState::Closed : impl_->state;
 }
 
 std::size_t BoundedTopN::bound() const noexcept {
@@ -574,11 +574,11 @@ ByteCount BoundedTopN::memory_usage() const noexcept {
 }
 
 bool BoundedTopN::has_pending_candidate() const noexcept {
-  return impl_ != nullptr && impl_->state == BoundedTopNState::kCandidatePending;
+  return impl_ != nullptr && impl_->state == BoundedTopNState::CandidatePending;
 }
 
 std::optional<TopNInt64Threshold> BoundedTopN::TryGetInt64RejectThreshold() const noexcept {
-  if (impl_ == nullptr || impl_->state != BoundedTopNState::kWriting || !impl_->heap.has_value() ||
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::Writing || !impl_->heap.has_value() ||
       impl_->maximum_records == 0U ||
       temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
     return std::nullopt;
@@ -595,7 +595,7 @@ std::optional<TopNInt64Threshold> BoundedTopN::TryGetInt64RejectThreshold() cons
 }
 
 Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
-  if (impl_ == nullptr || impl_->state != BoundedTopNState::kWriting) {
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::Writing) {
     return std::unexpected(Misuse("top-N admission requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -612,7 +612,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
     return std::unexpected(Misuse("top-N candidate key shape does not match the descriptor"));
   }
   if (impl_->maximum_records == 0U) {
-    return TopNCheckResult::kRejected;
+    return TopNCheckResult::Rejected;
   }
   if (impl_->heap.has_value()) {
     auto spilled = impl_->SpillHeapToBtree();
@@ -657,7 +657,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
       return std::unexpected(std::move(error));
     }
     if (*comparison != std::weak_ordering::greater) {
-      return TopNCheckResult::kRejected;
+      return TopNCheckResult::Rejected;
     }
   }
 
@@ -701,12 +701,12 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
   impl_->pending_view = *view;
   impl_->pending_sequence = *sequence;
   impl_->pending_bytes = key_bytes;
-  impl_->state = BoundedTopNState::kCandidatePending;
-  return TopNCheckResult::kAccepted;
+  impl_->state = BoundedTopNState::CandidatePending;
+  return TopNCheckResult::Accepted;
 }
 
 Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlValue> key) {
-  if (impl_ == nullptr || impl_->state != BoundedTopNState::kWriting) {
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::Writing) {
     return std::unexpected(Misuse("top-N admission requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -719,7 +719,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
     return std::unexpected(Misuse("top-N candidate key shape does not match the descriptor"));
   }
   if (impl_->maximum_records == 0U) {
-    return TopNCheckResult::kRejected;
+    return TopNCheckResult::Rejected;
   }
 
   if (impl_->heap.has_value()) {
@@ -730,7 +730,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
         const bool better = hb.single_int_desc ? (*cand > hb.entries[0].fast_int_key)
                                                : (*cand < hb.entries[0].fast_int_key);
         if (!better) {
-          return TopNCheckResult::kRejected;
+          return TopNCheckResult::Rejected;
         }
       } else {
         auto worst_view =
@@ -741,14 +741,14 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
           return std::unexpected(std::move(error));
         }
         auto cmp = CompareIndexRecord(*worst_view, key, impl_->descriptor.key_columns,
-                                      EqualPrefixResult::kEquivalent);
+                                      EqualPrefixResult::Equivalent);
         if (!cmp.has_value()) {
           Error error = std::move(cmp.error());
           Close();
           return std::unexpected(std::move(error));
         }
         if (cmp->ordering != std::weak_ordering::greater) {
-          return TopNCheckResult::kRejected;
+          return TopNCheckResult::Rejected;
         }
       }
     }
@@ -760,8 +760,8 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
     }
     impl_->pending_sequence = *seq;
     impl_->pending_heap_candidate = true;
-    impl_->state = BoundedTopNState::kCandidatePending;
-    return TopNCheckResult::kAccepted;
+    impl_->state = BoundedTopNState::CandidatePending;
+    return TopNCheckResult::Accepted;
   }
 
   const bool full = impl_->count == impl_->maximum_records;
@@ -809,12 +809,12 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
               break;
             }
             const SqlValueType ftype = field->type();
-            if (ftype == SqlValueType::kNull) {
+            if (ftype == SqlValueType::Null) {
               backend.largest_key_values.emplace_back();
-            } else if (ftype == SqlValueType::kInteger) {
+            } else if (ftype == SqlValueType::Integer) {
               backend.largest_key_values.push_back(
                   SqlValue::Integer(field->integer_value().value_or(0)));
-            } else if (ftype == SqlValueType::kReal) {
+            } else if (ftype == SqlValueType::Real) {
               backend.largest_key_values.push_back(
                   SqlValue::Real(field->real_value().value_or(0.0)));
             } else {
@@ -829,7 +829,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
               backend.fast_single_int = true;
               backend.largest_int = *first_int;
               backend.single_int_desc =
-                  impl_->descriptor.key_columns[0].direction() == IndexSortDirection::kDescending;
+                  impl_->descriptor.key_columns[0].direction() == IndexSortDirection::Descending;
             } else {
               backend.fast_single_int = false;
             }
@@ -845,7 +845,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
       const bool better =
           backend.single_int_desc ? (*cand > backend.largest_int) : (*cand < backend.largest_int);
       if (!better) {
-        return TopNCheckResult::kRejected;
+        return TopNCheckResult::Rejected;
       }
     } else if (backend.has_largest_key) {
       auto cmp = CompareRecordValues(backend.largest_key_values, key, backend.comparison_keys);
@@ -856,7 +856,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
         return std::unexpected(std::move(error));
       }
       if (*cmp != std::weak_ordering::greater) {
-        return TopNCheckResult::kRejected;
+        return TopNCheckResult::Rejected;
       }
     } else {
       auto cmp = backend.Cursor().CompareCurrent(key);
@@ -867,7 +867,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
         return std::unexpected(std::move(error));
       }
       if (*cmp != std::weak_ordering::greater) {
-        return TopNCheckResult::kRejected;
+        return TopNCheckResult::Rejected;
       }
     }
   }
@@ -921,14 +921,14 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
   impl_->pending_view = *view;
   impl_->pending_sequence = *sequence;
   impl_->pending_bytes = key_bytes;
-  impl_->state = BoundedTopNState::kCandidatePending;
-  return TopNCheckResult::kAccepted;
+  impl_->state = BoundedTopNState::CandidatePending;
+  return TopNCheckResult::Accepted;
 }
 
 Status BoundedTopN::Insert(ByteBuffer record) { return InsertEncoded(record.view()); }
 
 Status BoundedTopN::InsertEncoded(ByteView record) {
-  if (impl_ == nullptr || impl_->state != BoundedTopNState::kCandidatePending ||
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::CandidatePending ||
       (!impl_->pending_view.has_value() && !impl_->pending_heap_candidate)) {
     return std::unexpected(Misuse("top-N insertion requires a pending candidate"));
   }
@@ -957,7 +957,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
     if (net_add != 0U) {
       auto res = impl_->Account().ReserveExcludingSelf(ByteCount{net_add});
       if (!res.has_value()) {
-        if (res.error().code() == ErrorCode::kTooLarge &&
+        if (res.error().code() == ErrorCode::TooLarge &&
             !temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
           auto sp = impl_->SpillHeapToBtree();
           if (!sp.has_value()) {
@@ -982,7 +982,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
         bool has_fast_int = false;
         if (hb.single_key) {
           RecordCursor rc = view->cursor();
-          if (const auto f0 = rc.Next(); f0.has_value() && f0->type() == SqlValueType::kInteger) {
+          if (const auto f0 = rc.Next(); f0.has_value() && f0->type() == SqlValueType::Integer) {
             fast_int = f0->integer_value().value_or(0);
             has_fast_int = true;
           }
@@ -1038,7 +1038,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
         impl_->count = hb.entries.size();
         impl_->pending_heap_candidate = false;
         impl_->pending_sequence.reset();
-        impl_->state = BoundedTopNState::kWriting;
+        impl_->state = BoundedTopNState::Writing;
         return {};
       } catch (const std::bad_alloc&) {
         if (net_add != 0U) {
@@ -1097,7 +1097,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
       ++impl_->count;
       impl_->pending_heap_candidate = false;
       impl_->pending_sequence.reset();
-      impl_->state = BoundedTopNState::kWriting;
+      impl_->state = BoundedTopNState::Writing;
       return {};
     } catch (const std::bad_alloc&) {
       Close();
@@ -1156,7 +1156,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
     ++impl_->count;
     impl_->pending_after_eviction = false;
     impl_->ClearPending();
-    impl_->state = BoundedTopNState::kWriting;
+    impl_->state = BoundedTopNState::Writing;
     return {};
   } catch (const std::bad_alloc&) {
     Error error = Error::OutOfMemory();
@@ -1170,7 +1170,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
 }
 
 Status BoundedTopN::Rewind() {
-  if (impl_ == nullptr || impl_->state != BoundedTopNState::kWriting) {
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::Writing) {
     return std::unexpected(Misuse("top-N rewind requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -1184,7 +1184,7 @@ Status BoundedTopN::Rewind() {
     Impl::HeapBackend& hb = *impl_->heap;
     if (hb.entries.empty()) {
       hb.current_record.reset();
-      impl_->state = BoundedTopNState::kExhausted;
+      impl_->state = BoundedTopNState::Exhausted;
       return {};
     }
     if (!hb.sorted) {
@@ -1201,7 +1201,7 @@ Status BoundedTopN::Rewind() {
       return std::unexpected(std::move(error));
     }
     hb.current_record = *parsed;
-    impl_->state = BoundedTopNState::kPositioned;
+    impl_->state = BoundedTopNState::Positioned;
     return {};
   }
   if (impl_->count == 0U) {
@@ -1209,7 +1209,7 @@ Status BoundedTopN::Rewind() {
       impl_->Btree().cursor.reset();
       impl_->Btree().cursor_at_largest = false;
     }
-    impl_->state = BoundedTopNState::kExhausted;
+    impl_->state = BoundedTopNState::Exhausted;
     return {};
   }
   auto cursor = impl_->EnsureCursor();
@@ -1233,12 +1233,12 @@ Status BoundedTopN::Rewind() {
     return std::unexpected(std::move(error));
   }
   impl_->Btree().cursor_at_largest = false;
-  impl_->state = BoundedTopNState::kPositioned;
+  impl_->state = BoundedTopNState::Positioned;
   return {};
 }
 
 Result<RecordView> BoundedTopN::current_record() const {
-  if (impl_ == nullptr || impl_->state != BoundedTopNState::kPositioned) {
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::Positioned) {
     return std::unexpected(Misuse("top-N has no current record"));
   }
   auto usable = impl_->CheckStorage();
@@ -1262,7 +1262,7 @@ Result<RecordView> BoundedTopN::current_record() const {
 }
 
 Result<bool> BoundedTopN::Next() {
-  if (impl_ == nullptr || impl_->state != BoundedTopNState::kPositioned) {
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::Positioned) {
     return std::unexpected(Misuse("top-N next requires a current record"));
   }
   auto usable = impl_->CheckStorage();
@@ -1276,7 +1276,7 @@ Result<bool> BoundedTopN::Next() {
     ++hb.read_index;
     if (hb.read_index >= hb.entries.size()) {
       hb.current_record.reset();
-      impl_->state = BoundedTopNState::kExhausted;
+      impl_->state = BoundedTopNState::Exhausted;
       return false;
     }
     auto parsed = RecordView::Parse(hb.entries[hb.read_index].record.view(),
@@ -1307,7 +1307,7 @@ Result<bool> BoundedTopN::Next() {
   if (!*advanced) {
     backend.cursor.reset();
     backend.cursor_at_largest = false;
-    impl_->state = BoundedTopNState::kExhausted;
+    impl_->state = BoundedTopNState::Exhausted;
     return false;
   }
   return true;
@@ -1385,7 +1385,7 @@ Status BoundedTopN::ResetContents(std::optional<std::size_t> residual_bound) {
       }
     }
   }
-  impl_->state = BoundedTopNState::kWriting;
+  impl_->state = BoundedTopNState::Writing;
   return {};
 }
 

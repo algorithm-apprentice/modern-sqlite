@@ -27,18 +27,18 @@ T Must(Result<T> result) {
 
 std::string ValueToString(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       std::ostringstream oss;
       oss << value.real_value().value_or(0.0);
       return oss.str();
     }
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return std::string{value.text_value().value_or(Utf8View{}).bytes()};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return "<blob>";
   }
   return "?";
@@ -53,7 +53,7 @@ void Exec(WriteSession& db, std::string_view sql) {
   WriteStatement& stmt = *prepared.statement;
   while (true) {
     const auto step = Must(stmt.Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -68,7 +68,7 @@ std::vector<std::vector<std::string>> QueryRows(WriteSession& db, std::string_vi
   }
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::vector<std::string> row;
@@ -101,7 +101,7 @@ bool ExpectQueryError(WriteSession& db, std::string_view sql) {
     if (!step.has_value()) {
       return true;
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       return false;
     }
   }

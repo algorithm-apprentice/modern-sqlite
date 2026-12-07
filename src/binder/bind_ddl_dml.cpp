@@ -6,11 +6,11 @@ namespace modern_sqlite::binder_detail {
 BindSelectResult StatementBinder::RunSelect() {
   if (!std::holds_alternative<SelectStatement>(tree_.statement())) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInvalidInput, {}, "syntax tree is not a SELECT statement"));
+        BinderError(BindErrorCode::InvalidInput, {}, "syntax tree is not a SELECT statement"));
   }
   const auto& select = std::get<SelectStatement>(tree_.statement());
   if (!ValidateTree(select)) {
-    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, select.span,
+    return std::unexpected(BinderError(BindErrorCode::InvalidInput, select.span,
                                        "syntax tree contains an invalid reference"));
   }
   BindExpected<void> initialized = InitializeCommon();
@@ -97,16 +97,16 @@ BindStatementResult StatementBinder::RunStatement() {
     return BoundStatement{std::in_place_type<BoundCreateVirtualTable>, std::move(*vtab)};
   }
   if (const auto* drop = std::get_if<DropStatement>(&tree_.statement()); drop != nullptr) {
-    if (drop->kind == DropObjectKind::kTable || drop->kind == DropObjectKind::kIndex) {
+    if (drop->kind == DropObjectKind::Table || drop->kind == DropObjectKind::Index) {
       BindExpected<BoundDropObject> dropped =
-          drop->kind == DropObjectKind::kTable ? RunDropTable() : RunDropIndex();
+          drop->kind == DropObjectKind::Table ? RunDropTable() : RunDropIndex();
       if (!dropped.has_value()) {
         return std::unexpected(std::move(dropped.error()));
       }
       return BoundStatement{std::in_place_type<BoundDropObject>, std::move(*dropped)};
     }
     BindExpected<BoundSchemaDdl> ddl =
-        drop->kind == DropObjectKind::kView ? RunDropView() : RunDropTrigger();
+        drop->kind == DropObjectKind::View ? RunDropView() : RunDropTrigger();
     if (!ddl.has_value()) {
       return std::unexpected(std::move(ddl.error()));
     }
@@ -187,10 +187,10 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     const Expression& expr = tree_.expression(attach->file_expression);
     if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
-        lit != nullptr && lit->kind == LiteralKind::kString) {
+        lit != nullptr && lit->kind == LiteralKind::String) {
       auto decoded = Dequote(lit->token);
       if (!decoded.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, expr.span,
                                            "invalid ATTACH database path literal"));
       }
       return BoundStatement{BoundAttachDatabase{
@@ -202,7 +202,7 @@ BindStatementResult StatementBinder::RunStatement() {
     select_sql.append(SpanText(expr.span));
     auto parsed = ParseOne(Utf8View{select_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, expr.span,
                                          "invalid ATTACH filename expression"));
     }
     auto bound_query = BindStatement(std::move(*parsed->tree), catalog_, environment_, options_);
@@ -211,7 +211,7 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     auto* sel = std::get_if<BoundSelect>(&*bound_query);
     if (sel == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, expr.span,
                                          "ATTACH filename must be a scalar expression"));
     }
     std::vector<std::optional<std::string>> param_names;
@@ -243,7 +243,7 @@ BindStatementResult StatementBinder::RunStatement() {
       }
       const auto resolved = catalog_->FindSchemaDatabaseIndex(*decoded_schema);
       if (!resolved.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kNoSuchTable, *vacuum->schema_name,
+        return std::unexpected(BinderError(BindErrorCode::NoSuchTable, *vacuum->schema_name,
                                            "unknown database " + *decoded_schema));
       }
       db_index = *resolved;
@@ -259,10 +259,10 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     const Expression& expr = tree_.expression(*vacuum->into_expression);
     if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
-        lit != nullptr && lit->kind == LiteralKind::kString) {
+        lit != nullptr && lit->kind == LiteralKind::String) {
       auto decoded = Dequote(lit->token);
       if (!decoded.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, expr.span,
                                            "invalid VACUUM INTO filename literal"));
       }
       return BoundStatement{BoundVacuum{
@@ -276,7 +276,7 @@ BindStatementResult StatementBinder::RunStatement() {
     select_sql.append(SpanText(expr.span));
     auto parsed = ParseOne(Utf8View{select_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, expr.span,
                                          "invalid VACUUM INTO filename expression"));
     }
     auto bound_query = BindStatement(std::move(*parsed->tree), catalog_, environment_, options_);
@@ -285,7 +285,7 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     auto* sel = std::get_if<BoundSelect>(&*bound_query);
     if (sel == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, expr.span,
                                          "VACUUM INTO filename must be a scalar expression"));
     }
     std::vector<std::optional<std::string>> param_names;
@@ -303,8 +303,8 @@ BindStatementResult StatementBinder::RunStatement() {
   }
   const SourceSpan span =
       std::visit([](const auto& statement) { return statement.span; }, tree_.statement());
-  return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, span,
-                                     "statement execution is not supported"));
+  return std::unexpected(
+      BinderError(BindErrorCode::UnsupportedFeature, span, "statement execution is not supported"));
 }
 
 BindExpected<BoundInsert> StatementBinder::RunInsert() {
@@ -324,20 +324,20 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     return std::unexpected(std::move(target.error()));
   }
   if (!insert.upserts.empty() || !insert.returning.empty()) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, insert.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, insert.span,
                                        "UPSERT and RETURNING require session execution"));
   }
 
   auto output = std::make_unique<BoundInsert::Impl>();
   output->target = std::move(*target);
-  output->conflict = (insert.conflict == ConflictAction::kDefault && trigger_context_ != nullptr)
+  output->conflict = (insert.conflict == ConflictAction::Default && trigger_context_ != nullptr)
                          ? trigger_context_->conflict_override
                          : insert.conflict;
   output->explicit_columns = !insert.columns.empty();
   if (std::holds_alternative<InsertDefaultValuesSource>(insert.source)) {
     if (!insert.columns.empty()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kColumnCountMismatch, insert.span,
+          BinderError(BindErrorCode::ColumnCountMismatch, insert.span,
                       "0 values for " + std::to_string(insert.columns.size()) + " columns"));
     }
     output->default_values = true;
@@ -358,7 +358,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   if (insert.columns.empty()) {
     implicit_columns.reserve(output->target.columns.size());
     for (const BoundMutationColumn& col : output->target.columns) {
-      if (col.generated_kind == GeneratedColumnKind::kNone) {
+      if (col.generated_kind == GeneratedColumnKind::None) {
         implicit_columns.push_back(col.column);
       }
     }
@@ -366,9 +366,9 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   const auto check_not_generated_insert = [&](const BoundMutationField& field,
                                               SourceSpan span) -> BindExpected<void> {
     if (field.column.has_value() && field.column->value < output->target.columns.size() &&
-        output->target.columns[field.column->value].generated_kind != GeneratedColumnKind::kNone) {
+        output->target.columns[field.column->value].generated_kind != GeneratedColumnKind::None) {
       return std::unexpected(
-          BinderError(BindErrorCode::kInvalidInput, span,
+          BinderError(BindErrorCode::InvalidInput, span,
                       "cannot INSERT into generated column \"" +
                           std::string{output->target.columns[field.column->value].name} + "\""));
     }
@@ -378,18 +378,18 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   if (const auto* select_source = std::get_if<InsertSelectSource>(&insert.source);
       select_source != nullptr) {
     if (select_source->query.value >= tree_.select_queries().size()) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, select_source->span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, select_source->span,
                                          "INSERT SELECT query reference is out of range"));
     }
     if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, select_source->span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, select_source->span,
                                          "bound query identity overflow"));
     }
     const BoundQueryId source_id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
     impl_->nested_queries.push_back(BoundQuery{
         .id = source_id,
         .parent = active_query_,
-        .destination = BoundQueryDestination::kMaterialized,
+        .destination = BoundQueryDestination::Materialized,
     });
     BindExpected<void> bound_select;
     {
@@ -409,7 +409,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     const std::size_t target_count =
         insert.columns.empty() ? implicit_columns.size() : insert.columns.size();
     if (source_column_count != target_count) {
-      return std::unexpected(BinderError(BindErrorCode::kColumnCountMismatch, insert.span,
+      return std::unexpected(BinderError(BindErrorCode::ColumnCountMismatch, insert.span,
                                          std::to_string(source_column_count) + " values for " +
                                              std::to_string(target_count) + " columns"));
     }
@@ -451,7 +451,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   const std::size_t target_count =
       insert.columns.empty() ? implicit_columns.size() : insert.columns.size();
   if (values.size() != target_count) {
-    return std::unexpected(BinderError(BindErrorCode::kColumnCountMismatch, insert.span,
+    return std::unexpected(BinderError(BindErrorCode::ColumnCountMismatch, insert.span,
                                        std::to_string(values.size()) + " values for " +
                                            std::to_string(target_count) + " columns"));
   }
@@ -518,7 +518,7 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
     return std::unexpected(std::move(target.error()));
   }
   if (!update.returning.empty()) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, update.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, update.span,
                                        "RETURNING requires session execution"));
   }
   if (auto source = PublishMutationSource(*target); !source.has_value()) {
@@ -527,7 +527,7 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
 
   auto output = std::make_unique<BoundUpdate::Impl>();
   output->target = std::move(*target);
-  output->conflict = (update.conflict == ConflictAction::kDefault && trigger_context_ != nullptr)
+  output->conflict = (update.conflict == ConflictAction::Default && trigger_context_ != nullptr)
                          ? trigger_context_->conflict_override
                          : update.conflict;
   output->target.check_source_column_begin = 0U;
@@ -544,9 +544,9 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
       resolved = field->value();
       if (resolved.column.has_value() && resolved.column->value < output->target.columns.size() &&
           output->target.columns[resolved.column->value].generated_kind !=
-              GeneratedColumnKind::kNone) {
+              GeneratedColumnKind::None) {
         return std::unexpected(BinderError(
-            BindErrorCode::kInvalidInput, assignment.column,
+            BindErrorCode::InvalidInput, assignment.column,
             "cannot UPDATE generated column \"" +
                 std::string{output->target.columns[resolved.column->value].name} + "\""));
       }
@@ -597,7 +597,7 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
       if (!rejected.has_value()) {
         return std::unexpected(std::move(rejected.error()));
       }
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, assignment.column,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, assignment.column,
                                          "UPDATE target changed during binding"));
     }
   }
@@ -647,7 +647,7 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
     return std::unexpected(std::move(target.error()));
   }
   if (!delete_statement.returning.empty()) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, delete_statement.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, delete_statement.span,
                                        "RETURNING requires session execution"));
   }
   if (auto source = PublishMutationSource(*target); !source.has_value()) {
@@ -687,13 +687,13 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   }
   if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(
-        BinderError(BindErrorCode::kUnsupportedFeature, table.name.span, "invalid table name"));
+        BinderError(BindErrorCode::UnsupportedFeature, table.name.span, "invalid table name"));
   }
   std::uint16_t target_db_index = kMainDatabaseIndex;
   std::string target_schema_name{catalog_->schema_name()};
   if (table.temporary) {
     if (parts->size() == 2U && !IsTempSchemaName(parts->front())) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, table.name.span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, table.name.span,
                                          "temporary table name must be unqualified"));
     }
     target_db_index = kTempDatabaseIndex;
@@ -701,7 +701,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   } else if (parts->size() == 2U) {
     const auto resolved_db = catalog_->FindSchemaDatabaseIndex(parts->front());
     if (!resolved_db.has_value()) {
-      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, table.name.span,
+      return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchTable, table.name.span,
                                                "unknown database " + std::string{parts->front()}));
     }
     target_db_index = *resolved_db;
@@ -711,12 +711,12 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   const std::string_view table_name = parts->back();
   if (HasSqlitePrefix(table_name)) {
     return std::unexpected(
-        SchemaLookupError(BindErrorCode::kObjectNameReserved, table.name.span,
+        SchemaLookupError(BindErrorCode::ObjectNameReserved, table.name.span,
                           "object name reserved for internal use: " + std::string{table_name}));
   }
   if (catalog_->FindIndex(table_name, target_db_index).has_value()) {
     return std::unexpected(
-        SchemaLookupError(BindErrorCode::kTableAlreadyExists, table.name.span,
+        SchemaLookupError(BindErrorCode::TableAlreadyExists, table.name.span,
                           "there is already an index named " + std::string{table_name}));
   }
 
@@ -728,16 +728,16 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   output->table_name = std::string{table_name};
   output->if_not_exists = table.if_not_exists;
   const bool conflict_view = (target_db_index == kMainDatabaseIndex &&
-                              catalog_->FindView(table_name, SchemaScope::kMain).has_value()) ||
+                              catalog_->FindView(table_name, SchemaScope::Main).has_value()) ||
                              (target_db_index == kTempDatabaseIndex &&
-                              catalog_->FindView(table_name, SchemaScope::kTemp).has_value());
+                              catalog_->FindView(table_name, SchemaScope::Temp).has_value());
   const bool conflict_vtab =
       target_db_index == kMainDatabaseIndex && catalog_->FindVirtualTable(table_name).has_value();
   if (catalog_->FindTable(table_name, target_db_index).has_value() || conflict_view ||
       conflict_vtab) {
     if (!table.if_not_exists) {
       return std::unexpected(
-          SchemaLookupError(BindErrorCode::kTableAlreadyExists, table.name.span,
+          SchemaLookupError(BindErrorCode::TableAlreadyExists, table.name.span,
                             "table " + std::string{table_name} + " already exists"));
     }
     output->no_op = true;
@@ -745,7 +745,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   }
 
   if (table.without_rowid) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, table.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, table.span,
                                        "CREATE TABLE shape is not supported"));
   }
 
@@ -773,7 +773,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     if (std::ranges::any_of(column_names, [&column_name](const std::string& existing) {
           return NamesEqual(existing, *column_name);
         })) {
-      return std::unexpected(BinderError(BindErrorCode::kDuplicateColumn, column.name,
+      return std::unexpected(BinderError(BindErrorCode::DuplicateColumn, column.name,
                                          "duplicate column name: " + *column_name));
     }
     column_names.push_back(*column_name);
@@ -786,23 +786,23 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       }
       declared_type = std::move(*decoded_type);
     }
-    TypeAffinity affinity = TypeAffinity::kBlob;
+    TypeAffinity affinity = TypeAffinity::Blob;
     if (table.strict) {
       if (!declared_type.has_value()) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInvalidInput, column.name,
+            BinderError(BindErrorCode::InvalidInput, column.name,
                         "missing datatype for " + std::string{table_name} + "." + *column_name));
       }
       if (NamesEqual(*declared_type, "INT") || NamesEqual(*declared_type, "INTEGER")) {
-        affinity = TypeAffinity::kInteger;
+        affinity = TypeAffinity::Integer;
       } else if (NamesEqual(*declared_type, "REAL")) {
-        affinity = TypeAffinity::kReal;
+        affinity = TypeAffinity::Real;
       } else if (NamesEqual(*declared_type, "TEXT")) {
-        affinity = TypeAffinity::kText;
+        affinity = TypeAffinity::Text;
       } else if (NamesEqual(*declared_type, "BLOB") || NamesEqual(*declared_type, "ANY")) {
-        affinity = TypeAffinity::kBlob;
+        affinity = TypeAffinity::Blob;
       } else {
-        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, *column.type_name,
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, *column.type_name,
                                            "unknown datatype for " + std::string{table_name} + "." +
                                                *column_name + ": \"" + *declared_type + "\""));
       }
@@ -829,7 +829,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
           return std::unexpected(std::move(decoded.error()));
         }
         if (FindRegisteredCollation(*decoded) == nullptr) {
-          return std::unexpected(BinderError(BindErrorCode::kNoSuchCollation, collate->collation,
+          return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, collate->collation,
                                              "no such collation sequence: " + *decoded));
         }
         collation_name = std::move(*decoded);
@@ -839,7 +839,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
               std::get_if<DefaultColumnConstraint>(&constraint.payload);
           default_constraint != nullptr) {
         if (column_is_generated[index]) {
-          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+          return std::unexpected(BinderError(BindErrorCode::InvalidInput, constraint.span,
                                              "cannot use DEFAULT on a generated column"));
         }
         auto validated = ValidateCreateDefault(default_constraint->expression, *column_name);
@@ -852,7 +852,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       if (const auto* generated = std::get_if<GeneratedColumnConstraint>(&constraint.payload);
           generated != nullptr) {
         if (column_is_generated[index] || default_expression.has_value()) {
-          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+          return std::unexpected(BinderError(BindErrorCode::InvalidInput, constraint.span,
                                              "error in generated column \"" + *column_name + "\""));
         }
         column_is_generated[index] = true;
@@ -866,7 +866,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
           std::holds_alternative<DeferrableColumnConstraint>(constraint.payload)) {
         continue;
       }
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, constraint.span,
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, constraint.span,
                                          "column constraint is not supported"));
     }
     if (!column_is_generated[index]) {
@@ -889,7 +889,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   struct PendingAutoIndex {
     std::string name;
     bool is_primary_key = false;
-    ConflictAction conflict = ConflictAction::kDefault;
+    ConflictAction conflict = ConflictAction::Default;
     std::vector<BoundCreateIndexTerm> terms;
   };
   std::vector<PendingAutoIndex> pending_indexes;
@@ -915,11 +915,11 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       if (!same) {
         continue;
       }
-      if (existing.conflict == ConflictAction::kDefault) {
+      if (existing.conflict == ConflictAction::Default) {
         existing.conflict = conflict;
-      } else if (conflict != ConflictAction::kDefault && conflict != existing.conflict) {
+      } else if (conflict != ConflictAction::Default && conflict != existing.conflict) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInvalidInput, span,
+            BinderError(BindErrorCode::InvalidInput, span,
                         "conflicting ON CONFLICT clauses on equivalent constraints"));
       }
       if (is_pk) {
@@ -966,19 +966,19 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       }
       if (col_parts->size() != 1U) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInvalidInput, term.span,
+            BinderError(BindErrorCode::InvalidInput, term.span,
                         "qualified column names are not allowed in constraints"));
       }
       col_name = std::string{col_parts->front()};
     } else if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
-               lit != nullptr && lit->kind == LiteralKind::kString) {
+               lit != nullptr && lit->kind == LiteralKind::String) {
       BindExpected<std::string> decoded = Dequote(lit->token);
       if (!decoded.has_value()) {
         return std::unexpected(std::move(decoded.error()));
       }
       col_name = std::move(*decoded);
     } else {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, term.span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, term.span,
                                          "expressions prohibited in PRIMARY KEY and UNIQUE"));
     }
     std::optional<ColumnId> col_id;
@@ -990,7 +990,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     }
     if (!col_id.has_value()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kNoSuchColumn, term.span, "no such column: " + *col_name));
+          BinderError(BindErrorCode::NoSuchColumn, term.span, "no such column: " + *col_name));
     }
     std::string collation = column_collations[col_id->value];
     if (collation_span.has_value()) {
@@ -999,7 +999,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         return std::unexpected(std::move(decoded.error()));
       }
       if (FindRegisteredCollation(*decoded) == nullptr) {
-        return std::unexpected(BinderError(BindErrorCode::kNoSuchCollation, *collation_span,
+        return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, *collation_span,
                                            "no such collation sequence: " + *decoded));
       }
       collation = std::move(*decoded);
@@ -1008,8 +1008,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         .column = *col_id,
         .affinity = output->columns[col_id->value].affinity,
         .collation_name = std::move(collation),
-        .order =
-            term.order == SortOrder::kDescending ? SortOrder::kDescending : SortOrder::kAscending,
+        .order = term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending,
         .rowid = false,
     };
   };
@@ -1020,13 +1019,13 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
                                     SourceSpan span) -> BindExpected<void> {
     if (primary_seen) {
       return std::unexpected(
-          BinderError(BindErrorCode::kDuplicateColumn, span,
+          BinderError(BindErrorCode::DuplicateColumn, span,
                       "table \"" + std::string{table_name} + "\" has more than one primary key"));
     }
     primary_seen = true;
     for (const BoundCreateIndexTerm& term : terms) {
       if (column_is_generated[term.column.value]) {
-        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
                                            "generated columns cannot be part of the PRIMARY KEY"));
       }
     }
@@ -1037,7 +1036,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     }
     if (has_autoinc && !is_rowid_alias) {
       return std::unexpected(
-          BinderError(BindErrorCode::kInvalidInput, span,
+          BinderError(BindErrorCode::InvalidInput, span,
                       "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"));
     }
     if (is_rowid_alias) {
@@ -1063,12 +1062,12 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
             .column = ColumnId{col_idx},
             .affinity = output->columns[col_idx].affinity,
             .collation_name = column_collations[col_idx],
-            .order = key->order == SortOrder::kDescending ? SortOrder::kDescending
-                                                          : SortOrder::kAscending,
+            .order =
+                key->order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending,
             .rowid = false,
         }};
         if (auto ok = register_primary(std::move(terms), key->conflict, key->autoincrement,
-                                       ColumnId{col_idx}, key->order == SortOrder::kDescending,
+                                       ColumnId{col_idx}, key->order == SortOrder::Descending,
                                        constraint.span);
             !ok.has_value()) {
           return std::unexpected(std::move(ok.error()));
@@ -1079,7 +1078,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
             .column = ColumnId{col_idx},
             .affinity = output->columns[col_idx].affinity,
             .collation_name = column_collations[col_idx],
-            .order = SortOrder::kAscending,
+            .order = SortOrder::Ascending,
             .rowid = false,
         }};
         if (auto ok = add_auto_index(false, unique->conflict, std::move(terms), constraint.span);
@@ -1099,7 +1098,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
           return std::unexpected(std::move(parent_table.error()));
         }
         if (!fk->clause.parent_columns.empty() && fk->clause.parent_columns.size() != 1U) {
-          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+          return std::unexpected(BinderError(BindErrorCode::InvalidInput, constraint.span,
                                              "foreign key on " + column_names[col_idx] +
                                                  " should reference only one column of table " +
                                                  *parent_table));
@@ -1159,7 +1158,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       if (!fk->clause.parent_columns.empty() &&
           fk->clause.parent_columns.size() != fk->columns.size()) {
         return std::unexpected(
-            BinderError(BindErrorCode::kInvalidInput, constraint.span,
+            BinderError(BindErrorCode::InvalidInput, constraint.span,
                         "number of columns in foreign key does not match the number of columns in "
                         "the referenced table"));
       }
@@ -1181,7 +1180,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         }
         if (!found) {
           return std::unexpected(
-              BinderError(BindErrorCode::kNoSuchColumn, col_span,
+              BinderError(BindErrorCode::NoSuchColumn, col_span,
                           "unknown column \"" + *col_name + "\" in foreign key definition"));
         }
       }
@@ -1195,7 +1194,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   }
 
   if (non_generated_count == 0U) {
-    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, table.span,
+    return std::unexpected(BinderError(BindErrorCode::InvalidInput, table.span,
                                        "must have at least one non-generated column"));
   }
   std::vector<std::vector<bool>> gen_deps(table.columns.size());
@@ -1223,7 +1222,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
             }
           }
         } else if (const auto* lit = std::get_if<LiteralExpression>(&e.payload);
-                   lit != nullptr && lit->kind == LiteralKind::kString) {
+                   lit != nullptr && lit->kind == LiteralKind::String) {
           const std::string_view tok = SpanText(lit->token);
           if (!tok.empty() && tok.front() == '"') {
             if (auto cname = Dequote(lit->token); cname.has_value()) {
@@ -1309,7 +1308,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         for (std::size_t c = 0; c < table.columns.size(); ++c) {
           if (!available[c]) {
             return std::unexpected(
-                BinderError(BindErrorCode::kInvalidInput, table.columns[c].span,
+                BinderError(BindErrorCode::InvalidInput, table.columns[c].span,
                             "generated column loop on \"" + column_names[c] + "\""));
           }
         }
@@ -1353,14 +1352,14 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   }
   if (index_parts->empty() || index_parts->size() > 2U) {
     return std::unexpected(
-        BinderError(BindErrorCode::kUnsupportedFeature, index.name.span, "invalid index name"));
+        BinderError(BindErrorCode::UnsupportedFeature, index.name.span, "invalid index name"));
   }
   std::optional<std::uint16_t> explicit_db;
   if (index_parts->size() == 2U) {
     explicit_db = catalog_->FindSchemaDatabaseIndex(index_parts->front());
     if (!explicit_db.has_value()) {
       return std::unexpected(
-          SchemaLookupError(BindErrorCode::kNoSuchTable, index.name.span,
+          SchemaLookupError(BindErrorCode::NoSuchTable, index.name.span,
                             "unknown database " + std::string{index_parts->front()}));
     }
   }
@@ -1369,7 +1368,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
     return std::unexpected(std::move(table_parts.error()));
   }
   if (table_parts->size() != 1U) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, index.table.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, index.table.span,
                                        "CREATE INDEX table names must be unqualified"));
   }
 
@@ -1381,30 +1380,30 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   if (!table_id.has_value()) {
     const std::string prefix =
         explicit_db.has_value() ? (std::string{index_parts->front()} + ".") : std::string{"main."};
-    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, index.table.span,
+    return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchTable, index.table.span,
                                              "no such table: " + prefix + std::string{table_name}));
   }
   const CatalogTable& table = catalog_->table(*table_id);
   const std::uint16_t target_db_index = table.database_index;
   if (table.without_rowid || HasSqlitePrefix(table.name)) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, index.table.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, index.table.span,
                                        "table shape is not supported for CREATE INDEX"));
   }
   if (HasSqlitePrefix(index_name)) {
     return std::unexpected(
-        BinderError(BindErrorCode::kObjectNameReserved, index.name.span,
+        BinderError(BindErrorCode::ObjectNameReserved, index.name.span,
                     "object name reserved for internal use: " + std::string{index_name}));
   }
   const bool conflict_view = (target_db_index == kMainDatabaseIndex &&
-                              catalog_->FindView(index_name, SchemaScope::kMain).has_value()) ||
+                              catalog_->FindView(index_name, SchemaScope::Main).has_value()) ||
                              (target_db_index == kTempDatabaseIndex &&
-                              catalog_->FindView(index_name, SchemaScope::kTemp).has_value());
+                              catalog_->FindView(index_name, SchemaScope::Temp).has_value());
   const bool conflict_vtab =
       target_db_index == kMainDatabaseIndex && catalog_->FindVirtualTable(index_name).has_value();
   if (catalog_->FindTable(index_name, target_db_index).has_value() || conflict_view ||
       conflict_vtab) {
     return std::unexpected(
-        BinderError(BindErrorCode::kTableAlreadyExists, index.name.span,
+        BinderError(BindErrorCode::TableAlreadyExists, index.name.span,
                     "there is already a table or view named " + std::string{index_name}));
   }
 
@@ -1423,7 +1422,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
 
   if (catalog_->FindIndex(index_name, target_db_index).has_value()) {
     if (!index.if_not_exists) {
-      return std::unexpected(BinderError(BindErrorCode::kIndexAlreadyExists, index.name.span,
+      return std::unexpected(BinderError(BindErrorCode::IndexAlreadyExists, index.name.span,
                                          "index " + std::string{index_name} + " already exists"));
     }
     output->no_op = true;
@@ -1431,7 +1430,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   }
 
   if (index.where.has_value()) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, index.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, index.span,
                                        "partial indexes are not supported"));
   }
 
@@ -1460,7 +1459,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
     const Expression& expression = tree_.expression(expression_id);
     const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
     if (identifier == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, term.span,
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, term.span,
                                          "index expressions are not supported"));
     }
     BindExpected<DecodedNameParts> column_parts = NameParts(identifier->name);
@@ -1468,14 +1467,14 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
       return std::unexpected(std::move(column_parts.error()));
     }
     if (column_parts->size() != 1U) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, term.span,
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, term.span,
                                          "qualified index terms are not supported"));
     }
     const std::optional<ColumnId> column_id =
         catalog_->FindColumn(*table_id, column_parts->front());
     if (!column_id.has_value()) {
       return std::unexpected(
-          SchemaLookupError(BindErrorCode::kNoSuchColumn, term.span,
+          SchemaLookupError(BindErrorCode::NoSuchColumn, term.span,
                             "no such column: " + std::string{column_parts->front()}));
     }
     const CatalogColumn& column = table.columns[column_id->value];
@@ -1488,7 +1487,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
       collation_name = std::move(*decoded);
     }
     if (FindRegisteredCollation(collation_name) == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kNoSuchCollation, term.span,
+      return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, term.span,
                                          "no such collation sequence: " + collation_name));
     }
     const bool rowid = table.rowid_alias == *column_id;
@@ -1498,8 +1497,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
         .column = *column_id,
         .affinity = column.affinity,
         .collation_name = std::move(collation_name),
-        .order =
-            term.order == SortOrder::kDescending ? SortOrder::kDescending : SortOrder::kAscending,
+        .order = term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending,
         .rowid = rowid,
     });
   }
@@ -1544,7 +1542,7 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
   if (const std::optional<TableId> stat1 = catalog_->FindTable("sqlite_stat1"); stat1.has_value()) {
     const CatalogTable& table = catalog_->table(*stat1);
     if (table.without_rowid || table.root_page.value == 0U) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, analyze.span,
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, analyze.span,
                                          "sqlite_stat1 has an unsupported table shape"));
     }
     output->stat1_root_page = table.root_page;
@@ -1559,30 +1557,30 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
     }
     if (parts->empty() || parts->size() > 2U ||
         (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, analyze.target->span,
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, analyze.target->span,
                                          "only the main schema can be analyzed"));
     }
     if (parts->size() == 1U && NamesEqual(parts->front(), catalog_->schema_name())) {
-      output->scope = BoundAnalyzeScope::kDatabase;
+      output->scope = BoundAnalyzeScope::Database;
     } else {
       const std::string_view object_name = parts->back();
       selected_index = catalog_->FindIndex(object_name);
       if (selected_index.has_value()) {
-        output->scope = BoundAnalyzeScope::kIndex;
+        output->scope = BoundAnalyzeScope::Index;
         output->scope_name = catalog_->index(*selected_index).name;
       } else {
         selected_table = catalog_->FindTable(object_name);
         if (!selected_table.has_value()) {
           return std::unexpected(
-              SchemaLookupError(BindErrorCode::kNoSuchTable, analyze.target->span,
+              SchemaLookupError(BindErrorCode::NoSuchTable, analyze.target->span,
                                 "no such table or index: " + std::string{object_name}));
         }
         if (HasSqlitePrefix(catalog_->table(*selected_table).name)) {
           return std::unexpected(
-              BinderError(BindErrorCode::kNoSuchTable, analyze.target->span,
+              BinderError(BindErrorCode::NoSuchTable, analyze.target->span,
                           "no such table or index: " + std::string{object_name}));
         }
-        output->scope = BoundAnalyzeScope::kTable;
+        output->scope = BoundAnalyzeScope::Table;
         output->scope_name = catalog_->table(*selected_table).name;
       }
     }
@@ -1595,25 +1593,25 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
         index.key_term_count > std::numeric_limits<std::uint32_t>::max() ||
         index.terms.size() < index.key_term_count ||
         index.terms.size() > std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, analyze.span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, analyze.span,
                                          "catalog index metadata is invalid for ANALYZE"));
     }
     BoundAnalyzeIndex bound{
         .root_page = index.root_page,
         .table_name = table.name,
-        .index_name = table.without_rowid && index.origin == IndexOrigin::kPrimaryKey ? table.name
-                                                                                      : index.name,
+        .index_name = table.without_rowid && index.origin == IndexOrigin::PrimaryKey ? table.name
+                                                                                     : index.name,
         .key_term_count = static_cast<std::uint32_t>(index.key_term_count),
         .columns = {},
         .unique = index.unique,
         .unique_not_null = index.unique_not_null,
-        .primary_without_rowid = table.without_rowid && index.origin == IndexOrigin::kPrimaryKey,
+        .primary_without_rowid = table.without_rowid && index.origin == IndexOrigin::PrimaryKey,
         .partial = index.partial_predicate.has_value(),
     };
     bound.columns.reserve(index.terms.size());
     for (const CatalogIndexTerm& term : index.terms) {
       if (FindRegisteredCollation(term.collation_name) == nullptr) {
-        return std::unexpected(BinderError(BindErrorCode::kNoSuchCollation, analyze.span,
+        return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, analyze.span,
                                            "no such collation sequence: " + term.collation_name));
       }
       bound.columns.push_back(BoundAnalyzeIndexColumn{
@@ -1648,7 +1646,7 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
     if (!has_nonpartial_index && !table.without_rowid) {
       if (table.columns.empty() ||
           table.columns.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, analyze.span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, analyze.span,
                                            "catalog table metadata is invalid for ANALYZE"));
       }
       output->tables.push_back(BoundAnalyzeTable{
@@ -1678,19 +1676,19 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
 BindExpected<void> StatementBinder::ValidateEnvironment() const {
   if (catalog_ == nullptr) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInvalidInput, {}, "catalog snapshot is null"));
+        BinderError(BindErrorCode::InvalidInput, {}, "catalog snapshot is null"));
   }
   if (!LimitsAreRepresentable()) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInvalidInput, {}, "binder limit exceeds bound ID range"));
+        BinderError(BindErrorCode::InvalidInput, {}, "binder limit exceeds bound ID range"));
   }
   if (FindRegisteredCollation("BINARY") == nullptr) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInvalidInput, {}, "BINARY collation is not registered"));
+        BinderError(BindErrorCode::InvalidInput, {}, "BINARY collation is not registered"));
   }
   if (std::ranges::any_of(environment_.collations(),
                           [](const Collation* collation) { return collation == nullptr; })) {
-    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, {},
+    return std::unexpected(BinderError(BindErrorCode::InvalidInput, {},
                                        "collation registry contains a null descriptor"));
   }
   return {};
@@ -1706,7 +1704,7 @@ BindExpected<void> StatementBinder::ValidateWithClauseDuplicates(const WithClaus
     }
     for (const std::string& existing : seen) {
       if (NamesEqual(existing, *name)) {
-        return std::unexpected(BinderError(BindErrorCode::kTableAlreadyExists, cte.name,
+        return std::unexpected(BinderError(BindErrorCode::TableAlreadyExists, cte.name,
                                            "duplicate WITH table name: " + *name));
       }
     }
@@ -1771,7 +1769,7 @@ BindExpected<void> StatementBinder::InitializeCommon() {
   for (const SelectStatement& query : tree_.select_queries()) {
     const std::size_t count = query.compounds.size() + 1U;
     if (count > impl_->query_cores.max_size() - core_count) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, query.span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, query.span,
                                          "bound query core arena size overflow"));
     }
     core_count += count;
@@ -1791,7 +1789,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
     return std::unexpected(std::move(parts.error()));
   }
   if (parts->empty() || parts->size() > 2U) {
-    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
+    return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchTable, name.span,
                                              "no such table: " + std::string{SpanText(name.span)}));
   }
   std::optional<std::uint16_t> explicit_db;
@@ -1799,7 +1797,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
     explicit_db = catalog_->FindSchemaDatabaseIndex(parts->front());
     if (!explicit_db.has_value()) {
       return std::unexpected(
-          SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
+          SchemaLookupError(BindErrorCode::NoSuchTable, name.span,
                             "no such table: " + std::string{SpanText(name.span)}));
     }
   }
@@ -1808,19 +1806,19 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
   const std::string_view requested_name = parts->back();
   if (IsSchemaTableName(requested_name) ||
       (!explicit_main && IsTempSchemaTableName(requested_name))) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, name.span,
                                        "sqlite_schema mutation is not supported"));
   }
-  if (explicit_temp && catalog_->FindView(requested_name, SchemaScope::kTemp).has_value()) {
+  if (explicit_temp && catalog_->FindView(requested_name, SchemaScope::Temp).has_value()) {
     return std::unexpected(
-        BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+        BinderError(BindErrorCode::UnsupportedFeature, name.span,
                     "cannot modify " + std::string{requested_name} + " because it is a view"));
   }
   if (!explicit_db.has_value() &&
       !catalog_->FindTable(requested_name, kTempDatabaseIndex).has_value() &&
-      catalog_->FindView(requested_name, SchemaScope::kTemp).has_value()) {
+      catalog_->FindView(requested_name, SchemaScope::Temp).has_value()) {
     return std::unexpected(
-        BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+        BinderError(BindErrorCode::UnsupportedFeature, name.span,
                     "cannot modify " + std::string{requested_name} + " because it is a view"));
   }
   const std::optional<TableId> table_id = explicit_db.has_value()
@@ -1828,17 +1826,17 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
                                               : catalog_->FindTable(requested_name);
   if (!table_id.has_value()) {
     if ((!explicit_db.has_value() || explicit_main) &&
-        catalog_->FindView(requested_name, SchemaScope::kMain).has_value()) {
+        catalog_->FindView(requested_name, SchemaScope::Main).has_value()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+          BinderError(BindErrorCode::UnsupportedFeature, name.span,
                       "cannot modify " + std::string{requested_name} + " because it is a view"));
     }
-    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
+    return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchTable, name.span,
                                              "no such table: " + std::string{SpanText(name.span)}));
   }
   const CatalogTable& table = catalog_->table(*table_id);
   if (table.without_rowid) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, name.span,
                                        "table shape is not supported for mutation"));
   }
 
@@ -1847,12 +1845,12 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
     const std::optional<TableId> seq_id =
         catalog_->FindTable("sqlite_sequence", table.database_index);
     if (!seq_id.has_value()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, name.span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, name.span,
                                          "sqlite_sequence table is missing"));
     }
     const CatalogTable& seq_table = catalog_->table(*seq_id);
     if (seq_table.without_rowid || seq_table.columns.size() != 2U) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, name.span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, name.span,
                                          "sqlite_sequence table has an invalid schema"));
     }
     sequence_root_page = seq_table.root_page;
@@ -1860,9 +1858,9 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
 
   bool not_indexed = false;
   std::optional<IndexId> indexed_by;
-  if (index_hint.kind == IndexHintKind::kNotIndexed) {
+  if (index_hint.kind == IndexHintKind::NotIndexed) {
     not_indexed = true;
-  } else if (index_hint.kind == IndexHintKind::kIndexedBy && index_hint.index_name.has_value()) {
+  } else if (index_hint.kind == IndexHintKind::IndexedBy && index_hint.index_name.has_value()) {
     BindExpected<std::string> requested_index = Dequote(*index_hint.index_name);
     if (!requested_index.has_value()) {
       return std::unexpected(std::move(requested_index.error()));
@@ -1874,7 +1872,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
       }
     }
     if (!indexed_by.has_value()) {
-      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchIndex, index_hint.span,
+      return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchIndex, index_hint.span,
                                                "no such index: " + *requested_index));
     }
   }
@@ -1906,7 +1904,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
                              : std::nullopt,
         .affinity = column.affinity,
         .not_null = column.effective_not_null_conflict.has_value(),
-        .not_null_conflict = column.effective_not_null_conflict.value_or(ConflictAction::kDefault),
+        .not_null_conflict = column.effective_not_null_conflict.value_or(ConflictAction::Default),
         .has_default = column.default_expression.has_value(),
         .missing_record_value = column.missing_record_value,
         .rowid_alias = table.rowid_alias == ColumnId{index},
@@ -1922,7 +1920,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
         index.key_term_count > std::numeric_limits<std::uint32_t>::max() ||
         index.terms.size() != index.key_term_count + 1U ||
         !std::holds_alternative<RowIdIndexTerm>(index.terms.back().target)) {
-      return std::unexpected(BinderError(BindErrorCode::kIndexedTableUnsupported, name.span,
+      return std::unexpected(BinderError(BindErrorCode::IndexedTableUnsupported, name.span,
                                          "index shape is not supported for mutation"));
     }
     BoundIndexMaintenance maintenance{
@@ -1930,15 +1928,15 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
         .root_page = index.root_page,
         .unique = index.unique,
         .unique_not_null = index.unique_not_null,
-        .is_primary_key = index.origin == IndexOrigin::kPrimaryKey,
-        .conflict_action = index.conflict_action.value_or(ConflictAction::kDefault),
+        .is_primary_key = index.origin == IndexOrigin::PrimaryKey,
+        .conflict_action = index.conflict_action.value_or(ConflictAction::Default),
         .key_term_count = static_cast<std::uint32_t>(index.key_term_count),
     };
     maintenance.terms.reserve(index.terms.size());
     for (std::size_t term_index = 0; term_index < index.terms.size(); ++term_index) {
       const CatalogIndexTerm& term = index.terms[term_index];
       if (FindRegisteredCollation(term.collation_name) == nullptr) {
-        return std::unexpected(BinderError(BindErrorCode::kNoSuchCollation, name.span,
+        return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, name.span,
                                            "no such collation sequence: " + term.collation_name));
       }
       BoundIndexTerm bound_term{
@@ -1948,7 +1946,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
       if (term_index < index.key_term_count) {
         const auto* column = std::get_if<ColumnId>(&term.target);
         if (column == nullptr || column->value >= table.columns.size()) {
-          return std::unexpected(BinderError(BindErrorCode::kIndexedTableUnsupported, name.span,
+          return std::unexpected(BinderError(BindErrorCode::IndexedTableUnsupported, name.span,
                                              "index expression is not supported for mutation"));
         }
         if (target.rowid_alias == *column) {
@@ -1982,7 +1980,7 @@ BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTar
   });
   source_scope_.table_sources.push_back(BoundTableSource{
       .id = *id,
-      .kind = BoundSourceKind::kCatalogTable,
+      .kind = BoundSourceKind::CatalogTable,
       .table = target.table,
       .span = target.span,
       .source_column_count = target.columns.size(),
@@ -2040,7 +2038,7 @@ BindExpected<BoundMutationField> StatementBinder::ResolveMutationField(
     return std::unexpected(std::move(name.error()));
   }
   return std::unexpected(
-      SchemaLookupError(BindErrorCode::kNoSuchColumn, name_span, "no such column: " + *name));
+      SchemaLookupError(BindErrorCode::NoSuchColumn, name_span, "no such column: " + *name));
 }
 
 bool StatementBinder::SameMutationField(const BoundMutationField& left,
@@ -2116,7 +2114,7 @@ bool StatementBinder::HasSqlitePrefix(std::string_view name) noexcept {
 }
 
 bool StatementBinder::IsDefaultAbort(ConflictAction conflict) noexcept {
-  return conflict == ConflictAction::kDefault || conflict == ConflictAction::kAbort;
+  return conflict == ConflictAction::Default || conflict == ConflictAction::Abort;
 }
 
 BindExpected<BoundReindex> StatementBinder::RunReindex() {
@@ -2157,7 +2155,7 @@ BindExpected<BoundReindex> StatementBinder::RunReindex() {
     }
     if (parts->empty() || parts->size() > 2U ||
         (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
-      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, reindex.target->span,
+      return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchTable, reindex.target->span,
                                                "unable to identify the object to be reindexed"));
     }
     const std::string_view name = parts->back();
@@ -2187,7 +2185,7 @@ BindExpected<BoundReindex> StatementBinder::RunReindex() {
         targets.push_back(*iid);
       }
     } else {
-      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, reindex.target->span,
+      return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchTable, reindex.target->span,
                                                "unable to identify the object to be reindexed"));
     }
   }
@@ -2199,7 +2197,7 @@ BindExpected<BoundReindex> StatementBinder::RunReindex() {
 }
 
 BindError StatementBinder::UnsupportedConflict(SourceSpan span) {
-  return BinderError(BindErrorCode::kUnsupportedFeature, span,
+  return BinderError(BindErrorCode::UnsupportedFeature, span,
                      "non-default conflict actions are not supported");
 }
 
@@ -2448,8 +2446,8 @@ bool StatementBinder::ValidateExpression(const Expression& expression) const noe
   if (const auto* subquery = std::get_if<SubqueryExpression>(&expression.payload);
       subquery != nullptr) {
     return subquery->query.value < tree_.select_queries().size() &&
-           (subquery->kind == SubqueryKind::kScalar || subquery->kind == SubqueryKind::kExists ||
-            subquery->kind == SubqueryKind::kMembership);
+           (subquery->kind == SubqueryKind::Scalar || subquery->kind == SubqueryKind::Exists ||
+            subquery->kind == SubqueryKind::Membership);
   }
   if (const auto* membership = std::get_if<InExpression>(&expression.payload);
       membership != nullptr) {

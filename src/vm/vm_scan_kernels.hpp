@@ -21,38 +21,38 @@ inline constexpr std::size_t kMaxFastReadCols = 4U;
 inline constexpr std::size_t kMaxFastGroupOutputs = 8U;
 
 enum class FastKernelKind : std::uint8_t {
-  kNone = 0,
-  kGlobalScanAggregate = 1,
-  kScanTopNReject = 2,
-  kHashGroupBy = 3,
-  kSortedIntDistinct = 4,
-  kIntUnion = 5,
-  kPeekTablePointLookup = 6,
-  kPeekIndexPointLookup = 7,
-  kPeekIndexRangeTableAgg = 8,
-  kPeekIndexNestedLoopJoinAgg = 9,
-  kFastTablePointInsert = 10,
-  kFastTablePointUpdate = 11,
-  kFastBulkIntIndexBuild = 12,
-  kFastFilteredScanAgg = 13,
-  kFastHashJoinAgg = 14,
-  kFastWindowQuery = 15,
-  kPeekCompositeIndexRangeAgg = 16,
+  None = 0,
+  GlobalScanAggregate = 1,
+  ScanTopNReject = 2,
+  HashGroupBy = 3,
+  SortedIntDistinct = 4,
+  IntUnion = 5,
+  PeekTablePointLookup = 6,
+  PeekIndexPointLookup = 7,
+  PeekIndexRangeTableAgg = 8,
+  PeekIndexNestedLoopJoinAgg = 9,
+  FastTablePointInsert = 10,
+  FastTablePointUpdate = 11,
+  FastBulkIntIndexBuild = 12,
+  FastFilteredScanAgg = 13,
+  FastHashJoinAgg = 14,
+  FastWindowQuery = 15,
+  PeekCompositeIndexRangeAgg = 16,
 };
 
 enum class FastReadSourceKind : std::uint8_t {
-  kRecordField = 0,
-  kRowId = 1,
+  RecordField = 0,
+  RowId = 1,
 };
 
 struct FastReadColumn {
-  FastReadSourceKind kind = FastReadSourceKind::kRecordField;
+  FastReadSourceKind kind = FastReadSourceKind::RecordField;
   std::uint32_t record_field = 0;
 };
 
 struct FastGlobalAggOp {
   std::uint32_t aggregate_index = 0;
-  BuiltinAggregateKind kind = BuiltinAggregateKind::kOther;
+  BuiltinAggregateKind kind = BuiltinAggregateKind::Other;
   bool has_argument = false;
   std::uint8_t read_col_slot = 0;
 };
@@ -62,7 +62,7 @@ struct GlobalScanAggregatePlan {
   std::uint32_t loop_pc = 0;
   std::uint32_t next_pc = 0;
   bool has_range_check = false;
-  IndexRangeEndMode range_mode = IndexRangeEndMode::kInclusive;
+  IndexRangeEndMode range_mode = IndexRangeEndMode::Inclusive;
   RegisterId range_key_reg{0};
   std::uint32_t range_exit_pc = 0;
   bool range_descending = false;
@@ -84,12 +84,12 @@ struct ScanTopNRejectPlan {
 };
 
 enum class FastGroupOutputSource : std::uint8_t {
-  kGroupKey = 0,
-  kAggregate = 1,
+  GroupKey = 0,
+  Aggregate = 1,
 };
 
 struct FastGroupOutputTerm {
-  FastGroupOutputSource source = FastGroupOutputSource::kGroupKey;
+  FastGroupOutputSource source = FastGroupOutputSource::GroupKey;
   std::uint8_t agg_slot = 0;
 };
 
@@ -101,7 +101,7 @@ struct HashGroupByPlan {
   std::uint32_t halt_pc = 0;
   FastReadColumn key_source{};
   bool has_key_binary = false;
-  BinaryOperation key_binary_op = BinaryOperation::kBitwiseAnd;
+  BinaryOperation key_binary_op = BinaryOperation::BitwiseAnd;
   std::int64_t key_binary_const = 0;
   bool key_descending = false;
   std::uint8_t read_col_count = 0;
@@ -128,7 +128,7 @@ struct UnionBranchScan {
   CursorId cursor{0};
   FastReadColumn source{};
   bool has_binary = false;
-  BinaryOperation binary_op = BinaryOperation::kAdd;
+  BinaryOperation binary_op = BinaryOperation::Add;
   std::int64_t binary_const = 0;
 };
 
@@ -154,7 +154,7 @@ struct PeekIndexPointLookupPlan {
   bool has_table_cursor = false;
   CursorId table_cursor{0};
   ParameterId param{0};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   bool index_descending = false;
   bool key_collation_is_binary = false;
   std::uint32_t index_rowid_field = 0;
@@ -169,7 +169,7 @@ struct PeekIndexRangeTableAggPlan {
   CursorId table_cursor{0};
   std::uint32_t loop_pc = 0;
   std::uint32_t next_pc = 0;
-  IndexRangeEndMode range_mode = IndexRangeEndMode::kInclusive;
+  IndexRangeEndMode range_mode = IndexRangeEndMode::Inclusive;
   RegisterId range_key_reg{0};
   std::uint8_t range_key_count = 1U;
   std::uint32_t range_exit_pc = 0;
@@ -184,10 +184,10 @@ struct PeekIndexRangeTableAggPlan {
 
 struct JoinAggTerm {
   std::uint32_t aggregate_index = 0;
-  BuiltinAggregateKind kind = BuiltinAggregateKind::kOther;
+  BuiltinAggregateKind kind = BuiltinAggregateKind::Other;
   bool has_argument = false;
   bool is_binary = false;
-  BinaryOperation binary_op = BinaryOperation::kAdd;
+  BinaryOperation binary_op = BinaryOperation::Add;
   // When !is_binary: source_is_outer selects outer vs inner col.
   // When is_binary: lhs_is_outer & rhs_is_outer select outer vs inner col.
   bool lhs_is_outer = false;
@@ -203,7 +203,7 @@ struct PeekIndexNestedLoopJoinAggPlan {
   std::uint32_t loop_pc = 0;
   std::uint32_t outer_next_pc = 0;
   FastReadColumn outer_key_col{};
-  TypeAffinity key_affinity = TypeAffinity::kNone;
+  TypeAffinity key_affinity = TypeAffinity::None;
   bool index_descending = false;
   std::uint32_t index_rowid_field = 0;
   std::uint8_t agg_count = 0;
@@ -214,18 +214,18 @@ inline constexpr std::size_t kMaxFastInsertCols = 16U;
 
 struct FastInsertSource {
   enum class Kind : std::uint8_t {
-    kNone = 0,
-    kParameter = 1,
-    kConstant = 2,
+    None = 0,
+    Parameter = 1,
+    Constant = 2,
   };
-  Kind kind = Kind::kNone;
+  Kind kind = Kind::None;
   std::uint32_t index = 0;
 };
 
 struct FastTablePointInsertPlan {
   WriteCursorId write_cursor{0};
   ParameterId rowid_param{0};
-  TableRecordAffinityMode affinity_mode = TableRecordAffinityMode::kApplyColumnAffinity;
+  TableRecordAffinityMode affinity_mode = TableRecordAffinityMode::ApplyColumnAffinity;
   std::uint8_t col_count = 0;
   std::array<FastInsertSource, kMaxFastInsertCols> sources{};
 };
@@ -235,7 +235,7 @@ struct FastTablePointUpdatePlan {
   CursorId read_cursor{0};
   ParameterId param{0};
   std::uint32_t updated_record_field = 0;
-  BinaryOperation binary_op = BinaryOperation::kAdd;
+  BinaryOperation binary_op = BinaryOperation::Add;
   std::int64_t rhs_const = 0;
 };
 
@@ -254,12 +254,12 @@ inline constexpr std::size_t kMaxFastFilterPreds = 4U;
 
 struct FastFilterPred {
   enum class Kind : std::uint8_t {
-    kIntCompare = 0,
-    kTextLike = 1,
+    IntCompare = 0,
+    TextLike = 1,
   };
-  Kind kind = Kind::kIntCompare;
+  Kind kind = Kind::IntCompare;
   std::uint8_t read_col_slot = 0;
-  SqlComparison comparison = SqlComparison::kEqual;
+  SqlComparison comparison = SqlComparison::Equal;
   std::int64_t int_const = 0;
   ConstantId pattern_const{0};
 };
@@ -288,7 +288,7 @@ struct FastHashJoinAggPlan {
   FastReadColumn build_payload_col{};
   std::uint32_t build_payload_view_field = 0;
   FastReadColumn outer_key_col{};
-  TypeAffinity key_affinity = TypeAffinity::kNone;
+  TypeAffinity key_affinity = TypeAffinity::None;
   std::uint8_t agg_count = 0;
   std::array<JoinAggTerm, kMaxFastAggregates> aggs{};
 };
@@ -312,12 +312,12 @@ struct FastWindowQueryPlan {
   bool partition_desc = false;
   std::uint8_t order_input_col = 0;
   bool order_desc = false;
-  BytecodeWindowFunctionKind win_kind = BytecodeWindowFunctionKind::kAggregate;
-  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::kOther;
+  BytecodeWindowFunctionKind win_kind = BytecodeWindowFunctionKind::Aggregate;
+  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::Other;
   bool has_agg_arg = false;
   std::uint8_t agg_arg_input_col = 0;
-  BytecodeWindowFrameUnits frame_units = BytecodeWindowFrameUnits::kRange;
-  BytecodeWindowFrameBoundKind end_kind = BytecodeWindowFrameBoundKind::kCurrentRow;
+  BytecodeWindowFrameUnits frame_units = BytecodeWindowFrameUnits::Range;
+  BytecodeWindowFrameBoundKind end_kind = BytecodeWindowFrameBoundKind::CurrentRow;
   bool has_limit = false;
   RegisterId limit_reg{0};
   RegisterId limit_one_reg{0};
@@ -330,19 +330,19 @@ struct PeekCompositeIndexRangeAggPlan {
   ParameterId param{0};
   std::int64_t lo_const = 0;
   std::int64_t hi_const = 0;
-  IndexSeekMode seek_mode = IndexSeekMode::kGreaterOrEqual;
-  IndexRangeEndMode range_mode = IndexRangeEndMode::kInclusive;
+  IndexSeekMode seek_mode = IndexSeekMode::GreaterOrEqual;
+  IndexRangeEndMode range_mode = IndexRangeEndMode::Inclusive;
   bool desc0 = false;
   bool desc1 = false;
   std::uint32_t index_rowid_field = 0;
-  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::kOther;
+  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::Other;
   bool has_agg_arg = false;
   FastReadColumn val_col{};
   RegisterId result_reg{0};
 };
 
 struct VmFastKernelPlan {
-  FastKernelKind kind = FastKernelKind::kNone;
+  FastKernelKind kind = FastKernelKind::None;
   std::uint32_t entry_pc = kNoFastPc;
   GlobalScanAggregatePlan global_agg{};
   ScanTopNRejectPlan top_n{};
@@ -363,21 +363,21 @@ struct VmFastKernelPlan {
 };
 
 enum class FastStreamKind : std::uint8_t {
-  kNone = 0,
-  kSortedIntDistinct = 1,
-  kIntVector = 2,
-  kGroupRows = 3,
-  kSingleRowDone = 4,
+  None = 0,
+  SortedIntDistinct = 1,
+  IntVector = 2,
+  GroupRows = 3,
+  SingleRowDone = 4,
 };
 
 struct FastGroupValue {
   enum class Kind : std::uint8_t {
-    kNull = 0,
-    kInteger = 1,
-    kReal = 2,
-    kTextSlice = 3,
+    Null = 0,
+    Integer = 1,
+    Real = 2,
+    TextSlice = 3,
   };
-  Kind kind = Kind::kNull;
+  Kind kind = Kind::Null;
   std::int64_t integer = 0;
   double real = 0.0;
   std::uint32_t text_off = 0U;
@@ -389,7 +389,7 @@ struct FastGroupRow {
 };
 
 struct VmFastStreamState {
-  FastStreamKind kind = FastStreamKind::kNone;
+  FastStreamKind kind = FastStreamKind::None;
   std::size_t index = 0;
   std::int64_t last_distinct_val = 0;
   bool has_last_distinct = false;
@@ -403,7 +403,7 @@ struct VmFastStreamState {
   std::string group_text_arena;
 
   void Reset() noexcept {
-    kind = FastStreamKind::kNone;
+    kind = FastStreamKind::None;
     index = 0;
     last_distinct_val = 0;
     has_last_distinct = false;

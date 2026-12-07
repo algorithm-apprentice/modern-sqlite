@@ -423,11 +423,11 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
 
 [[nodiscard]] bool ParseDateTimeValue(const SqlValue& value, DateTime& dt) noexcept {
   dt = DateTime{};
-  if (value.type() == SqlValueType::kNull) {
+  if (value.type() == SqlValueType::Null) {
     return false;
   }
-  if (value.type() == SqlValueType::kInteger || value.type() == SqlValueType::kReal) {
-    const double r = (value.type() == SqlValueType::kInteger)
+  if (value.type() == SqlValueType::Integer || value.type() == SqlValueType::Real) {
+    const double r = (value.type() == SqlValueType::Integer)
                          ? static_cast<double>(SqlValueAccess::Integer(value))
                          : SqlValueAccess::Real(value);
     if (std::isnan(r) || std::isinf(r)) {
@@ -442,7 +442,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
     return true;
   }
   std::string_view sv;
-  if (value.type() == SqlValueType::kText) {
+  if (value.type() == SqlValueType::Text) {
     sv = SqlValueAccess::Text(value).bytes();
   } else {
     const ByteView bv = SqlValueAccess::Blob(value);
@@ -664,17 +664,17 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
 }
 
 [[nodiscard]] bool ApplyModifier(const SqlValue& mod_val, bool is_first, DateTime& dt) {
-  if (mod_val.type() == SqlValueType::kNull) {
+  if (mod_val.type() == SqlValueType::Null) {
     return false;
   }
   std::string tmp_storage;
   std::string_view raw;
-  if (mod_val.type() == SqlValueType::kText) {
+  if (mod_val.type() == SqlValueType::Text) {
     raw = SqlValueAccess::Text(mod_val).bytes();
-  } else if (mod_val.type() == SqlValueType::kBlob) {
+  } else if (mod_val.type() == SqlValueType::Blob) {
     const ByteView bv = SqlValueAccess::Blob(mod_val);
     raw = std::string_view{reinterpret_cast<const char*>(bv.data()), bv.size()};
-  } else if (mod_val.type() == SqlValueType::kInteger) {
+  } else if (mod_val.type() == SqlValueType::Integer) {
     tmp_storage = std::to_string(SqlValueAccess::Integer(mod_val));
     raw = tmp_storage;
   } else {
@@ -1085,17 +1085,17 @@ Result<SqlValue> UnixEpochFunction(const ScalarFunctionContext&,
 
 Result<SqlValue> StrftimeFunction(const ScalarFunctionContext&,
                                   std::span<const SqlValue> arguments) {
-  if (arguments.empty() || arguments[0].type() == SqlValueType::kNull) {
+  if (arguments.empty() || arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   std::string fmt_storage;
   std::string_view fmt;
-  if (arguments[0].type() == SqlValueType::kText) {
+  if (arguments[0].type() == SqlValueType::Text) {
     fmt = SqlValueAccess::Text(arguments[0]).bytes();
-  } else if (arguments[0].type() == SqlValueType::kBlob) {
+  } else if (arguments[0].type() == SqlValueType::Blob) {
     const ByteView bv = SqlValueAccess::Blob(arguments[0]);
     fmt = std::string_view{reinterpret_cast<const char*>(bv.data()), bv.size()};
-  } else if (arguments[0].type() == SqlValueType::kInteger) {
+  } else if (arguments[0].type() == SqlValueType::Integer) {
     fmt_storage = std::to_string(SqlValueAccess::Integer(arguments[0]));
     fmt = fmt_storage;
   } else {
@@ -1124,7 +1124,7 @@ Result<SqlValue> StrftimeFunction(const ScalarFunctionContext&,
   constexpr std::size_t max_bytes = 1'000'000'000U;
   const auto append_sv = [&](std::string_view piece) -> Status {
     if (piece.size() > max_bytes || out.size() > max_bytes - piece.size()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
     }
     out.append(piece.data(), piece.size());
     return {};

@@ -100,7 +100,7 @@ int main() try {
   const TemporaryStorageFactory memory_factory = TakeValue(
       TemporaryStorageFactory::Create(memory_vfs, *memory_pager,
                                       TemporaryStorageOptions{
-                                          .mode = TemporaryStoreMode::kMemory,
+                                          .mode = TemporaryStoreMode::Memory,
                                           .sorter_memory_threshold = ByteCount{16U << 20U},
                                       }));
   StatementTemporaryStorage memory_storage = TakeValue(memory_factory.CreateStatementStorage());
@@ -132,7 +132,7 @@ int main() try {
   const TemporaryStorageFactory file_factory =
       TakeValue(TemporaryStorageFactory::Create(file_vfs, *file_pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{4U << 20U},
                                                 }));
   StatementTemporaryStorage file_storage = TakeValue(file_factory.CreateStatementStorage());

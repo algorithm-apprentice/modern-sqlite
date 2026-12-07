@@ -102,30 +102,30 @@ class BenchmarkMismatch final : public std::runtime_error {
 };
 
 enum class EngineKind : std::uint8_t {
-  kModern,
-  kSqlite,
+  Modern,
+  Sqlite,
 };
 
 enum class ProfileKind : std::uint8_t {
-  kEngineDefault,
-  kMatchedDurable,
+  EngineDefault,
+  MatchedDurable,
 };
 
 enum class CaseKind : std::uint8_t {
-  kCreate,
-  kInsertPoint,
-  kInsertBatch,
-  kUpdatePoint,
-  kUpdateScan,
-  kDeletePoint,
-  kDeleteScan,
-  kMixedCommit,
-  kMixedRollback,
+  Create,
+  InsertPoint,
+  InsertBatch,
+  UpdatePoint,
+  UpdateScan,
+  DeletePoint,
+  DeleteScan,
+  MixedCommit,
+  MixedRollback,
 };
 
 enum class RunKind : std::uint8_t {
-  kSmoke,
-  kBaseline,
+  Smoke,
+  Baseline,
 };
 
 struct WorkResult {
@@ -154,10 +154,10 @@ struct EffectiveConfiguration {
 };
 
 enum class DiagnosticFileGroup : std::uint8_t {
-  kMainDatabase,
-  kMainJournal,
-  kSubjournal,
-  kWriteAheadLog,
+  MainDatabase,
+  MainJournal,
+  Subjournal,
+  WriteAheadLog,
 };
 
 constexpr std::size_t kDiagnosticFileGroupCount = 4;
@@ -333,18 +333,18 @@ class SqliteStatement final {
 
 [[nodiscard]] std::optional<DiagnosticFileGroup> DiagnosticGroupFor(modern_sqlite::FileKind kind) {
   switch (kind) {
-    case modern_sqlite::FileKind::kMainDatabase:
-      return DiagnosticFileGroup::kMainDatabase;
-    case modern_sqlite::FileKind::kMainJournal:
-      return DiagnosticFileGroup::kMainJournal;
-    case modern_sqlite::FileKind::kSubjournal:
-      return DiagnosticFileGroup::kSubjournal;
-    case modern_sqlite::FileKind::kWriteAheadLog:
-      return DiagnosticFileGroup::kWriteAheadLog;
-    case modern_sqlite::FileKind::kTemporaryDatabase:
-    case modern_sqlite::FileKind::kTransientDatabase:
-    case modern_sqlite::FileKind::kTemporaryJournal:
-    case modern_sqlite::FileKind::kSuperJournal:
+    case modern_sqlite::FileKind::MainDatabase:
+      return DiagnosticFileGroup::MainDatabase;
+    case modern_sqlite::FileKind::MainJournal:
+      return DiagnosticFileGroup::MainJournal;
+    case modern_sqlite::FileKind::Subjournal:
+      return DiagnosticFileGroup::Subjournal;
+    case modern_sqlite::FileKind::WriteAheadLog:
+      return DiagnosticFileGroup::WriteAheadLog;
+    case modern_sqlite::FileKind::TemporaryDatabase:
+    case modern_sqlite::FileKind::TransientDatabase:
+    case modern_sqlite::FileKind::TemporaryJournal:
+    case modern_sqlite::FileKind::SuperJournal:
       return std::nullopt;
   }
   throw HarnessFailure{"invalid diagnostic file kind"};
@@ -352,12 +352,12 @@ class SqliteStatement final {
 
 [[nodiscard]] DiagnosticFileGroup DiagnosticGroupForPath(std::string_view path) noexcept {
   if (path.ends_with("-journal")) {
-    return DiagnosticFileGroup::kMainJournal;
+    return DiagnosticFileGroup::MainJournal;
   }
   if (path.ends_with("-wal")) {
-    return DiagnosticFileGroup::kWriteAheadLog;
+    return DiagnosticFileGroup::WriteAheadLog;
   }
-  return DiagnosticFileGroup::kMainDatabase;
+  return DiagnosticFileGroup::MainDatabase;
 }
 
 class CountingFile final : public modern_sqlite::File {
@@ -528,7 +528,7 @@ class CountingVfs final : public modern_sqlite::Vfs {
     CountDelegatedCall();
     FileDiagnosticCounters& counters = FileCounters(DiagnosticGroupForPath(path));
     ++counters.delete_calls;
-    if (directory_sync == modern_sqlite::DirectorySync::kYes) {
+    if (directory_sync == modern_sqlite::DirectorySync::Yes) {
       ++counters.directory_sync_requests;
     }
     return delegate_->Delete(path, directory_sync);
@@ -881,7 +881,7 @@ void VerifySqliteIdentity() {
 
 [[nodiscard]] EffectiveConfiguration ConfigureSqlite(sqlite3* database, ProfileKind profile) {
   VerifySqliteIdentity();
-  if (profile == ProfileKind::kMatchedDurable) {
+  if (profile == ProfileKind::MatchedDurable) {
     ExecuteSqlite(database, "PRAGMA cache_size=512");
     ExecuteSqlite(database, "PRAGMA mmap_size=0");
     ExecuteSqlite(database, "PRAGMA temp_store=MEMORY");
@@ -890,16 +890,16 @@ void VerifySqliteIdentity() {
     ExecuteSqlite(database, "PRAGMA locking_mode=NORMAL");
   }
   EffectiveConfiguration configuration = ReadSqliteConfiguration(database);
-  if (profile == ProfileKind::kMatchedDurable && configuration != EffectiveConfiguration{
-                                                                      .page_size = 4096,
-                                                                      .cache_size = 512,
-                                                                      .mmap_bytes = 0,
-                                                                      .temp_store = "memory",
-                                                                      .journal_mode = "delete",
-                                                                      .synchronous = "full",
-                                                                      .locking_mode = "normal",
-                                                                      .thread_mode = "single",
-                                                                  }) {
+  if (profile == ProfileKind::MatchedDurable && configuration != EffectiveConfiguration{
+                                                                     .page_size = 4096,
+                                                                     .cache_size = 512,
+                                                                     .mmap_bytes = 0,
+                                                                     .temp_store = "memory",
+                                                                     .journal_mode = "delete",
+                                                                     .synchronous = "full",
+                                                                     .locking_mode = "normal",
+                                                                     .thread_mode = "single",
+                                                                 }) {
     throw HarnessFailure{"write benchmark SQLite matched configuration differs"};
   }
   return configuration;
@@ -910,7 +910,7 @@ void VerifySqliteIdentity() {
       .page_size = 4096,
       .cache_size = 512,
       .mmap_bytes = 0,
-      .temp_store = profile == ProfileKind::kMatchedDurable ? "memory" : "file",
+      .temp_store = profile == ProfileKind::MatchedDurable ? "memory" : "file",
       .journal_mode = "delete",
       .synchronous = "full",
       .locking_mode = "normal",
@@ -929,7 +929,7 @@ void VerifySqliteIdentity() {
 }
 
 void StepModernCommand(modern_sqlite::WriteStatement& statement) {
-  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::kDone) {
+  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::Done) {
     throw BenchmarkMismatch{"Modern transaction command produced a row"};
   }
 }
@@ -956,7 +956,7 @@ void VerifySqliteLastInsertRowid(sqlite3* database, sqlite3_int64 expected) {
 [[nodiscard]] std::uint64_t StepModern(modern_sqlite::WriteStatement& statement,
                                        const modern_sqlite::WriteSession& session,
                                        std::uint64_t expected_changes) {
-  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::kDone ||
+  if (TakeValue(statement.Step()) != modern_sqlite::WriteStep::Done ||
       session.changes() != expected_changes) {
     throw BenchmarkMismatch{"Modern DML completion differs"};
   }
@@ -1296,127 +1296,127 @@ struct SqliteMixedStatements {
 
 [[nodiscard]] EngineKind ParseEngine(std::string_view value) {
   if (value == "modern") {
-    return EngineKind::kModern;
+    return EngineKind::Modern;
   }
   if (value == "sqlite") {
-    return EngineKind::kSqlite;
+    return EngineKind::Sqlite;
   }
   throw HarnessFailure{"unsupported write benchmark engine"};
 }
 
 [[nodiscard]] ProfileKind ParseProfile(std::string_view value) {
   if (value == "engine-default") {
-    return ProfileKind::kEngineDefault;
+    return ProfileKind::EngineDefault;
   }
   if (value == "matched-durable") {
-    return ProfileKind::kMatchedDurable;
+    return ProfileKind::MatchedDurable;
   }
   throw HarnessFailure{"unsupported write benchmark profile"};
 }
 
 [[nodiscard]] CaseKind ParseCase(std::string_view value) {
   if (value == "create-table-implicit") {
-    return CaseKind::kCreate;
+    return CaseKind::Create;
   }
   if (value == "insert-point-implicit") {
-    return CaseKind::kInsertPoint;
+    return CaseKind::InsertPoint;
   }
   if (value == "insert-batch-explicit") {
-    return CaseKind::kInsertBatch;
+    return CaseKind::InsertBatch;
   }
   if (value == "update-point-implicit") {
-    return CaseKind::kUpdatePoint;
+    return CaseKind::UpdatePoint;
   }
   if (value == "update-scan-implicit") {
-    return CaseKind::kUpdateScan;
+    return CaseKind::UpdateScan;
   }
   if (value == "delete-point-implicit") {
-    return CaseKind::kDeletePoint;
+    return CaseKind::DeletePoint;
   }
   if (value == "delete-scan-implicit") {
-    return CaseKind::kDeleteScan;
+    return CaseKind::DeleteScan;
   }
   if (value == "mixed-batch-commit") {
-    return CaseKind::kMixedCommit;
+    return CaseKind::MixedCommit;
   }
   if (value == "mixed-batch-rollback") {
-    return CaseKind::kMixedRollback;
+    return CaseKind::MixedRollback;
   }
   throw HarnessFailure{"unsupported write benchmark case"};
 }
 
 [[nodiscard]] std::string_view ProfileName(ProfileKind profile) noexcept {
-  return profile == ProfileKind::kEngineDefault ? "engine-default" : "matched-durable";
+  return profile == ProfileKind::EngineDefault ? "engine-default" : "matched-durable";
 }
 
 [[maybe_unused, nodiscard]] RunKind ParseRunKind(std::string_view value) {
   if (value == "smoke") {
-    return RunKind::kSmoke;
+    return RunKind::Smoke;
   }
   if (value == "baseline") {
-    return RunKind::kBaseline;
+    return RunKind::Baseline;
   }
   throw HarnessFailure{"run kind must be smoke or baseline"};
 }
 
 [[maybe_unused, nodiscard]] std::string_view RunKindName(RunKind kind) noexcept {
-  return kind == RunKind::kSmoke ? "smoke" : "baseline";
+  return kind == RunKind::Smoke ? "smoke" : "baseline";
 }
 
 [[nodiscard]] WorkloadScale ScaleFor(CaseKind kind, RunKind run_kind) {
-  const bool smoke = run_kind == RunKind::kSmoke;
+  const bool smoke = run_kind == RunKind::Smoke;
   switch (kind) {
-    case CaseKind::kCreate:
+    case CaseKind::Create:
       return WorkloadScale{
           .operations = smoke ? 1U : 256U,
           .transactions = smoke ? 1U : 256U,
           .dml_operations = smoke ? 1U : 256U,
           .row_mutations = 0,
       };
-    case CaseKind::kInsertPoint:
+    case CaseKind::InsertPoint:
       return WorkloadScale{
           .operations = smoke ? 1U : 512U,
           .transactions = smoke ? 1U : 512U,
           .dml_operations = smoke ? 1U : 512U,
           .row_mutations = smoke ? 1U : 512U,
       };
-    case CaseKind::kInsertBatch:
+    case CaseKind::InsertBatch:
       return WorkloadScale{
           .operations = smoke ? 8U : 65'536U,
           .transactions = 1,
           .dml_operations = smoke ? 8U : 65'536U,
           .row_mutations = smoke ? 8U : 65'536U,
       };
-    case CaseKind::kUpdatePoint:
+    case CaseKind::UpdatePoint:
       return WorkloadScale{
           .operations = smoke ? 1U : 512U,
           .transactions = smoke ? 1U : 512U,
           .dml_operations = smoke ? 1U : 512U,
           .row_mutations = smoke ? 1U : 512U,
       };
-    case CaseKind::kUpdateScan:
+    case CaseKind::UpdateScan:
       return WorkloadScale{
           .operations = smoke ? 8U : 65'536U,
           .transactions = 1,
           .dml_operations = 1,
           .row_mutations = smoke ? 8U : 65'536U,
       };
-    case CaseKind::kDeletePoint:
+    case CaseKind::DeletePoint:
       return WorkloadScale{
           .operations = smoke ? 1U : 512U,
           .transactions = smoke ? 1U : 512U,
           .dml_operations = smoke ? 1U : 512U,
           .row_mutations = smoke ? 1U : 512U,
       };
-    case CaseKind::kDeleteScan:
+    case CaseKind::DeleteScan:
       return WorkloadScale{
           .operations = smoke ? 8U : 65'536U,
           .transactions = 1,
           .dml_operations = 1,
           .row_mutations = smoke ? 8U : 65'536U,
       };
-    case CaseKind::kMixedCommit:
-    case CaseKind::kMixedRollback:
+    case CaseKind::MixedCommit:
+    case CaseKind::MixedRollback:
       return WorkloadScale{
           .operations = smoke ? 8U : 12'288U,
           .transactions = 1,
@@ -1439,7 +1439,7 @@ struct SqliteMixedStatements {
 
 [[nodiscard]] WorkloadScale ProfileScale(CaseKind kind, std::size_t work) {
   switch (kind) {
-    case CaseKind::kCreate:
+    case CaseKind::Create:
       if (work > 256U) {
         throw HarnessFailure{"CREATE profile work cannot exceed 256"};
       }
@@ -1449,26 +1449,26 @@ struct SqliteMixedStatements {
           .dml_operations = work,
           .row_mutations = 0,
       };
-    case CaseKind::kInsertPoint:
-    case CaseKind::kUpdatePoint:
-    case CaseKind::kDeletePoint:
+    case CaseKind::InsertPoint:
+    case CaseKind::UpdatePoint:
+    case CaseKind::DeletePoint:
       return WorkloadScale{
           .operations = work,
           .transactions = work,
           .dml_operations = work,
           .row_mutations = work,
       };
-    case CaseKind::kInsertBatch:
-    case CaseKind::kMixedCommit:
-    case CaseKind::kMixedRollback:
+    case CaseKind::InsertBatch:
+    case CaseKind::MixedCommit:
+    case CaseKind::MixedRollback:
       return WorkloadScale{
           .operations = work,
           .transactions = 1,
           .dml_operations = work,
           .row_mutations = work,
       };
-    case CaseKind::kUpdateScan:
-    case CaseKind::kDeleteScan:
+    case CaseKind::UpdateScan:
+    case CaseKind::DeleteScan:
       return WorkloadScale{
           .operations = work,
           .transactions = 1,
@@ -1583,9 +1583,9 @@ void FinalizeModern(modern_sqlite::WriteStatement& statement) {
                                           std::span<const std::int64_t> key_order, bool measured,
                                           std::size_t index, VfsDiagnosticCounters* vfs_counters) {
   modern_sqlite::WriteSessionOptions options;
-  options.temporary_storage.mode = profile == ProfileKind::kMatchedDurable
-                                       ? modern_sqlite::TemporaryStoreMode::kMemory
-                                       : modern_sqlite::TemporaryStoreMode::kFile;
+  options.temporary_storage.mode = profile == ProfileKind::MatchedDurable
+                                       ? modern_sqlite::TemporaryStoreMode::Memory
+                                       : modern_sqlite::TemporaryStoreMode::File;
   modern_sqlite::Result<modern_sqlite::WriteSession> opened =
       vfs_counters == nullptr
           ? modern_sqlite::WriteSession::Open(path.string(), options)
@@ -1595,7 +1595,7 @@ void FinalizeModern(modern_sqlite::WriteStatement& statement) {
   const EffectiveConfiguration configuration = ModernConfiguration(profile);
   TimedWork timed;
   switch (kind) {
-    case CaseKind::kCreate: {
+    case CaseKind::Create: {
       std::vector<modern_sqlite::WriteStatement> completed;
       completed.reserve(scale.operations);
       timed = RunMeasured(index, measured, [&] {
@@ -1609,9 +1609,9 @@ void FinalizeModern(modern_sqlite::WriteStatement& statement) {
       }
       break;
     }
-    case CaseKind::kInsertPoint:
-    case CaseKind::kInsertBatch: {
-      const bool explicit_transaction = kind == CaseKind::kInsertBatch;
+    case CaseKind::InsertPoint:
+    case CaseKind::InsertBatch: {
+      const bool explicit_transaction = kind == CaseKind::InsertBatch;
       std::optional<modern_sqlite::WriteStatement> begin;
       std::optional<modern_sqlite::WriteStatement> commit;
       if (explicit_transaction) {
@@ -1634,7 +1634,7 @@ void FinalizeModern(modern_sqlite::WriteStatement& statement) {
       }
       break;
     }
-    case CaseKind::kUpdatePoint: {
+    case CaseKind::UpdatePoint: {
       modern_sqlite::WriteStatement statement = PrepareModern(session, kUpdatePointSql);
       timed = RunMeasured(index, measured, [&] {
         return WorkResult{
@@ -1646,7 +1646,7 @@ void FinalizeModern(modern_sqlite::WriteStatement& statement) {
       FinalizeModern(statement);
       break;
     }
-    case CaseKind::kUpdateScan: {
+    case CaseKind::UpdateScan: {
       modern_sqlite::WriteStatement statement = PrepareModern(session, UpdateScanSql(scale));
       timed = RunMeasured(index, measured, [&] {
         return WorkResult{
@@ -1658,7 +1658,7 @@ void FinalizeModern(modern_sqlite::WriteStatement& statement) {
       FinalizeModern(statement);
       break;
     }
-    case CaseKind::kDeletePoint: {
+    case CaseKind::DeletePoint: {
       modern_sqlite::WriteStatement statement = PrepareModern(session, kDeletePointSql);
       timed = RunMeasured(index, measured, [&] {
         return WorkResult{
@@ -1670,7 +1670,7 @@ void FinalizeModern(modern_sqlite::WriteStatement& statement) {
       FinalizeModern(statement);
       break;
     }
-    case CaseKind::kDeleteScan: {
+    case CaseKind::DeleteScan: {
       modern_sqlite::WriteStatement statement = PrepareModern(session, DeleteScanSql(scale));
       timed = RunMeasured(index, measured, [&] {
         return WorkResult{
@@ -1682,9 +1682,9 @@ void FinalizeModern(modern_sqlite::WriteStatement& statement) {
       FinalizeModern(statement);
       break;
     }
-    case CaseKind::kMixedCommit:
-    case CaseKind::kMixedRollback: {
-      const bool rollback = kind == CaseKind::kMixedRollback;
+    case CaseKind::MixedCommit:
+    case CaseKind::MixedRollback: {
+      const bool rollback = kind == CaseKind::MixedRollback;
       modern_sqlite::WriteStatement begin = PrepareModern(session, "BEGIN");
       modern_sqlite::WriteStatement update = PrepareModern(session, kUpdatePointSql);
       modern_sqlite::WriteStatement remove = PrepareModern(session, kDeletePointSql);
@@ -1798,7 +1798,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
   }
   TimedWork timed;
   switch (kind) {
-    case CaseKind::kCreate: {
+    case CaseKind::Create: {
       std::vector<SqliteStatement> completed;
       completed.reserve(scale.operations);
       timed = RunMeasured(index, measured, [&] {
@@ -1815,9 +1815,9 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
       }
       break;
     }
-    case CaseKind::kInsertPoint:
-    case CaseKind::kInsertBatch: {
-      const bool explicit_transaction = kind == CaseKind::kInsertBatch;
+    case CaseKind::InsertPoint:
+    case CaseKind::InsertBatch: {
+      const bool explicit_transaction = kind == CaseKind::InsertBatch;
       std::optional<SqliteStatement> begin;
       std::optional<SqliteStatement> commit;
       if (explicit_transaction) {
@@ -1847,7 +1847,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
       }
       break;
     }
-    case CaseKind::kUpdatePoint: {
+    case CaseKind::UpdatePoint: {
       SqliteStatement statement{database.get(), kUpdatePointSql};
       timed = RunMeasured(index, measured, [&] {
         return WorkResult{
@@ -1862,7 +1862,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
       statement.Finalize();
       break;
     }
-    case CaseKind::kUpdateScan: {
+    case CaseKind::UpdateScan: {
       SqliteStatement statement{database.get(), UpdateScanSql(scale)};
       timed = RunMeasured(index, measured, [&] {
         return WorkResult{
@@ -1877,7 +1877,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
       statement.Finalize();
       break;
     }
-    case CaseKind::kDeletePoint: {
+    case CaseKind::DeletePoint: {
       SqliteStatement statement{database.get(), kDeletePointSql};
       timed = RunMeasured(index, measured, [&] {
         return WorkResult{
@@ -1892,7 +1892,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
       statement.Finalize();
       break;
     }
-    case CaseKind::kDeleteScan: {
+    case CaseKind::DeleteScan: {
       SqliteStatement statement{database.get(), DeleteScanSql(scale)};
       timed = RunMeasured(index, measured, [&] {
         return WorkResult{
@@ -1907,9 +1907,9 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
       statement.Finalize();
       break;
     }
-    case CaseKind::kMixedCommit:
-    case CaseKind::kMixedRollback: {
-      const bool rollback = kind == CaseKind::kMixedRollback;
+    case CaseKind::MixedCommit:
+    case CaseKind::MixedRollback: {
+      const bool rollback = kind == CaseKind::MixedRollback;
       SqliteStatement begin{database.get(), "BEGIN"};
       SqliteStatement update{database.get(), kUpdatePointSql};
       SqliteStatement remove{database.get(), kDeletePointSql};
@@ -1955,10 +1955,10 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
 [[nodiscard]] std::vector<ExpectedRecord> ExpectedRecords(CaseKind kind, std::size_t operations,
                                                           std::span<const std::int64_t> key_order) {
   std::vector<ExpectedRecord> records;
-  if (kind == CaseKind::kCreate) {
+  if (kind == CaseKind::Create) {
     return records;
   }
-  if (kind == CaseKind::kInsertPoint || kind == CaseKind::kInsertBatch) {
+  if (kind == CaseKind::InsertPoint || kind == CaseKind::InsertBatch) {
     records.reserve(operations);
     for (std::size_t index = 0; index < operations; ++index) {
       const auto rowid = static_cast<std::int64_t>(index) + 1;
@@ -1967,15 +1967,15 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
     return records;
   }
 
-  const bool rollback = kind == CaseKind::kMixedRollback;
+  const bool rollback = kind == CaseKind::MixedRollback;
   const MixedCounts mixed = SplitMixed(operations);
   std::vector<std::uint8_t> mutations(static_cast<std::size_t>(kPopulatedRows) + 1U, 0);
-  if (!rollback && (kind == CaseKind::kUpdatePoint || kind == CaseKind::kDeletePoint)) {
-    const std::uint8_t mutation = kind == CaseKind::kUpdatePoint ? 1U : 2U;
+  if (!rollback && (kind == CaseKind::UpdatePoint || kind == CaseKind::DeletePoint)) {
+    const std::uint8_t mutation = kind == CaseKind::UpdatePoint ? 1U : 2U;
     for (const std::int64_t rowid : key_order.first(operations)) {
       mutations[static_cast<std::size_t>(rowid)] = mutation;
     }
-  } else if (!rollback && kind == CaseKind::kMixedCommit) {
+  } else if (!rollback && kind == CaseKind::MixedCommit) {
     for (std::size_t index = 0; index < mixed.updates; ++index) {
       mutations[static_cast<std::size_t>(key_order[index])] = 3U;
     }
@@ -1986,7 +1986,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
   records.reserve(static_cast<std::size_t>(kPopulatedRows) + mixed.inserts);
   for (std::int64_t rowid = 1; rowid <= kPopulatedRows; ++rowid) {
     const std::uint8_t mutation = mutations[static_cast<std::size_t>(rowid)];
-    if ((!rollback && kind == CaseKind::kDeleteScan && std::cmp_less_equal(rowid, operations)) ||
+    if ((!rollback && kind == CaseKind::DeleteScan && std::cmp_less_equal(rowid, operations)) ||
         mutation == 2U) {
       continue;
     }
@@ -1995,7 +1995,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
     if (mutation == 1U) {
       seed = rowid + 1'000'000;
       version = 1;
-    } else if (!rollback && kind == CaseKind::kUpdateScan &&
+    } else if (!rollback && kind == CaseKind::UpdateScan &&
                std::cmp_less_equal(rowid, operations)) {
       seed = 9'000'000;
       version = 1;
@@ -2005,7 +2005,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
     }
     records.push_back(ExpectedRecord{.rowid = rowid, .value_seed = seed, .version = version});
   }
-  if (!rollback && kind == CaseKind::kMixedCommit) {
+  if (!rollback && kind == CaseKind::MixedCommit) {
     for (std::size_t index = 0; index < mixed.inserts; ++index) {
       const auto rowid = kPopulatedRows + static_cast<std::int64_t>(index) + 1;
       records.push_back(ExpectedRecord{.rowid = rowid, .value_seed = rowid, .version = 0});
@@ -2053,7 +2053,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
   std::size_t count = 0;
   while (true) {
     const modern_sqlite::WriteStep step = TakeValue(statement.Step());
-    if (step == modern_sqlite::WriteStep::kDone) {
+    if (step == modern_sqlite::WriteStep::Done) {
       break;
     }
     const std::optional<modern_sqlite::Utf8View> text = statement.row()[0].text_value();
@@ -2123,7 +2123,7 @@ void CaptureSqliteDiagnosticCounters(sqlite3* database, SqliteCounterValues& cou
   std::size_t index = 0;
   while (true) {
     const modern_sqlite::WriteStep step = TakeValue(statement.Step());
-    if (step == modern_sqlite::WriteStep::kDone) {
+    if (step == modern_sqlite::WriteStep::Done) {
       break;
     }
     if (index >= expected.size() || statement.row().size() != 3U) {
@@ -2227,17 +2227,16 @@ void EnsureNoSidecars(const std::filesystem::path& path) {
 
 void VerifyInitialInput(EngineKind engine, CaseKind kind, const std::filesystem::path& path) {
   EnsureNoSidecars(path);
-  if (kind == CaseKind::kCreate) {
+  if (kind == CaseKind::Create) {
     if (!ReadFile(path).empty()) {
       throw BenchmarkMismatch{"CREATE input is not a zero-byte database"};
     }
     return;
   }
   const std::vector<ExpectedRecord> expected =
-      kind == CaseKind::kInsertPoint || kind == CaseKind::kInsertBatch
-          ? std::vector<ExpectedRecord>{}
-          : OriginalRecords();
-  const Verification verification = engine == EngineKind::kModern
+      kind == CaseKind::InsertPoint || kind == CaseKind::InsertBatch ? std::vector<ExpectedRecord>{}
+                                                                     : OriginalRecords();
+  const Verification verification = engine == EngineKind::Modern
                                         ? VerifyKvWithModern(path, expected)
                                         : VerifyKvWithSqlite(path, expected);
   if (verification.rows != expected.size() || verification.schema_objects != 1U) {
@@ -2303,17 +2302,17 @@ struct TimingRun {
                                     std::size_t index,
                                     VfsDiagnosticCounters* vfs_counters = nullptr,
                                     SqliteCounterValues* sqlite_counters = nullptr) {
-  return engine == EngineKind::kModern ? ExecuteModernWork(kind, path, profile, scale, key_order,
-                                                           measured, index, vfs_counters)
-                                       : ExecuteSqliteWork(kind, profile, path, scale, key_order,
-                                                           measured, index, sqlite_counters);
+  return engine == EngineKind::Modern ? ExecuteModernWork(kind, path, profile, scale, key_order,
+                                                          measured, index, vfs_counters)
+                                      : ExecuteSqliteWork(kind, profile, path, scale, key_order,
+                                                          measured, index, sqlite_counters);
 }
 
 [[nodiscard]] std::int64_t ExpectedLastInsertRowid(CaseKind kind, const WorkloadScale& scale) {
-  if (kind == CaseKind::kInsertPoint || kind == CaseKind::kInsertBatch) {
+  if (kind == CaseKind::InsertPoint || kind == CaseKind::InsertBatch) {
     return static_cast<std::int64_t>(scale.operations);
   }
-  if (kind == CaseKind::kMixedCommit || kind == CaseKind::kMixedRollback) {
+  if (kind == CaseKind::MixedCommit || kind == CaseKind::MixedRollback) {
     return kPopulatedRows + static_cast<std::int64_t>(SplitMixed(scale.operations).inserts);
   }
   return 0;
@@ -2323,10 +2322,10 @@ struct TimingRun {
                                              const std::filesystem::path& path,
                                              std::span<const std::int64_t> key_order) {
   const std::vector<ExpectedRecord> expected = ExpectedRecords(kind, scale.operations, key_order);
-  const Verification sqlite_verification = kind == CaseKind::kCreate
+  const Verification sqlite_verification = kind == CaseKind::Create
                                                ? VerifyCreateWithSqlite(path, scale.operations)
                                                : VerifyKvWithSqlite(path, expected);
-  const Verification modern_verification = kind == CaseKind::kCreate
+  const Verification modern_verification = kind == CaseKind::Create
                                                ? VerifyCreateWithModern(path, scale.operations)
                                                : VerifyKvWithModern(path, expected);
   if (sqlite_verification != modern_verification) {
@@ -2336,7 +2335,7 @@ struct TimingRun {
 }
 
 void ValidateExecutedWork(CaseKind kind, const WorkloadScale& scale, const WorkResult& work) {
-  const std::uint64_t expected_changes = kind == CaseKind::kCreate ? 0U : scale.row_mutations;
+  const std::uint64_t expected_changes = kind == CaseKind::Create ? 0U : scale.row_mutations;
   if (work.changed_rows != expected_changes ||
       work.last_insert_rowid != ExpectedLastInsertRowid(kind, scale)) {
     throw BenchmarkMismatch{"write benchmark completion counts differ"};
@@ -2352,7 +2351,7 @@ void ValidateExecutedWork(CaseKind kind, const WorkloadScale& scale, const WorkR
   const WorkloadScale scale = ScaleFor(kind, run_kind);
   const std::vector<std::int64_t> key_order = GenerateKeyOrder();
   const std::vector<std::byte> rollback_input =
-      kind == CaseKind::kMixedRollback ? ReadFile(input) : std::vector<std::byte>{};
+      kind == CaseKind::MixedRollback ? ReadFile(input) : std::vector<std::byte>{};
   std::vector<std::filesystem::path> paths;
   paths.reserve(1U + kTimingRepetitions);
 
@@ -2361,7 +2360,7 @@ void ValidateExecutedWork(CaseKind kind, const WorkloadScale& scale, const WorkR
   paths.push_back(warmup_path);
   Execution warmup = ExecuteWork(engine, profile, kind, warmup_path, scale, key_order, false, 0);
 
-  const std::size_t repetition_count = run_kind == RunKind::kSmoke ? 1U : kTimingRepetitions;
+  const std::size_t repetition_count = run_kind == RunKind::Smoke ? 1U : kTimingRepetitions;
   std::vector<Execution> executions;
   executions.reserve(repetition_count);
   for (std::size_t index = 0; index < repetition_count; ++index) {
@@ -2370,7 +2369,7 @@ void ValidateExecutedWork(CaseKind kind, const WorkloadScale& scale, const WorkR
         FreshDatabasePath(FreshDatabaseRequest{.input = input, .scratch = scratch, .name = name});
     paths.push_back(path);
     Execution execution = ExecuteWork(engine, profile, kind, path, scale, key_order, true, index);
-    if (run_kind == RunKind::kBaseline && execution.timed.wall_ns < kMinimumWallNanoseconds) {
+    if (run_kind == RunKind::Baseline && execution.timed.wall_ns < kMinimumWallNanoseconds) {
       throw HarnessFailure{"baseline repetition did not reach the minimum wall time: " +
                            std::to_string(execution.timed.wall_ns) + " ns"};
     }
@@ -2383,7 +2382,7 @@ void ValidateExecutedWork(CaseKind kind, const WorkloadScale& scale, const WorkR
   ValidateExecutedWork(kind, scale, warmup.timed.work);
   const Verification warmup_verification = VerifyFinalOutput(kind, scale, warmup_path, key_order);
   const DatabaseFingerprint warmup_fingerprint = FingerprintDatabase(warmup_path);
-  if (kind == CaseKind::kMixedRollback && rollback_input != ReadFile(warmup_path)) {
+  if (kind == CaseKind::MixedRollback && rollback_input != ReadFile(warmup_path)) {
     throw BenchmarkMismatch{"write benchmark rollback changed warmup database bytes"};
   }
 
@@ -2397,7 +2396,7 @@ void ValidateExecutedWork(CaseKind kind, const WorkloadScale& scale, const WorkR
     if (verification != warmup_verification) {
       throw BenchmarkMismatch{"write benchmark repetition result differs from warmup"};
     }
-    if (kind == CaseKind::kMixedRollback && rollback_input != ReadFile(paths[index + 1U])) {
+    if (kind == CaseKind::MixedRollback && rollback_input != ReadFile(paths[index + 1U])) {
       throw BenchmarkMismatch{"write benchmark rollback changed repetition database bytes"};
     }
     repetitions.push_back(VerifiedRepetition{
@@ -2440,7 +2439,7 @@ struct ProfileRun {
   const WorkloadScale scale = ProfileScale(kind, requested_work);
   const std::vector<std::int64_t> key_order = GenerateKeyOrder();
   const std::vector<std::byte> rollback_input =
-      kind == CaseKind::kMixedRollback ? ReadFile(input) : std::vector<std::byte>{};
+      kind == CaseKind::MixedRollback ? ReadFile(input) : std::vector<std::byte>{};
   const std::filesystem::path warmup_path = FreshDatabasePath(FreshDatabaseRequest{
       .input = input,
       .scratch = scratch,
@@ -2466,7 +2465,7 @@ struct ProfileRun {
     throw BenchmarkMismatch{"write profile replay result differs from warmup"};
   }
   const DatabaseFingerprint replay_fingerprint = FingerprintDatabase(profile_path);
-  if (kind == CaseKind::kMixedRollback &&
+  if (kind == CaseKind::MixedRollback &&
       (rollback_input != ReadFile(warmup_path) || rollback_input != ReadFile(profile_path))) {
     throw BenchmarkMismatch{"write profile rollback changed database bytes"};
   }
@@ -2505,7 +2504,7 @@ struct DiagnosticRun {
         collection.Value(static_cast<modern_sqlite::instrumentation::Counter>(index));
   }
   const auto vfs_index =
-      static_cast<std::size_t>(modern_sqlite::instrumentation::Counter::kVfsCalls);
+      static_cast<std::size_t>(modern_sqlite::instrumentation::Counter::VfsCalls);
   if (vfs.delegated_vfs_calls > std::numeric_limits<std::uint64_t>::max() / 2U ||
       result.values[vfs_index] != vfs.delegated_vfs_calls * 2U) {
     throw BenchmarkMismatch{"Modern diagnostic VFS delegation count differs"};
@@ -2519,10 +2518,10 @@ struct DiagnosticRun {
                                           const std::filesystem::path& scratch) {
   VerifyInitialInput(engine, kind, input);
   const DatabaseFingerprint initial_database = FingerprintDatabase(input);
-  const WorkloadScale scale = ScaleFor(kind, RunKind::kBaseline);
+  const WorkloadScale scale = ScaleFor(kind, RunKind::Baseline);
   const std::vector<std::int64_t> key_order = GenerateKeyOrder();
   const std::vector<std::byte> rollback_input =
-      kind == CaseKind::kMixedRollback ? ReadFile(input) : std::vector<std::byte>{};
+      kind == CaseKind::MixedRollback ? ReadFile(input) : std::vector<std::byte>{};
   const std::filesystem::path warmup_path = FreshDatabasePath(
       FreshDatabaseRequest{.input = input, .scratch = scratch, .name = "warmup.db"});
   const std::filesystem::path diagnostic_path = FreshDatabasePath(
@@ -2534,7 +2533,7 @@ struct DiagnosticRun {
   std::optional<ModernCounterValues> modern;
   std::optional<SqliteCounterValues> sqlite;
   std::optional<VfsDiagnosticCounters> vfs;
-  if (engine == EngineKind::kModern) {
+  if (engine == EngineKind::Modern) {
     modern_sqlite::instrumentation::CounterCollection collection;
     vfs.emplace();
     {
@@ -2561,7 +2560,7 @@ struct DiagnosticRun {
   if (warmup_verification != diagnostic_verification) {
     throw BenchmarkMismatch{"write diagnostic result differs from warmup"};
   }
-  if (kind == CaseKind::kMixedRollback &&
+  if (kind == CaseKind::MixedRollback &&
       (rollback_input != ReadFile(warmup_path) || rollback_input != ReadFile(diagnostic_path))) {
     throw BenchmarkMismatch{"write diagnostic rollback changed database bytes"};
   }
@@ -2819,16 +2818,16 @@ void PrintVfsCounters(std::ostream& output, const VfsDiagnosticCounters& counter
   output << R"({"global":{"random_byte_calls":)" << counters.random_byte_calls
          << R"(},"main_database":)";
   PrintFileCounters(output,
-                    counters.files[DiagnosticFileGroupIndex(DiagnosticFileGroup::kMainDatabase)]);
+                    counters.files[DiagnosticFileGroupIndex(DiagnosticFileGroup::MainDatabase)]);
   output << R"(,"main_journal":)";
   PrintFileCounters(output,
-                    counters.files[DiagnosticFileGroupIndex(DiagnosticFileGroup::kMainJournal)]);
+                    counters.files[DiagnosticFileGroupIndex(DiagnosticFileGroup::MainJournal)]);
   output << R"(,"subjournal":)";
   PrintFileCounters(output,
-                    counters.files[DiagnosticFileGroupIndex(DiagnosticFileGroup::kSubjournal)]);
+                    counters.files[DiagnosticFileGroupIndex(DiagnosticFileGroup::Subjournal)]);
   output << R"(,"write_ahead_log":)";
   PrintFileCounters(output,
-                    counters.files[DiagnosticFileGroupIndex(DiagnosticFileGroup::kWriteAheadLog)]);
+                    counters.files[DiagnosticFileGroupIndex(DiagnosticFileGroup::WriteAheadLog)]);
   output << '}';
 }
 
@@ -2984,7 +2983,7 @@ int Run(int argument_count, char* const* arguments) {
 
 #if MODERN_SQLITE_WRITE_PERFORMANCE_DIAGNOSTICS
 void* operator new(std::size_t size) {
-  MODERN_SQLITE_RECORD_COUNTER(modern_sqlite::instrumentation::Counter::kAllocations, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(modern_sqlite::instrumentation::Counter::Allocations, 1U);
   if (void* allocation = std::malloc(size == 0 ? 1U : size); allocation != nullptr) {
     return allocation;
   }
@@ -2994,7 +2993,7 @@ void* operator new(std::size_t size) {
 void* operator new[](std::size_t size) { return ::operator new(size); }
 
 void* operator new(std::size_t size, std::align_val_t alignment) {
-  MODERN_SQLITE_RECORD_COUNTER(modern_sqlite::instrumentation::Counter::kAllocations, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(modern_sqlite::instrumentation::Counter::Allocations, 1U);
   void* allocation = nullptr;
   const std::size_t aligned_size = size == 0 ? static_cast<std::size_t>(alignment) : size;
   if (posix_memalign(&allocation, static_cast<std::size_t>(alignment), aligned_size) == 0) {

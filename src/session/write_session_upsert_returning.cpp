@@ -32,7 +32,7 @@ namespace {
 }
 
 struct NormalizedToken {
-  TokenKind kind = TokenKind::kEndOfInput;
+  TokenKind kind = TokenKind::EndOfInput;
   std::string text{};
 
   [[nodiscard]] bool operator==(const NormalizedToken&) const noexcept = default;
@@ -43,10 +43,10 @@ struct NormalizedToken {
   Lexer lexer{Utf8View{sql}};
   while (true) {
     const Token tok = lexer.Next();
-    if (tok.kind == TokenKind::kEndOfInput) {
+    if (tok.kind == TokenKind::EndOfInput) {
       break;
     }
-    if (tok.kind == TokenKind::kWhitespace || tok.kind == TokenKind::kComment) {
+    if (tok.kind == TokenKind::Whitespace || tok.kind == TokenKind::Comment) {
       continue;
     }
     const std::size_t begin = tok.span.begin().value();
@@ -55,12 +55,12 @@ struct NormalizedToken {
     if (begin <= sql.size() && begin + len <= sql.size()) {
       text.assign(sql.substr(begin, len));
     }
-    if (tok.kind == TokenKind::kIdentifier) {
+    if (tok.kind == TokenKind::Identifier) {
       if (auto decoded = internal::DequoteSqlToken(text); decoded.has_value()) {
         text = std::move(*decoded);
       }
     }
-    if (tok.kind != TokenKind::kString && tok.kind != TokenKind::kBlob) {
+    if (tok.kind != TokenKind::String && tok.kind != TokenKind::Blob) {
       for (char& ch : text) {
         if (ch >= 'A' && ch <= 'Z') {
           ch = static_cast<char>(ch - 'A' + 'a');
@@ -70,14 +70,14 @@ struct NormalizedToken {
     out.push_back(NormalizedToken{.kind = tok.kind, .text = std::move(text)});
   }
   // Strip balanced redundant outer parentheses.
-  while (out.size() >= 2U && out.front().kind == TokenKind::kLeftParenthesis &&
-         out.back().kind == TokenKind::kRightParenthesis) {
+  while (out.size() >= 2U && out.front().kind == TokenKind::LeftParenthesis &&
+         out.back().kind == TokenKind::RightParenthesis) {
     int depth = 0;
     bool wrapped = true;
     for (std::size_t i = 0; i + 1U < out.size(); ++i) {
-      if (out[i].kind == TokenKind::kLeftParenthesis) {
+      if (out[i].kind == TokenKind::LeftParenthesis) {
         ++depth;
-      } else if (out[i].kind == TokenKind::kRightParenthesis) {
+      } else if (out[i].kind == TokenKind::RightParenthesis) {
         --depth;
       }
       if (depth == 0) {
@@ -111,7 +111,7 @@ struct NormalizedToken {
           if constexpr (std::is_same_v<T, WildcardExpression>) {
             if (node.qualifier.has_value()) {
               return std::unexpected(
-                  TriggerError(ErrorCode::kGeneric, "RETURNING may not use \"TABLE.*\" wildcards"));
+                  TriggerError(ErrorCode::Generic, "RETURNING may not use \"TABLE.*\" wildcards"));
             }
             return {};
           } else if constexpr (std::is_same_v<T, SubqueryExpression>) {
@@ -119,7 +119,7 @@ struct NormalizedToken {
             return {};  // Aggregates/windows inside scalar subqueries are permitted.
           } else if constexpr (std::is_same_v<T, RaiseExpression>) {
             return std::unexpected(TriggerError(
-                ErrorCode::kGeneric, "RAISE() may only be used within a trigger-program"));
+                ErrorCode::Generic, "RAISE() may only be used within a trigger-program"));
           } else if constexpr (std::is_same_v<T, UnaryExpression> ||
                                std::is_same_v<T, CollateExpression> ||
                                std::is_same_v<T, CastExpression> ||
@@ -158,12 +158,12 @@ struct NormalizedToken {
             return {};
           } else if constexpr (std::is_same_v<T, FunctionCallExpression>) {
             if (node.over.has_value()) {
-              return std::unexpected(TriggerError(ErrorCode::kGeneric,
+              return std::unexpected(TriggerError(ErrorCode::Generic,
                                                   "window functions may not be used in RETURNING"));
             }
             if (node.distinct || node.filter.has_value() || !node.order_by.empty()) {
               return std::unexpected(
-                  TriggerError(ErrorCode::kGeneric, "misuse of aggregate function in RETURNING"));
+                  TriggerError(ErrorCode::Generic, "misuse of aggregate function in RETURNING"));
             }
             if (node.name.parts.size() == 1U) {
               auto fname = DequoteIdent(tree, node.name.parts.front());
@@ -171,7 +171,7 @@ struct NormalizedToken {
                 if (IsPureAggregateFunctionName(*fname) ||
                     (IsMinMaxFunctionName(*fname) && node.arguments.size() == 1U)) {
                   return std::unexpected(TriggerError(
-                      ErrorCode::kGeneric, "misuse of aggregate function " + *fname + "()"));
+                      ErrorCode::Generic, "misuse of aggregate function " + *fname + "()"));
                 }
               }
             }
@@ -196,19 +196,19 @@ struct NormalizedToken {
   const BoundQuery& root = bound_select.root_query();
   if (root.window != nullptr) {
     return std::unexpected(TriggerError(
-        ErrorCode::kGeneric, "misuse of window function in " + std::string{context_label}));
+        ErrorCode::Generic, "misuse of window function in " + std::string{context_label}));
   }
   if (root.core_count > 0U && root.core_begin < bound_select.query_cores().size()) {
     const auto* core = std::get_if<BoundSelectCore>(&bound_select.query_cores()[root.core_begin]);
     if (core != nullptr) {
       if (core->aggregate.has_value()) {
         return std::unexpected(TriggerError(
-            ErrorCode::kGeneric, "misuse of aggregate in " + std::string{context_label}));
+            ErrorCode::Generic, "misuse of aggregate in " + std::string{context_label}));
       }
       for (const BoundTableSource& src : core->table_sources) {
         if (src.subquery.has_value() && bound_select.query(*src.subquery).window != nullptr) {
           return std::unexpected(TriggerError(
-              ErrorCode::kGeneric, "misuse of window function in " + std::string{context_label}));
+              ErrorCode::Generic, "misuse of window function in " + std::string{context_label}));
         }
       }
     }
@@ -227,7 +227,7 @@ struct NormalizedToken {
   auto parsed = ParseOne(Utf8View{probe_sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
-        TriggerError(ErrorCode::kGeneric, "invalid ON CONFLICT target WHERE clause"));
+        TriggerError(ErrorCode::Generic, "invalid ON CONFLICT target WHERE clause"));
   }
   auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!bound.has_value()) {
@@ -243,7 +243,7 @@ struct NormalizedToken {
   }
   if (bound_select.query_count() > 1U) {
     return std::unexpected(
-        TriggerError(ErrorCode::kGeneric, "subqueries prohibited in ON CONFLICT target WHERE"));
+        TriggerError(ErrorCode::Generic, "subqueries prohibited in ON CONFLICT target WHERE"));
   }
   return {};
 }
@@ -285,7 +285,7 @@ struct NormalizedToken {
       .old_row = outer_trigger_ctx != nullptr ? outer_trigger_ctx->old_row : nullptr,
       .new_row = outer_trigger_ctx != nullptr ? outer_trigger_ctx->new_row : nullptr,
       .excluded_row = &dummy_excl,
-      .conflict_override = ConflictAction::kAbort,
+      .conflict_override = ConflictAction::Abort,
   };
 
   std::string probe_sql = with_sql + "SELECT ";
@@ -299,11 +299,11 @@ struct NormalizedToken {
     if (col_found.has_value()) {
       if (table.columns[col_found->value].is_generated()) {
         return std::unexpected(TriggerError(
-            ErrorCode::kGeneric,
+            ErrorCode::Generic,
             "cannot UPDATE generated column \"" + table.columns[col_found->value].name + "\""));
       }
     } else if (!IsRowIdAliasName(*cname)) {
-      return std::unexpected(TriggerError(ErrorCode::kGeneric, "no such column: " + *cname));
+      return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *cname));
     }
     if (i > 0U) {
       probe_sql.append(", ");
@@ -320,7 +320,7 @@ struct NormalizedToken {
   }
   auto parsed = ParseOne(Utf8View{probe_sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
-    return std::unexpected(TriggerError(ErrorCode::kGeneric, "invalid UPSERT DO UPDATE clause"));
+    return std::unexpected(TriggerError(ErrorCode::Generic, "invalid UPSERT DO UPDATE clause"));
   }
   auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations),
                              BindOptions{}, &excl_ctx);
@@ -334,7 +334,7 @@ struct NormalizedToken {
 }
 
 struct ResolvedUpsertTarget {
-  UpsertTargetKind kind = UpsertTargetKind::kCatchAll;
+  UpsertTargetKind kind = UpsertTargetKind::CatchAll;
   std::optional<IndexId> index_id{};
 };
 
@@ -343,7 +343,7 @@ struct ResolvedUpsertTarget {
     const UpsertClause& clause, bool* schema_check = nullptr,
     const SessionRegistrationSnapshot* registrations = nullptr) {
   if (clause.conflict_target.empty()) {
-    return ResolvedUpsertTarget{.kind = UpsertTargetKind::kCatchAll, .index_id = std::nullopt};
+    return ResolvedUpsertTarget{.kind = UpsertTargetKind::CatchAll, .index_id = std::nullopt};
   }
   if (const auto where_id = clause.target_where; where_id.has_value()) {
     if (auto ok = ValidateUpsertTargetWhere(tree, catalog, table_id, *where_id, schema_check,
@@ -397,7 +397,7 @@ struct ResolvedUpsertTarget {
         info.column = table.rowid_alias;
         info.collation = "BINARY";
       } else {
-        return std::unexpected(TriggerError(ErrorCode::kGeneric, "no such column: " + *col_name));
+        return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *col_name));
       }
     } else {
       info.expr_sql = std::string{SliceSpan(tree, inner.span)};
@@ -416,7 +416,7 @@ struct ResolvedUpsertTarget {
   // Case 1: matches table's rowid / INTEGER PRIMARY KEY (no explicit COLLATE allowed per SQLite).
   if (!table.without_rowid && terms.size() == 1U && terms[0].is_rowid &&
       !terms[0].has_explicit_collation) {
-    return ResolvedUpsertTarget{.kind = UpsertTargetKind::kRowId, .index_id = std::nullopt};
+    return ResolvedUpsertTarget{.kind = UpsertTargetKind::RowId, .index_id = std::nullopt};
   }
 
   // Case 2: matches a UNIQUE or PRIMARY KEY index on table.
@@ -475,12 +475,12 @@ struct ResolvedUpsertTarget {
       }
     }
     if (all_matched) {
-      return ResolvedUpsertTarget{.kind = UpsertTargetKind::kIndex, .index_id = idx_id};
+      return ResolvedUpsertTarget{.kind = UpsertTargetKind::Index, .index_id = idx_id};
     }
   }
 
   return std::unexpected(
-      TriggerError(ErrorCode::kGeneric,
+      TriggerError(ErrorCode::Generic,
                    "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"));
 }
 
@@ -526,7 +526,7 @@ Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& val
     if (skip_generated && col.is_generated()) {
       continue;
     }
-    if (!col.declared_type.has_value() || vals[c].type() == SqlValueType::kNull) {
+    if (!col.declared_type.has_value() || vals[c].type() == SqlValueType::Null) {
       continue;
     }
     const std::string_view type_name = *col.declared_type;
@@ -536,27 +536,27 @@ Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& val
     vals[c] = ApplyAffinity(vals[c].Clone(), col.affinity);
     bool valid = false;
     if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
-      valid = (vals[c].type() == SqlValueType::kInteger);
+      valid = (vals[c].type() == SqlValueType::Integer);
     } else if (CatalogNamesEqual(type_name, "REAL")) {
-      if (vals[c].type() == SqlValueType::kInteger) {
+      if (vals[c].type() == SqlValueType::Integer) {
         if (const auto iv = vals[c].integer_value(); iv.has_value()) {
           vals[c] = SqlValue::Real(static_cast<double>(*iv));
         }
         valid = true;
       } else {
-        valid = (vals[c].type() == SqlValueType::kReal);
+        valid = (vals[c].type() == SqlValueType::Real);
       }
     } else if (CatalogNamesEqual(type_name, "TEXT")) {
-      valid = (vals[c].type() == SqlValueType::kText);
+      valid = (vals[c].type() == SqlValueType::Text);
     } else if (CatalogNamesEqual(type_name, "BLOB")) {
-      valid = (vals[c].type() == SqlValueType::kBlob);
+      valid = (vals[c].type() == SqlValueType::Blob);
     } else {
       valid = true;
     }
     if (!valid) {
       return std::unexpected(
-          TriggerError(ErrorCode::kConstraint, "cannot store value in " + std::string{type_name} +
-                                                   " column " + table.name + "." + col.name));
+          TriggerError(ErrorCode::Constraint, "cannot store value in " + std::string{type_name} +
+                                                  " column " + table.name + "." + col.name));
     }
   }
   return {};
@@ -574,12 +574,12 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     if (!ins->upserts.empty()) {
       if (!table_id.has_value()) {
         return std::unexpected(
-            TriggerError(ErrorCode::kGeneric, "ON CONFLICT clause is not allowed on views"));
+            TriggerError(ErrorCode::Generic, "ON CONFLICT clause is not allowed on views"));
       }
       const CatalogTable& table = catalog->table(*table_id);
       if (table.without_rowid) {
         return std::unexpected(
-            TriggerError(ErrorCode::kGeneric, "table shape is not supported for mutation"));
+            TriggerError(ErrorCode::Generic, "table shape is not supported for mutation"));
       }
       for (const UpsertClause& clause : ins->upserts) {
         auto resolved =
@@ -622,7 +622,7 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     } else if (view_id.has_value()) {
       target_name = catalog->view(*view_id).name;
     } else {
-      return std::unexpected(TriggerError(ErrorCode::kGeneric, "no target for RETURNING clause"));
+      return std::unexpected(TriggerError(ErrorCode::Generic, "no target for RETURNING clause"));
     }
     std::string probe_sql;
     if (with_clause != nullptr && with_clause->has_value()) {
@@ -635,7 +635,7 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     probe_sql.append(" FROM " + QualifiedTargetSql(*catalog, target_name));
     auto parsed = ParseOne(Utf8View{probe_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
-      return std::unexpected(TriggerError(ErrorCode::kGeneric, "invalid RETURNING clause"));
+      return std::unexpected(TriggerError(ErrorCode::Generic, "invalid RETURNING clause"));
     }
     auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
     if (!bound.has_value()) {
@@ -698,7 +698,7 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
   const auto rowid_ref = RowIdReferenceForTable(table);
   if (!rowid_ref.has_value()) {
     return std::unexpected(TriggerError(
-        ErrorCode::kGeneric, "UPSERT on table shadowing rowid, _rowid_, and oid is not supported"));
+        ErrorCode::Generic, "UPSERT on table shadowing rowid, _rowid_, and oid is not supported"));
   }
   std::string with_sql;
   if (ins.with_clause.has_value()) {
@@ -745,7 +745,7 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
         if (const auto found = catalog->FindColumn(table_id, *cname); found.has_value()) {
           if (table.columns[found->value].is_generated()) {
             return std::unexpected(TriggerError(
-                ErrorCode::kGeneric,
+                ErrorCode::Generic,
                 "cannot UPDATE generated column \"" + table.columns[found->value].name + "\""));
           }
           prepared.targets.push_back(TableUpdateTarget{
@@ -765,7 +765,7 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
             prepared.updated_cols.push_back(table.columns[table.rowid_alias->value].name);
           }
         } else {
-          return std::unexpected(TriggerError(ErrorCode::kGeneric, "no such column: " + *cname));
+          return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *cname));
         }
         if (i > 0U) {
           eval_prefix.append(", ");
@@ -793,8 +793,8 @@ TriggerRowValues TriggerExecutor::MakeExcludedTriggerRow(const CatalogTable& tab
   excl_vals.reserve(values.size());
   for (std::size_t c = 0; c < values.size(); ++c) {
     SqlValue v = values[c].Clone();
-    if (c < table.columns.size() && table.columns[c].affinity == TypeAffinity::kReal &&
-        v.type() == SqlValueType::kInteger) {
+    if (c < table.columns.size() && table.columns[c].affinity == TypeAffinity::Real &&
+        v.type() == SqlValueType::Integer) {
       if (const auto iv = v.integer_value(); iv.has_value()) {
         v = SqlValue::Real(static_cast<double>(*iv));
       }
@@ -812,9 +812,8 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
                                          std::optional<std::int64_t>& candidate_rowid) {
   const auto rowid_ref = RowIdReferenceForTable(table);
   if (!rowid_ref.has_value()) {
-    return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::kGeneric,
-                     "UPSERT on table shadowing rowid, _rowid_, and oid is not supported")));
+    return std::unexpected(MakeFailure(TriggerError(
+        ErrorCode::Generic, "UPSERT on table shadowing rowid, _rowid_, and oid is not supported")));
   }
 
   // Step 0: Pre-allocate candidate new rowid when omitted/NULL (matching OP_NewRowid before
@@ -861,18 +860,18 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     }
     const CatalogColumn& col = table.columns[c];
     if (col.is_generated() || !col.effective_not_null_conflict.has_value() ||
-        candidate_values[c].type() != SqlValueType::kNull) {
+        candidate_values[c].type() != SqlValueType::Null) {
       continue;
     }
-    const ConflictAction nn_action = (effective_conflict != ConflictAction::kDefault)
+    const ConflictAction nn_action = (effective_conflict != ConflictAction::Default)
                                          ? effective_conflict
                                          : *col.effective_not_null_conflict;
-    if (nn_action == ConflictAction::kReplace) {
+    if (nn_action == ConflictAction::Replace) {
       auto def = EvaluateColumnDefault(col);
       if (!def.has_value()) {
         return std::unexpected(std::move(def.error()));
       }
-      if (def->type() == SqlValueType::kNull) {
+      if (def->type() == SqlValueType::Null) {
         return std::optional<UpsertConflictHit>{};  // Let fast-path INSERT fail on NOT NULL.
       }
       candidate_values[c] = ApplyAffinity(std::move(*def), col.affinity);
@@ -895,7 +894,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     for (std::size_t c = 0; c < table.columns.size(); ++c) {
       if (table.columns[c].is_generated() &&
           table.columns[c].effective_not_null_conflict.has_value() &&
-          candidate_values[c].type() == SqlValueType::kNull) {
+          candidate_values[c].type() == SqlValueType::Null) {
         return std::optional<UpsertConflictHit>{};
       }
     }
@@ -912,8 +911,8 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     if (!val.has_value()) {
       return std::unexpected(std::move(val.error()));
     }
-    if (val->type() != SqlValueType::kNull) {
-      const SqlValue num = ApplyAffinity(val->Clone(), TypeAffinity::kNumeric);
+    if (val->type() != SqlValueType::Null) {
+      const SqlValue num = ApplyAffinity(val->Clone(), TypeAffinity::Numeric);
       const auto iv = num.integer_value();
       const auto rv = num.real_value();
       if ((iv.has_value() && *iv == 0) || (rv.has_value() && *rv == 0.0)) {
@@ -958,8 +957,8 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
         return std::unexpected(std::move(matches.error()));
       }
       bool truthy = false;
-      if (matches->type() != SqlValueType::kNull) {
-        const SqlValue num = ApplyAffinity(matches->Clone(), TypeAffinity::kNumeric);
+      if (matches->type() != SqlValueType::Null) {
+        const SqlValue num = ApplyAffinity(matches->Clone(), TypeAffinity::Numeric);
         const auto iv = num.integer_value();
         const auto rv = num.real_value();
         truthy = (iv.has_value() && *iv != 0) || (rv.has_value() && *rv != 0.0);
@@ -982,7 +981,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
         sql.append(" AND ");
       }
       if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
-        if (candidate_values[col_id->value].type() == SqlValueType::kNull) {
+        if (candidate_values[col_id->value].type() == SqlValueType::Null) {
           any_null = true;
           break;
         }
@@ -996,7 +995,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
         if (!val.has_value()) {
           return std::unexpected(std::move(val.error()));
         }
-        if (val->type() == SqlValueType::kNull) {
+        if (val->type() == SqlValueType::Null) {
           any_null = true;
           break;
         }
@@ -1039,10 +1038,10 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
   bool rowid_checked = false;
   std::vector<IndexId> checked_indexes;
   for (const PreparedUpsertClause& clause : upserts) {
-    if (clause.target_kind == UpsertTargetKind::kCatchAll) {
+    if (clause.target_kind == UpsertTargetKind::CatchAll) {
       break;
     }
-    if (clause.target_kind == UpsertTargetKind::kRowId) {
+    if (clause.target_kind == UpsertTargetKind::RowId) {
       if (rowid_checked) {
         continue;
       }
@@ -1051,7 +1050,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
       if (!hit.has_value() || hit->has_value()) {
         return hit;
       }
-    } else if (clause.target_kind == UpsertTargetKind::kIndex && clause.target_index.has_value()) {
+    } else if (clause.target_kind == UpsertTargetKind::Index && clause.target_index.has_value()) {
       const IndexId target_idx = *clause.target_index;
       bool already = false;
       for (const IndexId seen : checked_indexes) {
@@ -1109,7 +1108,7 @@ TriggerExecutor::EvaluateReturningForTableRow(const CatalogTable& table,
       .excluded_row = nullptr,
       .returning_row = &ret_row,
       .returning_table_name = table.name,
-      .conflict_override = ConflictAction::kAbort,
+      .conflict_override = ConflictAction::Abort,
   };
   const std::string sql = returning.with_sql + "SELECT " + returning.expanded_select_list_sql;
   auto res = ExecuteSubSelect(sql, returning.bound_parameters, &ret_ctx);
@@ -1134,7 +1133,7 @@ TriggerExecutor::EvaluateReturningForViewRow(std::string_view view_name,
       .excluded_row = nullptr,
       .returning_row = &ret_row,
       .returning_table_name = view_name,
-      .conflict_override = ConflictAction::kAbort,
+      .conflict_override = ConflictAction::Abort,
   };
   const std::string sql = returning.with_sql + "SELECT " + returning.expanded_select_list_sql;
   auto res = ExecuteSubSelect(sql, returning.bound_parameters, &ret_ctx);

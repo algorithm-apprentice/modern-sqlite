@@ -55,25 +55,25 @@ static_assert(!std::is_convertible_v<BoundQueryId, BoundSourceId>);
 static_assert(!std::is_convertible_v<BoundQueryId, BoundExpressionId>);
 
 TEST(Binder, SharesNativeCompoundDispatchAndBalancedSplitRules) {
-  const std::array unions{CompoundOperator::kUnion, CompoundOperator::kUnion,
-                          CompoundOperator::kUnion, CompoundOperator::kUnion};
+  const std::array unions{CompoundOperator::Union, CompoundOperator::Union, CompoundOperator::Union,
+                          CompoundOperator::Union};
   EXPECT_FALSE(BoundCompoundSplit({}, true).has_value());
   EXPECT_EQ(2U, BoundCompoundSplit(std::span{unions}.first(2), true));
   EXPECT_EQ(2U, BoundCompoundSplit(std::span{unions}.first(3), true));
   EXPECT_EQ(2U, BoundCompoundSplit(unions, true));
   EXPECT_EQ(4U, BoundCompoundSplit(unions, false));
-  const std::array mixed{CompoundOperator::kExcept, CompoundOperator::kUnion,
-                         CompoundOperator::kUnion, CompoundOperator::kUnion};
+  const std::array mixed{CompoundOperator::Except, CompoundOperator::Union, CompoundOperator::Union,
+                         CompoundOperator::Union};
   EXPECT_EQ(3U, BoundCompoundSplit(mixed, true));
-  const std::array excepts{CompoundOperator::kExcept, CompoundOperator::kExcept,
-                           CompoundOperator::kExcept};
+  const std::array excepts{CompoundOperator::Except, CompoundOperator::Except,
+                           CompoundOperator::Except};
   EXPECT_EQ(3U, BoundCompoundSplit(excepts, true));
-  EXPECT_FALSE(BoundCompoundRequiresMerge(CompoundOperator::kUnionAll, false, false));
-  EXPECT_FALSE(BoundCompoundRequiresMerge(CompoundOperator::kUnion, false, true));
-  EXPECT_TRUE(BoundCompoundRequiresMerge(CompoundOperator::kUnion, true, true));
-  EXPECT_TRUE(BoundCompoundRequiresMerge(CompoundOperator::kUnion, false, false));
-  EXPECT_TRUE(BoundCompoundRequiresMerge(CompoundOperator::kExcept, false, true));
-  EXPECT_TRUE(BoundCompoundRequiresMerge(CompoundOperator::kIntersect, false, true));
+  EXPECT_FALSE(BoundCompoundRequiresMerge(CompoundOperator::UnionAll, false, false));
+  EXPECT_FALSE(BoundCompoundRequiresMerge(CompoundOperator::Union, false, true));
+  EXPECT_TRUE(BoundCompoundRequiresMerge(CompoundOperator::Union, true, true));
+  EXPECT_TRUE(BoundCompoundRequiresMerge(CompoundOperator::Union, false, false));
+  EXPECT_TRUE(BoundCompoundRequiresMerge(CompoundOperator::Except, false, true));
+  EXPECT_TRUE(BoundCompoundRequiresMerge(CompoundOperator::Intersect, false, true));
 }
 
 [[nodiscard]] SourceSpan Span(std::size_t begin, std::size_t end) {
@@ -99,7 +99,7 @@ TEST(Binder, SharesNativeCompoundDispatchAndBalancedSplitRules) {
   return CatalogIndexTerm{
       .target = ColumnId{column},
       .collation_name = std::move(collation),
-      .order = SortOrder::kAscending,
+      .order = SortOrder::Ascending,
   };
 }
 
@@ -182,9 +182,9 @@ TEST(Binder, SharesNativeCompoundDispatchAndBalancedSplitRules) {
       .name = "sqlite_autoindex_wr_1",
       .table = TableId{2},
       .root_page = RootPageId{4},
-      .origin = IndexOrigin::kPrimaryKey,
+      .origin = IndexOrigin::PrimaryKey,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -336,7 +336,7 @@ TEST(Binder, SharesNativeCompoundDispatchAndBalancedSplitRules) {
               CatalogColumnInput{
                   .name = "Name",
                   .declared_type = "TEXT",
-                  .not_null_conflict = ConflictAction::kDefault,
+                  .not_null_conflict = ConflictAction::Default,
                   .default_expression =
                       SchemaExpression{
                           .definition = SchemaDefinitionId{0},
@@ -421,7 +421,7 @@ TEST(Binder, SharesNativeCompoundDispatchAndBalancedSplitRules) {
       .name = "idx_items_value",
       .table = TableId{1},
       .root_page = RootPageId{5},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
@@ -429,7 +429,7 @@ TEST(Binder, SharesNativeCompoundDispatchAndBalancedSplitRules) {
               CatalogIndexTerm{
                   .target = RowIdIndexTerm{},
                   .collation_name = "BINARY",
-                  .order = SortOrder::kAscending,
+                  .order = SortOrder::Ascending,
               },
           },
   });
@@ -438,9 +438,9 @@ TEST(Binder, SharesNativeCompoundDispatchAndBalancedSplitRules) {
       .name = "sqlite_autoindex_wr_1",
       .table = TableId{2},
       .root_page = RootPageId{4},
-      .origin = IndexOrigin::kPrimaryKey,
+      .origin = IndexOrigin::PrimaryKey,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -473,7 +473,7 @@ TEST(Binder, PreservesNativeInFormsAndSemanticConstnessWithoutChoosingMaterializ
   for (std::size_t index = 0; index < 2U; ++index) {
     const auto& comparison = std::get<BoundComparisonExpression>(
         bound.expression(bound.result_columns()[index].expression).payload);
-    EXPECT_EQ(SqlComparison::kEqual, comparison.comparison);
+    EXPECT_EQ(SqlComparison::Equal, comparison.comparison);
     EXPECT_TRUE(
         std::holds_alternative<BoundUnaryExpression>(bound.expression(comparison.right).payload));
   }
@@ -484,7 +484,7 @@ TEST(Binder, PreservesNativeInFormsAndSemanticConstnessWithoutChoosingMaterializ
   const auto& constant =
       std::get<BoundInExpression>(bound.expression(bound.result_columns()[3].expression).payload);
   EXPECT_TRUE(constant.rhs_is_constant);
-  EXPECT_EQ(TypeAffinity::kInteger, constant.affinity);
+  EXPECT_EQ(TypeAffinity::Integer, constant.affinity);
   const auto& varying =
       std::get<BoundInExpression>(bound.expression(bound.result_columns()[4].expression).payload);
   EXPECT_FALSE(varying.rhs_is_constant);
@@ -658,9 +658,9 @@ TEST(Binder, PreservesNativeConstructionFlagAndWrapperBoundaries) {
            "SELECT FALSE AND missing_name",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_name");
+    ExpectBindError(sql, catalog, BindErrorCode::NoSuchColumn, "no such column: missing_name");
   }
-  ExpectBindError("SELECT 0 AND missing_function(1)", catalog, BindErrorCode::kNoSuchFunction,
+  ExpectBindError("SELECT 0 AND missing_function(1)", catalog, BindErrorCode::NoSuchFunction,
                   "no such function: missing_function");
   for (const std::string_view sql : {
            "SELECT (0x10000000000000000 COLLATE BINARY) IS NULL",
@@ -669,7 +669,7 @@ TEST(Binder, PreservesNativeConstructionFlagAndWrapperBoundaries) {
     SCOPED_TRACE(sql);
     const auto bound = BindSelectStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(bound.has_value());
-    EXPECT_EQ(BindErrorCode::kInvalidLiteral, bound.error().code);
+    EXPECT_EQ(BindErrorCode::InvalidLiteral, bound.error().code);
   }
 }
 
@@ -690,7 +690,7 @@ TEST(Binder, RetainsParameterMetadataAcrossOrdinaryConstructionDeletion) {
   EXPECT_EQ("SELECT missing_name AND 0,0 AND ?9,?1 AND 0", moved.source().bytes());
   const auto rejected = BindSelectStatement(ParseTree("SELECT 0 AND ?32767"), catalog);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidVariableNumber, rejected.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidVariableNumber, rejected.error().code);
 }
 
 TEST(Binder, RejectsMalformedLiteralKindsBeforeConstructorDeletion) {
@@ -698,12 +698,11 @@ TEST(Binder, RejectsMalformedLiteralKindsBeforeConstructorDeletion) {
   const SourceSpan result = Span(7, 14);
   std::vector<Expression> expressions{
       Expression{.span = Span(7, 8),
-                 .payload = LiteralExpression{.kind = LiteralKind::kReal, .token = Span(7, 8)}},
-      Expression{
-          .span = Span(13, 14),
-          .payload = LiteralExpression{.kind = LiteralKind::kInteger, .token = Span(13, 14)}},
+                 .payload = LiteralExpression{.kind = LiteralKind::Real, .token = Span(7, 8)}},
+      Expression{.span = Span(13, 14),
+                 .payload = LiteralExpression{.kind = LiteralKind::Integer, .token = Span(13, 14)}},
       Expression{.span = result,
-                 .payload = BinaryExpression{.op = BinaryOperator::kAnd,
+                 .payload = BinaryExpression{.op = BinaryOperator::And,
                                              .operator_span = Span(9, 12),
                                              .left = ExpressionId{0},
                                              .right = ExpressionId{1}}},
@@ -718,7 +717,7 @@ TEST(Binder, RejectsMalformedLiteralKindsBeforeConstructorDeletion) {
   ASSERT_TRUE(tree.has_value());
   const auto bound = BindSelectStatement(std::move(*tree), TestCatalog());
   ASSERT_FALSE(bound.has_value());
-  EXPECT_EQ(BindErrorCode::kInternalInvariant, bound.error().code);
+  EXPECT_EQ(BindErrorCode::InternalInvariant, bound.error().code);
 }
 
 TEST(Binder, PreservesDoubleQuotedLiteralNameResolutionDuringConstruction) {
@@ -737,7 +736,7 @@ TEST(Binder, PreservesDoubleQuotedLiteralNameResolutionDuringConstruction) {
                .starts_with('"')) {
         continue;
       }
-      expression.payload = LiteralExpression{.kind = LiteralKind::kString, .token = token};
+      expression.payload = LiteralExpression{.kind = LiteralKind::String, .token = token};
     }
     Statement statement = parsed.statement();
     auto tree = SyntaxTree::Create(std::string{parsed.source().bytes()}, std::move(expressions),
@@ -759,7 +758,7 @@ TEST(Binder, PreservesDoubleQuotedLiteralNameResolutionDuringConstruction) {
                                       BindEnvironment::Core(),
                                       BindOptions{.enable_double_quoted_strings = false});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(BindErrorCode::kNoSuchColumn, rejected.error().code);
+  EXPECT_EQ(BindErrorCode::NoSuchColumn, rejected.error().code);
   auto fallback = BindSelectStatement(literal_tree("SELECT \"missing\" IS NULL"), catalog);
   ASSERT_TRUE(fallback.has_value());
   const auto* fallback_comparison =
@@ -829,11 +828,11 @@ TEST(Binder, RecognizesOnlyNativeSignedIntegerLiteralValues) {
 }
 
 TEST(BinderApi, ExposesStableKindsErrorsAndOwnership) {
-  EXPECT_EQ("literal", BoundExpressionKindName(BoundExpressionKind::kLiteral));
-  EXPECT_EQ("truth_test", BoundExpressionKindName(BoundExpressionKind::kTruthTest));
-  EXPECT_EQ("aggregate_call", BoundExpressionKindName(BoundExpressionKind::kAggregateCall));
+  EXPECT_EQ("literal", BoundExpressionKindName(BoundExpressionKind::Literal));
+  EXPECT_EQ("truth_test", BoundExpressionKindName(BoundExpressionKind::TruthTest));
+  EXPECT_EQ("aggregate_call", BoundExpressionKindName(BoundExpressionKind::AggregateCall));
   EXPECT_EQ("literal_token", BoundExpressionKindName(BoundExpressionKind::LiteralToken));
-  EXPECT_EQ(BoundExpressionKind::kColumn,
+  EXPECT_EQ(BoundExpressionKind::Column,
             BoundExpressionKindOf(BoundExpression{
                 .payload = BoundColumnExpression{.column = BoundSourceColumnId{0}}}));
   EXPECT_EQ(BoundExpressionKind::LiteralToken,
@@ -842,30 +841,29 @@ TEST(BinderApi, ExposesStableKindsErrorsAndOwnership) {
   EXPECT_EQ("unknown",
             BoundExpressionKindName(static_cast<BoundExpressionKind>(255)));  // NOLINT
 
-  EXPECT_EQ("no_such_table", BindErrorCodeName(BindErrorCode::kNoSuchTable));
-  EXPECT_EQ("invalid_variable_number", BindErrorCodeName(BindErrorCode::kInvalidVariableNumber));
-  EXPECT_EQ("indexed_table_unsupported",
-            BindErrorCodeName(BindErrorCode::kIndexedTableUnsupported));
-  EXPECT_EQ("order_by_term_out_of_range", BindErrorCodeName(BindErrorCode::kOrderByTermOutOfRange));
-  EXPECT_EQ("group_by_term_out_of_range", BindErrorCodeName(BindErrorCode::kGroupByTermOutOfRange));
-  EXPECT_EQ("aggregate_misuse", BindErrorCodeName(BindErrorCode::kAggregateMisuse));
-  EXPECT_EQ("having_without_aggregate", BindErrorCodeName(BindErrorCode::kHavingWithoutAggregate));
+  EXPECT_EQ("no_such_table", BindErrorCodeName(BindErrorCode::NoSuchTable));
+  EXPECT_EQ("invalid_variable_number", BindErrorCodeName(BindErrorCode::InvalidVariableNumber));
+  EXPECT_EQ("indexed_table_unsupported", BindErrorCodeName(BindErrorCode::IndexedTableUnsupported));
+  EXPECT_EQ("order_by_term_out_of_range", BindErrorCodeName(BindErrorCode::OrderByTermOutOfRange));
+  EXPECT_EQ("group_by_term_out_of_range", BindErrorCodeName(BindErrorCode::GroupByTermOutOfRange));
+  EXPECT_EQ("aggregate_misuse", BindErrorCodeName(BindErrorCode::AggregateMisuse));
+  EXPECT_EQ("having_without_aggregate", BindErrorCodeName(BindErrorCode::HavingWithoutAggregate));
   EXPECT_EQ("aggregate_term_limit_exceeded",
-            BindErrorCodeName(BindErrorCode::kAggregateTermLimitExceeded));
-  EXPECT_EQ("compound_order_by_term", BindErrorCodeName(BindErrorCode::kCompoundOrderByTerm));
-  EXPECT_EQ("compound_column_count", BindErrorCodeName(BindErrorCode::kCompoundColumnCount));
-  EXPECT_EQ("values_column_count", BindErrorCodeName(BindErrorCode::kValuesColumnCount));
-  EXPECT_EQ("index_already_exists", BindErrorCodeName(BindErrorCode::kIndexAlreadyExists));
+            BindErrorCodeName(BindErrorCode::AggregateTermLimitExceeded));
+  EXPECT_EQ("compound_order_by_term", BindErrorCodeName(BindErrorCode::CompoundOrderByTerm));
+  EXPECT_EQ("compound_column_count", BindErrorCodeName(BindErrorCode::CompoundColumnCount));
+  EXPECT_EQ("values_column_count", BindErrorCodeName(BindErrorCode::ValuesColumnCount));
+  EXPECT_EQ("index_already_exists", BindErrorCodeName(BindErrorCode::IndexAlreadyExists));
   EXPECT_EQ("unknown", BindErrorCodeName(static_cast<BindErrorCode>(255)));  // NOLINT
 
-  EXPECT_EQ(ErrorCode::kGeneric, BindError{.code = BindErrorCode::kNoSuchColumn}.base_error_code());
-  EXPECT_EQ(ErrorCode::kTooLarge,
-            BindError{.code = BindErrorCode::kResultColumnLimitExceeded}.base_error_code());
-  EXPECT_EQ(ErrorCode::kTooLarge,
-            BindError{.code = BindErrorCode::kAggregateTermLimitExceeded}.base_error_code());
-  EXPECT_EQ(ErrorCode::kProtocol,
-            BindError{.code = BindErrorCode::kIndexedTableUnsupported}.base_error_code());
-  EXPECT_EQ(ErrorCode::kMisuse, BindError{.code = BindErrorCode::kInvalidInput}.base_error_code());
+  EXPECT_EQ(ErrorCode::Generic, BindError{.code = BindErrorCode::NoSuchColumn}.base_error_code());
+  EXPECT_EQ(ErrorCode::TooLarge,
+            BindError{.code = BindErrorCode::ResultColumnLimitExceeded}.base_error_code());
+  EXPECT_EQ(ErrorCode::TooLarge,
+            BindError{.code = BindErrorCode::AggregateTermLimitExceeded}.base_error_code());
+  EXPECT_EQ(ErrorCode::Protocol,
+            BindError{.code = BindErrorCode::IndexedTableUnsupported}.base_error_code());
+  EXPECT_EQ(ErrorCode::Misuse, BindError{.code = BindErrorCode::InvalidInput}.base_error_code());
   EXPECT_EQ(0U, BindEnvironment::Core().registration_generation());
 }
 
@@ -974,12 +972,12 @@ TEST(Binder, PreservesSchemaChecksThroughFailedCompoundOrderingCandidates) {
       ParseTree("SELECT * FROM Items UNION ALL SELECT * FROM Items ORDER BY absent_column"),
       TestCatalog());
   ASSERT_FALSE(bound.has_value());
-  EXPECT_EQ(BindErrorCode::kCompoundOrderByTerm, bound.error().code);
+  EXPECT_EQ(BindErrorCode::CompoundOrderByTerm, bound.error().code);
   EXPECT_TRUE(bound.error().requires_schema_check);
   const auto next =
       BindSelectStatement(ParseTree("SELECT absent_alias.* FROM Items"), TestCatalog());
   ASSERT_FALSE(next.has_value());
-  EXPECT_EQ(BindErrorCode::kNoSuchTable, next.error().code);
+  EXPECT_EQ(BindErrorCode::NoSuchTable, next.error().code);
   EXPECT_FALSE(next.error().requires_schema_check);
 }
 
@@ -1057,9 +1055,9 @@ TEST(Binder, RetainsRegisteredNamesWithoutRequiringUnusedCollations) {
     EXPECT_FALSE(std::ranges::any_of(
         registered, [](const std::string& name) { return CatalogNamesEqual(name, "missing"); }));
   }
-  ExpectBindError("SELECT (1 COLLATE missing)=1", catalog, BindErrorCode::kNoSuchCollation,
+  ExpectBindError("SELECT (1 COLLATE missing)=1", catalog, BindErrorCode::NoSuchCollation,
                   "no such collation sequence: missing");
-  ExpectBindError("SELECT 1 COLLATE missing,missing_name", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT 1 COLLATE missing,missing_name", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: missing_name");
 }
 
@@ -1122,7 +1120,7 @@ TEST(Binder, KeepsNestedQueriesInReservedCoreRangesAndStatementGlobalArenas) {
   EXPECT_EQ(BoundSourceId{2}, last_child.table_sources[0].id);
   EXPECT_FALSE(parent.aggregate.has_value());
   ASSERT_TRUE(last_child.aggregate.has_value());
-  EXPECT_EQ(BoundQueryDestination::kExists, bound.query(BoundQueryId{4}).destination);
+  EXPECT_EQ(BoundQueryDestination::Exists, bound.query(BoundQueryId{4}).destination);
 }
 
 TEST(Binder, PublishesScalarAffinityAndTypeWithoutBorrowingChildCollation) {
@@ -1132,9 +1130,9 @@ TEST(Binder, PublishesScalarAffinityAndTypeWithoutBorrowingChildCollation) {
       TestCatalog());
   ASSERT_EQ(3U, bound.result_columns().size());
   EXPECT_EQ("TEXT", bound.result_columns()[0].declared_type);
-  EXPECT_EQ(TypeAffinity::kText, bound.result_columns()[0].affinity);
+  EXPECT_EQ(TypeAffinity::Text, bound.result_columns()[0].affinity);
   EXPECT_EQ("INTEGER", bound.result_columns()[1].declared_type);
-  EXPECT_EQ(TypeAffinity::kInteger, bound.result_columns()[1].affinity);
+  EXPECT_EQ(TypeAffinity::Integer, bound.result_columns()[1].affinity);
   EXPECT_EQ(std::nullopt, ResultExpression(bound, 0).properties.collation);
   EXPECT_EQ(std::nullopt, bound.result_columns()[2].declared_type);
   EXPECT_FALSE(ResultExpression(bound, 2).properties.contains_aggregate);
@@ -1171,11 +1169,11 @@ TEST(Binder, DerivesResultValueDemandFromDestinationAndSetConsumers) {
 
 TEST(Binder, ChecksScalarWidthParentAliasesAndMutationQueryFeatures) {
   const auto catalog = TestCatalog();
-  ExpectBindError("SELECT (SELECT id,Name FROM Items)", catalog,
-                  BindErrorCode::kColumnCountMismatch, "sub-select returns 2 columns - expected 1");
-  ExpectBindError("SELECT id AS x,(SELECT x) FROM Items", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT (SELECT id,Name FROM Items)", catalog, BindErrorCode::ColumnCountMismatch,
+                  "sub-select returns 2 columns - expected 1");
+  ExpectBindError("SELECT id AS x,(SELECT x) FROM Items", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: x");
-  ExpectBindError("SELECT (SELECT x),1 AS x", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT (SELECT x),1 AS x", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: x");
   EXPECT_TRUE(
       BindSelectStatement(
@@ -1190,7 +1188,7 @@ TEST(Binder, ChecksScalarWidthParentAliasesAndMutationQueryFeatures) {
   EXPECT_EQ(1U, outer_core.aggregate->invocations.size());
   EXPECT_FALSE(child_core.aggregate.has_value());
   ExpectStatementBindError("UPDATE Items SET Score=(SELECT Items.Score)", catalog,
-                           BindErrorCode::kUnsupportedFeature, ErrorCode::kGeneric,
+                           BindErrorCode::UnsupportedFeature, ErrorCode::Generic,
                            "mutation-target correlated subqueries");
 }
 
@@ -1240,42 +1238,42 @@ TEST(StatementBinder, RetainsOneMutationQueryOwnerAndTargetOnlySourceViewAcrossM
 TEST(StatementBinder, KeepsMutationQueryErrorsAndBindingOnlyCaptureBoundariesExplicit) {
   const auto catalog = MutationCatalog();
   ExpectStatementBindError("UPDATE Items SET Score=(SELECT id,Name FROM Items)", catalog,
-                           BindErrorCode::kColumnCountMismatch, ErrorCode::kGeneric,
+                           BindErrorCode::ColumnCountMismatch, ErrorCode::Generic,
                            "sub-select returns 2 columns - expected 1");
   ExpectStatementBindError("DELETE FROM Items WHERE EXISTS(SELECT missing FROM Items)", catalog,
-                           BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic,
                            "no such column: missing");
   ExpectStatementBindError("UPDATE Items SET Score=(SELECT sum(Items.Score))", catalog,
-                           BindErrorCode::kAggregateMisuse, ErrorCode::kGeneric,
+                           BindErrorCode::AggregateMisuse, ErrorCode::Generic,
                            "misuse of aggregate function sum()");
   ExpectStatementBindError(
       "DELETE FROM Items WHERE EXISTS(SELECT Items.Score FROM Items inner_q WHERE 0)", catalog,
-      BindErrorCode::kUnsupportedFeature, ErrorCode::kGeneric,
+      BindErrorCode::UnsupportedFeature, ErrorCode::Generic,
       "mutation-target correlated subqueries");
   ExpectStatementBindError("UPDATE Items SET Score=(SELECT 1 LIMIT Items.id)", catalog,
-                           BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic,
                            "no such column: Items.id");
 }
 
 TEST(StatementBinder, PreservesNativeUpdateNameAndRequiredValueDiagnosticPhases) {
   const auto catalog = MutationCatalog();
   ExpectStatementBindError("UPDATE Items SET Name=(SELECT 1,2),id=(SELECT missing_rhs)", catalog,
-                           BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic,
                            "no such column: missing_rhs");
   ExpectStatementBindError("UPDATE Items SET Name=(SELECT 1,2),id=(SELECT 1,2,3)", catalog,
-                           BindErrorCode::kColumnCountMismatch, ErrorCode::kGeneric,
+                           BindErrorCode::ColumnCountMismatch, ErrorCode::Generic,
                            "sub-select returns 3 columns - expected 1");
   ExpectStatementBindError("UPDATE Items SET missing_target=(SELECT 1,2)", catalog,
-                           BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic,
                            "no such column: missing_target");
   ExpectStatementBindError("UPDATE Items SET Name=(SELECT 1,2) WHERE missing_rhs", catalog,
-                           BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic,
                            "no such column: missing_rhs");
   ExpectStatementBindError("UPDATE Items SET Name=(SELECT 1,2) WHERE ('a' COLLATE missing)='A'",
-                           catalog, BindErrorCode::kNoSuchCollation, ErrorCode::kGeneric,
+                           catalog, BindErrorCode::NoSuchCollation, ErrorCode::Generic,
                            "no such collation sequence: missing");
   ExpectStatementBindError("UPDATE Items SET Name=(SELECT 1,2) WHERE 0", catalog,
-                           BindErrorCode::kColumnCountMismatch, ErrorCode::kGeneric,
+                           BindErrorCode::ColumnCountMismatch, ErrorCode::Generic,
                            "sub-select returns 2 columns - expected 1");
 }
 
@@ -1291,7 +1289,7 @@ TEST(Binder, PreservesDependencyNodeOrderPruningAndImmediateAbort) {
   const auto captures = [](BoundQueryId) -> std::optional<std::span<const BoundQueryCapture>> {
     return std::nullopt;
   };
-  for (const auto dependency : {BoundSourceDependency::kBinding, BoundSourceDependency::kValue}) {
+  for (const auto dependency : {BoundSourceDependency::Binding, BoundSourceDependency::Value}) {
     const auto run = [&](Control left_control, bool accept_source) {
       nodes.clear();
       sources.clear();
@@ -1349,7 +1347,7 @@ TEST(Binder, ObservesAliasContextBeforeItsTargetAndTreatsQueriesAsTerminals) {
       return id == root ? root_control : Control::Continue;
     };
     return binder_detail::VisitQueryDependencies(bound.expressions(), bound.source_columns(), root,
-                                                 captures, BoundSourceDependency::kBinding, visitor,
+                                                 captures, BoundSourceDependency::Binding, visitor,
                                                  node);
   };
   EXPECT_TRUE(run(Control::Continue, true));
@@ -1368,12 +1366,12 @@ TEST(Binder, ObservesAliasContextBeforeItsTargetAndTreatsQueriesAsTerminals) {
       std::get<BoundSelectCore>(bound.query_cores()[bound.query(BoundQueryId{1}).core_begin]);
   EXPECT_FALSE(binder_detail::VisitQueryDependencies(
       bound.expressions(), bound.source_columns(), first.result_columns.front().expression,
-      captures, BoundSourceDependency::kBinding, visitor));
+      captures, BoundSourceDependency::Binding, visitor));
   EXPECT_EQ(0U, visited);
   EXPECT_FALSE(binder_detail::VisitQueryDependencies(
       bound.expressions(), bound.source_columns(),
       BoundExpressionId{static_cast<std::uint32_t>(bound.expressions().size())}, captures,
-      BoundSourceDependency::kBinding, visitor));
+      BoundSourceDependency::Binding, visitor));
   EXPECT_EQ(0U, visited);
 }
 
@@ -1419,7 +1417,7 @@ TEST(Binder, PublishesTransitiveCapturesAndPreservesDiscardedBindingDependencies
     return std::span<const BoundQueryCapture>{bound.query(query).captures};
   };
   for (const BoundSourceDependency dependency :
-       {BoundSourceDependency::kBinding, BoundSourceDependency::kValue}) {
+       {BoundSourceDependency::Binding, BoundSourceDependency::Value}) {
     std::size_t visited = 0;
     auto visitor = [&](const BoundSourceLeafIdentity&, std::optional<BoundExpressionId>) {
       ++visited;
@@ -1428,7 +1426,7 @@ TEST(Binder, PublishesTransitiveCapturesAndPreservesDiscardedBindingDependencies
     EXPECT_TRUE(binder_detail::VisitSourceLeaves(bound.expressions(), bound.source_columns(),
                                                  bound.result_columns()[1].expression, captures,
                                                  dependency, visitor));
-    EXPECT_EQ(dependency == BoundSourceDependency::kBinding ? 2U : 0U, visited);
+    EXPECT_EQ(dependency == BoundSourceDependency::Binding ? 2U : 0U, visited);
     EXPECT_FALSE(binder_detail::VisitSourceLeaves(
         bound.expressions(), bound.source_columns(),
         BoundExpressionId{static_cast<std::uint32_t>(bound.expressions().size())}, captures,
@@ -1531,7 +1529,7 @@ TEST(Binder, PreservesOuterAliasVisibilityPrecedenceAndScopeBarriers) {
     SCOPED_TRACE(sql);
     const auto rejected = BindSelectStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kNoSuchColumn, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::NoSuchColumn, rejected.error().code);
   }
 }
 
@@ -1543,7 +1541,7 @@ TEST(Binder, PreservesOuterAggregateAliasClauseOwnership) {
            "SELECT sum(a.Score) AS x FROM Items a JOIN Items b ON (SELECT x)=b.id",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kAggregateMisuse,
+    ExpectBindError(sql, catalog, BindErrorCode::AggregateMisuse,
                     "misuse of aggregate function through result alias");
   }
   for (const std::string_view sql : {
@@ -1558,9 +1556,9 @@ TEST(Binder, PreservesOuterAggregateAliasClauseOwnership) {
 TEST(Binder, ChecksAliasTargetWidthBeforeTheQueryDefinitionBoundary) {
   const auto catalog = TestCatalog();
   ExpectBindError("SELECT EXISTS(SELECT (SELECT 1,2) AS x WHERE EXISTS(SELECT x))", catalog,
-                  BindErrorCode::kColumnCountMismatch, "row value misused");
+                  BindErrorCode::ColumnCountMismatch, "row value misused");
   ExpectBindError("SELECT EXISTS(SELECT *,(SELECT 1,2) AS x FROM Items WHERE EXISTS(SELECT x))",
-                  catalog, BindErrorCode::kColumnCountMismatch, "row value misused");
+                  catalog, BindErrorCode::ColumnCountMismatch, "row value misused");
   for (const std::string_view sql : {
            "SELECT (SELECT 1) AS x WHERE (SELECT x)>0",
            "SELECT coalesce(1,(SELECT 1)) AS x WHERE (SELECT x)>0",
@@ -1573,7 +1571,7 @@ TEST(Binder, ChecksAliasTargetWidthBeforeTheQueryDefinitionBoundary) {
     EXPECT_TRUE(BindSelectStatement(ParseTree(sql), catalog).has_value());
   }
   ExpectBindError("SELECT EXISTS(SELECT coalesce(1,(SELECT 1,2)) AS x WHERE (SELECT x)>0)", catalog,
-                  BindErrorCode::kColumnCountMismatch, "sub-select returns 2 columns - expected 1");
+                  BindErrorCode::ColumnCountMismatch, "sub-select returns 2 columns - expected 1");
 }
 
 TEST(Binder, InstantiatesQueryContainingResultReferencesWithFreshOwners) {
@@ -1607,7 +1605,7 @@ TEST(Binder, InstantiatesQueryContainingResultReferencesWithFreshOwners) {
                           catalog)
           .has_value());
   ExpectBindError("SELECT EXISTS(SELECT coalesce(1,(SELECT 1,2)) AS x WHERE x)", catalog,
-                  BindErrorCode::kColumnCountMismatch, "sub-select returns 2 columns - expected 1");
+                  BindErrorCode::ColumnCountMismatch, "sub-select returns 2 columns - expected 1");
 
   for (const std::string_view sql : {
            "SELECT coalesce((SELECT NULL),\"later\") AS x,Name AS later "
@@ -1623,13 +1621,13 @@ TEST(Binder, InstantiatesQueryContainingResultReferencesWithFreshOwners) {
   }
   ExpectBindError(
       "SELECT EXISTS(SELECT coalesce((SELECT NULL),(1 COLLATE missing)=2) AS x WHERE x=0)", catalog,
-      BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+      BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError("SELECT EXISTS(SELECT ((1 COLLATE missing)=2) AS x WHERE x)", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError("SELECT EXISTS(SELECT Value=1 FROM CustomCollation GROUP BY 1)", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError("SELECT EXISTS(SELECT (SELECT 1,2) INTERSECT SELECT 1)", catalog,
-                  BindErrorCode::kColumnCountMismatch, "sub-select returns 2 columns - expected 1");
+                  BindErrorCode::ColumnCountMismatch, "sub-select returns 2 columns - expected 1");
   for (const std::string_view sql : {
            "SELECT EXISTS(VALUES((SELECT 1,2)))",
            "SELECT EXISTS(VALUES((1 COLLATE missing)=2))",
@@ -1640,11 +1638,11 @@ TEST(Binder, InstantiatesQueryContainingResultReferencesWithFreshOwners) {
     EXPECT_TRUE(BindSelectStatement(ParseTree(sql), catalog).has_value());
   }
   ExpectBindError("SELECT EXISTS(VALUES((SELECT 1,2)) INTERSECT VALUES(1))", catalog,
-                  BindErrorCode::kColumnCountMismatch, "sub-select returns 2 columns - expected 1");
+                  BindErrorCode::ColumnCountMismatch, "sub-select returns 2 columns - expected 1");
   ExpectBindError(
       "SELECT EXISTS(VALUES(1,Value=1),((SELECT 1,2),1) INTERSECT VALUES(1,1)) "
       "FROM CustomCollation",
-      catalog, BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+      catalog, BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   for (const std::string_view sql : {
            "SELECT (SELECT 1) AS x,(SELECT x)",
            "SELECT (SELECT 1) AS x FROM Items o WHERE (SELECT o.x)>0",
@@ -1653,7 +1651,7 @@ TEST(Binder, InstantiatesQueryContainingResultReferencesWithFreshOwners) {
     SCOPED_TRACE(sql);
     const auto rejected = BindSelectStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kNoSuchColumn, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::NoSuchColumn, rejected.error().code);
   }
 }
 
@@ -1706,7 +1704,7 @@ TEST(Binder, PreservesQueryCopyOrderingGroupingAndValidatedDepth) {
                                  nested("x", depths.second) + ">0";
     const auto bound = BindSelectStatement(ParseTree(rejected), catalog);
     ASSERT_FALSE(bound.has_value());
-    EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, bound.error().code);
+    EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, bound.error().code);
   }
 }
 
@@ -1753,7 +1751,7 @@ TEST(Binder, RegistersDirectQueryAggregateOrderingBeforeHaving) {
   EXPECT_EQ(1U, sibling_core.aggregate->invocations.size());
   EXPECT_EQ(1U, sibling_core.aggregate->having_invocation_begin);
   ExpectBindError("SELECT sum((SELECT 1)) AS x FROM Items ORDER BY x", catalog,
-                  BindErrorCode::kAggregateTermLimitExceeded, "too many aggregate terms",
+                  BindErrorCode::AggregateTermLimitExceeded, "too many aggregate terms",
                   BindEnvironment::Core(), BindOptions{.maximum_aggregate_terms = 1});
 }
 
@@ -1836,19 +1834,19 @@ TEST(Binder, ResolvesOuterSourcesWithCanonicalQualificationAndFallbackRules) {
     EXPECT_EQ(test_case.captures, bound.query(BoundQueryId{1}).captures.size());
     EXPECT_TRUE(bound.root_query().captures.empty());
   }
-  ExpectBindError("SELECT (SELECT Items.Name) FROM Items o", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT (SELECT Items.Name) FROM Items o", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: Items.Name");
   ExpectBindError("SELECT (SELECT z.Name FROM Items i) FROM Items o", catalog,
-                  BindErrorCode::kNoSuchColumn, "no such column: z.Name");
+                  BindErrorCode::NoSuchColumn, "no such column: z.Name");
   ExpectBindError("SELECT (SELECT (SELECT Name) FROM Items a JOIN Items b) FROM Items o", catalog,
-                  BindErrorCode::kAmbiguousColumn, "ambiguous column name: Name");
+                  BindErrorCode::AmbiguousColumn, "ambiguous column name: Name");
   for (const std::string_view sql : {
            "SELECT (SELECT 1 LIMIT o.id) FROM Items o",
            "SELECT (SELECT 1 LIMIT (SELECT o.id)) FROM Items o",
            "SELECT (SELECT 1 LIMIT 1 OFFSET (SELECT o.id)) FROM Items o",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kNoSuchColumn, "no such column: o.id");
+    ExpectBindError(sql, catalog, BindErrorCode::NoSuchColumn, "no such column: o.id");
   }
 }
 
@@ -1943,14 +1941,13 @@ TEST(Binder, AssignsValuesAggregatesToTheExistingOuterOwner) {
       nearest.aggregate_invocations()[middle_core.aggregate->invocations.front().value()].owner);
 
   ExpectBindError("SELECT (VALUES(8),(sum(missing))) FROM Items", catalog,
-                  BindErrorCode::kNoSuchColumn, "no such column: missing");
+                  BindErrorCode::NoSuchColumn, "no such column: missing");
   ExpectBindError("SELECT (VALUES(8),(sum(Id,Id))) FROM Items", catalog,
-                  BindErrorCode::kWrongFunctionArity,
-                  "wrong number of arguments to function sum()");
+                  BindErrorCode::WrongFunctionArity, "wrong number of arguments to function sum()");
   ExpectBindError("SELECT (VALUES(8),(sum(sum(Id)))) FROM Items", catalog,
-                  BindErrorCode::kAggregateMisuse, "misuse of aggregate function sum()");
+                  BindErrorCode::AggregateMisuse, "misuse of aggregate function sum()");
   ExpectBindError("SELECT Id FROM Items GROUP BY (VALUES(8),(sum(Id)))", catalog,
-                  BindErrorCode::kAggregateMisuse,
+                  BindErrorCode::AggregateMisuse,
                   "aggregate functions are not allowed in the GROUP BY clause");
 }
 
@@ -2024,7 +2021,7 @@ TEST(Binder, AssignsAggregatesToTheNearestReferencedQuery) {
   ASSERT_TRUE(repeated_outer.aggregate.has_value());
   EXPECT_EQ(3U, repeated_outer.aggregate->invocations.size());
   ExpectBindError("SELECT sum((SELECT 1)) AS x FROM Items HAVING (SELECT x)>0", catalog,
-                  BindErrorCode::kAggregateTermLimitExceeded, "too many aggregate terms",
+                  BindErrorCode::AggregateTermLimitExceeded, "too many aggregate terms",
                   BindEnvironment::Core(), BindOptions{.maximum_aggregate_terms = 1});
 
   EXPECT_TRUE(BindSelectStatement(ParseTree("SELECT count(*) AS x FROM Items "
@@ -2032,11 +2029,11 @@ TEST(Binder, AssignsAggregatesToTheNearestReferencedQuery) {
                                   catalog)
                   .has_value());
   ExpectBindError("SELECT count(Id) AS x FROM Items HAVING (SELECT sum(x))>0", catalog,
-                  BindErrorCode::kAggregateMisuse, "misuse of aggregate function sum()");
+                  BindErrorCode::AggregateMisuse, "misuse of aggregate function sum()");
   for (const std::string_view expression : {"x+y", "y+x"}) {
     ExpectBindError("SELECT count(*) AS x,count(Id) AS y FROM Items HAVING (SELECT sum(" +
                         std::string{expression} + "))>0",
-                    catalog, BindErrorCode::kAggregateMisuse, "misuse of aggregate function sum()");
+                    catalog, BindErrorCode::AggregateMisuse, "misuse of aggregate function sum()");
   }
   EXPECT_TRUE(
       BindSelectStatement(
@@ -2075,7 +2072,7 @@ TEST(Binder, AssignsAggregatesToTheNearestReferencedQuery) {
       "SELECT ("
       "SELECT (SELECT sum(o.Id+(SELECT sum(d.Id)))) FROM Items d"
       ") FROM Items o",
-      catalog, BindErrorCode::kAggregateMisuse, "misuse of aggregate function sum()");
+      catalog, BindErrorCode::AggregateMisuse, "misuse of aggregate function sum()");
 }
 
 TEST(Binder, PreservesOuterAggregateClauseAndDiscardedOrderingRules) {
@@ -2094,9 +2091,9 @@ TEST(Binder, PreservesOuterAggregateClauseAndDiscardedOrderingRules) {
                   ParseTree("SELECT (SELECT 1 ORDER BY sum((SELECT 1,2))) FROM Items"), catalog)
                   .has_value());
   ExpectBindError("SELECT (SELECT 1 ORDER BY sum((1 COLLATE missing)=2)) FROM Items", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError("SELECT (SELECT 1 ORDER BY sum(missing)) FROM Items", catalog,
-                  BindErrorCode::kNoSuchColumn, "no such column: missing");
+                  BindErrorCode::NoSuchColumn, "no such column: missing");
   EXPECT_TRUE(BindSelectStatement(ParseTree("SELECT (SELECT 1 ORDER BY "
                                             "sum(1) FILTER(WHERE (SELECT 1,2))) FROM Items"),
                                   catalog)
@@ -2119,38 +2116,38 @@ TEST(Binder, PreservesOuterAggregateClauseAndDiscardedOrderingRules) {
     constexpr std::string_view sql =
         "SELECT sum(Id) AS x FROM Items o HAVING (SELECT 1 GROUP BY x)";
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kAggregateMisuse,
+    ExpectBindError(sql, catalog, BindErrorCode::AggregateMisuse,
                     "aggregate functions are not allowed in the GROUP BY clause");
   }
   {
     constexpr std::string_view sql =
         "SELECT sum(Id) AS x FROM Items o HAVING (SELECT x GROUP BY 1)";
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kAggregateMisuse,
+    ExpectBindError(sql, catalog, BindErrorCode::AggregateMisuse,
                     "aggregate functions are not allowed in the GROUP BY clause");
   }
   ExpectBindError("SELECT Id FROM Items o WHERE (SELECT sum(o.Id))>0", catalog,
-                  BindErrorCode::kAggregateMisuse, "misuse of aggregate function sum()");
+                  BindErrorCode::AggregateMisuse, "misuse of aggregate function sum()");
   ExpectBindError("SELECT Id FROM Items o GROUP BY (SELECT sum(o.Id))", catalog,
-                  BindErrorCode::kAggregateMisuse,
+                  BindErrorCode::AggregateMisuse,
                   "aggregate functions are not allowed in the GROUP BY clause");
   ExpectBindError("SELECT EXISTS(SELECT 1 ORDER BY sum((SELECT 1,2)+o.Id)) FROM Items o", catalog,
-                  BindErrorCode::kColumnCountMismatch, "sub-select returns 2 columns - expected 1");
+                  BindErrorCode::ColumnCountMismatch, "sub-select returns 2 columns - expected 1");
   {
     constexpr std::string_view sql =
         "SELECT (SELECT 1 ORDER BY sum((SELECT 1,2)+o.Id)) FROM Items o";
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kColumnCountMismatch,
+    ExpectBindError(sql, catalog, BindErrorCode::ColumnCountMismatch,
                     "sub-select returns 2 columns - expected 1");
   }
   ExpectBindError("SELECT EXISTS(SELECT 1 ORDER BY sum(((1 COLLATE missing)=2)+o.Id)) FROM Items o",
-                  catalog, BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  catalog, BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   {
     constexpr std::string_view sql =
         "SELECT (SELECT 1 ORDER BY "
         "sum(1) FILTER(WHERE ((1 COLLATE missing)=2)+o.Id)) FROM Items o";
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kNoSuchCollation,
+    ExpectBindError(sql, catalog, BindErrorCode::NoSuchCollation,
                     "no such collation sequence: missing");
   }
   const BoundSelect retained_surviving_alias =
@@ -2161,14 +2158,14 @@ TEST(Binder, PreservesOuterAggregateClauseAndDiscardedOrderingRules) {
       "SELECT EXISTS("
       "SELECT 1 ORDER BY (SELECT o.Id AS x ORDER BY sum(x))"
       ") FROM Items o",
-      catalog, BindErrorCode::kUnsupportedFeature,
+      catalog, BindErrorCode::UnsupportedFeature,
       "discarded outer aggregate aliases are not supported");
   ExpectBindError(
       "SELECT ("
       "SELECT sum(i.Id+(SELECT sum(o.Id))) AS x FROM Items i "
       "UNION ALL SELECT 0 ORDER BY x"
       ") FROM Items o",
-      catalog, BindErrorCode::kUnsupportedFeature,
+      catalog, BindErrorCode::UnsupportedFeature,
       "compound aggregate ordering replay is not supported");
   EXPECT_TRUE(BindSelectStatement(ParseTree("SELECT EXISTS("
                                             "SELECT 1 FROM Items i "
@@ -2288,19 +2285,19 @@ TEST(Binder, ReplaysSurvivingAggregatesWithFreshQueryOwners) {
 TEST(Binder, PreservesDeferredAggregateReplayErrorsAndAliasBoundaries) {
   const auto catalog = TestCatalog();
   ExpectBindError("SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id+(SELECT 1,2)))) FROM Items o",
-                  catalog, BindErrorCode::kColumnCountMismatch,
+                  catalog, BindErrorCode::ColumnCountMismatch,
                   "sub-select returns 2 columns - expected 1");
   ExpectBindError(
       "SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id+((1 COLLATE missing)=2)))) FROM Items o",
-      catalog, BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+      catalog, BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError(
       "SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id+0x10000000000000000))) FROM Items o",
-      catalog, BindErrorCode::kInvalidLiteral, "hex literal too big: 0x10000000000000000");
+      catalog, BindErrorCode::InvalidLiteral, "hex literal too big: 0x10000000000000000");
   ExpectBindError("SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id)),missing_order) FROM Items o",
-                  catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_order");
+                  catalog, BindErrorCode::NoSuchColumn, "no such column: missing_order");
   ExpectBindError(
       "SELECT EXISTS(SELECT 1 ORDER BY (SELECT 2 AS x ORDER BY sum(o.Id+x))) FROM Items o", catalog,
-      BindErrorCode::kUnsupportedFeature, "discarded outer aggregate aliases are not supported");
+      BindErrorCode::UnsupportedFeature, "discarded outer aggregate aliases are not supported");
 }
 
 TEST(Binder, PublishesGlobalOrderingRetentionWithTheNativeSimpleCountException) {
@@ -2330,7 +2327,7 @@ TEST(Binder, PublishesGlobalOrderingRetentionWithTheNativeSimpleCountException) 
   }
   constexpr std::string_view limited =
       "SELECT count(*) FROM Items o ORDER BY (SELECT o.Name),(SELECT o.Score)";
-  ExpectBindError(limited, catalog, BindErrorCode::kAggregateTermLimitExceeded,
+  ExpectBindError(limited, catalog, BindErrorCode::AggregateTermLimitExceeded,
                   "too many aggregate terms", BindEnvironment::Core(),
                   BindOptions{.maximum_aggregate_terms = 1});
   const BoundSelect accepted = BindOrThrow(limited, catalog, BindEnvironment::Core(),
@@ -2393,7 +2390,7 @@ TEST(Binder, CountsNestedResolutionAndNormalizedJoinHeightsTogether) {
         ASSERT_TRUE(bound.has_value()) << bound.error().detail;
       } else {
         ASSERT_FALSE(bound.has_value());
-        EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, bound.error().code);
+        EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, bound.error().code);
       }
     }
   }
@@ -2406,7 +2403,7 @@ TEST(Binder, AppliesThePinnedCumulativeNestedSelectResolutionLimit) {
   }
   const auto bound = BindSelectStatement(ParseTree(sql), TestCatalog());
   ASSERT_FALSE(bound.has_value());
-  EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, bound.error().code);
+  EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, bound.error().code);
 }
 
 TEST(Binder, AppliesThePinnedCorrelatedSourceResolutionHeightBoundary) {
@@ -2422,7 +2419,7 @@ TEST(Binder, AppliesThePinnedCorrelatedSourceResolutionHeightBoundary) {
       ASSERT_TRUE(bound.has_value()) << bound.error().detail;
     } else {
       ASSERT_FALSE(bound.has_value());
-      EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, bound.error().code);
+      EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, bound.error().code);
     }
   }
 }
@@ -2437,12 +2434,12 @@ TEST(Binder, ExpandsWildcardsAndPublishesDirectColumnMetadata) {
             select.source().bytes());
   ASSERT_EQ(catalog.get(), select.catalog());
   ASSERT_EQ(1U, select.table_sources().size());
-  EXPECT_EQ(BoundSourceKind::kCatalogTable, select.table_sources().front().kind);
+  EXPECT_EQ(BoundSourceKind::CatalogTable, select.table_sources().front().kind);
   EXPECT_EQ(TableId{0}, select.table_sources().front().table);
 
   ASSERT_EQ(5U, select.source_columns().size());
   EXPECT_EQ("Name", select.source_columns()[1].name);
-  EXPECT_EQ(TypeAffinity::kText, select.source_columns()[1].affinity);
+  EXPECT_EQ(TypeAffinity::Text, select.source_columns()[1].affinity);
   EXPECT_EQ("NOCASE", select.source_columns()[1].collation_name);
 
   ASSERT_EQ(8U, select.result_columns().size());
@@ -2455,7 +2452,7 @@ TEST(Binder, ExpandsWildcardsAndPublishesDirectColumnMetadata) {
 
   EXPECT_EQ("hidden", select.result_columns()[5].name);
   EXPECT_EQ(std::optional<std::string>{"INTEGER"}, select.result_columns()[5].declared_type);
-  EXPECT_EQ(TypeAffinity::kInteger, select.result_columns()[5].affinity);
+  EXPECT_EQ(TypeAffinity::Integer, select.result_columns()[5].affinity);
   EXPECT_TRUE(std::holds_alternative<BoundRowIdExpression>(ResultExpression(select, 5).payload));
 
   EXPECT_EQ("n", select.result_columns()[6].name);
@@ -2484,7 +2481,7 @@ TEST(Binder, PublishesIntegerPrimaryKeyMetadataForHiddenRowIdNames) {
   for (const BoundResultColumn& result : aliased.result_columns()) {
     EXPECT_EQ("id", result.name);
     EXPECT_EQ(std::optional<std::string>{"INTEGER"}, result.declared_type);
-    EXPECT_EQ(TypeAffinity::kInteger, result.affinity);
+    EXPECT_EQ(TypeAffinity::Integer, result.affinity);
   }
 
   const BoundSelect ordinary =
@@ -2493,7 +2490,7 @@ TEST(Binder, PublishesIntegerPrimaryKeyMetadataForHiddenRowIdNames) {
   for (const BoundResultColumn& result : ordinary.result_columns()) {
     EXPECT_EQ("rowid", result.name);
     EXPECT_EQ(std::optional<std::string>{"INTEGER"}, result.declared_type);
-    EXPECT_EQ(TypeAffinity::kInteger, result.affinity);
+    EXPECT_EQ(TypeAffinity::Integer, result.affinity);
   }
 }
 
@@ -2580,7 +2577,7 @@ TEST(Binder, AllocatesOnlyRealOccurrencesAndSeparatesSchemaSources) {
     for (const BoundSourceColumn& column :
          select.source_columns().subspan(core.source_column_begin, core.source_column_count)) {
       EXPECT_EQ(core.table_sources.front().id, column.source);
-      if (core.table_sources.front().kind == BoundSourceKind::kSchemaTable) {
+      if (core.table_sources.front().kind == BoundSourceKind::SchemaTable) {
         EXPECT_FALSE(column.rowid_alias);
         EXPECT_FALSE(column.catalog_column.has_value());
       }
@@ -2656,7 +2653,7 @@ TEST(Binder, ResolvesJoinedAliasesActualMatchesAndWildcardOrder) {
   };
   EXPECT_EQ(BoundSourceId{0}, identity(0).source);
   EXPECT_EQ(BoundSourceId{1}, identity(1).source);
-  EXPECT_EQ(SourceJoinKind::kCross, select.table_sources()[1].join);
+  EXPECT_EQ(SourceJoinKind::Cross, select.table_sources()[1].join);
   EXPECT_EQ(5U, select.table_sources()[1].source_column_begin);
   EXPECT_EQ(1U, select.table_sources()[1].source_column_count);
 
@@ -2679,7 +2676,7 @@ TEST(Binder, RejectsJoinedAmbiguityBeforeAliasBooleanOrDqsFallback) {
     SCOPED_TRACE(sql);
     const auto bound = BindSelectStatement(ParseTree(sql), TestCatalog());
     ASSERT_FALSE(bound.has_value());
-    EXPECT_EQ(BindErrorCode::kAmbiguousColumn, bound.error().code);
+    EXPECT_EQ(BindErrorCode::AmbiguousColumn, bound.error().code);
     EXPECT_TRUE(bound.error().detail.starts_with("ambiguous column name: "));
   }
   const BoundSelect fallback =
@@ -2705,7 +2702,7 @@ TEST(Binder, ResolvesGeneratedWildcardColumnsAndRejectsDuplicateQualifierAmbigui
     SCOPED_TRACE(sql);
     const auto rejected = BindSelectStatement(ParseTree(sql), TestCatalog());
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kAmbiguousColumn, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::AmbiguousColumn, rejected.error().code);
     EXPECT_TRUE(rejected.error().detail.starts_with("ambiguous column name: main."));
     EXPECT_TRUE(rejected.error().detail.ends_with(".id"));
   }
@@ -2725,16 +2722,16 @@ TEST(Binder, BindsOnAliasesAndInnerForwardSourcesButRejectsLeftForwardScope) {
           "SELECT a.id FROM Items a LEFT JOIN Items b ON c.id=b.id JOIN Items c ON c.id=a.id"),
       catalog);
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(BindErrorCode::kJoinConditionScope, invalid.error().code);
+  EXPECT_EQ(BindErrorCode::JoinConditionScope, invalid.error().code);
   EXPECT_EQ("ON clause references tables to its right", invalid.error().detail);
   const auto first = BindSelectStatement(ParseTree("SELECT id FROM Items ON id=1"), catalog);
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(BindErrorCode::kJoinConditionScope, first.error().code);
+  EXPECT_EQ(BindErrorCode::JoinConditionScope, first.error().code);
   EXPECT_EQ("a JOIN clause is required before ON", first.error().detail);
   const auto aggregate = BindSelectStatement(
       ParseTree("SELECT count() FROM Items a JOIN Items b ON count()>0"), catalog);
   ASSERT_FALSE(aggregate.has_value());
-  EXPECT_EQ(BindErrorCode::kAggregateMisuse, aggregate.error().code);
+  EXPECT_EQ(BindErrorCode::AggregateMisuse, aggregate.error().code);
 }
 
 TEST(Binder, ChecksOnlyNativeMarkedOnRegionsIncludingCapturedSources) {
@@ -2762,7 +2759,7 @@ TEST(Binder, ChecksOnlyNativeMarkedOnRegionsIncludingCapturedSources) {
     SCOPED_TRACE(sql);
     const auto rejected = BindSelectStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kJoinConditionScope, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::JoinConditionScope, rejected.error().code);
     EXPECT_EQ("ON clause references tables to its right", rejected.error().detail);
   }
 }
@@ -2781,7 +2778,7 @@ TEST(Binder, ChecksNativeOnAliasRegionsAtThePinnedDepthBoundary) {
     auto parsed = ParseOne(Utf8View{sql});
     if (!parsed.has_value()) {
       EXPECT_EQ(1000U, height);
-      EXPECT_EQ(ParseErrorCode::kExpressionDepthExceeded, parsed.error().code);
+      EXPECT_EQ(ParseErrorCode::ExpressionDepthExceeded, parsed.error().code);
       continue;
     }
     ASSERT_TRUE(parsed->tree.has_value());
@@ -2794,7 +2791,7 @@ TEST(Binder, ChecksNativeOnAliasRegionsAtThePinnedDepthBoundary) {
           bound->expression(*bound->table_sources()[1].on).properties.on_origin.has_value());
     } else {
       ASSERT_FALSE(bound.has_value());
-      EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, bound.error().code);
+      EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, bound.error().code);
     }
   }
 }
@@ -2821,7 +2818,7 @@ TEST(Binder, PublishesMergedColumnProvenanceWithoutChangingPhysicalOwnership) {
       BindOrThrow("SELECT Name FROM Items a JOIN Items b USING(Name)", TestCatalog());
   const auto& comparison = std::get<BoundComparisonExpression>(
       collated.expression(*collated.table_sources()[1].on).payload);
-  EXPECT_EQ(TypeAffinity::kBlob, comparison.affinity);
+  EXPECT_EQ(TypeAffinity::Blob, comparison.affinity);
   EXPECT_EQ("NOCASE", collated.collations()[comparison.collation.value()].name);
 }
 
@@ -2842,11 +2839,11 @@ TEST(Binder, ResolvesMergedDuplicateQualifiersThroughTheCanonicalWildcardResolve
   const auto unrelated =
       BindSelectStatement(ParseTree("SELECT * FROM Items q JOIN Items q USING(id)"), catalog);
   ASSERT_FALSE(unrelated.has_value());
-  EXPECT_EQ(BindErrorCode::kAmbiguousColumn, unrelated.error().code);
+  EXPECT_EQ(BindErrorCode::AmbiguousColumn, unrelated.error().code);
   const auto rowid =
       BindSelectStatement(ParseTree("SELECT q.rowid FROM Items q JOIN Items q USING(id)"), catalog);
   ASSERT_FALSE(rowid.has_value());
-  EXPECT_EQ(BindErrorCode::kAmbiguousColumn, rowid.error().code);
+  EXPECT_EQ(BindErrorCode::AmbiguousColumn, rowid.error().code);
 }
 
 TEST(Binder, UsesFirstVisibleLeftUsingColumnAndRejectsMissingOrIllegalClauses) {
@@ -2861,7 +2858,7 @@ TEST(Binder, UsesFirstVisibleLeftUsingColumnAndRejectsMissingOrIllegalClauses) {
   const auto ambiguous = BindSelectStatement(
       ParseTree("SELECT id FROM Items a,Items b JOIN Items c USING(id)"), catalog);
   ASSERT_FALSE(ambiguous.has_value());
-  EXPECT_EQ(BindErrorCode::kAmbiguousColumn, ambiguous.error().code);
+  EXPECT_EQ(BindErrorCode::AmbiguousColumn, ambiguous.error().code);
   struct Case {
     std::string_view sql;
     std::string_view detail;
@@ -2882,7 +2879,7 @@ TEST(Binder, UsesFirstVisibleLeftUsingColumnAndRejectsMissingOrIllegalClauses) {
     SCOPED_TRACE(test_case.sql);
     const auto rejected = BindSelectStatement(ParseTree(test_case.sql), catalog);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kJoinConditionScope, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::JoinConditionScope, rejected.error().code);
     EXPECT_EQ(test_case.detail, rejected.error().detail);
   }
   const BoundSelect explicit_rowid =
@@ -2951,7 +2948,7 @@ TEST(Binder, PublishesFullMergedCoalescesWithScopedProvenanceAndDeferredProperti
   const auto& merged = std::get<BoundAliasReferenceExpression>(ResultExpression(bound, 0).payload);
   const BoundExpression& value = bound.expression(merged.target);
   EXPECT_TRUE(std::holds_alternative<BoundCoalesceExpression>(value.payload));
-  EXPECT_EQ(TypeAffinity::kInteger, value.properties.affinity);
+  EXPECT_EQ(TypeAffinity::Integer, value.properties.affinity);
   EXPECT_EQ(std::nullopt, bound.result_columns()[0].declared_type);
   EXPECT_EQ(BoundSourceColumnId{0},
             std::get<BoundColumnExpression>(ResultExpression(bound, 1).payload).column);
@@ -2983,7 +2980,7 @@ TEST(Binder, RejectsForwardOnThroughoutRightCoresWithoutAffectingOtherArms) {
        }) {
     const auto rejected = BindSelectStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kJoinConditionScope, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::JoinConditionScope, rejected.error().code);
     EXPECT_EQ("ON clause references tables to its right", rejected.error().detail);
   }
   const auto independent = BindOrThrow(
@@ -3013,7 +3010,7 @@ TEST(Binder, NormalizesRightUsingPredicatesFromAllPriorPhysicalContributors) {
   const auto ambiguous = BindSelectStatement(
       ParseTree("SELECT a.id FROM Items a,Items b RIGHT JOIN Items c USING(id)"), catalog);
   ASSERT_FALSE(ambiguous.has_value());
-  EXPECT_EQ(BindErrorCode::kJoinConditionScope, ambiguous.error().code);
+  EXPECT_EQ(BindErrorCode::JoinConditionScope, ambiguous.error().code);
   EXPECT_EQ("ambiguous reference to id in USING()", ambiguous.error().detail);
 }
 
@@ -3088,8 +3085,8 @@ TEST(Binder, EnforcesCombinedGeneratedJoinHeightAcrossSourcesAndWhere) {
       ASSERT_TRUE(bound.has_value()) << bound.error().detail;
     } else {
       ASSERT_FALSE(bound.has_value());
-      EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, bound.error().code);
-      EXPECT_EQ(ErrorCode::kGeneric, bound.error().base_error_code());
+      EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, bound.error().code);
+      EXPECT_EQ(ErrorCode::Generic, bound.error().base_error_code());
       EXPECT_EQ("Expression tree is too large (maximum depth 1000)", bound.error().detail);
     }
   }
@@ -3101,7 +3098,7 @@ TEST(Binder, BindsSyntheticSchemaTableAndLegacyWildcardQualifier) {
       BindOrThrow("SELECT sqlite_master.*, rowid FROM main.sqlite_schema", catalog);
 
   ASSERT_EQ(1U, select.table_sources().size());
-  EXPECT_EQ(BoundSourceKind::kSchemaTable, select.table_sources().front().kind);
+  EXPECT_EQ(BoundSourceKind::SchemaTable, select.table_sources().front().kind);
   EXPECT_FALSE(select.table_sources().front().table.has_value());
   ASSERT_EQ(5U, select.source_columns().size());
   EXPECT_EQ("type", select.source_columns()[0].name);
@@ -3114,7 +3111,7 @@ TEST(Binder, BindsSyntheticSchemaTableAndLegacyWildcardQualifier) {
   const BoundSelect alias = BindOrThrow("SELECT main.q.name FROM sqlite_schema AS q", catalog);
   EXPECT_EQ("name", alias.result_columns().front().name);
 
-  ExpectBindError("SELECT sqlite_schema.* FROM sqlite_schema", catalog, BindErrorCode::kNoSuchTable,
+  ExpectBindError("SELECT sqlite_schema.* FROM sqlite_schema", catalog, BindErrorCode::NoSuchTable,
                   "no such table: sqlite_schema");
 }
 
@@ -3218,15 +3215,15 @@ TEST(StatementBinder, GeneratesDefaultNegationWithNativeArithmetic) {
   for (const std::size_t column : {0U, 1U, 5U}) {
     const auto& value = columns[column].default_value;
     ASSERT_NE(nullptr, value);
-    EXPECT_EQ(SqlValueType::kReal, value->type());
+    EXPECT_EQ(SqlValueType::Real, value->type());
     EXPECT_EQ(-5.0, value->real_value());
   }
   ASSERT_NE(nullptr, columns[2].default_value);
-  EXPECT_EQ(SqlValueType::kNull, columns[2].default_value->type());
+  EXPECT_EQ(SqlValueType::Null, columns[2].default_value->type());
   EXPECT_EQ("-5.0", RequiredOptional(columns[3].default_value->text_value()).bytes());
   EXPECT_EQ(0, columns[4].default_value->integer_value());
   EXPECT_EQ(2.5, columns[6].default_value->real_value());
-  EXPECT_EQ(SqlValueType::kInteger,
+  EXPECT_EQ(SqlValueType::Integer,
             catalog->column(TableId{0}, ColumnId{0}).missing_record_value->type());
 }
 
@@ -3275,7 +3272,7 @@ TEST(StatementBinder, KeepsSignedDefaultErrorsAtSelectedUseSites) {
     constexpr std::string_view sql = "INSERT INTO DefaultOwner DEFAULT VALUES";
     const auto rejected = BindStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kInvalidLiteral, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::InvalidLiteral, rejected.error().code);
     EXPECT_TRUE(rejected.error().value_requirement);
     EXPECT_EQ(test.message, rejected.error().detail);
     const auto span = Slice(Utf8View{sql}, rejected.error().span);
@@ -3284,7 +3281,7 @@ TEST(StatementBinder, KeepsSignedDefaultErrorsAtSelectedUseSites) {
     const auto supplied = BindStatementOrThrow("INSERT INTO DefaultOwner VALUES(1)", catalog);
     EXPECT_EQ(nullptr, std::get<BoundInsert>(supplied).target().columns[0].default_value);
     ExpectStatementBindError("INSERT INTO DefaultOwner VALUES(missing)", catalog,
-                             BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric, "missing");
+                             BindErrorCode::NoSuchColumn, ErrorCode::Generic, "missing");
   }
 }
 
@@ -3303,23 +3300,23 @@ TEST(StatementBinder, RetainsSelectedDefaultErrorOrderAndStatementUseSiteSpans) 
   for (const auto& test : {
            Case{.sql = "INSERT INTO DefaultOwner DEFAULT VALUES",
                 .detail = "0x20000000000000000",
-                .code = BindErrorCode::kInvalidLiteral,
+                .code = BindErrorCode::InvalidLiteral,
                 .schema_error = true},
            Case{.sql = "INSERT INTO DefaultOwner(a) VALUES('supplied')",
                 .detail = "0x20000000000000000",
-                .code = BindErrorCode::kInvalidLiteral,
+                .code = BindErrorCode::InvalidLiteral,
                 .schema_error = true},
            Case{.sql = "INSERT INTO DefaultOwner(b) VALUES('supplied')",
                 .detail = "0x10000000000000000",
-                .code = BindErrorCode::kInvalidLiteral,
+                .code = BindErrorCode::InvalidLiteral,
                 .schema_error = true},
            Case{.sql = "INSERT INTO DefaultOwner(a) VALUES(missing)",
                 .detail = "missing",
-                .code = BindErrorCode::kNoSuchColumn,
+                .code = BindErrorCode::NoSuchColumn,
                 .schema_error = false},
            Case{.sql = "INSERT INTO DefaultOwner(a) VALUES(0x30000000000000000)",
                 .detail = "0x30000000000000000",
-                .code = BindErrorCode::kInvalidLiteral,
+                .code = BindErrorCode::InvalidLiteral,
                 .schema_error = false},
        }) {
     SCOPED_TRACE(test.sql);
@@ -3327,7 +3324,7 @@ TEST(StatementBinder, RetainsSelectedDefaultErrorOrderAndStatementUseSiteSpans) 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(test.code, result.error().code);
     EXPECT_NE(std::string::npos, result.error().detail.find(test.detail));
-    EXPECT_EQ(test.code == BindErrorCode::kInvalidLiteral, result.error().value_requirement);
+    EXPECT_EQ(test.code == BindErrorCode::InvalidLiteral, result.error().value_requirement);
     const auto span = Slice(Utf8View{test.sql}, result.error().span);
     ASSERT_TRUE(span.has_value());
     if (test.schema_error) {
@@ -3353,10 +3350,9 @@ TEST(StatementBinder, PreservesSchemaNormalizedNullWithoutRelaxingStatementLiter
     std::vector<Expression> expressions(parsed.expressions().begin(), parsed.expressions().end());
     for (auto& expression : expressions) {
       if (const auto* variable = std::get_if<VariableExpression>(&expression.payload)) {
-        expression.payload =
-            LiteralExpression{.kind = LiteralKind::kNull, .token = variable->token};
+        expression.payload = LiteralExpression{.kind = LiteralKind::Null, .token = variable->token};
       } else if (auto* literal = std::get_if<LiteralExpression>(&expression.payload)) {
-        literal->kind = LiteralKind::kNull;
+        literal->kind = LiteralKind::Null;
       }
     }
     auto tree = SyntaxTree::Create(std::string{parsed.source().bytes()}, std::move(expressions),
@@ -3373,7 +3369,7 @@ TEST(StatementBinder, PreservesSchemaNormalizedNullWithoutRelaxingStatementLiter
   EXPECT_TRUE(insert.parameters().empty());
   const auto& value = insert.target().columns[0].default_value;
   ASSERT_NE(nullptr, value);
-  EXPECT_EQ(SqlValueType::kNull, value->type());
+  EXPECT_EQ(SqlValueType::Null, value->type());
   const auto explicit_value = BindStatementOrThrow("INSERT INTO DefaultOwner VALUES(?1)", catalog);
   const auto& supplied = std::get<BoundInsert>(explicit_value);
   EXPECT_EQ(1U, supplied.parameters().size());
@@ -3384,12 +3380,12 @@ TEST(StatementBinder, PreservesSchemaNormalizedNullWithoutRelaxingStatementLiter
   const auto malformed =
       BindStatement(ParseTree("INSERT INTO DefaultOwner DEFAULT VALUES"), malformed_catalog);
   ASSERT_FALSE(malformed.has_value());
-  EXPECT_EQ(BindErrorCode::kInternalInvariant, malformed.error().code);
+  EXPECT_EQ(BindErrorCode::InternalInvariant, malformed.error().code);
   for (const std::string_view token : {"?123", "7"}) {
     SCOPED_TRACE(token);
     const auto ordinary = BindStatement(normalized_tree(token), MutationCatalog());
     ASSERT_FALSE(ordinary.has_value());
-    EXPECT_EQ(BindErrorCode::kInternalInvariant, ordinary.error().code);
+    EXPECT_EQ(BindErrorCode::InternalInvariant, ordinary.error().code);
   }
 
   const auto parsed =
@@ -3409,7 +3405,7 @@ TEST(StatementBinder, PreservesSchemaNormalizedNullWithoutRelaxingStatementLiter
   const auto malformed_minimum = BindStatement(ParseTree("INSERT INTO DefaultOwner DEFAULT VALUES"),
                                                malformed_minimum_catalog);
   ASSERT_FALSE(malformed_minimum.has_value());
-  EXPECT_EQ(BindErrorCode::kInternalInvariant, malformed_minimum.error().code);
+  EXPECT_EQ(BindErrorCode::InternalInvariant, malformed_minimum.error().code);
 }
 
 TEST(StatementBinder, KeepsIneffectiveInsertInputsNameBoundWithoutGeneratingValues) {
@@ -3443,28 +3439,28 @@ TEST(StatementBinder, PreservesRequiredInsertErrorsAndEarlyConstruction) {
     std::string_view detail;
   };
   for (const auto& test : {
-           Case{"missing_value", BindErrorCode::kNoSuchColumn, "missing_value"},
-           Case{"abs(1,2)", BindErrorCode::kWrongFunctionArity, "abs"},
-           Case{"sum(1)", BindErrorCode::kAggregateMisuse, "sum"},
-           Case{"(SELECT 1 UNION ALL SELECT 1,2)", BindErrorCode::kCompoundColumnCount, "columns"},
-           Case{"(VALUES(0x10000000000000000),(1))", BindErrorCode::kInvalidLiteral, "hex literal"},
-           Case{"(VALUES(1),(0x10000000000000000))", BindErrorCode::kInvalidLiteral, "hex literal"},
-           Case{"(VALUES(abs(0x10000000000000000)),(1))", BindErrorCode::kInvalidLiteral,
+           Case{"missing_value", BindErrorCode::NoSuchColumn, "missing_value"},
+           Case{"abs(1,2)", BindErrorCode::WrongFunctionArity, "abs"},
+           Case{"sum(1)", BindErrorCode::AggregateMisuse, "sum"},
+           Case{"(SELECT 1 UNION ALL SELECT 1,2)", BindErrorCode::CompoundColumnCount, "columns"},
+           Case{"(VALUES(0x10000000000000000),(1))", BindErrorCode::InvalidLiteral, "hex literal"},
+           Case{"(VALUES(1),(0x10000000000000000))", BindErrorCode::InvalidLiteral, "hex literal"},
+           Case{"(VALUES(abs(0x10000000000000000)),(1))", BindErrorCode::InvalidLiteral,
                 "hex literal"},
        }) {
     SCOPED_TRACE(test.expression);
     const std::string sql =
         "INSERT INTO Items(Name,name) VALUES('kept'," + std::string{test.expression} + ")";
-    ExpectStatementBindError(sql, catalog, test.code, ErrorCode::kGeneric, test.detail);
+    ExpectStatementBindError(sql, catalog, test.code, ErrorCode::Generic, test.detail);
   }
   ExpectStatementBindError("INSERT INTO Items(Name,name) VALUES(0x10000000000000000,7)", catalog,
-                           BindErrorCode::kInvalidLiteral, ErrorCode::kGeneric, "hex literal");
+                           BindErrorCode::InvalidLiteral, ErrorCode::Generic, "hex literal");
   ExpectStatementBindError("INSERT INTO Items(Name,name,Score) VALUES('kept',?5,(SELECT 1,2))",
-                           catalog, BindErrorCode::kColumnCountMismatch, ErrorCode::kGeneric,
+                           catalog, BindErrorCode::ColumnCountMismatch, ErrorCode::Generic,
                            "sub-select returns 2 columns");
   ExpectStatementBindError(
       "INSERT INTO Items(Name,name,missing_target) VALUES('kept',missing_value,7)", catalog,
-      BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric, "missing_target");
+      BindErrorCode::NoSuchColumn, ErrorCode::Generic, "missing_target");
 }
 
 TEST(StatementBinder, BindsInsertUpdateAndDeleteAgainstOneCatalogSnapshot) {
@@ -3544,21 +3540,21 @@ TEST(StatementBinder, BindsInsertUpdateAndDeleteAgainstOneCatalogSnapshot) {
 TEST(StatementBinder, RejectsInvalidOrUnsafeMutationTargetsBeforePlanning) {
   const CatalogSnapshotPtr catalog = MutationCatalog();
 
-  ExpectStatementBindError("INSERT INTO missing VALUES(1)", catalog, BindErrorCode::kNoSuchTable,
-                           ErrorCode::kGeneric, "no such table");
+  ExpectStatementBindError("INSERT INTO missing VALUES(1)", catalog, BindErrorCode::NoSuchTable,
+                           ErrorCode::Generic, "no such table");
   ExpectStatementBindError("INSERT INTO Items(missing) VALUES(1)", catalog,
-                           BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric, "no such column");
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
   ExpectStatementBindError("INSERT INTO Items VALUES(1, 2)", catalog,
-                           BindErrorCode::kColumnCountMismatch, ErrorCode::kGeneric, "values for");
+                           BindErrorCode::ColumnCountMismatch, ErrorCode::Generic, "values for");
   ExpectStatementBindError("INSERT INTO Items(Name) DEFAULT VALUES", catalog,
-                           BindErrorCode::kColumnCountMismatch, ErrorCode::kGeneric,
+                           BindErrorCode::ColumnCountMismatch, ErrorCode::Generic,
                            "0 values for 1 columns");
   ExpectStatementBindError("INSERT INTO Items(Name) VALUES(Name)", catalog,
-                           BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric, "no such column");
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
   ExpectStatementBindError("UPDATE IndexedItems SET Value=no_such_function()", catalog,
-                           BindErrorCode::kNoSuchFunction, ErrorCode::kGeneric, "no such function");
-  ExpectStatementBindError("DELETE FROM wr", catalog, BindErrorCode::kUnsupportedFeature,
-                           ErrorCode::kGeneric, "table shape");
+                           BindErrorCode::NoSuchFunction, ErrorCode::Generic, "no such function");
+  ExpectStatementBindError("DELETE FROM wr", catalog, BindErrorCode::UnsupportedFeature,
+                           ErrorCode::Generic, "table shape");
   const BindStatementResult dynamic_default =
       BindStatement(ParseTree("INSERT INTO DynamicDefault DEFAULT VALUES"), catalog);
   EXPECT_TRUE(dynamic_default.has_value());
@@ -3673,7 +3669,7 @@ TEST(StatementBinder, RejectsNonconstantCreateDefaultsBeforeValueGeneration) {
     const auto rejected = BindStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(BindErrorCode::InvalidDefault, rejected.error().code);
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().base_error_code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().base_error_code());
     EXPECT_EQ("default value of column [a] is not constant", rejected.error().detail);
     EXPECT_FALSE(rejected.error().value_requirement);
     const auto location = Slice(Utf8View{sql}, rejected.error().span);
@@ -3697,11 +3693,11 @@ TEST(StatementBinder, SelectsLastCreateDefaultWithoutChangingErrorOrdering) {
   for (const std::string_view sql : {"CREATE TABLE Repeated(a DEFAULT(\"FALSE\") DEFAULT 2)",
                                      "CREATE TABLE Repeated(a DEFAULT 2 DEFAULT(\"FALSE\"))",
                                      "CREATE TABLE Repeated(A DEFAULT(\"FALSE\"),a)"}) {
-    ExpectStatementBindError(sql, catalog, BindErrorCode::InvalidDefault, ErrorCode::kGeneric,
+    ExpectStatementBindError(sql, catalog, BindErrorCode::InvalidDefault, ErrorCode::Generic,
                              "is not constant");
   }
   ExpectStatementBindError("CREATE TABLE Repeated(A DEFAULT(0x10000000000000000),a)", catalog,
-                           BindErrorCode::kDuplicateColumn, ErrorCode::kGeneric,
+                           BindErrorCode::DuplicateColumn, ErrorCode::Generic,
                            "duplicate column name: a");
   const auto no_op = BindStatementOrThrow(
       "CREATE TABLE IF NOT EXISTS Items(a DEFAULT(\"FALSE\") DEFAULT(0x10000000000000000))",
@@ -3736,7 +3732,7 @@ TEST(StatementBinder, RejectsMalformedCreateDefaultTokensWithoutMaterializing) {
     ASSERT_TRUE(malformed.has_value()) << malformed.error().ToString();
     const auto rejected = BindStatement(std::move(*malformed), catalog);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kInternalInvariant, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::InternalInvariant, rejected.error().code);
     EXPECT_EQ("literal token does not match its AST kind: " + std::string{test.malformed},
               rejected.error().detail);
   }
@@ -3772,7 +3768,7 @@ TEST(StatementBinder, BindsCreateTableAndTransactionControlMetadata) {
 
   BoundStatement begin_statement = BindStatementOrThrow("BEGIN IMMEDIATE", catalog);
   const auto& begin = std::get<BoundBeginTransaction>(begin_statement);
-  EXPECT_EQ(BeginTransactionMode::kImmediate, begin.mode);
+  EXPECT_EQ(BeginTransactionMode::Immediate, begin.mode);
   BoundStatement savepoint_statement = BindStatementOrThrow("SAVEPOINT \"CaseName\"", catalog);
   const auto& savepoint = std::get<BoundSavepoint>(savepoint_statement);
   EXPECT_EQ("CaseName", savepoint.name);
@@ -3797,8 +3793,8 @@ TEST(StatementBinder, RetainsSupportedCreateDefaultsWithColumnAffinity) {
   ASSERT_EQ(5U, create.columns().size());
 
   constexpr std::array expressions{"word", "-2", "X'0A'", "NULL", "true"};
-  constexpr std::array affinities{TypeAffinity::kText, TypeAffinity::kInteger, TypeAffinity::kBlob,
-                                  TypeAffinity::kText, TypeAffinity::kNumeric};
+  constexpr std::array affinities{TypeAffinity::Text, TypeAffinity::Integer, TypeAffinity::Blob,
+                                  TypeAffinity::Text, TypeAffinity::Numeric};
   for (std::size_t column = 0; column < expressions.size(); ++column) {
     EXPECT_EQ(expressions[column], CreateDefaultText(create, ColumnId{column}));
     EXPECT_EQ(affinities[column], create.columns()[column].affinity);
@@ -3832,7 +3828,7 @@ TEST(StatementBinder, MaterializesDeepSignedDefaultsOnTheDefaultStack) {
     EXPECT_EQ(1, RequiredOptional(insert.target().columns[column].default_value->integer_value()));
   }
   ASSERT_NE(nullptr, insert.target().columns[2].default_value);
-  EXPECT_EQ(SqlValueType::kReal, insert.target().columns[2].default_value->type());
+  EXPECT_EQ(SqlValueType::Real, insert.target().columns[2].default_value->type());
   EXPECT_DOUBLE_EQ(9223372036854775808.0,
                    RequiredOptional(insert.target().columns[2].default_value->real_value()));
   ASSERT_NE(nullptr, insert.target().columns[3].default_value);
@@ -3861,9 +3857,9 @@ TEST(StatementBinder, BindsSimpleCreateIndexMetadata) {
   ASSERT_EQ(3U, create.terms().size());
   EXPECT_EQ(ColumnId{1}, create.terms()[0].column);
   EXPECT_EQ("NOCASE", create.terms()[0].collation_name);
-  EXPECT_EQ(SortOrder::kDescending, create.terms()[0].order);
+  EXPECT_EQ(SortOrder::Descending, create.terms()[0].order);
   EXPECT_FALSE(create.terms()[0].rowid);
-  EXPECT_EQ(TypeAffinity::kReal, create.terms()[1].affinity);
+  EXPECT_EQ(TypeAffinity::Real, create.terms()[1].affinity);
   EXPECT_TRUE(create.terms()[2].rowid);
 
   BoundStatement no_op_statement = BindStatementOrThrow(
@@ -3888,7 +3884,7 @@ TEST(StatementBinder, DispatchesSelectAndValidatesTransactionBindingInputs) {
 
   const BindStatementResult null_catalog = BindStatement(ParseTree("BEGIN"), CatalogSnapshotPtr{});
   ASSERT_FALSE(null_catalog.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, null_catalog.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidInput, null_catalog.error().code);
 
   EXPECT_TRUE(std::holds_alternative<BoundCreateIndex>(
       BindStatementOrThrow("CREATE INDEX new_index ON Items(Name)", catalog)));
@@ -3898,25 +3894,24 @@ TEST(StatementBinder, RejectsUnsupportedCreateIndexShapes) {
   const CatalogSnapshotPtr catalog = MutationCatalog();
 
   ExpectStatementBindError("CREATE INDEX missing_table ON nope(value)", catalog,
-                           BindErrorCode::kNoSuchTable, ErrorCode::kGeneric, "no such table");
+                           BindErrorCode::NoSuchTable, ErrorCode::Generic, "no such table");
   ExpectStatementBindError("CREATE INDEX missing_column ON Items(nope)", catalog,
-                           BindErrorCode::kNoSuchColumn, ErrorCode::kGeneric, "no such column");
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
   ExpectStatementBindError("CREATE INDEX expression_index ON Items(Name||'x')", catalog,
-                           BindErrorCode::kUnsupportedFeature, ErrorCode::kGeneric, "expressions");
+                           BindErrorCode::UnsupportedFeature, ErrorCode::Generic, "expressions");
   ExpectStatementBindError("CREATE INDEX partial_index ON Items(Name) WHERE Score>0", catalog,
-                           BindErrorCode::kUnsupportedFeature, ErrorCode::kGeneric, "partial");
+                           BindErrorCode::UnsupportedFeature, ErrorCode::Generic, "partial");
   ExpectStatementBindError("CREATE INDEX bad_collation ON Items(Name COLLATE missing)", catalog,
-                           BindErrorCode::kNoSuchCollation, ErrorCode::kGeneric, "missing");
+                           BindErrorCode::NoSuchCollation, ErrorCode::Generic, "missing");
   ExpectStatementBindError("CREATE INDEX sqlite_private ON Items(Name)", catalog,
-                           BindErrorCode::kObjectNameReserved, ErrorCode::kGeneric, "reserved");
+                           BindErrorCode::ObjectNameReserved, ErrorCode::Generic, "reserved");
   ExpectStatementBindError("CREATE INDEX Items ON Items(Name)", catalog,
-                           BindErrorCode::kTableAlreadyExists, ErrorCode::kGeneric,
+                           BindErrorCode::TableAlreadyExists, ErrorCode::Generic,
                            "already a table");
   ExpectStatementBindError("CREATE INDEX idx_items_value ON IndexedItems(Value)", catalog,
-                           BindErrorCode::kIndexAlreadyExists, ErrorCode::kGeneric,
-                           "already exists");
+                           BindErrorCode::IndexAlreadyExists, ErrorCode::Generic, "already exists");
   ExpectStatementBindError("CREATE INDEX wr_index ON wr(key)", catalog,
-                           BindErrorCode::kUnsupportedFeature, ErrorCode::kGeneric, "table shape");
+                           BindErrorCode::UnsupportedFeature, ErrorCode::Generic, "table shape");
 }
 
 TEST(StatementBinder, ResolvesAnalyzeDatabaseTableAndIndexScopes) {
@@ -3924,14 +3919,14 @@ TEST(StatementBinder, ResolvesAnalyzeDatabaseTableAndIndexScopes) {
 
   BoundStatement database_statement = BindStatementOrThrow("ANALYZE main", catalog);
   const auto& database = std::get<BoundAnalyze>(database_statement);
-  EXPECT_EQ(BoundAnalyzeScope::kDatabase, database.scope());
+  EXPECT_EQ(BoundAnalyzeScope::Database, database.scope());
   EXPECT_FALSE(database.stat1_root_page().has_value());
   EXPECT_FALSE(database.indexes().empty());
   EXPECT_FALSE(database.tables().empty());
 
   BoundStatement table_statement = BindStatementOrThrow("ANALYZE IndexedItems", catalog);
   const auto& table = std::get<BoundAnalyze>(table_statement);
-  EXPECT_EQ(BoundAnalyzeScope::kTable, table.scope());
+  EXPECT_EQ(BoundAnalyzeScope::Table, table.scope());
   EXPECT_EQ("IndexedItems", table.scope_name());
   ASSERT_EQ(1U, table.indexes().size());
   EXPECT_EQ("idx_items_value", table.indexes()[0].index_name);
@@ -3939,7 +3934,7 @@ TEST(StatementBinder, ResolvesAnalyzeDatabaseTableAndIndexScopes) {
 
   BoundStatement index_statement = BindStatementOrThrow("ANALYZE main.idx_items_value", catalog);
   const auto& index = std::get<BoundAnalyze>(index_statement);
-  EXPECT_EQ(BoundAnalyzeScope::kIndex, index.scope());
+  EXPECT_EQ(BoundAnalyzeScope::Index, index.scope());
   EXPECT_EQ("idx_items_value", index.scope_name());
   ASSERT_EQ(1U, index.indexes().size());
   EXPECT_EQ(1U, index.indexes()[0].key_term_count);
@@ -3958,33 +3953,33 @@ TEST(StatementBinder, ResolvesAnalyzeDatabaseTableAndIndexScopes) {
   }
   EXPECT_TRUE(found_primary);
 
-  ExpectStatementBindError("ANALYZE missing", catalog, BindErrorCode::kNoSuchTable,
-                           ErrorCode::kGeneric, "no such table or index");
-  ExpectStatementBindError("ANALYZE temp.Items", catalog, BindErrorCode::kUnsupportedFeature,
-                           ErrorCode::kGeneric, "main schema");
+  ExpectStatementBindError("ANALYZE missing", catalog, BindErrorCode::NoSuchTable,
+                           ErrorCode::Generic, "no such table or index");
+  ExpectStatementBindError("ANALYZE temp.Items", catalog, BindErrorCode::UnsupportedFeature,
+                           ErrorCode::Generic, "main schema");
 }
 
 TEST(StatementBinder, RejectsUnsupportedCreateTableShapes) {
   const CatalogSnapshotPtr catalog = MutationCatalog();
 
   ExpectStatementBindError("CREATE TABLE sqlite_private(id)", catalog,
-                           BindErrorCode::kObjectNameReserved, ErrorCode::kGeneric,
+                           BindErrorCode::ObjectNameReserved, ErrorCode::Generic,
                            "reserved for internal use");
   ExpectStatementBindError("CREATE TABLE idx_items_value(id)", catalog,
-                           BindErrorCode::kTableAlreadyExists, ErrorCode::kGeneric,
+                           BindErrorCode::TableAlreadyExists, ErrorCode::Generic,
                            "already an index");
-  ExpectStatementBindError("CREATE TABLE bad(A, a)", catalog, BindErrorCode::kDuplicateColumn,
-                           ErrorCode::kGeneric, "duplicate column");
+  ExpectStatementBindError("CREATE TABLE bad(A, a)", catalog, BindErrorCode::DuplicateColumn,
+                           ErrorCode::Generic, "duplicate column");
 
   ExpectStatementBindError("CREATE TABLE bad(value TEXT DEFAULT (SELECT 1))", catalog,
-                           BindErrorCode::InvalidDefault, ErrorCode::kGeneric, "not constant");
+                           BindErrorCode::InvalidDefault, ErrorCode::Generic, "not constant");
 
   for (const std::string_view sql : {
            "CREATE TABLE bad(value TEXT) WITHOUT ROWID",
        }) {
     const BindStatementResult bound = BindStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(bound.has_value()) << sql;
-    EXPECT_EQ(BindErrorCode::kUnsupportedFeature, bound.error().code) << sql;
+    EXPECT_EQ(BindErrorCode::UnsupportedFeature, bound.error().code) << sql;
   }
 
   // CREATE TEMP TABLE binds into the temp schema (database_index = kTempDatabaseIndex).
@@ -4010,7 +4005,7 @@ TEST(Binder, AppliesAliasPrecedenceAndPreservesPerReferenceEvaluation) {
   ASSERT_TRUE(select.where_expression().has_value());
   const auto& logical_or = std::get<BoundBinaryExpression>(
       select.expression(RequiredOptional(select.where_expression())).payload);
-  EXPECT_EQ(BoundBinaryOperation::kLogicalOr, logical_or.operation);
+  EXPECT_EQ(BoundBinaryOperation::LogicalOr, logical_or.operation);
 
   const auto& comparison =
       std::get<BoundComparisonExpression>(select.expression(logical_or.left).payload);
@@ -4020,7 +4015,7 @@ TEST(Binder, AppliesAliasPrecedenceAndPreservesPerReferenceEvaluation) {
 
   const auto& truth =
       std::get<BoundTruthTestExpression>(select.expression(logical_or.right).payload);
-  EXPECT_EQ(BoundTruthValue::kFalse, truth.expected);
+  EXPECT_EQ(BoundTruthValue::False, truth.expected);
   EXPECT_FALSE(truth.negated);
 
   const BoundSelect source_precedence =
@@ -4079,20 +4074,20 @@ TEST(Binder, DefersUnusedCollationsAndResolvesSelectedCollations) {
   for (std::size_t index = 0; index < null_tests.result_columns().size(); ++index) {
     const auto& comparison =
         std::get<BoundComparisonExpression>(ResultExpression(null_tests, index).payload);
-    EXPECT_EQ(TypeAffinity::kNone, comparison.affinity);
+    EXPECT_EQ(TypeAffinity::None, comparison.affinity);
     EXPECT_EQ("BINARY", CollationName(null_tests, comparison.collation));
   }
 
-  ExpectBindError("SELECT Value='x' FROM CustomCollation", catalog, BindErrorCode::kNoSuchCollation,
+  ExpectBindError("SELECT Value='x' FROM CustomCollation", catalog, BindErrorCode::NoSuchCollation,
                   "no such collation sequence: missing");
   ExpectBindError("SELECT nullif(Value COLLATE missing,'x') FROM CustomCollation", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError("SELECT Value IS +NULL FROM CustomCollation", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError("SELECT Value IS (NULL COLLATE missing) FROM CustomCollation", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError("SELECT NULL AS n FROM CustomCollation WHERE Value IS n", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
 }
 
 TEST(Binder, ResolvesEagerLazyConditionalAndLikelihoodFunctions) {
@@ -4118,9 +4113,9 @@ TEST(Binder, ResolvesEagerLazyConditionalAndLikelihoodFunctions) {
   const auto& likelihood = std::get<BoundLikelihoodExpression>(ResultExpression(select, 4).payload);
   ASSERT_TRUE(likelihood.probability.has_value());
   EXPECT_DOUBLE_EQ(0.25, *likelihood.probability);
-  EXPECT_EQ(TypeAffinity::kNone, ResultExpression(select, 3).properties.affinity);
+  EXPECT_EQ(TypeAffinity::None, ResultExpression(select, 3).properties.affinity);
   EXPECT_FALSE(ResultExpression(select, 3).properties.collation.has_value());
-  EXPECT_EQ(TypeAffinity::kNone, ResultExpression(select, 4).properties.affinity);
+  EXPECT_EQ(TypeAffinity::None, ResultExpression(select, 4).properties.affinity);
   EXPECT_FALSE(ResultExpression(select, 4).properties.collation.has_value());
 
   const BoundSelect hint_comparisons =
@@ -4129,11 +4124,11 @@ TEST(Binder, ResolvesEagerLazyConditionalAndLikelihoodFunctions) {
       std::get<BoundComparisonExpression>(ResultExpression(hint_comparisons, 0).payload);
   const auto& explicit_hint =
       std::get<BoundComparisonExpression>(ResultExpression(hint_comparisons, 1).payload);
-  EXPECT_EQ(TypeAffinity::kNone, natural_hint.affinity);
+  EXPECT_EQ(TypeAffinity::None, natural_hint.affinity);
   EXPECT_EQ("BINARY", CollationName(hint_comparisons, natural_hint.collation));
   EXPECT_EQ("NOCASE", CollationName(hint_comparisons, explicit_hint.collation));
   const BoundExpression& explicit_likelihood = hint_comparisons.expression(explicit_hint.left);
-  EXPECT_EQ(TypeAffinity::kNone, explicit_likelihood.properties.affinity);
+  EXPECT_EQ(TypeAffinity::None, explicit_likelihood.properties.affinity);
   EXPECT_TRUE(explicit_likelihood.properties.has_explicit_collation);
 
   const BoundSelect parenthesized_probability =
@@ -4144,8 +4139,8 @@ TEST(Binder, ResolvesEagerLazyConditionalAndLikelihoodFunctions) {
   EXPECT_DOUBLE_EQ(0.5, *parenthesized.probability);
 
   constexpr std::array<ScalarFunction, 1> kOverrideFunctions{
-      ScalarFunction{"coalesce", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, StubScalar},
+      ScalarFunction{"coalesce", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, StubScalar},
   };
   const FunctionRegistry registry{kOverrideFunctions};
   const std::array<const Collation*, 3> collations{
@@ -4159,13 +4154,13 @@ TEST(Binder, ResolvesEagerLazyConditionalAndLikelihoodFunctions) {
   const auto& call = std::get<BoundScalarCallExpression>(ResultExpression(overridden, 0).payload);
   EXPECT_EQ("coalesce", FunctionName(overridden, call.function));
 
-  ExpectBindError("SELECT abs()", catalog, BindErrorCode::kWrongFunctionArity,
+  ExpectBindError("SELECT abs()", catalog, BindErrorCode::WrongFunctionArity,
                   "wrong number of arguments to function abs()");
-  ExpectBindError("SELECT unknown(1)", catalog, BindErrorCode::kNoSuchFunction,
+  ExpectBindError("SELECT unknown(1)", catalog, BindErrorCode::NoSuchFunction,
                   "no such function: unknown");
-  ExpectBindError("SELECT likelihood(1,1)", catalog, BindErrorCode::kInvalidLiteral,
+  ExpectBindError("SELECT likelihood(1,1)", catalog, BindErrorCode::InvalidLiteral,
                   "second argument to likelihood() must be a constant between 0.0 and 1.0");
-  ExpectBindError("SELECT likelihood(1,(+0.5))", catalog, BindErrorCode::kInvalidLiteral,
+  ExpectBindError("SELECT likelihood(1,(+0.5))", catalog, BindErrorCode::InvalidLiteral,
                   "second argument to likelihood() must be a constant between 0.0 and 1.0");
 }
 
@@ -4187,7 +4182,7 @@ TEST(Binder, PreservesFunctionErrorDepthOnTheDefaultStack) {
       sql += values ? ",7,8))" : ",7,8)";
       ExpectBindError(
           sql, catalog,
-          wrong_arity ? BindErrorCode::kWrongFunctionArity : BindErrorCode::kNoSuchFunction,
+          wrong_arity ? BindErrorCode::WrongFunctionArity : BindErrorCode::NoSuchFunction,
           wrong_arity ? "wrong number of arguments to function likely()"
                       : "no such function: no_such_function");
     }
@@ -4231,7 +4226,7 @@ TEST(Binder, ReportsNestedAggregateErrorsWithinTheExistingDepthOnTheDefaultStack
     sql += "+0";
   }
   sql.append(500U, ')');
-  ExpectBindError(sql, catalog, BindErrorCode::kAggregateMisuse,
+  ExpectBindError(sql, catalog, BindErrorCode::AggregateMisuse,
                   "misuse of aggregate function sum()");
 }
 
@@ -4316,7 +4311,7 @@ TEST(Binder, ReparentsDeepOuterAggregateQueryArgumentsOnTheDefaultStack) {
   EXPECT_EQ(std::optional<BoundQueryId>{BoundQueryId{0}}, bound.query(BoundQueryId{2}).parent);
   ExpectBindError(
       "SELECT (SELECT sum(" + DeepInspectionExpression("o.Id+(SELECT 1)") + ")) FROM Items o",
-      catalog, BindErrorCode::kExpressionDepthExceeded,
+      catalog, BindErrorCode::ExpressionDepthExceeded,
       "Expression tree is too large (maximum depth 1000)");
 }
 
@@ -4329,7 +4324,7 @@ TEST(Binder, PreservesDeepQueryAliasCopiesAndTypedErrorsOnTheDefaultStack) {
   ExpectBindError("SELECT " + DeepInspectionExpression("(SELECT 1,2)") +
                       " AS x "
                       "FROM Items WHERE x>0",
-                  catalog, BindErrorCode::kColumnCountMismatch,
+                  catalog, BindErrorCode::ColumnCountMismatch,
                   "sub-select returns 2 columns - expected 1");
 }
 
@@ -4352,20 +4347,20 @@ TEST(Binder, PreservesDeepOrdinalAndCollatedAliasReferencesOnTheDefaultStack) {
 TEST(Binder, EnforcesAggregateClauseLegality) {
   const CatalogSnapshotPtr catalog = TestCatalog();
   ExpectBindError("SELECT Name FROM Items HAVING count()", catalog,
-                  BindErrorCode::kHavingWithoutAggregate, "HAVING clause on a non-aggregate query");
+                  BindErrorCode::HavingWithoutAggregate, "HAVING clause on a non-aggregate query");
   ExpectBindError("SELECT Name FROM Items ORDER BY count()", catalog,
-                  BindErrorCode::kAggregateMisuse, "misuse of aggregate function count()");
+                  BindErrorCode::AggregateMisuse, "misuse of aggregate function count()");
   ExpectBindError("SELECT count() FROM Items WHERE count()", catalog,
-                  BindErrorCode::kAggregateMisuse, "misuse of aggregate function count()");
+                  BindErrorCode::AggregateMisuse, "misuse of aggregate function count()");
   ExpectBindError("SELECT count() FROM Items WHERE sum(missing)", catalog,
-                  BindErrorCode::kNoSuchColumn, "no such column: missing");
+                  BindErrorCode::NoSuchColumn, "no such column: missing");
   ExpectBindError("SELECT count() AS total FROM Items WHERE total", catalog,
-                  BindErrorCode::kAggregateMisuse,
+                  BindErrorCode::AggregateMisuse,
                   "misuse of aggregate function through result alias");
   ExpectBindError("SELECT count() FROM Items GROUP BY count()", catalog,
-                  BindErrorCode::kAggregateMisuse,
+                  BindErrorCode::AggregateMisuse,
                   "aggregate functions are not allowed in the GROUP BY clause");
-  ExpectBindError("SELECT sum(count()) FROM Items", catalog, BindErrorCode::kAggregateMisuse,
+  ExpectBindError("SELECT sum(count()) FROM Items", catalog, BindErrorCode::AggregateMisuse,
                   "misuse of aggregate function count()");
 }
 
@@ -4380,8 +4375,8 @@ TEST(Binder, BindsAggregateModifiersAndPreservesScalarModifierErrors) {
   EXPECT_TRUE(invocation.distinct);
   ASSERT_EQ(1U, invocation.arguments.size());
   ASSERT_EQ(1U, invocation.order_by.size());
-  EXPECT_EQ(SortOrder::kDescending, invocation.order_by[0].order);
-  EXPECT_EQ(BoundNullPlacement::kLast, invocation.order_by[0].null_placement);
+  EXPECT_EQ(SortOrder::Descending, invocation.order_by[0].order);
+  EXPECT_EQ(BoundNullPlacement::Last, invocation.order_by[0].null_placement);
   ASSERT_TRUE(invocation.filter.has_value());
 
   const BoundSelect zero_order = BindOrThrow("SELECT count(ORDER BY missing) FROM Items", catalog);
@@ -4392,27 +4387,26 @@ TEST(Binder, BindsAggregateModifiersAndPreservesScalarModifierErrors) {
   EXPECT_TRUE(std::holds_alternative<BoundScalarCallExpression>(
       ResultExpression(scalar_distinct, 0).payload));
 
-  ExpectBindError("SELECT abs(1) FILTER (WHERE missing)", catalog, BindErrorCode::kAggregateMisuse,
+  ExpectBindError("SELECT abs(1) FILTER (WHERE missing)", catalog, BindErrorCode::AggregateMisuse,
                   "FILTER may not be used with non-aggregate abs()");
-  ExpectBindError("SELECT abs(1 ORDER BY missing)", catalog, BindErrorCode::kAggregateMisuse,
+  ExpectBindError("SELECT abs(1 ORDER BY missing)", catalog, BindErrorCode::AggregateMisuse,
                   "ORDER BY may not be used with non-aggregate abs()");
-  ExpectBindError("SELECT coalesce(1,2 ORDER BY missing)", catalog, BindErrorCode::kAggregateMisuse,
+  ExpectBindError("SELECT coalesce(1,2 ORDER BY missing)", catalog, BindErrorCode::AggregateMisuse,
                   "ORDER BY may not be used with non-aggregate coalesce()");
-  ExpectBindError("SELECT iif(1,2) FILTER (WHERE missing)", catalog,
-                  BindErrorCode::kAggregateMisuse,
+  ExpectBindError("SELECT iif(1,2) FILTER (WHERE missing)", catalog, BindErrorCode::AggregateMisuse,
                   "FILTER may not be used with non-aggregate iif()");
-  ExpectBindError("SELECT abs(ORDER BY missing)", catalog, BindErrorCode::kWrongFunctionArity,
+  ExpectBindError("SELECT abs(ORDER BY missing)", catalog, BindErrorCode::WrongFunctionArity,
                   "wrong number of arguments to function abs()");
-  ExpectBindError("SELECT likely(*)", catalog, BindErrorCode::kWrongFunctionArity,
+  ExpectBindError("SELECT likely(*)", catalog, BindErrorCode::WrongFunctionArity,
                   "wrong number of arguments to function likely()");
-  ExpectBindError("SELECT count(DISTINCT) FROM Items", catalog, BindErrorCode::kWrongFunctionArity,
+  ExpectBindError("SELECT count(DISTINCT) FROM Items", catalog, BindErrorCode::WrongFunctionArity,
                   "DISTINCT aggregates must have exactly one argument");
   ExpectBindError("SELECT count(DISTINCT) FILTER (WHERE missing) FROM Items", catalog,
-                  BindErrorCode::kNoSuchColumn, "no such column: missing");
+                  BindErrorCode::NoSuchColumn, "no such column: missing");
   ExpectBindError("SELECT group_concat(Name ORDER BY sum(Score)) FROM Items", catalog,
-                  BindErrorCode::kAggregateMisuse, "misuse of aggregate function sum()");
+                  BindErrorCode::AggregateMisuse, "misuse of aggregate function sum()");
   ExpectBindError("SELECT sum(Score) FILTER (WHERE count()) FROM Items", catalog,
-                  BindErrorCode::kAggregateMisuse, "misuse of aggregate function count()");
+                  BindErrorCode::AggregateMisuse, "misuse of aggregate function count()");
 }
 
 TEST(Binder, PublishesAggregateArgumentOrderKeyReuse) {
@@ -4447,7 +4441,7 @@ TEST(Binder, LetsArgumentErrorsReplaceProvisionalFunctionLookupErrors) {
            "SELECT sum(missing,1)",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kNoSuchColumn, "no such column: missing");
+    ExpectBindError(sql, catalog, BindErrorCode::NoSuchColumn, "no such column: missing");
   }
 }
 
@@ -4474,7 +4468,7 @@ TEST(Binder, BindsCoreAggregateInvocationsIntoOneProgram) {
   EXPECT_EQ("count", select.aggregate_functions()[0].name);
   EXPECT_EQ("sum", select.aggregate_functions()[1].name);
   EXPECT_EQ("min", select.aggregate_functions()[2].name);
-  EXPECT_EQ(BoundAggregateExtremumKind::kMinimum, select.aggregate_functions()[2].extremum);
+  EXPECT_EQ(BoundAggregateExtremumKind::Minimum, select.aggregate_functions()[2].extremum);
 }
 
 TEST(Binder, ResolvesEveryCoreAggregateArityAndCountStar) {
@@ -4490,9 +4484,9 @@ TEST(Binder, ResolvesEveryCoreAggregateArityAndCountStar) {
   EXPECT_EQ(std::get<BoundAggregateCallExpression>(ResultExpression(select, 0).payload).invocation,
             std::get<BoundAggregateCallExpression>(ResultExpression(select, 1).payload).invocation);
 
-  ExpectBindError("SELECT sum(*) FROM Items", catalog, BindErrorCode::kWrongFunctionArity,
+  ExpectBindError("SELECT sum(*) FROM Items", catalog, BindErrorCode::WrongFunctionArity,
                   "wrong number of arguments to function sum()");
-  ExpectBindError("SELECT string_agg(Name) FROM Items", catalog, BindErrorCode::kWrongFunctionArity,
+  ExpectBindError("SELECT string_agg(Name) FROM Items", catalog, BindErrorCode::WrongFunctionArity,
                   "wrong number of arguments to function string_agg()");
 }
 
@@ -4533,7 +4527,7 @@ TEST(Binder, BindsAggregateClausesAliasesOrdinalsAndMetadata) {
             select.aggregate_invocations()[order_call.invocation.value()].function);
 
   const BoundResultColumn& aggregate_result = core.result_columns[1];
-  EXPECT_EQ(TypeAffinity::kNone, aggregate_result.affinity);
+  EXPECT_EQ(TypeAffinity::None, aggregate_result.affinity);
   EXPECT_FALSE(aggregate_result.declared_type.has_value());
   EXPECT_EQ("total", aggregate_result.name);
 }
@@ -4550,9 +4544,9 @@ TEST(Binder, SeparatesAggregateInvocationAndResultCollations) {
   EXPECT_TRUE(properties.contains_aggregate);
 
   ExpectBindError("SELECT sum(DISTINCT Score COLLATE unavailable) FROM Items", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: unavailable");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: unavailable");
   ExpectBindError("SELECT min(Score COLLATE unavailable) FROM Items", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: unavailable");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: unavailable");
 }
 
 TEST(Binder, DeduplicatesAggregateInvocationsInClauseOrderPerCore) {
@@ -4613,11 +4607,11 @@ TEST(Binder, DeduplicatesAggregateInvocationsInClauseOrderPerCore) {
   ExpectBindError(
       "SELECT sum(Score) FROM Items UNION ALL "
       "SELECT sum(Score) FROM Items ORDER BY sum(Id)",
-      catalog, BindErrorCode::kCompoundOrderByTerm,
+      catalog, BindErrorCode::CompoundOrderByTerm,
       "1 ORDER BY term does not match any column in the result set");
 
   ExpectBindError("SELECT sum(Score),max(Id) FROM Items", catalog,
-                  BindErrorCode::kAggregateTermLimitExceeded, "too many aggregate terms",
+                  BindErrorCode::AggregateTermLimitExceeded, "too many aggregate terms",
                   BindEnvironment::Core(), BindOptions{.maximum_aggregate_terms = 1});
 }
 
@@ -4704,13 +4698,13 @@ TEST(Binder, ResolvesGroupByOrdinalsAndRightmostResultMatches) {
   EXPECT_FALSE(large_core.aggregate->group_by[0].ordinal_reference);
 
   ExpectBindError("SELECT Name,count() FROM Items GROUP BY 0", catalog,
-                  BindErrorCode::kGroupByTermOutOfRange,
+                  BindErrorCode::GroupByTermOutOfRange,
                   "1 GROUP BY term out of range - should be between 1 and 2");
   ExpectBindError("SELECT Name,count() FROM Items GROUP BY -1", catalog,
-                  BindErrorCode::kGroupByTermOutOfRange,
+                  BindErrorCode::GroupByTermOutOfRange,
                   "1 GROUP BY term out of range - should be between 1 and 2");
   ExpectBindError("SELECT sum(Score),count() FROM Items GROUP BY 1", catalog,
-                  BindErrorCode::kAggregateMisuse,
+                  BindErrorCode::AggregateMisuse,
                   "aggregate functions are not allowed in the GROUP BY clause");
 }
 
@@ -4749,7 +4743,7 @@ TEST(Binder, TransfersEligibleHavingLeavesAndPublishesAggregateLeafSets) {
   ASSERT_TRUE(transferred_core.aggregate->having.has_value());
   const auto& retained = std::get<BoundBinaryExpression>(
       transferred.expression(*transferred_core.aggregate->having).payload);
-  EXPECT_EQ(BoundBinaryOperation::kLogicalAnd, retained.operation);
+  EXPECT_EQ(BoundBinaryOperation::LogicalAnd, retained.operation);
   EXPECT_EQ(1, std::get<BoundLiteralExpression>(transferred.expression(retained.left).payload)
                    .value.integer_value());
   EXPECT_EQ(1, std::get<BoundLiteralExpression>(transferred.expression(retained.right).payload)
@@ -4811,7 +4805,7 @@ TEST(Binder, SeparatesAggregateSourceAndRepresentativeLeaves) {
   ASSERT_EQ(1U, minimum_core.aggregate->representative_leaves.size());
 
   ExpectBindError("SELECT Id,sum(Score) FROM Items GROUP BY Name", catalog,
-                  BindErrorCode::kAggregateTermLimitExceeded, "too many aggregate terms",
+                  BindErrorCode::AggregateTermLimitExceeded, "too many aggregate terms",
                   BindEnvironment::Core(), BindOptions{.maximum_aggregate_terms = 2});
 }
 
@@ -4846,10 +4840,10 @@ TEST(Binder, AssignsParametersInLexicalOrderAndRetainsFirstSpellings) {
   EXPECT_EQ(std::optional<std::string>{"?0001"}, first_spelling.parameters()[0].name);
   EXPECT_EQ(std::optional<std::string>{"?2"}, first_spelling.parameters()[1].name);
 
-  ExpectBindError("SELECT ?6", catalog, BindErrorCode::kInvalidVariableNumber,
+  ExpectBindError("SELECT ?6", catalog, BindErrorCode::InvalidVariableNumber,
                   "variable number must be between ?1 and ?5", BindEnvironment::Core(),
                   BindOptions{.maximum_parameters = 5});
-  ExpectBindError("SELECT ?,?,?,?,?,?", catalog, BindErrorCode::kParameterLimitExceeded,
+  ExpectBindError("SELECT ?,?,?,?,?,?", catalog, BindErrorCode::ParameterLimitExceeded,
                   "too many SQL variables", BindEnvironment::Core(),
                   BindOptions{.maximum_parameters = 5});
 }
@@ -4870,9 +4864,9 @@ TEST(Binder, SharesCanonicalPositiveLiteralMaterialization) {
        }) {
     SCOPED_TRACE(test.token);
     auto value = MaterializeBoundLiteral(
-        {.kind = LiteralKind::kInteger, .token = Utf8View{test.token}}, Span(0, test.token.size()));
+        {.kind = LiteralKind::Integer, .token = Utf8View{test.token}}, Span(0, test.token.size()));
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(SqlValueType::kInteger, value->type());
+    EXPECT_EQ(SqlValueType::Integer, value->type());
     EXPECT_EQ(test.value, value->integer_value());
     const auto bound = BindOrThrow("SELECT " + std::string{test.token}, catalog);
     EXPECT_EQ(
@@ -4885,11 +4879,11 @@ TEST(Binder, SharesCanonicalPositiveLiteralMaterialization) {
     std::uint64_t bits;
   };
   for (const auto& test : {
-           RealCase{LiteralKind::kInteger, "9223372036854775808", 0x43e0000000000000},
-           RealCase{LiteralKind::kReal, "0.0", 0},
-           RealCase{LiteralKind::kReal, "1_2.5e1", 0x405f400000000000},
-           RealCase{LiteralKind::kReal, "1e999", 0x7ff0000000000000},
-           RealCase{LiteralKind::kReal, "5e-324", 1},
+           RealCase{LiteralKind::Integer, "9223372036854775808", 0x43e0000000000000},
+           RealCase{LiteralKind::Real, "0.0", 0},
+           RealCase{LiteralKind::Real, "1_2.5e1", 0x405f400000000000},
+           RealCase{LiteralKind::Real, "1e999", 0x7ff0000000000000},
+           RealCase{LiteralKind::Real, "5e-324", 1},
        }) {
     SCOPED_TRACE(test.token);
     auto value = MaterializeBoundLiteral({.kind = test.kind, .token = Utf8View{test.token}},
@@ -4898,11 +4892,11 @@ TEST(Binder, SharesCanonicalPositiveLiteralMaterialization) {
     ASSERT_TRUE(value->real_value().has_value());
     EXPECT_EQ(test.bits, std::bit_cast<std::uint64_t>(*value->real_value()));
   }
-  auto text = MaterializeBoundLiteral({.kind = LiteralKind::kString, .token = Utf8View{"'it''s'"}},
+  auto text = MaterializeBoundLiteral({.kind = LiteralKind::String, .token = Utf8View{"'it''s'"}},
                                       Span(0, 7));
   ASSERT_TRUE(text.has_value());
   EXPECT_EQ("it's", RequiredOptional(text->text_value()).bytes());
-  auto blob = MaterializeBoundLiteral({.kind = LiteralKind::kBlob, .token = Utf8View{"x'00cAfE'"}},
+  auto blob = MaterializeBoundLiteral({.kind = LiteralKind::Blob, .token = Utf8View{"x'00cAfE'"}},
                                       Span(0, 9));
   ASSERT_TRUE(blob.has_value());
   const auto bytes = RequiredOptional(blob->blob_value());
@@ -4912,9 +4906,9 @@ TEST(Binder, SharesCanonicalPositiveLiteralMaterialization) {
 
 TEST(Binder, SharesCanonicalSignedLiteralMaterialization) {
   const auto minimum = MaterializeBoundLiteral(
-      {.kind = LiteralKind::kInteger, .token = Utf8View{"9223372036854775808"}}, Span(7, 26), true);
+      {.kind = LiteralKind::Integer, .token = Utf8View{"9223372036854775808"}}, Span(7, 26), true);
   ASSERT_TRUE(minimum.has_value());
-  EXPECT_EQ(SqlValueType::kInteger, minimum->type());
+  EXPECT_EQ(SqlValueType::Integer, minimum->type());
   EXPECT_EQ(std::numeric_limits<std::int64_t>::min(), minimum->integer_value());
 
   struct IntegerCase {
@@ -4928,7 +4922,7 @@ TEST(Binder, SharesCanonicalSignedLiteralMaterialization) {
        }) {
     SCOPED_TRACE(test.token);
     const auto value =
-        MaterializeBoundLiteral({.kind = LiteralKind::kInteger, .token = Utf8View{test.token}},
+        MaterializeBoundLiteral({.kind = LiteralKind::Integer, .token = Utf8View{test.token}},
                                 Span(0, test.token.size()), true);
     ASSERT_TRUE(value.has_value());
     EXPECT_EQ(test.value, value->integer_value());
@@ -4939,10 +4933,10 @@ TEST(Binder, SharesCanonicalSignedLiteralMaterialization) {
     std::uint64_t bits;
   };
   for (const auto& test : {
-           RealCase{LiteralKind::kInteger, "9223372036854775809", 0xc3e0000000000000},
-           RealCase{LiteralKind::kReal, "0.0", 0x8000000000000000},
-           RealCase{LiteralKind::kReal, "5e-324", 0x8000000000000001},
-           RealCase{LiteralKind::kReal, "1_2.5e1", 0xc05f400000000000},
+           RealCase{LiteralKind::Integer, "9223372036854775809", 0xc3e0000000000000},
+           RealCase{LiteralKind::Real, "0.0", 0x8000000000000000},
+           RealCase{LiteralKind::Real, "5e-324", 0x8000000000000001},
+           RealCase{LiteralKind::Real, "1_2.5e1", 0xc05f400000000000},
        }) {
     SCOPED_TRACE(test.token);
     const auto value = MaterializeBoundLiteral({.kind = test.kind, .token = Utf8View{test.token}},
@@ -4959,16 +4953,16 @@ TEST(Binder, PreservesSignedLiteralValidationAndValueErrors) {
     std::string_view token;
   };
   for (const auto& test : {
-           InvalidCase{LiteralKind::kInteger, "9__223_372_036_854_775_808"},
-           InvalidCase{LiteralKind::kReal, "1"},
-           InvalidCase{LiteralKind::kString, "'5.0'"},
-           InvalidCase{LiteralKind::kBlob, "x'35'"},
+           InvalidCase{LiteralKind::Integer, "9__223_372_036_854_775_808"},
+           InvalidCase{LiteralKind::Real, "1"},
+           InvalidCase{LiteralKind::String, "'5.0'"},
+           InvalidCase{LiteralKind::Blob, "x'35'"},
        }) {
     SCOPED_TRACE(test.token);
     const auto value = MaterializeBoundLiteral({.kind = test.kind, .token = Utf8View{test.token}},
                                                Span(0, test.token.size()), true);
     ASSERT_FALSE(value.has_value());
-    EXPECT_EQ(BindErrorCode::kInternalInvariant, value.error().code);
+    EXPECT_EQ(BindErrorCode::InternalInvariant, value.error().code);
     EXPECT_FALSE(value.error().value_requirement);
   }
   struct OverflowCase {
@@ -4983,10 +4977,10 @@ TEST(Binder, PreservesSignedLiteralValidationAndValueErrors) {
     SCOPED_TRACE(test.token);
     const auto span = Span(7, 7 + test.token.size());
     const auto value = MaterializeBoundLiteral(
-        {.kind = LiteralKind::kInteger, .token = Utf8View{test.token}}, span, true);
+        {.kind = LiteralKind::Integer, .token = Utf8View{test.token}}, span, true);
     ASSERT_FALSE(value.has_value());
-    EXPECT_EQ(BindErrorCode::kInvalidLiteral, value.error().code);
-    EXPECT_EQ(ErrorCode::kGeneric, value.error().base_error_code());
+    EXPECT_EQ(BindErrorCode::InvalidLiteral, value.error().code);
+    EXPECT_EQ(ErrorCode::Generic, value.error().base_error_code());
     EXPECT_EQ(span, value.error().span);
     EXPECT_EQ(test.detail, value.error().detail);
     EXPECT_TRUE(value.error().value_requirement);
@@ -5006,7 +5000,7 @@ TEST(Binder, RetainsNumericTokenProvenanceAcrossMaterializationAndOwnerMoves) {
   }
   BoundSelect moved = std::move(*published);
   published.reset();
-  const std::array kinds{LiteralKind::kInteger, LiteralKind::kInteger, LiteralKind::kReal};
+  const std::array kinds{LiteralKind::Integer, LiteralKind::Integer, LiteralKind::Real};
   const std::array<std::string_view, 3> spellings{"0x8000000000000000", "9223372036854775808",
                                                   "1_0.00"};
   for (std::size_t index = 0; index < kinds.size(); ++index) {
@@ -5020,9 +5014,9 @@ TEST(Binder, RetainsNumericTokenProvenanceAcrossMaterializationAndOwnerMoves) {
   EXPECT_EQ(
       std::numeric_limits<std::int64_t>::min(),
       std::get<BoundLiteralExpression>(ResultExpression(moved, 0).payload).value.integer_value());
-  EXPECT_EQ(SqlValueType::kReal,
+  EXPECT_EQ(SqlValueType::Real,
             std::get<BoundLiteralExpression>(ResultExpression(moved, 1).payload).value.type());
-  EXPECT_EQ(SqlValueType::kReal,
+  EXPECT_EQ(SqlValueType::Real,
             std::get<BoundLiteralExpression>(ResultExpression(moved, 2).payload).value.type());
   EXPECT_FALSE(std::get<BoundLiteralExpression>(ResultExpression(moved, 3).payload)
                    .numeric_token_kind.has_value());
@@ -5043,11 +5037,11 @@ TEST(Binder, RetainsNumericProvenanceOnAliasesWithoutRetaggingGeneratedValues) {
     ASSERT_TRUE(alias->target == bound.result_columns()[0].expression ||
                 alias->target == bound.result_columns()[1].expression);
     const auto expected = alias->target == bound.result_columns()[0].expression
-                              ? LiteralKind::kInteger
-                              : LiteralKind::kReal;
+                              ? LiteralKind::Integer
+                              : LiteralKind::Real;
     const auto& literal = std::get<BoundLiteralExpression>(bound.expression(alias->target).payload);
     EXPECT_EQ(expected, literal.numeric_token_kind);
-    EXPECT_EQ(SqlValueType::kReal, literal.value.type());
+    EXPECT_EQ(SqlValueType::Real, literal.value.type());
     ++aliases;
   }
   EXPECT_EQ(2U, aliases);
@@ -5065,7 +5059,7 @@ TEST(Binder, PreservesNumericTokenRangeAndParenthesizedResultName) {
   const auto bound = BindOrThrow("SELECT ((1_0.00))", TestCatalog());
   const auto& expression = ResultExpression(bound, 0);
   const auto& literal = std::get<BoundLiteralExpression>(expression.payload);
-  EXPECT_EQ(LiteralKind::kReal, literal.numeric_token_kind);
+  EXPECT_EQ(LiteralKind::Real, literal.numeric_token_kind);
   EXPECT_EQ(Span(9, 15), expression.span);
   const auto token = Slice(bound.source(), expression.span);
   ASSERT_TRUE(token.has_value());
@@ -5080,29 +5074,29 @@ TEST(Binder, RejectsMalformedLiteralDescriptorsWithoutSuppressingValueErrors) {
     std::string_view token;
   };
   for (const auto& test : {
-           Case{LiteralKind::kInteger, ""},
-           Case{LiteralKind::kInteger, "word"},
-           Case{LiteralKind::kInteger, "1__0"},
-           Case{LiteralKind::kNull, "NULL"},
-           Case{LiteralKind::kTrue, "TRUE"},
-           Case{LiteralKind::kCurrentDate, "CURRENT_DATE"},
-           Case{LiteralKind::kReal, "1"},
-           Case{LiteralKind::kString, "'unterminated"},
-           Case{LiteralKind::kBlob, "x'0'"},
-           Case{LiteralKind::kBlob, "x'gg'"},
+           Case{LiteralKind::Integer, ""},
+           Case{LiteralKind::Integer, "word"},
+           Case{LiteralKind::Integer, "1__0"},
+           Case{LiteralKind::Null, "NULL"},
+           Case{LiteralKind::True, "TRUE"},
+           Case{LiteralKind::CurrentDate, "CURRENT_DATE"},
+           Case{LiteralKind::Real, "1"},
+           Case{LiteralKind::String, "'unterminated"},
+           Case{LiteralKind::Blob, "x'0'"},
+           Case{LiteralKind::Blob, "x'gg'"},
        }) {
     SCOPED_TRACE(test.token);
     const auto value = MaterializeBoundLiteral({.kind = test.kind, .token = Utf8View{test.token}},
                                                Span(0, test.token.size()));
     ASSERT_FALSE(value.has_value());
-    EXPECT_EQ(BindErrorCode::kInternalInvariant, value.error().code);
+    EXPECT_EQ(BindErrorCode::InternalInvariant, value.error().code);
     EXPECT_FALSE(value.error().value_requirement);
   }
   const auto oversized = MaterializeBoundLiteral(
-      {.kind = LiteralKind::kInteger, .token = Utf8View{"0x10000000000000000"}}, Span(7, 26));
+      {.kind = LiteralKind::Integer, .token = Utf8View{"0x10000000000000000"}}, Span(7, 26));
   ASSERT_FALSE(oversized.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidLiteral, oversized.error().code);
-  EXPECT_EQ(ErrorCode::kGeneric, oversized.error().base_error_code());
+  EXPECT_EQ(BindErrorCode::InvalidLiteral, oversized.error().code);
+  EXPECT_EQ(ErrorCode::Generic, oversized.error().base_error_code());
   EXPECT_EQ(Span(7, 26), oversized.error().span);
   EXPECT_TRUE(oversized.error().value_requirement);
 }
@@ -5115,12 +5109,12 @@ TEST(Binder, ReplaysValuesMetadataWithoutRebindingDirectOrderingValues) {
   const auto source = BindSelectStatement(
       ParseTree("SELECT EXISTS(VALUES('a' COLLATE missing_collation),('b'))"), catalog);
   ASSERT_FALSE(source.has_value());
-  EXPECT_EQ(BindErrorCode::kNoSuchCollation, source.error().code);
+  EXPECT_EQ(BindErrorCode::NoSuchCollation, source.error().code);
   EXPECT_FALSE(source.error().value_requirement);
   const auto value =
       BindSelectStatement(ParseTree("SELECT ('a' COLLATE missing_collation)='b'"), catalog);
   ASSERT_FALSE(value.has_value());
-  EXPECT_EQ(BindErrorCode::kNoSuchCollation, value.error().code);
+  EXPECT_EQ(BindErrorCode::NoSuchCollation, value.error().code);
   EXPECT_TRUE(value.error().value_requirement);
 }
 
@@ -5141,9 +5135,9 @@ TEST(Binder, PreservesBoundedIntegerFactsWithoutMaterializingUnusedTokens) {
        }) {
     SCOPED_TRACE(test.token);
     const std::array expressions{
-        BoundExpression{.payload = BoundLiteralTokenExpression{.kind = LiteralKind::kInteger,
+        BoundExpression{.payload = BoundLiteralTokenExpression{.kind = LiteralKind::Integer,
                                                                .token = Utf8View{test.token}}},
-        BoundExpression{.payload = BoundUnaryExpression{.operation = BoundUnaryOperation::kNegative,
+        BoundExpression{.payload = BoundUnaryExpression{.operation = BoundUnaryOperation::Negative,
                                                         .operand = BoundExpressionId{0}}},
     };
     EXPECT_EQ(test.magnitude,
@@ -5157,7 +5151,7 @@ TEST(Binder, PreservesBoundedIntegerFactsWithoutMaterializingUnusedTokens) {
   const BoundLiteralTokenExpression one{.token = Utf8View{"0_1"}};
   EXPECT_EQ(one, (BoundLiteralTokenExpression{.token = Utf8View{"0x0001"}}));
   EXPECT_NE(one,
-            (BoundLiteralTokenExpression{.kind = LiteralKind::kString, .token = Utf8View{"'1'"}}));
+            (BoundLiteralTokenExpression{.kind = LiteralKind::String, .token = Utf8View{"'1'"}}));
 }
 
 TEST(Binder, RetainsUnusedLiteralTokensInTheMovedImmutableSourceOwner) {
@@ -5207,7 +5201,7 @@ TEST(Binder, RetainsUnusedLiteralTokensInTheMovedImmutableSourceOwner) {
                                             BindEnvironment::Core(),
                                             BindOptions{.enable_double_quoted_strings = false});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(BindErrorCode::kNoSuchColumn, rejected.error().code);
+  EXPECT_EQ(BindErrorCode::NoSuchColumn, rejected.error().code);
 }
 
 TEST(Binder, MaterializesPinnedLiteralBoundariesAndDqsFallback) {
@@ -5218,7 +5212,7 @@ TEST(Binder, MaterializesPinnedLiteralBoundariesAndDqsFallback) {
       catalog);
 
   ASSERT_EQ(11U, select.result_columns().size());
-  EXPECT_EQ(SqlValueType::kNull,
+  EXPECT_EQ(SqlValueType::Null,
             std::get<BoundLiteralExpression>(ResultExpression(select, 0).payload).value.type());
   EXPECT_EQ(
       12,
@@ -5226,7 +5220,7 @@ TEST(Binder, MaterializesPinnedLiteralBoundariesAndDqsFallback) {
   EXPECT_EQ(
       -1,
       std::get<BoundLiteralExpression>(ResultExpression(select, 2).payload).value.integer_value());
-  EXPECT_EQ(SqlValueType::kReal,
+  EXPECT_EQ(SqlValueType::Real,
             std::get<BoundLiteralExpression>(ResultExpression(select, 3).payload).value.type());
   EXPECT_EQ(
       std::numeric_limits<std::int64_t>::min(),
@@ -5264,21 +5258,21 @@ TEST(Binder, MaterializesPinnedLiteralBoundariesAndDqsFallback) {
   for (std::size_t index = 0; index < 4U; ++index) {
     const auto& literal =
         std::get<BoundLiteralExpression>(ResultExpression(signed_minimums, index).payload);
-    EXPECT_EQ(SqlValueType::kInteger, literal.value.type());
+    EXPECT_EQ(SqlValueType::Integer, literal.value.type());
     EXPECT_EQ(std::numeric_limits<std::int64_t>::min(), literal.value.integer_value());
   }
   EXPECT_EQ(3'735'928'559,
             std::get<BoundLiteralExpression>(ResultExpression(signed_minimums, 4).payload)
                 .value.integer_value());
 
-  ExpectBindError("SELECT \"missing\"", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT \"missing\"", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: \"missing\"", BindEnvironment::Core(),
                   BindOptions{.enable_double_quoted_strings = false});
-  ExpectBindError("SELECT 0x10000000000000000", catalog, BindErrorCode::kInvalidLiteral,
+  ExpectBindError("SELECT 0x10000000000000000", catalog, BindErrorCode::InvalidLiteral,
                   "hex literal too big: 0x10000000000000000");
   const BoundSelect current_date = BindOrThrow("SELECT CURRENT_DATE", catalog);
   ASSERT_EQ(1U, current_date.result_columns().size());
-  EXPECT_EQ(BoundExpressionKind::kCurrentTime,
+  EXPECT_EQ(BoundExpressionKind::CurrentTime,
             BoundExpressionKindOf(ResultExpression(current_date, 0)));
 }
 
@@ -5297,12 +5291,12 @@ TEST(Binder, ResolvesRowidBooleanAndAliasQualificationRules) {
 
   const BoundSelect qualified = BindOrThrow("SELECT main.q.Name FROM Items AS q", catalog);
   EXPECT_EQ("Name", qualified.result_columns().front().name);
-  ExpectBindError("SELECT Items.Name FROM Items AS q", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT Items.Name FROM Items AS q", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: Items.Name");
-  ExpectBindError("SELECT rowid FROM wr", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT rowid FROM wr", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: rowid");
-  ExpectBindError("SELECT `TRUE`", catalog, BindErrorCode::kNoSuchColumn, "no such column: `TRUE`");
-  ExpectBindError("SELECT [FALSE]", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT `TRUE`", catalog, BindErrorCode::NoSuchColumn, "no such column: `TRUE`");
+  ExpectBindError("SELECT [FALSE]", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: [FALSE]");
 }
 
@@ -5316,28 +5310,28 @@ TEST(Binder, BindsSupportedOperatorsAndComparisonAffinity) {
       catalog);
 
   constexpr std::array<BoundUnaryOperation, 4> kUnaryOperations{
-      BoundUnaryOperation::kPositive,
-      BoundUnaryOperation::kNegative,
-      BoundUnaryOperation::kBitwiseNot,
-      BoundUnaryOperation::kLogicalNot,
+      BoundUnaryOperation::Positive,
+      BoundUnaryOperation::Negative,
+      BoundUnaryOperation::BitwiseNot,
+      BoundUnaryOperation::LogicalNot,
   };
   for (std::size_t index = 0; index < kUnaryOperations.size(); ++index) {
     const auto& unary = std::get<BoundUnaryExpression>(ResultExpression(select, index).payload);
     EXPECT_EQ(kUnaryOperations[index], unary.operation);
   }
-  EXPECT_EQ(TypeAffinity::kNone, ResultExpression(select, 0).properties.affinity);
+  EXPECT_EQ(TypeAffinity::None, ResultExpression(select, 0).properties.affinity);
   ASSERT_TRUE(ResultExpression(select, 0).properties.collation.has_value());
   EXPECT_EQ(
       "NOCASE",
       CollationName(select, RequiredOptional(ResultExpression(select, 0).properties.collation)));
 
   constexpr std::array<BoundBinaryOperation, 12> kBinaryOperations{
-      BoundBinaryOperation::kAdd,        BoundBinaryOperation::kSubtract,
-      BoundBinaryOperation::kMultiply,   BoundBinaryOperation::kDivide,
-      BoundBinaryOperation::kRemainder,  BoundBinaryOperation::kShiftLeft,
-      BoundBinaryOperation::kShiftRight, BoundBinaryOperation::kBitwiseAnd,
-      BoundBinaryOperation::kBitwiseOr,  BoundBinaryOperation::kConcatenate,
-      BoundBinaryOperation::kLogicalAnd, BoundBinaryOperation::kLogicalOr,
+      BoundBinaryOperation::Add,        BoundBinaryOperation::Subtract,
+      BoundBinaryOperation::Multiply,   BoundBinaryOperation::Divide,
+      BoundBinaryOperation::Remainder,  BoundBinaryOperation::ShiftLeft,
+      BoundBinaryOperation::ShiftRight, BoundBinaryOperation::BitwiseAnd,
+      BoundBinaryOperation::BitwiseOr,  BoundBinaryOperation::Concatenate,
+      BoundBinaryOperation::LogicalAnd, BoundBinaryOperation::LogicalOr,
   };
   for (std::size_t index = 0; index < kBinaryOperations.size(); ++index) {
     const auto& binary =
@@ -5348,10 +5342,10 @@ TEST(Binder, BindsSupportedOperatorsAndComparisonAffinity) {
   const auto& numeric = std::get<BoundComparisonExpression>(ResultExpression(select, 16).payload);
   const auto& text = std::get<BoundComparisonExpression>(ResultExpression(select, 17).payload);
   const auto& none = std::get<BoundComparisonExpression>(ResultExpression(select, 18).payload);
-  EXPECT_EQ(TypeAffinity::kNumeric, numeric.affinity);
-  EXPECT_EQ(TypeAffinity::kText, text.affinity);
-  EXPECT_EQ(TypeAffinity::kNone, none.affinity);
-  EXPECT_EQ(TypeAffinity::kNone, ResultExpression(select, 16).properties.affinity);
+  EXPECT_EQ(TypeAffinity::Numeric, numeric.affinity);
+  EXPECT_EQ(TypeAffinity::Text, text.affinity);
+  EXPECT_EQ(TypeAffinity::None, none.affinity);
+  EXPECT_EQ(TypeAffinity::None, ResultExpression(select, 16).properties.affinity);
 }
 
 TEST(Binder, RetainsNativeOnRetirementReachabilityInTheExistingByte) {
@@ -5460,7 +5454,7 @@ TEST(Binder, KeepsNativeOnOriginsAcrossAliasReplacementAndSyntheticConstructors)
   EXPECT_EQ(owner, aliased.expression(outer.right).properties.on_origin);
   EXPECT_EQ(owner, aliased.expression(inner.left).properties.on_origin);
   EXPECT_FALSE(aliased.expression(inner.right).properties.on_origin.has_value());
-  EXPECT_EQ(BoundTruthHint::kAlwaysTrue, aliased.expression(inner.right).properties.truth_hint);
+  EXPECT_EQ(BoundTruthHint::AlwaysTrue, aliased.expression(inner.right).properties.truth_hint);
   for (const std::string_view predicate : {"yes", "+yes", "likely(yes)"}) {
     const BoundSelect bound = BindOrThrow(
         "SELECT 1 AS yes FROM Items a LEFT JOIN Items b ON " + std::string{predicate}, catalog);
@@ -5893,8 +5887,8 @@ TEST(Binder, PublishesExpressionMetadataAndTruthTestTransparency) {
   EXPECT_EQ("Name COLLATE BINARY", metadata.result_columns()[2].name);
   EXPECT_EQ("+Name", metadata.result_columns()[3].name);
   EXPECT_EQ("Name||''", metadata.result_columns()[4].name);
-  EXPECT_EQ(TypeAffinity::kText, metadata.result_columns()[2].affinity);
-  EXPECT_EQ(TypeAffinity::kNone, metadata.result_columns()[3].affinity);
+  EXPECT_EQ(TypeAffinity::Text, metadata.result_columns()[2].affinity);
+  EXPECT_EQ(TypeAffinity::None, metadata.result_columns()[3].affinity);
 
   const BoundSelect truth = BindOrThrow(
       "SELECT 0.5 IS TRUE, 0.5 IS (FALSE), "
@@ -5909,7 +5903,7 @@ TEST(Binder, PublishesExpressionMetadataAndTruthTestTransparency) {
   EXPECT_TRUE(
       std::holds_alternative<BoundComparisonExpression>(ResultExpression(truth, 4).payload));
   const auto& negated = std::get<BoundTruthTestExpression>(ResultExpression(truth, 5).payload);
-  EXPECT_EQ(BoundTruthValue::kFalse, negated.expected);
+  EXPECT_EQ(BoundTruthValue::False, negated.expected);
   EXPECT_TRUE(negated.negated);
   ASSERT_TRUE(ResultExpression(truth, 2).properties.collation.has_value());
   EXPECT_EQ(
@@ -5928,13 +5922,13 @@ TEST(Binder, PublishesOnlyPinnedSqliteScalarTruthHints) {
       catalog);
 
   const std::array<BoundTruthHint, 20> expected{
-      BoundTruthHint::kAlwaysTrue,  BoundTruthHint::kAlwaysFalse, BoundTruthHint::kAlwaysFalse,
-      BoundTruthHint::kAlwaysTrue,  BoundTruthHint::kAlwaysFalse, BoundTruthHint::kAlwaysTrue,
-      BoundTruthHint::kAlwaysTrue,  BoundTruthHint::kNone,        BoundTruthHint::kNone,
-      BoundTruthHint::kNone,        BoundTruthHint::kNone,        BoundTruthHint::kNone,
-      BoundTruthHint::kNone,        BoundTruthHint::kNone,        BoundTruthHint::kNone,
-      BoundTruthHint::kNone,        BoundTruthHint::kAlwaysFalse, BoundTruthHint::kAlwaysTrue,
-      BoundTruthHint::kAlwaysFalse, BoundTruthHint::kNone,
+      BoundTruthHint::AlwaysTrue,  BoundTruthHint::AlwaysFalse, BoundTruthHint::AlwaysFalse,
+      BoundTruthHint::AlwaysTrue,  BoundTruthHint::AlwaysFalse, BoundTruthHint::AlwaysTrue,
+      BoundTruthHint::AlwaysTrue,  BoundTruthHint::None,        BoundTruthHint::None,
+      BoundTruthHint::None,        BoundTruthHint::None,        BoundTruthHint::None,
+      BoundTruthHint::None,        BoundTruthHint::None,        BoundTruthHint::None,
+      BoundTruthHint::None,        BoundTruthHint::AlwaysFalse, BoundTruthHint::AlwaysTrue,
+      BoundTruthHint::AlwaysFalse, BoundTruthHint::None,
   };
   ASSERT_EQ(expected.size(), select.result_columns().size());
   for (std::size_t index = 0; index < expected.size(); ++index) {
@@ -5943,7 +5937,7 @@ TEST(Binder, PublishesOnlyPinnedSqliteScalarTruthHints) {
 
   const BoundSelect alias = BindOrThrow("SELECT 0 AS never WHERE never", catalog);
   ASSERT_TRUE(alias.where_expression().has_value());
-  EXPECT_EQ(BoundTruthHint::kAlwaysFalse,
+  EXPECT_EQ(BoundTruthHint::AlwaysFalse,
             alias.expression(RequiredOptional(alias.where_expression())).properties.truth_hint);
 }
 
@@ -6021,20 +6015,20 @@ TEST(Binder, PreservesNormalizedOrdinalBoundariesAndRangePriority) {
        }) {
     SCOPED_TRACE(expression);
     ExpectBindError("SELECT Name FROM Items ORDER BY " + std::string{expression}, catalog,
-                    BindErrorCode::kOrderByTermOutOfRange,
+                    BindErrorCode::OrderByTermOutOfRange,
                     "1 ORDER BY term out of range - should be between 1 and 1");
     ExpectBindError("SELECT Name,count(*) FROM Items GROUP BY " + std::string{expression}, catalog,
-                    BindErrorCode::kGroupByTermOutOfRange,
+                    BindErrorCode::GroupByTermOutOfRange,
                     "1 GROUP BY term out of range - should be between 1 and 2");
   }
   ExpectBindError("SELECT count(*) FROM Items GROUP BY 1 IS NOT NULL", catalog,
-                  BindErrorCode::kAggregateMisuse,
+                  BindErrorCode::AggregateMisuse,
                   "aggregate functions are not allowed in the GROUP BY clause");
   ExpectBindError("SELECT 3 UNION ALL SELECT 2 ORDER BY missing_first,0 AND missing", catalog,
-                  BindErrorCode::kOrderByTermOutOfRange,
+                  BindErrorCode::OrderByTermOutOfRange,
                   "2 ORDER BY term out of range - should be between 1 and 1");
   ExpectBindError("SELECT 3 UNION ALL SELECT 2 ORDER BY 1 IS NOT NULL,missing_later", catalog,
-                  BindErrorCode::kCompoundOrderByTerm,
+                  BindErrorCode::CompoundOrderByTerm,
                   "2 ORDER BY term does not match any column in the result set");
 }
 
@@ -6048,8 +6042,8 @@ TEST(Binder, ResolvesOrderByAliasesOrdinalsExpressionsAndMetadata) {
 
   const BoundOrderingTerm& alias = select.order_by()[0];
   EXPECT_EQ(0U, alias.result_column);
-  EXPECT_EQ(SortOrder::kDescending, alias.order);
-  EXPECT_EQ(BoundNullPlacement::kFirst, alias.null_placement);
+  EXPECT_EQ(SortOrder::Descending, alias.order);
+  EXPECT_EQ(BoundNullPlacement::First, alias.null_placement);
   EXPECT_EQ("NOCASE", CollationName(select, alias.collation));
   const auto& alias_expression =
       std::get<BoundAliasReferenceExpression>(select.expression(alias.expression).payload);
@@ -6057,8 +6051,8 @@ TEST(Binder, ResolvesOrderByAliasesOrdinalsExpressionsAndMetadata) {
 
   const BoundOrderingTerm& ordinal = select.order_by()[1];
   EXPECT_EQ(1U, ordinal.result_column);
-  EXPECT_EQ(SortOrder::kAscending, ordinal.order);
-  EXPECT_EQ(BoundNullPlacement::kFirst, ordinal.null_placement);
+  EXPECT_EQ(SortOrder::Ascending, ordinal.order);
+  EXPECT_EQ(BoundNullPlacement::First, ordinal.null_placement);
   EXPECT_EQ("NOCASE", CollationName(select, ordinal.collation));
   EXPECT_TRUE(select.expression(ordinal.expression).properties.has_explicit_collation);
 
@@ -6071,17 +6065,17 @@ TEST(Binder, ResolvesOrderByAliasesOrdinalsExpressionsAndMetadata) {
 
   const BoundOrderingTerm& large = select.order_by()[4];
   EXPECT_FALSE(large.result_column.has_value());
-  EXPECT_EQ(BoundExpressionKind::kLiteral,
+  EXPECT_EQ(BoundExpressionKind::Literal,
             BoundExpressionKindOf(select.expression(large.expression)));
 
   ExpectBindError("SELECT Name FROM Items ORDER BY 0", catalog,
-                  BindErrorCode::kOrderByTermOutOfRange,
+                  BindErrorCode::OrderByTermOutOfRange,
                   "1 ORDER BY term out of range - should be between 1 and 1");
   ExpectBindError("SELECT Name FROM Items ORDER BY -1", catalog,
-                  BindErrorCode::kOrderByTermOutOfRange,
+                  BindErrorCode::OrderByTermOutOfRange,
                   "1 ORDER BY term out of range - should be between 1 and 1");
   ExpectBindError("SELECT Name FROM Items ORDER BY 2", catalog,
-                  BindErrorCode::kOrderByTermOutOfRange,
+                  BindErrorCode::OrderByTermOutOfRange,
                   "1 ORDER BY term out of range - should be between 1 and 1");
 
   const BoundSelect quoted =
@@ -6133,7 +6127,7 @@ TEST(Binder, ResolvesOrderByAliasesOrdinalsExpressionsAndMetadata) {
   EXPECT_EQ(0U, large_integer_spelling.order_by()[0].result_column);
 
   ExpectBindError("SELECT Name FROM Items ORDER BY Name COLLATE missing", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
 }
 
 TEST(Binder, BindsValuesAndCompoundQueryCores) {
@@ -6147,17 +6141,17 @@ TEST(Binder, BindsValuesAndCompoundQueryCores) {
   EXPECT_EQ(8U, bound.parameters().size());
   ASSERT_EQ(2U, bound.query_cores().size());
   ASSERT_EQ(1U, bound.compound_operators().size());
-  EXPECT_EQ(CompoundOperator::kUnion, bound.compound_operators()[0]);
+  EXPECT_EQ(CompoundOperator::Union, bound.compound_operators()[0]);
 
   const auto& values = std::get<BoundValuesCore>(bound.query_cores()[0]);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kProducerEager, values.schedule);
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ProducerEager, values.schedule);
   ASSERT_EQ(2U, values.rows.size());
   ASSERT_EQ(2U, values.result_columns.size());
   EXPECT_EQ("column1", values.result_columns[0].name);
   EXPECT_EQ("column2", values.result_columns[1].name);
 
   const auto& right = std::get<BoundSelectCore>(bound.query_cores()[1]);
-  EXPECT_EQ(SelectQuantifier::kDefault, right.quantifier);
+  EXPECT_EQ(SelectQuantifier::Default, right.quantifier);
   EXPECT_EQ(0U, right.source_column_count);
   ASSERT_EQ(2U, right.result_columns.size());
   EXPECT_EQ("right_name", right.result_columns[0].name);
@@ -6168,8 +6162,8 @@ TEST(Binder, BindsValuesAndCompoundQueryCores) {
 
   ASSERT_EQ(1U, bound.order_by().size());
   EXPECT_EQ(std::optional<std::size_t>{0}, bound.order_by()[0].result_column);
-  EXPECT_EQ(SortOrder::kDescending, bound.order_by()[0].order);
-  EXPECT_EQ(BoundNullPlacement::kFirst, bound.order_by()[0].null_placement);
+  EXPECT_EQ(SortOrder::Descending, bound.order_by()[0].order);
+  EXPECT_EQ(BoundNullPlacement::First, bound.order_by()[0].null_placement);
   EXPECT_EQ("BINARY", bound.collations()[bound.order_by()[0].collation.value()].name);
 
   ASSERT_NE(nullptr, bound.limit());
@@ -6186,7 +6180,7 @@ TEST(Binder, PublishesNativeValuesConstructorChunksAndCaptureBoundaries) {
   EXPECT_EQ(1U, singleton.query(BoundQueryId{1}).captures.size());
   const auto& single_values = std::get<BoundValuesCore>(
       singleton.query_cores()[singleton.query(BoundQueryId{1}).core_begin]);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kConsumerFiltered, single_values.schedule);
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ConsumerFiltered, single_values.schedule);
   EXPECT_TRUE(single_values.chunks.empty());
   EXPECT_TRUE(singleton.native_values_generation_roots().empty());
 
@@ -6194,7 +6188,7 @@ TEST(Binder, PublishesNativeValuesConstructorChunksAndCaptureBoundaries) {
   EXPECT_TRUE(constant.query(BoundQueryId{1}).captures.empty());
   const auto& constant_values =
       std::get<BoundValuesCore>(constant.query_cores()[constant.query(BoundQueryId{1}).core_begin]);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kProducerEager, constant_values.schedule);
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ProducerEager, constant_values.schedule);
   EXPECT_TRUE(constant_values.chunks.empty());
   const auto constant_roots = constant.native_values_generation_roots();
   ASSERT_EQ(2U, constant_roots.size());
@@ -6204,7 +6198,7 @@ TEST(Binder, PublishesNativeValuesConstructorChunksAndCaptureBoundaries) {
   const auto ordinary = BindOrThrow("SELECT (VALUES(id),(id+1)) FROM Items", TestCatalog());
   const auto& ordinary_values =
       std::get<BoundValuesCore>(ordinary.query_cores()[ordinary.query(BoundQueryId{1}).core_begin]);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kConsumerFiltered, ordinary_values.schedule);
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ConsumerFiltered, ordinary_values.schedule);
   EXPECT_TRUE(ordinary_values.chunks.empty());
   EXPECT_TRUE(ordinary.native_values_generation_roots().empty());
 
@@ -6215,13 +6209,13 @@ TEST(Binder, PublishesNativeValuesConstructorChunksAndCaptureBoundaries) {
   ASSERT_EQ(3U, values.chunks.size());
   EXPECT_EQ(0U, values.chunks[0].row_begin);
   EXPECT_EQ(2U, values.chunks[0].row_count);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kProducerEager, values.chunks[0].schedule);
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ProducerEager, values.chunks[0].schedule);
   EXPECT_EQ(2U, values.chunks[1].row_begin);
   EXPECT_EQ(1U, values.chunks[1].row_count);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kConsumerFiltered, values.chunks[1].schedule);
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ConsumerFiltered, values.chunks[1].schedule);
   EXPECT_EQ(3U, values.chunks[2].row_begin);
   EXPECT_EQ(2U, values.chunks[2].row_count);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kProducerEager, values.chunks[2].schedule);
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ProducerEager, values.chunks[2].schedule);
   const auto mixed_roots = mixed.native_values_generation_roots();
   const std::array<std::size_t, 4> eager_rows{0, 1, 3, 4};
   ASSERT_EQ(eager_rows.size(), mixed_roots.size());
@@ -6268,19 +6262,17 @@ TEST(Binder, PreservesFallbackValuesBindingAndGenerationBoundaries) {
            "SELECT (VALUES(id),(8),(0x10000000000000000)) FROM Items",
        }) {
     SCOPED_TRACE(required_value);
-    ExpectBindError(required_value, catalog, BindErrorCode::kInvalidLiteral,
+    ExpectBindError(required_value, catalog, BindErrorCode::InvalidLiteral,
                     "hex literal too big: 0x10000000000000000");
   }
   ExpectBindError("SELECT (VALUES(8),(0x10000000000000000+missing_name)) FROM Items", catalog,
-                  BindErrorCode::kNoSuchColumn, "no such column: missing_name");
-  ExpectBindError("SELECT (VALUES(8),(id,9)) FROM Items", catalog,
-                  BindErrorCode::kValuesColumnCount,
+                  BindErrorCode::NoSuchColumn, "no such column: missing_name");
+  ExpectBindError("SELECT (VALUES(8),(id,9)) FROM Items", catalog, BindErrorCode::ValuesColumnCount,
                   "all VALUES must have the same number of terms");
   ExpectBindError("SELECT (VALUES(8),(abs(id,1))) FROM Items", catalog,
-                  BindErrorCode::kWrongFunctionArity,
-                  "wrong number of arguments to function abs()");
+                  BindErrorCode::WrongFunctionArity, "wrong number of arguments to function abs()");
   ExpectBindError("SELECT (VALUES(8),((VALUES('x' COLLATE missing_collation),('y')))) FROM Items",
-                  catalog, BindErrorCode::kNoSuchCollation,
+                  catalog, BindErrorCode::NoSuchCollation,
                   "no such collation sequence: missing_collation");
 }
 
@@ -6473,7 +6465,7 @@ TEST(Binder, RetainsDistinctEagerValuesCohortsWithTheSameSchedule) {
       SCOPED_TRACE(index);
       EXPECT_EQ(index * 2U, values.chunks[index].row_begin);
       EXPECT_EQ(2U, values.chunks[index].row_count);
-      EXPECT_EQ(BoundValuesEvaluationSchedule::kProducerEager, values.chunks[index].schedule);
+      EXPECT_EQ(BoundValuesEvaluationSchedule::ProducerEager, values.chunks[index].schedule);
     }
   }
 }
@@ -6501,7 +6493,7 @@ TEST(Binder, RetainsIncomingLikelihoodFunctionsInsteadOfAliasCarriers) {
         ASSERT_TRUE(likelihood->probability.has_value());
         EXPECT_DOUBLE_EQ(probabilities[column], *likelihood->probability);
       }
-      EXPECT_EQ(BoundTruthHint::kNone, expression.properties.truth_hint);
+      EXPECT_EQ(BoundTruthHint::None, expression.properties.truth_hint);
       EXPECT_FALSE(expression.properties.has_subquery_flag);
     }
   }
@@ -6513,11 +6505,11 @@ TEST(Binder, PreservesValuesConstructorDiagnosticsAgainstParameterOrder) {
     BindErrorCode code;
   };
   const std::array cases{
-      Case{"SELECT (VALUES(min('a' COLLATE missing,'b')),(2)),?0", BindErrorCode::kNoSuchCollation},
+      Case{"SELECT (VALUES(min('a' COLLATE missing,'b')),(2)),?0", BindErrorCode::NoSuchCollation},
       Case{"SELECT ?0,(VALUES(min('a' COLLATE missing,'b')),(2))",
-           BindErrorCode::kInvalidVariableNumber},
+           BindErrorCode::InvalidVariableNumber},
       Case{"SELECT missing_name,(VALUES(min('a' COLLATE missing,'b')),(2))",
-           BindErrorCode::kNoSuchCollation},
+           BindErrorCode::NoSuchCollation},
   };
   for (const auto& test : cases) {
     SCOPED_TRACE(test.sql);
@@ -6539,8 +6531,8 @@ TEST(Binder, PublishesSetThenOrderMetadataFromTheRightmostCore) {
   EXPECT_EQ("'left'", ordinary.result_columns()[1].name);
   EXPECT_EQ(std::optional<std::string>{"INTEGER"}, ordinary.result_columns()[0].declared_type);
   EXPECT_EQ(std::nullopt, ordinary.result_columns()[1].declared_type);
-  EXPECT_EQ(TypeAffinity::kInteger, ordinary.result_columns()[0].affinity);
-  EXPECT_EQ(TypeAffinity::kNone, ordinary.result_columns()[1].affinity);
+  EXPECT_EQ(TypeAffinity::Integer, ordinary.result_columns()[0].affinity);
+  EXPECT_EQ(TypeAffinity::None, ordinary.result_columns()[1].affinity);
 
   const BoundSelect set_then_order = BindOrThrow(
       "SELECT id,'left' FROM Items "
@@ -6552,30 +6544,29 @@ TEST(Binder, PublishesSetThenOrderMetadataFromTheRightmostCore) {
   EXPECT_EQ("'left'", set_then_order.result_columns()[1].name);
   EXPECT_EQ(std::optional<std::string>{"REAL"}, set_then_order.result_columns()[0].declared_type);
   EXPECT_EQ(std::optional<std::string>{"TEXT"}, set_then_order.result_columns()[1].declared_type);
-  EXPECT_EQ(TypeAffinity::kReal, set_then_order.result_columns()[0].affinity);
-  EXPECT_EQ(TypeAffinity::kText, set_then_order.result_columns()[1].affinity);
+  EXPECT_EQ(TypeAffinity::Real, set_then_order.result_columns()[0].affinity);
+  EXPECT_EQ(TypeAffinity::Text, set_then_order.result_columns()[1].affinity);
 
   const auto& left = std::get<BoundSelectCore>(set_then_order.query_cores().front());
   EXPECT_EQ(std::optional<std::string>{"INTEGER"}, left.result_columns[0].declared_type);
   EXPECT_EQ(std::nullopt, left.result_columns[1].declared_type);
-  EXPECT_EQ(TypeAffinity::kInteger, left.result_columns[0].affinity);
-  EXPECT_EQ(TypeAffinity::kNone, left.result_columns[1].affinity);
+  EXPECT_EQ(TypeAffinity::Integer, left.result_columns[0].affinity);
+  EXPECT_EQ(TypeAffinity::None, left.result_columns[1].affinity);
 }
 
 TEST(Binder, ClassifiesValuesSchedulesAndBindsDistinctCores) {
   const CatalogSnapshotPtr catalog = TestCatalog();
   const BoundSelect eager = BindOrThrow("VALUES(?1,abs(?2)),(?3,?4)", catalog);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kProducerEager,
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ProducerEager,
             std::get<BoundValuesCore>(eager.query_cores()[0]).schedule);
 
   const BoundSelect truth = BindOrThrow("VALUES(?1 IS NULL),(2)", catalog);
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kProducerEager,
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ProducerEager,
             std::get<BoundValuesCore>(truth.query_cores()[0]).schedule);
 
   constexpr std::array<ScalarFunction, 1> kFunctions{
       ScalarFunction{"volatile_value", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
-                     StubScalar},
+                     FunctionDeterminism::NonDeterministic, FunctionCollationUse::None, StubScalar},
   };
   const FunctionRegistry registry{kFunctions};
   const std::array<const Collation*, 3> collations{
@@ -6585,12 +6576,12 @@ TEST(Binder, ClassifiesValuesSchedulesAndBindsDistinctCores) {
   };
   const BoundSelect nondeterministic = BindOrThrow("VALUES(volatile_value()),(2)", catalog,
                                                    BindEnvironment{registry, collations, 17});
-  EXPECT_EQ(BoundValuesEvaluationSchedule::kConsumerFiltered,
+  EXPECT_EQ(BoundValuesEvaluationSchedule::ConsumerFiltered,
             std::get<BoundValuesCore>(nondeterministic.query_cores()[0]).schedule);
 
   const BoundSelect distinct = BindOrThrow("SELECT DISTINCT Name FROM Items", catalog);
   ASSERT_EQ(1U, distinct.query_cores().size());
-  EXPECT_EQ(SelectQuantifier::kDistinct,
+  EXPECT_EQ(SelectQuantifier::Distinct,
             std::get<BoundSelectCore>(distinct.query_cores()[0]).quantifier);
 }
 
@@ -6613,7 +6604,7 @@ TEST(Binder, IsolatesCompoundSourceScopesAndPublishesGlobalCollations) {
   EXPECT_EQ(BoundSourceColumnId{7}, right_column.column);
 
   ExpectBindError("SELECT Name FROM Items UNION SELECT missing FROM Items", catalog,
-                  BindErrorCode::kNoSuchColumn, "no such column: missing");
+                  BindErrorCode::NoSuchColumn, "no such column: missing");
 
   const BoundSelect late = BindOrThrow("SELECT 'a' UNION SELECT 'A' COLLATE nocase", catalog);
   ASSERT_EQ(1U, late.compound_collations().size());
@@ -6630,14 +6621,14 @@ TEST(Binder, IsolatesCompoundSourceScopesAndPublishesGlobalCollations) {
   EXPECT_EQ("missing", unused.collations()[unused.compound_collations()[0].value()].name);
   static_cast<void>(
       BindOrThrow("SELECT 1,'a' COLLATE missing UNION ALL SELECT 2,'b' ORDER BY 1", catalog));
-  ExpectBindError("SELECT DISTINCT 'a' COLLATE missing", catalog, BindErrorCode::kNoSuchCollation,
+  ExpectBindError("SELECT DISTINCT 'a' COLLATE missing", catalog, BindErrorCode::NoSuchCollation,
                   "no such collation sequence: missing");
   ExpectBindError("SELECT DISTINCT 'a' COLLATE missing ORDER BY no_match", catalog,
-                  BindErrorCode::kNoSuchColumn, "no such column: no_match");
+                  BindErrorCode::NoSuchColumn, "no such column: no_match");
   ExpectBindError("SELECT 'a' COLLATE missing UNION SELECT 'b'", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing");
   ExpectBindError("SELECT 'a' COLLATE missing UNION SELECT 'b' ORDER BY no_match", catalog,
-                  BindErrorCode::kCompoundOrderByTerm,
+                  BindErrorCode::CompoundOrderByTerm,
                   "1 ORDER BY term does not match any column in the result set");
 }
 
@@ -6672,7 +6663,7 @@ TEST(Binder, RetainsNativeLeafAndSpecialFormIdentity) {
            "SELECT -9223372036854775808 UNION ALL SELECT 1 ORDER BY 0x8000000000000000",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kCompoundOrderByTerm,
+    ExpectBindError(sql, catalog, BindErrorCode::CompoundOrderByTerm,
                     "1 ORDER BY term does not match any column in the result set");
   }
   for (const std::string_view sql : {
@@ -6809,11 +6800,11 @@ TEST(Binder, RejectsInvalidNativeComparisonOperandsWithoutRetiringTheValidOwner)
   for (const auto& operands : {std::pair{invalid, valid}, std::pair{valid, invalid}}) {
     const auto rejected = NativeBoundExpressionsEquivalent(owner, operands.first, operands.second);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(BindErrorCode::kInvalidInput, rejected.error().code);
+    EXPECT_EQ(BindErrorCode::InvalidInput, rejected.error().code);
   }
   const auto moved_from = NativeBoundExpressionsEquivalent(original, valid, valid);
   ASSERT_FALSE(moved_from.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, moved_from.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidInput, moved_from.error().code);
   const auto recovered = NativeBoundExpressionsEquivalent(owner, valid, valid);
   ASSERT_TRUE(recovered.has_value());
   EXPECT_TRUE(*recovered);
@@ -6917,10 +6908,10 @@ TEST(Binder, RejectsInvalidGeneratedIntegerComparisonsWithoutRetiringTheOwner) {
   const BoundExpressionId invalid{std::numeric_limits<std::uint32_t>::max()};
   const auto rejected = NativeBoundExpressionMatchesInteger(owner, invalid, 0);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, rejected.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidInput, rejected.error().code);
   const auto moved_from = NativeBoundExpressionMatchesInteger(original, valid, 0);
   ASSERT_FALSE(moved_from.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, moved_from.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidInput, moved_from.error().code);
   const auto recovered = NativeBoundExpressionMatchesInteger(owner, valid, 0);
   ASSERT_TRUE(recovered.has_value());
   EXPECT_TRUE(*recovered);
@@ -6982,7 +6973,7 @@ TEST(Binder, ResolvesNativeEagerSourceColumnsBeforeValueChecks) {
            "VALUES(7),(8) UNION ALL SELECT 9 ORDER BY (SELECT \"2-ROW VALUES CLAUSE\".column1)",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kCompoundOrderByTerm,
+    ExpectBindError(sql, catalog, BindErrorCode::CompoundOrderByTerm,
                     "1 ORDER BY term does not match any column in the result set");
   }
   for (const std::string_view sql : {
@@ -6992,7 +6983,7 @@ TEST(Binder, ResolvesNativeEagerSourceColumnsBeforeValueChecks) {
            "ORDER BY \"2-ROW VALUES CLAUSE\".column1",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kNoSuchCollation,
+    ExpectBindError(sql, catalog, BindErrorCode::NoSuchCollation,
                     "no such collation sequence: missing_collation");
   }
 }
@@ -7024,7 +7015,7 @@ TEST(Binder, RetiresEagerComparisonSourcesAcrossNestedCopies) {
   }
   ExpectBindError(
       "SELECT (VALUES(o.id),(8 IS 8),(9) UNION ALL SELECT 2 ORDER BY o.id) FROM Items o", catalog,
-      BindErrorCode::kCompoundOrderByTerm,
+      BindErrorCode::CompoundOrderByTerm,
       "1 ORDER BY term does not match any column in the result set");
 }
 
@@ -7077,7 +7068,7 @@ TEST(Binder, ResolvesCompoundNamesThroughTheirNativeOutputTerms) {
            "SELECT (SELECT 1) UNION ALL SELECT (SELECT 2) ORDER BY (SELECT 1)",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kCompoundOrderByTerm,
+    ExpectBindError(sql, catalog, BindErrorCode::CompoundOrderByTerm,
                     "1 ORDER BY term does not match any column in the result set");
   }
 
@@ -7107,8 +7098,8 @@ TEST(Binder, ResolvesCompoundNamesThroughTheirNativeOutputTerms) {
       const auto& values = std::get<BoundValuesCore>(moved.query_cores()[query.core_begin]);
       ASSERT_EQ(3U, values.rows.size());
       ASSERT_EQ(2U, values.chunks.size());
-      EXPECT_EQ(BoundValuesEvaluationSchedule::kConsumerFiltered, values.chunks[0].schedule);
-      EXPECT_EQ(BoundValuesEvaluationSchedule::kProducerEager, values.chunks[1].schedule);
+      EXPECT_EQ(BoundValuesEvaluationSchedule::ConsumerFiltered, values.chunks[0].schedule);
+      EXPECT_EQ(BoundValuesEvaluationSchedule::ProducerEager, values.chunks[1].schedule);
     }
   }
 }
@@ -7150,7 +7141,7 @@ TEST(Binder, ResolvesExpressionAliasesThroughCanonicalResultNames) {
     EXPECT_EQ(std::optional{test.column}, bound.order_by()[0].result_column);
   }
   ExpectBindError("SELECT a.* FROM Items a,Items b ORDER BY id+0", catalog,
-                  BindErrorCode::kAmbiguousColumn, "ambiguous column name: id");
+                  BindErrorCode::AmbiguousColumn, "ambiguous column name: id");
   for (const std::string_view sql : {
            "SELECT 7 AS x,7+0 UNION ALL SELECT 2,9 ORDER BY x+1",
            "SELECT 7 AS x UNION ALL SELECT 8 AS x ORDER BY Items.x",
@@ -7162,7 +7153,7 @@ TEST(Binder, ResolvesExpressionAliasesThroughCanonicalResultNames) {
            "UNION ALL SELECT 0,1 ORDER BY o.id+2) FROM Items o",
        }) {
     SCOPED_TRACE(sql);
-    ExpectBindError(sql, catalog, BindErrorCode::kCompoundOrderByTerm,
+    ExpectBindError(sql, catalog, BindErrorCode::CompoundOrderByTerm,
                     "1 ORDER BY term does not match any column in the result set");
   }
 }
@@ -7232,7 +7223,7 @@ TEST(Binder, ResolvesCompoundOrderTermsBeforePublishingKeys) {
   const auto bound = BindSelectStatement(
       ParseTree("SELECT 7 AS x UNION ALL SELECT 8 ORDER BY x+1,3"), TestCatalog());
   ASSERT_FALSE(bound.has_value());
-  EXPECT_EQ(BindErrorCode::kOrderByTermOutOfRange, bound.error().code);
+  EXPECT_EQ(BindErrorCode::OrderByTermOutOfRange, bound.error().code);
   EXPECT_EQ("2 ORDER BY term out of range - should be between 1 and 1", bound.error().detail);
   EXPECT_FALSE(bound.error().requires_schema_check);
 
@@ -7259,7 +7250,7 @@ TEST(Binder, ResolvesCompoundOrderTermsBeforePublishingKeys) {
        }) {
     SCOPED_TRACE(test.sql);
     ExpectBindError(
-        test.sql, catalog, BindErrorCode::kOrderByTermOutOfRange,
+        test.sql, catalog, BindErrorCode::OrderByTermOutOfRange,
         std::to_string(test.term) + " ORDER BY term out of range - should be between 1 and 1");
   }
   for (const Case& test : {
@@ -7272,11 +7263,11 @@ TEST(Binder, ResolvesCompoundOrderTermsBeforePublishingKeys) {
        }) {
     SCOPED_TRACE(test.sql);
     ExpectBindError(
-        test.sql, catalog, BindErrorCode::kCompoundOrderByTerm,
+        test.sql, catalog, BindErrorCode::CompoundOrderByTerm,
         std::to_string(test.term) + " ORDER BY term does not match any column in the result set");
   }
   ExpectBindError("SELECT 1 UNION ALL SELECT 2 ORDER BY 1 COLLATE missing_collation", catalog,
-                  BindErrorCode::kNoSuchCollation, "no such collation sequence: missing_collation");
+                  BindErrorCode::NoSuchCollation, "no such collation sequence: missing_collation");
 }
 
 TEST(Binder, PublishesInterleavedCompoundKeysInSqlOrder) {
@@ -7354,7 +7345,7 @@ TEST(Binder, PreparesSourcesBeforeNamesAndCompoundAdmission) {
   };
   const auto catalog = TestCatalog();
   for (const Case& test : cases) {
-    ExpectPreparationError(test.sql, catalog, BindErrorCode::kNoSuchTable,
+    ExpectPreparationError(test.sql, catalog, BindErrorCode::NoSuchTable,
                            "no such table: " + std::string{test.source}, test.schema_check);
   }
 }
@@ -7363,12 +7354,12 @@ TEST(Binder, RetainsNativePendingSourceDiagnosticsAndHardGuards) {
   struct Case {
     std::string_view sql;
     std::string_view detail;
-    BindErrorCode code = BindErrorCode::kNoSuchTable;
+    BindErrorCode code = BindErrorCode::NoSuchTable;
     bool schema_check = false;
   };
   const std::array cases{
       Case{"SELECT (SELECT 1 FROM absent_child),wrong.* FROM Items", "no such table: absent_child",
-           BindErrorCode::kNoSuchTable, true},
+           BindErrorCode::NoSuchTable, true},
       Case{"SELECT wrong.*,(SELECT 1),(SELECT 1 FROM absent_late) FROM Items",
            "no such table: wrong"},
       Case{"SELECT wrong.*,(SELECT 1 FROM Items),(SELECT 1 FROM absent_late) FROM Items",
@@ -7379,22 +7370,22 @@ TEST(Binder, RetainsNativePendingSourceDiagnosticsAndHardGuards) {
            "no such table: wrong"},
       Case{"SELECT 1 FROM Items a,Items b RIGHT JOIN Items c USING(id,absent)",
            "cannot join using column absent - column not present in both tables",
-           BindErrorCode::kJoinConditionScope},
+           BindErrorCode::JoinConditionScope},
       Case{"SELECT (SELECT 1 FROM absent_child) FROM Items a,Items b "
            "RIGHT JOIN Items c USING(id)",
-           "no such table: absent_child", BindErrorCode::kNoSuchTable, true},
+           "no such table: absent_child", BindErrorCode::NoSuchTable, true},
       Case{"SELECT (SELECT 1),(SELECT 1 FROM absent_late) FROM Items a,Items b "
            "RIGHT JOIN Items c USING(id)",
-           "ambiguous reference to id in USING()", BindErrorCode::kJoinConditionScope},
+           "ambiguous reference to id in USING()", BindErrorCode::JoinConditionScope},
       Case{"SELECT wrong.* FROM Items a,Items b RIGHT JOIN Items c USING(id) NATURAL JOIN Items d",
-           "ambiguous reference to id in USING()", BindErrorCode::kJoinConditionScope},
+           "ambiguous reference to id in USING()", BindErrorCode::JoinConditionScope},
       Case{"SELECT (SELECT 1 FROM absent_child) FROM Items a JOIN Items b USING(absent)",
            "cannot join using column absent - column not present in both tables",
-           BindErrorCode::kJoinConditionScope},
+           BindErrorCode::JoinConditionScope},
       Case{"SELECT (SELECT 1 FROM absent_child) FROM Items a NATURAL JOIN Items b ON 1",
-           "a NATURAL join may not have an ON or USING clause", BindErrorCode::kJoinConditionScope},
+           "a NATURAL join may not have an ON or USING clause", BindErrorCode::JoinConditionScope},
       Case{"SELECT wrong.*", "no such table: wrong"},
-      Case{"SELECT *", "no tables specified", BindErrorCode::kNoTablesSpecified},
+      Case{"SELECT *", "no tables specified", BindErrorCode::NoTablesSpecified},
   };
   const auto catalog = TestCatalog();
   for (const Case& test : cases) {
@@ -7454,13 +7445,13 @@ TEST(Binder, WalksSourceClausesAndConvertedCompoundTailsInNativeOrder) {
   };
   const auto catalog = TestCatalog();
   for (const Case& test : cases) {
-    ExpectPreparationError(test.sql, catalog, BindErrorCode::kNoSuchTable,
+    ExpectPreparationError(test.sql, catalog, BindErrorCode::NoSuchTable,
                            "no such table: " + std::string{test.source}, true);
   }
   ExpectPreparationError(
       "SELECT wrong.* FROM Items UNION SELECT 2 "
       "ORDER BY (SELECT 1 FROM absent_order) COLLATE BINARY",
-      catalog, BindErrorCode::kNoSuchTable, "no such table: wrong", false);
+      catalog, BindErrorCode::NoSuchTable, "no such table: wrong", false);
 }
 
 TEST(Binder, AppliesFinalExpansionWidthAfterPendingWildcardDiagnostics) {
@@ -7470,21 +7461,21 @@ TEST(Binder, AppliesFinalExpansionWidthAfterPendingWildcardDiagnostics) {
            "SELECT *,(SELECT 1 FROM absent_child) FROM Items",
            "SELECT wrong.*,Items.*,1 FROM Items",
        }) {
-    ExpectPreparationError(sql, catalog, BindErrorCode::kResultColumnLimitExceeded,
+    ExpectPreparationError(sql, catalog, BindErrorCode::ResultColumnLimitExceeded,
                            "too many columns in result set", false, options);
   }
-  ExpectPreparationError("SELECT wrong.*,1,2,3,4,5 FROM Items", catalog,
-                         BindErrorCode::kNoSuchTable, "no such table: wrong", false, options);
+  ExpectPreparationError("SELECT wrong.*,1,2,3,4,5 FROM Items", catalog, BindErrorCode::NoSuchTable,
+                         "no such table: wrong", false, options);
   const BindOptions functions{.maximum_function_arguments = 1};
   ExpectPreparationError(
       "SELECT a.id FROM Items a JOIN Items b USING(id) "
       "RIGHT JOIN Items c USING(id)",
-      catalog, BindErrorCode::kFunctionArgumentLimitExceeded,
+      catalog, BindErrorCode::FunctionArgumentLimitExceeded,
       "too many arguments on function coalesce", false, functions);
   ExpectPreparationError(
       "SELECT wrong.* FROM Items a JOIN Items b USING(id) "
       "RIGHT JOIN Items c USING(id)",
-      catalog, BindErrorCode::kNoSuchTable, "no such table: wrong", false, functions);
+      catalog, BindErrorCode::NoSuchTable, "no such table: wrong", false, functions);
 }
 
 TEST(StatementBinder, SeparatesSourceConstructionHeightFromCallerResolutionDepth) {
@@ -7502,7 +7493,7 @@ TEST(StatementBinder, SeparatesSourceConstructionHeightFromCallerResolutionDepth
       SCOPED_TRACE(sql);
       const auto bound = BindStatement(ParseTree(sql), catalog);
       ASSERT_FALSE(bound.has_value());
-      EXPECT_EQ(BindErrorCode::kNoSuchTable, bound.error().code);
+      EXPECT_EQ(BindErrorCode::NoSuchTable, bound.error().code);
       EXPECT_EQ("no such table: absent", bound.error().detail);
       EXPECT_TRUE(bound.error().requires_schema_check);
     }
@@ -7523,9 +7514,9 @@ TEST(Binder, RetainsPendingFunctionConstructionHeightAtTheJoinBoundary) {
           argument_limit ? BindOptions{.maximum_function_arguments = 1} : BindOptions{};
       const bool exceeds_depth = names == 999U;
       const auto code = exceeds_depth
-                            ? BindErrorCode::kExpressionDepthExceeded
-                            : (argument_limit ? BindErrorCode::kFunctionArgumentLimitExceeded
-                                              : BindErrorCode::kJoinConditionScope);
+                            ? BindErrorCode::ExpressionDepthExceeded
+                            : (argument_limit ? BindErrorCode::FunctionArgumentLimitExceeded
+                                              : BindErrorCode::JoinConditionScope);
       const std::string_view detail =
           exceeds_depth ? "Expression tree is too large (maximum depth 1000)"
                         : (argument_limit ? "too many arguments on function coalesce"
@@ -7540,12 +7531,12 @@ TEST(Binder, RetainsPendingFunctionConstructionHeightAtTheJoinBoundary) {
 TEST(Binder, PreparesDetachedProducerSourcesWithoutRevivingIncomingModifiers) {
   const auto catalog = TestCatalog();
   ExpectPreparationError("VALUES(abs(1 ORDER BY (SELECT 1 FROM absent_order))),(2)", catalog,
-                         BindErrorCode::kNoSuchTable, "no such table: absent_order", true);
+                         BindErrorCode::NoSuchTable, "no such table: absent_order", true);
   ExpectPreparationError(
       "VALUES(abs(1 ORDER BY (SELECT 1 FROM absent_first))),(2) "
       "UNION ALL SELECT 3 FROM absent_future "
       "ORDER BY (SELECT 1 FROM absent_tail)",
-      catalog, BindErrorCode::kNoSuchTable, "no such table: absent_first", true);
+      catalog, BindErrorCode::NoSuchTable, "no such table: absent_first", true);
   for (const std::string_view sql : {
            "VALUES(1),(abs(1 ORDER BY (SELECT 1 FROM absent_order)))",
            "SELECT count(ORDER BY (SELECT 1 FROM absent_order))",
@@ -7563,15 +7554,15 @@ TEST(Binder, PreparesDetachedProducerSourcesWithoutRevivingIncomingModifiers) {
   ExpectPreparationError(
       "SELECT count(ORDER BY (SELECT 1 FROM absent_order)) "
       "FILTER(WHERE (SELECT 1 FROM absent_filter))",
-      catalog, BindErrorCode::kNoSuchTable, "no such table: absent_filter", true);
+      catalog, BindErrorCode::NoSuchTable, "no such table: absent_filter", true);
   ExpectPreparationError(
       "SELECT 0 AND (SELECT 1 FROM absent_deleted),"
       "(SELECT 1 FROM absent_live)",
-      catalog, BindErrorCode::kNoSuchTable, "no such table: absent_live", true);
+      catalog, BindErrorCode::NoSuchTable, "no such table: absent_live", true);
   ExpectPreparationError(
       "SELECT 1 FROM Items a JOIN Items b "
       "ON (SELECT 1 FROM absent_on) WHERE 0",
-      catalog, BindErrorCode::kNoSuchTable, "no such table: absent_on", true);
+      catalog, BindErrorCode::NoSuchTable, "no such table: absent_on", true);
 }
 
 TEST(Binder, KeepsPreparedMetadataSeparateFromRealCopiedSourceOwners) {
@@ -7655,7 +7646,7 @@ TEST(Binder, ResolvesCompoundComparisonNamesWithoutDescendingIntoQueries) {
   };
   const auto catalog = TestCatalog();
   for (const Case& test : cases) {
-    ExpectPreparationError(test.sql, catalog, BindErrorCode::kCompoundOrderByTerm,
+    ExpectPreparationError(test.sql, catalog, BindErrorCode::CompoundOrderByTerm,
                            "1 ORDER BY term does not match any column in the result set",
                            test.schema_check);
   }
@@ -7675,15 +7666,14 @@ TEST(Binder, PreservesComparisonFunctionAbortBoundariesAndOrdinaryQueryBinding) 
            Case{"group_concat(x,missing_late ORDER BY missing_order)", true},
            Case{"group_concat(x,missing_late) FILTER(WHERE missing_filter)", true},
        }) {
-    ExpectPreparationError(std::string{compound} + std::string{test.term}, catalog,
-                           BindErrorCode::kCompoundOrderByTerm,
-                           "1 ORDER BY term does not match any column in the result set",
-                           test.schema_check);
+    ExpectPreparationError(
+        std::string{compound} + std::string{test.term}, catalog, BindErrorCode::CompoundOrderByTerm,
+        "1 ORDER BY term does not match any column in the result set", test.schema_check);
   }
   ExpectPreparationError("SELECT 1 ORDER BY (SELECT missing_inner)", catalog,
-                         BindErrorCode::kNoSuchColumn, "no such column: missing_inner", true);
+                         BindErrorCode::NoSuchColumn, "no such column: missing_inner", true);
   ExpectPreparationError("SELECT (SELECT missing_inner) AS x UNION ALL SELECT 2 ORDER BY x",
-                         catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_inner",
+                         catalog, BindErrorCode::NoSuchColumn, "no such column: missing_inner",
                          true);
 }
 
@@ -7720,11 +7710,11 @@ TEST(Binder, ResolvesLimitNamesBeforeQueryBodyAndWidth) {
            "SELECT absent_result() LIMIT missing_limit,1",
            "SELECT 7 LIMIT 0x10000000000000000 OFFSET missing_limit",
        }) {
-    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchColumn,
+    ExpectPreparationError(sql, catalog, BindErrorCode::NoSuchColumn,
                            "no such column: missing_limit", true);
   }
   ExpectPreparationError("SELECT missing_result LIMIT absent_limit()", catalog,
-                         BindErrorCode::kNoSuchFunction, "no such function: absent_limit", false);
+                         BindErrorCode::NoSuchFunction, "no such function: absent_limit", false);
 }
 
 TEST(Binder, PreservesOrdinaryLimitFunctionDiagnosticsAndWalkAborts) {
@@ -7736,27 +7726,27 @@ TEST(Binder, PreservesOrdinaryLimitFunctionDiagnosticsAndWalkAborts) {
   };
   const auto catalog = TestCatalog();
   for (const Case test : {
-           Case{"sum(0x10000000000000000+missing_limit)", BindErrorCode::kAggregateMisuse,
+           Case{"sum(0x10000000000000000+missing_limit)", BindErrorCode::AggregateMisuse,
                 "misuse of aggregate function sum()", false},
-           Case{"sum(0x10000000000000000)", BindErrorCode::kAggregateMisuse,
+           Case{"sum(0x10000000000000000)", BindErrorCode::AggregateMisuse,
                 "misuse of aggregate function sum()", false},
-           Case{"coalesce(sum(0x10000000000000000),missing_limit)", BindErrorCode::kNoSuchColumn,
+           Case{"coalesce(sum(0x10000000000000000),missing_limit)", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"count(0x10000000000000000)+missing_limit", BindErrorCode::kNoSuchColumn,
+           Case{"count(0x10000000000000000)+missing_limit", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"absent_function(1+missing_limit)", BindErrorCode::kNoSuchFunction,
+           Case{"absent_function(1+missing_limit)", BindErrorCode::NoSuchFunction,
                 "no such function: absent_function", false},
-           Case{"absent_function(missing_limit)", BindErrorCode::kNoSuchColumn,
+           Case{"absent_function(missing_limit)", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"absent_function()+missing_limit", BindErrorCode::kNoSuchColumn,
+           Case{"absent_function()+missing_limit", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"absent_function()+(0+missing_limit)", BindErrorCode::kNoSuchFunction,
+           Case{"absent_function()+(0+missing_limit)", BindErrorCode::NoSuchFunction,
                 "no such function: absent_function", false},
-           Case{"abs(1,2)+missing_limit", BindErrorCode::kNoSuchColumn,
+           Case{"abs(1,2)+missing_limit", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"abs(1+missing_limit,2)", BindErrorCode::kWrongFunctionArity,
+           Case{"abs(1+missing_limit,2)", BindErrorCode::WrongFunctionArity,
                 "wrong number of arguments to function abs()", false},
-           Case{"likelihood(1,missing_probability)+missing_limit", BindErrorCode::kNoSuchColumn,
+           Case{"likelihood(1,missing_probability)+missing_limit", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
        }) {
     ExpectPreparationError("SELECT missing_result LIMIT " + std::string{test.term}, catalog,
@@ -7773,25 +7763,25 @@ TEST(Binder, PreservesLimitCallbackAndOffsetBoundaries) {
   };
   const auto catalog = TestCatalog();
   for (const Case test : {
-           Case{"(absent_function() IS NULL)+missing_limit", BindErrorCode::kNoSuchColumn,
+           Case{"(absent_function() IS NULL)+missing_limit", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"absent_function()+(missing_limit IS NULL)", BindErrorCode::kNoSuchColumn,
+           Case{"absent_function()+(missing_limit IS NULL)", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"absent_function()+(1 IS missing_limit)", BindErrorCode::kNoSuchColumn,
+           Case{"absent_function()+(1 IS missing_limit)", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"absent_function()+(missing_limit IS TRUE)", BindErrorCode::kNoSuchColumn,
+           Case{"absent_function()+(missing_limit IS TRUE)", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"absent_function()+(SELECT missing_limit)", BindErrorCode::kNoSuchColumn,
+           Case{"absent_function()+(SELECT missing_limit)", BindErrorCode::NoSuchColumn,
                 "no such column: missing_limit", true},
-           Case{"absent_function()+(SELECT 1,missing_limit)", BindErrorCode::kNoSuchFunction,
+           Case{"absent_function()+(SELECT 1,missing_limit)", BindErrorCode::NoSuchFunction,
                 "no such function: absent_function", false},
-           Case{"absent_function()+(SELECT 1 LIMIT missing_limit)", BindErrorCode::kNoSuchFunction,
+           Case{"absent_function()+(SELECT 1 LIMIT missing_limit)", BindErrorCode::NoSuchFunction,
                 "no such function: absent_function", false},
-           Case{"absent_function() OFFSET missing_offset", BindErrorCode::kNoSuchColumn,
+           Case{"absent_function() OFFSET missing_offset", BindErrorCode::NoSuchColumn,
                 "no such column: missing_offset", true},
-           Case{"absent_function() OFFSET (0+missing_offset)", BindErrorCode::kNoSuchFunction,
+           Case{"absent_function() OFFSET (0+missing_offset)", BindErrorCode::NoSuchFunction,
                 "no such function: absent_function", false},
-           Case{"1 OFFSET sum(0x10000000000000000+missing_offset)", BindErrorCode::kAggregateMisuse,
+           Case{"1 OFFSET sum(0x10000000000000000+missing_offset)", BindErrorCode::AggregateMisuse,
                 "misuse of aggregate function sum()", false},
        }) {
     ExpectPreparationError("SELECT missing_result LIMIT " + std::string{test.tail}, catalog,
@@ -7808,7 +7798,7 @@ TEST(Binder, StopsInheritedLimitQueryErrorsAtTheNativeFirstResult) {
            "VALUES(missing_left),(1)",
        }) {
     ExpectPreparationError("SELECT 1 LIMIT absent_function()+(" + std::string{query} + ")", catalog,
-                           BindErrorCode::kNoSuchFunction, "no such function: absent_function",
+                           BindErrorCode::NoSuchFunction, "no such function: absent_function",
                            false);
   }
   for (const std::string_view query : {
@@ -7816,7 +7806,7 @@ TEST(Binder, StopsInheritedLimitQueryErrorsAtTheNativeFirstResult) {
            "VALUES(1),(missing_right)",
        }) {
     ExpectPreparationError("SELECT 1 LIMIT absent_function()+(" + std::string{query} + ")", catalog,
-                           BindErrorCode::kNoSuchColumn, "no such column: missing_right", true);
+                           BindErrorCode::NoSuchColumn, "no such column: missing_right", true);
   }
 }
 
@@ -7830,7 +7820,7 @@ TEST(Binder, AbortsNormalizedLimitConstantsBeforeOffsetNames) {
        }) {
     ExpectPreparationError(
         "SELECT 1 LIMIT absent_function()+" + std::string{constant} + " OFFSET missing_offset",
-        catalog, BindErrorCode::kNoSuchFunction, "no such function: absent_function", false);
+        catalog, BindErrorCode::NoSuchFunction, "no such function: absent_function", false);
   }
 }
 
@@ -7838,13 +7828,13 @@ TEST(Binder, RetainsAggregateModifierNamesAfterFailedLimitArguments) {
   const auto catalog = TestCatalog();
   ExpectPreparationError(
       "SELECT missing_order LIMIT (SELECT sum(absent_function() ORDER BY missing_order))", catalog,
-      BindErrorCode::kNoSuchColumn, "no such column: missing_order", true);
+      BindErrorCode::NoSuchColumn, "no such column: missing_order", true);
   ExpectPreparationError(
       "SELECT missing_root LIMIT (SELECT sum(absent_function() ORDER BY 0+missing_order))", catalog,
-      BindErrorCode::kNoSuchFunction, "no such function: absent_function", false);
+      BindErrorCode::NoSuchFunction, "no such function: absent_function", false);
   ExpectPreparationError(
       "SELECT missing_filter LIMIT (SELECT sum(absent_function()) FILTER(WHERE missing_filter))",
-      catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_filter", true);
+      catalog, BindErrorCode::NoSuchColumn, "no such column: missing_filter", true);
 }
 
 TEST(Binder, PreservesLimitValueErrorsConstructionAndEmptyNameScope) {
@@ -7853,23 +7843,22 @@ TEST(Binder, PreservesLimitValueErrorsConstructionAndEmptyNameScope) {
            "SELECT missing_result LIMIT 0x10000000000000000",
            "SELECT missing_result LIMIT (SELECT 1,2)",
        }) {
-    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchColumn,
+    ExpectPreparationError(sql, catalog, BindErrorCode::NoSuchColumn,
                            "no such column: missing_result", true);
   }
   ExpectPreparationError("SELECT id FROM Items LIMIT (SELECT id)", catalog,
-                         BindErrorCode::kNoSuchColumn, "no such column: id", true);
+                         BindErrorCode::NoSuchColumn, "no such column: id", true);
   ExpectPreparationError("SELECT 1 FROM missing_source LIMIT missing_limit", catalog,
-                         BindErrorCode::kNoSuchTable, "no such table: missing_source", true);
+                         BindErrorCode::NoSuchTable, "no such table: missing_source", true);
   for (const std::string_view sql : {
            "SELECT 7 LIMIT 0x10000000000000000",
            "VALUES(0x10000000000000000),(2) UNION ALL SELECT 3 LIMIT missing_limit",
            "VALUES(1),(0x10000000000000000) UNION ALL SELECT 3 LIMIT missing_limit",
        }) {
-    ExpectPreparationError(sql, catalog, BindErrorCode::kInvalidLiteral,
+    ExpectPreparationError(sql, catalog, BindErrorCode::InvalidLiteral,
                            "hex literal too big: 0x10000000000000000", false);
   }
-  ExpectPreparationError("SELECT 7 LIMIT (SELECT 1,2)", catalog,
-                         BindErrorCode::kColumnCountMismatch,
+  ExpectPreparationError("SELECT 7 LIMIT (SELECT 1,2)", catalog, BindErrorCode::ColumnCountMismatch,
                          "sub-select returns 2 columns - expected 1", false);
 }
 
@@ -7883,15 +7872,15 @@ TEST(Binder, DefersDistinctAggregateShapeUntilLimitValues) {
            "SELECT 1 LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items "
            "WHERE missing_result)",
        }) {
-    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchColumn,
+    ExpectPreparationError(sql, catalog, BindErrorCode::NoSuchColumn,
                            "no such column: missing_result", true);
   }
   ExpectPreparationError(
       "SELECT absent_result() LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)", catalog,
-      BindErrorCode::kNoSuchFunction, "no such function: absent_result", false);
+      BindErrorCode::NoSuchFunction, "no such function: absent_result", false);
   ExpectPreparationError(
       "SELECT missing_result LIMIT (SELECT group_concat(DISTINCT missing_argument,',') FROM Items)",
-      catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_argument", true);
+      catalog, BindErrorCode::NoSuchColumn, "no such column: missing_argument", true);
 }
 
 TEST(Binder, RetainsRequiredDistinctShapeAsAValueError) {
@@ -7905,7 +7894,7 @@ TEST(Binder, RetainsRequiredDistinctShapeAsAValueError) {
     SCOPED_TRACE(sql);
     const auto check = [](const auto& bound) {
       ASSERT_FALSE(bound.has_value());
-      EXPECT_EQ(BindErrorCode::kWrongFunctionArity, bound.error().code);
+      EXPECT_EQ(BindErrorCode::WrongFunctionArity, bound.error().code);
       EXPECT_EQ("DISTINCT aggregates must have exactly one argument", bound.error().detail);
       EXPECT_TRUE(bound.error().value_requirement);
       EXPECT_FALSE(bound.error().requires_schema_check);
@@ -7950,7 +7939,7 @@ TEST(StatementBinder, PreservesMutationNamesBeforeDistinctValueFailures) {
                 "Score=missing_value"),
       catalog);
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(BindErrorCode::kNoSuchColumn, missing.error().code);
+  EXPECT_EQ(BindErrorCode::NoSuchColumn, missing.error().code);
   EXPECT_EQ("no such column: missing_value", missing.error().detail);
   EXPECT_TRUE(missing.error().requires_schema_check);
   EXPECT_FALSE(missing.error().value_requirement);
@@ -7960,7 +7949,7 @@ TEST(StatementBinder, PreservesMutationNamesBeforeDistinctValueFailures) {
           "UPDATE Items SET Name=(SELECT group_concat(DISTINCT Name,',') FROM Items) WHERE 0"),
       catalog);
   ASSERT_FALSE(required.has_value());
-  EXPECT_EQ(BindErrorCode::kWrongFunctionArity, required.error().code);
+  EXPECT_EQ(BindErrorCode::WrongFunctionArity, required.error().code);
   EXPECT_TRUE(required.error().value_requirement);
 }
 
@@ -7972,14 +7961,14 @@ TEST(Binder, RetainsLimitSourceMetadataAtItsNativeClausePosition) {
            "SELECT 1 ORDER BY (VALUES(1 COLLATE missing_order),(2)) "
            "LIMIT (VALUES(1 COLLATE missing_limit),(2))",
        }) {
-    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchCollation,
+    ExpectPreparationError(sql, catalog, BindErrorCode::NoSuchCollation,
                            "no such collation sequence: missing_limit", false);
   }
   ExpectPreparationError(
       "SELECT (VALUES(1 COLLATE missing_left),(2)) "
       "UNION ALL SELECT (VALUES(1 COLLATE missing_right),(2)) "
       "LIMIT (VALUES(1 COLLATE missing_limit),(2))",
-      catalog, BindErrorCode::kNoSuchCollation, "no such collation sequence: missing_left", false);
+      catalog, BindErrorCode::NoSuchCollation, "no such collation sequence: missing_left", false);
 }
 
 TEST(Binder, RetainsRealLimitQueryOwnersAcrossMovesAndValueValidation) {
@@ -8024,7 +8013,7 @@ TEST(Binder, RetainsRealLimitQueryOwnersAcrossMovesAndValueValidation) {
     const auto nested_bound = BindSelectStatement(ParseTree(nested), catalog);
     if (depth == 31U) {
       ASSERT_FALSE(nested_bound.has_value());
-      EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, nested_bound.error().code);
+      EXPECT_EQ(BindErrorCode::ExpressionDepthExceeded, nested_bound.error().code);
       continue;
     }
     ASSERT_TRUE(nested_bound.has_value());
@@ -8044,18 +8033,17 @@ TEST(Binder, InitializesSelectBeforeStaticCompoundAdmission) {
     std::string_view detail;
   };
   const std::array cases{
-      Case{"SELECT ?0 UNION ALL SELECT 1,2", BindErrorCode::kInvalidVariableNumber,
+      Case{"SELECT ?0 UNION ALL SELECT 1,2", BindErrorCode::InvalidVariableNumber,
            "variable number must be between ?1 and ?2"},
-      Case{"SELECT 1 UNION SELECT ?3,2", BindErrorCode::kInvalidVariableNumber,
+      Case{"SELECT 1 UNION SELECT ?3,2", BindErrorCode::InvalidVariableNumber,
            "variable number must be between ?1 and ?2"},
-      Case{"SELECT ?,? INTERSECT SELECT ?", BindErrorCode::kParameterLimitExceeded,
+      Case{"SELECT ?,? INTERSECT SELECT ?", BindErrorCode::ParameterLimitExceeded,
            "too many SQL variables"},
-      Case{"SELECT (SELECT ?0) EXCEPT SELECT 1,2", BindErrorCode::kInvalidVariableNumber,
+      Case{"SELECT (SELECT ?0) EXCEPT SELECT 1,2", BindErrorCode::InvalidVariableNumber,
            "variable number must be between ?1 and ?2"},
       Case{"SELECT coalesce(1,2,3) AND 1 UNION ALL SELECT 1,2",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
-      Case{"SELECT ?2 UNION ALL SELECT 1,2", BindErrorCode::kCompoundColumnCount,
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
+      Case{"SELECT ?2 UNION ALL SELECT 1,2", BindErrorCode::CompoundColumnCount,
            "SELECTs to the left and right of UNION ALL "
            "do not have the same number of result columns"},
   };
@@ -8098,11 +8086,11 @@ TEST(Binder, PreservesZeroArgumentStarsDuringConstruction) {
       Case{"SELECT count(*) FILTER(WHERE 1) AND 1"},
       Case{"SELECT count(*) AND (VALUES(1),(2))"},
       Case{"SELECT count(*) AND 1 UNION ALL SELECT 1"},
-      Case{"SELECT count(1) AND 1", BindErrorCode::kFunctionArgumentLimitExceeded,
+      Case{"SELECT count(1) AND 1", BindErrorCode::FunctionArgumentLimitExceeded,
            "too many arguments on function count"},
-      Case{"SELECT abs(*)", BindErrorCode::kWrongFunctionArity,
+      Case{"SELECT abs(*)", BindErrorCode::WrongFunctionArity,
            "wrong number of arguments to function abs()"},
-      Case{"SELECT abs(*) AND 1", BindErrorCode::kWrongFunctionArity,
+      Case{"SELECT abs(*) AND 1", BindErrorCode::WrongFunctionArity,
            "wrong number of arguments to function abs()"},
   };
   const auto catalog = TestCatalog();
@@ -8132,41 +8120,36 @@ TEST(Binder, OrdersOrdinaryConstructorsBeforeLaterParametersAndBinding) {
   };
   const std::array cases{
       Case{"SELECT coalesce(1,2,3) FROM absent_source",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
-      Case{"SELECT missing_name,coalesce(1,2,3)", BindErrorCode::kFunctionArgumentLimitExceeded,
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
+      Case{"SELECT missing_name,coalesce(1,2,3)", BindErrorCode::FunctionArgumentLimitExceeded,
            "too many arguments on function coalesce"},
       Case{"SELECT coalesce(1,2,3) UNION ALL SELECT 1,2",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
       Case{"SELECT 1 UNION ALL SELECT coalesce(1,2,3),2",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
+      Case{"SELECT coalesce(1,2,3),?0", BindErrorCode::FunctionArgumentLimitExceeded,
            "too many arguments on function coalesce"},
-      Case{"SELECT coalesce(1,2,3),?0", BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
-      Case{"SELECT ?0,coalesce(1,2,3)", BindErrorCode::kInvalidVariableNumber,
+      Case{"SELECT ?0,coalesce(1,2,3)", BindErrorCode::InvalidVariableNumber,
            "variable number must be between ?1 and ?2"},
-      Case{"SELECT coalesce(1,2,3) AND 1,?0", BindErrorCode::kFunctionArgumentLimitExceeded,
+      Case{"SELECT coalesce(1,2,3) AND 1,?0", BindErrorCode::FunctionArgumentLimitExceeded,
            "too many arguments on function coalesce"},
-      Case{"SELECT (SELECT coalesce(1,2,3)),?0", BindErrorCode::kFunctionArgumentLimitExceeded,
+      Case{"SELECT (SELECT coalesce(1,2,3)),?0", BindErrorCode::FunctionArgumentLimitExceeded,
            "too many arguments on function coalesce"},
-      Case{"SELECT sum(1,2,3) FILTER(WHERE ?0)", BindErrorCode::kInvalidVariableNumber,
+      Case{"SELECT sum(1,2,3) FILTER(WHERE ?0)", BindErrorCode::InvalidVariableNumber,
            "variable number must be between ?1 and ?2"},
-      Case{"SELECT sum(1,2,3 ORDER BY ?0)", BindErrorCode::kInvalidVariableNumber,
+      Case{"SELECT sum(1,2,3 ORDER BY ?0)", BindErrorCode::InvalidVariableNumber,
            "variable number must be between ?1 and ?2"},
       Case{"SELECT sum(1,2,3) FILTER(WHERE coalesce(1,2,3))",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
       Case{"SELECT sum(1,2,3 ORDER BY coalesce(1,2,3))",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
+      Case{"VALUES(coalesce(1,2,3)),(?0)", BindErrorCode::FunctionArgumentLimitExceeded,
            "too many arguments on function coalesce"},
-      Case{"VALUES(coalesce(1,2,3)),(?0)", BindErrorCode::kFunctionArgumentLimitExceeded,
+      Case{"SELECT (VALUES(coalesce(1,2,3)),(2)),?0", BindErrorCode::FunctionArgumentLimitExceeded,
            "too many arguments on function coalesce"},
-      Case{"SELECT (VALUES(coalesce(1,2,3)),(2)),?0", BindErrorCode::kFunctionArgumentLimitExceeded,
+      Case{"SELECT coalesce(1,2,3),?,?,?", BindErrorCode::FunctionArgumentLimitExceeded,
            "too many arguments on function coalesce"},
-      Case{"SELECT coalesce(1,2,3),?,?,?", BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
-      Case{"SELECT ?,?,?,coalesce(1,2,3)", BindErrorCode::kParameterLimitExceeded,
+      Case{"SELECT ?,?,?,coalesce(1,2,3)", BindErrorCode::ParameterLimitExceeded,
            "too many SQL variables"},
   };
   const auto catalog = TestCatalog();
@@ -8206,7 +8189,7 @@ TEST(Binder, OrdersPublicSyntaxConstructionBySourceRatherThanArenaPosition) {
     ASSERT_TRUE(tree.has_value()) << tree.error().ToString();
     const auto check = [](const auto& bound) {
       ASSERT_FALSE(bound.has_value());
-      EXPECT_EQ(BindErrorCode::kFunctionArgumentLimitExceeded, bound.error().code);
+      EXPECT_EQ(BindErrorCode::FunctionArgumentLimitExceeded, bound.error().code);
       EXPECT_EQ("too many arguments on function coalesce", bound.error().detail);
       EXPECT_FALSE(bound.error().requires_schema_check);
     };
@@ -8268,18 +8251,14 @@ TEST(StatementBinder, ConstructsFunctionsBeforeMutationBindingAndLaterParameters
   };
   const std::array cases{
       Case{"UPDATE absent_target SET Value=coalesce(1,2,3)",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
       Case{"UPDATE Items SET Value=coalesce(1,2,3),Value=?0",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
       Case{"INSERT INTO Items(id,Value) VALUES(coalesce(1,2,3),?0)",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
       Case{"DELETE FROM absent_target WHERE coalesce(1,2,3)",
-           BindErrorCode::kFunctionArgumentLimitExceeded,
-           "too many arguments on function coalesce"},
-      Case{"UPDATE Items SET Value=?0,Value=coalesce(1,2,3)", BindErrorCode::kInvalidVariableNumber,
+           BindErrorCode::FunctionArgumentLimitExceeded, "too many arguments on function coalesce"},
+      Case{"UPDATE Items SET Value=?0,Value=coalesce(1,2,3)", BindErrorCode::InvalidVariableNumber,
            "variable number must be between ?1 and ?2"},
   };
   const auto catalog = MutationCatalog();
@@ -8297,9 +8276,9 @@ TEST(StatementBinder, ConstructsFunctionsBeforeMutationBindingAndLaterParameters
 
 TEST(Binder, RejectsCompoundWidthsAndResolvesCompoundOrderTerms) {
   const CatalogSnapshotPtr catalog = TestCatalog();
-  ExpectBindError("VALUES(1),(2,3)", catalog, BindErrorCode::kValuesColumnCount,
+  ExpectBindError("VALUES(1),(2,3)", catalog, BindErrorCode::ValuesColumnCount,
                   "all VALUES must have the same number of terms");
-  ExpectBindError("SELECT 1 UNION ALL SELECT 2,3", catalog, BindErrorCode::kCompoundColumnCount,
+  ExpectBindError("SELECT 1 UNION ALL SELECT 2,3", catalog, BindErrorCode::CompoundColumnCount,
                   "SELECTs to the left and right of UNION ALL "
                   "do not have the same number of result columns");
 
@@ -8312,10 +8291,10 @@ TEST(Binder, RejectsCompoundWidthsAndResolvesCompoundOrderTerms) {
   EXPECT_EQ(std::optional<std::size_t>{0}, right_expression.order_by()[0].result_column);
 
   ExpectBindError("SELECT 1 UNION SELECT abs(2) ORDER BY abs(3)", catalog,
-                  BindErrorCode::kCompoundOrderByTerm,
+                  BindErrorCode::CompoundOrderByTerm,
                   "1 ORDER BY term does not match any column in the result set");
   ExpectBindError("SELECT 'a' UNION SELECT 1 ORDER BY 'z'", catalog,
-                  BindErrorCode::kCompoundOrderByTerm,
+                  BindErrorCode::CompoundOrderByTerm,
                   "1 ORDER BY term does not match any column in the result set");
 
   const BoundSelect arm_precedence =
@@ -8333,10 +8312,10 @@ TEST(Binder, RejectsCompoundWidthsAndResolvesCompoundOrderTerms) {
   EXPECT_EQ("binary",
             output_collation.collations()[output_collation.order_by()[0].collation.value()].name);
 
-  ExpectBindError("VALUES(no_such_function()),(1,2)", catalog, BindErrorCode::kNoSuchFunction,
+  ExpectBindError("VALUES(no_such_function()),(1,2)", catalog, BindErrorCode::NoSuchFunction,
                   "no such function: no_such_function");
   ExpectBindError("SELECT no_such_function() UNION SELECT 2,3 UNION SELECT 4", catalog,
-                  BindErrorCode::kCompoundColumnCount,
+                  BindErrorCode::CompoundColumnCount,
                   "SELECTs to the left and right of UNION "
                   "do not have the same number of result columns");
 }
@@ -8356,10 +8335,10 @@ TEST(Binder, PreservesConditionalParityAndScalarOverrideRules) {
       std::holds_alternative<BoundScalarCallExpression>(ResultExpression(conditionals, 4).payload));
 
   constexpr std::array<ScalarFunction, 2> kOverloads{
-      ScalarFunction{"choose", FunctionArity::AtLeast(1), FunctionDeterminism::kNonDeterministic,
-                     FunctionCollationUse::kNone, StubScalar},
-      ScalarFunction{"choose", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, StubScalar},
+      ScalarFunction{"choose", FunctionArity::AtLeast(1), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, StubScalar},
+      ScalarFunction{"choose", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, StubScalar},
   };
   const FunctionRegistry overload_registry{kOverloads};
   const std::array<const Collation*, 3> collations{
@@ -8373,8 +8352,8 @@ TEST(Binder, PreservesConditionalParityAndScalarOverrideRules) {
   EXPECT_TRUE(exact.functions()[exact_call.function.value()].deterministic);
 
   constexpr std::array<ScalarFunction, 1> kNonmatchingOverride{
-      ScalarFunction{"coalesce", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, StubScalar},
+      ScalarFunction{"coalesce", FunctionArity::Exact(3), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, StubScalar},
   };
   const FunctionRegistry nonmatching_registry{kNonmatchingOverride};
   const BoundSelect lazy = BindOrThrow("SELECT coalesce(1,2)", catalog,
@@ -8391,8 +8370,8 @@ TEST(Binder, OwnsPublishedStateAndRejectsInvalidEnvironments) {
   CatalogSnapshotPtr catalog = TestCatalog();
   const BoundSelect owned = [&catalog] {
     constexpr std::array<ScalarFunction, 1> kFunctions{
-        ScalarFunction{"ephemeral", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                       FunctionCollationUse::kNone, StubScalar},
+        ScalarFunction{"ephemeral", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                       FunctionCollationUse::None, StubScalar},
     };
     const FunctionRegistry registry{kFunctions};
     const std::array<const Collation*, 3> collations{
@@ -8419,7 +8398,7 @@ TEST(Binder, OwnsPublishedStateAndRejectsInvalidEnvironments) {
       BindSelectStatement(ParseTree("SELECT 1"), validation_catalog,
                           BindEnvironment{empty_registry, missing_binary, 0});
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, missing.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidInput, missing.error().code);
 
   const std::array<const Collation*, 2> null_descriptor{
       &BinaryCollation(),
@@ -8429,16 +8408,16 @@ TEST(Binder, OwnsPublishedStateAndRejectsInvalidEnvironments) {
       BindSelectStatement(ParseTree("SELECT 1"), validation_catalog,
                           BindEnvironment{empty_registry, null_descriptor, 0});
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, invalid.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidInput, invalid.error().code);
 
   BindSelectResult null_catalog = BindSelectStatement(ParseTree("SELECT 1"), CatalogSnapshotPtr{});
   ASSERT_FALSE(null_catalog.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, null_catalog.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidInput, null_catalog.error().code);
 
   BindSelectResult non_select =
       BindSelectStatement(ParseTree("CREATE TABLE x(a)"), validation_catalog);
   ASSERT_FALSE(non_select.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, non_select.error().code);
+  EXPECT_EQ(BindErrorCode::InvalidInput, non_select.error().code);
 }
 
 TEST(Binder, RejectsLiteralTokensThatDoNotMatchTheirPublicAstKinds) {
@@ -8447,11 +8426,11 @@ TEST(Binder, RejectsLiteralTokensThatDoNotMatchTheirPublicAstKinds) {
     LiteralKind kind;
   };
   constexpr std::array cases{
-      Case{.token = "x", .kind = LiteralKind::kInteger},
-      Case{.token = "1", .kind = LiteralKind::kReal},
-      Case{.token = "1.0", .kind = LiteralKind::kInteger},
-      Case{.token = "1__2", .kind = LiteralKind::kInteger},
-      Case{.token = "1_.0", .kind = LiteralKind::kReal},
+      Case{.token = "x", .kind = LiteralKind::Integer},
+      Case{.token = "1", .kind = LiteralKind::Real},
+      Case{.token = "1.0", .kind = LiteralKind::Integer},
+      Case{.token = "1__2", .kind = LiteralKind::Integer},
+      Case{.token = "1_.0", .kind = LiteralKind::Real},
   };
   const CatalogSnapshotPtr catalog = TestCatalog();
 
@@ -8491,7 +8470,7 @@ TEST(Binder, RejectsLiteralTokensThatDoNotMatchTheirPublicAstKinds) {
 
     BindSelectResult bound = BindSelectStatement(std::move(*tree), catalog);
     ASSERT_FALSE(bound.has_value());
-    EXPECT_EQ(BindErrorCode::kInternalInvariant, bound.error().code);
+    EXPECT_EQ(BindErrorCode::InternalInvariant, bound.error().code);
     EXPECT_EQ("literal token does not match its AST kind: " + std::string{test_case.token},
               bound.error().detail);
   }
@@ -8507,7 +8486,7 @@ TEST(Binder, RejectsLiteralTokensThatDoNotMatchTheirPublicAstKinds) {
           .span = value_span,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kInteger,
+                  .kind = LiteralKind::Integer,
                   .token = value_span,
               },
       },
@@ -8515,7 +8494,7 @@ TEST(Binder, RejectsLiteralTokensThatDoNotMatchTheirPublicAstKinds) {
           .span = probability_span,
           .payload =
               LiteralExpression{
-                  .kind = LiteralKind::kReal,
+                  .kind = LiteralKind::Real,
                   .token = probability_span,
               },
       },
@@ -8552,31 +8531,31 @@ TEST(Binder, RejectsLiteralTokensThatDoNotMatchTheirPublicAstKinds) {
 
   BindSelectResult bound = BindSelectStatement(std::move(*tree), catalog);
   ASSERT_FALSE(bound.has_value());
-  EXPECT_EQ(BindErrorCode::kInternalInvariant, bound.error().code);
+  EXPECT_EQ(BindErrorCode::InternalInvariant, bound.error().code);
   EXPECT_EQ("literal token does not match its AST kind: x", bound.error().detail);
 }
 
 TEST(Binder, RejectsUnsupportedScopesAndConfiguredLimits) {
   const CatalogSnapshotPtr catalog = TestCatalog();
 
-  ExpectBindError("SELECT *", catalog, BindErrorCode::kNoTablesSpecified, "no tables specified");
-  ExpectBindError("SELECT Name REGEXP 'a%' FROM Items", catalog, BindErrorCode::kUnsupportedFeature,
+  ExpectBindError("SELECT *", catalog, BindErrorCode::NoTablesSpecified, "no tables specified");
+  ExpectBindError("SELECT Name REGEXP 'a%' FROM Items", catalog, BindErrorCode::UnsupportedFeature,
                   "pattern operators are not supported");
-  ExpectBindError("SELECT Name FROM Items LIMIT Name", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT Name FROM Items LIMIT Name", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: Name");
-  ExpectBindError("SELECT 1 AS x, x", catalog, BindErrorCode::kNoSuchColumn, "no such column: x");
-  ExpectBindError("SELECT 1 AS x LIMIT x", catalog, BindErrorCode::kNoSuchColumn,
+  ExpectBindError("SELECT 1 AS x, x", catalog, BindErrorCode::NoSuchColumn, "no such column: x");
+  ExpectBindError("SELECT 1 AS x LIMIT x", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: x");
-  ExpectBindError("SELECT * FROM Items", catalog, BindErrorCode::kResultColumnLimitExceeded,
+  ExpectBindError("SELECT * FROM Items", catalog, BindErrorCode::ResultColumnLimitExceeded,
                   "too many columns in result set", BindEnvironment::Core(),
                   BindOptions{.maximum_result_columns = 4});
-  ExpectBindError("VALUES(1,2)", catalog, BindErrorCode::kResultColumnLimitExceeded,
+  ExpectBindError("VALUES(1,2)", catalog, BindErrorCode::ResultColumnLimitExceeded,
                   "too many columns in result set", BindEnvironment::Core(),
                   BindOptions{.maximum_result_columns = 1});
-  ExpectBindError("SELECT coalesce(1,2,3)", catalog, BindErrorCode::kFunctionArgumentLimitExceeded,
+  ExpectBindError("SELECT coalesce(1,2,3)", catalog, BindErrorCode::FunctionArgumentLimitExceeded,
                   "too many arguments on function coalesce", BindEnvironment::Core(),
                   BindOptions{.maximum_function_arguments = 2});
-  ExpectBindError("SELECT count()", catalog, BindErrorCode::kAggregateTermLimitExceeded,
+  ExpectBindError("SELECT count()", catalog, BindErrorCode::AggregateTermLimitExceeded,
                   "too many aggregate terms", BindEnvironment::Core(),
                   BindOptions{.maximum_aggregate_terms = 0});
   static_cast<void>(BindOrThrow("SELECT count() UNION ALL SELECT count()", catalog,
@@ -8590,12 +8569,12 @@ TEST(Binder, RejectsUnsupportedScopesAndConfiguredLimits) {
               static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) + 1U,
       });
   ASSERT_FALSE(unrepresentable.has_value());
-  EXPECT_EQ(BindErrorCode::kInvalidInput, unrepresentable.error().code);
-  ExpectBindError("SELECT missing FROM Items", catalog, BindErrorCode::kNoSuchColumn,
+  EXPECT_EQ(BindErrorCode::InvalidInput, unrepresentable.error().code);
+  ExpectBindError("SELECT missing FROM Items", catalog, BindErrorCode::NoSuchColumn,
                   "no such column: missing");
-  ExpectBindError("SELECT 1 FROM Missing", catalog, BindErrorCode::kNoSuchTable,
+  ExpectBindError("SELECT 1 FROM Missing", catalog, BindErrorCode::NoSuchTable,
                   "no such table: Missing");
-  ExpectBindError("SELECT -0x10000000000000000", catalog, BindErrorCode::kInvalidLiteral,
+  ExpectBindError("SELECT -0x10000000000000000", catalog, BindErrorCode::InvalidLiteral,
                   "hex literal too big: -0x10000000000000000");
 }
 

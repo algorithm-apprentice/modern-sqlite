@@ -243,7 +243,7 @@ Status TryExec(WriteSession& session, std::string_view sql) {
     if (!step.has_value()) {
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       return {};
     }
   }
@@ -266,14 +266,14 @@ void VerifyMatchesModel(WriteSession& session, const EngineSpecModel& model,
     while (true) {
       auto st = stmt.Step();
       ASSERT_TRUE(st.has_value()) << context << ": " << st.error().message();
-      if (*st == WriteStep::kDone) {
+      if (*st == WriteStep::Done) {
         break;
       }
       const auto row = stmt.row();
       ASSERT_EQ(3U, row.size());
       ParentRow pr;
       pr.id = row[0].integer_value().value_or(-1);
-      if (row[1].type() != SqlValueType::kNull) {
+      if (row[1].type() != SqlValueType::Null) {
         pr.code = row[1].integer_value();
       }
       pr.val = row[2].integer_value().value_or(-1);
@@ -292,14 +292,14 @@ void VerifyMatchesModel(WriteSession& session, const EngineSpecModel& model,
     while (true) {
       auto st = stmt.Step();
       ASSERT_TRUE(st.has_value()) << context << ": " << st.error().message();
-      if (*st == WriteStep::kDone) {
+      if (*st == WriteStep::Done) {
         break;
       }
       const auto row = stmt.row();
       ASSERT_EQ(3U, row.size());
       ChildRow cr;
       cr.cid = row[0].integer_value().value_or(-1);
-      if (row[1].type() != SqlValueType::kNull) {
+      if (row[1].type() != SqlValueType::Null) {
         cr.pid = row[1].integer_value();
       }
       const auto tv = row[2].text_value();
@@ -320,7 +320,7 @@ void VerifyMatchesModel(WriteSession& session, const EngineSpecModel& model,
     while (true) {
       auto st = stmt.Step();
       ASSERT_TRUE(st.has_value()) << context << ": " << st.error().message();
-      if (*st == WriteStep::kDone) {
+      if (*st == WriteStep::Done) {
         break;
       }
       const auto row = stmt.row();
@@ -339,7 +339,7 @@ void VerifyMatchesModel(WriteSession& session, const EngineSpecModel& model,
     ASSERT_TRUE(prep->statement.has_value());
     auto& stmt = prep->statement.value();
     auto st = stmt.Step();
-    ASSERT_TRUE(st.has_value() && *st == WriteStep::kRow);
+    ASSERT_TRUE(st.has_value() && *st == WriteStep::Row);
     const auto tv = stmt.row()[0].text_value();
     ASSERT_TRUE(tv.has_value());
     ASSERT_EQ("ok", tv->bytes()) << context;
@@ -349,7 +349,7 @@ void VerifyMatchesModel(WriteSession& session, const EngineSpecModel& model,
     ASSERT_TRUE(prep.has_value());
     ASSERT_TRUE(prep->statement.has_value());
     auto st = prep->statement.value().Step();
-    ASSERT_TRUE(st.has_value() && *st == WriteStep::kDone) << "FK violation at " << context;
+    ASSERT_TRUE(st.has_value() && *st == WriteStep::Done) << "FK violation at " << context;
   }
 }
 

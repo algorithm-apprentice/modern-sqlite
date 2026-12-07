@@ -54,7 +54,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   while (true) {
     auto step = prepared.statement->Step();
     ASSERT_TRUE(step.has_value()) << sql << " -> " << step.error().ToString();
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -75,7 +75,7 @@ void Exec(WriteSession& session, std::string_view sql) {
       static_cast<void>(prepared->statement->Finalize());
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -84,21 +84,21 @@ void Exec(WriteSession& session, std::string_view sql) {
 
 [[nodiscard]] std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(value.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       std::array<char, 64> buf{};
       static_cast<void>(
           std::snprintf(buf.data(), buf.size(), "%.6g", value.real_value().value_or(0.0)));
       return std::string{buf.data()};
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const auto text = value.text_value();
       return text.has_value() ? std::string{text->bytes()} : std::string{};
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const auto blob = value.blob_value();
       return "BLOB(" + std::to_string(blob.has_value() ? blob->size_bytes() : 0U) + ")";
     }
@@ -114,7 +114,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   }
   while (true) {
     auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::string line;
@@ -261,7 +261,7 @@ TEST(GeneratedColumns, StrictGeneratedColumns) {
       QueryRows(session, "SELECT id, a, v_int, typeof(v_int), s_real, typeof(s_real) FROM st"));
   auto strict_err = TryExec(session, "INSERT INTO st(id, a) VALUES (2, 'not_an_int')");
   ASSERT_FALSE(strict_err.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, strict_err.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, strict_err.error().code());
 }
 
 TEST(GeneratedColumns, TriggersForeignKeysUpsertAndReturning) {

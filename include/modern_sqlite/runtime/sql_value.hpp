@@ -21,45 +21,45 @@ inline constexpr std::size_t kMaximumRecordFieldCount = 65'534;
 inline constexpr std::uint8_t kJsonSqlValueSubtype = static_cast<std::uint8_t>('J');
 
 enum class SqlValueType : std::uint8_t {
-  kNull = 0,
-  kInteger = 1,
-  kReal = 2,
-  kText = 3,
-  kBlob = 4,
+  Null = 0,
+  Integer = 1,
+  Real = 2,
+  Text = 3,
+  Blob = 4,
 };
 
 enum class TypeAffinity : std::uint8_t {
-  kNone,
-  kBlob,
-  kText,
-  kNumeric,
-  kInteger,
-  kReal,
+  None,
+  Blob,
+  Text,
+  Numeric,
+  Integer,
+  Real,
 };
 
 enum class CastTarget : std::uint8_t {
-  kInteger,
-  kReal,
-  kNumeric,
-  kText,
-  kBlob,
+  Integer,
+  Real,
+  Numeric,
+  Text,
+  Blob,
 };
 
 enum class SqlComparison : std::uint8_t {
-  kEqual,
-  kNotEqual,
-  kLess,
-  kLessEqual,
-  kGreater,
-  kGreaterEqual,
-  kIs,
-  kIsNot,
+  Equal,
+  NotEqual,
+  Less,
+  LessEqual,
+  Greater,
+  GreaterEqual,
+  Is,
+  IsNot,
 };
 
 enum class SqlTruthValue : std::uint8_t {
-  kFalse,
-  kTrue,
-  kNull,
+  False,
+  True,
+  Null,
 };
 
 class SqlValue {
@@ -74,16 +74,16 @@ class SqlValue {
         type_(other.type_),
         flags_(other.flags_),
         storage_kind_(other.storage_kind_) {
-    if (other.storage_kind_ != StorageKind::kNone) {
+    if (other.storage_kind_ != StorageKind::None) {
       MoveStorageFrom(other);
     } else {
-      other.type_ = SqlValueType::kNull;
+      other.type_ = SqlValueType::Null;
       other.flags_ = 0U;
     }
   }
   SqlValue& operator=(SqlValue&& other) noexcept {
     if (this != &other) {
-      if (storage_kind_ != StorageKind::kNone) {
+      if (storage_kind_ != StorageKind::None) {
         DestroyStorage();
       }
       data_ = other.data_;
@@ -91,17 +91,17 @@ class SqlValue {
       type_ = other.type_;
       flags_ = other.flags_;
       storage_kind_ = other.storage_kind_;
-      if (other.storage_kind_ != StorageKind::kNone) {
+      if (other.storage_kind_ != StorageKind::None) {
         MoveStorageFrom(other);
       } else {
-        other.type_ = SqlValueType::kNull;
+        other.type_ = SqlValueType::Null;
         other.flags_ = 0U;
       }
     }
     return *this;
   }
   ~SqlValue() {
-    if (storage_kind_ != StorageKind::kNone) {
+    if (storage_kind_ != StorageKind::None) {
       DestroyStorage();
     }
   }
@@ -109,14 +109,14 @@ class SqlValue {
   [[nodiscard]] static SqlValue Integer(std::int64_t value) noexcept {
     SqlValue result;
     result.data_.integer = value;
-    result.type_ = SqlValueType::kInteger;
+    result.type_ = SqlValueType::Integer;
     return result;
   }
   [[nodiscard]] static SqlValue Real(double value) noexcept {
     SqlValue result;
     if (!std::isnan(value)) {
       result.data_.real = value;
-      result.type_ = SqlValueType::kReal;
+      result.type_ = SqlValueType::Real;
     }
     return result;
   }
@@ -127,19 +127,19 @@ class SqlValue {
 
   [[nodiscard]] SqlValueType type() const noexcept { return type_; }
   [[nodiscard]] std::optional<std::int64_t> integer_value() const noexcept {
-    if (type_ == SqlValueType::kInteger) {
+    if (type_ == SqlValueType::Integer) {
       return data_.integer;
     }
     return std::nullopt;
   }
   [[nodiscard]] std::optional<double> real_value() const noexcept {
-    if (type_ == SqlValueType::kReal) {
+    if (type_ == SqlValueType::Real) {
       return data_.real;
     }
     return std::nullopt;
   }
   [[nodiscard]] std::optional<Utf8View> text_value() const noexcept {
-    if (type_ == SqlValueType::kText) {
+    if (type_ == SqlValueType::Text) {
       if (size_ == 0U && data_.text == nullptr) {
         return Utf8View{};
       }
@@ -148,21 +148,21 @@ class SqlValue {
     return std::nullopt;
   }
   [[nodiscard]] const char* nul_terminated_text_c_str() const noexcept {
-    if (type_ != SqlValueType::kText) {
+    if (type_ != SqlValueType::Text) {
       return nullptr;
     }
     if (size_ == 0U) {
       return "";
     }
     if ((flags_ & kFlagStaticBorrow) == 0U &&
-        (storage_kind_ == StorageKind::kString || storage_kind_ == StorageKind::kRetained ||
-         storage_kind_ == StorageKind::kShared)) {
+        (storage_kind_ == StorageKind::String || storage_kind_ == StorageKind::Retained ||
+         storage_kind_ == StorageKind::Shared)) {
       return data_.text;
     }
     return nullptr;
   }
   [[nodiscard]] std::optional<ByteView> blob_value() const noexcept {
-    if (type_ == SqlValueType::kBlob) {
+    if (type_ == SqlValueType::Blob) {
       if (size_ == 0U && data_.blob == nullptr) {
         return ByteView{};
       }
@@ -175,7 +175,7 @@ class SqlValue {
     return (flags_ & kFlagJsonSubtype) != 0U ? kJsonSqlValueSubtype : 0U;
   }
   void set_subtype(std::uint8_t subtype) noexcept {
-    if (type_ != SqlValueType::kText) {
+    if (type_ != SqlValueType::Text) {
       return;
     }
     if (subtype == kJsonSqlValueSubtype) {
@@ -193,11 +193,11 @@ class SqlValue {
   static constexpr std::uint8_t kFlagNeedsRelease = 0x04U;
 
   enum class StorageKind : std::uint8_t {
-    kNone = 0,
-    kString = 1,
-    kByteBuffer = 2,
-    kRetained = 3,
-    kShared = 4,
+    None = 0,
+    String = 1,
+    ByteBuffer = 2,
+    Retained = 3,
+    Shared = 4,
   };
 
   union Payload {
@@ -225,9 +225,9 @@ class SqlValue {
 
   Payload data_{.integer = 0};
   std::size_t size_ = 0;
-  SqlValueType type_ = SqlValueType::kNull;
+  SqlValueType type_ = SqlValueType::Null;
   std::uint8_t flags_ = 0;
-  StorageKind storage_kind_ = StorageKind::kNone;
+  StorageKind storage_kind_ = StorageKind::None;
   StorageUnion storage_{};
 };
 

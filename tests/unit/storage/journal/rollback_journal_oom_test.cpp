@@ -44,7 +44,7 @@ std::optional<std::size_t> failing_allocation;
 struct ScenarioOutcome {
   std::size_t allocations = 0;
   bool succeeded = false;
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool invariant_holds = false;
 };
 
@@ -70,7 +70,7 @@ template <typename Runner>
   }
   for (std::size_t failure = 0; failure < baseline.allocations; ++failure) {
     const ScenarioOutcome outcome = runner(failure);
-    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::kOutOfMemory ||
+    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::OutOfMemory ||
         !outcome.invariant_holds) {
       return false;
     }
@@ -86,7 +86,7 @@ template <typename Runner>
       vfs, "database.sqlite", modern_sqlite::test::FixedMemoryVfs::DatabaseProperties());
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error =
-      created.has_value() ? modern_sqlite::ErrorCode::kGeneric : created.error().code();
+      created.has_value() ? modern_sqlite::ErrorCode::Generic : created.error().code();
   bool reusable = true;
   if (!created.has_value()) {
     reusable =
@@ -115,7 +115,7 @@ template <typename Runner>
       **created, modern_sqlite::test::FixedMemoryVfs::TransactionInfo());
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error =
-      begun.has_value() ? modern_sqlite::ErrorCode::kGeneric : begun.error().code();
+      begun.has_value() ? modern_sqlite::ErrorCode::Generic : begun.error().code();
   bool reusable = true;
   if (!begun.has_value()) {
     reusable = modern_sqlite::JournalTransaction::Begin(
@@ -178,7 +178,7 @@ template <typename Runner>
   Arm(failure);
   const auto savepoint = transaction->CreateSavepoint(64);
   const std::size_t allocations = Disarm();
-  bool invariant = transaction->state() == modern_sqlite::JournalTransactionState::kActive &&
+  bool invariant = transaction->state() == modern_sqlite::JournalTransactionState::Active &&
                    !transaction->failure_code().has_value() &&
                    transaction->savepoint_count() == (savepoint.has_value() ? 5U : 4U) &&
                    flags == std::array{
@@ -196,8 +196,7 @@ template <typename Runner>
   return ScenarioOutcome{
       .allocations = allocations,
       .succeeded = savepoint.has_value(),
-      .error =
-          savepoint.has_value() ? modern_sqlite::ErrorCode::kGeneric : savepoint.error().code(),
+      .error = savepoint.has_value() ? modern_sqlite::ErrorCode::Generic : savepoint.error().code(),
       .invariant_holds = invariant,
   };
 }
@@ -220,12 +219,12 @@ template <typename Runner>
   const bool captured = Capture(*transaction, 1);
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error =
-      captured ? modern_sqlite::ErrorCode::kGeneric
-               : transaction->failure_code().value_or(modern_sqlite::ErrorCode::kGeneric);
+      captured ? modern_sqlite::ErrorCode::Generic
+               : transaction->failure_code().value_or(modern_sqlite::ErrorCode::Generic);
   bool reusable = captured;
   if (!captured) {
     modern_sqlite::test::CountingRecoveryTarget target;
-    reusable = transaction->state() == modern_sqlite::JournalTransactionState::kFailed &&
+    reusable = transaction->state() == modern_sqlite::JournalTransactionState::Failed &&
                transaction->Rollback(target).has_value() && BeginTransaction(**created) != nullptr;
   }
   return ScenarioOutcome{
@@ -257,12 +256,12 @@ template <typename Runner>
   const bool captured = Capture(*transaction, 2);
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error =
-      captured ? modern_sqlite::ErrorCode::kGeneric
-               : transaction->failure_code().value_or(modern_sqlite::ErrorCode::kGeneric);
+      captured ? modern_sqlite::ErrorCode::Generic
+               : transaction->failure_code().value_or(modern_sqlite::ErrorCode::Generic);
   bool reusable = captured;
   if (!captured) {
     modern_sqlite::test::CountingRecoveryTarget target;
-    reusable = transaction->state() == modern_sqlite::JournalTransactionState::kFailed &&
+    reusable = transaction->state() == modern_sqlite::JournalTransactionState::Failed &&
                transaction->Rollback(target).has_value() && BeginTransaction(**created) != nullptr;
   }
   return ScenarioOutcome{
@@ -295,14 +294,14 @@ template <typename Runner>
   const bool captured = Capture(*transaction, 5);
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error =
-      captured ? modern_sqlite::ErrorCode::kGeneric
-               : transaction->failure_code().value_or(modern_sqlite::ErrorCode::kGeneric);
+      captured ? modern_sqlite::ErrorCode::Generic
+               : transaction->failure_code().value_or(modern_sqlite::ErrorCode::Generic);
   return ScenarioOutcome{
       .allocations = allocations,
       .succeeded = captured,
       .error = error,
       .invariant_holds =
-          captured || transaction->state() == modern_sqlite::JournalTransactionState::kFailed,
+          captured || transaction->state() == modern_sqlite::JournalTransactionState::Failed,
   };
 }
 
@@ -331,9 +330,9 @@ template <typename Runner>
       .allocations = allocations,
       .succeeded = rolled_back.has_value(),
       .error =
-          rolled_back.has_value() ? modern_sqlite::ErrorCode::kGeneric : rolled_back.error().code(),
+          rolled_back.has_value() ? modern_sqlite::ErrorCode::Generic : rolled_back.error().code(),
       .invariant_holds = rolled_back.has_value() ||
-                         transaction->state() == modern_sqlite::JournalTransactionState::kFailed,
+                         transaction->state() == modern_sqlite::JournalTransactionState::Failed,
   };
 }
 
@@ -357,14 +356,14 @@ template <typename Runner>
   bool invariant = rolled_back.has_value();
   if (!rolled_back.has_value()) {
     modern_sqlite::test::CountingRecoveryTarget retry_target;
-    invariant = transaction->state() == modern_sqlite::JournalTransactionState::kFailed &&
+    invariant = transaction->state() == modern_sqlite::JournalTransactionState::Failed &&
                 transaction->Rollback(retry_target).has_value();
   }
   return ScenarioOutcome{
       .allocations = allocations,
       .succeeded = rolled_back.has_value(),
       .error =
-          rolled_back.has_value() ? modern_sqlite::ErrorCode::kGeneric : rolled_back.error().code(),
+          rolled_back.has_value() ? modern_sqlite::ErrorCode::Generic : rolled_back.error().code(),
       .invariant_holds = invariant,
   };
 }
@@ -389,8 +388,7 @@ template <typename Runner>
   return ScenarioOutcome{
       .allocations = allocations,
       .succeeded = recovered.has_value(),
-      .error =
-          recovered.has_value() ? modern_sqlite::ErrorCode::kGeneric : recovered.error().code(),
+      .error = recovered.has_value() ? modern_sqlite::ErrorCode::Generic : recovered.error().code(),
       .invariant_holds = recovered.has_value() ? !vfs.journal_present() : vfs.journal_present(),
   };
 }
@@ -413,13 +411,13 @@ template <typename Runner>
   const auto recovered = modern_sqlite::RecoverHotJournal(**created, target);
   const std::size_t allocations = Disarm();
   const auto error =
-      recovered.has_value() ? modern_sqlite::ErrorCode::kGeneric : recovered.error().code();
+      recovered.has_value() ? modern_sqlite::ErrorCode::Generic : recovered.error().code();
   const bool preserved = vfs.journal_present() && target.prepare_count == 0U &&
                          target.restore_count == 0U && target.sync_count == 0U &&
                          target.complete_count == 0U;
-  const bool exact_error = error != modern_sqlite::ErrorCode::kIo ||
-                           (recovered.error().primary_sqlite_code() == 10 &&
-                            recovered.error().sqlite_code() == (10 | (2 << 8)));
+  const bool exact_error =
+      error != modern_sqlite::ErrorCode::Io || (recovered.error().primary_sqlite_code() == 10 &&
+                                                recovered.error().sqlite_code() == (10 | (2 << 8)));
   return ScenarioOutcome{
       .allocations = allocations,
       .succeeded = recovered.has_value(),
@@ -492,7 +490,7 @@ int main() {
       })) {
     return 10;
   }
-  if (!ExhaustAllocations(RunShortMetadataRead, modern_sqlite::ErrorCode::kIo)) {
+  if (!ExhaustAllocations(RunShortMetadataRead, modern_sqlite::ErrorCode::Io)) {
     return 11;
   }
   return 0;

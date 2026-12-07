@@ -57,10 +57,10 @@ BindExpected<BoundExpressionId> StatementBinder::AppendLogicalAnd(BoundExpressio
       SourceSpan::FromBounds(std::min(left_expression.span.begin(), right_expression.span.begin()),
                              std::max(left_expression.span.end(), right_expression.span.end()));
   if (!span.has_value()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, left_expression.span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, left_expression.span,
                                        "aggregate AND span is invalid"));
   }
-  return AppendBoundBinary(BoundBinaryOperation::kLogicalAnd, left, right, *span,
+  return AppendBoundBinary(BoundBinaryOperation::LogicalAnd, left, right, *span,
                            InputConstruction(left, right, std::nullopt));
 }
 
@@ -68,7 +68,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingLea
     BoundExpressionId id) {
   const SourceSpan span = impl_->expressions[id.value()].span;
   const ExpressionProperties properties = Properties(id);
-  if (properties.truth_hint == BoundTruthHint::kAlwaysFalse || properties.contains_aggregate) {
+  if (properties.truth_hint == BoundTruthHint::AlwaysFalse || properties.contains_aggregate) {
     return HavingTransfer{.expression = id};
   }
   auto movable = IsConstantOrBinaryGroupTerm(id);
@@ -112,7 +112,7 @@ BindExpected<StatementBinder::HavingTransfer> StatementBinder::TransferHavingExp
         continue;
       }
       if (const auto* binary = std::get_if<BoundBinaryExpression>(&payload);
-          binary != nullptr && binary->operation == BoundBinaryOperation::kLogicalAnd) {
+          binary != nullptr && binary->operation == BoundBinaryOperation::LogicalAnd) {
         frames.push_back(Frame{.expression = id});
         id = binary->left;
         continue;
@@ -203,7 +203,7 @@ bool StatementBinder::CollectAggregateLeaves(BoundExpressionId id,
     return true;
   };
   return VisitSourceLeaves(impl_->expressions, impl_->source_columns, id, CaptureLookup(),
-                           BoundSourceDependency::kBinding, visitor);
+                           BoundSourceDependency::Binding, visitor);
 }
 
 BindExpected<void> StatementBinder::PublishAggregateLeaves(
@@ -233,7 +233,7 @@ bool StatementBinder::CanOmitCountOrderingRepresentatives(
     return false;
   }
   const BoundSourceKind kind = view.table_sources.front().kind;
-  if (kind != BoundSourceKind::kCatalogTable && kind != BoundSourceKind::kSchemaTable) {
+  if (kind != BoundSourceKind::CatalogTable && kind != BoundSourceKind::SchemaTable) {
     return false;
   }
   const auto* call = std::get_if<BoundAggregateCallExpression>(
@@ -269,7 +269,7 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
     }
     const BoundAggregateFunction& function =
         impl_->aggregate_functions[invocation.function.value()];
-    if (function.extremum == BoundAggregateExtremumKind::kNone) {
+    if (function.extremum == BoundAggregateExtremumKind::None) {
       for (const BoundOrderingTerm& term : invocation.order_by) {
         collect(term.expression, source_leaves);
       }
@@ -284,7 +284,7 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
       continue;
     }
     if (!term.result_column.has_value() || *term.result_column >= view.result_columns.size()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                          "compound aggregate ordering result is invalid"));
     }
     collect(view.result_columns[*term.result_column].expression, representative_leaves);
@@ -294,7 +294,7 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
   }
 
   if (!valid) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "aggregate has invalid retained source dependencies"));
   }
   std::vector<BoundSourceLeafIdentity> retained;
@@ -315,7 +315,7 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
             ? impl_->expressions[view.result_columns.front().expression.value()].span
             : SourceSpan{};
     return std::unexpected(
-        BinderError(BindErrorCode::kAggregateTermLimitExceeded, span, "too many aggregate terms"));
+        BinderError(BindErrorCode::AggregateTermLimitExceeded, span, "too many aggregate terms"));
   }
   if (CanOmitCountOrderingRepresentatives(program, view)) {
     representative_leaves.clear();
@@ -339,7 +339,7 @@ BindExpected<void> StatementBinder::AnalyzeAggregateLeaves(BoundAggregateProgram
 BindExpected<void> StatementBinder::FinalizeAggregatePhase(BoundAggregateProgram& program,
                                                            AggregateOccurrencePhase phase) {
   if (program.having_invocation_begin > program.invocations.size()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "aggregate invocation phase boundary is invalid"));
   }
   for (PendingAggregateInvocation& pending : pending_aggregates_) {
@@ -367,7 +367,7 @@ BindExpected<void> StatementBinder::FinalizeAggregatePhase(BoundAggregateProgram
     BoundAggregateInvocationId selected{0};
     if (selected_index.has_value()) {
       selected = program.invocations[*selected_index];
-      if (phase == AggregateOccurrencePhase::kOrderBy &&
+      if (phase == AggregateOccurrencePhase::OrderBy &&
           *selected_index >= program.having_invocation_begin) {
         std::rotate(
             program.invocations.begin() +
@@ -378,18 +378,18 @@ BindExpected<void> StatementBinder::FinalizeAggregatePhase(BoundAggregateProgram
       }
     } else {
       if (program.invocations.size() >= options_.maximum_aggregate_terms) {
-        return std::unexpected(BinderError(BindErrorCode::kAggregateTermLimitExceeded,
+        return std::unexpected(BinderError(BindErrorCode::AggregateTermLimitExceeded,
                                            pending.invocation.span, "too many aggregate terms"));
       }
       if (impl_->aggregate_invocations.size() >= std::numeric_limits<std::uint32_t>::max()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
                                            pending.invocation.span,
                                            "bound aggregate invocation ID overflow"));
       }
       selected = BoundAggregateInvocationId{
           static_cast<std::uint32_t>(impl_->aggregate_invocations.size())};
       impl_->aggregate_invocations.push_back(std::move(pending.invocation));
-      if (phase == AggregateOccurrencePhase::kOrderBy) {
+      if (phase == AggregateOccurrencePhase::OrderBy) {
         program.invocations.insert(program.invocations.begin() +
                                        static_cast<std::ptrdiff_t>(program.having_invocation_begin),
                                    selected);
@@ -401,7 +401,7 @@ BindExpected<void> StatementBinder::FinalizeAggregatePhase(BoundAggregateProgram
     auto* call = std::get_if<BoundAggregateCallExpression>(
         &impl_->expressions[pending.expression.value()].payload);
     if (call == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
                                          impl_->expressions[pending.expression.value()].span,
                                          "pending aggregate expression is invalid"));
     }
@@ -423,16 +423,16 @@ BindExpected<std::optional<BoundAggregateProgram>> StatementBinder::FinalizeAggr
   }
   BoundAggregateProgram program;
   program.invocations.reserve(pending_count);
-  if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::kResult);
+  if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::Result);
       !finalized.has_value()) {
     return std::unexpected(std::move(finalized.error()));
   }
   program.having_invocation_begin = program.invocations.size();
-  if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::kOrderBy);
+  if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::OrderBy);
       !finalized.has_value()) {
     return std::unexpected(std::move(finalized.error()));
   }
-  if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::kHaving);
+  if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::Having);
       !finalized.has_value()) {
     return std::unexpected(std::move(finalized.error()));
   }
@@ -454,7 +454,7 @@ BindExpected<std::optional<std::string>> StatementBinder::OrderByName(Expression
       return std::optional<std::string>{std::string{parts->front()}};
     }
   } else if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
-             literal != nullptr && literal->kind == LiteralKind::kString &&
+             literal != nullptr && literal->kind == LiteralKind::String &&
              SpanText(literal->token).starts_with('"')) {
     BindExpected<std::string> name = Dequote(literal->token);
     if (!name.has_value()) {
@@ -516,7 +516,7 @@ BindExpected<void> StatementBinder::BindDirectOrderingCopy(std::size_t result_co
                                                            SourceSpan span) {
   if (result_column >= impl_->result_columns.size() ||
       result_column >= impl_->result_definitions.size()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "aggregate ordering result definition is invalid"));
   }
   const ResultDefinition& definition = impl_->result_definitions[result_column];
@@ -527,8 +527,8 @@ BindExpected<void> StatementBinder::BindDirectOrderingCopy(std::size_t result_co
   const BindScope copy_scope{
       .source_columns = true,
       .result_aliases = false,
-      .aggregates = AggregatePermission::kAllowed,
-      .requires_value = ActiveQuery().destination != BoundQueryDestination::kExists,
+      .aggregates = AggregatePermission::Allowed,
+      .requires_value = ActiveQuery().destination != BoundQueryDestination::Exists,
   };
   const NameScopeView names = CurrentNameScope(copy_scope);
   auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
@@ -543,13 +543,13 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
       .mode = record_values_type_info_,
       .previous = std::exchange(record_values_type_info_, false),
   };
-  if (ActiveQuery().destination == BoundQueryDestination::kExists) {
+  if (ActiveQuery().destination == BoundQueryDestination::Exists) {
     return {};
   }
   QueryBindingScope saved = SaveQueryScope(BindScope{
       .source_columns = true,
       .result_aliases = false,
-      .aggregates = AggregatePermission::kAllowed,
+      .aggregates = AggregatePermission::Allowed,
       .requires_value = true,
   });
   BindExpected<void> registered = [&]() -> BindExpected<void> {
@@ -557,14 +557,14 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
     const std::size_t order_count = ActiveQuery().order_by.size();
     for (std::size_t core_index = 0; core_index < core_count; ++core_index) {
       ActivateQueryCore(core_index);
-      active_aggregate_phase_ = AggregateOccurrencePhase::kOrderBy;
+      active_aggregate_phase_ = AggregateOccurrencePhase::OrderBy;
       bool copied_definition = false;
       for (std::size_t order_index = 0; order_index < order_count; ++order_index) {
         const std::optional<std::size_t> result_column =
             ActiveQuery().order_by[order_index].result_column;
         if (!result_column.has_value()) {
           return std::unexpected(
-              BinderError(BindErrorCode::kInternalInvariant, {},
+              BinderError(BindErrorCode::InternalInvariant, {},
                           "compound aggregate ordering has no selected result column"));
         }
 
@@ -577,7 +577,7 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
         if (*result_column >= select->result_columns.size() ||
             *result_column >= metadata.result_definitions.size()) {
           return std::unexpected(
-              BinderError(BindErrorCode::kInternalInvariant, {},
+              BinderError(BindErrorCode::InternalInvariant, {},
                           "compound aggregate ordering result definition is invalid"));
         }
         ResultDefinition& definition = metadata.result_definitions[*result_column];
@@ -589,7 +589,7 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
         const BindScope copy_scope{
             .source_columns = true,
             .result_aliases = false,
-            .aggregates = AggregatePermission::kAllowed,
+            .aggregates = AggregatePermission::Allowed,
             .requires_value = true,
         };
         const NameScopeView names =
@@ -626,7 +626,7 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
           };
           const auto inspect = [&](BoundExpressionId id) {
             return VisitQueryDependencies(impl_->expressions, impl_->source_columns, id,
-                                          CaptureLookup(), BoundSourceDependency::kBinding,
+                                          CaptureLookup(), BoundSourceDependency::Binding,
                                           dependency);
           };
           bool valid = std::ranges::all_of(pending.invocation.arguments, inspect);
@@ -645,7 +645,7 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
         RestoreBindingArena(checkpoint);
         if (replay_error.has_value()) {
           return std::unexpected(
-              BinderError(BindErrorCode::kUnsupportedFeature, *replay_error,
+              BinderError(BindErrorCode::UnsupportedFeature, *replay_error,
                           "compound aggregate ordering replay is not supported"));
         }
         for (const ExpressionId local_call : local_calls) {
@@ -665,18 +665,18 @@ BindExpected<void> StatementBinder::BindCompoundAggregateOrderingCopies() {
       const std::size_t global_index = ActiveQuery().core_begin + core_index;
       auto* select = std::get_if<BoundSelectCore>(&impl_->query_cores[global_index]);
       if (select == nullptr || !select->aggregate.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                            "compound aggregate program is unavailable"));
       }
       BoundAggregateProgram& program = *select->aggregate;
       program.invocations.reserve(program.invocations.size() + pending_aggregates_.size());
-      if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::kOrderBy);
+      if (auto finalized = FinalizeAggregatePhase(program, AggregateOccurrencePhase::OrderBy);
           !finalized.has_value()) {
         return finalized;
       }
       select = std::get_if<BoundSelectCore>(&impl_->query_cores[global_index]);
       if (select == nullptr || !select->aggregate.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                            "compound aggregate program was invalidated"));
       }
       if (auto analyzed = AnalyzeAggregateLeaves(*select->aggregate,
@@ -730,7 +730,7 @@ BindExpected<std::optional<std::size_t>> StatementBinder::MatchCompoundOrderByEx
   auto matched = [&]() -> BindExpected<std::optional<std::size_t>> {
     auto bound = BindExpression<BindingPurpose::ComparisonNames>(comparable, names.scope);
     if (!bound.has_value()) {
-      if (bound.error().code == BindErrorCode::kInternalInvariant) {
+      if (bound.error().code == BindErrorCode::InternalInvariant) {
         return std::unexpected(std::move(bound.error()));
       }
       return std::optional<std::size_t>{};
@@ -773,7 +773,7 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
       .source_columns = true,
       .result_aliases = true,
       .outer_names = false,
-      .aggregates = AggregatePermission::kAllowed,
+      .aggregates = AggregatePermission::Allowed,
       .requires_value = false,
       .requires_scalar_width = false,
       .purpose = BindingPurpose::ComparisonNames,
@@ -793,7 +793,7 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
         if (ordinal->has_value()) {
           if (**ordinal < 1 || std::cmp_greater(**ordinal, results.size())) {
             return std::unexpected(
-                BinderError(BindErrorCode::kOrderByTermOutOfRange, term.span,
+                BinderError(BindErrorCode::OrderByTermOutOfRange, term.span,
                             std::to_string(term_index + 1U) +
                                 " ORDER BY term out of range - should be between 1 and " +
                                 std::to_string(results.size())));
@@ -845,7 +845,7 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
   const std::span<const BoundValuesChunk> chunks = values->chunks;
   const auto match_rows = [&](std::span<const std::vector<BoundExpressionId>> candidates,
                               BoundValuesEvaluationSchedule schedule) -> BindExpected<void> {
-    if (schedule == BoundValuesEvaluationSchedule::kProducerEager && allow_generated_names) {
+    if (schedule == BoundValuesEvaluationSchedule::ProducerEager && allow_generated_names) {
       const BindingArenaCheckpoint checkpoint = SaveBindingArena();
       std::optional<QueryBindingScope> saved;
       struct RestoreEagerScope {
@@ -871,7 +871,7 @@ BindExpected<void> StatementBinder::MatchCompoundOrderByCore(const SelectStateme
               const std::size_t column_begin = impl_->source_columns.size();
               constexpr std::size_t maximum = std::numeric_limits<std::uint32_t>::max();
               if (column_begin > maximum || results.size() > maximum - column_begin) {
-                return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                                    "eager comparison column ID overflow"));
               }
               source_scope_.states.clear();
@@ -954,7 +954,7 @@ BindExpected<void> StatementBinder::BindCompoundOrderBy(const SelectStatement& s
   for (std::size_t term_index = 0; term_index < matches.size(); ++term_index) {
     if (!matches[term_index].result_column.has_value()) {
       return std::unexpected(
-          BinderError(BindErrorCode::kCompoundOrderByTerm, select.order_by[term_index].span,
+          BinderError(BindErrorCode::CompoundOrderByTerm, select.order_by[term_index].span,
                       std::to_string(term_index + 1U) +
                           " ORDER BY term does not match any column in the result set"));
     }
@@ -976,19 +976,19 @@ BindExpected<void> StatementBinder::BindCompoundOrderBy(const SelectStatement& s
         OrderByHasExplicitCollation(term.expression) && properties.collation.has_value()
             ? *properties.collation
             : ActiveQuery().compound_collations[*result_column];
-    if (ActiveQuery().destination != BoundQueryDestination::kExists) {
+    if (ActiveQuery().destination != BoundQueryDestination::Exists) {
       BindExpected<void> required = RequireCollation(collation, term.span);
       if (!required.has_value()) {
         return required;
       }
     }
     const SortOrder order =
-        term.order == SortOrder::kDescending ? SortOrder::kDescending : SortOrder::kAscending;
+        term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending;
     const BoundNullPlacement null_placement =
-        term.null_order == NullOrder::kFirst  ? BoundNullPlacement::kFirst
-        : term.null_order == NullOrder::kLast ? BoundNullPlacement::kLast
-        : order == SortOrder::kDescending     ? BoundNullPlacement::kLast
-                                              : BoundNullPlacement::kFirst;
+        term.null_order == NullOrder::First  ? BoundNullPlacement::First
+        : term.null_order == NullOrder::Last ? BoundNullPlacement::Last
+        : order == SortOrder::Descending     ? BoundNullPlacement::Last
+                                             : BoundNullPlacement::First;
     ActiveQuery().order_by.push_back(BoundOrderingTerm{
         .expression = *expression,
         .collation = collation,
@@ -1001,7 +1001,7 @@ BindExpected<void> StatementBinder::BindCompoundOrderBy(const SelectStatement& s
   if (auto registered = BindCompoundAggregateOrderingCopies(); !registered.has_value()) {
     return registered;
   }
-  active_aggregate_phase_ = AggregateOccurrencePhase::kResult;
+  active_aggregate_phase_ = AggregateOccurrencePhase::Result;
   return {};
 }
 
@@ -1020,11 +1020,11 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
     }
 
     BindExpected<BoundExpressionId> expression = std::unexpected(
-        BinderError(BindErrorCode::kInternalInvariant, span, "GROUP BY expression was not bound"));
+        BinderError(BindErrorCode::InternalInvariant, span, "GROUP BY expression was not bound"));
     if (ordinal->has_value()) {
       if (**ordinal < 1 || std::cmp_greater(**ordinal, impl_->result_columns.size())) {
         return std::unexpected(
-            BinderError(BindErrorCode::kGroupByTermOutOfRange, span,
+            BinderError(BindErrorCode::GroupByTermOutOfRange, span,
                         std::to_string(term_index + 1U) +
                             " GROUP BY term out of range - should be between 1 and " +
                             std::to_string(impl_->result_columns.size())));
@@ -1037,13 +1037,13 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
           Properties(impl_->result_columns[*result_column].expression).contains_window;
       if (ordinal_window_reference) {
         return std::unexpected(
-            BinderError(BindErrorCode::kAggregateMisuse, span,
+            BinderError(BindErrorCode::AggregateMisuse, span,
                         "window functions are not allowed in the GROUP BY clause"));
       }
       const BindScope copy_scope{
           .source_columns = true,
           .result_aliases = false,
-          .aggregates = AggregatePermission::kGrouping,
+          .aggregates = AggregatePermission::Grouping,
       };
       const NameScopeView names = CurrentNameScope(copy_scope);
       if (definition.has_subqueries) {
@@ -1063,7 +1063,7 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
       expression = BindExpression(syntax, BindScope{
                                               .source_columns = true,
                                               .result_aliases = true,
-                                              .aggregates = AggregatePermission::kGrouping,
+                                              .aggregates = AggregatePermission::Grouping,
                                           });
     }
     if (!expression.has_value()) {
@@ -1071,12 +1071,12 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
     }
     if (Properties(*expression).contains_window || ordinal_window_reference) {
       return std::unexpected(
-          BinderError(BindErrorCode::kAggregateMisuse, span,
+          BinderError(BindErrorCode::AggregateMisuse, span,
                       "window functions are not allowed in the GROUP BY clause"));
     }
     if (Properties(*expression).contains_aggregate || ordinal_aggregate_reference) {
       return std::unexpected(
-          BinderError(BindErrorCode::kAggregateMisuse, span,
+          BinderError(BindErrorCode::AggregateMisuse, span,
                       "aggregate functions are not allowed in the GROUP BY clause"));
     }
 
@@ -1173,14 +1173,14 @@ BindExpected<std::optional<std::int64_t>> StatementBinder::ClassifyOrderByIntege
     }
     if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload);
         unary != nullptr &&
-        (unary->op == UnaryOperator::kPositive || unary->op == UnaryOperator::kNegative)) {
-      negate = negate != (unary->op == UnaryOperator::kNegative);
+        (unary->op == UnaryOperator::Positive || unary->op == UnaryOperator::Negative)) {
+      negate = negate != (unary->op == UnaryOperator::Negative);
       allow_collate = false;
       id = unary->operand;
       continue;
     }
     const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
-    if (literal == nullptr || literal->kind != LiteralKind::kInteger) {
+    if (literal == nullptr || literal->kind != LiteralKind::Integer) {
       return std::optional<std::int64_t>{};
     }
     if (auto validated = ValidateLiteralToken(*literal); !validated.has_value()) {
@@ -1261,7 +1261,7 @@ BindExpected<bool> StatementBinder::NativeExpressionsEquivalent(BoundExpressionI
 }
 
 BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
-  active_aggregate_phase_ = AggregateOccurrencePhase::kOrderBy;
+  active_aggregate_phase_ = AggregateOccurrencePhase::OrderBy;
   ActiveQuery().order_by.reserve(select.order_by.size());
   for (std::size_t term_index = 0; term_index < select.order_by.size(); ++term_index) {
     const OrderingTerm& term = select.order_by[term_index];
@@ -1278,7 +1278,7 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
       if (ordinal->has_value()) {
         if (**ordinal < 1 || std::cmp_greater(**ordinal, impl_->result_columns.size())) {
           return std::unexpected(
-              BinderError(BindErrorCode::kOrderByTermOutOfRange, term.span,
+              BinderError(BindErrorCode::OrderByTermOutOfRange, term.span,
                           std::to_string(term_index + 1U) +
                               " ORDER BY term out of range - should be between 1 and " +
                               std::to_string(impl_->result_columns.size())));
@@ -1303,14 +1303,14 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
                       .result_aliases = true,
                       .aggregates =
                           active_core_is_aggregate_ ||
-                                  ActiveQuery().destination == BoundQueryDestination::kExists ||
+                                  ActiveQuery().destination == BoundQueryDestination::Exists ||
                                   !discarded_order_bindings_.empty()
-                              ? AggregatePermission::kAllowed
+                              ? AggregatePermission::Allowed
                           : source_scope_.table_sources.empty()
-                              ? AggregatePermission::kDiscardedLocalOrder
-                              : AggregatePermission::kOuterOnly,
-                      .windows = WindowPermission::kAllowed,
-                      .requires_value = ActiveQuery().destination != BoundQueryDestination::kExists,
+                              ? AggregatePermission::DiscardedLocalOrder
+                              : AggregatePermission::OuterOnly,
+                      .windows = WindowPermission::Allowed,
+                      .requires_value = ActiveQuery().destination != BoundQueryDestination::Exists,
                   });
     if (!expression.has_value()) {
       return std::unexpected(std::move(expression.error()));
@@ -1337,19 +1337,19 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
     if (!collation.has_value()) {
       return std::unexpected(std::move(collation.error()));
     }
-    if (ActiveQuery().destination != BoundQueryDestination::kExists) {
+    if (ActiveQuery().destination != BoundQueryDestination::Exists) {
       BindExpected<void> required = RequireCollation(*collation, term.span);
       if (!required.has_value()) {
         return std::unexpected(std::move(required.error()));
       }
     }
     const SortOrder order =
-        term.order == SortOrder::kDescending ? SortOrder::kDescending : SortOrder::kAscending;
+        term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending;
     const BoundNullPlacement null_placement =
-        term.null_order == NullOrder::kFirst  ? BoundNullPlacement::kFirst
-        : term.null_order == NullOrder::kLast ? BoundNullPlacement::kLast
-        : order == SortOrder::kDescending     ? BoundNullPlacement::kLast
-                                              : BoundNullPlacement::kFirst;
+        term.null_order == NullOrder::First  ? BoundNullPlacement::First
+        : term.null_order == NullOrder::Last ? BoundNullPlacement::Last
+        : order == SortOrder::Descending     ? BoundNullPlacement::Last
+                                             : BoundNullPlacement::First;
     ActiveQuery().order_by.emplace_back(BoundOrderingTerm{
         .expression = *expression,
         .collation = *collation,
@@ -1366,7 +1366,7 @@ StatementBinder::BindingStepResult StatementBinder::ResumeAggregateBinding(
     BindingFrame& frame, const BoundExpressionId* child) {
   const Expression& expression = tree_.expression(frame.syntax);
   if (!frame.aggregate_work.has_value()) {
-    return CompleteBinding(RejectExpression(BindErrorCode::kInternalInvariant, expression.span,
+    return CompleteBinding(RejectExpression(BindErrorCode::InternalInvariant, expression.span,
                                             "aggregate continuation has no work owner"));
   }
   auto& work = *frame.aggregate_work;
@@ -1400,14 +1400,14 @@ StatementBinder::BindingStepResult StatementBinder::ResumeAggregateBinding(
     }
     return FinishAggregateBinding(frame, call, expression.span, work);
   }
-  return CompleteBinding(RejectExpression(BindErrorCode::kInternalInvariant, expression.span,
+  return CompleteBinding(RejectExpression(BindErrorCode::InternalInvariant, expression.span,
                                           "aggregate continuation phase is invalid"));
 }
 
 StatementBinder::BindingStepResult StatementBinder::BeginAggregateBinding(
     BindingFrame& frame, const FunctionCallExpression& call, SourceSpan span, bool has_wildcard) {
   if (frame.scope.purpose == BindingPurpose::OrdinaryNames &&
-      frame.scope.aggregates == AggregatePermission::kProhibited) {
+      frame.scope.aggregates == AggregatePermission::Prohibited) {
     if (auto recorded = RecordOrdinaryNameDiagnostic(RejectAggregateMisuse(*frame.aggregate, span));
         !recorded.has_value()) {
       return std::unexpected(std::move(recorded.error()));
@@ -1415,7 +1415,7 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateBinding(
   }
   auto& work = frame.aggregate_work.emplace(AggregateBindingWork{});
   if (frame.scope.purpose == BindingPurpose::ComparisonNames &&
-      frame.scope.aggregates != AggregatePermission::kProhibited) {
+      frame.scope.aggregates != AggregatePermission::Prohibited) {
     comparison_names_->encountered_aggregate = true;
   }
   work.checkpoint = SaveBindingArena();
@@ -1427,11 +1427,11 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateBinding(
   work.argument_scope = frame.scope;
   work.argument_scope.requires_value =
       frame.scope.purpose == BindingPurpose::Executable &&
-      (frame.scope.requires_value || active_aggregate_phase_ != AggregateOccurrencePhase::kOrderBy);
+      (frame.scope.requires_value || active_aggregate_phase_ != AggregateOccurrencePhase::OrderBy);
   work.argument_scope.requires_scalar_width =
       !work.discarded_local_order &&
-      frame.scope.aggregates != AggregatePermission::kDiscardedLocalOrder;
-  work.argument_scope.aggregates = AggregatePermission::kProhibited;
+      frame.scope.aggregates != AggregatePermission::DiscardedLocalOrder;
+  work.argument_scope.aggregates = AggregatePermission::Prohibited;
   frame.phase = BindingPhase::AggregateArguments;
   if (!has_wildcard) {
     frame.arguments.reserve(call.arguments.size());
@@ -1445,7 +1445,7 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateBinding(
 StatementBinder::BindingStepResult StatementBinder::BeginAggregateModifiers(
     BindingFrame& frame, const FunctionCallExpression& call, SourceSpan span,
     AggregateBindingWork& work) {
-  if (frame.scope.aggregates == AggregatePermission::kProhibited) {
+  if (frame.scope.aggregates == AggregatePermission::Prohibited) {
     if (frame.scope.purpose == BindingPurpose::OrdinaryNames) {
       return BindingStep{SuppressedNameFailure{}};
     }
@@ -1453,7 +1453,7 @@ StatementBinder::BindingStepResult StatementBinder::BeginAggregateModifiers(
   }
   work.modifier_scope = work.argument_scope;
   if (work.discarded_local_order ||
-      frame.scope.aggregates == AggregatePermission::kDiscardedLocalOrder) {
+      frame.scope.aggregates == AggregatePermission::DiscardedLocalOrder) {
     work.modifier_scope.requires_value = false;
   }
   if (frame.scope.purpose != BindingPurpose::Executable
@@ -1478,7 +1478,7 @@ StatementBinder::BindingStepResult StatementBinder::NextAggregateModifier(
   if (call.filter.has_value()) {
     frame.phase = BindingPhase::AggregateFilter;
     BindScope filter_scope = frame.scope;
-    filter_scope.aggregates = AggregatePermission::kProhibited;
+    filter_scope.aggregates = AggregatePermission::Prohibited;
     filter_scope.requires_value = work.modifier_scope.requires_value;
     filter_scope.requires_scalar_width = work.modifier_scope.requires_scalar_width;
     return DescendBinding(*call.filter, filter_scope);
@@ -1513,12 +1513,12 @@ BindExpected<BoundOrderingTerm> StatementBinder::FinishAggregateOrderingTerm(
     }
   }
   const SortOrder order =
-      term.order == SortOrder::kDescending ? SortOrder::kDescending : SortOrder::kAscending;
+      term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending;
   const BoundNullPlacement null_placement =
-      term.null_order == NullOrder::kFirst  ? BoundNullPlacement::kFirst
-      : term.null_order == NullOrder::kLast ? BoundNullPlacement::kLast
-      : order == SortOrder::kDescending     ? BoundNullPlacement::kLast
-                                            : BoundNullPlacement::kFirst;
+      term.null_order == NullOrder::First  ? BoundNullPlacement::First
+      : term.null_order == NullOrder::Last ? BoundNullPlacement::Last
+      : order == SortOrder::Descending     ? BoundNullPlacement::Last
+                                           : BoundNullPlacement::First;
   return BoundOrderingTerm{
       .expression = expression,
       .collation = *collation,
@@ -1565,7 +1565,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
   };
   const auto inspect = [&](BoundExpressionId id) {
     return VisitQueryDependencies(impl_->expressions, impl_->source_columns, id, CaptureLookup(),
-                                  BoundSourceDependency::kBinding, dependency);
+                                  BoundSourceDependency::Binding, dependency);
   };
   bool valid_ownership = std::ranges::all_of(arguments, inspect);
   for (const BoundOrderingTerm& term : order_by) {
@@ -1575,7 +1575,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     valid_ownership = valid_ownership && inspect(*filter);
   }
   if (!valid_ownership) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "aggregate has invalid source dependencies"));
   }
 
@@ -1590,7 +1590,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
             ? nullptr
             : AggregateInvocationForExpression(aggregate.expression, *call_expression);
     if (invocation == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                          "aggregate context has no invocation"));
     }
     source_anchored = source_anchored || invocation->source_anchored;
@@ -1619,7 +1619,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
       }
     }
     if (selected == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                          "aggregate owner scope is unavailable"));
     }
     owner_scope = *selected;
@@ -1628,17 +1628,17 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     if (aggregate.query == owner_scope.query ||
         IsQueryAncestor(owner_scope.query, aggregate.query)) {
       return std::unexpected(
-          BinderError(BindErrorCode::kAggregateMisuse, span,
+          BinderError(BindErrorCode::AggregateMisuse, span,
                       "misuse of aggregate function " + std::string{function.name()} + "()"));
     }
     if (!IsQueryAncestor(aggregate.query, owner_scope.query)) {
       return std::unexpected(
-          BinderError(BindErrorCode::kInternalInvariant, span, "aggregate context is not lexical"));
+          BinderError(BindErrorCode::InternalInvariant, span, "aggregate context is not lexical"));
     }
   }
-  if (scope.aggregates == AggregatePermission::kOuterOnly && owner_scope.query == active_query_) {
+  if (scope.aggregates == AggregatePermission::OuterOnly && owner_scope.query == active_query_) {
     return std::unexpected(
-        BinderError(BindErrorCode::kAggregateMisuse, span,
+        BinderError(BindErrorCode::AggregateMisuse, span,
                     "misuse of aggregate function " + std::string{function.name()} + "()"));
   }
   const auto rollback_binding =
@@ -1651,16 +1651,16 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     if (IsQueryAncestor(discarded_query, owner_scope.query)) {
       retain = false;
     } else if (IsQueryAncestor(owner_scope.query, discarded_query)) {
-      if (owner_scope.aggregate_permission == AggregatePermission::kGrouping) {
+      if (owner_scope.aggregate_permission == AggregatePermission::Grouping) {
         return std::unexpected(
-            BinderError(BindErrorCode::kAggregateMisuse, span,
+            BinderError(BindErrorCode::AggregateMisuse, span,
                         "aggregate functions are not allowed in the GROUP BY clause"));
       }
-      retain = owner_scope.aggregate_permission == AggregatePermission::kAllowed &&
-               (owner_scope.aggregate_phase != AggregateOccurrencePhase::kOrderBy ||
+      retain = owner_scope.aggregate_permission == AggregatePermission::Allowed &&
+               (owner_scope.aggregate_phase != AggregateOccurrencePhase::OrderBy ||
                 owner_scope.aggregate_was_established);
     } else {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                          "discarded aggregate owner is not lexical"));
     }
     RestoreBindingArena(aggregate_checkpoint);
@@ -1672,7 +1672,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                               ExpressionFlagSource::Syntax);
     }
     BindScope replay_scope = scope;
-    replay_scope.aggregates = AggregatePermission::kAllowed;
+    replay_scope.aggregates = AggregatePermission::Allowed;
     replay_scope.requires_value = true;
     replay_scope.requires_scalar_width = true;
     const RestoreMode restore_replay{
@@ -1685,15 +1685,15 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     };
     return BindExpressionTemplateCopy(syntax, definition_scope, replay_scope, span, false);
   }
-  if (scope.aggregates == AggregatePermission::kDiscardedLocalOrder &&
+  if (scope.aggregates == AggregatePermission::DiscardedLocalOrder &&
       owner_scope.query != active_query_) {
-    if (owner_scope.aggregate_permission == AggregatePermission::kGrouping) {
+    if (owner_scope.aggregate_permission == AggregatePermission::Grouping) {
       return std::unexpected(
-          BinderError(BindErrorCode::kAggregateMisuse, span,
+          BinderError(BindErrorCode::AggregateMisuse, span,
                       "aggregate functions are not allowed in the GROUP BY clause"));
     }
-    const bool retain = owner_scope.aggregate_permission == AggregatePermission::kAllowed &&
-                        (owner_scope.aggregate_phase != AggregateOccurrencePhase::kOrderBy ||
+    const bool retain = owner_scope.aggregate_permission == AggregatePermission::Allowed &&
+                        (owner_scope.aggregate_phase != AggregateOccurrencePhase::OrderBy ||
                          owner_scope.aggregate_was_established);
     RestoreBindingArena(aggregate_checkpoint);
     if (!retain) {
@@ -1701,7 +1701,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                               ExpressionFlagSource::Syntax);
     }
     BindScope replay_scope = scope;
-    replay_scope.aggregates = AggregatePermission::kAllowed;
+    replay_scope.aggregates = AggregatePermission::Allowed;
     replay_scope.requires_value = true;
     replay_scope.requires_scalar_width = true;
     const RestoreMode restore_type_info{
@@ -1721,20 +1721,20 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                  IsQueryAncestor(rollback_binding->query, context.query);
         });
     if (vanished_alias) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, span,
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, span,
                                          "discarded outer aggregate aliases are not supported"));
     }
     if (!aggregate_dependencies.empty()) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, span,
+      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, span,
                                          "discarded nested outer aggregates are not supported"));
     }
-    if (owner_scope.aggregate_permission == AggregatePermission::kGrouping) {
+    if (owner_scope.aggregate_permission == AggregatePermission::Grouping) {
       return std::unexpected(
-          BinderError(BindErrorCode::kAggregateMisuse, span,
+          BinderError(BindErrorCode::AggregateMisuse, span,
                       "aggregate functions are not allowed in the GROUP BY clause"));
     }
-    retain_deferred = owner_scope.aggregate_permission == AggregatePermission::kAllowed &&
-                      (owner_scope.aggregate_phase != AggregateOccurrencePhase::kOrderBy ||
+    retain_deferred = owner_scope.aggregate_permission == AggregatePermission::Allowed &&
+                      (owner_scope.aggregate_phase != AggregateOccurrencePhase::OrderBy ||
                        owner_scope.aggregate_was_established);
   }
   bool argument_reuses_single_order_key = false;
@@ -1764,7 +1764,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
       return std::unexpected(std::move(required.error()));
     }
   }
-  if (scope.aggregates == AggregatePermission::kDiscardedLocalOrder &&
+  if (scope.aggregates == AggregatePermission::DiscardedLocalOrder &&
       owner_scope.query == active_query_) {
     discarded_order_saw_aggregate_ = true;
     RestoreBindingArena(aggregate_checkpoint);
@@ -1772,11 +1772,11 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                             ExpressionFlagSource::Syntax);
   }
   if (pending_aggregates_.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "pending aggregate invocation ID overflow"));
   }
   ExpressionProperties properties = PropagatedExplicitProperties(arguments);
-  properties.affinity = TypeAffinity::kNone;
+  properties.affinity = TypeAffinity::None;
   properties.contains_aggregate = owner_scope.query == active_query_;
   properties.references_aggregate = true;
   const BoundAggregateInvocationId pending_id{
@@ -1832,7 +1832,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     while (replay_definition->query.value() > rollback_binding->query_prefix) {
       replay_definition = VisibleOuterNames(*replay_definition);
       if (replay_definition == nullptr) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                            "discarded aggregate has no surviving name scope"));
       }
     }
@@ -1840,7 +1840,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     replay_scope.source_columns = replay_definition->scope.source_columns;
     replay_scope.result_aliases = replay_definition->scope.result_aliases;
     replay_scope.outer_names = replay_definition->scope.outer_names;
-    replay_scope.aggregates = AggregatePermission::kAllowed;
+    replay_scope.aggregates = AggregatePermission::Allowed;
     replay_scope.requires_value = true;
     replay_scope.requires_scalar_width = true;
     deferred_aggregate_replays_.push_back(DeferredAggregateReplay{

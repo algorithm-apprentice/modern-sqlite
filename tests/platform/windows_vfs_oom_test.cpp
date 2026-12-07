@@ -110,7 +110,7 @@ template <typename T>
 [[nodiscard]] bool MatchesAllocationResult(const modern_sqlite::Result<T>& result,
                                            std::optional<std::size_t> failure) {
   if (failure.has_value()) {
-    if (!result.has_value() && result.error().code() == modern_sqlite::ErrorCode::kOutOfMemory) {
+    if (!result.has_value() && result.error().code() == modern_sqlite::ErrorCode::OutOfMemory) {
       return true;
     }
     std::fputs("allocation failure was not returned as a typed out-of-memory error\n", stderr);
@@ -159,14 +159,14 @@ template <typename T>
   std::size_t allocations = 0;
   {
     FileOpenOptions options{
-        .access = FileAccessMode::kReadWrite,
+        .access = FileAccessMode::ReadWrite,
         .create = true,
         .exclusive_create = true,
     };
     if (mode == "open" || mode == "temporary") {
       const bool temporary = mode == "temporary";
       if (temporary) {
-        options.kind = FileKind::kTemporaryDatabase;
+        options.kind = FileKind::TemporaryDatabase;
         options.delete_on_close = true;
       }
       Arm(failure);
@@ -197,7 +197,7 @@ template <typename T>
       std::optional<MutableByteView> retained;
       if (growth) {
         auto initial = opened->file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                     SharedMemoryMapMode::kExtend);
+                                                     SharedMemoryMapMode::Extend);
         if (!initial.has_value() || !initial->has_value()) {
           std::fputs("could not prepare the existing mapped view\n", stderr);
           return 1;
@@ -208,7 +208,7 @@ template <typename T>
       const SharedMemoryRegionIndex region{growth ? 2U : 0U};
       Arm(failure);
       auto mapped =
-          opened->file->MapSharedMemory(region, ByteCount{4096}, SharedMemoryMapMode::kExtend);
+          opened->file->MapSharedMemory(region, ByteCount{4096}, SharedMemoryMapMode::Extend);
       allocations = Disarm();
       if (!MatchesAllocationResult(mapped, failure)) {
         return 1;
@@ -218,14 +218,14 @@ template <typename T>
         return 1;
       }
       auto recovered =
-          opened->file->MapSharedMemory(region, ByteCount{4096}, SharedMemoryMapMode::kExtend);
+          opened->file->MapSharedMemory(region, ByteCount{4096}, SharedMemoryMapMode::Extend);
       if (!recovered.has_value() || !recovered->has_value() ||
           recovered->value().front() != std::byte{0}) {
         std::fputs("mapping allocation failure did not preserve retryable zero-filled growth\n",
                    stderr);
         return 1;
       }
-      if (!opened->file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value()) {
+      if (!opened->file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value()) {
         std::fputs("could not clean up the mapping allocation fixture\n", stderr);
         return 1;
       }

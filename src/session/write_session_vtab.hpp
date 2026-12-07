@@ -43,12 +43,12 @@ struct CreateVirtualTableContext {
 
 struct PreparedVirtualTableMutation {
   enum class Kind : std::uint8_t {
-    kInsert,
-    kUpdate,
-    kDelete,
+    Insert,
+    Update,
+    Delete,
   };
 
-  Kind kind = Kind::kInsert;
+  Kind kind = Kind::Insert;
   std::string table_name{};
   std::string sql_text{};
   CatalogVersion required_catalog_version{};

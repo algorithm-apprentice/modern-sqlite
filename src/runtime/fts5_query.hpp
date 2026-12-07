@@ -27,14 +27,14 @@ struct Fts5Phrase {
 
 struct Fts5QueryNode {
   enum class Kind : std::uint8_t {
-    kPhrase,
-    kNear,
-    kAnd,
-    kOr,
-    kNot,
+    Phrase,
+    Near,
+    And,
+    Or,
+    Not,
   };
 
-  Kind kind = Kind::kPhrase;
+  Kind kind = Kind::Phrase;
   // Column bitmask filter (if non-empty, only columns with allowed_columns[c] == true match).
   std::vector<bool> allowed_columns{};
   // For kPhrase: phrases.size() == 1. For kNear: phrases.size() >= 1.

@@ -28,7 +28,7 @@ struct PlaybackScript {
   std::optional<JournalPlaybackInfo> info;
   std::vector<PlaybackRecord> records;
   std::optional<std::size_t> failing_next;
-  ErrorCode next_error = ErrorCode::kIo;
+  ErrorCode next_error = ErrorCode::Io;
   bool trace_destruction = false;
 };
 
@@ -92,7 +92,7 @@ class RecordingBackend final : public JournalBackend {
   std::vector<bool> release_rewinds;
   std::optional<std::string> failing_event;
   int failures_remaining = 0;
-  ErrorCode failure_code = ErrorCode::kIo;
+  ErrorCode failure_code = ErrorCode::Io;
   std::optional<std::string> throwing_event;
   bool playback_destroyed = false;
   bool savepoint_completion_saw_destroyed_playback = false;
@@ -100,32 +100,32 @@ class RecordingBackend final : public JournalBackend {
   PlaybackScript transaction_playback{
       .info =
           JournalPlaybackInfo{
-              .kind = JournalPlaybackKind::kTransactionRollback,
+              .kind = JournalPlaybackKind::TransactionRollback,
               .page_size = ByteCount{512},
               .original_page_count = 8,
           },
       .records = {},
       .failing_next = std::nullopt,
-      .next_error = ErrorCode::kIo,
+      .next_error = ErrorCode::Io,
       .trace_destruction = false,
   };
   PlaybackScript savepoint_playback{
       .info =
           JournalPlaybackInfo{
-              .kind = JournalPlaybackKind::kSavepointRollback,
+              .kind = JournalPlaybackKind::SavepointRollback,
               .page_size = ByteCount{512},
               .original_page_count = 8,
           },
       .records = {},
       .failing_next = std::nullopt,
-      .next_error = ErrorCode::kIo,
+      .next_error = ErrorCode::Io,
       .trace_destruction = false,
   };
   PlaybackScript hot_playback{
       .info = std::nullopt,
       .records = {},
       .failing_next = std::nullopt,
-      .next_error = ErrorCode::kIo,
+      .next_error = ErrorCode::Io,
       .trace_destruction = false,
   };
   bool null_savepoint_playback = false;
@@ -233,7 +233,7 @@ class RecordingTarget final : public JournalRecoveryTarget {
   std::vector<PageNumber> restored_pages;
   std::optional<std::string> failing_event;
   int failures_remaining = 0;
-  ErrorCode failure_code = ErrorCode::kIo;
+  ErrorCode failure_code = ErrorCode::Io;
 
   [[nodiscard]] Status PreparePlayback(JournalPlaybackInfo) override {
     return Event("target-prepare");
@@ -301,7 +301,7 @@ TEST(JournalTransaction, ValidatesTransactionOptionsBeforeOpeningTheBackend) {
                                                                .original_page_count = 1,
                                                            });
   ASSERT_FALSE(bad_page.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, bad_page.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, bad_page.error().code());
 
   const auto bad_sector = JournalTransaction::Begin(backend, JournalTransactionInfo{
                                                                  .page_size = ByteCount{4096},
@@ -309,7 +309,7 @@ TEST(JournalTransaction, ValidatesTransactionOptionsBeforeOpeningTheBackend) {
                                                                  .original_page_count = 1,
                                                              });
   ASSERT_FALSE(bad_sector.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, bad_sector.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, bad_sector.error().code());
   EXPECT_TRUE(backend.trace.empty());
 }
 
@@ -326,20 +326,20 @@ TEST(JournalTransaction, CapturesOnceAndEnforcesCommitOrdering) {
   const auto unsynced_write =
       transaction->AuthorizeDatabaseWrite(PageNumber{3}, RollbackImageDurability::Unsynchronized);
   ASSERT_FALSE(unsynced_write.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, unsynced_write.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, unsynced_write.error().code());
   ASSERT_TRUE(transaction->SyncJournal().has_value());
   ASSERT_TRUE(transaction->AuthorizeDatabaseWrite(PageNumber{3}, RollbackImageDurability::Durable)
                   .has_value());
 
   const auto unsynced_commit = transaction->Commit();
   ASSERT_FALSE(unsynced_commit.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, unsynced_commit.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, unsynced_commit.error().code());
   ASSERT_TRUE(transaction->MarkDatabaseSynced().has_value());
   ASSERT_TRUE(transaction->Commit().has_value());
 
   EXPECT_EQ((std::vector<std::string>{"begin", "append-main", "sync", "finalize-commit"}),
             backend.trace);
-  EXPECT_EQ(JournalTransactionState::kFinished, transaction->state());
+  EXPECT_EQ(JournalTransactionState::Finished, transaction->state());
 }
 
 TEST(JournalTransaction, ReportsWhetherTransactionOrSavepointCaptureIsStillRequired) {
@@ -407,14 +407,14 @@ TEST(JournalTransaction, PreservesUnpublishedSavepointAllocationFailure) {
       } else {
         backend.failing_event = "create-savepoint";
         backend.failures_remaining = 1;
-        backend.failure_code = ErrorCode::kOutOfMemory;
+        backend.failure_code = ErrorCode::OutOfMemory;
       }
 
       const auto failed = transaction->CreateSavepoint(9);
 
       ASSERT_FALSE(failed.has_value());
-      EXPECT_EQ(ErrorCode::kOutOfMemory, failed.error().code());
-      ASSERT_EQ(JournalTransactionState::kActive, transaction->state());
+      EXPECT_EQ(ErrorCode::OutOfMemory, failed.error().code());
+      ASSERT_EQ(JournalTransactionState::Active, transaction->state());
       EXPECT_FALSE(transaction->failure_code().has_value());
       EXPECT_EQ(1U, transaction->savepoint_count());
       EXPECT_FALSE(transaction->NeedsCapture(PageNumber{1}));
@@ -450,9 +450,9 @@ TEST(JournalTransaction, SavepointBackendIoFailureStillRequiresFullRollback) {
   const auto failed = transaction->CreateSavepoint(9);
 
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
-  EXPECT_EQ(ErrorCode::kIo, transaction->failure_code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
+  EXPECT_EQ(ErrorCode::Io, transaction->failure_code());
   EXPECT_EQ(1U, transaction->savepoint_count());
   EXPECT_FALSE(transaction->CreateSavepoint(9).has_value());
   RecordingTarget target(backend.trace);
@@ -474,7 +474,7 @@ TEST(JournalTransaction, ValidatesPageImagesAndRejectsTheLockingPage) {
        }) {
     const auto captured = transaction->CapturePage(image);
     ASSERT_FALSE(captured.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, captured.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, captured.error().code());
   }
   EXPECT_EQ((std::vector<std::string>{"begin"}), backend.trace);
 }
@@ -531,7 +531,7 @@ TEST(JournalTransaction, ReleasesTheTargetSavepointAndEveryNestedSavepoint) {
 
   const auto stale = transaction->ReleaseSavepoint(*third);
   ASSERT_FALSE(stale.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, stale.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, stale.error().code());
   EXPECT_EQ(1U, EventCount(backend, "release-savepoint"));
 }
 
@@ -585,7 +585,7 @@ TEST(JournalTransaction, RejectsALiveForeignSavepointWithoutBackendIo) {
   const auto released = second->ReleaseSavepoint(*first_savepoint);
 
   ASSERT_FALSE(released.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, released.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, released.error().code());
   EXPECT_EQ(1U, second->savepoint_count());
   EXPECT_EQ(0U, EventCount(second_backend, "release-savepoint"));
 }
@@ -613,7 +613,7 @@ TEST(JournalTransaction, RejectsAStaleSavepointFromAPriorTransactionWithoutBacke
   const auto released = second->ReleaseSavepoint(*stale_savepoint);
 
   ASSERT_FALSE(released.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, released.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, released.error().code());
   EXPECT_EQ(1U, second->savepoint_count());
   EXPECT_EQ(release_count, EventCount(backend, "release-savepoint"));
 }
@@ -632,8 +632,8 @@ TEST(JournalTransaction, ReleaseFailureRetainsSavepointsAndRequiresRollback) {
   const auto released = transaction->ReleaseSavepoint(*first);
 
   ASSERT_FALSE(released.has_value());
-  EXPECT_EQ(ErrorCode::kIo, released.error().code());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  EXPECT_EQ(ErrorCode::Io, released.error().code());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
   EXPECT_EQ(2U, transaction->savepoint_count());
   backend.failing_event.reset();
   RecordingTarget target(backend.trace);
@@ -652,7 +652,7 @@ TEST(JournalTransaction, RequiresEveryOldPageInALargeSectorBeforeWriting) {
   const auto incomplete =
       transaction->AuthorizeDatabaseWrite(PageNumber{3}, RollbackImageDurability::Durable);
   ASSERT_FALSE(incomplete.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, incomplete.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, incomplete.error().code());
 
   for (std::uint32_t page_number = 1; page_number <= 8; ++page_number) {
     ASSERT_TRUE(transaction->CapturePage(Image(page_number, page)).has_value());
@@ -748,7 +748,7 @@ TEST(JournalTransaction, SavepointRollbackRetainsDirtyJournalAndItsPreviousSyncB
     EXPECT_EQ((std::vector<PageNumber>{PageNumber{2}}), target.restored_pages);
     const auto synced = transaction->SyncJournal();
     ASSERT_FALSE(synced.has_value());
-    EXPECT_EQ(ErrorCode::kIo, synced.error().code());
+    EXPECT_EQ(ErrorCode::Io, synced.error().code());
     EXPECT_EQ(previously_synced, transaction->journal_ever_synced());
     EXPECT_TRUE(transaction->main_journal_dirty());
     ASSERT_TRUE(transaction->Rollback(target).has_value());
@@ -766,7 +766,7 @@ TEST(JournalTransaction, ResizeRequiresEveryApplicableRollbackImage) {
 
   const auto missing = transaction->AuthorizeDatabaseResize(new_page);
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, missing.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing.error().code());
 
   const PageBytes page{};
   ASSERT_TRUE(transaction->CapturePage(Image(11, page)).has_value());
@@ -790,14 +790,14 @@ TEST(JournalTransaction, DatabaseFailureLatchesRollbackOnlyState) {
   ASSERT_TRUE(transaction->AuthorizeDatabaseWrite(PageNumber{1}, RollbackImageDurability::Durable)
                   .has_value());
 
-  transaction->ReportDatabaseFailure(ErrorCode::kIo);
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  transaction->ReportDatabaseFailure(ErrorCode::Io);
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
   EXPECT_FALSE(transaction->MarkDatabaseSynced().has_value());
   EXPECT_FALSE(transaction->Commit().has_value());
 
   RecordingTarget target(backend.trace);
   EXPECT_TRUE(transaction->Rollback(target).has_value());
-  EXPECT_EQ(JournalTransactionState::kFinished, transaction->state());
+  EXPECT_EQ(JournalTransactionState::Finished, transaction->state());
 }
 
 TEST(JournalTransaction, SavepointRollbackClearsPriorDatabaseSyncAndRetainsTheTarget) {
@@ -877,7 +877,7 @@ TEST(JournalTransaction, CacheOnlyRollbackDoesNotSynchronizeTheMainJournal) {
   EXPECT_EQ(0U, EventCount(backend, "sync"));
   EXPECT_EQ(1U, backend.failures_remaining);
   EXPECT_EQ(1U, EventCount(backend, "finalize-rollback"));
-  EXPECT_EQ(JournalTransactionState::kFinished, transaction->state());
+  EXPECT_EQ(JournalTransactionState::Finished, transaction->state());
   EXPECT_FALSE(transaction->main_journal_dirty());
   EXPECT_FALSE(transaction->journal_ever_synced());
 }
@@ -905,8 +905,8 @@ TEST(JournalTransaction, FullRollbackNextFailureBecomesPersistentAfterTargetMuta
   const auto rolled_back = transaction->Rollback(target);
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kIo, rolled_back.error().code());
-  EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+  EXPECT_EQ(ErrorCode::Io, rolled_back.error().code());
+  EXPECT_EQ(JournalTransactionState::Error, transaction->state());
   EXPECT_EQ((std::vector<PageNumber>{PageNumber{2}}), target.restored_pages);
   EXPECT_EQ(0U, EventCount(backend, "finalize-rollback"));
 }
@@ -967,7 +967,7 @@ TEST(JournalTransaction, NoUsableFirstHeaderFinalizesWithoutTouchingTheTarget) {
 TEST(JournalRecovery, HotRecoverySynchronizesRestoresAndFinalizesInOrder) {
   RecordingBackend backend;
   backend.hot_playback.info = JournalPlaybackInfo{
-      .kind = JournalPlaybackKind::kHotRecovery,
+      .kind = JournalPlaybackKind::HotRecovery,
       .page_size = ByteCount{512},
       .original_page_count = 4,
   };
@@ -1008,7 +1008,7 @@ TEST(JournalRecovery, HotRecoveryWithoutAUsableHeaderOnlyFinalizes) {
 TEST(JournalRecovery, TargetFailureLeavesTheHotJournalUnfinalized) {
   RecordingBackend backend;
   backend.hot_playback.info = JournalPlaybackInfo{
-      .kind = JournalPlaybackKind::kHotRecovery,
+      .kind = JournalPlaybackKind::HotRecovery,
       .page_size = ByteCount{512},
       .original_page_count = 4,
   };
@@ -1020,14 +1020,14 @@ TEST(JournalRecovery, TargetFailureLeavesTheHotJournalUnfinalized) {
   const auto recovered = RecoverHotJournal(backend, target);
 
   ASSERT_FALSE(recovered.has_value());
-  EXPECT_EQ(ErrorCode::kIo, recovered.error().code());
+  EXPECT_EQ(ErrorCode::Io, recovered.error().code());
   EXPECT_EQ(0U, EventCount(backend, "finalize-rollback"));
 }
 
 TEST(JournalRecovery, PropagatesFinalizationFailureAfterSuccessfulPlayback) {
   RecordingBackend backend;
   backend.hot_playback.info = JournalPlaybackInfo{
-      .kind = JournalPlaybackKind::kHotRecovery,
+      .kind = JournalPlaybackKind::HotRecovery,
       .page_size = ByteCount{512},
       .original_page_count = 4,
   };
@@ -1038,7 +1038,7 @@ TEST(JournalRecovery, PropagatesFinalizationFailureAfterSuccessfulPlayback) {
   const auto recovered = RecoverHotJournal(backend, target);
 
   ASSERT_FALSE(recovered.has_value());
-  EXPECT_EQ(ErrorCode::kIo, recovered.error().code());
+  EXPECT_EQ(ErrorCode::Io, recovered.error().code());
   EXPECT_EQ(1U, EventCount(backend, "target-complete"));
   EXPECT_EQ(1U, EventCount(backend, "finalize-rollback"));
 }
@@ -1053,8 +1053,8 @@ TEST(JournalTransaction, AppendFailureAllowsOnlyFullRollback) {
 
   const auto captured = transaction->CapturePage(Image(1, page));
   ASSERT_FALSE(captured.has_value());
-  EXPECT_EQ(ErrorCode::kIo, captured.error().code());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  EXPECT_EQ(ErrorCode::Io, captured.error().code());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
   EXPECT_FALSE(transaction->SyncJournal().has_value());
 
   backend.failing_event.reset();
@@ -1075,7 +1075,7 @@ TEST(JournalTransaction, SavepointPlaybackFailureStillAllowsFullRollback) {
 
   const auto rolled_back = transaction->RollbackToSavepoint(*savepoint, failing_target);
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
 
   RecordingTarget full_target(backend.trace);
   EXPECT_TRUE(transaction->Rollback(full_target).has_value());
@@ -1094,8 +1094,8 @@ TEST(JournalTransaction, SavepointSemanticPlaybackFailureStillAllowsFullRollback
   const auto rolled_back = transaction->RollbackToSavepoint(*savepoint, failing_target);
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, rolled_back.error().code());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  EXPECT_EQ(ErrorCode::Internal, rolled_back.error().code());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
   RecordingTarget full_target(backend.trace);
   EXPECT_TRUE(transaction->Rollback(full_target).has_value());
 }
@@ -1112,8 +1112,8 @@ TEST(JournalTransaction, NullSavepointPlaybackStillAllowsFullRollback) {
   const auto rolled_back = transaction->RollbackToSavepoint(*savepoint, savepoint_target);
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, rolled_back.error().code());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  EXPECT_EQ(ErrorCode::Internal, rolled_back.error().code());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
   EXPECT_EQ(0U, EventCount(backend, "target-prepare"));
   RecordingTarget full_target(backend.trace);
   EXPECT_TRUE(transaction->Rollback(full_target).has_value());
@@ -1130,7 +1130,7 @@ TEST(JournalTransaction, FullRollbackOpenFailureIsRetryableBeforeTargetMutation)
 
   const auto first = transaction->Rollback(target);
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
   EXPECT_EQ(0U, EventCount(backend, "target-prepare"));
 
   backend.failing_event.reset();
@@ -1148,7 +1148,7 @@ TEST(JournalTransaction, FullRollbackTargetFailureBecomesPersistent) {
 
   const auto rolled_back = transaction->Rollback(target);
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+  EXPECT_EQ(JournalTransactionState::Error, transaction->state());
   EXPECT_FALSE(transaction->Rollback(target).has_value());
 }
 
@@ -1167,7 +1167,7 @@ TEST(JournalTransaction, CommitFinalizationFailureBecomesPersistent) {
 
   const auto committed = transaction->Commit();
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+  EXPECT_EQ(JournalTransactionState::Error, transaction->state());
   RecordingTarget target(backend.trace);
   EXPECT_FALSE(transaction->Rollback(target).has_value());
 }
@@ -1187,8 +1187,8 @@ TEST(JournalTransaction, CommitFinalizationAllocationFailureBecomesPersistent) {
   const auto committed = transaction->Commit();
 
   ASSERT_FALSE(committed.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfMemory, committed.error().code());
-  EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+  EXPECT_EQ(ErrorCode::OutOfMemory, committed.error().code());
+  EXPECT_EQ(JournalTransactionState::Error, transaction->state());
 }
 
 TEST(JournalTransaction, RollbackFinalizationAllocationFailureBecomesPersistent) {
@@ -1201,8 +1201,8 @@ TEST(JournalTransaction, RollbackFinalizationAllocationFailureBecomesPersistent)
   const auto rolled_back = transaction->Rollback(target);
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfMemory, rolled_back.error().code());
-  EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+  EXPECT_EQ(ErrorCode::OutOfMemory, rolled_back.error().code());
+  EXPECT_EQ(JournalTransactionState::Error, transaction->state());
 }
 
 TEST(JournalRecovery, HotFinalizationAllocationFailureIsReturned) {
@@ -1213,7 +1213,7 @@ TEST(JournalRecovery, HotFinalizationAllocationFailureIsReturned) {
   const auto recovered = RecoverHotJournal(backend, target);
 
   ASSERT_FALSE(recovered.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfMemory, recovered.error().code());
+  EXPECT_EQ(ErrorCode::OutOfMemory, recovered.error().code());
 }
 
 TEST(JournalTransaction, RejectsInvalidSemanticPlaybackImages) {
@@ -1227,8 +1227,8 @@ TEST(JournalTransaction, RejectsInvalidSemanticPlaybackImages) {
 
   const auto rolled_back = transaction->Rollback(target);
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, rolled_back.error().code());
-  EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+  EXPECT_EQ(ErrorCode::Internal, rolled_back.error().code());
+  EXPECT_EQ(JournalTransactionState::Error, transaction->state());
   EXPECT_TRUE(target.restored_pages.empty());
 }
 
@@ -1247,8 +1247,8 @@ TEST(JournalTransaction, RejectsMissingOrInvalidMainImageDurability) {
     const auto rolled_back = transaction->Rollback(target);
 
     ASSERT_FALSE(rolled_back.has_value());
-    EXPECT_EQ(ErrorCode::kInternal, rolled_back.error().code());
-    EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+    EXPECT_EQ(ErrorCode::Internal, rolled_back.error().code());
+    EXPECT_EQ(JournalTransactionState::Error, transaction->state());
     EXPECT_TRUE(target.restored_pages.empty());
     EXPECT_EQ(0U, EventCount(backend, "finalize-rollback"));
   }
@@ -1257,17 +1257,17 @@ TEST(JournalTransaction, RejectsMissingOrInvalidMainImageDurability) {
 TEST(JournalTransaction, RejectsInvalidPlaybackMetadataBeforeTargetMutation) {
   constexpr std::array<JournalPlaybackInfo, 3> kInvalidMetadata{{
       JournalPlaybackInfo{
-          .kind = JournalPlaybackKind::kHotRecovery,
+          .kind = JournalPlaybackKind::HotRecovery,
           .page_size = ByteCount{512},
           .original_page_count = 8,
       },
       JournalPlaybackInfo{
-          .kind = JournalPlaybackKind::kTransactionRollback,
+          .kind = JournalPlaybackKind::TransactionRollback,
           .page_size = ByteCount{1000},
           .original_page_count = 8,
       },
       JournalPlaybackInfo{
-          .kind = JournalPlaybackKind::kTransactionRollback,
+          .kind = JournalPlaybackKind::TransactionRollback,
           .page_size = ByteCount{512},
           .original_page_count = 7,
       },
@@ -1283,8 +1283,8 @@ TEST(JournalTransaction, RejectsInvalidPlaybackMetadataBeforeTargetMutation) {
     const auto rolled_back = transaction->Rollback(target);
 
     ASSERT_FALSE(rolled_back.has_value());
-    EXPECT_EQ(ErrorCode::kInternal, rolled_back.error().code());
-    EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+    EXPECT_EQ(ErrorCode::Internal, rolled_back.error().code());
+    EXPECT_EQ(JournalTransactionState::Error, transaction->state());
     EXPECT_EQ(0U, EventCount(backend, "target-prepare"));
     EXPECT_EQ(0U, EventCount(backend, "finalize-rollback"));
   }
