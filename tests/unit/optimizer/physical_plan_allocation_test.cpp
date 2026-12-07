@@ -102,19 +102,19 @@ bool fail_allocations = false;
         .name = "items_name",
         .table = TableId{0},
         .root_page = RootPageId{3},
-        .origin = IndexOrigin::kCreateIndex,
+        .origin = IndexOrigin::CreateIndex,
         .key_term_count = 1,
         .terms =
             {
                 CatalogIndexTerm{
                     .target = ColumnId{1},
                     .collation_name = "BINARY",
-                    .order = SortOrder::kAscending,
+                    .order = SortOrder::Ascending,
                 },
                 CatalogIndexTerm{
                     .target = RowIdIndexTerm{},
                     .collation_name = "BINARY",
-                    .order = SortOrder::kAscending,
+                    .order = SortOrder::Ascending,
                 },
             },
     });
@@ -134,11 +134,10 @@ bool fail_allocations = false;
 [[nodiscard]] modern_sqlite::BindEnvironment TestEnvironment() {
   using namespace modern_sqlite;
   static const std::array<ScalarFunction, 2> functions{{
-      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
-                     FunctionCollationUse::kNone, ReturnOne},
-      ScalarFunction{"volatile_key", FunctionArity::Exact(0),
-                     FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
-                     ReturnOne},
+      ScalarFunction{"stable_guard", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ReturnOne},
+      ScalarFunction{"volatile_key", FunctionArity::Exact(0), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, ReturnOne},
   }};
   static const FunctionRegistry registry{functions};
   static const std::array<const Collation*, 1> collations{&BinaryCollation()};

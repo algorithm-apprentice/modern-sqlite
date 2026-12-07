@@ -2468,7 +2468,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/benchmarks/write-baseline-v2/run-manifest.json"
     COMMAND
       "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tools/write_performance_v2.py"
-      validate-baseline
+      validate-historical-baseline
       --repository-root "${PROJECT_SOURCE_DIR}"
       --workloads "${PROJECT_SOURCE_DIR}/tests/performance/write-workloads-v2.json"
       --baseline "${PROJECT_SOURCE_DIR}/benchmarks/write-baseline-v2"

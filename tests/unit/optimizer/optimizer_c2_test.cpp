@@ -93,14 +93,14 @@ namespace {
     return CatalogIndexTerm{
         .target = ColumnId{idx},
         .collation_name = std::move(coll),
-        .order = SortOrder::kAscending,
+        .order = SortOrder::Ascending,
     };
   };
   const auto rid = []() {
     return CatalogIndexTerm{
         .target = RowIdIndexTerm{},
         .collation_name = "BINARY",
-        .order = SortOrder::kAscending,
+        .order = SortOrder::Ascending,
     };
   };
 
@@ -184,7 +184,7 @@ TEST(OptimizerC2Test, InListAndOrToInSelectIndexedAndRowIdSeeks) {
     ASSERT_NE(lookup, nullptr);
     ASSERT_TRUE(lookup->in_source.has_value());
     EXPECT_EQ(lookup->in_source->values.size(), 3U);
-    EXPECT_EQ(lookup->direction, PhysicalScanDirection::kReverse);
+    EXPECT_EQ(lookup->direction, PhysicalScanDirection::Reverse);
     EXPECT_NE(ExplainPhysicalPlan(plan).find("USING INPUT ORDER"), std::string::npos);
   }
 
@@ -259,7 +259,7 @@ TEST(OptimizerC2Test, LikeAndGlobPrefixChooseIndexRangeWithStrictBlobSafety) {
     EXPECT_EQ(idx->range->lower->synthetic_text_key, std::optional<std::string>{"ab"});
     EXPECT_EQ(idx->range->upper->synthetic_text_key, std::optional<std::string>{"ac"});
     EXPECT_FALSE(idx->like_blob_fallback);
-    EXPECT_EQ(idx->direction, PhysicalScanDirection::kReverse);
+    EXPECT_EQ(idx->direction, PhysicalScanDirection::Reverse);
     EXPECT_NE(ExplainPhysicalPlan(plan).find("USING INPUT ORDER"), std::string::npos);
   }
 

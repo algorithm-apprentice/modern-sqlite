@@ -42,8 +42,8 @@ enum class ConstantExpressionMode : std::uint8_t { Value, WithoutTruthTests, Bin
           return payload.query.has_value() ? Control::Abort : Control::Continue;
         } else if constexpr (std::is_same_v<Payload, BoundComparisonExpression>) {
           return mode != ConstantExpressionMode::WithoutTruthTests ||
-                         (payload.comparison != SqlComparison::kIs &&
-                          payload.comparison != SqlComparison::kIsNot)
+                         (payload.comparison != SqlComparison::Is &&
+                          payload.comparison != SqlComparison::IsNot)
                      ? Control::Continue
                      : Control::Abort;
         } else if constexpr (std::is_same_v<Payload, BoundTruthTestExpression>) {

@@ -25,7 +25,7 @@ constexpr std::size_t kMaximumRowsPerStatement = 256;
   WriteStatement statement = std::move(*prepared->statement);
   const Result<WriteStep> stepped = statement.Step();
   const Status finalized = statement.Finalize();
-  return stepped.has_value() && *stepped == WriteStep::kDone && finalized.has_value();
+  return stepped.has_value() && *stepped == WriteStep::Done && finalized.has_value();
 }
 
 [[nodiscard]] bool SeedDatabase(WriteSession& session) {
@@ -48,7 +48,7 @@ constexpr std::size_t kMaximumRowsPerStatement = 256;
   while (total_steps < kMaximumTotalSteps) {
     const Result<WriteStep> stepped = statement.Step();
     ++total_steps;
-    if (!stepped.has_value() || *stepped == WriteStep::kDone) {
+    if (!stepped.has_value() || *stepped == WriteStep::Done) {
       [[maybe_unused]] const Status finalized = statement.Finalize();
       return true;
     }

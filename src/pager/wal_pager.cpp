@@ -19,25 +19,25 @@ constexpr std::uint32_t kSqliteVersion = 3054000U;
 constexpr std::size_t kDatabaseHeaderBytes = 100U;
 
 [[nodiscard]] Error Misuse(const char* message) {
-  return Error::Create(ErrorCode::kMisuse, message);
+  return Error::Create(ErrorCode::Misuse, message);
 }
 
-[[nodiscard]] Error Busy(const char* message) { return Error::Create(ErrorCode::kBusy, message); }
+[[nodiscard]] Error Busy(const char* message) { return Error::Create(ErrorCode::Busy, message); }
 
 [[nodiscard]] Error Corruption(const char* message) {
-  return Error::Create(ErrorCode::kCorruption, message);
+  return Error::Create(ErrorCode::Corruption, message);
 }
 
 [[nodiscard]] Error NotDatabase(const char* message) {
-  return Error::Create(ErrorCode::kNotDatabase, message);
+  return Error::Create(ErrorCode::NotDatabase, message);
 }
 
 [[nodiscard]] Error ReadOnly(const char* message) {
-  return Error::Create(ErrorCode::kReadOnly, message);
+  return Error::Create(ErrorCode::ReadOnly, message);
 }
 
 [[nodiscard]] Error Internal(const char* message) {
-  return Error::Create(ErrorCode::kInternal, message);
+  return Error::Create(ErrorCode::Internal, message);
 }
 
 [[nodiscard]] Result<std::uint32_t> PhysicalPageCount(FileSize database_size, ByteCount page_size) {
@@ -46,7 +46,7 @@ constexpr std::size_t kDatabaseHeaderBytes = 100U;
   const std::uint64_t pages = (size / page_bytes) + ((size % page_bytes) != 0U ? 1U : 0U);
   if (pages > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
-        Error::Create(ErrorCode::kTooLarge, "database page count exceeds 32-bit range"));
+        Error::Create(ErrorCode::TooLarge, "database page count exceeds 32-bit range"));
   }
   return static_cast<std::uint32_t>(pages);
 }
@@ -148,7 +148,7 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
   if (wal_snapshot_valid_ && wal_cached_header_.has_value() && cache_ != nullptr &&
       wal_->TryBeginReadTransactionUnchangedFast()) {
     current_page_count_ = wal_cached_page_count_;
-    state_ = PagerState::kReader;
+    state_ = PagerState::Reader;
     return {};
   }
   bool snapshot_changed = false;
@@ -157,7 +157,7 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
     if (begun.has_value()) {
       break;
     }
-    if (begun.error().code() == ErrorCode::kBusy) {
+    if (begun.error().code() == ErrorCode::Busy) {
       auto retry = WaitBusy(busy_attempts);
       if (!retry.has_value()) {
         return std::unexpected(std::move(retry.error()));
@@ -175,7 +175,7 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
   if (!snapshot_changed && wal_snapshot_valid_ && wal_cached_header_.has_value() &&
       cache_ != nullptr) {
     current_page_count_ = wal_cached_page_count_;
-    state_ = PagerState::kReader;
+    state_ = PagerState::Reader;
     return {};
   }
 
@@ -222,7 +222,7 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
     wal_cached_page_count_ = current_page_count_;
     wal_snapshot_valid_ = true;
   }
-  state_ = PagerState::kReader;
+  state_ = PagerState::Reader;
   return {};
 } catch (const std::bad_alloc&) {
   [[maybe_unused]] const auto ended = wal_->EndReadTransaction();
@@ -230,7 +230,7 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
 }
 
 bool Pager::TryBeginFastWalRead() noexcept {
-  if (state_ != PagerState::kOpen || wal_ == nullptr || !wal_snapshot_valid_ ||
+  if (state_ != PagerState::Open || wal_ == nullptr || !wal_snapshot_valid_ ||
       !wal_cached_header_.has_value() || cache_ == nullptr || IsInterrupted()) {
     return false;
   }
@@ -238,19 +238,19 @@ bool Pager::TryBeginFastWalRead() noexcept {
     return false;
   }
   current_page_count_ = wal_cached_page_count_;
-  state_ = PagerState::kReader;
+  state_ = PagerState::Reader;
   return true;
 }
 
 bool Pager::TryEndFastWalRead() noexcept {
-  if (state_ != PagerState::kReader || wal_ == nullptr || wal_needs_auto_checkpoint_ ||
+  if (state_ != PagerState::Reader || wal_ == nullptr || wal_needs_auto_checkpoint_ ||
       (cache_ != nullptr && cache_->pin_count() != 0U)) {
     return false;
   }
   if (!wal_->TryEndReadTransactionFast()) {
     return false;
   }
-  state_ = PagerState::kOpen;
+  state_ = PagerState::Open;
   current_page_count_ = 0U;
   if (!wal_snapshot_valid_) {
     current_header_.reset();
@@ -274,7 +274,7 @@ Status Pager::SpillWalPage(PageNumber page_number, PageCache::Pin& pin) {
     ReportWriteCoordinatorFailure(clean.error().code());
     return clean;
   }
-  state_ = PagerState::kWriterDatabaseModified;
+  state_ = PagerState::WriterDatabaseModified;
   return {};
 }
 
@@ -359,7 +359,7 @@ Status Pager::RollbackToWalSavepoint(JournalSavepointId savepoint) {
   write_coordinator_failure_.reset();
   write_attempt_sealed_ = false;
   write_coordinator_claimed_ = false;
-  state_ = transaction_modified_ ? PagerState::kWriterDatabaseModified : PagerState::kWriterLocked;
+  state_ = transaction_modified_ ? PagerState::WriterDatabaseModified : PagerState::WriterLocked;
   return {};
 }
 
@@ -380,7 +380,7 @@ Status Pager::CommitWal() try {
       wal_snapshot_valid_ = true;
     }
     ResetWriteState();
-    state_ = PagerState::kReader;
+    state_ = PagerState::Reader;
     return {};
   }
 
@@ -529,7 +529,7 @@ Status Pager::CommitWal() try {
     wal_snapshot_valid_ = true;
   }
   ResetWriteState();
-  state_ = PagerState::kReader;
+  state_ = PagerState::Reader;
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -559,27 +559,27 @@ Status Pager::RollbackWal() {
   last_change_token_ = transaction_start_change_token_;
   current_page_count_ = transaction_start_page_count_;
   ResetWriteState();
-  state_ = PagerState::kReader;
+  state_ = PagerState::Reader;
   return {};
 }
 
 Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return std::unexpected(StoredError().error());
   }
   if (!writable()) {
     return std::unexpected(ReadOnly("journal mode cannot be changed on a read-only pager"));
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     return std::unexpected(Misuse("ephemeral pager does not support WAL journal mode"));
   }
-  if (state_ != PagerState::kOpen) {
+  if (state_ != PagerState::Open) {
     return std::unexpected(Misuse("journal mode cannot be changed inside an active transaction"));
   }
 
-  if (mode == JournalMode::kWal) {
+  if (mode == JournalMode::Wal) {
     if (wal_ != nullptr) {
-      return JournalMode::kWal;
+      return JournalMode::Wal;
     }
     auto begun = BeginRead();
     if (!begun.has_value()) {
@@ -590,7 +590,7 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
       if (!ended.has_value()) {
         return std::unexpected(std::move(ended.error()));
       }
-      return JournalMode::kWal;
+      return JournalMode::Wal;
     }
 
     if (current_page_count_ == 0U) {
@@ -599,10 +599,10 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
         [[maybe_unused]] const auto ended = EndRead();
         return std::unexpected(std::move(attached.error()));
       }
-      state_ = PagerState::kOpen;
+      state_ = PagerState::Open;
       current_header_.reset();
       current_page_count_ = 0U;
-      return JournalMode::kWal;
+      return JournalMode::Wal;
     }
 
     auto write_begun = BeginWrite();
@@ -641,8 +641,8 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     const SwitchingFlagGuard switching_guard{switching_to_wal_};
     auto committed = Commit();
     if (!committed.has_value()) {
-      if (state_ == PagerState::kWriterFinished) {
-        [[maybe_unused]] const auto finished = CompleteWriteCleanup(WriteCompletion::kCommit);
+      if (state_ == PagerState::WriterFinished) {
+        [[maybe_unused]] const auto finished = CompleteWriteCleanup(WriteCompletion::Commit);
       } else {
         [[maybe_unused]] const auto rolled = Rollback();
       }
@@ -656,10 +656,10 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
       [[maybe_unused]] const auto ended = EndRead();
       return std::unexpected(std::move(attached.error()));
     }
-    state_ = PagerState::kOpen;
+    state_ = PagerState::Open;
     current_header_.reset();
     current_page_count_ = 0U;
-    return JournalMode::kWal;
+    return JournalMode::Wal;
   }
 
   // Switching kWal -> kDelete. Always probe disk when wal_ is null so a WAL switch performed by
@@ -674,21 +674,21 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
       return std::unexpected(std::move(ended.error()));
     }
     if (wal_ == nullptr) {
-      return JournalMode::kDelete;
+      return JournalMode::Delete;
     }
   }
-  auto exclusive = AcquireLockWithBusy(DatabaseLock::kExclusive);
+  auto exclusive = AcquireLockWithBusy(DatabaseLock::Exclusive);
   if (!exclusive.has_value()) {
-    [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+    [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
     SyncDatabaseLock();
     return std::unexpected(std::move(exclusive.error()));
   }
 
   const std::optional<SyncMode> ckpt_sync = WalCheckpointSyncMode();
   auto ckpt =
-      wal_->Checkpoint(WalCheckpointMode::kTruncate, &busy_handler_, interrupt_flag_, ckpt_sync);
+      wal_->Checkpoint(WalCheckpointMode::Truncate, &busy_handler_, interrupt_flag_, ckpt_sync);
   if (!ckpt.has_value() || ckpt->busy) {
-    [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+    [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
     SyncDatabaseLock();
     if (!ckpt.has_value()) {
       return std::unexpected(std::move(ckpt.error()));
@@ -699,7 +699,7 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
 
   auto db_size = file_->Size();
   if (!db_size.has_value()) {
-    [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+    [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
     SyncDatabaseLock();
     return std::unexpected(std::move(db_size.error()));
   }
@@ -707,19 +707,19 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     ByteBuffer page1{page_size()};
     auto read = file_->ReadAt(page1.mutable_view(), FileOffset{0});
     if (!read.has_value()) {
-      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
       SyncDatabaseLock();
       return std::unexpected(std::move(read.error()));
     }
     if (read->bytes_read().value() < kDatabaseHeaderBytes) {
-      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
       SyncDatabaseLock();
       return std::unexpected(NotDatabase("WAL database header is truncated during mode switch"));
     }
     const MutableByteView bytes = page1.mutable_view();
     auto parsed = ParseDatabaseHeader(bytes.first(kDatabaseHeaderBytes));
     if (!parsed.has_value()) {
-      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
       SyncDatabaseLock();
       return std::unexpected(std::move(parsed.error()));
     }
@@ -732,14 +732,14 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     StoreBigEndian<std::uint32_t>(std::span<std::byte, 4>{bytes.data() + 96U, 4U}, kSqliteVersion);
     auto written = file_->WriteAt(page1.view().first(read->bytes_read().value()), FileOffset{0});
     if (!written.has_value()) {
-      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
       SyncDatabaseLock();
       return std::unexpected(std::move(written.error()));
     }
     if (ckpt_sync.has_value()) {
       auto synced = file_->Sync(SyncOptions{.mode = *ckpt_sync, .data_only = false});
       if (!synced.has_value()) {
-        [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+        [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::Shared);
         SyncDatabaseLock();
         return std::unexpected(std::move(synced.error()));
       }
@@ -764,19 +764,19 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
   if (!closed.has_value()) {
     return std::unexpected(std::move(closed.error()));
   }
-  return JournalMode::kDelete;
+  return JournalMode::Delete;
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 }
 
 Result<WalCheckpointResult> Pager::CheckpointWal(WalCheckpointMode mode) try {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return std::unexpected(StoredError().error());
   }
   if (!writable()) {
     return std::unexpected(ReadOnly("cannot checkpoint on a read-only pager"));
   }
-  if (state_ != PagerState::kOpen) {
+  if (state_ != PagerState::Open) {
     return std::unexpected(Misuse("WAL checkpoint requires an idle pager outside a transaction"));
   }
   if (wal_ == nullptr) {

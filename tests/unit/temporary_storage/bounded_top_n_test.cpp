@@ -52,7 +52,7 @@ class TopNEnvironment final {
       : pager_(TakeValue(Pager::Open(vfs_, test::kWritePagerInputPath))),
         factory_(TakeValue(TemporaryStorageFactory::Create(vfs_, *pager_,
                                                            TemporaryStorageOptions{
-                                                               .mode = TemporaryStoreMode::kMemory,
+                                                               .mode = TemporaryStoreMode::Memory,
                                                                .sorter_memory_threshold = threshold,
                                                            }))),
         storage_(std::in_place, TakeValue(factory_.CreateStatementStorage())) {
@@ -85,7 +85,7 @@ class FileTopNEnvironment final {
                         }))),
         factory_(TakeValue(TemporaryStorageFactory::Create(vfs_, *pager_,
                                                            TemporaryStorageOptions{
-                                                               .mode = TemporaryStoreMode::kFile,
+                                                               .mode = TemporaryStoreMode::File,
                                                                .sorter_memory_threshold = threshold,
                                                            }))),
         storage_(std::in_place, TakeValue(factory_.CreateStatementStorage())) {
@@ -125,8 +125,8 @@ class FileTopNEnvironment final {
       .key_field_count = 1,
       .key_columns =
           {
-              IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                               IndexNullPlacement::kLast},
+              IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending,
+                               IndexNullPlacement::Last},
           },
   };
 }
@@ -200,7 +200,7 @@ class FailingPressureTarget final : public TemporaryStorageSpillTarget {
   [[nodiscard]] Status SpillForPressure() override {
     ++calls_;
     return std::unexpected(
-        Error::Create(ErrorCode::kTooLarge, "injected top-N pressure spill failure"));
+        Error::Create(ErrorCode::TooLarge, "injected top-N pressure spill failure"));
   }
 
  private:
@@ -227,18 +227,18 @@ class FailingPressureTarget final : public TemporaryStorageSpillTarget {
 }
 
 TEST(BoundedTopNApi, PublishesMoveOnlyLifecycleAndAdmissionResults) {
-  EXPECT_EQ("writing", BoundedTopNStateName(BoundedTopNState::kWriting));
-  EXPECT_EQ("candidate_pending", BoundedTopNStateName(BoundedTopNState::kCandidatePending));
-  EXPECT_EQ("positioned", BoundedTopNStateName(BoundedTopNState::kPositioned));
-  EXPECT_EQ("exhausted", BoundedTopNStateName(BoundedTopNState::kExhausted));
-  EXPECT_EQ("closed", BoundedTopNStateName(BoundedTopNState::kClosed));
+  EXPECT_EQ("writing", BoundedTopNStateName(BoundedTopNState::Writing));
+  EXPECT_EQ("candidate_pending", BoundedTopNStateName(BoundedTopNState::CandidatePending));
+  EXPECT_EQ("positioned", BoundedTopNStateName(BoundedTopNState::Positioned));
+  EXPECT_EQ("exhausted", BoundedTopNStateName(BoundedTopNState::Exhausted));
+  EXPECT_EQ("closed", BoundedTopNStateName(BoundedTopNState::Closed));
   EXPECT_EQ("unknown",
             BoundedTopNStateName(static_cast<BoundedTopNState>(255)));  // NOLINT
 
   TopNEnvironment environment;
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 2));
   EXPECT_TRUE(top_n.valid());
-  EXPECT_EQ(BoundedTopNState::kWriting, top_n.state());
+  EXPECT_EQ(BoundedTopNState::Writing, top_n.state());
   EXPECT_EQ(2U, top_n.bound());
   EXPECT_EQ(0U, top_n.record_count());
   EXPECT_FALSE(top_n.has_pending_candidate());
@@ -246,7 +246,7 @@ TEST(BoundedTopNApi, PublishesMoveOnlyLifecycleAndAdmissionResults) {
   BoundedTopN moved = std::move(top_n);
   // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_FALSE(top_n.valid());
-  EXPECT_EQ(BoundedTopNState::kClosed, top_n.state());
+  EXPECT_EQ(BoundedTopNState::Closed, top_n.state());
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   moved.Close();
   EXPECT_FALSE(moved.valid());
@@ -259,14 +259,14 @@ TEST(BoundedTopNApi, ChecksSequenceExhaustionBeforeSignedConversion) {
   const auto exhausted = temporary_storage_detail::CheckedTopNSequence(
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1U);
   ASSERT_FALSE(exhausted.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, exhausted.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, exhausted.error().code());
 }
 
 TEST(BoundedTopN, SequenceExhaustionPreservesTheFullQueueBeforeClosing) {
   TopNEnvironment environment{ByteCount{4U << 10U}};
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
   BoundedTopN sibling = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(2))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(2))));
   RequireStatus(top_n.Insert(Row(2, 20)));
 
   BtreeDatabase& relation_database =
@@ -276,7 +276,7 @@ TEST(BoundedTopN, SequenceExhaustionPreservesTheFullQueueBeforeClosing) {
       top_n, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1U);
   const auto exhausted = top_n.CheckCandidate(Key(1));
   ASSERT_FALSE(exhausted.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, exhausted.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, exhausted.error().code());
   EXPECT_FALSE(top_n.valid());
   EXPECT_FALSE(environment.storage().failed());
 
@@ -293,26 +293,26 @@ TEST(BoundedTopN, SequenceExhaustionPreservesTheFullQueueBeforeClosing) {
   EXPECT_EQ(2, TakeValue(wrapper_view.field(0U)).integer_value());
   EXPECT_FALSE(TakeValue(cursor.Next()));
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(sibling.CheckCandidate(Key(3))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(sibling.CheckCandidate(Key(3))));
 }
 
 TEST(BoundedTopN, BlockResetPreservesRootAndSequenceWhileReducingTheResidualBound) {
   const auto exercise = [](auto& environment) {
     BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 3));
     const PageNumber root = temporary_storage_detail::BoundedTopNAccess::RootPage(top_n);
-    EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(3))));
+    EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(3))));
     RequireStatus(top_n.Insert(Row(3, 30)));
     RequireStatus(top_n.Rewind());
     temporary_storage_detail::BoundedTopNAccess::SetNextSequence(
         top_n, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1U);
     RequireStatus(top_n.ResetBlock(1));
-    EXPECT_EQ(BoundedTopNState::kWriting, top_n.state());
+    EXPECT_EQ(BoundedTopNState::Writing, top_n.state());
     EXPECT_EQ(1U, top_n.bound());
     EXPECT_EQ(0U, top_n.record_count());
     EXPECT_EQ(root, temporary_storage_detail::BoundedTopNAccess::RootPage(top_n));
     const auto exhausted = top_n.CheckCandidate(Key(1));
     ASSERT_FALSE(exhausted.has_value());
-    EXPECT_EQ(ErrorCode::kTooLarge, exhausted.error().code());
+    EXPECT_EQ(ErrorCode::TooLarge, exhausted.error().code());
     EXPECT_FALSE(environment.storage().failed());
   };
   TopNEnvironment memory;
@@ -325,18 +325,18 @@ TEST(BoundedTopN, BlockResetRetainsAZeroBoundAndRejectsGrowthWithoutMutation) {
   TopNEnvironment environment;
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 3));
   const PageNumber root = temporary_storage_detail::BoundedTopNAccess::RootPage(top_n);
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   RequireStatus(top_n.Insert(Row(1, 10)));
   const auto increased = top_n.ResetBlock(4);
   ASSERT_FALSE(increased.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, increased.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, increased.error().code());
   EXPECT_EQ(1U, top_n.record_count());
   EXPECT_EQ(3U, top_n.bound());
   RequireStatus(top_n.ResetBlock(0));
   EXPECT_EQ(root, temporary_storage_detail::BoundedTopNAccess::RootPage(top_n));
   EXPECT_EQ(0U, top_n.record_count());
   EXPECT_EQ(0U, top_n.bound());
-  EXPECT_EQ(TopNCheckResult::kRejected, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Rejected, TakeValue(top_n.CheckCandidate(Key(1))));
 }
 
 TEST(BoundedTopN, WholeResetStillRestartsTheStatementSequence) {
@@ -345,7 +345,7 @@ TEST(BoundedTopN, WholeResetStillRestartsTheStatementSequence) {
   temporary_storage_detail::BoundedTopNAccess::SetNextSequence(
       top_n, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1U);
   RequireStatus(top_n.Reset());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   RequireStatus(top_n.Insert(Row(1, 10)));
 }
 
@@ -357,7 +357,7 @@ TEST(BoundedTopN, UsesMemoryBtreeWithoutOpeningAFileOrRetainingRows) {
   EXPECT_EQ(0U, environment.vfs().pathless_open_count());
   EXPECT_GE(environment.storage().relation_cache_allocated_pages(), 2U);
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(2))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(2))));
   RequireStatus(top_n.Insert(Row(2, 20)));
   EXPECT_EQ(ByteCount{0}, top_n.memory_usage());
   EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());
@@ -369,16 +369,16 @@ TEST(BoundedTopN, KeepsZeroBoundRootAndFileLazyInBothModes) {
     BoundedTopN zero = TakeValue(environment.storage().CreateTopN(Descriptor(), 0));
     EXPECT_EQ(0U, environment.storage().relation_cache_allocated_pages());
     EXPECT_EQ(0U, environment.vfs().pathless_open_count());
-    EXPECT_EQ(TopNCheckResult::kRejected, TakeValue(zero.CheckCandidate(Key(1))));
+    EXPECT_EQ(TopNCheckResult::Rejected, TakeValue(zero.CheckCandidate(Key(1))));
     RequireStatus(zero.Rewind());
-    EXPECT_EQ(BoundedTopNState::kExhausted, zero.state());
+    EXPECT_EQ(BoundedTopNState::Exhausted, zero.state());
   }
   {
     FileTopNEnvironment environment;
     BoundedTopN zero = TakeValue(environment.storage().CreateTopN(Descriptor(), 0));
     EXPECT_EQ(0U, environment.vfs().pathless_open_count());
     EXPECT_EQ(0U, environment.storage().live_file_count());
-    EXPECT_EQ(TopNCheckResult::kRejected, TakeValue(zero.CheckCandidate(Key(1))));
+    EXPECT_EQ(TopNCheckResult::Rejected, TakeValue(zero.CheckCandidate(Key(1))));
   }
 }
 
@@ -394,7 +394,7 @@ TEST(BoundedTopN, ReservesQueueSuffixFieldsForPositiveBounds) {
     const auto top_n =
         rejected.storage().CreateTopN(WideDescriptor(kMaximumRecordFieldCount - 1U), 1);
     ASSERT_FALSE(top_n.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, top_n.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, top_n.error().code());
     EXPECT_EQ(0U, rejected.storage().relation_cache_allocated_pages());
   }
   {
@@ -410,18 +410,18 @@ TEST(BoundedTopN, AdmitsCompetitiveKeysAndEvictsLargestBeforePayloadInsertion) {
   TopNEnvironment environment;
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 2));
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(3))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(3))));
   EXPECT_TRUE(top_n.has_pending_candidate());
   EXPECT_TRUE(top_n.Insert(Row(3, 30)).has_value());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   EXPECT_TRUE(top_n.Insert(Row(1, 10)).has_value());
   EXPECT_EQ(2U, top_n.record_count());
 
-  EXPECT_EQ(TopNCheckResult::kRejected, TakeValue(top_n.CheckCandidate(Key(4))));
+  EXPECT_EQ(TopNCheckResult::Rejected, TakeValue(top_n.CheckCandidate(Key(4))));
   EXPECT_FALSE(top_n.has_pending_candidate());
   EXPECT_EQ(2U, top_n.record_count());
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(2))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(2))));
   EXPECT_TRUE(top_n.has_pending_candidate());
   EXPECT_EQ(1U, top_n.record_count());
   EXPECT_TRUE(top_n.Insert(Row(2, 20)).has_value());
@@ -437,20 +437,20 @@ TEST(BoundedTopN, AdmitsCompetitiveKeysAndEvictsLargestBeforePayloadInsertion) {
 TEST(BoundedTopN, RetainsEarlierRowsForEqualKeysAndSupportsZeroBound) {
   TopNEnvironment environment;
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 2));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   EXPECT_TRUE(top_n.Insert(Row(1, 10)).has_value());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   EXPECT_TRUE(top_n.Insert(Row(1, 11)).has_value());
-  EXPECT_EQ(TopNCheckResult::kRejected, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Rejected, TakeValue(top_n.CheckCandidate(Key(1))));
   ASSERT_TRUE(top_n.Rewind().has_value());
   EXPECT_EQ(10, IntegerField(TakeValue(top_n.current_record()), 1));
   EXPECT_TRUE(TakeValue(top_n.Next()));
   EXPECT_EQ(11, IntegerField(TakeValue(top_n.current_record()), 1));
 
   BoundedTopN zero = TakeValue(environment.storage().CreateTopN(Descriptor(), 0));
-  EXPECT_EQ(TopNCheckResult::kRejected, TakeValue(zero.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Rejected, TakeValue(zero.CheckCandidate(Key(1))));
   EXPECT_TRUE(zero.Rewind().has_value());
-  EXPECT_EQ(BoundedTopNState::kExhausted, zero.state());
+  EXPECT_EQ(BoundedTopNState::Exhausted, zero.state());
 }
 
 TEST(BoundedTopN, EnforcesPendingCandidateAndLifecycleRules) {
@@ -458,7 +458,7 @@ TEST(BoundedTopN, EnforcesPendingCandidateAndLifecycleRules) {
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
   EXPECT_FALSE(top_n.Insert(Row(1, 10)).has_value());
   EXPECT_FALSE(top_n.current_record().has_value());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   EXPECT_FALSE(top_n.CheckCandidate(Key(2)).has_value());
   EXPECT_FALSE(top_n.Rewind().has_value());
   EXPECT_FALSE(top_n.Insert(Row(2, 20)).has_value());
@@ -467,7 +467,7 @@ TEST(BoundedTopN, EnforcesPendingCandidateAndLifecycleRules) {
   EXPECT_FALSE(top_n.CheckCandidate(Key(0)).has_value());
   EXPECT_TRUE(top_n.Reset().has_value());
   EXPECT_EQ(0U, top_n.record_count());
-  EXPECT_EQ(BoundedTopNState::kWriting, top_n.state());
+  EXPECT_EQ(BoundedTopNState::Writing, top_n.state());
   top_n.Close();
   EXPECT_FALSE(top_n.Reset().has_value());
 }
@@ -476,7 +476,7 @@ TEST(BoundedTopN, MemoryBtreeRequiresDatabaseAndRootPages) {
   TopNEnvironment insufficient{ByteCount{test::kWritePagerPageSize}};
   const auto rejected = insufficient.storage().CreateTopN(Descriptor(), 1);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, rejected.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, rejected.error().code());
   EXPECT_TRUE(insufficient.storage().failed());
   EXPECT_EQ(0U, insufficient.vfs().pathless_open_count());
 
@@ -485,7 +485,7 @@ TEST(BoundedTopN, MemoryBtreeRequiresDatabaseAndRootPages) {
   ASSERT_TRUE(created.has_value()) << created.error().ToString();
   BoundedTopN top_n = std::move(*created);
   EXPECT_EQ(2U, exact.storage().relation_cache_allocated_pages());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   const Status inserted = top_n.Insert(Row(1, 10));
   ASSERT_TRUE(inserted.has_value()) << inserted.error().ToString();
 }
@@ -496,7 +496,7 @@ TEST(BoundedTopN, AccountsPendingCandidatesButNotRetainedBtreeRows) {
 
   ByteBuffer first_key = Key(2);
   const ByteCount first_key_bytes = first_key.capacity();
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(std::move(first_key))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(std::move(first_key))));
   EXPECT_EQ(first_key_bytes, top_n.memory_usage());
   EXPECT_EQ(top_n.memory_usage(), environment.storage().retained_bytes());
 
@@ -506,8 +506,7 @@ TEST(BoundedTopN, AccountsPendingCandidatesButNotRetainedBtreeRows) {
 
   ByteBuffer replacement_key = Key(1);
   const ByteCount replacement_key_bytes = replacement_key.capacity();
-  EXPECT_EQ(TopNCheckResult::kAccepted,
-            TakeValue(top_n.CheckCandidate(std::move(replacement_key))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(std::move(replacement_key))));
   EXPECT_EQ(replacement_key_bytes, top_n.memory_usage());
   EXPECT_EQ(top_n.memory_usage(), environment.storage().retained_bytes());
   RequireStatus(top_n.Insert(Row(1, 10)));
@@ -528,13 +527,13 @@ TEST(BoundedTopN, EnforcesOneStatementBudgetAcrossPendingMemoryKeys) {
   BoundedTopN first = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
   BoundedTopN second = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(first.CheckCandidate(TextKey(3'000U, 'a'))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(first.CheckCandidate(TextKey(3'000U, 'a'))));
   const ByteCount first_bytes = first.memory_usage();
   EXPECT_GE(first_bytes, ByteCount{3'000U});
 
   const auto rejected = second.CheckCandidate(TextKey(3'000U, 'b'));
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, rejected.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, rejected.error().code());
   EXPECT_TRUE(second.valid());
   EXPECT_TRUE(first.valid());
   EXPECT_EQ(first_bytes, environment.storage().retained_bytes());
@@ -543,12 +542,12 @@ TEST(BoundedTopN, EnforcesOneStatementBudgetAcrossPendingMemoryKeys) {
 TEST(BoundedTopN, FullCandidateBudgetFailurePreservesTheLargestRecord) {
   TopNEnvironment environment{ByteCount{4U << 10U}};
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(TextKey(16U, 'z'))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(TextKey(16U, 'z'))));
   RequireStatus(top_n.Insert(TextRow(16U, 'z', 10)));
 
   const auto rejected = top_n.CheckCandidate(TextKey(5'000U, 'a'));
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, rejected.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, rejected.error().code());
   EXPECT_TRUE(top_n.valid());
   EXPECT_EQ(1U, top_n.record_count());
   EXPECT_FALSE(top_n.has_pending_candidate());
@@ -564,26 +563,26 @@ TEST(BoundedTopN, AbandonedEvictionPoisonsSiblingsButResetRecoversTheRoot) {
     TopNEnvironment environment{ByteCount{4U << 10U}};
     BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
     BoundedTopN sibling = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
-    EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(2))));
+    EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(2))));
     RequireStatus(top_n.Insert(Row(2, 20)));
-    EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+    EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
     top_n.Close();
     EXPECT_TRUE(environment.storage().failed());
     const auto rejected = sibling.CheckCandidate(Key(3));
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
     EXPECT_FALSE(sibling.valid());
   }
 
   TopNEnvironment environment{ByteCount{4U << 10U}};
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
   BoundedTopN sibling = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(2))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(2))));
   RequireStatus(top_n.Insert(Row(2, 20)));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   RequireStatus(top_n.Reset());
   EXPECT_FALSE(environment.storage().failed());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(sibling.CheckCandidate(Key(3))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(sibling.CheckCandidate(Key(3))));
 }
 
 TEST(BoundedTopN, AccountsPendingAndOversizedFileDrainWorkingSets) {
@@ -593,7 +592,7 @@ TEST(BoundedTopN, AccountsPendingAndOversizedFileDrainWorkingSets) {
 
   ByteBuffer key = Key(1);
   const ByteCount key_bytes = key.capacity();
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(std::move(key))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(std::move(key))));
   EXPECT_EQ(key_bytes, top_n.memory_usage());
   EXPECT_EQ(top_n.memory_usage(), environment.storage().retained_bytes());
 
@@ -616,7 +615,7 @@ TEST(BoundedTopN, AccountsPendingAndOversizedFileDrainWorkingSets) {
 TEST(BoundedTopN, PreservesPressureSpillFailureBeforeWorkingSetFallback) {
   FileTopNEnvironment environment{ByteCount{128}};
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   RequireStatus(
       top_n.Insert(BlobRow(BlobRowSpec{.key = 1, .payload_size = 900U, .fill = std::byte{0x11}})));
 
@@ -628,7 +627,7 @@ TEST(BoundedTopN, PreservesPressureSpillFailureBeforeWorkingSetFallback) {
   RequireStatus(top_n.Rewind());
   const auto current = top_n.current_record();
   ASSERT_FALSE(current.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, current.error().code()) << current.error().ToString();
+  EXPECT_EQ(ErrorCode::TooLarge, current.error().code()) << current.error().ToString();
   EXPECT_EQ(1U, target.calls());
   EXPECT_TRUE(environment.storage().failed());
   EXPECT_FALSE(top_n.valid());
@@ -642,7 +641,7 @@ TEST(BoundedTopNApi, KeepsBorrowedStatementStateStableAcrossStorageMove) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{256},
                                                 }));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -651,7 +650,7 @@ TEST(BoundedTopNApi, KeepsBorrowedStatementStateStableAcrossStorageMove) {
   // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_FALSE(storage.valid());
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   RequireStatus(top_n.Insert(Row(1, 10)));
   EXPECT_EQ(1U, moved.live_file_count());
   top_n.Close();
@@ -666,9 +665,9 @@ TEST(BoundedTopN, SharesOneEagerStatementArenaAcrossFileModeTopNs) {
   EXPECT_EQ(1U, environment.vfs().pathless_open_count());
   EXPECT_EQ(1U, environment.storage().live_file_count());
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(first.CheckCandidate(Key(2))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(first.CheckCandidate(Key(2))));
   RequireStatus(first.Insert(Row(2, 20)));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(second.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(second.CheckCandidate(Key(1))));
   RequireStatus(second.Insert(Row(1, 10)));
   RequireStatus(first.Rewind());
   RequireStatus(second.Rewind());
@@ -689,12 +688,12 @@ TEST(BoundedTopN, SharesAndReusesTheRelationArenaAcrossCapabilityTypes) {
   EphemeralRelation relation =
       TakeValue(environment.storage().CreateEphemeralRelation(RelationDescriptor()));
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(2))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(2))));
   RequireStatus(top_n.Insert(Row(2, 20)));
-  EXPECT_EQ(EphemeralInsertResult::kInserted,
+  EXPECT_EQ(EphemeralInsertResult::Inserted,
             TakeValue(relation.Insert(
                 BlobRow(BlobRowSpec{.key = 1, .payload_size = 900U, .fill = std::byte{0x11}}),
-                EphemeralInsertMode::kKeepExisting)));
+                EphemeralInsertMode::KeepExisting)));
   EXPECT_TRUE(relation.file_backed());
   EXPECT_EQ(1U, environment.vfs().pathless_open_count());
   EXPECT_EQ(1U, environment.storage().live_file_count());
@@ -708,7 +707,7 @@ TEST(BoundedTopN, SharesAndReusesTheRelationArenaAcrossCapabilityTypes) {
   relation.Close();
   const ByteCount overhead = environment.storage().overhead_bytes();
   BoundedTopN reused = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(reused.CheckCandidate(Key(3))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(reused.CheckCandidate(Key(3))));
   RequireStatus(reused.Insert(Row(3, 30)));
   RequireStatus(reused.Rewind());
   EXPECT_EQ(3, IntegerField(TakeValue(reused.current_record()), 0));
@@ -721,15 +720,15 @@ TEST(BoundedTopN, ReusesMemoryRootsWithFreshOrderingMetadata) {
   TopNEnvironment environment{ByteCount{4U << 10U}};
   {
     BoundedTopN first = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
-    EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(first.CheckCandidate(Key(1))));
+    EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(first.CheckCandidate(Key(1))));
     RequireStatus(first.Insert(Row(1, 10)));
   }
   const std::size_t allocated_pages = environment.storage().relation_cache_allocated_pages();
 
   BoundedTopN reused = TakeValue(environment.storage().CreateTopN(DescendingNoCaseDescriptor(), 2));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(reused.CheckCandidate(TextKey(5U, 'a'))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(reused.CheckCandidate(TextKey(5U, 'a'))));
   RequireStatus(reused.Insert(TextRow(5U, 'a', 10)));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(reused.CheckCandidate(TextKey(4U, 'B'))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(reused.CheckCandidate(TextKey(4U, 'B'))));
   RequireStatus(reused.Insert(TextRow(4U, 'B', 20)));
   RequireStatus(reused.Rewind());
   const RecordFieldView first = TakeValue(TakeValue(reused.current_record()).field(0U));
@@ -750,28 +749,28 @@ TEST(BoundedTopN, FileModeSpillsStableRowsAndClearsTheEphemeralTreeOnReset) {
       environment.vfs().last_pathless_open_options();
   ASSERT_TRUE(open_options.has_value());
   EXPECT_EQ((FileOpenOptions{
-                .kind = FileKind::kTransientDatabase,
-                .access = FileAccessMode::kReadWrite,
+                .kind = FileKind::TransientDatabase,
+                .access = FileAccessMode::ReadWrite,
                 .create = true,
                 .exclusive_create = true,
                 .delete_on_close = true,
             }),
             open_options.value_or(FileOpenOptions{}));
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(2))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(2))));
   RequireStatus(
       top_n.Insert(BlobRow(BlobRowSpec{.key = 2, .payload_size = 700U, .fill = std::byte{0x20}})));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   RequireStatus(
       top_n.Insert(BlobRow(BlobRowSpec{.key = 1, .payload_size = 700U, .fill = std::byte{0x11}})));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   RequireStatus(
       top_n.Insert(BlobRow(BlobRowSpec{.key = 1, .payload_size = 700U, .fill = std::byte{0x12}})));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   EXPECT_EQ(2U, top_n.record_count());
   RequireStatus(
       top_n.Insert(BlobRow(BlobRowSpec{.key = 1, .payload_size = 700U, .fill = std::byte{0x13}})));
-  EXPECT_EQ(TopNCheckResult::kRejected, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Rejected, TakeValue(top_n.CheckCandidate(Key(1))));
   EXPECT_GT(environment.vfs().total_subjournal_writes(), 0U);
 
   RequireStatus(top_n.Rewind());
@@ -786,19 +785,19 @@ TEST(BoundedTopN, FileModeSpillsStableRowsAndClearsTheEphemeralTreeOnReset) {
   }
 
   RequireStatus(top_n.Reset());
-  EXPECT_EQ(BoundedTopNState::kWriting, top_n.state());
+  EXPECT_EQ(BoundedTopNState::Writing, top_n.state());
   EXPECT_EQ(0U, top_n.record_count());
   EXPECT_TRUE(environment.vfs().pathless_file_present());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(4))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(4))));
   RequireStatus(
       top_n.Insert(BlobRow(BlobRowSpec{.key = 4, .payload_size = 900U, .fill = std::byte{0x44}})));
   RequireStatus(top_n.Rewind());
   EXPECT_EQ(4, IntegerField(TakeValue(top_n.current_record()), 0));
   RequireStatus(top_n.Reset());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(5))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(5))));
   RequireStatus(top_n.Reset());
   EXPECT_FALSE(top_n.has_pending_candidate());
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(6))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(6))));
   RequireStatus(
       top_n.Insert(BlobRow(BlobRowSpec{.key = 6, .payload_size = 16U, .fill = std::byte{0x66}})));
   RequireStatus(top_n.Rewind());
@@ -812,27 +811,27 @@ TEST(BoundedTopN, FileModeSpillsStableRowsAndClearsTheEphemeralTreeOnReset) {
 
 TEST(BoundedTopN, FileModePropagatesFailuresAndDefersSharedFileCleanup) {
   FileTopNEnvironment open_failure;
-  open_failure.vfs().FailNextPathlessOpen(ErrorCode::kIo);
+  open_failure.vfs().FailNextPathlessOpen(ErrorCode::Io);
   const auto failed_open = open_failure.storage().CreateTopN(Descriptor(), 2);
   ASSERT_FALSE(failed_open.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed_open.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed_open.error().code());
   EXPECT_TRUE(open_failure.storage().failed());
   EXPECT_FALSE(open_failure.vfs().pathless_file_present());
 
   FileTopNEnvironment write_failure;
   BoundedTopN writing = TakeValue(write_failure.storage().CreateTopN(Descriptor(), 2));
   BoundedTopN sibling = TakeValue(write_failure.storage().CreateTopN(Descriptor(), 2));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(writing.CheckCandidate(Key(1))));
-  write_failure.vfs().FailPathlessWriteAfter(0, ErrorCode::kIo);
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(writing.CheckCandidate(Key(1))));
+  write_failure.vfs().FailPathlessWriteAfter(0, ErrorCode::Io);
   const Status failed_insert =
       writing.Insert(BlobRow(BlobRowSpec{.key = 1, .payload_size = 700U, .fill = std::byte{0x11}}));
   ASSERT_FALSE(failed_insert.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed_insert.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed_insert.error().code());
   EXPECT_FALSE(writing.valid());
   EXPECT_TRUE(write_failure.storage().failed());
   const auto sibling_after_failure = sibling.CheckCandidate(Key(2));
   ASSERT_FALSE(sibling_after_failure.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, sibling_after_failure.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, sibling_after_failure.error().code());
   EXPECT_FALSE(sibling.valid());
   EXPECT_TRUE(write_failure.vfs().pathless_file_present());
   write_failure.ResetStorage();
@@ -841,17 +840,17 @@ TEST(BoundedTopN, FileModePropagatesFailuresAndDefersSharedFileCleanup) {
   FileTopNEnvironment read_failure;
   BoundedTopN reading = TakeValue(read_failure.storage().CreateTopN(Descriptor(), 4));
   for (std::int64_t key = 4; key >= 1; --key) {
-    EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(reading.CheckCandidate(Key(key))));
+    EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(reading.CheckCandidate(Key(key))));
     RequireStatus(reading.Insert(
         BlobRow(BlobRowSpec{.key = key,
                             .payload_size = 900U,
                             .fill = static_cast<std::byte>(static_cast<std::uint8_t>(key))})));
   }
-  read_failure.vfs().FailPathlessReadAfter(0, ErrorCode::kIo);
+  read_failure.vfs().FailPathlessReadAfter(0, ErrorCode::Io);
   RequireStatus(reading.Rewind());
   const auto failed_current = reading.current_record();
   ASSERT_FALSE(failed_current.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed_current.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed_current.error().code());
   EXPECT_FALSE(reading.valid());
   EXPECT_TRUE(read_failure.storage().failed());
   EXPECT_TRUE(read_failure.vfs().pathless_file_present());
@@ -863,23 +862,23 @@ TEST(BoundedTopN, PostEvictionInsertFailurePoisonsTheSharedArena) {
   FileTopNEnvironment environment{ByteCount{128}};
   BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
   BoundedTopN sibling = TakeValue(environment.storage().CreateTopN(Descriptor(), 1));
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(2))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(2))));
   RequireStatus(
       top_n.Insert(BlobRow(BlobRowSpec{.key = 2, .payload_size = 900U, .fill = std::byte{0x22}})));
 
-  EXPECT_EQ(TopNCheckResult::kAccepted, TakeValue(top_n.CheckCandidate(Key(1))));
+  EXPECT_EQ(TopNCheckResult::Accepted, TakeValue(top_n.CheckCandidate(Key(1))));
   EXPECT_EQ(0U, top_n.record_count());
-  environment.vfs().FailPathlessWriteAfter(0U, ErrorCode::kIo);
+  environment.vfs().FailPathlessWriteAfter(0U, ErrorCode::Io);
   const Status failed =
       top_n.Insert(BlobRow(BlobRowSpec{.key = 1, .payload_size = 900U, .fill = std::byte{0x11}}));
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_FALSE(top_n.valid());
   EXPECT_TRUE(environment.storage().failed());
 
   const auto sibling_result = sibling.CheckCandidate(Key(3));
   ASSERT_FALSE(sibling_result.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, sibling_result.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, sibling_result.error().code());
   EXPECT_FALSE(sibling.valid());
 }
 

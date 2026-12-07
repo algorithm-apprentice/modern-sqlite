@@ -66,7 +66,7 @@ void RequireStatus(modern_sqlite::Status status) {
 
 [[nodiscard]] modern_sqlite::EphemeralRelationDescriptor Descriptor(
     modern_sqlite::EphemeralRelationPurpose purpose =
-        modern_sqlite::EphemeralRelationPurpose::kMembership) {
+        modern_sqlite::EphemeralRelationPurpose::Membership) {
   using namespace modern_sqlite;
   EphemeralRelationDescriptor descriptor{
       .field_count = 2,
@@ -77,7 +77,7 @@ void RequireStatus(modern_sqlite::Status status) {
           },
       .purpose = purpose,
   };
-  if (purpose == EphemeralRelationPurpose::kLookup) {
+  if (purpose == EphemeralRelationPurpose::Lookup) {
     descriptor.key_field_count = descriptor.field_count;
     descriptor.key_columns.push_back(IndexColumnOrder{BinaryCollation()});
   } else if (purpose == EphemeralRelationPurpose::ReusableMembership) {
@@ -111,23 +111,23 @@ struct RowSpec {
 struct Outcome {
   std::size_t allocations = 0;
   bool succeeded = false;
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool cleaned = false;
 };
 
 enum class FileOperation : std::uint8_t {
-  kCreate,
-  kInsert,
-  kContains,
-  kReplace,
-  kErase,
-  kRewind,
-  kNext,
-  kReset,
-  kCreateLookup,
-  kSealLookup,
-  kSeekLookupPrefix,
-  kNextLookupPrefix,
+  Create,
+  Insert,
+  Contains,
+  Replace,
+  Erase,
+  Rewind,
+  Next,
+  Reset,
+  CreateLookup,
+  SealLookup,
+  SeekLookupPrefix,
+  NextLookupPrefix,
   CreateReusable,
   SealReusable,
   ProbeReusable,
@@ -141,7 +141,7 @@ enum class FileOperation : std::uint8_t {
   test::WritePagerFixedVfs vfs;
   const std::unique_ptr<Pager> pager = TakeValue(Pager::Open(vfs, test::kWritePagerInputPath));
   const TemporaryStorageFactory factory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
   const EphemeralRelationDescriptor descriptor = Descriptor();
 
@@ -154,7 +154,7 @@ enum class FileOperation : std::uint8_t {
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
   const bool succeeded = created.has_value();
-  const ErrorCode error = succeeded ? ErrorCode::kGeneric : created.error().code();
+  const ErrorCode error = succeeded ? ErrorCode::Generic : created.error().code();
   if (created.has_value()) {
     created->Close();
   }
@@ -172,7 +172,7 @@ enum class FileOperation : std::uint8_t {
   test::WritePagerFixedVfs vfs;
   const std::unique_ptr<Pager> pager = TakeValue(Pager::Open(vfs, test::kWritePagerInputPath));
   const TemporaryStorageFactory factory = TakeValue(TemporaryStorageFactory::Create(
-      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}));
+      vfs, *pager, TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
   EphemeralRelation relation = TakeValue(storage.CreateEphemeralRelation(Descriptor()));
   ByteBuffer row = Row(RowSpec{.key = 1, .payload_size = 16U});
@@ -183,11 +183,11 @@ enum class FileOperation : std::uint8_t {
     inject_failure = true;
   }
   Result<EphemeralInsertResult> inserted =
-      relation.Insert(std::move(row), EphemeralInsertMode::kKeepExisting);
+      relation.Insert(std::move(row), EphemeralInsertMode::KeepExisting);
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
-  const bool succeeded = inserted.has_value() && *inserted == EphemeralInsertResult::kInserted;
-  const ErrorCode error = inserted.has_value() ? ErrorCode::kGeneric : inserted.error().code();
+  const bool succeeded = inserted.has_value() && *inserted == EphemeralInsertResult::Inserted;
+  const ErrorCode error = inserted.has_value() ? ErrorCode::Generic : inserted.error().code();
   if (relation.valid()) {
     relation.Close();
   }
@@ -214,27 +214,26 @@ enum class FileOperation : std::uint8_t {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{1024},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
   storage.emplace(TakeValue(factory.CreateStatementStorage()));
-  const bool lookup = operation == FileOperation::kCreateLookup ||
-                      operation == FileOperation::kSealLookup ||
-                      operation == FileOperation::kSeekLookupPrefix ||
-                      operation == FileOperation::kNextLookupPrefix;
+  const bool lookup =
+      operation == FileOperation::CreateLookup || operation == FileOperation::SealLookup ||
+      operation == FileOperation::SeekLookupPrefix || operation == FileOperation::NextLookupPrefix;
   const bool reusable = operation == FileOperation::CreateReusable ||
                         operation == FileOperation::SealReusable ||
                         operation == FileOperation::ProbeReusable;
   EphemeralRelationDescriptor descriptor =
       Descriptor(reusable ? EphemeralRelationPurpose::ReusableMembership
-                          : (lookup ? EphemeralRelationPurpose::kLookup
-                                    : EphemeralRelationPurpose::kMembership));
+                          : (lookup ? EphemeralRelationPurpose::Lookup
+                                    : EphemeralRelationPurpose::Membership));
   if (operation == FileOperation::ProbeReusable) {
     descriptor.track_nulls = false;
   }
 
-  if (operation == FileOperation::kCreate || operation == FileOperation::kCreateLookup ||
+  if (operation == FileOperation::Create || operation == FileOperation::CreateLookup ||
       operation == FileOperation::CreateReusable) {
     allocation_index.store(0, std::memory_order_relaxed);
     if (failure.has_value()) {
@@ -245,7 +244,7 @@ enum class FileOperation : std::uint8_t {
     inject_failure = false;
     const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
     const bool succeeded = created.has_value();
-    const ErrorCode error = succeeded ? ErrorCode::kGeneric : created.error().code();
+    const ErrorCode error = succeeded ? ErrorCode::Generic : created.error().code();
     if (created.has_value()) {
       created->Close();
     }
@@ -259,29 +258,29 @@ enum class FileOperation : std::uint8_t {
   }
 
   EphemeralRelation relation = TakeValue(storage->CreateEphemeralRelation(descriptor));
-  if (operation != FileOperation::kInsert) {
+  if (operation != FileOperation::Insert) {
     auto first = relation.Insert(reusable ? Key(1) : Row(RowSpec{.key = 1}),
-                                 EphemeralInsertMode::kKeepExisting);
-    if (!first.has_value() || *first != EphemeralInsertResult::kInserted) {
+                                 EphemeralInsertMode::KeepExisting);
+    if (!first.has_value() || *first != EphemeralInsertResult::Inserted) {
       return {};
     }
     auto second = relation.Insert(
         reusable ? Key(2)
                  : Row(RowSpec{.key = lookup ? 1 : 2, .payload_size = lookup ? 901U : 900U}),
-        EphemeralInsertMode::kKeepExisting);
-    if (!second.has_value() || *second != EphemeralInsertResult::kInserted) {
+        EphemeralInsertMode::KeepExisting);
+    if (!second.has_value() || *second != EphemeralInsertResult::Inserted) {
       return {};
     }
   }
-  if (operation == FileOperation::kNext) {
+  if (operation == FileOperation::Next) {
     if (!relation.Rewind().has_value()) {
       return {};
     }
   }
   ByteBuffer row = Row(RowSpec{
-      .key = operation == FileOperation::kReplace || operation == FileOperation::ReplaceGrowing ? 1
-                                                                                                : 3,
-      .payload_size = operation == FileOperation::kInsert ||
+      .key =
+          operation == FileOperation::Replace || operation == FileOperation::ReplaceGrowing ? 1 : 3,
+      .payload_size = operation == FileOperation::Insert ||
                               operation == FileOperation::InsertOrReplaceMissing ||
                               operation == FileOperation::ReplaceGrowing
                           ? 1100U
@@ -289,11 +288,11 @@ enum class FileOperation : std::uint8_t {
   });
   const ByteBuffer key = Key(1);
   const std::array<SqlValue, 1> prefix{SqlValue::Integer(1)};
-  if (operation == FileOperation::kSeekLookupPrefix ||
-      operation == FileOperation::kNextLookupPrefix || operation == FileOperation::ProbeReusable) {
+  if (operation == FileOperation::SeekLookupPrefix ||
+      operation == FileOperation::NextLookupPrefix || operation == FileOperation::ProbeReusable) {
     RequireStatus(relation.SealForLookup());
   }
-  if (operation == FileOperation::kNextLookupPrefix && !TakeValue(relation.SeekPrefix(prefix))) {
+  if (operation == FileOperation::NextLookupPrefix && !TakeValue(relation.SeekPrefix(prefix))) {
     return {};
   }
 
@@ -303,85 +302,85 @@ enum class FileOperation : std::uint8_t {
     inject_failure = true;
   }
   bool succeeded = false;
-  ErrorCode error = ErrorCode::kGeneric;
+  ErrorCode error = ErrorCode::Generic;
   switch (operation) {
-    case FileOperation::kCreate:
-    case FileOperation::kCreateLookup:
+    case FileOperation::Create:
+    case FileOperation::CreateLookup:
     case FileOperation::CreateReusable:
       std::terminate();
-    case FileOperation::kInsert:
+    case FileOperation::Insert:
     case FileOperation::InsertOrReplaceMissing: {
-      auto result = relation.Insert(std::move(row), operation == FileOperation::kInsert
-                                                        ? EphemeralInsertMode::kKeepExisting
-                                                        : EphemeralInsertMode::kReplaceExisting);
-      succeeded = result.has_value() && *result == EphemeralInsertResult::kInserted &&
-                  relation.record_count() == (operation == FileOperation::kInsert ? 1U : 3U);
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      auto result = relation.Insert(std::move(row), operation == FileOperation::Insert
+                                                        ? EphemeralInsertMode::KeepExisting
+                                                        : EphemeralInsertMode::ReplaceExisting);
+      succeeded = result.has_value() && *result == EphemeralInsertResult::Inserted &&
+                  relation.record_count() == (operation == FileOperation::Insert ? 1U : 3U);
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
-    case FileOperation::kContains: {
+    case FileOperation::Contains: {
       auto result = relation.Contains(key.view());
       succeeded = result.has_value() && *result;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
-    case FileOperation::kReplace:
+    case FileOperation::Replace:
     case FileOperation::ReplaceGrowing: {
-      auto result = relation.Insert(std::move(row), EphemeralInsertMode::kReplaceExisting);
-      succeeded = result.has_value() && *result == EphemeralInsertResult::kReplaced &&
+      auto result = relation.Insert(std::move(row), EphemeralInsertMode::ReplaceExisting);
+      succeeded = result.has_value() && *result == EphemeralInsertResult::Replaced &&
                   relation.record_count() == 2U;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
-    case FileOperation::kErase: {
+    case FileOperation::Erase: {
       auto result = relation.Erase(key.view());
       succeeded = result.has_value() && *result;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
-    case FileOperation::kRewind: {
+    case FileOperation::Rewind: {
       const Status result = relation.Rewind();
       succeeded = result.has_value();
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
-    case FileOperation::kNext: {
+    case FileOperation::Next: {
       auto result = relation.Next();
       succeeded = result.has_value() && *result;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
-    case FileOperation::kReset: {
+    case FileOperation::Reset: {
       const Status result = relation.Reset();
-      succeeded = result.has_value() && relation.state() == EphemeralRelationState::kWriting &&
+      succeeded = result.has_value() && relation.state() == EphemeralRelationState::Writing &&
                   relation.record_count() == 0U;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
-    case FileOperation::kSealLookup: {
+    case FileOperation::SealLookup: {
       const Status result = relation.SealForLookup();
-      succeeded = result.has_value() && relation.state() == EphemeralRelationState::kLookupReady;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      succeeded = result.has_value() && relation.state() == EphemeralRelationState::LookupReady;
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
     case FileOperation::SealReusable: {
       const Status result = relation.SealForLookup();
-      succeeded = result.has_value() && relation.state() == EphemeralRelationState::kLookupReady;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      succeeded = result.has_value() && relation.state() == EphemeralRelationState::LookupReady;
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
     case FileOperation::ProbeReusable: {
       const auto result = relation.Contains(prefix);
       succeeded = result.has_value() && *result;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
-    case FileOperation::kSeekLookupPrefix:
-    case FileOperation::kNextLookupPrefix: {
-      auto result = operation == FileOperation::kSeekLookupPrefix ? relation.SeekPrefix(prefix)
-                                                                  : relation.NextPrefix(prefix);
+    case FileOperation::SeekLookupPrefix:
+    case FileOperation::NextLookupPrefix: {
+      auto result = operation == FileOperation::SeekLookupPrefix ? relation.SeekPrefix(prefix)
+                                                                 : relation.NextPrefix(prefix);
       succeeded = result.has_value() && *result;
-      error = result.has_value() ? ErrorCode::kGeneric : result.error().code();
+      error = result.has_value() ? ErrorCode::Generic : result.error().code();
       break;
     }
   }
@@ -413,7 +412,7 @@ enum class FileOperation : std::uint8_t {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{1024},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
@@ -421,8 +420,8 @@ enum class FileOperation : std::uint8_t {
 
   EphemeralRelation first = TakeValue(storage->CreateEphemeralRelation(Descriptor()));
   for (std::int64_t key = 1; key <= 2; ++key) {
-    auto inserted = first.Insert(Row(RowSpec{.key = key}), EphemeralInsertMode::kKeepExisting);
-    if (!inserted.has_value() || *inserted != EphemeralInsertResult::kInserted) {
+    auto inserted = first.Insert(Row(RowSpec{.key = key}), EphemeralInsertMode::KeepExisting);
+    if (!inserted.has_value() || *inserted != EphemeralInsertResult::Inserted) {
       return {};
     }
   }
@@ -435,11 +434,11 @@ enum class FileOperation : std::uint8_t {
     failing_allocation = *failure;
     inject_failure = true;
   }
-  auto inserted = reused.Insert(std::move(row), EphemeralInsertMode::kKeepExisting);
+  auto inserted = reused.Insert(std::move(row), EphemeralInsertMode::KeepExisting);
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
-  const bool succeeded = inserted.has_value() && *inserted == EphemeralInsertResult::kInserted;
-  const ErrorCode error = inserted.has_value() ? ErrorCode::kGeneric : inserted.error().code();
+  const bool succeeded = inserted.has_value() && *inserted == EphemeralInsertResult::Inserted;
+  const ErrorCode error = inserted.has_value() ? ErrorCode::Generic : inserted.error().code();
   if (reused.valid()) {
     reused.Close();
   }
@@ -461,7 +460,7 @@ template <typename Runner>
   }
   for (std::size_t failure = 0; failure < baseline.allocations; ++failure) {
     const Outcome outcome = runner(failure);
-    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::kOutOfMemory ||
+    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::OutOfMemory ||
         !outcome.cleaned) {
       return false;
     }
@@ -504,9 +503,9 @@ int main() try {
     return 11;
   }
   const std::array operations{
-      FileOperation::kCreate,        FileOperation::kInsert, FileOperation::kContains,
-      FileOperation::kReplace,       FileOperation::kErase,  FileOperation::kRewind,
-      FileOperation::kNext,          FileOperation::kReset,  FileOperation::InsertOrReplaceMissing,
+      FileOperation::Create,         FileOperation::Insert, FileOperation::Contains,
+      FileOperation::Replace,        FileOperation::Erase,  FileOperation::Rewind,
+      FileOperation::Next,           FileOperation::Reset,  FileOperation::InsertOrReplaceMissing,
       FileOperation::ReplaceGrowing,
   };
   for (std::size_t index = 0; index < operations.size(); ++index) {
@@ -521,10 +520,10 @@ int main() try {
     return 30;
   }
   const std::array lookup_operations{
-      FileOperation::kCreateLookup,
-      FileOperation::kSealLookup,
-      FileOperation::kSeekLookupPrefix,
-      FileOperation::kNextLookupPrefix,
+      FileOperation::CreateLookup,
+      FileOperation::SealLookup,
+      FileOperation::SeekLookupPrefix,
+      FileOperation::NextLookupPrefix,
   };
   for (std::size_t index = 0; index < lookup_operations.size(); ++index) {
     const FileOperation operation = lookup_operations[index];
@@ -532,7 +531,7 @@ int main() try {
             [operation](std::optional<std::size_t> failure) {
               return RunFileOperation(operation, failure);
             },
-            operation != FileOperation::kSealLookup)) {
+            operation != FileOperation::SealLookup)) {
       return static_cast<int>(40U + index);
     }
   }

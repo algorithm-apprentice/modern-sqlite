@@ -13,8 +13,7 @@ TEST(InstrumentationDisabled, HookArgumentsAreNotEvaluatedOrLinked) {
   std::uint64_t counter_evaluations = 0;
   std::uint64_t amount_evaluations = 0;
 
-  MODERN_SQLITE_RECORD_COUNTER((++counter_evaluations, Counter::kAllocations),
-                               ++amount_evaluations);
+  MODERN_SQLITE_RECORD_COUNTER((++counter_evaluations, Counter::Allocations), ++amount_evaluations);
   MODERN_SQLITE_RECORD_AGGREGATE_OPERATION((++counter_evaluations, AggregateWorkMetric::Step));
   MODERN_SQLITE_RECORD_AGGREGATE_MAXIMUM(
       (++counter_evaluations, AggregateWorkMetric::RetainedBytesPeak), ++amount_evaluations);

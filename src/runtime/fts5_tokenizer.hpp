@@ -12,12 +12,12 @@
 namespace modern_sqlite::fts5_detail {
 
 enum class Fts5BaseTokenizerKind : std::uint8_t {
-  kUnicode61,
-  kAscii,
+  Unicode61,
+  Ascii,
 };
 
 struct Fts5TokenizerConfig {
-  Fts5BaseTokenizerKind base = Fts5BaseTokenizerKind::kUnicode61;
+  Fts5BaseTokenizerKind base = Fts5BaseTokenizerKind::Unicode61;
   bool use_porter = false;
   int remove_diacritics = 1;
   std::string tokenchars{};

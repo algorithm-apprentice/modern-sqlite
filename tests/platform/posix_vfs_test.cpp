@@ -143,8 +143,8 @@ class EnvironmentSnapshot final {
 
 [[nodiscard]] FileOpenOptions CreateMainDatabaseOptions() {
   return FileOpenOptions{
-      .kind = FileKind::kMainDatabase,
-      .access = FileAccessMode::kReadWrite,
+      .kind = FileKind::MainDatabase,
+      .access = FileAccessMode::ReadWrite,
       .create = true,
       .exclusive_create = true,
   };
@@ -152,22 +152,22 @@ class EnvironmentSnapshot final {
 
 [[nodiscard]] FileOpenOptions OpenMainDatabaseOptions() {
   return FileOpenOptions{
-      .kind = FileKind::kMainDatabase,
-      .access = FileAccessMode::kReadWrite,
+      .kind = FileKind::MainDatabase,
+      .access = FileAccessMode::ReadWrite,
   };
 }
 
 [[nodiscard]] FileOpenOptions ReadOnlyMainDatabaseOptions() {
   return FileOpenOptions{
-      .kind = FileKind::kMainDatabase,
-      .access = FileAccessMode::kReadOnly,
+      .kind = FileKind::MainDatabase,
+      .access = FileAccessMode::ReadOnly,
   };
 }
 
 [[nodiscard]] FileOpenOptions CreateTemporaryDatabaseOptions() {
   return FileOpenOptions{
-      .kind = FileKind::kTemporaryDatabase,
-      .access = FileAccessMode::kReadWrite,
+      .kind = FileKind::TemporaryDatabase,
+      .access = FileAccessMode::ReadWrite,
       .create = true,
       .exclusive_create = true,
       .delete_on_close = true,
@@ -331,7 +331,7 @@ TEST(PosixVfs, CreatesPerformsPositionedIoSyncsAndReopens) {
   auto opened = vfs.Open(path, CreateMainDatabaseOptions());
   ASSERT_TRUE(opened.has_value());
   ASSERT_NE(nullptr, opened->file);
-  EXPECT_EQ(FileAccessMode::kReadWrite, opened->access);
+  EXPECT_EQ(FileAccessMode::ReadWrite, opened->access);
 
   const std::array<std::uint8_t, 3> payload{0x11, 0x22, 0x33};
   EXPECT_TRUE(opened->file->WriteAt(View(payload), FileOffset{2}).has_value());
@@ -349,11 +349,11 @@ TEST(PosixVfs, CreatesPerformsPositionedIoSyncsAndReopens) {
 
   EXPECT_TRUE(opened->file->Sync(SyncOptions{}).has_value());
   EXPECT_TRUE(
-      opened->file->Sync(SyncOptions{.mode = SyncMode::kNormal, .data_only = true}).has_value());
+      opened->file->Sync(SyncOptions{.mode = SyncMode::Normal, .data_only = true}).has_value());
   EXPECT_TRUE(
-      opened->file->Sync(SyncOptions{.mode = SyncMode::kFull, .data_only = false}).has_value());
+      opened->file->Sync(SyncOptions{.mode = SyncMode::Full, .data_only = false}).has_value());
   EXPECT_TRUE(
-      opened->file->Sync(SyncOptions{.mode = SyncMode::kFull, .data_only = true}).has_value());
+      opened->file->Sync(SyncOptions{.mode = SyncMode::Full, .data_only = true}).has_value());
 
   EXPECT_TRUE(opened->file->Truncate(FileSize{2}).has_value());
   const auto truncated_size = opened->file->Size();
@@ -383,7 +383,7 @@ TEST(PosixVfs, RejectsReadOnlyMutationsAndUnrepresentableOffsets) {
   const auto oversized_truncate =
       writable->file->Truncate(FileSize{std::numeric_limits<std::uint64_t>::max()});
   ASSERT_FALSE(oversized_truncate.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, oversized_truncate.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, oversized_truncate.error().code());
   writable->file.reset();
 
   auto opened = vfs.Open(path, ReadOnlyMainDatabaseOptions());
@@ -393,14 +393,14 @@ TEST(PosixVfs, RejectsReadOnlyMutationsAndUnrepresentableOffsets) {
   const auto truncate = opened->file->Truncate(FileSize{1});
   ASSERT_FALSE(write.has_value());
   ASSERT_FALSE(truncate.has_value());
-  EXPECT_EQ(ErrorCode::kReadOnly, write.error().code());
-  EXPECT_EQ(ErrorCode::kReadOnly, truncate.error().code());
+  EXPECT_EQ(ErrorCode::ReadOnly, write.error().code());
+  EXPECT_EQ(ErrorCode::ReadOnly, truncate.error().code());
 
   std::array<std::uint8_t, 1> byte{};
   const auto oversized_read = opened->file->ReadAt(
       MutableView(byte), FileOffset{static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())});
   ASSERT_FALSE(oversized_read.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, oversized_read.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, oversized_read.error().code());
 }
 
 TEST(PosixVfs, SupportsExplicitReadOnlyFallback) {
@@ -421,17 +421,17 @@ TEST(PosixVfs, SupportsExplicitReadOnlyFallback) {
   fallback.allow_read_only_fallback = true;
   auto opened = vfs.Open(path, fallback);
   ASSERT_TRUE(opened.has_value());
-  EXPECT_EQ(FileAccessMode::kReadOnly, opened->access);
+  EXPECT_EQ(FileAccessMode::ReadOnly, opened->access);
 
   const std::array<std::uint8_t, 1> value{0x5a};
   const auto write = opened->file->WriteAt(View(value), FileOffset{0});
   ASSERT_FALSE(write.has_value());
-  EXPECT_EQ(ErrorCode::kReadOnly, write.error().code());
+  EXPECT_EQ(ErrorCode::ReadOnly, write.error().code());
   opened->file.reset();
 
   const auto rejected = vfs.Open(path, OpenMainDatabaseOptions());
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kPermissionDenied, rejected.error().code());
+  EXPECT_EQ(ErrorCode::PermissionDenied, rejected.error().code());
 }
 
 TEST(PosixVfs, HonorsExclusiveCreateSymlinkPolicyAndDeleteOnClose) {
@@ -446,7 +446,7 @@ TEST(PosixVfs, HonorsExclusiveCreateSymlinkPolicyAndDeleteOnClose) {
 
   const auto duplicate = vfs.Open(target_path, CreateMainDatabaseOptions());
   ASSERT_FALSE(duplicate.has_value());
-  EXPECT_EQ(ErrorCode::kCannotOpen, duplicate.error().code());
+  EXPECT_EQ(ErrorCode::CannotOpen, duplicate.error().code());
 
   std::error_code symlink_error;
   std::filesystem::create_symlink(target_path, alias_path, symlink_error);
@@ -456,7 +456,7 @@ TEST(PosixVfs, HonorsExclusiveCreateSymlinkPolicyAndDeleteOnClose) {
   no_follow.no_follow = true;
   const auto rejected_symlink = vfs.Open(alias_path, no_follow);
   ASSERT_FALSE(rejected_symlink.has_value());
-  EXPECT_EQ(ErrorCode::kCannotOpen, rejected_symlink.error().code());
+  EXPECT_EQ(ErrorCode::CannotOpen, rejected_symlink.error().code());
 
   const auto followed_symlink = vfs.Open(alias_path, ReadOnlyMainDatabaseOptions());
   ASSERT_TRUE(followed_symlink.has_value());
@@ -465,7 +465,7 @@ TEST(PosixVfs, HonorsExclusiveCreateSymlinkPolicyAndDeleteOnClose) {
   const FileOpenOptions temporary_options = CreateTemporaryDatabaseOptions();
   auto named_temporary = vfs.Open(named_temporary_path, temporary_options);
   ASSERT_TRUE(named_temporary.has_value());
-  const auto named_exists = vfs.Access(named_temporary_path, FileAccessQuery::kExists);
+  const auto named_exists = vfs.Access(named_temporary_path, FileAccessQuery::Exists);
   ASSERT_TRUE(named_exists.has_value());
   EXPECT_FALSE(*named_exists);
 
@@ -490,13 +490,13 @@ TEST(PosixVfs, HonorsTemporaryDirectoryEnvironmentVariables) {
     ASSERT_EQ(0, ::setenv(name, missing_directory.c_str(), 1));
     const auto opened = vfs.Open(std::nullopt, CreateTemporaryDatabaseOptions());
     ASSERT_FALSE(opened.has_value());
-    EXPECT_EQ(ErrorCode::kCannotOpen, opened.error().code());
+    EXPECT_EQ(ErrorCode::CannotOpen, opened.error().code());
     ASSERT_EQ(0, ::unsetenv(name));
 
     ASSERT_EQ(0, ::setenv(name, "", 1));
     const auto empty = vfs.Open(std::nullopt, CreateTemporaryDatabaseOptions());
     ASSERT_FALSE(empty.has_value());
-    EXPECT_EQ(ErrorCode::kCannotOpen, empty.error().code());
+    EXPECT_EQ(ErrorCode::CannotOpen, empty.error().code());
     ASSERT_EQ(0, ::unsetenv(name));
   }
 }
@@ -508,9 +508,9 @@ TEST(PosixVfs, TreatsEmptyRegularFilesAsAbsentForExistenceOnly) {
   auto opened = vfs.Open(path, CreateMainDatabaseOptions());
   ASSERT_TRUE(opened.has_value());
 
-  const auto empty_exists = vfs.Access(path, FileAccessQuery::kExists);
-  const auto readable = vfs.Access(path, FileAccessQuery::kRead);
-  const auto writable = vfs.Access(path, FileAccessQuery::kReadWrite);
+  const auto empty_exists = vfs.Access(path, FileAccessQuery::Exists);
+  const auto readable = vfs.Access(path, FileAccessQuery::Read);
+  const auto writable = vfs.Access(path, FileAccessQuery::ReadWrite);
   ASSERT_TRUE(empty_exists.has_value());
   ASSERT_TRUE(readable.has_value());
   ASSERT_TRUE(writable.has_value());
@@ -520,12 +520,12 @@ TEST(PosixVfs, TreatsEmptyRegularFilesAsAbsentForExistenceOnly) {
 
   const std::array<std::uint8_t, 1> payload{0x7f};
   ASSERT_TRUE(opened->file->WriteAt(View(payload), FileOffset{0}).has_value());
-  const auto nonempty_exists = vfs.Access(path, FileAccessQuery::kExists);
+  const auto nonempty_exists = vfs.Access(path, FileAccessQuery::Exists);
   ASSERT_TRUE(nonempty_exists.has_value());
   EXPECT_TRUE(*nonempty_exists);
 
   ASSERT_TRUE(opened->file->Truncate(FileSize{0}).has_value());
-  const auto truncated_exists = vfs.Access(path, FileAccessQuery::kExists);
+  const auto truncated_exists = vfs.Access(path, FileAccessQuery::Exists);
   ASSERT_TRUE(truncated_exists.has_value());
   EXPECT_FALSE(*truncated_exists);
   EXPECT_TRUE(std::filesystem::exists(path));
@@ -548,10 +548,10 @@ TEST(PosixVfs, ChecksExistenceThroughSymlinksAndForNonregularPaths) {
   ASSERT_FALSE(error);
   ASSERT_EQ(0, ::mkfifo(fifo.c_str(), 0600));
 
-  const auto empty_alias = vfs.Access(alias, FileAccessQuery::kExists);
-  const auto missing_target = vfs.Access(dangling, FileAccessQuery::kExists);
-  const auto directory_exists = vfs.Access(directory.path(), FileAccessQuery::kExists);
-  const auto fifo_exists = vfs.Access(fifo, FileAccessQuery::kExists);
+  const auto empty_alias = vfs.Access(alias, FileAccessQuery::Exists);
+  const auto missing_target = vfs.Access(dangling, FileAccessQuery::Exists);
+  const auto directory_exists = vfs.Access(directory.path(), FileAccessQuery::Exists);
+  const auto fifo_exists = vfs.Access(fifo, FileAccessQuery::Exists);
   ASSERT_TRUE(empty_alias.has_value());
   ASSERT_TRUE(missing_target.has_value());
   ASSERT_TRUE(directory_exists.has_value());
@@ -563,7 +563,7 @@ TEST(PosixVfs, ChecksExistenceThroughSymlinksAndForNonregularPaths) {
 
   const std::array<std::uint8_t, 1> payload{0x7f};
   ASSERT_TRUE(opened->file->WriteAt(View(payload), FileOffset{4096}).has_value());
-  const auto sparse_alias = vfs.Access(alias, FileAccessQuery::kExists);
+  const auto sparse_alias = vfs.Access(alias, FileAccessQuery::Exists);
   ASSERT_TRUE(sparse_alias.has_value());
   EXPECT_TRUE(*sparse_alias);
 }
@@ -580,7 +580,7 @@ TEST(PosixVfs, PreservesNegativeAndUnexpectedAccessResults) {
   ASSERT_FALSE(error);
 
   for (const FileAccessQuery query :
-       {FileAccessQuery::kExists, FileAccessQuery::kRead, FileAccessQuery::kReadWrite}) {
+       {FileAccessQuery::Exists, FileAccessQuery::Read, FileAccessQuery::ReadWrite}) {
     SCOPED_TRACE(static_cast<int>(query));
     const auto missing = vfs.Access(directory.Path("missing"), query);
     const auto not_directory = vfs.Access(path + "/child", query);
@@ -590,9 +590,9 @@ TEST(PosixVfs, PreservesNegativeAndUnexpectedAccessResults) {
     EXPECT_FALSE(*missing);
     EXPECT_FALSE(*not_directory);
     ASSERT_FALSE(symlink_loop.has_value());
-    EXPECT_EQ(ErrorCode::kIo, symlink_loop.error().code());
+    EXPECT_EQ(ErrorCode::Io, symlink_loop.error().code());
     EXPECT_TRUE(symlink_loop.error().message().starts_with(
-        query == FileAccessQuery::kExists ? "stat failed" : "access failed"));
+        query == FileAccessQuery::Exists ? "stat failed" : "access failed"));
   }
 }
 
@@ -608,9 +608,9 @@ TEST(PosixVfs, ReportsAccessDeniedAsAnOrdinaryNegativeResult) {
   ASSERT_TRUE(opened->file->WriteAt(View(payload), FileOffset{0}).has_value());
 
   ASSERT_EQ(0, ::chmod(parent.c_str(), 0000));
-  const auto exists = vfs.Access(path, FileAccessQuery::kExists);
-  const auto readable = vfs.Access(path, FileAccessQuery::kRead);
-  const auto writable = vfs.Access(path, FileAccessQuery::kReadWrite);
+  const auto exists = vfs.Access(path, FileAccessQuery::Exists);
+  const auto readable = vfs.Access(path, FileAccessQuery::Read);
+  const auto writable = vfs.Access(path, FileAccessQuery::ReadWrite);
   const int restored = ::chmod(parent.c_str(), 0700);
   ASSERT_EQ(0, restored);
   ASSERT_TRUE(exists.has_value());
@@ -648,9 +648,9 @@ TEST(PosixVfs, ResolvesPathsChecksAccessDeletesAndProvidesServices) {
   ASSERT_TRUE(file->file->WriteAt(View(payload), FileOffset{0}).has_value());
   file->file.reset();
 
-  const auto exists = vfs.Access(path, FileAccessQuery::kExists);
-  const auto readable = vfs.Access(path, FileAccessQuery::kRead);
-  const auto writable = vfs.Access(path, FileAccessQuery::kReadWrite);
+  const auto exists = vfs.Access(path, FileAccessQuery::Exists);
+  const auto readable = vfs.Access(path, FileAccessQuery::Read);
+  const auto writable = vfs.Access(path, FileAccessQuery::ReadWrite);
   ASSERT_TRUE(exists.has_value());
   ASSERT_TRUE(readable.has_value());
   ASSERT_TRUE(writable.has_value());
@@ -658,14 +658,14 @@ TEST(PosixVfs, ResolvesPathsChecksAccessDeletesAndProvidesServices) {
   EXPECT_TRUE(*readable);
   EXPECT_TRUE(*writable);
 
-  EXPECT_TRUE(vfs.Delete(path, DirectorySync::kYes).has_value());
-  const auto deleted_exists = vfs.Access(path, FileAccessQuery::kExists);
+  EXPECT_TRUE(vfs.Delete(path, DirectorySync::Yes).has_value());
+  const auto deleted_exists = vfs.Access(path, FileAccessQuery::Exists);
   ASSERT_TRUE(deleted_exists.has_value());
   EXPECT_FALSE(*deleted_exists);
 
-  const auto missing_delete = vfs.Delete(path, DirectorySync::kNo);
+  const auto missing_delete = vfs.Delete(path, DirectorySync::No);
   ASSERT_FALSE(missing_delete.has_value());
-  EXPECT_EQ(ErrorCode::kNotFound, missing_delete.error().code());
+  EXPECT_EQ(ErrorCode::NotFound, missing_delete.error().code());
 
   std::array<std::uint8_t, 32> random_bytes{};
   EXPECT_TRUE(vfs.RandomBytes(MutableView(random_bytes)).has_value());
@@ -697,9 +697,9 @@ TEST(PosixVfs, ReportsConservativeFileProperties) {
   const auto properties = opened->file->Properties();
   ASSERT_TRUE(properties.has_value());
   EXPECT_EQ(ByteCount{4096}, properties->sector_size);
-  EXPECT_TRUE(properties->device_characteristics.Has(DeviceCapability::kPowersafeOverwrite));
-  EXPECT_TRUE(properties->device_characteristics.Has(DeviceCapability::kSubpageRead));
-  EXPECT_FALSE(properties->device_characteristics.Has(DeviceCapability::kAtomic));
+  EXPECT_TRUE(properties->device_characteristics.Has(DeviceCapability::PowersafeOverwrite));
+  EXPECT_TRUE(properties->device_characteristics.Has(DeviceCapability::SubpageRead));
+  EXPECT_FALSE(properties->device_characteristics.Has(DeviceCapability::Atomic));
   EXPECT_FALSE(properties->device_characteristics.SupportsAtomicWriteSize(ByteCount{4096}));
 }
 
@@ -715,39 +715,39 @@ TEST(PosixVfs, CoordinatesDatabaseLocksWithinAndAcrossProcesses) {
   ASSERT_TRUE(second.has_value());
   ASSERT_TRUE(third.has_value());
 
-  ASSERT_TRUE(first->file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(second->file->Lock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(first->file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(second->file->Lock(DatabaseLock::Shared).has_value());
   EXPECT_EQ(kLockBusy, ProbeLockInChild(path, F_WRLCK, kSharedFirst, kSharedSize));
 
-  ASSERT_TRUE(first->file->Lock(DatabaseLock::kReserved).has_value());
-  const auto second_reserved = second->file->Lock(DatabaseLock::kReserved);
+  ASSERT_TRUE(first->file->Lock(DatabaseLock::Reserved).has_value());
+  const auto second_reserved = second->file->Lock(DatabaseLock::Reserved);
   ASSERT_FALSE(second_reserved.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, second_reserved.error().code());
+  EXPECT_EQ(ErrorCode::Busy, second_reserved.error().code());
 
   const auto has_reserved = second->file->HasReservedLock();
   ASSERT_TRUE(has_reserved.has_value());
   EXPECT_TRUE(*has_reserved);
 
-  const auto pending = first->file->Lock(DatabaseLock::kExclusive);
+  const auto pending = first->file->Lock(DatabaseLock::Exclusive);
   ASSERT_FALSE(pending.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, pending.error().code());
-  EXPECT_EQ(DatabaseLock::kPending, first->file->current_lock());
+  EXPECT_EQ(ErrorCode::Busy, pending.error().code());
+  EXPECT_EQ(DatabaseLock::Pending, first->file->current_lock());
 
-  const auto blocked_reader = third->file->Lock(DatabaseLock::kShared);
+  const auto blocked_reader = third->file->Lock(DatabaseLock::Shared);
   ASSERT_FALSE(blocked_reader.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked_reader.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked_reader.error().code());
 
-  ASSERT_TRUE(second->file->Unlock(DatabaseLock::kNone).has_value());
-  ASSERT_TRUE(first->file->Lock(DatabaseLock::kExclusive).has_value());
-  EXPECT_EQ(DatabaseLock::kExclusive, first->file->current_lock());
+  ASSERT_TRUE(second->file->Unlock(DatabaseLock::None).has_value());
+  ASSERT_TRUE(first->file->Lock(DatabaseLock::Exclusive).has_value());
+  EXPECT_EQ(DatabaseLock::Exclusive, first->file->current_lock());
   EXPECT_EQ(kLockBusy, ProbeLockInChild(path, F_RDLCK, kSharedFirst, kSharedSize));
 
-  ASSERT_TRUE(first->file->Unlock(DatabaseLock::kShared).has_value());
-  EXPECT_EQ(DatabaseLock::kShared, first->file->current_lock());
-  ASSERT_TRUE(third->file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(first->file->Unlock(DatabaseLock::kNone).has_value());
-  EXPECT_EQ(DatabaseLock::kNone, first->file->current_lock());
-  ASSERT_TRUE(third->file->Unlock(DatabaseLock::kNone).has_value());
+  ASSERT_TRUE(first->file->Unlock(DatabaseLock::Shared).has_value());
+  EXPECT_EQ(DatabaseLock::Shared, first->file->current_lock());
+  ASSERT_TRUE(third->file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(first->file->Unlock(DatabaseLock::None).has_value());
+  EXPECT_EQ(DatabaseLock::None, first->file->current_lock());
+  ASSERT_TRUE(third->file->Unlock(DatabaseLock::None).has_value());
   EXPECT_EQ(kLockAcquired, ProbeLockInChild(path, F_WRLCK, kSharedFirst, kSharedSize));
 }
 
@@ -763,32 +763,32 @@ TEST(PosixVfs, DirectSharedToExclusiveAcquiresPendingFenceBeforeBlocking) {
   ASSERT_TRUE(reader.has_value());
   ASSERT_TRUE(newcomer.has_value());
 
-  ASSERT_TRUE(recoverer->file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(reader->file->Lock(DatabaseLock::kShared).has_value());
-  EXPECT_EQ(DatabaseLock::kShared, recoverer->file->current_lock());
+  ASSERT_TRUE(recoverer->file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(reader->file->Lock(DatabaseLock::Shared).has_value());
+  EXPECT_EQ(DatabaseLock::Shared, recoverer->file->current_lock());
 
   // Direct SHARED -> EXCLUSIVE (hot-journal recovery path) must acquire PENDING first
   // without acquiring RESERVED (so concurrent readers still detect hot journals).
-  const auto busy = recoverer->file->Lock(DatabaseLock::kExclusive);
+  const auto busy = recoverer->file->Lock(DatabaseLock::Exclusive);
   ASSERT_FALSE(busy.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
-  EXPECT_EQ(DatabaseLock::kPending, recoverer->file->current_lock());
+  EXPECT_EQ(ErrorCode::Busy, busy.error().code());
+  EXPECT_EQ(DatabaseLock::Pending, recoverer->file->current_lock());
   const auto has_reserved = reader->file->HasReservedLock();
   ASSERT_TRUE(has_reserved.has_value());
   EXPECT_FALSE(*has_reserved);
 
   // PENDING blocks new SHARED readers (both in-process and cross-process).
-  const auto blocked = newcomer->file->Lock(DatabaseLock::kShared);
+  const auto blocked = newcomer->file->Lock(DatabaseLock::Shared);
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
   EXPECT_EQ(kLockBusy, ProbeLockInChild(path, F_RDLCK, kPendingByte, 1));
 
   // Releasing the other reader allows PENDING -> EXCLUSIVE to complete.
-  ASSERT_TRUE(reader->file->Unlock(DatabaseLock::kNone).has_value());
-  ASSERT_TRUE(recoverer->file->Lock(DatabaseLock::kExclusive).has_value());
-  EXPECT_EQ(DatabaseLock::kExclusive, recoverer->file->current_lock());
-  ASSERT_TRUE(recoverer->file->Unlock(DatabaseLock::kNone).has_value());
-  EXPECT_EQ(DatabaseLock::kNone, recoverer->file->current_lock());
+  ASSERT_TRUE(reader->file->Unlock(DatabaseLock::None).has_value());
+  ASSERT_TRUE(recoverer->file->Lock(DatabaseLock::Exclusive).has_value());
+  EXPECT_EQ(DatabaseLock::Exclusive, recoverer->file->current_lock());
+  ASSERT_TRUE(recoverer->file->Unlock(DatabaseLock::None).has_value());
+  EXPECT_EQ(DatabaseLock::None, recoverer->file->current_lock());
 }
 
 TEST(PosixVfs, DefersSiblingDescriptorCloseWhileLocksRemain) {
@@ -798,7 +798,7 @@ TEST(PosixVfs, DefersSiblingDescriptorCloseWhileLocksRemain) {
 
   auto locked = vfs.Open(path, CreateMainDatabaseOptions());
   ASSERT_TRUE(locked.has_value());
-  ASSERT_TRUE(locked->file->Lock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(locked->file->Lock(DatabaseLock::Shared).has_value());
   EXPECT_EQ(kLockBusy, ProbeLockInChild(path, F_WRLCK, kSharedFirst, kSharedSize));
 
   {
@@ -807,7 +807,7 @@ TEST(PosixVfs, DefersSiblingDescriptorCloseWhileLocksRemain) {
   }
 
   EXPECT_EQ(kLockBusy, ProbeLockInChild(path, F_WRLCK, kSharedFirst, kSharedSize));
-  ASSERT_TRUE(locked->file->Unlock(DatabaseLock::kNone).has_value());
+  ASSERT_TRUE(locked->file->Unlock(DatabaseLock::None).has_value());
   EXPECT_EQ(kLockAcquired, ProbeLockInChild(path, F_WRLCK, kSharedFirst, kSharedSize));
 }
 
@@ -863,23 +863,23 @@ TEST(PosixVfs, EnforcesDatabaseLockSequencesAndReadOnlyLimits) {
 
   auto writable = vfs.Open(path, CreateMainDatabaseOptions());
   ASSERT_TRUE(writable.has_value());
-  const auto reserved_without_shared = writable->file->Lock(DatabaseLock::kReserved);
-  const auto exclusive_without_shared = writable->file->Lock(DatabaseLock::kExclusive);
+  const auto reserved_without_shared = writable->file->Lock(DatabaseLock::Reserved);
+  const auto exclusive_without_shared = writable->file->Lock(DatabaseLock::Exclusive);
   ASSERT_FALSE(reserved_without_shared.has_value());
   ASSERT_FALSE(exclusive_without_shared.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, reserved_without_shared.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, exclusive_without_shared.error().code());
-  EXPECT_TRUE(writable->file->Unlock(DatabaseLock::kShared).has_value());
+  EXPECT_EQ(ErrorCode::Misuse, reserved_without_shared.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, exclusive_without_shared.error().code());
+  EXPECT_TRUE(writable->file->Unlock(DatabaseLock::Shared).has_value());
   writable->file.reset();
 
   auto read_only = vfs.Open(path, ReadOnlyMainDatabaseOptions());
   ASSERT_TRUE(read_only.has_value());
-  ASSERT_TRUE(read_only->file->Lock(DatabaseLock::kShared).has_value());
-  EXPECT_TRUE(read_only->file->Lock(DatabaseLock::kShared).has_value());
-  const auto reserved = read_only->file->Lock(DatabaseLock::kReserved);
+  ASSERT_TRUE(read_only->file->Lock(DatabaseLock::Shared).has_value());
+  EXPECT_TRUE(read_only->file->Lock(DatabaseLock::Shared).has_value());
+  const auto reserved = read_only->file->Lock(DatabaseLock::Reserved);
   ASSERT_FALSE(reserved.has_value());
-  EXPECT_EQ(ErrorCode::kReadOnly, reserved.error().code());
-  EXPECT_TRUE(read_only->file->Unlock(DatabaseLock::kNone).has_value());
+  EXPECT_EQ(ErrorCode::ReadOnly, reserved.error().code());
+  EXPECT_TRUE(read_only->file->Unlock(DatabaseLock::None).has_value());
 }
 
 TEST(PosixVfs, SharesLockAndMappingStateAcrossAliasesAndVfsInstances) {
@@ -897,29 +897,29 @@ TEST(PosixVfs, SharesLockAndMappingStateAcrossAliasesAndVfsInstances) {
   auto second = second_vfs.Open(alias, OpenMainDatabaseOptions());
   ASSERT_TRUE(second.has_value());
 
-  ASSERT_TRUE(first->file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(second->file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(first->file->Lock(DatabaseLock::kReserved).has_value());
-  const auto alias_reserved = second->file->Lock(DatabaseLock::kReserved);
+  ASSERT_TRUE(first->file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(second->file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(first->file->Lock(DatabaseLock::Reserved).has_value());
+  const auto alias_reserved = second->file->Lock(DatabaseLock::Reserved);
   ASSERT_FALSE(alias_reserved.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, alias_reserved.error().code());
+  EXPECT_EQ(ErrorCode::Busy, alias_reserved.error().code());
 
   auto first_mapping = first->file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                    SharedMemoryMapMode::kExtend);
+                                                    SharedMemoryMapMode::Extend);
   ASSERT_TRUE(first_mapping.has_value());
   ASSERT_TRUE(first_mapping->has_value());
   (*first_mapping)->front() = std::byte{0x6a};
 
   auto second_mapping = second->file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                      SharedMemoryMapMode::kExistingOnly);
+                                                      SharedMemoryMapMode::ExistingOnly);
   ASSERT_TRUE(second_mapping.has_value());
   ASSERT_TRUE(second_mapping->has_value());
   EXPECT_EQ(std::byte{0x6a}, (*second_mapping)->front());
 
-  EXPECT_TRUE(first->file->UnmapSharedMemory(SharedMemoryUnmapMode::kKeep).has_value());
-  EXPECT_TRUE(second->file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value());
-  EXPECT_TRUE(first->file->Unlock(DatabaseLock::kNone).has_value());
-  EXPECT_TRUE(second->file->Unlock(DatabaseLock::kNone).has_value());
+  EXPECT_TRUE(first->file->UnmapSharedMemory(SharedMemoryUnmapMode::Keep).has_value());
+  EXPECT_TRUE(second->file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value());
+  EXPECT_TRUE(first->file->Unlock(DatabaseLock::None).has_value());
+  EXPECT_TRUE(second->file->Unlock(DatabaseLock::None).has_value());
 }
 
 TEST(PosixVfs, MapsSharesLocksAndCleansSharedMemory) {
@@ -936,97 +936,97 @@ TEST(PosixVfs, MapsSharesLocksAndCleansSharedMemory) {
   ASSERT_TRUE(third.has_value());
 
   auto first_region = first->file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                   SharedMemoryMapMode::kExtend);
+                                                   SharedMemoryMapMode::Extend);
   ASSERT_TRUE(first_region.has_value());
   ASSERT_TRUE(first_region->has_value());
   (*first_region)->front() = std::byte{0x42};
 
   auto second_region = second->file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                     SharedMemoryMapMode::kExistingOnly);
+                                                     SharedMemoryMapMode::ExistingOnly);
   ASSERT_TRUE(second_region.has_value());
   ASSERT_TRUE(second_region->has_value());
   EXPECT_EQ(std::byte{0x42}, (*second_region)->front());
 
   const auto third_region = third->file->MapSharedMemory(
-      SharedMemoryRegionIndex{0}, ByteCount{4096}, SharedMemoryMapMode::kExistingOnly);
+      SharedMemoryRegionIndex{0}, ByteCount{4096}, SharedMemoryMapMode::ExistingOnly);
   ASSERT_TRUE(third_region.has_value());
   ASSERT_TRUE(third_region->has_value());
 
   const auto absent = first->file->MapSharedMemory(SharedMemoryRegionIndex{1}, ByteCount{4096},
-                                                   SharedMemoryMapMode::kExistingOnly);
+                                                   SharedMemoryMapMode::ExistingOnly);
   ASSERT_TRUE(absent.has_value());
   EXPECT_FALSE(absent->has_value());
 
   auto extended = second->file->MapSharedMemory(SharedMemoryRegionIndex{1}, ByteCount{4096},
-                                                SharedMemoryMapMode::kExtend);
+                                                SharedMemoryMapMode::Extend);
   ASSERT_TRUE(extended.has_value());
   ASSERT_TRUE(extended->has_value());
   (*extended)->back() = std::byte{0x24};
 
   auto observed = first->file->MapSharedMemory(SharedMemoryRegionIndex{1}, ByteCount{4096},
-                                               SharedMemoryMapMode::kExistingOnly);
+                                               SharedMemoryMapMode::ExistingOnly);
   ASSERT_TRUE(observed.has_value());
   ASSERT_TRUE(observed->has_value());
   EXPECT_EQ(std::byte{0x24}, (*observed)->back());
 
   const auto mismatched_size = first->file->MapSharedMemory(
-      SharedMemoryRegionIndex{0}, ByteCount{8192}, SharedMemoryMapMode::kExistingOnly);
+      SharedMemoryRegionIndex{0}, ByteCount{8192}, SharedMemoryMapMode::ExistingOnly);
   ASSERT_FALSE(mismatched_size.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, mismatched_size.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, mismatched_size.error().code());
 
   const SharedMemoryLockRange slot_three{.offset = 3, .count = 1};
   ASSERT_TRUE(first->file
-                  ->LockSharedMemory(slot_three, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kShared)
+                  ->LockSharedMemory(slot_three, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Shared)
                   .has_value());
   ASSERT_TRUE(second->file
-                  ->LockSharedMemory(slot_three, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kShared)
+                  ->LockSharedMemory(slot_three, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Shared)
                   .has_value());
   const auto blocked_exclusive = third->file->LockSharedMemory(
-      slot_three, SharedMemoryLockOperation::kLock, SharedMemoryLockMode::kExclusive);
+      slot_three, SharedMemoryLockOperation::Lock, SharedMemoryLockMode::Exclusive);
   ASSERT_FALSE(blocked_exclusive.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked_exclusive.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked_exclusive.error().code());
 
   EXPECT_TRUE(first->file
-                  ->LockSharedMemory(slot_three, SharedMemoryLockOperation::kUnlock,
-                                     SharedMemoryLockMode::kShared)
+                  ->LockSharedMemory(slot_three, SharedMemoryLockOperation::Unlock,
+                                     SharedMemoryLockMode::Shared)
                   .has_value());
   EXPECT_TRUE(second->file
-                  ->LockSharedMemory(slot_three, SharedMemoryLockOperation::kUnlock,
-                                     SharedMemoryLockMode::kShared)
+                  ->LockSharedMemory(slot_three, SharedMemoryLockOperation::Unlock,
+                                     SharedMemoryLockMode::Shared)
                   .has_value());
 
   const SharedMemoryLockRange exclusive_range{.offset = 2, .count = 3};
   ASSERT_TRUE(first->file
-                  ->LockSharedMemory(exclusive_range, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kExclusive)
+                  ->LockSharedMemory(exclusive_range, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Exclusive)
                   .has_value());
-  const auto blocked_shared = second->file->LockSharedMemory(
-      SharedMemoryLockRange{.offset = 2, .count = 1}, SharedMemoryLockOperation::kLock,
-      SharedMemoryLockMode::kShared);
+  const auto blocked_shared =
+      second->file->LockSharedMemory(SharedMemoryLockRange{.offset = 2, .count = 1},
+                                     SharedMemoryLockOperation::Lock, SharedMemoryLockMode::Shared);
   ASSERT_FALSE(blocked_shared.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked_shared.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked_shared.error().code());
   EXPECT_EQ(kLockBusy, ProbeLockInChild(shared_memory_path, F_RDLCK, kSharedMemoryLockBase + 2, 1));
 
   first->file->SharedMemoryBarrier();
-  EXPECT_TRUE(first->file->UnmapSharedMemory(SharedMemoryUnmapMode::kKeep).has_value());
+  EXPECT_TRUE(first->file->UnmapSharedMemory(SharedMemoryUnmapMode::Keep).has_value());
   EXPECT_EQ(kLockAcquired,
             ProbeLockInChild(shared_memory_path, F_WRLCK, kSharedMemoryLockBase + 2, 1));
   EXPECT_TRUE(second->file
-                  ->LockSharedMemory(exclusive_range, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kExclusive)
+                  ->LockSharedMemory(exclusive_range, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Exclusive)
                   .has_value());
   EXPECT_TRUE(second->file
-                  ->LockSharedMemory(exclusive_range, SharedMemoryLockOperation::kUnlock,
-                                     SharedMemoryLockMode::kExclusive)
+                  ->LockSharedMemory(exclusive_range, SharedMemoryLockOperation::Unlock,
+                                     SharedMemoryLockMode::Exclusive)
                   .has_value());
 
   EXPECT_EQ(std::byte{0x42}, (*second_region)->front());
-  EXPECT_TRUE(second->file->UnmapSharedMemory(SharedMemoryUnmapMode::kKeep).has_value());
-  EXPECT_TRUE(third->file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value());
+  EXPECT_TRUE(second->file->UnmapSharedMemory(SharedMemoryUnmapMode::Keep).has_value());
+  EXPECT_TRUE(third->file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value());
 
-  const auto shared_memory_exists = vfs.Access(shared_memory_path, FileAccessQuery::kExists);
+  const auto shared_memory_exists = vfs.Access(shared_memory_path, FileAccessQuery::Exists);
   ASSERT_TRUE(shared_memory_exists.has_value());
   EXPECT_FALSE(*shared_memory_exists);
 }
@@ -1041,8 +1041,8 @@ TEST(PosixVfs, TruncatesStaleSharedMemoryBeforeMapping) {
   ASSERT_TRUE(database.has_value());
 
   const FileOpenOptions stale_options{
-      .kind = FileKind::kWriteAheadLog,
-      .access = FileAccessMode::kReadWrite,
+      .kind = FileKind::WriteAheadLog,
+      .access = FileAccessMode::ReadWrite,
       .create = true,
       .exclusive_create = true,
   };
@@ -1054,19 +1054,19 @@ TEST(PosixVfs, TruncatesStaleSharedMemoryBeforeMapping) {
   stale->file.reset();
 
   const auto absent = database->file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                      SharedMemoryMapMode::kExistingOnly);
+                                                      SharedMemoryMapMode::ExistingOnly);
   ASSERT_TRUE(absent.has_value());
   EXPECT_FALSE(absent->has_value());
 
   auto mapped = database->file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                SharedMemoryMapMode::kExtend);
+                                                SharedMemoryMapMode::Extend);
   ASSERT_TRUE(mapped.has_value());
   ASSERT_TRUE(mapped->has_value());
   EXPECT_TRUE(std::ranges::all_of((*mapped)->first(3),
                                   [](std::byte value) { return value == std::byte{0xa5}; }));
   EXPECT_TRUE(std::ranges::all_of((*mapped)->subspan(3),
                                   [](std::byte value) { return value == std::byte{0}; }));
-  EXPECT_TRUE(database->file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value());
+  EXPECT_TRUE(database->file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value());
 }
 
 TEST(PosixVfs, InheritsDatabasePermissionsAndSyncsNewJournalDirectory) {
@@ -1083,8 +1083,8 @@ TEST(PosixVfs, InheritsDatabasePermissionsAndSyncsNewJournalDirectory) {
   {
     const UmaskGuard umask{0};
     const FileOpenOptions journal_options{
-        .kind = FileKind::kMainJournal,
-        .access = FileAccessMode::kReadWrite,
+        .kind = FileKind::MainJournal,
+        .access = FileAccessMode::ReadWrite,
         .create = true,
         .exclusive_create = true,
     };
@@ -1093,7 +1093,7 @@ TEST(PosixVfs, InheritsDatabasePermissionsAndSyncsNewJournalDirectory) {
     const std::array<std::uint8_t, 4> payload{0x10, 0x20, 0x30, 0x40};
     ASSERT_TRUE(journal->file->WriteAt(View(payload), FileOffset{0}).has_value());
     EXPECT_TRUE(
-        journal->file->Sync(SyncOptions{.mode = SyncMode::kFull, .data_only = false}).has_value());
+        journal->file->Sync(SyncOptions{.mode = SyncMode::Full, .data_only = false}).has_value());
   }
 
   EXPECT_EQ(static_cast<mode_t>(0640), PermissionBits(journal_path));
@@ -1152,11 +1152,11 @@ TEST(PosixVfs, MapsRepresentativeOperatingSystemErrors) {
 
   const auto missing_open = vfs.Open(missing, ReadOnlyMainDatabaseOptions());
   ASSERT_FALSE(missing_open.has_value());
-  EXPECT_EQ(ErrorCode::kCannotOpen, missing_open.error().code());
+  EXPECT_EQ(ErrorCode::CannotOpen, missing_open.error().code());
 
   const auto directory_open = vfs.Open(directory.path(), ReadOnlyMainDatabaseOptions());
   ASSERT_FALSE(directory_open.has_value());
-  EXPECT_EQ(ErrorCode::kCannotOpen, directory_open.error().code());
+  EXPECT_EQ(ErrorCode::CannotOpen, directory_open.error().code());
 }
 
 }  // namespace

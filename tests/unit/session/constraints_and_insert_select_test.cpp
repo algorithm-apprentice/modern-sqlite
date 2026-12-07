@@ -63,7 +63,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   while (true) {
     auto step = prepared.statement->Step();
     ASSERT_TRUE(step.has_value()) << sql << " -> " << step.error().ToString();
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -84,7 +84,7 @@ void Exec(WriteSession& session, std::string_view sql) {
       static_cast<void>(prepared->statement->Finalize());
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -97,15 +97,15 @@ void Exec(WriteSession& session, std::string_view sql) {
 
 [[nodiscard]] std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(*value.integer_value());
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return std::to_string(*value.real_value());
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return "'" + std::string{value.text_value()->bytes()} + "'";
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return "BLOB(" + std::to_string(value.blob_value()->size()) + ")";
   }
   return "?";
@@ -119,7 +119,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   std::vector<std::string> rows;
   while (true) {
     auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::string line;
@@ -155,7 +155,7 @@ TEST(ConstraintsAndInsertSelect, MultiRowValuesAndInsertSelectWithSelfRead) {
     ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Text("d")).has_value());
     ASSERT_TRUE(prep.statement->Bind(3, SqlValue::Integer(5)).has_value());
     ASSERT_TRUE(prep.statement->Bind(4, SqlValue::Text("e")).has_value());
-    EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Done, Must(prep.statement->Step()));
     EXPECT_TRUE(prep.statement->Finalize().has_value());
   }
   EXPECT_EQ(2U, session.changes());
@@ -213,17 +213,17 @@ TEST(ConstraintsAndInsertSelect, NonRowidPrimaryKeyAndUniqueAutoIndexes) {
   // Duplicate TEXT PRIMARY KEY rejected.
   auto dup_pk = TryExec(session, "INSERT INTO users VALUES ('u1', 'other@example.com', 1, 20)");
   ASSERT_FALSE(dup_pk.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, dup_pk.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, dup_pk.error().code());
 
   // COLLATE NOCASE UNIQUE catches case-variant duplicate.
   auto dup_email = TryExec(session, "INSERT INTO users VALUES ('u2', 'alice@example.com', 1, 20)");
   ASSERT_FALSE(dup_email.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, dup_email.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, dup_email.error().code());
 
   // Composite UNIQUE catches duplicate (dept, badge).
   auto dup_comp = TryExec(session, "INSERT INTO users VALUES ('u2', 'bob@example.com', 1, 10)");
   ASSERT_FALSE(dup_comp.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, dup_comp.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, dup_comp.error().code());
 
   // SQLite allows multiple NULLs in non-rowid PRIMARY KEY and UNIQUE columns!
   Exec(session, "INSERT INTO users VALUES (NULL, NULL, 1, NULL), (NULL, NULL, 1, NULL)");
@@ -262,22 +262,22 @@ TEST(ConstraintsAndInsertSelect, CheckConstraintsOnInsertAndUpdate) {
   // Failing CHECK (lo >= hi).
   auto fail_lohi = TryExec(session, "INSERT INTO items VALUES (3, 15, 10, 'b')");
   ASSERT_FALSE(fail_lohi.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, fail_lohi.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, fail_lohi.error().code());
 
   // Failing CHECK (tag not in list).
   auto fail_tag = TryExec(session, "INSERT INTO items VALUES (3, 1, 5, 'z')");
   ASSERT_FALSE(fail_tag.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, fail_tag.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, fail_tag.error().code());
 
   // Failing CHECK on rowid <= 0.
   auto fail_rowid = TryExec(session, "INSERT INTO items VALUES (-1, 1, 5, 'a')");
   ASSERT_FALSE(fail_rowid.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, fail_rowid.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, fail_rowid.error().code());
 
   // UPDATE violating CHECK fails and rolls back statement.
   auto fail_upd = TryExec(session, "UPDATE items SET lo = 20 WHERE id = 1");
   ASSERT_FALSE(fail_upd.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, fail_upd.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, fail_upd.error().code());
 
   // UPDATE OR IGNORE skips CHECK-failing rows cleanly.
   Exec(session, "UPDATE OR IGNORE items SET lo = 20, hi = CASE WHEN id = 1 THEN 10 ELSE 30 END");
@@ -288,7 +288,7 @@ TEST(ConstraintsAndInsertSelect, CheckConstraintsOnInsertAndUpdate) {
   // CHECK with OR REPLACE degrades to ABORT!
   auto rep_check = TryExec(session, "INSERT OR REPLACE INTO items VALUES (1, 99, 10, 'a')");
   ASSERT_FALSE(rep_check.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, rep_check.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, rep_check.error().code());
   // Original row 1 still intact!
   EXPECT_EQ((std::vector<std::string>{"1|5|10|'a'"}),
             QueryRows(session, "SELECT id, lo, hi, tag FROM items WHERE id = 1"));
@@ -306,7 +306,7 @@ TEST(ConstraintsAndInsertSelect, OnConflictAbortRollbackFailIgnoreReplace) {
   Exec(session, "INSERT INTO t VALUES (3, 'three', 30)");
   auto abort_err = TryExec(session, "INSERT INTO t VALUES (4, 'four', 40), (5, 'one', 50)");
   ASSERT_FALSE(abort_err.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, abort_err.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, abort_err.error().code());
   EXPECT_FALSE(session.autocommit());
   EXPECT_EQ(0U, session.changes());
   // Row 3 kept, row 4 rolled back!
@@ -319,7 +319,7 @@ TEST(ConstraintsAndInsertSelect, OnConflictAbortRollbackFailIgnoreReplace) {
   Exec(session, "INSERT INTO t VALUES (10, 'ten', 100)");
   auto rb_err = TryExec(session, "INSERT OR ROLLBACK INTO t VALUES (11, 'one', 110)");
   ASSERT_FALSE(rb_err.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, rb_err.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, rb_err.error().code());
   EXPECT_TRUE(session.autocommit());
   EXPECT_EQ(0U, session.changes());
   EXPECT_EQ((std::vector<std::string>{"1|'one'|10", "2|'two'|20", "3|'three'|30"}),
@@ -329,7 +329,7 @@ TEST(ConstraintsAndInsertSelect, OnConflictAbortRollbackFailIgnoreReplace) {
   auto fail_auto = TryExec(
       session, "INSERT OR FAIL INTO t VALUES (4, 'four', 40), (5, 'two', 50), (6, 'six', 60)");
   ASSERT_FALSE(fail_auto.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, fail_auto.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, fail_auto.error().code());
   EXPECT_TRUE(session.autocommit());
   EXPECT_EQ(1U, session.changes());
   EXPECT_EQ((std::vector<std::string>{"1|'one'|10", "2|'two'|20", "3|'three'|30", "4|'four'|40"}),
@@ -339,7 +339,7 @@ TEST(ConstraintsAndInsertSelect, OnConflictAbortRollbackFailIgnoreReplace) {
   Exec(session, "BEGIN");
   auto fail_txn = TryExec(session, "INSERT OR FAIL INTO t VALUES (5, 'five', 50), (6, 'four', 60)");
   ASSERT_FALSE(fail_txn.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, fail_txn.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, fail_txn.error().code());
   EXPECT_FALSE(session.autocommit());
   EXPECT_EQ(1U, session.changes());
   Exec(session, "COMMIT");
@@ -379,7 +379,7 @@ TEST(ConstraintsAndInsertSelect, OnConflictAbortRollbackFailIgnoreReplace) {
   Exec(session, "CREATE TABLE no_def(x INT NOT NULL ON CONFLICT REPLACE)");
   auto no_def_err = TryExec(session, "INSERT INTO no_def VALUES (NULL)");
   ASSERT_FALSE(no_def_err.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, no_def_err.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, no_def_err.error().code());
 
   // 9. UPDATE OR REPLACE cascading across collected rows.
   Exec(session, "CREATE TABLE seq(id INTEGER PRIMARY KEY, x INT UNIQUE)");
@@ -427,11 +427,11 @@ TEST(ConstraintsAndInsertSelect, AutoincrementAndSqliteSequence) {
   EXPECT_EQ((std::vector<std::string>{"'a'|51"}),
             QueryRows(session, "SELECT name, seq FROM sqlite_sequence WHERE name='a'"));
 
-  // INT64_MAX causes SQLITE_FULL (ErrorCode::kFull) on next auto-generated rowid!
+  // INT64_MAX causes SQLITE_FULL (ErrorCode::Full) on next auto-generated rowid!
   Exec(session, "INSERT INTO a(id, v) VALUES (9223372036854775807, 'max')");
   auto full = TryExec(session, "INSERT INTO a(v) VALUES ('overflow')");
   ASSERT_FALSE(full.has_value());
-  EXPECT_EQ(ErrorCode::kFull, full.error().code());
+  EXPECT_EQ(ErrorCode::Full, full.error().code());
 
   // AUTOINCREMENT rejected on non-INTEGER PRIMARY KEY.
   EXPECT_FALSE(
@@ -450,7 +450,7 @@ TEST(ConstraintsAndInsertSelect, NonLiteralDefaultsAndCurrentTime) {
   // Format checks: 'YYYY-MM-DD'|'HH:MM:SS'|'YYYY-MM-DD HH:MM:SS'
   auto prep =
       Must(session.Prepare(Utf8View{"SELECT CURRENT_DATE, CURRENT_TIME, CURRENT_TIMESTAMP"}));
-  ASSERT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+  ASSERT_EQ(WriteStep::Row, Must(prep.statement->Step()));
   const auto row = prep.statement->row();
   ASSERT_EQ(3U, row.size());
   const std::string_view d = row[0].text_value()->bytes();
@@ -489,9 +489,9 @@ TEST(ConstraintsAndInsertSelect, BytecodeVerifierRejectsMalformedConstraintInstr
   // Invalid HaltConstraint action enum.
   {
     ProgramInput input;
-    input.statement_kind = ProgramStatementKind::kInsert;
-    input.transaction_access = ProgramTransactionAccess::kWrite;
-    input.rollback_mode = ProgramRollbackMode::kStatement;
+    input.statement_kind = ProgramStatementKind::Insert;
+    input.transaction_access = ProgramTransactionAccess::Write;
+    input.rollback_mode = ProgramRollbackMode::StatementScope;
     input.mutation_result = {.publishes_changes = true, .publishes_last_insert_rowid = true};
     input.constants.push_back(SqlValue::Text("err"));
     input.instructions.push_back(HaltConstraintInstruction{
@@ -500,29 +500,29 @@ TEST(ConstraintsAndInsertSelect, BytecodeVerifierRejectsMalformedConstraintInstr
     });
     auto built = BytecodeProgram::Create(input);
     ASSERT_FALSE(built.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, built.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, built.error().code);
   }
   // HaltConstraint in SELECT rejected.
   {
     ProgramInput input;
-    input.statement_kind = ProgramStatementKind::kSelect;
-    input.transaction_access = ProgramTransactionAccess::kRead;
-    input.rollback_mode = ProgramRollbackMode::kTransaction;
+    input.statement_kind = ProgramStatementKind::Select;
+    input.transaction_access = ProgramTransactionAccess::Read;
+    input.rollback_mode = ProgramRollbackMode::TransactionScope;
     input.constants.push_back(SqlValue::Text("err"));
     input.instructions.push_back(HaltConstraintInstruction{
-        .action = BytecodeConflictAction::kAbort,
+        .action = BytecodeConflictAction::Abort,
         .message = ConstantId{0},
     });
     auto built = BytecodeProgram::Create(input);
     ASSERT_FALSE(built.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidExecutionMetadata, built.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, built.error().code);
   }
   // Invalid CurrentTimeKind enum rejected.
   {
     ProgramInput input;
-    input.statement_kind = ProgramStatementKind::kSelect;
-    input.transaction_access = ProgramTransactionAccess::kRead;
-    input.rollback_mode = ProgramRollbackMode::kTransaction;
+    input.statement_kind = ProgramStatementKind::Select;
+    input.transaction_access = ProgramTransactionAccess::Read;
+    input.rollback_mode = ProgramRollbackMode::TransactionScope;
     input.register_count = 1;
     input.instructions.push_back(CurrentTimeInstruction{
         .kind = static_cast<CurrentTimeKind>(99),
@@ -531,14 +531,14 @@ TEST(ConstraintsAndInsertSelect, BytecodeVerifierRejectsMalformedConstraintInstr
     input.instructions.push_back(HaltInstruction{});
     auto built = BytecodeProgram::Create(input);
     ASSERT_FALSE(built.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidEnumValue, built.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidEnumValue, built.error().code);
   }
   // Invalid ConflictDeleteId rejected.
   {
     ProgramInput input;
-    input.statement_kind = ProgramStatementKind::kInsert;
-    input.transaction_access = ProgramTransactionAccess::kWrite;
-    input.rollback_mode = ProgramRollbackMode::kStatement;
+    input.statement_kind = ProgramStatementKind::Insert;
+    input.transaction_access = ProgramTransactionAccess::Write;
+    input.rollback_mode = ProgramRollbackMode::StatementScope;
     input.mutation_result = {.publishes_changes = true, .publishes_last_insert_rowid = true};
     input.register_count = 1;
     input.constants.push_back(SqlValue::Integer(1));
@@ -551,7 +551,7 @@ TEST(ConstraintsAndInsertSelect, BytecodeVerifierRejectsMalformedConstraintInstr
     input.instructions.push_back(HaltInstruction{});
     auto built = BytecodeProgram::Create(input);
     ASSERT_FALSE(built.has_value());
-    EXPECT_EQ(ProgramErrorCode::kInvalidCursorDescriptor, built.error().code);
+    EXPECT_EQ(ProgramErrorCode::InvalidCursorDescriptor, built.error().code);
   }
 }
 
@@ -604,7 +604,7 @@ TEST(ConstraintsAndInsertSelect, AdversarialReviewRegressions) {
   Exec(session, "INSERT INTO h1 VALUES (1, 10, 100)");
   auto h1_err = TryExec(session, "INSERT INTO h1 VALUES (2, NULL, 100)");
   ASSERT_FALSE(h1_err.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, h1_err.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, h1_err.error().code());
 
   // H2: AUTOINCREMENT tracks explicit rowid even when row is skipped via OR IGNORE.
   Exec(session, "CREATE TABLE h2(id INTEGER PRIMARY KEY AUTOINCREMENT, x INT NOT NULL)");

@@ -28,19 +28,19 @@ class SqlValueAccess {
   static constexpr ByteCount kSharedColumnTerminatorBytes{3};
 
   [[nodiscard]] static std::int64_t Integer(const SqlValue& value) noexcept {
-    if (value.type_ != SqlValueType::kInteger) {
+    if (value.type_ != SqlValueType::Integer) {
       std::terminate();
     }
     return value.data_.integer;
   }
   [[nodiscard]] static double Real(const SqlValue& value) noexcept {
-    if (value.type_ != SqlValueType::kReal) {
+    if (value.type_ != SqlValueType::Real) {
       std::terminate();
     }
     return value.data_.real;
   }
   [[nodiscard]] static Utf8View Text(const SqlValue& value) noexcept {
-    if (value.type_ != SqlValueType::kText) {
+    if (value.type_ != SqlValueType::Text) {
       std::terminate();
     }
     if (value.size_ == 0U && value.data_.text == nullptr) {
@@ -49,7 +49,7 @@ class SqlValueAccess {
     return Utf8View{std::string_view{value.data_.text, value.size_}};
   }
   [[nodiscard]] static ByteView Blob(const SqlValue& value) noexcept {
-    if (value.type_ != SqlValueType::kBlob) {
+    if (value.type_ != SqlValueType::Blob) {
       std::terminate();
     }
     if (value.size_ == 0U && value.data_.blob == nullptr) {
@@ -63,8 +63,7 @@ class SqlValueAccess {
                                                       std::optional<SqlValue>& scratch,
                                                       NumericOperandPolicy policy) {
     const SqlValueType type = value.type();
-    if (type == SqlValueType::kNull || type == SqlValueType::kInteger ||
-        type == SqlValueType::kReal) {
+    if (type == SqlValueType::Null || type == SqlValueType::Integer || type == SqlValueType::Real) {
       return value;
     }
     auto converted = ConvertNumericOperand(value, policy);
@@ -86,7 +85,7 @@ class SqlValueAccess {
     if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
       value.ReleaseNonRetainedStorage();
     }
-    value.type_ = SqlValueType::kNull;
+    value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
   }
   static void SetInteger(SqlValue& value, std::int64_t integer) noexcept {
@@ -94,7 +93,7 @@ class SqlValueAccess {
       value.ReleaseNonRetainedStorage();
     }
     value.data_.integer = integer;
-    value.type_ = SqlValueType::kInteger;
+    value.type_ = SqlValueType::Integer;
     value.flags_ = 0U;
   }
   static void SetReal(SqlValue& value, double real) noexcept {
@@ -104,31 +103,31 @@ class SqlValueAccess {
     value.flags_ = 0U;
     if (!std::isnan(real)) {
       value.data_.real = real;
-      value.type_ = SqlValueType::kReal;
+      value.type_ = SqlValueType::Real;
     } else {
-      value.type_ = SqlValueType::kNull;
+      value.type_ = SqlValueType::Null;
     }
   }
   static void Release(SqlValue& value) noexcept {
-    if (value.storage_kind_ != SqlValue::StorageKind::kNone) {
+    if (value.storage_kind_ != SqlValue::StorageKind::None) {
       value.DestroyStorage();
-      value.storage_kind_ = SqlValue::StorageKind::kNone;
+      value.storage_kind_ = SqlValue::StorageKind::None;
     }
-    value.type_ = SqlValueType::kNull;
+    value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
   }
   static void ClearForReuse(SqlValue& value, std::size_t max_retained_bytes = 256U) noexcept {
-    value.type_ = SqlValueType::kNull;
+    value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
-    if (value.storage_kind_ == SqlValue::StorageKind::kNone) {
+    if (value.storage_kind_ == SqlValue::StorageKind::None) {
       return;
     }
-    if (value.storage_kind_ == SqlValue::StorageKind::kRetained &&
+    if (value.storage_kind_ == SqlValue::StorageKind::Retained &&
         value.storage_.bytes.size().value() <= max_retained_bytes) {
       return;
     }
     value.DestroyStorage();
-    value.storage_kind_ = SqlValue::StorageKind::kNone;
+    value.storage_kind_ = SqlValue::StorageKind::None;
   }
   [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept;
   [[nodiscard]] static Status CopyBlob(SqlValue& value, ByteView source) noexcept;
@@ -148,16 +147,16 @@ class SqlValueAccess {
       return;
     }
     switch (source.type_) {
-      case SqlValueType::kNull:
+      case SqlValueType::Null:
         SetNull(destination);
         return;
-      case SqlValueType::kInteger:
+      case SqlValueType::Integer:
         SetInteger(destination, source.data_.integer);
         return;
-      case SqlValueType::kReal:
+      case SqlValueType::Real:
         SetReal(destination, source.data_.real);
         return;
-      case SqlValueType::kText: {
+      case SqlValueType::Text: {
         const char* const text_ptr = source.data_.text;
         const std::size_t text_size = source.size_;
         const auto json_bit = static_cast<std::uint8_t>(source.flags_ & SqlValue::kFlagJsonSubtype);
@@ -166,11 +165,11 @@ class SqlValueAccess {
         }
         destination.data_.text = text_ptr;
         destination.size_ = text_size;
-        destination.type_ = SqlValueType::kText;
+        destination.type_ = SqlValueType::Text;
         destination.flags_ = static_cast<std::uint8_t>(SqlValue::kFlagStaticBorrow | json_bit);
         return;
       }
-      case SqlValueType::kBlob: {
+      case SqlValueType::Blob: {
         const std::byte* const blob_ptr = source.data_.blob;
         const std::size_t blob_size = source.size_;
         if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
@@ -178,7 +177,7 @@ class SqlValueAccess {
         }
         destination.data_.blob = blob_ptr;
         destination.size_ = blob_size;
-        destination.type_ = SqlValueType::kBlob;
+        destination.type_ = SqlValueType::Blob;
         destination.flags_ = SqlValue::kFlagStaticBorrow;
         return;
       }
@@ -194,7 +193,7 @@ class SqlValueAccess {
     }
     destination.data_.blob = source.data();
     destination.size_ = source.size();
-    destination.type_ = SqlValueType::kBlob;
+    destination.type_ = SqlValueType::Blob;
     destination.flags_ = SqlValue::kFlagStaticBorrow;
   }
 
@@ -218,11 +217,11 @@ class SqlValueAccess {
       std::optional<ByteView> source) noexcept try {
     if (source.has_value() && source->size() != size.value()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kMisuse, "retained byte source has the wrong size"));
+          Error::Create(ErrorCode::Misuse, "retained byte source has the wrong size"));
     }
     if (trailing_zeros.value() > std::numeric_limits<std::size_t>::max() - size.value()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kTooLarge, "retained byte length exceeds the size limit"));
+          Error::Create(ErrorCode::TooLarge, "retained byte length exceeds the size limit"));
     }
     const std::size_t required = size.value() + trailing_zeros.value();
     ByteBuffer grown;
@@ -233,7 +232,7 @@ class SqlValueAccess {
     }
     if (source.has_value() && !CopyBytes(destination->mutable_view(), *source).has_value()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "retained byte storage is too small"));
+          Error::Create(ErrorCode::Internal, "retained byte storage is too small"));
     }
     std::ranges::fill(destination->mutable_view().subspan(size.value(), trailing_zeros.value()),
                       std::byte{});

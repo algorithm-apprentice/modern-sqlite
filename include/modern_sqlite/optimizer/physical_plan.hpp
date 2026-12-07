@@ -39,13 +39,13 @@ class PhysicalNodeId final {
 };
 
 enum class PhysicalAccessKind : std::uint8_t {
-  kSingleRow,
-  kEmpty,
-  kTableScan,
-  kRowIdLookup,
-  kRowIdRange,
-  kIndexScan,
-  kAutomaticIndex,
+  SingleRow,
+  Empty,
+  TableScan,
+  RowIdLookup,
+  RowIdRange,
+  IndexScan,
+  AutomaticIndex,
 };
 
 struct OptimizerOptions {
@@ -66,7 +66,7 @@ struct AccessPathCost {
 };
 
 struct AccessPathCandidate {
-  PhysicalAccessKind kind = PhysicalAccessKind::kSingleRow;
+  PhysicalAccessKind kind = PhysicalAccessKind::SingleRow;
   AccessPathCost cost{};
   std::optional<IndexId> index{};
   bool covering = false;
@@ -77,19 +77,19 @@ struct AccessPathCandidate {
 };
 
 enum class PhysicalScanDirection : std::uint8_t {
-  kForward,
-  kReverse,
+  Forward,
+  Reverse,
 };
 
 enum class PhysicalPredicateOrigin : std::uint8_t {
-  kOn,
-  kWhere,
+  On,
+  Where,
 };
 
 struct PhysicalAccessPredicate {
   BoundExpressionId predicate{0};
   std::size_t conjunct_position = 0;
-  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::kWhere;
+  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
 
   constexpr auto operator<=>(const PhysicalAccessPredicate&) const noexcept = default;
 };
@@ -123,11 +123,11 @@ struct PhysicalVirtualTablePlan {
 struct PhysicalTableScanNode {
   std::size_t core_index = 0;
   BoundSourceId source{0};
-  BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
   std::optional<TableId> table{};
   std::optional<BoundQueryId> subquery{};
   RootPageId root_page{};
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   std::optional<PhysicalVirtualTablePlan> virtual_table{};
 
   bool operator==(const PhysicalTableScanNode&) const noexcept = default;
@@ -136,7 +136,7 @@ struct PhysicalTableScanNode {
 struct PhysicalInKeySource {
   std::vector<BoundExpressionId> values{};
   std::optional<BoundQueryId> subquery{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   std::string_view collation_name = "BINARY";
 
   bool operator==(const PhysicalInKeySource&) const noexcept = default;
@@ -146,13 +146,13 @@ struct PhysicalInKeySource {
 struct PhysicalRowIdLookupNode {
   std::size_t core_index = 0;
   BoundSourceId source{0};
-  BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
   std::optional<TableId> table{};
   RootPageId root_page{};
   BoundExpressionId key;
   std::optional<PhysicalAccessPredicate> constraint{};
   std::optional<PhysicalInKeySource> in_source{};
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
 
   bool operator==(const PhysicalRowIdLookupNode&) const noexcept = default;
 };
@@ -161,9 +161,9 @@ struct PhysicalRangeBound {
   BoundExpressionId key{0};
   BoundExpressionId predicate{0};
   std::size_t conjunct_position = 0;
-  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::kWhere;
+  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
   bool inclusive = false;
-  TypeAffinity probe_affinity = TypeAffinity::kNone;
+  TypeAffinity probe_affinity = TypeAffinity::None;
   std::optional<std::string> synthetic_text_key{};
 
   auto operator<=>(const PhysicalRangeBound&) const noexcept = default;
@@ -172,12 +172,12 @@ struct PhysicalRangeBound {
 struct PhysicalRowIdRangeNode {
   std::size_t core_index = 0;
   BoundSourceId source{0};
-  BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
   std::optional<TableId> table{};
   RootPageId root_page{};
   std::optional<PhysicalRangeBound> lower{};
   std::optional<PhysicalRangeBound> upper{};
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
 
   bool operator==(const PhysicalRowIdRangeNode&) const noexcept = default;
 };
@@ -187,12 +187,12 @@ struct PhysicalIndexEquality {
   BoundExpressionId key{0};
   BoundExpressionId predicate{0};
   std::size_t conjunct_position = 0;
-  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::kWhere;
-  TypeAffinity affinity = TypeAffinity::kNone;
+  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
+  TypeAffinity affinity = TypeAffinity::None;
   std::string_view collation_name = "BINARY";
-  SortOrder order = SortOrder::kAscending;
+  SortOrder order = SortOrder::Ascending;
   bool reject_null = true;
-  TypeAffinity probe_affinity = TypeAffinity::kNone;
+  TypeAffinity probe_affinity = TypeAffinity::None;
   std::optional<PhysicalInKeySource> in_source{};
 
   auto operator<=>(const PhysicalIndexEquality&) const noexcept = default;
@@ -200,9 +200,9 @@ struct PhysicalIndexEquality {
 
 struct PhysicalIndexRange {
   ColumnId column{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   std::string_view collation_name = "BINARY";
-  SortOrder order = SortOrder::kAscending;
+  SortOrder order = SortOrder::Ascending;
   std::optional<PhysicalRangeBound> lower{};
   std::optional<PhysicalRangeBound> upper{};
 
@@ -219,7 +219,7 @@ struct PhysicalIndexScanNode {
   std::vector<PhysicalIndexEquality> equalities{};
   std::optional<PhysicalIndexRange> range{};
   bool covering = false;
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   bool two_pass_null_order = false;
   bool like_blob_fallback = false;
 
@@ -234,7 +234,7 @@ struct PhysicalAutomaticIndexNode {
   std::vector<PhysicalIndexEquality> equalities{};
   std::vector<ColumnId> covering_columns{};
   std::vector<BoundExpressionId> construction_predicates{};
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
 
   bool operator==(const PhysicalAutomaticIndexNode&) const noexcept = default;
 };
@@ -264,8 +264,8 @@ struct PhysicalProjectionNode {
 };
 
 enum class PhysicalSortStrategy : std::uint8_t {
-  kExternal,
-  kRuntimeLimit,
+  External,
+  RuntimeLimit,
 };
 
 struct PhysicalSortNode {
@@ -273,8 +273,8 @@ struct PhysicalSortNode {
   std::vector<BoundOrderingTerm> terms{};
   std::vector<BoundExpressionId> payload_expressions{};
   std::vector<SortOutputField> output_fields{};
-  OrderEvaluationSchedule schedule = OrderEvaluationSchedule::kPayloadThenKeys;
-  PhysicalSortStrategy strategy = PhysicalSortStrategy::kExternal;
+  OrderEvaluationSchedule schedule = OrderEvaluationSchedule::PayloadThenKeys;
+  PhysicalSortStrategy strategy = PhysicalSortStrategy::External;
   std::uint32_t ordered_prefix = 0;
 
   [[nodiscard]] bool input_order_satisfied() const noexcept {
@@ -292,37 +292,37 @@ struct PhysicalValuesNode {
 };
 
 enum class PhysicalDistinctStrategy : std::uint8_t {
-  kEphemeralMembership,
-  kOrderedStream,
+  EphemeralMembership,
+  OrderedStream,
 };
 
 struct PhysicalDistinctNode {
   PhysicalNodeId input;
   std::size_t core_index = 0;
   std::vector<BoundCollationId> collations{};
-  PhysicalDistinctStrategy strategy = PhysicalDistinctStrategy::kEphemeralMembership;
+  PhysicalDistinctStrategy strategy = PhysicalDistinctStrategy::EphemeralMembership;
 };
 
 enum class PhysicalCompoundStrategy : std::uint8_t {
-  kConcatenate,
-  kUnionLimitOne,
-  kOrderedMerge,
+  Concatenate,
+  UnionLimitOne,
+  OrderedMerge,
 };
 
 struct PhysicalCompoundNode {
   PhysicalNodeId left;
   PhysicalNodeId right;
-  CompoundOperator operation = CompoundOperator::kUnion;
+  CompoundOperator operation = CompoundOperator::Union;
   std::vector<BoundCollationId> collations{};
   std::vector<BoundOrderingTerm> order_by{};
-  PhysicalCompoundStrategy strategy = PhysicalCompoundStrategy::kConcatenate;
+  PhysicalCompoundStrategy strategy = PhysicalCompoundStrategy::Concatenate;
 };
 
 struct PhysicalCoreOrderPlan {
   LogicalCoreOrderLayout layout{};
   std::vector<BoundOrderingTerm> terms{};
   std::optional<BoundLimit> syntax_limit{};
-  PhysicalSortStrategy strategy = PhysicalSortStrategy::kExternal;
+  PhysicalSortStrategy strategy = PhysicalSortStrategy::External;
   std::uint32_t ordered_prefix = 0;
 
   constexpr auto operator<=>(const PhysicalCoreOrderPlan&) const noexcept = default;
@@ -332,7 +332,7 @@ struct PhysicalAdvancedOrderNode {
   PhysicalNodeId input;
   std::vector<BoundOrderingTerm> terms{};
   bool set_then_order = false;
-  PhysicalSortStrategy final_strategy = PhysicalSortStrategy::kExternal;
+  PhysicalSortStrategy final_strategy = PhysicalSortStrategy::External;
   std::uint32_t ordered_prefix = 0;
 
   [[nodiscard]] bool input_order_satisfied() const noexcept {
@@ -341,20 +341,20 @@ struct PhysicalAdvancedOrderNode {
 };
 
 enum class PhysicalAggregateStrategy : std::uint8_t {
-  kGlobal,
-  kIndexedMinMax,
-  kOrderedGroup,
-  kSortedGroup,
+  Global,
+  IndexedMinMax,
+  OrderedGroup,
+  SortedGroup,
 };
 
 enum class PhysicalMinMaxNullStrategy : std::uint8_t {
-  kNone,
-  kNonNullFirstWithSingleNullFallback,
+  None,
+  NonNullFirstWithSingleNullFallback,
 };
 
 struct PhysicalMinMaxPlan {
   BoundAggregateInvocationId invocation;
-  PhysicalMinMaxNullStrategy null_strategy = PhysicalMinMaxNullStrategy::kNone;
+  PhysicalMinMaxNullStrategy null_strategy = PhysicalMinMaxNullStrategy::None;
   bool argument_fixed_by_equality = false;
 
   constexpr auto operator<=>(const PhysicalMinMaxPlan&) const noexcept = default;
@@ -362,8 +362,8 @@ struct PhysicalMinMaxPlan {
 
 struct PhysicalGroupingOrderTerm {
   std::uint32_t group_term_index = 0;
-  SortOrder order = SortOrder::kAscending;
-  BoundNullPlacement null_placement = BoundNullPlacement::kFirst;
+  SortOrder order = SortOrder::Ascending;
+  BoundNullPlacement null_placement = BoundNullPlacement::First;
 
   constexpr auto operator<=>(const PhysicalGroupingOrderTerm&) const noexcept = default;
 };
@@ -371,7 +371,7 @@ struct PhysicalGroupingOrderTerm {
 struct PhysicalAggregateNode {
   PhysicalNodeId input;
   std::size_t core_index = 0;
-  PhysicalAggregateStrategy strategy = PhysicalAggregateStrategy::kGlobal;
+  PhysicalAggregateStrategy strategy = PhysicalAggregateStrategy::Global;
   std::optional<PhysicalMinMaxPlan> min_max{};
   std::vector<PhysicalGroupingOrderTerm> grouping_order{};
   bool at_most_one_row = false;
@@ -397,7 +397,7 @@ struct PhysicalNestedLoopJoinNode {
   PhysicalNodeId left;
   PhysicalNodeId right;
   std::size_t core_index = 0;
-  SourceJoinKind join = SourceJoinKind::kCross;
+  SourceJoinKind join = SourceJoinKind::Cross;
   std::optional<BoundExpressionId> on{};
   std::vector<PhysicalJoinPredicatePlacement> predicates{};
 };
@@ -425,41 +425,41 @@ struct PhysicalNode {
 };
 
 enum class PhysicalNodeKind : std::uint8_t {
-  kSingleRow,
-  kEmpty,
-  kTableScan,
-  kRowIdLookup,
-  kRowIdRange,
-  kIndexScan,
-  kGuard,
-  kFilter,
-  kLimit,
-  kProjection,
-  kSort,
-  kOutput,
-  kValues,
-  kDistinct,
-  kCompound,
-  kAdvancedOrder,
-  kAggregate,
-  kHaving,
-  kNestedLoopJoin,
-  kAutomaticIndex,
-  kRecursive,
-  kWindow,
+  SingleRow,
+  Empty,
+  TableScan,
+  RowIdLookup,
+  RowIdRange,
+  IndexScan,
+  Guard,
+  Filter,
+  Limit,
+  Projection,
+  Sort,
+  Output,
+  Values,
+  Distinct,
+  Compound,
+  AdvancedOrder,
+  Aggregate,
+  Having,
+  NestedLoopJoin,
+  AutomaticIndex,
+  Recursive,
+  Window,
 };
 
 [[nodiscard]] PhysicalNodeKind PhysicalNodeKindOf(const PhysicalNode& node) noexcept;
 [[nodiscard]] std::string_view PhysicalNodeKindName(PhysicalNodeKind kind) noexcept;
 
 enum class OptimizerErrorCode : std::uint8_t {
-  kInvalidInput,
-  kUnsupportedFeature,
-  kInternalInvariant,
+  InvalidInput,
+  UnsupportedFeature,
+  InternalInvariant,
 };
 
 struct OptimizerError {
-  OptimizerErrorCode code = OptimizerErrorCode::kInternalInvariant;
+  OptimizerErrorCode code = OptimizerErrorCode::InternalInvariant;
   std::string detail{};
 
   [[nodiscard]] ErrorCode base_error_code() const noexcept;
@@ -618,22 +618,22 @@ using OptimizeLogicalPlanResult = std::expected<PhysicalPlan, OptimizerError>;
 [[nodiscard]] std::string ExplainPhysicalPlan(const PhysicalPlan& plan);
 
 enum class MutationAccessKind : std::uint8_t {
-  kEmpty,
-  kTableScan,
-  kRowIdLookup,
+  Empty,
+  TableScan,
+  RowIdLookup,
 };
 
 [[nodiscard]] std::string_view MutationAccessKindName(MutationAccessKind kind) noexcept;
 
 enum class MutationAtomicity : std::uint8_t {
-  kTransaction,
-  kStatement,
+  TransactionScope,
+  StatementScope,
 };
 
 [[nodiscard]] std::string_view MutationAtomicityName(MutationAtomicity atomicity) noexcept;
 
 struct PhysicalMutationAccess {
-  MutationAccessKind kind = MutationAccessKind::kTableScan;
+  MutationAccessKind kind = MutationAccessKind::TableScan;
   RootPageId root_page{};
   std::optional<BoundExpressionId> key{};
   std::vector<BoundExpressionId> guards{};
@@ -641,39 +641,39 @@ struct PhysicalMutationAccess {
 };
 
 struct PhysicalInsertMutation {
-  MutationAtomicity atomicity = MutationAtomicity::kStatement;
+  MutationAtomicity atomicity = MutationAtomicity::StatementScope;
 };
 
 struct PhysicalUpdateMutation {
   PhysicalMutationAccess access{};
-  MutationAtomicity atomicity = MutationAtomicity::kStatement;
+  MutationAtomicity atomicity = MutationAtomicity::StatementScope;
   bool collect_original_rowids = false;
 };
 
 struct PhysicalDeleteMutation {
   PhysicalMutationAccess access{};
-  MutationAtomicity atomicity = MutationAtomicity::kStatement;
+  MutationAtomicity atomicity = MutationAtomicity::StatementScope;
   bool collect_original_rowids = false;
 };
 
 struct PhysicalCreateTableMutation {
   bool no_op = false;
-  MutationAtomicity atomicity = MutationAtomicity::kStatement;
+  MutationAtomicity atomicity = MutationAtomicity::StatementScope;
 };
 
 struct PhysicalCreateIndexMutation {
   bool no_op = false;
-  MutationAtomicity atomicity = MutationAtomicity::kStatement;
+  MutationAtomicity atomicity = MutationAtomicity::StatementScope;
 };
 
 struct PhysicalSchemaDdlMutation {
   bool no_op = false;
-  MutationAtomicity atomicity = MutationAtomicity::kStatement;
+  MutationAtomicity atomicity = MutationAtomicity::StatementScope;
 };
 
 struct PhysicalAnalyzeMutation {
   bool creates_stat1 = false;
-  MutationAtomicity atomicity = MutationAtomicity::kStatement;
+  MutationAtomicity atomicity = MutationAtomicity::StatementScope;
 };
 
 using PhysicalMutationPayload =

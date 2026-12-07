@@ -94,20 +94,20 @@ struct WritablePagerOptions {
 };
 
 enum class PagerState : std::uint8_t {
-  kOpen,
-  kReader,
-  kWriterLocked,
-  kWriterCacheModified,
-  kWriterDatabaseModified,
-  kWriterFinished,
-  kError,
+  Open,
+  Reader,
+  WriterLocked,
+  WriterCacheModified,
+  WriterDatabaseModified,
+  WriterFinished,
+  Error,
 };
 
 enum class SynchronousMode : std::uint8_t {
-  kOff = 0,
-  kNormal = 1,
-  kFull = 2,
-  kExtra = 3,
+  Off = 0,
+  Normal = 1,
+  Full = 2,
+  Extra = 3,
 };
 
 class Pager;
@@ -177,15 +177,15 @@ class Pager final {
   class RecoveryTarget;
 
   enum class WriteCompletion : std::uint8_t {
-    kNone,
-    kCommit,
-    kRollback,
+    None,
+    Commit,
+    Rollback,
   };
 
   enum class StorageMode : std::uint8_t {
-    kReadOnly,
-    kRollbackJournal,
-    kEphemeral,
+    ReadOnly,
+    RollbackJournal,
+    Ephemeral,
   };
 
   struct Snapshot {
@@ -231,18 +231,18 @@ class Pager final {
   [[nodiscard]] Status EndRead();
   // Non-Result fast path for exclusive in-memory read snapshots.
   [[nodiscard]] bool TryBeginExclusiveMemoryRead() noexcept {
-    if (state_ == PagerState::kOpen && options_.exclusive_in_memory && exclusive_snapshot_valid_ &&
-        wal_ == nullptr && database_lock_ == DatabaseLock::kNone) {
+    if (state_ == PagerState::Open && options_.exclusive_in_memory && exclusive_snapshot_valid_ &&
+        wal_ == nullptr && database_lock_ == DatabaseLock::None) {
       current_page_count_ = exclusive_cached_page_count_;
-      state_ = PagerState::kReader;
+      state_ = PagerState::Reader;
       return true;
     }
     return false;
   }
   [[nodiscard]] bool TryEndExclusiveMemoryRead() noexcept {
-    if (state_ == PagerState::kReader && options_.exclusive_in_memory && wal_ == nullptr &&
-        database_lock_ == DatabaseLock::kNone && (cache_ == nullptr || cache_->pin_count() == 0U)) {
-      state_ = PagerState::kOpen;
+    if (state_ == PagerState::Reader && options_.exclusive_in_memory && wal_ == nullptr &&
+        database_lock_ == DatabaseLock::None && (cache_ == nullptr || cache_->pin_count() == 0U)) {
+      state_ = PagerState::Open;
       current_page_count_ = 0U;
       if (!exclusive_snapshot_valid_) {
         current_header_.reset();
@@ -265,11 +265,11 @@ class Pager final {
   [[nodiscard]] Result<bool> WaitBusy(std::uint32_t prior_invocations);
   [[nodiscard]] DatabaseLock database_lock() const noexcept { return database_lock_; }
   [[nodiscard]] JournalMode journal_mode() const noexcept {
-    return wal_ != nullptr ? JournalMode::kWal : JournalMode::kDelete;
+    return wal_ != nullptr ? JournalMode::Wal : JournalMode::Delete;
   }
   [[nodiscard]] Result<JournalMode> SetJournalMode(JournalMode mode);
   [[nodiscard]] Result<WalCheckpointResult> CheckpointWal(
-      WalCheckpointMode mode = WalCheckpointMode::kPassive);
+      WalCheckpointMode mode = WalCheckpointMode::Passive);
   void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept {
     wal_auto_checkpoint_frames_ = frame_threshold;
   }
@@ -306,8 +306,8 @@ class Pager final {
     const std::uint32_t pg = page_number.value();
     if (pg != 0U && pg <= current_page_count_ && pg != cached_locking_page_ &&
         cached_locking_page_ != 0U && cache_ != nullptr &&
-        (state_ == PagerState::kReader ||
-         ((state_ == PagerState::kWriterLocked || state_ == PagerState::kWriterCacheModified) &&
+        (state_ == PagerState::Reader ||
+         ((state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified) &&
           !write_attempt_sealed_ && !final_image_ && !write_failure_code().has_value() &&
           (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
       return cache_->TryPeekCachedFrameFast(page_number);
@@ -320,7 +320,7 @@ class Pager final {
   [[nodiscard]] Result<ReadPagePin> ReadPage(WritePagePin&& pin);
 
   [[nodiscard]] bool in_read_transaction() const noexcept {
-    return state_ != PagerState::kOpen && state_ != PagerState::kError;
+    return state_ != PagerState::Open && state_ != PagerState::Error;
   }
   [[nodiscard]] const DatabaseHeader* header() const noexcept;
   [[nodiscard]] const DatabaseHeader* TryHeaderFast() const noexcept {
@@ -379,7 +379,7 @@ class Pager final {
   void SetSynchronousLevel(std::uint8_t level) noexcept { synchronous_level_ = level; }
   [[nodiscard]] SynchronousMode synchronous_mode() const noexcept {
     return synchronous_level_ <= 3U ? static_cast<SynchronousMode>(synchronous_level_)
-                                    : SynchronousMode::kExtra;
+                                    : SynchronousMode::Extra;
   }
   [[nodiscard]] std::uint8_t synchronous_level() const noexcept { return synchronous_level_; }
   [[nodiscard]] std::optional<ErrorCode> write_failure_code() const noexcept {
@@ -390,21 +390,21 @@ class Pager final {
       return std::nullopt;
     }
     const JournalTransactionState journal_state = journal_transaction_->state();
-    if (journal_state != JournalTransactionState::kFailed &&
-        journal_state != JournalTransactionState::kError) {
+    if (journal_state != JournalTransactionState::Failed &&
+        journal_state != JournalTransactionState::Error) {
       return std::nullopt;
     }
-    return journal_transaction_->failure_code().value_or(ErrorCode::kInternal);
+    return journal_transaction_->failure_code().value_or(ErrorCode::Internal);
   }
   void ReportWriteCoordinatorFailure(ErrorCode code) noexcept;
   [[nodiscard]] Status MarkPageContentRequired(PageNumber page_number);
   [[nodiscard]] bool PageContentRequired(PageNumber page_number) const noexcept;
   [[nodiscard]] std::string_view path() const noexcept { return path_; }
   [[nodiscard]] PagerState state() const noexcept { return state_; }
-  [[nodiscard]] bool writable() const noexcept { return storage_mode_ != StorageMode::kReadOnly; }
+  [[nodiscard]] bool writable() const noexcept { return storage_mode_ != StorageMode::ReadOnly; }
   [[nodiscard]] bool in_write_transaction() const noexcept {
-    return state_ == PagerState::kWriterLocked || state_ == PagerState::kWriterCacheModified ||
-           state_ == PagerState::kWriterDatabaseModified || state_ == PagerState::kWriterFinished;
+    return state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified ||
+           state_ == PagerState::WriterDatabaseModified || state_ == PagerState::WriterFinished;
   }
 
  private:
@@ -433,9 +433,9 @@ class Pager final {
   [[nodiscard]] Result<bool> CheckHotJournal(FileSize database_size);
   [[nodiscard]] Status CheckWal();
   enum class HeaderField32Offset : std::size_t {
-    kSchemaCookie = 40U,
-    kUserVersion = 60U,
-    kApplicationId = 68U,
+    SchemaCookie = 40U,
+    UserVersion = 60U,
+    ApplicationId = 68U,
   };
 
   [[nodiscard]] Status WriteHeaderField32(HeaderField32Offset field, std::uint32_t value);
@@ -451,13 +451,13 @@ class Pager final {
                                                    bool skip_cache_lookup = false);
   [[nodiscard]] std::optional<SyncMode> WalCommitSyncMode() const noexcept {
     const SynchronousMode mode = synchronous_mode();
-    return (mode == SynchronousMode::kFull || mode == SynchronousMode::kExtra)
-               ? std::optional<SyncMode>{SyncMode::kNormal}
+    return (mode == SynchronousMode::Full || mode == SynchronousMode::Extra)
+               ? std::optional<SyncMode>{SyncMode::Normal}
                : std::nullopt;
   }
   [[nodiscard]] std::optional<SyncMode> WalCheckpointSyncMode() const noexcept {
-    return synchronous_mode() == SynchronousMode::kOff ? std::nullopt
-                                                       : std::optional<SyncMode>{SyncMode::kNormal};
+    return synchronous_mode() == SynchronousMode::Off ? std::nullopt
+                                                      : std::optional<SyncMode>{SyncMode::Normal};
   }
   void InvalidateWalSnapshotCache() noexcept {
     wal_snapshot_valid_ = false;
@@ -483,7 +483,7 @@ class Pager final {
   void AdvanceWriteTransactionGeneration() noexcept;
   void ResetWriteState() noexcept;
   [[nodiscard]] bool memory_ephemeral() const noexcept {
-    return storage_mode_ == StorageMode::kEphemeral && file_ == nullptr;
+    return storage_mode_ == StorageMode::Ephemeral && file_ == nullptr;
   }
 
   Vfs* vfs_;
@@ -521,10 +521,10 @@ class Pager final {
   std::uint32_t database_file_page_count_ = 0;
   std::uint64_t data_version_ = 0;
   std::uint64_t write_transaction_generation_ = 0;
-  PagerState state_ = PagerState::kOpen;
-  std::uint8_t synchronous_level_ = static_cast<std::uint8_t>(SynchronousMode::kFull);
-  DatabaseLock database_lock_ = DatabaseLock::kNone;
-  WriteCompletion completion_ = WriteCompletion::kNone;
+  PagerState state_ = PagerState::Open;
+  std::uint8_t synchronous_level_ = static_cast<std::uint8_t>(SynchronousMode::Full);
+  DatabaseLock database_lock_ = DatabaseLock::None;
+  WriteCompletion completion_ = WriteCompletion::None;
   std::optional<ErrorCode> persistent_error_;
   std::optional<ErrorCode> write_coordinator_failure_;
   bool has_seen_snapshot_ = false;

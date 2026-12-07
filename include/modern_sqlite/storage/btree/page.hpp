@@ -97,10 +97,10 @@ class BtreePageGeometry final {
 };
 
 enum class BtreePageType : std::uint8_t {
-  kInteriorIndex = 0x02,
-  kInteriorTable = 0x05,
-  kLeafIndex = 0x0a,
-  kLeafTable = 0x0d,
+  InteriorIndex = 0x02,
+  InteriorTable = 0x05,
+  LeafIndex = 0x0a,
+  LeafTable = 0x0d,
 };
 
 class BtreePageView;
@@ -266,10 +266,10 @@ class BtreePageView final {
   [[nodiscard]] constexpr PageNumber page_number() const noexcept { return page_number_; }
   [[nodiscard]] constexpr BtreePageType type() const noexcept { return type_; }
   [[nodiscard]] constexpr bool is_leaf() const noexcept {
-    return type_ == BtreePageType::kLeafIndex || type_ == BtreePageType::kLeafTable;
+    return type_ == BtreePageType::LeafIndex || type_ == BtreePageType::LeafTable;
   }
   [[nodiscard]] constexpr bool is_table() const noexcept {
-    return type_ == BtreePageType::kInteriorTable || type_ == BtreePageType::kLeafTable;
+    return type_ == BtreePageType::InteriorTable || type_ == BtreePageType::LeafTable;
   }
   [[nodiscard]] constexpr std::size_t cell_count() const noexcept { return cell_count_; }
   [[nodiscard]] constexpr ByteCount cell_content_offset() const noexcept {
@@ -304,7 +304,7 @@ class BtreePageView final {
     if (b0 < 0x80U) {
       const std::size_t payload_size = b0;
       std::size_t cursor = 1U;
-      if (type_ == BtreePageType::kLeafTable) {
+      if (type_ == BtreePageType::LeafTable) {
         if (cursor >= avail) {
           return false;
         }
@@ -484,11 +484,11 @@ class FreelistTrunkView final {
 };
 
 enum class PointerMapType : std::uint8_t {
-  kRootPage = 1,
-  kFreePage = 2,
-  kFirstOverflow = 3,
-  kLaterOverflow = 4,
-  kBtreeChild = 5,
+  RootPage = 1,
+  FreePage = 2,
+  FirstOverflow = 3,
+  LaterOverflow = 4,
+  BtreeChild = 5,
 };
 
 struct PointerMapEntry {

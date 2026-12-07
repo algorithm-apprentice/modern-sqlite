@@ -284,7 +284,7 @@ class LockTrackingFile final : public modern_sqlite::File {
     if (state_->successful_reads_before_failure.has_value()) {
       if (*state_->successful_reads_before_failure == 0U) {
         state_->successful_reads_before_failure.reset();
-        return std::unexpected(modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kIo,
+        return std::unexpected(modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Io,
                                                             "injected schema reload read failure"));
       }
       --*state_->successful_reads_before_failure;
@@ -313,7 +313,7 @@ class LockTrackingFile final : public modern_sqlite::File {
 
   modern_sqlite::Status DoLock(modern_sqlite::DatabaseLock lock) override {
     auto locked = delegate_->Lock(lock);
-    if (locked.has_value() && lock == modern_sqlite::DatabaseLock::kShared) {
+    if (locked.has_value() && lock == modern_sqlite::DatabaseLock::Shared) {
       state_->shared_lock_held = true;
     }
     return locked;
@@ -321,7 +321,7 @@ class LockTrackingFile final : public modern_sqlite::File {
 
   modern_sqlite::Status DoUnlock(modern_sqlite::DatabaseLock lock) override {
     auto unlocked = delegate_->Unlock(lock);
-    if (unlocked.has_value() && lock == modern_sqlite::DatabaseLock::kNone) {
+    if (unlocked.has_value() && lock == modern_sqlite::DatabaseLock::None) {
       state_->shared_lock_held = false;
     }
     return unlocked;
@@ -431,7 +431,7 @@ class LockTrackingVfs final : public modern_sqlite::Vfs {
 }
 
 [[nodiscard]] bool IsOutOfMemory(const modern_sqlite::Error& error) noexcept {
-  return error.code() == modern_sqlite::ErrorCode::kOutOfMemory;
+  return error.code() == modern_sqlite::ErrorCode::OutOfMemory;
 }
 
 [[nodiscard]] bool CheckSnapshotFreeReprepareAllocationCleanup(const std::vector<char>& v1,
@@ -459,7 +459,7 @@ class LockTrackingVfs final : public modern_sqlite::Vfs {
     locks->successful_reads_before_failure = 1U;
     const auto invalidated = session->Prepare(Utf8View{"SELECT absent_column FROM items"});
     locks->successful_reads_before_failure.reset();
-    if (invalidated.has_value() || invalidated.error().code() != ErrorCode::kIo ||
+    if (invalidated.has_value() || invalidated.error().code() != ErrorCode::Io ||
         locks->shared_lock_held) {
       return false;
     }
@@ -471,7 +471,7 @@ class LockTrackingVfs final : public modern_sqlite::Vfs {
     inject_failure = false;
     if (run == 0U) {
       allocations = allocation_index.load(std::memory_order_relaxed);
-      if (allocations == 0U || !stepped.has_value() || *stepped != ReadStep::kRow ||
+      if (allocations == 0U || !stepped.has_value() || *stepped != ReadStep::Row ||
           target.row()[0].integer_value() != 41 || locks->shared_lock_held) {
         return false;
       }
@@ -487,13 +487,13 @@ class LockTrackingVfs final : public modern_sqlite::Vfs {
         return false;
       }
       const auto recovered = target.Step();
-      if (!recovered.has_value() || *recovered != ReadStep::kRow ||
+      if (!recovered.has_value() || *recovered != ReadStep::Row ||
           target.row()[0].integer_value() != 42 || locks->shared_lock_held) {
         return false;
       }
     }
     const auto done = target.Step();
-    if (!done.has_value() || *done != ReadStep::kDone || locks->shared_lock_held) {
+    if (!done.has_value() || *done != ReadStep::Done || locks->shared_lock_held) {
       return false;
     }
   }
@@ -783,7 +783,7 @@ void ReportAllocationBoundaries(std::string_view phase, std::size_t count,
   const ReadSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
               .sorter_memory_threshold = ByteCount{1U << 20U},
           },
   };
@@ -794,7 +794,7 @@ void ReportAllocationBoundaries(std::string_view phase, std::size_t count,
   const auto warmup = [&](ReadStatement& statement) {
     for (std::size_t row = 0; row < test_case.warmup_rows; ++row) {
       const auto stepped = statement.Step();
-      if (!stepped.has_value() || *stepped != ReadStep::kRow || statement.row().size() != 1U) {
+      if (!stepped.has_value() || *stepped != ReadStep::Row || statement.row().size() != 1U) {
         return false;
       }
     }
@@ -821,7 +821,7 @@ void ReportAllocationBoundaries(std::string_view phase, std::size_t count,
     }
     allocation_index.store(0, std::memory_order_relaxed);
     const auto stepped = statement.Step();
-    if (!stepped.has_value() || *stepped != ReadStep::kRow || statement.row().size() != 1U) {
+    if (!stepped.has_value() || *stepped != ReadStep::Row || statement.row().size() != 1U) {
       return failed("baseline step failed");
     }
     allocations = allocation_index.load(std::memory_order_relaxed);
@@ -871,7 +871,7 @@ void ReportAllocationBoundaries(std::string_view phase, std::size_t count,
       return failed("reset did not preserve the injected OOM");
     }
     const auto recovered = statement.Step();
-    if (!recovered.has_value() || *recovered != ReadStep::kRow || statement.row().size() != 1U) {
+    if (!recovered.has_value() || *recovered != ReadStep::Row || statement.row().size() != 1U) {
       return failed("reset recovery did not reproduce a row");
     }
   }
@@ -1016,18 +1016,18 @@ int main(int argc, char** argv) try {
             return 1;
           }
         } else {
-          if (!stepped.has_value() || *stepped != ReadStep::kRow ||
+          if (!stepped.has_value() || *stepped != ReadStep::Row ||
               statement.row()[0].integer_value() != 1) {
             std::cerr << "skipped correlated overflow read allocated its unused source value\n";
             return 1;
           }
           const auto done = statement.Step();
-          if (!done.has_value() || *done != ReadStep::kDone || !statement.Reset().has_value()) {
+          if (!done.has_value() || *done != ReadStep::Done || !statement.Reset().has_value()) {
             return 1;
           }
         }
         const auto recovered = statement.Step();
-        if (!recovered.has_value() || *recovered != ReadStep::kRow) {
+        if (!recovered.has_value() || *recovered != ReadStep::Row) {
           return 1;
         }
         if (taken && !existence) {
@@ -1039,7 +1039,7 @@ int main(int argc, char** argv) try {
           return 1;
         }
         const auto done = statement.Step();
-        if (!done.has_value() || *done != ReadStep::kDone || locks->shared_lock_held) {
+        if (!done.has_value() || *done != ReadStep::Done || locks->shared_lock_held) {
           return 1;
         }
       }
@@ -1151,7 +1151,7 @@ int main(int argc, char** argv) try {
     }
     allocation_index.store(0, std::memory_order_relaxed);
     const auto prepared = session->Prepare(Utf8View{kAggregateSyntax});
-    if (prepared.has_value() || prepared.error().code() != ErrorCode::kGeneric) {
+    if (prepared.has_value() || prepared.error().code() != ErrorCode::Generic) {
       return 1;
     }
     aggregate_prepare_allocations = allocation_index.load(std::memory_order_relaxed);
@@ -1188,7 +1188,7 @@ int main(int argc, char** argv) try {
   const ReadSessionOptions sorter_options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
               .sorter_memory_threshold = ByteCount{4096},
           },
   };
@@ -1204,7 +1204,7 @@ int main(int argc, char** argv) try {
     }
     allocation_index.store(0, std::memory_order_relaxed);
     const auto stepped = statement.Step();
-    if (!stepped.has_value() || *stepped != ReadStep::kRow) {
+    if (!stepped.has_value() || *stepped != ReadStep::Row) {
       return 1;
     }
     sorter_step_allocations = allocation_index.load(std::memory_order_relaxed);
@@ -1244,7 +1244,7 @@ int main(int argc, char** argv) try {
       return 1;
     }
     const auto recovered = statement.Step();
-    if (!recovered.has_value() || *recovered != ReadStep::kRow || statement.row().size() != 1U ||
+    if (!recovered.has_value() || *recovered != ReadStep::Row || statement.row().size() != 1U ||
         statement.row()[0].integer_value() != std::optional<std::int64_t>{7}) {
       return 1;
     }
@@ -1259,7 +1259,7 @@ int main(int argc, char** argv) try {
     ReadStatement statement = Prepare(*session, "VALUES(1),(2) UNION SELECT 3 ORDER BY 1");
     allocation_index.store(0, std::memory_order_relaxed);
     const auto stepped = statement.Step();
-    if (!stepped.has_value() || *stepped != ReadStep::kRow ||
+    if (!stepped.has_value() || *stepped != ReadStep::Row ||
         statement.row()[0].integer_value() != std::optional<std::int64_t>{1}) {
       return 1;
     }
@@ -1297,7 +1297,7 @@ int main(int argc, char** argv) try {
       return 1;
     }
     const auto recovered = statement.Step();
-    if (!recovered.has_value() || *recovered != ReadStep::kRow ||
+    if (!recovered.has_value() || *recovered != ReadStep::Row ||
         statement.row()[0].integer_value() != std::optional<std::int64_t>{1}) {
       return 1;
     }
@@ -1315,7 +1315,7 @@ int main(int argc, char** argv) try {
     }
     allocation_index.store(0, std::memory_order_relaxed);
     const auto stepped = statement.Step();
-    if (!stepped.has_value() || *stepped != ReadStep::kRow || statement.row().size() != 1U) {
+    if (!stepped.has_value() || *stepped != ReadStep::Row || statement.row().size() != 1U) {
       return 1;
     }
     aggregate_step_allocations = allocation_index.load(std::memory_order_relaxed);
@@ -1355,7 +1355,7 @@ int main(int argc, char** argv) try {
       return 1;
     }
     const auto recovered = statement.Step();
-    if (!recovered.has_value() || *recovered != ReadStep::kRow || statement.row().size() != 1U) {
+    if (!recovered.has_value() || *recovered != ReadStep::Row || statement.row().size() != 1U) {
       return 1;
     }
   }
@@ -1376,7 +1376,7 @@ int main(int argc, char** argv) try {
     }
     allocation_index.store(0, std::memory_order_relaxed);
     const auto stepped = statement.Step();
-    if (!stepped.has_value() || *stepped != ReadStep::kRow || statement.row().size() != 2U) {
+    if (!stepped.has_value() || *stepped != ReadStep::Row || statement.row().size() != 2U) {
       return 1;
     }
     modifier_step_allocations = allocation_index.load(std::memory_order_relaxed);
@@ -1418,7 +1418,7 @@ int main(int argc, char** argv) try {
       return 1;
     }
     const auto recovered = statement.Step();
-    if (!recovered.has_value() || *recovered != ReadStep::kRow || statement.row().size() != 2U) {
+    if (!recovered.has_value() || *recovered != ReadStep::Row || statement.row().size() != 2U) {
       return 1;
     }
   }
@@ -1436,7 +1436,7 @@ int main(int argc, char** argv) try {
   const ReadSessionOptions aggregate_options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
               .sorter_memory_threshold = ByteCount{1U << 20U},
           },
   };
@@ -1453,7 +1453,7 @@ int main(int argc, char** argv) try {
     }
     allocation_index.store(0, std::memory_order_relaxed);
     const auto stepped = statement.Step();
-    if (!stepped.has_value() || *stepped != ReadStep::kRow || statement.row().size() != 5U) {
+    if (!stepped.has_value() || *stepped != ReadStep::Row || statement.row().size() != 5U) {
       return 1;
     }
     integrated_aggregate_allocations = allocation_index.load(std::memory_order_relaxed);
@@ -1495,7 +1495,7 @@ int main(int argc, char** argv) try {
       return 1;
     }
     const auto recovered = statement.Step();
-    if (!recovered.has_value() || *recovered != ReadStep::kRow || statement.row().size() != 5U) {
+    if (!recovered.has_value() || *recovered != ReadStep::Row || statement.row().size() != 5U) {
       return 1;
     }
   }
@@ -1558,7 +1558,7 @@ int main(int argc, char** argv) try {
     database.Rewrite(v2);
     allocation_index.store(0, std::memory_order_relaxed);
     const auto stepped = statement.Step();
-    if (!stepped.has_value() || *stepped != ReadStep::kRow) {
+    if (!stepped.has_value() || *stepped != ReadStep::Row) {
       return 1;
     }
     reprepare_allocations = allocation_index.load(std::memory_order_relaxed);
@@ -1602,7 +1602,7 @@ int main(int argc, char** argv) try {
       return 1;
     }
     const auto recovered = statement.Step();
-    if (!recovered.has_value() || *recovered != ReadStep::kRow) {
+    if (!recovered.has_value() || *recovered != ReadStep::Row) {
       return 1;
     }
   }

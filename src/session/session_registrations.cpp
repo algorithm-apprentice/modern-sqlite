@@ -48,7 +48,7 @@ Status SessionRegistrationTable::RegisterScalar(std::string name, FunctionArity 
                                                 std::shared_ptr<void> user_data) try {
   if (name.empty() || callback == nullptr) {
     return std::unexpected(
-        Error::Create(ErrorCode::kMisuse, "custom scalar function requires name and callback"));
+        Error::Create(ErrorCode::Misuse, "custom scalar function requires name and callback"));
   }
   auto next_scalars = custom_scalars_;
   auto next_aggregates = custom_aggregates_;
@@ -95,7 +95,7 @@ Status SessionRegistrationTable::RegisterAggregate(std::string name, FunctionAri
                                                    std::shared_ptr<void> user_data) try {
   if (name.empty() || hooks.step == nullptr || hooks.finalize == nullptr) {
     return std::unexpected(Error::Create(
-        ErrorCode::kMisuse, "custom aggregate function requires name, step, and finalize"));
+        ErrorCode::Misuse, "custom aggregate function requires name, step, and finalize"));
   }
   auto next_scalars = custom_scalars_;
   auto next_aggregates = custom_aggregates_;
@@ -137,7 +137,7 @@ Status SessionRegistrationTable::RegisterAggregate(std::string name, FunctionAri
 Status SessionRegistrationTable::RemoveFunction(std::string_view name,
                                                 std::optional<FunctionArity> arity) try {
   if (name.empty()) {
-    return std::unexpected(Error::Create(ErrorCode::kMisuse, "function name cannot be empty"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "function name cannot be empty"));
   }
   auto next_scalars = custom_scalars_;
   auto next_aggregates = custom_aggregates_;
@@ -177,8 +177,7 @@ Status SessionRegistrationTable::RemoveFunction(std::string_view name,
 
 Status SessionRegistrationTable::RegisterCollation(std::shared_ptr<Collation> collation) try {
   if (collation == nullptr || collation->name().empty()) {
-    return std::unexpected(
-        Error::Create(ErrorCode::kMisuse, "collation requires a non-empty name"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "collation requires a non-empty name"));
   }
   auto next_collations = custom_collations_;
   std::erase_if(next_collations, [&](const std::shared_ptr<Collation>& existing) {
@@ -198,7 +197,7 @@ Status SessionRegistrationTable::RegisterCollation(std::shared_ptr<Collation> co
 
 Status SessionRegistrationTable::RemoveCollation(std::string_view name) try {
   if (name.empty()) {
-    return std::unexpected(Error::Create(ErrorCode::kMisuse, "collation name cannot be empty"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "collation name cannot be empty"));
   }
   auto next_collations = custom_collations_;
   std::erase_if(next_collations, [&](const std::shared_ptr<Collation>& existing) {
@@ -218,7 +217,7 @@ Status SessionRegistrationTable::RemoveCollation(std::string_view name) try {
 Status SessionRegistrationTable::RegisterModule(std::shared_ptr<VirtualTableModule> module) try {
   if (module == nullptr || module->name().empty()) {
     return std::unexpected(
-        Error::Create(ErrorCode::kMisuse, "virtual table module requires a non-empty name"));
+        Error::Create(ErrorCode::Misuse, "virtual table module requires a non-empty name"));
   }
   const std::string mod_name{module->name()};
 
@@ -258,7 +257,7 @@ Status SessionRegistrationTable::RegisterModule(std::shared_ptr<VirtualTableModu
 
 Status SessionRegistrationTable::RemoveModule(std::string_view name) try {
   if (name.empty()) {
-    return std::unexpected(Error::Create(ErrorCode::kMisuse, "module name cannot be empty"));
+    return std::unexpected(Error::Create(ErrorCode::Misuse, "module name cannot be empty"));
   }
   auto next_modules = custom_modules_;
   auto next_removed = removed_core_modules_;
@@ -542,7 +541,7 @@ Status SessionRegistrationTable::RebuildSnapshot() try {
   std::size_t name_idx = 0U;
   for (const CustomScalarEntry& entry : custom_scalars_) {
     next->scalars.emplace_back(next->owned_names[name_idx++], entry.arity, entry.determinism,
-                               FunctionCollationUse::kNone, entry.callback, entry.user_data.get());
+                               FunctionCollationUse::None, entry.callback, entry.user_data.get());
     if (entry.user_data != nullptr) {
       next->user_data_keepers.push_back(entry.user_data);
     }

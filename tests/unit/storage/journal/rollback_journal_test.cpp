@@ -38,7 +38,7 @@ struct IoEvent {
   std::uint64_t offset = 0;
   std::size_t size = 0;
   SyncOptions sync_options{};
-  DirectorySync directory_sync = DirectorySync::kNo;
+  DirectorySync directory_sync = DirectorySync::No;
 };
 
 struct MemoryFileState {
@@ -65,7 +65,7 @@ struct MemoryFileState {
 
 void RecordEvent(const MemoryFileState& state, std::string operation, std::uint64_t offset = 0,
                  std::size_t size = 0, SyncOptions sync_options = {},
-                 DirectorySync directory_sync = DirectorySync::kNo) {
+                 DirectorySync directory_sync = DirectorySync::No) {
   state.events->push_back(IoEvent{
       .operation = std::move(operation),
       .path = state.path,
@@ -85,15 +85,14 @@ class MemoryFile final : public File {
     RecordEvent(*state_, "read", offset.value(), destination.size());
     if (state_->fail_next_read) {
       state_->fail_next_read = false;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected memory-file read failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected memory-file read failure"));
     }
     if (state_->failing_read_offset == offset.value()) {
       state_->failing_read_offset.reset();
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected record read failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected record read failure"));
     }
     if (offset.value() > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(
-          Error::Create(ErrorCode::kTooLarge, "memory-file offset is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "memory-file offset is too large"));
     }
     const auto start = static_cast<std::size_t>(offset.value());
     if (start >= state_->bytes.size()) {
@@ -113,19 +112,18 @@ class MemoryFile final : public File {
     ++state_->write_calls;
     if (state_->fail_next_write) {
       state_->fail_next_write = false;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected memory-file write failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected memory-file write failure"));
     }
     if (state_->failing_write_call == state_->write_calls) {
       state_->failing_write_call.reset();
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected memory-file write failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected memory-file write failure"));
     }
     if (offset.value() > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(
-          Error::Create(ErrorCode::kTooLarge, "memory-file offset is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "memory-file offset is too large"));
     }
     const auto start = static_cast<std::size_t>(offset.value());
     if (source.size() > std::numeric_limits<std::size_t>::max() - start) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "memory-file write is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "memory-file write is too large"));
     }
     const std::size_t end = start + source.size();
     if (state_->bytes.size() < end) {
@@ -135,7 +133,7 @@ class MemoryFile final : public File {
       state_->fail_publish_write = false;
       state_->bytes[start] = source.front();
       return std::unexpected(
-          Error::Create(ErrorCode::kIo, "injected torn journal-header publication"));
+          Error::Create(ErrorCode::Io, "injected torn journal-header publication"));
     }
     std::ranges::copy(source, state_->bytes.begin() + static_cast<std::ptrdiff_t>(start));
     return {};
@@ -145,11 +143,10 @@ class MemoryFile final : public File {
     RecordEvent(*state_, "truncate", size.value());
     if (state_->fail_next_truncate) {
       state_->fail_next_truncate = false;
-      return std::unexpected(
-          Error::Create(ErrorCode::kIo, "injected memory-file truncate failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected memory-file truncate failure"));
     }
     if (size.value() > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "memory-file size is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "memory-file size is too large"));
     }
     state_->bytes.resize(static_cast<std::size_t>(size.value()));
     return {};
@@ -160,7 +157,7 @@ class MemoryFile final : public File {
     ++state_->sync_calls;
     if (state_->failing_sync_call == state_->sync_calls) {
       state_->failing_sync_call.reset();
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected memory-file sync failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected memory-file sync failure"));
     }
     state_->durable_bytes = state_->bytes;
     return {};
@@ -170,7 +167,7 @@ class MemoryFile final : public File {
     RecordEvent(*state_, "size");
     if (state_->fail_next_size) {
       state_->fail_next_size = false;
-      return std::unexpected(Error::Create(ErrorCode::kIo, "injected memory-file size failure"));
+      return std::unexpected(Error::Create(ErrorCode::Io, "injected memory-file size failure"));
     }
     return FileSize{state_->bytes.size()};
   }
@@ -201,7 +198,7 @@ class MemoryVfs final : public Vfs {
  public:
   FileProperties journal_properties{
       .sector_size = ByteCount{8192},
-      .device_characteristics = DeviceCharacteristics{}.With(DeviceCapability::kSequential),
+      .device_characteristics = DeviceCharacteristics{}.With(DeviceCapability::Sequential),
   };
   std::vector<IoEvent> events;
   std::size_t open_calls = 0;
@@ -308,7 +305,7 @@ class MemoryVfs final : public Vfs {
       const auto found = files_.find(key);
       if (found == files_.end()) {
         if (!options.create) {
-          return std::unexpected(Error::Create(ErrorCode::kNotFound, "memory file is absent"));
+          return std::unexpected(Error::Create(ErrorCode::NotFound, "memory file is absent"));
         }
         state = std::make_shared<MemoryFileState>();
         state->properties = journal_properties;
@@ -317,7 +314,7 @@ class MemoryVfs final : public Vfs {
         files_.emplace(key, state);
       } else {
         if (options.exclusive_create) {
-          return std::unexpected(Error::Create(ErrorCode::kBusy, "memory file already exists"));
+          return std::unexpected(Error::Create(ErrorCode::Busy, "memory file already exists"));
         }
         state = found->second;
       }
@@ -333,14 +330,14 @@ class MemoryVfs final : public Vfs {
     RecordEvent(*state, "open");
     return OpenedFile{
         .file = std::make_unique<MemoryFile>(std::move(state)),
-        .access = FileAccessMode::kReadWrite,
+        .access = FileAccessMode::ReadWrite,
     };
   }
 
   Status DoDelete(std::string_view path, DirectorySync directory_sync) override {
     const auto found = files_.find(std::string{path});
     if (found == files_.end()) {
-      return std::unexpected(Error::Create(ErrorCode::kNotFound, "memory file is absent"));
+      return std::unexpected(Error::Create(ErrorCode::NotFound, "memory file is absent"));
     }
     RecordEvent(*found->second, "delete", 0, 0, {}, directory_sync);
     if (delete_error.has_value()) {
@@ -382,7 +379,7 @@ class MemoryVfs final : public Vfs {
         std::byte{0x78},
     };
     if (output.size() != kSeed.size()) {
-      return std::unexpected(Error::Create(ErrorCode::kInternal, "unexpected random request"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "unexpected random request"));
     }
     std::ranges::copy(kSeed, output.begin());
     return ByteCount{output.size()};
@@ -566,7 +563,7 @@ void AppendSuperJournal(std::vector<std::byte>& bytes, std::string_view path,
 
 TEST(RollbackJournalSectorSize, AppliesSQLiteNormalizationAndCoordinatorValidation) {
   const auto powersafe = ResolveRollbackJournalSectorSize(Properties(
-      ByteCount{4096}, DeviceCharacteristics{}.With(DeviceCapability::kPowersafeOverwrite)));
+      ByteCount{4096}, DeviceCharacteristics{}.With(DeviceCapability::PowersafeOverwrite)));
   ASSERT_TRUE(powersafe.has_value());
   EXPECT_EQ(ByteCount{512}, *powersafe);
 
@@ -580,13 +577,13 @@ TEST(RollbackJournalSectorSize, AppliesSQLiteNormalizationAndCoordinatorValidati
 
   const auto non_power = ResolveRollbackJournalSectorSize(Properties(ByteCount{1000}));
   ASSERT_FALSE(non_power.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, non_power.error().code());
+  EXPECT_EQ(ErrorCode::Internal, non_power.error().code());
 }
 
 TEST(RollbackJournalWriter, WritesExactInitialHeaderAndPageRecord) {
   MemoryVfs vfs;
   const FileProperties properties = Properties(
-      ByteCount{4096}, DeviceCharacteristics{}.With(DeviceCapability::kPowersafeOverwrite));
+      ByteCount{4096}, DeviceCharacteristics{}.With(DeviceCapability::PowersafeOverwrite));
   std::unique_ptr<RollbackJournal> journal = CreateJournal(vfs, properties);
   ASSERT_NE(nullptr, journal);
   std::unique_ptr<JournalTransaction> transaction = BeginTransaction(*journal);
@@ -661,13 +658,13 @@ TEST(RollbackJournalWriter, PublishesTheHeaderBetweenTwoNormalSyncs) {
   ASSERT_EQ(4U, vfs.events.size());
   EXPECT_EQ("read", vfs.events[0].operation);
   EXPECT_EQ("sync", vfs.events[1].operation);
-  EXPECT_EQ((SyncOptions{.mode = SyncMode::kNormal, .data_only = false}),
+  EXPECT_EQ((SyncOptions{.mode = SyncMode::Normal, .data_only = false}),
             vfs.events[1].sync_options);
   EXPECT_EQ("write", vfs.events[2].operation);
   EXPECT_EQ(0U, vfs.events[2].offset);
   EXPECT_EQ(12U, vfs.events[2].size);
   EXPECT_EQ("sync", vfs.events[3].operation);
-  EXPECT_EQ((SyncOptions{.mode = SyncMode::kNormal, .data_only = false}),
+  EXPECT_EQ((SyncOptions{.mode = SyncMode::Normal, .data_only = false}),
             vfs.events[3].sync_options);
 
   const auto& bytes = vfs.Bytes("/database.sqlite-journal");
@@ -712,7 +709,7 @@ TEST(RollbackJournalWriter, StartsAnAlignedCohortAfterARepeatedSyncEpoch) {
 TEST(RollbackJournalWriter, UsesSafeAppendFromTheDatabaseFileProperties) {
   MemoryVfs vfs;
   const FileProperties properties =
-      Properties(ByteCount{512}, DeviceCharacteristics{}.With(DeviceCapability::kSafeAppend));
+      Properties(ByteCount{512}, DeviceCharacteristics{}.With(DeviceCapability::SafeAppend));
   std::unique_ptr<RollbackJournal> journal = CreateJournal(vfs, properties);
   ASSERT_NE(nullptr, journal);
   std::unique_ptr<JournalTransaction> transaction = BeginTransaction(*journal);
@@ -740,7 +737,7 @@ TEST(RollbackJournalWriter, UsesSafeAppendFromTheDatabaseFileProperties) {
 TEST(RollbackJournalWriter, OmitsSyncsForASequentialDatabaseDevice) {
   MemoryVfs vfs;
   const FileProperties properties =
-      Properties(ByteCount{512}, DeviceCharacteristics{}.With(DeviceCapability::kSequential));
+      Properties(ByteCount{512}, DeviceCharacteristics{}.With(DeviceCapability::Sequential));
   std::unique_ptr<RollbackJournal> journal = CreateJournal(vfs, properties);
   ASSERT_NE(nullptr, journal);
   std::unique_ptr<JournalTransaction> transaction = BeginTransaction(*journal);
@@ -765,7 +762,7 @@ TEST(RollbackJournalWriter, OmitsSyncsForASequentialDatabaseDevice) {
 TEST(RollbackJournalWriter, RejectsAMismatchedEffectiveSectorBeforeOpeningTheJournal) {
   MemoryVfs vfs;
   const FileProperties properties = Properties(
-      ByteCount{4096}, DeviceCharacteristics{}.With(DeviceCapability::kPowersafeOverwrite));
+      ByteCount{4096}, DeviceCharacteristics{}.With(DeviceCapability::PowersafeOverwrite));
   std::unique_ptr<RollbackJournal> journal = CreateJournal(vfs, properties);
   ASSERT_NE(nullptr, journal);
 
@@ -776,7 +773,7 @@ TEST(RollbackJournalWriter, RejectsAMismatchedEffectiveSectorBeforeOpeningTheJou
                                                    });
 
   ASSERT_FALSE(begun.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, begun.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, begun.error().code());
   EXPECT_EQ(0U, vfs.open_calls);
 }
 
@@ -786,11 +783,11 @@ TEST(RollbackJournalWriter, RejectsAnInvalidLegacyPageSizeAtConstruction) {
   auto created = RollbackJournal::Create(vfs, "database.sqlite", Properties(ByteCount{512}),
                                          RollbackJournalOptions{
                                              .legacy_page_size = ByteCount{1000},
-                                             .delete_directory_sync = DirectorySync::kNo,
+                                             .delete_directory_sync = DirectorySync::No,
                                          });
 
   ASSERT_FALSE(created.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, created.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, created.error().code());
   EXPECT_EQ(0U, vfs.open_calls);
 }
 
@@ -915,8 +912,8 @@ TEST(RollbackJournalPlayback, ReplaysAnUnpublishedFinalCohortWithoutPublishingIt
 
 TEST(RollbackJournalPlayback, KeepsLaterSafeAppendAndSequentialImagesUnsynchronized) {
   constexpr std::array capabilities{
-      DeviceCharacteristics{}.With(DeviceCapability::kSafeAppend),
-      DeviceCharacteristics{}.With(DeviceCapability::kSequential),
+      DeviceCharacteristics{}.With(DeviceCapability::SafeAppend),
+      DeviceCharacteristics{}.With(DeviceCapability::Sequential),
   };
   for (const auto characteristics : capabilities) {
     MemoryVfs vfs;
@@ -987,7 +984,7 @@ TEST(RollbackJournalPlayback, FailedPublicationDoesNotAdvanceTheDurableRecordBou
     const auto synchronized = transaction->SyncJournal();
 
     ASSERT_FALSE(synchronized.has_value());
-    EXPECT_EQ(ErrorCode::kIo, synchronized.error().code());
+    EXPECT_EQ(ErrorCode::Io, synchronized.error().code());
     vfs.ClearEvents();
     RecordingTarget target;
     ASSERT_TRUE(transaction->Rollback(target).has_value());
@@ -1079,8 +1076,8 @@ TEST(RollbackJournalPlayback, RequiresMagicForAPublishedFinalCohort) {
 
 TEST(RollbackJournalPlayback, LeavesAnUnpublishedHeaderUnchangedForDeviceCapabilities) {
   constexpr std::array capabilities{
-      DeviceCharacteristics{}.With(DeviceCapability::kSafeAppend),
-      DeviceCharacteristics{}.With(DeviceCapability::kSequential),
+      DeviceCharacteristics{}.With(DeviceCapability::SafeAppend),
+      DeviceCharacteristics{}.With(DeviceCapability::Sequential),
   };
   for (const auto characteristics : capabilities) {
     MemoryVfs vfs;
@@ -1210,7 +1207,7 @@ TEST(RollbackJournalPlayback, RecoversAHotJournalAfterSynchronizingIt) {
   ASSERT_NE(vfs.events.end(), sync);
   ASSERT_NE(vfs.events.end(), first_read);
   EXPECT_LT(sync, first_read);
-  EXPECT_EQ((SyncOptions{.mode = SyncMode::kNormal, .data_only = false}), sync->sync_options);
+  EXPECT_EQ((SyncOptions{.mode = SyncMode::Normal, .data_only = false}), sync->sync_options);
   EXPECT_FALSE(vfs.HasFile("/database.sqlite-journal"));
 }
 
@@ -1347,7 +1344,7 @@ TEST(RollbackJournalPlayback, ExistingSuperJournalPermitsRollback) {
 TEST(RollbackJournalPlayback, DerivesSafeAppendRecordCountFromFileSize) {
   MemoryVfs vfs;
   const FileProperties properties =
-      Properties(ByteCount{512}, DeviceCharacteristics{}.With(DeviceCapability::kSafeAppend));
+      Properties(ByteCount{512}, DeviceCharacteristics{}.With(DeviceCapability::SafeAppend));
   const std::vector<std::byte> first_page = Page(std::byte{0x14});
   const std::vector<std::byte> second_page = Page(std::byte{0x24});
   {
@@ -1402,7 +1399,7 @@ TEST(RollbackJournalPlayback, UsesTheConfiguredLegacyPageSizeForAZeroHeaderField
       CreateJournal(vfs, properties,
                     RollbackJournalOptions{
                         .legacy_page_size = ByteCount{512},
-                        .delete_directory_sync = DirectorySync::kNo,
+                        .delete_directory_sync = DirectorySync::No,
                     });
   ASSERT_NE(nullptr, recovery);
   RecordingTarget target;
@@ -1591,12 +1588,12 @@ TEST(RollbackJournalPlayback, ReadsPinnedSQLite354HotJournals) {
     MemoryVfs vfs;
     vfs.PutFile("/database.sqlite-journal", journal_bytes);
     const FileProperties properties = Properties(
-        ByteCount{4096}, DeviceCharacteristics{}.With(DeviceCapability::kPowersafeOverwrite));
+        ByteCount{4096}, DeviceCharacteristics{}.With(DeviceCapability::PowersafeOverwrite));
     std::unique_ptr<RollbackJournal> journal =
         CreateJournal(vfs, properties,
                       RollbackJournalOptions{
                           .legacy_page_size = ByteCount{page_size},
-                          .delete_directory_sync = DirectorySync::kNo,
+                          .delete_directory_sync = DirectorySync::No,
                       });
     ASSERT_NE(nullptr, journal);
     RecordingTarget target;
@@ -1623,7 +1620,7 @@ TEST(RollbackJournalLifecycle, UsesConfiguredDeleteDurabilityAndCanBeReused) {
       CreateJournal(vfs, Properties(ByteCount{512}),
                     RollbackJournalOptions{
                         .legacy_page_size = ByteCount{512},
-                        .delete_directory_sync = DirectorySync::kYes,
+                        .delete_directory_sync = DirectorySync::Yes,
                     });
   ASSERT_NE(nullptr, journal);
   {
@@ -1645,7 +1642,7 @@ TEST(RollbackJournalLifecycle, UsesConfiguredDeleteDurabilityAndCanBeReused) {
   const auto deleted = std::ranges::find_if(
       vfs.events, [](const IoEvent& event) { return event.operation == "delete"; });
   ASSERT_NE(vfs.events.end(), deleted);
-  EXPECT_EQ(DirectorySync::kYes, deleted->directory_sync);
+  EXPECT_EQ(DirectorySync::Yes, deleted->directory_sync);
 
   std::unique_ptr<JournalTransaction> second = BeginTransaction(*journal);
   ASSERT_NE(nullptr, second);
@@ -1655,13 +1652,13 @@ TEST(RollbackJournalLifecycle, UsesConfiguredDeleteDurabilityAndCanBeReused) {
 
 TEST(RollbackJournalDurability, PublicationFailuresDoNotCreateADurableHotJournal) {
   enum class FailurePoint : std::uint8_t {
-    kFirstSync,
-    kPublishWrite,
-    kSecondSync,
-    kNone,
+    FirstSync,
+    PublishWrite,
+    SecondSync,
+    None,
   };
-  for (const FailurePoint failure : {FailurePoint::kFirstSync, FailurePoint::kPublishWrite,
-                                     FailurePoint::kSecondSync, FailurePoint::kNone}) {
+  for (const FailurePoint failure : {FailurePoint::FirstSync, FailurePoint::PublishWrite,
+                                     FailurePoint::SecondSync, FailurePoint::None}) {
     SCOPED_TRACE(static_cast<int>(failure));
     MemoryVfs vfs;
     const FileProperties properties = Properties(ByteCount{512});
@@ -1677,24 +1674,24 @@ TEST(RollbackJournalDurability, PublicationFailuresDoNotCreateADurableHotJournal
                           .bytes = page,
                       })
                       .has_value());
-      if (failure == FailurePoint::kFirstSync) {
+      if (failure == FailurePoint::FirstSync) {
         vfs.FailSync("/database.sqlite-journal", 1);
-      } else if (failure == FailurePoint::kPublishWrite) {
+      } else if (failure == FailurePoint::PublishWrite) {
         vfs.FailPublishWrite("/database.sqlite-journal");
-      } else if (failure == FailurePoint::kSecondSync) {
+      } else if (failure == FailurePoint::SecondSync) {
         vfs.FailSync("/database.sqlite-journal", 2);
       }
 
       const auto synced = transaction->SyncJournal();
-      if (failure == FailurePoint::kNone) {
+      if (failure == FailurePoint::None) {
         ASSERT_TRUE(synced.has_value());
         ASSERT_TRUE(
             transaction->AuthorizeDatabaseWrite(PageNumber{1}, RollbackImageDurability::Durable)
                 .has_value());
       } else {
         ASSERT_FALSE(synced.has_value());
-        EXPECT_EQ(ErrorCode::kIo, synced.error().code());
-        EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+        EXPECT_EQ(ErrorCode::Io, synced.error().code());
+        EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
       }
     }
 
@@ -1703,7 +1700,7 @@ TEST(RollbackJournalDurability, PublicationFailuresDoNotCreateADurableHotJournal
     ASSERT_NE(nullptr, recovery);
     RecordingTarget target;
     ASSERT_TRUE(RecoverHotJournal(*recovery, target).has_value());
-    if (failure == FailurePoint::kNone) {
+    if (failure == FailurePoint::None) {
       EXPECT_EQ((std::vector<PageNumber>{PageNumber{1}}), target.restored_pages);
       EXPECT_EQ(page, target.restored_images.front());
     } else {
@@ -1738,7 +1735,7 @@ TEST(RollbackJournalFailures, PropagatesPlaybackReadMetadataErrorsWithoutDeletin
   const auto recovered = RecoverHotJournal(*recovery, target);
 
   ASSERT_FALSE(recovered.has_value());
-  EXPECT_EQ(ErrorCode::kIo, recovered.error().code());
+  EXPECT_EQ(ErrorCode::Io, recovered.error().code());
   EXPECT_FALSE(target.prepared_info.has_value());
   EXPECT_TRUE(vfs.HasFile("/database.sqlite-journal"));
 }
@@ -1773,7 +1770,7 @@ TEST(RollbackJournalFailures, RetainsJournalOnShortSizeAdmittedHeaderReads) {
     const auto recovered = RecoverHotJournal(*recovery, target);
 
     ASSERT_FALSE(recovered.has_value());
-    EXPECT_EQ(ErrorCode::kIo, recovered.error().code());
+    EXPECT_EQ(ErrorCode::Io, recovered.error().code());
     EXPECT_EQ(10, recovered.error().primary_sqlite_code());
     EXPECT_EQ(10 | (2 << 8), recovered.error().sqlite_code());
     EXPECT_FALSE(target.completed_info.has_value());
@@ -1823,7 +1820,7 @@ TEST(RollbackJournalFailures, RetainsJournalOnShortSuperJournalMetadataReads) {
     const auto recovered = RecoverHotJournal(*recovery, target);
 
     ASSERT_FALSE(recovered.has_value());
-    EXPECT_EQ(ErrorCode::kIo, recovered.error().code());
+    EXPECT_EQ(ErrorCode::Io, recovered.error().code());
     EXPECT_EQ(10, recovered.error().primary_sqlite_code());
     EXPECT_EQ(10 | (2 << 8), recovered.error().sqlite_code());
     EXPECT_FALSE(target.prepared_info.has_value());
@@ -1889,7 +1886,7 @@ TEST(RollbackJournalFailures, PropagatesSuperJournalAccessErrors) {
     ASSERT_TRUE(transaction->SyncJournal().has_value());
   }
   AppendSuperJournal(vfs.MutableBytes("/database.sqlite-journal"), "/database.sqlite-mj000000900");
-  vfs.access_error = Error::Create(ErrorCode::kIo, "injected access failure");
+  vfs.access_error = Error::Create(ErrorCode::Io, "injected access failure");
   std::unique_ptr<RollbackJournal> recovery = CreateJournal(vfs, properties);
   ASSERT_NE(nullptr, recovery);
   RecordingTarget target;
@@ -1897,7 +1894,7 @@ TEST(RollbackJournalFailures, PropagatesSuperJournalAccessErrors) {
   const auto recovered = RecoverHotJournal(*recovery, target);
 
   ASSERT_FALSE(recovered.has_value());
-  EXPECT_EQ(ErrorCode::kIo, recovered.error().code());
+  EXPECT_EQ(ErrorCode::Io, recovered.error().code());
   EXPECT_TRUE(vfs.HasFile("/database.sqlite-journal"));
 }
 
@@ -1916,19 +1913,19 @@ TEST(RollbackJournalFailures, DeleteFailureLeavesTheTransactionInPersistentError
                   })
                   .has_value());
   ASSERT_TRUE(transaction->SyncJournal().has_value());
-  vfs.delete_error = Error::Create(ErrorCode::kIo, "injected delete durability failure");
+  vfs.delete_error = Error::Create(ErrorCode::Io, "injected delete durability failure");
   vfs.unlink_before_delete_error = true;
   RecordingTarget target;
 
   const auto rolled_back = transaction->Rollback(target);
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kIo, rolled_back.error().code());
-  EXPECT_EQ(JournalTransactionState::kError, transaction->state());
+  EXPECT_EQ(ErrorCode::Io, rolled_back.error().code());
+  EXPECT_EQ(JournalTransactionState::Error, transaction->state());
   EXPECT_FALSE(vfs.HasFile("/database.sqlite-journal"));
   const auto retried = transaction->Rollback(target);
   ASSERT_FALSE(retried.has_value());
-  EXPECT_EQ(ErrorCode::kIo, retried.error().code());
+  EXPECT_EQ(ErrorCode::Io, retried.error().code());
 }
 
 TEST(RollbackJournalFailures, BeginRandomnessFailureCanBeRetriedSafely) {
@@ -1936,7 +1933,7 @@ TEST(RollbackJournalFailures, BeginRandomnessFailureCanBeRetriedSafely) {
   const FileProperties properties = Properties(ByteCount{512});
   std::unique_ptr<RollbackJournal> journal = CreateJournal(vfs, properties);
   ASSERT_NE(nullptr, journal);
-  vfs.randomness_error = Error::Create(ErrorCode::kIo, "injected randomness failure");
+  vfs.randomness_error = Error::Create(ErrorCode::Io, "injected randomness failure");
 
   auto failed = JournalTransaction::Begin(*journal, JournalTransactionInfo{
                                                         .page_size = ByteCount{512},
@@ -1945,7 +1942,7 @@ TEST(RollbackJournalFailures, BeginRandomnessFailureCanBeRetriedSafely) {
                                                     });
 
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   ASSERT_TRUE(vfs.HasFile("/database.sqlite-journal"));
   EXPECT_TRUE(vfs.Bytes("/database.sqlite-journal").empty());
 
@@ -1961,7 +1958,7 @@ TEST(RollbackJournalFailures, FactoryTranslatesFullPathAllocationFailures) {
   const auto created = RollbackJournal::Create(vfs, "database.sqlite", Properties(ByteCount{512}));
 
   ASSERT_FALSE(created.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfMemory, created.error().code());
+  EXPECT_EQ(ErrorCode::OutOfMemory, created.error().code());
 }
 
 TEST(RollbackJournalFailures, BeginTranslatesOpenAllocationFailuresAndCanRetry) {
@@ -1977,7 +1974,7 @@ TEST(RollbackJournalFailures, BeginTranslatesOpenAllocationFailuresAndCanRetry) 
                                                           });
 
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfMemory, failed.error().code());
+  EXPECT_EQ(ErrorCode::OutOfMemory, failed.error().code());
   const std::unique_ptr<JournalTransaction> retried = BeginTransaction(*journal);
   ASSERT_NE(nullptr, retried);
 }
@@ -1997,8 +1994,8 @@ TEST(RollbackJournalFailures, MainRecordWriteFailureRemainsRollbackSafe) {
   });
 
   ASSERT_FALSE(captured.has_value());
-  EXPECT_EQ(ErrorCode::kIo, captured.error().code());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  EXPECT_EQ(ErrorCode::Io, captured.error().code());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
   RecordingTarget target;
   EXPECT_TRUE(transaction->Rollback(target).has_value());
   EXPECT_TRUE(target.restored_pages.empty());
@@ -2029,7 +2026,7 @@ TEST(RollbackJournalFailures, RecordReadErrorsRemainErrorsAndLeaveTheJournal) {
   const auto recovered = RecoverHotJournal(*recovery, target);
 
   ASSERT_FALSE(recovered.has_value());
-  EXPECT_EQ(ErrorCode::kIo, recovered.error().code());
+  EXPECT_EQ(ErrorCode::Io, recovered.error().code());
   EXPECT_TRUE(target.prepared_info.has_value());
   EXPECT_TRUE(vfs.HasFile("/database.sqlite-journal"));
 }
@@ -2094,8 +2091,8 @@ TEST(RollbackJournalPosix, CreatesRecoversAndDeletesARealJournal) {
   const TemporaryDatabasePath temporary;
   NativeVfs vfs;
   auto database = vfs.Open(temporary.path().string(), FileOpenOptions{
-                                                          .kind = FileKind::kMainDatabase,
-                                                          .access = FileAccessMode::kReadWrite,
+                                                          .kind = FileKind::MainDatabase,
+                                                          .access = FileAccessMode::ReadWrite,
                                                           .create = true,
                                                           .exclusive_create = false,
                                                           .delete_on_close = false,
@@ -2112,7 +2109,7 @@ TEST(RollbackJournalPosix, CreatesRecoversAndDeletesARealJournal) {
     auto created = RollbackJournal::Create(vfs, temporary.path().string(), *properties,
                                            RollbackJournalOptions{
                                                .legacy_page_size = ByteCount{512},
-                                               .delete_directory_sync = DirectorySync::kNo,
+                                               .delete_directory_sync = DirectorySync::No,
                                            });
     ASSERT_TRUE(created.has_value()) << created.error().ToString();
     std::unique_ptr<RollbackJournal> writer = std::move(*created);
@@ -2136,7 +2133,7 @@ TEST(RollbackJournalPosix, CreatesRecoversAndDeletesARealJournal) {
   auto created = RollbackJournal::Create(vfs, temporary.path().string(), *properties,
                                          RollbackJournalOptions{
                                              .legacy_page_size = ByteCount{512},
-                                             .delete_directory_sync = DirectorySync::kNo,
+                                             .delete_directory_sync = DirectorySync::No,
                                          });
   ASSERT_TRUE(created.has_value()) << created.error().ToString();
   RecordingTarget target;
@@ -2325,7 +2322,7 @@ TEST(RollbackJournalSavepoint, LeavesOnlyProvisionalOutputWhenAtomicSpillFails) 
                     .has_value());
 
     if (failure == FailurePoint::Open) {
-      vfs.open_error = Error::Create(ErrorCode::kIo, "injected spill open failure");
+      vfs.open_error = Error::Create(ErrorCode::Io, "injected spill open failure");
     } else {
       vfs.FailTemporaryWriteCall(failure == FailurePoint::Copy ? 1U : 2U);
     }
@@ -2334,7 +2331,7 @@ TEST(RollbackJournalSavepoint, LeavesOnlyProvisionalOutputWhenAtomicSpillFails) 
         .bytes = Page(std::byte{0x42}),
     });
     ASSERT_FALSE(spilled.has_value());
-    EXPECT_EQ(ErrorCode::kIo, spilled.error().code());
+    EXPECT_EQ(ErrorCode::Io, spilled.error().code());
     vfs.open_error.reset();
     if (failure == FailurePoint::Open) {
       EXPECT_EQ(0U, vfs.temporary_file_count());
@@ -2343,7 +2340,7 @@ TEST(RollbackJournalSavepoint, LeavesOnlyProvisionalOutputWhenAtomicSpillFails) 
       EXPECT_EQ(failure == FailurePoint::Copy ? 0U : 516U, vfs.TemporaryBytes(0).size());
     }
 
-    EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+    EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
     RecordingTarget target;
     ASSERT_TRUE(transaction->Rollback(target).has_value());
     EXPECT_EQ(2U, target.restored_images.size());
@@ -2592,8 +2589,8 @@ TEST(RollbackJournalSavepoint, ReportsMalformedLiveSubjournalRecordsAsInternal) 
   const auto rolled_back = transaction->RollbackToSavepoint(*savepoint, target);
 
   ASSERT_FALSE(rolled_back.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, rolled_back.error().code());
-  EXPECT_EQ(JournalTransactionState::kFailed, transaction->state());
+  EXPECT_EQ(ErrorCode::Internal, rolled_back.error().code());
+  EXPECT_EQ(JournalTransactionState::Failed, transaction->state());
 }
 
 }  // namespace

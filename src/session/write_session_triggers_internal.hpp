@@ -24,8 +24,8 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog, std::string_view name);
 [[nodiscard]] inline std::string QualifiedViewSql(const CatalogSnapshot& catalog,
                                                   const CatalogView& view) {
-  return QuoteIdent(view.scope == SchemaScope::kTemp ? std::string_view{"temp"}
-                                                     : catalog.schema_name()) +
+  return QuoteIdent(view.scope == SchemaScope::Temp ? std::string_view{"temp"}
+                                                    : catalog.schema_name()) +
          "." + QuoteIdent(view.name);
 }
 [[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept;
@@ -41,13 +41,13 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
                                          std::string_view target_name, TriggerEvent event,
                                          bool check_instead_of,
                                          std::span<const std::string> updated_columns = {},
-                                         SchemaScope target_scope = SchemaScope::kMain);
+                                         SchemaScope target_scope = SchemaScope::Main);
 [[nodiscard]] bool TableHasForeignKeyInvolvement(const CatalogSnapshot& catalog,
                                                  const CatalogTable& table) noexcept;
 [[nodiscard]] std::vector<TriggerId> CollectMatchingTriggersLifo(
     const CatalogSnapshot& catalog, std::string_view target_name, TriggerTiming timing,
     TriggerEvent event, std::span<const std::string> updated_columns = {},
-    SchemaScope target_scope = SchemaScope::kMain);
+    SchemaScope target_scope = SchemaScope::Main);
 
 struct ResolvedDmlTarget {
   std::optional<SchemaScope> schema{};
@@ -65,9 +65,9 @@ void AppendDirtyGeneratedColumns(const CatalogSnapshot& catalog, const CatalogTa
                                  std::vector<std::string>& updated_cols);
 
 enum class UpsertTargetKind : std::uint8_t {
-  kCatchAll,
-  kRowId,
-  kIndex,
+  CatchAll,
+  RowId,
+  Index,
 };
 
 struct TableUpdateTarget {
@@ -77,7 +77,7 @@ struct TableUpdateTarget {
 };
 
 struct PreparedUpsertClause {
-  UpsertTargetKind target_kind = UpsertTargetKind::kCatchAll;
+  UpsertTargetKind target_kind = UpsertTargetKind::CatchAll;
   std::optional<IndexId> target_index{};
   bool is_do_update = false;
   std::vector<std::string> updated_cols{};
@@ -140,8 +140,8 @@ struct MaterializedInsertSource {
 };
 
 enum class TriggerOutcome : std::uint8_t {
-  kContinue,
-  kIgnoreRow,
+  Continue,
+  IgnoreRow,
 };
 
 // Explicit heap-allocated continuation frames eliminate C++ recursion even at depth 1,000.
@@ -152,18 +152,18 @@ struct FireTriggersFrame {
   bool trig_active = false;
   std::optional<TriggerRowValues> old_row{};
   std::optional<TriggerRowValues> new_row{};
-  ConflictAction outer_conflict = ConflictAction::kDefault;
+  ConflictAction outer_conflict = ConflictAction::Default;
 };
 
 struct DeleteRowIdFrame {
-  enum class Phase : std::uint8_t { kStart, kAfterBefore, kAfterFkActions, kAfterAfter };
+  enum class Phase : std::uint8_t { Start, AfterBefore, AfterFkActions, AfterAfter };
   TableId table_id{};
   std::int64_t rowid = 0;
-  ConflictAction outer_conflict = ConflictAction::kDefault;
+  ConflictAction outer_conflict = ConflictAction::Default;
   bool is_top_level = false;
   bool fire_delete_triggers = true;
   std::optional<PreparedReturning> returning{};
-  Phase phase = Phase::kStart;
+  Phase phase = Phase::Start;
   std::optional<TriggerRowValues> old_row{};
 };
 
@@ -175,13 +175,13 @@ struct TableInsertTargetSlot {
 
 struct TableInsertFrame {
   enum class Phase : std::uint8_t {
-    kNextRow,
-    kAfterBefore,
-    kReplacingConflicts,
-    kAfterAfter,
+    NextRow,
+    AfterBefore,
+    ReplacingConflicts,
+    AfterAfter,
   };
   TableId table_id{};
-  ConflictAction effective_conflict = ConflictAction::kDefault;
+  ConflictAction effective_conflict = ConflictAction::Default;
   bool is_top_level = false;
   bool single_row_top_level = false;
   std::optional<std::string> table_alias{};
@@ -191,12 +191,12 @@ struct TableInsertFrame {
   std::vector<SqlValue> bound_parameters{};
   std::optional<TriggerRowValues> outer_old_row{};
   std::optional<TriggerRowValues> outer_new_row{};
-  ConflictAction outer_conflict_override = ConflictAction::kDefault;
+  ConflictAction outer_conflict_override = ConflictAction::Default;
   bool has_outer_trigger_ctx = false;
   std::vector<TableInsertTargetSlot> slots{};
   std::vector<std::vector<SqlValue>> source_rows{};
   std::size_t row_index = 0;
-  Phase phase = Phase::kNextRow;
+  Phase phase = Phase::NextRow;
   // Per-row state:
   std::vector<SqlValue> new_vals{};
   std::optional<SqlValue> explicit_rowid_val{};
@@ -207,14 +207,14 @@ struct TableInsertFrame {
 
 struct TableUpdateFrame {
   enum class Phase : std::uint8_t {
-    kNextRow,
-    kAfterBefore,
-    kReplacingConflicts,
-    kAfterFkActions,
-    kAfterAfter,
+    NextRow,
+    AfterBefore,
+    ReplacingConflicts,
+    AfterFkActions,
+    AfterAfter,
   };
   TableId table_id{};
-  ConflictAction effective_conflict = ConflictAction::kDefault;
+  ConflictAction effective_conflict = ConflictAction::Default;
   bool is_top_level = false;
   std::vector<std::string> updated_cols{};
   std::vector<TableUpdateTarget> targets{};
@@ -225,10 +225,10 @@ struct TableUpdateFrame {
   std::optional<TriggerRowValues> outer_old_row{};
   std::optional<TriggerRowValues> outer_new_row{};
   std::optional<TriggerRowValues> outer_excluded_row{};
-  ConflictAction outer_conflict_override = ConflictAction::kDefault;
+  ConflictAction outer_conflict_override = ConflictAction::Default;
   bool has_outer_trigger_ctx = false;
   std::size_t row_index = 0;
-  Phase phase = Phase::kNextRow;
+  Phase phase = Phase::NextRow;
   // Per-row state:
   std::int64_t old_rowid = 0;
   std::int64_t new_rowid = 0;
@@ -250,9 +250,9 @@ struct TableDeleteFrame {
 
 struct ViewDmlFrame {
   std::string view_name{};
-  SchemaScope view_scope = SchemaScope::kMain;
-  TriggerEvent event = TriggerEvent::kInsert;
-  ConflictAction effective_conflict = ConflictAction::kDefault;
+  SchemaScope view_scope = SchemaScope::Main;
+  TriggerEvent event = TriggerEvent::Insert;
+  ConflictAction effective_conflict = ConflictAction::Default;
   std::vector<std::string> updated_cols{};
   std::vector<std::string> view_columns{};
   std::optional<PreparedReturning> returning{};
@@ -264,7 +264,7 @@ struct ViewDmlFrame {
 
 struct FkActionsFrame {
   TableId parent_table_id{};
-  TriggerEvent event = TriggerEvent::kDelete;
+  TriggerEvent event = TriggerEvent::Delete;
   std::optional<TriggerRowValues> old_row{};
   std::optional<TriggerRowValues> new_row{};
   std::vector<std::string> updated_cols{};
@@ -285,7 +285,7 @@ class TriggerExecutor final {
 
  private:
   [[nodiscard]] TriggeredExecutionFailure MakeFailure(
-      Error err, VmFailureAction action = VmFailureAction::kAbort,
+      Error err, VmFailureAction action = VmFailureAction::Abort,
       std::optional<std::uint64_t> override_changes = std::nullopt,
       std::optional<std::int64_t> override_lid = std::nullopt) const;
 
@@ -395,7 +395,7 @@ class TriggerExecutor final {
                         std::optional<TriggerRowValues> old_row,
                         std::optional<TriggerRowValues> new_row, ConflictAction outer_conflict,
                         std::span<const std::string> updated_columns = {},
-                        SchemaScope target_scope = SchemaScope::kMain);
+                        SchemaScope target_scope = SchemaScope::Main);
 
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> RunFrameLoop();
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepFireTriggers(
@@ -441,7 +441,7 @@ class TriggerExecutor final {
   std::vector<std::unique_ptr<ExecFrame>> frames_{};
   std::vector<TriggerId> active_triggers_{};
   std::size_t depth_ = 0;
-  TriggerOutcome last_outcome_ = TriggerOutcome::kContinue;
+  TriggerOutcome last_outcome_ = TriggerOutcome::Continue;
   bool pending_ignore_in_body_ = false;
   std::uint64_t top_level_changes_ = 0;
   std::optional<std::int64_t> top_level_last_insert_rowid_{};

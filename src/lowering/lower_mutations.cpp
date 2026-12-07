@@ -54,20 +54,20 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
     return std::unexpected(std::move(created.error()));
   }
 
-  const ProgramRollbackMode rollback_mode = insert.atomicity == MutationAtomicity::kStatement
-                                                ? ProgramRollbackMode::kStatement
-                                                : ProgramRollbackMode::kTransaction;
+  const ProgramRollbackMode rollback_mode = insert.atomicity == MutationAtomicity::StatementScope
+                                                ? ProgramRollbackMode::StatementScope
+                                                : ProgramRollbackMode::TransactionScope;
   const BoundMutationTarget& target = bound_insert_->target();
   const ConflictAction conflict = bound_insert_->conflict_action();
   const bool has_replace = HasAnyReplaceConflict(target, conflict, true);
   const bool multi_write =
       bound_insert_->source_query().has_value() || target.autoincrement || has_replace;
-  const bool may_abort = multi_write || target.strict || !target.generated_columns.empty() ||
-                         EffectiveConflictAction(conflict, target.rowid_primary_key_conflict) ==
-                             ConflictAction::kAbort;
+  const bool may_abort =
+      multi_write || target.strict || !target.generated_columns.empty() ||
+      EffectiveConflictAction(conflict, target.rowid_primary_key_conflict) == ConflictAction::Abort;
   auto metadata = ConvertProgramResult(
-      AssumeValue(builder_).SetExecutionMetadata(ProgramStatementKind::kInsert,
-                                                 ProgramTransactionAccess::kWrite, rollback_mode,
+      AssumeValue(builder_).SetExecutionMetadata(ProgramStatementKind::Insert,
+                                                 ProgramTransactionAccess::Write, rollback_mode,
                                                  MutationResultMetadata{
                                                      .publishes_changes = true,
                                                      .publishes_last_insert_rowid = true,
@@ -148,18 +148,19 @@ LowerPlanResult PlanLowerer::RunDelete(const PhysicalDeleteMutation& delete_plan
     return std::unexpected(std::move(created.error()));
   }
 
-  const ProgramRollbackMode rollback_mode = delete_plan.atomicity == MutationAtomicity::kStatement
-                                                ? ProgramRollbackMode::kStatement
-                                                : ProgramRollbackMode::kTransaction;
+  const ProgramRollbackMode rollback_mode =
+      delete_plan.atomicity == MutationAtomicity::StatementScope
+          ? ProgramRollbackMode::StatementScope
+          : ProgramRollbackMode::TransactionScope;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
-          ProgramStatementKind::kDelete, ProgramTransactionAccess::kWrite, rollback_mode,
+          ProgramStatementKind::Delete, ProgramTransactionAccess::Write, rollback_mode,
           MutationResultMetadata{
               .publishes_changes = true,
               .publishes_last_insert_rowid = false,
           },
           ProgramWriteEffects{
-              .multi_write = delete_plan.access.kind == MutationAccessKind::kTableScan,
+              .multi_write = delete_plan.access.kind == MutationAccessKind::TableScan,
           }),
       "unable to set DELETE execution metadata");
   if (!metadata.has_value()) {
@@ -171,13 +172,13 @@ LowerPlanResult PlanLowerer::RunDelete(const PhysicalDeleteMutation& delete_plan
   if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
     return std::unexpected(std::move(symbols.error()));
   }
-  if (delete_plan.access.kind != MutationAccessKind::kEmpty) {
+  if (delete_plan.access.kind != MutationAccessKind::Empty) {
     if (auto read_cursor =
             AddMutationReadCursorDescriptor(bound_delete_->target(), *bound_delete_->catalog());
         !read_cursor.has_value()) {
       return std::unexpected(std::move(read_cursor.error()));
     }
-    if (delete_plan.access.kind == MutationAccessKind::kRowIdLookup ||
+    if (delete_plan.access.kind == MutationAccessKind::RowIdLookup ||
         delete_plan.collect_original_rowids) {
       if (auto write_cursor = AddMutationWriteCursorDescriptor(bound_delete_->target(), nullptr);
           !write_cursor.has_value()) {
@@ -231,24 +232,24 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
     return std::unexpected(std::move(created.error()));
   }
 
-  const ProgramRollbackMode rollback_mode = update.atomicity == MutationAtomicity::kStatement
-                                                ? ProgramRollbackMode::kStatement
-                                                : ProgramRollbackMode::kTransaction;
+  const ProgramRollbackMode rollback_mode = update.atomicity == MutationAtomicity::StatementScope
+                                                ? ProgramRollbackMode::StatementScope
+                                                : ProgramRollbackMode::TransactionScope;
   auto update_replace = HasUpdateReplaceConflict(bound_update_->target(), *bound_update_);
   if (!update_replace.has_value()) {
     return std::unexpected(std::move(update_replace.error()));
   }
-  const bool has_replace = update.access.kind != MutationAccessKind::kEmpty && *update_replace;
+  const bool has_replace = update.access.kind != MutationAccessKind::Empty && *update_replace;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
-          ProgramStatementKind::kUpdate, ProgramTransactionAccess::kWrite, rollback_mode,
+          ProgramStatementKind::Update, ProgramTransactionAccess::Write, rollback_mode,
           MutationResultMetadata{
               .publishes_changes = true,
               .publishes_last_insert_rowid = false,
           },
           ProgramWriteEffects{
-              .multi_write = update.access.kind == MutationAccessKind::kTableScan || has_replace,
-              .may_abort = update.access.kind != MutationAccessKind::kEmpty &&
+              .multi_write = update.access.kind == MutationAccessKind::TableScan || has_replace,
+              .may_abort = update.access.kind != MutationAccessKind::Empty &&
                            (bound_update_->changes_rowid() || has_replace ||
                             bound_update_->target().strict ||
                             !bound_update_->target().generated_columns.empty() ||
@@ -264,7 +265,7 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
   if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
     return std::unexpected(std::move(symbols.error()));
   }
-  if (update.access.kind != MutationAccessKind::kEmpty) {
+  if (update.access.kind != MutationAccessKind::Empty) {
     if (auto read_cursor =
             AddMutationReadCursorDescriptor(bound_update_->target(), *bound_update_->catalog());
         !read_cursor.has_value()) {
@@ -336,13 +337,13 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
   }
   builder_.emplace(std::move(*created));
 
-  const ProgramRollbackMode rollback_mode = create.atomicity == MutationAtomicity::kStatement
-                                                ? ProgramRollbackMode::kStatement
-                                                : ProgramRollbackMode::kTransaction;
+  const ProgramRollbackMode rollback_mode = create.atomicity == MutationAtomicity::StatementScope
+                                                ? ProgramRollbackMode::StatementScope
+                                                : ProgramRollbackMode::TransactionScope;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
-          ProgramStatementKind::kCreateTable,
-          create.no_op ? ProgramTransactionAccess::kRead : ProgramTransactionAccess::kWrite,
+          ProgramStatementKind::CreateTable,
+          create.no_op ? ProgramTransactionAccess::Read : ProgramTransactionAccess::Write,
           rollback_mode, {},
           ProgramWriteEffects{
               .multi_write = !create.no_op,
@@ -380,7 +381,7 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
           .unique = true,
           .unique_not_null = auto_index.unique_not_null,
           .pending_root = true,
-          .storage = WriteCursorStorageKind::kIndex,
+          .storage = WriteCursorStorageKind::Index,
           .database_index = target_db,
       };
       index_desc.index_columns.reserve(auto_index.terms.size() + 1U);
@@ -391,8 +392,8 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
         }
         index_desc.index_columns.push_back(IndexColumnMetadata{
             .collation = *coll,
-            .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                          : BytecodeSortOrder::kAscending,
+            .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                         : BytecodeSortOrder::Ascending,
         });
       }
       auto binary = EnsureBinarySymbol();
@@ -401,7 +402,7 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
       }
       index_desc.index_columns.push_back(IndexColumnMetadata{
           .collation = *binary,
-          .order = BytecodeSortOrder::kAscending,
+          .order = BytecodeSortOrder::Ascending,
       });
       auto added = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(index_desc)),
                                         "unable to add CREATE TABLE autoindex write cursor");
@@ -435,7 +436,7 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
   const std::size_t key_register_count = bound_create_index_->terms().size() + 1U;
   if (key_register_count > std::numeric_limits<std::uint32_t>::max() - 8U) {
     return std::unexpected(
-        ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::RegisterLimitExceeded},
                        "CREATE INDEX register count exceeds the bytecode identity range"));
   }
   const BoundMutationTarget* const virtual_target = bound_create_index_->virtual_target();
@@ -484,13 +485,13 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
   }
   builder_.emplace(std::move(*created));
 
-  const ProgramRollbackMode rollback_mode = create.atomicity == MutationAtomicity::kStatement
-                                                ? ProgramRollbackMode::kStatement
-                                                : ProgramRollbackMode::kTransaction;
+  const ProgramRollbackMode rollback_mode = create.atomicity == MutationAtomicity::StatementScope
+                                                ? ProgramRollbackMode::StatementScope
+                                                : ProgramRollbackMode::TransactionScope;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
-          ProgramStatementKind::kCreateIndex,
-          create.no_op ? ProgramTransactionAccess::kRead : ProgramTransactionAccess::kWrite,
+          ProgramStatementKind::CreateIndex,
+          create.no_op ? ProgramTransactionAccess::Read : ProgramTransactionAccess::Write,
           rollback_mode, {},
           ProgramWriteEffects{
               .multi_write = !create.no_op,
@@ -528,7 +529,7 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
       if (key_term_count >
           std::numeric_limits<std::uint32_t>::max() - kCreateIndexFixedInstructions) {
         return std::unexpected(
-            ProgramFailure(ProgramError{.code = ProgramErrorCode::kInstructionLimitExceeded},
+            ProgramFailure(ProgramError{.code = ProgramErrorCode::InstructionLimitExceeded},
                            "CREATE INDEX instruction count exceeds the bytecode identity range"));
       }
       auto instructions = ConvertProgramResult(AssumeValue(builder_).ReserveInstructionCapacity(
@@ -584,13 +585,13 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
   }
   builder_.emplace(std::move(*created));
 
-  const ProgramRollbackMode rollback_mode = ddl_plan.atomicity == MutationAtomicity::kStatement
-                                                ? ProgramRollbackMode::kStatement
-                                                : ProgramRollbackMode::kTransaction;
+  const ProgramRollbackMode rollback_mode = ddl_plan.atomicity == MutationAtomicity::StatementScope
+                                                ? ProgramRollbackMode::StatementScope
+                                                : ProgramRollbackMode::TransactionScope;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
-          ProgramStatementKind::kSchemaDdl,
-          ddl_plan.no_op ? ProgramTransactionAccess::kRead : ProgramTransactionAccess::kWrite,
+          ProgramStatementKind::SchemaDdl,
+          ddl_plan.no_op ? ProgramTransactionAccess::Read : ProgramTransactionAccess::Write,
           rollback_mode, {},
           ProgramWriteEffects{
               .multi_write = !ddl_plan.no_op,
@@ -617,8 +618,7 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
     return std::move(*built);
   }
 
-  if (ddl.kind == BoundSchemaDdlKind::kCreateView ||
-      ddl.kind == BoundSchemaDdlKind::kCreateTrigger) {
+  if (ddl.kind == BoundSchemaDdlKind::CreateView || ddl.kind == BoundSchemaDdlKind::CreateTrigger) {
     auto schema_cursor = AddSchemaWriteCursorDescriptor();
     if (!schema_cursor.has_value()) {
       return std::unexpected(std::move(schema_cursor.error()));
@@ -658,15 +658,15 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
     auto cursor_id = ConvertProgramResult(
         AssumeValue(builder_).AddCursor(ReadCursorDescriptor{
             .root_page = RootPageNumber{1U},
-            .storage = CursorStorageKind::kRowIdTable,
+            .storage = CursorStorageKind::RowIdTable,
             .record_field_count = 5U,
             .fields =
                 {
-                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                    CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                       .record_field = 0},
-                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                    CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                       .record_field = 1},
-                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                    CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                       .record_field = 2},
                 },
             .index_columns = {},
@@ -726,13 +726,13 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
       }
     }
     // Match 1: type == object_type AND name == object_name (NOCASE).
-    auto check_second = ddl.kind == BoundSchemaDdlKind::kDropView ? CreateLabel() : advance;
+    auto check_second = ddl.kind == BoundSchemaDdlKind::DropView ? CreateLabel() : advance;
     if (!check_second.has_value()) {
       return std::unexpected(std::move(check_second.error()));
     }
     if (auto r = Append(CompareInstruction{
-            .comparison = SqlComparison::kEqual,
-            .affinity = TypeAffinity::kText,
+            .comparison = SqlComparison::Equal,
+            .affinity = TypeAffinity::Text,
             .collation = *nocase_sym,
             .left = RegisterId{0},
             .right = RegisterId{3},
@@ -743,14 +743,14 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
     }
     if (auto r =
             ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
-                                     RegisterId{6}, JumpCondition::kIfFalseOrNull, *check_second),
+                                     RegisterId{6}, JumpCondition::IfFalseOrNull, *check_second),
                                  "unable to emit DROP type jump");
         !r.has_value()) {
       return std::unexpected(std::move(r.error()));
     }
     if (auto r = Append(CompareInstruction{
-            .comparison = SqlComparison::kEqual,
-            .affinity = TypeAffinity::kText,
+            .comparison = SqlComparison::Equal,
+            .affinity = TypeAffinity::Text,
             .collation = *nocase_sym,
             .left = RegisterId{1},
             .right = RegisterId{4},
@@ -760,19 +760,19 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
       return std::unexpected(std::move(r.error()));
     }
     if (auto r = ConvertProgramResult(
-            AssumeValue(builder_).EmitJumpIf(RegisterId{6}, JumpCondition::kIfTrue, *do_delete),
+            AssumeValue(builder_).EmitJumpIf(RegisterId{6}, JumpCondition::IfTrue, *do_delete),
             "unable to emit DROP name jump");
         !r.has_value()) {
       return std::unexpected(std::move(r.error()));
     }
-    if (ddl.kind == BoundSchemaDdlKind::kDropView) {
+    if (ddl.kind == BoundSchemaDdlKind::DropView) {
       // Match 2: type == 'trigger' AND tbl_name == view_name (auto-drop view triggers).
       if (auto r = BindLabel(*check_second); !r.has_value()) {
         return std::unexpected(std::move(r.error()));
       }
       if (auto r = Append(CompareInstruction{
-              .comparison = SqlComparison::kEqual,
-              .affinity = TypeAffinity::kText,
+              .comparison = SqlComparison::Equal,
+              .affinity = TypeAffinity::Text,
               .collation = *nocase_sym,
               .left = RegisterId{0},
               .right = RegisterId{5},
@@ -782,14 +782,14 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
         return std::unexpected(std::move(r.error()));
       }
       if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
-                                            RegisterId{6}, JumpCondition::kIfFalseOrNull, *advance),
+                                            RegisterId{6}, JumpCondition::IfFalseOrNull, *advance),
                                         "unable to emit DROP VIEW trigger type jump");
           !r.has_value()) {
         return std::unexpected(std::move(r.error()));
       }
       if (auto r = Append(CompareInstruction{
-              .comparison = SqlComparison::kEqual,
-              .affinity = TypeAffinity::kText,
+              .comparison = SqlComparison::Equal,
+              .affinity = TypeAffinity::Text,
               .collation = *nocase_sym,
               .left = RegisterId{2},
               .right = RegisterId{4},
@@ -799,7 +799,7 @@ LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_p
         return std::unexpected(std::move(r.error()));
       }
       if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
-                                            RegisterId{6}, JumpCondition::kIfFalseOrNull, *advance),
+                                            RegisterId{6}, JumpCondition::IfFalseOrNull, *advance),
                                         "unable to emit DROP VIEW trigger target jump");
           !r.has_value()) {
         return std::unexpected(std::move(r.error()));
@@ -877,15 +877,15 @@ LowerPlanResult PlanLowerer::RunAnalyze(const PhysicalAnalyzeMutation& analyze) 
   }
   builder_.emplace(std::move(*created));
 
-  const ProgramRollbackMode rollback_mode = analyze.atomicity == MutationAtomicity::kStatement
-                                                ? ProgramRollbackMode::kStatement
-                                                : ProgramRollbackMode::kTransaction;
+  const ProgramRollbackMode rollback_mode = analyze.atomicity == MutationAtomicity::StatementScope
+                                                ? ProgramRollbackMode::StatementScope
+                                                : ProgramRollbackMode::TransactionScope;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
-          ProgramStatementKind::kAnalyze, ProgramTransactionAccess::kWrite, rollback_mode, {},
+          ProgramStatementKind::Analyze, ProgramTransactionAccess::Write, rollback_mode, {},
           ProgramWriteEffects{
               .multi_write =
-                  analyze.creates_stat1 || bound_analyze_->scope() != BoundAnalyzeScope::kDatabase,
+                  analyze.creates_stat1 || bound_analyze_->scope() != BoundAnalyzeScope::Database,
               .may_abort = analyze.creates_stat1 || !bound_analyze_->indexes().empty(),
           }),
       "unable to set ANALYZE execution metadata");
@@ -953,7 +953,7 @@ LoweringResult<void> PlanLowerer::SnapshotMutationRow(bool close_cursor) {
       !active_target->generated_columns.empty() && !source_snapshot_registers_.empty()) {
     for (std::size_t index = 0; index < source_snapshot_registers_.size(); ++index) {
       if (source_field_real_affinity_[index] && index < active_target->columns.size() &&
-          active_target->columns[index].generated_kind != GeneratedColumnKind::kVirtual) {
+          active_target->columns[index].generated_kind != GeneratedColumnKind::Virtual) {
         const RegisterId destination = source_snapshot_registers_[index];
         if (auto real =
                 Append(RealAffinityInstruction{.input = destination, .output = destination});
@@ -1060,7 +1060,7 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
     const BoundMutationColumn& column = target.columns[index];
     const RegisterId destination{AssumeValue(update_values_first_).value() +
                                  static_cast<std::uint32_t>(index)};
-    if (column.generated_kind != GeneratedColumnKind::kNone) {
+    if (column.generated_kind != GeneratedColumnKind::None) {
       auto null_const = EnsureNullConstant();
       if (!null_const.has_value()) {
         return std::unexpected(std::move(null_const.error()));
@@ -1105,8 +1105,8 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
   const bool preapply_affinity = target.strict || has_generated || !index_write_cursors_.empty() ||
                                  !target.check_constraints.empty();
   const TableRecordAffinityMode affinity_mode = preapply_affinity
-                                                    ? TableRecordAffinityMode::kAffinityPreapplied
-                                                    : TableRecordAffinityMode::kApplyColumnAffinity;
+                                                    ? TableRecordAffinityMode::AffinityPreapplied
+                                                    : TableRecordAffinityMode::ApplyColumnAffinity;
   if (preapply_affinity) {
     if (auto applied =
             EmitMutationValueAffinity(target, AssumeValue(update_values_first_), has_generated);
@@ -1219,9 +1219,9 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
 
 LoweringResult<void> PlanLowerer::EmitPointMutation(PointMutationKind kind, Label skip_row) {
   switch (kind) {
-    case PointMutationKind::kDelete:
+    case PointMutationKind::Delete:
       return EmitDeletePoint();
-    case PointMutationKind::kUpdate:
+    case PointMutationKind::Update:
       return EmitUpdatePoint(skip_row);
   }
   return std::unexpected(InternalFailure("point mutation kind is invalid"));
@@ -1300,7 +1300,7 @@ LoweringResult<void> PlanLowerer::EmitMutationExact(const PhysicalMutationAccess
   }
   auto sought = ConvertProgramResult(
       AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor), *key, *missing,
-                                          RowIdSeekMode::kEqual),
+                                          RowIdSeekMode::Equal),
       "unable to emit exact mutation rowid seek");
   if (!sought.has_value()) {
     return std::unexpected(std::move(sought.error()));
@@ -1535,13 +1535,13 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
 
 LoweringResult<void> PlanLowerer::EmitDelete(const PhysicalDeleteMutation& delete_plan) {
   switch (delete_plan.access.kind) {
-    case MutationAccessKind::kEmpty:
+    case MutationAccessKind::Empty:
       return Append(HaltInstruction{});
-    case MutationAccessKind::kRowIdLookup:
-      return EmitMutationExact(delete_plan.access, PointMutationKind::kDelete);
-    case MutationAccessKind::kTableScan:
+    case MutationAccessKind::RowIdLookup:
+      return EmitMutationExact(delete_plan.access, PointMutationKind::Delete);
+    case MutationAccessKind::TableScan:
       if (delete_plan.collect_original_rowids) {
-        return EmitCollectedMutationScan(delete_plan.access, PointMutationKind::kDelete);
+        return EmitCollectedMutationScan(delete_plan.access, PointMutationKind::Delete);
       }
       return EmitDeleteScan(delete_plan.access);
   }
@@ -1621,7 +1621,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   auto sought = ConvertProgramResult(
       AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor),
                                           AssumeValue(source_rowid_register_),
-                                          *collection_exhausted, RowIdSeekMode::kGreater),
+                                          *collection_exhausted, RowIdSeekMode::Greater),
       "unable to emit UPDATE collection advance");
   if (!sought.has_value()) {
     return std::unexpected(std::move(sought.error()));
@@ -1674,7 +1674,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   auto row_sought =
       ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor),
                                                                AssumeValue(source_rowid_register_),
-                                                               *missing_row, RowIdSeekMode::kEqual),
+                                                               *missing_row, RowIdSeekMode::Equal),
                            "unable to seek a collected mutation rowid");
   if (!row_sought.has_value()) {
     return std::unexpected(std::move(row_sought.error()));
@@ -1729,13 +1729,13 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
 
 LoweringResult<void> PlanLowerer::EmitUpdate(const PhysicalUpdateMutation& update) {
   switch (update.access.kind) {
-    case MutationAccessKind::kEmpty:
+    case MutationAccessKind::Empty:
       return Append(HaltInstruction{});
-    case MutationAccessKind::kRowIdLookup:
-      return EmitMutationExact(update.access, PointMutationKind::kUpdate);
-    case MutationAccessKind::kTableScan:
+    case MutationAccessKind::RowIdLookup:
+      return EmitMutationExact(update.access, PointMutationKind::Update);
+    case MutationAccessKind::TableScan:
       if (update.collect_original_rowids) {
-        return EmitCollectedMutationScan(update.access, PointMutationKind::kUpdate);
+        return EmitCollectedMutationScan(update.access, PointMutationKind::Update);
       }
       return EmitUpdateScan(update.access);
   }
@@ -1960,8 +1960,8 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
           !field.has_value()) {
         return field;
       }
-      if (virtual_target->columns[col_idx].generated_kind != GeneratedColumnKind::kVirtual &&
-          virtual_target->columns[col_idx].affinity == TypeAffinity::kReal) {
+      if (virtual_target->columns[col_idx].generated_kind != GeneratedColumnKind::Virtual &&
+          virtual_target->columns[col_idx].affinity == TypeAffinity::Real) {
         if (auto real = Append(RealAffinityInstruction{.input = col_reg, .output = col_reg});
             !real.has_value()) {
           return real;
@@ -2082,7 +2082,7 @@ LoweringResult<void> PlanLowerer::EmitStat1Record(std::string_view table_name,
   if (!skip.has_value()) {
     return std::unexpected(std::move(skip.error()));
   }
-  if (auto jumped = EmitJumpIf(RegisterId{2}, JumpCondition::kIfNull, *skip); !jumped.has_value()) {
+  if (auto jumped = EmitJumpIf(RegisterId{2}, JumpCondition::IfNull, *skip); !jumped.has_value()) {
     return jumped;
   }
   const std::array loads{
@@ -2154,9 +2154,9 @@ LoweringResult<void> PlanLowerer::EmitAnalyze(const PhysicalAnalyzeMutation& ana
     }
   }
 
-  Stat1ClearScope clear_scope = Stat1ClearScope::kDatabase;
+  Stat1ClearScope clear_scope = Stat1ClearScope::Database;
   std::optional<RegisterId> clear_name;
-  if (bound_analyze_->scope() != BoundAnalyzeScope::kDatabase) {
+  if (bound_analyze_->scope() != BoundAnalyzeScope::Database) {
     auto name = AddConstant(SqlValue::Text(std::string{bound_analyze_->scope_name()}));
     if (!name.has_value()) {
       return std::unexpected(std::move(name.error()));
@@ -2169,8 +2169,8 @@ LoweringResult<void> PlanLowerer::EmitAnalyze(const PhysicalAnalyzeMutation& ana
       return loaded;
     }
     clear_name = RegisterId{0};
-    clear_scope = bound_analyze_->scope() == BoundAnalyzeScope::kTable ? Stat1ClearScope::kTable
-                                                                       : Stat1ClearScope::kIndex;
+    clear_scope = bound_analyze_->scope() == BoundAnalyzeScope::Table ? Stat1ClearScope::Table
+                                                                      : Stat1ClearScope::Index;
   }
   if (auto cleared = Append(ClearStat1Instruction{
           .cursor = stat1_cursor,
@@ -2235,13 +2235,13 @@ LoweringResult<void> PlanLowerer::EmitMutationValueAffinity(const BoundMutationT
   for (std::size_t index = 0; index < target.columns.size(); ++index) {
     const BoundMutationColumn& column = target.columns[index];
     if (column.rowid_alias ||
-        (skip_generated && column.generated_kind != GeneratedColumnKind::kNone)) {
+        (skip_generated && column.generated_kind != GeneratedColumnKind::None)) {
       continue;
     }
     const RegisterId value{
         first_value.value() + static_cast<std::uint32_t>(index),
     };
-    if (column.affinity == TypeAffinity::kReal) {
+    if (column.affinity == TypeAffinity::Real) {
       if (auto applied = Append(RealStorageAffinityInstruction{.input = value, .output = value});
           !applied.has_value()) {
         return applied;

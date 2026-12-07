@@ -33,22 +33,22 @@ struct SelectQueryId {
 inline constexpr std::size_t kMaximumExpressionConstructionDepth = 1000;
 
 enum class SortOrder : std::uint8_t {
-  kDefault,
-  kAscending,
-  kDescending,
+  Default,
+  Ascending,
+  Descending,
 };
 
 enum class NullOrder : std::uint8_t {
-  kDefault,
-  kFirst,
-  kLast,
+  Default,
+  First,
+  Last,
 };
 
 struct OrderingTerm {
   SourceSpan span;
   ExpressionId expression;
-  SortOrder order = SortOrder::kDefault;
-  NullOrder null_order = NullOrder::kDefault;
+  SortOrder order = SortOrder::Default;
+  NullOrder null_order = NullOrder::Default;
 };
 
 struct QualifiedName {
@@ -57,60 +57,60 @@ struct QualifiedName {
 };
 
 enum class LiteralKind : std::uint8_t {
-  kNull,
-  kInteger,
-  kReal,
-  kString,
-  kBlob,
-  kCurrentDate,
-  kCurrentTime,
-  kCurrentTimestamp,
-  kTrue,
-  kFalse,
+  Null,
+  Integer,
+  Real,
+  String,
+  Blob,
+  CurrentDate,
+  CurrentTime,
+  CurrentTimestamp,
+  True,
+  False,
 };
 
 enum class UnaryOperator : std::uint8_t {
-  kPositive,
-  kNegative,
-  kBitwiseNot,
-  kNot,
+  Positive,
+  Negative,
+  BitwiseNot,
+  Not,
 };
 
 enum class BinaryOperator : std::uint8_t {
-  kOr,
-  kAnd,
-  kLess,
-  kLessOrEqual,
-  kGreater,
-  kGreaterOrEqual,
-  kEqual,
-  kNotEqual,
-  kIs,
-  kIsNot,
-  kAdd,
-  kSubtract,
-  kMultiply,
-  kDivide,
-  kRemainder,
-  kLeftShift,
-  kRightShift,
-  kBitwiseAnd,
-  kBitwiseOr,
-  kConcatenate,
-  kJsonExtract,
-  kJsonExtractText,
-  kLike,
-  kNotLike,
-  kGlob,
-  kNotGlob,
-  kRegexp,
-  kNotRegexp,
-  kMatch,
-  kNotMatch,
+  Or,
+  And,
+  Less,
+  LessOrEqual,
+  Greater,
+  GreaterOrEqual,
+  Equal,
+  NotEqual,
+  Is,
+  IsNot,
+  Add,
+  Subtract,
+  Multiply,
+  Divide,
+  Remainder,
+  LeftShift,
+  RightShift,
+  BitwiseAnd,
+  BitwiseOr,
+  Concatenate,
+  JsonExtract,
+  JsonExtractText,
+  Like,
+  NotLike,
+  Glob,
+  NotGlob,
+  Regexp,
+  NotRegexp,
+  Match,
+  NotMatch,
 };
 
 struct LiteralExpression {
-  LiteralKind kind = LiteralKind::kNull;
+  LiteralKind kind = LiteralKind::Null;
   SourceSpan token;
 };
 
@@ -128,51 +128,51 @@ struct WildcardExpression {
 };
 
 struct UnaryExpression {
-  UnaryOperator op = UnaryOperator::kPositive;
+  UnaryOperator op = UnaryOperator::Positive;
   SourceSpan operator_span;
   ExpressionId operand;
 };
 
 struct BinaryExpression {
-  BinaryOperator op = BinaryOperator::kAdd;
+  BinaryOperator op = BinaryOperator::Add;
   SourceSpan operator_span;
   ExpressionId left;
   ExpressionId right;
 };
 
 enum class WindowFrameUnits : std::uint8_t {
-  kRange,
-  kRows,
-  kGroups,
+  Range,
+  Rows,
+  Groups,
 };
 
 enum class WindowFrameBoundKind : std::uint8_t {
-  kUnboundedPreceding,
-  kPreceding,
-  kCurrentRow,
-  kFollowing,
-  kUnboundedFollowing,
+  UnboundedPreceding,
+  Preceding,
+  CurrentRow,
+  Following,
+  UnboundedFollowing,
 };
 
 enum class WindowFrameExclude : std::uint8_t {
-  kNoOthers,
-  kCurrentRow,
-  kGroup,
-  kTies,
+  NoOthers,
+  CurrentRow,
+  Group,
+  Ties,
 };
 
 struct WindowFrameBound {
   SourceSpan span{};
-  WindowFrameBoundKind kind = WindowFrameBoundKind::kCurrentRow;
+  WindowFrameBoundKind kind = WindowFrameBoundKind::CurrentRow;
   std::optional<ExpressionId> offset{};
 };
 
 struct WindowFrameSpec {
   SourceSpan span{};
-  WindowFrameUnits units = WindowFrameUnits::kRange;
+  WindowFrameUnits units = WindowFrameUnits::Range;
   WindowFrameBound start{};
   WindowFrameBound end{};
-  WindowFrameExclude exclude = WindowFrameExclude::kNoOthers;
+  WindowFrameExclude exclude = WindowFrameExclude::NoOthers;
 };
 
 struct WindowSpecification {
@@ -242,14 +242,14 @@ struct ParenthesizedExpression {
 };
 
 enum class SubqueryKind : std::uint8_t {
-  kScalar,
-  kExists,
-  kMembership,
+  Scalar,
+  Exists,
+  Membership,
 };
 
 struct SubqueryExpression {
   SelectQueryId query;
-  SubqueryKind kind = SubqueryKind::kScalar;
+  SubqueryKind kind = SubqueryKind::Scalar;
 };
 
 struct InExpression {
@@ -262,14 +262,14 @@ struct InExpression {
 };
 
 enum class RaiseAction : std::uint8_t {
-  kIgnore,
-  kRollback,
-  kAbort,
-  kFail,
+  Ignore,
+  Rollback,
+  Abort,
+  Fail,
 };
 
 struct RaiseExpression {
-  RaiseAction action = RaiseAction::kIgnore;
+  RaiseAction action = RaiseAction::Ignore;
   std::optional<ExpressionId> message{};
 };
 
@@ -294,9 +294,9 @@ template <typename ChildPresence>
         if constexpr (std::is_same_v<Payload, FunctionCallExpression>) {
           return true;
         } else if constexpr (std::is_same_v<Payload, LiteralExpression>) {
-          return payload.kind == LiteralKind::kCurrentDate ||
-                 payload.kind == LiteralKind::kCurrentTime ||
-                 payload.kind == LiteralKind::kCurrentTimestamp;
+          return payload.kind == LiteralKind::CurrentDate ||
+                 payload.kind == LiteralKind::CurrentTime ||
+                 payload.kind == LiteralKind::CurrentTimestamp;
         } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
                              std::is_same_v<Payload, CastExpression> ||
                              std::is_same_v<Payload, NullTestExpression>) {
@@ -338,24 +338,24 @@ template <typename ChildPresence>
                                               ExpressionId id);
 
 enum class SelectQuantifier : std::uint8_t {
-  kDefault,
-  kAll,
-  kDistinct,
+  Default,
+  All,
+  Distinct,
 };
 
 enum class ConflictAction : std::uint8_t {
-  kDefault,
-  kRollback,
-  kAbort,
-  kFail,
-  kIgnore,
-  kReplace,
+  Default,
+  Rollback,
+  Abort,
+  Fail,
+  Ignore,
+  Replace,
 };
 
 enum class LimitSyntax : std::uint8_t {
-  kLimitOnly,
-  kOffsetKeyword,
-  kComma,
+  LimitOnly,
+  OffsetKeyword,
+  Comma,
 };
 
 struct ResultColumn {
@@ -367,21 +367,21 @@ struct ResultColumn {
 inline constexpr std::size_t kMaximumSelectSources = 64;
 
 enum class SourceJoinKind : std::uint8_t {
-  kFirst,
-  kComma,
-  kCross,
-  kInner,
-  kLeft,
-  kRight,
-  kFull,
+  First,
+  Comma,
+  Cross,
+  Inner,
+  Left,
+  Right,
+  Full,
 };
 
 [[nodiscard]] constexpr bool SourceJoinPreservesLeft(SourceJoinKind kind) noexcept {
-  return kind == SourceJoinKind::kLeft || kind == SourceJoinKind::kFull;
+  return kind == SourceJoinKind::Left || kind == SourceJoinKind::Full;
 }
 
 [[nodiscard]] constexpr bool SourceJoinPreservesRight(SourceJoinKind kind) noexcept {
-  return kind == SourceJoinKind::kRight || kind == SourceJoinKind::kFull;
+  return kind == SourceJoinKind::Right || kind == SourceJoinKind::Full;
 }
 
 struct JoinUsingClause {
@@ -390,13 +390,13 @@ struct JoinUsingClause {
 };
 
 enum class IndexHintKind : std::uint8_t {
-  kNone,
-  kNotIndexed,
-  kIndexedBy,
+  None,
+  NotIndexed,
+  IndexedBy,
 };
 
 struct IndexHint {
-  IndexHintKind kind = IndexHintKind::kNone;
+  IndexHintKind kind = IndexHintKind::None;
   SourceSpan span{};
   std::optional<SourceSpan> index_name{};
 };
@@ -412,7 +412,7 @@ struct TableSource {
   std::vector<ExpressionId> function_arguments{};
   std::optional<SourceSpan> alias{};
   IndexHint index_hint{};
-  SourceJoinKind join = SourceJoinKind::kFirst;
+  SourceJoinKind join = SourceJoinKind::First;
   std::optional<SourceSpan> join_span{};
   std::optional<ExpressionId> on{};
   bool natural = false;
@@ -423,7 +423,7 @@ struct LimitClause {
   SourceSpan span;
   ExpressionId limit;
   std::optional<ExpressionId> offset{};
-  LimitSyntax syntax = LimitSyntax::kLimitOnly;
+  LimitSyntax syntax = LimitSyntax::LimitOnly;
 };
 
 template <typename ExpressionHeight>
@@ -437,15 +437,15 @@ template <typename ExpressionHeight>
 }
 
 enum class CompoundOperator : std::uint8_t {
-  kUnion,
-  kUnionAll,
-  kIntersect,
-  kExcept,
+  Union,
+  UnionAll,
+  Intersect,
+  Except,
 };
 
 struct SelectCore {
   SourceSpan span;
-  SelectQuantifier quantifier = SelectQuantifier::kDefault;
+  SelectQuantifier quantifier = SelectQuantifier::Default;
   std::vector<ResultColumn> result_columns;
   std::vector<TableSource> from{};
   std::optional<ExpressionId> where{};
@@ -463,21 +463,21 @@ using QueryCore = std::variant<SelectCore, ValuesCore>;
 
 struct CompoundTerm {
   SourceSpan span;
-  CompoundOperator operation = CompoundOperator::kUnion;
+  CompoundOperator operation = CompoundOperator::Union;
   QueryCore core;
 };
 
 enum class CteMaterialization : std::uint8_t {
-  kDefault,
-  kMaterialized,
-  kNotMaterialized,
+  Default,
+  Materialized,
+  NotMaterialized,
 };
 
 struct CommonTableExpression {
   SourceSpan span;
   SourceSpan name;
   std::vector<SourceSpan> columns{};
-  CteMaterialization materialization = CteMaterialization::kDefault;
+  CteMaterialization materialization = CteMaterialization::Default;
   SelectQueryId query{};
   SourceSpan query_span{};
 };
@@ -569,25 +569,25 @@ struct IndexedTerm {
   SourceSpan span;
   ExpressionId expression;
   std::optional<SourceSpan> collation{};
-  SortOrder order = SortOrder::kDefault;
+  SortOrder order = SortOrder::Default;
 };
 
 struct PrimaryKeyColumnConstraint {
-  SortOrder order = SortOrder::kDefault;
-  ConflictAction conflict = ConflictAction::kDefault;
+  SortOrder order = SortOrder::Default;
+  ConflictAction conflict = ConflictAction::Default;
   bool autoincrement = false;
 };
 
 struct NullColumnConstraint {
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
 };
 
 struct NotNullColumnConstraint {
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
 };
 
 struct UniqueColumnConstraint {
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
 };
 
 struct CheckColumnConstraint {
@@ -603,26 +603,26 @@ struct CollateColumnConstraint {
 };
 
 enum class ForeignKeyAction : std::uint8_t {
-  kNoAction,
-  kRestrict,
-  kSetNull,
-  kSetDefault,
-  kCascade,
+  NoAction,
+  Restrict,
+  SetNull,
+  SetDefault,
+  Cascade,
 };
 
 enum class ForeignKeyDeferrable : std::uint8_t {
-  kNone,
-  kDeferrableInitiallyImmediate,
-  kDeferrableInitiallyDeferred,
+  None,
+  DeferrableInitiallyImmediate,
+  DeferrableInitiallyDeferred,
 };
 
 struct ForeignKeyClause {
   SourceSpan span;
   SourceSpan parent_table;
   std::vector<SourceSpan> parent_columns{};
-  ForeignKeyAction on_delete = ForeignKeyAction::kNoAction;
-  ForeignKeyAction on_update = ForeignKeyAction::kNoAction;
-  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::kNone;
+  ForeignKeyAction on_delete = ForeignKeyAction::NoAction;
+  ForeignKeyAction on_update = ForeignKeyAction::NoAction;
+  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::None;
 };
 
 struct ForeignKeyColumnConstraint {
@@ -630,17 +630,17 @@ struct ForeignKeyColumnConstraint {
 };
 
 struct DeferrableColumnConstraint {
-  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::kNone;
+  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::None;
 };
 
 enum class GeneratedColumnStorage : std::uint8_t {
-  kVirtual,
-  kStored,
+  Virtual,
+  Stored,
 };
 
 struct GeneratedColumnConstraint {
   ExpressionId expression;
-  GeneratedColumnStorage storage = GeneratedColumnStorage::kVirtual;
+  GeneratedColumnStorage storage = GeneratedColumnStorage::Virtual;
 };
 
 using ColumnConstraintPayload =
@@ -664,13 +664,13 @@ struct ColumnDefinition {
 
 struct PrimaryKeyTableConstraint {
   std::vector<IndexedTerm> terms;
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
   bool autoincrement = false;
 };
 
 struct UniqueTableConstraint {
   std::vector<IndexedTerm> terms;
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
 };
 
 struct CheckTableConstraint {
@@ -752,7 +752,7 @@ struct UpsertClause {
 
 struct InsertStatement {
   SourceSpan span;
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
   QualifiedName table;
   std::optional<SourceSpan> alias{};
   std::vector<SourceSpan> columns;
@@ -764,7 +764,7 @@ struct InsertStatement {
 
 struct UpdateStatement {
   SourceSpan span;
-  ConflictAction conflict = ConflictAction::kDefault;
+  ConflictAction conflict = ConflictAction::Default;
   QualifiedName table;
   IndexHint index_hint{};
   std::vector<UpdateAssignment> assignments;
@@ -783,25 +783,25 @@ struct DeleteStatement {
 };
 
 enum class BeginTransactionMode : std::uint8_t {
-  kDeferred,
-  kImmediate,
-  kExclusive,
+  Deferred,
+  Immediate,
+  Exclusive,
 };
 
 enum class CommitTransactionSyntax : std::uint8_t {
-  kCommit,
-  kEnd,
+  Commit,
+  End,
 };
 
 struct BeginTransactionStatement {
   SourceSpan span;
-  BeginTransactionMode mode = BeginTransactionMode::kDeferred;
+  BeginTransactionMode mode = BeginTransactionMode::Deferred;
   bool transaction_keyword = false;
 };
 
 struct CommitTransactionStatement {
   SourceSpan span;
-  CommitTransactionSyntax syntax = CommitTransactionSyntax::kCommit;
+  CommitTransactionSyntax syntax = CommitTransactionSyntax::Commit;
   bool transaction_keyword = false;
 };
 
@@ -838,15 +838,15 @@ struct CreateViewStatement {
 };
 
 enum class TriggerTiming : std::uint8_t {
-  kBefore,
-  kAfter,
-  kInsteadOf,
+  Before,
+  After,
+  InsteadOf,
 };
 
 enum class TriggerEvent : std::uint8_t {
-  kInsert,
-  kDelete,
-  kUpdate,
+  Insert,
+  Delete,
+  Update,
 };
 
 using TriggerBodyStatement =
@@ -857,8 +857,8 @@ struct CreateTriggerStatement {
   bool temporary = false;
   bool if_not_exists = false;
   QualifiedName name;
-  TriggerTiming timing = TriggerTiming::kBefore;
-  TriggerEvent event = TriggerEvent::kInsert;
+  TriggerTiming timing = TriggerTiming::Before;
+  TriggerEvent event = TriggerEvent::Insert;
   std::vector<SourceSpan> update_columns{};
   QualifiedName target;
   bool for_each_row = false;
@@ -867,15 +867,15 @@ struct CreateTriggerStatement {
 };
 
 enum class DropObjectKind : std::uint8_t {
-  kTable,
-  kIndex,
-  kView,
-  kTrigger,
+  Table,
+  Index,
+  View,
+  Trigger,
 };
 
 struct DropStatement {
   SourceSpan span;
-  DropObjectKind kind = DropObjectKind::kView;
+  DropObjectKind kind = DropObjectKind::View;
   bool if_exists = false;
   QualifiedName name;
 };

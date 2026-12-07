@@ -311,7 +311,7 @@ int main() try {
     failing_allocation = failure;
     const auto begun = Begin(backend);
     failing_allocation.reset();
-    if (begun.has_value() || begun.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+    if (begun.has_value() || begun.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
       return 3;
     }
   }
@@ -365,8 +365,8 @@ int main() try {
         .bytes = page,
     });
     failing_allocation.reset();
-    if (captured.has_value() || captured.error().code() != modern_sqlite::ErrorCode::kOutOfMemory ||
-        (*begun)->state() != modern_sqlite::JournalTransactionState::kFailed) {
+    if (captured.has_value() || captured.error().code() != modern_sqlite::ErrorCode::OutOfMemory ||
+        (*begun)->state() != modern_sqlite::JournalTransactionState::Failed) {
       return 29;
     }
   }
@@ -414,8 +414,8 @@ int main() try {
 
         failing_allocation.reset();
         if (savepoint.has_value() ||
-            savepoint.error().code() != modern_sqlite::ErrorCode::kOutOfMemory ||
-            transaction->state() != modern_sqlite::JournalTransactionState::kActive ||
+            savepoint.error().code() != modern_sqlite::ErrorCode::OutOfMemory ||
+            transaction->state() != modern_sqlite::JournalTransactionState::Active ||
             transaction->failure_code().has_value() ||
             transaction->savepoint_count() != static_cast<std::size_t>(nested) ||
             flags != std::array{
@@ -448,7 +448,7 @@ int main() try {
       return 13;
     }
     backend.SetPlayback(std::make_unique<FixedPlayback>(
-        modern_sqlite::JournalPlaybackKind::kSavepointRollback, page));
+        modern_sqlite::JournalPlaybackKind::SavepointRollback, page));
     NoopTarget target;
     allocation_index.store(0, std::memory_order_relaxed);
     failing_allocation = 0;
@@ -457,10 +457,10 @@ int main() try {
     if (rolled_back.has_value()) {
       return 14;
     }
-    if (rolled_back.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+    if (rolled_back.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
       return 21;
     }
-    if (transaction->state() != modern_sqlite::JournalTransactionState::kFailed) {
+    if (transaction->state() != modern_sqlite::JournalTransactionState::Failed) {
       return 22;
     }
     if (target.prepare_count != 0) {
@@ -486,7 +486,7 @@ int main() try {
       return 31;
     }
     backend.SetPlayback(
-        std::make_unique<SequencePlayback>(modern_sqlite::JournalPlaybackKind::kSavepointRollback,
+        std::make_unique<SequencePlayback>(modern_sqlite::JournalPlaybackKind::SavepointRollback,
                                            page, SubdivisionPages(), kLargePageCount));
     NoopTarget target;
     allocation_index.store(0, std::memory_order_relaxed);
@@ -510,7 +510,7 @@ int main() try {
         return 34;
       }
       failing_backend.SetPlayback(
-          std::make_unique<SequencePlayback>(modern_sqlite::JournalPlaybackKind::kSavepointRollback,
+          std::make_unique<SequencePlayback>(modern_sqlite::JournalPlaybackKind::SavepointRollback,
                                              page, SubdivisionPages(), kLargePageCount));
       NoopTarget failing_target;
       allocation_index.store(0, std::memory_order_relaxed);
@@ -518,8 +518,8 @@ int main() try {
       const auto failed =
           failing_transaction->RollbackToSavepoint(*failing_savepoint, failing_target);
       failing_allocation.reset();
-      if (failed.has_value() || failed.error().code() != modern_sqlite::ErrorCode::kOutOfMemory ||
-          failing_transaction->state() != modern_sqlite::JournalTransactionState::kFailed ||
+      if (failed.has_value() || failed.error().code() != modern_sqlite::ErrorCode::OutOfMemory ||
+          failing_transaction->state() != modern_sqlite::JournalTransactionState::Failed ||
           failing_target.complete_count != 0) {
         return 35;
       }
@@ -537,9 +537,8 @@ int main() try {
     if (!savepoint.has_value()) {
       return 16;
     }
-    backend.SetPlayback(
-        std::make_unique<FixedPlayback>(modern_sqlite::JournalPlaybackKind::kSavepointRollback,
-                                        page, modern_sqlite::PageNumber{9}));
+    backend.SetPlayback(std::make_unique<FixedPlayback>(
+        modern_sqlite::JournalPlaybackKind::SavepointRollback, page, modern_sqlite::PageNumber{9}));
     NoopTarget target;
     allocation_index.store(0, std::memory_order_relaxed);
     failing_allocation.reset();
@@ -558,7 +557,7 @@ int main() try {
     }
     std::unique_ptr<modern_sqlite::JournalTransaction> transaction = std::move(*begun);
     backend.SetPlayback(std::make_unique<FixedPlayback>(
-        modern_sqlite::JournalPlaybackKind::kTransactionRollback, page));
+        modern_sqlite::JournalPlaybackKind::TransactionRollback, page));
     NoopTarget target;
     allocation_index.store(0, std::memory_order_relaxed);
     failing_allocation = 0;
@@ -573,7 +572,7 @@ int main() try {
   {
     NoopBackend backend;
     backend.SetPlayback(
-        std::make_unique<FixedPlayback>(modern_sqlite::JournalPlaybackKind::kHotRecovery, page));
+        std::make_unique<FixedPlayback>(modern_sqlite::JournalPlaybackKind::HotRecovery, page));
     NoopTarget target;
     allocation_index.store(0, std::memory_order_relaxed);
     failing_allocation = 0;

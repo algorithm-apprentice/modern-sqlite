@@ -35,44 +35,42 @@ namespace modern_sqlite::ephemeral_detail {
 }
 
 [[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return MakeError(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kCorruption, message);
+  return MakeError(ErrorCode::Corruption, message);
 }
 
 [[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kInternal, message);
+  return MakeError(ErrorCode::Internal, message);
 }
 
 [[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kTooLarge, message);
+  return MakeError(ErrorCode::TooLarge, message);
 }
 
 [[nodiscard]] inline bool IsValid(EphemeralInsertMode mode) noexcept {
-  return mode == EphemeralInsertMode::kKeepExisting ||
-         mode == EphemeralInsertMode::kReplaceExisting;
+  return mode == EphemeralInsertMode::KeepExisting || mode == EphemeralInsertMode::ReplaceExisting;
 }
 
 [[nodiscard]] inline bool IsValid(RecordSchemaFormat format) noexcept {
   switch (format) {
-    case RecordSchemaFormat::kOne:
-    case RecordSchemaFormat::kTwo:
-    case RecordSchemaFormat::kThree:
-    case RecordSchemaFormat::kFour:
+    case RecordSchemaFormat::One:
+    case RecordSchemaFormat::Two:
+    case RecordSchemaFormat::Three:
+    case RecordSchemaFormat::Four:
       return true;
   }
   return false;
 }
 
 [[nodiscard]] inline bool IsValid(IndexSortDirection direction) noexcept {
-  return direction == IndexSortDirection::kAscending ||
-         direction == IndexSortDirection::kDescending;
+  return direction == IndexSortDirection::Ascending || direction == IndexSortDirection::Descending;
 }
 
 [[nodiscard]] inline bool IsValid(IndexNullPlacement placement) noexcept {
-  return placement == IndexNullPlacement::kFirst || placement == IndexNullPlacement::kLast;
+  return placement == IndexNullPlacement::First || placement == IndexNullPlacement::Last;
 }
 
 [[nodiscard]] inline Result<void> ValidateDescriptor(
@@ -85,11 +83,11 @@ namespace modern_sqlite::ephemeral_detail {
   if (!IsValid(descriptor.record_options.schema_format)) {
     return std::unexpected(Misuse("ephemeral relation descriptor has an invalid record format"));
   }
-  if (descriptor.purpose != EphemeralRelationPurpose::kMembership &&
-      descriptor.purpose != EphemeralRelationPurpose::kLookup &&
+  if (descriptor.purpose != EphemeralRelationPurpose::Membership &&
+      descriptor.purpose != EphemeralRelationPurpose::Lookup &&
       descriptor.purpose != EphemeralRelationPurpose::ReusableMembership &&
-      descriptor.purpose != EphemeralRelationPurpose::kMaterialized &&
-      descriptor.purpose != EphemeralRelationPurpose::kQueue) {
+      descriptor.purpose != EphemeralRelationPurpose::Materialized &&
+      descriptor.purpose != EphemeralRelationPurpose::Queue) {
     return std::unexpected(Misuse("ephemeral relation descriptor has an invalid purpose"));
   }
   for (const IndexColumnOrder& column : descriptor.key_columns) {
@@ -101,21 +99,21 @@ namespace modern_sqlite::ephemeral_detail {
   if ((descriptor.track_nulls && !reusable) ||
       (reusable &&
        (descriptor.field_count != 1U ||
-        descriptor.key_columns.front().direction() != IndexSortDirection::kAscending ||
-        descriptor.key_columns.front().null_placement() != IndexNullPlacement::kFirst))) {
+        descriptor.key_columns.front().direction() != IndexSortDirection::Ascending ||
+        descriptor.key_columns.front().null_placement() != IndexNullPlacement::First))) {
     return std::unexpected(Misuse("reusable membership requires one ascending NULL-first key"));
   }
-  if (descriptor.purpose == EphemeralRelationPurpose::kMaterialized &&
+  if (descriptor.purpose == EphemeralRelationPurpose::Materialized &&
       (descriptor.field_count < 2U || descriptor.key_field_count != 1U ||
-       descriptor.key_columns.front().direction() != IndexSortDirection::kAscending ||
-       descriptor.key_columns.front().null_placement() != IndexNullPlacement::kFirst)) {
+       descriptor.key_columns.front().direction() != IndexSortDirection::Ascending ||
+       descriptor.key_columns.front().null_placement() != IndexNullPlacement::First)) {
     return std::unexpected(
         Misuse("materialized relation requires one ascending NULL-first sequence key"));
   }
-  if (descriptor.purpose == EphemeralRelationPurpose::kQueue &&
+  if (descriptor.purpose == EphemeralRelationPurpose::Queue &&
       (descriptor.field_count < 2U || descriptor.key_field_count >= descriptor.field_count ||
-       descriptor.key_columns.back().direction() != IndexSortDirection::kAscending ||
-       descriptor.key_columns.back().null_placement() != IndexNullPlacement::kFirst)) {
+       descriptor.key_columns.back().direction() != IndexSortDirection::Ascending ||
+       descriptor.key_columns.back().null_placement() != IndexNullPlacement::First)) {
     return std::unexpected(
         Misuse("queue relation requires a trailing ascending NULL-first sequence key"));
   }
@@ -123,9 +121,9 @@ namespace modern_sqlite::ephemeral_detail {
 }
 
 enum class BuiltinHashCollation : std::uint8_t {
-  kBinary,
-  kNoCase,
-  kRTrim,
+  Binary,
+  NoCase,
+  RTrim,
 };
 
 [[nodiscard]] inline bool EqualAsciiCaseInsensitive(std::string_view left,
@@ -149,13 +147,13 @@ enum class BuiltinHashCollation : std::uint8_t {
     const Collation& collation) noexcept {
   const std::string_view name = collation.name();
   if (EqualAsciiCaseInsensitive(name, "BINARY")) {
-    return BuiltinHashCollation::kBinary;
+    return BuiltinHashCollation::Binary;
   }
   if (EqualAsciiCaseInsensitive(name, "NOCASE")) {
-    return BuiltinHashCollation::kNoCase;
+    return BuiltinHashCollation::NoCase;
   }
   if (EqualAsciiCaseInsensitive(name, "RTRIM")) {
-    return BuiltinHashCollation::kRTrim;
+    return BuiltinHashCollation::RTrim;
   }
   return std::nullopt;
 }
@@ -184,13 +182,13 @@ inline void HashBytes(std::uint64_t& seed, std::span<const std::byte> bytes) noe
 
 inline void HashText(std::uint64_t& seed, std::string_view text,
                      BuiltinHashCollation collation) noexcept {
-  if (collation == BuiltinHashCollation::kRTrim) {
+  if (collation == BuiltinHashCollation::RTrim) {
     while (!text.empty() && text.back() == ' ') {
       text.remove_suffix(1U);
     }
   }
   std::uint64_t h = 14695981039346656037ULL;
-  if (collation == BuiltinHashCollation::kNoCase) {
+  if (collation == BuiltinHashCollation::NoCase) {
     for (const char ch : text) {
       auto c = static_cast<unsigned char>(ch);
       if (c >= 'A' && c <= 'Z') {
@@ -230,27 +228,27 @@ inline void HashRealCanonical(std::uint64_t& seed, double value) noexcept {
 inline void HashSqlValueField(std::uint64_t& seed, const SqlValue& value,
                               BuiltinHashCollation collation) noexcept {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       HashCombine(seed, 1ULL);
       return;
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       if (const auto iv = value.integer_value(); iv.has_value()) {
         HashCombine(seed, 2ULL);
         HashCombine(seed, std::bit_cast<std::uint64_t>(*iv));
       }
       return;
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       if (const auto rv = value.real_value(); rv.has_value()) {
         HashRealCanonical(seed, *rv);
       }
       return;
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       if (const auto tv = value.text_value(); tv.has_value()) {
         HashCombine(seed, 4ULL);
         HashText(seed, tv->bytes(), collation);
       }
       return;
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       if (const auto bv = value.blob_value(); bv.has_value()) {
         HashCombine(seed, 5ULL);
         HashBytes(seed, *bv);
@@ -269,27 +267,27 @@ inline void HashSqlValueField(std::uint64_t& seed, const SqlValue& value,
       break;
     }
     switch (field->type()) {
-      case SqlValueType::kNull:
+      case SqlValueType::Null:
         HashCombine(seed, 1ULL);
         break;
-      case SqlValueType::kInteger:
+      case SqlValueType::Integer:
         if (const auto iv = field->integer_value(); iv.has_value()) {
           HashCombine(seed, 2ULL);
           HashCombine(seed, std::bit_cast<std::uint64_t>(*iv));
         }
         break;
-      case SqlValueType::kReal:
+      case SqlValueType::Real:
         if (const auto rv = field->real_value(); rv.has_value()) {
           HashRealCanonical(seed, *rv);
         }
         break;
-      case SqlValueType::kText:
+      case SqlValueType::Text:
         if (const auto tv = field->text_value(); tv.has_value()) {
           HashCombine(seed, 4ULL);
           HashText(seed, tv->bytes(), collation);
         }
         break;
-      case SqlValueType::kBlob:
+      case SqlValueType::Blob:
         if (const auto bv = field->blob_value(); bv.has_value()) {
           HashCombine(seed, 5ULL);
           HashBytes(seed, *bv);
@@ -353,12 +351,12 @@ struct EphemeralMemoryBackend {
     bool hashed = false;
     if (single_col) {
       const FastRecordScalar fast = TryReadInlineRecordField(entry.bytes, 0U, true);
-      if (fast.kind == FastRecordScalarKind::kInteger) {
+      if (fast.kind == FastRecordScalarKind::Integer) {
         hash = 0x517cc1b727220a95ULL;
         HashCombine(hash, 2ULL);
         HashCombine(hash, std::bit_cast<std::uint64_t>(fast.integer_value));
         hashed = true;
-      } else if (fast.kind == FastRecordScalarKind::kText) {
+      } else if (fast.kind == FastRecordScalarKind::Text) {
         hash = 0x517cc1b727220a95ULL;
         HashCombine(hash, 4ULL);
         HashText(hash,

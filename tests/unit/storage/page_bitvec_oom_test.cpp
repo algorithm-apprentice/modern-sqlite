@@ -120,7 +120,7 @@ int main() {
     Arm(failure);
     const auto created = modern_sqlite::PageBitvec::Create(1'000'000U);
     (void)Disarm();
-    if (created.has_value() || created.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+    if (created.has_value() || created.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
       return 2;
     }
   }
@@ -144,7 +144,7 @@ int main() {
     Arm(failure);
     const auto set = seeded->Set(kCollidingPage);
     (void)Disarm();
-    if (set.has_value() || set.error().code() != modern_sqlite::ErrorCode::kOutOfMemory ||
+    if (set.has_value() || set.error().code() != modern_sqlite::ErrorCode::OutOfMemory ||
         !SeedBitsRemainSet(*seeded)) {
       return 6;
     }

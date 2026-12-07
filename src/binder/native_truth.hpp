@@ -29,8 +29,8 @@ namespace modern_sqlite::binder_detail {
     std::span<const BoundExpression> expressions, BoundExpressionId id) {
   const auto root = UnaliasedExpressionId(expressions, id);
   const auto* child = std::get_if<BoundBinaryExpression>(&expressions[root.value()].payload);
-  return child != nullptr && (child->operation == BoundBinaryOperation::kLogicalAnd ||
-                              child->operation == BoundBinaryOperation::kLogicalOr)
+  return child != nullptr && (child->operation == BoundBinaryOperation::LogicalAnd ||
+                              child->operation == BoundBinaryOperation::LogicalOr)
              ? child
              : nullptr;
 }
@@ -42,8 +42,8 @@ template <typename TruthObserver>
     -> std::expected<
         std::optional<BoundExpressionId>,
         typename std::invoke_result_t<const TruthObserver&, BoundExpressionId>::error_type> {
-  if (binary.operation != BoundBinaryOperation::kLogicalAnd &&
-      binary.operation != BoundBinaryOperation::kLogicalOr) {
+  if (binary.operation != BoundBinaryOperation::LogicalAnd &&
+      binary.operation != BoundBinaryOperation::LogicalOr) {
     return std::optional<BoundExpressionId>{};
   }
   enum class Phase : std::uint8_t { Right, Left, Observe };
@@ -84,11 +84,11 @@ template <typename TruthObserver>
     if (!right.has_value()) {
       return std::unexpected(right.error());
     }
-    const bool is_and = current.expression->operation == BoundBinaryOperation::kLogicalAnd;
+    const bool is_and = current.expression->operation == BoundBinaryOperation::LogicalAnd;
     std::optional<BoundExpressionId> selected;
-    if (*left == BoundTruthHint::kAlwaysTrue || *right == BoundTruthHint::kAlwaysFalse) {
+    if (*left == BoundTruthHint::AlwaysTrue || *right == BoundTruthHint::AlwaysFalse) {
       selected = is_and ? current.right : current.left;
-    } else if (*right == BoundTruthHint::kAlwaysTrue || *left == BoundTruthHint::kAlwaysFalse) {
+    } else if (*right == BoundTruthHint::AlwaysTrue || *left == BoundTruthHint::AlwaysFalse) {
       selected = is_and ? current.left : current.right;
     }
     if (pending.empty()) {

@@ -80,8 +80,8 @@ struct SubqueryCallBinding {
 class PlanLowerer;
 
 enum class ConditionalBranch : std::uint8_t {
-  kTrue,
-  kFalse,
+  True,
+  False,
 };
 
 inline constexpr std::size_t kMembershipScratchRegisters = 3;
@@ -182,11 +182,11 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
  private:
   enum class ReadPlanKind : std::uint8_t {
-    kOrdinary,
-    kDistinct,
-    kStreaming,
-    kGlobalAggregate,
-    kGroupedAggregate,
+    Ordinary,
+    Distinct,
+    Streaming,
+    GlobalAggregate,
+    GroupedAggregate,
     NativeCompound,
   };
 
@@ -264,7 +264,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   struct MembershipTarget {
     RelationId relation{0};
-    TypeAffinity affinity = TypeAffinity::kNone;
+    TypeAffinity affinity = TypeAffinity::None;
   };
 
   struct MaterializedCursorBinding {
@@ -504,9 +504,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   };
 
   enum class OrderingRuntime : std::uint8_t {
-    kNone,
-    kSorter,
-    kTopN,
+    None,
+    Sorter,
+    TopN,
   };
 
   struct ReadRegisterLayout {
@@ -570,7 +570,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RecordComparisonId> ordered_comparison;
     std::optional<RecordComparisonId> ordered_full_comparison;
     std::optional<ActiveAggregateOutput> active_aggregate_output{};
-    OrderingRuntime ordering_runtime = OrderingRuntime::kNone;
+    OrderingRuntime ordering_runtime = OrderingRuntime::None;
     lowering_internal::AggregateExpressionSource aggregate_expression_source =
         lowering_internal::AggregateExpressionSource::AccessRow;
     bool grouped_output_phase = false;
@@ -1102,7 +1102,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     ValueDestination destination = ValueDestination::Fixed;
     ConstantFactoring factoring = ConstantFactoring::Enabled;
     std::optional<Label> target{};
-    ConditionalBranch branch = ConditionalBranch::kFalse;
+    ConditionalBranch branch = ConditionalBranch::False;
     bool jump_on_null = false;
     std::optional<MembershipTargets> membership{};
   };
@@ -1251,10 +1251,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       });
     } else if constexpr (std::is_same_v<Payload, BoundCurrentTimeExpression>) {
       const CurrentTimeKind kind =
-          payload.kind == LiteralKind::kCurrentDate
-              ? CurrentTimeKind::kDate
-              : (payload.kind == LiteralKind::kCurrentTime ? CurrentTimeKind::kTime
-                                                           : CurrentTimeKind::kTimestamp);
+          payload.kind == LiteralKind::CurrentDate
+              ? CurrentTimeKind::Date
+              : (payload.kind == LiteralKind::CurrentTime ? CurrentTimeKind::Time
+                                                          : CurrentTimeKind::Timestamp);
       return Append(CurrentTimeInstruction{.kind = kind, .output = destination});
     } else if constexpr (std::is_same_v<Payload, BoundColumnExpression>) {
       return EmitColumnValue(payload, destination);
@@ -1487,8 +1487,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitUpdatePoint(Label skip_row);
 
   enum class PointMutationKind : std::uint8_t {
-    kDelete,
-    kUpdate,
+    Delete,
+    Update,
   };
 
   [[nodiscard]] LoweringResult<void> EmitPointMutation(PointMutationKind kind, Label skip_row);
@@ -1973,8 +1973,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
             !read_key.has_value()) {
           return read_key;
         }
-        if (auto skipped = EmitJumpIf(*read_registers_->in_key_register, JumpCondition::kIfNull,
-                                      *in_adv_unpos);
+        if (auto skipped =
+                EmitJumpIf(*read_registers_->in_key_register, JumpCondition::IfNull, *in_adv_unpos);
             !skipped.has_value()) {
           return skipped;
         }
@@ -2070,7 +2070,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         return std::unexpected(std::move(resolved.error()));
       }
       index_traversal = *resolved;
-      reverse = index->direction == PhysicalScanDirection::kReverse;
+      reverse = index->direction == PhysicalScanDirection::Reverse;
       const PhysicalInKeySource* in_source = nullptr;
       for (const PhysicalIndexEquality& equality : index->equalities) {
         if (equality.in_source.has_value()) {
@@ -2133,7 +2133,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
             !read_key.has_value()) {
           return read_key;
         }
-        if (auto skipped = EmitJumpIf(in_scan->key_reg, JumpCondition::kIfNull, in_scan->adv_unpos);
+        if (auto skipped = EmitJumpIf(in_scan->key_reg, JumpCondition::IfNull, in_scan->adv_unpos);
             !skipped.has_value()) {
           return skipped;
         }
@@ -2235,7 +2235,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       if (core.table_scan == nullptr) {
         return std::unexpected(InternalFailure("streaming cursor access kind is unsupported"));
       }
-      if (core.table_scan->source_kind == BoundSourceKind::kVirtualTable) {
+      if (core.table_scan->source_kind == BoundSourceKind::VirtualTable) {
         if (!core.table_scan->virtual_table.has_value()) {
           return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
         }
@@ -2246,7 +2246,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           return filtered;
         }
       } else {
-        reverse = core.table_scan->direction == PhysicalScanDirection::kReverse;
+        reverse = core.table_scan->direction == PhysicalScanDirection::Reverse;
         const ProgramResult<InstructionAddress> positioned =
             reverse ? AssumeValue(builder_).EmitLast(cursor, unpositioned_completion)
                     : AssumeValue(builder_).EmitRewind(cursor, unpositioned_completion);
@@ -2415,8 +2415,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         chunk_end = row_index + chunk.row_count;
         schedule = chunk.schedule;
       }
-      if (schedule != BoundValuesEvaluationSchedule::kConsumerFiltered &&
-          schedule != BoundValuesEvaluationSchedule::kProducerEager) {
+      if (schedule != BoundValuesEvaluationSchedule::ConsumerFiltered &&
+          schedule != BoundValuesEvaluationSchedule::ProducerEager) {
         return std::unexpected(InternalFailure("VALUES chunk schedule is invalid"));
       }
       const std::vector<BoundExpressionId>& row = values.rows[row_index];
@@ -2588,7 +2588,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<WindowRegisters> window_registers_;
   std::optional<WindowResources> window_resources_;
   std::vector<MaterializedCursorBinding> materialized_cursors_;
-  ReadPlanKind read_plan_kind_ = ReadPlanKind::kOrdinary;
+  ReadPlanKind read_plan_kind_ = ReadPlanKind::Ordinary;
   bool read_descriptors_added_ = false;
   // Borrows compiler metadata only; captured SQL values stay at reached read sites.
   std::optional<ReadEmissionBinding> lexical_parent_{};

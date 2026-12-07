@@ -17,16 +17,16 @@ namespace modern_sqlite {
 struct BindError;
 
 enum class PlanLoweringErrorCode : std::uint8_t {
-  kInvalidInput,
-  kUnsupportedPlan,
-  kResourceLimit,
-  kInternalInvariant,
+  InvalidInput,
+  UnsupportedPlan,
+  ResourceLimit,
+  InternalInvariant,
   LiteralMaterialization,
   AggregateDistinctShape,
 };
 
 struct PlanLoweringError {
-  PlanLoweringErrorCode code = PlanLoweringErrorCode::kInternalInvariant;
+  PlanLoweringErrorCode code = PlanLoweringErrorCode::InternalInvariant;
   std::variant<std::monostate, ProgramError, std::shared_ptr<const BindError>> cause{};
   std::string detail{};
 

@@ -34,15 +34,15 @@ using TemporaryDirectory = test_support::WindowsTemporaryDirectory;
 
 [[nodiscard]] FileOpenOptions CreateMainDatabaseOptions() {
   return FileOpenOptions{
-      .kind = FileKind::kMainDatabase,
-      .access = FileAccessMode::kReadWrite,
+      .kind = FileKind::MainDatabase,
+      .access = FileAccessMode::ReadWrite,
       .create = true,
       .exclusive_create = true,
   };
 }
 
 [[nodiscard]] FileOpenOptions OpenMainDatabaseOptions() {
-  return FileOpenOptions{.access = FileAccessMode::kReadWrite};
+  return FileOpenOptions{.access = FileAccessMode::ReadWrite};
 }
 
 template <typename T>
@@ -90,10 +90,10 @@ TEST(WindowsVfs, CreatesPerformsPositionedIoSyncsAndReopens) {
   WindowsVfs vfs;
   auto opened = vfs.Open(path, CreateMainDatabaseOptions());
   ASSERT_TRUE(opened.has_value());
-  ASSERT_EQ(FileAccessMode::kReadWrite, opened->access);
+  ASSERT_EQ(FileAccessMode::ReadWrite, opened->access);
   const std::array data{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
   ASSERT_TRUE(opened->file->WriteAt(data, FileOffset{5}).has_value());
-  ASSERT_TRUE(opened->file->Sync({.mode = SyncMode::kFull}).has_value());
+  ASSERT_TRUE(opened->file->Sync({.mode = SyncMode::Full}).has_value());
   const auto size = opened->file->Size();
   ASSERT_TRUE(size.has_value());
   EXPECT_EQ(FileSize{9}, *size);
@@ -108,7 +108,7 @@ TEST(WindowsVfs, CreatesPerformsPositionedIoSyncsAndReopens) {
                             std::byte{3}, std::byte{4}, std::byte{0}, std::byte{0}};
   EXPECT_EQ(expected, output);
   ASSERT_TRUE(opened->file->Truncate(FileSize{7}).has_value());
-  ASSERT_TRUE(opened->file->Sync({.mode = SyncMode::kNormal, .data_only = true}).has_value());
+  ASSERT_TRUE(opened->file->Sync({.mode = SyncMode::Normal, .data_only = true}).has_value());
   opened->file.reset();
 
   auto reopened = vfs.Open(path, FileOpenOptions{});
@@ -120,8 +120,8 @@ TEST(WindowsVfs, CreatesPerformsPositionedIoSyncsAndReopens) {
   EXPECT_EQ(std::byte{2}, output[1]);
   EXPECT_EQ(std::byte{0}, output[2]);
   reopened->file.reset();
-  ASSERT_TRUE(vfs.Delete(path, DirectorySync::kYes).has_value());
-  const auto exists = vfs.Access(path, FileAccessQuery::kExists);
+  ASSERT_TRUE(vfs.Delete(path, DirectorySync::Yes).has_value());
+  const auto exists = vfs.Access(path, FileAccessQuery::Exists);
   ASSERT_TRUE(exists.has_value());
   EXPECT_FALSE(*exists);
 }
@@ -140,24 +140,24 @@ TEST(WindowsVfs, RejectsReadOnlyWritesAndChecksSignedOffsetsWithoutWrapping) {
   const auto invalid_read =
       file.file->ReadAt(output, FileOffset{std::numeric_limits<std::uint64_t>::max()});
   ASSERT_FALSE(invalid_read.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, invalid_read.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, invalid_read.error().code());
   const auto invalid_size =
       file.file->Truncate(FileSize{std::numeric_limits<std::uint64_t>::max()});
   ASSERT_FALSE(invalid_size.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, invalid_size.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, invalid_size.error().code());
   file.file.reset();
 
   auto readonly = TakeValue(vfs.Open(path, FileOpenOptions{}));
   const auto written = readonly.file->WriteAt(data, FileOffset{0});
   ASSERT_FALSE(written.has_value());
-  EXPECT_EQ(ErrorCode::kReadOnly, written.error().code());
+  EXPECT_EQ(ErrorCode::ReadOnly, written.error().code());
   const auto truncated = readonly.file->Truncate(FileSize{0});
   ASSERT_FALSE(truncated.has_value());
-  EXPECT_EQ(ErrorCode::kReadOnly, truncated.error().code());
-  ASSERT_TRUE(readonly.file->Lock(DatabaseLock::kShared).has_value());
-  const auto locked = readonly.file->Lock(DatabaseLock::kReserved);
+  EXPECT_EQ(ErrorCode::ReadOnly, truncated.error().code());
+  ASSERT_TRUE(readonly.file->Lock(DatabaseLock::Shared).has_value());
+  const auto locked = readonly.file->Lock(DatabaseLock::Reserved);
   ASSERT_FALSE(locked.has_value());
-  EXPECT_EQ(ErrorCode::kReadOnly, locked.error().code());
+  EXPECT_EQ(ErrorCode::ReadOnly, locked.error().code());
 }
 
 TEST(WindowsVfs, PreservesExplicitReadOnlyFallbackAndNativeAccessObservations) {
@@ -166,14 +166,14 @@ TEST(WindowsVfs, PreservesExplicitReadOnlyFallbackAndNativeAccessObservations) {
   const auto native = directory.NativePath("attributes.db");
   WindowsVfs vfs;
   auto file = TakeValue(vfs.Open(path, CreateMainDatabaseOptions()));
-  EXPECT_FALSE(TakeValue(vfs.Access(path, FileAccessQuery::kExists)));
-  EXPECT_TRUE(TakeValue(vfs.Access(path, FileAccessQuery::kRead)));
+  EXPECT_FALSE(TakeValue(vfs.Access(path, FileAccessQuery::Exists)));
+  EXPECT_TRUE(TakeValue(vfs.Access(path, FileAccessQuery::Read)));
   const std::array data{std::byte{1}};
   ASSERT_TRUE(file.file->WriteAt(data, FileOffset{0}).has_value());
-  EXPECT_TRUE(TakeValue(vfs.Access(path, FileAccessQuery::kExists)));
+  EXPECT_TRUE(TakeValue(vfs.Access(path, FileAccessQuery::Exists)));
   file.file.reset();
   ASSERT_NE(0, ::SetFileAttributesW(native.c_str(), FILE_ATTRIBUTE_READONLY));
-  EXPECT_FALSE(TakeValue(vfs.Access(path, FileAccessQuery::kReadWrite)));
+  EXPECT_FALSE(TakeValue(vfs.Access(path, FileAccessQuery::ReadWrite)));
   const auto denied = vfs.Open(path, OpenMainDatabaseOptions());
   EXPECT_FALSE(denied.has_value());
   auto options = OpenMainDatabaseOptions();
@@ -181,7 +181,7 @@ TEST(WindowsVfs, PreservesExplicitReadOnlyFallbackAndNativeAccessObservations) {
   auto fallback = vfs.Open(path, options);
   ASSERT_NE(0, ::SetFileAttributesW(native.c_str(), FILE_ATTRIBUTE_NORMAL));
   ASSERT_TRUE(fallback.has_value());
-  EXPECT_EQ(FileAccessMode::kReadOnly, fallback->access);
+  EXPECT_EQ(FileAccessMode::ReadOnly, fallback->access);
 }
 
 TEST(WindowsVfs, EnforcesExclusiveCreationAndDeleteOnCloseWithoutDeletingOpenFiles) {
@@ -190,24 +190,24 @@ TEST(WindowsVfs, EnforcesExclusiveCreationAndDeleteOnCloseWithoutDeletingOpenFil
   WindowsVfs vfs;
   auto file = TakeValue(vfs.Open(path, CreateMainDatabaseOptions()));
   EXPECT_FALSE(vfs.Open(path, CreateMainDatabaseOptions()).has_value());
-  const auto deleted = vfs.Delete(path, DirectorySync::kYes);
+  const auto deleted = vfs.Delete(path, DirectorySync::Yes);
   EXPECT_FALSE(deleted.has_value());
   file.file.reset();
-  ASSERT_TRUE(vfs.Delete(path, DirectorySync::kYes).has_value());
-  const auto missing = vfs.Delete(path, DirectorySync::kNo);
+  ASSERT_TRUE(vfs.Delete(path, DirectorySync::Yes).has_value());
+  const auto missing = vfs.Delete(path, DirectorySync::No);
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ErrorCode::kNotFound, missing.error().code());
+  EXPECT_EQ(ErrorCode::NotFound, missing.error().code());
 
   const std::string temporary = directory.Path("temporary.db");
   auto options = CreateMainDatabaseOptions();
-  options.kind = FileKind::kTemporaryDatabase;
+  options.kind = FileKind::TemporaryDatabase;
   options.delete_on_close = true;
   auto transient = TakeValue(vfs.Open(temporary, options));
   const std::array data{std::byte{2}};
   ASSERT_TRUE(transient.file->WriteAt(data, FileOffset{0}).has_value());
-  EXPECT_TRUE(TakeValue(vfs.Access(temporary, FileAccessQuery::kExists)));
+  EXPECT_TRUE(TakeValue(vfs.Access(temporary, FileAccessQuery::Exists)));
   transient.file.reset();
-  EXPECT_FALSE(TakeValue(vfs.Access(temporary, FileAccessQuery::kRead)));
+  EXPECT_FALSE(TakeValue(vfs.Access(temporary, FileAccessQuery::Read)));
   auto pathless = TakeValue(vfs.Open(std::nullopt, options));
   ASSERT_TRUE(pathless.file->WriteAt(data, FileOffset{0}).has_value());
   EXPECT_EQ(FileSize{1}, TakeValue(pathless.file->Size()));
@@ -221,14 +221,14 @@ TEST(WindowsVfs, ResolvesUnicodePathsRejectsInvalidUtf8AndReportsNativePropertie
   auto file = TakeValue(vfs.Open(path, CreateMainDatabaseOptions()));
   const auto properties = TakeValue(file.file->Properties());
   EXPECT_EQ(ByteCount{4096}, properties.sector_size);
-  EXPECT_TRUE(properties.device_characteristics.Has(DeviceCapability::kUndeletableWhenOpen));
-  EXPECT_TRUE(properties.device_characteristics.Has(DeviceCapability::kPowersafeOverwrite));
-  EXPECT_TRUE(properties.device_characteristics.Has(DeviceCapability::kSubpageRead));
-  EXPECT_FALSE(properties.device_characteristics.Has(DeviceCapability::kAtomic));
-  EXPECT_FALSE(properties.device_characteristics.Has(DeviceCapability::kSafeAppend));
+  EXPECT_TRUE(properties.device_characteristics.Has(DeviceCapability::UndeletableWhenOpen));
+  EXPECT_TRUE(properties.device_characteristics.Has(DeviceCapability::PowersafeOverwrite));
+  EXPECT_TRUE(properties.device_characteristics.Has(DeviceCapability::SubpageRead));
+  EXPECT_FALSE(properties.device_characteristics.Has(DeviceCapability::Atomic));
+  EXPECT_FALSE(properties.device_characteristics.Has(DeviceCapability::SafeAppend));
   auto invalid = vfs.FullPath("\xC3(");
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ErrorCode::kCannotOpen, invalid.error().code());
+  EXPECT_EQ(ErrorCode::CannotOpen, invalid.error().code());
   EXPECT_FALSE(vfs.Open(directory.Path(""), FileOpenOptions{}).has_value());
   auto options = OpenMainDatabaseOptions();
   options.no_follow = true;
@@ -255,7 +255,7 @@ TEST(WindowsVfs, RejectsFinalReparsePointsWithoutFollowingTheirTargets) {
   options.no_follow = true;
   const auto rejected = vfs.Open(link, options);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kCannotOpen, rejected.error().code());
+  EXPECT_EQ(ErrorCode::CannotOpen, rejected.error().code());
   auto original = TakeValue(vfs.Open(target, options));
   ASSERT_TRUE(original.file->ReadAt(output, FileOffset{0}).has_value());
   EXPECT_EQ(data, output);
@@ -289,7 +289,7 @@ TEST(WindowsVfs, PinsOnePrivateImageOwnerForReadAndWriteFuzzConsumers) {
     ASSERT_TRUE(opened.file->ReadAt(output, FileOffset{0}).has_value());
     EXPECT_TRUE(std::ranges::equal(std::as_bytes(std::span{image}), output));
   }
-  EXPECT_FALSE(TakeValue(vfs.Access(retained, FileAccessQuery::kRead)));
+  EXPECT_FALSE(TakeValue(vfs.Access(retained, FileAccessQuery::Read)));
 }
 
 TEST(WindowsVfs, RetainsPendingWriterFenceUntilExclusiveUpgradeOrDowngrade) {
@@ -300,30 +300,30 @@ TEST(WindowsVfs, RetainsPendingWriterFenceUntilExclusiveUpgradeOrDowngrade) {
   auto writer = TakeValue(first_vfs.Open(path, CreateMainDatabaseOptions()));
   auto reader = TakeValue(second_vfs.Open(path, OpenMainDatabaseOptions()));
   auto later = TakeValue(second_vfs.Open(path, OpenMainDatabaseOptions()));
-  ASSERT_TRUE(writer.file->Lock(DatabaseLock::kShared).has_value());
-  EXPECT_EQ(DatabaseLock::kShared, writer.file->current_lock());
-  ASSERT_TRUE(reader.file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(writer.file->Lock(DatabaseLock::kReserved).has_value());
-  EXPECT_EQ(DatabaseLock::kReserved, writer.file->current_lock());
+  ASSERT_TRUE(writer.file->Lock(DatabaseLock::Shared).has_value());
+  EXPECT_EQ(DatabaseLock::Shared, writer.file->current_lock());
+  ASSERT_TRUE(reader.file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(writer.file->Lock(DatabaseLock::Reserved).has_value());
+  EXPECT_EQ(DatabaseLock::Reserved, writer.file->current_lock());
   EXPECT_TRUE(TakeValue(reader.file->HasReservedLock()));
-  auto reserved = reader.file->Lock(DatabaseLock::kReserved);
+  auto reserved = reader.file->Lock(DatabaseLock::Reserved);
   ASSERT_FALSE(reserved.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, reserved.error().code());
-  auto upgrade = writer.file->Lock(DatabaseLock::kExclusive);
+  EXPECT_EQ(ErrorCode::Busy, reserved.error().code());
+  auto upgrade = writer.file->Lock(DatabaseLock::Exclusive);
   ASSERT_FALSE(upgrade.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, upgrade.error().code());
-  EXPECT_EQ(DatabaseLock::kPending, writer.file->current_lock());
-  auto blocked = later.file->Lock(DatabaseLock::kShared);
+  EXPECT_EQ(ErrorCode::Busy, upgrade.error().code());
+  EXPECT_EQ(DatabaseLock::Pending, writer.file->current_lock());
+  auto blocked = later.file->Lock(DatabaseLock::Shared);
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
-  EXPECT_EQ(DatabaseLock::kNone, later.file->current_lock());
-  ASSERT_TRUE(reader.file->Unlock(DatabaseLock::kNone).has_value());
-  EXPECT_EQ(DatabaseLock::kNone, reader.file->current_lock());
-  ASSERT_TRUE(writer.file->Lock(DatabaseLock::kExclusive).has_value());
-  EXPECT_EQ(DatabaseLock::kExclusive, writer.file->current_lock());
-  ASSERT_TRUE(writer.file->Unlock(DatabaseLock::kShared).has_value());
-  EXPECT_EQ(DatabaseLock::kShared, writer.file->current_lock());
-  ASSERT_TRUE(later.file->Lock(DatabaseLock::kShared).has_value());
+  EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
+  EXPECT_EQ(DatabaseLock::None, later.file->current_lock());
+  ASSERT_TRUE(reader.file->Unlock(DatabaseLock::None).has_value());
+  EXPECT_EQ(DatabaseLock::None, reader.file->current_lock());
+  ASSERT_TRUE(writer.file->Lock(DatabaseLock::Exclusive).has_value());
+  EXPECT_EQ(DatabaseLock::Exclusive, writer.file->current_lock());
+  ASSERT_TRUE(writer.file->Unlock(DatabaseLock::Shared).has_value());
+  EXPECT_EQ(DatabaseLock::Shared, writer.file->current_lock());
+  ASSERT_TRUE(later.file->Lock(DatabaseLock::Shared).has_value());
   EXPECT_FALSE(TakeValue(later.file->HasReservedLock()));
 }
 
@@ -335,30 +335,30 @@ TEST(WindowsVfs, DirectSharedToExclusiveAcquiresPendingFenceBeforeBlocking) {
   auto reader = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
   auto newcomer = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
 
-  ASSERT_TRUE(recoverer.file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(reader.file->Lock(DatabaseLock::kShared).has_value());
-  EXPECT_EQ(DatabaseLock::kShared, recoverer.file->current_lock());
+  ASSERT_TRUE(recoverer.file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(reader.file->Lock(DatabaseLock::Shared).has_value());
+  EXPECT_EQ(DatabaseLock::Shared, recoverer.file->current_lock());
 
   // Direct SHARED -> EXCLUSIVE (hot-journal recovery path) must acquire PENDING first
   // without acquiring RESERVED (so concurrent readers still detect hot journals).
-  const auto busy = recoverer.file->Lock(DatabaseLock::kExclusive);
+  const auto busy = recoverer.file->Lock(DatabaseLock::Exclusive);
   ASSERT_FALSE(busy.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
-  EXPECT_EQ(DatabaseLock::kPending, recoverer.file->current_lock());
+  EXPECT_EQ(ErrorCode::Busy, busy.error().code());
+  EXPECT_EQ(DatabaseLock::Pending, recoverer.file->current_lock());
   EXPECT_FALSE(TakeValue(reader.file->HasReservedLock()));
   EXPECT_FALSE(TakeValue(recoverer.file->HasReservedLock()));
 
   // PENDING blocks new SHARED readers.
-  const auto blocked = newcomer.file->Lock(DatabaseLock::kShared);
+  const auto blocked = newcomer.file->Lock(DatabaseLock::Shared);
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
 
   // Releasing the other reader allows PENDING -> EXCLUSIVE to complete.
-  ASSERT_TRUE(reader.file->Unlock(DatabaseLock::kNone).has_value());
-  ASSERT_TRUE(recoverer.file->Lock(DatabaseLock::kExclusive).has_value());
-  EXPECT_EQ(DatabaseLock::kExclusive, recoverer.file->current_lock());
-  ASSERT_TRUE(recoverer.file->Unlock(DatabaseLock::kNone).has_value());
-  EXPECT_EQ(DatabaseLock::kNone, recoverer.file->current_lock());
+  ASSERT_TRUE(reader.file->Unlock(DatabaseLock::None).has_value());
+  ASSERT_TRUE(recoverer.file->Lock(DatabaseLock::Exclusive).has_value());
+  EXPECT_EQ(DatabaseLock::Exclusive, recoverer.file->current_lock());
+  ASSERT_TRUE(recoverer.file->Unlock(DatabaseLock::None).has_value());
+  EXPECT_EQ(DatabaseLock::None, recoverer.file->current_lock());
 }
 
 TEST(WindowsVfs, ClosingASiblingHandleDoesNotReleaseAnotherHandlesLocks) {
@@ -368,16 +368,16 @@ TEST(WindowsVfs, ClosingASiblingHandleDoesNotReleaseAnotherHandlesLocks) {
   auto first = TakeValue(vfs.Open(path, CreateMainDatabaseOptions()));
   auto second = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
   auto third = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
-  ASSERT_TRUE(first.file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(first.file->Lock(DatabaseLock::kReserved).has_value());
-  ASSERT_TRUE(second.file->Lock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(first.file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(first.file->Lock(DatabaseLock::Reserved).has_value());
+  ASSERT_TRUE(second.file->Lock(DatabaseLock::Shared).has_value());
   second.file.reset();
-  ASSERT_TRUE(third.file->Lock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(third.file->Lock(DatabaseLock::Shared).has_value());
   EXPECT_TRUE(TakeValue(third.file->HasReservedLock()));
-  EXPECT_FALSE(third.file->Lock(DatabaseLock::kReserved).has_value());
+  EXPECT_FALSE(third.file->Lock(DatabaseLock::Reserved).has_value());
   first.file.reset();
-  ASSERT_TRUE(third.file->Lock(DatabaseLock::kReserved).has_value());
-  ASSERT_TRUE(third.file->Lock(DatabaseLock::kExclusive).has_value());
+  ASSERT_TRUE(third.file->Lock(DatabaseLock::Reserved).has_value());
+  ASSERT_TRUE(third.file->Lock(DatabaseLock::Exclusive).has_value());
 }
 
 TEST(WindowsVfs, KeepsMappedRegionsStableAcrossGrowthAndRetainsFinalDeleteRequests) {
@@ -388,32 +388,32 @@ TEST(WindowsVfs, KeepsMappedRegionsStableAcrossGrowthAndRetainsFinalDeleteReques
   auto first = TakeValue(first_vfs.Open(path, CreateMainDatabaseOptions()));
   auto second = TakeValue(second_vfs.Open(path, OpenMainDatabaseOptions()));
   const auto missing = TakeValue(first.file->MapSharedMemory(
-      SharedMemoryRegionIndex{0}, ByteCount{4096}, SharedMemoryMapMode::kExistingOnly));
+      SharedMemoryRegionIndex{0}, ByteCount{4096}, SharedMemoryMapMode::ExistingOnly));
   EXPECT_FALSE(missing.has_value());
   auto initial = TakeValue(first.file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                       SharedMemoryMapMode::kExtend));
+                                                       SharedMemoryMapMode::Extend));
   ASSERT_TRUE(initial.has_value());
   EXPECT_TRUE(std::ranges::all_of(*initial, [](std::byte value) { return value == std::byte{0}; }));
   initial->front() = std::byte{37};
   auto shared = TakeValue(second.file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                       SharedMemoryMapMode::kExistingOnly));
+                                                       SharedMemoryMapMode::ExistingOnly));
   ASSERT_TRUE(shared.has_value());
   EXPECT_EQ(initial->data(), shared->data());
   EXPECT_EQ(std::byte{37}, shared->front());
   auto grown = TakeValue(first.file->MapSharedMemory(SharedMemoryRegionIndex{2}, ByteCount{4096},
-                                                     SharedMemoryMapMode::kExtend));
+                                                     SharedMemoryMapMode::Extend));
   ASSERT_TRUE(grown.has_value());
   EXPECT_EQ(std::byte{37}, initial->front());
   EXPECT_EQ(std::byte{0}, grown->front());
   const auto mismatch = first.file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{8192},
-                                                    SharedMemoryMapMode::kExtend);
+                                                    SharedMemoryMapMode::Extend);
   ASSERT_FALSE(mismatch.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, mismatch.error().code());
-  ASSERT_TRUE(second.file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value());
-  EXPECT_TRUE(TakeValue(first_vfs.Access(path + "-shm", FileAccessQuery::kExists)));
+  EXPECT_EQ(ErrorCode::Misuse, mismatch.error().code());
+  ASSERT_TRUE(second.file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value());
+  EXPECT_TRUE(TakeValue(first_vfs.Access(path + "-shm", FileAccessQuery::Exists)));
   EXPECT_EQ(std::byte{37}, initial->front());
-  ASSERT_TRUE(first.file->UnmapSharedMemory(SharedMemoryUnmapMode::kKeep).has_value());
-  EXPECT_FALSE(TakeValue(first_vfs.Access(path + "-shm", FileAccessQuery::kRead)));
+  ASSERT_TRUE(first.file->UnmapSharedMemory(SharedMemoryUnmapMode::Keep).has_value());
+  EXPECT_FALSE(TakeValue(first_vfs.Access(path + "-shm", FileAccessQuery::Read)));
 }
 
 TEST(WindowsVfs, ReleasesOnlyTheClosingConnectionsSharedAndGroupedExclusiveLocks) {
@@ -425,46 +425,46 @@ TEST(WindowsVfs, ReleasesOnlyTheClosingConnectionsSharedAndGroupedExclusiveLocks
   auto third = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
   for (auto* file : {first.file.get(), second.file.get(), third.file.get()}) {
     ASSERT_TRUE(file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                      SharedMemoryMapMode::kExtend)
+                                      SharedMemoryMapMode::Extend)
                     .has_value());
   }
   const SharedMemoryLockRange shared{.offset = 1, .count = 1};
   for (auto* file : {first.file.get(), second.file.get()}) {
-    ASSERT_TRUE(file->LockSharedMemory(shared, SharedMemoryLockOperation::kLock,
-                                       SharedMemoryLockMode::kShared)
+    ASSERT_TRUE(file->LockSharedMemory(shared, SharedMemoryLockOperation::Lock,
+                                       SharedMemoryLockMode::Shared)
                     .has_value());
   }
   EXPECT_FALSE(third.file
-                   ->LockSharedMemory(shared, SharedMemoryLockOperation::kLock,
-                                      SharedMemoryLockMode::kExclusive)
+                   ->LockSharedMemory(shared, SharedMemoryLockOperation::Lock,
+                                      SharedMemoryLockMode::Exclusive)
                    .has_value());
   first.file.reset();
   EXPECT_FALSE(third.file
-                   ->LockSharedMemory(shared, SharedMemoryLockOperation::kLock,
-                                      SharedMemoryLockMode::kExclusive)
+                   ->LockSharedMemory(shared, SharedMemoryLockOperation::Lock,
+                                      SharedMemoryLockMode::Exclusive)
                    .has_value());
-  ASSERT_TRUE(second.file->UnmapSharedMemory(SharedMemoryUnmapMode::kKeep).has_value());
+  ASSERT_TRUE(second.file->UnmapSharedMemory(SharedMemoryUnmapMode::Keep).has_value());
   ASSERT_TRUE(third.file
-                  ->LockSharedMemory(shared, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kExclusive)
+                  ->LockSharedMemory(shared, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Exclusive)
                   .has_value());
   const SharedMemoryLockRange grouped{.offset = 2, .count = 3};
   ASSERT_TRUE(third.file
-                  ->LockSharedMemory(grouped, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kExclusive)
+                  ->LockSharedMemory(grouped, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Exclusive)
                   .has_value());
   ASSERT_TRUE(second.file
                   ->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                    SharedMemoryMapMode::kExistingOnly)
+                                    SharedMemoryMapMode::ExistingOnly)
                   .has_value());
   third.file.reset();
   EXPECT_TRUE(second.file
-                  ->LockSharedMemory(grouped, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kExclusive)
+                  ->LockSharedMemory(grouped, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Exclusive)
                   .has_value());
   EXPECT_TRUE(second.file
-                  ->LockSharedMemory(grouped, SharedMemoryLockOperation::kUnlock,
-                                     SharedMemoryLockMode::kExclusive)
+                  ->LockSharedMemory(grouped, SharedMemoryLockOperation::Unlock,
+                                     SharedMemoryLockMode::Exclusive)
                   .has_value());
 }
 
@@ -476,24 +476,24 @@ TEST(WindowsVfs, DoesNotRepublishMappingsAfterFailedFinalCleanup) {
   auto first = TakeValue(vfs.Open(path, CreateMainDatabaseOptions()));
   ASSERT_TRUE(first.file
                   ->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                    SharedMemoryMapMode::kExtend)
+                                    SharedMemoryMapMode::Extend)
                   .has_value());
   ASSERT_NE(0, ::SetFileAttributesW(sidecar.c_str(), FILE_ATTRIBUTE_READONLY));
-  const auto failed = first.file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete);
+  const auto failed = first.file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete);
   ASSERT_NE(0, ::SetFileAttributesW(sidecar.c_str(), FILE_ATTRIBUTE_NORMAL));
   ASSERT_FALSE(failed.has_value());
   EXPECT_FALSE(first.file
                    ->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                     SharedMemoryMapMode::kExistingOnly)
+                                     SharedMemoryMapMode::ExistingOnly)
                    .has_value());
   auto peer = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
   EXPECT_FALSE(peer.file
                    ->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                     SharedMemoryMapMode::kExtend)
+                                     SharedMemoryMapMode::Extend)
                    .has_value());
-  ASSERT_TRUE(first.file->UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value());
+  ASSERT_TRUE(first.file->UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value());
   auto recovered = TakeValue(peer.file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                        SharedMemoryMapMode::kExtend));
+                                                        SharedMemoryMapMode::Extend));
   ASSERT_TRUE(recovered.has_value());
   EXPECT_EQ(std::byte{0}, recovered->front());
 }
@@ -514,16 +514,16 @@ TEST(WindowsVfs, ClearsStaleSharedMemoryOnlyOnTheFirstLiveAttachment) {
     ASSERT_TRUE(output.good());
   }
   const auto missing = TakeValue(first.file->MapSharedMemory(
-      SharedMemoryRegionIndex{0}, ByteCount{4096}, SharedMemoryMapMode::kExistingOnly));
+      SharedMemoryRegionIndex{0}, ByteCount{4096}, SharedMemoryMapMode::ExistingOnly));
   EXPECT_FALSE(missing.has_value());
   auto initialized = TakeValue(first.file->MapSharedMemory(
-      SharedMemoryRegionIndex{0}, ByteCount{4096}, SharedMemoryMapMode::kExtend));
+      SharedMemoryRegionIndex{0}, ByteCount{4096}, SharedMemoryMapMode::Extend));
   ASSERT_TRUE(initialized.has_value());
   EXPECT_EQ(std::byte{0}, initialized->front());
   initialized->front() = std::byte{11};
   auto second = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
   auto live = TakeValue(second.file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                     SharedMemoryMapMode::kExtend));
+                                                     SharedMemoryMapMode::Extend));
   ASSERT_TRUE(live.has_value());
   EXPECT_EQ(std::byte{11}, live->front());
 }
@@ -536,21 +536,21 @@ TEST(WindowsVfs, EnforcesPhysicalDatabaseLocksAcrossOwnedProcessesAndReleasesThe
       vfs.Open(directory.Path("child \xE6\x95\xB0\xE6\x8D\xAE.db"), CreateMainDatabaseOptions()));
   auto reader = TakeValue(
       vfs.Open(directory.Path("child \xE6\x95\xB0\xE6\x8D\xAE.db"), OpenMainDatabaseOptions()));
-  ASSERT_TRUE(writer.file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_TRUE(writer.file->Lock(DatabaseLock::kReserved).has_value());
+  ASSERT_TRUE(writer.file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_TRUE(writer.file->Lock(DatabaseLock::Reserved).has_value());
   EXPECT_EQ(10U, Probe({L"raw-lock", native, L"1073741825", L"1", L"exclusive"}));
   EXPECT_EQ(0U, Probe({L"reader", native}));
-  ASSERT_TRUE(reader.file->Lock(DatabaseLock::kShared).has_value());
-  ASSERT_FALSE(writer.file->Lock(DatabaseLock::kExclusive).has_value());
+  ASSERT_TRUE(reader.file->Lock(DatabaseLock::Shared).has_value());
+  ASSERT_FALSE(writer.file->Lock(DatabaseLock::Exclusive).has_value());
   EXPECT_EQ(10U, Probe({L"raw-lock", native, L"1073741824", L"1", L"exclusive"}));
   EXPECT_EQ(10U, Probe({L"reader", native}));
   reader.file.reset();
-  ASSERT_TRUE(writer.file->Lock(DatabaseLock::kExclusive).has_value());
+  ASSERT_TRUE(writer.file->Lock(DatabaseLock::Exclusive).has_value());
   EXPECT_EQ(10U, Probe({L"raw-lock", native, L"1073741826", L"510", L"shared"}));
-  ASSERT_TRUE(writer.file->Unlock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(writer.file->Unlock(DatabaseLock::Shared).has_value());
   EXPECT_EQ(0U, Probe({L"reader", native}));
   EXPECT_EQ(0U, Probe({L"raw-lock", native, L"1073741825", L"1", L"exclusive"}));
-  ASSERT_TRUE(writer.file->Lock(DatabaseLock::kReserved).has_value());
+  ASSERT_TRUE(writer.file->Lock(DatabaseLock::Reserved).has_value());
   writer.file.reset();
   EXPECT_EQ(0U, Probe({L"writer", native}));
 }
@@ -563,7 +563,7 @@ TEST(WindowsVfs, SharesMappedBytesAndExactPhysicalLockRangesWithOwnedProcesses) 
   WindowsVfs vfs;
   auto opened = TakeValue(vfs.Open(path, CreateMainDatabaseOptions()));
   auto mapping = TakeValue(opened.file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                        SharedMemoryMapMode::kExtend));
+                                                        SharedMemoryMapMode::Extend));
   ASSERT_TRUE(mapping.has_value());
   mapping->front() = std::byte{37};
   opened.file->SharedMemoryBarrier();
@@ -571,13 +571,13 @@ TEST(WindowsVfs, SharesMappedBytesAndExactPhysicalLockRangesWithOwnedProcesses) 
   opened.file->SharedMemoryBarrier();
   EXPECT_EQ(std::byte{91}, mapping->front());
   ASSERT_TRUE(opened.file
-                  ->LockSharedMemory({.offset = 1, .count = 1}, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kShared)
+                  ->LockSharedMemory({.offset = 1, .count = 1}, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Shared)
                   .has_value());
   EXPECT_EQ(10U, Probe({L"shm-exclusive", native}));
   ASSERT_TRUE(opened.file
-                  ->LockSharedMemory({.offset = 2, .count = 3}, SharedMemoryLockOperation::kLock,
-                                     SharedMemoryLockMode::kExclusive)
+                  ->LockSharedMemory({.offset = 2, .count = 3}, SharedMemoryLockOperation::Lock,
+                                     SharedMemoryLockMode::Exclusive)
                   .has_value());
   for (const auto offset : {L"122", L"123", L"124"}) {
     EXPECT_EQ(10U, Probe({L"raw-lock", sidecar, offset, L"1", L"exclusive"}));
@@ -594,10 +594,10 @@ TEST(WindowsVfs, ReleasesTheDeadmanLockAndClearsStaleBytesAfterAnAbruptChildExit
   auto opened = TakeValue(vfs.Open(path, CreateMainDatabaseOptions()));
   EXPECT_EQ(0U, Probe({L"shm-crash", native}));
   auto missing = TakeValue(opened.file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                        SharedMemoryMapMode::kExistingOnly));
+                                                        SharedMemoryMapMode::ExistingOnly));
   EXPECT_FALSE(missing.has_value());
   auto mapping = TakeValue(opened.file->MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{4096},
-                                                        SharedMemoryMapMode::kExtend));
+                                                        SharedMemoryMapMode::Extend));
   ASSERT_TRUE(mapping.has_value());
   EXPECT_EQ(std::byte{0}, mapping->front());
 }
@@ -611,7 +611,7 @@ TEST(WindowsVfs, FillsRandomnessAndProvidesBoundedSleepAndWallTime) {
   EXPECT_GE(TakeValue(vfs.SleepFor(duration)), duration);
   const auto invalid = vfs.SleepFor(std::chrono::microseconds::max());
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, invalid.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, invalid.error().code());
   const auto before = std::chrono::system_clock::now();
   const auto current = TakeValue(vfs.CurrentTime());
   const auto after = std::chrono::system_clock::now();

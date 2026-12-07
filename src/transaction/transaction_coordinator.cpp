@@ -30,31 +30,31 @@ namespace {
 }
 
 [[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return MakeError(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] Error Generic(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kGeneric, message);
+  return MakeError(ErrorCode::Generic, message);
 }
 
 [[nodiscard]] Error Format(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kFormat, message);
+  return MakeError(ErrorCode::Format, message);
 }
 
 [[nodiscard]] Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kInternal, message);
+  return MakeError(ErrorCode::Internal, message);
 }
 
 [[nodiscard]] Error Busy(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kBusy, message);
+  return MakeError(ErrorCode::Busy, message);
 }
 
 [[nodiscard]] Error SchemaChanged(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kSchemaChanged, message);
+  return MakeError(ErrorCode::SchemaChanged, message);
 }
 
 [[nodiscard]] Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kTooLarge, message);
+  return MakeError(ErrorCode::TooLarge, message);
 }
 
 [[nodiscard]] Error CombineErrors(const Error& primary, const Error& cleanup,
@@ -98,11 +98,11 @@ namespace {
 namespace transaction_detail {
 
 enum class TerminalPhase : std::uint8_t {
-  kNone,
-  kCommitAttempt,
-  kCommitCleanup,
-  kRollbackAttempt,
-  kRollbackCleanup,
+  None,
+  CommitAttempt,
+  CommitCleanup,
+  RollbackAttempt,
+  RollbackCleanup,
 };
 
 struct ActiveStatement {
@@ -133,7 +133,7 @@ class CoordinatorState final {
   ~CoordinatorState();
 
   [[nodiscard]] bool autocommit() const noexcept {
-    return transaction_state_ == TransactionState::kAutocommit;
+    return transaction_state_ == TransactionState::Autocommit;
   }
 
   [[nodiscard]] TransactionState state() const noexcept { return transaction_state_; }
@@ -142,13 +142,13 @@ class CoordinatorState final {
 
   [[nodiscard]] std::optional<TransactionCompletionKind> pending_completion() const noexcept {
     switch (terminal_phase_) {
-      case TerminalPhase::kCommitAttempt:
-      case TerminalPhase::kCommitCleanup:
+      case TerminalPhase::CommitAttempt:
+      case TerminalPhase::CommitCleanup:
         return TransactionCompletionKind::Commit;
-      case TerminalPhase::kRollbackAttempt:
-      case TerminalPhase::kRollbackCleanup:
+      case TerminalPhase::RollbackAttempt:
+      case TerminalPhase::RollbackCleanup:
         return TransactionCompletionKind::Rollback;
-      case TerminalPhase::kNone:
+      case TerminalPhase::None:
         return std::nullopt;
     }
     std::terminate();
@@ -166,9 +166,8 @@ class CoordinatorState final {
     if (active_.has_value()) {
       return std::unexpected(Busy("cannot change journal mode with an active statement"));
     }
-    if (terminal_phase_ != TerminalPhase::kNone ||
-        transaction_state_ != TransactionState::kAutocommit ||
-        pager_->state() != PagerState::kOpen) {
+    if (terminal_phase_ != TerminalPhase::None ||
+        transaction_state_ != TransactionState::Autocommit || pager_->state() != PagerState::Open) {
       return std::unexpected(
           Misuse("cannot change journal mode inside an active or pending transaction"));
     }
@@ -179,8 +178,8 @@ class CoordinatorState final {
     if (active_.has_value()) {
       return std::unexpected(Busy("cannot checkpoint WAL with an active statement"));
     }
-    if (terminal_phase_ != TerminalPhase::kNone || pager_->state() != PagerState::kOpen) {
-      return std::unexpected(MakeError(ErrorCode::kLocked, "database table is locked"));
+    if (terminal_phase_ != TerminalPhase::None || pager_->state() != PagerState::Open) {
+      return std::unexpected(MakeError(ErrorCode::Locked, "database table is locked"));
     }
     return pager_->CheckpointWal(mode);
   }
@@ -194,8 +193,8 @@ class CoordinatorState final {
   }
 
   [[nodiscard]] Status SetEmptyDatabasePageSize(ByteCount page_size) {
-    if (active_.has_value() || terminal_phase_ != TerminalPhase::kNone ||
-        pager_->state() != PagerState::kOpen) {
+    if (active_.has_value() || terminal_phase_ != TerminalPhase::None ||
+        pager_->state() != PagerState::Open) {
       return {};
     }
     return pager_->SetEmptyDatabasePageSize(page_size);
@@ -225,7 +224,7 @@ class CoordinatorState final {
 
   [[nodiscard]] BtreeDatabase& WriterDatabase(std::uint64_t token) noexcept {
     if (!active_.has_value() || active_->token != token ||
-        active_->options.access != StatementAccess::kWrite) {
+        active_->options.access != StatementAccess::Write) {
       std::terminate();
     }
     return *database_;
@@ -233,7 +232,7 @@ class CoordinatorState final {
 
   [[nodiscard]] Status WriterRandomBytes(std::uint64_t token, MutableByteView output) {
     if (!active_.has_value() || active_->token != token ||
-        active_->options.access != StatementAccess::kWrite) {
+        active_->options.access != StatementAccess::Write) {
       return std::unexpected(Misuse("transaction writer capability is stale"));
     }
     return pager_->RandomBytes(output);
@@ -248,15 +247,15 @@ class CoordinatorState final {
   [[nodiscard]] bool TryBeginFastReadStatement(TransactionStatementOptions options,
                                                std::uint64_t& token_out,
                                                bool require_reusable_stmt = true) noexcept {
-    if (terminal_phase_ != TerminalPhase::kNone || active_.has_value() ||
-        options.access != StatementAccess::kRead ||
-        options.rollback != StatementRollbackMode::kStatement ||
+    if (terminal_phase_ != TerminalPhase::None || active_.has_value() ||
+        options.access != StatementAccess::Read ||
+        options.rollback != StatementRollbackMode::StatementScope ||
         next_statement_token_ == std::numeric_limits<std::uint64_t>::max() ||
         (require_reusable_stmt && reusable_statement_ == nullptr)) {
       return false;
     }
-    const bool implicit = transaction_state_ == TransactionState::kAutocommit;
-    if (pager_->state() == PagerState::kOpen) {
+    const bool implicit = transaction_state_ == TransactionState::Autocommit;
+    if (pager_->state() == PagerState::Open) {
       if (!pager_->TryBeginExclusiveMemoryRead() && !pager_->TryBeginFastWalRead()) {
         return false;
       }
@@ -278,11 +277,11 @@ class CoordinatorState final {
   [[nodiscard]] bool TryBeginFastExplicitWriteToken(TransactionStatementOptions options,
                                                     std::uint64_t& token_out,
                                                     TransactionWriter*& writer_out) noexcept {
-    if (terminal_phase_ != TerminalPhase::kNone || active_.has_value() ||
-        options.access != StatementAccess::kWrite || options.read_only ||
-        (options.rollback != StatementRollbackMode::kStatement &&
-         options.rollback != StatementRollbackMode::kTransaction) ||
-        options.uses_statement_journal || transaction_state_ == TransactionState::kAutocommit ||
+    if (terminal_phase_ != TerminalPhase::None || active_.has_value() ||
+        options.access != StatementAccess::Write || options.read_only ||
+        (options.rollback != StatementRollbackMode::StatementScope &&
+         options.rollback != StatementRollbackMode::TransactionScope) ||
+        options.uses_statement_journal || transaction_state_ == TransactionState::Autocommit ||
         !pager_->writable() || !pager_->in_write_transaction() || !savepoints_.empty() ||
         !writer_.has_value() ||
         next_statement_token_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -306,11 +305,10 @@ class CoordinatorState final {
   }
 
   [[nodiscard]] bool TrySucceedFastStatement(std::uint64_t token) noexcept {
-    if (!active_.has_value() || active_->token != token ||
-        terminal_phase_ != TerminalPhase::kNone) {
+    if (!active_.has_value() || active_->token != token || terminal_phase_ != TerminalPhase::None) {
       return false;
     }
-    if (active_->options.access == StatementAccess::kRead) {
+    if (active_->options.access == StatementAccess::Read) {
       if (!active_->implicit) {
         active_.reset();
         return true;
@@ -333,11 +331,11 @@ class CoordinatorState final {
   [[nodiscard]] bool TryBeginFastExplicitWriteStatement(
       TransactionStatementOptions options, std::uint64_t& token_out,
       std::unique_ptr<TransactionWriter>& writer_out) noexcept {
-    if (terminal_phase_ != TerminalPhase::kNone || active_.has_value() ||
-        options.access != StatementAccess::kWrite || options.read_only ||
-        (options.rollback != StatementRollbackMode::kStatement &&
-         options.rollback != StatementRollbackMode::kTransaction) ||
-        options.uses_statement_journal || transaction_state_ == TransactionState::kAutocommit ||
+    if (terminal_phase_ != TerminalPhase::None || active_.has_value() ||
+        options.access != StatementAccess::Write || options.read_only ||
+        (options.rollback != StatementRollbackMode::StatementScope &&
+         options.rollback != StatementRollbackMode::TransactionScope) ||
+        options.uses_statement_journal || transaction_state_ == TransactionState::Autocommit ||
         !pager_->writable() || !pager_->in_write_transaction() || !savepoints_.empty() ||
         !writer_.has_value() || reusable_statement_ == nullptr || reusable_writer_ == nullptr ||
         next_statement_token_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -361,35 +359,35 @@ class CoordinatorState final {
   }
 
   [[nodiscard]] Result<std::uint64_t> ReserveStatementToken(TransactionStatementOptions options) {
-    if (terminal_phase_ != TerminalPhase::kNone) {
+    if (terminal_phase_ != TerminalPhase::None) {
       return std::unexpected(Misuse("transaction cleanup must finish before a new statement"));
     }
-    if (options.access == StatementAccess::kWrite && !pager_->writable()) {
+    if (options.access == StatementAccess::Write && !pager_->writable()) {
       return std::unexpected(
-          MakeError(ErrorCode::kReadOnly, "attempt to write a readonly database"));
+          MakeError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
     }
     if (active_.has_value()) {
       return std::unexpected(Busy("another transaction statement is active"));
     }
     switch (options.access) {
-      case StatementAccess::kRead:
-      case StatementAccess::kWrite:
+      case StatementAccess::Read:
+      case StatementAccess::Write:
         break;
       default:
         return std::unexpected(Misuse("statement access mode is invalid"));
     }
     switch (options.rollback) {
-      case StatementRollbackMode::kTransaction:
-      case StatementRollbackMode::kStatement:
+      case StatementRollbackMode::TransactionScope:
+      case StatementRollbackMode::StatementScope:
         break;
       default:
         return std::unexpected(Misuse("statement rollback mode is invalid"));
     }
-    if (options.access == StatementAccess::kRead &&
-        options.rollback == StatementRollbackMode::kTransaction) {
+    if (options.access == StatementAccess::Read &&
+        options.rollback == StatementRollbackMode::TransactionScope) {
       return std::unexpected(Misuse("read statements cannot request transaction rollback"));
     }
-    if (options.access == StatementAccess::kWrite && options.read_only) {
+    if (options.access == StatementAccess::Write && options.read_only) {
       return std::unexpected(Misuse("read-only statements cannot request write access"));
     }
     if (next_statement_token_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -425,14 +423,14 @@ class CoordinatorState final {
 
   [[nodiscard]] Error FailStatementSetup(TransactionStatementOptions options, Error error) {
     const ErrorCode cause = error.code();
-    const bool resource_error = cause == ErrorCode::kOutOfMemory || cause == ErrorCode::kFull;
+    const bool resource_error = cause == ErrorCode::OutOfMemory || cause == ErrorCode::Full;
     const bool full_rollback =
-        cause == ErrorCode::kIo || (cause == ErrorCode::kInterrupted && !options.read_only) ||
-        (resource_error && (options.access == StatementAccess::kRead ||
-                            options.rollback == StatementRollbackMode::kTransaction ||
+        cause == ErrorCode::Io || (cause == ErrorCode::Interrupted && !options.read_only) ||
+        (resource_error && (options.access == StatementAccess::Read ||
+                            options.rollback == StatementRollbackMode::TransactionScope ||
                             !options.uses_statement_journal));
-    if (full_rollback && !active_.has_value() && terminal_phase_ == TerminalPhase::kNone &&
-        (!autocommit() || pager_->state() != PagerState::kOpen)) {
+    if (full_rollback && !active_.has_value() && terminal_phase_ == TerminalPhase::None &&
+        (!autocommit() || pager_->state() != PagerState::Open)) {
       const auto trip_mode = StatementTripMode(options, autocommit(), cause);
       auto failed = AutomaticFullRollback(std::move(error), trip_mode);
       if (failed.has_value()) {
@@ -477,7 +475,7 @@ class CoordinatorState final {
       if (!ended.has_value()) {
         return std::unexpected(CombineErrors(primary, ended.error(), "read cleanup"));
       }
-      if (primary.code() != ErrorCode::kBusy) {
+      if (primary.code() != ErrorCode::Busy) {
         return std::unexpected(std::move(primary));
       }
       auto retry = pager_->WaitBusy(busy_attempts);
@@ -497,29 +495,28 @@ class CoordinatorState final {
     if (active_.has_value()) {
       return std::unexpected(Busy("cannot begin a transaction with an active statement"));
     }
-    if (terminal_phase_ != TerminalPhase::kNone) {
+    if (terminal_phase_ != TerminalPhase::None) {
       return std::unexpected(Misuse("transaction cleanup must finish before begin"));
     }
-    if (transaction_state_ != TransactionState::kAutocommit ||
-        pager_->state() != PagerState::kOpen) {
+    if (transaction_state_ != TransactionState::Autocommit || pager_->state() != PagerState::Open) {
       return std::unexpected(Misuse("cannot start a transaction within a transaction"));
     }
     switch (mode) {
-      case TransactionMode::kDeferred:
-        transaction_state_ = TransactionState::kExplicit;
+      case TransactionMode::Deferred:
+        transaction_state_ = TransactionState::Explicit;
         return {};
-      case TransactionMode::kImmediate:
-      case TransactionMode::kExclusive:
+      case TransactionMode::Immediate:
+      case TransactionMode::Exclusive:
         break;
       default:
         return std::unexpected(Misuse("transaction mode is invalid"));
     }
 
-    auto begun = BeginFreshWriteTransaction(mode == TransactionMode::kExclusive);
+    auto begun = BeginFreshWriteTransaction(mode == TransactionMode::Exclusive);
     if (!begun.has_value()) {
       return begun;
     }
-    transaction_state_ = TransactionState::kExplicit;
+    transaction_state_ = TransactionState::Explicit;
     return {};
   }
 
@@ -527,36 +524,36 @@ class CoordinatorState final {
     if (active_.has_value()) {
       return std::unexpected(Busy("cannot commit with an active statement"));
     }
-    if (terminal_phase_ == TerminalPhase::kRollbackAttempt ||
-        terminal_phase_ == TerminalPhase::kRollbackCleanup) {
+    if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
+        terminal_phase_ == TerminalPhase::RollbackCleanup) {
       return std::unexpected(Misuse("rollback cleanup cannot be completed by commit"));
     }
-    if (terminal_phase_ == TerminalPhase::kCommitAttempt ||
-        terminal_phase_ == TerminalPhase::kCommitCleanup) {
+    if (terminal_phase_ == TerminalPhase::CommitAttempt ||
+        terminal_phase_ == TerminalPhase::CommitCleanup) {
       return ContinueCommit();
     }
-    if (transaction_state_ == TransactionState::kAutocommit) {
+    if (transaction_state_ == TransactionState::Autocommit) {
       return std::unexpected(Misuse("cannot commit without an active transaction"));
     }
 
-    if (pager_->state() == PagerState::kOpen) {
+    if (pager_->state() == PagerState::Open) {
       ResetLogicalState();
       return {};
     }
-    terminal_phase_ = TerminalPhase::kCommitAttempt;
+    terminal_phase_ = TerminalPhase::CommitAttempt;
     return ContinueCommit();
   }
 
   [[nodiscard]] Status Rollback() {
-    if (terminal_phase_ == TerminalPhase::kCommitCleanup) {
+    if (terminal_phase_ == TerminalPhase::CommitCleanup) {
       return std::unexpected(Misuse("committed transaction cleanup cannot be rolled back"));
     }
-    if (terminal_phase_ == TerminalPhase::kRollbackAttempt ||
-        terminal_phase_ == TerminalPhase::kRollbackCleanup) {
+    if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
+        terminal_phase_ == TerminalPhase::RollbackCleanup) {
       return ContinueRollback();
     }
-    if (transaction_state_ == TransactionState::kAutocommit && !active_.has_value() &&
-        pager_->state() == PagerState::kOpen && terminal_phase_ != TerminalPhase::kCommitAttempt) {
+    if (transaction_state_ == TransactionState::Autocommit && !active_.has_value() &&
+        pager_->state() == PagerState::Open && terminal_phase_ != TerminalPhase::CommitAttempt) {
       return std::unexpected(Misuse("cannot rollback without an active transaction"));
     }
 
@@ -571,7 +568,7 @@ class CoordinatorState final {
     if (!ready.has_value()) {
       return ready;
     }
-    if (terminal_phase_ != TerminalPhase::kNone) {
+    if (terminal_phase_ != TerminalPhase::None) {
       return std::unexpected(Misuse("transaction cleanup must finish before a new savepoint"));
     }
 
@@ -590,8 +587,8 @@ class CoordinatorState final {
         .name = std::move(owned_name),
         .pager_id = pager_id,
     });
-    if (transaction_state_ == TransactionState::kAutocommit) {
-      transaction_state_ = TransactionState::kSavepoint;
+    if (transaction_state_ == TransactionState::Autocommit) {
+      transaction_state_ = TransactionState::Savepoint;
     }
     return {};
   }
@@ -605,14 +602,14 @@ class CoordinatorState final {
     if (!found.has_value()) {
       return std::unexpected(Generic("no such savepoint"));
     }
-    if (transaction_state_ == TransactionState::kSavepoint && *found == 0U) {
-      if (terminal_phase_ == TerminalPhase::kRollbackAttempt ||
-          terminal_phase_ == TerminalPhase::kRollbackCleanup) {
+    if (transaction_state_ == TransactionState::Savepoint && *found == 0U) {
+      if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
+          terminal_phase_ == TerminalPhase::RollbackCleanup) {
         return std::unexpected(Misuse("rollback cleanup cannot be completed by savepoint release"));
       }
       return Commit();
     }
-    if (terminal_phase_ != TerminalPhase::kNone) {
+    if (terminal_phase_ != TerminalPhase::None) {
       return std::unexpected(Misuse("transaction cleanup must finish before savepoint release"));
     }
 
@@ -633,9 +630,9 @@ class CoordinatorState final {
     if (!ready.has_value()) {
       return ready;
     }
-    if (terminal_phase_ == TerminalPhase::kCommitCleanup ||
-        terminal_phase_ == TerminalPhase::kRollbackAttempt ||
-        terminal_phase_ == TerminalPhase::kRollbackCleanup) {
+    if (terminal_phase_ == TerminalPhase::CommitCleanup ||
+        terminal_phase_ == TerminalPhase::RollbackAttempt ||
+        terminal_phase_ == TerminalPhase::RollbackCleanup) {
       return std::unexpected(Misuse("transaction cleanup blocks savepoint rollback"));
     }
     const auto found = FindSavepoint(name.bytes());
@@ -658,7 +655,7 @@ class CoordinatorState final {
         return AutomaticFullRollback(std::move(rolled_back.error()), CursorAbortMode());
       }
       ++counters_.pager_savepoint_rollbacks;
-      terminal_phase_ = TerminalPhase::kNone;
+      terminal_phase_ = TerminalPhase::None;
     }
     savepoints_.erase(savepoints_.begin() + static_cast<std::ptrdiff_t>(*found + 1U),
                       savepoints_.end());
@@ -669,13 +666,13 @@ class CoordinatorState final {
     if (active_.has_value()) {
       return std::unexpected(Busy("another transaction statement is active"));
     }
-    if (terminal_phase_ != TerminalPhase::kNone) {
+    if (terminal_phase_ != TerminalPhase::None) {
       return std::unexpected(Misuse("transaction cleanup must finish before a new statement"));
     }
-    const bool implicit = transaction_state_ == TransactionState::kAutocommit;
-    const bool began_read = pager_->state() == PagerState::kOpen;
+    const bool implicit = transaction_state_ == TransactionState::Autocommit;
+    const bool began_read = pager_->state() == PagerState::Open;
 
-    if (options.access == StatementAccess::kRead) {
+    if (options.access == StatementAccess::Read) {
       if (began_read) {
         if (!pager_->TryBeginExclusiveMemoryRead()) {
           auto read = pager_->BeginRead();
@@ -716,11 +713,11 @@ class CoordinatorState final {
     }
 
     std::optional<JournalSavepointId> statement_savepoint;
-    if (!implicit && options.rollback == StatementRollbackMode::kStatement &&
+    if (!implicit && options.rollback == StatementRollbackMode::StatementScope &&
         options.uses_statement_journal) {
       auto created = pager_->CreateSavepoint();
       if (!created.has_value()) {
-        if (created.error().code() == ErrorCode::kOutOfMemory) {
+        if (created.error().code() == ErrorCode::OutOfMemory) {
           return std::unexpected(std::move(created.error()));
         }
         return AutomaticFullRollback(std::move(created.error()), CursorAbortMode());
@@ -774,7 +771,7 @@ class CoordinatorState final {
     if (active == nullptr) {
       return std::unexpected(SchemaChanged("transaction statement is stale"));
     }
-    if (active->options.access != StatementAccess::kWrite || !writer_.has_value() ||
+    if (active->options.access != StatementAccess::Write || !writer_.has_value() ||
         active->epoch_ended) {
       return std::unexpected(Misuse("transaction statement has no active writer"));
     }
@@ -786,22 +783,22 @@ class CoordinatorState final {
     if (active == nullptr) {
       return std::unexpected(SchemaChanged("transaction statement is stale"));
     }
-    if (terminal_phase_ == TerminalPhase::kCommitAttempt ||
-        terminal_phase_ == TerminalPhase::kCommitCleanup) {
+    if (terminal_phase_ == TerminalPhase::CommitAttempt ||
+        terminal_phase_ == TerminalPhase::CommitCleanup) {
       return ContinueCommit();
     }
-    if (terminal_phase_ == TerminalPhase::kRollbackAttempt ||
-        terminal_phase_ == TerminalPhase::kRollbackCleanup) {
+    if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
+        terminal_phase_ == TerminalPhase::RollbackCleanup) {
       return std::unexpected(Misuse("rollback cleanup cannot be completed by statement success"));
     }
-    if (active->options.access == StatementAccess::kRead) {
+    if (active->options.access == StatementAccess::Read) {
       return FinishReadStatement();
     }
 
     EndActiveWriterEpoch();
     if (const auto failure = pager_->write_failure_code(); failure.has_value()) {
       Error error = MakeError(*failure, "write statement requires transaction rollback");
-      if (!active->implicit && active->options.rollback == StatementRollbackMode::kStatement &&
+      if (!active->implicit && active->options.rollback == StatementRollbackMode::StatementScope &&
           active->savepoint.has_value()) {
         return std::unexpected(std::move(error));
       }
@@ -821,11 +818,11 @@ class CoordinatorState final {
     }
 
     writer_.reset();
-    terminal_phase_ = TerminalPhase::kCommitAttempt;
+    terminal_phase_ = TerminalPhase::CommitAttempt;
     auto committed = ContinueCommit();
     if (!committed.has_value()) {
       Error primary = std::move(committed.error());
-      if (terminal_phase_ == TerminalPhase::kCommitCleanup) {
+      if (terminal_phase_ == TerminalPhase::CommitCleanup) {
         return std::unexpected(std::move(primary));
       }
       return AutomaticFullRollback(std::move(primary), std::nullopt);
@@ -840,17 +837,17 @@ class CoordinatorState final {
     if (active == nullptr) {
       return std::unexpected(SchemaChanged("transaction statement is stale"));
     }
-    if (terminal_phase_ == TerminalPhase::kCommitCleanup) {
+    if (terminal_phase_ == TerminalPhase::CommitCleanup) {
       return std::unexpected(Misuse("committed statement cleanup cannot be rolled back"));
     }
-    if (terminal_phase_ == TerminalPhase::kRollbackAttempt ||
-        terminal_phase_ == TerminalPhase::kRollbackCleanup) {
+    if (terminal_phase_ == TerminalPhase::RollbackAttempt ||
+        terminal_phase_ == TerminalPhase::RollbackCleanup) {
       return ContinueRollback();
     }
-    const bool io_error = cause == ErrorCode::kIo;
-    const bool interrupted = cause == ErrorCode::kInterrupted;
-    const bool resource_error = cause == ErrorCode::kOutOfMemory || cause == ErrorCode::kFull;
-    if (active->options.access == StatementAccess::kRead && !io_error && !resource_error &&
+    const bool io_error = cause == ErrorCode::Io;
+    const bool interrupted = cause == ErrorCode::Interrupted;
+    const bool resource_error = cause == ErrorCode::OutOfMemory || cause == ErrorCode::Full;
+    if (active->options.access == StatementAccess::Read && !io_error && !resource_error &&
         (!interrupted || active->options.read_only)) {
       return FinishReadStatement();
     }
@@ -858,8 +855,8 @@ class CoordinatorState final {
     const StatementRollbackMode effective_rollback =
         mode_override.value_or(active->options.rollback);
     EndActiveWriterEpoch();
-    if (active->implicit || effective_rollback == StatementRollbackMode::kTransaction || io_error ||
-        interrupted ||
+    if (active->implicit || effective_rollback == StatementRollbackMode::TransactionScope ||
+        io_error || interrupted ||
         (!active->savepoint.has_value() &&
          (resource_error || !cause.has_value() || pager_->write_failure_code().has_value()))) {
       const auto trip_mode = StatementTripMode(active->options, active->implicit, cause);
@@ -970,21 +967,21 @@ class CoordinatorState final {
   [[nodiscard]] bool TryOpenTableBtreeFast(std::uint64_t token, PageNumber root_page,
                                            std::optional<TableBtreeWriter>& out) noexcept {
     return active_.has_value() && active_->token == token &&
-           active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
+           active_->options.access == StatementAccess::Write && writer_.has_value() &&
            !active_->epoch_ended && writer_->TryOpenTableBtreeFast(root_page, out);
   }
 
   [[nodiscard]] bool TryInsertTableRightmostFast(std::uint64_t token, PageNumber root_page,
                                                  std::int64_t rowid, ByteView payload) noexcept {
     return active_.has_value() && active_->token == token &&
-           active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
+           active_->options.access == StatementAccess::Write && writer_.has_value() &&
            !active_->epoch_ended && writer_->TryInsertTableRightmostFast(root_page, rowid, payload);
   }
 
   [[nodiscard]] bool TryValidateTableWriteRootFast(std::uint64_t token,
                                                    PageNumber root_page) noexcept {
     return active_.has_value() && active_->token == token &&
-           active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
+           active_->options.access == StatementAccess::Write && writer_.has_value() &&
            !active_->epoch_ended && writer_->TryValidateTableWriteRootFast(root_page);
   }
 
@@ -999,7 +996,7 @@ class CoordinatorState final {
 
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(std::uint64_t token, PageNumber root_page) {
     if (active_.has_value() && active_->token == token &&
-        active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
+        active_->options.access == StatementAccess::Write && writer_.has_value() &&
         !active_->epoch_ended) {
       return writer_->OpenTableBtree(root_page);
     }
@@ -1035,10 +1032,10 @@ class CoordinatorState final {
   [[nodiscard]] std::optional<BtreeCursorTripMode> StatementTripMode(
       TransactionStatementOptions options, bool implicit,
       std::optional<ErrorCode> cause) const noexcept {
-    const bool resource_error = cause == ErrorCode::kOutOfMemory || cause == ErrorCode::kFull;
+    const bool resource_error = cause == ErrorCode::OutOfMemory || cause == ErrorCode::Full;
     const bool uses_journal =
-        options.access == StatementAccess::kWrite && options.uses_statement_journal;
-    if (!implicit || cause == ErrorCode::kIo || cause == ErrorCode::kInterrupted ||
+        options.access == StatementAccess::Write && options.uses_statement_journal;
+    if (!implicit || cause == ErrorCode::Io || cause == ErrorCode::Interrupted ||
         (resource_error && !uses_journal)) {
       return CursorAbortMode();
     }
@@ -1108,7 +1105,7 @@ class CoordinatorState final {
     if (active == nullptr) {
       return;
     }
-    if (active->options.access == StatementAccess::kWrite && !active->epoch_ended &&
+    if (active->options.access == StatementAccess::Write && !active->epoch_ended &&
         writer_.has_value()) {
       writer_->EndManagedStatement();
       active->epoch_ended = true;
@@ -1139,7 +1136,7 @@ class CoordinatorState final {
       schema_reset_pending_ = true;
     }
     rollback_attempt_ = RollbackAttempt{.trip_mode = trip_mode, .cursor_fence = std::nullopt};
-    terminal_phase_ = TerminalPhase::kRollbackAttempt;
+    terminal_phase_ = TerminalPhase::RollbackAttempt;
     return ContinueRollback();
   }
 
@@ -1156,45 +1153,45 @@ class CoordinatorState final {
 
   [[nodiscard]] Status ContinueCommit() {
     switch (pager_->state()) {
-      case PagerState::kOpen:
+      case PagerState::Open:
         ResetLogicalState();
         return {};
-      case PagerState::kReader:
-        terminal_phase_ = TerminalPhase::kCommitCleanup;
+      case PagerState::Reader:
+        terminal_phase_ = TerminalPhase::CommitCleanup;
         return FinishReadCleanup();
-      case PagerState::kWriterLocked:
-      case PagerState::kWriterCacheModified:
-      case PagerState::kWriterDatabaseModified:
-      case PagerState::kWriterFinished:
-      case PagerState::kError:
+      case PagerState::WriterLocked:
+      case PagerState::WriterCacheModified:
+      case PagerState::WriterDatabaseModified:
+      case PagerState::WriterFinished:
+      case PagerState::Error:
         break;
     }
     const std::uint64_t generation_before_commit = pager_->write_transaction_generation();
     auto committed = pager_->Commit();
     if (!committed.has_value()) {
-      if (pager_->state() == PagerState::kWriterFinished) {
+      if (pager_->state() == PagerState::WriterFinished) {
         writer_.reset();
-        terminal_phase_ = TerminalPhase::kCommitCleanup;
-      } else if (committed.error().code() == ErrorCode::kBusy && !autocommit() &&
+        terminal_phase_ = TerminalPhase::CommitCleanup;
+      } else if (committed.error().code() == ErrorCode::Busy && !autocommit() &&
                  pager_->write_transaction_generation() == generation_before_commit) {
         // Explicit COMMIT hit lock contention before sealing the write phase:
         // keep writer_ and the transaction open so the caller can continue
         // mutating, retry COMMIT, or execute ROLLBACK.
-        terminal_phase_ = TerminalPhase::kNone;
+        terminal_phase_ = TerminalPhase::None;
       } else {
         writer_.reset();
-        terminal_phase_ = TerminalPhase::kCommitAttempt;
+        terminal_phase_ = TerminalPhase::CommitAttempt;
       }
       return committed;
     }
     writer_.reset();
     ++counters_.pager_commits;
-    terminal_phase_ = TerminalPhase::kCommitCleanup;
+    terminal_phase_ = TerminalPhase::CommitCleanup;
     return FinishReadCleanup();
   }
 
   [[nodiscard]] Status ContinueRollback() {
-    if (terminal_phase_ == TerminalPhase::kRollbackCleanup) {
+    if (terminal_phase_ == TerminalPhase::RollbackCleanup) {
       return FinishRollbackCleanup();
     }
     if (!rollback_attempt_.cursor_fence.has_value()) {
@@ -1202,34 +1199,34 @@ class CoordinatorState final {
           database_->PrepareRollbackCursors(rollback_attempt_.trip_mode));
     }
     switch (pager_->state()) {
-      case PagerState::kOpen:
-      case PagerState::kReader:
-        terminal_phase_ = TerminalPhase::kRollbackCleanup;
+      case PagerState::Open:
+      case PagerState::Reader:
+        terminal_phase_ = TerminalPhase::RollbackCleanup;
         return FinishRollbackCleanup();
-      case PagerState::kWriterLocked:
-      case PagerState::kWriterCacheModified:
-      case PagerState::kWriterDatabaseModified:
-      case PagerState::kWriterFinished:
-      case PagerState::kError:
+      case PagerState::WriterLocked:
+      case PagerState::WriterCacheModified:
+      case PagerState::WriterDatabaseModified:
+      case PagerState::WriterFinished:
+      case PagerState::Error:
         break;
     }
     auto rolled_back = pager_->Rollback();
     if (!rolled_back.has_value()) {
-      terminal_phase_ = TerminalPhase::kRollbackAttempt;
+      terminal_phase_ = TerminalPhase::RollbackAttempt;
       return rolled_back;
     }
     ++counters_.pager_rollbacks;
-    terminal_phase_ = TerminalPhase::kRollbackCleanup;
+    terminal_phase_ = TerminalPhase::RollbackCleanup;
     return FinishRollbackCleanup();
   }
 
   [[nodiscard]] Status EndReadForCompletion() {
-    if (pager_->state() == PagerState::kReader) {
+    if (pager_->state() == PagerState::Reader) {
       auto ended = pager_->EndRead();
       if (!ended.has_value()) {
         return ended;
       }
-    } else if (pager_->state() != PagerState::kOpen) {
+    } else if (pager_->state() != PagerState::Open) {
       return std::unexpected(Misuse("pager terminal cleanup is not ready"));
     }
     return {};
@@ -1264,8 +1261,8 @@ class CoordinatorState final {
     writer_.reset();
     active_.reset();
     savepoints_.clear();
-    transaction_state_ = TransactionState::kAutocommit;
-    terminal_phase_ = TerminalPhase::kNone;
+    transaction_state_ = TransactionState::Autocommit;
+    terminal_phase_ = TerminalPhase::None;
     schema_changed_ = false;
     rollback_attempt_ = {};
   }
@@ -1276,8 +1273,8 @@ class CoordinatorState final {
   std::optional<ActiveStatement> active_;
   std::vector<NamedSavepoint> savepoints_;
   std::uint64_t next_statement_token_ = 0;
-  TransactionState transaction_state_ = TransactionState::kAutocommit;
-  TerminalPhase terminal_phase_ = TerminalPhase::kNone;
+  TransactionState transaction_state_ = TransactionState::Autocommit;
+  TerminalPhase terminal_phase_ = TerminalPhase::None;
   bool schema_changed_ = false;
   bool schema_reset_pending_ = false;
   RollbackAttempt rollback_attempt_;
@@ -1360,11 +1357,11 @@ bool TransactionStatement::valid() const noexcept {
 }
 
 StatementAccess TransactionStatement::access() const noexcept {
-  return valid() ? impl_->access : StatementAccess::kRead;
+  return valid() ? impl_->access : StatementAccess::Read;
 }
 
 TransactionWriter* TransactionStatement::writer() noexcept {
-  return valid() && impl_->access == StatementAccess::kWrite ? impl_->writer.get() : nullptr;
+  return valid() && impl_->access == StatementAccess::Write ? impl_->writer.get() : nullptr;
 }
 
 Status TransactionStatement::Succeed() {
@@ -1480,7 +1477,7 @@ Result<TransactionCoordinator> TransactionCoordinator::Open(
   if (!pager.writable()) {
     return std::unexpected(Misuse("transaction coordinator requires a writable pager"));
   }
-  if (pager.state() != PagerState::kOpen || pager.in_read_transaction()) {
+  if (pager.state() != PagerState::Open || pager.in_read_transaction()) {
     return std::unexpected(Misuse("transaction coordinator requires an idle pager"));
   }
   try {
@@ -1497,7 +1494,7 @@ Result<TransactionCoordinator> TransactionCoordinator::OpenReadOnly(
     return std::unexpected(Misuse("transaction coordinator requires a B-tree database"));
   }
   const Pager& pager = database->pager();
-  if (pager.state() != PagerState::kOpen || pager.in_read_transaction()) {
+  if (pager.state() != PagerState::Open || pager.in_read_transaction()) {
     return std::unexpected(Misuse("transaction coordinator requires an idle pager"));
   }
   try {
@@ -1515,7 +1512,7 @@ bool TransactionCoordinator::autocommit() const noexcept {
 }
 
 TransactionState TransactionCoordinator::state() const noexcept {
-  return state_ == nullptr ? TransactionState::kAutocommit : state_->state();
+  return state_ == nullptr ? TransactionState::Autocommit : state_->state();
 }
 
 bool TransactionCoordinator::statement_active() const noexcept {
@@ -1536,11 +1533,11 @@ std::optional<PagerState> TransactionCoordinator::pager_state() const noexcept {
 }
 
 DatabaseLock TransactionCoordinator::database_lock() const noexcept {
-  return state_ == nullptr ? DatabaseLock::kNone : state_->database_lock();
+  return state_ == nullptr ? DatabaseLock::None : state_->database_lock();
 }
 
 JournalMode TransactionCoordinator::journal_mode() const noexcept {
-  return state_ == nullptr ? JournalMode::kDelete : state_->journal_mode();
+  return state_ == nullptr ? JournalMode::Delete : state_->journal_mode();
 }
 
 Result<JournalMode> TransactionCoordinator::SetJournalMode(JournalMode mode) {
@@ -1605,11 +1602,11 @@ void TransactionCoordinator::SetSynchronousLevel(std::uint8_t level) noexcept {
 }
 
 SynchronousMode TransactionCoordinator::synchronous_mode() const noexcept {
-  return state_ == nullptr ? SynchronousMode::kFull : state_->synchronous_mode();
+  return state_ == nullptr ? SynchronousMode::Full : state_->synchronous_mode();
 }
 
 std::uint8_t TransactionCoordinator::synchronous_level() const noexcept {
-  return state_ == nullptr ? static_cast<std::uint8_t>(SynchronousMode::kFull)
+  return state_ == nullptr ? static_cast<std::uint8_t>(SynchronousMode::Full)
                            : state_->synchronous_level();
 }
 
@@ -1724,22 +1721,22 @@ Result<TransactionStatement> TransactionCoordinator::BeginStatement(
   }
   {
     std::uint64_t fast_token = 0U;
-    if (options.access == StatementAccess::kRead &&
+    if (options.access == StatementAccess::Read &&
         state_->TryBeginFastReadStatement(options, fast_token)) {
       std::unique_ptr<TransactionStatement::Impl> impl = state_->TakeReusableStatement();
       impl->state = state_;
       impl->token = fast_token;
-      impl->access = StatementAccess::kRead;
+      impl->access = StatementAccess::Read;
       impl->writer.reset();
       return TransactionStatement{std::move(impl)};
     }
     std::unique_ptr<TransactionWriter> fast_writer;
-    if (options.access == StatementAccess::kWrite &&
+    if (options.access == StatementAccess::Write &&
         state_->TryBeginFastExplicitWriteStatement(options, fast_token, fast_writer)) {
       std::unique_ptr<TransactionStatement::Impl> impl = state_->TakeReusableStatement();
       impl->state = state_;
       impl->token = fast_token;
-      impl->access = StatementAccess::kWrite;
+      impl->access = StatementAccess::Write;
       impl->writer = std::move(fast_writer);
       return TransactionStatement{std::move(impl)};
     }
@@ -1752,7 +1749,7 @@ Result<TransactionStatement> TransactionCoordinator::BeginStatement(
     }
     reserved = true;
     std::unique_ptr<TransactionWriter> writer;
-    if (options.access == StatementAccess::kWrite) {
+    if (options.access == StatementAccess::Write) {
       auto capability = state_->CreateWriterCapability(*token);
       if (!capability.has_value()) {
         return std::unexpected(state_->FailStatementSetup(options, std::move(capability.error())));
@@ -1794,25 +1791,25 @@ bool TransactionCoordinator::TryBeginStatementFast(TransactionStatementOptions o
     return false;
   }
   std::uint64_t token = 0U;
-  if (options.access == StatementAccess::kRead) {
+  if (options.access == StatementAccess::Read) {
     if (!state_->TryBeginFastReadStatement(options, token, /*require_reusable_stmt=*/false)) {
       return false;
     }
     out = FastStatementToken{
         .token = token,
-        .access = StatementAccess::kRead,
+        .access = StatementAccess::Read,
         .writer = nullptr,
     };
     return true;
   }
-  if (options.access == StatementAccess::kWrite) {
+  if (options.access == StatementAccess::Write) {
     TransactionWriter* writer = nullptr;
     if (!state_->TryBeginFastExplicitWriteToken(options, token, writer)) {
       return false;
     }
     out = FastStatementToken{
         .token = token,
-        .access = StatementAccess::kWrite,
+        .access = StatementAccess::Write,
         .writer = writer,
     };
     return true;

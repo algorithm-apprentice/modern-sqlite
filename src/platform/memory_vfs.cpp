@@ -35,7 +35,7 @@ struct MemoryBlob final {
   std::mutex mutex;
   std::vector<ByteBuffer> blocks;
   std::uint64_t size = 0U;
-  DatabaseLock lock = DatabaseLock::kNone;
+  DatabaseLock lock = DatabaseLock::None;
   std::size_t open_handles = 0U;
 };
 
@@ -68,7 +68,7 @@ class MemoryVfs::MemoryFile final : public File {
           --blob_->open_handles;
         }
         if (blob_->open_handles == 0U) {
-          blob_->lock = DatabaseLock::kNone;
+          blob_->lock = DatabaseLock::None;
         }
       }
       if (mode_.delete_on_close && named_path_.has_value() && vfs_state_ != nullptr) {
@@ -111,7 +111,7 @@ class MemoryVfs::MemoryFile final : public File {
   [[nodiscard]] Status DoWriteAt(ByteView source, FileOffset offset) override try {
     if (!mode_.writable) {
       return std::unexpected(
-          Error::Create(ErrorCode::kReadOnly, "cannot write to a read-only in-memory file"));
+          Error::Create(ErrorCode::ReadOnly, "cannot write to a read-only in-memory file"));
     }
     if (source.empty()) {
       return {};
@@ -119,14 +119,13 @@ class MemoryVfs::MemoryFile final : public File {
     if (offset.value() >
         (std::numeric_limits<std::uint64_t>::max)() - static_cast<std::uint64_t>(source.size())) {
       return std::unexpected(
-          Error::Create(ErrorCode::kTooLarge, "in-memory file write range overflows 64 bits"));
+          Error::Create(ErrorCode::TooLarge, "in-memory file write range overflows 64 bits"));
     }
     const std::scoped_lock lock(blob_->mutex);
     const std::uint64_t end = offset.value() + static_cast<std::uint64_t>(source.size());
     const std::uint64_t needed_blocks_u64 = BlocksForByteSize(end);
     if (needed_blocks_u64 > (std::numeric_limits<std::size_t>::max)()) {
-      return std::unexpected(
-          Error::Create(ErrorCode::kTooLarge, "in-memory file exceeds capacity"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "in-memory file exceeds capacity"));
     }
     const auto needed_blocks = static_cast<std::size_t>(needed_blocks_u64);
     while (blob_->blocks.size() < needed_blocks) {
@@ -156,7 +155,7 @@ class MemoryVfs::MemoryFile final : public File {
   [[nodiscard]] Status DoTruncate(FileSize size) override {
     if (!mode_.writable) {
       return std::unexpected(
-          Error::Create(ErrorCode::kReadOnly, "cannot truncate a read-only in-memory file"));
+          Error::Create(ErrorCode::ReadOnly, "cannot truncate a read-only in-memory file"));
     }
     const std::scoped_lock lock(blob_->mutex);
     if (size.value() >= blob_->size) {
@@ -184,9 +183,9 @@ class MemoryVfs::MemoryFile final : public File {
 
   [[nodiscard]] Status DoLock(DatabaseLock target) override {
     if (!mode_.writable &&
-        static_cast<std::uint8_t>(target) > static_cast<std::uint8_t>(DatabaseLock::kShared)) {
+        static_cast<std::uint8_t>(target) > static_cast<std::uint8_t>(DatabaseLock::Shared)) {
       return std::unexpected(
-          Error::Create(ErrorCode::kReadOnly, "cannot acquire write lock on read-only file"));
+          Error::Create(ErrorCode::ReadOnly, "cannot acquire write lock on read-only file"));
     }
     const std::scoped_lock lock(blob_->mutex);
     if (static_cast<std::uint8_t>(target) > static_cast<std::uint8_t>(blob_->lock)) {
@@ -208,7 +207,7 @@ class MemoryVfs::MemoryFile final : public File {
   [[nodiscard]] Result<bool> DoHasReservedLock() override {
     const std::scoped_lock lock(blob_->mutex);
     return static_cast<std::uint8_t>(blob_->lock) >=
-           static_cast<std::uint8_t>(DatabaseLock::kReserved);
+           static_cast<std::uint8_t>(DatabaseLock::Reserved);
   }
 
   [[nodiscard]] std::optional<DatabaseLock> DoCurrentLock() const noexcept override {
@@ -219,21 +218,21 @@ class MemoryVfs::MemoryFile final : public File {
     return FileProperties{
         .sector_size = ByteCount{kMemoryBlockSize},
         .device_characteristics = DeviceCharacteristics{}
-                                      .With(DeviceCapability::kPowersafeOverwrite)
-                                      .With(DeviceCapability::kSafeAppend),
+                                      .With(DeviceCapability::PowersafeOverwrite)
+                                      .With(DeviceCapability::SafeAppend),
     };
   }
 
   [[nodiscard]] Result<std::optional<MutableByteView>> DoMapSharedMemory(
       SharedMemoryRegionIndex, ByteCount, SharedMemoryMapMode) override {
-    return std::unexpected(Error::Create(ErrorCode::kProtocol,
-                                         "in-memory databases do not support WAL shared memory"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Protocol, "in-memory databases do not support WAL shared memory"));
   }
 
   [[nodiscard]] Status DoLockSharedMemory(SharedMemoryLockRange, SharedMemoryLockOperation,
                                           SharedMemoryLockMode) override {
-    return std::unexpected(Error::Create(ErrorCode::kProtocol,
-                                         "in-memory databases do not support WAL shared memory"));
+    return std::unexpected(
+        Error::Create(ErrorCode::Protocol, "in-memory databases do not support WAL shared memory"));
   }
 
   void DoSharedMemoryBarrier() noexcept override {}
@@ -245,7 +244,7 @@ class MemoryVfs::MemoryFile final : public File {
   std::shared_ptr<MemoryBlob> blob_;
   std::optional<std::string> named_path_;
   MemoryFileMode mode_{};
-  std::atomic<DatabaseLock> current_lock_{DatabaseLock::kNone};
+  std::atomic<DatabaseLock> current_lock_{DatabaseLock::None};
 };
 
 MemoryVfs::MemoryVfs() : state_(std::make_shared<State>()) {}
@@ -260,13 +259,13 @@ Result<OpenedFile> MemoryVfs::DoOpen(std::optional<std::string_view> path,
         .file =
             std::make_unique<MemoryFile>(state_, std::move(blob), std::nullopt,
                                          MemoryFileMode{.writable = true, .delete_on_close = true}),
-        .access = FileAccessMode::kReadWrite,
+        .access = FileAccessMode::ReadWrite,
     };
   }
 
   const std::string key{*path};
   const MemoryFileMode mode{
-      .writable = options.access == FileAccessMode::kReadWrite,
+      .writable = options.access == FileAccessMode::ReadWrite,
       .delete_on_close = options.delete_on_close,
   };
 
@@ -277,7 +276,7 @@ Result<OpenedFile> MemoryVfs::DoOpen(std::optional<std::string_view> path,
     if (it != state_->files.end()) {
       if (options.exclusive_create) {
         return std::unexpected(
-            Error::Create(ErrorCode::kCannotOpen, "in-memory file already exists: " + key));
+            Error::Create(ErrorCode::CannotOpen, "in-memory file already exists: " + key));
       }
       const auto blob = it->second;
       file = std::make_unique<MemoryFile>(state_, blob, key, mode);
@@ -286,7 +285,7 @@ Result<OpenedFile> MemoryVfs::DoOpen(std::optional<std::string_view> path,
     } else {
       if (!options.create) {
         return std::unexpected(
-            Error::Create(ErrorCode::kCannotOpen, "in-memory file does not exist: " + key));
+            Error::Create(ErrorCode::CannotOpen, "in-memory file does not exist: " + key));
       }
       auto blob = std::make_shared<MemoryBlob>();
       file = std::make_unique<MemoryFile>(state_, blob, key, mode);

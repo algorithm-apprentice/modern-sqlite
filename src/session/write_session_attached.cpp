@@ -40,7 +40,7 @@ inline constexpr std::size_t kMaximumAttachedDatabases = 62U;
                                       .journal = journal_options,
                                       .create_if_missing = true,
                                   });
-  if (!opened.has_value() && !is_memory && opened.error().code() == ErrorCode::kReadOnly) {
+  if (!opened.has_value() && !is_memory && opened.error().code() == ErrorCode::ReadOnly) {
     is_read_only = true;
     opened = BtreeDatabase::Open(*vfs, effective_path, PagerOptions{});
   }
@@ -186,7 +186,7 @@ Status AttachedDatabaseManager::EnsureTempDatabase(bool in_explicit_tx,
     return std::unexpected(std::move(opened.error()));
   }
   if (in_explicit_tx) {
-    if (auto bg = (*opened)->coordinator.Begin(TransactionMode::kDeferred); !bg.has_value()) {
+    if (auto bg = (*opened)->coordinator.Begin(TransactionMode::Deferred); !bg.has_value()) {
       return bg;
     }
   }
@@ -202,16 +202,16 @@ Status AttachedDatabaseManager::EnsureTempDatabase(bool in_explicit_tx,
 Status AttachedDatabaseManager::Attach(std::string_view file_path, std::string_view schema_name,
                                        const std::atomic<bool>* interrupt_flag) {
   if (schema_name.empty()) {
-    return std::unexpected(AttachedError(ErrorCode::kGeneric, "invalid ATTACH schema name"));
+    return std::unexpected(AttachedError(ErrorCode::Generic, "invalid ATTACH schema name"));
   }
   if (CatalogNamesEqual(schema_name, "main") || CatalogNamesEqual(schema_name, "temp") ||
       FindBySchemaName(schema_name) != nullptr) {
     return std::unexpected(AttachedError(
-        ErrorCode::kGeneric, "database " + std::string{schema_name} + " is already in use"));
+        ErrorCode::Generic, "database " + std::string{schema_name} + " is already in use"));
   }
   if (attached_.size() >= kMaximumAttachedDatabases) {
     return std::unexpected(
-        AttachedError(ErrorCode::kGeneric, "too many attached databases - max 62"));
+        AttachedError(ErrorCode::Generic, "too many attached databases - max 62"));
   }
   const std::uint16_t db_index = next_attached_index_++;
   auto opened =
@@ -226,7 +226,7 @@ Status AttachedDatabaseManager::Attach(std::string_view file_path, std::string_v
 Status AttachedDatabaseManager::Detach(std::string_view schema_name) {
   if (CatalogNamesEqual(schema_name, "main") || CatalogNamesEqual(schema_name, "temp")) {
     return std::unexpected(
-        AttachedError(ErrorCode::kGeneric, "cannot detach database " + std::string{schema_name}));
+        AttachedError(ErrorCode::Generic, "cannot detach database " + std::string{schema_name}));
   }
   for (auto it = attached_.begin(); it != attached_.end(); ++it) {
     if (CatalogNamesEqual((*it)->schema_name, schema_name)) {
@@ -235,7 +235,7 @@ Status AttachedDatabaseManager::Detach(std::string_view schema_name) {
     }
   }
   return std::unexpected(
-      AttachedError(ErrorCode::kGeneric, "no such database: " + std::string{schema_name}));
+      AttachedError(ErrorCode::Generic, "no such database: " + std::string{schema_name}));
 }
 
 void AttachedDatabaseManager::FillCatalogSources(std::vector<AttachedCatalogDatabase>& out) const {
@@ -277,7 +277,7 @@ Status AttachedDatabaseManager::BeginTransaction(TransactionMode mode) {
     return {};
   }
   const auto begin_one = [&](AttachedDatabaseSlot& slot) -> Status {
-    const TransactionMode effective = slot.read_only ? TransactionMode::kDeferred : mode;
+    const TransactionMode effective = slot.read_only ? TransactionMode::Deferred : mode;
     return slot.coordinator.Begin(effective);
   };
   if (temp_db_ != nullptr) {
@@ -411,8 +411,8 @@ Status AttachedDatabaseManager::BeginExtraStatements(std::optional<std::uint16_t
   const auto begin_slot = [&](AttachedDatabaseSlot& slot) -> Status {
     const bool is_write = write_db_index.has_value() && *write_db_index == slot.database_index;
     const TransactionStatementOptions opts{
-        .access = is_write ? StatementAccess::kWrite : StatementAccess::kRead,
-        .rollback = is_write ? rollback_mode : StatementRollbackMode::kStatement,
+        .access = is_write ? StatementAccess::Write : StatementAccess::Read,
+        .rollback = is_write ? rollback_mode : StatementRollbackMode::StatementScope,
         .uses_statement_journal = is_write && uses_statement_journal,
         .read_only = !is_write,
     };

@@ -44,7 +44,7 @@ static_assert(!std::is_move_assignable_v<CatalogSnapshot>);
 }
 
 [[nodiscard]] CatalogIndexTerm ColumnTerm(std::size_t column, std::string collation = "BINARY",
-                                          SortOrder order = SortOrder::kAscending) {
+                                          SortOrder order = SortOrder::Ascending) {
   return CatalogIndexTerm{
       .target = ColumnId{column},
       .collation_name = std::move(collation),
@@ -55,7 +55,7 @@ static_assert(!std::is_move_assignable_v<CatalogSnapshot>);
 [[nodiscard]] CatalogIndexTerm ExpressionTerm(SchemaDefinitionId definition,
                                               ExpressionId expression,
                                               std::string collation = "BINARY",
-                                              SortOrder order = SortOrder::kAscending) {
+                                              SortOrder order = SortOrder::Ascending) {
   return CatalogIndexTerm{
       .target = ExpressionRef(definition, expression),
       .collation_name = std::move(collation),
@@ -67,7 +67,7 @@ static_assert(!std::is_move_assignable_v<CatalogSnapshot>);
   return CatalogIndexTerm{
       .target = RowIdIndexTerm{},
       .collation_name = "BINARY",
-      .order = SortOrder::kAscending,
+      .order = SortOrder::Ascending,
   };
 }
 
@@ -81,7 +81,7 @@ static_assert(!std::is_move_assignable_v<CatalogSnapshot>);
 
 void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidationCode code,
                            CatalogObjectKind owner_kind, std::size_t owner_index,
-                           CatalogMemberKind member_kind = CatalogMemberKind::kNone,
+                           CatalogMemberKind member_kind = CatalogMemberKind::None,
                            std::size_t member_index = 0) {
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(code, result.error().code);
@@ -166,7 +166,7 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
                   .name = "Name",
                   .declared_type = "TEXT",
                   .collation_name = "NOCASE",
-                  .not_null_conflict = ConflictAction::kDefault,
+                  .not_null_conflict = ConflictAction::Default,
                   .default_expression = ExpressionRef(SchemaDefinitionId{0}, default_expression),
               },
               CatalogColumnInput{
@@ -179,7 +179,7 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
               ExpressionRef(SchemaDefinitionId{0}, check_expression),
           },
       .rowid_alias = ColumnId{0},
-      .rowid_primary_key_conflict = ConflictAction::kDefault,
+      .rowid_primary_key_conflict = ConflictAction::Default,
       .statistics =
           TableStatistics{
               .has_stat1 = true,
@@ -192,9 +192,9 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "sqlite_autoindex_Items_1",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kUniqueConstraint,
+      .origin = IndexOrigin::UniqueConstraint,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -213,12 +213,12 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "score_idx",
       .table = TableId{0},
       .root_page = RootPageId{4},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 2,
       .terms =
           {
               ExpressionTerm(SchemaDefinitionId{1}, indexed_expression),
-              ColumnTerm(2, "BINARY", SortOrder::kDescending),
+              ColumnTerm(2, "BINARY", SortOrder::Descending),
               RowIdTerm(),
           },
       .partial_predicate = ExpressionRef(SchemaDefinitionId{1}, partial_predicate),
@@ -256,9 +256,9 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "sqlite_autoindex_strict_t_1",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kPrimaryKey,
+      .origin = IndexOrigin::PrimaryKey,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -294,13 +294,13 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "sqlite_autoindex_descending_pk_1",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kPrimaryKey,
+      .origin = IndexOrigin::PrimaryKey,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
-              ColumnTerm(0, "BINARY", SortOrder::kDescending),
+              ColumnTerm(0, "BINARY", SortOrder::Descending),
               RowIdTerm(),
           },
   });
@@ -348,13 +348,13 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "sqlite_autoindex_wr_1",
       .table = TableId{0},
       .root_page = RootPageId{2},
-      .origin = IndexOrigin::kPrimaryKey,
+      .origin = IndexOrigin::PrimaryKey,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 2,
       .terms =
           {
-              ColumnTerm(0, "BINARY", SortOrder::kDescending),
+              ColumnTerm(0, "BINARY", SortOrder::Descending),
               ColumnTerm(1),
               ColumnTerm(2, "NOCASE"),
           },
@@ -364,9 +364,9 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "sqlite_autoindex_wr_2",
       .table = TableId{0},
       .root_page = RootPageId{3},
-      .origin = IndexOrigin::kUniqueConstraint,
+      .origin = IndexOrigin::UniqueConstraint,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -380,9 +380,9 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "sqlite_autoindex_wr_3",
       .table = TableId{0},
       .root_page = RootPageId{4},
-      .origin = IndexOrigin::kUniqueConstraint,
+      .origin = IndexOrigin::UniqueConstraint,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -395,12 +395,12 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "wr_c_explicit",
       .table = TableId{0},
       .root_page = RootPageId{5},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .key_term_count = 1,
       .terms =
           {
               ColumnTerm(2, "NOCASE"),
-              ColumnTerm(0, "BINARY", SortOrder::kDescending),
+              ColumnTerm(0, "BINARY", SortOrder::Descending),
               ColumnTerm(1),
           },
   });
@@ -409,9 +409,9 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
       .name = "wr_a_explicit",
       .table = TableId{0},
       .root_page = RootPageId{6},
-      .origin = IndexOrigin::kCreateIndex,
+      .origin = IndexOrigin::CreateIndex,
       .unique = true,
-      .conflict_action = ConflictAction::kDefault,
+      .conflict_action = ConflictAction::Default,
       .key_term_count = 1,
       .terms =
           {
@@ -423,16 +423,16 @@ void ExpectValidationError(const CatalogSnapshotResult& result, CatalogValidatio
 }
 
 TEST(CatalogAffinity, MatchesSQLiteDeclaredTypePriority) {
-  EXPECT_EQ(TypeAffinity::kBlob, DetermineTypeAffinity(std::nullopt));
-  EXPECT_EQ(TypeAffinity::kNumeric, DetermineTypeAffinity(""));
-  EXPECT_EQ(TypeAffinity::kInteger, DetermineTypeAffinity("BLOBINT"));
-  EXPECT_EQ(TypeAffinity::kInteger, DetermineTypeAffinity("REALINT"));
-  EXPECT_EQ(TypeAffinity::kText, DetermineTypeAffinity("CLOBBER"));
-  EXPECT_EQ(TypeAffinity::kText, DetermineTypeAffinity("VARCHAR(20)"));
-  EXPECT_EQ(TypeAffinity::kBlob, DetermineTypeAffinity("BLOB"));
-  EXPECT_EQ(TypeAffinity::kReal, DetermineTypeAffinity("DOUBLE PRECISION"));
-  EXPECT_EQ(TypeAffinity::kNumeric, DetermineTypeAffinity("BOOLEAN"));
-  EXPECT_EQ(TypeAffinity::kNumeric, DetermineTypeAffinity("ANY"));
+  EXPECT_EQ(TypeAffinity::Blob, DetermineTypeAffinity(std::nullopt));
+  EXPECT_EQ(TypeAffinity::Numeric, DetermineTypeAffinity(""));
+  EXPECT_EQ(TypeAffinity::Integer, DetermineTypeAffinity("BLOBINT"));
+  EXPECT_EQ(TypeAffinity::Integer, DetermineTypeAffinity("REALINT"));
+  EXPECT_EQ(TypeAffinity::Text, DetermineTypeAffinity("CLOBBER"));
+  EXPECT_EQ(TypeAffinity::Text, DetermineTypeAffinity("VARCHAR(20)"));
+  EXPECT_EQ(TypeAffinity::Blob, DetermineTypeAffinity("BLOB"));
+  EXPECT_EQ(TypeAffinity::Real, DetermineTypeAffinity("DOUBLE PRECISION"));
+  EXPECT_EQ(TypeAffinity::Numeric, DetermineTypeAffinity("BOOLEAN"));
+  EXPECT_EQ(TypeAffinity::Numeric, DetermineTypeAffinity("ANY"));
 }
 
 TEST(CatalogSnapshot, OwnsDefinitionsObjectsAndStableDenseIdentity) {
@@ -449,11 +449,11 @@ TEST(CatalogSnapshot, OwnsDefinitionsObjectsAndStableDenseIdentity) {
   EXPECT_EQ(2U, table.root_page.value);
   ASSERT_EQ(3U, table.columns.size());
   EXPECT_EQ(std::optional<std::string>{"INTEGER"}, table.columns[0].declared_type);
-  EXPECT_EQ(TypeAffinity::kInteger, table.columns[0].affinity);
-  EXPECT_EQ(TypeAffinity::kText, table.columns[1].affinity);
-  EXPECT_EQ(TypeAffinity::kReal, table.columns[2].affinity);
-  EXPECT_EQ(std::optional{ConflictAction::kDefault}, table.columns[1].declared_not_null_conflict);
-  EXPECT_EQ(std::optional{ConflictAction::kDefault}, table.columns[1].effective_not_null_conflict);
+  EXPECT_EQ(TypeAffinity::Integer, table.columns[0].affinity);
+  EXPECT_EQ(TypeAffinity::Text, table.columns[1].affinity);
+  EXPECT_EQ(TypeAffinity::Real, table.columns[2].affinity);
+  EXPECT_EQ(std::optional{ConflictAction::Default}, table.columns[1].declared_not_null_conflict);
+  EXPECT_EQ(std::optional{ConflictAction::Default}, table.columns[1].effective_not_null_conflict);
   EXPECT_EQ(ColumnId{0}, table.rowid_alias);
   EXPECT_EQ(100U, table.statistics.estimated_rows);
 
@@ -531,16 +531,16 @@ TEST(CatalogSnapshot, DerivesStrictAffinityNullabilityAndConstructionTimeUniquen
   const CatalogTable& table = snapshot->table(TableId{0});
   const CatalogIndex& primary = snapshot->index(IndexId{0});
 
-  EXPECT_EQ(TypeAffinity::kBlob, table.columns[0].affinity);
-  EXPECT_EQ(TypeAffinity::kInteger, table.columns[1].affinity);
+  EXPECT_EQ(TypeAffinity::Blob, table.columns[0].affinity);
+  EXPECT_EQ(TypeAffinity::Integer, table.columns[1].affinity);
   EXPECT_FALSE(table.columns[1].declared_not_null_conflict.has_value());
-  EXPECT_EQ(ConflictAction::kAbort, table.columns[1].effective_not_null_conflict);
+  EXPECT_EQ(ConflictAction::Abort, table.columns[1].effective_not_null_conflict);
   EXPECT_FALSE(primary.unique_not_null);
   EXPECT_EQ(IndexId{0}, snapshot->primary_key_index(TableId{0}));
 
   const auto invalid = CatalogSnapshot::Create(MakeStrictCatalog("VARCHAR(10)"));
-  ExpectValidationError(invalid, CatalogValidationCode::kInvalidTableShape,
-                        CatalogObjectKind::kTable, 0, CatalogMemberKind::kColumn, 0);
+  ExpectValidationError(invalid, CatalogValidationCode::InvalidTableShape, CatalogObjectKind::Table,
+                        0, CatalogMemberKind::Column, 0);
 }
 
 TEST(CatalogSnapshot, RepresentsDescendingIntegerPrimaryKeyAsAnIndex) {
@@ -550,7 +550,7 @@ TEST(CatalogSnapshot, RepresentsDescendingIntegerPrimaryKeyAsAnIndex) {
   EXPECT_FALSE(table.rowid_alias.has_value());
   EXPECT_EQ(IndexId{0}, snapshot->primary_key_index(TableId{0}));
   const CatalogIndex& primary = snapshot->index(IndexId{0});
-  EXPECT_EQ(SortOrder::kDescending, primary.terms[0].order);
+  EXPECT_EQ(SortOrder::Descending, primary.terms[0].order);
   EXPECT_FALSE(primary.unique_not_null);
 }
 
@@ -559,15 +559,15 @@ TEST(CatalogSnapshot, RepresentsWithoutRowidPhysicalIndexShape) {
   const CatalogTable& table = snapshot->table(TableId{0});
 
   EXPECT_TRUE(table.without_rowid);
-  EXPECT_EQ(ConflictAction::kAbort, table.columns[0].effective_not_null_conflict);
-  EXPECT_EQ(ConflictAction::kAbort, table.columns[1].effective_not_null_conflict);
+  EXPECT_EQ(ConflictAction::Abort, table.columns[0].effective_not_null_conflict);
+  EXPECT_EQ(ConflictAction::Abort, table.columns[1].effective_not_null_conflict);
   EXPECT_EQ(IndexId{0}, snapshot->primary_key_index(TableId{0}));
 
   const CatalogIndex& primary = snapshot->index(IndexId{0});
   EXPECT_EQ(table.root_page, primary.root_page);
   EXPECT_TRUE(primary.unique_not_null);
   ASSERT_EQ(3U, primary.terms.size());
-  EXPECT_EQ(SortOrder::kDescending, primary.terms[0].order);
+  EXPECT_EQ(SortOrder::Descending, primary.terms[0].order);
   EXPECT_EQ(ColumnId{2}, std::get<ColumnId>(primary.terms[2].target));
   EXPECT_EQ("NOCASE", primary.terms[2].collation_name);
 
@@ -575,8 +575,8 @@ TEST(CatalogSnapshot, RepresentsWithoutRowidPhysicalIndexShape) {
   const CatalogIndex& automatic_a = snapshot->index(IndexId{2});
   const CatalogIndex& explicit_c = snapshot->index(IndexId{3});
   const CatalogIndex& explicit_a = snapshot->index(IndexId{4});
-  EXPECT_EQ(SortOrder::kAscending, automatic_c.terms[1].order);
-  EXPECT_EQ(SortOrder::kDescending, explicit_c.terms[1].order);
+  EXPECT_EQ(SortOrder::Ascending, automatic_c.terms[1].order);
+  EXPECT_EQ(SortOrder::Descending, explicit_c.terms[1].order);
   EXPECT_FALSE(automatic_a.unique_not_null);
   EXPECT_TRUE(explicit_a.unique_not_null);
   EXPECT_EQ(ColumnId{1}, std::get<ColumnId>(automatic_a.terms[1].target));
@@ -598,8 +598,8 @@ TEST(CatalogValidation, RejectsDuplicateNamespacesAndColumns) {
           },
   });
   const auto table_result = CatalogSnapshot::Create(std::move(duplicate_tables));
-  ExpectValidationError(table_result, CatalogValidationCode::kDuplicateName,
-                        CatalogObjectKind::kTable, 1);
+  ExpectValidationError(table_result, CatalogValidationCode::DuplicateName,
+                        CatalogObjectKind::Table, 1);
 
   CatalogInput duplicate_columns = MakeSimpleCatalog();
   duplicate_columns.tables[0].columns.push_back(CatalogColumnInput{
@@ -607,22 +607,22 @@ TEST(CatalogValidation, RejectsDuplicateNamespacesAndColumns) {
       .declared_type = "INT",
   });
   const auto column_result = CatalogSnapshot::Create(std::move(duplicate_columns));
-  ExpectValidationError(column_result, CatalogValidationCode::kDuplicateName,
-                        CatalogObjectKind::kTable, 0, CatalogMemberKind::kColumn, 1);
+  ExpectValidationError(column_result, CatalogValidationCode::DuplicateName,
+                        CatalogObjectKind::Table, 0, CatalogMemberKind::Column, 1);
 
   CatalogInput table_index_collision = MakeRowidCatalog();
   table_index_collision.indexes[1].name = "items";
   const auto collision_result = CatalogSnapshot::Create(std::move(table_index_collision));
-  ExpectValidationError(collision_result, CatalogValidationCode::kDuplicateName,
-                        CatalogObjectKind::kIndex, 1);
+  ExpectValidationError(collision_result, CatalogValidationCode::DuplicateName,
+                        CatalogObjectKind::Index, 1);
 }
 
 TEST(CatalogValidation, RejectsInvalidStringsReferencesAndDefinitionOwnership) {
   CatalogInput embedded_null = MakeSimpleCatalog();
   embedded_null.tables[0].name = std::string{"bad\0name", 8};
   const auto string_result = CatalogSnapshot::Create(std::move(embedded_null));
-  ExpectValidationError(string_result, CatalogValidationCode::kInvalidString,
-                        CatalogObjectKind::kTable, 0);
+  ExpectValidationError(string_result, CatalogValidationCode::InvalidString,
+                        CatalogObjectKind::Table, 0);
 
   CatalogInput invalid_default = MakeRowidCatalog();
   auto& default_expression = invalid_default.tables[0].columns[1].default_expression;
@@ -631,46 +631,46 @@ TEST(CatalogValidation, RejectsInvalidStringsReferencesAndDefinitionOwnership) {
   }
   default_expression.value().definition = SchemaDefinitionId{1};
   const auto default_result = CatalogSnapshot::Create(std::move(invalid_default));
-  ExpectValidationError(default_result, CatalogValidationCode::kDefinitionMismatch,
-                        CatalogObjectKind::kTable, 0, CatalogMemberKind::kDefaultExpression, 1);
+  ExpectValidationError(default_result, CatalogValidationCode::DefinitionMismatch,
+                        CatalogObjectKind::Table, 0, CatalogMemberKind::DefaultExpression, 1);
 
   CatalogInput unowned = MakeSimpleCatalog();
   unowned.definitions.push_back(ParseDefinition("CREATE TABLE orphan(x)"));
   const auto unowned_result = CatalogSnapshot::Create(std::move(unowned));
-  ExpectValidationError(unowned_result, CatalogValidationCode::kUnownedDefinition,
-                        CatalogObjectKind::kDefinition, 1);
+  ExpectValidationError(unowned_result, CatalogValidationCode::UnownedDefinition,
+                        CatalogObjectKind::Definition, 1);
 }
 
 TEST(CatalogValidation, RejectsInvalidRootsAndPhysicalIndexTerms) {
   CatalogInput reserved_root = MakeSimpleCatalog();
   reserved_root.tables[0].root_page = RootPageId{1};
   const auto reserved_result = CatalogSnapshot::Create(std::move(reserved_root));
-  ExpectValidationError(reserved_result, CatalogValidationCode::kInvalidRootPage,
-                        CatalogObjectKind::kTable, 0);
+  ExpectValidationError(reserved_result, CatalogValidationCode::InvalidRootPage,
+                        CatalogObjectKind::Table, 0);
 
   CatalogInput oversized_root = MakeRowidCatalog();
   oversized_root.indexes[0].root_page = RootPageId{std::numeric_limits<std::uint32_t>::max()};
   const auto oversized_result = CatalogSnapshot::Create(std::move(oversized_root));
-  ExpectValidationError(oversized_result, CatalogValidationCode::kInvalidRootPage,
-                        CatalogObjectKind::kIndex, 0);
+  ExpectValidationError(oversized_result, CatalogValidationCode::InvalidRootPage,
+                        CatalogObjectKind::Index, 0);
 
   CatalogInput duplicate_root = MakeRowidCatalog();
   duplicate_root.indexes[0].root_page = RootPageId{2};
   const auto root_result = CatalogSnapshot::Create(std::move(duplicate_root));
-  ExpectValidationError(root_result, CatalogValidationCode::kInvalidRootPage,
-                        CatalogObjectKind::kIndex, 0);
+  ExpectValidationError(root_result, CatalogValidationCode::InvalidRootPage,
+                        CatalogObjectKind::Index, 0);
 
   CatalogInput wrong_suffix_order = MakeWithoutRowidCatalog();
-  wrong_suffix_order.indexes[1].terms[1].order = SortOrder::kDescending;
+  wrong_suffix_order.indexes[1].terms[1].order = SortOrder::Descending;
   const auto suffix_result = CatalogSnapshot::Create(std::move(wrong_suffix_order));
-  ExpectValidationError(suffix_result, CatalogValidationCode::kInvalidIndexShape,
-                        CatalogObjectKind::kIndex, 1, CatalogMemberKind::kIndexTerm, 1);
+  ExpectValidationError(suffix_result, CatalogValidationCode::InvalidIndexShape,
+                        CatalogObjectKind::Index, 1, CatalogMemberKind::IndexTerm, 1);
 
   CatalogInput wrong_auto_name = MakeWithoutRowidCatalog();
   wrong_auto_name.indexes[2].name = "sqlite_autoindex_wr_4";
   const auto name_result = CatalogSnapshot::Create(std::move(wrong_auto_name));
-  ExpectValidationError(name_result, CatalogValidationCode::kInvalidIndexShape,
-                        CatalogObjectKind::kIndex, 2);
+  ExpectValidationError(name_result, CatalogValidationCode::InvalidIndexShape,
+                        CatalogObjectKind::Index, 2);
 }
 
 TEST(CatalogValidation, RejectsUnfoldedEquivalentAutomaticConstraints) {
@@ -678,12 +678,12 @@ TEST(CatalogValidation, RejectsUnfoldedEquivalentAutomaticConstraints) {
   CatalogIndexInput duplicate = input.indexes[2];
   duplicate.name = "sqlite_autoindex_wr_4";
   duplicate.root_page = RootPageId{7};
-  duplicate.terms[0].order = SortOrder::kDescending;
+  duplicate.terms[0].order = SortOrder::Descending;
   input.indexes.push_back(std::move(duplicate));
 
   const auto result = CatalogSnapshot::Create(std::move(input));
-  ExpectValidationError(result, CatalogValidationCode::kInvalidIndexShape,
-                        CatalogObjectKind::kIndex, 5);
+  ExpectValidationError(result, CatalogValidationCode::InvalidIndexShape, CatalogObjectKind::Index,
+                        5);
 }
 
 TEST(CatalogValidation, PreservesTolerantStatisticsButRejectsInvalidShape) {
@@ -697,20 +697,20 @@ TEST(CatalogValidation, PreservesTolerantStatisticsButRejectsInvalidShape) {
   CatalogInput too_many = MakeRowidCatalog();
   too_many.indexes[0].statistics.rows_per_prefix = {10, 5, 1};
   const auto count_result = CatalogSnapshot::Create(std::move(too_many));
-  ExpectValidationError(count_result, CatalogValidationCode::kInvalidStatistics,
-                        CatalogObjectKind::kIndex, 0, CatalogMemberKind::kStatisticValue, 2);
+  ExpectValidationError(count_result, CatalogValidationCode::InvalidStatistics,
+                        CatalogObjectKind::Index, 0, CatalogMemberKind::StatisticValue, 2);
 
   CatalogInput no_row = MakeRowidCatalog();
   no_row.indexes[1].statistics.unordered = true;
   const auto no_row_result = CatalogSnapshot::Create(std::move(no_row));
-  ExpectValidationError(no_row_result, CatalogValidationCode::kInvalidStatistics,
-                        CatalogObjectKind::kIndex, 1);
+  ExpectValidationError(no_row_result, CatalogValidationCode::InvalidStatistics,
+                        CatalogObjectKind::Index, 1);
 
   CatalogInput small_size = MakeRowidCatalog();
   small_size.tables[0].statistics.average_row_size = 1;
   const auto size_result = CatalogSnapshot::Create(std::move(small_size));
-  ExpectValidationError(size_result, CatalogValidationCode::kInvalidStatistics,
-                        CatalogObjectKind::kTable, 0, CatalogMemberKind::kStatisticValue, 0);
+  ExpectValidationError(size_result, CatalogValidationCode::InvalidStatistics,
+                        CatalogObjectKind::Table, 0, CatalogMemberKind::StatisticValue, 0);
 }
 
 }  // namespace

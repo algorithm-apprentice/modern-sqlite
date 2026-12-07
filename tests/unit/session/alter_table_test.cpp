@@ -53,7 +53,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   ASSERT_TRUE(prepared.statement.has_value());
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -77,7 +77,7 @@ Result<void> TryExec(WriteSession& session, std::string_view sql) {
       static_cast<void>(prepared->statement->Finalize());
       return std::unexpected(step.error());
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -86,11 +86,11 @@ Result<void> TryExec(WriteSession& session, std::string_view sql) {
 
 std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(*value.integer_value());
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       std::string s = std::to_string(*value.real_value());
       while (s.size() > 2U && s.back() == '0' && s[s.size() - 2U] != '.') {
         s.pop_back();
@@ -100,9 +100,9 @@ std::string FormatValue(const SqlValue& value) {
       }
       return s;
     }
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return std::string{value.text_value()->bytes()};
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return "<blob:" + std::to_string(value.blob_value()->size()) + ">";
   }
   return "?";
@@ -113,7 +113,7 @@ std::vector<std::string> QueryRows(WriteSession& session, std::string_view sql) 
   std::vector<std::string> rows;
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::string line;

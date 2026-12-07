@@ -32,11 +32,11 @@ Result<SyntaxTree> ParseAlterSql(Utf8View sql, std::string_view context) {
   auto parsed = ParseOne(sql);
   if (!parsed.has_value()) {
     return std::unexpected(AlterError(
-        ErrorCode::kGeneric,
+        ErrorCode::Generic,
         std::string{context} + ": " + std::string{ParseErrorCodeName(parsed.error().code)}));
   }
   if (!parsed->tree.has_value()) {
-    return std::unexpected(AlterError(ErrorCode::kGeneric, std::string{context} + ": empty SQL"));
+    return std::unexpected(AlterError(ErrorCode::Generic, std::string{context} + ": empty SQL"));
   }
   return std::move(*parsed->tree);
 }
@@ -81,8 +81,8 @@ struct SpanReplacement {
   Lexer lexer(Utf8View{name});
   const Token first = lexer.Next();
   const Token second = lexer.Next();
-  return !(first.kind == TokenKind::kIdentifier && first.span.begin().value() == 0U &&
-           first.span.end().value() == name.size() && second.kind == TokenKind::kEndOfInput);
+  return !(first.kind == TokenKind::Identifier && first.span.begin().value() == 0U &&
+           first.span.end().value() == name.size() && second.kind == TokenKind::EndOfInput);
 }
 
 [[nodiscard]] std::string QuoteSingleString(std::string_view value) {
@@ -143,11 +143,11 @@ struct SpanReplacement {
     }
     if (!deduped.empty() && r.end > deduped.back().begin) {
       return std::unexpected(
-          AlterError(ErrorCode::kInternal, "overlapping SQL rewrite spans during ALTER TABLE"));
+          AlterError(ErrorCode::Internal, "overlapping SQL rewrite spans during ALTER TABLE"));
     }
     if (r.begin > r.end || r.end > sql.size()) {
       return std::unexpected(
-          AlterError(ErrorCode::kInternal, "out-of-range SQL rewrite span during ALTER TABLE"));
+          AlterError(ErrorCode::Internal, "out-of-range SQL rewrite span during ALTER TABLE"));
     }
     deduped.push_back(std::move(r));
   }
@@ -1269,7 +1269,7 @@ class RenameColumnRewriter {
     const ExpressionId unwrapped = UnwrapParensAndCollate(tree_, root);
     const Expression& expr = tree_.expression(unwrapped);
     if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
-        lit != nullptr && lit->kind == LiteralKind::kString) {
+        lit != nullptr && lit->kind == LiteralKind::String) {
       MaybeReplaceColSpan(lit->token);
       return;
     }

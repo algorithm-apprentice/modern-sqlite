@@ -77,7 +77,7 @@ bool fail_allocations = false;
   const std::size_t allocations =
       allocation_fault::allocation_index.load(std::memory_order_relaxed);
   if (failure.has_value()) {
-    if (loaded.has_value() || loaded.error().code() != ErrorCode::kOutOfMemory) {
+    if (loaded.has_value() || loaded.error().code() != ErrorCode::OutOfMemory) {
       std::fprintf(stderr, "catalog default allocation prefix %zu did not report OOM\n", *failure);
       return std::nullopt;
     }
@@ -141,14 +141,14 @@ int main() try {
   const auto configured = modern_sqlite::LoadCatalog(**opened, options);
   fail_allocations = false;
   if (configured.has_value() ||
-      configured.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+      configured.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
     return 1;
   }
 
   fail_allocations = true;
   const auto defaults = modern_sqlite::LoadCatalog(**opened);
   fail_allocations = false;
-  if (defaults.has_value() || defaults.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+  if (defaults.has_value() || defaults.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
     return 1;
   }
 

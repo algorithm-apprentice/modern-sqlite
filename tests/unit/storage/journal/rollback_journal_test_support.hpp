@@ -53,7 +53,7 @@ class FixedMemoryFile final : public File {
   [[nodiscard]] Result<ByteCount> DoReadAt(MutableByteView destination,
                                            FileOffset offset) override {
     if (offset.value() > std::numeric_limits<std::size_t>::max()) {
-      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "test file offset is too large"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "test file offset is too large"));
     }
     const std::size_t start = static_cast<std::size_t>(offset.value());
     if (start >= state_->size) {
@@ -70,11 +70,11 @@ class FixedMemoryFile final : public File {
 
   [[nodiscard]] Status DoWriteAt(ByteView source, FileOffset offset) override {
     if (offset.value() > kFixedJournalCapacity) {
-      return std::unexpected(Error::Create(ErrorCode::kFull, "test file capacity exceeded"));
+      return std::unexpected(Error::Create(ErrorCode::Full, "test file capacity exceeded"));
     }
     const std::size_t start = static_cast<std::size_t>(offset.value());
     if (source.size() > kFixedJournalCapacity - start) {
-      return std::unexpected(Error::Create(ErrorCode::kFull, "test file capacity exceeded"));
+      return std::unexpected(Error::Create(ErrorCode::Full, "test file capacity exceeded"));
     }
     const std::size_t end = start + source.size();
     if (end > state_->size) {
@@ -89,7 +89,7 @@ class FixedMemoryFile final : public File {
 
   [[nodiscard]] Status DoTruncate(FileSize size) override {
     if (size.value() > kFixedJournalCapacity) {
-      return std::unexpected(Error::Create(ErrorCode::kFull, "test file capacity exceeded"));
+      return std::unexpected(Error::Create(ErrorCode::Full, "test file capacity exceeded"));
     }
     const std::size_t next_size = static_cast<std::size_t>(size.value());
     if (next_size > state_->size) {
@@ -211,7 +211,7 @@ class FixedMemoryVfs final : public Vfs {
                                           FileOpenOptions options) override {
     FixedFileState& state = path.has_value() ? journal_ : subjournal_;
     if (!state.present && !options.create) {
-      return std::unexpected(Error::Create(ErrorCode::kNotFound, "test file does not exist"));
+      return std::unexpected(Error::Create(ErrorCode::NotFound, "test file does not exist"));
     }
     if (options.create) {
       state.present = true;

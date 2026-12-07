@@ -34,14 +34,14 @@ enum class BtreeInsertMode : std::uint8_t;
 }  // namespace btree_internal
 
 enum class BtreeInsertMode : std::uint8_t {
-  kInsertOnly,
-  kReplace,
+  InsertOnly,
+  Replace,
 };
 
 struct BtreeDatabaseOptions {
   ByteCount reserved_bytes{0};
-  DatabaseSchemaFormat schema_format = DatabaseSchemaFormat::kFour;
-  DatabaseTextEncoding text_encoding = DatabaseTextEncoding::kUtf8;
+  DatabaseSchemaFormat schema_format = DatabaseSchemaFormat::Four;
+  DatabaseTextEncoding text_encoding = DatabaseTextEncoding::Utf8;
 };
 
 struct TableBtreeMutationRow {
@@ -114,7 +114,7 @@ class TableBtreeWriter final {
   [[nodiscard]] Result<bool> ContainsRowId(std::int64_t rowid) const;
   [[nodiscard]] Result<std::optional<std::int64_t>> MaxRowId() const;
   [[nodiscard]] Status Insert(std::int64_t rowid, ByteView payload,
-                              BtreeInsertMode mode = BtreeInsertMode::kInsertOnly);
+                              BtreeInsertMode mode = BtreeInsertMode::InsertOnly);
   [[nodiscard]] bool TryInsertRightmostFast(std::int64_t rowid, ByteView payload) noexcept;
   [[nodiscard]] Result<bool> UpdateExisting(std::int64_t rowid, ByteView payload,
                                             std::optional<TableLeafHint> leaf_hint = std::nullopt);

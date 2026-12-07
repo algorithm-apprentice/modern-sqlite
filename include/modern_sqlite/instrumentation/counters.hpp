@@ -88,41 +88,41 @@ inline constexpr std::size_t kAggregateWorkFirstTag = kProbeTagCount - kAggregat
 }
 
 enum class Counter : std::uint8_t {
-  kAllocations,
-  kBytesCopied,
-  kVfsCalls,
-  kPagesRead,
-  kPagesWritten,
-  kCacheHits,
-  kCacheMisses,
-  kBtreeComparisons,
-  kVmInstructions,
-  kPlannerWork,
+  Allocations,
+  BytesCopied,
+  VfsCalls,
+  PagesRead,
+  PagesWritten,
+  CacheHits,
+  CacheMisses,
+  BtreeComparisons,
+  VmInstructions,
+  PlannerWork,
 };
 
-inline constexpr std::size_t kCounterCount = static_cast<std::size_t>(Counter::kPlannerWork) + 1U;
+inline constexpr std::size_t kCounterCount = static_cast<std::size_t>(Counter::PlannerWork) + 1U;
 
 [[nodiscard]] constexpr std::string_view CounterName(Counter counter) noexcept {
   switch (counter) {
-    case Counter::kAllocations:
+    case Counter::Allocations:
       return "allocations";
-    case Counter::kBytesCopied:
+    case Counter::BytesCopied:
       return "bytes_copied";
-    case Counter::kVfsCalls:
+    case Counter::VfsCalls:
       return "vfs_calls";
-    case Counter::kPagesRead:
+    case Counter::PagesRead:
       return "pages_read";
-    case Counter::kPagesWritten:
+    case Counter::PagesWritten:
       return "pages_written";
-    case Counter::kCacheHits:
+    case Counter::CacheHits:
       return "cache_hits";
-    case Counter::kCacheMisses:
+    case Counter::CacheMisses:
       return "cache_misses";
-    case Counter::kBtreeComparisons:
+    case Counter::BtreeComparisons:
       return "btree_comparisons";
-    case Counter::kVmInstructions:
+    case Counter::VmInstructions:
       return "vm_instructions";
-    case Counter::kPlannerWork:
+    case Counter::PlannerWork:
       return "planner_work";
   }
   return "unknown";

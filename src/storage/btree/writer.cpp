@@ -44,27 +44,27 @@ namespace {
 }
 
 [[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return MakeError(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kCorruption, message);
+  return MakeError(ErrorCode::Corruption, message);
 }
 
 [[nodiscard]] Error NotFound(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kNotFound, message);
+  return MakeError(ErrorCode::NotFound, message);
 }
 
 [[nodiscard]] Error SchemaChanged(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kSchemaChanged, message);
+  return MakeError(ErrorCode::SchemaChanged, message);
 }
 
 [[nodiscard]] Error Protocol(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kProtocol, message);
+  return MakeError(ErrorCode::Protocol, message);
 }
 
 [[nodiscard]] Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kTooLarge, message);
+  return MakeError(ErrorCode::TooLarge, message);
 }
 
 }  // namespace
@@ -210,15 +210,15 @@ class BtreeWriterCore final {
       return std::unexpected(Misuse("database page geometry is invalid"));
     }
     switch (options.schema_format) {
-      case DatabaseSchemaFormat::kOne:
-      case DatabaseSchemaFormat::kTwo:
-      case DatabaseSchemaFormat::kThree:
-      case DatabaseSchemaFormat::kFour:
+      case DatabaseSchemaFormat::One:
+      case DatabaseSchemaFormat::Two:
+      case DatabaseSchemaFormat::Three:
+      case DatabaseSchemaFormat::Four:
         break;
       default:
         return std::unexpected(Misuse("database schema format is invalid"));
     }
-    if (options.text_encoding != DatabaseTextEncoding::kUtf8) {
+    if (options.text_encoding != DatabaseTextEncoding::Utf8) {
       return std::unexpected(Misuse("initial writable database requires UTF-8 encoding"));
     }
     auto next_geometry = BtreePageGeometry::Create(
@@ -232,7 +232,7 @@ class BtreeWriterCore final {
       return std::unexpected(std::move(page.error()));
     }
     if (page->frame().page_number() != PageNumber{1}) {
-      pager_->ReportWriteCoordinatorFailure(ErrorCode::kCorruption);
+      pager_->ReportWriteCoordinatorFailure(ErrorCode::Corruption);
       return std::unexpected(Corruption("database initialization did not allocate page one"));
     }
     auto mutable_bytes = page->mutable_bytes();
@@ -263,7 +263,7 @@ class BtreeWriterCore final {
     StoreBigEndian<std::uint32_t>(std::span<std::byte, 4>{bytes.data() + 56U, 4U},
                                   static_cast<std::uint32_t>(options.text_encoding));
     StoreBigEndian<std::uint32_t>(std::span<std::byte, 4>{bytes.data() + 96U, 4U}, 3'054'000U);
-    bytes[100] = static_cast<std::byte>(BtreePageType::kLeafTable);
+    bytes[100] = static_cast<std::byte>(BtreePageType::LeafTable);
     StoreBigEndian<std::uint16_t>(
         std::span<std::byte, 2>{bytes.data() + 105U, 2U},
         static_cast<std::uint16_t>(next_geometry->usable_size().value() == 65536U
@@ -399,7 +399,7 @@ class BtreeWriterCore final {
 
   [[nodiscard]] Status DropRoot(PageNumber root_page, BtreePageGeometry geometry) {
     if (root_page.value() >= 2U && database_->HasCursors(root_page)) {
-      return std::unexpected(MakeError(ErrorCode::kBusy, "B-tree root has open cursors"));
+      return std::unexpected(MakeError(ErrorCode::Busy, "B-tree root has open cursors"));
     }
     MutationPageOwner owner{*pager_};
     auto dropped = DropBtree(owner, geometry, root_page);
@@ -465,7 +465,7 @@ class BtreeWriterCore final {
       return std::unexpected(std::move(active.error()));
     }
     if (!geometry_.has_value() || database_->HasCursors(root_page) ||
-        record_options_.schema_format != RecordSchemaFormat::kFour) {
+        record_options_.schema_format != RecordSchemaFormat::Four) {
       return false;
     }
     const DatabaseHeader* const hdr = pager_->header();
@@ -517,7 +517,7 @@ class BtreeWriterCore final {
     const std::size_t hdr = leaf_page == PageNumber{1} ? 100U : 0U;
     const std::size_t usable_size = geom.usable_size().value();
     if (ro.size() < usable_size || hdr + 8U > usable_size ||
-        ro[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::kLeafTable)}) {
+        ro[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::LeafTable)}) {
       return false;
     }
     const auto first_freeblock = LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 1U, 2U).first<2U>());
@@ -690,7 +690,7 @@ class BtreeWriterCore final {
     const std::size_t hdr = leaf_page == PageNumber{1} ? 100U : 0U;
     const std::size_t usable_size = geom.usable_size().value();
     if (ro.size() < usable_size || hdr + 8U > usable_size ||
-        ro[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::kLeafTable)}) {
+        ro[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::LeafTable)}) {
       entry.rightmost_leaf_valid = false;
       return false;
     }
@@ -828,9 +828,9 @@ class BtreeWriterCore final {
   }
 
   enum class FastReplaceResult : std::uint8_t {
-    kFallback,
-    kNotFound,
-    kReplaced,
+    Fallback,
+    NotFound,
+    Replaced,
   };
 
   [[nodiscard]] static bool TryParseCachedPage(const PageFrame& frame, PageNumber expected_page,
@@ -998,11 +998,11 @@ class BtreeWriterCore final {
       std::optional<TableLeafHint> leaf_hint = std::nullopt) {
     const auto geom_opt = geometry_;
     if (!geom_opt.has_value()) {
-      return FastReplaceResult::kFallback;
+      return FastReplaceResult::Fallback;
     }
     const BtreePageGeometry geom = *geom_opt;
     if (payload.size() > geom.maximum_table_leaf_local_payload().value()) {
-      return FastReplaceResult::kFallback;
+      return FastReplaceResult::Fallback;
     }
     PageNumber cur_page = root_page;
     std::optional<std::size_t> found_offset;
@@ -1033,7 +1033,7 @@ class BtreeWriterCore final {
         if (view->TryDecodeLeafLocalCell(leaf_hint->cell_index, existing_local, &existing_rowid) &&
             existing_rowid == rowid) {
           if (existing_local.size() != payload.size()) {
-            return FastReplaceResult::kFallback;
+            return FastReplaceResult::Fallback;
           }
           cur_page = leaf_hint->leaf_page;
           found_offset = static_cast<std::size_t>(existing_local.data() - page_bytes.data());
@@ -1057,9 +1057,9 @@ class BtreeWriterCore final {
         }
         if (view->cell_count() == 0U) {
           if (depth == 0U && view->is_leaf()) {
-            return FastReplaceResult::kNotFound;
+            return FastReplaceResult::NotFound;
           }
-          return FastReplaceResult::kFallback;
+          return FastReplaceResult::Fallback;
         }
         auto search = view->SearchRowid(rowid);
         if (!search.has_value()) {
@@ -1085,12 +1085,12 @@ class BtreeWriterCore final {
           continue;
         }
         if (search->comparison != 0) {
-          return FastReplaceResult::kNotFound;
+          return FastReplaceResult::NotFound;
         }
         ByteView existing_local{};
         if (!view->TryDecodeLeafLocalCell(search->cell_index, existing_local) ||
             existing_local.size() != payload.size()) {
-          return FastReplaceResult::kFallback;
+          return FastReplaceResult::Fallback;
         }
         found_offset = static_cast<std::size_t>(existing_local.data() - page_bytes.data());
         leaf_pin.emplace(std::move(*pin));
@@ -1112,7 +1112,7 @@ class BtreeWriterCore final {
           std::memmove(fast_writable.data() + static_cast<std::ptrdiff_t>(*found_offset),
                        payload.data(), payload.size());
         }
-        return FastReplaceResult::kReplaced;
+        return FastReplaceResult::Replaced;
       }
     }
     auto wpin = [&]() -> Result<WritePagePin> {
@@ -1140,7 +1140,7 @@ class BtreeWriterCore final {
       std::memmove(writable->data() + static_cast<std::ptrdiff_t>(*found_offset), payload.data(),
                    payload.size());
     }
-    return FastReplaceResult::kReplaced;
+    return FastReplaceResult::Replaced;
   }
 
   [[nodiscard]] Pager& pager() const noexcept { return *pager_; }
@@ -1350,7 +1350,7 @@ class RetainedMutationCursorState {
     }
     if (!*restored) {
       return std::unexpected(
-          MakeError(saved ? ErrorCode::kNotFound : ErrorCode::kMisuse,
+          MakeError(saved ? ErrorCode::NotFound : ErrorCode::Misuse,
                     saved ? "original table row was deleted" : "table cursor is not positioned"));
     }
     return {};
@@ -1386,7 +1386,7 @@ namespace {
 [[nodiscard]] Result<std::shared_ptr<btree_internal::BtreeWriterCore>> OpenWriterCore(
     BtreeDatabase& database, bool managed, MutableByteView page_scratch) {
   Pager& pager = database.pager();
-  if (!pager.in_write_transaction() || pager.state() == PagerState::kWriterFinished) {
+  if (!pager.in_write_transaction() || pager.state() == PagerState::WriterFinished) {
     return std::unexpected(Misuse("B-tree write session requires an active write transaction"));
   }
   if (const auto failure = pager.write_failure_code(); failure.has_value()) {
@@ -1410,7 +1410,7 @@ namespace {
     if (!encoding.has_value()) {
       return std::unexpected(std::move(encoding.error()));
     }
-    if (*encoding != DatabaseTextEncoding::kUtf8 || header->largest_root_page().value() != 0U ||
+    if (*encoding != DatabaseTextEncoding::Utf8 || header->largest_root_page().value() != 0U ||
         header->incremental_vacuum() != 0U) {
       return std::unexpected(
           Protocol("writable B-tree session does not support this database format"));
@@ -1647,9 +1647,9 @@ Status TableBtreeWriter::Insert(std::int64_t rowid, ByteView payload, BtreeInser
   }
   PageNumber rightmost_leaf{};
   auto inserted = cursor->InsertTable(rowid, payload,
-                                      mode == BtreeInsertMode::kInsertOnly
-                                          ? btree_internal::BtreeInsertMode::kInsertOnly
-                                          : btree_internal::BtreeInsertMode::kReplace,
+                                      mode == BtreeInsertMode::InsertOnly
+                                          ? btree_internal::BtreeInsertMode::InsertOnly
+                                          : btree_internal::BtreeInsertMode::Replace,
                                       core_->workspace(), &rightmost_leaf);
   if (inserted.has_value() && rightmost_leaf.value() != 0U) {
     core_->UpdateRightmostHint({
@@ -1693,10 +1693,10 @@ Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView paylo
   if (!fast.has_value()) {
     return std::unexpected(std::move(fast.error()));
   }
-  if (*fast == btree_internal::BtreeWriterCore::FastReplaceResult::kReplaced) {
+  if (*fast == btree_internal::BtreeWriterCore::FastReplaceResult::Replaced) {
     return true;
   }
-  if (*fast == btree_internal::BtreeWriterCore::FastReplaceResult::kNotFound) {
+  if (*fast == btree_internal::BtreeWriterCore::FastReplaceResult::NotFound) {
     return false;
   }
   core_->InvalidateRightmostHint(root_page_);
@@ -1712,7 +1712,7 @@ Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView paylo
   if (!seek->exact) {
     return false;
   }
-  auto inserted = cursor->InsertTable(rowid, payload, btree_internal::BtreeInsertMode::kReplace,
+  auto inserted = cursor->InsertTable(rowid, payload, btree_internal::BtreeInsertMode::Replace,
                                       core_->workspace(), nullptr);
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
@@ -1736,7 +1736,7 @@ Result<bool> TableBtreeWriter::Delete(std::int64_t rowid) {
     return std::unexpected(std::move(cursor.error()));
   }
   auto deleted = cursor->DeleteTable(rowid, core_->workspace());
-  if (!deleted.has_value() && deleted.error().code() == ErrorCode::kNotFound) {
+  if (!deleted.has_value() && deleted.error().code() == ErrorCode::NotFound) {
     return false;
   }
   if (!deleted.has_value()) {
@@ -2021,7 +2021,7 @@ Result<std::optional<std::int64_t>> IndexBtreeWriter::FindPrefixRowId(
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
-  auto found = cursor->Seek(key, BtreeSeekMode::kGreaterOrEqual);
+  auto found = cursor->Seek(key, BtreeSeekMode::GreaterOrEqual);
   if (!found.has_value()) {
     return std::unexpected(std::move(found.error()));
   }
@@ -2069,9 +2069,9 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
   if (values.size() != comparison_info_.columns().size()) {
     return std::unexpected(Misuse("index values do not match comparison metadata"));
   }
-  if (values.size() == 2U && values[0].type() == SqlValueType::kInteger &&
-      values[1].type() == SqlValueType::kInteger) {
-    const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::kFour;
+  if (values.size() == 2U && values[0].type() == SqlValueType::Integer &&
+      values[1].type() == SqlValueType::Integer) {
+    const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
     std::array<std::byte, 24> stack_rec{};
     const auto encode_int = [allow_const](std::int64_t v, std::byte* dst,
                                           std::uint8_t& st_out) noexcept -> std::size_t {
@@ -2126,7 +2126,7 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
       return std::unexpected(std::move(cursor.error()));
     }
     std::vector<std::byte> scratch;
-    return cursor->InsertIndex(rec_view, values, btree_internal::BtreeInsertMode::kInsertOnly,
+    return cursor->InsertIndex(rec_view, values, btree_internal::BtreeInsertMode::InsertOnly,
                                scratch, core_->workspace(), true);
   }
   auto record = EncodeRecord(values, core_->record_options());
@@ -2139,12 +2139,12 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
     return std::unexpected(std::move(cursor.error()));
   }
   std::vector<std::byte> scratch;
-  return cursor->InsertIndex(record->view(), values, btree_internal::BtreeInsertMode::kInsertOnly,
+  return cursor->InsertIndex(record->view(), values, btree_internal::BtreeInsertMode::InsertOnly,
                              scratch, core_->workspace(), true);
 }
 
 Status IndexBtreeWriter::InsertEncoded(ByteView record) {
-  auto inserted = InsertEncodedRecord(record, btree_internal::BtreeInsertMode::kInsertOnly);
+  auto inserted = InsertEncodedRecord(record, btree_internal::BtreeInsertMode::InsertOnly);
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
   }
@@ -2152,7 +2152,7 @@ Status IndexBtreeWriter::InsertEncoded(ByteView record) {
 }
 
 Result<bool> IndexBtreeWriter::InsertOrReplaceEncoded(ByteView record) {
-  return InsertEncodedRecord(record, btree_internal::BtreeInsertMode::kReplace);
+  return InsertEncodedRecord(record, btree_internal::BtreeInsertMode::Replace);
 }
 
 Result<bool> IndexBtreeWriter::InsertIfAbsentEncoded(ByteView record) {
@@ -2237,7 +2237,7 @@ Status IndexBtreeAppendCursor::AppendSorted(const RecordView& record) {
   if (!valid.has_value()) {
     return valid;
   }
-  if (impl_->core_->record_options().schema_format == RecordSchemaFormat::kFour) {
+  if (impl_->core_->record_options().schema_format == RecordSchemaFormat::Four) {
     if (record.field_count() != impl_->cursor_->IndexColumns().size()) {
       return std::unexpected(Misuse("index append record does not match its physical metadata"));
     }
@@ -2280,7 +2280,7 @@ Status IndexBtreeAppendCursor::AppendSortedEncoded(ByteView encoded,
   if (!valid.has_value()) {
     return valid;
   }
-  if (impl_->core_->record_options().schema_format == RecordSchemaFormat::kFour &&
+  if (impl_->core_->record_options().schema_format == RecordSchemaFormat::Four &&
       expected_field_count == impl_->cursor_->IndexColumns().size()) {
     auto fast = impl_->cursor_->TryFastAppendIndexLeaf(encoded);
     if (!fast.has_value()) {
@@ -2356,7 +2356,7 @@ Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
   if (!seek->exact) {
     return std::unexpected(NotFound("encoded index key does not exist"));
   }
-  auto replaced = cursor->InsertIndexRecord(record, btree_internal::BtreeInsertMode::kReplace,
+  auto replaced = cursor->InsertIndexRecord(record, btree_internal::BtreeInsertMode::Replace,
                                             scratch, core_->workspace());
   if (!replaced.has_value()) {
     return std::unexpected(std::move(replaced.error()));
@@ -2383,7 +2383,7 @@ Result<bool> IndexBtreeWriter::Delete(std::span<const SqlValue> values) {
   }
   std::vector<std::byte> scratch;
   auto deleted = cursor->DeleteIndex(values, scratch, core_->workspace());
-  if (!deleted.has_value() && deleted.error().code() == ErrorCode::kNotFound) {
+  if (!deleted.has_value() && deleted.error().code() == ErrorCode::NotFound) {
     return false;
   }
   if (!deleted.has_value()) {
@@ -2408,7 +2408,7 @@ Result<bool> IndexBtreeWriter::DeleteEncoded(ByteView record) {
   }
   std::vector<std::byte> scratch;
   auto deleted = cursor->DeleteIndexRecord(record, scratch, core_->workspace());
-  if (!deleted.has_value() && deleted.error().code() == ErrorCode::kNotFound) {
+  if (!deleted.has_value() && deleted.error().code() == ErrorCode::NotFound) {
     return false;
   }
   if (!deleted.has_value()) {

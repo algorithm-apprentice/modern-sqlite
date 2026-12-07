@@ -14,13 +14,13 @@ namespace modern_sqlite::lowering_detail {
 
 ConflictAction PlanLowerer::EffectiveConflictAction(ConflictAction statement_conflict,
                                                     ConflictAction constraint_conflict) noexcept {
-  if (statement_conflict != ConflictAction::kDefault) {
+  if (statement_conflict != ConflictAction::Default) {
     return statement_conflict;
   }
-  if (constraint_conflict != ConflictAction::kDefault) {
+  if (constraint_conflict != ConflictAction::Default) {
     return constraint_conflict;
   }
-  return ConflictAction::kAbort;
+  return ConflictAction::Abort;
 }
 
 bool PlanLowerer::HasAnyReplaceConflict(const BoundMutationTarget& target,
@@ -28,12 +28,12 @@ bool PlanLowerer::HasAnyReplaceConflict(const BoundMutationTarget& target,
                                         bool check_rowid) noexcept {
   if (check_rowid &&
       EffectiveConflictAction(statement_conflict, target.rowid_primary_key_conflict) ==
-          ConflictAction::kReplace) {
+          ConflictAction::Replace) {
     return true;
   }
   for (const BoundIndexMaintenance& index : target.indexes) {
     if (index.unique && EffectiveConflictAction(statement_conflict, index.conflict_action) ==
-                            ConflictAction::kReplace) {
+                            ConflictAction::Replace) {
       return true;
     }
   }
@@ -45,12 +45,12 @@ LoweringResult<bool> PlanLowerer::HasUpdateReplaceConflict(const BoundMutationTa
   const ConflictAction stmt_conflict = update.conflict_action();
   if (update.changes_rowid() &&
       EffectiveConflictAction(stmt_conflict, target.rowid_primary_key_conflict) ==
-          ConflictAction::kReplace) {
+          ConflictAction::Replace) {
     return true;
   }
   for (const BoundIndexMaintenance& index : target.indexes) {
     if (!index.unique ||
-        EffectiveConflictAction(stmt_conflict, index.conflict_action) != ConflictAction::kReplace) {
+        EffectiveConflictAction(stmt_conflict, index.conflict_action) != ConflictAction::Replace) {
       continue;
     }
     auto affected = UpdateAffectsIndex(update, index);
@@ -72,13 +72,13 @@ bool PlanLowerer::NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
     if (column.rowid_alias || !column.not_null) {
       continue;
     }
-    if (is_update && column.generated_kind == GeneratedColumnKind::kNone &&
+    if (is_update && column.generated_kind == GeneratedColumnKind::None &&
         !IsUpdateColumnEffective(column.column)) {
       continue;
     }
     has_active_not_null = true;
     if (EffectiveConflictAction(statement_conflict, column.not_null_conflict) !=
-        ConflictAction::kAbort) {
+        ConflictAction::Abort) {
       return true;
     }
   }
@@ -94,7 +94,7 @@ bool PlanLowerer::NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
   const bool check_rowid = !is_update || bound_update_->changes_rowid();
   if (check_rowid &&
       EffectiveConflictAction(statement_conflict, target.rowid_primary_key_conflict) !=
-          ConflictAction::kAbort) {
+          ConflictAction::Abort) {
     return true;
   }
   for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
@@ -103,7 +103,7 @@ bool PlanLowerer::NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
     }
     const BoundIndexMaintenance& index = target.indexes[index_cursor.target_index];
     if (index.unique && EffectiveConflictAction(statement_conflict, index.conflict_action) !=
-                            ConflictAction::kAbort) {
+                            ConflictAction::Abort) {
       return true;
     }
   }
@@ -180,8 +180,8 @@ LoweringResult<void> PlanLowerer::AddAutoIncrementDescriptor(const BoundMutation
       .root_page = RootPageNumber(target.sequence_root_page->value),
       .columns =
           {
-              WriteColumnDescriptor{.affinity = TypeAffinity::kNone},
-              WriteColumnDescriptor{.affinity = TypeAffinity::kNone},
+              WriteColumnDescriptor{.affinity = TypeAffinity::None},
+              WriteColumnDescriptor{.affinity = TypeAffinity::None},
           },
       .rowid_alias = std::nullopt,
       .index_columns = {},
@@ -189,7 +189,7 @@ LoweringResult<void> PlanLowerer::AddAutoIncrementDescriptor(const BoundMutation
       .unique = false,
       .unique_not_null = false,
       .pending_root = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
       .database_index = target.database_index,
   };
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(descriptor)),
@@ -222,7 +222,7 @@ LoweringResult<void> PlanLowerer::AddInsertSourceDescriptors() {
       .field_count = static_cast<std::uint32_t>(col_count),
       .key_field_count = 1U,
       .key_columns = {OrderingColumnMetadata{.collation = *binary}},
-      .relation_purpose = RelationPurpose::kMaterialized,
+      .relation_purpose = RelationPurpose::Materialized,
   };
   auto relation = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_desc)),
                                        "unable to add INSERT source relation descriptor");
@@ -233,7 +233,7 @@ LoweringResult<void> PlanLowerer::AddInsertSourceDescriptors() {
 
   ReadCursorDescriptor cursor_desc{
       .root_page = RootPageNumber(0),
-      .storage = CursorStorageKind::kEphemeralTable,
+      .storage = CursorStorageKind::EphemeralTable,
       .record_field_count = static_cast<std::uint32_t>(col_count + 1U),
       .fields = {},
       .index_columns = {},
@@ -243,7 +243,7 @@ LoweringResult<void> PlanLowerer::AddInsertSourceDescriptors() {
   cursor_desc.fields.reserve(col_count);
   for (std::size_t idx = 0; idx < col_count; ++idx) {
     cursor_desc.fields.push_back(CursorFieldSource{
-        .kind = CursorFieldSourceKind::kRecordField,
+        .kind = CursorFieldSourceKind::RecordField,
         .record_field = static_cast<std::uint32_t>(idx + 1U),
     });
   }
@@ -270,20 +270,20 @@ LoweringResult<Label> PlanLowerer::EnsureSkipRowLabel(std::optional<Label>& skip
 LoweringResult<void> PlanLowerer::EmitConstraintFailure(ConflictAction action,
                                                         std::string_view message,
                                                         std::optional<Label>& skip_row) {
-  if (action == ConflictAction::kIgnore) {
+  if (action == ConflictAction::Ignore) {
     auto target = EnsureSkipRowLabel(skip_row);
     if (!target.has_value()) {
       return std::unexpected(std::move(target.error()));
     }
     return EmitJump(*target);
   }
-  BytecodeConflictAction bc_action = BytecodeConflictAction::kAbort;
-  if (action == ConflictAction::kRollback) {
-    bc_action = BytecodeConflictAction::kRollback;
-  } else if (action == ConflictAction::kFail) {
-    bc_action = BytecodeConflictAction::kFail;
+  BytecodeConflictAction bc_action = BytecodeConflictAction::Abort;
+  if (action == ConflictAction::Rollback) {
+    bc_action = BytecodeConflictAction::Rollback;
+  } else if (action == ConflictAction::Fail) {
+    bc_action = BytecodeConflictAction::Fail;
   }
-  if (bc_action == BytecodeConflictAction::kAbort) {
+  if (bc_action == BytecodeConflictAction::Abort) {
     auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
                                        "unable to mark constraint abort");
     if (!marked.has_value()) {
@@ -315,7 +315,7 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
       if (column.rowid_alias || !column.not_null) {
         continue;
       }
-      const bool is_generated = column.generated_kind != GeneratedColumnKind::kNone;
+      const bool is_generated = column.generated_kind != GeneratedColumnKind::None;
       if (only_generated != is_generated) {
         continue;
       }
@@ -323,21 +323,21 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
         continue;
       }
       ConflictAction action = EffectiveConflictAction(statement_conflict, column.not_null_conflict);
-      if (action == ConflictAction::kReplace) {
+      if (action == ConflictAction::Replace) {
         if (pass == 1 || is_generated || !column.has_default) {
-          action = ConflictAction::kAbort;
+          action = ConflictAction::Abort;
         }
       } else if (pass == 1) {
         continue;
       }
       const RegisterId col_reg{values_first.value() + static_cast<std::uint32_t>(index)};
-      if (action == ConflictAction::kReplace) {
+      if (action == ConflictAction::Replace) {
         auto ok = CreateLabel();
         if (!ok.has_value()) {
           return std::unexpected(std::move(ok.error()));
         }
         auto jumped = ConvertProgramResult(
-            AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::kIfNotNull, *ok),
+            AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::IfNotNull, *ok),
             "unable to emit NOT NULL REPLACE jump");
         if (!jumped.has_value()) {
           return std::unexpected(std::move(jumped.error()));
@@ -372,13 +372,13 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
           return bound;
         }
         saw_replace = true;
-      } else if (action == ConflictAction::kIgnore) {
+      } else if (action == ConflictAction::Ignore) {
         auto target_label = EnsureSkipRowLabel(skip_row);
         if (!target_label.has_value()) {
           return std::unexpected(std::move(target_label.error()));
         }
         auto jumped = ConvertProgramResult(
-            AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::kIfNull, *target_label),
+            AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::IfNull, *target_label),
             "unable to emit NOT NULL IGNORE jump");
         if (!jumped.has_value()) {
           return std::unexpected(std::move(jumped.error()));
@@ -389,7 +389,7 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
           return std::unexpected(std::move(ok.error()));
         }
         auto jumped = ConvertProgramResult(
-            AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::kIfNotNull, *ok),
+            AssumeValue(builder_).EmitJumpIf(col_reg, JumpCondition::IfNotNull, *ok),
             "unable to emit NOT NULL check jump");
         if (!jumped.has_value()) {
           return std::unexpected(std::move(jumped.error()));
@@ -424,19 +424,19 @@ LoweringResult<void> PlanLowerer::EmitStrictTypeChecks(const BoundMutationTarget
     if (col.rowid_alias || !col.declared_type.has_value()) {
       continue;
     }
-    if (skip_generated && col.generated_kind != GeneratedColumnKind::kNone) {
+    if (skip_generated && col.generated_kind != GeneratedColumnKind::None) {
       continue;
     }
     const std::string_view type_name = *col.declared_type;
-    StrictColumnType strict_type = StrictColumnType::kAny;
+    StrictColumnType strict_type = StrictColumnType::Any;
     if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
-      strict_type = StrictColumnType::kInt;
+      strict_type = StrictColumnType::Int;
     } else if (CatalogNamesEqual(type_name, "REAL")) {
-      strict_type = StrictColumnType::kReal;
+      strict_type = StrictColumnType::Real;
     } else if (CatalogNamesEqual(type_name, "TEXT")) {
-      strict_type = StrictColumnType::kText;
+      strict_type = StrictColumnType::Text;
     } else if (CatalogNamesEqual(type_name, "BLOB")) {
-      strict_type = StrictColumnType::kBlob;
+      strict_type = StrictColumnType::Blob;
     } else {
       continue;
     }
@@ -487,7 +487,7 @@ LoweringResult<void> PlanLowerer::EmitGeneratedColumns(const BoundMutationTarget
                                 }),
   };
   for (const BoundGeneratedColumn& gen : target.generated_columns) {
-    if (virtual_only && gen.kind != GeneratedColumnKind::kVirtual) {
+    if (virtual_only && gen.kind != GeneratedColumnKind::Virtual) {
       continue;
     }
     const BoundMutationColumn& col = target.columns[gen.column.value];
@@ -495,12 +495,12 @@ LoweringResult<void> PlanLowerer::EmitGeneratedColumns(const BoundMutationTarget
     if (auto emitted = EmitExpression(gen.expression, dest); !emitted.has_value()) {
       return emitted;
     }
-    if (col.affinity == TypeAffinity::kReal) {
+    if (col.affinity == TypeAffinity::Real) {
       if (auto applied = Append(RealStorageAffinityInstruction{.input = dest, .output = dest});
           !applied.has_value()) {
         return applied;
       }
-    } else if (col.affinity != TypeAffinity::kNone && col.affinity != TypeAffinity::kBlob) {
+    } else if (col.affinity != TypeAffinity::None && col.affinity != TypeAffinity::Blob) {
       if (auto applied = Append(
               ApplyAffinityInstruction{.input = dest, .affinity = col.affinity, .output = dest});
           !applied.has_value()) {
@@ -509,17 +509,17 @@ LoweringResult<void> PlanLowerer::EmitGeneratedColumns(const BoundMutationTarget
     }
     if (target.strict && col.declared_type.has_value()) {
       const std::string_view type_name = *col.declared_type;
-      StrictColumnType strict_type = StrictColumnType::kAny;
+      StrictColumnType strict_type = StrictColumnType::Any;
       if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
-        strict_type = StrictColumnType::kInt;
+        strict_type = StrictColumnType::Int;
       } else if (CatalogNamesEqual(type_name, "REAL")) {
-        strict_type = StrictColumnType::kReal;
+        strict_type = StrictColumnType::Real;
       } else if (CatalogNamesEqual(type_name, "TEXT")) {
-        strict_type = StrictColumnType::kText;
+        strict_type = StrictColumnType::Text;
       } else if (CatalogNamesEqual(type_name, "BLOB")) {
-        strict_type = StrictColumnType::kBlob;
+        strict_type = StrictColumnType::Blob;
       }
-      if (strict_type != StrictColumnType::kAny) {
+      if (strict_type != StrictColumnType::Any) {
         auto msg_const = AddConstant(
             SqlValue::Text("cannot store value in " + std::string{type_name} + " column " +
                            std::string{target.table_name} + "." + std::string{col.name}));
@@ -554,9 +554,9 @@ LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget
     return {};
   }
   ConflictAction action =
-      statement_conflict != ConflictAction::kDefault ? statement_conflict : ConflictAction::kAbort;
-  if (action == ConflictAction::kReplace) {
-    action = ConflictAction::kAbort;
+      statement_conflict != ConflictAction::Default ? statement_conflict : ConflictAction::Abort;
+  if (action == ConflictAction::Replace) {
+    action = ConflictAction::Abort;
   }
   struct RestoreCheckBinding {
     std::optional<CheckRegisterBinding>& slot;
@@ -581,7 +581,7 @@ LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget
         for (std::size_t col_idx = 0; col_idx < check.references_column.size(); ++col_idx) {
           if (check.references_column[col_idx] &&
               (IsUpdateColumnEffective(ColumnId{col_idx}) ||
-               target.columns[col_idx].generated_kind != GeneratedColumnKind::kNone)) {
+               target.columns[col_idx].generated_kind != GeneratedColumnKind::None)) {
             references_updated = true;
             break;
           }
@@ -600,7 +600,7 @@ LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget
       return std::unexpected(std::move(ok.error()));
     }
     auto jumped = ConvertProgramResult(
-        AssumeValue(builder_).EmitJumpIf(*result_reg, JumpCondition::kIfTrueOrNull, *ok),
+        AssumeValue(builder_).EmitJumpIf(*result_reg, JumpCondition::IfTrueOrNull, *ok),
         "unable to emit CHECK constraint pass jump");
     if (!jumped.has_value()) {
       return std::unexpected(std::move(jumped.error()));
@@ -625,10 +625,10 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
   const bool check_rowid = !is_update || bound_update_->changes_rowid();
 
   const auto emit_rowid = [&](bool replace_phase) -> LoweringResult<void> {
-    if (!check_rowid || (rowid_action == ConflictAction::kReplace) != replace_phase) {
+    if (!check_rowid || (rowid_action == ConflictAction::Replace) != replace_phase) {
       return {};
     }
-    if (!replace_phase && rowid_action == ConflictAction::kAbort) {
+    if (!replace_phase && rowid_action == ConflictAction::Abort) {
       if (!is_update) {
         auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
                                            "unable to mark rowid check abort");
@@ -697,7 +697,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
       }
       const ConflictAction idx_action =
           EffectiveConflictAction(statement_conflict, maintenance.conflict_action);
-      if ((idx_action == ConflictAction::kReplace) != replace_phase) {
+      if ((idx_action == ConflictAction::Replace) != replace_phase) {
         continue;
       }
       auto key = EmitMutationIndexKey(target, maintenance,
@@ -708,7 +708,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
       if (!key.has_value()) {
         return std::unexpected(std::move(key.error()));
       }
-      if (!replace_phase && idx_action == ConflictAction::kAbort) {
+      if (!replace_phase && idx_action == ConflictAction::Abort) {
         auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
                                            "unable to mark unique index abort");
         if (!marked.has_value()) {
@@ -876,8 +876,8 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
   const bool preapply_affinity = target.strict || has_generated || !index_write_cursors_.empty() ||
                                  !target.check_constraints.empty();
   const TableRecordAffinityMode affinity_mode = preapply_affinity
-                                                    ? TableRecordAffinityMode::kAffinityPreapplied
-                                                    : TableRecordAffinityMode::kApplyColumnAffinity;
+                                                    ? TableRecordAffinityMode::AffinityPreapplied
+                                                    : TableRecordAffinityMode::ApplyColumnAffinity;
   // SQLite computes generated columns (and STRICT OP_TypeCheck) right after rowid resolution,
   // before NOT NULL ON CONFLICT REPLACE default substitution, then recomputes after REPLACE.
   if (target.strict && has_generated) {

@@ -20,7 +20,7 @@ constexpr std::size_t kPreparationWideColumns = 512;
 constexpr std::size_t kPreparationCleanupIterations = 1'000;
 constexpr std::uint64_t kPreparationFixturePages = 4'866;
 constexpr modern_sqlite::ReadSessionOptions kPreparationSessionOptions{
-    .temporary_storage = {.mode = modern_sqlite::TemporaryStoreMode::kMemory},
+    .temporary_storage = {.mode = modern_sqlite::TemporaryStoreMode::Memory},
 };
 
 enum class PreparationPhase : std::uint8_t { Parse, Prepare };
@@ -298,12 +298,12 @@ template <typename Callable>
                                             std::uint64_t profile_iterations) {
   PreparationCompletion completion;
   if (phase == PreparationPhase::Parse) {
-    if (engine == EngineKind::kModern) {
+    if (engine == EngineKind::Modern) {
       return MeasurePreparation(
           [&] {
             auto parsed = modern_sqlite::ParseOne(modern_sqlite::Utf8View{definition.sql});
             if (!parsed.has_value()) {
-              if (parsed.error().code != modern_sqlite::ParseErrorCode::kUnexpectedToken) {
+              if (parsed.error().code != modern_sqlite::ParseErrorCode::UnexpectedToken) {
                 throw BenchmarkMismatch{"Modern parse returned a non-syntax failure"};
               }
               return PreparationOutcome{.consumed = parsed.error().next_offset.value()};
@@ -325,7 +325,7 @@ template <typename Callable>
         },
         definition, phase, mode, profile_iterations, completion, parser.get());
   }
-  if (engine == EngineKind::kModern) {
+  if (engine == EngineKind::Modern) {
     auto session = TakeResult(
         modern_sqlite::ReadSession::Open(database_path.string(), kPreparationSessionOptions),
         "Modern preparation session");
@@ -333,7 +333,7 @@ template <typename Callable>
         [&] {
           auto prepared = session.Prepare(modern_sqlite::Utf8View{definition.sql});
           if (!prepared.has_value()) {
-            if (prepared.error().code() != modern_sqlite::ErrorCode::kGeneric ||
+            if (prepared.error().code() != modern_sqlite::ErrorCode::Generic ||
                 !prepared.error().message().starts_with("parse failed with unexpected_token")) {
               throw BenchmarkMismatch{"Modern prepare returned a non-syntax failure"};
             }
@@ -449,8 +449,8 @@ void PrintPreparationReport(EngineKind engine, PreparationPhase phase,
             << R"(,"statement_steps":0,"statement_resets":0},"effective_configuration":)";
   if (phase == PreparationPhase::Prepare) {
     const bool memory =
-        engine == EngineKind::kSqlite || kPreparationSessionOptions.temporary_storage.mode ==
-                                             modern_sqlite::TemporaryStoreMode::kMemory;
+        engine == EngineKind::Sqlite || kPreparationSessionOptions.temporary_storage.mode ==
+                                            modern_sqlite::TemporaryStoreMode::Memory;
     PrintConfiguration(std::cout, memory ? "memory" : "file");
   } else {
     std::cout << "{\"catalog\":false,\"statement_scope\":\"SELECT\","

@@ -105,29 +105,29 @@ class BenchmarkMismatch final : public std::runtime_error {
 };
 
 enum class EngineKind : std::uint8_t {
-  kModern,
-  kSqlite,
+  Modern,
+  Sqlite,
 };
 
 enum class WorkloadKind : std::uint8_t {
-  kPointPresent,
-  kPointMissing,
-  kScan,
-  kIndexEqualityCoveringHit,
-  kIndexEqualityCoveringMiss,
-  kIndexEqualityNoncoveringHit,
-  kIndexMultiEqualityCovering,
-  kIndexRangeCovering,
-  kIndexRangeNoncovering,
-  kIndexUnselectiveNoncovering,
-  kIndexUnselectiveCovering,
-  kIndexRangeLowerOnlyCovering,
-  kIndexRangeUpperOnlyCovering,
-  kIndexInsert,
-  kIndexUpdate,
-  kIndexDelete,
-  kIndexCreate,
-  kIndexAnalyze,
+  PointPresent,
+  PointMissing,
+  Scan,
+  IndexEqualityCoveringHit,
+  IndexEqualityCoveringMiss,
+  IndexEqualityNoncoveringHit,
+  IndexMultiEqualityCovering,
+  IndexRangeCovering,
+  IndexRangeNoncovering,
+  IndexUnselectiveNoncovering,
+  IndexUnselectiveCovering,
+  IndexRangeLowerOnlyCovering,
+  IndexRangeUpperOnlyCovering,
+  IndexInsert,
+  IndexUpdate,
+  IndexDelete,
+  IndexCreate,
+  IndexAnalyze,
 };
 
 struct WorkResult {
@@ -182,7 +182,7 @@ constexpr WorkResult Work(std::uint64_t operations, std::uint64_t items, std::ui
 constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     {
         .id = "point-present-ipk-fit",
-        .kind = WorkloadKind::kPointPresent,
+        .kind = WorkloadKind::PointPresent,
         .sql = kPointSql,
         .pressure = false,
         .seed = kFitSeed,
@@ -200,7 +200,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "point-missing-ipk-fit",
-        .kind = WorkloadKind::kPointMissing,
+        .kind = WorkloadKind::PointMissing,
         .sql = kPointSql,
         .pressure = false,
         .seed = kFitSeed,
@@ -217,7 +217,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "scan-ipk-fit",
-        .kind = WorkloadKind::kScan,
+        .kind = WorkloadKind::Scan,
         .sql = kScanSql,
         .pressure = false,
         .seed = kFitSeed,
@@ -235,7 +235,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "point-present-ipk-pressure",
-        .kind = WorkloadKind::kPointPresent,
+        .kind = WorkloadKind::PointPresent,
         .sql = kPointSql,
         .pressure = true,
         .seed = kPressureSeed,
@@ -253,7 +253,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "point-missing-ipk-pressure",
-        .kind = WorkloadKind::kPointMissing,
+        .kind = WorkloadKind::PointMissing,
         .sql = kPointSql,
         .pressure = true,
         .seed = kPressureSeed,
@@ -270,7 +270,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "scan-ipk-pressure",
-        .kind = WorkloadKind::kScan,
+        .kind = WorkloadKind::Scan,
         .sql = kScanSql,
         .pressure = true,
         .seed = kPressureSeed,
@@ -287,7 +287,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-equality-covering-hit",
-        .kind = WorkloadKind::kIndexEqualityCoveringHit,
+        .kind = WorkloadKind::IndexEqualityCoveringHit,
         .sql = "SELECT id,score FROM items WHERE category=?1",
         .indexed = true,
         .seed = kFitSeed,
@@ -306,7 +306,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-equality-covering-miss",
-        .kind = WorkloadKind::kIndexEqualityCoveringMiss,
+        .kind = WorkloadKind::IndexEqualityCoveringMiss,
         .sql = "SELECT id,score FROM items WHERE category=?1",
         .indexed = true,
         .seed = kFitSeed,
@@ -325,7 +325,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-equality-noncovering-hit",
-        .kind = WorkloadKind::kIndexEqualityNoncoveringHit,
+        .kind = WorkloadKind::IndexEqualityNoncoveringHit,
         .sql = "SELECT payload FROM items WHERE category=?1",
         .indexed = true,
         .seed = kFitSeed,
@@ -344,7 +344,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-multi-equality-covering",
-        .kind = WorkloadKind::kIndexMultiEqualityCovering,
+        .kind = WorkloadKind::IndexMultiEqualityCovering,
         .sql = "SELECT id FROM items WHERE category=?1 AND score=?2",
         .indexed = true,
         .seed = kFitSeed,
@@ -363,7 +363,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-range-covering",
-        .kind = WorkloadKind::kIndexRangeCovering,
+        .kind = WorkloadKind::IndexRangeCovering,
         .sql = "SELECT id,score FROM items WHERE category>=?1 AND category<?2",
         .indexed = true,
         .seed = kFitSeed,
@@ -382,7 +382,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-range-noncovering",
-        .kind = WorkloadKind::kIndexRangeNoncovering,
+        .kind = WorkloadKind::IndexRangeNoncovering,
         .sql = "SELECT payload FROM items WHERE category>=?1 AND category<?2",
         .indexed = true,
         .seed = kFitSeed,
@@ -401,7 +401,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-range-lower-only-covering",
-        .kind = WorkloadKind::kIndexRangeLowerOnlyCovering,
+        .kind = WorkloadKind::IndexRangeLowerOnlyCovering,
         .sql = "SELECT id,score FROM items WHERE category>=?1",
         .indexed = true,
         .seed = kFitSeed,
@@ -420,7 +420,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-range-upper-only-covering",
-        .kind = WorkloadKind::kIndexRangeUpperOnlyCovering,
+        .kind = WorkloadKind::IndexRangeUpperOnlyCovering,
         .sql = "SELECT id,score FROM items WHERE category<?1",
         .indexed = true,
         .seed = kFitSeed,
@@ -439,7 +439,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-unselective-noncovering",
-        .kind = WorkloadKind::kIndexUnselectiveNoncovering,
+        .kind = WorkloadKind::IndexUnselectiveNoncovering,
         .sql = "SELECT payload FROM items WHERE flag=?1",
         .indexed = true,
         .seed = kFitSeed,
@@ -458,7 +458,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-unselective-covering",
-        .kind = WorkloadKind::kIndexUnselectiveCovering,
+        .kind = WorkloadKind::IndexUnselectiveCovering,
         .sql = "SELECT id FROM items WHERE flag=?1",
         .indexed = true,
         .seed = kFitSeed,
@@ -477,7 +477,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-insert",
-        .kind = WorkloadKind::kIndexInsert,
+        .kind = WorkloadKind::IndexInsert,
         .sql = "INSERT INTO items(id,category,score,flag,payload) VALUES(?1,?2,?3,?4,?5)",
         .indexed = true,
         .query_only = false,
@@ -497,7 +497,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-update",
-        .kind = WorkloadKind::kIndexUpdate,
+        .kind = WorkloadKind::IndexUpdate,
         .sql = "UPDATE items SET category=?1,score=?2 WHERE id=?3",
         .indexed = true,
         .query_only = false,
@@ -517,7 +517,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-delete",
-        .kind = WorkloadKind::kIndexDelete,
+        .kind = WorkloadKind::IndexDelete,
         .sql = "DELETE FROM items WHERE id=?1",
         .indexed = true,
         .query_only = false,
@@ -537,7 +537,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-create",
-        .kind = WorkloadKind::kIndexCreate,
+        .kind = WorkloadKind::IndexCreate,
         .sql = "CREATE INDEX benchmark_payload_{iteration} ON items(payload)",
         .indexed = true,
         .query_only = false,
@@ -557,7 +557,7 @@ constexpr std::array<WorkloadDefinition, 21> kWorkloads{{
     },
     {
         .id = "index-analyze",
-        .kind = WorkloadKind::kIndexAnalyze,
+        .kind = WorkloadKind::IndexAnalyze,
         .sql = "ANALYZE",
         .indexed = true,
         .query_only = false,
@@ -608,16 +608,16 @@ class Digest final {
 
 [[nodiscard]] EngineKind ParseEngine(std::string_view value) {
   if (value == "modern") {
-    return EngineKind::kModern;
+    return EngineKind::Modern;
   }
   if (value == "sqlite") {
-    return EngineKind::kSqlite;
+    return EngineKind::Sqlite;
   }
   throw HarnessFailure{"engine must be modern or sqlite"};
 }
 
 [[nodiscard]] std::string_view EngineName(EngineKind engine) noexcept {
-  return engine == EngineKind::kModern ? "modern" : "sqlite";
+  return engine == EngineKind::Modern ? "modern" : "sqlite";
 }
 
 [[nodiscard]] std::vector<std::uint64_t> GeneratePermutation(std::uint64_t count,
@@ -710,14 +710,14 @@ void VerifyIndexValue(modern_sqlite::ByteView value, std::uint64_t logical_row, 
 }
 
 [[nodiscard]] bool IsIndexWorkload(WorkloadKind kind) noexcept {
-  return kind != WorkloadKind::kPointPresent && kind != WorkloadKind::kPointMissing &&
-         kind != WorkloadKind::kScan;
+  return kind != WorkloadKind::PointPresent && kind != WorkloadKind::PointMissing &&
+         kind != WorkloadKind::Scan;
 }
 
 [[nodiscard]] bool IsStatefulIndexWorkload(WorkloadKind kind) noexcept {
-  return kind == WorkloadKind::kIndexInsert || kind == WorkloadKind::kIndexUpdate ||
-         kind == WorkloadKind::kIndexDelete || kind == WorkloadKind::kIndexCreate ||
-         kind == WorkloadKind::kIndexAnalyze;
+  return kind == WorkloadKind::IndexInsert || kind == WorkloadKind::IndexUpdate ||
+         kind == WorkloadKind::IndexDelete || kind == WorkloadKind::IndexCreate ||
+         kind == WorkloadKind::IndexAnalyze;
 }
 
 struct IndexInvocation {
@@ -745,48 +745,48 @@ struct IndexInvocation {
       .second_text = {},
   };
   switch (definition.kind) {
-    case WorkloadKind::kIndexEqualityCoveringHit:
-    case WorkloadKind::kIndexEqualityNoncoveringHit:
-    case WorkloadKind::kIndexMultiEqualityCovering:
+    case WorkloadKind::IndexEqualityCoveringHit:
+    case WorkloadKind::IndexEqualityNoncoveringHit:
+    case WorkloadKind::IndexMultiEqualityCovering:
       invocation.first_text = IndexedText("category-", logical_row);
       return invocation;
-    case WorkloadKind::kIndexEqualityCoveringMiss:
+    case WorkloadKind::IndexEqualityCoveringMiss:
       invocation.first_text = IndexedText("missing-", logical_row);
       invocation.expected_rows = 0U;
       return invocation;
-    case WorkloadKind::kIndexRangeCovering:
-    case WorkloadKind::kIndexRangeNoncovering:
+    case WorkloadKind::IndexRangeCovering:
+    case WorkloadKind::IndexRangeNoncovering:
       invocation.first_row = ((logical_row - 1U) % (definition.row_count - 63U)) + 1U;
       invocation.end_row = invocation.first_row + 64U;
       invocation.expected_rows = 64U;
       invocation.first_text = IndexedText("category-", invocation.first_row);
       invocation.second_text = IndexedText("category-", invocation.end_row);
       return invocation;
-    case WorkloadKind::kIndexRangeLowerOnlyCovering:
+    case WorkloadKind::IndexRangeLowerOnlyCovering:
       invocation.first_row = definition.row_count - 63U;
       invocation.end_row = definition.row_count + 1U;
       invocation.expected_rows = 64U;
       invocation.first_text = IndexedText("category-", invocation.first_row);
       return invocation;
-    case WorkloadKind::kIndexRangeUpperOnlyCovering:
+    case WorkloadKind::IndexRangeUpperOnlyCovering:
       invocation.first_row = 1U;
       invocation.end_row = 65U;
       invocation.expected_rows = 64U;
       invocation.first_text = IndexedText("category-", invocation.end_row);
       return invocation;
-    case WorkloadKind::kIndexUnselectiveNoncovering:
-    case WorkloadKind::kIndexUnselectiveCovering:
+    case WorkloadKind::IndexUnselectiveNoncovering:
+    case WorkloadKind::IndexUnselectiveCovering:
       invocation.expected_rows = definition.row_count / 2U;
       return invocation;
-    case WorkloadKind::kPointPresent:
-    case WorkloadKind::kPointMissing:
-    case WorkloadKind::kScan:
+    case WorkloadKind::PointPresent:
+    case WorkloadKind::PointMissing:
+    case WorkloadKind::Scan:
       throw BenchmarkMismatch{"non-index workload reached indexed invocation setup"};
-    case WorkloadKind::kIndexInsert:
-    case WorkloadKind::kIndexUpdate:
-    case WorkloadKind::kIndexDelete:
-    case WorkloadKind::kIndexCreate:
-    case WorkloadKind::kIndexAnalyze:
+    case WorkloadKind::IndexInsert:
+    case WorkloadKind::IndexUpdate:
+    case WorkloadKind::IndexDelete:
+    case WorkloadKind::IndexCreate:
+    case WorkloadKind::IndexAnalyze:
       throw BenchmarkMismatch{"stateful workload reached indexed invocation setup"};
   }
   throw BenchmarkMismatch{"invalid indexed workload kind"};
@@ -852,7 +852,7 @@ void RequireStatus(modern_sqlite::Status status, std::string_view operation) {
                                         std::span<const std::uint64_t> permutation) {
   WorkResult result;
   Digest digest;
-  const bool present = definition.kind == WorkloadKind::kPointPresent;
+  const bool present = definition.kind == WorkloadKind::PointPresent;
   const char tag = present ? 'P' : 'M';
   for (std::uint64_t iteration = 0; iteration < iterations; ++iteration) {
     const std::size_t permutation_index =
@@ -866,7 +866,7 @@ void RequireStatus(modern_sqlite::Status status, std::string_view operation) {
     digest.AddKey(key);
     const modern_sqlite::ReadStep first = TakeResult(statement.Step(), "Modern SQLite point step");
     if (present) {
-      if (first != modern_sqlite::ReadStep::kRow || statement.row().size() != 1U) {
+      if (first != modern_sqlite::ReadStep::Row || statement.row().size() != 1U) {
         throw BenchmarkMismatch{"Modern SQLite present lookup returned the wrong row shape"};
       }
       const auto blob = statement.row().front().blob_value();
@@ -875,14 +875,14 @@ void RequireStatus(modern_sqlite::Status status, std::string_view operation) {
       }
       VerifyValue(*blob, logical_row, digest);
       if (TakeResult(statement.Step(), "Modern SQLite point terminal step") !=
-          modern_sqlite::ReadStep::kDone) {
+          modern_sqlite::ReadStep::Done) {
         throw BenchmarkMismatch{"Modern SQLite present lookup returned more than one row"};
       }
       ++result.rows;
       result.bytes += kValueSize;
       ++result.result_hits;
     } else {
-      if (first != modern_sqlite::ReadStep::kDone) {
+      if (first != modern_sqlite::ReadStep::Done) {
         throw BenchmarkMismatch{"Modern SQLite missing lookup returned a row"};
       }
       ++result.result_misses;
@@ -906,7 +906,7 @@ void RequireStatus(modern_sqlite::Status status, std::string_view operation) {
     std::uint64_t logical_row = 1;
     while (true) {
       const modern_sqlite::ReadStep step = TakeResult(statement.Step(), "Modern SQLite scan step");
-      if (step == modern_sqlite::ReadStep::kDone) {
+      if (step == modern_sqlite::ReadStep::Done) {
         break;
       }
       if (statement.row().size() != 2U) {
@@ -942,46 +942,46 @@ void RequireStatus(modern_sqlite::Status status, std::string_view operation) {
 void BindModernIndex(modern_sqlite::ReadStatement& statement, const WorkloadDefinition& definition,
                      const IndexInvocation& invocation) {
   switch (definition.kind) {
-    case WorkloadKind::kIndexEqualityCoveringHit:
-    case WorkloadKind::kIndexEqualityCoveringMiss:
-    case WorkloadKind::kIndexEqualityNoncoveringHit:
+    case WorkloadKind::IndexEqualityCoveringHit:
+    case WorkloadKind::IndexEqualityCoveringMiss:
+    case WorkloadKind::IndexEqualityNoncoveringHit:
       RequireStatus(statement.Bind(1, modern_sqlite::SqlValue::Text(invocation.first_text)),
                     "Modern SQLite indexed text bind");
       return;
-    case WorkloadKind::kIndexMultiEqualityCovering:
+    case WorkloadKind::IndexMultiEqualityCovering:
       RequireStatus(statement.Bind(1, modern_sqlite::SqlValue::Text(invocation.first_text)),
                     "Modern SQLite indexed category bind");
       RequireStatus(statement.Bind(2, modern_sqlite::SqlValue::Integer(static_cast<std::int64_t>(
                                           invocation.logical_row % 256U))),
                     "Modern SQLite indexed score bind");
       return;
-    case WorkloadKind::kIndexRangeCovering:
-    case WorkloadKind::kIndexRangeNoncovering:
+    case WorkloadKind::IndexRangeCovering:
+    case WorkloadKind::IndexRangeNoncovering:
       RequireStatus(statement.Bind(1, modern_sqlite::SqlValue::Text(invocation.first_text)),
                     "Modern SQLite indexed lower bind");
       RequireStatus(statement.Bind(2, modern_sqlite::SqlValue::Text(invocation.second_text)),
                     "Modern SQLite indexed upper bind");
       return;
-    case WorkloadKind::kIndexRangeLowerOnlyCovering:
-    case WorkloadKind::kIndexRangeUpperOnlyCovering:
+    case WorkloadKind::IndexRangeLowerOnlyCovering:
+    case WorkloadKind::IndexRangeUpperOnlyCovering:
       RequireStatus(statement.Bind(1, modern_sqlite::SqlValue::Text(invocation.first_text)),
                     "Modern SQLite indexed one-sided bind");
       return;
-    case WorkloadKind::kIndexUnselectiveNoncovering:
-    case WorkloadKind::kIndexUnselectiveCovering:
+    case WorkloadKind::IndexUnselectiveNoncovering:
+    case WorkloadKind::IndexUnselectiveCovering:
       RequireStatus(statement.Bind(1, modern_sqlite::SqlValue::Integer(
                                           static_cast<std::int64_t>(invocation.flag))),
                     "Modern SQLite indexed flag bind");
       return;
-    case WorkloadKind::kPointPresent:
-    case WorkloadKind::kPointMissing:
-    case WorkloadKind::kScan:
+    case WorkloadKind::PointPresent:
+    case WorkloadKind::PointMissing:
+    case WorkloadKind::Scan:
       throw BenchmarkMismatch{"non-index workload reached indexed bind"};
-    case WorkloadKind::kIndexInsert:
-    case WorkloadKind::kIndexUpdate:
-    case WorkloadKind::kIndexDelete:
-    case WorkloadKind::kIndexCreate:
-    case WorkloadKind::kIndexAnalyze:
+    case WorkloadKind::IndexInsert:
+    case WorkloadKind::IndexUpdate:
+    case WorkloadKind::IndexDelete:
+    case WorkloadKind::IndexCreate:
+    case WorkloadKind::IndexAnalyze:
       throw BenchmarkMismatch{"stateful workload reached indexed bind"};
   }
   throw BenchmarkMismatch{"invalid indexed workload bind"};
@@ -991,28 +991,28 @@ void BindModernIndex(modern_sqlite::ReadStatement& statement, const WorkloadDefi
                                              const IndexInvocation& invocation,
                                              std::uint64_t row_index) {
   switch (definition.kind) {
-    case WorkloadKind::kIndexRangeCovering:
-    case WorkloadKind::kIndexRangeNoncovering:
-    case WorkloadKind::kIndexRangeLowerOnlyCovering:
-    case WorkloadKind::kIndexRangeUpperOnlyCovering:
+    case WorkloadKind::IndexRangeCovering:
+    case WorkloadKind::IndexRangeNoncovering:
+    case WorkloadKind::IndexRangeLowerOnlyCovering:
+    case WorkloadKind::IndexRangeUpperOnlyCovering:
       return invocation.first_row + row_index;
-    case WorkloadKind::kIndexUnselectiveNoncovering:
-    case WorkloadKind::kIndexUnselectiveCovering:
+    case WorkloadKind::IndexUnselectiveNoncovering:
+    case WorkloadKind::IndexUnselectiveCovering:
       return invocation.flag == 0U ? 2U + row_index * 2U : 1U + row_index * 2U;
-    case WorkloadKind::kIndexEqualityCoveringHit:
-    case WorkloadKind::kIndexEqualityCoveringMiss:
-    case WorkloadKind::kIndexEqualityNoncoveringHit:
-    case WorkloadKind::kIndexMultiEqualityCovering:
+    case WorkloadKind::IndexEqualityCoveringHit:
+    case WorkloadKind::IndexEqualityCoveringMiss:
+    case WorkloadKind::IndexEqualityNoncoveringHit:
+    case WorkloadKind::IndexMultiEqualityCovering:
       return invocation.logical_row;
-    case WorkloadKind::kPointPresent:
-    case WorkloadKind::kPointMissing:
-    case WorkloadKind::kScan:
+    case WorkloadKind::PointPresent:
+    case WorkloadKind::PointMissing:
+    case WorkloadKind::Scan:
       throw BenchmarkMismatch{"non-index workload reached indexed row validation"};
-    case WorkloadKind::kIndexInsert:
-    case WorkloadKind::kIndexUpdate:
-    case WorkloadKind::kIndexDelete:
-    case WorkloadKind::kIndexCreate:
-    case WorkloadKind::kIndexAnalyze:
+    case WorkloadKind::IndexInsert:
+    case WorkloadKind::IndexUpdate:
+    case WorkloadKind::IndexDelete:
+    case WorkloadKind::IndexCreate:
+    case WorkloadKind::IndexAnalyze:
       throw BenchmarkMismatch{"stateful workload reached indexed row validation"};
   }
   throw BenchmarkMismatch{"invalid indexed workload row validation"};
@@ -1025,10 +1025,10 @@ void ValidateModernIndexRow(std::span<const modern_sqlite::SqlValue> row,
   digest.AddTag('R');
   digest.AddKey(expected_row);
   switch (definition.kind) {
-    case WorkloadKind::kIndexEqualityCoveringHit:
-    case WorkloadKind::kIndexRangeCovering:
-    case WorkloadKind::kIndexRangeLowerOnlyCovering:
-    case WorkloadKind::kIndexRangeUpperOnlyCovering: {
+    case WorkloadKind::IndexEqualityCoveringHit:
+    case WorkloadKind::IndexRangeCovering:
+    case WorkloadKind::IndexRangeLowerOnlyCovering:
+    case WorkloadKind::IndexRangeUpperOnlyCovering: {
       if (row.size() != 2U ||
           row[0].integer_value() !=
               std::optional<std::int64_t>{static_cast<std::int64_t>(expected_row)} ||
@@ -1040,11 +1040,11 @@ void ValidateModernIndexRow(std::span<const modern_sqlite::SqlValue> row,
       result.bytes += 2U * kIntegerResultBytes;
       return;
     }
-    case WorkloadKind::kIndexEqualityCoveringMiss:
+    case WorkloadKind::IndexEqualityCoveringMiss:
       throw BenchmarkMismatch{"Modern SQLite missing indexed lookup returned a row"};
-    case WorkloadKind::kIndexEqualityNoncoveringHit:
-    case WorkloadKind::kIndexRangeNoncovering:
-    case WorkloadKind::kIndexUnselectiveNoncovering: {
+    case WorkloadKind::IndexEqualityNoncoveringHit:
+    case WorkloadKind::IndexRangeNoncovering:
+    case WorkloadKind::IndexUnselectiveNoncovering: {
       const std::optional<modern_sqlite::ByteView> blob =
           row.size() == 1U ? row[0].blob_value() : std::nullopt;
       if (!blob.has_value()) {
@@ -1054,8 +1054,8 @@ void ValidateModernIndexRow(std::span<const modern_sqlite::SqlValue> row,
       result.bytes += kIndexValueSize;
       return;
     }
-    case WorkloadKind::kIndexMultiEqualityCovering:
-    case WorkloadKind::kIndexUnselectiveCovering:
+    case WorkloadKind::IndexMultiEqualityCovering:
+    case WorkloadKind::IndexUnselectiveCovering:
       if (row.size() != 1U ||
           row[0].integer_value() !=
               std::optional<std::int64_t>{static_cast<std::int64_t>(expected_row)}) {
@@ -1063,15 +1063,15 @@ void ValidateModernIndexRow(std::span<const modern_sqlite::SqlValue> row,
       }
       result.bytes += kIntegerResultBytes;
       return;
-    case WorkloadKind::kPointPresent:
-    case WorkloadKind::kPointMissing:
-    case WorkloadKind::kScan:
+    case WorkloadKind::PointPresent:
+    case WorkloadKind::PointMissing:
+    case WorkloadKind::Scan:
       throw BenchmarkMismatch{"non-index workload reached indexed result validation"};
-    case WorkloadKind::kIndexInsert:
-    case WorkloadKind::kIndexUpdate:
-    case WorkloadKind::kIndexDelete:
-    case WorkloadKind::kIndexCreate:
-    case WorkloadKind::kIndexAnalyze:
+    case WorkloadKind::IndexInsert:
+    case WorkloadKind::IndexUpdate:
+    case WorkloadKind::IndexDelete:
+    case WorkloadKind::IndexCreate:
+    case WorkloadKind::IndexAnalyze:
       throw BenchmarkMismatch{"stateful workload reached indexed result validation"};
   }
   throw BenchmarkMismatch{"invalid indexed result shape"};
@@ -1091,7 +1091,7 @@ void ValidateModernIndexRow(std::span<const modern_sqlite::SqlValue> row,
     while (true) {
       const modern_sqlite::ReadStep step =
           TakeResult(statement.Step(), "Modern SQLite indexed step");
-      if (step == modern_sqlite::ReadStep::kDone) {
+      if (step == modern_sqlite::ReadStep::Done) {
         break;
       }
       ValidateModernIndexRow(statement.row(), definition, invocation, row_index, result, digest);
@@ -1125,7 +1125,7 @@ void ValidateModernIndexRow(std::span<const modern_sqlite::SqlValue> row,
   while (true) {
     const modern_sqlite::ReadStep step =
         TakeResult(statement.Step(), "Modern SQLite indexed verification step");
-    if (step == modern_sqlite::ReadStep::kDone) {
+    if (step == modern_sqlite::ReadStep::Done) {
       break;
     }
     const std::span<const modern_sqlite::SqlValue> row = statement.row();
@@ -1178,7 +1178,7 @@ class ModernEngine final {
     if (IsIndexWorkload(definition.kind)) {
       return RunModernIndex(statement, definition, iterations, permutation);
     }
-    if (definition.kind == WorkloadKind::kScan) {
+    if (definition.kind == WorkloadKind::Scan) {
       return RunModernScan(statement, definition, iterations);
     }
     return RunModernPoint(statement, definition, iterations, permutation);
@@ -1193,7 +1193,7 @@ class ModernEngine final {
       return VerifyModernIndex(session_, definition);
     }
     WorkloadDefinition scan_definition = definition;
-    scan_definition.kind = WorkloadKind::kScan;
+    scan_definition.kind = WorkloadKind::Scan;
     scan_definition.sql = kScanSql;
     Statement statement = Prepare(scan_definition);
     WorkResult result = RunModernScan(statement, scan_definition, 1);
@@ -1343,7 +1343,7 @@ void ConfigureSqlite(sqlite3* database, bool query_only) {
                                         std::span<const std::uint64_t> permutation) {
   WorkResult result;
   Digest digest;
-  const bool present = definition.kind == WorkloadKind::kPointPresent;
+  const bool present = definition.kind == WorkloadKind::PointPresent;
   const char tag = present ? 'P' : 'M';
   for (std::uint64_t iteration = 0; iteration < iterations; ++iteration) {
     const std::size_t permutation_index =
@@ -1450,40 +1450,40 @@ void BindSqliteIndex(sqlite3* database, sqlite3_stmt* statement,
                 database, operation);
   };
   switch (definition.kind) {
-    case WorkloadKind::kIndexEqualityCoveringHit:
-    case WorkloadKind::kIndexEqualityCoveringMiss:
-    case WorkloadKind::kIndexEqualityNoncoveringHit:
+    case WorkloadKind::IndexEqualityCoveringHit:
+    case WorkloadKind::IndexEqualityCoveringMiss:
+    case WorkloadKind::IndexEqualityNoncoveringHit:
       bind_text(1, invocation.first_text, "SQLite indexed text bind");
       return;
-    case WorkloadKind::kIndexMultiEqualityCovering:
+    case WorkloadKind::IndexMultiEqualityCovering:
       bind_text(1, invocation.first_text, "SQLite indexed category bind");
       CheckSqlite(sqlite3_bind_int64(statement, 2,
                                      static_cast<sqlite3_int64>(invocation.logical_row % 256U)),
                   database, "SQLite indexed score bind");
       return;
-    case WorkloadKind::kIndexRangeCovering:
-    case WorkloadKind::kIndexRangeNoncovering:
+    case WorkloadKind::IndexRangeCovering:
+    case WorkloadKind::IndexRangeNoncovering:
       bind_text(1, invocation.first_text, "SQLite indexed lower bind");
       bind_text(2, invocation.second_text, "SQLite indexed upper bind");
       return;
-    case WorkloadKind::kIndexRangeLowerOnlyCovering:
-    case WorkloadKind::kIndexRangeUpperOnlyCovering:
+    case WorkloadKind::IndexRangeLowerOnlyCovering:
+    case WorkloadKind::IndexRangeUpperOnlyCovering:
       bind_text(1, invocation.first_text, "SQLite indexed one-sided bind");
       return;
-    case WorkloadKind::kIndexUnselectiveNoncovering:
-    case WorkloadKind::kIndexUnselectiveCovering:
+    case WorkloadKind::IndexUnselectiveNoncovering:
+    case WorkloadKind::IndexUnselectiveCovering:
       CheckSqlite(sqlite3_bind_int64(statement, 1, static_cast<sqlite3_int64>(invocation.flag)),
                   database, "SQLite indexed flag bind");
       return;
-    case WorkloadKind::kPointPresent:
-    case WorkloadKind::kPointMissing:
-    case WorkloadKind::kScan:
+    case WorkloadKind::PointPresent:
+    case WorkloadKind::PointMissing:
+    case WorkloadKind::Scan:
       throw BenchmarkMismatch{"non-index workload reached SQLite indexed bind"};
-    case WorkloadKind::kIndexInsert:
-    case WorkloadKind::kIndexUpdate:
-    case WorkloadKind::kIndexDelete:
-    case WorkloadKind::kIndexCreate:
-    case WorkloadKind::kIndexAnalyze:
+    case WorkloadKind::IndexInsert:
+    case WorkloadKind::IndexUpdate:
+    case WorkloadKind::IndexDelete:
+    case WorkloadKind::IndexCreate:
+    case WorkloadKind::IndexAnalyze:
       throw BenchmarkMismatch{"stateful workload reached SQLite indexed bind"};
   }
   throw BenchmarkMismatch{"invalid SQLite indexed workload bind"};
@@ -1496,10 +1496,10 @@ void ValidateSqliteIndexRow(sqlite3_stmt* statement, const WorkloadDefinition& d
   digest.AddTag('R');
   digest.AddKey(expected_row);
   switch (definition.kind) {
-    case WorkloadKind::kIndexEqualityCoveringHit:
-    case WorkloadKind::kIndexRangeCovering:
-    case WorkloadKind::kIndexRangeLowerOnlyCovering:
-    case WorkloadKind::kIndexRangeUpperOnlyCovering:
+    case WorkloadKind::IndexEqualityCoveringHit:
+    case WorkloadKind::IndexRangeCovering:
+    case WorkloadKind::IndexRangeLowerOnlyCovering:
+    case WorkloadKind::IndexRangeUpperOnlyCovering:
       if (sqlite3_column_count(statement) != 2 ||
           sqlite3_column_type(statement, 0) != SQLITE_INTEGER ||
           sqlite3_column_type(statement, 1) != SQLITE_INTEGER ||
@@ -1510,11 +1510,11 @@ void ValidateSqliteIndexRow(sqlite3_stmt* statement, const WorkloadDefinition& d
       digest.AddKey(expected_row % 256U);
       result.bytes += 2U * kIntegerResultBytes;
       return;
-    case WorkloadKind::kIndexEqualityCoveringMiss:
+    case WorkloadKind::IndexEqualityCoveringMiss:
       throw BenchmarkMismatch{"SQLite missing indexed lookup returned a row"};
-    case WorkloadKind::kIndexEqualityNoncoveringHit:
-    case WorkloadKind::kIndexRangeNoncovering:
-    case WorkloadKind::kIndexUnselectiveNoncovering: {
+    case WorkloadKind::IndexEqualityNoncoveringHit:
+    case WorkloadKind::IndexRangeNoncovering:
+    case WorkloadKind::IndexUnselectiveNoncovering: {
       if (sqlite3_column_count(statement) != 1 ||
           sqlite3_column_type(statement, 0) != SQLITE_BLOB) {
         throw BenchmarkMismatch{"SQLite indexed payload row is invalid"};
@@ -1530,8 +1530,8 @@ void ValidateSqliteIndexRow(sqlite3_stmt* statement, const WorkloadDefinition& d
       result.bytes += kIndexValueSize;
       return;
     }
-    case WorkloadKind::kIndexMultiEqualityCovering:
-    case WorkloadKind::kIndexUnselectiveCovering:
+    case WorkloadKind::IndexMultiEqualityCovering:
+    case WorkloadKind::IndexUnselectiveCovering:
       if (sqlite3_column_count(statement) != 1 ||
           sqlite3_column_type(statement, 0) != SQLITE_INTEGER ||
           sqlite3_column_int64(statement, 0) != static_cast<sqlite3_int64>(expected_row)) {
@@ -1539,15 +1539,15 @@ void ValidateSqliteIndexRow(sqlite3_stmt* statement, const WorkloadDefinition& d
       }
       result.bytes += kIntegerResultBytes;
       return;
-    case WorkloadKind::kPointPresent:
-    case WorkloadKind::kPointMissing:
-    case WorkloadKind::kScan:
+    case WorkloadKind::PointPresent:
+    case WorkloadKind::PointMissing:
+    case WorkloadKind::Scan:
       throw BenchmarkMismatch{"non-index workload reached SQLite indexed result validation"};
-    case WorkloadKind::kIndexInsert:
-    case WorkloadKind::kIndexUpdate:
-    case WorkloadKind::kIndexDelete:
-    case WorkloadKind::kIndexCreate:
-    case WorkloadKind::kIndexAnalyze:
+    case WorkloadKind::IndexInsert:
+    case WorkloadKind::IndexUpdate:
+    case WorkloadKind::IndexDelete:
+    case WorkloadKind::IndexCreate:
+    case WorkloadKind::IndexAnalyze:
       throw BenchmarkMismatch{"stateful workload reached SQLite indexed result validation"};
   }
   throw BenchmarkMismatch{"invalid SQLite indexed result shape"};
@@ -1712,7 +1712,7 @@ class SqliteEngine final {
     if (IsIndexWorkload(definition.kind)) {
       return RunSqliteIndex(database_, statement.get(), definition, iterations, permutation);
     }
-    if (definition.kind == WorkloadKind::kScan) {
+    if (definition.kind == WorkloadKind::Scan) {
       return RunSqliteScan(database_, statement.get(), definition, iterations);
     }
     return RunSqlitePoint(database_, statement.get(), definition, iterations, permutation);
@@ -1730,7 +1730,7 @@ class SqliteEngine final {
       return VerifySqliteIndex(database_, definition);
     }
     WorkloadDefinition scan_definition = definition;
-    scan_definition.kind = WorkloadKind::kScan;
+    scan_definition.kind = WorkloadKind::Scan;
     scan_definition.sql = kScanSql;
     Statement statement = Prepare(scan_definition);
     WorkResult result = RunSqliteScan(database_, statement.get(), scan_definition, 1);
@@ -1778,7 +1778,7 @@ class SqliteEngine final {
 }
 
 void StepModernCommand(modern_sqlite::WriteStatement& statement, std::string_view operation) {
-  if (TakeResult(statement.Step(), operation) != modern_sqlite::WriteStep::kDone) {
+  if (TakeResult(statement.Step(), operation) != modern_sqlite::WriteStep::Done) {
     throw BenchmarkMismatch{std::string{operation} + " returned a row"};
   }
 }
@@ -1790,23 +1790,23 @@ void FinalizeModernWrite(modern_sqlite::WriteStatement& statement) {
 [[nodiscard]] std::uint64_t StatefulRowId(const WorkloadDefinition& definition,
                                           std::uint64_t iteration,
                                           std::span<const std::uint64_t> permutation) {
-  if (definition.kind == WorkloadKind::kIndexInsert) {
+  if (definition.kind == WorkloadKind::IndexInsert) {
     return definition.row_count + iteration + 1U;
   }
-  if (definition.kind == WorkloadKind::kIndexUpdate ||
-      definition.kind == WorkloadKind::kIndexDelete) {
+  if (definition.kind == WorkloadKind::IndexUpdate ||
+      definition.kind == WorkloadKind::IndexDelete) {
     return permutation[static_cast<std::size_t>(iteration % definition.row_count)];
   }
   return iteration + 1U;
 }
 
 [[nodiscard]] std::string StatefulCategory(WorkloadKind kind, std::uint64_t rowid) {
-  return IndexedText(kind == WorkloadKind::kIndexInsert ? "insert-" : "update-", rowid);
+  return IndexedText(kind == WorkloadKind::IndexInsert ? "insert-" : "update-", rowid);
 }
 
 [[nodiscard]] std::string StatefulSql(const WorkloadDefinition& definition,
                                       std::uint64_t iteration) {
-  if (definition.kind == WorkloadKind::kIndexCreate) {
+  if (definition.kind == WorkloadKind::IndexCreate) {
     return "CREATE INDEX benchmark_payload_" + std::to_string(iteration) + " ON items(payload)";
   }
   return std::string{definition.sql};
@@ -1821,7 +1821,7 @@ void AccumulateStatefulWork(const WorkloadDefinition& definition, std::uint64_t 
   digest.AddKey(iteration);
   digest.AddKey(rowid);
   switch (definition.kind) {
-    case WorkloadKind::kIndexInsert: {
+    case WorkloadKind::IndexInsert: {
       const std::string category = StatefulCategory(definition.kind, rowid);
       const std::uint64_t score = rowid % 256U;
       const std::uint64_t flag = rowid % 2U;
@@ -1836,7 +1836,7 @@ void AccumulateStatefulWork(const WorkloadDefinition& definition, std::uint64_t 
       ++result.rows;
       break;
     }
-    case WorkloadKind::kIndexUpdate: {
+    case WorkloadKind::IndexUpdate: {
       const std::string category = StatefulCategory(definition.kind, rowid);
       const std::uint64_t score = (rowid + 1U) % 256U;
       AddText(digest, category);
@@ -1845,27 +1845,27 @@ void AccumulateStatefulWork(const WorkloadDefinition& definition, std::uint64_t 
       ++result.rows;
       break;
     }
-    case WorkloadKind::kIndexDelete:
+    case WorkloadKind::IndexDelete:
       result.bytes += kIntegerResultBytes;
       ++result.rows;
       break;
-    case WorkloadKind::kIndexCreate:
-    case WorkloadKind::kIndexAnalyze:
+    case WorkloadKind::IndexCreate:
+    case WorkloadKind::IndexAnalyze:
       AddText(digest, StatefulSql(definition, iteration));
       break;
-    case WorkloadKind::kPointPresent:
-    case WorkloadKind::kPointMissing:
-    case WorkloadKind::kScan:
-    case WorkloadKind::kIndexEqualityCoveringHit:
-    case WorkloadKind::kIndexEqualityCoveringMiss:
-    case WorkloadKind::kIndexEqualityNoncoveringHit:
-    case WorkloadKind::kIndexMultiEqualityCovering:
-    case WorkloadKind::kIndexRangeCovering:
-    case WorkloadKind::kIndexRangeNoncovering:
-    case WorkloadKind::kIndexUnselectiveNoncovering:
-    case WorkloadKind::kIndexUnselectiveCovering:
-    case WorkloadKind::kIndexRangeLowerOnlyCovering:
-    case WorkloadKind::kIndexRangeUpperOnlyCovering:
+    case WorkloadKind::PointPresent:
+    case WorkloadKind::PointMissing:
+    case WorkloadKind::Scan:
+    case WorkloadKind::IndexEqualityCoveringHit:
+    case WorkloadKind::IndexEqualityCoveringMiss:
+    case WorkloadKind::IndexEqualityNoncoveringHit:
+    case WorkloadKind::IndexMultiEqualityCovering:
+    case WorkloadKind::IndexRangeCovering:
+    case WorkloadKind::IndexRangeNoncovering:
+    case WorkloadKind::IndexUnselectiveNoncovering:
+    case WorkloadKind::IndexUnselectiveCovering:
+    case WorkloadKind::IndexRangeLowerOnlyCovering:
+    case WorkloadKind::IndexRangeUpperOnlyCovering:
       throw BenchmarkMismatch{"read workload reached stateful work accounting"};
   }
   ++result.operations;
@@ -1879,7 +1879,7 @@ void AccumulateStatefulWork(const WorkloadDefinition& definition, std::uint64_t 
                                            std::span<const std::uint64_t> permutation) {
   WorkResult result;
   Digest digest;
-  if (definition.kind == WorkloadKind::kIndexCreate) {
+  if (definition.kind == WorkloadKind::IndexCreate) {
     for (std::uint64_t iteration = 0; iteration < iterations; ++iteration) {
       modern_sqlite::WriteStatement statement =
           PrepareModernWrite(session, StatefulSql(definition, iteration));
@@ -1898,7 +1898,7 @@ void AccumulateStatefulWork(const WorkloadDefinition& definition, std::uint64_t 
   modern_sqlite::WriteStatement statement = PrepareModernWrite(session, definition.sql);
   for (std::uint64_t iteration = 0; iteration < iterations; ++iteration) {
     const std::uint64_t rowid = StatefulRowId(definition, iteration, permutation);
-    if (definition.kind == WorkloadKind::kIndexInsert) {
+    if (definition.kind == WorkloadKind::IndexInsert) {
       const std::string category = StatefulCategory(definition.kind, rowid);
       const modern_sqlite::ByteBuffer payload = IndexPayload(rowid);
       RequireStatus(
@@ -1914,7 +1914,7 @@ void AccumulateStatefulWork(const WorkloadDefinition& definition, std::uint64_t 
                     "Modern SQLite insert flag bind");
       RequireStatus(statement.Bind(5, modern_sqlite::SqlValue::Blob(payload.Clone())),
                     "Modern SQLite insert payload bind");
-    } else if (definition.kind == WorkloadKind::kIndexUpdate) {
+    } else if (definition.kind == WorkloadKind::IndexUpdate) {
       const std::string category = StatefulCategory(definition.kind, rowid);
       RequireStatus(statement.Bind(1, modern_sqlite::SqlValue::Text(category)),
                     "Modern SQLite update category bind");
@@ -1924,15 +1924,15 @@ void AccumulateStatefulWork(const WorkloadDefinition& definition, std::uint64_t 
       RequireStatus(
           statement.Bind(3, modern_sqlite::SqlValue::Integer(static_cast<std::int64_t>(rowid))),
           "Modern SQLite update rowid bind");
-    } else if (definition.kind == WorkloadKind::kIndexDelete) {
+    } else if (definition.kind == WorkloadKind::IndexDelete) {
       RequireStatus(
           statement.Bind(1, modern_sqlite::SqlValue::Integer(static_cast<std::int64_t>(rowid))),
           "Modern SQLite delete rowid bind");
     }
     StepModernCommand(statement, "Modern SQLite stateful step");
-    const std::uint64_t expected_changes = definition.kind == WorkloadKind::kIndexInsert ||
-                                                   definition.kind == WorkloadKind::kIndexUpdate ||
-                                                   definition.kind == WorkloadKind::kIndexDelete
+    const std::uint64_t expected_changes = definition.kind == WorkloadKind::IndexInsert ||
+                                                   definition.kind == WorkloadKind::IndexUpdate ||
+                                                   definition.kind == WorkloadKind::IndexDelete
                                                ? 1U
                                                : 0U;
     if (session.changes() != expected_changes) {
@@ -1987,7 +1987,7 @@ void AccumulateStatefulSqliteStatement(sqlite3_stmt* statement,
                                            StatefulSqliteStatementCounters* measured_counters) {
   WorkResult result;
   Digest digest;
-  if (definition.kind == WorkloadKind::kIndexCreate) {
+  if (definition.kind == WorkloadKind::IndexCreate) {
     for (std::uint64_t iteration = 0; iteration < iterations; ++iteration) {
       const std::string sql = StatefulSql(definition, iteration);
       sqlite3_stmt* raw_statement = nullptr;
@@ -2016,7 +2016,7 @@ void AccumulateStatefulSqliteStatement(sqlite3_stmt* statement,
   SqliteStatement statement{raw_statement};
   for (std::uint64_t iteration = 0; iteration < iterations; ++iteration) {
     const std::uint64_t rowid = StatefulRowId(definition, iteration, permutation);
-    if (definition.kind == WorkloadKind::kIndexInsert) {
+    if (definition.kind == WorkloadKind::IndexInsert) {
       const std::string category = StatefulCategory(definition.kind, rowid);
       const modern_sqlite::ByteBuffer payload = IndexPayload(rowid);
       BindSqliteInteger(database, statement.get(), 1, rowid, "SQLite insert rowid bind");
@@ -2026,22 +2026,22 @@ void AccumulateStatefulSqliteStatement(sqlite3_stmt* statement,
       CheckSqlite(sqlite3_bind_blob(statement.get(), 5, payload.view().data(),
                                     static_cast<int>(payload.view().size()), SqliteTransient()),
                   database, "SQLite insert payload bind");
-    } else if (definition.kind == WorkloadKind::kIndexUpdate) {
+    } else if (definition.kind == WorkloadKind::IndexUpdate) {
       const std::string category = StatefulCategory(definition.kind, rowid);
       BindSqliteText(database, statement.get(), 1, category, "SQLite update category bind");
       BindSqliteInteger(database, statement.get(), 2, (rowid + 1U) % 256U,
                         "SQLite update score bind");
       BindSqliteInteger(database, statement.get(), 3, rowid, "SQLite update rowid bind");
-    } else if (definition.kind == WorkloadKind::kIndexDelete) {
+    } else if (definition.kind == WorkloadKind::IndexDelete) {
       BindSqliteInteger(database, statement.get(), 1, rowid, "SQLite delete rowid bind");
     }
     if (sqlite3_step(statement.get()) != SQLITE_DONE) {
       CheckSqlite(sqlite3_errcode(database), database, "SQLite stateful step");
       throw BenchmarkMismatch{"SQLite stateful statement did not finish"};
     }
-    const sqlite3_int64 expected_changes = definition.kind == WorkloadKind::kIndexInsert ||
-                                                   definition.kind == WorkloadKind::kIndexUpdate ||
-                                                   definition.kind == WorkloadKind::kIndexDelete
+    const sqlite3_int64 expected_changes = definition.kind == WorkloadKind::IndexInsert ||
+                                                   definition.kind == WorkloadKind::IndexUpdate ||
+                                                   definition.kind == WorkloadKind::IndexDelete
                                                ? 1
                                                : 0;
     if (sqlite3_changes64(database) != expected_changes ||
@@ -2131,20 +2131,20 @@ void VerifyStatefulOutput(const std::filesystem::path& path, const WorkloadDefin
   }
   const std::int64_t expected_rows =
       static_cast<std::int64_t>(definition.row_count) +
-      (definition.kind == WorkloadKind::kIndexInsert   ? static_cast<std::int64_t>(iterations)
-       : definition.kind == WorkloadKind::kIndexDelete ? -static_cast<std::int64_t>(iterations)
-                                                       : 0);
+      (definition.kind == WorkloadKind::IndexInsert   ? static_cast<std::int64_t>(iterations)
+       : definition.kind == WorkloadKind::IndexDelete ? -static_cast<std::int64_t>(iterations)
+                                                      : 0);
   if (SqliteSingleInteger(database.get(), "SELECT count(*) FROM items") != expected_rows) {
     throw BenchmarkMismatch{"stateful output row count differs"};
   }
 
-  if (definition.kind == WorkloadKind::kIndexInsert ||
-      definition.kind == WorkloadKind::kIndexUpdate ||
-      definition.kind == WorkloadKind::kIndexDelete) {
-    const std::string_view sql = definition.kind == WorkloadKind::kIndexDelete
+  if (definition.kind == WorkloadKind::IndexInsert ||
+      definition.kind == WorkloadKind::IndexUpdate ||
+      definition.kind == WorkloadKind::IndexDelete) {
+    const std::string_view sql = definition.kind == WorkloadKind::IndexDelete
                                      ? "SELECT id FROM items INDEXED BY items_category_score "
                                        "WHERE id=?1"
-                                 : definition.kind == WorkloadKind::kIndexInsert
+                                 : definition.kind == WorkloadKind::IndexInsert
                                      ? "SELECT category,score,flag,payload FROM items "
                                        "INDEXED BY items_category_score WHERE id=?1"
                                      : "SELECT category,score FROM items "
@@ -2159,7 +2159,7 @@ void VerifyStatefulOutput(const std::filesystem::path& path, const WorkloadDefin
       BindSqliteInteger(database.get(), statement.get(), 1, rowid,
                         "SQLite stateful verification bind");
       const int step = sqlite3_step(statement.get());
-      if (definition.kind == WorkloadKind::kIndexDelete) {
+      if (definition.kind == WorkloadKind::IndexDelete) {
         if (step != SQLITE_DONE) {
           throw BenchmarkMismatch{"deleted indexed row remains visible"};
         }
@@ -2168,7 +2168,7 @@ void VerifyStatefulOutput(const std::filesystem::path& path, const WorkloadDefin
         const unsigned char* category = sqlite3_column_text(statement.get(), 0);
         const int category_size = sqlite3_column_bytes(statement.get(), 0);
         const std::uint64_t expected_score =
-            definition.kind == WorkloadKind::kIndexInsert ? rowid % 256U : (rowid + 1U) % 256U;
+            definition.kind == WorkloadKind::IndexInsert ? rowid % 256U : (rowid + 1U) % 256U;
         if (step != SQLITE_ROW || category == nullptr ||
             std::string_view{reinterpret_cast<const char*>(category),
                              static_cast<std::size_t>(category_size)} != expected_category ||
@@ -2176,7 +2176,7 @@ void VerifyStatefulOutput(const std::filesystem::path& path, const WorkloadDefin
                 static_cast<sqlite3_int64>(expected_score)) {
           throw BenchmarkMismatch{"indexed mutation output differs"};
         }
-        if (definition.kind == WorkloadKind::kIndexInsert) {
+        if (definition.kind == WorkloadKind::IndexInsert) {
           const void* payload = sqlite3_column_blob(statement.get(), 3);
           const int payload_size = sqlite3_column_bytes(statement.get(), 3);
           const modern_sqlite::ByteBuffer expected_payload = IndexPayload(rowid);
@@ -2198,7 +2198,7 @@ void VerifyStatefulOutput(const std::filesystem::path& path, const WorkloadDefin
       CheckSqlite(sqlite3_clear_bindings(statement.get()), database.get(),
                   "SQLite stateful verification clear");
     }
-  } else if (definition.kind == WorkloadKind::kIndexCreate) {
+  } else if (definition.kind == WorkloadKind::IndexCreate) {
     if (SqliteSingleInteger(database.get(),
                             "SELECT count(*) FROM sqlite_schema WHERE type='index' "
                             "AND name LIKE 'benchmark_payload_%'") !=
@@ -2209,7 +2209,7 @@ void VerifyStatefulOutput(const std::filesystem::path& path, const WorkloadDefin
             static_cast<std::int64_t>(definition.row_count)) {
       throw BenchmarkMismatch{"CREATE INDEX output differs"};
     }
-  } else if (definition.kind == WorkloadKind::kIndexAnalyze) {
+  } else if (definition.kind == WorkloadKind::IndexAnalyze) {
     const std::string statistics =
         SqliteSingleText(database.get(),
                          "SELECT group_concat(idx||':'||stat,'|') FROM "
@@ -2270,7 +2270,7 @@ template <typename Callable>
 void VerifySourceWithEngine(EngineKind engine, const std::filesystem::path& path,
                             const WorkloadDefinition& definition) {
   WorkResult actual;
-  if (engine == EngineKind::kModern) {
+  if (engine == EngineKind::Modern) {
     ModernEngine modern = ModernEngine::Open(path);
     actual = modern.Verify(definition);
   } else {
@@ -2286,7 +2286,7 @@ void VerifySourceWithEngine(EngineKind engine, const std::filesystem::path& path
     std::optional<std::size_t> measured_index, std::optional<Repetition>& measured) {
   StatefulDatabaseCopy copy{source, sequence};
   WorkResult work;
-  if (engine == EngineKind::kModern) {
+  if (engine == EngineKind::Modern) {
     {
       modern_sqlite::WriteSession session = TakeResult(
           modern_sqlite::WriteSession::Open(copy.path().string()), "Modern SQLite write open");
@@ -2349,7 +2349,7 @@ struct TimingRun {
 
 [[nodiscard]] std::uint64_t StatefulPreparedStatements(const WorkloadDefinition& definition,
                                                        std::uint64_t iterations) {
-  return definition.kind == WorkloadKind::kIndexCreate ? iterations : 1U;
+  return definition.kind == WorkloadKind::IndexCreate ? iterations : 1U;
 }
 
 [[maybe_unused, nodiscard]] TimingRun RunStatefulTiming(
@@ -2721,10 +2721,9 @@ struct DiagnosticRun {
   ModernCounterValues values = ReadModernCounters(counters);
   const auto pages_written =
       values
-          .values[static_cast<std::size_t>(modern_sqlite::instrumentation::Counter::kPagesWritten)];
+          .values[static_cast<std::size_t>(modern_sqlite::instrumentation::Counter::PagesWritten)];
   const auto cache_misses =
-      values
-          .values[static_cast<std::size_t>(modern_sqlite::instrumentation::Counter::kCacheMisses)];
+      values.values[static_cast<std::size_t>(modern_sqlite::instrumentation::Counter::CacheMisses)];
   if (pages_written != 0 || (!definition.pressure && cache_misses != 0) ||
       (definition.pressure && cache_misses == 0)) {
     throw BenchmarkMismatch{"Modern SQLite diagnostic cache classification failed"};
@@ -2787,10 +2786,10 @@ struct DiagnosticRun {
 [[nodiscard]] DiagnosticRun RunModernStatefulDiagnostic(
     const std::filesystem::path& path, const WorkloadDefinition& definition,
     std::span<const std::uint64_t> permutation) {
-  VerifySourceWithEngine(EngineKind::kModern, path, definition);
+  VerifySourceWithEngine(EngineKind::Modern, path, definition);
   std::optional<Repetition> unused;
   const WorkResult warmup =
-      RunStatefulCopy(EngineKind::kModern, path, definition, definition.warmup_iterations,
+      RunStatefulCopy(EngineKind::Modern, path, definition, definition.warmup_iterations,
                       permutation, 0U, std::nullopt, unused);
   RequireWork("stateful diagnostic warmup", warmup, definition.warmup);
 
@@ -2807,12 +2806,12 @@ struct DiagnosticRun {
   RequireWork("stateful diagnostic", diagnostic, definition.diagnostic);
   VerifyStatefulOutput(copy.path(), definition, definition.diagnostic_iterations, permutation);
   copy.Cleanup();
-  VerifySourceWithEngine(EngineKind::kModern, path, definition);
+  VerifySourceWithEngine(EngineKind::Modern, path, definition);
 
   ModernCounterValues values = ReadModernCounters(counters);
   const auto pages_written =
       values
-          .values[static_cast<std::size_t>(modern_sqlite::instrumentation::Counter::kPagesWritten)];
+          .values[static_cast<std::size_t>(modern_sqlite::instrumentation::Counter::PagesWritten)];
   if (pages_written == 0U) {
     throw BenchmarkMismatch{"Modern stateful diagnostic recorded no page writes"};
   }
@@ -2827,10 +2826,10 @@ struct DiagnosticRun {
 [[nodiscard]] DiagnosticRun RunSqliteStatefulDiagnostic(
     const std::filesystem::path& path, const WorkloadDefinition& definition,
     std::span<const std::uint64_t> permutation) {
-  VerifySourceWithEngine(EngineKind::kSqlite, path, definition);
+  VerifySourceWithEngine(EngineKind::Sqlite, path, definition);
   std::optional<Repetition> unused;
   const WorkResult warmup =
-      RunStatefulCopy(EngineKind::kSqlite, path, definition, definition.warmup_iterations,
+      RunStatefulCopy(EngineKind::Sqlite, path, definition, definition.warmup_iterations,
                       permutation, 0U, std::nullopt, unused);
   RequireWork("stateful diagnostic warmup", warmup, definition.warmup);
 
@@ -2881,7 +2880,7 @@ struct DiagnosticRun {
   RequireWork("stateful diagnostic", diagnostic, definition.diagnostic);
   VerifyStatefulOutput(copy.path(), definition, definition.diagnostic_iterations, permutation);
   copy.Cleanup();
-  VerifySourceWithEngine(EngineKind::kSqlite, path, definition);
+  VerifySourceWithEngine(EngineKind::Sqlite, path, definition);
   if (counters.cache_writes == 0U) {
     throw BenchmarkMismatch{"SQLite stateful diagnostic recorded no cache writes"};
   }
@@ -3147,11 +3146,11 @@ int RunCommand(int argc, char** argv) {
       throw HarnessFailure{"diagnostic binary accepts only diagnostic runs"};
     }
     DiagnosticRun run;
-    if (IsStatefulIndexWorkload(definition.kind) && engine == EngineKind::kModern) {
+    if (IsStatefulIndexWorkload(definition.kind) && engine == EngineKind::Modern) {
       run = RunModernStatefulDiagnostic(database_path, definition, permutation);
     } else if (IsStatefulIndexWorkload(definition.kind)) {
       run = RunSqliteStatefulDiagnostic(database_path, definition, permutation);
-    } else if (engine == EngineKind::kModern) {
+    } else if (engine == EngineKind::Modern) {
       run = RunModernDiagnostic(database_path, definition, permutation);
     } else {
       run = RunSqliteDiagnostic(database_path, definition, permutation);
@@ -3166,7 +3165,7 @@ int RunCommand(int argc, char** argv) {
     TimingRun run;
     if (IsStatefulIndexWorkload(definition.kind)) {
       run = RunStatefulTiming(engine, database_path, definition, smoke, permutation);
-    } else if (engine == EngineKind::kModern) {
+    } else if (engine == EngineKind::Modern) {
       ModernEngine modern = ModernEngine::Open(database_path);
       run = RunTiming(modern, definition, smoke, permutation);
     } else {
@@ -3189,7 +3188,7 @@ int RunCommand(int argc, char** argv) {
     const std::uint64_t iterations = ParseIterations(argv[5]);
     WorkResult work;
     Completion completion;
-    if (engine == EngineKind::kModern) {
+    if (engine == EngineKind::Modern) {
       ModernEngine modern = ModernEngine::Open(database_path);
       std::tie(work, completion) = RunProfile(modern, definition, iterations, permutation);
     } else {
@@ -3210,7 +3209,7 @@ int RunCommand(int argc, char** argv) {
 
 #if MODERN_SQLITE_INDEX_PERFORMANCE_DIAGNOSTICS
 void* operator new(std::size_t size) {
-  MODERN_SQLITE_RECORD_COUNTER(modern_sqlite::instrumentation::Counter::kAllocations, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(modern_sqlite::instrumentation::Counter::Allocations, 1U);
   if (void* allocation = std::malloc(size == 0 ? 1U : size); allocation != nullptr) {
     return allocation;
   }
@@ -3220,7 +3219,7 @@ void* operator new(std::size_t size) {
 void* operator new[](std::size_t size) { return ::operator new(size); }
 
 void* operator new(std::size_t size, std::align_val_t alignment) {
-  MODERN_SQLITE_RECORD_COUNTER(modern_sqlite::instrumentation::Counter::kAllocations, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(modern_sqlite::instrumentation::Counter::Allocations, 1U);
   void* allocation = nullptr;
   const std::size_t aligned_size = size == 0 ? static_cast<std::size_t>(alignment) : size;
   if (posix_memalign(&allocation, static_cast<std::size_t>(alignment), aligned_size) == 0) {

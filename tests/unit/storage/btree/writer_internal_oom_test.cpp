@@ -82,7 +82,7 @@ void Arm(std::optional<std::size_t> failure) noexcept {
 struct Outcome {
   std::size_t allocations = 0;
   bool succeeded = false;
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool invariant_holds = false;
 };
 
@@ -120,7 +120,7 @@ template <typename Runner>
   }
   for (std::size_t failure = 0; failure < baseline.allocations; ++failure) {
     const Outcome outcome = runner(failure);
-    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::kOutOfMemory ||
+    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::OutOfMemory ||
         !outcome.invariant_holds) {
       return false;
     }
@@ -141,7 +141,7 @@ template <typename Runner>
       modern_sqlite::IndexColumnOrder{modern_sqlite::BinaryCollation()},
   };
   const modern_sqlite::RecordCodecOptions options{.schema_format =
-                                                      modern_sqlite::RecordSchemaFormat::kFour};
+                                                      modern_sqlite::RecordSchemaFormat::Four};
   modern_sqlite::PageNumber root_page;
   std::array<modern_sqlite::SqlValue, 1> key{
       modern_sqlite::SqlValue::Blob(modern_sqlite::ByteBuffer{modern_sqlite::ByteCount{2'000}}),
@@ -167,9 +167,9 @@ template <typename Runner>
     }
     root_page = root->page_number;
     auto page = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-        owner, root->owner_slot, *geometry, modern_sqlite::BtreePageType::kLeafIndex);
+        owner, root->owner_slot, *geometry, modern_sqlite::BtreePageType::LeafIndex);
     const auto cell = modern_sqlite::btree_internal::FillIndexCell(
-        owner, *geometry, *workspace, record->view(), modern_sqlite::BtreePageType::kLeafIndex,
+        owner, *geometry, *workspace, record->view(), modern_sqlite::BtreePageType::LeafIndex,
         std::nullopt);
     if (!page.has_value() || !cell.has_value() ||
         !page->InsertCell(0U, cell->bytes, std::nullopt, {}, *workspace).has_value()) {
@@ -180,7 +180,7 @@ template <typename Runner>
     return {};
   }
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool invariant = false;
   std::size_t allocations = 0;
@@ -196,7 +196,7 @@ template <typename Runner>
     const auto found = cursor->SeekIndex(key, scratch);
     allocations = Disarm();
     succeeded = found.has_value();
-    error = found.has_value() ? modern_sqlite::ErrorCode::kGeneric : found.error().code();
+    error = found.has_value() ? modern_sqlite::ErrorCode::Generic : found.error().code();
     invariant = found.has_value()
                     ? found->exact
                     : cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Fault &&
@@ -240,7 +240,7 @@ template <typename Runner>
   }
   const modern_sqlite::ByteBuffer payload = FilledBuffer(2'000U, std::byte{0x6a});
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   std::size_t allocations = 0U;
   {
@@ -250,7 +250,7 @@ template <typename Runner>
         owner, *geometry, *workspace, 7, payload.view());
     allocations = Disarm();
     succeeded = formatted.has_value();
-    error = formatted.has_value() ? modern_sqlite::ErrorCode::kGeneric : formatted.error().code();
+    error = formatted.has_value() ? modern_sqlite::ErrorCode::Generic : formatted.error().code();
   }
   const bool rolled_back = pager->Rollback().has_value();
   const modern_sqlite::ByteView restored = vfs.database_bytes();
@@ -284,7 +284,7 @@ template <typename Runner>
     return {};
   }
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool failure_latched = false;
   std::size_t allocations = 0U;
@@ -303,9 +303,9 @@ template <typename Runner>
         modern_sqlite::btree_internal::FreeBtreePage(owner, *geometry, third->page_number);
     allocations = Disarm();
     succeeded = freed.has_value();
-    error = freed.has_value() ? modern_sqlite::ErrorCode::kGeneric : freed.error().code();
+    error = freed.has_value() ? modern_sqlite::ErrorCode::Generic : freed.error().code();
     failure_latched =
-        freed.has_value() || pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+        freed.has_value() || pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -406,7 +406,7 @@ template <typename Runner>
   const modern_sqlite::ByteBuffer old_payload = FilledBuffer(477U, std::byte{0x31});
   const modern_sqlite::ByteBuffer new_payload = FilledBuffer(20U, std::byte{0x72});
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   std::size_t allocations = 0U;
   {
@@ -419,9 +419,9 @@ template <typename Runner>
     }
     auto parent = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
         owner, parent_allocation->owner_slot, *geometry,
-        modern_sqlite::BtreePageType::kInteriorTable);
+        modern_sqlite::BtreePageType::InteriorTable);
     auto leaf = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-        owner, leaf_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::kLeafTable);
+        owner, leaf_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::LeafTable);
     if (!parent.has_value() || !leaf.has_value() ||
         !parent->SetRightmostChild(leaf->page_number()).has_value()) {
       return {};
@@ -447,7 +447,7 @@ template <typename Runner>
         modern_sqlite::btree_internal::MutableBtreePage::BalanceQuick(*parent, *leaf, *workspace);
     allocations = Disarm();
     succeeded = balanced.has_value();
-    error = balanced.has_value() ? modern_sqlite::ErrorCode::kGeneric : balanced.error().code();
+    error = balanced.has_value() ? modern_sqlite::ErrorCode::Generic : balanced.error().code();
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -483,7 +483,7 @@ template <typename Runner>
   modern_sqlite::ByteBuffer parent_overflow{geometry->page_size()};
   const modern_sqlite::ByteBuffer payload = FilledBuffer(160U, std::byte{0x3c});
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   std::size_t allocations = 0U;
   {
@@ -501,13 +501,13 @@ template <typename Runner>
     }
     auto parent = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
         owner, parent_allocation->owner_slot, *geometry,
-        modern_sqlite::BtreePageType::kInteriorTable);
+        modern_sqlite::BtreePageType::InteriorTable);
     auto left = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-        owner, left_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::kLeafTable);
+        owner, left_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::LeafTable);
     auto middle = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-        owner, middle_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::kLeafTable);
+        owner, middle_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::LeafTable);
     auto right = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-        owner, right_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::kLeafTable);
+        owner, right_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::LeafTable);
     if (!parent.has_value() || !left.has_value() || !middle.has_value() || !right.has_value()) {
       return {};
     }
@@ -550,7 +550,7 @@ template <typename Runner>
         *parent, *middle, 1U, parent_overflow.mutable_view(), *workspace, false);
     allocations = Disarm();
     succeeded = balanced.has_value();
-    error = balanced.has_value() ? modern_sqlite::ErrorCode::kGeneric : balanced.error().code();
+    error = balanced.has_value() ? modern_sqlite::ErrorCode::Generic : balanced.error().code();
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -587,7 +587,7 @@ template <typename Runner>
   const modern_sqlite::ByteBuffer payload = FilledBuffer(380U, std::byte{0x4d});
   modern_sqlite::ByteBuffer staged_cell{geometry->page_size()};
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool cursor_state_valid = false;
   bool failure_latched = false;
@@ -619,13 +619,13 @@ template <typename Runner>
     const auto balanced = cursor->Balance(std::move(*root), *workspace);
     allocations = Disarm();
     succeeded = balanced.has_value();
-    error = balanced.has_value() ? modern_sqlite::ErrorCode::kGeneric : balanced.error().code();
+    error = balanced.has_value() ? modern_sqlite::ErrorCode::Generic : balanced.error().code();
     cursor_state_valid =
         balanced.has_value()
             ? cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Invalid
             : cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Fault;
     failure_latched = balanced.has_value() ||
-                      pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+                      pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -661,7 +661,7 @@ template <typename Runner>
     if (!cursor.has_value() ||
         !cursor
              ->InsertTable(1, first_payload.view(),
-                           modern_sqlite::btree_internal::BtreeInsertMode::kInsertOnly, *workspace)
+                           modern_sqlite::btree_internal::BtreeInsertMode::InsertOnly, *workspace)
              .has_value()) {
       return {};
     }
@@ -676,7 +676,7 @@ template <typename Runner>
   }
   const modern_sqlite::ByteBuffer second_payload = FilledBuffer(380U, std::byte{0x72});
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool cursor_state_valid = false;
   bool failure_latched = false;
@@ -690,19 +690,19 @@ template <typename Runner>
     }
 
     Arm(failure);
-    const auto inserted = cursor->InsertTable(
-        2, second_payload.view(), modern_sqlite::btree_internal::BtreeInsertMode::kInsertOnly,
-        *workspace);
+    const auto inserted =
+        cursor->InsertTable(2, second_payload.view(),
+                            modern_sqlite::btree_internal::BtreeInsertMode::InsertOnly, *workspace);
     allocations = Disarm();
     succeeded = inserted.has_value();
-    error = inserted.has_value() ? modern_sqlite::ErrorCode::kGeneric : inserted.error().code();
+    error = inserted.has_value() ? modern_sqlite::ErrorCode::Generic : inserted.error().code();
     cursor_state_valid =
         inserted.has_value()
             ? cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Invalid
             : cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Fault;
     failure_latched = inserted.has_value() ||
                       owner.mutation_sequence() == owner.operation_checkpoint() ||
-                      pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+                      pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -758,7 +758,7 @@ template <typename Runner>
   const std::size_t allocations = Disarm();
   const bool succeeded = inserted.has_value();
   const modern_sqlite::ErrorCode error =
-      inserted.has_value() ? modern_sqlite::ErrorCode::kGeneric : inserted.error().code();
+      inserted.has_value() ? modern_sqlite::ErrorCode::Generic : inserted.error().code();
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
       .allocations = allocations,
@@ -826,7 +826,7 @@ template <typename Runner>
   const std::size_t allocations = Disarm();
   const bool succeeded = inserted.has_value();
   const modern_sqlite::ErrorCode error =
-      inserted.has_value() ? modern_sqlite::ErrorCode::kGeneric : inserted.error().code();
+      inserted.has_value() ? modern_sqlite::ErrorCode::Generic : inserted.error().code();
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
       .allocations = allocations,
@@ -980,7 +980,7 @@ enum class EncodedIndexInsertMode {
   const std::size_t allocations = Disarm();
   const bool succeeded = inserted.has_value() && correct_outcome;
   const modern_sqlite::ErrorCode error =
-      inserted.has_value() ? modern_sqlite::ErrorCode::kGeneric : inserted.error().code();
+      inserted.has_value() ? modern_sqlite::ErrorCode::Generic : inserted.error().code();
   const bool peer_saved = !peer.has_value() || !succeeded || peer->HasMoved();
   peer.reset();
   const bool pins_released = pager->cache_pin_count() == 0U;
@@ -1065,7 +1065,7 @@ enum class EncodedIndexInsertMode {
   const std::size_t allocations = Disarm();
   const bool succeeded = deleted.has_value() && *deleted;
   const modern_sqlite::ErrorCode error =
-      deleted.has_value() ? modern_sqlite::ErrorCode::kGeneric : deleted.error().code();
+      deleted.has_value() ? modern_sqlite::ErrorCode::Generic : deleted.error().code();
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
       .allocations = allocations,
@@ -1114,7 +1114,7 @@ enum class EncodedIndexInsertMode {
     return {};
   }
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   std::size_t allocations = 0U;
   {
@@ -1194,7 +1194,7 @@ enum class EncodedIndexInsertMode {
     if (!cursor.has_value() ||
         !cursor
              ->InsertTable(7, original_payload.view(),
-                           modern_sqlite::btree_internal::BtreeInsertMode::kInsertOnly, *workspace)
+                           modern_sqlite::btree_internal::BtreeInsertMode::InsertOnly, *workspace)
              .has_value()) {
       return {};
     }
@@ -1209,7 +1209,7 @@ enum class EncodedIndexInsertMode {
   }
   const modern_sqlite::ByteBuffer replacement = FilledBuffer(2'500U, std::byte{0x72});
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool cursor_state_valid = false;
   bool failure_latched = false;
@@ -1223,19 +1223,18 @@ enum class EncodedIndexInsertMode {
     }
 
     Arm(failure);
-    const auto replaced =
-        cursor->InsertTable(7, replacement.view(),
-                            modern_sqlite::btree_internal::BtreeInsertMode::kReplace, *workspace);
+    const auto replaced = cursor->InsertTable(
+        7, replacement.view(), modern_sqlite::btree_internal::BtreeInsertMode::Replace, *workspace);
     allocations = Disarm();
     succeeded = replaced.has_value();
-    error = replaced.has_value() ? modern_sqlite::ErrorCode::kGeneric : replaced.error().code();
+    error = replaced.has_value() ? modern_sqlite::ErrorCode::Generic : replaced.error().code();
     cursor_state_valid =
         replaced.has_value()
             ? cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Invalid
             : cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Fault;
     failure_latched = replaced.has_value() ||
                       owner.mutation_sequence() == owner.operation_checkpoint() ||
-                      pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+                      pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -1271,14 +1270,14 @@ enum class EncodedIndexInsertMode {
     const auto root = modern_sqlite::btree_internal::AllocateBtreePage(owner, *geometry);
     if (!root.has_value() ||
         !modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-             owner, root->owner_slot, *geometry, modern_sqlite::BtreePageType::kLeafIndex)
+             owner, root->owner_slot, *geometry, modern_sqlite::BtreePageType::LeafIndex)
              .has_value()) {
       return {};
     }
     root_page = root->page_number;
   }
   const modern_sqlite::RecordCodecOptions options{
-      .schema_format = modern_sqlite::RecordSchemaFormat::kFour,
+      .schema_format = modern_sqlite::RecordSchemaFormat::Four,
   };
   const std::array<modern_sqlite::IndexColumnOrder, 1> columns{
       modern_sqlite::IndexColumnOrder{modern_sqlite::BinaryCollation()},
@@ -1300,7 +1299,7 @@ enum class EncodedIndexInsertMode {
     if (!record.has_value() || !cursor.has_value() ||
         !cursor
              ->InsertIndex(record->view(), key,
-                           modern_sqlite::btree_internal::BtreeInsertMode::kInsertOnly, scratch,
+                           modern_sqlite::btree_internal::BtreeInsertMode::InsertOnly, scratch,
                            *workspace)
              .has_value()) {
       return {};
@@ -1320,7 +1319,7 @@ enum class EncodedIndexInsertMode {
     return {};
   }
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool cursor_state_valid = false;
   bool failure_latched = false;
@@ -1336,18 +1335,18 @@ enum class EncodedIndexInsertMode {
 
     Arm(failure);
     const auto inserted = cursor->InsertIndex(
-        record->view(), key, modern_sqlite::btree_internal::BtreeInsertMode::kInsertOnly, scratch,
+        record->view(), key, modern_sqlite::btree_internal::BtreeInsertMode::InsertOnly, scratch,
         *workspace);
     allocations = Disarm();
     succeeded = inserted.has_value();
-    error = inserted.has_value() ? modern_sqlite::ErrorCode::kGeneric : inserted.error().code();
+    error = inserted.has_value() ? modern_sqlite::ErrorCode::Generic : inserted.error().code();
     cursor_state_valid =
         inserted.has_value()
             ? cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Invalid
             : cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Fault;
     failure_latched = inserted.has_value() ||
                       owner.mutation_sequence() == owner.operation_checkpoint() ||
-                      pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+                      pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -1384,7 +1383,7 @@ enum class EncodedIndexInsertMode {
     if (!cursor.has_value() ||
         !cursor
              ->InsertTable(rowid, payload.view(),
-                           modern_sqlite::btree_internal::BtreeInsertMode::kInsertOnly, *workspace)
+                           modern_sqlite::btree_internal::BtreeInsertMode::InsertOnly, *workspace)
              .has_value()) {
       return {};
     }
@@ -1398,7 +1397,7 @@ enum class EncodedIndexInsertMode {
     return {};
   }
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool cursor_state_valid = false;
   bool failure_latched = false;
@@ -1415,14 +1414,14 @@ enum class EncodedIndexInsertMode {
     const auto deleted = cursor->DeleteTable(2, *workspace);
     allocations = Disarm();
     succeeded = deleted.has_value();
-    error = deleted.has_value() ? modern_sqlite::ErrorCode::kGeneric : deleted.error().code();
+    error = deleted.has_value() ? modern_sqlite::ErrorCode::Generic : deleted.error().code();
     cursor_state_valid =
         deleted.has_value()
             ? cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Invalid
             : cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Fault;
     failure_latched = deleted.has_value() ||
                       owner.mutation_sequence() == owner.operation_checkpoint() ||
-                      pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+                      pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -1458,7 +1457,7 @@ enum class EncodedIndexInsertMode {
     if (!cursor.has_value() ||
         !cursor
              ->InsertTable(7, payload.view(),
-                           modern_sqlite::btree_internal::BtreeInsertMode::kInsertOnly, *workspace)
+                           modern_sqlite::btree_internal::BtreeInsertMode::InsertOnly, *workspace)
              .has_value()) {
       return {};
     }
@@ -1472,7 +1471,7 @@ enum class EncodedIndexInsertMode {
     return {};
   }
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool cursor_state_valid = false;
   bool failure_latched = false;
@@ -1489,14 +1488,14 @@ enum class EncodedIndexInsertMode {
     const auto deleted = cursor->DeleteTable(7, *workspace);
     allocations = Disarm();
     succeeded = deleted.has_value();
-    error = deleted.has_value() ? modern_sqlite::ErrorCode::kGeneric : deleted.error().code();
+    error = deleted.has_value() ? modern_sqlite::ErrorCode::Generic : deleted.error().code();
     cursor_state_valid =
         deleted.has_value()
             ? cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Invalid
             : cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Fault;
     failure_latched = deleted.has_value() ||
                       owner.mutation_sequence() == owner.operation_checkpoint() ||
-                      pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+                      pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -1527,7 +1526,7 @@ enum class EncodedIndexInsertMode {
     return {};
   }
   const modern_sqlite::RecordCodecOptions options{
-      .schema_format = modern_sqlite::RecordSchemaFormat::kFour,
+      .schema_format = modern_sqlite::RecordSchemaFormat::Four,
   };
   modern_sqlite::PageNumber root_page;
   {
@@ -1541,12 +1540,11 @@ enum class EncodedIndexInsertMode {
       return {};
     }
     auto root = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-        owner, root_allocation->owner_slot, *geometry,
-        modern_sqlite::BtreePageType::kInteriorIndex);
+        owner, root_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::InteriorIndex);
     auto left = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-        owner, left_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::kLeafIndex);
+        owner, left_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::LeafIndex);
     auto right = modern_sqlite::btree_internal::MutableBtreePage::Initialize(
-        owner, right_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::kLeafIndex);
+        owner, right_allocation->owner_slot, *geometry, modern_sqlite::BtreePageType::LeafIndex);
     if (!root.has_value() || !left.has_value() || !right.has_value()) {
       return {};
     }
@@ -1563,7 +1561,7 @@ enum class EncodedIndexInsertMode {
         return modern_sqlite::Status{std::unexpected(record.error())};
       }
       const auto cell = modern_sqlite::btree_internal::FillIndexCell(
-          owner, *geometry, *workspace, record->view(), modern_sqlite::BtreePageType::kLeafIndex,
+          owner, *geometry, *workspace, record->view(), modern_sqlite::BtreePageType::LeafIndex,
           std::nullopt);
       return cell.has_value()
                  ? page.InsertCell(spec.index, cell->bytes, std::nullopt, {}, *workspace)
@@ -1581,7 +1579,7 @@ enum class EncodedIndexInsertMode {
     }
     const auto divider = modern_sqlite::btree_internal::FillIndexCell(
         owner, *geometry, *workspace, divider_record->view(),
-        modern_sqlite::BtreePageType::kInteriorIndex, left->page_number());
+        modern_sqlite::BtreePageType::InteriorIndex, left->page_number());
     if (!divider.has_value() ||
         !root->InsertCell(0U, divider->bytes, left->page_number(), {}, *workspace).has_value() ||
         !root->SetRightmostChild(right->page_number()).has_value()) {
@@ -1601,7 +1599,7 @@ enum class EncodedIndexInsertMode {
   };
   std::array<modern_sqlite::SqlValue, 1> key{modern_sqlite::SqlValue::Integer(50)};
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool cursor_state_valid = false;
   bool failure_latched = false;
@@ -1619,14 +1617,14 @@ enum class EncodedIndexInsertMode {
     const auto deleted = cursor->DeleteIndex(key, scratch, *workspace);
     allocations = Disarm();
     succeeded = deleted.has_value();
-    error = deleted.has_value() ? modern_sqlite::ErrorCode::kGeneric : deleted.error().code();
+    error = deleted.has_value() ? modern_sqlite::ErrorCode::Generic : deleted.error().code();
     cursor_state_valid =
         deleted.has_value()
             ? cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Invalid
             : cursor->state() == modern_sqlite::btree_internal::BtreeCursorPhase::Fault;
     failure_latched = deleted.has_value() ||
                       owner.mutation_sequence() == owner.operation_checkpoint() ||
-                      pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+                      pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -1674,7 +1672,7 @@ enum class EncodedIndexInsertMode {
     if (!cursor.has_value() ||
         !cursor
              ->InsertTable(rowid, payload.view(),
-                           modern_sqlite::btree_internal::BtreeInsertMode::kInsertOnly, *workspace)
+                           modern_sqlite::btree_internal::BtreeInsertMode::InsertOnly, *workspace)
              .has_value()) {
       return {};
     }
@@ -1697,7 +1695,7 @@ enum class EncodedIndexInsertMode {
     return {};
   }
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   bool count_matches = false;
   bool failure_latched = false;
@@ -1709,10 +1707,10 @@ enum class EncodedIndexInsertMode {
     allocations = Disarm();
     succeeded = cleared.has_value();
     count_matches = !cleared.has_value() || *cleared == 6U;
-    error = cleared.has_value() ? modern_sqlite::ErrorCode::kGeneric : cleared.error().code();
+    error = cleared.has_value() ? modern_sqlite::ErrorCode::Generic : cleared.error().code();
     failure_latched = cleared.has_value() ||
                       owner.mutation_sequence() == owner.operation_checkpoint() ||
-                      pager->write_failure_code() == modern_sqlite::ErrorCode::kOutOfMemory;
+                      pager->write_failure_code() == modern_sqlite::ErrorCode::OutOfMemory;
   }
   const bool rolled_back = pager->Rollback().has_value();
   bool cache_restored = rolled_back && pager->page_count() == original_pages.size();
@@ -1756,7 +1754,7 @@ enum class EncodedIndexInsertMode {
   const modern_sqlite::ByteBuffer old_payload = FilledBuffer(380U, std::byte{0x31});
   const modern_sqlite::ByteBuffer new_payload = FilledBuffer(20U, std::byte{0x72});
 
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool succeeded = false;
   std::size_t allocations = 0U;
   {
@@ -1789,7 +1787,7 @@ enum class EncodedIndexInsertMode {
     const auto deepened = modern_sqlite::btree_internal::MutableBtreePage::BalanceDeeper(*root);
     allocations = Disarm();
     succeeded = deepened.has_value();
-    error = deepened.has_value() ? modern_sqlite::ErrorCode::kGeneric : deepened.error().code();
+    error = deepened.has_value() ? modern_sqlite::ErrorCode::Generic : deepened.error().code();
   }
   const bool rolled_back = pager->Rollback().has_value();
   return Outcome{
@@ -1850,7 +1848,7 @@ int main() try {
         reconstruction_scratch.size(), reconstruction_scratch.mutable_view());
     (void)Disarm();
     if (workspace.has_value() ||
-        workspace.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+        workspace.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
       return 2;
     }
   }
@@ -1870,7 +1868,7 @@ int main() try {
     Arm(failure);
     const auto cells = modern_sqlite::btree_internal::CellArray::Create(*geometry);
     (void)Disarm();
-    if (cells.has_value() || cells.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+    if (cells.has_value() || cells.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
       return 5;
     }
   }

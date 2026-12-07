@@ -54,7 +54,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   ASSERT_TRUE(prepared.statement.has_value());
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -78,7 +78,7 @@ Status TryExec(WriteSession& session, std::string_view sql) {
       static_cast<void>(prepared->statement->Finalize());
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -87,21 +87,21 @@ Status TryExec(WriteSession& session, std::string_view sql) {
 
 std::string FormatValue(const SqlValue& value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "NULL";
-    case SqlValueType::kInteger: {
+    case SqlValueType::Integer: {
       const auto v = value.integer_value();
       return v.has_value() ? std::to_string(*v) : "?";
     }
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const auto v = value.real_value();
       return v.has_value() ? std::to_string(*v) : "?";
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const auto v = value.text_value();
       return v.has_value() ? std::string{v->bytes()} : "?";
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const auto v = value.blob_value();
       return v.has_value() ? ("BLOB(" + std::to_string(v->size()) + ")") : "?";
     }
@@ -114,7 +114,7 @@ std::vector<std::string> QueryRows(WriteSession& session, std::string_view sql) 
   std::vector<std::string> rows;
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::string line;
@@ -481,7 +481,7 @@ TEST(CorePragmas, AdversarialReviewRegressions) {
     Exec(session, "INSERT INTO t VALUES (1, 2)");
     const auto locked = TryExec(session, "PRAGMA wal_checkpoint");
     ASSERT_FALSE(locked.has_value());
-    EXPECT_EQ(locked.error().code(), ErrorCode::kLocked);
+    EXPECT_EQ(locked.error().code(), ErrorCode::Locked);
     Exec(session, "ROLLBACK");
 
     // SetBusyHandler resets busy_timeout to 0.

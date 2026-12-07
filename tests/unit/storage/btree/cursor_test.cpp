@@ -185,7 +185,7 @@ void WriteBtreePage(std::vector<std::byte>& database, PageNumber page_number, Bt
                     PageNumber rightmost_child = PageNumber{0}) {
   const MutableByteView page = MutablePageAt(database, page_number);
   const std::size_t header_offset = page_number == PageNumber{1} ? 100U : 0U;
-  const bool leaf = type == BtreePageType::kLeafIndex || type == BtreePageType::kLeafTable;
+  const bool leaf = type == BtreePageType::LeafIndex || type == BtreePageType::LeafTable;
   const std::size_t header_size = leaf ? 8U : 12U;
   page[header_offset] = static_cast<std::byte>(type);
   Write16(page, header_offset + 1U, 0);
@@ -212,13 +212,13 @@ void WriteBtreePage(std::vector<std::byte>& database, PageNumber page_number, Bt
 [[nodiscard]] std::vector<std::byte> MakeVirtualRootDatabase() {
   std::vector<std::byte> database(2U * kPageSize);
   InitializeDatabaseHeader(database, 2);
-  WriteBtreePage(database, PageNumber{1}, BtreePageType::kInteriorTable, {}, PageNumber{2});
+  WriteBtreePage(database, PageNumber{1}, BtreePageType::InteriorTable, {}, PageNumber{2});
 
   std::vector<std::byte> cell;
   AppendVarint(cell, 0);
   AppendVarint(cell, 7);
   cell.resize(4);
-  WriteBtreePage(database, PageNumber{2}, BtreePageType::kLeafTable, {cell});
+  WriteBtreePage(database, PageNumber{2}, BtreePageType::LeafTable, {cell});
   return database;
 }
 
@@ -245,7 +245,7 @@ void WriteBtreePage(std::vector<std::byte>& database, PageNumber page_number, Bt
   const std::size_t overflow_offset = cell.size();
   cell.resize(overflow_offset + 4U);
   Write32(cell, overflow_offset, 2);
-  WriteBtreePage(database, PageNumber{1}, BtreePageType::kLeafTable, {cell});
+  WriteBtreePage(database, PageNumber{1}, BtreePageType::LeafTable, {cell});
   return database;
 }
 
@@ -347,8 +347,7 @@ struct LocatedTableCell {
 
 [[nodiscard]] std::vector<IndexColumnOrder> NoCaseDescendingIndexColumns() {
   return {
-      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
   };
 }
@@ -362,8 +361,7 @@ struct LocatedTableCell {
 
 [[nodiscard]] std::vector<IndexColumnOrder> MixedIndexColumns() {
   return {
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
       IndexColumnOrder{BinaryCollation()},
       IndexColumnOrder{BinaryCollation()},
   };
@@ -503,14 +501,14 @@ TEST_F(BtreeCursorCompatibilityTest, BorrowsBoundedRecordPrefixesAndRetainsCalle
   EXPECT_TRUE(scratch.empty());
   const auto zero = local.ReadRecordPrefix(0, scratch, local_payload.size());
   ASSERT_FALSE(zero.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, zero.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, zero.error().code());
   const auto limited = local.ReadRecordPrefix(1, scratch, ByteCount{0});
   ASSERT_FALSE(limited.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, limited.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, limited.error().code());
   RequireStatus(local.ClearPosition());
   const auto unpositioned = local.ReadRecordPrefix(1, scratch, local_payload.size());
   ASSERT_FALSE(unpositioned.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, unpositioned.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, unpositioned.error().code());
 
   IndexBtreeCursor overflow = TakeValue(modern_sqlite::test::OpenIndexCursor(
       *database_, PageNumber{102}, columns,
@@ -546,7 +544,7 @@ TEST(BtreePayload, ReusesOverflowPageNumbersForRepeatedLateRanges) {
   RequireStatus(database->pager().BeginRead());
   {
     auto cursor = TakeValue(TableBtreeCursor::Open(*database, PageNumber{2}));
-    ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
     const ByteBuffer warm = TakeValue(cursor.CopyPayload());
     ASSERT_GE(warm.size().value(), kRangeBytes);
     ByteBuffer bytes{ByteCount{kRangeBytes}};
@@ -563,8 +561,8 @@ TEST(BtreePayload, ReusesOverflowPageNumbersForRepeatedLateRanges) {
       }
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
     }
-    EXPECT_EQ(kReads, work.Value(instrumentation::Counter::kCacheHits) +
-                          work.Value(instrumentation::Counter::kCacheMisses));
+    EXPECT_EQ(kReads, work.Value(instrumentation::Counter::CacheHits) +
+                          work.Value(instrumentation::Counter::CacheMisses));
 #endif
     EXPECT_LE(vfs.total_database_reads() - reads, 1U);
   }
@@ -578,13 +576,13 @@ TEST_F(BtreeCursorCompatibilityTest, RetainsTheLazyOverflowListAcrossMovementAnd
   const auto& state = *cursors.front().identity;
   const auto list = [&] { return BtreeDatabaseTestPeer::OverflowPages(state); };
   std::array<std::byte, 1> byte{};
-  ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::kEqual)));
+  ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)));
   RequireStatus(cursor.ReadPayload(ByteOffset{0}, byte));
   EXPECT_TRUE(list().pages.empty());
   EXPECT_EQ(0U, list().capacity);
   EXPECT_FALSE(list().valid);
 
-  ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+  ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
   const auto payload = TakeValue(cursor.payload());
   RequireStatus(cursor.ReadPayload(ByteOffset{payload.size().value()}, {}));
   EXPECT_EQ(0U, list().capacity);
@@ -620,7 +618,7 @@ TEST_F(BtreeCursorCompatibilityTest, RetainsTheLazyOverflowListAcrossMovementAnd
   ASSERT_TRUE(TakeValue(cursor.Previous()));
   EXPECT_FALSE(list().valid);
   EXPECT_TRUE(std::ranges::equal(expected.view(), TakeValue(cursor.CopyPayload()).view()));
-  ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+  ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
   EXPECT_FALSE(list().valid);
   static_cast<void>(TakeValue(cursor.CopyPayload()));
   auto moved = std::move(cursor);
@@ -640,7 +638,7 @@ TEST(BtreePayload, RetainsPartialPageNumbersAfterIoFailureWithoutRetryOrPins) {
   RequireStatus(database->pager().BeginRead());
   {
     auto cursor = TakeValue(TableBtreeCursor::Open(*database, PageNumber{2}));
-    ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
     const auto payload = TakeValue(cursor.payload());
     const auto cursors = BtreeDatabaseTestPeer::Cursors(*database);
     ASSERT_EQ(1U, cursors.size());
@@ -648,11 +646,11 @@ TEST(BtreePayload, RetainsPartialPageNumbersAfterIoFailureWithoutRetryOrPins) {
     const auto pins = database->pager().cache_pin_count();
     const auto reads = vfs.total_database_reads();
     std::array<std::byte, 16> bytes{};
-    vfs.FailDatabaseReadAfter(2U, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(2U, ErrorCode::Io);
     const auto failed =
         cursor.ReadPayload(ByteOffset{payload.size().value() - bytes.size()}, bytes);
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_TRUE(cursor.valid());
     EXPECT_EQ(reads + 3U, vfs.total_database_reads());
     EXPECT_EQ(pins, database->pager().cache_pin_count());
@@ -698,7 +696,7 @@ TEST_F(BtreeCursorCompatibilityTest, InvalidatesOverflowListsForEachIndexSearchC
   for (const bool seek_first : {true, false, true}) {
     const auto& key = seek_first ? first_key : second_key;
     const auto& expected = seek_first ? first : second;
-    ASSERT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::Equal)));
     EXPECT_FALSE(list().valid);
     EXPECT_TRUE(std::ranges::equal(expected.view(), TakeValue(cursor.CopyPayload()).view()));
     EXPECT_TRUE(list().valid);
@@ -752,7 +750,7 @@ TEST(BtreePayload, InvalidatesTheOverflowListWhenAdvancingFromALeafToAnInteriorK
   const ByteBuffer expected = TakeValue(EncodeRecord(key));
   {
     auto cursor = TakeValue(IndexBtreeCursor::Open(*database, root, info));
-    ASSERT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::Equal)));
     ASSERT_TRUE(TakeValue(cursor.Previous()));
     const ByteBuffer leaf = TakeValue(cursor.CopyPayload());
     ASSERT_EQ(expected.size(), leaf.size());
@@ -783,7 +781,7 @@ TEST(BtreePayload, DirectOverflowReadsDoNotPopulateThePageCache) {
   RequireStatus(pager.BeginRead());
   {
     auto cursor = TakeValue(TableBtreeCursor::Open(*database, PageNumber{2}));
-    ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
     const auto payload = TakeValue(cursor.payload());
     const auto before = pager.cache_page_count();
     const auto pins = pager.cache_pin_count();
@@ -802,8 +800,8 @@ TEST(BtreePayload, DirectOverflowReadsDoNotPopulateThePageCache) {
       }
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION
     }
-    EXPECT_EQ(3U, work.Value(instrumentation::Counter::kCacheHits));
-    EXPECT_EQ(1U, work.Value(instrumentation::Counter::kCacheMisses));
+    EXPECT_EQ(3U, work.Value(instrumentation::Counter::CacheHits));
+    EXPECT_EQ(1U, work.Value(instrumentation::Counter::CacheMisses));
 #endif
   }
   RequireStatus(pager.EndRead());
@@ -831,7 +829,7 @@ TEST(BtreePayload, UsesNativePointerMapGuessesOnlyInAutoVacuumMode) {
       original.view().subspan((next - 1U) * kPageSize, kPageSize),
       sequential.mutable_view().subspan((candidate - 1U) * kPageSize, kPageSize).begin());
   Write32(sequential.mutable_view(), first_offset, candidate);
-  sequential.mutable_view()[entry_offset] = static_cast<std::byte>(PointerMapType::kLaterOverflow);
+  sequential.mutable_view()[entry_offset] = static_cast<std::byte>(PointerMapType::LaterOverflow);
   Write32(sequential.mutable_view(), entry_offset + 1U, first.value());
   for (const bool auto_vacuum : {false, true}) {
     for (const bool malformed_map : {false, true}) {
@@ -858,17 +856,17 @@ TEST(BtreePayload, UsesNativePointerMapGuessesOnlyInAutoVacuumMode) {
         RequireStatus(pager.BeginRead());
         {
           auto cursor = TakeValue(TableBtreeCursor::Open(*database, kRoot));
-          ASSERT_TRUE(TakeValue(cursor.Seek(3, BtreeSeekMode::kEqual)));
+          ASSERT_TRUE(TakeValue(cursor.Seek(3, BtreeSeekMode::Equal)));
           const auto payload = TakeValue(cursor.payload());
           std::array<std::byte, 16> tail{};
           const ByteOffset offset{payload.size().value() - tail.size()};
           if (auto_vacuum && matching_map) {
             const auto reads = vfs.total_database_reads();
             const auto pins = pager.cache_pin_count();
-            vfs.FailDatabaseReadAfter(0U, ErrorCode::kIo);
+            vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
             const auto failed = cursor.ReadPayload(offset, tail);
             ASSERT_FALSE(failed.has_value());
-            EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+            EXPECT_EQ(ErrorCode::Io, failed.error().code());
             EXPECT_EQ(reads + 1U, vfs.total_database_reads());
             EXPECT_EQ(pins, pager.cache_pin_count());
           }
@@ -879,7 +877,7 @@ TEST(BtreePayload, UsesNativePointerMapGuessesOnlyInAutoVacuumMode) {
             EXPECT_TRUE(
                 std::ranges::all_of(tail, [](std::byte value) { return value == std::byte{'m'}; }));
           } else {
-            EXPECT_EQ(ErrorCode::kCorruption, result.error().code());
+            EXPECT_EQ(ErrorCode::Corruption, result.error().code());
           }
         }
         RequireStatus(pager.EndRead());
@@ -907,10 +905,10 @@ TEST(BtreePayload, ChecksCandidatePageBoundsAndSkipsReservedPages) {
       TakeValue(btree_internal::OverflowPageCandidate(PageNumber{kLastPage}, geometry, kLastPage)));
   const auto invalid = btree_internal::OverflowPageCandidate(PageNumber{}, geometry, 12U);
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid.error().code());
   const auto outside = btree_internal::OverflowPageCandidate(PageNumber{13}, geometry, 12U);
   ASSERT_FALSE(outside.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, outside.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, outside.error().code());
 }
 
 TEST(BtreePayload, DirectReadCapabilityAndErrorsPreserveTheOutputPrefix) {
@@ -923,14 +921,14 @@ TEST(BtreePayload, DirectReadCapabilityAndErrorsPreserveTheOutputPrefix) {
       vfs.LoadDatabase(fixture.view());
       if (capable) {
         vfs.SetDatabaseDeviceCharacteristics(
-            DeviceCharacteristics{}.With(DeviceCapability::kSubpageRead));
+            DeviceCharacteristics{}.With(DeviceCapability::SubpageRead));
       }
       auto database = TakeValue(BtreeDatabase::Open(vfs, test::kWritePagerInputPath));
       Pager& pager = database->pager();
       RequireStatus(pager.BeginRead());
       {
         auto cursor = TakeValue(TableBtreeCursor::Open(*database, PageNumber{2}));
-        ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+        ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
         const auto payload = TakeValue(cursor.payload());
         const ByteBuffer expected = TakeValue(cursor.CopyPayload());
         ByteBuffer output{payload.size()};
@@ -942,12 +940,12 @@ TEST(BtreePayload, DirectReadCapabilityAndErrorsPreserveTheOutputPrefix) {
           if (short_read) {
             vfs.ShortDatabaseReadAfter(0U, ByteCount{sizeof(std::uint32_t)});
           } else {
-            vfs.FailDatabaseReadAfter(0U, ErrorCode::kIo);
+            vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
           }
           const auto failed = cursor.ReadPayload(ByteOffset{0}, output.mutable_view());
           ASSERT_FALSE(failed.has_value());
-          EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-          EXPECT_EQ(short_read ? 522 : ToSqlitePrimaryCode(ErrorCode::kIo),
+          EXPECT_EQ(ErrorCode::Io, failed.error().code());
+          EXPECT_EQ(short_read ? 522 : ToSqlitePrimaryCode(ErrorCode::Io),
                     failed.error().sqlite_code());
           EXPECT_TRUE(std::ranges::equal(expected.view().first(payload.local_bytes().size()),
                                          output.view().first(payload.local_bytes().size())));
@@ -972,8 +970,7 @@ TEST(BtreePayload, DirectReadCapabilityAndErrorsPreserveTheOutputPrefix) {
 
 TEST(BtreePayload, DirectReadDoesNotUseBackingFileWhileTheCacheIsDirty) {
   test::WritePagerFixedVfs vfs{false};
-  vfs.SetDatabaseDeviceCharacteristics(
-      DeviceCharacteristics{}.With(DeviceCapability::kSubpageRead));
+  vfs.SetDatabaseDeviceCharacteristics(DeviceCharacteristics{}.With(DeviceCapability::SubpageRead));
   auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 64U);
   ASSERT_NE(nullptr, database);
   Pager& pager = database->pager();
@@ -1015,19 +1012,19 @@ TEST(BtreeCursor, CountsWithoutReadingOverflowPayloadAndRecoversPageIoFailures) 
         *pager_database, PageNumber{102}, columns,
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()}));
-    vfs.FailDatabaseReadAfter(0, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(0, ErrorCode::Io);
     const auto failed = cursor.CountEntries();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_FALSE(cursor.valid());
     EXPECT_EQ(166U, TakeValue(cursor.CountEntries()));
-    vfs.FailDatabaseReadAfter(0, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(0, ErrorCode::Io);
     EXPECT_EQ(166U, TakeValue(cursor.CountEntries()));
     EXPECT_FALSE(cursor.valid());
     ASSERT_TRUE(TakeValue(cursor.First()));
     const auto payload = cursor.CopyPayload();
     ASSERT_FALSE(payload.has_value());
-    EXPECT_EQ(ErrorCode::kIo, payload.error().code());
+    EXPECT_EQ(ErrorCode::Io, payload.error().code());
   }
   RequireStatus(pager->EndRead());
 }
@@ -1063,16 +1060,16 @@ TEST_F(BtreeCursorCompatibilityTest, ClearsReadPositionsWithoutClosingOrReviving
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(invalid_table.has_value());
   ASSERT_FALSE(invalid_index.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_table.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_index.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_table.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_index.error().code());
   // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   const auto invalid_table_count = table.CountEntries();
   const auto invalid_index_count = index.CountEntries();
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(invalid_table_count.has_value());
   ASSERT_FALSE(invalid_index_count.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_table_count.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_index_count.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_table_count.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_index_count.error().code());
   RequireStatus(moved_table.ClearPosition());
   RequireStatus(moved_index.ClearPosition());
 }
@@ -1088,40 +1085,40 @@ TEST_F(BtreeCursorCompatibilityTest, ImplementsAllDirectionalTableSeekModes) {
   constexpr std::array<SeekCase, 16> kCases{{
       {
           .target = std::numeric_limits<std::int64_t>::min(),
-          .mode = BtreeSeekMode::kEqual,
+          .mode = BtreeSeekMode::Equal,
           .expected = std::numeric_limits<std::int64_t>::min(),
       },
       {
           .target = std::numeric_limits<std::int64_t>::min(),
-          .mode = BtreeSeekMode::kLess,
+          .mode = BtreeSeekMode::Less,
           .expected = std::nullopt,
       },
-      {.target = -999, .mode = BtreeSeekMode::kEqual, .expected = std::nullopt},
-      {.target = -999, .mode = BtreeSeekMode::kGreaterOrEqual, .expected = -1},
-      {.target = -999, .mode = BtreeSeekMode::kGreater, .expected = -1},
-      {.target = -999, .mode = BtreeSeekMode::kLessOrEqual, .expected = -1000},
-      {.target = -999, .mode = BtreeSeekMode::kLess, .expected = -1000},
-      {.target = 5, .mode = BtreeSeekMode::kEqual, .expected = 5},
-      {.target = 5, .mode = BtreeSeekMode::kGreater, .expected = 6},
-      {.target = 5, .mode = BtreeSeekMode::kLess, .expected = 4},
+      {.target = -999, .mode = BtreeSeekMode::Equal, .expected = std::nullopt},
+      {.target = -999, .mode = BtreeSeekMode::GreaterOrEqual, .expected = -1},
+      {.target = -999, .mode = BtreeSeekMode::Greater, .expected = -1},
+      {.target = -999, .mode = BtreeSeekMode::LessOrEqual, .expected = -1000},
+      {.target = -999, .mode = BtreeSeekMode::Less, .expected = -1000},
+      {.target = 5, .mode = BtreeSeekMode::Equal, .expected = 5},
+      {.target = 5, .mode = BtreeSeekMode::Greater, .expected = 6},
+      {.target = 5, .mode = BtreeSeekMode::Less, .expected = 4},
       {
           .target = 161,
-          .mode = BtreeSeekMode::kGreaterOrEqual,
+          .mode = BtreeSeekMode::GreaterOrEqual,
           .expected = 2147483648LL,
       },
-      {.target = 161, .mode = BtreeSeekMode::kLessOrEqual, .expected = 160},
+      {.target = 161, .mode = BtreeSeekMode::LessOrEqual, .expected = 160},
       {
           .target = std::numeric_limits<std::int64_t>::max(),
-          .mode = BtreeSeekMode::kGreater,
+          .mode = BtreeSeekMode::Greater,
           .expected = std::nullopt,
       },
       {
           .target = std::numeric_limits<std::int64_t>::max(),
-          .mode = BtreeSeekMode::kLessOrEqual,
+          .mode = BtreeSeekMode::LessOrEqual,
           .expected = std::numeric_limits<std::int64_t>::max(),
       },
-      {.target = 0, .mode = BtreeSeekMode::kGreaterOrEqual, .expected = 0},
-      {.target = 0, .mode = BtreeSeekMode::kLessOrEqual, .expected = 0},
+      {.target = 0, .mode = BtreeSeekMode::GreaterOrEqual, .expected = 0},
+      {.target = 0, .mode = BtreeSeekMode::LessOrEqual, .expected = 0},
   }};
 
   for (const SeekCase& test : kCases) {
@@ -1139,18 +1136,18 @@ TEST_F(BtreeCursorCompatibilityTest, ImplementsAllDirectionalTableSeekModes) {
   const auto invalid_mode =
       cursor.Seek(1, static_cast<BtreeSeekMode>(std::numeric_limits<std::uint8_t>::max()));
   ASSERT_FALSE(invalid_mode.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_mode.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_mode.error().code());
 }
 
 TEST_F(BtreeCursorCompatibilityTest, ReadsLocalAndOverflowTablePayloads) {
   TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*database_, PageNumber{2}));
 
-  ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::kEqual)));
+  ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)));
   const BtreePayloadView local = TakeValue(cursor.payload());
   EXPECT_TRUE(local.is_fully_local());
   EXPECT_EQ(local.size().value(), local.local_bytes().size());
 
-  ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+  ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
   const BtreePayloadView overflow = TakeValue(cursor.payload());
   ASSERT_FALSE(overflow.is_fully_local());
   ASSERT_GT(overflow.local_bytes().size(), 8U);
@@ -1172,7 +1169,7 @@ TEST_F(BtreeCursorCompatibilityTest, ReadsLocalAndOverflowTablePayloads) {
   std::array<std::byte, 1> unchanged{std::byte{0x7f}};
   const Status out_of_range = cursor.ReadPayload(ByteOffset{overflow.size().value()}, unchanged);
   ASSERT_FALSE(out_of_range.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfRange, out_of_range.error().code());
+  EXPECT_EQ(ErrorCode::OutOfRange, out_of_range.error().code());
   EXPECT_EQ(std::byte{0x7f}, unchanged[0]);
 
   RequireStatus(cursor.ReadPayload(ByteOffset{overflow.size().value()}, MutableByteView{}));
@@ -1247,13 +1244,13 @@ TEST_F(BtreeCursorCompatibilityTest, SeeksDuplicatePrefixesWithIndexOrderingMeta
         *database_, PageNumber{76}, columns,
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()}));
-    ExpectTextSeek(cursor, "bin-05", BtreeSeekMode::kGreaterOrEqual, 5);
-    ExpectTextSeek(cursor, "bin-05", BtreeSeekMode::kGreater, 6);
-    ExpectTextSeek(cursor, "bin-05", BtreeSeekMode::kLessOrEqual, 148);
-    ExpectTextSeek(cursor, "bin-05", BtreeSeekMode::kLess, 160);
+    ExpectTextSeek(cursor, "bin-05", BtreeSeekMode::GreaterOrEqual, 5);
+    ExpectTextSeek(cursor, "bin-05", BtreeSeekMode::Greater, 6);
+    ExpectTextSeek(cursor, "bin-05", BtreeSeekMode::LessOrEqual, 148);
+    ExpectTextSeek(cursor, "bin-05", BtreeSeekMode::Less, 160);
 
     std::array<SqlValue, 1> equal{SqlValue::Text("bin-05")};
-    ASSERT_TRUE(TakeValue(cursor.Seek(equal, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(equal, BtreeSeekMode::Equal)));
     EXPECT_EQ("bin-05", CurrentIndexText(cursor));
   }
 
@@ -1263,10 +1260,10 @@ TEST_F(BtreeCursorCompatibilityTest, SeeksDuplicatePrefixesWithIndexOrderingMeta
         *database_, PageNumber{82}, columns,
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()}));
-    ExpectTextSeek(cursor, "cAsE-03", BtreeSeekMode::kGreaterOrEqual, 3);
-    ExpectTextSeek(cursor, "cAsE-03", BtreeSeekMode::kGreater, 2);
-    ExpectTextSeek(cursor, "cAsE-03", BtreeSeekMode::kLessOrEqual, 157);
-    ExpectTextSeek(cursor, "cAsE-03", BtreeSeekMode::kLess, 158);
+    ExpectTextSeek(cursor, "cAsE-03", BtreeSeekMode::GreaterOrEqual, 3);
+    ExpectTextSeek(cursor, "cAsE-03", BtreeSeekMode::Greater, 2);
+    ExpectTextSeek(cursor, "cAsE-03", BtreeSeekMode::LessOrEqual, 157);
+    ExpectTextSeek(cursor, "cAsE-03", BtreeSeekMode::Less, 158);
   }
 
   {
@@ -1275,10 +1272,10 @@ TEST_F(BtreeCursorCompatibilityTest, SeeksDuplicatePrefixesWithIndexOrderingMeta
         *database_, PageNumber{89}, columns,
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()}));
-    ExpectTextSeek(cursor, "pad-04", BtreeSeekMode::kGreaterOrEqual, 4);
-    ExpectTextSeek(cursor, "pad-04", BtreeSeekMode::kGreater, 5);
-    ExpectTextSeek(cursor, "pad-04", BtreeSeekMode::kLessOrEqual, 157);
-    ExpectTextSeek(cursor, "pad-04", BtreeSeekMode::kLess, 156);
+    ExpectTextSeek(cursor, "pad-04", BtreeSeekMode::GreaterOrEqual, 4);
+    ExpectTextSeek(cursor, "pad-04", BtreeSeekMode::Greater, 5);
+    ExpectTextSeek(cursor, "pad-04", BtreeSeekMode::LessOrEqual, 157);
+    ExpectTextSeek(cursor, "pad-04", BtreeSeekMode::Less, 156);
   }
 }
 
@@ -1289,7 +1286,7 @@ TEST_F(BtreeCursorCompatibilityTest, ComparesCurrentIndexPrefixesWithoutRepositi
       modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                    .all_field_count = (columns).size()}));
   std::array<SqlValue, 1> seek_key{SqlValue::Text("bin-05")};
-  ASSERT_TRUE(TakeValue(cursor.Seek(seek_key, BtreeSeekMode::kGreaterOrEqual)));
+  ASSERT_TRUE(TakeValue(cursor.Seek(seek_key, BtreeSeekMode::GreaterOrEqual)));
   EXPECT_EQ(5, CurrentIndexRowid(cursor));
 
   std::array<SqlValue, 1> lower{SqlValue::Text("bin-04")};
@@ -1308,7 +1305,7 @@ TEST_F(BtreeCursorCompatibilityTest, ComparesCurrentIndexPrefixesWithoutRepositi
 
   const auto empty = cursor.CompareCurrent(std::span<const SqlValue>{});
   ASSERT_FALSE(empty.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, empty.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, empty.error().code());
   EXPECT_TRUE(cursor.valid());
 
   std::array<SqlValue, 3> excessive{
@@ -1318,7 +1315,7 @@ TEST_F(BtreeCursorCompatibilityTest, ComparesCurrentIndexPrefixesWithoutRepositi
   };
   const auto too_long = cursor.CompareCurrent(excessive);
   ASSERT_FALSE(too_long.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, too_long.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, too_long.error().code());
   EXPECT_TRUE(cursor.valid());
 
   IndexBtreeCursor unpositioned = TakeValue(modern_sqlite::test::OpenIndexCursor(
@@ -1327,7 +1324,7 @@ TEST_F(BtreeCursorCompatibilityTest, ComparesCurrentIndexPrefixesWithoutRepositi
                                    .all_field_count = (columns).size()}));
   const auto no_position = unpositioned.CompareCurrent(equal);
   ASSERT_FALSE(no_position.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, no_position.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, no_position.error().code());
 }
 
 TEST_F(BtreeCursorCompatibilityTest, ComparesOverflowBackedCurrentIndexPrefixes) {
@@ -1403,10 +1400,10 @@ class BtreePrefixComparisonTest : public ::testing::Test {
       const instrumentation::ScopedCounterCollection scope{work};
       std::forward<Operation>(operation)();
     }
-    const std::uint64_t copied = work.Value(instrumentation::Counter::kBytesCopied);
+    const std::uint64_t copied = work.Value(instrumentation::Counter::BytesCopied);
     RecordProperty(std::string{property}, std::to_string(copied));
     EXPECT_LE(copied, maximum);
-    EXPECT_GT(work.Value(instrumentation::Counter::kBtreeComparisons), 0U);
+    EXPECT_GT(work.Value(instrumentation::Counter::BtreeComparisons), 0U);
 #else
     std::forward<Operation>(operation)();
 #endif
@@ -1435,10 +1432,10 @@ TEST_F(BtreePrefixComparisonTest, CountsSearchAndBothCurrentComparisonPathsOnce)
       const instrumentation::ScopedCounterCollection scope{work};
       std::forward<decltype(operation)>(operation)();
     }
-    return work.Value(instrumentation::Counter::kBtreeComparisons);
+    return work.Value(instrumentation::Counter::BtreeComparisons);
   };
 
-  EXPECT_EQ(1U, measure([&] { EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::kEqual))); }));
+  EXPECT_EQ(1U, measure([&] { EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::Equal))); }));
   EXPECT_EQ(1U, measure([&] {
               EXPECT_EQ(std::weak_ordering::equivalent, TakeValue(cursor.CompareCurrent(key)));
             }));
@@ -1467,7 +1464,7 @@ TEST_F(BtreePrefixComparisonTest, DoesNotCopyUncomparedOverflowCoveringFields) {
     SCOPED_TRACE(seek);
     ExpectCopyBound(seek ? "seek_bytes_copied" : "current_bytes_copied", 8U, [&] {
       if (seek) {
-        EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::kEqual)));
+        EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::Equal)));
       } else {
         EXPECT_TRUE(TakeValue(cursor.CompareCurrent(key)) == std::weak_ordering::equivalent);
       }
@@ -1504,8 +1501,8 @@ TEST_F(BtreePrefixComparisonTest, BorrowsPrefixWithoutCopyingUnrequestedOverflow
     const instrumentation::ScopedCounterCollection scope{work};
     read_prefix();
   }
-  EXPECT_EQ(0U, work.Value(instrumentation::Counter::kBytesCopied));
-  EXPECT_EQ(0U, work.Value(instrumentation::Counter::kBtreeComparisons));
+  EXPECT_EQ(0U, work.Value(instrumentation::Counter::BytesCopied));
+  EXPECT_EQ(0U, work.Value(instrumentation::Counter::BtreeComparisons));
 #else
   read_prefix();
 #endif
@@ -1530,7 +1527,7 @@ TEST_F(BtreePrefixComparisonTest, BoundsCopiedBytesWhenTheCompleteHeaderIsNotLoc
   ExpectCopyBound("current_bytes_copied", 2U * complete.header_size().value() + 1U, [&] {
     EXPECT_TRUE(TakeValue(cursor.CompareCurrent(key)) == std::weak_ordering::equivalent);
   });
-  EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::kEqual)));
+  EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::Equal)));
 }
 
 TEST_F(BtreePrefixComparisonTest, CopiesCompleteComparedTextWithoutTheCoveringSuffix) {
@@ -1554,7 +1551,7 @@ TEST_F(BtreePrefixComparisonTest, CopiesCompleteComparedTextWithoutTheCoveringSu
         seek ? "seek_bytes_copied" : "current_bytes_copied", complete.header_size().value() + 1500U,
         [&] {
           if (seek) {
-            EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::kEqual)));
+            EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::Equal)));
           } else {
             EXPECT_TRUE(TakeValue(cursor.CompareCurrent(key)) == std::weak_ordering::equivalent);
           }
@@ -1594,14 +1591,14 @@ TEST_F(BtreePrefixComparisonTest, KeepsFullChainValidationSeparateFromOrdinaryRa
   const std::array<SqlValue, 1> key{SqlValue::Integer(7)};
   const auto comparison = cursor.CompareCurrent(key);
   ASSERT_FALSE(comparison.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, comparison.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, comparison.error().code());
   EXPECT_TRUE(cursor.valid());
   const auto copied = cursor.CopyPayload();
   ASSERT_FALSE(copied.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, copied.error().code());
-  const auto seek = cursor.Seek(key, BtreeSeekMode::kEqual);
+  EXPECT_EQ(ErrorCode::Corruption, copied.error().code());
+  const auto seek = cursor.Seek(key, BtreeSeekMode::Equal);
   ASSERT_FALSE(seek.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, seek.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, seek.error().code());
   EXPECT_FALSE(cursor.valid());
 }
 
@@ -1620,15 +1617,15 @@ TEST_F(BtreePrefixComparisonTest, ReportsLateReadFailuresEvenWhenTheComparedKeyI
   for (const bool seek : {false, true}) {
     SCOPED_TRACE(seek);
     const std::size_t reads_before = vfs_.total_pathless_reads();
-    vfs_.FailPathlessReadAfter(2, ErrorCode::kIo);
+    vfs_.FailPathlessReadAfter(2, ErrorCode::Io);
     if (seek) {
-      const auto result = cursor.Seek(key, BtreeSeekMode::kEqual);
+      const auto result = cursor.Seek(key, BtreeSeekMode::Equal);
       ASSERT_FALSE(result.has_value());
-      EXPECT_EQ(ErrorCode::kIo, result.error().code());
+      EXPECT_EQ(ErrorCode::Io, result.error().code());
     } else {
       const auto result = cursor.CompareCurrent(key);
       ASSERT_FALSE(result.has_value());
-      EXPECT_EQ(ErrorCode::kIo, result.error().code());
+      EXPECT_EQ(ErrorCode::Io, result.error().code());
     }
     EXPECT_EQ(reads_before + 3U, vfs_.total_pathless_reads());
     EXPECT_EQ(!seek, cursor.valid());
@@ -1650,10 +1647,10 @@ TEST_F(BtreePrefixComparisonTest, PreservesPayloadCopyPositionAfterLateReadFailu
   const BtreePayloadView before = TakeValue(cursor.payload());
   const ByteBuffer local = ByteBuffer::CopyOf(before.local_bytes());
   const std::size_t reads_before = vfs_.total_pathless_reads();
-  vfs_.FailPathlessReadAfter(2, ErrorCode::kIo);
+  vfs_.FailPathlessReadAfter(2, ErrorCode::Io);
   const auto failed = cursor.CopyPayload();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_EQ(reads_before + 3U, vfs_.total_pathless_reads());
   EXPECT_TRUE(cursor.valid());
   const BtreePayloadView after = TakeValue(cursor.payload());
@@ -1699,19 +1696,19 @@ TEST_F(BtreePrefixComparisonTest, PrioritizesLateReadFailuresOverStagedFormatErr
     ASSERT_TRUE(TakeValue(cursor.First()));
     const auto malformed = cursor.CompareCurrent(key);
     ASSERT_FALSE(malformed.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, malformed.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, malformed.error().code());
     for (const bool seek : {false, true}) {
       SCOPED_TRACE(seek);
       const std::size_t reads_before = vfs_.total_pathless_reads();
-      vfs_.FailPathlessReadAfter(2, ErrorCode::kIo);
+      vfs_.FailPathlessReadAfter(2, ErrorCode::Io);
       if (seek) {
-        const auto result = cursor.Seek(key, BtreeSeekMode::kEqual);
+        const auto result = cursor.Seek(key, BtreeSeekMode::Equal);
         ASSERT_FALSE(result.has_value());
-        EXPECT_EQ(ErrorCode::kIo, result.error().code());
+        EXPECT_EQ(ErrorCode::Io, result.error().code());
       } else {
         const auto result = cursor.CompareCurrent(key);
         ASSERT_FALSE(result.has_value());
-        EXPECT_EQ(ErrorCode::kIo, result.error().code());
+        EXPECT_EQ(ErrorCode::Io, result.error().code());
       }
       EXPECT_EQ(reads_before + 3U, vfs_.total_pathless_reads());
       EXPECT_EQ(!seek, cursor.valid());
@@ -1740,7 +1737,7 @@ TEST_F(BtreePrefixComparisonTest, AcceptsInvalidAndCyclicUnusedFinalOverflowLink
                                      .all_field_count = std::max(fields.size(), columns_.size())}));
     ASSERT_TRUE(TakeValue(cursor.First()));
     EXPECT_TRUE(TakeValue(cursor.CompareCurrent(key)) == std::weak_ordering::equivalent);
-    EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::kEqual)));
+    EXPECT_TRUE(TakeValue(cursor.Seek(key, BtreeSeekMode::Equal)));
   }
 }
 
@@ -1762,11 +1759,11 @@ TEST_F(BtreePrefixComparisonTest, RejectsShortOverflowRecordsAsCorruption) {
   };
   const auto comparison = cursor.CompareCurrent(key);
   ASSERT_FALSE(comparison.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, comparison.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, comparison.error().code());
   EXPECT_TRUE(cursor.valid());
-  const auto seek = cursor.Seek(key, BtreeSeekMode::kEqual);
+  const auto seek = cursor.Seek(key, BtreeSeekMode::Equal);
   ASSERT_FALSE(seek.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, seek.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, seek.error().code());
   EXPECT_FALSE(cursor.valid());
 }
 
@@ -1777,7 +1774,7 @@ TEST_F(BtreeCursorCompatibilityTest, ComparesCurrentPrefixesInPhysicalDescending
       modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                    .all_field_count = (columns).size()}));
   std::array<SqlValue, 1> seek_key{SqlValue::Text("case-03")};
-  ASSERT_TRUE(TakeValue(cursor.Seek(seek_key, BtreeSeekMode::kGreaterOrEqual)));
+  ASSERT_TRUE(TakeValue(cursor.Seek(seek_key, BtreeSeekMode::GreaterOrEqual)));
   EXPECT_EQ(3, CurrentIndexRowid(cursor));
 
   std::array<SqlValue, 1> physical_lower{SqlValue::Text("case-02")};
@@ -1798,23 +1795,23 @@ TEST_F(BtreeCursorCompatibilityTest, SeeksDescendingNullsAndOverflowBackedIndexK
                                      .all_field_count = (columns).size()}));
 
     std::array<SqlValue, 1> three{SqlValue::Integer(3)};
-    ASSERT_TRUE(TakeValue(cursor.Seek(three, BtreeSeekMode::kGreaterOrEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(three, BtreeSeekMode::GreaterOrEqual)));
     EXPECT_EQ(13, CurrentIndexRowid(cursor));
-    ASSERT_TRUE(TakeValue(cursor.Seek(three, BtreeSeekMode::kGreater)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(three, BtreeSeekMode::Greater)));
     EXPECT_EQ(52, CurrentIndexRowid(cursor));
-    ASSERT_TRUE(TakeValue(cursor.Seek(three, BtreeSeekMode::kLessOrEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(three, BtreeSeekMode::LessOrEqual)));
     EXPECT_EQ(103, CurrentIndexRowid(cursor));
-    ASSERT_TRUE(TakeValue(cursor.Seek(three, BtreeSeekMode::kLess)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(three, BtreeSeekMode::Less)));
     EXPECT_EQ(129, CurrentIndexRowid(cursor));
 
     std::array<SqlValue, 1> null_key{};
-    ASSERT_TRUE(TakeValue(cursor.Seek(null_key, BtreeSeekMode::kGreaterOrEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(null_key, BtreeSeekMode::GreaterOrEqual)));
     EXPECT_EQ(143, CurrentIndexRowid(cursor));
-    ASSERT_TRUE(TakeValue(cursor.Seek(null_key, BtreeSeekMode::kLessOrEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(null_key, BtreeSeekMode::LessOrEqual)));
     EXPECT_EQ(std::numeric_limits<std::int64_t>::min(), CurrentIndexRowid(cursor));
-    ASSERT_TRUE(TakeValue(cursor.Seek(null_key, BtreeSeekMode::kLess)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(null_key, BtreeSeekMode::Less)));
     EXPECT_EQ(-1000, CurrentIndexRowid(cursor));
-    EXPECT_FALSE(TakeValue(cursor.Seek(null_key, BtreeSeekMode::kGreater)));
+    EXPECT_FALSE(TakeValue(cursor.Seek(null_key, BtreeSeekMode::Greater)));
   }
 
   {
@@ -1824,10 +1821,10 @@ TEST_F(BtreeCursorCompatibilityTest, SeeksDescendingNullsAndOverflowBackedIndexK
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()}));
     const std::string overflow_key(3000, 'm');
-    ExpectTextSeek(cursor, overflow_key, BtreeSeekMode::kGreaterOrEqual, 42);
-    ExpectTextSeek(cursor, overflow_key, BtreeSeekMode::kGreater, 43);
-    ExpectTextSeek(cursor, overflow_key, BtreeSeekMode::kLessOrEqual, 42);
-    ExpectTextSeek(cursor, overflow_key, BtreeSeekMode::kLess, std::nullopt);
+    ExpectTextSeek(cursor, overflow_key, BtreeSeekMode::GreaterOrEqual, 42);
+    ExpectTextSeek(cursor, overflow_key, BtreeSeekMode::Greater, 43);
+    ExpectTextSeek(cursor, overflow_key, BtreeSeekMode::LessOrEqual, 42);
+    ExpectTextSeek(cursor, overflow_key, BtreeSeekMode::Less, std::nullopt);
   }
 }
 
@@ -1835,7 +1832,7 @@ TEST_F(BtreeCursorCompatibilityTest, EnforcesTreeKindsMetadataPinsAndMovedFromSt
   {
     const auto wrong_table = TableBtreeCursor::Open(*database_, PageNumber{76});
     ASSERT_FALSE(wrong_table.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, wrong_table.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, wrong_table.error().code());
   }
   {
     const std::vector<IndexColumnOrder> columns = BinaryIndexColumns();
@@ -1844,12 +1841,12 @@ TEST_F(BtreeCursorCompatibilityTest, EnforcesTreeKindsMetadataPinsAndMovedFromSt
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()});
     ASSERT_FALSE(wrong_index.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, wrong_index.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, wrong_index.error().code());
   }
   {
     const auto zero_root = TableBtreeCursor::Open(*database_, PageNumber{0});
     ASSERT_FALSE(zero_root.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, zero_root.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, zero_root.error().code());
   }
   {
     const std::vector<IndexColumnOrder> columns = BinaryIndexColumns();
@@ -1858,7 +1855,7 @@ TEST_F(BtreeCursorCompatibilityTest, EnforcesTreeKindsMetadataPinsAndMovedFromSt
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()});
     ASSERT_FALSE(zero_root.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, zero_root.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, zero_root.error().code());
   }
   {
     const auto empty_metadata = modern_sqlite::test::OpenIndexCursor(
@@ -1867,7 +1864,7 @@ TEST_F(BtreeCursorCompatibilityTest, EnforcesTreeKindsMetadataPinsAndMovedFromSt
             .key_field_count = (std::span<const IndexColumnOrder>{}).size(),
             .all_field_count = (std::span<const IndexColumnOrder>{}).size()});
     ASSERT_FALSE(empty_metadata.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, empty_metadata.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, empty_metadata.error().code());
   }
 
   TableBtreeCursor original = TakeValue(TableBtreeCursor::Open(*database_, PageNumber{2}));
@@ -1878,12 +1875,12 @@ TEST_F(BtreeCursorCompatibilityTest, EnforcesTreeKindsMetadataPinsAndMovedFromSt
   const auto moved_from = original.First();
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   ASSERT_FALSE(moved_from.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, moved_from.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, moved_from.error().code());
   EXPECT_TRUE(TakeValue(moved.First()));
 
   const Status pinned_end = pager_->EndRead();
   ASSERT_FALSE(pinned_end.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, pinned_end.error().code());
+  EXPECT_EQ(ErrorCode::Busy, pinned_end.error().code());
 }
 
 TEST_F(BtreeCursorCompatibilityTest, EnforcesInvalidPositionAndSeekInputTransitions) {
@@ -1895,10 +1892,10 @@ TEST_F(BtreeCursorCompatibilityTest, EnforcesInvalidPositionAndSeekInputTransiti
 
     const auto repeated = cursor.Previous();
     ASSERT_FALSE(repeated.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, repeated.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, repeated.error().code());
     const auto invalid_rowid = cursor.rowid();
     ASSERT_FALSE(invalid_rowid.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, invalid_rowid.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, invalid_rowid.error().code());
     EXPECT_TRUE(TakeValue(cursor.Last()));
   }
 
@@ -1909,9 +1906,9 @@ TEST_F(BtreeCursorCompatibilityTest, EnforcesInvalidPositionAndSeekInputTransiti
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()}));
     ASSERT_TRUE(TakeValue(cursor.First()));
-    const auto empty_key = cursor.Seek(std::span<const SqlValue>{}, BtreeSeekMode::kEqual);
+    const auto empty_key = cursor.Seek(std::span<const SqlValue>{}, BtreeSeekMode::Equal);
     ASSERT_FALSE(empty_key.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, empty_key.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, empty_key.error().code());
     EXPECT_FALSE(cursor.valid());
 
     std::array<SqlValue, 3> long_key{
@@ -1919,9 +1916,9 @@ TEST_F(BtreeCursorCompatibilityTest, EnforcesInvalidPositionAndSeekInputTransiti
         SqlValue::Integer(1),
         SqlValue::Integer(2),
     };
-    const auto excessive_key = cursor.Seek(long_key, BtreeSeekMode::kGreaterOrEqual);
+    const auto excessive_key = cursor.Seek(long_key, BtreeSeekMode::GreaterOrEqual);
     ASSERT_FALSE(excessive_key.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, excessive_key.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, excessive_key.error().code());
     EXPECT_FALSE(cursor.valid());
   }
 }
@@ -1945,23 +1942,23 @@ TEST(BtreeCursor, SupportsEmptyDatabasesVirtualRootsAndSnapshotInvalidation) {
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()});
     ASSERT_FALSE(index.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, index.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, index.error().code());
     const auto zero_index = modern_sqlite::test::OpenIndexCursor(
         *pager_database, PageNumber{0}, columns,
         modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                      .all_field_count = (columns).size()});
     ASSERT_FALSE(zero_index.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, zero_index.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, zero_index.error().code());
 
     RequireStatus(pager->EndRead());
     empty.Rewrite(ReadBytes(FixtureDatabasePath()));
     RequireStatus(pager->BeginRead());
     const auto changed = cursor.First();
     ASSERT_FALSE(changed.has_value());
-    EXPECT_EQ(ErrorCode::kSchemaChanged, changed.error().code());
+    EXPECT_EQ(ErrorCode::SchemaChanged, changed.error().code());
     const auto changed_count = cursor.CountEntries();
     ASSERT_FALSE(changed_count.has_value());
-    EXPECT_EQ(ErrorCode::kSchemaChanged, changed_count.error().code());
+    EXPECT_EQ(ErrorCode::SchemaChanged, changed_count.error().code());
     RequireStatus(pager->EndRead());
   }
 
@@ -1978,7 +1975,7 @@ TEST(BtreeCursor, SupportsEmptyDatabasesVirtualRootsAndSnapshotInvalidation) {
       EXPECT_FALSE(cursor.valid());
       ASSERT_TRUE(TakeValue(cursor.First()));
       EXPECT_EQ(7, TakeValue(cursor.rowid()));
-      ASSERT_TRUE(TakeValue(cursor.Seek(7, BtreeSeekMode::kEqual)));
+      ASSERT_TRUE(TakeValue(cursor.Seek(7, BtreeSeekMode::Equal)));
       EXPECT_EQ(7, TakeValue(cursor.rowid()));
     }
     RequireStatus(pager->EndRead());
@@ -2000,36 +1997,36 @@ TEST(BtreeCursor, RevalidatesReleasedChildPinsWithoutUnpinningTheRoot) {
     for (const PageNumber page : {PageNumber{1}, PageNumber{2}}) {
       const auto blocked = pager->WritePage(page);
       ASSERT_FALSE(blocked.has_value());
-      EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+      EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
     }
 
     RequireStatus(cursor.ClearPosition());
     EXPECT_FALSE(cursor.valid());
     const auto blocked_root = pager->WritePage(PageNumber{1});
     ASSERT_FALSE(blocked_root.has_value());
-    EXPECT_EQ(ErrorCode::kBusy, blocked_root.error().code());
+    EXPECT_EQ(ErrorCode::Busy, blocked_root.error().code());
     {
       WritePagePin child = TakeValue(pager->WritePage(PageNumber{2}));
       TakeValue(child.mutable_bytes())[0] = std::byte{0};
     }
     const auto malformed_header = cursor.First();
     ASSERT_FALSE(malformed_header.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, malformed_header.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, malformed_header.error().code());
     EXPECT_FALSE(cursor.valid());
     {
       WritePagePin child = TakeValue(pager->WritePage(PageNumber{2}));
       MutableByteView bytes = TakeValue(child.mutable_bytes());
-      bytes[0] = static_cast<std::byte>(BtreePageType::kLeafTable);
+      bytes[0] = static_cast<std::byte>(BtreePageType::LeafTable);
       Write16(bytes, 8, kPageSize - 1U);
     }
     ASSERT_TRUE(TakeValue(cursor.First()));
     const auto malformed_cell = cursor.rowid();
     ASSERT_FALSE(malformed_cell.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, malformed_cell.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, malformed_cell.error().code());
     EXPECT_TRUE(cursor.valid());
     const auto malformed_payload = cursor.payload();
     ASSERT_FALSE(malformed_payload.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, malformed_payload.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, malformed_payload.error().code());
     EXPECT_TRUE(cursor.valid());
 
     TableBtreeCursor moved = std::move(cursor);
@@ -2108,7 +2105,7 @@ TEST(BtreeCursor, ReusesCurrentCellMetadataUntilRepositioned) {
     check_current();
     ASSERT_TRUE(TakeValue(cursor.Last()));
     check_current();
-    ASSERT_TRUE(TakeValue(cursor.Seek(7, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(7, BtreeSeekMode::Equal)));
     check_current();
     EXPECT_EQ(1U, TakeValue(cursor.CountEntries()));
     EXPECT_FALSE(cursor.valid());
@@ -2148,11 +2145,11 @@ TEST(BtreeCursor, RejectsInvalidChildLinksEmptyChildrenAndExcessiveDepth) {
       TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*pager_database, PageNumber{2}));
       const auto first = cursor.First();
       ASSERT_FALSE(first.has_value());
-      EXPECT_EQ(ErrorCode::kCorruption, first.error().code());
+      EXPECT_EQ(ErrorCode::Corruption, first.error().code());
       EXPECT_FALSE(cursor.valid());
       const auto count = cursor.CountEntries();
       ASSERT_FALSE(count.has_value());
-      EXPECT_EQ(ErrorCode::kCorruption, count.error().code());
+      EXPECT_EQ(ErrorCode::Corruption, count.error().code());
       EXPECT_FALSE(cursor.valid());
     }
     RequireStatus(pager->EndRead());
@@ -2176,7 +2173,7 @@ TEST(BtreeCursor, RejectsInvalidChildLinksEmptyChildrenAndExcessiveDepth) {
   {
     std::vector<std::byte> bytes = fixture;
     const MutableByteView child = MutablePageAt(bytes, original_child);
-    child[0] = static_cast<std::byte>(BtreePageType::kLeafTable);
+    child[0] = static_cast<std::byte>(BtreePageType::LeafTable);
     Write16(child, 1, 0);
     Write16(child, 3, 0);
     Write16(child, 5, kPageSize);
@@ -2202,10 +2199,10 @@ TEST(BtreeCursor, HandlesOverflowTerminationAndUnusedFinalLinksLikeSQLite) {
     RequireStatus(pager->BeginRead());
     {
       TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*pager_database, PageNumber{2}));
-      ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+      ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
       const auto copied = cursor.CopyPayload();
       ASSERT_FALSE(copied.has_value());
-      EXPECT_EQ(ErrorCode::kCorruption, copied.error().code());
+      EXPECT_EQ(ErrorCode::Corruption, copied.error().code());
       EXPECT_TRUE(cursor.valid());
     }
     RequireStatus(pager->EndRead());
@@ -2230,7 +2227,7 @@ TEST(BtreeCursor, HandlesOverflowTerminationAndUnusedFinalLinksLikeSQLite) {
     RequireStatus(pager->BeginRead());
     {
       TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*pager_database, PageNumber{2}));
-      ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::kEqual)));
+      ASSERT_TRUE(TakeValue(cursor.Seek(44, BtreeSeekMode::Equal)));
       const ByteBuffer copied = TakeValue(cursor.CopyPayload());
       EXPECT_EQ(located.cell.payload_size(), copied.size());
     }
@@ -2267,9 +2264,9 @@ TEST(BtreeCursor, RejectsMalformedIndexRecordsAndUnsupportedHeaderPolicy) {
           modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                        .all_field_count = (columns).size()}));
       std::array<SqlValue, 1> key{SqlValue::Text("bin-05")};
-      const auto seek = cursor.Seek(key, BtreeSeekMode::kGreaterOrEqual);
+      const auto seek = cursor.Seek(key, BtreeSeekMode::GreaterOrEqual);
       ASSERT_FALSE(seek.has_value());
-      EXPECT_EQ(ErrorCode::kCorruption, seek.error().code());
+      EXPECT_EQ(ErrorCode::Corruption, seek.error().code());
       EXPECT_FALSE(cursor.valid());
     }
     RequireStatus(pager->EndRead());
@@ -2315,8 +2312,8 @@ TEST(BtreeCursor, RejectsMalformedIndexRecordsAndUnsupportedHeaderPolicy) {
   };
 
   expect_open_success(44, 0);
-  expect_open_error(44, 5, ErrorCode::kNotDatabase);
-  expect_open_error(56, 2, ErrorCode::kProtocol);
+  expect_open_error(44, 5, ErrorCode::NotDatabase);
+  expect_open_error(56, 2, ErrorCode::Protocol);
   expect_open_success(56, 4);
   expect_open_success(56, 5);
 }
@@ -2330,17 +2327,17 @@ TEST(BtreeCursor, RejectsImpossibleCompletePayloadBeforeAllocation) {
   RequireStatus(pager->BeginRead());
   {
     TableBtreeCursor cursor = TakeValue(TableBtreeCursor::Open(*pager_database, PageNumber{1}));
-    ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::kEqual)));
+    ASSERT_TRUE(TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)));
     const BtreePayloadView payload = TakeValue(cursor.payload());
     EXPECT_EQ(ByteCount{0x7fffffffU}, payload.size());
     std::array<std::byte, 1> final_byte{};
     const Status impossible_range = cursor.ReadPayload(ByteOffset{0x7ffffffeU}, final_byte);
     ASSERT_FALSE(impossible_range.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, impossible_range.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, impossible_range.error().code());
     EXPECT_TRUE(cursor.valid());
     const auto copied = cursor.CopyPayload();
     ASSERT_FALSE(copied.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, copied.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, copied.error().code());
   }
   RequireStatus(pager->EndRead());
 }
@@ -2352,7 +2349,7 @@ TEST(BtreeCursor, RequiresAnActiveTransactionAtOpen) {
 
   const auto table = TableBtreeCursor::Open(*pager_database, PageNumber{2});
   ASSERT_FALSE(table.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, table.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, table.error().code());
 
   const std::vector<IndexColumnOrder> columns = BinaryIndexColumns();
   const auto index = modern_sqlite::test::OpenIndexCursor(
@@ -2360,7 +2357,7 @@ TEST(BtreeCursor, RequiresAnActiveTransactionAtOpen) {
       modern_sqlite::IndexKeyShape{.key_field_count = (columns).size(),
                                    .all_field_count = (columns).size()});
   ASSERT_FALSE(index.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, index.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, index.error().code());
 }
 
 }  // namespace

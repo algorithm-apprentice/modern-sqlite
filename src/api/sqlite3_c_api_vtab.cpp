@@ -78,7 +78,7 @@ class CVtabCursor final : public VirtualTableCursor {
                               std::span<const SqlValue> args) override try {
     if (cursor_ == nullptr || owner_->callbacks.xFilter == nullptr) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "virtual table cursor missing xFilter"));
+          Error::Create(ErrorCode::Internal, "virtual table cursor missing xFilter"));
     }
     const std::string idx_cstr{idx_str};
     std::vector<sqlite3_value> wrapped;
@@ -108,7 +108,7 @@ class CVtabCursor final : public VirtualTableCursor {
   [[nodiscard]] Status Next() override try {
     if (cursor_ == nullptr || owner_->callbacks.xNext == nullptr) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "virtual table cursor missing xNext"));
+          Error::Create(ErrorCode::Internal, "virtual table cursor missing xNext"));
     }
     const int rc = owner_->callbacks.xNext(cursor_);
     if (rc != SQLITE_OK) {
@@ -130,7 +130,7 @@ class CVtabCursor final : public VirtualTableCursor {
   [[nodiscard]] Result<SqlValue> Column(std::size_t column_index) override try {
     if (cursor_ == nullptr || owner_->callbacks.xColumn == nullptr) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "virtual table cursor missing xColumn"));
+          Error::Create(ErrorCode::Internal, "virtual table cursor missing xColumn"));
     }
     sqlite3_context ctx;
     ctx.db = owner_->db;
@@ -215,7 +215,7 @@ class CVtabInstance final : public VirtualTable,
   [[nodiscard]] Status BestIndex(VirtualTableIndexInfo& info) override try {
     if (vtab_ == nullptr || owner_->callbacks.xBestIndex == nullptr) {
       return std::unexpected(
-          Error::Create(ErrorCode::kInternal, "virtual table missing xBestIndex"));
+          Error::Create(ErrorCode::Internal, "virtual table missing xBestIndex"));
     }
     std::vector<sqlite3_index_constraint> constraints;
     constraints.reserve(info.constraints.size());
@@ -278,7 +278,7 @@ class CVtabInstance final : public VirtualTable,
 
   [[nodiscard]] Result<std::unique_ptr<VirtualTableCursor>> OpenCursor() override try {
     if (vtab_ == nullptr || owner_->callbacks.xOpen == nullptr) {
-      return std::unexpected(Error::Create(ErrorCode::kInternal, "virtual table missing xOpen"));
+      return std::unexpected(Error::Create(ErrorCode::Internal, "virtual table missing xOpen"));
     }
     sqlite3_vtab_cursor* raw_cursor = nullptr;
     const int rc = owner_->callbacks.xOpen(vtab_, &raw_cursor);
@@ -311,15 +311,15 @@ class CVtabInstance final : public VirtualTable,
 
   [[nodiscard]] Result<std::int64_t> Update(const VirtualTableUpdateRequest& req) override try {
     if (vtab_ == nullptr || owner_->callbacks.xUpdate == nullptr) {
-      return std::unexpected(Error::Create(ErrorCode::kReadOnly, "virtual table is read-only"));
+      return std::unexpected(Error::Create(ErrorCode::ReadOnly, "virtual table is read-only"));
     }
     std::vector<sqlite3_value> vals;
-    if (req.kind == VirtualTableUpdateRequest::Kind::kDelete) {
+    if (req.kind == VirtualTableUpdateRequest::Kind::Delete) {
       vals.resize(1U);
       vals[0].value = SqlValue::Integer(req.old_rowid.value_or(0));
     } else {
       vals.resize(2U + req.column_values.size());
-      if (req.kind == VirtualTableUpdateRequest::Kind::kUpdate && req.old_rowid.has_value()) {
+      if (req.kind == VirtualTableUpdateRequest::Kind::Update && req.old_rowid.has_value()) {
         vals[0].value = SqlValue::Integer(*req.old_rowid);
       }
       if (req.new_rowid.has_value()) {
@@ -408,7 +408,7 @@ class CVtabInstance final : public VirtualTable,
   [[nodiscard]] Status Rename(std::string_view new_name) override try {
     if (vtab_ == nullptr || owner_->callbacks.xRename == nullptr) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "virtual table does not support RENAME"));
+          Error::Create(ErrorCode::Generic, "virtual table does not support RENAME"));
     }
     const std::string name_cstr{new_name};
     const int rc = owner_->callbacks.xRename(vtab_, name_cstr.c_str());
@@ -426,7 +426,7 @@ class CVtabInstance final : public VirtualTable,
     }
     if (has_open_cursors()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kLocked, "database table is locked by active cursor"));
+          Error::Create(ErrorCode::Locked, "database table is locked by active cursor"));
     }
     const auto fn = owner_->callbacks.xDestroy != nullptr ? owner_->callbacks.xDestroy
                                                           : owner_->callbacks.xDisconnect;
@@ -504,7 +504,7 @@ class CVtabModuleAdapter final : public VirtualTableModule {
     const auto fn = is_create ? owner_->callbacks.xCreate : owner_->callbacks.xConnect;
     if (fn == nullptr || owner_->db == nullptr) {
       return std::unexpected(Error::Create(
-          ErrorCode::kGeneric,
+          ErrorCode::Generic,
           is_create ? "module does not support CREATE VIRTUAL TABLE" : "module missing xConnect"));
     }
     std::vector<std::string> owned_argv;
@@ -577,7 +577,7 @@ class CVtabModuleAdapter final : public VirtualTableModule {
     std::optional<VirtualTableSchema> pending = std::move(owner_->db->pending_vtab_schema);
     if (!pending.has_value()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "virtual table constructor did not declare schema"));
+          Error::Create(ErrorCode::Generic, "virtual table constructor did not declare schema"));
     }
     VirtualTableSchema declared = std::move(*pending);
     auto instance = std::make_shared<CVtabInstance>(owner_, raw_vtab, std::move(declared));

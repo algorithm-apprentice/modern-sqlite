@@ -33,15 +33,15 @@ constexpr std::size_t kMinimumSectorSize = 32;
 constexpr std::size_t kMaximumSectorSize = 65536;
 
 [[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::kMisuse, std::move(message));
+  return Error::Create(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] Error Internal(std::string message) {
-  return Error::Create(ErrorCode::kInternal, std::move(message));
+  return Error::Create(ErrorCode::Internal, std::move(message));
 }
 
 [[nodiscard]] Error TooLarge(std::string message) {
-  return Error::Create(ErrorCode::kTooLarge, std::move(message));
+  return Error::Create(ErrorCode::TooLarge, std::move(message));
 }
 
 [[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
@@ -81,7 +81,7 @@ void StoreU32(MutableByteView output, std::size_t offset, std::uint32_t value) n
 
 Result<ByteCount> ResolveRollbackJournalSectorSize(const FileProperties& properties) {
   std::size_t sector_size = properties.sector_size.value();
-  if (properties.device_characteristics.Has(DeviceCapability::kPowersafeOverwrite) ||
+  if (properties.device_characteristics.Has(DeviceCapability::PowersafeOverwrite) ||
       sector_size < kMinimumSectorSize) {
     sector_size = 512;
   } else if (sector_size > kMaximumSectorSize) {
@@ -212,7 +212,7 @@ struct JournalCohort {
     return false;
   }
 
-  auto exists = vfs.Access(name, FileAccessQuery::kExists);
+  auto exists = vfs.Access(name, FileAccessQuery::Exists);
   if (!exists.has_value()) {
     return std::unexpected(std::move(exists.error()));
   }
@@ -300,7 +300,7 @@ class RollbackMainPlayback final : public JournalPlayback {
       return std::optional<JournalPageImage>{JournalPageImage{
           .page_number = PageNumber{page_number},
           .bytes = page,
-          .main_journal_durability = kind_ == JournalPlaybackKind::kHotRecovery
+          .main_journal_durability = kind_ == JournalPlaybackKind::HotRecovery
                                          ? RollbackImageDurability::Durable
                                          : MainRecordDurability(record_offset_, synchronized_end_),
       }};
@@ -381,7 +381,7 @@ class RollbackMainPlayback final : public JournalPlayback {
   }
 
   [[nodiscard]] bool IsLiveHeader(std::uint64_t header_offset) const noexcept {
-    return kind_ == JournalPlaybackKind::kTransactionRollback &&
+    return kind_ == JournalPlaybackKind::TransactionRollback &&
            live_header_offset_ == header_offset;
   }
 
@@ -656,8 +656,8 @@ class StatementJournal final {
 
   [[nodiscard]] Status SpillAndAppend(ByteView bytes, std::uint64_t next_size) {
     auto opened = vfs_->Open(std::nullopt, FileOpenOptions{
-                                               .kind = FileKind::kSubjournal,
-                                               .access = FileAccessMode::kReadWrite,
+                                               .kind = FileKind::Subjournal,
+                                               .access = FileAccessMode::ReadWrite,
                                                .create = true,
                                                .exclusive_create = true,
                                                .delete_on_close = true,
@@ -962,9 +962,8 @@ class RollbackJournal::Impl final {
         effective_sector_(effective_sector),
         options_(options),
         statement_journal_(vfs, options.statement_journal_spill_threshold),
-        safe_append_(database_properties.device_characteristics.Has(DeviceCapability::kSafeAppend)),
-        sequential_(database_properties.device_characteristics.Has(DeviceCapability::kSequential)) {
-  }
+        safe_append_(database_properties.device_characteristics.Has(DeviceCapability::SafeAppend)),
+        sequential_(database_properties.device_characteristics.Has(DeviceCapability::Sequential)) {}
 
   [[nodiscard]] std::string_view database_path() const noexcept { return database_path_; }
   [[nodiscard]] std::string_view journal_path() const noexcept { return journal_path_; }
@@ -1012,8 +1011,8 @@ class RollbackJournal::Impl final {
     }
 
     auto opened = vfs_->Open(journal_path_, FileOpenOptions{
-                                                .kind = FileKind::kMainJournal,
-                                                .access = FileAccessMode::kReadWrite,
+                                                .kind = FileKind::MainJournal,
+                                                .access = FileAccessMode::ReadWrite,
                                                 .create = true,
                                                 .exclusive_create = false,
                                                 .delete_on_close = false,
@@ -1138,7 +1137,7 @@ class RollbackJournal::Impl final {
       }
 
       if (!sequential_) {
-        auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::kNormal, .data_only = false});
+        auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::Normal, .data_only = false});
         if (!synced.has_value()) {
           return synced;
         }
@@ -1154,7 +1153,7 @@ class RollbackJournal::Impl final {
     }
 
     if (!sequential_) {
-      auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::kNormal, .data_only = false});
+      auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::Normal, .data_only = false});
       if (!synced.has_value()) {
         return synced;
       }
@@ -1278,7 +1277,7 @@ class RollbackJournal::Impl final {
               .sub_end = mem_sub_count_,
           },
           JournalPlaybackInfo{
-              .kind = JournalPlaybackKind::kSavepointRollback,
+              .kind = JournalPlaybackKind::SavepointRollback,
               .page_size = info_.page_size,
               .original_page_count = savepoint.original_page_count,
           });
@@ -1295,7 +1294,7 @@ class RollbackJournal::Impl final {
         *main_file_, statement_journal_.size().value() == 0U ? nullptr : &statement_journal_,
         cohorts_,
         JournalPlaybackInfo{
-            .kind = JournalPlaybackKind::kSavepointRollback,
+            .kind = JournalPlaybackKind::SavepointRollback,
             .page_size = info_.page_size,
             .original_page_count = savepoint.original_page_count,
         },
@@ -1331,7 +1330,7 @@ class RollbackJournal::Impl final {
                                              .sub_end = 0U,
                                          },
                                          JournalPlaybackInfo{
-                                             .kind = JournalPlaybackKind::kTransactionRollback,
+                                             .kind = JournalPlaybackKind::TransactionRollback,
                                              .page_size = info_.page_size,
                                              .original_page_count = info_.original_page_count,
                                          });
@@ -1341,7 +1340,7 @@ class RollbackJournal::Impl final {
     }
     const std::optional<std::uint64_t> live_header_offset =
         cohorts_.back().published ? std::nullopt : std::optional{cohorts_.back().header_offset};
-    return RollbackMainPlayback::Open(*main_file_, *vfs_, JournalPlaybackKind::kTransactionRollback,
+    return RollbackMainPlayback::Open(*main_file_, *vfs_, JournalPlaybackKind::TransactionRollback,
                                       MainPlaybackOptions{
                                           .initial_sector = effective_sector_,
                                           .legacy_page_size = options_.legacy_page_size,
@@ -1358,8 +1357,8 @@ class RollbackJournal::Impl final {
       return std::unexpected(Misuse("rollback journal is already active"));
     }
     auto opened = vfs_->Open(journal_path_, FileOpenOptions{
-                                                .kind = FileKind::kMainJournal,
-                                                .access = FileAccessMode::kReadWrite,
+                                                .kind = FileKind::MainJournal,
+                                                .access = FileAccessMode::ReadWrite,
                                                 .create = false,
                                                 .exclusive_create = false,
                                                 .delete_on_close = false,
@@ -1370,7 +1369,7 @@ class RollbackJournal::Impl final {
       return std::unexpected(std::move(opened.error()));
     }
     main_file_ = std::move(opened->file);
-    auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::kNormal, .data_only = false});
+    auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::Normal, .data_only = false});
     if (!synced.has_value()) {
       main_file_.reset();
       return synced;
@@ -1383,7 +1382,7 @@ class RollbackJournal::Impl final {
     if (!recovering_ || main_file_ == nullptr) {
       return std::unexpected(Misuse("hot-journal recovery is not prepared"));
     }
-    return RollbackMainPlayback::Open(*main_file_, *vfs_, JournalPlaybackKind::kHotRecovery,
+    return RollbackMainPlayback::Open(*main_file_, *vfs_, JournalPlaybackKind::HotRecovery,
                                       MainPlaybackOptions{
                                           .initial_sector = effective_sector_,
                                           .legacy_page_size = options_.legacy_page_size,

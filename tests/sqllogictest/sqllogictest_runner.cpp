@@ -46,15 +46,15 @@ constexpr std::array<std::uint32_t, 64> kMd5Shift{
 };
 
 enum class ColumnFormat : std::uint8_t {
-  kInteger = 0,
-  kReal = 1,
-  kText = 2,
+  Integer = 0,
+  Real = 1,
+  Text = 2,
 };
 
 enum class SortMode : std::uint8_t {
-  kNoSort = 0,
-  kRowSort = 1,
-  kValueSort = 2,
+  NoSort = 0,
+  RowSort = 1,
+  ValueSort = 2,
 };
 
 [[nodiscard]] constexpr std::uint32_t RotateLeft32(std::uint32_t x, std::uint32_t c) noexcept {
@@ -114,11 +114,11 @@ enum class SortMode : std::uint8_t {
   out.reserve(spec.size());
   for (const char ch : spec) {
     if (ch == 'I') {
-      out.push_back(ColumnFormat::kInteger);
+      out.push_back(ColumnFormat::Integer);
     } else if (ch == 'R') {
-      out.push_back(ColumnFormat::kReal);
+      out.push_back(ColumnFormat::Real);
     } else if (ch == 'T') {
-      out.push_back(ColumnFormat::kText);
+      out.push_back(ColumnFormat::Text);
     } else {
       return std::nullopt;
     }
@@ -155,11 +155,11 @@ enum class SortMode : std::uint8_t {
   if (sqlite3_column_type(stmt, col) == SQLITE_NULL) {
     return "NULL";
   }
-  if (format == ColumnFormat::kInteger) {
+  if (format == ColumnFormat::Integer) {
     const sqlite3_int64 val = sqlite3_column_int64(stmt, col);
     return std::to_string(static_cast<std::int64_t>(val));
   }
-  if (format == ColumnFormat::kReal) {
+  if (format == ColumnFormat::Real) {
     return FormatFixedReal(sqlite3_column_double(stmt, col));
   }
   const unsigned char* raw = sqlite3_column_text(stmt, col);
@@ -349,7 +349,7 @@ void RecordFailure(RunStats& stats, const RunOptions& options, FailureRecord rec
     return false;
   }
 
-  if (sort_mode == SortMode::kRowSort) {
+  if (sort_mode == SortMode::RowSort) {
     std::ranges::sort(rows);
   }
   flat_values.reserve(rows.size() * col_formats.size());
@@ -358,7 +358,7 @@ void RecordFailure(RunStats& stats, const RunOptions& options, FailureRecord rec
       flat_values.push_back(std::move(cell));
     }
   }
-  if (sort_mode == SortMode::kValueSort) {
+  if (sort_mode == SortMode::ValueSort) {
     std::ranges::sort(flat_values);
   }
   return true;
@@ -601,16 +601,16 @@ RunStats RunScriptText(ScriptInput script, const RunOptions& options) {
       const std::string_view type_spec =
           header_tokens.size() >= 2U ? header_tokens[1] : std::string_view{};
       const auto col_formats = ParseColumnFormats(type_spec);
-      SortMode sort_mode = SortMode::kNoSort;
+      SortMode sort_mode = SortMode::NoSort;
       std::string label;
       bool bad_header = !col_formats.has_value() || header_tokens.size() > 4U;
       if (!bad_header && header_tokens.size() >= 3U) {
         if (header_tokens[2] == "nosort") {
-          sort_mode = SortMode::kNoSort;
+          sort_mode = SortMode::NoSort;
         } else if (header_tokens[2] == "rowsort") {
-          sort_mode = SortMode::kRowSort;
+          sort_mode = SortMode::RowSort;
         } else if (header_tokens[2] == "valuesort") {
-          sort_mode = SortMode::kValueSort;
+          sort_mode = SortMode::ValueSort;
         } else {
           bad_header = true;
         }

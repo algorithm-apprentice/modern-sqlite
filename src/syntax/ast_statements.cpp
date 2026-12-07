@@ -138,8 +138,8 @@ Status AstValidator::ValidateColumnConstraint(const ColumnConstraint& constraint
             return Status{};
           },
           [this, &constraint](const GeneratedColumnConstraint& generated) {
-            if (generated.storage != GeneratedColumnStorage::kVirtual &&
-                generated.storage != GeneratedColumnStorage::kStored) {
+            if (generated.storage != GeneratedColumnStorage::Virtual &&
+                generated.storage != GeneratedColumnStorage::Stored) {
               return Misuse("generated column storage mode is invalid");
             }
             return ReferenceExpression(generated.expression, constraint.span, std::nullopt);
@@ -406,7 +406,7 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
     return name_status;
   }
   ByteOffset previous_end = trigger.name.span.end();
-  if (!trigger.update_columns.empty() && trigger.event != TriggerEvent::kUpdate) {
+  if (!trigger.update_columns.empty() && trigger.event != TriggerEvent::Update) {
     return Misuse("CREATE TRIGGER UPDATE OF columns require an UPDATE event");
   }
   for (const SourceSpan column : trigger.update_columns) {

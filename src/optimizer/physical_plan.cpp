@@ -95,7 +95,7 @@ class PhysicalPlanBuilder final {
                                                        OptimizerOptions options) {
     if (!logical_plan.valid()) {
       return std::unexpected{
-          OptimizerFailure(OptimizerErrorCode::kInvalidInput, "logical plan is invalid")};
+          OptimizerFailure(OptimizerErrorCode::InvalidInput, "logical plan is invalid")};
     }
     auto impl = std::make_unique<PhysicalPlan::Impl>(std::move(logical_plan), options);
     const std::size_t count = impl->logical_plan.bound_select().query_count();
@@ -153,7 +153,7 @@ class PhysicalPlanBuilder final {
     };
     auto dependency = [](const BoundQueryCapture&) { return true; };
     return binder_detail::VisitQueryDependencies(bound.expressions(), bound.source_columns(),
-                                                 expression, query, BoundSourceDependency::kValue,
+                                                 expression, query, BoundSourceDependency::Value,
                                                  dependency);
   }
 
@@ -192,7 +192,7 @@ class PhysicalPlanBuilder final {
           valid &= record(term.expression, active);
         }
         const LogEst input =
-            strategy == PhysicalAggregateStrategy::kSortedGroup ? outer_loops : active;
+            strategy == PhysicalAggregateStrategy::SortedGroup ? outer_loops : active;
         for (const auto id : aggregate.invocations) {
           const auto& invocation = bound.aggregate_invocations()[id.value()];
           if (invocation.filter.has_value()) {
@@ -438,7 +438,7 @@ class PhysicalPlanBuilder final {
         !validated.has_value()) {
       return std::unexpected{std::move(validated.error())};
     }
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPlannerWork,
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork,
                                  1U + root_access.candidates.size());
     return {};
   }
@@ -475,7 +475,7 @@ class PhysicalPlanBuilder final {
             .terms = requested.terms,
             .syntax_limit = requested.syntax_limit.has_value() ? &*requested.syntax_limit : nullptr,
             .block_producer = select != nullptr && !select->aggregate.has_value() &&
-                              select->quantifier != SelectQuantifier::kDistinct,
+                              select->quantifier != SelectQuantifier::Distinct,
         };
       }
       if (select != nullptr && select->aggregate.has_value()) {
@@ -619,7 +619,7 @@ class PhysicalPlanBuilder final {
           }
           const bool bounded =
               ordered_union_all_runtime_limit ||
-              layout.schedule == OrderEvaluationSchedule::kKeysThenAdmissionThenPayload ||
+              layout.schedule == OrderEvaluationSchedule::KeysThenAdmissionThenPayload ||
               (ordered_union_limit_one_core.has_value() && core >= *ordered_union_limit_one_core);
           const BoundLimit* const limit = logical_plan.bound_select().limit();
           impl->core_orders.push_back(PhysicalCoreOrderPlan{
@@ -628,7 +628,7 @@ class PhysicalPlanBuilder final {
                         logical_plan.bound_select().order_by().end()},
               .syntax_limit = limit == nullptr ? std::nullopt : std::optional{*limit},
               .strategy =
-                  bounded ? PhysicalSortStrategy::kRuntimeLimit : PhysicalSortStrategy::kExternal,
+                  bounded ? PhysicalSortStrategy::RuntimeLimit : PhysicalSortStrategy::External,
               .ordered_prefix = ordered_prefix,
           });
         }
@@ -783,9 +783,9 @@ class PhysicalPlanBuilder final {
                 return std::move((**native).compounds[current_compound]);
               }
               const PhysicalCompoundStrategy strategy =
-                  node.operation == CompoundOperator::kUnionAll
-                      ? PhysicalCompoundStrategy::kConcatenate
-                      : PhysicalCompoundStrategy::kUnionLimitOne;
+                  node.operation == CompoundOperator::UnionAll
+                      ? PhysicalCompoundStrategy::Concatenate
+                      : PhysicalCompoundStrategy::UnionLimitOne;
               return PhysicalCompoundNode{
                   .left = mapped[node.left.value()],
                   .right = mapped[node.right.value()],
@@ -800,8 +800,8 @@ class PhysicalPlanBuilder final {
                   .set_then_order = node.set_then_order,
                   .final_strategy =
                       node.set_then_order && logical_plan.bound_select().limit() != nullptr
-                          ? PhysicalSortStrategy::kRuntimeLimit
-                          : PhysicalSortStrategy::kExternal,
+                          ? PhysicalSortStrategy::RuntimeLimit
+                          : PhysicalSortStrategy::External,
                   .ordered_prefix = ordered_prefix,
               };
             } else if constexpr (std::is_same_v<Node, LogicalAggregateNode>) {
@@ -884,7 +884,7 @@ class PhysicalPlanBuilder final {
     if (!validated.has_value()) {
       return std::unexpected{std::move(validated.error())};
     }
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPlannerWork, impl->nodes.size());
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork, impl->nodes.size());
     return {};
   }
 };
@@ -895,7 +895,7 @@ class PhysicalStatementPlanBuilder final {
                                                                 OptimizerOptions options) {
     if (!LogicalStatementIsValid(logical_plan)) {
       return std::unexpected{
-          OptimizerFailure(OptimizerErrorCode::kInvalidInput, "logical statement plan is invalid")};
+          OptimizerFailure(OptimizerErrorCode::InvalidInput, "logical statement plan is invalid")};
     }
     if (std::holds_alternative<LogicalPlan>(logical_plan)) {
       OptimizeLogicalPlanResult select =
@@ -1042,7 +1042,7 @@ class PhysicalStatementPlanBuilder final {
     const CatalogTable& table = bound.catalog()->table(target.table);
     const SourceInfo source{
         .single_row = false,
-        .source_kind = BoundSourceKind::kCatalogTable,
+        .source_kind = BoundSourceKind::CatalogTable,
         .table = target.table,
         .root_page = target.root_page,
         .estimated_rows = table.statistics.estimated_rows.value_or(kDefaultEstimatedRows),
@@ -1052,8 +1052,8 @@ class PhysicalStatementPlanBuilder final {
     };
     PredicateAnalysis analysis = AnalyzePredicate(bound, source, predicate);
     PhysicalMutationAccess access{
-        .kind = analysis.rowid_key.has_value() ? MutationAccessKind::kRowIdLookup
-                                               : MutationAccessKind::kTableScan,
+        .kind = analysis.rowid_key.has_value() ? MutationAccessKind::RowIdLookup
+                                               : MutationAccessKind::TableScan,
         .root_page = target.root_page,
         .key = analysis.rowid_key,
         .guards = std::move(analysis.guards),
@@ -1068,22 +1068,22 @@ class PhysicalStatementPlanBuilder final {
     PhysicalMutationPayload payload;
     if (std::holds_alternative<BoundInsert>(statement)) {
       payload = PhysicalInsertMutation{
-          .atomicity = MutationAtomicity::kStatement,
+          .atomicity = MutationAtomicity::StatementScope,
       };
     } else if (const auto* update = std::get_if<BoundUpdate>(&statement); update != nullptr) {
       if (update->target().indexed_by.has_value()) {
         const auto& idx = update->catalog()->index(*update->target().indexed_by);
         if (idx.partial_predicate.has_value()) {
           return std::unexpected(
-              OptimizerFailure(OptimizerErrorCode::kInvalidInput, "cannot use index: " + idx.name));
+              OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + idx.name));
         }
       }
       PhysicalMutationAccess access =
           ChooseAccess(*update, update->target(), update->where_expression());
-      const bool scan = access.kind == MutationAccessKind::kTableScan;
+      const bool scan = access.kind == MutationAccessKind::TableScan;
       payload = PhysicalUpdateMutation{
           .access = std::move(access),
-          .atomicity = MutationAtomicity::kStatement,
+          .atomicity = MutationAtomicity::StatementScope,
           .collect_original_rowids =
               scan &&
               (update->changes_rowid() || !update->target().indexes.empty() ||
@@ -1097,15 +1097,15 @@ class PhysicalStatementPlanBuilder final {
             delete_statement->catalog()->index(*delete_statement->target().indexed_by);
         if (idx.partial_predicate.has_value()) {
           return std::unexpected(
-              OptimizerFailure(OptimizerErrorCode::kInvalidInput, "cannot use index: " + idx.name));
+              OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + idx.name));
         }
       }
       PhysicalMutationAccess access = ChooseAccess(*delete_statement, delete_statement->target(),
                                                    delete_statement->where_expression());
-      const bool scan = access.kind == MutationAccessKind::kTableScan;
+      const bool scan = access.kind == MutationAccessKind::TableScan;
       payload = PhysicalDeleteMutation{
           .access = std::move(access),
-          .atomicity = MutationAtomicity::kStatement,
+          .atomicity = MutationAtomicity::StatementScope,
           .collect_original_rowids =
               scan && (!delete_statement->target().indexes.empty() ||
                        (delete_statement->where_expression().has_value() &&
@@ -1115,24 +1115,24 @@ class PhysicalStatementPlanBuilder final {
     } else if (const auto* create = std::get_if<BoundCreateTable>(&statement); create != nullptr) {
       payload = PhysicalCreateTableMutation{
           .no_op = create->no_op(),
-          .atomicity = MutationAtomicity::kStatement,
+          .atomicity = MutationAtomicity::StatementScope,
       };
     } else if (const auto* create_index = std::get_if<BoundCreateIndex>(&statement);
                create_index != nullptr) {
       payload = PhysicalCreateIndexMutation{
           .no_op = create_index->no_op(),
-          .atomicity = MutationAtomicity::kStatement,
+          .atomicity = MutationAtomicity::StatementScope,
       };
     } else if (const auto* ddl = std::get_if<BoundSchemaDdl>(&statement); ddl != nullptr) {
       payload = PhysicalSchemaDdlMutation{
           .no_op = ddl->no_op,
-          .atomicity = MutationAtomicity::kStatement,
+          .atomicity = MutationAtomicity::StatementScope,
       };
     } else {
       const auto& analyze = std::get<BoundAnalyze>(statement);
       payload = PhysicalAnalyzeMutation{
           .creates_stat1 = !analyze.stat1_root_page().has_value(),
-          .atomicity = MutationAtomicity::kStatement,
+          .atomicity = MutationAtomicity::StatementScope,
       };
     }
 
@@ -1141,7 +1141,7 @@ class PhysicalStatementPlanBuilder final {
     if (auto queries = BuildMutationQueries(*impl); !queries.has_value()) {
       return std::unexpected(std::move(queries.error()));
     }
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPlannerWork, 1U);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PlannerWork, 1U);
     return PhysicalStatementPlan{
         std::in_place_type<PhysicalMutationPlan>,
         PhysicalMutationPlan{std::move(impl)},
@@ -1161,10 +1161,10 @@ class PhysicalStatementPlanBuilder final {
     };
     const auto active_loops = [&](const BoundMutationTarget& target,
                                   const PhysicalMutationAccess& access) {
-      if (access.kind == MutationAccessKind::kRowIdLookup) {
+      if (access.kind == MutationAccessKind::RowIdLookup) {
         return kShortcutOutput;
       }
-      return access.kind == MutationAccessKind::kTableScan
+      return access.kind == MutationAccessKind::TableScan
                  ? ToLogEst(owner->catalog()
                                 ->table(target.table)
                                 .statistics.estimated_rows.value_or(kDefaultEstimatedRows))
@@ -1192,10 +1192,10 @@ class PhysicalStatementPlanBuilder final {
       if (update->where_expression().has_value()) {
         valid &= record(*update->where_expression(), active);
       }
-      const LogEst assignment = !physical.collect_original_rowids &&
-                                        physical.access.kind == MutationAccessKind::kTableScan
-                                    ? active
-                                    : 0;
+      const LogEst assignment =
+          !physical.collect_original_rowids && physical.access.kind == MutationAccessKind::TableScan
+              ? active
+              : 0;
       for (const BoundUpdateAssignment& value : update->assignments()) {
         if (value.effective) {
           valid &= record(value.expression, assignment);
@@ -1245,19 +1245,19 @@ class PhysicalStatementPlanBuilder final {
 
 std::string_view PhysicalAccessKindName(PhysicalAccessKind kind) noexcept {
   switch (kind) {
-    case PhysicalAccessKind::kSingleRow:
+    case PhysicalAccessKind::SingleRow:
       return "single_row";
-    case PhysicalAccessKind::kEmpty:
+    case PhysicalAccessKind::Empty:
       return "empty";
-    case PhysicalAccessKind::kTableScan:
+    case PhysicalAccessKind::TableScan:
       return "table_scan";
-    case PhysicalAccessKind::kRowIdLookup:
+    case PhysicalAccessKind::RowIdLookup:
       return "rowid_lookup";
-    case PhysicalAccessKind::kRowIdRange:
+    case PhysicalAccessKind::RowIdRange:
       return "rowid_range";
-    case PhysicalAccessKind::kIndexScan:
+    case PhysicalAccessKind::IndexScan:
       return "index_scan";
-    case PhysicalAccessKind::kAutomaticIndex:
+    case PhysicalAccessKind::AutomaticIndex:
       return "automatic_index";
   }
   return "unknown";
@@ -1265,11 +1265,11 @@ std::string_view PhysicalAccessKindName(PhysicalAccessKind kind) noexcept {
 
 std::string_view MutationAccessKindName(MutationAccessKind kind) noexcept {
   switch (kind) {
-    case MutationAccessKind::kEmpty:
+    case MutationAccessKind::Empty:
       return "empty";
-    case MutationAccessKind::kTableScan:
+    case MutationAccessKind::TableScan:
       return "table_scan";
-    case MutationAccessKind::kRowIdLookup:
+    case MutationAccessKind::RowIdLookup:
       return "rowid_lookup";
   }
   return "unknown";
@@ -1277,9 +1277,9 @@ std::string_view MutationAccessKindName(MutationAccessKind kind) noexcept {
 
 std::string_view MutationAtomicityName(MutationAtomicity atomicity) noexcept {
   switch (atomicity) {
-    case MutationAtomicity::kTransaction:
+    case MutationAtomicity::TransactionScope:
       return "transaction";
-    case MutationAtomicity::kStatement:
+    case MutationAtomicity::StatementScope:
       return "statement";
   }
   return "unknown";
@@ -1291,49 +1291,49 @@ PhysicalNodeKind PhysicalNodeKindOf(const PhysicalNode& node) noexcept {
 
 std::string_view PhysicalNodeKindName(PhysicalNodeKind kind) noexcept {
   switch (kind) {
-    case PhysicalNodeKind::kSingleRow:
+    case PhysicalNodeKind::SingleRow:
       return "single_row";
-    case PhysicalNodeKind::kEmpty:
+    case PhysicalNodeKind::Empty:
       return "empty";
-    case PhysicalNodeKind::kTableScan:
+    case PhysicalNodeKind::TableScan:
       return "table_scan";
-    case PhysicalNodeKind::kRowIdLookup:
+    case PhysicalNodeKind::RowIdLookup:
       return "rowid_lookup";
-    case PhysicalNodeKind::kRowIdRange:
+    case PhysicalNodeKind::RowIdRange:
       return "rowid_range";
-    case PhysicalNodeKind::kIndexScan:
+    case PhysicalNodeKind::IndexScan:
       return "index_scan";
-    case PhysicalNodeKind::kGuard:
+    case PhysicalNodeKind::Guard:
       return "guard";
-    case PhysicalNodeKind::kFilter:
+    case PhysicalNodeKind::Filter:
       return "filter";
-    case PhysicalNodeKind::kLimit:
+    case PhysicalNodeKind::Limit:
       return "limit";
-    case PhysicalNodeKind::kProjection:
+    case PhysicalNodeKind::Projection:
       return "projection";
-    case PhysicalNodeKind::kSort:
+    case PhysicalNodeKind::Sort:
       return "sort";
-    case PhysicalNodeKind::kOutput:
+    case PhysicalNodeKind::Output:
       return "output";
-    case PhysicalNodeKind::kValues:
+    case PhysicalNodeKind::Values:
       return "values";
-    case PhysicalNodeKind::kDistinct:
+    case PhysicalNodeKind::Distinct:
       return "distinct";
-    case PhysicalNodeKind::kCompound:
+    case PhysicalNodeKind::Compound:
       return "compound";
-    case PhysicalNodeKind::kAdvancedOrder:
+    case PhysicalNodeKind::AdvancedOrder:
       return "advanced_order";
-    case PhysicalNodeKind::kAggregate:
+    case PhysicalNodeKind::Aggregate:
       return "aggregate";
-    case PhysicalNodeKind::kHaving:
+    case PhysicalNodeKind::Having:
       return "having";
-    case PhysicalNodeKind::kNestedLoopJoin:
+    case PhysicalNodeKind::NestedLoopJoin:
       return "nested_loop_join";
-    case PhysicalNodeKind::kAutomaticIndex:
+    case PhysicalNodeKind::AutomaticIndex:
       return "automatic_index";
-    case PhysicalNodeKind::kRecursive:
+    case PhysicalNodeKind::Recursive:
       return "recursive";
-    case PhysicalNodeKind::kWindow:
+    case PhysicalNodeKind::Window:
       return "window";
   }
   return "unknown";
@@ -1341,11 +1341,11 @@ std::string_view PhysicalNodeKindName(PhysicalNodeKind kind) noexcept {
 
 std::string_view OptimizerErrorCodeName(OptimizerErrorCode code) noexcept {
   switch (code) {
-    case OptimizerErrorCode::kInvalidInput:
+    case OptimizerErrorCode::InvalidInput:
       return "invalid_input";
-    case OptimizerErrorCode::kUnsupportedFeature:
+    case OptimizerErrorCode::UnsupportedFeature:
       return "unsupported_feature";
-    case OptimizerErrorCode::kInternalInvariant:
+    case OptimizerErrorCode::InternalInvariant:
       return "internal_invariant";
   }
   return "unknown";
@@ -1353,14 +1353,14 @@ std::string_view OptimizerErrorCodeName(OptimizerErrorCode code) noexcept {
 
 ErrorCode OptimizerError::base_error_code() const noexcept {
   switch (code) {
-    case OptimizerErrorCode::kInvalidInput:
-      return ErrorCode::kMisuse;
-    case OptimizerErrorCode::kUnsupportedFeature:
-      return ErrorCode::kGeneric;
-    case OptimizerErrorCode::kInternalInvariant:
-      return ErrorCode::kInternal;
+    case OptimizerErrorCode::InvalidInput:
+      return ErrorCode::Misuse;
+    case OptimizerErrorCode::UnsupportedFeature:
+      return ErrorCode::Generic;
+    case OptimizerErrorCode::InternalInvariant:
+      return ErrorCode::Internal;
   }
-  return ErrorCode::kInternal;
+  return ErrorCode::Internal;
 }
 
 PhysicalPlan::PhysicalPlan(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1479,16 +1479,16 @@ namespace {
 [[nodiscard]] std::string_view SourceName(const PhysicalQueryView& plan,
                                           BoundSourceKind source_kind,
                                           std::optional<TableId> table) {
-  if (source_kind == BoundSourceKind::kSchemaTable) {
+  if (source_kind == BoundSourceKind::SchemaTable) {
     return "sqlite_schema";
   }
-  if (source_kind == BoundSourceKind::kSubquery) {
+  if (source_kind == BoundSourceKind::Subquery) {
     return "SUBQUERY";
   }
-  if (source_kind == BoundSourceKind::kRecursiveWorkingTable) {
+  if (source_kind == BoundSourceKind::RecursiveWorkingTable) {
     return "RECURSIVE";
   }
-  if (source_kind == BoundSourceKind::kVirtualTable) {
+  if (source_kind == BoundSourceKind::VirtualTable) {
     return "VIRTUAL";
   }
   return plan.logical_plan().bound_select().catalog()->table(table.value_or(TableId{})).name;
@@ -1550,19 +1550,19 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
         if (core.table_sources.size() > 1U) {
           line.append(" SOURCE ").append(std::to_string(scan->source.value()));
         }
-        if (scan->direction == PhysicalScanDirection::kReverse) {
+        if (scan->direction == PhysicalScanDirection::Reverse) {
           line.append(" REVERSE");
         }
         append_line(line);
       } else if (const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
                  join != nullptr) {
         append_line("CORE " + std::to_string(join->core_index) + " NESTED LOOP " +
-                    (join->join == SourceJoinKind::kComma   ? "COMMA"
-                     : join->join == SourceJoinKind::kCross ? "CROSS JOIN"
-                     : join->join == SourceJoinKind::kLeft  ? "LEFT JOIN"
-                     : join->join == SourceJoinKind::kRight ? "RIGHT JOIN"
-                     : join->join == SourceJoinKind::kFull  ? "FULL JOIN"
-                                                            : "INNER JOIN"));
+                    (join->join == SourceJoinKind::Comma   ? "COMMA"
+                     : join->join == SourceJoinKind::Cross ? "CROSS JOIN"
+                     : join->join == SourceJoinKind::Left  ? "LEFT JOIN"
+                     : join->join == SourceJoinKind::Right ? "RIGHT JOIN"
+                     : join->join == SourceJoinKind::Full  ? "FULL JOIN"
+                                                           : "INNER JOIN"));
       } else if (std::holds_alternative<PhysicalEmptyNode>(node.payload)) {
         append_line("EMPTY INPUT");
       } else if (const auto* lookup = std::get_if<PhysicalRowIdLookupNode>(&node.payload);
@@ -1570,7 +1570,7 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
         std::string line = "SEARCH ";
         AppendExplainIdentifier(SourceName(plan, lookup->source_kind, lookup->table), &line);
         line.append(" USING INTEGER PRIMARY KEY (rowid=?)");
-        if (lookup->direction == PhysicalScanDirection::kReverse) {
+        if (lookup->direction == PhysicalScanDirection::Reverse) {
           line.append(" REVERSE");
         }
         append_line(line);
@@ -1589,7 +1589,7 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
           line.append(range->upper->inclusive ? "rowid<=?" : "rowid<?");
         }
         line.push_back(')');
-        if (range->direction == PhysicalScanDirection::kReverse) {
+        if (range->direction == PhysicalScanDirection::Reverse) {
           line.append(" REVERSE");
         }
         append_line(line);
@@ -1603,7 +1603,7 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
         AppendExplainIdentifier(table.name, &line);
         line.append(index_scan->covering ? " USING COVERING INDEX " : " USING INDEX ");
         AppendExplainIdentifier(index.name, &line);
-        if (index_scan->direction == PhysicalScanDirection::kReverse) {
+        if (index_scan->direction == PhysicalScanDirection::Reverse) {
           line.append(" REVERSE");
         }
         if (index_scan->two_pass_null_order) {
@@ -1625,16 +1625,16 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
                  aggregate != nullptr) {
         std::string line = "AGGREGATE CORE " + std::to_string(aggregate->core_index) + " ";
         switch (aggregate->strategy) {
-          case PhysicalAggregateStrategy::kGlobal:
+          case PhysicalAggregateStrategy::Global:
             line.append("GLOBAL");
             break;
-          case PhysicalAggregateStrategy::kIndexedMinMax:
+          case PhysicalAggregateStrategy::IndexedMinMax:
             line.append("INDEXED MIN/MAX");
             break;
-          case PhysicalAggregateStrategy::kOrderedGroup:
+          case PhysicalAggregateStrategy::OrderedGroup:
             line.append("GROUPS USING INPUT ORDER");
             break;
-          case PhysicalAggregateStrategy::kSortedGroup:
+          case PhysicalAggregateStrategy::SortedGroup:
             line.append("GROUPS USING TEMP SORTER");
             break;
         }
@@ -1653,20 +1653,20 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
       } else if (const auto* distinct = std::get_if<PhysicalDistinctNode>(&node.payload);
                  distinct != nullptr) {
         append_line("DISTINCT CORE " + std::to_string(distinct->core_index) +
-                    (distinct->strategy == PhysicalDistinctStrategy::kOrderedStream
+                    (distinct->strategy == PhysicalDistinctStrategy::OrderedStream
                          ? " USING INPUT ORDER"
                          : " USING EPHEMERAL RELATION"));
       } else if (const auto* compound = std::get_if<PhysicalCompoundNode>(&node.payload);
                  compound != nullptr) {
         std::string strategy;
         switch (compound->strategy) {
-          case PhysicalCompoundStrategy::kConcatenate:
+          case PhysicalCompoundStrategy::Concatenate:
             strategy = "CONCATENATE";
             break;
-          case PhysicalCompoundStrategy::kUnionLimitOne:
+          case PhysicalCompoundStrategy::UnionLimitOne:
             strategy = "UNION LIMIT ONE";
             break;
-          case PhysicalCompoundStrategy::kOrderedMerge:
+          case PhysicalCompoundStrategy::OrderedMerge:
             strategy = "ORDERED MERGE";
             break;
         }
@@ -1709,7 +1709,7 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
       explain.append(range->upper->inclusive ? "rowid<=?" : "rowid<?");
     }
     explain.push_back(')');
-    if (range->direction == PhysicalScanDirection::kReverse) {
+    if (range->direction == PhysicalScanDirection::Reverse) {
       explain.append(" REVERSE");
     }
   } else if (const auto* index_scan = std::get_if<PhysicalIndexScanNode>(&access.payload);
@@ -1755,7 +1755,7 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
     explain = "SEARCH ";
     AppendExplainIdentifier(SourceName(plan, lookup.source_kind, lookup.table), &explain);
     explain.append(" USING INTEGER PRIMARY KEY (rowid=?)");
-    if (lookup.direction == PhysicalScanDirection::kReverse) {
+    if (lookup.direction == PhysicalScanDirection::Reverse) {
       explain.append(" REVERSE");
     }
   }
@@ -1776,9 +1776,9 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
       const BoundOrderingTerm& term = sort->terms[index];
       explain.append("COLLATE ");
       AppendExplainIdentifier(bound_select.collations()[term.collation.value()].name, &explain);
-      explain.append(term.order == SortOrder::kDescending ? " DESC " : " ASC ");
-      explain.append(term.null_placement == BoundNullPlacement::kLast ? "NULLS LAST"
-                                                                      : "NULLS FIRST");
+      explain.append(term.order == SortOrder::Descending ? " DESC " : " ASC ");
+      explain.append(term.null_placement == BoundNullPlacement::Last ? "NULLS LAST"
+                                                                     : "NULLS FIRST");
     }
     if (sort->input_order_satisfied()) {
       explain.append(") USING INPUT ORDER");
@@ -1834,10 +1834,10 @@ std::string ExplainPhysicalPlan(const PhysicalPlan& plan) {
   for (std::size_t index = 1; index < bound.query_count(); ++index) {
     const BoundQueryId id{static_cast<std::uint32_t>(index)};
     const BoundQueryDestination dest = bound.query(id).destination;
-    explain.append(dest == BoundQueryDestination::kExists         ? "\nEXISTS SUBQUERY "
-                   : dest == BoundQueryDestination::kMembership   ? "\nIN SUBQUERY "
-                   : dest == BoundQueryDestination::kMaterialized ? "\nMATERIALIZE "
-                                                                  : "\nSCALAR SUBQUERY ");
+    explain.append(dest == BoundQueryDestination::Exists         ? "\nEXISTS SUBQUERY "
+                   : dest == BoundQueryDestination::Membership   ? "\nIN SUBQUERY "
+                   : dest == BoundQueryDestination::Materialized ? "\nMATERIALIZE "
+                                                                 : "\nSCALAR SUBQUERY ");
     explain.append(std::to_string(index)).push_back('\n');
     explain.append(ExplainPhysicalQuery(PhysicalQueryView{plan, id}));
   }

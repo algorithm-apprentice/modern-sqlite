@@ -48,19 +48,19 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
       resolved_collations_(program.symbols().size(), nullptr) {}
 Vm::Impl::~Impl() { ClearExecution(); }
 Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
-  if (state_ != VmState::kReady || pager_ != nullptr) {
+  if (state_ != VmState::Ready || pager_ != nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "execution context can only attach to a detached ready VM"));
+        VmError(ErrorCode::Misuse, "execution context can only attach to a detached ready VM"));
   }
   if (context.pager_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "VM execution context is incomplete"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "VM execution context is incomplete"));
   }
   if (context.temporary_storage_ != nullptr &&
       !context.temporary_storage_->attached_to(*context.pager_)) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "temporary storage factory does not match the VM pager"));
+        VmError(ErrorCode::Misuse, "temporary storage factory does not match the VM pager"));
   }
-  if (program_->transaction_access() == ProgramTransactionAccess::kWrite &&
+  if (program_->transaction_access() == ProgramTransactionAccess::Write &&
       context.writer_ == nullptr) {
     bool has_extra_writer = false;
     for (const VmAttachedDatabase& extra : context.extra_databases_) {
@@ -71,7 +71,7 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
     }
     if (!has_extra_writer) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "write bytecode requires a transaction writer"));
+          VmError(ErrorCode::Misuse, "write bytecode requires a transaction writer"));
     }
   }
   const SchemaVersionRequirement expected = program_->schema_version();
@@ -85,7 +85,7 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
     const std::uint32_t enc = header == nullptr ? 0U : header->text_encoding();
     if (cookie == expected.schema_cookie && fmt == 4U && enc == 1U) {
       schema_expired_ = false;
-      record_options_.schema_format = DatabaseSchemaFormat::kFour;
+      record_options_.schema_format = DatabaseSchemaFormat::Four;
       schema_fast_ok = true;
     }
   }
@@ -111,11 +111,11 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
 }
 Status Vm::Impl::DetachExecutionContext() {
   if (pager_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "VM execution context is not attached"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "VM execution context is not attached"));
   }
-  if (state_ == VmState::kRow || state_ == VmState::Running) {
+  if (state_ == VmState::Row || state_ == VmState::Running) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "cannot detach an executing or row-suspended VM"));
+        VmError(ErrorCode::Misuse, "cannot detach an executing or row-suspended VM"));
   }
   ClearExecution();
   pager_ = nullptr;
@@ -131,29 +131,29 @@ Status Vm::Impl::DetachExecutionContext() {
   return {};
 }
 Status Vm::Impl::BindInt64(ParameterId parameter, std::int64_t value) {
-  if (state_ != VmState::kReady) {
+  if (state_ != VmState::Ready) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "parameters can only be bound while the VM is ready"));
+        VmError(ErrorCode::Misuse, "parameters can only be bound while the VM is ready"));
   }
   if (parameter.value() >= parameters_.size()) {
-    return std::unexpected(VmError(ErrorCode::kOutOfRange, "parameter ID is out of range"));
+    return std::unexpected(VmError(ErrorCode::OutOfRange, "parameter ID is out of range"));
   }
   SqlValueAccess::SetInteger(parameters_[parameter.value()], value);
   return {};
 }
 Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
-  if (state_ != VmState::kReady) {
+  if (state_ != VmState::Ready) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "parameters can only be bound while the VM is ready"));
+        VmError(ErrorCode::Misuse, "parameters can only be bound while the VM is ready"));
   }
   if (parameter.value() >= parameters_.size()) {
-    return std::unexpected(VmError(ErrorCode::kOutOfRange, "parameter ID is out of range"));
+    return std::unexpected(VmError(ErrorCode::OutOfRange, "parameter ID is out of range"));
   }
   if (const auto iv = value.integer_value(); iv.has_value()) {
     SqlValueAccess::SetInteger(parameters_[parameter.value()], *iv);
     return {};
   }
-  if (value.type() == SqlValueType::kNull) {
+  if (value.type() == SqlValueType::Null) {
     SqlValueAccess::SetNull(parameters_[parameter.value()]);
     return {};
   }
@@ -162,7 +162,7 @@ Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
     return {};
   }
   if (ValueByteSize(value) > limits_.maximum_value_bytes) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "bound value exceeds the VM value limit"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "bound value exceeds the VM value limit"));
   }
   SqlValue replacement = value.Clone();
   parameters_[parameter.value()] = std::move(replacement);
@@ -170,21 +170,21 @@ Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
 }
 Status Vm::Impl::TransferBindingsFrom(Impl& source) {
   if (this == &source) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "binding owners must be distinct"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "binding owners must be distinct"));
   }
-  if (state_ != VmState::kReady || source.state_ != VmState::kReady || pager_ != nullptr ||
+  if (state_ != VmState::Ready || source.state_ != VmState::Ready || pager_ != nullptr ||
       source.pager_ != nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "binding transfer requires detached ready VMs"));
+        VmError(ErrorCode::Misuse, "binding transfer requires detached ready VMs"));
   }
   if (parameters_.size() != source.parameters_.size()) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "binding transfer requires equal parameter counts"));
+        VmError(ErrorCode::Misuse, "binding transfer requires equal parameter counts"));
   }
   for (const SqlValue& value : source.parameters_) {
     if (ValueByteSize(value) > limits_.maximum_value_bytes) {
       return std::unexpected(
-          VmError(ErrorCode::kTooLarge, "transferred binding exceeds the VM value limit"));
+          VmError(ErrorCode::TooLarge, "transferred binding exceeds the VM value limit"));
     }
   }
   for (std::size_t index = 0; index < parameters_.size(); ++index) {
@@ -193,9 +193,9 @@ Status Vm::Impl::TransferBindingsFrom(Impl& source) {
   return {};
 }
 Status Vm::Impl::ClearBindings() {
-  if (state_ != VmState::kReady) {
-    return std::unexpected(VmError(ErrorCode::kMisuse,
-                                   "parameter bindings can only be cleared while the VM is ready"));
+  if (state_ != VmState::Ready) {
+    return std::unexpected(
+        VmError(ErrorCode::Misuse, "parameter bindings can only be cleared while the VM is ready"));
   }
   for (SqlValue& parameter : parameters_) {
     parameter = {};
@@ -203,7 +203,7 @@ Status Vm::Impl::ClearBindings() {
   return {};
 }
 Result<VmStep> Vm::Impl::Step() {
-  VmStep out = VmStep::kDone;
+  VmStep out = VmStep::Done;
   if (StepFast(out)) {
     return out;
   }
@@ -212,16 +212,16 @@ Result<VmStep> Vm::Impl::Step() {
 
 bool Vm::Impl::StepFast(VmStep& step_out) {
   pending_fast_error_.reset();
-  if (state_ != VmState::kReady && state_ != VmState::kRow) {
-    pending_fast_error_ = VmError(ErrorCode::kMisuse, "the VM cannot step from its current state");
+  if (state_ != VmState::Ready && state_ != VmState::Row) {
+    pending_fast_error_ = VmError(ErrorCode::Misuse, "the VM cannot step from its current state");
     return false;
   }
   if (pager_ == nullptr) {
-    pending_fast_error_ = VmError(ErrorCode::kMisuse, "the VM has no attached execution context");
+    pending_fast_error_ = VmError(ErrorCode::Misuse, "the VM has no attached execution context");
     return false;
   }
 
-  const bool first_step = state_ == VmState::kReady;
+  const bool first_step = state_ == VmState::Ready;
   state_ = VmState::Running;
   execution_dirty_ = true;
   column_write_counter_ = 0;
@@ -247,34 +247,34 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     ClearRow();
     if (program_->requires_database_snapshot() && !pager_->in_read_transaction()) {
       return FailFast(
-          VmError(ErrorCode::kMisuse, "the database snapshot ended while the VM was suspended"));
+          VmError(ErrorCode::Misuse, "the database snapshot ended while the VM was suspended"));
     }
     if (program_->requires_database_snapshot() &&
         (!execution_data_version_.has_value() ||
          pager_->data_version() != *execution_data_version_)) {
-      return FailFast(VmError(ErrorCode::kSchemaChanged,
+      return FailFast(VmError(ErrorCode::SchemaChanged,
                               "the database snapshot changed while the VM was suspended"));
     }
   }
 
   std::uint64_t step_instruction_count = 0;
   if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
-    return FailFast(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+    return FailFast(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
   }
-  if (!first_step && fast_stream_.kind != vm_detail::FastStreamKind::kNone) {
-    if (fast_stream_.kind == vm_detail::FastStreamKind::kSingleRowDone) {
+  if (!first_step && fast_stream_.kind != vm_detail::FastStreamKind::None) {
+    if (fast_stream_.kind == vm_detail::FastStreamKind::SingleRowDone) {
       const std::uint32_t first = fast_stream_.single_row_first;
       const std::uint8_t count = fast_stream_.single_row_count;
       for (std::uint8_t i = 0U; i < count; ++i) {
         SqlValueAccess::ClearForReuse(registers_[first + i]);
       }
-      fast_stream_.kind = vm_detail::FastStreamKind::kNone;
+      fast_stream_.kind = vm_detail::FastStreamKind::None;
       fast_stream_.single_row_first = 0U;
       fast_stream_.single_row_count = 0U;
       execution_data_version_.reset();
       execution_dirty_ = false;
-      state_ = VmState::kDone;
-      step_out = VmStep::kDone;
+      state_ = VmState::Done;
+      step_out = VmStep::Done;
       return true;
     }
     auto streamed = TryStepFastStream();
@@ -291,8 +291,8 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                             progress_handler_->interval > 0U;
   if (first_step && !has_progress &&
       limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
-    if (fast_kernels_.kind == vm_detail::FastKernelKind::kPeekTablePointLookup ||
-        fast_kernels_.kind == vm_detail::FastKernelKind::kPeekIndexPointLookup) {
+    if (fast_kernels_.kind == vm_detail::FastKernelKind::PeekTablePointLookup ||
+        fast_kernels_.kind == vm_detail::FastKernelKind::PeekIndexPointLookup) {
       if (TryRunZeroPinPointLookupFast(step_out)) {
         return true;
       }
@@ -300,7 +300,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         return false;
       }
     }
-    if (fast_kernels_.kind == vm_detail::FastKernelKind::kPeekCompositeIndexRangeAgg) {
+    if (fast_kernels_.kind == vm_detail::FastKernelKind::PeekCompositeIndexRangeAgg) {
       if (TryRunZeroPinCompositeRangeAggFast(step_out)) {
         return true;
       }
@@ -308,8 +308,8 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         return false;
       }
     }
-    if ((fast_kernels_.kind == vm_detail::FastKernelKind::kFastTablePointInsert ||
-         fast_kernels_.kind == vm_detail::FastKernelKind::kFastTablePointUpdate) &&
+    if ((fast_kernels_.kind == vm_detail::FastKernelKind::FastTablePointInsert ||
+         fast_kernels_.kind == vm_detail::FastKernelKind::FastTablePointUpdate) &&
         TryRunZeroPinPointMutationFast(step_out)) {
       return true;
     }
@@ -317,110 +317,110 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
 
   static_assert(
       std::is_same_v<
-          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kHalt), Instruction>,
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Halt), Instruction>,
           HaltInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kLoadConstant), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::LoadConstant), Instruction>,
                      LoadConstantInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kLoadParameter), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::LoadParameter), Instruction>,
                      LoadParameterInstruction>);
   static_assert(
       std::is_same_v<
-          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kCopy), Instruction>,
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Copy), Instruction>,
           CopyInstruction>);
   static_assert(
-      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kBinary),
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Binary),
                                                 Instruction>,
                      BinaryInstruction>);
   static_assert(
-      std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kOpenRead), Instruction>,
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::OpenRead),
+                                                Instruction>,
                      OpenReadCursorInstruction>);
   static_assert(
-      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kClose),
-                                                Instruction>,
-                     CloseCursorInstruction>);
+      std::is_same_v<
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Close), Instruction>,
+          CloseCursorInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kSeekRowId), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::SeekRowId), Instruction>,
                      SeekRowIdInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kSeekTableRowId), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::SeekTableRowId), Instruction>,
                      SeekTableRowIdInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kSeekIndex), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::SeekIndex), Instruction>,
                      SeekIndexInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kCheckIndexRange), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::CheckIndexRange), Instruction>,
                      CheckIndexRangeInstruction>);
   static_assert(
       std::is_same_v<
-          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kNext), Instruction>,
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Next), Instruction>,
           NextInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kReadField), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::ReadField), Instruction>,
                      ReadFieldInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kReadRowId), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::ReadRowId), Instruction>,
                      ReadRowIdInstruction>);
   static_assert(
-      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kCompare),
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Compare),
                                                 Instruction>,
                      CompareInstruction>);
   static_assert(
       std::is_same_v<
-          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kJump), Instruction>,
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Jump), Instruction>,
           JumpInstruction>);
   static_assert(
-      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kJumpIf),
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::JumpIf),
                                                 Instruction>,
                      JumpIfInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kResultRow), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::ResultRow), Instruction>,
                      ResultRowInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kCheckTopN), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::CheckTopN), Instruction>,
                      CheckTopNInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kStepAggregate), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::StepAggregate), Instruction>,
                      StepAggregateInstruction>);
   static_assert(
       std::is_same_v<
           std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Move), Instruction>,
           MoveInstruction>);
   static_assert(
-      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kNullRow),
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::NullRow),
                                                 Instruction>,
                      NullRowInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<
-                         static_cast<std::size_t>(InstructionKind::kCheckInsertRowId), Instruction>,
+                         static_cast<std::size_t>(InstructionKind::CheckInsertRowId), Instruction>,
                      CheckInsertRowIdInstruction>);
 
   const Instruction* const instructions = program_->instructions().data();
   const Instruction* pc = instructions + program_counter_;
   SqlValue* const regs = registers_.data();
-  const bool allow_format4_ints = record_options_.schema_format >= RecordSchemaFormat::kFour;
+  const bool allow_format4_ints = record_options_.schema_format >= RecordSchemaFormat::Four;
   const std::uint64_t max_instructions = limits_.maximum_instructions_per_step;
   const Instruction* fast_entry_ptr =
       (!has_progress && max_instructions == std::numeric_limits<std::uint64_t>::max() &&
        fast_kernels_.entry_pc != vm_detail::kNoFastPc &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::kPeekTablePointLookup &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::kPeekIndexPointLookup &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::kPeekCompositeIndexRangeAgg &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::kFastTablePointInsert &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::kFastTablePointUpdate)
+       fast_kernels_.kind != vm_detail::FastKernelKind::PeekTablePointLookup &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::PeekIndexPointLookup &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::PeekCompositeIndexRangeAgg &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::FastTablePointInsert &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::FastTablePointUpdate)
           ? (instructions + fast_kernels_.entry_pc)
           : nullptr;
   constexpr std::uint64_t kInterruptCheckStride = 256U;
@@ -440,7 +440,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       } else {
         executed_instruction_count_ += step_instruction_count;
       }
-      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kVmInstructions,
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::VmInstructions,
                                    step_instruction_count);
     }
   };
@@ -456,12 +456,12 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       if (!kernel_res.has_value()) {
         return fail_step(std::move(kernel_res.error()));
       }
-      if (kernel_res->kind == FastKernelOutcome::Kind::kReturnStep) {
+      if (kernel_res->kind == FastKernelOutcome::Kind::ReturnStep) {
         flush_counters();
         step_out = kernel_res->step;
         return true;
       }
-      if (kernel_res->kind == FastKernelOutcome::Kind::kJumpToPc) {
+      if (kernel_res->kind == FastKernelOutcome::Kind::JumpToPc) {
         pc = instructions + kernel_res->next_pc;
         continue;
       }
@@ -471,16 +471,16 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     }
     if (step_instruction_count >= check_limit) [[unlikely]] {
       if (step_instruction_count >= max_instructions) {
-        return fail_step(VmError(ErrorCode::kInterrupted, "VM instruction budget exhausted"));
+        return fail_step(VmError(ErrorCode::Interrupted, "VM instruction budget exhausted"));
       }
       if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
-        return fail_step(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+        return fail_step(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
       }
       if (has_progress) {
         const std::uint64_t delta = step_instruction_count - last_progress_count;
         last_progress_count = step_instruction_count;
         if (CheckProgressCallback(delta)) {
-          return fail_step(VmError(ErrorCode::kInterrupted, "interrupted"));
+          return fail_step(VmError(ErrorCode::Interrupted, "interrupted"));
         }
       }
       check_limit = (max_instructions - step_instruction_count > check_stride)
@@ -493,40 +493,40 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
 
     const auto kind = static_cast<InstructionKind>(instruction.index());
     switch (kind) {
-      case InstructionKind::kJump:
+      case InstructionKind::Jump:
         pc = instructions + std::get<JumpInstruction>(instruction).target.value();
         continue;
-      case InstructionKind::kJumpIf: {
+      case InstructionKind::JumpIf: {
         const auto& op = std::get<JumpIfInstruction>(instruction);
         const SqlValue& input = regs[op.input.value()];
         bool should_jump = false;
         const SqlValueType type = input.type();
         switch (op.condition) {
-          case JumpCondition::kIfTrue:
-            should_jump = type == SqlValueType::kInteger
+          case JumpCondition::IfTrue:
+            should_jump = type == SqlValueType::Integer
                               ? (SqlValueAccess::Integer(input) != 0)
-                              : (TruthValue(input) == SqlTruthValue::kTrue);
+                              : (TruthValue(input) == SqlTruthValue::True);
             break;
-          case JumpCondition::kIfFalse:
-            should_jump = type == SqlValueType::kInteger
+          case JumpCondition::IfFalse:
+            should_jump = type == SqlValueType::Integer
                               ? (SqlValueAccess::Integer(input) == 0)
-                              : (TruthValue(input) == SqlTruthValue::kFalse);
+                              : (TruthValue(input) == SqlTruthValue::False);
             break;
-          case JumpCondition::kIfTrueOrNull:
-            should_jump = type == SqlValueType::kInteger
+          case JumpCondition::IfTrueOrNull:
+            should_jump = type == SqlValueType::Integer
                               ? (SqlValueAccess::Integer(input) != 0)
-                              : (TruthValue(input) != SqlTruthValue::kFalse);
+                              : (TruthValue(input) != SqlTruthValue::False);
             break;
-          case JumpCondition::kIfFalseOrNull:
-            should_jump = type == SqlValueType::kInteger
+          case JumpCondition::IfFalseOrNull:
+            should_jump = type == SqlValueType::Integer
                               ? (SqlValueAccess::Integer(input) == 0)
-                              : (TruthValue(input) != SqlTruthValue::kTrue);
+                              : (TruthValue(input) != SqlTruthValue::True);
             break;
-          case JumpCondition::kIfNull:
-            should_jump = type == SqlValueType::kNull;
+          case JumpCondition::IfNull:
+            should_jump = type == SqlValueType::Null;
             break;
-          case JumpCondition::kIfNotNull:
-            should_jump = type != SqlValueType::kNull;
+          case JumpCondition::IfNotNull:
+            should_jump = type != SqlValueType::Null;
             break;
         }
         if (should_jump) {
@@ -534,29 +534,29 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         continue;
       }
-      case InstructionKind::kLoadConstant: {
+      case InstructionKind::LoadConstant: {
         const auto& op = std::get<LoadConstantInstruction>(instruction);
         SqlValueAccess::BorrowStable(regs[op.output.value()], program_->constant(op.constant));
         continue;
       }
-      case InstructionKind::kLoadParameter: {
+      case InstructionKind::LoadParameter: {
         const auto& op = std::get<LoadParameterInstruction>(instruction);
         SqlValueAccess::BorrowStable(regs[op.output.value()], parameters_[op.parameter.value()]);
         continue;
       }
-      case InstructionKind::kCopy: {
+      case InstructionKind::Copy: {
         const auto& op = std::get<CopyInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         const SqlValueType type = src.type();
-        if (type == SqlValueType::kInteger) {
+        if (type == SqlValueType::Integer) {
           SqlValueAccess::SetInteger(regs[op.output.value()], SqlValueAccess::Integer(src));
           continue;
         }
-        if (type == SqlValueType::kNull) {
+        if (type == SqlValueType::Null) {
           SqlValueAccess::SetNull(regs[op.output.value()]);
           continue;
         }
-        if (type == SqlValueType::kReal) {
+        if (type == SqlValueType::Real) {
           SqlValueAccess::SetReal(regs[op.output.value()], SqlValueAccess::Real(src));
           continue;
         }
@@ -574,33 +574,33 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         MoveRegisters(op.first_input, op.first_output, op.count);
         continue;
       }
-      case InstructionKind::kCompare: {
+      case InstructionKind::Compare: {
         const auto& op = std::get<CompareInstruction>(instruction);
         const SqlValue& lhs = regs[op.left.value()];
         const SqlValue& rhs = regs[op.right.value()];
-        if (lhs.type() == SqlValueType::kInteger && rhs.type() == SqlValueType::kInteger) {
+        if (lhs.type() == SqlValueType::Integer && rhs.type() == SqlValueType::Integer) {
           const std::int64_t lv = SqlValueAccess::Integer(lhs);
           const std::int64_t rv = SqlValueAccess::Integer(rhs);
           bool res = false;
           switch (op.comparison) {
-            case SqlComparison::kEqual:
-            case SqlComparison::kIs:
+            case SqlComparison::Equal:
+            case SqlComparison::Is:
               res = (lv == rv);
               break;
-            case SqlComparison::kNotEqual:
-            case SqlComparison::kIsNot:
+            case SqlComparison::NotEqual:
+            case SqlComparison::IsNot:
               res = (lv != rv);
               break;
-            case SqlComparison::kLess:
+            case SqlComparison::Less:
               res = (lv < rv);
               break;
-            case SqlComparison::kLessEqual:
+            case SqlComparison::LessEqual:
               res = (lv <= rv);
               break;
-            case SqlComparison::kGreater:
+            case SqlComparison::Greater:
               res = (lv > rv);
               break;
-            case SqlComparison::kGreaterEqual:
+            case SqlComparison::GreaterEqual:
               res = (lv >= rv);
               break;
           }
@@ -609,40 +609,40 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kBinary: {
+      case InstructionKind::Binary: {
         const auto& op = std::get<BinaryInstruction>(instruction);
         const SqlValue& lhs = regs[op.left.value()];
         const SqlValue& rhs = regs[op.right.value()];
-        if (lhs.type() == SqlValueType::kInteger && rhs.type() == SqlValueType::kInteger) {
+        if (lhs.type() == SqlValueType::Integer && rhs.type() == SqlValueType::Integer) {
           const std::int64_t lv = SqlValueAccess::Integer(lhs);
           const std::int64_t rv = SqlValueAccess::Integer(rhs);
-          if (op.operation == BinaryOperation::kAdd) {
+          if (op.operation == BinaryOperation::Add) {
             if (const auto r = CheckedAdd(lv, rv); r.has_value()) {
               SqlValueAccess::SetInteger(regs[op.output.value()], *r);
               continue;
             }
-          } else if (op.operation == BinaryOperation::kSubtract) {
+          } else if (op.operation == BinaryOperation::Subtract) {
             if (const auto r = CheckedSubtract(lv, rv); r.has_value()) {
               SqlValueAccess::SetInteger(regs[op.output.value()], *r);
               continue;
             }
-          } else if (op.operation == BinaryOperation::kMultiply) {
+          } else if (op.operation == BinaryOperation::Multiply) {
             if (const auto r = CheckedMultiply(lv, rv); r.has_value()) {
               SqlValueAccess::SetInteger(regs[op.output.value()], *r);
               continue;
             }
-          } else if (op.operation == BinaryOperation::kBitwiseAnd) {
+          } else if (op.operation == BinaryOperation::BitwiseAnd) {
             SqlValueAccess::SetInteger(regs[op.output.value()], BitwiseAnd(lv, rv));
             continue;
-          } else if (op.operation == BinaryOperation::kBitwiseOr) {
+          } else if (op.operation == BinaryOperation::BitwiseOr) {
             SqlValueAccess::SetInteger(regs[op.output.value()], BitwiseOr(lv, rv));
             continue;
-          } else if (op.operation == BinaryOperation::kShiftLeft) {
+          } else if (op.operation == BinaryOperation::ShiftLeft) {
             SqlValueAccess::SetInteger(
                 regs[op.output.value()],
                 ShiftInteger(ShiftArguments{.value = lv, .count = rv}, true));
             continue;
-          } else if (op.operation == BinaryOperation::kShiftRight) {
+          } else if (op.operation == BinaryOperation::ShiftRight) {
             SqlValueAccess::SetInteger(
                 regs[op.output.value()],
                 ShiftInteger(ShiftArguments{.value = lv, .count = rv}, false));
@@ -651,10 +651,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kOpenRead: {
+      case InstructionKind::OpenRead: {
         const auto& op = std::get<OpenReadCursorInstruction>(instruction);
         const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
-        if (desc.database_index == 0U && desc.storage == CursorStorageKind::kRowIdTable) {
+        if (desc.database_index == 0U && desc.storage == CursorStorageKind::RowIdTable) {
           RuntimeCursor& rt = cursors_[op.cursor.value()];
           if (rt.reusable_table_cursor.has_value()) {
             rt.row_state = RuntimeCursor::RowState::Ordinary;
@@ -685,7 +685,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             }
             continue;
           }
-        } else if (desc.database_index == 0U && desc.storage == CursorStorageKind::kIndex) {
+        } else if (desc.database_index == 0U && desc.storage == CursorStorageKind::Index) {
           RuntimeCursor& rt = cursors_[op.cursor.value()];
           if (rt.reusable_index_cursor.has_value()) {
             rt.row_state = RuntimeCursor::RowState::Ordinary;
@@ -719,7 +719,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kClose: {
+      case InstructionKind::Close: {
         const auto& op = std::get<CloseCursorInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (std::holds_alternative<TableBtreeCursor>(rt.storage) ||
@@ -731,7 +731,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kNullRow: {
+      case InstructionKind::NullRow: {
         const auto& op = std::get<NullRowInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         const bool can_park = !op.enabled && write_cursors_.empty() && pager_ != nullptr &&
@@ -760,32 +760,31 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kSeekRowId: {
+      case InstructionKind::SeekRowId: {
         const auto& op = std::get<SeekRowIdInstruction>(instruction);
         const SqlValue& key = regs[op.key.value()];
         RuntimeCursor& rt = cursors_[op.cursor.value()];
-        if (key.type() == SqlValueType::kInteger) {
+        if (key.type() == SqlValueType::Integer) {
           if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
             rt.ClearRecordCache();
             BtreeSeekLocalResult seek_res{};
             const std::int64_t key_int = SqlValueAccess::Integer(key);
-            if (op.mode != RowIdSeekMode::kEqual ||
-                !tbl->TrySeekEqualLocalFast(key_int, seek_res)) {
-              BtreeSeekMode mode = BtreeSeekMode::kEqual;
+            if (op.mode != RowIdSeekMode::Equal || !tbl->TrySeekEqualLocalFast(key_int, seek_res)) {
+              BtreeSeekMode mode = BtreeSeekMode::Equal;
               switch (op.mode) {
-                case RowIdSeekMode::kEqual:
+                case RowIdSeekMode::Equal:
                   break;
-                case RowIdSeekMode::kGreaterOrEqual:
-                  mode = BtreeSeekMode::kGreaterOrEqual;
+                case RowIdSeekMode::GreaterOrEqual:
+                  mode = BtreeSeekMode::GreaterOrEqual;
                   break;
-                case RowIdSeekMode::kGreater:
-                  mode = BtreeSeekMode::kGreater;
+                case RowIdSeekMode::Greater:
+                  mode = BtreeSeekMode::Greater;
                   break;
-                case RowIdSeekMode::kLessOrEqual:
-                  mode = BtreeSeekMode::kLessOrEqual;
+                case RowIdSeekMode::LessOrEqual:
+                  mode = BtreeSeekMode::LessOrEqual;
                   break;
-                case RowIdSeekMode::kLess:
-                  mode = BtreeSeekMode::kLess;
+                case RowIdSeekMode::Less:
+                  mode = BtreeSeekMode::Less;
                   break;
               }
               auto found = tbl->SeekWithLocal(key_int, mode);
@@ -820,17 +819,17 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kSeekTableRowId: {
+      case InstructionKind::SeekTableRowId: {
         const auto& op = std::get<SeekTableRowIdInstruction>(instruction);
         const SqlValue& key = regs[op.key.value()];
         RuntimeCursor& rt = cursors_[op.cursor.value()];
-        if (key.type() == SqlValueType::kInteger) {
+        if (key.type() == SqlValueType::Integer) {
           const std::int64_t rowid = SqlValueAccess::Integer(key);
           auto& tbl = rt.VerifiedStorage<TableBtreeCursor>();
           rt.ClearRecordCache();
           BtreeSeekLocalResult seek_res{};
           if (!tbl.TrySeekEqualLocalFast(rowid, seek_res)) {
-            auto found = tbl.SeekWithLocal(rowid, BtreeSeekMode::kEqual);
+            auto found = tbl.SeekWithLocal(rowid, BtreeSeekMode::Equal);
             if (!found.has_value()) {
               return fail_step(std::move(found.error()));
             }
@@ -838,7 +837,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           }
           if (!seek_res.found) {
             return fail_step(
-                VmError(ErrorCode::kCorruption, "index rowid does not resolve to a table record"));
+                VmError(ErrorCode::Corruption, "index rowid does not resolve to a table record"));
           }
           if (seek_res.has_local) {
             rt.row_bytes = seek_res.local_payload;
@@ -853,35 +852,35 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kSeekIndex: {
+      case InstructionKind::SeekIndex: {
         const auto& op = std::get<SeekIndexInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         auto& idx = rt.VerifiedStorage<IndexBtreeCursor>();
         rt.ClearRecordCache();
         BtreeSeekLocalResult seek_res{};
         bool fast_done = false;
-        if (op.mode == IndexSeekMode::kGreaterOrEqual && op.key_count == 1U) {
+        if (op.mode == IndexSeekMode::GreaterOrEqual && op.key_count == 1U) {
           const SqlValue& k0 = regs[op.first_key.value()];
-          if (k0.type() == SqlValueType::kInteger) {
+          if (k0.type() == SqlValueType::Integer) {
             fast_done = idx.TrySeekInt64GeLocalFast(SqlValueAccess::Integer(k0), seek_res);
           }
         }
         if (!fast_done) {
-          BtreeSeekMode mode = BtreeSeekMode::kEqual;
+          BtreeSeekMode mode = BtreeSeekMode::Equal;
           switch (op.mode) {
-            case IndexSeekMode::kEqual:
+            case IndexSeekMode::Equal:
               break;
-            case IndexSeekMode::kGreaterOrEqual:
-              mode = BtreeSeekMode::kGreaterOrEqual;
+            case IndexSeekMode::GreaterOrEqual:
+              mode = BtreeSeekMode::GreaterOrEqual;
               break;
-            case IndexSeekMode::kGreater:
-              mode = BtreeSeekMode::kGreater;
+            case IndexSeekMode::Greater:
+              mode = BtreeSeekMode::Greater;
               break;
-            case IndexSeekMode::kLessOrEqual:
-              mode = BtreeSeekMode::kLessOrEqual;
+            case IndexSeekMode::LessOrEqual:
+              mode = BtreeSeekMode::LessOrEqual;
               break;
-            case IndexSeekMode::kLess:
-              mode = BtreeSeekMode::kLess;
+            case IndexSeekMode::Less:
+              mode = BtreeSeekMode::Less;
               break;
             default:
               assert(false && "BytecodeProgram::Build validates IndexSeekMode");
@@ -906,7 +905,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         continue;
       }
-      case InstructionKind::kCheckIndexRange: {
+      case InstructionKind::CheckIndexRange: {
         const auto& op = std::get<CheckIndexRangeInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
@@ -915,31 +914,31 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           if (op.key_count == 1U && rt.has_fast_local_row &&
               rt.fast_row_counter == fast_row_epoch_) {
             const SqlValue& kv = regs[op.first_key.value()];
-            if (kv.type() == SqlValueType::kInteger) {
+            if (kv.type() == SqlValueType::Integer) {
               const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
               if (!desc.index_columns.empty()) {
                 const FastRecordScalar col =
                     TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
-                if (col.kind == FastRecordScalarKind::kInteger) {
+                if (col.kind == FastRecordScalarKind::Integer) {
                   const std::int64_t lv = col.integer_value;
                   const std::int64_t rv = SqlValueAccess::Integer(kv);
                   int cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
-                  if (desc.index_columns[0].order == BytecodeSortOrder::kDescending) {
+                  if (desc.index_columns[0].order == BytecodeSortOrder::Descending) {
                     cmp = -cmp;
                   }
-                  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
+                  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, 1);
                   bool ended = false;
                   switch (op.mode) {
-                    case IndexRangeEndMode::kInclusive:
+                    case IndexRangeEndMode::Inclusive:
                       ended = cmp > 0;
                       break;
-                    case IndexRangeEndMode::kExclusive:
+                    case IndexRangeEndMode::Exclusive:
                       ended = cmp >= 0;
                       break;
-                    case IndexRangeEndMode::kReverseInclusive:
+                    case IndexRangeEndMode::ReverseInclusive:
                       ended = cmp < 0;
                       break;
-                    case IndexRangeEndMode::kReverseExclusive:
+                    case IndexRangeEndMode::ReverseExclusive:
                       ended = cmp <= 0;
                       break;
                     default:
@@ -961,16 +960,16 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           }
           bool ended = false;
           switch (op.mode) {
-            case IndexRangeEndMode::kInclusive:
+            case IndexRangeEndMode::Inclusive:
               ended = *comparison == std::weak_ordering::greater;
               break;
-            case IndexRangeEndMode::kExclusive:
+            case IndexRangeEndMode::Exclusive:
               ended = *comparison != std::weak_ordering::less;
               break;
-            case IndexRangeEndMode::kReverseInclusive:
+            case IndexRangeEndMode::ReverseInclusive:
               ended = *comparison == std::weak_ordering::less;
               break;
-            case IndexRangeEndMode::kReverseExclusive:
+            case IndexRangeEndMode::ReverseExclusive:
               ended = *comparison != std::weak_ordering::greater;
               break;
             default:
@@ -984,7 +983,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kNext: {
+      case InstructionKind::Next: {
         const auto& op = std::get<NextInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
@@ -1024,13 +1023,13 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kReadField: {
+      case InstructionKind::ReadField: {
         const auto& op = std::get<ReadFieldInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
           const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
           const CursorFieldSource& src = desc.fields[op.field.value()];
-          if (src.kind == CursorFieldSourceKind::kRecordField) {
+          if (src.kind == CursorFieldSourceKind::RecordField) {
             bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
             if (!ready) {
               if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
@@ -1075,28 +1074,28 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                       ? TryReadInlineRecordField(rt.row_bytes, src.record_field, allow_format4_ints)
                       : rt.columns.TryReadLocalScalar(rt.row_bytes, src.record_field, already_reset,
                                                       allow_format4_ints);
-              if (col.kind == FastRecordScalarKind::kInteger) {
+              if (col.kind == FastRecordScalarKind::Integer) {
                 if (!use_inline) {
                   rt.fast_columns_ready = true;
                 }
                 SqlValueAccess::SetInteger(regs[op.output.value()], col.integer_value);
                 continue;
               }
-              if (col.kind == FastRecordScalarKind::kNull) {
+              if (col.kind == FastRecordScalarKind::Null) {
                 if (!use_inline) {
                   rt.fast_columns_ready = true;
                 }
                 SqlValueAccess::SetNull(regs[op.output.value()]);
                 continue;
               }
-              if (col.kind == FastRecordScalarKind::kReal) {
+              if (col.kind == FastRecordScalarKind::Real) {
                 if (!use_inline) {
                   rt.fast_columns_ready = true;
                 }
                 SqlValueAccess::SetReal(regs[op.output.value()], col.real_value);
                 continue;
               }
-              if (col.kind == FastRecordScalarKind::kText) {
+              if (col.kind == FastRecordScalarKind::Text) {
                 if (!use_inline) {
                   rt.fast_columns_ready = true;
                 }
@@ -1109,7 +1108,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                   continue;
                 }
               }
-              if (col.kind == FastRecordScalarKind::kBlob) {
+              if (col.kind == FastRecordScalarKind::Blob) {
                 if (!use_inline) {
                   rt.fast_columns_ready = true;
                 }
@@ -1122,7 +1121,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                 }
               }
             }
-          } else if (src.kind == CursorFieldSourceKind::kRowId) {
+          } else if (src.kind == CursorFieldSourceKind::RowId) {
             if (rt.has_fast_rowid && rt.fast_row_counter == fast_row_epoch_) {
               SqlValueAccess::SetInteger(regs[op.output.value()], rt.fast_rowid);
               continue;
@@ -1143,14 +1142,14 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                 continue;
               }
             }
-          } else if (src.kind == CursorFieldSourceKind::kNull) {
+          } else if (src.kind == CursorFieldSourceKind::Null) {
             SqlValueAccess::SetNull(regs[op.output.value()]);
             continue;
           }
         }
         break;
       }
-      case InstructionKind::kReadRowId: {
+      case InstructionKind::ReadRowId: {
         const auto& op = std::get<ReadRowIdInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
@@ -1177,7 +1176,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kStepAggregate: {
+      case InstructionKind::StepAggregate: {
         const auto& op = std::get<StepAggregateInstruction>(instruction);
         RuntimeAggregate& rt = aggregates_[op.aggregate.value()];
         assert(rt.function != nullptr);
@@ -1187,16 +1186,16 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             desc.argument_count == 0U
                 ? std::span<const SqlValue>{}
                 : std::span<const SqlValue>{regs + op.first_argument.value(), desc.argument_count};
-        AggregateStepEffect effect = AggregateStepEffect::kNoRepresentativePreference;
+        AggregateStepEffect effect = AggregateStepEffect::NoRepresentativePreference;
         if (rt.function->TryStepFast(state, args, effect)) {
           MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Step);
           if (op.effect_output.has_value()) {
             BytecodeAggregateStepEffect out =
-                BytecodeAggregateStepEffect::kNoRepresentativePreference;
-            if (effect == AggregateStepEffect::kKeepRepresentative) {
-              out = BytecodeAggregateStepEffect::kKeepRepresentative;
-            } else if (effect == AggregateStepEffect::kReplaceRepresentative) {
-              out = BytecodeAggregateStepEffect::kReplaceRepresentative;
+                BytecodeAggregateStepEffect::NoRepresentativePreference;
+            if (effect == AggregateStepEffect::KeepRepresentative) {
+              out = BytecodeAggregateStepEffect::KeepRepresentative;
+            } else if (effect == AggregateStepEffect::ReplaceRepresentative) {
+              out = BytecodeAggregateStepEffect::ReplaceRepresentative;
             }
             SqlValueAccess::SetInteger(regs[op.effect_output->value()],
                                        static_cast<std::int64_t>(out));
@@ -1205,7 +1204,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kCheckTopN: {
+      case InstructionKind::CheckTopN: {
         const auto& op = std::get<CheckTopNInstruction>(instruction);
         BoundedTopN& rt = vm_detail::VerifiedOpen(top_ns_[op.top_n.value()]);
         const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
@@ -1213,12 +1212,12 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         if (!checked.has_value()) {
           return fail_step(std::move(checked.error()));
         }
-        if (*checked == TopNCheckResult::kRejected) {
+        if (*checked == TopNCheckResult::Rejected) {
           pc = instructions + op.rejected_target.value();
         }
         continue;
       }
-      case InstructionKind::kInsertSorter: {
+      case InstructionKind::InsertSorter: {
         const auto& op = std::get<InsertSorterInstruction>(instruction);
         RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
         const std::span<const SqlValue> vals{regs + op.first_value.value(), op.value_count};
@@ -1228,26 +1227,26 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         continue;
       }
-      case InstructionKind::kReadSorterField: {
+      case InstructionKind::ReadSorterField: {
         const auto& op = std::get<ReadSorterFieldInstruction>(instruction);
         const RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
         ByteView raw_bytes{};
         if (rt.TryBorrowCurrentBytes(raw_bytes)) {
           const FastRecordScalar col =
               TryReadInlineRecordField(raw_bytes, op.field, allow_format4_ints);
-          if (col.kind == FastRecordScalarKind::kInteger) {
+          if (col.kind == FastRecordScalarKind::Integer) {
             SqlValueAccess::SetInteger(regs[op.output.value()], col.integer_value);
             continue;
           }
-          if (col.kind == FastRecordScalarKind::kNull) {
+          if (col.kind == FastRecordScalarKind::Null) {
             SqlValueAccess::SetNull(regs[op.output.value()]);
             continue;
           }
-          if (col.kind == FastRecordScalarKind::kReal) {
+          if (col.kind == FastRecordScalarKind::Real) {
             SqlValueAccess::SetReal(regs[op.output.value()], col.real_value);
             continue;
           }
-          if (col.kind == FastRecordScalarKind::kText) {
+          if (col.kind == FastRecordScalarKind::Text) {
             if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
               const Utf8View text{AsStringView(col.bytes_value)};
               auto copied = SqlValueAccess::CopyText(regs[op.output.value()], text);
@@ -1257,7 +1256,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               continue;
             }
           }
-          if (col.kind == FastRecordScalarKind::kBlob) {
+          if (col.kind == FastRecordScalarKind::Blob) {
             if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
               auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], col.bytes_value);
               if (!copied.has_value()) {
@@ -1276,21 +1275,21 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           return fail_step(std::move(field.error()));
         }
         const SqlValueType ft = field->type();
-        if (ft == SqlValueType::kInteger) {
+        if (ft == SqlValueType::Integer) {
           SqlValueAccess::SetInteger(regs[op.output.value()],
                                      vm_detail::VerifiedOpen(field->integer_value()));
           continue;
         }
-        if (ft == SqlValueType::kNull) {
+        if (ft == SqlValueType::Null) {
           SqlValueAccess::SetNull(regs[op.output.value()]);
           continue;
         }
-        if (ft == SqlValueType::kReal) {
+        if (ft == SqlValueType::Real) {
           SqlValueAccess::SetReal(regs[op.output.value()],
                                   vm_detail::VerifiedOpen(field->real_value()));
           continue;
         }
-        if (ft == SqlValueType::kText) {
+        if (ft == SqlValueType::Text) {
           const Utf8View tv = vm_detail::VerifiedOpen(field->text_value());
           if (tv.bytes().size() <= limits_.maximum_value_bytes) {
             auto copied = SqlValueAccess::CopyText(regs[op.output.value()], tv);
@@ -1300,7 +1299,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             continue;
           }
         }
-        if (ft == SqlValueType::kBlob) {
+        if (ft == SqlValueType::Blob) {
           const ByteView bv = vm_detail::VerifiedOpen(field->blob_value());
           if (bv.size() <= limits_.maximum_value_bytes) {
             auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], bv);
@@ -1312,7 +1311,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kNextSorter: {
+      case InstructionKind::NextSorter: {
         const auto& op = std::get<NextSorterInstruction>(instruction);
         RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
         bool advanced_fast = false;
@@ -1331,18 +1330,18 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         continue;
       }
-      case InstructionKind::kCompareRecords: {
+      case InstructionKind::CompareRecords: {
         const auto& op = std::get<CompareRecordsInstruction>(instruction);
         const auto& cols = record_comparison_columns_[op.comparison.value()];
         if (cols.size() == 1U) {
           const std::uint32_t fi = cols[0].field_index;
           const SqlValue& lv = regs[op.left_first.value() + fi];
           const SqlValue& rv = regs[op.right_first.value() + fi];
-          if (lv.type() == SqlValueType::kInteger && rv.type() == SqlValueType::kInteger) {
+          if (lv.type() == SqlValueType::Integer && rv.type() == SqlValueType::Integer) {
             const std::int64_t li = SqlValueAccess::Integer(lv);
             const std::int64_t ri = SqlValueAccess::Integer(rv);
             std::int64_t cmp = (li < ri) ? -1 : (li > ri ? 1 : 0);
-            if (cols[0].ordering.direction() == IndexSortDirection::kDescending) {
+            if (cols[0].ordering.direction() == IndexSortDirection::Descending) {
               cmp = -cmp;
             }
             SqlValueAccess::SetInteger(regs[op.output.value()], cmp);
@@ -1383,7 +1382,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               if (receiver->first_destination.has_value()) {
                 if (desc.output_count == 1U) {
                   const SqlValue& src_val = regs[desc.first_output.value()];
-                  if (src_val.type() == SqlValueType::kInteger) {
+                  if (src_val.type() == SqlValueType::Integer) {
                     SqlValueAccess::SetInteger(regs[receiver->first_destination->value()],
                                                SqlValueAccess::Integer(src_val));
                     SqlValueAccess::SetNull(regs[desc.first_output.value()]);
@@ -1407,21 +1406,21 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kResolveInsertRowId: {
+      case InstructionKind::ResolveInsertRowId: {
         const auto& op = std::get<ResolveInsertRowIdInstruction>(instruction);
         if (!op.autoinc_max.has_value()) {
           const SqlValue& in = regs[op.input.value()];
-          if (in.type() == SqlValueType::kInteger) {
+          if (in.type() == SqlValueType::Integer) {
             SqlValueAccess::SetInteger(regs[op.output.value()], SqlValueAccess::Integer(in));
             continue;
           }
         }
         break;
       }
-      case InstructionKind::kCheckInsertRowId: {
+      case InstructionKind::CheckInsertRowId: {
         const auto& op = std::get<CheckInsertRowIdInstruction>(instruction);
         const SqlValue& rid = regs[op.rowid.value()];
-        if (rid.type() == SqlValueType::kInteger) {
+        if (rid.type() == SqlValueType::Integer) {
           auto& runtime = write_cursors_[op.cursor.value()];
           if (runtime.table.has_value()) {
             auto found = runtime.table->ContainsRowId(SqlValueAccess::Integer(rid));
@@ -1429,41 +1428,41 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               return fail_step(std::move(found.error()));
             }
             if (*found) {
-              return fail_step(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+              return fail_step(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
             }
             continue;
           }
         }
         break;
       }
-      case InstructionKind::kApplyAffinity: {
+      case InstructionKind::ApplyAffinity: {
         const auto& op = std::get<ApplyAffinityInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         const SqlValueType t = src.type();
-        if (t == SqlValueType::kNull) {
+        if (t == SqlValueType::Null) {
           SqlValueAccess::SetNull(regs[op.output.value()]);
           continue;
         }
-        if (t == SqlValueType::kInteger) {
-          if (op.affinity == TypeAffinity::kReal) {
+        if (t == SqlValueType::Integer) {
+          if (op.affinity == TypeAffinity::Real) {
             SqlValueAccess::SetReal(regs[op.output.value()],
                                     static_cast<double>(SqlValueAccess::Integer(src)));
             continue;
           }
-          if (op.affinity != TypeAffinity::kText) {
+          if (op.affinity != TypeAffinity::Text) {
             SqlValueAccess::SetInteger(regs[op.output.value()], SqlValueAccess::Integer(src));
             continue;
           }
-        } else if (t == SqlValueType::kReal) {
-          if (op.affinity == TypeAffinity::kNone || op.affinity == TypeAffinity::kBlob ||
-              op.affinity == TypeAffinity::kReal) {
+        } else if (t == SqlValueType::Real) {
+          if (op.affinity == TypeAffinity::None || op.affinity == TypeAffinity::Blob ||
+              op.affinity == TypeAffinity::Real) {
             SqlValueAccess::SetReal(regs[op.output.value()], SqlValueAccess::Real(src));
             continue;
           }
-        } else if ((t == SqlValueType::kText &&
-                    (op.affinity == TypeAffinity::kNone || op.affinity == TypeAffinity::kBlob ||
-                     op.affinity == TypeAffinity::kText)) ||
-                   t == SqlValueType::kBlob) {
+        } else if ((t == SqlValueType::Text &&
+                    (op.affinity == TypeAffinity::None || op.affinity == TypeAffinity::Blob ||
+                     op.affinity == TypeAffinity::Text)) ||
+                   t == SqlValueType::Blob) {
           if (op.input == op.output) {
             if (ValueByteSize(src) <= limits_.maximum_value_bytes) {
               continue;
@@ -1478,20 +1477,20 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         break;
       }
-      case InstructionKind::kMustBeInteger: {
+      case InstructionKind::MustBeInteger: {
         const auto& op = std::get<MustBeIntegerInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
-        if (src.type() == SqlValueType::kInteger) {
+        if (src.type() == SqlValueType::Integer) {
           SqlValueAccess::SetInteger(regs[op.output.value()], SqlValueAccess::Integer(src));
           continue;
         }
         break;
       }
-      case InstructionKind::kOpenWrite: {
+      case InstructionKind::OpenWrite: {
         const auto& op = std::get<OpenWriteCursorInstruction>(instruction);
         const WriteCursorDescriptor& desc = program_->write_cursor(op.cursor);
         if (desc.database_index == 0U && writer_ != nullptr && !desc.pending_root &&
-            desc.storage == WriteCursorStorageKind::kRowIdTable &&
+            desc.storage == WriteCursorStorageKind::RowIdTable &&
             writer_->TryOpenTableBtreeFast(PageNumber(desc.root_page.value()),
                                            write_cursors_[op.cursor.value()].table)) {
           continue;
@@ -1505,7 +1504,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         continue;
       }
-      case InstructionKind::kCloseWrite: {
+      case InstructionKind::CloseWrite: {
         const auto& op = std::get<CloseWriteCursorInstruction>(instruction);
         auto& rt = write_cursors_[op.cursor.value()];
         if (rt.index_refill.has_value()) {
@@ -1519,7 +1518,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         continue;
       }
-      case InstructionKind::kBuildTableRecord: {
+      case InstructionKind::BuildTableRecord: {
         const auto next_pc = static_cast<std::uint32_t>(pc - instructions);
         program_counter_ = next_pc;
         auto res = Execute(next_pc - 1U, std::get<BuildTableRecordInstruction>(instruction));
@@ -1529,19 +1528,19 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         }
         continue;
       }
-      case InstructionKind::kInsertTable: {
+      case InstructionKind::InsertTable: {
         const auto& op = std::get<InsertTableInstruction>(instruction);
         auto& rt = write_cursors_[op.cursor.value()];
         const SqlValue& rid_reg = regs[op.rowid.value()];
         const SqlValue& rec_reg = regs[op.record.value()];
-        if (rt.table.has_value() && rid_reg.type() == SqlValueType::kInteger &&
-            rec_reg.type() == SqlValueType::kBlob &&
+        if (rt.table.has_value() && rid_reg.type() == SqlValueType::Integer &&
+            rec_reg.type() == SqlValueType::Blob &&
             rt.table->TryInsertRightmostFast(SqlValueAccess::Integer(rid_reg),
                                              SqlValueAccess::Blob(rec_reg))) {
           ++column_write_counter_;
           if (program_->mutation_result().publishes_changes) {
             if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-              return fail_step(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+              return fail_step(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
             }
             ++change_count_;
           }
@@ -1561,15 +1560,15 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
         continue;
       }
-      case InstructionKind::kUpdateTable: {
+      case InstructionKind::UpdateTable: {
         const auto& op = std::get<UpdateTableInstruction>(instruction);
         auto& rt = write_cursors_[op.cursor.value()];
         const SqlValue& old_reg = regs[op.old_rowid.value()];
         const SqlValue& new_reg = regs[op.new_rowid.value()];
         const SqlValue& rec_reg = regs[op.record.value()];
         if (rt.table.has_value() && has_last_table_leaf_hint_ &&
-            old_reg.type() == SqlValueType::kInteger && new_reg.type() == SqlValueType::kInteger &&
-            rec_reg.type() == SqlValueType::kBlob) {
+            old_reg.type() == SqlValueType::Integer && new_reg.type() == SqlValueType::Integer &&
+            rec_reg.type() == SqlValueType::Blob) {
           const std::int64_t old_id = SqlValueAccess::Integer(old_reg);
           if (SqlValueAccess::Integer(new_reg) == old_id &&
               last_table_root_ == rt.table->root_page() && last_table_rowid_ == old_id &&
@@ -1582,7 +1581,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                                                      })) {
             ++column_write_counter_;
             if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-              return fail_step(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+              return fail_step(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
             }
             ++change_count_;
             fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
@@ -1610,7 +1609,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
         continue;
       }
-      case InstructionKind::kResultRow: {
+      case InstructionKind::ResultRow: {
         const auto& op = std::get<ResultRowInstruction>(instruction);
         program_counter_ = static_cast<std::uint32_t>(pc - instructions);
         flush_counters();
@@ -1618,16 +1617,16 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
         row_first_ = op.first.value();
         row_count_ = op.count;
-        state_ = VmState::kRow;
-        step_out = VmStep::kRow;
+        state_ = VmState::Row;
+        step_out = VmStep::Row;
         return true;
       }
-      case InstructionKind::kHalt:
+      case InstructionKind::Halt:
         program_counter_ = static_cast<std::uint32_t>(pc - instructions);
         flush_counters();
         ClearExecution();
-        state_ = VmState::kDone;
-        step_out = VmStep::kDone;
+        state_ = VmState::Done;
+        step_out = VmStep::Done;
         return true;
       default:
         break;
@@ -1640,7 +1639,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     if (!result.has_value()) {
       return fail_step(std::move(result.error()));
     }
-    if (kind != InstructionKind::kReadField && kind != InstructionKind::kReadRowId) {
+    if (kind != InstructionKind::ReadField && kind != InstructionKind::ReadRowId) {
       fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
     }
     if (result->has_value()) {
@@ -1652,16 +1651,16 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
 }
 Status Vm::Impl::Reset() {
   if (state_ == VmState::Running) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "cannot reset a running VM"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "cannot reset a running VM"));
   }
   pending_fast_error_.reset();
-  if (state_ == VmState::kDone && pager_ == nullptr && !execution_dirty_ && rowid_list_.empty()) {
+  if (state_ == VmState::Done && pager_ == nullptr && !execution_dirty_ && rowid_list_.empty()) {
     program_counter_ = 0;
     executed_instruction_count_ = 0;
     change_count_ = 0;
     last_insert_rowid_event_.reset();
-    state_ = VmState::kReady;
-    failure_action_ = VmFailureAction::kAbort;
+    state_ = VmState::Ready;
+    failure_action_ = VmFailureAction::Abort;
     return {};
   }
   ClearExecution();
@@ -1672,8 +1671,8 @@ Status Vm::Impl::Reset() {
   rowid_list_.clear();
   rowid_list_index_ = 0;
   rowid_list_positioned_ = false;
-  state_ = VmState::kReady;
-  failure_action_ = VmFailureAction::kAbort;
+  state_ = VmState::Ready;
+  failure_action_ = VmFailureAction::Abort;
   database_ = nullptr;
   pager_ = nullptr;
   catalog_generation_.reset();
@@ -1686,7 +1685,7 @@ Status Vm::Impl::Reset() {
   return {};
 }
 std::span<const SqlValue> Vm::Impl::row() const noexcept {
-  if (state_ != VmState::kRow || row_count_ == 0U) {
+  if (state_ != VmState::Row || row_count_ == 0U) {
     return {};
   }
   return std::span<const SqlValue>{registers_}.subspan(row_first_, row_count_);
@@ -1694,12 +1693,12 @@ std::span<const SqlValue> Vm::Impl::row() const noexcept {
 std::span<const SqlValue> Vm::Impl::bindings() const noexcept { return parameters_; }
 Result<VmStep> Vm::Impl::Fail(Error error) noexcept {
   ClearExecution();
-  state_ = VmState::kError;
+  state_ = VmState::Error;
   return std::unexpected(std::move(error));
 }
 void Vm::Impl::FailForException() noexcept {
   ClearExecution();
-  state_ = VmState::kError;
+  state_ = VmState::Error;
 }
 Result<const Collation*> Vm::Impl::RegisteredCollation(std::string_view name) const {
   for (const Collation* collation : available_collations_) {
@@ -1707,7 +1706,7 @@ Result<const Collation*> Vm::Impl::RegisteredCollation(std::string_view name) co
       return collation;
     }
   }
-  return std::unexpected(VmError(ErrorCode::kGeneric, "required collation is not registered"));
+  return std::unexpected(VmError(ErrorCode::Generic, "required collation is not registered"));
 }
 Result<const Collation*> Vm::Impl::ResolveCollation(SymbolId symbol) {
   const std::size_t index = symbol.value();
@@ -1729,13 +1728,13 @@ Result<IndexComparisonInfo> Vm::Impl::RuntimeIndexInfo(
     try {
   std::vector<IndexColumnOrder> columns;
   columns.reserve(metadata.size());
-  const bool legacy = creating && record_options_.schema_format != DatabaseSchemaFormat::kFour;
+  const bool legacy = creating && record_options_.schema_format != DatabaseSchemaFormat::Four;
   for (const IndexColumnMetadata& column : metadata) {
-    const bool descending = !legacy && column.order == BytecodeSortOrder::kDescending;
+    const bool descending = !legacy && column.order == BytecodeSortOrder::Descending;
     columns.emplace_back(
         CollationFor(column.collation),
-        descending ? IndexSortDirection::kDescending : IndexSortDirection::kAscending,
-        descending ? IndexNullPlacement::kLast : IndexNullPlacement::kFirst);
+        descending ? IndexSortDirection::Descending : IndexSortDirection::Ascending,
+        descending ? IndexNullPlacement::Last : IndexNullPlacement::First);
   }
   return IndexComparisonInfo::CopyOf(columns, IndexKeyShape{.key_field_count = key_field_count,
                                                             .all_field_count = metadata.size()});
@@ -1748,12 +1747,12 @@ IndexColumnOrder Vm::Impl::RuntimeOrderingColumn(const OrderingColumnMetadata& c
                                                  bool legacy_index) const noexcept {
   return IndexColumnOrder{
       CollationFor(column.collation),
-      !legacy_index && column.order == BytecodeSortOrder::kDescending
-          ? IndexSortDirection::kDescending
-          : IndexSortDirection::kAscending,
-      !legacy_index && column.null_placement == BytecodeNullPlacement::kLast
-          ? IndexNullPlacement::kLast
-          : IndexNullPlacement::kFirst,
+      !legacy_index && column.order == BytecodeSortOrder::Descending
+          ? IndexSortDirection::Descending
+          : IndexSortDirection::Ascending,
+      !legacy_index && column.null_placement == BytecodeNullPlacement::Last
+          ? IndexNullPlacement::Last
+          : IndexNullPlacement::First,
   };
 }
 std::vector<IndexColumnOrder> Vm::Impl::RuntimeOrderingColumns(
@@ -1772,33 +1771,33 @@ RecordSorterDescriptor Vm::Impl::RuntimeOrderingDescriptor(
       .key_field_count = descriptor.key_field_count,
   };
   const bool legacy_index = descriptor.index_refill_cursor.has_value() &&
-                            record_options_.schema_format != DatabaseSchemaFormat::kFour;
+                            record_options_.schema_format != DatabaseSchemaFormat::Four;
   runtime.key_columns = RuntimeOrderingColumns(descriptor.key_columns, legacy_index);
   runtime.record_options = record_options_;
   return runtime;
 }
 EphemeralRelationDescriptor Vm::Impl::RuntimeRelationDescriptor(
     const OrderingRecordDescriptor& descriptor) const {
-  const bool materialized = descriptor.relation_purpose == RelationPurpose::kMaterialized;
-  const bool queue = descriptor.relation_purpose == RelationPurpose::kQueue;
+  const bool materialized = descriptor.relation_purpose == RelationPurpose::Materialized;
+  const bool queue = descriptor.relation_purpose == RelationPurpose::Queue;
   EphemeralRelationDescriptor runtime{
       .field_count = (materialized || queue) ? descriptor.field_count + 1U : descriptor.field_count,
       .key_field_count = descriptor.key_field_count,
       .purpose = (descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
                   descriptor.relation_purpose == RelationPurpose::ScopedMembership)
                      ? EphemeralRelationPurpose::ReusableMembership
-                     : (descriptor.relation_purpose == RelationPurpose::kLookup
-                            ? EphemeralRelationPurpose::kLookup
-                            : (materialized ? EphemeralRelationPurpose::kMaterialized
-                                            : (queue ? EphemeralRelationPurpose::kQueue
-                                                     : EphemeralRelationPurpose::kMembership))),
+                     : (descriptor.relation_purpose == RelationPurpose::Lookup
+                            ? EphemeralRelationPurpose::Lookup
+                            : (materialized ? EphemeralRelationPurpose::Materialized
+                                            : (queue ? EphemeralRelationPurpose::Queue
+                                                     : EphemeralRelationPurpose::Membership))),
       .track_nulls = descriptor.track_nulls,
-      .prefer_in_memory_hash = descriptor.relation_purpose == RelationPurpose::kMembership ||
+      .prefer_in_memory_hash = descriptor.relation_purpose == RelationPurpose::Membership ||
                                descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
                                descriptor.relation_purpose == RelationPurpose::ScopedMembership ||
-                               descriptor.relation_purpose == RelationPurpose::kMaterialized ||
+                               descriptor.relation_purpose == RelationPurpose::Materialized ||
                                (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0 &&
-                                descriptor.relation_purpose == RelationPurpose::kLookup),
+                                descriptor.relation_purpose == RelationPurpose::Lookup),
   };
   runtime.key_columns = RuntimeOrderingColumns(descriptor.key_columns);
   runtime.record_options = record_options_;
@@ -1833,37 +1832,37 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CurrentTimeInstruction& op
   const auto minutes = static_cast<long long>(hms.minutes().count());
   const auto seconds = static_cast<long long>(hms.seconds().count());
   switch (operation.kind) {
-    case CurrentTimeKind::kDate:
+    case CurrentTimeKind::Date:
       written = std::snprintf(buffer.data(), buffer.size(), "%04d-%02u-%02u", year, month, day);
       break;
-    case CurrentTimeKind::kTime:
+    case CurrentTimeKind::Time:
       written = std::snprintf(buffer.data(), buffer.size(), "%02lld:%02lld:%02lld", hours, minutes,
                               seconds);
       break;
-    case CurrentTimeKind::kTimestamp:
+    case CurrentTimeKind::Timestamp:
       written = std::snprintf(buffer.data(), buffer.size(), "%04d-%02u-%02u %02lld:%02lld:%02lld",
                               year, month, day, hours, minutes, seconds);
       break;
   }
   if (written <= 0 || static_cast<std::size_t>(written) >= buffer.size()) {
-    return std::unexpected(VmError(ErrorCode::kInternal, "failed to format current UTC timestamp"));
+    return std::unexpected(VmError(ErrorCode::Internal, "failed to format current UTC timestamp"));
   }
   return SetRegister(operation.output,
                      SqlValue::Text(std::string(buffer.data(), static_cast<std::size_t>(written))));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const HaltConstraintInstruction& operation) {
   switch (operation.action) {
-    case BytecodeConflictAction::kAbort:
-      failure_action_ = VmFailureAction::kAbort;
+    case BytecodeConflictAction::Abort:
+      failure_action_ = VmFailureAction::Abort;
       break;
-    case BytecodeConflictAction::kRollback:
-      failure_action_ = VmFailureAction::kRollback;
+    case BytecodeConflictAction::Rollback:
+      failure_action_ = VmFailureAction::Rollback;
       break;
-    case BytecodeConflictAction::kFail:
-      failure_action_ = VmFailureAction::kFail;
+    case BytecodeConflictAction::Fail:
+      failure_action_ = VmFailureAction::Fail;
       break;
-    case BytecodeConflictAction::kIgnore:
-      failure_action_ = VmFailureAction::kIgnore;
+    case BytecodeConflictAction::Ignore:
+      failure_action_ = VmFailureAction::Ignore;
       break;
   }
   const SqlValue& msg_val = program_->constant(operation.message);
@@ -1871,75 +1870,75 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const HaltConstraintInstruction&
   if (const auto text = msg_val.text_value(); text.has_value()) {
     message.assign(text->bytes());
   }
-  return std::unexpected(VmError(ErrorCode::kConstraint, std::move(message)));
+  return std::unexpected(VmError(ErrorCode::Constraint, std::move(message)));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const RaiseInstruction& operation) {
   switch (operation.action) {
-    case BytecodeConflictAction::kIgnore:
-      failure_action_ = VmFailureAction::kIgnore;
-      return std::unexpected(VmError(ErrorCode::kConstraint, "RAISE(IGNORE)"));
-    case BytecodeConflictAction::kAbort:
-      failure_action_ = VmFailureAction::kAbort;
+    case BytecodeConflictAction::Ignore:
+      failure_action_ = VmFailureAction::Ignore;
+      return std::unexpected(VmError(ErrorCode::Constraint, "RAISE(IGNORE)"));
+    case BytecodeConflictAction::Abort:
+      failure_action_ = VmFailureAction::Abort;
       break;
-    case BytecodeConflictAction::kRollback:
-      failure_action_ = VmFailureAction::kRollback;
+    case BytecodeConflictAction::Rollback:
+      failure_action_ = VmFailureAction::Rollback;
       break;
-    case BytecodeConflictAction::kFail:
-      failure_action_ = VmFailureAction::kFail;
+    case BytecodeConflictAction::Fail:
+      failure_action_ = VmFailureAction::Fail;
       break;
   }
   std::string message{"constraint failed"};
   if (operation.message.has_value()) {
     const SqlValue& raw = Register(*operation.message);
-    if (raw.type() != SqlValueType::kNull) {
-      const SqlValue text_val = CastValue(raw.Clone(), CastTarget::kText);
+    if (raw.type() != SqlValueType::Null) {
+      const SqlValue text_val = CastValue(raw.Clone(), CastTarget::Text);
       if (const auto text = text_val.text_value(); text.has_value()) {
         message.assign(text->bytes());
       }
     }
   }
-  return std::unexpected(VmError(ErrorCode::kConstraint, std::move(message)));
+  return std::unexpected(VmError(ErrorCode::Constraint, std::move(message)));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const StrictTypeCheckInstruction& operation) {
   const SqlValue& val = Register(operation.value);
-  if (val.type() == SqlValueType::kNull || operation.type == StrictColumnType::kAny) {
+  if (val.type() == SqlValueType::Null || operation.type == StrictColumnType::Any) {
     return std::nullopt;
   }
   bool valid = false;
   switch (operation.type) {
-    case StrictColumnType::kInt:
-      valid = (val.type() == SqlValueType::kInteger);
+    case StrictColumnType::Int:
+      valid = (val.type() == SqlValueType::Integer);
       break;
-    case StrictColumnType::kReal:
-      if (val.type() == SqlValueType::kInteger) {
+    case StrictColumnType::Real:
+      if (val.type() == SqlValueType::Integer) {
         if (const auto iv = val.integer_value(); iv.has_value()) {
           return SetRegister(operation.value, SqlValue::Real(static_cast<double>(*iv)));
         }
         valid = true;
       } else {
-        valid = (val.type() == SqlValueType::kReal);
+        valid = (val.type() == SqlValueType::Real);
       }
       break;
-    case StrictColumnType::kText:
-      valid = (val.type() == SqlValueType::kText);
+    case StrictColumnType::Text:
+      valid = (val.type() == SqlValueType::Text);
       break;
-    case StrictColumnType::kBlob:
-      valid = (val.type() == SqlValueType::kBlob);
+    case StrictColumnType::Blob:
+      valid = (val.type() == SqlValueType::Blob);
       break;
-    case StrictColumnType::kAny:
+    case StrictColumnType::Any:
       valid = true;
       break;
   }
   if (valid) {
     return std::nullopt;
   }
-  failure_action_ = VmFailureAction::kAbort;
+  failure_action_ = VmFailureAction::Abort;
   const SqlValue& msg_val = program_->constant(operation.message);
   std::string message{"cannot store value in STRICT column"};
   if (const auto text = msg_val.text_value(); text.has_value()) {
     message.assign(text->bytes());
   }
-  return std::unexpected(VmError(ErrorCode::kConstraint, std::move(message)));
+  return std::unexpected(VmError(ErrorCode::Constraint, std::move(message)));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CopyInstruction& operation) {
   return CopyRegister(operation.output, Register(operation.input));
@@ -1952,7 +1951,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EncodeRecordInstruction& o
     return std::unexpected(std::move(size.error()));
   }
   if (size->value() > limits_.maximum_value_bytes) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "encoded record exceeds value limit"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "encoded record exceeds value limit"));
   }
   SqlValue& output = registers_[operation.output.value()];
   auto destination = SqlValueAccess::PrepareBytes(output, *size);
@@ -1963,7 +1962,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EncodeRecordInstruction& o
   if (!encoded.has_value()) {
     return std::unexpected(std::move(encoded.error()));
   }
-  SqlValueAccess::CommitBytes(output, *encoded, SqlValueType::kBlob);
+  SqlValueAccess::CommitBytes(output, *encoded, SqlValueType::Blob);
   return std::nullopt;
 }
 void Vm::Impl::MoveRegisters(RegisterId first_input, RegisterId first_output,
@@ -1979,11 +1978,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const MoveInstruction& operation
 DispatchResult Vm::Impl::Execute(std::uint32_t, const UnaryInstruction& operation) {
   const SqlValue& input = Register(operation.input);
   switch (operation.operation) {
-    case UnaryOperation::kNegate: {
+    case UnaryOperation::Negate: {
       std::optional<SqlValue> converted;
       const SqlValue& numeric = SqlValueAccess::NumericOperand(
           input, converted, SqlValueAccess::NumericOperandPolicy::Arithmetic);
-      if (numeric.type() == SqlValueType::kNull) {
+      if (numeric.type() == SqlValueType::Null) {
         return SetNullRegister(operation.output);
       }
       if (const auto integer = numeric.integer_value(); integer.has_value()) {
@@ -1994,18 +1993,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UnaryInstruction& operatio
       }
       return SetRegister(operation.output, -SqlValueAccess::Real(numeric));
     }
-    case UnaryOperation::kBitwiseNot:
-      if (input.type() == SqlValueType::kNull) {
+    case UnaryOperation::BitwiseNot:
+      if (input.type() == SqlValueType::Null) {
         return SetNullRegister(operation.output);
       }
       return SetRegister(operation.output, BitwiseNot(NumericAsInteger(input)));
-    case UnaryOperation::kLogicalNot: {
+    case UnaryOperation::LogicalNot: {
       const SqlTruthValue truth = TruthValue(input);
-      if (truth == SqlTruthValue::kNull) {
+      if (truth == SqlTruthValue::Null) {
         return SetNullRegister(operation.output);
       }
       return SetRegister(operation.output,
-                         static_cast<std::int64_t>(truth == SqlTruthValue::kFalse));
+                         static_cast<std::int64_t>(truth == SqlTruthValue::False));
     }
   }
   assert(false && "BytecodeProgram::Build validates UnaryOperation");
@@ -2014,7 +2013,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UnaryInstruction& operatio
 DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
   const SqlValue& original_left = Register(operation.left);
   const SqlValue& original_right = Register(operation.right);
-  if (original_left.type() == SqlValueType::kNull || original_right.type() == SqlValueType::kNull) {
+  if (original_left.type() == SqlValueType::Null || original_right.type() == SqlValueType::Null) {
     return SetNullRegister(operation.output);
   }
   std::optional<SqlValue> converted_left;
@@ -2026,7 +2025,7 @@ DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
 
   const auto left_integer = left.integer_value();
   const auto right_integer = right.integer_value();
-  if (operation.operation == BinaryOperation::kRemainder) {
+  if (operation.operation == BinaryOperation::Remainder) {
     const std::int64_t divisor = NumericAsInteger(right);
     if (divisor == 0) {
       return SetNullRegister(operation.output);
@@ -2035,7 +2034,7 @@ DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
     const std::int64_t remainder =
         dividend == std::numeric_limits<std::int64_t>::min() && divisor == -1 ? 0
                                                                               : dividend % divisor;
-    if (left.type() == SqlValueType::kReal || right.type() == SqlValueType::kReal) {
+    if (left.type() == SqlValueType::Real || right.type() == SqlValueType::Real) {
       return SetRegister(operation.output, static_cast<double>(remainder));
     }
     return SetRegister(operation.output, remainder);
@@ -2043,18 +2042,18 @@ DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
 
   if (left_integer.has_value() && right_integer.has_value()) {
     switch (operation.operation) {
-      case BinaryOperation::kAdd:
+      case BinaryOperation::Add:
         if (const auto checked = CheckedAdd(*left_integer, *right_integer); checked.has_value()) {
           return SetRegister(operation.output, *checked);
         }
         break;
-      case BinaryOperation::kMultiply:
+      case BinaryOperation::Multiply:
         if (const auto checked = CheckedMultiply(*left_integer, *right_integer);
             checked.has_value()) {
           return SetRegister(operation.output, *checked);
         }
         break;
-      case BinaryOperation::kDivide:
+      case BinaryOperation::Divide:
         if (*right_integer == 0) {
           return SetNullRegister(operation.output);
         }
@@ -2062,15 +2061,15 @@ DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
           return SetRegister(operation.output, *left_integer / *right_integer);
         }
         break;
-      case BinaryOperation::kSubtract:
-      case BinaryOperation::kRemainder:
-      case BinaryOperation::kConcatenate:
-      case BinaryOperation::kBitwiseAnd:
-      case BinaryOperation::kBitwiseOr:
-      case BinaryOperation::kShiftLeft:
-      case BinaryOperation::kShiftRight:
-      case BinaryOperation::kLogicalAnd:
-      case BinaryOperation::kLogicalOr:
+      case BinaryOperation::Subtract:
+      case BinaryOperation::Remainder:
+      case BinaryOperation::Concatenate:
+      case BinaryOperation::BitwiseAnd:
+      case BinaryOperation::BitwiseOr:
+      case BinaryOperation::ShiftLeft:
+      case BinaryOperation::ShiftRight:
+      case BinaryOperation::LogicalAnd:
+      case BinaryOperation::LogicalOr:
         assert(false && "ExecuteArithmetic called for non-arithmetic operation");
         std::unreachable();
     }
@@ -2079,24 +2078,24 @@ DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
   const double left_real = NumericAsDouble(left);
   const double right_real = NumericAsDouble(right);
   switch (operation.operation) {
-    case BinaryOperation::kAdd:
+    case BinaryOperation::Add:
       return SetRegister(operation.output, left_real + right_real);
-    case BinaryOperation::kMultiply:
+    case BinaryOperation::Multiply:
       return SetRegister(operation.output, left_real * right_real);
-    case BinaryOperation::kDivide:
+    case BinaryOperation::Divide:
       if (right_real == 0.0) {
         return SetNullRegister(operation.output);
       }
       return SetRegister(operation.output, left_real / right_real);
-    case BinaryOperation::kSubtract:
-    case BinaryOperation::kRemainder:
-    case BinaryOperation::kConcatenate:
-    case BinaryOperation::kBitwiseAnd:
-    case BinaryOperation::kBitwiseOr:
-    case BinaryOperation::kShiftLeft:
-    case BinaryOperation::kShiftRight:
-    case BinaryOperation::kLogicalAnd:
-    case BinaryOperation::kLogicalOr:
+    case BinaryOperation::Subtract:
+    case BinaryOperation::Remainder:
+    case BinaryOperation::Concatenate:
+    case BinaryOperation::BitwiseAnd:
+    case BinaryOperation::BitwiseOr:
+    case BinaryOperation::ShiftLeft:
+    case BinaryOperation::ShiftRight:
+    case BinaryOperation::LogicalAnd:
+    case BinaryOperation::LogicalOr:
       assert(false && "ExecuteArithmetic called for non-arithmetic operation");
       std::unreachable();
   }
@@ -2107,7 +2106,7 @@ DispatchResult Vm::Impl::ExecuteConcatenate(const BinaryInstruction& operation) 
   const SqlValue& left = Register(operation.left);
   const SqlValue& right = Register(operation.right);
   SqlValue output;
-  if (left.type() == SqlValueType::kNull || right.type() == SqlValueType::kNull) {
+  if (left.type() == SqlValueType::Null || right.type() == SqlValueType::Null) {
     return SetNullRegister(operation.output);
   }
   std::optional<SqlValue> converted_left;
@@ -2117,7 +2116,7 @@ DispatchResult Vm::Impl::ExecuteConcatenate(const BinaryInstruction& operation) 
   if (left_bytes.size() > limits_.maximum_value_bytes ||
       right_bytes.size() > limits_.maximum_value_bytes - left_bytes.size()) {
     return std::unexpected(
-        VmError(ErrorCode::kTooLarge, "concatenated value exceeds the VM value limit"));
+        VmError(ErrorCode::TooLarge, "concatenated value exceeds the VM value limit"));
   }
   std::string bytes;
   bytes.reserve(left_bytes.size() + right_bytes.size());
@@ -2129,32 +2128,32 @@ DispatchResult Vm::Impl::ExecuteConcatenate(const BinaryInstruction& operation) 
 DispatchResult Vm::Impl::ExecuteBitwise(const BinaryInstruction& operation) {
   const SqlValue& left = Register(operation.left);
   const SqlValue& right = Register(operation.right);
-  if (left.type() == SqlValueType::kNull || right.type() == SqlValueType::kNull) {
+  if (left.type() == SqlValueType::Null || right.type() == SqlValueType::Null) {
     return SetNullRegister(operation.output);
   }
   const std::int64_t left_integer = NumericAsInteger(left);
   const std::int64_t right_integer = NumericAsInteger(right);
   switch (operation.operation) {
-    case BinaryOperation::kBitwiseAnd:
+    case BinaryOperation::BitwiseAnd:
       return SetRegister(operation.output, BitwiseAnd(left_integer, right_integer));
-    case BinaryOperation::kBitwiseOr:
+    case BinaryOperation::BitwiseOr:
       return SetRegister(operation.output, BitwiseOr(left_integer, right_integer));
-    case BinaryOperation::kShiftLeft:
+    case BinaryOperation::ShiftLeft:
       return SetRegister(
           operation.output,
           ShiftInteger(ShiftArguments{.value = left_integer, .count = right_integer}, true));
-    case BinaryOperation::kShiftRight:
+    case BinaryOperation::ShiftRight:
       return SetRegister(
           operation.output,
           ShiftInteger(ShiftArguments{.value = left_integer, .count = right_integer}, false));
-    case BinaryOperation::kAdd:
-    case BinaryOperation::kSubtract:
-    case BinaryOperation::kMultiply:
-    case BinaryOperation::kDivide:
-    case BinaryOperation::kRemainder:
-    case BinaryOperation::kConcatenate:
-    case BinaryOperation::kLogicalAnd:
-    case BinaryOperation::kLogicalOr:
+    case BinaryOperation::Add:
+    case BinaryOperation::Subtract:
+    case BinaryOperation::Multiply:
+    case BinaryOperation::Divide:
+    case BinaryOperation::Remainder:
+    case BinaryOperation::Concatenate:
+    case BinaryOperation::LogicalAnd:
+    case BinaryOperation::LogicalOr:
       assert(false && "ExecuteBitwise called for non-bitwise operation");
       std::unreachable();
   }
@@ -2165,28 +2164,28 @@ DispatchResult Vm::Impl::ExecuteLogical(const BinaryInstruction& operation) {
   return SetRegister(
       operation.output,
       LogicalBinary(TruthValue(Register(operation.left)), TruthValue(Register(operation.right)),
-                    operation.operation == BinaryOperation::kLogicalAnd));
+                    operation.operation == BinaryOperation::LogicalAnd));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const BinaryInstruction& operation) {
   switch (operation.operation) {
-    case BinaryOperation::kSubtract:
+    case BinaryOperation::Subtract:
       SqlValueAccess::Subtract(registers_[operation.output.value()], Register(operation.left),
                                Register(operation.right));
       return std::nullopt;
-    case BinaryOperation::kAdd:
-    case BinaryOperation::kMultiply:
-    case BinaryOperation::kDivide:
-    case BinaryOperation::kRemainder:
+    case BinaryOperation::Add:
+    case BinaryOperation::Multiply:
+    case BinaryOperation::Divide:
+    case BinaryOperation::Remainder:
       return ExecuteArithmetic(operation);
-    case BinaryOperation::kConcatenate:
+    case BinaryOperation::Concatenate:
       return ExecuteConcatenate(operation);
-    case BinaryOperation::kBitwiseAnd:
-    case BinaryOperation::kBitwiseOr:
-    case BinaryOperation::kShiftLeft:
-    case BinaryOperation::kShiftRight:
+    case BinaryOperation::BitwiseAnd:
+    case BinaryOperation::BitwiseOr:
+    case BinaryOperation::ShiftLeft:
+    case BinaryOperation::ShiftRight:
       return ExecuteBitwise(operation);
-    case BinaryOperation::kLogicalAnd:
-    case BinaryOperation::kLogicalOr:
+    case BinaryOperation::LogicalAnd:
+    case BinaryOperation::LogicalOr:
       return ExecuteLogical(operation);
   }
   assert(false && "BytecodeProgram::Build validates BinaryOperation");
@@ -2200,13 +2199,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ApplyAffinityInstruction& 
 DispatchResult Vm::Impl::Execute(std::uint32_t, const MustBeIntegerInstruction& operation) {
   const std::optional<std::int64_t> integer = LosslessRowId(Register(operation.input));
   if (!integer.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   return SetRegister(operation.output, *integer);
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const RealAffinityInstruction& operation) {
   const SqlValue& input = Register(operation.input);
-  if (input.type() == SqlValueType::kInteger) {
+  if (input.type() == SqlValueType::Integer) {
     return SetRegister(operation.output, static_cast<double>(SqlValueAccess::Integer(input)));
   }
   return CopyRegister(operation.output, input);
@@ -2226,34 +2225,34 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CompareInstruction& operat
   std::optional<SqlValue> converted_left;
   std::optional<SqlValue> converted_right;
 
-  if (original_left.type() != SqlValueType::kNull && original_right.type() != SqlValueType::kNull &&
-      !(original_left.type() == SqlValueType::kInteger &&
-        original_right.type() == SqlValueType::kInteger)) {
-    if (operation.affinity == TypeAffinity::kNumeric ||
-        operation.affinity == TypeAffinity::kInteger || operation.affinity == TypeAffinity::kReal) {
-      if (original_left.type() == SqlValueType::kText) {
+  if (original_left.type() != SqlValueType::Null && original_right.type() != SqlValueType::Null &&
+      !(original_left.type() == SqlValueType::Integer &&
+        original_right.type() == SqlValueType::Integer)) {
+    if (operation.affinity == TypeAffinity::Numeric ||
+        operation.affinity == TypeAffinity::Integer || operation.affinity == TypeAffinity::Real) {
+      if (original_left.type() == SqlValueType::Text) {
         converted_left.emplace(
-            modern_sqlite::ApplyAffinity(original_left.Clone(), TypeAffinity::kNumeric));
+            modern_sqlite::ApplyAffinity(original_left.Clone(), TypeAffinity::Numeric));
         left = &*converted_left;
       }
-      if (original_right.type() == SqlValueType::kText) {
+      if (original_right.type() == SqlValueType::Text) {
         converted_right.emplace(
-            modern_sqlite::ApplyAffinity(original_right.Clone(), TypeAffinity::kNumeric));
+            modern_sqlite::ApplyAffinity(original_right.Clone(), TypeAffinity::Numeric));
         right = &*converted_right;
       }
-    } else if (operation.affinity == TypeAffinity::kText &&
-               (original_left.type() == SqlValueType::kText ||
-                original_right.type() == SqlValueType::kText)) {
-      if (original_left.type() == SqlValueType::kInteger ||
-          original_left.type() == SqlValueType::kReal) {
+    } else if (operation.affinity == TypeAffinity::Text &&
+               (original_left.type() == SqlValueType::Text ||
+                original_right.type() == SqlValueType::Text)) {
+      if (original_left.type() == SqlValueType::Integer ||
+          original_left.type() == SqlValueType::Real) {
         converted_left.emplace(
-            modern_sqlite::ApplyAffinity(original_left.Clone(), TypeAffinity::kText));
+            modern_sqlite::ApplyAffinity(original_left.Clone(), TypeAffinity::Text));
         left = &*converted_left;
       }
-      if (original_right.type() == SqlValueType::kInteger ||
-          original_right.type() == SqlValueType::kReal) {
+      if (original_right.type() == SqlValueType::Integer ||
+          original_right.type() == SqlValueType::Real) {
         converted_right.emplace(
-            modern_sqlite::ApplyAffinity(original_right.Clone(), TypeAffinity::kText));
+            modern_sqlite::ApplyAffinity(original_right.Clone(), TypeAffinity::Text));
         right = &*converted_right;
       }
     }
@@ -2268,7 +2267,7 @@ Result<const ResolvedCall*> Vm::Impl::ResolvedScalarCall(std::uint32_t address) 
       std::ranges::lower_bound(resolved_calls_, address, {}, &ResolvedCall::address);
   if (iterator == resolved_calls_.end() || iterator->address != address) {
     return std::unexpected(
-        VmError(ErrorCode::kInternal, "resolved scalar function call is missing"));
+        VmError(ErrorCode::Internal, "resolved scalar function call is missing"));
   }
   return &*iterator;
 }
@@ -2334,23 +2333,23 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const JumpIfInstruction& operati
   const SqlValue& input = Register(operation.input);
   bool should_jump = false;
   switch (operation.condition) {
-    case JumpCondition::kIfTrue:
-      should_jump = TruthValue(input) == SqlTruthValue::kTrue;
+    case JumpCondition::IfTrue:
+      should_jump = TruthValue(input) == SqlTruthValue::True;
       break;
-    case JumpCondition::kIfFalse:
-      should_jump = TruthValue(input) == SqlTruthValue::kFalse;
+    case JumpCondition::IfFalse:
+      should_jump = TruthValue(input) == SqlTruthValue::False;
       break;
-    case JumpCondition::kIfTrueOrNull:
-      should_jump = TruthValue(input) != SqlTruthValue::kFalse;
+    case JumpCondition::IfTrueOrNull:
+      should_jump = TruthValue(input) != SqlTruthValue::False;
       break;
-    case JumpCondition::kIfFalseOrNull:
-      should_jump = TruthValue(input) != SqlTruthValue::kTrue;
+    case JumpCondition::IfFalseOrNull:
+      should_jump = TruthValue(input) != SqlTruthValue::True;
       break;
-    case JumpCondition::kIfNull:
-      should_jump = input.type() == SqlValueType::kNull;
+    case JumpCondition::IfNull:
+      should_jump = input.type() == SqlValueType::Null;
       break;
-    case JumpCondition::kIfNotNull:
-      should_jump = input.type() != SqlValueType::kNull;
+    case JumpCondition::IfNotNull:
+      should_jump = input.type() != SqlValueType::Null;
       break;
   }
   if (should_jump) {
@@ -2422,10 +2421,10 @@ Vm::~Vm() = default;
 
 Result<VmStep> Vm::Step() {
   const bool owns_execution =
-      impl_ != nullptr && (impl_->state_ == VmState::kReady || impl_->state_ == VmState::kRow);
+      impl_ != nullptr && (impl_->state_ == VmState::Ready || impl_->state_ == VmState::Row);
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot step a moved-from VM"));
+      return std::unexpected(VmError(ErrorCode::Misuse, "cannot step a moved-from VM"));
     }
     return impl_->Step();
   } catch (const std::bad_alloc&) {
@@ -2464,7 +2463,7 @@ bool Vm::has_pending_fast_error() const noexcept {
 
 Error Vm::TakePendingFastError() {
   if (impl_ == nullptr) {
-    return VmError(ErrorCode::kMisuse, "cannot read pending error from a moved-from VM");
+    return VmError(ErrorCode::Misuse, "cannot read pending error from a moved-from VM");
   }
   return impl_->TakePendingFastError();
 }
@@ -2472,7 +2471,7 @@ Error Vm::TakePendingFastError() {
 Status Vm::Reset() {
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot reset a moved-from VM"));
+      return std::unexpected(VmError(ErrorCode::Misuse, "cannot reset a moved-from VM"));
     }
     return impl_->Reset();
   } catch (const std::bad_alloc&) {

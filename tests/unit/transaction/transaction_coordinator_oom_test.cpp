@@ -79,14 +79,14 @@ void RequireStatus(modern_sqlite::Status result) {
 struct Outcome {
   std::size_t allocations = 0;
   bool succeeded = false;
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool invariant_holds = false;
 };
 
 template <typename T>
 [[nodiscard]] modern_sqlite::ErrorCode ErrorCodeOf(
     const modern_sqlite::Result<T>& result) noexcept {
-  return result.has_value() ? modern_sqlite::ErrorCode::kGeneric : result.error().code();
+  return result.has_value() ? modern_sqlite::ErrorCode::Generic : result.error().code();
 }
 
 template <typename Runner>
@@ -98,7 +98,7 @@ template <typename Runner>
   }
   for (std::size_t failure = 0U; failure < baseline.allocations; ++failure) {
     const Outcome outcome = runner(failure);
-    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::kOutOfMemory ||
+    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::OutOfMemory ||
         !outcome.invariant_holds) {
       return false;
     }
@@ -110,7 +110,7 @@ template <typename Runner>
     modern_sqlite::test::WritePagerFixedVfs& vfs) {
   auto database = modern_sqlite::test::OpenWriteDatabase<modern_sqlite::BtreeDatabase>(vfs, 64U);
   if (database == nullptr) {
-    return std::unexpected(modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kInternal,
+    return std::unexpected(modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Internal,
                                                         "failed to open transaction OOM pager"));
   }
   return modern_sqlite::TransactionCoordinator::Open(std::move(database));
@@ -178,7 +178,7 @@ template <typename Runner>
   modern_sqlite::TransactionCoordinator coordinator = std::move(*opened);
   Arm(failure);
   auto statement = coordinator.BeginStatement(modern_sqlite::TransactionStatementOptions{
-      .access = modern_sqlite::StatementAccess::kWrite,
+      .access = modern_sqlite::StatementAccess::Write,
       .uses_statement_journal = journal,
   });
   const std::size_t allocations = Disarm();
@@ -217,13 +217,13 @@ template <typename Runner>
     invariant = coordinator.Release(modern_sqlite::Utf8View{name}).has_value() &&
                 coordinator.Rollback().has_value();
   } else {
-    invariant = coordinator.state() == modern_sqlite::TransactionState::kExplicit &&
+    invariant = coordinator.state() == modern_sqlite::TransactionState::Explicit &&
                 coordinator.Rollback().has_value();
   }
   return Outcome{
       .allocations = allocations,
       .succeeded = saved.has_value(),
-      .error = saved.has_value() ? modern_sqlite::ErrorCode::kGeneric : saved.error().code(),
+      .error = saved.has_value() ? modern_sqlite::ErrorCode::Generic : saved.error().code(),
       .invariant_holds = invariant,
   };
 }
@@ -233,7 +233,7 @@ template <typename Runner>
   modern_sqlite::test::WritePagerFixedVfs vfs{false};
   auto opened = OpenCoordinator(vfs);
   if (!opened.has_value() ||
-      !opened->Begin(modern_sqlite::TransactionMode::kImmediate).has_value()) {
+      !opened->Begin(modern_sqlite::TransactionMode::Immediate).has_value()) {
     return {};
   }
   modern_sqlite::TransactionCoordinator coordinator = std::move(*opened);
@@ -248,13 +248,13 @@ template <typename Runner>
   } else if (coordinator.autocommit()) {
     invariant = !coordinator.statement_active();
   } else {
-    invariant = coordinator.state() == modern_sqlite::TransactionState::kExplicit &&
+    invariant = coordinator.state() == modern_sqlite::TransactionState::Explicit &&
                 coordinator.Rollback().has_value();
   }
   return Outcome{
       .allocations = allocations,
       .succeeded = saved.has_value(),
-      .error = saved.has_value() ? modern_sqlite::ErrorCode::kGeneric : saved.error().code(),
+      .error = saved.has_value() ? modern_sqlite::ErrorCode::Generic : saved.error().code(),
       .invariant_holds = invariant,
   };
 }
@@ -267,7 +267,7 @@ template <typename Runner>
     return std::nullopt;
   }
   auto statement = opened->BeginStatement(modern_sqlite::TransactionStatementOptions{
-      .access = modern_sqlite::StatementAccess::kWrite,
+      .access = modern_sqlite::StatementAccess::Write,
   });
   if (!statement.has_value() || statement->writer() == nullptr ||
       !statement->writer()->InitializeDatabase().has_value() || !statement->Succeed().has_value()) {
@@ -289,7 +289,7 @@ template <typename Runner>
   Arm(std::nullopt);
   for (std::int64_t rowid = 2; rowid <= 4; ++rowid) {
     auto statement = opened->BeginStatement(modern_sqlite::TransactionStatementOptions{
-        .access = modern_sqlite::StatementAccess::kWrite,
+        .access = modern_sqlite::StatementAccess::Write,
     });
     if (!statement.has_value() || statement->writer() == nullptr) {
       static_cast<void>(Disarm());
@@ -368,11 +368,11 @@ enum class StatementSetupScope : std::uint8_t { Explicit, Named };
   }
   BtreeDatabase& borrowed = *database;
   auto coordinator = TakeValue(TransactionCoordinator::Open(std::move(database)));
-  RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+  RequireStatus(coordinator.Begin(TransactionMode::Immediate));
   std::optional<TransactionStatement> prior_statement;
   {
     auto completed = InsertRootRow(coordinator, 9,
-                                   TransactionStatementOptions{.access = StatementAccess::kWrite});
+                                   TransactionStatementOptions{.access = StatementAccess::Write});
     if (retain_prior_statement) {
       prior_statement.emplace(std::move(completed));
     }
@@ -449,7 +449,7 @@ enum class StatementSetupScope : std::uint8_t { Explicit, Named };
     const std::array columns{IndexColumnOrder{}, IndexColumnOrder{}};
     const auto info = TakeValue(IndexComparisonInfo::CopyOf(columns));
     auto initial = TakeValue(
-        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::kWrite}));
+        coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
     RequireStatus(initial.writer()->InitializeDatabase());
     auto table = TakeValue(initial.writer()->OpenTableBtree(PageNumber{1}));
     auto index = TakeValue(initial.writer()->CreateIndexBtree(info));
@@ -457,10 +457,10 @@ enum class StatementSetupScope : std::uint8_t { Explicit, Named };
     RequireStatus(table.Insert(1, payload));
     RequireStatus(index.Insert(std::array{SqlValue::Text("saved"), SqlValue::Integer(1)}));
     RequireStatus(initial.Succeed());
-    RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
+    RequireStatus(coordinator.Begin(TransactionMode::Immediate));
     auto changed = TakeValue(coordinator.BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite,
-        .rollback = StatementRollbackMode::kTransaction,
+        .access = StatementAccess::Write,
+        .rollback = StatementRollbackMode::TransactionScope,
     }));
     auto changed_table = TakeValue(changed.writer()->OpenTableBtree(PageNumber{1}));
     auto changed_index = TakeValue(changed.writer()->OpenIndexBtree(index.root_page(), info));
@@ -478,15 +478,15 @@ enum class StatementSetupScope : std::uint8_t { Explicit, Named };
         raw_pin.emplace(TakeValue(borrowed.pager().ReadPage(PageNumber{1})));
       } else {
         vfs.FailNextDatabaseUnlock(
-            stage == FailureStage::PagerCleanup ? DatabaseLock::kShared : DatabaseLock::kNone,
-            ErrorCode::kIo);
+            stage == FailureStage::PagerCleanup ? DatabaseLock::Shared : DatabaseLock::None,
+            ErrorCode::Io);
       }
       Arm(0U);
       const auto first = coordinator.Rollback();
       static_cast<void>(Disarm());
-      const auto expected = stage == FailureStage::RawPin         ? ErrorCode::kBusy
-                            : stage == FailureStage::PagerCleanup ? ErrorCode::kIo
-                                                                  : ErrorCode::kOutOfMemory;
+      const auto expected = stage == FailureStage::RawPin         ? ErrorCode::Busy
+                            : stage == FailureStage::PagerCleanup ? ErrorCode::Io
+                                                                  : ErrorCode::OutOfMemory;
       if (first.has_value() || first.error().code() != expected || coordinator.autocommit() ||
           coordinator.pending_completion() != TransactionCompletionKind::Rollback) {
         // NOLINTNEXTLINE(modernize-use-std-print)
@@ -498,7 +498,7 @@ enum class StatementSetupScope : std::uint8_t { Explicit, Named };
 
       const auto completed = coordinator.Rollback();
 
-      if (completed.has_value() || completed.error().code() != ErrorCode::kOutOfMemory ||
+      if (completed.has_value() || completed.error().code() != ErrorCode::OutOfMemory ||
           !coordinator.autocommit() || coordinator.statement_active() ||
           coordinator.pending_completion().has_value() ||
           coordinator.work_counters().pager_rollbacks != 1U ||
@@ -511,7 +511,7 @@ enum class StatementSetupScope : std::uint8_t { Explicit, Named };
       for (const auto& cursor : BtreeDatabaseTestPeer::Cursors(borrowed)) {
         if (cursor.phase != btree_internal::BtreeCursorPhase::Fault ||
             BtreeDatabaseTestPeer::TripCode(*cursor.identity) !=
-                ToSqlitePrimaryCode(ErrorCode::kOutOfMemory)) {
+                ToSqlitePrimaryCode(ErrorCode::OutOfMemory)) {
           // NOLINTNEXTLINE(modernize-use-std-print)
           std::fprintf(stderr, "rollback retry replaced the retained cursor cause\n");
           return false;
@@ -597,7 +597,7 @@ int main() try {
     for (const bool journal : {false, true}) {
       for (const bool continue_writing : {false, true}) {
         const modern_sqlite::TransactionStatementOptions options{
-            .access = modern_sqlite::StatementAccess::kWrite,
+            .access = modern_sqlite::StatementAccess::Write,
             .uses_statement_journal = journal,
         };
         if (!journal) {

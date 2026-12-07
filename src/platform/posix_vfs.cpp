@@ -72,21 +72,21 @@ constexpr int kCloseOnExecOpenFlag = 0;
   switch (error_number) {
     case EACCES:
     case EPERM:
-      return ErrorCode::kPermissionDenied;
+      return ErrorCode::PermissionDenied;
     case EROFS:
-      return ErrorCode::kReadOnly;
+      return ErrorCode::ReadOnly;
     case ENOMEM:
-      return ErrorCode::kOutOfMemory;
+      return ErrorCode::OutOfMemory;
     case ENOSPC:
 #ifdef EDQUOT
     case EDQUOT:
 #endif
-      return ErrorCode::kFull;
+      return ErrorCode::Full;
     case EFBIG:
-      return write_operation ? ErrorCode::kFull : ErrorCode::kTooLarge;
+      return write_operation ? ErrorCode::Full : ErrorCode::TooLarge;
 #ifdef EOVERFLOW
     case EOVERFLOW:
-      return ErrorCode::kTooLarge;
+      return ErrorCode::TooLarge;
 #endif
     default:
       return fallback;
@@ -116,23 +116,23 @@ constexpr int kCloseOnExecOpenFlag = 0;
     message += " for ";
     message.append(path);
   }
-  return Error::Create(ErrorCode::kBusy, std::move(message));
+  return Error::Create(ErrorCode::Busy, std::move(message));
 }
 
 [[nodiscard]] Error MisuseError(std::string message) {
-  return Error::Create(ErrorCode::kMisuse, std::move(message));
+  return Error::Create(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] Error ReadOnlyError(std::string message) {
-  return Error::Create(ErrorCode::kReadOnly, std::move(message));
+  return Error::Create(ErrorCode::ReadOnly, std::move(message));
 }
 
 [[nodiscard]] Error TooLargeError(std::string message) {
-  return Error::Create(ErrorCode::kTooLarge, std::move(message));
+  return Error::Create(ErrorCode::TooLarge, std::move(message));
 }
 
 [[nodiscard]] Error IoError(std::string message) {
-  return Error::Create(ErrorCode::kIo, std::move(message));
+  return Error::Create(ErrorCode::Io, std::move(message));
 }
 
 void CloseNoRetry(int descriptor) noexcept {
@@ -202,7 +202,7 @@ class ScopedUnlink final {
     flags = ::fcntl(descriptor, F_GETFD);
   } while (flags == -1 && errno == EINTR);
   if (flags == -1) {
-    return std::unexpected(SystemError(ErrorCode::kIo, "fcntl(F_GETFD)", path, errno));
+    return std::unexpected(SystemError(ErrorCode::Io, "fcntl(F_GETFD)", path, errno));
   }
 
   int result = -1;
@@ -210,7 +210,7 @@ class ScopedUnlink final {
     result = ::fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC);
   } while (result == -1 && errno == EINTR);
   if (result == -1) {
-    return std::unexpected(SystemError(ErrorCode::kIo, "fcntl(F_SETFD)", path, errno));
+    return std::unexpected(SystemError(ErrorCode::Io, "fcntl(F_SETFD)", path, errno));
   }
 #else
   static_cast<void>(descriptor);
@@ -236,7 +236,7 @@ class ScopedUnlink final {
   if (::close(descriptor) == 0) {
     return {};
   }
-  return std::unexpected(SystemError(ErrorCode::kIo, "close", path, errno));
+  return std::unexpected(SystemError(ErrorCode::Io, "close", path, errno));
 }
 
 [[nodiscard]] Result<struct stat> DescriptorStatus(int descriptor, std::string_view path) {
@@ -246,7 +246,7 @@ class ScopedUnlink final {
     result = ::fstat(descriptor, &status);
   } while (result == -1 && errno == EINTR);
   if (result == -1) {
-    return std::unexpected(SystemError(ErrorCode::kIo, "fstat", path, errno));
+    return std::unexpected(SystemError(ErrorCode::Io, "fstat", path, errno));
   }
   return status;
 }
@@ -271,8 +271,8 @@ struct AdvisoryLockRange {
 };
 
 enum class LockConflict : std::uint8_t {
-  kBusy,
-  kIo,
+  Busy,
+  Io,
 };
 
 [[nodiscard]] Status SetAdvisoryLock(int descriptor, AdvisoryLockRange range, std::string_view path,
@@ -291,10 +291,10 @@ enum class LockConflict : std::uint8_t {
     return {};
   }
   const int error_number = errno;
-  if (conflict == LockConflict::kBusy && (error_number == EACCES || error_number == EAGAIN)) {
+  if (conflict == LockConflict::Busy && (error_number == EACCES || error_number == EAGAIN)) {
     return std::unexpected(BusyError("fcntl(F_SETLK)", path));
   }
-  return std::unexpected(SystemError(ErrorCode::kIo, "fcntl(F_SETLK)", path, error_number));
+  return std::unexpected(SystemError(ErrorCode::Io, "fcntl(F_SETLK)", path, error_number));
 }
 
 void BestEffortSetAdvisoryLock(int descriptor, AdvisoryLockRange range) noexcept {
@@ -323,7 +323,7 @@ void BestEffortSetAdvisoryLock(int descriptor, AdvisoryLockRange range) noexcept
     result = ::fcntl(descriptor, F_GETLK, &lock);
   } while (result == -1 && errno == EINTR);
   if (result == -1) {
-    return std::unexpected(SystemError(ErrorCode::kIo, "fcntl(F_GETLK)", path, errno));
+    return std::unexpected(SystemError(ErrorCode::Io, "fcntl(F_GETLK)", path, errno));
   }
   return static_cast<int>(lock.l_type);
 }
@@ -334,7 +334,7 @@ void BestEffortSetAdvisoryLock(int descriptor, AdvisoryLockRange range) noexcept
     result = ::ftruncate(descriptor, size);
   } while (result == -1 && errno == EINTR);
   if (result == -1) {
-    return std::unexpected(SystemError(ErrorCode::kIo, "ftruncate", path, errno, true));
+    return std::unexpected(SystemError(ErrorCode::Io, "ftruncate", path, errno, true));
   }
   return {};
 }
@@ -342,7 +342,7 @@ void BestEffortSetAdvisoryLock(int descriptor, AdvisoryLockRange range) noexcept
 [[nodiscard]] Status SyncDescriptor(int descriptor, SyncOptions options, std::string_view path) {
   int result = -1;
 #if defined(__APPLE__)
-  if (options.mode == SyncMode::kFull) {
+  if (options.mode == SyncMode::Full) {
     do {
       result = ::fcntl(descriptor, F_FULLFSYNC);
     } while (result == -1 && errno == EINTR);
@@ -354,7 +354,7 @@ void BestEffortSetAdvisoryLock(int descriptor, AdvisoryLockRange range) noexcept
     result = ::fsync(descriptor);
   } while (result == -1 && errno == EINTR);
 #else
-  if (options.mode == SyncMode::kNormal && options.data_only) {
+  if (options.mode == SyncMode::Normal && options.data_only) {
     do {
       result = ::fdatasync(descriptor);
     } while (result == -1 && errno == EINTR);
@@ -365,7 +365,7 @@ void BestEffortSetAdvisoryLock(int descriptor, AdvisoryLockRange range) noexcept
   }
 #endif
   if (result == -1) {
-    return std::unexpected(SystemError(ErrorCode::kIo, "sync", path, errno));
+    return std::unexpected(SystemError(ErrorCode::Io, "sync", path, errno));
   }
   return {};
 }
@@ -376,7 +376,7 @@ void BestEffortSetAdvisoryLock(int descriptor, AdvisoryLockRange range) noexcept
     result = ::fsync(descriptor);
   } while (result == -1 && errno == EINTR);
   if (result == -1) {
-    return std::unexpected(SystemError(ErrorCode::kIo, "fsync directory", path, errno));
+    return std::unexpected(SystemError(ErrorCode::Io, "fsync directory", path, errno));
   }
   return {};
 }
@@ -405,7 +405,7 @@ struct DeferredDescriptor {
 
 struct InodeState {
   std::mutex mutex;
-  DatabaseLock process_lock = DatabaseLock::kNone;
+  DatabaseLock process_lock = DatabaseLock::None;
   bool reserved_held = false;
   std::size_t shared_count = 0;
   std::optional<std::uint64_t> elevated_owner;
@@ -586,15 +586,15 @@ struct SharedMemoryState {
 
 [[nodiscard]] int LockRank(DatabaseLock lock) noexcept {
   switch (lock) {
-    case DatabaseLock::kNone:
+    case DatabaseLock::None:
       return 0;
-    case DatabaseLock::kShared:
+    case DatabaseLock::Shared:
       return 1;
-    case DatabaseLock::kReserved:
+    case DatabaseLock::Reserved:
       return 2;
-    case DatabaseLock::kPending:
+    case DatabaseLock::Pending:
       return 3;
-    case DatabaseLock::kExclusive:
+    case DatabaseLock::Exclusive:
       return 4;
   }
   return -1;
@@ -602,15 +602,15 @@ struct SharedMemoryState {
 
 [[nodiscard]] bool IsDirectorySyncKind(FileKind kind) noexcept {
   switch (kind) {
-    case FileKind::kMainJournal:
-    case FileKind::kSuperJournal:
-    case FileKind::kWriteAheadLog:
+    case FileKind::MainJournal:
+    case FileKind::SuperJournal:
+    case FileKind::WriteAheadLog:
       return true;
-    case FileKind::kMainDatabase:
-    case FileKind::kTemporaryDatabase:
-    case FileKind::kTransientDatabase:
-    case FileKind::kTemporaryJournal:
-    case FileKind::kSubjournal:
+    case FileKind::MainDatabase:
+    case FileKind::TemporaryDatabase:
+    case FileKind::TransientDatabase:
+    case FileKind::TemporaryJournal:
+    case FileKind::Subjournal:
       return false;
   }
   return false;
@@ -622,7 +622,7 @@ struct SharedMemoryState {
   const std::unique_ptr<char, decltype(&std::free)> canonical{
       ::realpath(owned_path.c_str(), nullptr), &std::free};
   if (canonical == nullptr) {
-    return std::unexpected(SystemError(ErrorCode::kCannotOpen, "realpath", path, errno));
+    return std::unexpected(SystemError(ErrorCode::CannotOpen, "realpath", path, errno));
   }
   return std::string{canonical.get()};
 }
@@ -652,7 +652,7 @@ struct SharedMemoryState {
     }
     if (configured_directory[0] == '\0') {
       return std::unexpected(
-          Error::Create(ErrorCode::kCannotOpen, "temporary directory path is empty"));
+          Error::Create(ErrorCode::CannotOpen, "temporary directory path is empty"));
     }
     directory = configured_directory;
     break;
@@ -674,9 +674,9 @@ struct SharedMemoryState {
   }
 
   std::string_view database_path;
-  if (options.kind == FileKind::kMainJournal && path.ends_with("-journal")) {
+  if (options.kind == FileKind::MainJournal && path.ends_with("-journal")) {
     database_path = path.substr(0, path.size() - std::string_view{"-journal"}.size());
-  } else if (options.kind == FileKind::kWriteAheadLog && path.ends_with("-wal")) {
+  } else if (options.kind == FileKind::WriteAheadLog && path.ends_with("-wal")) {
     database_path = path.substr(0, path.size() - std::string_view{"-wal"}.size());
   }
   if (database_path.empty()) {
@@ -691,7 +691,7 @@ struct SharedMemoryState {
   } while (result == -1 && errno == EINTR);
   if (result == -1) {
     return std::unexpected(
-        SystemError(ErrorCode::kCannotOpen, "stat database permissions", database_path, errno));
+        SystemError(ErrorCode::CannotOpen, "stat database permissions", database_path, errno));
   }
   return status.st_mode & static_cast<mode_t>(0777);
 }
@@ -749,7 +749,7 @@ struct SharedMemoryState {
     if (written != 1) {
       const int error_number = written == -1 ? errno : EIO;
       return std::unexpected(
-          SystemError(ErrorCode::kIo, "pwrite shared memory", state.path, error_number, true));
+          SystemError(ErrorCode::Io, "pwrite shared memory", state.path, error_number, true));
     }
     if (target == requested_size - 1U) {
       break;
@@ -779,7 +779,7 @@ struct SharedMemoryState {
       return std::unexpected(ReadOnlyError(std::move(message)));
     }
     return std::unexpected(
-        SystemError(ErrorCode::kCannotOpen, "open shared memory", state->path, error_number));
+        SystemError(ErrorCode::CannotOpen, "open shared memory", state->path, error_number));
   }
   auto close_on_exec = SetCloseOnExec(state->descriptor, state->path);
   if (!close_on_exec.has_value()) {
@@ -803,7 +803,7 @@ struct SharedMemoryState {
                                       .start = kSharedMemoryDeadmanSwitch,
                                       .length = 1,
                                   },
-                                  state->path, LockConflict::kBusy);
+                                  state->path, LockConflict::Busy);
     if (!locked.has_value()) {
       return std::unexpected(std::move(locked.error()));
     }
@@ -821,7 +821,7 @@ struct SharedMemoryState {
                                          .start = kSharedMemoryDeadmanSwitch,
                                          .length = 1,
                                      },
-                                     state->path, LockConflict::kBusy);
+                                     state->path, LockConflict::Busy);
   if (!shared_lock.has_value()) {
     return std::unexpected(std::move(shared_lock.error()));
   }
@@ -892,7 +892,7 @@ class PosixFile final : public File {
   ScopedDescriptor directory_descriptor_;
   std::string directory_path_;
   std::uint64_t connection_id_;
-  DatabaseLock lock_ = DatabaseLock::kNone;
+  DatabaseLock lock_ = DatabaseLock::None;
   std::shared_ptr<SharedMemoryState> shared_memory_;
   std::uint16_t shared_memory_shared_mask_ = 0;
   std::uint16_t shared_memory_exclusive_mask_ = 0;
@@ -918,7 +918,7 @@ Result<ByteCount> PosixFile::DoReadAt(MutableByteView destination, FileOffset of
       break;
     }
     if (bytes_read == -1) {
-      return std::unexpected(SystemError(ErrorCode::kIo, "pread", path_, errno));
+      return std::unexpected(SystemError(ErrorCode::Io, "pread", path_, errno));
     }
     total += static_cast<std::size_t>(bytes_read);
   }
@@ -926,7 +926,7 @@ Result<ByteCount> PosixFile::DoReadAt(MutableByteView destination, FileOffset of
 }
 
 Status PosixFile::DoWriteAt(ByteView source, FileOffset offset) {
-  if (access_ == FileAccessMode::kReadOnly) {
+  if (access_ == FileAccessMode::ReadOnly) {
     return std::unexpected(ReadOnlyError("cannot write through a read-only file"));
   }
   if (!IsPosixRangeRepresentable(offset, source.size())) {
@@ -945,7 +945,7 @@ Status PosixFile::DoWriteAt(ByteView source, FileOffset offset) {
       bytes_written = ::pwrite(descriptor_.get(), source.data() + total, request, current_offset);
     } while (bytes_written == -1 && errno == EINTR);
     if (bytes_written == -1) {
-      return std::unexpected(SystemError(ErrorCode::kIo, "pwrite", path_, errno, true));
+      return std::unexpected(SystemError(ErrorCode::Io, "pwrite", path_, errno, true));
     }
     if (bytes_written == 0) {
       return std::unexpected(IoError("pwrite made no progress"));
@@ -956,7 +956,7 @@ Status PosixFile::DoWriteAt(ByteView source, FileOffset offset) {
 }
 
 Status PosixFile::DoTruncate(FileSize size) {
-  if (access_ == FileAccessMode::kReadOnly) {
+  if (access_ == FileAccessMode::ReadOnly) {
     return std::unexpected(ReadOnlyError("cannot truncate a read-only file"));
   }
   if (!IsPosixSizeRepresentable(size)) {
@@ -994,7 +994,7 @@ Result<FileSize> PosixFile::DoSize() {
 }
 
 Status PosixFile::CheckDatabaseLockFile() const {
-  if (kind_ != FileKind::kMainDatabase) {
+  if (kind_ != FileKind::MainDatabase) {
     return std::unexpected(MisuseError("database locks require a main database file"));
   }
   return {};
@@ -1012,12 +1012,12 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
   InodeState& state = *descriptor_.state();
   const std::scoped_lock guard{state.mutex};
 
-  if (requested_lock == DatabaseLock::kShared) {
-    if (lock_ != DatabaseLock::kNone) {
+  if (requested_lock == DatabaseLock::Shared) {
+    if (lock_ != DatabaseLock::None) {
       return std::unexpected(MisuseError("a shared lock requires an unlocked file"));
     }
-    if (state.process_lock == DatabaseLock::kPending ||
-        state.process_lock == DatabaseLock::kExclusive) {
+    if (state.process_lock == DatabaseLock::Pending ||
+        state.process_lock == DatabaseLock::Exclusive) {
       return std::unexpected(BusyError("database shared lock", path_));
     }
     if (state.shared_count == 0) {
@@ -1027,7 +1027,7 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
                                          .start = kPendingByte,
                                          .length = 1,
                                      },
-                                     path_, LockConflict::kBusy);
+                                     path_, LockConflict::Busy);
       if (!pending.has_value()) {
         return pending;
       }
@@ -1037,14 +1037,14 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
                                         .start = kSharedFirst,
                                         .length = kSharedSize,
                                     },
-                                    path_, LockConflict::kBusy);
+                                    path_, LockConflict::Busy);
       auto released = SetAdvisoryLock(descriptor_.get(),
                                       AdvisoryLockRange{
                                           .type = F_UNLCK,
                                           .start = kPendingByte,
                                           .length = 1,
                                       },
-                                      path_, LockConflict::kIo);
+                                      path_, LockConflict::Io);
       if (!shared.has_value()) {
         return shared;
       }
@@ -1055,30 +1055,30 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
                                                                     .start = kSharedFirst,
                                                                     .length = kSharedSize,
                                                                 },
-                                                                path_, LockConflict::kIo);
+                                                                path_, LockConflict::Io);
         return released;
       }
-      state.process_lock = DatabaseLock::kShared;
+      state.process_lock = DatabaseLock::Shared;
     }
     ++state.shared_count;
-    lock_ = DatabaseLock::kShared;
+    lock_ = DatabaseLock::Shared;
     return {};
   }
 
-  if (lock_ != DatabaseLock::kShared && lock_ != DatabaseLock::kReserved &&
-      lock_ != DatabaseLock::kPending) {
+  if (lock_ != DatabaseLock::Shared && lock_ != DatabaseLock::Reserved &&
+      lock_ != DatabaseLock::Pending) {
     return std::unexpected(
         MisuseError("reserved and exclusive locks require an existing shared lock"));
   }
-  if (access_ == FileAccessMode::kReadOnly) {
+  if (access_ == FileAccessMode::ReadOnly) {
     return std::unexpected(ReadOnlyError("a read-only file cannot obtain a write lock"));
   }
   if (state.elevated_owner.has_value() && *state.elevated_owner != connection_id_) {
     return std::unexpected(BusyError("database write lock", path_));
   }
 
-  if (requested_lock == DatabaseLock::kReserved) {
-    if (lock_ != DatabaseLock::kShared) {
+  if (requested_lock == DatabaseLock::Reserved) {
+    if (lock_ != DatabaseLock::Shared) {
       return std::unexpected(MisuseError("a reserved lock requires a shared lock"));
     }
     auto reserved = SetAdvisoryLock(descriptor_.get(),
@@ -1087,34 +1087,34 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
                                         .start = kReservedByte,
                                         .length = 1,
                                     },
-                                    path_, LockConflict::kBusy);
+                                    path_, LockConflict::Busy);
     if (!reserved.has_value()) {
       return reserved;
     }
-    lock_ = DatabaseLock::kReserved;
-    state.process_lock = DatabaseLock::kReserved;
+    lock_ = DatabaseLock::Reserved;
+    state.process_lock = DatabaseLock::Reserved;
     state.reserved_held = true;
     state.elevated_owner = connection_id_;
     return {};
   }
 
-  if (requested_lock != DatabaseLock::kExclusive) {
+  if (requested_lock != DatabaseLock::Exclusive) {
     return std::unexpected(MisuseError("the database lock transition is invalid"));
   }
 
-  if (lock_ == DatabaseLock::kShared || lock_ == DatabaseLock::kReserved) {
+  if (lock_ == DatabaseLock::Shared || lock_ == DatabaseLock::Reserved) {
     auto pending = SetAdvisoryLock(descriptor_.get(),
                                    AdvisoryLockRange{
                                        .type = F_WRLCK,
                                        .start = kPendingByte,
                                        .length = 1,
                                    },
-                                   path_, LockConflict::kBusy);
+                                   path_, LockConflict::Busy);
     if (!pending.has_value()) {
       return pending;
     }
-    lock_ = DatabaseLock::kPending;
-    state.process_lock = DatabaseLock::kPending;
+    lock_ = DatabaseLock::Pending;
+    state.process_lock = DatabaseLock::Pending;
     state.elevated_owner = connection_id_;
   }
 
@@ -1128,12 +1128,12 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
                                        .start = kSharedFirst,
                                        .length = kSharedSize,
                                    },
-                                   path_, LockConflict::kBusy);
+                                   path_, LockConflict::Busy);
   if (!exclusive.has_value()) {
     return exclusive;
   }
-  lock_ = DatabaseLock::kExclusive;
-  state.process_lock = DatabaseLock::kExclusive;
+  lock_ = DatabaseLock::Exclusive;
+  state.process_lock = DatabaseLock::Exclusive;
   state.elevated_owner = connection_id_;
   return {};
 }
@@ -1145,7 +1145,7 @@ Status PosixFile::DowngradeToSharedLocked(InodeState& state) {
                                     .start = kSharedFirst,
                                     .length = kSharedSize,
                                 },
-                                path_, LockConflict::kIo);
+                                path_, LockConflict::Io);
   if (!shared.has_value()) {
     return shared;
   }
@@ -1155,12 +1155,12 @@ Status PosixFile::DowngradeToSharedLocked(InodeState& state) {
                                       .start = kPendingByte,
                                       .length = 2,
                                   },
-                                  path_, LockConflict::kIo);
+                                  path_, LockConflict::Io);
   if (!released.has_value()) {
     return released;
   }
-  lock_ = DatabaseLock::kShared;
-  state.process_lock = DatabaseLock::kShared;
+  lock_ = DatabaseLock::Shared;
+  state.process_lock = DatabaseLock::Shared;
   state.reserved_held = false;
   state.elevated_owner.reset();
   return {};
@@ -1177,13 +1177,13 @@ Status PosixFile::DoUnlock(DatabaseLock target_lock) {
 
   InodeState& state = *descriptor_.state();
   const std::scoped_lock guard{state.mutex};
-  if (lock_ > DatabaseLock::kShared) {
+  if (lock_ > DatabaseLock::Shared) {
     auto downgraded = DowngradeToSharedLocked(state);
     if (!downgraded.has_value()) {
       return downgraded;
     }
   }
-  if (target_lock == DatabaseLock::kShared) {
+  if (target_lock == DatabaseLock::Shared) {
     return {};
   }
 
@@ -1192,7 +1192,7 @@ Status PosixFile::DoUnlock(DatabaseLock target_lock) {
   }
   if (state.shared_count > 1) {
     --state.shared_count;
-    lock_ = DatabaseLock::kNone;
+    lock_ = DatabaseLock::None;
     return {};
   }
 
@@ -1202,16 +1202,16 @@ Status PosixFile::DoUnlock(DatabaseLock target_lock) {
                                       .start = 0,
                                       .length = 0,
                                   },
-                                  path_, LockConflict::kIo);
+                                  path_, LockConflict::Io);
   if (!unlocked.has_value()) {
     return unlocked;
   }
   state.shared_count = 0;
-  state.process_lock = DatabaseLock::kNone;
+  state.process_lock = DatabaseLock::None;
   state.reserved_held = false;
   state.elevated_owner.reset();
   CloseDeferredDescriptorsLocked(state);
-  lock_ = DatabaseLock::kNone;
+  lock_ = DatabaseLock::None;
   return {};
 }
 
@@ -1219,13 +1219,13 @@ Status PosixFile::DoUnlock(DatabaseLock target_lock) {
 // cannot surface cleanup failures.
 // NOLINTNEXTLINE(bugprone-exception-escape)
 void PosixFile::BestEffortUnlockDatabase() noexcept {
-  if (lock_ == DatabaseLock::kNone) {
+  if (lock_ == DatabaseLock::None) {
     return;
   }
 
   InodeState& state = *descriptor_.state();
   const std::scoped_lock guard{state.mutex};
-  if (LockRank(lock_) > LockRank(DatabaseLock::kShared)) {
+  if (LockRank(lock_) > LockRank(DatabaseLock::Shared)) {
     BestEffortSetAdvisoryLock(descriptor_.get(), AdvisoryLockRange{
                                                      .type = F_RDLCK,
                                                      .start = kSharedFirst,
@@ -1236,7 +1236,7 @@ void PosixFile::BestEffortUnlockDatabase() noexcept {
                                                      .start = kPendingByte,
                                                      .length = 2,
                                                  });
-    state.process_lock = DatabaseLock::kShared;
+    state.process_lock = DatabaseLock::Shared;
     state.reserved_held = false;
     state.elevated_owner.reset();
   }
@@ -1250,12 +1250,12 @@ void PosixFile::BestEffortUnlockDatabase() noexcept {
                                                      .start = 0,
                                                      .length = 0,
                                                  });
-    state.process_lock = DatabaseLock::kNone;
+    state.process_lock = DatabaseLock::None;
     state.reserved_held = false;
     state.elevated_owner.reset();
     CloseDeferredDescriptorsLocked(state);
   }
-  lock_ = DatabaseLock::kNone;
+  lock_ = DatabaseLock::None;
 }
 
 Result<bool> PosixFile::DoHasReservedLock() {
@@ -1286,13 +1286,13 @@ FileProperties PosixFile::DoProperties() const noexcept {
   return FileProperties{
       .sector_size = ByteCount{4096},
       .device_characteristics = DeviceCharacteristics{}
-                                    .With(DeviceCapability::kPowersafeOverwrite)
-                                    .With(DeviceCapability::kSubpageRead),
+                                    .With(DeviceCapability::PowersafeOverwrite)
+                                    .With(DeviceCapability::SubpageRead),
   };
 }
 
 Result<std::shared_ptr<SharedMemoryState>> PosixFile::EnsureSharedMemory() {
-  if (kind_ != FileKind::kMainDatabase) {
+  if (kind_ != FileKind::MainDatabase) {
     return std::unexpected(MisuseError("shared memory requires a main database file"));
   }
   if (shared_memory_ != nullptr) {
@@ -1355,7 +1355,7 @@ Result<std::optional<MutableByteView>> PosixFile::DoMapSharedMemory(SharedMemory
   }
   const auto current_size = static_cast<std::uint64_t>(status->st_size);
   if (current_size < end) {
-    if (mode == SharedMemoryMapMode::kExistingOnly) {
+    if (mode == SharedMemoryMapMode::ExistingOnly) {
       return std::optional<MutableByteView>{};
     }
     auto extended = ExtendSharedMemoryFile(state, current_size, end);
@@ -1383,7 +1383,7 @@ Result<std::optional<MutableByteView>> PosixFile::DoMapSharedMemory(SharedMemory
     void* const mapping = ::mmap(nullptr, mapping_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                                  state.descriptor, static_cast<off_t>(aligned_offset));
     if (mapping == MAP_FAILED) {
-      return std::unexpected(SystemError(ErrorCode::kIo, "mmap", state.path, errno));
+      return std::unexpected(SystemError(ErrorCode::Io, "mmap", state.path, errno));
     }
     auto* const data = static_cast<std::byte*>(mapping) + prefix;
     MappedRegion mapped_region{mapping, mapping_size, data};
@@ -1403,9 +1403,9 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
   const std::uint16_t mask = SharedMemoryMask(range);
 
   // Lock-free fast path for single-slot shared acquire/release (WAL READ_LOCK hot path).
-  if (mode == SharedMemoryLockMode::kShared && range.count == 1U) {
+  if (mode == SharedMemoryLockMode::Shared && range.count == 1U) {
     const std::size_t slot = range.offset;
-    if (operation == SharedMemoryLockOperation::kLock) {
+    if (operation == SharedMemoryLockOperation::Lock) {
       if (HasAnyBits(shared_memory_shared_mask_, mask)) {
         return {};
       }
@@ -1441,8 +1441,8 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
 
   const std::scoped_lock guard{state.mutex};
 
-  if (operation == SharedMemoryLockOperation::kUnlock) {
-    if (mode == SharedMemoryLockMode::kShared) {
+  if (operation == SharedMemoryLockOperation::Unlock) {
+    if (mode == SharedMemoryLockMode::Shared) {
       if (!HasAllBits(shared_memory_shared_mask_, mask)) {
         return std::unexpected(MisuseError("the shared-memory shared lock is not held"));
       }
@@ -1467,7 +1467,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
                                   .start = kSharedMemoryLockBase + static_cast<off_t>(range.offset),
                                   .length = static_cast<off_t>(range.count),
                               },
-                              state.path, LockConflict::kIo);
+                              state.path, LockConflict::Io);
           if (!unlocked.has_value()) {
             state.locks[slot].state.store(1, std::memory_order_release);
             return unlocked;
@@ -1490,7 +1490,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
                             .start = kSharedMemoryLockBase + static_cast<off_t>(range.offset),
                             .length = static_cast<off_t>(range.count),
                         },
-                        state.path, LockConflict::kIo);
+                        state.path, LockConflict::Io);
     if (!unlocked.has_value()) {
       return unlocked;
     }
@@ -1502,7 +1502,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
     return {};
   }
 
-  if (mode == SharedMemoryLockMode::kShared) {
+  if (mode == SharedMemoryLockMode::Shared) {
     if (HasAnyBits(shared_memory_shared_mask_, mask)) {
       return {};
     }
@@ -1522,7 +1522,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
                               .start = kSharedMemoryLockBase + static_cast<off_t>(range.offset),
                               .length = 1,
                           },
-                          state.path, LockConflict::kBusy);
+                          state.path, LockConflict::Busy);
       if (!locked.has_value()) {
         return locked;
       }
@@ -1559,7 +1559,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
                           .start = kSharedMemoryLockBase + static_cast<off_t>(range.offset),
                           .length = static_cast<off_t>(range.count),
                       },
-                      state.path, LockConflict::kBusy);
+                      state.path, LockConflict::Busy);
   if (!locked.has_value()) {
     return locked;
   }
@@ -1599,7 +1599,7 @@ Status PosixFile::ReleaseSharedMemoryLocksLocked(SharedMemoryState& state) {
                                   .start = kSharedMemoryLockBase + static_cast<off_t>(slot),
                                   .length = 1,
                               },
-                              state.path, LockConflict::kIo);
+                              state.path, LockConflict::Io);
           if (!unlocked.has_value()) {
             state.locks[slot].state.store(1, std::memory_order_release);
             return unlocked;
@@ -1635,7 +1635,7 @@ Status PosixFile::ReleaseSharedMemoryLocksLocked(SharedMemoryState& state) {
                             .start = kSharedMemoryLockBase + static_cast<off_t>(first_slot),
                             .length = static_cast<off_t>(count),
                         },
-                        state.path, LockConflict::kIo);
+                        state.path, LockConflict::Io);
     if (!unlocked.has_value()) {
       return unlocked;
     }
@@ -1718,7 +1718,7 @@ Status PosixFile::DoUnmapSharedMemory(SharedMemoryUnmapMode mode) {
     const std::scoped_lock inode_guard{inode.mutex};
     SharedMemoryState& state = *state_holder;
     const std::scoped_lock state_guard{state.mutex};
-    if (mode == SharedMemoryUnmapMode::kDelete) {
+    if (mode == SharedMemoryUnmapMode::Delete) {
       state.delete_requested = true;
     }
     auto released = ReleaseSharedMemoryLocksLocked(state);
@@ -1732,7 +1732,7 @@ Status PosixFile::DoUnmapSharedMemory(SharedMemoryUnmapMode mode) {
     if (state.connections == 0) {
       if (state.delete_requested && ::unlink(state.path.c_str()) != 0 && errno != ENOENT) {
         result =
-            std::unexpected(SystemError(ErrorCode::kIo, "unlink shared memory", state.path, errno));
+            std::unexpected(SystemError(ErrorCode::Io, "unlink shared memory", state.path, errno));
       }
       inode.shared_memory.reset();
     }
@@ -1780,7 +1780,7 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
   // POSIX open flags are a signed C bitmask by definition.
   // NOLINTBEGIN(bugprone-signed-bitwise)
   int flags =
-      (options.access == FileAccessMode::kReadWrite ? O_RDWR : O_RDONLY) | kCloseOnExecOpenFlag;
+      (options.access == FileAccessMode::ReadWrite ? O_RDWR : O_RDONLY) | kCloseOnExecOpenFlag;
   if (options.create) {
     flags |= O_CREAT;
   }
@@ -1792,16 +1792,16 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
 
   int descriptor = OpenFile(path, flags, *mode);
   FileAccessMode actual_access = options.access;
-  if (descriptor == -1 && options.access == FileAccessMode::kReadWrite &&
+  if (descriptor == -1 && options.access == FileAccessMode::ReadWrite &&
       options.allow_read_only_fallback && errno != EISDIR) {
     flags &= ~(O_RDWR | O_CREAT);
     flags |= O_RDONLY;
     descriptor = OpenFile(path, flags, *mode);
-    actual_access = FileAccessMode::kReadOnly;
+    actual_access = FileAccessMode::ReadOnly;
   }
   // NOLINTEND(bugprone-signed-bitwise)
   if (descriptor == -1) {
-    return std::unexpected(SystemError(ErrorCode::kCannotOpen, "open", path, errno));
+    return std::unexpected(SystemError(ErrorCode::CannotOpen, "open", path, errno));
   }
 
   ScopedDescriptor opened_descriptor{descriptor};
@@ -1819,14 +1819,14 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
                                   std::move(deferred_descriptor)};
   if (S_ISDIR(status->st_mode)) {
     return std::unexpected(
-        Error::Create(ErrorCode::kCannotOpen, "directories cannot be opened as files"));
+        Error::Create(ErrorCode::CannotOpen, "directories cannot be opened as files"));
   }
 
   auto canonical = CanonicalExistingPath(path);
   if (!canonical.has_value()) {
     return std::unexpected(std::move(canonical.error()));
   }
-  if (options.kind == FileKind::kMainDatabase) {
+  if (options.kind == FileKind::MainDatabase) {
     const std::scoped_lock lock{registered.state()->mutex};
     if (registered.state()->database_path.empty()) {
       registered.state()->database_path = *canonical;
@@ -1840,7 +1840,7 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
     const int parent_descriptor = OpenDirectory(directory_path);
     if (parent_descriptor == -1) {
       return std::unexpected(
-          SystemError(ErrorCode::kCannotOpen, "open parent directory", directory_path, errno));
+          SystemError(ErrorCode::CannotOpen, "open parent directory", directory_path, errno));
     }
     directory_descriptor = ScopedDescriptor{parent_descriptor};
     close_on_exec = SetCloseOnExec(parent_descriptor, directory_path);
@@ -1857,7 +1857,7 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
     } while (result == -1 && errno == EINTR);
     if (result == -1) {
       return std::unexpected(
-          SystemError(ErrorCode::kIo, "unlink delete-on-close file", path, errno));
+          SystemError(ErrorCode::Io, "unlink delete-on-close file", path, errno));
     }
   }
 
@@ -1883,7 +1883,7 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
     descriptor = ::mkstemp(mutable_pattern.data());
   } while (descriptor == -1 && errno == EINTR);
   if (descriptor == -1) {
-    return std::unexpected(SystemError(ErrorCode::kCannotOpen, "mkstemp", pattern, errno));
+    return std::unexpected(SystemError(ErrorCode::CannotOpen, "mkstemp", pattern, errno));
   }
 
   ScopedDescriptor opened_descriptor{descriptor};
@@ -1912,16 +1912,16 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
   } while (result == -1 && errno == EINTR);
   if (result == -1) {
     return std::unexpected(
-        SystemError(ErrorCode::kIo, "unlink temporary file", created_path, errno));
+        SystemError(ErrorCode::Io, "unlink temporary file", created_path, errno));
   }
   unlink_guard.release();
 
   auto file =
       std::make_unique<PosixFile>(std::move(registered), std::move(*canonical), options.kind,
-                                  FileAccessMode::kReadWrite, ScopedDescriptor{}, std::string{});
+                                  FileAccessMode::ReadWrite, ScopedDescriptor{}, std::string{});
   return OpenedFile{
       .file = std::move(file),
-      .access = FileAccessMode::kReadWrite,
+      .access = FileAccessMode::ReadWrite,
   };
 }
 
@@ -1937,23 +1937,23 @@ Result<OpenedFile> PosixVfs::DoOpen(std::optional<std::string_view> path, FileOp
 Status PosixVfs::DoDelete(std::string_view path, DirectorySync directory_sync) {
   const std::string owned_path{path};
   const std::string parent =
-      directory_sync == DirectorySync::kYes ? ParentPath(path) : std::string{};
+      directory_sync == DirectorySync::Yes ? ParentPath(path) : std::string{};
   int result = -1;
   do {
     result = ::unlink(owned_path.c_str());
   } while (result == -1 && errno == EINTR);
   if (result == -1) {
     const int error_number = errno;
-    const ErrorCode fallback = error_number == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIo;
+    const ErrorCode fallback = error_number == ENOENT ? ErrorCode::NotFound : ErrorCode::Io;
     return std::unexpected(SystemError(fallback, "unlink", path, error_number));
   }
-  if (directory_sync == DirectorySync::kNo) {
+  if (directory_sync == DirectorySync::No) {
     return {};
   }
 
   const int descriptor = OpenDirectory(parent);
   if (descriptor == -1) {
-    return std::unexpected(SystemError(ErrorCode::kIo, "open parent directory", parent, errno));
+    return std::unexpected(SystemError(ErrorCode::Io, "open parent directory", parent, errno));
   }
   ScopedDescriptor directory{descriptor};
   auto close_on_exec = SetCloseOnExec(descriptor, parent);
@@ -1969,8 +1969,8 @@ Status PosixVfs::DoDelete(std::string_view path, DirectorySync directory_sync) {
 
 Result<bool> PosixVfs::DoAccess(std::string_view path, FileAccessQuery query) {
   const std::string owned_path{path};
-  const bool check_existence = query == FileAccessQuery::kExists;
-  const int mode = query == FileAccessQuery::kRead ? R_OK : R_OK | W_OK;
+  const bool check_existence = query == FileAccessQuery::Exists;
+  const int mode = query == FileAccessQuery::Read ? R_OK : R_OK | W_OK;
   struct stat status{};
   int result = -1;
   do {
@@ -1986,7 +1986,7 @@ Result<bool> PosixVfs::DoAccess(std::string_view path, FileAccessQuery query) {
     return false;
   }
   return std::unexpected(
-      SystemError(ErrorCode::kIo, check_existence ? "stat" : "access", path, error_number));
+      SystemError(ErrorCode::Io, check_existence ? "stat" : "access", path, error_number));
 }
 
 Result<std::string> PosixVfs::DoFullPath(std::string_view path) {
@@ -1995,12 +1995,12 @@ Result<std::string> PosixVfs::DoFullPath(std::string_view path) {
       std::filesystem::absolute(std::filesystem::path{path}, error);
   if (error) {
     return std::unexpected(
-        SystemError(ErrorCode::kCannotOpen, "absolute path", path, error.value()));
+        SystemError(ErrorCode::CannotOpen, "absolute path", path, error.value()));
   }
   const std::filesystem::path canonical = std::filesystem::weakly_canonical(absolute, error);
   if (error) {
     return std::unexpected(
-        SystemError(ErrorCode::kCannotOpen, "weakly canonical path", path, error.value()));
+        SystemError(ErrorCode::CannotOpen, "weakly canonical path", path, error.value()));
   }
   return canonical.lexically_normal().string();
 }
@@ -2014,7 +2014,7 @@ Result<ByteCount> PosixVfs::DoRandomBytes(MutableByteView output) {
       result = ::getentropy(output.data() + offset, count);
     } while (result == -1 && errno == EINTR);
     if (result == -1) {
-      return std::unexpected(SystemError(ErrorCode::kIo, "getentropy", {}, errno));
+      return std::unexpected(SystemError(ErrorCode::Io, "getentropy", {}, errno));
     }
     offset += count;
   }
@@ -2045,7 +2045,7 @@ Result<std::chrono::microseconds> PosixVfs::DoSleepFor(std::chrono::microseconds
     if (::nanosleep(&request, nullptr) == 0 || errno == EINTR) {
       continue;
     }
-    return std::unexpected(SystemError(ErrorCode::kIo, "nanosleep", {}, errno));
+    return std::unexpected(SystemError(ErrorCode::Io, "nanosleep", {}, errno));
   }
 }
 

@@ -72,14 +72,14 @@ using CoroutineId = BytecodeId<CoroutineIdTag>;
 using OnceId = BytecodeId<OnceIdTag>;
 
 enum class SubroutineKind : std::uint8_t {
-  kValue,
-  kRead,
+  Value,
+  Read,
 };
 
 struct SubroutineDescriptor {
   InstructionAddress entry;
   InstructionAddress end;
-  SubroutineKind kind = SubroutineKind::kValue;
+  SubroutineKind kind = SubroutineKind::Value;
 
   constexpr auto operator<=>(const SubroutineDescriptor&) const noexcept = default;
 };
@@ -100,37 +100,37 @@ struct CoroutineDescriptor {
 };
 
 enum class CursorStorageKind : std::uint8_t {
-  kRowIdTable,
-  kIndex,
-  kEphemeralIndex,
-  kEphemeralTable,
-  kVirtualTable,
+  RowIdTable,
+  Index,
+  EphemeralIndex,
+  EphemeralTable,
+  VirtualTable,
 };
 
 enum class WriteCursorStorageKind : std::uint8_t {
-  kRowIdTable,
-  kIndex,
+  RowIdTable,
+  Index,
 };
 
 enum class ProgramStatementKind : std::uint8_t {
-  kSelect,
-  kInsert,
-  kUpdate,
-  kDelete,
-  kCreateTable,
-  kCreateIndex,
-  kSchemaDdl,
-  kAnalyze,
+  Select,
+  Insert,
+  Update,
+  Delete,
+  CreateTable,
+  CreateIndex,
+  SchemaDdl,
+  Analyze,
 };
 
 enum class ProgramTransactionAccess : std::uint8_t {
-  kRead,
-  kWrite,
+  Read,
+  Write,
 };
 
 enum class ProgramRollbackMode : std::uint8_t {
-  kTransaction,
-  kStatement,
+  TransactionScope,
+  StatementScope,
 };
 
 struct ProgramWriteEffects {
@@ -141,61 +141,61 @@ struct ProgramWriteEffects {
 };
 
 enum class CursorFieldSourceKind : std::uint8_t {
-  kRecordField,
-  kRowId,
-  kNull,
+  RecordField,
+  RowId,
+  Null,
 };
 
 enum class MissingFieldValueKind : std::uint8_t {
-  kNull,
-  kConstant,
-  kUnsupported,
+  Null,
+  Constant,
+  Unsupported,
 };
 
 enum class BytecodeSortOrder : std::uint8_t {
-  kAscending,
-  kDescending,
+  Ascending,
+  Descending,
 };
 
 enum class BytecodeNullPlacement : std::uint8_t {
-  kFirst,
-  kLast,
+  First,
+  Last,
 };
 
 enum class UnaryOperation : std::uint8_t {
-  kNegate,
-  kBitwiseNot,
-  kLogicalNot,
+  Negate,
+  BitwiseNot,
+  LogicalNot,
 };
 
 enum class BinaryOperation : std::uint8_t {
-  kAdd,
-  kSubtract,
-  kMultiply,
-  kDivide,
-  kRemainder,
-  kConcatenate,
-  kBitwiseAnd,
-  kBitwiseOr,
-  kShiftLeft,
-  kShiftRight,
-  kLogicalAnd,
-  kLogicalOr,
+  Add,
+  Subtract,
+  Multiply,
+  Divide,
+  Remainder,
+  Concatenate,
+  BitwiseAnd,
+  BitwiseOr,
+  ShiftLeft,
+  ShiftRight,
+  LogicalAnd,
+  LogicalOr,
 };
 
 enum class JumpCondition : std::uint8_t {
-  kIfTrue,
-  kIfFalse,
-  kIfTrueOrNull,
-  kIfFalseOrNull,
-  kIfNull,
-  kIfNotNull,
+  IfTrue,
+  IfFalse,
+  IfTrueOrNull,
+  IfFalseOrNull,
+  IfNull,
+  IfNotNull,
 };
 
 enum class Stat1ClearScope : std::uint8_t {
-  kDatabase,
-  kTable,
-  kIndex,
+  Database,
+  Table,
+  Index,
 };
 
 enum class Stat1IndexPolicy : std::uint8_t {
@@ -206,23 +206,23 @@ enum class Stat1IndexPolicy : std::uint8_t {
 };
 
 enum class RelationInsertMode : std::uint8_t {
-  kKeepExisting,
-  kReplaceExisting,
+  KeepExisting,
+  ReplaceExisting,
 };
 
 enum class RelationPurpose : std::uint8_t {
-  kMembership,
-  kLookup,
+  Membership,
+  Lookup,
   ReusableMembership,
   ScopedMembership,
-  kMaterialized,
-  kQueue,
+  Materialized,
+  Queue,
 };
 
 struct CursorFieldSource {
   CursorFieldSourceKind kind;
   std::uint32_t record_field;
-  MissingFieldValueKind missing_value_kind = MissingFieldValueKind::kNull;
+  MissingFieldValueKind missing_value_kind = MissingFieldValueKind::Null;
   std::optional<ConstantId> missing_value{};
 
   constexpr auto operator<=>(const CursorFieldSource&) const noexcept = default;
@@ -237,8 +237,8 @@ struct IndexColumnMetadata {
 
 struct OrderingColumnMetadata {
   SymbolId collation;
-  BytecodeSortOrder order = BytecodeSortOrder::kAscending;
-  BytecodeNullPlacement null_placement = BytecodeNullPlacement::kFirst;
+  BytecodeSortOrder order = BytecodeSortOrder::Ascending;
+  BytecodeNullPlacement null_placement = BytecodeNullPlacement::First;
 
   constexpr auto operator<=>(const OrderingColumnMetadata&) const noexcept = default;
 };
@@ -247,7 +247,7 @@ struct OrderingRecordDescriptor {
   std::uint32_t field_count = 0;
   std::uint32_t key_field_count = 0;
   std::vector<OrderingColumnMetadata> key_columns;
-  RelationPurpose relation_purpose = RelationPurpose::kMembership;
+  RelationPurpose relation_purpose = RelationPurpose::Membership;
   std::optional<WriteCursorId> index_refill_cursor{};
   bool track_nulls = false;
 };
@@ -271,64 +271,64 @@ struct AggregateDescriptor {
 };
 
 enum class BytecodeWindowFunctionKind : std::uint8_t {
-  kAggregate,
-  kRowNumber,
-  kRank,
-  kDenseRank,
-  kPercentRank,
-  kCumeDist,
-  kNtile,
-  kFirstValue,
-  kLastValue,
-  kNthValue,
-  kLag,
-  kLead,
+  Aggregate,
+  RowNumber,
+  Rank,
+  DenseRank,
+  PercentRank,
+  CumeDist,
+  Ntile,
+  FirstValue,
+  LastValue,
+  NthValue,
+  Lag,
+  Lead,
 };
 
 enum class BytecodeWindowFrameUnits : std::uint8_t {
-  kRange,
-  kRows,
-  kGroups,
+  Range,
+  Rows,
+  Groups,
 };
 
 enum class BytecodeWindowFrameBoundKind : std::uint8_t {
-  kUnboundedPreceding,
-  kPreceding,
-  kCurrentRow,
-  kFollowing,
-  kUnboundedFollowing,
+  UnboundedPreceding,
+  Preceding,
+  CurrentRow,
+  Following,
+  UnboundedFollowing,
 };
 
 enum class BytecodeWindowFrameExclude : std::uint8_t {
-  kNoOthers,
-  kCurrentRow,
-  kGroup,
-  kTies,
+  NoOthers,
+  CurrentRow,
+  Group,
+  Ties,
 };
 
 struct WindowColumnKeyDescriptor {
   std::uint32_t field_index = 0;
   SymbolId collation{0};
-  BytecodeSortOrder order = BytecodeSortOrder::kAscending;
-  BytecodeNullPlacement null_placement = BytecodeNullPlacement::kFirst;
+  BytecodeSortOrder order = BytecodeSortOrder::Ascending;
+  BytecodeNullPlacement null_placement = BytecodeNullPlacement::First;
 
   constexpr auto operator<=>(const WindowColumnKeyDescriptor&) const noexcept = default;
 };
 
 struct WindowInvocationDescriptor {
-  BytecodeWindowFunctionKind kind = BytecodeWindowFunctionKind::kAggregate;
+  BytecodeWindowFunctionKind kind = BytecodeWindowFunctionKind::Aggregate;
   std::optional<SymbolId> aggregate_function{};
   SymbolId aggregate_collation{0};
   std::vector<WindowColumnKeyDescriptor> partition_by{};
   std::vector<WindowColumnKeyDescriptor> order_by{};
   std::vector<std::uint32_t> argument_fields{};
   std::optional<std::uint32_t> filter_field{};
-  BytecodeWindowFrameUnits frame_units = BytecodeWindowFrameUnits::kRange;
-  BytecodeWindowFrameBoundKind start_kind = BytecodeWindowFrameBoundKind::kUnboundedPreceding;
+  BytecodeWindowFrameUnits frame_units = BytecodeWindowFrameUnits::Range;
+  BytecodeWindowFrameBoundKind start_kind = BytecodeWindowFrameBoundKind::UnboundedPreceding;
   std::optional<std::uint32_t> start_bound_slot{};
-  BytecodeWindowFrameBoundKind end_kind = BytecodeWindowFrameBoundKind::kCurrentRow;
+  BytecodeWindowFrameBoundKind end_kind = BytecodeWindowFrameBoundKind::CurrentRow;
   std::optional<std::uint32_t> end_bound_slot{};
-  BytecodeWindowFrameExclude exclude = BytecodeWindowFrameExclude::kNoOthers;
+  BytecodeWindowFrameExclude exclude = BytecodeWindowFrameExclude::NoOthers;
 };
 
 struct WindowDescriptor {
@@ -339,16 +339,16 @@ struct WindowDescriptor {
 };
 
 enum class BytecodeConflictAction : std::uint8_t {
-  kAbort,
-  kRollback,
-  kFail,
-  kIgnore,
+  Abort,
+  Rollback,
+  Fail,
+  Ignore,
 };
 
 enum class CurrentTimeKind : std::uint8_t {
-  kDate,
-  kTime,
-  kTimestamp,
+  Date,
+  Time,
+  Timestamp,
 };
 
 struct ConflictDeleteIndexEntry {
@@ -382,7 +382,7 @@ struct ReadCursorDescriptor {
 };
 
 struct WriteColumnDescriptor {
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   bool not_null = false;
   bool rowid_alias = false;
   bool is_virtual = false;
@@ -399,7 +399,7 @@ struct WriteCursorDescriptor {
   bool unique = false;
   bool unique_not_null = false;
   bool pending_root = false;
-  WriteCursorStorageKind storage = WriteCursorStorageKind::kRowIdTable;
+  WriteCursorStorageKind storage = WriteCursorStorageKind::RowIdTable;
   std::uint16_t database_index = 0;
 };
 
@@ -587,18 +587,18 @@ struct NextRowIdListInstruction {
 };
 
 enum class RowIdSeekMode : std::uint8_t {
-  kEqual,
-  kGreaterOrEqual,
-  kGreater,
-  kLessOrEqual,
-  kLess,
+  Equal,
+  GreaterOrEqual,
+  Greater,
+  LessOrEqual,
+  Less,
 };
 
 struct SeekRowIdInstruction {
   CursorId cursor;
   RegisterId key;
   InstructionAddress missing_target;
-  RowIdSeekMode mode = RowIdSeekMode::kEqual;
+  RowIdSeekMode mode = RowIdSeekMode::Equal;
 };
 
 struct SeekTableRowIdInstruction {
@@ -607,11 +607,11 @@ struct SeekTableRowIdInstruction {
 };
 
 enum class IndexSeekMode : std::uint8_t {
-  kEqual,
-  kGreaterOrEqual,
-  kGreater,
-  kLessOrEqual,
-  kLess,
+  Equal,
+  GreaterOrEqual,
+  Greater,
+  LessOrEqual,
+  Less,
 };
 
 struct SeekIndexInstruction {
@@ -619,14 +619,14 @@ struct SeekIndexInstruction {
   RegisterId first_key;
   std::uint32_t key_count;
   InstructionAddress missing_target;
-  IndexSeekMode mode = IndexSeekMode::kEqual;
+  IndexSeekMode mode = IndexSeekMode::Equal;
 };
 
 enum class IndexRangeEndMode : std::uint8_t {
-  kInclusive,
-  kExclusive,
-  kReverseInclusive,
-  kReverseExclusive,
+  Inclusive,
+  Exclusive,
+  ReverseInclusive,
+  ReverseExclusive,
 };
 
 struct CheckIndexRangeInstruction {
@@ -634,7 +634,7 @@ struct CheckIndexRangeInstruction {
   RegisterId first_key;
   std::uint32_t key_count;
   InstructionAddress end_target;
-  IndexRangeEndMode mode = IndexRangeEndMode::kInclusive;
+  IndexRangeEndMode mode = IndexRangeEndMode::Inclusive;
 };
 
 struct ReadFieldInstruction {
@@ -673,31 +673,31 @@ struct CheckUpdateRowIdInstruction {
 };
 
 struct CurrentTimeInstruction {
-  CurrentTimeKind kind = CurrentTimeKind::kTimestamp;
+  CurrentTimeKind kind = CurrentTimeKind::Timestamp;
   RegisterId output;
 };
 
 struct HaltConstraintInstruction {
-  BytecodeConflictAction action = BytecodeConflictAction::kAbort;
+  BytecodeConflictAction action = BytecodeConflictAction::Abort;
   ConstantId message;
 };
 
 enum class StrictColumnType : std::uint8_t {
-  kInt,
-  kReal,
-  kText,
-  kBlob,
-  kAny,
+  Int,
+  Real,
+  Text,
+  Blob,
+  Any,
 };
 
 struct StrictTypeCheckInstruction {
   RegisterId value;
   ConstantId message;
-  StrictColumnType type = StrictColumnType::kAny;
+  StrictColumnType type = StrictColumnType::Any;
 };
 
 struct RaiseInstruction {
-  BytecodeConflictAction action = BytecodeConflictAction::kIgnore;
+  BytecodeConflictAction action = BytecodeConflictAction::Ignore;
   RegisterId output;
   std::optional<RegisterId> message{};
 };
@@ -740,8 +740,8 @@ struct StoreAutoIncrementInstruction {
 };
 
 enum class TableRecordAffinityMode : std::uint8_t {
-  kApplyColumnAffinity,
-  kAffinityPreapplied,
+  ApplyColumnAffinity,
+  AffinityPreapplied,
 };
 
 struct BuildTableRecordInstruction {
@@ -749,7 +749,7 @@ struct BuildTableRecordInstruction {
   RegisterId first_value;
   std::uint32_t value_count;
   RegisterId output;
-  TableRecordAffinityMode affinity_mode = TableRecordAffinityMode::kApplyColumnAffinity;
+  TableRecordAffinityMode affinity_mode = TableRecordAffinityMode::ApplyColumnAffinity;
 };
 
 struct CheckUniqueIndexInstruction {
@@ -821,7 +821,7 @@ struct CreateIndexRootInstruction {
 
 struct ClearStat1Instruction {
   WriteCursorId cursor;
-  Stat1ClearScope scope = Stat1ClearScope::kDatabase;
+  Stat1ClearScope scope = Stat1ClearScope::Database;
   std::optional<RegisterId> name{};
 };
 
@@ -984,7 +984,7 @@ struct InsertRelationInstruction {
   RelationId relation;
   RegisterId first_value;
   std::uint32_t value_count;
-  RelationInsertMode mode = RelationInsertMode::kKeepExisting;
+  RelationInsertMode mode = RelationInsertMode::KeepExisting;
   InstructionAddress duplicate_target;
 };
 
@@ -1077,9 +1077,9 @@ struct CompareRecordsInstruction {
 };
 
 enum class BytecodeAggregateStepEffect : std::int64_t {
-  kNoRepresentativePreference = 0,
-  kKeepRepresentative = 1,
-  kReplaceRepresentative = 2,
+  NoRepresentativePreference = 0,
+  KeepRepresentative = 1,
+  ReplaceRepresentative = 2,
 };
 
 struct OpenAggregateInstruction {
@@ -1169,97 +1169,97 @@ static_assert(sizeof(FilterVirtualCursorInstruction) <= 24);
 static_assert(sizeof(Instruction) <= 32);
 
 enum class InstructionKind : std::uint8_t {
-  kHalt,
-  kLoadConstant,
-  kLoadParameter,
-  kCopy,
-  kUnary,
-  kBinary,
-  kApplyAffinity,
-  kMustBeInteger,
-  kRealAffinity,
-  kRealStorageAffinity,
-  kCast,
-  kOpenRead,
-  kOpenMutation,
-  kOpenWrite,
-  kClose,
-  kCloseWrite,
-  kRewind,
-  kNext,
-  kClearRowIdList,
-  kAppendRowIdList,
-  kRewindRowIdList,
-  kNextRowIdList,
-  kSeekRowId,
-  kSeekTableRowId,
-  kSeekIndex,
-  kCheckIndexRange,
-  kReadField,
-  kReadRowId,
-  kResolveInsertRowId,
-  kCheckInsertRowId,
-  kCheckUpdateRowId,
-  kBuildTableRecord,
-  kCheckUniqueIndex,
-  kInsertIndex,
-  kDeleteIndex,
-  kInsertTable,
-  kDeleteTable,
-  kDeleteCurrentTable,
-  kUpdateCurrentTable,
-  kUpdateTable,
-  kEnsureDatabaseInitialized,
-  kCreateTableRoot,
-  kCreateIndexRoot,
-  kClearStat1,
-  kComputeIndexStat1,
-  kComputeTableStat1,
-  kIncrementSchemaCookie,
-  kCompare,
-  kCallScalar,
-  kJump,
-  kJumpIf,
-  kResultRow,
-  kOpenSorter,
-  kInsertSorter,
-  kRewindSorter,
-  kReadSorterField,
-  kNextSorter,
-  kResetSorter,
-  kCloseSorter,
-  kOpenTopN,
-  kCheckTopN,
-  kInsertTopN,
-  kRewindTopN,
-  kReadTopNField,
-  kNextTopN,
-  kResetTopN,
-  kCloseTopN,
-  kOpenRelation,
-  kInsertRelation,
-  kContainsRelation,
-  kDeleteRelation,
-  kRewindRelation,
-  kReadRelationField,
-  kNextRelation,
-  kResetRelation,
-  kCloseRelation,
-  kCompareRecords,
-  kOpenAggregate,
-  kStepAggregate,
-  kFinalizeAggregate,
-  kResetAggregate,
-  kCloseAggregate,
-  kLast,
-  kPrevious,
-  kNullRow,
-  kCallSubroutine,
-  kReturnSubroutine,
-  kCheckRelationLookup,
-  kSealRelation,
-  kSeekRelationPrefix,
-  kNextRelationPrefix,
+  Halt,
+  LoadConstant,
+  LoadParameter,
+  Copy,
+  Unary,
+  Binary,
+  ApplyAffinity,
+  MustBeInteger,
+  RealAffinity,
+  RealStorageAffinity,
+  Cast,
+  OpenRead,
+  OpenMutation,
+  OpenWrite,
+  Close,
+  CloseWrite,
+  Rewind,
+  Next,
+  ClearRowIdList,
+  AppendRowIdList,
+  RewindRowIdList,
+  NextRowIdList,
+  SeekRowId,
+  SeekTableRowId,
+  SeekIndex,
+  CheckIndexRange,
+  ReadField,
+  ReadRowId,
+  ResolveInsertRowId,
+  CheckInsertRowId,
+  CheckUpdateRowId,
+  BuildTableRecord,
+  CheckUniqueIndex,
+  InsertIndex,
+  DeleteIndex,
+  InsertTable,
+  DeleteTable,
+  DeleteCurrentTable,
+  UpdateCurrentTable,
+  UpdateTable,
+  EnsureDatabaseInitialized,
+  CreateTableRoot,
+  CreateIndexRoot,
+  ClearStat1,
+  ComputeIndexStat1,
+  ComputeTableStat1,
+  IncrementSchemaCookie,
+  Compare,
+  CallScalar,
+  Jump,
+  JumpIf,
+  ResultRow,
+  OpenSorter,
+  InsertSorter,
+  RewindSorter,
+  ReadSorterField,
+  NextSorter,
+  ResetSorter,
+  CloseSorter,
+  OpenTopN,
+  CheckTopN,
+  InsertTopN,
+  RewindTopN,
+  ReadTopNField,
+  NextTopN,
+  ResetTopN,
+  CloseTopN,
+  OpenRelation,
+  InsertRelation,
+  ContainsRelation,
+  DeleteRelation,
+  RewindRelation,
+  ReadRelationField,
+  NextRelation,
+  ResetRelation,
+  CloseRelation,
+  CompareRecords,
+  OpenAggregate,
+  StepAggregate,
+  FinalizeAggregate,
+  ResetAggregate,
+  CloseAggregate,
+  Last,
+  Previous,
+  NullRow,
+  CallSubroutine,
+  ReturnSubroutine,
+  CheckRelationLookup,
+  SealRelation,
+  SeekRelationPrefix,
+  NextRelationPrefix,
   InsertSorterIndex,
   CallColumnScalar,
   InitCoroutine,
@@ -1274,19 +1274,19 @@ enum class InstructionKind : std::uint8_t {
   CheckRelationMembership,
   ProbeRelationMembership,
   Once,
-  kPopRelation,
-  kEvaluateWindow,
-  kCurrentTime,
-  kHaltConstraint,
-  kCheckRowIdExists,
-  kFindUniqueIndexConflict,
-  kDeleteConflictingRow,
-  kLoadAutoIncrement,
-  kUpdateAutoIncrementMax,
-  kStoreAutoIncrement,
-  kRaise,
-  kStrictTypeCheck,
-  kFilterVirtualCursor,
+  PopRelation,
+  EvaluateWindow,
+  CurrentTime,
+  HaltConstraint,
+  CheckRowIdExists,
+  FindUniqueIndexConflict,
+  DeleteConflictingRow,
+  LoadAutoIncrement,
+  UpdateAutoIncrementMax,
+  StoreAutoIncrement,
+  Raise,
+  StrictTypeCheck,
+  FilterVirtualCursor,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
@@ -1294,9 +1294,9 @@ enum class InstructionKind : std::uint8_t {
 
 struct ProgramInput {
   SchemaVersionRequirement schema_version;
-  ProgramStatementKind statement_kind = ProgramStatementKind::kSelect;
-  ProgramTransactionAccess transaction_access = ProgramTransactionAccess::kRead;
-  ProgramRollbackMode rollback_mode = ProgramRollbackMode::kTransaction;
+  ProgramStatementKind statement_kind = ProgramStatementKind::Select;
+  ProgramTransactionAccess transaction_access = ProgramTransactionAccess::Read;
+  ProgramRollbackMode rollback_mode = ProgramRollbackMode::TransactionScope;
   ProgramWriteEffects write_effects{};
   MutationResultMetadata mutation_result{};
   std::uint32_t register_count = 0;
@@ -1340,73 +1340,73 @@ struct ProgramLimits {
 };
 
 enum class ProgramErrorCode : std::uint8_t {
-  kEmptyProgram,
-  kInstructionLimitExceeded,
-  kRegisterLimitExceeded,
-  kCursorLimitExceeded,
-  kSorterLimitExceeded,
-  kTopNLimitExceeded,
-  kRelationLimitExceeded,
-  kRecordComparisonLimitExceeded,
-  kParameterLimitExceeded,
-  kConstantLimitExceeded,
-  kSymbolLimitExceeded,
-  kResultColumnLimitExceeded,
-  kLabelLimitExceeded,
-  kOwnedBytesLimitExceeded,
-  kAnalysisLimitExceeded,
-  kAnalysisWorkLimitExceeded,
-  kInvalidRootPage,
-  kInvalidCursorDescriptor,
-  kInvalidExecutionMetadata,
-  kInvalidRegister,
-  kInvalidRegisterRange,
-  kInvalidParameter,
-  kInvalidConstant,
-  kInvalidSymbol,
-  kInvalidCursor,
-  kInvalidSorter,
-  kInvalidTopN,
-  kInvalidRelation,
-  kInvalidRecordComparison,
-  kInvalidOrderingDescriptor,
-  kInvalidField,
-  kInvalidBranchTarget,
-  kInvalidEnumValue,
-  kInvalidText,
-  kResultShapeMismatch,
-  kBranchRequiresLabel,
-  kInvalidBuilder,
-  kForeignLabel,
-  kInvalidLabel,
-  kLabelAlreadyBound,
-  kUnboundLabel,
-  kLabelTargetOutOfRange,
-  kUninitializedRegister,
-  kCursorAlreadyOpen,
-  kCursorAlreadyClosed,
-  kCursorNotOpen,
-  kCursorNotPositioned,
-  kCursorStateConflict,
-  kCapabilityAlreadyOpen,
-  kCapabilityAlreadyClosed,
-  kCapabilityNotOpen,
-  kCapabilityNotWriting,
-  kCapabilityNotPositioned,
-  kCapabilityStateConflict,
-  kTopNCandidatePending,
-  kTopNCandidateRequired,
-  kRowIdOperationRequiresRowIdTable,
-  kIndexOperationRequiresIndex,
-  kFallthroughPastEnd,
-  kUnreachableInstruction,
-  kAggregateLimitExceeded,
-  kInvalidAggregate,
-  kInvalidAggregateDescriptor,
-  kInvalidSubroutine,
-  kInvalidSubroutineDescriptor,
-  kRecursiveSubroutine,
-  kInvalidSubroutineControl,
+  EmptyProgram,
+  InstructionLimitExceeded,
+  RegisterLimitExceeded,
+  CursorLimitExceeded,
+  SorterLimitExceeded,
+  TopNLimitExceeded,
+  RelationLimitExceeded,
+  RecordComparisonLimitExceeded,
+  ParameterLimitExceeded,
+  ConstantLimitExceeded,
+  SymbolLimitExceeded,
+  ResultColumnLimitExceeded,
+  LabelLimitExceeded,
+  OwnedBytesLimitExceeded,
+  AnalysisLimitExceeded,
+  AnalysisWorkLimitExceeded,
+  InvalidRootPage,
+  InvalidCursorDescriptor,
+  InvalidExecutionMetadata,
+  InvalidRegister,
+  InvalidRegisterRange,
+  InvalidParameter,
+  InvalidConstant,
+  InvalidSymbol,
+  InvalidCursor,
+  InvalidSorter,
+  InvalidTopN,
+  InvalidRelation,
+  InvalidRecordComparison,
+  InvalidOrderingDescriptor,
+  InvalidField,
+  InvalidBranchTarget,
+  InvalidEnumValue,
+  InvalidText,
+  ResultShapeMismatch,
+  BranchRequiresLabel,
+  InvalidBuilder,
+  ForeignLabel,
+  InvalidLabel,
+  LabelAlreadyBound,
+  UnboundLabel,
+  LabelTargetOutOfRange,
+  UninitializedRegister,
+  CursorAlreadyOpen,
+  CursorAlreadyClosed,
+  CursorNotOpen,
+  CursorNotPositioned,
+  CursorStateConflict,
+  CapabilityAlreadyOpen,
+  CapabilityAlreadyClosed,
+  CapabilityNotOpen,
+  CapabilityNotWriting,
+  CapabilityNotPositioned,
+  CapabilityStateConflict,
+  TopNCandidatePending,
+  TopNCandidateRequired,
+  RowIdOperationRequiresRowIdTable,
+  IndexOperationRequiresIndex,
+  FallthroughPastEnd,
+  UnreachableInstruction,
+  AggregateLimitExceeded,
+  InvalidAggregate,
+  InvalidAggregateDescriptor,
+  InvalidSubroutine,
+  InvalidSubroutineDescriptor,
+  RecursiveSubroutine,
+  InvalidSubroutineControl,
   InvalidCoroutine,
   InvalidCoroutineDescriptor,
   InvalidCoroutineControl,
@@ -1464,7 +1464,7 @@ class BytecodeProgram final {
     return input_.statement_kind;
   }
   [[nodiscard]] bool read_only() const noexcept {
-    return input_.statement_kind == ProgramStatementKind::kSelect;
+    return input_.statement_kind == ProgramStatementKind::Select;
   }
   [[nodiscard]] ProgramTransactionAccess transaction_access() const noexcept {
     return input_.transaction_access;
@@ -1472,7 +1472,7 @@ class BytecodeProgram final {
   [[nodiscard]] ProgramRollbackMode rollback_mode() const noexcept { return input_.rollback_mode; }
   [[nodiscard]] ProgramWriteEffects write_effects() const noexcept { return input_.write_effects; }
   [[nodiscard]] bool uses_statement_journal() const noexcept {
-    return input_.transaction_access == ProgramTransactionAccess::kWrite &&
+    return input_.transaction_access == ProgramTransactionAccess::Write &&
            input_.write_effects.multi_write && input_.write_effects.may_abort;
   }
   [[nodiscard]] const MutationResultMetadata& mutation_result() const noexcept {
@@ -1498,7 +1498,7 @@ class BytecodeProgram final {
     return false;
   }
   [[nodiscard]] bool writes_database(std::uint16_t database_index) const noexcept {
-    if (input_.transaction_access != ProgramTransactionAccess::kWrite) {
+    if (input_.transaction_access != ProgramTransactionAccess::Write) {
       return false;
     }
     for (const WriteCursorDescriptor& wc : input_.write_cursors) {
@@ -1534,7 +1534,7 @@ class BytecodeProgram final {
     return false;
   }
   [[nodiscard]] std::optional<std::uint16_t> extra_write_database_index() const noexcept {
-    if (input_.transaction_access != ProgramTransactionAccess::kWrite) {
+    if (input_.transaction_access != ProgramTransactionAccess::Write) {
       return std::nullopt;
     }
     for (const WriteCursorDescriptor& wc : input_.write_cursors) {
@@ -1565,7 +1565,7 @@ class BytecodeProgram final {
     return std::nullopt;
   }
   [[nodiscard]] bool writes_main_database() const noexcept {
-    if (input_.transaction_access != ProgramTransactionAccess::kWrite) {
+    if (input_.transaction_access != ProgramTransactionAccess::Write) {
       return false;
     }
     return writes_database(0U) || !uses_extra_databases();
@@ -1700,7 +1700,7 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<ConflictDeleteId> AddConflictDelete(
       ConflictDeleteDescriptor descriptor);
   [[nodiscard]] ProgramResult<SubroutineId> AddSubroutine(
-      Label entry, Label last, SubroutineKind kind = SubroutineKind::kValue);
+      Label entry, Label last, SubroutineKind kind = SubroutineKind::Value);
   [[nodiscard]] ProgramResult<CoroutineId> AddCoroutine(Label entry, Label last,
                                                         RegisterId first_output,
                                                         std::uint32_t output_count,
@@ -1779,13 +1779,13 @@ class ProgramBuilder final {
                                                                          Label next_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitSeekRowId(
       CursorId cursor, RegisterId key, Label missing_target,
-      RowIdSeekMode mode = RowIdSeekMode::kEqual);
+      RowIdSeekMode mode = RowIdSeekMode::Equal);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitSeekIndex(
       CursorId cursor, RegisterId first_key, std::uint32_t key_count, Label missing_target,
-      IndexSeekMode mode = IndexSeekMode::kEqual);
+      IndexSeekMode mode = IndexSeekMode::Equal);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitCheckIndexRange(
       CursorId cursor, RegisterId first_key, std::uint32_t key_count, Label end_target,
-      IndexRangeEndMode mode = IndexRangeEndMode::kInclusive);
+      IndexRangeEndMode mode = IndexRangeEndMode::Inclusive);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitDeleteCurrentTable(CursorId cursor,
                                                                          Label exhausted_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitCheckRowIdExists(

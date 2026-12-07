@@ -287,7 +287,7 @@ class GlobalAggregateAccessEmitter final {
     if (!advance.has_value()) {
       return std::unexpected(std::move(advance.error()));
     }
-    if (table_scan_ != nullptr && table_scan_->source_kind == BoundSourceKind::kVirtualTable) {
+    if (table_scan_ != nullptr && table_scan_->source_kind == BoundSourceKind::VirtualTable) {
       if (!table_scan_->virtual_table.has_value()) {
         return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
       }
@@ -362,7 +362,7 @@ class GlobalAggregateAccessEmitter final {
       return std::unexpected(
           InternalFailure("global aggregate rowid range end resources are incomplete"));
     }
-    const bool indexed_min_max = aggregate_.strategy == PhysicalAggregateStrategy::kIndexedMinMax;
+    const bool indexed_min_max = aggregate_.strategy == PhysicalAggregateStrategy::IndexedMinMax;
 
     std::optional<Label> preopen_completion;
     if (limit_ != nullptr) {
@@ -539,7 +539,7 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregateCoveringIndexScan(
       const PhysicalIndexScanNode& index) {
-    if (!index.covering || index.direction != PhysicalScanDirection::kForward ||
+    if (!index.covering || index.direction != PhysicalScanDirection::Forward ||
         !cursor_.has_value()) {
       return std::unexpected(
           InternalFailure("global aggregate covering index metadata is invalid"));
@@ -830,7 +830,7 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregateNoncoveringIndexScan(
       const PhysicalIndexScanNode& index) {
-    if (index.covering || index.direction != PhysicalScanDirection::kForward ||
+    if (index.covering || index.direction != PhysicalScanDirection::Forward ||
         !cursor_.has_value() || !index_cursor_.has_value() || !index_rowid_register_.has_value() ||
         (index.equalities.empty() && !index.range.has_value())) {
       return std::unexpected(
@@ -1084,25 +1084,25 @@ class GlobalAggregateAccessEmitter final {
     BoundAggregateInvocationId invocation;
     BoundExpressionId argument;
     RegisterId argument_register;
-    BoundAggregateExtremumKind extremum = BoundAggregateExtremumKind::kNone;
+    BoundAggregateExtremumKind extremum = BoundAggregateExtremumKind::None;
     bool nullable = false;
   };
 
   enum class IndexedMinMaxNullPolicyKind : std::uint8_t {
-    kNone,
-    kUnconstrained,
-    kRuntimeIs,
+    None,
+    Unconstrained,
+    RuntimeIs,
   };
 
   struct IndexedMinMaxNullPolicy {
-    IndexedMinMaxNullPolicyKind kind = IndexedMinMaxNullPolicyKind::kNone;
+    IndexedMinMaxNullPolicyKind kind = IndexedMinMaxNullPolicyKind::None;
     std::optional<BoundExpressionId> runtime_key{};
   };
 
   enum class IndexedMinMaxPassRegion : std::uint8_t {
-    kSelected,
-    kNonNull,
-    kNull,
+    Selected,
+    NonNull,
+    Null,
   };
 
   struct IndexedMinMaxPassExits {
@@ -1131,7 +1131,7 @@ class GlobalAggregateAccessEmitter final {
     }
     const BoundAggregateExtremumKind extremum =
         aggregate_functions_[invocation.function.value()].extremum;
-    if (extremum == BoundAggregateExtremumKind::kNone) {
+    if (extremum == BoundAggregateExtremumKind::None) {
       return std::unexpected(InternalFailure("indexed MIN/MAX extremum is invalid"));
     }
     return IndexedMinMaxRuntime{
@@ -1140,7 +1140,7 @@ class GlobalAggregateAccessEmitter final {
         .argument_register = AssumeValue(aggregate_argument_blocks_[invocation_id.value()]),
         .extremum = extremum,
         .nullable = aggregate_.min_max->null_strategy ==
-                    PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback,
+                    PhysicalMinMaxNullStrategy::NonNullFirstWithSingleNullFallback,
     };
   }
 
@@ -1177,8 +1177,8 @@ class GlobalAggregateAccessEmitter final {
     }
     if (!aggregate_.min_max->argument_fixed_by_equality) {
       return IndexedMinMaxNullPolicy{
-          .kind = index.range.has_value() ? IndexedMinMaxNullPolicyKind::kNone
-                                          : IndexedMinMaxNullPolicyKind::kUnconstrained,
+          .kind = index.range.has_value() ? IndexedMinMaxNullPolicyKind::None
+                                          : IndexedMinMaxNullPolicyKind::Unconstrained,
       };
     }
     const std::optional<ColumnId> argument_column =
@@ -1195,7 +1195,7 @@ class GlobalAggregateAccessEmitter final {
       return IndexedMinMaxNullPolicy{};
     }
     return IndexedMinMaxNullPolicy{
-        .kind = IndexedMinMaxNullPolicyKind::kRuntimeIs,
+        .kind = IndexedMinMaxNullPolicyKind::RuntimeIs,
         .runtime_key = equality->key,
     };
   }
@@ -1218,7 +1218,7 @@ class GlobalAggregateAccessEmitter final {
       }
       return {};
     }
-    if (index.direction == PhysicalScanDirection::kForward) {
+    if (index.direction == PhysicalScanDirection::Forward) {
       auto rewound = ConvertProgramResult(builder_.EmitRewind(index_cursor, missing),
                                           "unable to emit indexed MIN/MAX rewind");
       if (!rewound.has_value()) {
@@ -1279,9 +1279,9 @@ class GlobalAggregateAccessEmitter final {
     if (!key_count.has_value()) {
       return std::unexpected(std::move(key_count.error()));
     }
-    const IndexSeekMode mode = index.direction == PhysicalScanDirection::kForward
-                                   ? IndexSeekMode::kGreaterOrEqual
-                                   : IndexSeekMode::kLessOrEqual;
+    const IndexSeekMode mode = index.direction == PhysicalScanDirection::Forward
+                                   ? IndexSeekMode::GreaterOrEqual
+                                   : IndexSeekMode::LessOrEqual;
     auto sought =
         ConvertProgramResult(builder_.EmitSeekIndex(index_cursor, AssumeValue(index_key_first_),
                                                     *key_count, missing, mode),
@@ -1295,19 +1295,19 @@ class GlobalAggregateAccessEmitter final {
   [[nodiscard]] LoweringResult<void> EmitIndexedMinMaxNonNullPosition(
       const PhysicalIndexScanNode& index, const IndexTraversal& traversal,
       const IndexedMinMaxRuntime& runtime, CursorId index_cursor, Label missing) {
-    if (runtime.extremum == BoundAggregateExtremumKind::kMaximum) {
+    if (runtime.extremum == BoundAggregateExtremumKind::Maximum) {
       return EmitIndexedMinMaxPosition(index, traversal, index_cursor, missing);
     }
-    if (runtime.extremum != BoundAggregateExtremumKind::kMinimum) {
+    if (runtime.extremum != BoundAggregateExtremumKind::Minimum) {
       return std::unexpected(InternalFailure("indexed MIN/MAX extremum is invalid"));
     }
     auto key_count = EmitIndexedMinMaxNullKey(index);
     if (!key_count.has_value()) {
       return std::unexpected(std::move(key_count.error()));
     }
-    const IndexSeekMode mode = index.direction == PhysicalScanDirection::kForward
-                                   ? IndexSeekMode::kGreater
-                                   : IndexSeekMode::kLess;
+    const IndexSeekMode mode = index.direction == PhysicalScanDirection::Forward
+                                   ? IndexSeekMode::Greater
+                                   : IndexSeekMode::Less;
     auto sought =
         ConvertProgramResult(builder_.EmitSeekIndex(index_cursor, AssumeValue(index_key_first_),
                                                     *key_count, missing, mode),
@@ -1340,15 +1340,15 @@ class GlobalAggregateAccessEmitter final {
       const PhysicalIndexScanNode& index, const IndexTraversal& traversal,
       const IndexedMinMaxRuntime& runtime, CursorId index_cursor, std::uint32_t key_count,
       Label end) {
-    if (runtime.extremum == BoundAggregateExtremumKind::kMinimum) {
+    if (runtime.extremum == BoundAggregateExtremumKind::Minimum) {
       return EmitIndexedMinMaxEndCheck(index, traversal, index_cursor, key_count, end);
     }
-    if (runtime.extremum != BoundAggregateExtremumKind::kMaximum) {
+    if (runtime.extremum != BoundAggregateExtremumKind::Maximum) {
       return std::unexpected(InternalFailure("indexed MIN/MAX extremum is invalid"));
     }
-    const IndexRangeEndMode mode = index.direction == PhysicalScanDirection::kForward
-                                       ? IndexRangeEndMode::kExclusive
-                                       : IndexRangeEndMode::kReverseExclusive;
+    const IndexRangeEndMode mode = index.direction == PhysicalScanDirection::Forward
+                                       ? IndexRangeEndMode::Exclusive
+                                       : IndexRangeEndMode::ReverseExclusive;
     auto checked =
         ConvertProgramResult(builder_.EmitCheckIndexRange(
                                  index_cursor, AssumeValue(index_key_first_), key_count, end, mode),
@@ -1362,9 +1362,9 @@ class GlobalAggregateAccessEmitter final {
   [[nodiscard]] LoweringResult<void> EmitIndexedMinMaxNullEndCheck(
       const PhysicalIndexScanNode& index, CursorId index_cursor, std::uint32_t key_count,
       Label end) {
-    const IndexRangeEndMode mode = index.direction == PhysicalScanDirection::kForward
-                                       ? IndexRangeEndMode::kInclusive
-                                       : IndexRangeEndMode::kReverseInclusive;
+    const IndexRangeEndMode mode = index.direction == PhysicalScanDirection::Forward
+                                       ? IndexRangeEndMode::Inclusive
+                                       : IndexRangeEndMode::ReverseInclusive;
     auto checked =
         ConvertProgramResult(builder_.EmitCheckIndexRange(
                                  index_cursor, AssumeValue(index_key_first_), key_count, end, mode),
@@ -1379,10 +1379,10 @@ class GlobalAggregateAccessEmitter final {
       const PhysicalIndexScanNode& index, const IndexTraversal& traversal,
       const IndexedMinMaxRuntime& runtime, CursorId index_cursor, std::uint32_t key_count,
       Label end, IndexedMinMaxPassRegion region) {
-    if (region == IndexedMinMaxPassRegion::kNull) {
+    if (region == IndexedMinMaxPassRegion::Null) {
       return EmitIndexedMinMaxNullEndCheck(index, index_cursor, key_count, end);
     }
-    if (region == IndexedMinMaxPassRegion::kNonNull) {
+    if (region == IndexedMinMaxPassRegion::NonNull) {
       return EmitIndexedMinMaxNonNullEndCheck(index, traversal, runtime, index_cursor, key_count,
                                               end);
     }
@@ -1414,7 +1414,7 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitIndexedMinMaxAdvance(const PhysicalIndexScanNode& index,
                                                               CursorId cursor, Label candidate) {
-    if (index.direction == PhysicalScanDirection::kForward) {
+    if (index.direction == PhysicalScanDirection::Forward) {
       auto next = ConvertProgramResult(builder_.EmitNext(cursor, candidate),
                                        "unable to emit indexed MIN/MAX next");
       if (!next.has_value()) {
@@ -1478,7 +1478,7 @@ class GlobalAggregateAccessEmitter final {
       }
     }
     std::uint32_t end_key_count = 0;
-    if (region == IndexedMinMaxPassRegion::kNull) {
+    if (region == IndexedMinMaxPassRegion::Null) {
       auto positioned = EmitIndexedMinMaxNullPosition(index, index_cursor, *missing);
       if (!positioned.has_value()) {
         return std::unexpected(std::move(positioned.error()));
@@ -1486,15 +1486,15 @@ class GlobalAggregateAccessEmitter final {
       end_key_count = *positioned;
     } else {
       LoweringResult<void> positioned =
-          region == IndexedMinMaxPassRegion::kNonNull
+          region == IndexedMinMaxPassRegion::NonNull
               ? EmitIndexedMinMaxNonNullPosition(index, traversal, runtime, index_cursor, *missing)
               : EmitIndexedMinMaxPosition(index, traversal, index_cursor, *missing);
       if (!positioned.has_value()) {
         return std::unexpected(std::move(positioned.error()));
       }
       LoweringResult<std::uint32_t> count =
-          region == IndexedMinMaxPassRegion::kNonNull &&
-                  runtime.extremum == BoundAggregateExtremumKind::kMaximum
+          region == IndexedMinMaxPassRegion::NonNull &&
+                  runtime.extremum == BoundAggregateExtremumKind::Maximum
               ? EmitIndexedMinMaxNullKey(index)
               : EmitIndexedMinMaxEndKey(index, traversal, index_cursor, *missing);
       if (!count.has_value()) {
@@ -1503,9 +1503,9 @@ class GlobalAggregateAccessEmitter final {
       end_key_count = *count;
     }
 
-    const bool has_end_key = region == IndexedMinMaxPassRegion::kNull ||
-                             (region == IndexedMinMaxPassRegion::kNonNull &&
-                              runtime.extremum == BoundAggregateExtremumKind::kMaximum) ||
+    const bool has_end_key = region == IndexedMinMaxPassRegion::Null ||
+                             (region == IndexedMinMaxPassRegion::NonNull &&
+                              runtime.extremum == BoundAggregateExtremumKind::Maximum) ||
                              traversal.has_end_key;
     std::optional<Label> first_end;
     if (has_end_key) {
@@ -1730,7 +1730,7 @@ class GlobalAggregateAccessEmitter final {
       return std::unexpected(std::move(null_policy.error()));
     }
     std::optional<Label> runtime_null_pass;
-    if (null_policy->kind == IndexedMinMaxNullPolicyKind::kRuntimeIs) {
+    if (null_policy->kind == IndexedMinMaxNullPolicyKind::RuntimeIs) {
       if (!null_policy->runtime_key.has_value()) {
         return std::unexpected(InternalFailure("indexed MIN/MAX runtime IS key is unavailable"));
       }
@@ -1743,20 +1743,20 @@ class GlobalAggregateAccessEmitter final {
       if (!key.has_value()) {
         return std::unexpected(std::move(key.error()));
       }
-      if (auto jumped = EmitJumpIf(*key, JumpCondition::kIfNull, *label); !jumped.has_value()) {
+      if (auto jumped = EmitJumpIf(*key, JumpCondition::IfNull, *label); !jumped.has_value()) {
         return jumped;
       }
     }
     const IndexedMinMaxPassRegion first_region =
-        null_policy->kind == IndexedMinMaxNullPolicyKind::kUnconstrained
-            ? IndexedMinMaxPassRegion::kNonNull
-            : IndexedMinMaxPassRegion::kSelected;
+        null_policy->kind == IndexedMinMaxNullPolicyKind::Unconstrained
+            ? IndexedMinMaxPassRegion::NonNull
+            : IndexedMinMaxPassRegion::Selected;
     auto first = EmitIndexedMinMaxIndexPass(index, traversal, *runtime, index_cursor, table_cursor,
                                             std::nullopt, first_region);
     if (!first.has_value()) {
       return std::unexpected(std::move(first.error()));
     }
-    if (null_policy->kind == IndexedMinMaxNullPolicyKind::kUnconstrained) {
+    if (null_policy->kind == IndexedMinMaxNullPolicyKind::Unconstrained) {
       auto fallback = CreateLabel();
       if (!fallback.has_value()) {
         return std::unexpected(std::move(fallback.error()));
@@ -1770,7 +1770,7 @@ class GlobalAggregateAccessEmitter final {
       }
       auto null_pass =
           EmitIndexedMinMaxIndexPass(index, traversal, *runtime, index_cursor, table_cursor,
-                                     JumpCondition::kIfNotNull, IndexedMinMaxPassRegion::kNull);
+                                     JumpCondition::IfNotNull, IndexedMinMaxPassRegion::Null);
       if (!null_pass.has_value()) {
         return std::unexpected(std::move(null_pass.error()));
       }
@@ -1791,7 +1791,7 @@ class GlobalAggregateAccessEmitter final {
       }
       auto null_pass =
           EmitIndexedMinMaxIndexPass(index, traversal, *runtime, index_cursor, table_cursor,
-                                     JumpCondition::kIfNotNull, IndexedMinMaxPassRegion::kSelected);
+                                     JumpCondition::IfNotNull, IndexedMinMaxPassRegion::Selected);
       if (!null_pass.has_value()) {
         return std::unexpected(std::move(null_pass.error()));
       }
@@ -1820,7 +1820,7 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitIndexedMinMaxTableScan() {
     if (table_scan_ == nullptr || !cursor_.has_value() || !aggregate_.min_max.has_value() ||
-        aggregate_.min_max->null_strategy != PhysicalMinMaxNullStrategy::kNone) {
+        aggregate_.min_max->null_strategy != PhysicalMinMaxNullStrategy::None) {
       return std::unexpected(InternalFailure("indexed MIN/MAX table metadata is invalid"));
     }
     const CursorId cursor = AssumeValue(cursor_);
@@ -1868,7 +1868,7 @@ class GlobalAggregateAccessEmitter final {
       }
       advance = *label;
     }
-    if (table_scan_->source_kind == BoundSourceKind::kVirtualTable) {
+    if (table_scan_->source_kind == BoundSourceKind::VirtualTable) {
       if (!table_scan_->virtual_table.has_value()) {
         return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
       }
@@ -1879,7 +1879,7 @@ class GlobalAggregateAccessEmitter final {
       }
     } else {
       LoweringResult<InstructionAddress> positioned =
-          table_scan_->direction == PhysicalScanDirection::kForward
+          table_scan_->direction == PhysicalScanDirection::Forward
               ? ConvertProgramResult(builder_.EmitRewind(cursor, *exhausted),
                                      "unable to emit indexed MIN/MAX table rewind")
               : ConvertProgramResult(builder_.EmitLast(cursor, *exhausted),
@@ -1910,8 +1910,8 @@ class GlobalAggregateAccessEmitter final {
         return bound;
       }
       LoweringResult<InstructionAddress> advanced =
-          (table_scan_->source_kind == BoundSourceKind::kVirtualTable ||
-           table_scan_->direction == PhysicalScanDirection::kForward)
+          (table_scan_->source_kind == BoundSourceKind::VirtualTable ||
+           table_scan_->direction == PhysicalScanDirection::Forward)
               ? ConvertProgramResult(builder_.EmitNext(cursor, *row),
                                      "unable to emit indexed MIN/MAX table next")
               : ConvertProgramResult(builder_.EmitPrevious(cursor, *row),
@@ -1947,7 +1947,7 @@ class GlobalAggregateAccessEmitter final {
   }
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregatePlan() {
-    if (aggregate_.strategy == PhysicalAggregateStrategy::kIndexedMinMax) {
+    if (aggregate_.strategy == PhysicalAggregateStrategy::IndexedMinMax) {
       if (table_scan_ != nullptr) {
         return EmitIndexedMinMaxTableScan();
       }
@@ -1963,7 +1963,7 @@ class GlobalAggregateAccessEmitter final {
       return std::unexpected(
           UnsupportedFailure("indexed global aggregate lowering is not implemented"));
     }
-    if (aggregate_.strategy != PhysicalAggregateStrategy::kGlobal) {
+    if (aggregate_.strategy != PhysicalAggregateStrategy::Global) {
       return std::unexpected(UnsupportedFailure("grouped aggregate lowering is not implemented"));
     }
     if (std::holds_alternative<PhysicalEmptyNode>(leaf_.payload)) {

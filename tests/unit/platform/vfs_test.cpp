@@ -38,7 +38,7 @@ namespace {
 }
 
 [[nodiscard]] Error IoError(std::string message = "injected I/O failure") {
-  return Error::Create(ErrorCode::kIo, std::move(message));
+  return Error::Create(ErrorCode::Io, std::move(message));
 }
 
 template <typename Enum>
@@ -69,7 +69,7 @@ class FakeFile final : public File {
   ByteBuffer shared_memory{ByteCount{64}};
   FileProperties properties{
       .sector_size = ByteCount{4096},
-      .device_characteristics = DeviceCharacteristics{}.With(DeviceCapability::kPowersafeOverwrite),
+      .device_characteristics = DeviceCharacteristics{}.With(DeviceCapability::PowersafeOverwrite),
   };
 
   std::size_t read_calls = 0;
@@ -90,15 +90,15 @@ class FakeFile final : public File {
   std::vector<std::byte> last_write;
   FileSize last_truncate_size;
   SyncOptions last_sync;
-  DatabaseLock last_lock = DatabaseLock::kNone;
-  DatabaseLock last_unlock = DatabaseLock::kNone;
+  DatabaseLock last_lock = DatabaseLock::None;
+  DatabaseLock last_unlock = DatabaseLock::None;
   SharedMemoryRegionIndex last_region;
   ByteCount last_region_size;
-  SharedMemoryMapMode last_map_mode = SharedMemoryMapMode::kExistingOnly;
+  SharedMemoryMapMode last_map_mode = SharedMemoryMapMode::ExistingOnly;
   SharedMemoryLockRange last_shared_memory_lock;
-  SharedMemoryLockOperation last_shared_memory_operation = SharedMemoryLockOperation::kLock;
-  SharedMemoryLockMode last_shared_memory_mode = SharedMemoryLockMode::kShared;
-  SharedMemoryUnmapMode last_unmap_mode = SharedMemoryUnmapMode::kKeep;
+  SharedMemoryLockOperation last_shared_memory_operation = SharedMemoryLockOperation::Lock;
+  SharedMemoryLockMode last_shared_memory_mode = SharedMemoryLockMode::Shared;
+  SharedMemoryUnmapMode last_unmap_mode = SharedMemoryUnmapMode::Keep;
 
  protected:
   Result<ByteCount> DoReadAt(MutableByteView destination, FileOffset offset) override {
@@ -232,7 +232,7 @@ class FakeVfs final : public Vfs {
   std::optional<Error> sleep_error;
   std::optional<Error> time_error;
   bool throw_delete_bad_alloc = false;
-  FileAccessMode opened_access = FileAccessMode::kReadWrite;
+  FileAccessMode opened_access = FileAccessMode::ReadWrite;
   bool return_null_file = false;
   bool access_result = true;
   std::string full_path_result = "/absolute/database.sqlite";
@@ -251,9 +251,9 @@ class FakeVfs final : public Vfs {
   std::optional<std::string> last_open_path;
   FileOpenOptions last_open_options;
   std::string last_delete_path;
-  DirectorySync last_directory_sync = DirectorySync::kNo;
+  DirectorySync last_directory_sync = DirectorySync::No;
   std::string last_access_path;
-  FileAccessQuery last_access_query = FileAccessQuery::kExists;
+  FileAccessQuery last_access_query = FileAccessQuery::Exists;
   std::string last_full_path_input;
   std::chrono::microseconds last_sleep_request{0};
 
@@ -340,8 +340,8 @@ class FakeVfs final : public Vfs {
 
 [[nodiscard]] FileOpenOptions ReadWriteMainDatabaseOptions() {
   return FileOpenOptions{
-      .kind = FileKind::kMainDatabase,
-      .access = FileAccessMode::kReadWrite,
+      .kind = FileKind::MainDatabase,
+      .access = FileAccessMode::ReadWrite,
       .create = true,
       .allow_read_only_fallback = true,
   };
@@ -349,19 +349,19 @@ class FakeVfs final : public Vfs {
 
 TEST(DeviceCharacteristics, TracksCapabilitiesAndAtomicWriteSizes) {
   const DeviceCharacteristics characteristics = DeviceCharacteristics{}
-                                                    .With(DeviceCapability::kAtomic4K)
-                                                    .With(DeviceCapability::kSafeAppend)
-                                                    .With(DeviceCapability::kPowersafeOverwrite);
+                                                    .With(DeviceCapability::Atomic4K)
+                                                    .With(DeviceCapability::SafeAppend)
+                                                    .With(DeviceCapability::PowersafeOverwrite);
 
-  EXPECT_TRUE(characteristics.Has(DeviceCapability::kAtomic4K));
-  EXPECT_TRUE(characteristics.Has(DeviceCapability::kSafeAppend));
-  EXPECT_TRUE(characteristics.Has(DeviceCapability::kPowersafeOverwrite));
-  EXPECT_FALSE(characteristics.Has(DeviceCapability::kAtomic8K));
+  EXPECT_TRUE(characteristics.Has(DeviceCapability::Atomic4K));
+  EXPECT_TRUE(characteristics.Has(DeviceCapability::SafeAppend));
+  EXPECT_TRUE(characteristics.Has(DeviceCapability::PowersafeOverwrite));
+  EXPECT_FALSE(characteristics.Has(DeviceCapability::Atomic8K));
   EXPECT_TRUE(characteristics.SupportsAtomicWriteSize(ByteCount{4096}));
   EXPECT_FALSE(characteristics.SupportsAtomicWriteSize(ByteCount{8192}));
   EXPECT_FALSE(characteristics.SupportsAtomicWriteSize(ByteCount{0}));
 
-  const DeviceCharacteristics all_atomic = DeviceCharacteristics{}.With(DeviceCapability::kAtomic);
+  const DeviceCharacteristics all_atomic = DeviceCharacteristics{}.With(DeviceCapability::Atomic);
   EXPECT_TRUE(all_atomic.SupportsAtomicWriteSize(ByteCount{3}));
 }
 
@@ -402,13 +402,13 @@ TEST(FileContracts, RejectsReadOverreportAndPreservesBackendErrors) {
   const auto overreported = file.ReadAt(buffer.mutable_view(), FileOffset{0});
 
   ASSERT_FALSE(overreported.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, overreported.error().code());
+  EXPECT_EQ(ErrorCode::Internal, overreported.error().code());
 
   file.reported_read_size.reset();
   file.read_error = IoError();
   const auto failed = file.ReadAt(buffer.mutable_view(), FileOffset{0});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
 }
 
 TEST(FileContracts, SkipsEmptyIoAndRejectsOverflowingRanges) {
@@ -433,8 +433,8 @@ TEST(FileContracts, SkipsEmptyIoAndRejectsOverflowingRanges) {
 
   ASSERT_FALSE(read_overflow.has_value());
   ASSERT_FALSE(write_overflow.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, read_overflow.error().code());
-  EXPECT_EQ(ErrorCode::kTooLarge, write_overflow.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, read_overflow.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, write_overflow.error().code());
 }
 
 TEST(FileContracts, ForwardsExactWritesTruncationAndSize) {
@@ -456,22 +456,22 @@ TEST(FileContracts, ForwardsExactWritesTruncationAndSize) {
   file.write_error = IoError();
   const auto failed = file.WriteAt(source.view(), FileOffset{0});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
 }
 
 TEST(FileContracts, ValidatesSyncAndDatabaseLockOperations) {
   FakeFile file;
   const SyncOptions full_data_only{
-      .mode = SyncMode::kFull,
+      .mode = SyncMode::Full,
       .data_only = true,
   };
 
   EXPECT_TRUE(file.Sync(full_data_only).has_value());
   EXPECT_EQ(full_data_only, file.last_sync);
-  EXPECT_TRUE(file.Lock(DatabaseLock::kShared).has_value());
-  EXPECT_EQ(DatabaseLock::kShared, file.last_lock);
-  EXPECT_TRUE(file.Unlock(DatabaseLock::kNone).has_value());
-  EXPECT_EQ(DatabaseLock::kNone, file.last_unlock);
+  EXPECT_TRUE(file.Lock(DatabaseLock::Shared).has_value());
+  EXPECT_EQ(DatabaseLock::Shared, file.last_lock);
+  EXPECT_TRUE(file.Unlock(DatabaseLock::None).has_value());
+  EXPECT_EQ(DatabaseLock::None, file.last_unlock);
 
   file.reserved_lock = true;
   const auto reserved = file.HasReservedLock();
@@ -480,23 +480,23 @@ TEST(FileContracts, ValidatesSyncAndDatabaseLockOperations) {
 
   const auto invalid_sync =
       file.Sync(SyncOptions{.mode = InvalidEnumValue<SyncMode>(9), .data_only = false});
-  const auto invalid_lock = file.Lock(DatabaseLock::kNone);
-  const auto pending_lock = file.Lock(DatabaseLock::kPending);
-  const auto invalid_unlock = file.Unlock(DatabaseLock::kReserved);
+  const auto invalid_lock = file.Lock(DatabaseLock::None);
+  const auto pending_lock = file.Lock(DatabaseLock::Pending);
+  const auto invalid_unlock = file.Unlock(DatabaseLock::Reserved);
 
   ASSERT_FALSE(invalid_sync.has_value());
   ASSERT_FALSE(invalid_lock.has_value());
   ASSERT_FALSE(pending_lock.has_value());
   ASSERT_FALSE(invalid_unlock.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_sync.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_lock.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, pending_lock.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_unlock.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_sync.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_lock.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, pending_lock.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_unlock.error().code());
 
-  file.lock_error = Error::Create(ErrorCode::kBusy, "lock conflict");
-  const auto busy = file.Lock(DatabaseLock::kExclusive);
+  file.lock_error = Error::Create(ErrorCode::Busy, "lock conflict");
+  const auto busy = file.Lock(DatabaseLock::Exclusive);
   ASSERT_FALSE(busy.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy.error().code());
 }
 
 TEST(FileContracts, ExposesDurabilityProperties) {
@@ -506,19 +506,19 @@ TEST(FileContracts, ExposesDurabilityProperties) {
 
   ASSERT_TRUE(properties.has_value());
   EXPECT_EQ(ByteCount{4096}, properties->sector_size);
-  EXPECT_TRUE(properties->device_characteristics.Has(DeviceCapability::kPowersafeOverwrite));
+  EXPECT_TRUE(properties->device_characteristics.Has(DeviceCapability::PowersafeOverwrite));
 
   file.properties.sector_size = ByteCount{0};
   const auto invalid = file.Properties();
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, invalid.error().code());
+  EXPECT_EQ(ErrorCode::Internal, invalid.error().code());
 }
 
 TEST(FileContracts, ValidatesSharedMemoryMappings) {
   FakeFile file;
 
   const auto mapped =
-      file.MapSharedMemory(SharedMemoryRegionIndex{3}, ByteCount{32}, SharedMemoryMapMode::kExtend);
+      file.MapSharedMemory(SharedMemoryRegionIndex{3}, ByteCount{32}, SharedMemoryMapMode::Extend);
 
   ASSERT_TRUE(mapped.has_value());
   ASSERT_TRUE(mapped->has_value());
@@ -527,31 +527,31 @@ TEST(FileContracts, ValidatesSharedMemoryMappings) {
   EXPECT_EQ(ByteValue(0x7f), file.shared_memory.view().front());
   EXPECT_EQ(SharedMemoryRegionIndex{3}, file.last_region);
   EXPECT_EQ(ByteCount{32}, file.last_region_size);
-  EXPECT_EQ(SharedMemoryMapMode::kExtend, file.last_map_mode);
+  EXPECT_EQ(SharedMemoryMapMode::Extend, file.last_map_mode);
 
   file.shared_memory_absent = true;
   const auto absent = file.MapSharedMemory(SharedMemoryRegionIndex{4}, ByteCount{32},
-                                           SharedMemoryMapMode::kExistingOnly);
+                                           SharedMemoryMapMode::ExistingOnly);
   ASSERT_TRUE(absent.has_value());
   EXPECT_FALSE(absent->has_value());
 
   const auto empty = file.MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{0},
-                                          SharedMemoryMapMode::kExistingOnly);
+                                          SharedMemoryMapMode::ExistingOnly);
   ASSERT_FALSE(empty.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, empty.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, empty.error().code());
 
   file.shared_memory_absent = false;
   file.shared_memory_wrong_size = true;
   const auto wrong_size = file.MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{32},
-                                               SharedMemoryMapMode::kExistingOnly);
+                                               SharedMemoryMapMode::ExistingOnly);
   ASSERT_FALSE(wrong_size.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, wrong_size.error().code());
+  EXPECT_EQ(ErrorCode::Internal, wrong_size.error().code());
 
   const ByteCount overflowing_region_size{(std::numeric_limits<std::uint64_t>::max() / 2U) + 1U};
   const auto overflow = file.MapSharedMemory(SharedMemoryRegionIndex{1}, overflowing_region_size,
-                                             SharedMemoryMapMode::kExistingOnly);
+                                             SharedMemoryMapMode::ExistingOnly);
   ASSERT_FALSE(overflow.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, overflow.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, overflow.error().code());
 }
 
 TEST(FileContracts, ValidatesSharedMemoryLocksBarrierAndUnmap) {
@@ -559,44 +559,44 @@ TEST(FileContracts, ValidatesSharedMemoryLocksBarrierAndUnmap) {
   const SharedMemoryLockRange valid_range{.offset = 2, .count = 3};
   const SharedMemoryLockRange single_slot_range{.offset = 2, .count = 1};
 
-  EXPECT_TRUE(file.LockSharedMemory(valid_range, SharedMemoryLockOperation::kLock,
-                                    SharedMemoryLockMode::kExclusive)
+  EXPECT_TRUE(file.LockSharedMemory(valid_range, SharedMemoryLockOperation::Lock,
+                                    SharedMemoryLockMode::Exclusive)
                   .has_value());
   EXPECT_EQ(valid_range, file.last_shared_memory_lock);
-  EXPECT_EQ(SharedMemoryLockOperation::kLock, file.last_shared_memory_operation);
-  EXPECT_EQ(SharedMemoryLockMode::kExclusive, file.last_shared_memory_mode);
+  EXPECT_EQ(SharedMemoryLockOperation::Lock, file.last_shared_memory_operation);
+  EXPECT_EQ(SharedMemoryLockMode::Exclusive, file.last_shared_memory_mode);
 
   file.SharedMemoryBarrier();
   EXPECT_EQ(1U, file.shared_memory_barrier_calls);
 
-  EXPECT_TRUE(file.UnmapSharedMemory(SharedMemoryUnmapMode::kDelete).has_value());
-  EXPECT_EQ(SharedMemoryUnmapMode::kDelete, file.last_unmap_mode);
+  EXPECT_TRUE(file.UnmapSharedMemory(SharedMemoryUnmapMode::Delete).has_value());
+  EXPECT_EQ(SharedMemoryUnmapMode::Delete, file.last_unmap_mode);
 
   const auto zero_count =
       file.LockSharedMemory(SharedMemoryLockRange{.offset = 0, .count = 0},
-                            SharedMemoryLockOperation::kLock, SharedMemoryLockMode::kShared);
+                            SharedMemoryLockOperation::Lock, SharedMemoryLockMode::Shared);
   const auto out_of_range =
       file.LockSharedMemory(SharedMemoryLockRange{.offset = 7, .count = 2},
-                            SharedMemoryLockOperation::kUnlock, SharedMemoryLockMode::kExclusive);
+                            SharedMemoryLockOperation::Unlock, SharedMemoryLockMode::Exclusive);
   const auto invalid_operation =
       file.LockSharedMemory(single_slot_range, InvalidEnumValue<SharedMemoryLockOperation>(3),
-                            SharedMemoryLockMode::kShared);
-  const auto invalid_mode = file.LockSharedMemory(valid_range, SharedMemoryLockOperation::kLock,
+                            SharedMemoryLockMode::Shared);
+  const auto invalid_mode = file.LockSharedMemory(valid_range, SharedMemoryLockOperation::Lock,
                                                   InvalidEnumValue<SharedMemoryLockMode>(3));
   const auto multi_slot_shared =
       file.LockSharedMemory(SharedMemoryLockRange{.offset = 0, .count = 2},
-                            SharedMemoryLockOperation::kLock, SharedMemoryLockMode::kShared);
+                            SharedMemoryLockOperation::Lock, SharedMemoryLockMode::Shared);
 
   ASSERT_FALSE(zero_count.has_value());
   ASSERT_FALSE(out_of_range.has_value());
   ASSERT_FALSE(invalid_operation.has_value());
   ASSERT_FALSE(invalid_mode.has_value());
   ASSERT_FALSE(multi_slot_shared.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, zero_count.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, out_of_range.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_operation.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_mode.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, multi_slot_shared.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, zero_count.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, out_of_range.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_operation.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_mode.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, multi_slot_shared.error().code());
 }
 
 TEST(FileContracts, PreservesBackendFailures) {
@@ -614,14 +614,14 @@ TEST(FileContracts, PreservesBackendFailures) {
   const auto truncate = file.Truncate(FileSize{1});
   const auto sync = file.Sync(SyncOptions{});
   const auto size = file.Size();
-  const auto unlock = file.Unlock(DatabaseLock::kNone);
+  const auto unlock = file.Unlock(DatabaseLock::None);
   const auto reserved = file.HasReservedLock();
   const auto mapping = file.MapSharedMemory(SharedMemoryRegionIndex{0}, ByteCount{16},
-                                            SharedMemoryMapMode::kExistingOnly);
+                                            SharedMemoryMapMode::ExistingOnly);
   const auto shared_lock =
       file.LockSharedMemory(SharedMemoryLockRange{.offset = 0, .count = 1},
-                            SharedMemoryLockOperation::kLock, SharedMemoryLockMode::kShared);
-  const auto unmap = file.UnmapSharedMemory(SharedMemoryUnmapMode::kKeep);
+                            SharedMemoryLockOperation::Lock, SharedMemoryLockMode::Shared);
+  const auto unmap = file.UnmapSharedMemory(SharedMemoryUnmapMode::Keep);
 
   ASSERT_FALSE(truncate.has_value());
   ASSERT_FALSE(sync.has_value());
@@ -631,14 +631,14 @@ TEST(FileContracts, PreservesBackendFailures) {
   ASSERT_FALSE(mapping.has_value());
   ASSERT_FALSE(shared_lock.has_value());
   ASSERT_FALSE(unmap.has_value());
-  EXPECT_EQ(ErrorCode::kIo, truncate.error().code());
-  EXPECT_EQ(ErrorCode::kIo, sync.error().code());
-  EXPECT_EQ(ErrorCode::kIo, size.error().code());
-  EXPECT_EQ(ErrorCode::kIo, unlock.error().code());
-  EXPECT_EQ(ErrorCode::kIo, reserved.error().code());
-  EXPECT_EQ(ErrorCode::kIo, mapping.error().code());
-  EXPECT_EQ(ErrorCode::kIo, shared_lock.error().code());
-  EXPECT_EQ(ErrorCode::kIo, unmap.error().code());
+  EXPECT_EQ(ErrorCode::Io, truncate.error().code());
+  EXPECT_EQ(ErrorCode::Io, sync.error().code());
+  EXPECT_EQ(ErrorCode::Io, size.error().code());
+  EXPECT_EQ(ErrorCode::Io, unlock.error().code());
+  EXPECT_EQ(ErrorCode::Io, reserved.error().code());
+  EXPECT_EQ(ErrorCode::Io, mapping.error().code());
+  EXPECT_EQ(ErrorCode::Io, shared_lock.error().code());
+  EXPECT_EQ(ErrorCode::Io, unmap.error().code());
 }
 
 TEST(FileContracts, RejectsInvalidEnumValuesBeforeCallingBackend) {
@@ -654,10 +654,10 @@ TEST(FileContracts, RejectsInvalidEnumValuesBeforeCallingBackend) {
   ASSERT_FALSE(unlock.has_value());
   ASSERT_FALSE(mapping.has_value());
   ASSERT_FALSE(unmap.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, lock.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, unlock.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, mapping.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, unmap.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, lock.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, unlock.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, mapping.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, unmap.error().code());
   EXPECT_EQ(0U, file.lock_calls);
   EXPECT_EQ(0U, file.unlock_calls);
   EXPECT_EQ(0U, file.shared_memory_map_calls);
@@ -668,8 +668,8 @@ TEST(VfsContracts, ValidatesOpenRequestsBeforeCallingBackend) {
   FakeVfs vfs;
   const std::string embedded_nul{"bad\0path", 8};
   const FileOpenOptions read_only_create{
-      .kind = FileKind::kMainDatabase,
-      .access = FileAccessMode::kReadOnly,
+      .kind = FileKind::MainDatabase,
+      .access = FileAccessMode::ReadOnly,
       .create = true,
   };
   FileOpenOptions exclusive_without_create = ReadWriteMainDatabaseOptions();
@@ -678,7 +678,7 @@ TEST(VfsContracts, ValidatesOpenRequestsBeforeCallingBackend) {
   FileOpenOptions fallback_delete = ReadWriteMainDatabaseOptions();
   fallback_delete.delete_on_close = true;
   FileOpenOptions temporary = ReadWriteMainDatabaseOptions();
-  temporary.kind = FileKind::kTemporaryDatabase;
+  temporary.kind = FileKind::TemporaryDatabase;
   temporary.exclusive_create = true;
   temporary.delete_on_close = true;
 
@@ -697,13 +697,13 @@ TEST(VfsContracts, ValidatesOpenRequestsBeforeCallingBackend) {
   ASSERT_FALSE(embedded_nul_path.has_value());
   ASSERT_FALSE(missing_main_database_path.has_value());
   ASSERT_FALSE(noncanonical_temporary_open.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_create.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_exclusive.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_fallback_delete.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, empty_path.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, embedded_nul_path.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, missing_main_database_path.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, noncanonical_temporary_open.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_create.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_exclusive.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_fallback_delete.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, empty_path.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, embedded_nul_path.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, missing_main_database_path.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, noncanonical_temporary_open.error().code());
   EXPECT_EQ(0U, vfs.open_calls);
 }
 
@@ -715,13 +715,13 @@ TEST(VfsContracts, OpensNamedAndTemporaryFilesWithExplicitAccess) {
 
   ASSERT_TRUE(main_file.has_value());
   ASSERT_NE(nullptr, main_file->file);
-  EXPECT_EQ(FileAccessMode::kReadWrite, main_file->access);
+  EXPECT_EQ(FileAccessMode::ReadWrite, main_file->access);
   EXPECT_EQ(std::optional<std::string>{"database.sqlite"}, vfs.last_open_path);
   EXPECT_EQ(main_options, vfs.last_open_options);
 
   const FileOpenOptions temporary{
-      .kind = FileKind::kTemporaryDatabase,
-      .access = FileAccessMode::kReadWrite,
+      .kind = FileKind::TemporaryDatabase,
+      .access = FileAccessMode::ReadWrite,
       .create = true,
       .exclusive_create = true,
       .delete_on_close = true,
@@ -740,61 +740,61 @@ TEST(VfsContracts, ValidatesOpenedFileAndReadOnlyFallback) {
   const auto null_file = vfs.Open("database.sqlite", ReadWriteMainDatabaseOptions());
 
   ASSERT_FALSE(null_file.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, null_file.error().code());
+  EXPECT_EQ(ErrorCode::Internal, null_file.error().code());
 
   vfs.return_null_file = false;
-  vfs.opened_access = FileAccessMode::kReadOnly;
+  vfs.opened_access = FileAccessMode::ReadOnly;
   FileOpenOptions no_fallback = ReadWriteMainDatabaseOptions();
   no_fallback.allow_read_only_fallback = false;
   const auto rejected_fallback = vfs.Open("database.sqlite", no_fallback);
   ASSERT_FALSE(rejected_fallback.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, rejected_fallback.error().code());
+  EXPECT_EQ(ErrorCode::Internal, rejected_fallback.error().code());
 
   const auto accepted_fallback = vfs.Open("database.sqlite", ReadWriteMainDatabaseOptions());
   ASSERT_TRUE(accepted_fallback.has_value());
-  EXPECT_EQ(FileAccessMode::kReadOnly, accepted_fallback->access);
+  EXPECT_EQ(FileAccessMode::ReadOnly, accepted_fallback->access);
 
-  vfs.opened_access = FileAccessMode::kReadWrite;
+  vfs.opened_access = FileAccessMode::ReadWrite;
   const FileOpenOptions read_only{
-      .kind = FileKind::kMainDatabase,
-      .access = FileAccessMode::kReadOnly,
+      .kind = FileKind::MainDatabase,
+      .access = FileAccessMode::ReadOnly,
   };
   const auto elevated = vfs.Open("database.sqlite", read_only);
   ASSERT_FALSE(elevated.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, elevated.error().code());
+  EXPECT_EQ(ErrorCode::Internal, elevated.error().code());
 
   vfs.opened_access = InvalidEnumValue<FileAccessMode>(9);
   const auto invalid_access = vfs.Open("database.sqlite", ReadWriteMainDatabaseOptions());
   ASSERT_FALSE(invalid_access.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, invalid_access.error().code());
+  EXPECT_EQ(ErrorCode::Internal, invalid_access.error().code());
 }
 
 TEST(VfsContracts, ValidatesPathsAndForwardsPathOperations) {
   FakeVfs vfs;
   const std::string embedded_nul{"bad\0path", 8};
 
-  const auto empty_delete = vfs.Delete("", DirectorySync::kNo);
-  const auto invalid_access = vfs.Access(embedded_nul, FileAccessQuery::kExists);
+  const auto empty_delete = vfs.Delete("", DirectorySync::No);
+  const auto invalid_access = vfs.Access(embedded_nul, FileAccessQuery::Exists);
   const auto empty_full_path = vfs.FullPath("");
 
   ASSERT_FALSE(empty_delete.has_value());
   ASSERT_FALSE(invalid_access.has_value());
   ASSERT_FALSE(empty_full_path.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, empty_delete.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, invalid_access.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, empty_full_path.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, empty_delete.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, invalid_access.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, empty_full_path.error().code());
   EXPECT_EQ(0U, vfs.delete_calls);
   EXPECT_EQ(0U, vfs.access_calls);
   EXPECT_EQ(0U, vfs.full_path_calls);
 
-  EXPECT_TRUE(vfs.Delete("journal", DirectorySync::kYes).has_value());
+  EXPECT_TRUE(vfs.Delete("journal", DirectorySync::Yes).has_value());
   EXPECT_EQ("journal", vfs.last_delete_path);
-  EXPECT_EQ(DirectorySync::kYes, vfs.last_directory_sync);
+  EXPECT_EQ(DirectorySync::Yes, vfs.last_directory_sync);
 
-  const auto accessible = vfs.Access("database.sqlite", FileAccessQuery::kReadWrite);
+  const auto accessible = vfs.Access("database.sqlite", FileAccessQuery::ReadWrite);
   ASSERT_TRUE(accessible.has_value());
   EXPECT_TRUE(*accessible);
-  EXPECT_EQ(FileAccessQuery::kReadWrite, vfs.last_access_query);
+  EXPECT_EQ(FileAccessQuery::ReadWrite, vfs.last_access_query);
 
   const auto full_path = vfs.FullPath("database.sqlite");
   ASSERT_TRUE(full_path.has_value());
@@ -803,22 +803,22 @@ TEST(VfsContracts, ValidatesPathsAndForwardsPathOperations) {
   vfs.full_path_result.clear();
   const auto invalid_result = vfs.FullPath("database.sqlite");
   ASSERT_FALSE(invalid_result.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, invalid_result.error().code());
+  EXPECT_EQ(ErrorCode::Internal, invalid_result.error().code());
 
   vfs.full_path_result = std::string{"bad\0path", 8};
   const auto embedded_nul_result = vfs.FullPath("database.sqlite");
   ASSERT_FALSE(embedded_nul_result.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, embedded_nul_result.error().code());
+  EXPECT_EQ(ErrorCode::Internal, embedded_nul_result.error().code());
 }
 
 TEST(VfsContracts, TranslatesDeleteAllocationFailure) {
   FakeVfs vfs;
   vfs.throw_delete_bad_alloc = true;
 
-  const auto deleted = vfs.Delete("database.sqlite-journal", DirectorySync::kYes);
+  const auto deleted = vfs.Delete("database.sqlite-journal", DirectorySync::Yes);
 
   ASSERT_FALSE(deleted.has_value());
-  EXPECT_EQ(ErrorCode::kOutOfMemory, deleted.error().code());
+  EXPECT_EQ(ErrorCode::OutOfMemory, deleted.error().code());
   EXPECT_EQ(1U, vfs.delete_calls);
 }
 
@@ -844,14 +844,14 @@ TEST(VfsContracts, RequiresCompleteRandomnessAndSkipsEmptyRequests) {
   std::ranges::fill(output.mutable_view(), ByteValue(0xff));
   const auto incomplete = vfs.RandomBytes(output.mutable_view());
   ASSERT_FALSE(incomplete.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, incomplete.error().code());
+  EXPECT_EQ(ErrorCode::Internal, incomplete.error().code());
   EXPECT_TRUE(
       std::ranges::all_of(output.view(), [](std::byte value) { return value == ByteValue(0x00); }));
 
   vfs.randomness_size = ByteCount{5};
   const auto overreported = vfs.RandomBytes(output.mutable_view());
   ASSERT_FALSE(overreported.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, overreported.error().code());
+  EXPECT_EQ(ErrorCode::Internal, overreported.error().code());
 }
 
 TEST(VfsContracts, ValidatesSleepAndForwardsCurrentTime) {
@@ -871,12 +871,12 @@ TEST(VfsContracts, ValidatesSleepAndForwardsCurrentTime) {
 
   const auto negative = vfs.SleepFor(-1us);
   ASSERT_FALSE(negative.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, negative.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, negative.error().code());
 
   vfs.slept_for = 9us;
   const auto underreported = vfs.SleepFor(10us);
   ASSERT_FALSE(underreported.has_value());
-  EXPECT_EQ(ErrorCode::kInternal, underreported.error().code());
+  EXPECT_EQ(ErrorCode::Internal, underreported.error().code());
 
   const auto now = vfs.CurrentTime();
   ASSERT_TRUE(now.has_value());
@@ -892,11 +892,11 @@ TEST(VfsContracts, PreservesBackendFailures) {
 
   FakeVfs delete_vfs{};
   delete_vfs.delete_error = injected;
-  const auto deleted = delete_vfs.Delete("database.sqlite", DirectorySync::kNo);
+  const auto deleted = delete_vfs.Delete("database.sqlite", DirectorySync::No);
 
   FakeVfs access_vfs{};
   access_vfs.access_error = injected;
-  const auto access = access_vfs.Access("database.sqlite", FileAccessQuery::kExists);
+  const auto access = access_vfs.Access("database.sqlite", FileAccessQuery::Exists);
 
   FakeVfs path_vfs{};
   path_vfs.full_path_error = injected;
@@ -922,13 +922,13 @@ TEST(VfsContracts, PreservesBackendFailures) {
   ASSERT_FALSE(randomness.has_value());
   ASSERT_FALSE(sleep.has_value());
   ASSERT_FALSE(time.has_value());
-  EXPECT_EQ(ErrorCode::kIo, open.error().code());
-  EXPECT_EQ(ErrorCode::kIo, deleted.error().code());
-  EXPECT_EQ(ErrorCode::kIo, access.error().code());
-  EXPECT_EQ(ErrorCode::kIo, full_path.error().code());
-  EXPECT_EQ(ErrorCode::kIo, randomness.error().code());
-  EXPECT_EQ(ErrorCode::kIo, sleep.error().code());
-  EXPECT_EQ(ErrorCode::kIo, time.error().code());
+  EXPECT_EQ(ErrorCode::Io, open.error().code());
+  EXPECT_EQ(ErrorCode::Io, deleted.error().code());
+  EXPECT_EQ(ErrorCode::Io, access.error().code());
+  EXPECT_EQ(ErrorCode::Io, full_path.error().code());
+  EXPECT_EQ(ErrorCode::Io, randomness.error().code());
+  EXPECT_EQ(ErrorCode::Io, sleep.error().code());
+  EXPECT_EQ(ErrorCode::Io, time.error().code());
 }
 
 TEST(VfsContracts, RejectsInvalidEnumValuesBeforeCallingBackend) {
@@ -947,10 +947,10 @@ TEST(VfsContracts, RejectsInvalidEnumValuesBeforeCallingBackend) {
   ASSERT_FALSE(open_access.has_value());
   ASSERT_FALSE(deleted.has_value());
   ASSERT_FALSE(access.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, open_kind.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, open_access.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, deleted.error().code());
-  EXPECT_EQ(ErrorCode::kMisuse, access.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, open_kind.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, open_access.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, deleted.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, access.error().code());
   EXPECT_EQ(0U, vfs.open_calls);
   EXPECT_EQ(0U, vfs.delete_calls);
   EXPECT_EQ(0U, vfs.access_calls);
@@ -978,7 +978,7 @@ TEST(VfsInstrumentation, CountsOnlyValidatedBackendDispatches) {
     EXPECT_FALSE(invalid.has_value());
   }
 
-  EXPECT_EQ(3U, counters.Value(Counter::kVfsCalls));
+  EXPECT_EQ(3U, counters.Value(Counter::VfsCalls));
 }
 #endif
 

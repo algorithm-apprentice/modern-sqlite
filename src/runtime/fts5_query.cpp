@@ -37,23 +37,23 @@ namespace {
 }
 
 enum class QTokKind : std::uint8_t {
-  kEof,
-  kWord,
-  kQuoted,
-  kLParen,
-  kRParen,
-  kLBrace,
-  kRBrace,
-  kColon,
-  kPlus,
-  kStar,
-  kCaret,
-  kMinus,
-  kComma,
+  Eof,
+  Word,
+  Quoted,
+  LParen,
+  RParen,
+  LBrace,
+  RBrace,
+  Colon,
+  Plus,
+  Star,
+  Caret,
+  Minus,
+  Comma,
 };
 
 struct QTok {
-  QTokKind kind = QTokKind::kEof;
+  QTokKind kind = QTokKind::Eof;
   std::string text{};
 };
 
@@ -70,43 +70,43 @@ struct QTok {
     const char ch = input[i];
     switch (ch) {
       case '(':
-        out.push_back(QTok{.kind = QTokKind::kLParen, .text = "("});
+        out.push_back(QTok{.kind = QTokKind::LParen, .text = "("});
         ++i;
         continue;
       case ')':
-        out.push_back(QTok{.kind = QTokKind::kRParen, .text = ")"});
+        out.push_back(QTok{.kind = QTokKind::RParen, .text = ")"});
         ++i;
         continue;
       case '{':
-        out.push_back(QTok{.kind = QTokKind::kLBrace, .text = "{"});
+        out.push_back(QTok{.kind = QTokKind::LBrace, .text = "{"});
         ++i;
         continue;
       case '}':
-        out.push_back(QTok{.kind = QTokKind::kRBrace, .text = "}"});
+        out.push_back(QTok{.kind = QTokKind::RBrace, .text = "}"});
         ++i;
         continue;
       case ':':
-        out.push_back(QTok{.kind = QTokKind::kColon, .text = ":"});
+        out.push_back(QTok{.kind = QTokKind::Colon, .text = ":"});
         ++i;
         continue;
       case '+':
-        out.push_back(QTok{.kind = QTokKind::kPlus, .text = "+"});
+        out.push_back(QTok{.kind = QTokKind::Plus, .text = "+"});
         ++i;
         continue;
       case '*':
-        out.push_back(QTok{.kind = QTokKind::kStar, .text = "*"});
+        out.push_back(QTok{.kind = QTokKind::Star, .text = "*"});
         ++i;
         continue;
       case '^':
-        out.push_back(QTok{.kind = QTokKind::kCaret, .text = "^"});
+        out.push_back(QTok{.kind = QTokKind::Caret, .text = "^"});
         ++i;
         continue;
       case '-':
-        out.push_back(QTok{.kind = QTokKind::kMinus, .text = "-"});
+        out.push_back(QTok{.kind = QTokKind::Minus, .text = "-"});
         ++i;
         continue;
       case ',':
-        out.push_back(QTok{.kind = QTokKind::kComma, .text = ","});
+        out.push_back(QTok{.kind = QTokKind::Comma, .text = ","});
         ++i;
         continue;
       case '"': {
@@ -128,9 +128,9 @@ struct QTok {
         }
         if (!closed) {
           return std::unexpected(
-              Error::Create(ErrorCode::kGeneric, "fts5: syntax error near unterminated string"));
+              Error::Create(ErrorCode::Generic, "fts5: syntax error near unterminated string"));
         }
-        out.push_back(QTok{.kind = QTokKind::kQuoted, .text = std::move(text)});
+        out.push_back(QTok{.kind = QTokKind::Quoted, .text = std::move(text)});
         continue;
       }
       default: {
@@ -144,12 +144,12 @@ struct QTok {
           ++i;
         }
         out.push_back(
-            QTok{.kind = QTokKind::kWord, .text = std::string{input.substr(start, i - start)}});
+            QTok{.kind = QTokKind::Word, .text = std::string{input.substr(start, i - start)}});
         continue;
       }
     }
   }
-  out.push_back(QTok{.kind = QTokKind::kEof, .text = {}});
+  out.push_back(QTok{.kind = QTokKind::Eof, .text = {}});
   return out;
 }
 
@@ -197,9 +197,9 @@ class QueryParser final {
     if (!expr.has_value()) {
       return expr;
     }
-    if (Peek().kind != QTokKind::kEof) {
+    if (Peek().kind != QTokKind::Eof) {
       return std::unexpected(
-          Error::Create(ErrorCode::kGeneric, "fts5: syntax error near \"" + Peek().text + "\""));
+          Error::Create(ErrorCode::Generic, "fts5: syntax error near \"" + Peek().text + "\""));
     }
     ApplyColumnFilterRecursive(**expr, default_mask_);
     return expr;
@@ -220,7 +220,7 @@ class QueryParser final {
   }
 
   [[nodiscard]] bool IsKeyword(const QTok& tok, std::string_view kw) const noexcept {
-    return tok.kind == QTokKind::kWord && tok.text == kw;
+    return tok.kind == QTokKind::Word && tok.text == kw;
   }
 
   [[nodiscard]] std::optional<std::size_t> FindColumn(std::string_view name) const noexcept {
@@ -244,7 +244,7 @@ class QueryParser final {
         return rhs;
       }
       auto node = std::make_unique<Fts5QueryNode>();
-      node->kind = Fts5QueryNode::Kind::kOr;
+      node->kind = Fts5QueryNode::Kind::Or;
       node->left = std::move(*lhs);
       node->right = std::move(*rhs);
       lhs = std::move(node);
@@ -254,7 +254,7 @@ class QueryParser final {
 
   [[nodiscard]] bool CanStartPrimary() const noexcept {
     const QTok& t = Peek();
-    if (t.kind == QTokKind::kEof || t.kind == QTokKind::kRParen || t.kind == QTokKind::kComma) {
+    if (t.kind == QTokKind::Eof || t.kind == QTokKind::RParen || t.kind == QTokKind::Comma) {
       return false;
     }
     if (IsKeyword(t, "OR") || IsKeyword(t, "AND") || IsKeyword(t, "NOT")) {
@@ -279,7 +279,7 @@ class QueryParser final {
         return rhs;
       }
       auto node = std::make_unique<Fts5QueryNode>();
-      node->kind = Fts5QueryNode::Kind::kAnd;
+      node->kind = Fts5QueryNode::Kind::And;
       node->left = std::move(*lhs);
       node->right = std::move(*rhs);
       lhs = std::move(node);
@@ -299,7 +299,7 @@ class QueryParser final {
         return rhs;
       }
       auto node = std::make_unique<Fts5QueryNode>();
-      node->kind = Fts5QueryNode::Kind::kNot;
+      node->kind = Fts5QueryNode::Kind::Not;
       node->left = std::move(*lhs);
       node->right = std::move(*rhs);
       lhs = std::move(node);
@@ -312,43 +312,43 @@ class QueryParser final {
     std::optional<std::vector<bool>> filter_mask;
 
     const std::size_t saved = pos_;
-    if (Peek().kind == QTokKind::kMinus) {
+    if (Peek().kind == QTokKind::Minus) {
       negate_cols = true;
       Advance();
     }
-    if (Peek().kind == QTokKind::kLBrace) {
+    if (Peek().kind == QTokKind::LBrace) {
       Advance();
       std::vector<bool> mask(column_names_.size(), negate_cols);
       bool any = false;
-      while (Peek().kind == QTokKind::kWord || Peek().kind == QTokKind::kQuoted) {
+      while (Peek().kind == QTokKind::Word || Peek().kind == QTokKind::Quoted) {
         const QTok& col_tok = Advance();
         const auto col_idx = FindColumn(col_tok.text);
         if (!col_idx.has_value()) {
           return std::unexpected(
-              Error::Create(ErrorCode::kGeneric, "no such column: " + col_tok.text));
+              Error::Create(ErrorCode::Generic, "no such column: " + col_tok.text));
         }
         mask[*col_idx] = !negate_cols;
         any = true;
       }
-      if (!any || Peek().kind != QTokKind::kRBrace) {
+      if (!any || Peek().kind != QTokKind::RBrace) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "fts5: syntax error in column filter"));
+            Error::Create(ErrorCode::Generic, "fts5: syntax error in column filter"));
       }
       Advance();
-      if (Peek().kind != QTokKind::kColon) {
+      if (Peek().kind != QTokKind::Colon) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "fts5: expected ':' after column filter"));
+            Error::Create(ErrorCode::Generic, "fts5: expected ':' after column filter"));
       }
       Advance();
       filter_mask = std::move(mask);
-    } else if ((Peek().kind == QTokKind::kWord || Peek().kind == QTokKind::kQuoted) &&
-               Peek(1U).kind == QTokKind::kColon) {
+    } else if ((Peek().kind == QTokKind::Word || Peek().kind == QTokKind::Quoted) &&
+               Peek(1U).kind == QTokKind::Colon) {
       const QTok& col_tok = Advance();
       Advance();  // ':'
       const auto col_idx = FindColumn(col_tok.text);
       if (!col_idx.has_value()) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "no such column: " + col_tok.text));
+            Error::Create(ErrorCode::Generic, "no such column: " + col_tok.text));
       }
       std::vector<bool> mask(column_names_.size(), negate_cols);
       mask[*col_idx] = !negate_cols;
@@ -368,20 +368,20 @@ class QueryParser final {
   }
 
   [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> ParsePrimary() {
-    if (Peek().kind == QTokKind::kLParen) {
+    if (Peek().kind == QTokKind::LParen) {
       Advance();
       auto inner = ParseOr();
       if (!inner.has_value()) {
         return inner;
       }
-      if (Peek().kind != QTokKind::kRParen) {
+      if (Peek().kind != QTokKind::RParen) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "fts5: syntax error: expected ')'"));
+            Error::Create(ErrorCode::Generic, "fts5: syntax error: expected ')'"));
       }
       Advance();
       return inner;
     }
-    if (IsKeyword(Peek(), "NEAR") && Peek(1U).kind == QTokKind::kLParen) {
+    if (IsKeyword(Peek(), "NEAR") && Peek(1U).kind == QTokKind::LParen) {
       return ParseNear();
     }
     auto phrase = ParsePhrase();
@@ -389,7 +389,7 @@ class QueryParser final {
       return std::unexpected(std::move(phrase.error()));
     }
     auto node = std::make_unique<Fts5QueryNode>();
-    node->kind = Fts5QueryNode::Kind::kPhrase;
+    node->kind = Fts5QueryNode::Kind::Phrase;
     node->allowed_columns = MakeAllColumnsMask(column_names_.size());
     node->phrases.push_back(std::move(*phrase));
     return node;
@@ -399,30 +399,30 @@ class QueryParser final {
     Advance();  // NEAR
     Advance();  // '('
     auto node = std::make_unique<Fts5QueryNode>();
-    node->kind = Fts5QueryNode::Kind::kNear;
+    node->kind = Fts5QueryNode::Kind::Near;
     node->allowed_columns = MakeAllColumnsMask(column_names_.size());
     node->near_distance = 10U;
 
-    while (Peek().kind != QTokKind::kRParen && Peek().kind != QTokKind::kComma &&
-           Peek().kind != QTokKind::kEof) {
+    while (Peek().kind != QTokKind::RParen && Peek().kind != QTokKind::Comma &&
+           Peek().kind != QTokKind::Eof) {
       auto ph = ParsePhrase();
       if (!ph.has_value()) {
         return std::unexpected(std::move(ph.error()));
       }
       node->phrases.push_back(std::move(*ph));
     }
-    if (Peek().kind == QTokKind::kComma) {
+    if (Peek().kind == QTokKind::Comma) {
       Advance();
-      if (Peek().kind != QTokKind::kWord) {
+      if (Peek().kind != QTokKind::Word) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "fts5: NEAR distance must be an integer"));
+            Error::Create(ErrorCode::Generic, "fts5: NEAR distance must be an integer"));
       }
       const std::string& num = Advance().text;
       std::uint64_t parsed = 0U;
       for (const char c : num) {
         if (c < '0' || c > '9') {
           return std::unexpected(
-              Error::Create(ErrorCode::kGeneric, "fts5: NEAR distance must be an integer"));
+              Error::Create(ErrorCode::Generic, "fts5: NEAR distance must be an integer"));
         }
         parsed = parsed * 10U + static_cast<std::uint64_t>(c - '0');
         if (parsed > std::numeric_limits<std::uint32_t>::max()) {
@@ -431,8 +431,8 @@ class QueryParser final {
       }
       node->near_distance = static_cast<std::uint32_t>(parsed);
     }
-    if (Peek().kind != QTokKind::kRParen || node->phrases.empty()) {
-      return std::unexpected(Error::Create(ErrorCode::kGeneric, "fts5: syntax error in NEAR(...)"));
+    if (Peek().kind != QTokKind::RParen || node->phrases.empty()) {
+      return std::unexpected(Error::Create(ErrorCode::Generic, "fts5: syntax error in NEAR(...)"));
     }
     Advance();
     return node;
@@ -440,31 +440,31 @@ class QueryParser final {
 
   [[nodiscard]] Result<Fts5Phrase> ParsePhrase() {
     Fts5Phrase phrase{};
-    if (Peek().kind == QTokKind::kCaret) {
+    if (Peek().kind == QTokKind::Caret) {
       phrase.initial_only = true;
       Advance();
     }
     const auto append_piece = [&]() -> Status {
       const QTok& tok = Peek();
-      if (tok.kind != QTokKind::kWord && tok.kind != QTokKind::kQuoted) {
+      if (tok.kind != QTokKind::Word && tok.kind != QTokKind::Quoted) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "fts5: syntax error near \"" + tok.text + "\""));
+            Error::Create(ErrorCode::Generic, "fts5: syntax error near \"" + tok.text + "\""));
       }
-      if (tok.kind == QTokKind::kWord &&
+      if (tok.kind == QTokKind::Word &&
           (tok.text == "AND" || tok.text == "OR" || tok.text == "NOT")) {
         return std::unexpected(
-            Error::Create(ErrorCode::kGeneric, "fts5: syntax error near \"" + tok.text + "\""));
+            Error::Create(ErrorCode::Generic, "fts5: syntax error near \"" + tok.text + "\""));
       }
       const QTok consumed = Advance();
       bool is_prefix = false;
-      if (Peek().kind == QTokKind::kStar) {
+      if (Peek().kind == QTokKind::Star) {
         is_prefix = true;
         Advance();
       }
       const auto sub_tokens = TokenizeFts5Text(tokenizer_, consumed.text);
-      if (sub_tokens.empty() && consumed.kind == QTokKind::kWord) {
-        return std::unexpected(Error::Create(ErrorCode::kGeneric,
-                                             "fts5: syntax error near \"" + consumed.text + "\""));
+      if (sub_tokens.empty() && consumed.kind == QTokKind::Word) {
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, "fts5: syntax error near \"" + consumed.text + "\""));
       }
       for (std::size_t k = 0U; k < sub_tokens.size(); ++k) {
         phrase.terms.push_back(Fts5QueryTerm{
@@ -477,7 +477,7 @@ class QueryParser final {
     if (auto st = append_piece(); !st.has_value()) {
       return std::unexpected(std::move(st.error()));
     }
-    while (Peek().kind == QTokKind::kPlus) {
+    while (Peek().kind == QTokKind::Plus) {
       Advance();
       if (auto st = append_piece(); !st.has_value()) {
         return std::unexpected(std::move(st.error()));
@@ -698,13 +698,13 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
 [[nodiscard]] DocHitsMap EvalNode(const Fts5QueryNode& node, const Fts5InvertedIndex& index,
                                   std::vector<std::size_t>& phrase_doc_freq) {
   switch (node.kind) {
-    case Fts5QueryNode::Kind::kPhrase: {
+    case Fts5QueryNode::Kind::Phrase: {
       const std::size_t pid = phrase_doc_freq.size();
       return EvalPhrase(node.phrases[0], node.allowed_columns, index, pid, phrase_doc_freq);
     }
-    case Fts5QueryNode::Kind::kNear:
+    case Fts5QueryNode::Kind::Near:
       return EvalNear(node, index, phrase_doc_freq);
-    case Fts5QueryNode::Kind::kAnd: {
+    case Fts5QueryNode::Kind::And: {
       DocHitsMap lhs = EvalNode(*node.left, index, phrase_doc_freq);
       DocHitsMap rhs = EvalNode(*node.right, index, phrase_doc_freq);
       DocHitsMap out;
@@ -718,7 +718,7 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
       }
       return out;
     }
-    case Fts5QueryNode::Kind::kOr: {
+    case Fts5QueryNode::Kind::Or: {
       DocHitsMap lhs = EvalNode(*node.left, index, phrase_doc_freq);
       DocHitsMap rhs = EvalNode(*node.right, index, phrase_doc_freq);
       for (auto& [rowid, rhits] : rhs) {
@@ -727,7 +727,7 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
       }
       return lhs;
     }
-    case Fts5QueryNode::Kind::kNot: {
+    case Fts5QueryNode::Kind::Not: {
       DocHitsMap lhs = EvalNode(*node.left, index, phrase_doc_freq);
       const DocHitsMap rhs = EvalNode(*node.right, index, phrase_doc_freq);
       for (const auto& [rowid, rhits] : rhs) {
@@ -751,7 +751,7 @@ Result<std::unique_ptr<Fts5QueryNode>> ParseFts5Query(std::string_view query,
     return std::unexpected(std::move(tokens.error()));
   }
   if (tokens->size() <= 1U) {
-    return std::unexpected(Error::Create(ErrorCode::kGeneric, "fts5: syntax error near \"\""));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "fts5: syntax error near \"\""));
   }
   std::vector<bool> default_mask(column_names.size(), default_column < 0);
   if (default_column >= 0 && static_cast<std::size_t>(default_column) < column_names.size()) {

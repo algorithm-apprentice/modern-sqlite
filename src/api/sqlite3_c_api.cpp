@@ -31,57 +31,57 @@ namespace modern_sqlite::c_api_detail {
 
 int MapErrorCode(ErrorCode code) noexcept {
   switch (code) {
-    case ErrorCode::kGeneric:
+    case ErrorCode::Generic:
       return SQLITE_ERROR;
-    case ErrorCode::kInternal:
+    case ErrorCode::Internal:
       return SQLITE_INTERNAL;
-    case ErrorCode::kPermissionDenied:
+    case ErrorCode::PermissionDenied:
       return SQLITE_PERM;
-    case ErrorCode::kAborted:
+    case ErrorCode::Aborted:
       return SQLITE_ABORT;
-    case ErrorCode::kBusy:
+    case ErrorCode::Busy:
       return SQLITE_BUSY;
-    case ErrorCode::kLocked:
+    case ErrorCode::Locked:
       return SQLITE_LOCKED;
-    case ErrorCode::kOutOfMemory:
+    case ErrorCode::OutOfMemory:
       return SQLITE_NOMEM;
-    case ErrorCode::kReadOnly:
+    case ErrorCode::ReadOnly:
       return SQLITE_READONLY;
-    case ErrorCode::kInterrupted:
+    case ErrorCode::Interrupted:
       return SQLITE_INTERRUPT;
-    case ErrorCode::kIo:
+    case ErrorCode::Io:
       return SQLITE_IOERR;
-    case ErrorCode::kCorruption:
+    case ErrorCode::Corruption:
       return SQLITE_CORRUPT;
-    case ErrorCode::kNotFound:
+    case ErrorCode::NotFound:
       return SQLITE_NOTFOUND;
-    case ErrorCode::kFull:
+    case ErrorCode::Full:
       return SQLITE_FULL;
-    case ErrorCode::kCannotOpen:
+    case ErrorCode::CannotOpen:
       return SQLITE_CANTOPEN;
-    case ErrorCode::kProtocol:
+    case ErrorCode::Protocol:
       return SQLITE_PROTOCOL;
-    case ErrorCode::kEmpty:
+    case ErrorCode::Empty:
       return SQLITE_EMPTY;
-    case ErrorCode::kSchemaChanged:
+    case ErrorCode::SchemaChanged:
       return SQLITE_SCHEMA;
-    case ErrorCode::kTooLarge:
+    case ErrorCode::TooLarge:
       return SQLITE_TOOBIG;
-    case ErrorCode::kConstraint:
+    case ErrorCode::Constraint:
       return SQLITE_CONSTRAINT;
-    case ErrorCode::kTypeMismatch:
+    case ErrorCode::TypeMismatch:
       return SQLITE_MISMATCH;
-    case ErrorCode::kMisuse:
+    case ErrorCode::Misuse:
       return SQLITE_MISUSE;
-    case ErrorCode::kNoLargeFileSupport:
+    case ErrorCode::NoLargeFileSupport:
       return SQLITE_NOLFS;
-    case ErrorCode::kAuthorization:
+    case ErrorCode::Authorization:
       return SQLITE_AUTH;
-    case ErrorCode::kFormat:
+    case ErrorCode::Format:
       return SQLITE_FORMAT;
-    case ErrorCode::kOutOfRange:
+    case ErrorCode::OutOfRange:
       return SQLITE_RANGE;
-    case ErrorCode::kNotDatabase:
+    case ErrorCode::NotDatabase:
       return SQLITE_NOTADB;
   }
   return SQLITE_ERROR;
@@ -92,7 +92,7 @@ ErrorCode ReverseErrorCode(int rc) noexcept {
   if (primary >= 1U && primary <= 26U) {
     return static_cast<ErrorCode>(primary);
   }
-  return ErrorCode::kGeneric;
+  return ErrorCode::Generic;
 }
 
 [[nodiscard]] bool ShouldDestroyZombieDb(const sqlite3* db) noexcept {
@@ -222,7 +222,7 @@ struct ExecDepthGuard final {
     void* user_data) try {  // NOLINT(misc-const-correctness)
   const auto* const owner = static_cast<const ScalarCallbackOwner*>(user_data);
   if (owner == nullptr || owner->x_func == nullptr) {
-    return std::unexpected(Error::Create(ErrorCode::kInternal, "invalid scalar callback owner"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "invalid scalar callback owner"));
   }
   sqlite3_context ctx;
   ctx.db = owner->db;
@@ -259,7 +259,7 @@ struct ExecDepthGuard final {
     std::span<const SqlValue> args, void* user_data) try {  // NOLINT(misc-const-correctness)
   const auto* const owner = static_cast<const AggregateCallbackOwner*>(user_data);
   if (owner == nullptr || owner->x_step == nullptr) {
-    return std::unexpected(Error::Create(ErrorCode::kInternal, "invalid aggregate step owner"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "invalid aggregate step owner"));
   }
   sqlite3_context ctx;
   ctx.db = owner->db;
@@ -296,7 +296,7 @@ struct ExecDepthGuard final {
     std::optional<ByteBuffer>& storage, void* user_data) try {  // NOLINT(misc-const-correctness)
   const auto* const owner = static_cast<const AggregateCallbackOwner*>(user_data);
   if (owner == nullptr || owner->x_final == nullptr) {
-    return std::unexpected(Error::Create(ErrorCode::kInternal, "invalid aggregate final owner"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "invalid aggregate final owner"));
   }
   sqlite3_context ctx;
   ctx.db = owner->db;
@@ -918,11 +918,11 @@ int sqlite3_txn_state(sqlite3* db, const char* zSchema) {
     return -1;
   }
   switch (session->transaction_state()) {
-    case WriteSession::TransactionState::kNone:
+    case WriteSession::TransactionState::None:
       return SQLITE_TXN_NONE;
-    case WriteSession::TransactionState::kRead:
+    case WriteSession::TransactionState::Read:
       return SQLITE_TXN_READ;
-    case WriteSession::TransactionState::kWrite:
+    case WriteSession::TransactionState::Write:
       return SQLITE_TXN_WRITE;
   }
   return SQLITE_TXN_NONE;
@@ -1121,11 +1121,11 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
   if (!pStmt->pending_clear_bindings && pStmt->db->trace_mask == 0U) {
-    WriteStep fast_step = WriteStep::kDone;
+    WriteStep fast_step = WriteStep::Done;
     if (pStmt->statement->TryStepFast(fast_step)) {
       pStmt->last_rc = SQLITE_OK;
       pStmt->db->SetOk();
-      if (fast_step == WriteStep::kRow) {
+      if (fast_step == WriteStep::Row) {
         pStmt->has_row = true;
         return SQLITE_ROW;
       }
@@ -1169,7 +1169,7 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
       return SQLITE_NOMEM;
     }
   }
-  if (*stepped == WriteStep::kRow) {
+  if (*stepped == WriteStep::Row) {
     pStmt->has_row = true;
     if (pStmt->db->trace_mask != 0U) {
       EmitTraceRow(*pStmt);
@@ -1282,7 +1282,7 @@ int sqlite3_clear_bindings(sqlite3_stmt* pStmt) {
   const DbLockGuard lock{pStmt};
   auto cleared = pStmt->statement->ClearBindings();
   if (!cleared.has_value()) {
-    if (cleared.error().code() == ErrorCode::kMisuse) {
+    if (cleared.error().code() == ErrorCode::Misuse) {
       pStmt->pending_clear_bindings = true;
       return SQLITE_OK;
     }
@@ -1322,8 +1322,8 @@ char* sqlite3_expanded_sql(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctn
     return nullptr;
   }
   if (pStmt->db != nullptr && pStmt->db->session.has_value()) {
-    const int len_limit = pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1);
-    const int sql_limit = pStmt->db->session->Limit(WriteSession::LimitId::kSqlLength, -1);
+    const int len_limit = pStmt->db->session->Limit(WriteSession::LimitId::Length, -1);
+    const int sql_limit = pStmt->db->session->Limit(WriteSession::LimitId::SqlLength, -1);
     if ((len_limit >= 0 && expanded->size() > static_cast<std::size_t>(len_limit)) ||
         (sql_limit >= 0 && expanded->size() > static_cast<std::size_t>(sql_limit))) {
       return nullptr;
@@ -1457,7 +1457,7 @@ int sqlite3_bind_text(sqlite3_stmt* pStmt, int idx, const char* value, int nByte
   }
   const auto max_bind_bytes = [&]() noexcept -> sqlite3_uint64 {
     if (pStmt != nullptr && pStmt->db != nullptr && pStmt->db->session.has_value()) {
-      const int lim = pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1);
+      const int lim = pStmt->db->session->Limit(WriteSession::LimitId::Length, -1);
       if (lim >= 0) {
         return static_cast<sqlite3_uint64>(lim);
       }
@@ -1516,7 +1516,7 @@ int sqlite3_bind_text64(sqlite3_stmt* pStmt, int idx, const char* value, sqlite3
   const sqlite3_uint64 max_len =
       (pStmt != nullptr && pStmt->db != nullptr && pStmt->db->session.has_value())
           ? static_cast<sqlite3_uint64>(
-                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1)))
+                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::Length, -1)))
           : kMaxValueBytes;
   if (nByte > max_len) {
     InvokeCustomDestructor(destructor, value);
@@ -1564,7 +1564,7 @@ int sqlite3_bind_blob64(sqlite3_stmt* pStmt, int idx, const void* value, sqlite3
   const sqlite3_uint64 max_len =
       (pStmt != nullptr && pStmt->db != nullptr && pStmt->db->session.has_value())
           ? static_cast<sqlite3_uint64>(
-                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1)))
+                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::Length, -1)))
           : kMaxValueBytes;
   if (nByte > max_len) {
     InvokeCustomDestructor(destructor, value);
@@ -1606,7 +1606,7 @@ int sqlite3_bind_zeroblob64(sqlite3_stmt* pStmt,
   const sqlite3_uint64 max_len =
       (pStmt != nullptr && pStmt->db != nullptr && pStmt->db->session.has_value())
           ? static_cast<sqlite3_uint64>(
-                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1)))
+                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::Length, -1)))
           : kMaxValueBytes;
   if (n > max_len) {
     if (pStmt != nullptr && pStmt->db != nullptr) {
@@ -1718,7 +1718,7 @@ int sqlite3_column_bytes(sqlite3_stmt* pStmt, int iCol) {
     if (col >= row.size()) {
       return 0;
     }
-    if (row[col].type() == SqlValueType::kNull) {
+    if (row[col].type() == SqlValueType::Null) {
       return 0;
     }
     if (const auto tv = row[col].text_value(); tv.has_value()) {
@@ -1759,7 +1759,7 @@ sqlite3_int64 sqlite3_column_int64(sqlite3_stmt* pStmt, int iCol) {
   if (const auto iv = row[col].integer_value(); iv.has_value()) {
     return static_cast<sqlite3_int64>(*iv);
   }
-  if (row[col].type() == SqlValueType::kNull) {
+  if (row[col].type() == SqlValueType::Null) {
     return 0;
   }
   try {
@@ -1789,7 +1789,7 @@ double sqlite3_column_double(sqlite3_stmt* pStmt, int iCol) {
   if (const auto iv = row[col].integer_value(); iv.has_value()) {
     return static_cast<double>(*iv);
   }
-  if (row[col].type() == SqlValueType::kNull) {
+  if (row[col].type() == SqlValueType::Null) {
     return 0.0;
   }
   try {
@@ -1814,7 +1814,7 @@ const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol) {
     if (col >= row.size()) {
       return nullptr;
     }
-    if (row[col].type() == SqlValueType::kNull) {
+    if (row[col].type() == SqlValueType::Null) {
       return nullptr;
     }
     if (const char* const fast = row[col].nul_terminated_text_c_str(); fast != nullptr) {
@@ -2084,7 +2084,7 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
   if (session == nullptr) {
     return fail(SQLITE_MISUSE, "invalid database handle");
   }
-  const int max_fn_args = session->Limit(WriteSession::LimitId::kFunctionArg, -1);
+  const int max_fn_args = session->Limit(WriteSession::LimitId::FunctionArg, -1);
   if (zFunctionName == nullptr || zFunctionName[0] == '\0' || nArg < -1 || nArg > max_fn_args) {
     return fail(SQLITE_MISUSE, "invalid function name or argument count");
   }
@@ -2104,8 +2104,8 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
       nArg < 0 ? FunctionArity::AtLeast(0U) : FunctionArity::Exact(static_cast<std::size_t>(nArg));
   const FunctionDeterminism determinism =
       (static_cast<unsigned int>(eTextRep) & static_cast<unsigned int>(SQLITE_DETERMINISTIC)) != 0U
-          ? FunctionDeterminism::kDeterministic
-          : FunctionDeterminism::kNonDeterministic;
+          ? FunctionDeterminism::Deterministic
+          : FunctionDeterminism::NonDeterministic;
 
   if (!has_scalar && !has_step) {
     auto removed = session->RemoveFunction(zFunctionName, arity);
@@ -2259,22 +2259,22 @@ int sqlite3_wal_checkpoint_v2(sqlite3* db, const char* zDb, int eMode,
     return SQLITE_ERROR;
   }
 
-  WriteSession::CheckpointMode mode = WriteSession::CheckpointMode::kPassive;
+  WriteSession::CheckpointMode mode = WriteSession::CheckpointMode::Passive;
   switch (eMode) {
     case SQLITE_CHECKPOINT_PASSIVE:
-      mode = WriteSession::CheckpointMode::kPassive;
+      mode = WriteSession::CheckpointMode::Passive;
       break;
     case SQLITE_CHECKPOINT_FULL:
-      mode = WriteSession::CheckpointMode::kFull;
+      mode = WriteSession::CheckpointMode::Full;
       break;
     case SQLITE_CHECKPOINT_RESTART:
-      mode = WriteSession::CheckpointMode::kRestart;
+      mode = WriteSession::CheckpointMode::Restart;
       break;
     case SQLITE_CHECKPOINT_TRUNCATE:
-      mode = WriteSession::CheckpointMode::kTruncate;
+      mode = WriteSession::CheckpointMode::Truncate;
       break;
     case SQLITE_CHECKPOINT_NOOP:
-      mode = WriteSession::CheckpointMode::kNoOp;
+      mode = WriteSession::CheckpointMode::NoOp;
       break;
     default:
       db->SetError(SQLITE_MISUSE, "invalid checkpoint mode");

@@ -161,26 +161,26 @@ template <typename Id, typename NameAt>
 
 [[nodiscard]] bool IsValid(ConflictAction action) noexcept {
   switch (action) {
-    case ConflictAction::kDefault:
-    case ConflictAction::kRollback:
-    case ConflictAction::kAbort:
-    case ConflictAction::kFail:
-    case ConflictAction::kIgnore:
-    case ConflictAction::kReplace:
+    case ConflictAction::Default:
+    case ConflictAction::Rollback:
+    case ConflictAction::Abort:
+    case ConflictAction::Fail:
+    case ConflictAction::Ignore:
+    case ConflictAction::Replace:
       return true;
   }
   return false;
 }
 
 [[nodiscard]] bool IsEffectiveSortOrder(SortOrder order) noexcept {
-  return order == SortOrder::kAscending || order == SortOrder::kDescending;
+  return order == SortOrder::Ascending || order == SortOrder::Descending;
 }
 
 [[nodiscard]] bool IsValid(IndexOrigin origin) noexcept {
   switch (origin) {
-    case IndexOrigin::kCreateIndex:
-    case IndexOrigin::kUniqueConstraint:
-    case IndexOrigin::kPrimaryKey:
+    case IndexOrigin::CreateIndex:
+    case IndexOrigin::UniqueConstraint:
+    case IndexOrigin::PrimaryKey:
       return true;
   }
   return false;
@@ -188,11 +188,11 @@ template <typename Id, typename NameAt>
 
 [[nodiscard]] bool IsValid(ForeignKeyAction value) noexcept {
   switch (value) {
-    case ForeignKeyAction::kNoAction:
-    case ForeignKeyAction::kRestrict:
-    case ForeignKeyAction::kSetNull:
-    case ForeignKeyAction::kSetDefault:
-    case ForeignKeyAction::kCascade:
+    case ForeignKeyAction::NoAction:
+    case ForeignKeyAction::Restrict:
+    case ForeignKeyAction::SetNull:
+    case ForeignKeyAction::SetDefault:
+    case ForeignKeyAction::Cascade:
       return true;
   }
   return false;
@@ -200,9 +200,9 @@ template <typename Id, typename NameAt>
 
 [[nodiscard]] bool IsValid(ForeignKeyDeferrable value) noexcept {
   switch (value) {
-    case ForeignKeyDeferrable::kNone:
-    case ForeignKeyDeferrable::kDeferrableInitiallyImmediate:
-    case ForeignKeyDeferrable::kDeferrableInitiallyDeferred:
+    case ForeignKeyDeferrable::None:
+    case ForeignKeyDeferrable::DeferrableInitiallyImmediate:
+    case ForeignKeyDeferrable::DeferrableInitiallyDeferred:
       return true;
   }
   return false;
@@ -210,7 +210,7 @@ template <typename Id, typename NameAt>
 
 [[nodiscard]] CatalogValidationError ValidationError(
     CatalogValidationCode code, CatalogObjectKind owner_kind, std::size_t owner_index,
-    std::string detail, CatalogMemberKind member_kind = CatalogMemberKind::kNone,
+    std::string detail, CatalogMemberKind member_kind = CatalogMemberKind::None,
     std::size_t member_index = 0) {
   return CatalogValidationError{
       .code = code,
@@ -237,16 +237,16 @@ template <typename Id, typename NameAt>
     return std::nullopt;
   }
   if (CatalogNamesEqual(*declared_type, "ANY") || CatalogNamesEqual(*declared_type, "BLOB")) {
-    return TypeAffinity::kBlob;
+    return TypeAffinity::Blob;
   }
   if (CatalogNamesEqual(*declared_type, "INT") || CatalogNamesEqual(*declared_type, "INTEGER")) {
-    return TypeAffinity::kInteger;
+    return TypeAffinity::Integer;
   }
   if (CatalogNamesEqual(*declared_type, "REAL")) {
-    return TypeAffinity::kReal;
+    return TypeAffinity::Real;
   }
   if (CatalogNamesEqual(*declared_type, "TEXT")) {
-    return TypeAffinity::kText;
+    return TypeAffinity::Text;
   }
   return std::nullopt;
 }
@@ -290,8 +290,8 @@ class CatalogBuilder final {
 
   [[nodiscard]] std::expected<CatalogBuildData, CatalogValidationError> Build() {
     if (ContainsNull(input_.schema_name)) {
-      return std::unexpected(ValidationError(CatalogValidationCode::kInvalidString,
-                                             CatalogObjectKind::kSchema, 0,
+      return std::unexpected(ValidationError(CatalogValidationCode::InvalidString,
+                                             CatalogObjectKind::Schema, 0,
                                              "schema name contains an embedded NUL"));
     }
 
@@ -356,7 +356,7 @@ class CatalogBuilder final {
                                                     std::size_t owner_index, bool expect_table,
                                                     bool primary_owner) {
     if (definition.value >= input_.definitions.size()) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidReference, owner_kind,
+      return Failure(ValidationError(CatalogValidationCode::InvalidReference, owner_kind,
                                      owner_index, "schema definition reference is out of range"));
     }
     const Statement& statement = input_.definitions[definition.value].statement();
@@ -366,14 +366,14 @@ class CatalogBuilder final {
                              : std::holds_alternative<CreateIndexStatement>(statement);
     if (!matches) {
       return Failure(ValidationError(
-          CatalogValidationCode::kDefinitionMismatch, owner_kind, owner_index,
+          CatalogValidationCode::DefinitionMismatch, owner_kind, owner_index,
           expect_table ? "catalog table requires a CREATE TABLE definition"
                        : "explicit catalog index requires a CREATE INDEX definition"));
     }
     if (primary_owner) {
       if (definition_owner_counts_[definition.value] != 0U) {
         return Failure(
-            ValidationError(CatalogValidationCode::kDefinitionMismatch, owner_kind, owner_index,
+            ValidationError(CatalogValidationCode::DefinitionMismatch, owner_kind, owner_index,
                             "schema definition has more than one primary catalog owner"));
       }
       definition_owner_counts_[definition.value] = 1U;
@@ -388,18 +388,18 @@ class CatalogBuilder final {
                                                     CatalogMemberKind member_kind,
                                                     std::size_t member_index) const {
     if (expression.definition.value >= input_.definitions.size()) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidReference, owner_kind,
+      return Failure(ValidationError(CatalogValidationCode::InvalidReference, owner_kind,
                                      owner_index, "schema expression definition is out of range",
                                      member_kind, member_index));
     }
     if (expression.definition != expected_definition) {
       return Failure(ValidationError(
-          CatalogValidationCode::kDefinitionMismatch, owner_kind, owner_index,
+          CatalogValidationCode::DefinitionMismatch, owner_kind, owner_index,
           "schema expression belongs to a different DDL definition", member_kind, member_index));
     }
     if (expression.expression.value >=
         input_.definitions[expression.definition.value].expressions().size()) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidReference, owner_kind,
+      return Failure(ValidationError(CatalogValidationCode::InvalidReference, owner_kind,
                                      owner_index, "schema expression ID is out of range",
                                      member_kind, member_index));
     }
@@ -410,14 +410,14 @@ class CatalogBuilder final {
                                                          std::size_t table_index) const {
     if (!statistics.has_stat1 &&
         (statistics.estimated_rows.has_value() || statistics.average_row_size.has_value())) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidStatistics,
-                                     CatalogObjectKind::kTable, table_index,
+      return Failure(ValidationError(CatalogValidationCode::InvalidStatistics,
+                                     CatalogObjectKind::Table, table_index,
                                      "table statistics exist without a STAT1 row"));
     }
     if (statistics.average_row_size.has_value() && *statistics.average_row_size < 2U) {
       return Failure(ValidationError(
-          CatalogValidationCode::kInvalidStatistics, CatalogObjectKind::kTable, table_index,
-          "table average row size must be at least two", CatalogMemberKind::kStatisticValue, 0));
+          CatalogValidationCode::InvalidStatistics, CatalogObjectKind::Table, table_index,
+          "table average row size must be at least two", CatalogMemberKind::StatisticValue, 0));
     }
     return Success();
   }
@@ -428,20 +428,20 @@ class CatalogBuilder final {
     if (!statistics.has_stat1 &&
         (!statistics.rows_per_prefix.empty() || statistics.average_row_size.has_value() ||
          statistics.unordered || statistics.no_skip_scan)) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidStatistics,
-                                     CatalogObjectKind::kIndex, index,
+      return Failure(ValidationError(CatalogValidationCode::InvalidStatistics,
+                                     CatalogObjectKind::Index, index,
                                      "index statistics exist without a STAT1 row"));
     }
     if (statistics.rows_per_prefix.size() > key_term_count + 1U) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidStatistics,
-                                     CatalogObjectKind::kIndex, index,
+      return Failure(ValidationError(CatalogValidationCode::InvalidStatistics,
+                                     CatalogObjectKind::Index, index,
                                      "index STAT1 supplies too many prefix estimates",
-                                     CatalogMemberKind::kStatisticValue, key_term_count + 1U));
+                                     CatalogMemberKind::StatisticValue, key_term_count + 1U));
     }
     if (statistics.average_row_size.has_value() && *statistics.average_row_size < 2U) {
       return Failure(ValidationError(
-          CatalogValidationCode::kInvalidStatistics, CatalogObjectKind::kIndex, index,
-          "index average row size must be at least two", CatalogMemberKind::kStatisticValue, 0));
+          CatalogValidationCode::InvalidStatistics, CatalogObjectKind::Index, index,
+          "index average row size must be at least two", CatalogMemberKind::StatisticValue, 0));
     }
     return Success();
   }
@@ -453,42 +453,42 @@ class CatalogBuilder final {
     for (std::size_t table_index = 0; table_index < input_.tables.size(); ++table_index) {
       CatalogTableInput& input = input_.tables[table_index];
       if (ContainsNull(input.name)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                       CatalogObjectKind::Table, table_index,
                                        "table name contains an embedded NUL"));
       }
       if (!IsValidRootPage(input.root_page)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidRootPage,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidRootPage,
+                                       CatalogObjectKind::Table, table_index,
                                        "table root page is outside SQLite's usable range"));
       }
       if (input.columns.empty()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Table, table_index,
                                        "table must contain at least one column"));
       }
       if (!IsValid(input.rowid_primary_key_conflict)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Table, table_index,
                                        "rowid primary-key conflict action is invalid"));
       }
       if (input.without_rowid && input.rowid_alias.has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Table, table_index,
                                        "WITHOUT ROWID table cannot have a rowid alias"));
       }
       if (input.autoincrement && !input.rowid_alias.has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Table, table_index,
                                        "AUTOINCREMENT requires an INTEGER PRIMARY KEY alias"));
       }
       if (input.rowid_alias.has_value() && input.rowid_alias->value >= input.columns.size()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidReference,
+                                       CatalogObjectKind::Table, table_index,
                                        "rowid alias column is out of range",
-                                       CatalogMemberKind::kColumn, input.rowid_alias->value));
+                                       CatalogMemberKind::Column, input.rowid_alias->value));
       }
-      if (auto status = ValidateDefinition(input.definition, CatalogObjectKind::kTable, table_index,
+      if (auto status = ValidateDefinition(input.definition, CatalogObjectKind::Table, table_index,
                                            true, true);
           !status.has_value()) {
         return status;
@@ -509,45 +509,43 @@ class CatalogBuilder final {
         if (ContainsNull(column.name) ||
             (column.declared_type.has_value() && ContainsNull(*column.declared_type)) ||
             ContainsNull(column.collation_name)) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                         CatalogObjectKind::kTable, table_index,
-                                         "column metadata contains an embedded NUL",
-                                         CatalogMemberKind::kColumn, column_index));
+          return Failure(ValidationError(
+              CatalogValidationCode::InvalidString, CatalogObjectKind::Table, table_index,
+              "column metadata contains an embedded NUL", CatalogMemberKind::Column, column_index));
         }
         if (column.not_null_conflict.has_value() && !IsValid(*column.not_null_conflict)) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                         CatalogObjectKind::kTable, table_index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                         CatalogObjectKind::Table, table_index,
                                          "column NOT NULL conflict action is invalid",
-                                         CatalogMemberKind::kColumn, column_index));
+                                         CatalogMemberKind::Column, column_index));
         }
-        if (column.generated_kind != GeneratedColumnKind::kNone &&
-            column.generated_kind != GeneratedColumnKind::kVirtual &&
-            column.generated_kind != GeneratedColumnKind::kStored) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                         CatalogObjectKind::kTable, table_index,
-                                         "generated column storage kind is invalid",
-                                         CatalogMemberKind::kColumn, column_index));
+        if (column.generated_kind != GeneratedColumnKind::None &&
+            column.generated_kind != GeneratedColumnKind::Virtual &&
+            column.generated_kind != GeneratedColumnKind::Stored) {
+          return Failure(ValidationError(
+              CatalogValidationCode::InvalidTableShape, CatalogObjectKind::Table, table_index,
+              "generated column storage kind is invalid", CatalogMemberKind::Column, column_index));
         }
-        if (column.generated_kind != GeneratedColumnKind::kNone) {
+        if (column.generated_kind != GeneratedColumnKind::None) {
           has_generated_columns = true;
-          if (column.generated_kind == GeneratedColumnKind::kVirtual) {
+          if (column.generated_kind == GeneratedColumnKind::Virtual) {
             has_virtual_columns = true;
           }
           if (!column.generated_expression.has_value()) {
-            return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                           CatalogObjectKind::kTable, table_index,
+            return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                           CatalogObjectKind::Table, table_index,
                                            "generated column requires an expression",
-                                           CatalogMemberKind::kColumn, column_index));
+                                           CatalogMemberKind::Column, column_index));
           }
           if (column.default_expression.has_value() || column.primary_key) {
             return Failure(ValidationError(
-                CatalogValidationCode::kInvalidTableShape, CatalogObjectKind::kTable, table_index,
+                CatalogValidationCode::InvalidTableShape, CatalogObjectKind::Table, table_index,
                 "generated column cannot combine with DEFAULT or PRIMARY KEY",
-                CatalogMemberKind::kColumn, column_index));
+                CatalogMemberKind::Column, column_index));
           }
           if (auto status = ValidateExpression(*column.generated_expression, input.definition,
-                                               CatalogObjectKind::kTable, table_index,
-                                               CatalogMemberKind::kDefaultExpression, column_index);
+                                               CatalogObjectKind::Table, table_index,
+                                               CatalogMemberKind::DefaultExpression, column_index);
               !status.has_value()) {
             return status;
           }
@@ -555,24 +553,24 @@ class CatalogBuilder final {
           ++non_generated_count;
           if (column.generated_expression.has_value()) {
             return Failure(ValidationError(
-                CatalogValidationCode::kInvalidTableShape, CatalogObjectKind::kTable, table_index,
+                CatalogValidationCode::InvalidTableShape, CatalogObjectKind::Table, table_index,
                 "non-generated column cannot have a generated expression",
-                CatalogMemberKind::kColumn, column_index));
+                CatalogMemberKind::Column, column_index));
           }
         }
         if (column.default_expression.has_value()) {
           if (auto status = ValidateExpression(*column.default_expression, input.definition,
-                                               CatalogObjectKind::kTable, table_index,
-                                               CatalogMemberKind::kDefaultExpression, column_index);
+                                               CatalogObjectKind::Table, table_index,
+                                               CatalogMemberKind::DefaultExpression, column_index);
               !status.has_value()) {
             return status;
           }
         }
         if (column.missing_record_value != nullptr && !column.default_expression.has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                         CatalogObjectKind::kTable, table_index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                         CatalogObjectKind::Table, table_index,
                                          "missing-record value requires a default expression",
-                                         CatalogMemberKind::kColumn, column_index));
+                                         CatalogMemberKind::Column, column_index));
         }
 
         const auto resolved_affinity = internal::DetermineColumnAffinity(
@@ -580,10 +578,10 @@ class CatalogBuilder final {
                                  : std::nullopt,
             input.strict);
         if (!resolved_affinity.has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                         CatalogObjectKind::kTable, table_index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                         CatalogObjectKind::Table, table_index,
                                          "STRICT column has a missing or unsupported declared type",
-                                         CatalogMemberKind::kColumn, column_index));
+                                         CatalogMemberKind::Column, column_index));
         }
         const TypeAffinity affinity = *resolved_affinity;
 
@@ -592,7 +590,7 @@ class CatalogBuilder final {
             input.rowid_alias.has_value() && input.rowid_alias->value == column_index;
         if (!effective_not_null.has_value() && column.primary_key &&
             (input.without_rowid || (input.strict && !is_rowid_alias))) {
-          effective_not_null = ConflictAction::kAbort;
+          effective_not_null = ConflictAction::Abort;
         }
 
         std::shared_ptr<const SqlValue> missing_record_value;
@@ -602,7 +600,7 @@ class CatalogBuilder final {
         }
 
         std::optional<std::uint32_t> storage_index;
-        if (column.generated_kind != GeneratedColumnKind::kVirtual) {
+        if (column.generated_kind != GeneratedColumnKind::Virtual) {
           storage_index = next_storage_index++;
         }
 
@@ -622,8 +620,8 @@ class CatalogBuilder final {
         });
       }
       if (non_generated_count == 0U) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Table, table_index,
                                        "table must have at least one non-generated column"));
       }
 
@@ -632,17 +630,17 @@ class CatalogBuilder final {
         if (!alias.primary_key || !alias.declared_type.has_value() ||
             !CatalogNamesEqual(*alias.declared_type, "INTEGER")) {
           return Failure(ValidationError(
-              CatalogValidationCode::kInvalidTableShape, CatalogObjectKind::kTable, table_index,
+              CatalogValidationCode::InvalidTableShape, CatalogObjectKind::Table, table_index,
               "rowid alias must be a primary-key column declared exactly INTEGER",
-              CatalogMemberKind::kColumn, input.rowid_alias->value));
+              CatalogMemberKind::Column, input.rowid_alias->value));
         }
       }
 
       for (std::size_t check_index = 0; check_index < input.check_constraints.size();
            ++check_index) {
         if (auto status = ValidateExpression(input.check_constraints[check_index], input.definition,
-                                             CatalogObjectKind::kTable, table_index,
-                                             CatalogMemberKind::kCheckExpression, check_index);
+                                             CatalogObjectKind::Table, table_index,
+                                             CatalogMemberKind::CheckExpression, check_index);
             !status.has_value()) {
           return status;
         }
@@ -652,21 +650,21 @@ class CatalogBuilder final {
         if (fk.child_columns.empty() || ContainsNull(fk.parent_table) ||
             (!fk.parent_columns.empty() && fk.parent_columns.size() != fk.child_columns.size()) ||
             !IsValid(fk.on_delete) || !IsValid(fk.on_update) || !IsValid(fk.deferrable)) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                         CatalogObjectKind::kTable, table_index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                         CatalogObjectKind::Table, table_index,
                                          "table foreign-key constraint is invalid"));
         }
         for (const ColumnId col_id : fk.child_columns) {
           if (col_id.value >= columns.size()) {
-            return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
-                                           CatalogObjectKind::kTable, table_index,
+            return Failure(ValidationError(CatalogValidationCode::InvalidReference,
+                                           CatalogObjectKind::Table, table_index,
                                            "foreign-key column index is out of range"));
           }
         }
         for (const std::string& pcol : fk.parent_columns) {
           if (ContainsNull(pcol)) {
-            return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                           CatalogObjectKind::kTable, table_index,
+            return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                           CatalogObjectKind::Table, table_index,
                                            "foreign-key parent column name is invalid"));
           }
         }
@@ -679,8 +677,8 @@ class CatalogBuilder final {
                 [&columns](ColumnId id) -> std::string_view { return columns[id.value].name; })
                 .has_value()) {
           return Failure(ValidationError(
-              CatalogValidationCode::kDuplicateName, CatalogObjectKind::kTable, table_index,
-              "table contains duplicate column names", CatalogMemberKind::kColumn, index));
+              CatalogValidationCode::DuplicateName, CatalogObjectKind::Table, table_index,
+              "table contains duplicate column names", CatalogMemberKind::Column, index));
         }
       }
 
@@ -719,57 +717,56 @@ class CatalogBuilder final {
     for (std::size_t index = 0; index < input_.indexes.size(); ++index) {
       CatalogIndexInput& input = input_.indexes[index];
       if (ContainsNull(input.name)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                       CatalogObjectKind::Index, index,
                                        "index name contains an embedded NUL"));
       }
       if (input.table.value >= tables_.size()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidReference,
+                                       CatalogObjectKind::Index, index,
                                        "index table reference is out of range"));
       }
       if (!IsValidRootPage(input.root_page)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidRootPage,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidRootPage,
+                                       CatalogObjectKind::Index, index,
                                        "index root page is outside SQLite's usable range"));
       }
       if (!IsValid(input.origin)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                       CatalogObjectKind::kIndex, index,
-                                       "index origin is invalid"));
+        return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                       CatalogObjectKind::Index, index, "index origin is invalid"));
       }
       if (input.key_term_count == 0U || input.key_term_count > input.terms.size()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                       CatalogObjectKind::Index, index,
                                        "index key term count is invalid"));
       }
       if (input.unique != input.conflict_action.has_value() ||
           (input.conflict_action.has_value() && !IsValid(*input.conflict_action))) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                       CatalogObjectKind::Index, index,
                                        "index uniqueness and conflict metadata disagree"));
       }
-      if (input.origin != IndexOrigin::kCreateIndex && !input.unique) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                       CatalogObjectKind::kIndex, index,
+      if (input.origin != IndexOrigin::CreateIndex && !input.unique) {
+        return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                       CatalogObjectKind::Index, index,
                                        "automatic indexes must be unique"));
       }
 
       const CatalogTable& table = tables_[input.table.value];
-      if (input.origin == IndexOrigin::kCreateIndex) {
+      if (input.origin == IndexOrigin::CreateIndex) {
         if (auto status =
-                ValidateDefinition(input.definition, CatalogObjectKind::kIndex, index, false, true);
+                ValidateDefinition(input.definition, CatalogObjectKind::Index, index, false, true);
             !status.has_value()) {
           return status;
         }
       } else {
         if (input.definition != table.definition) {
-          return Failure(ValidationError(CatalogValidationCode::kDefinitionMismatch,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::DefinitionMismatch,
+                                         CatalogObjectKind::Index, index,
                                          "automatic index must use its table definition"));
         }
         if (auto status =
-                ValidateDefinition(input.definition, CatalogObjectKind::kIndex, index, true, false);
+                ValidateDefinition(input.definition, CatalogObjectKind::Index, index, true, false);
             !status.has_value()) {
           return status;
         }
@@ -778,56 +775,56 @@ class CatalogBuilder final {
       for (std::size_t term_index = 0; term_index < input.terms.size(); ++term_index) {
         CatalogIndexTerm& term = input.terms[term_index];
         if (ContainsNull(term.collation_name)) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                         CatalogObjectKind::Index, index,
                                          "index collation contains an embedded NUL",
-                                         CatalogMemberKind::kIndexTerm, term_index));
+                                         CatalogMemberKind::IndexTerm, term_index));
         }
         if (!IsEffectiveSortOrder(term.order)) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                         CatalogObjectKind::Index, index,
                                          "physical index term must have an effective sort order",
-                                         CatalogMemberKind::kIndexTerm, term_index));
+                                         CatalogMemberKind::IndexTerm, term_index));
         }
         if (const auto* column = std::get_if<ColumnId>(&term.target); column != nullptr) {
           if (column->value >= table.columns.size()) {
-            return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
-                                           CatalogObjectKind::kIndex, index,
+            return Failure(ValidationError(CatalogValidationCode::InvalidReference,
+                                           CatalogObjectKind::Index, index,
                                            "index column reference is out of range",
-                                           CatalogMemberKind::kIndexTerm, term_index));
+                                           CatalogMemberKind::IndexTerm, term_index));
           }
         } else if (const auto* expression = std::get_if<SchemaExpression>(&term.target);
                    expression != nullptr) {
-          if (input.origin != IndexOrigin::kCreateIndex || term_index >= input.key_term_count) {
-            return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                           CatalogObjectKind::kIndex, index,
+          if (input.origin != IndexOrigin::CreateIndex || term_index >= input.key_term_count) {
+            return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                           CatalogObjectKind::Index, index,
                                            "only explicit index key terms may contain expressions",
-                                           CatalogMemberKind::kIndexTerm, term_index));
+                                           CatalogMemberKind::IndexTerm, term_index));
           }
           if (auto status =
-                  ValidateExpression(*expression, input.definition, CatalogObjectKind::kIndex,
-                                     index, CatalogMemberKind::kIndexTerm, term_index);
+                  ValidateExpression(*expression, input.definition, CatalogObjectKind::Index, index,
+                                     CatalogMemberKind::IndexTerm, term_index);
               !status.has_value()) {
             return status;
           }
         } else if (term_index < input.key_term_count) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                         CatalogObjectKind::Index, index,
                                          "rowid cannot be a declared index key term",
-                                         CatalogMemberKind::kIndexTerm, term_index));
+                                         CatalogMemberKind::IndexTerm, term_index));
         }
       }
 
       if (input.partial_predicate.has_value()) {
-        if (input.origin != IndexOrigin::kCreateIndex) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                         CatalogObjectKind::kIndex, index,
+        if (input.origin != IndexOrigin::CreateIndex) {
+          return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                         CatalogObjectKind::Index, index,
                                          "automatic index cannot have a partial predicate",
-                                         CatalogMemberKind::kPartialPredicate, 0));
+                                         CatalogMemberKind::PartialPredicate, 0));
         }
         if (auto status = ValidateExpression(*input.partial_predicate, input.definition,
-                                             CatalogObjectKind::kIndex, index,
-                                             CatalogMemberKind::kPartialPredicate, 0);
+                                             CatalogObjectKind::Index, index,
+                                             CatalogMemberKind::PartialPredicate, 0);
             !status.has_value()) {
           return status;
         }
@@ -856,10 +853,10 @@ class CatalogBuilder final {
           .statistics = std::move(input.statistics),
       });
       table_indexes_[input.table.value].push_back(IndexId{index});
-      if (input.origin == IndexOrigin::kPrimaryKey) {
+      if (input.origin == IndexOrigin::PrimaryKey) {
         if (primary_key_indexes_[input.table.value].has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                         CatalogObjectKind::Index, index,
                                          "table has more than one primary-key index"));
         }
         primary_key_indexes_[input.table.value] = IndexId{index};
@@ -873,39 +870,39 @@ class CatalogBuilder final {
     for (std::size_t index = 0; index < input_.views.size(); ++index) {
       CatalogViewInput& input = input_.views[index];
       if (input.definition.value >= input_.definitions.size()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
-                                       CatalogObjectKind::kView, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidReference,
+                                       CatalogObjectKind::View, index,
                                        "view schema definition reference is out of range"));
       }
       if (!std::holds_alternative<CreateViewStatement>(
               input_.definitions[input.definition.value].statement())) {
-        return Failure(ValidationError(CatalogValidationCode::kDefinitionMismatch,
-                                       CatalogObjectKind::kView, index,
+        return Failure(ValidationError(CatalogValidationCode::DefinitionMismatch,
+                                       CatalogObjectKind::View, index,
                                        "catalog view requires a CREATE VIEW definition"));
       }
       if (definition_owner_counts_[input.definition.value] != 0U) {
         return Failure(
-            ValidationError(CatalogValidationCode::kDefinitionMismatch, CatalogObjectKind::kView,
+            ValidationError(CatalogValidationCode::DefinitionMismatch, CatalogObjectKind::View,
                             index, "schema definition has more than one primary catalog owner"));
       }
       definition_owner_counts_[input.definition.value] = 1U;
       if (input.name.empty() || ContainsNull(input.name)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                       CatalogObjectKind::kView, index, "view name is invalid"));
+        return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                       CatalogObjectKind::View, index, "view name is invalid"));
       }
       for (const std::string& col : input.column_names) {
         if (col.empty() || ContainsNull(col)) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                         CatalogObjectKind::kView, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                         CatalogObjectKind::View, index,
                                          "view column name is invalid"));
         }
       }
-      if (input.scope != SchemaScope::kMain && input.scope != SchemaScope::kTemp) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kView, index,
+      if (input.scope != SchemaScope::Main && input.scope != SchemaScope::Temp) {
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::View, index,
                                        "view schema scope is invalid"));
       }
-      if (input.scope == SchemaScope::kTemp) {
+      if (input.scope == SchemaScope::Temp) {
         has_temp_views_ = true;
       }
       views_.push_back(CatalogView{
@@ -923,68 +920,68 @@ class CatalogBuilder final {
     for (std::size_t index = 0; index < input_.triggers.size(); ++index) {
       CatalogTriggerInput& input = input_.triggers[index];
       if (input.definition.value >= input_.definitions.size()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
-                                       CatalogObjectKind::kTrigger, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidReference,
+                                       CatalogObjectKind::Trigger, index,
                                        "trigger schema definition reference is out of range"));
       }
       if (!std::holds_alternative<CreateTriggerStatement>(
               input_.definitions[input.definition.value].statement())) {
-        return Failure(ValidationError(CatalogValidationCode::kDefinitionMismatch,
-                                       CatalogObjectKind::kTrigger, index,
+        return Failure(ValidationError(CatalogValidationCode::DefinitionMismatch,
+                                       CatalogObjectKind::Trigger, index,
                                        "catalog trigger requires a CREATE TRIGGER definition"));
       }
       if (definition_owner_counts_[input.definition.value] != 0U) {
         return Failure(
-            ValidationError(CatalogValidationCode::kDefinitionMismatch, CatalogObjectKind::kTrigger,
+            ValidationError(CatalogValidationCode::DefinitionMismatch, CatalogObjectKind::Trigger,
                             index, "schema definition has more than one primary catalog owner"));
       }
       definition_owner_counts_[input.definition.value] = 1U;
       if (input.name.empty() || ContainsNull(input.name)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                       CatalogObjectKind::kTrigger, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                       CatalogObjectKind::Trigger, index,
                                        "trigger name is invalid"));
       }
       if (input.target_name.empty() || ContainsNull(input.target_name)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                       CatalogObjectKind::kTrigger, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                       CatalogObjectKind::Trigger, index,
                                        "trigger target table name is invalid"));
       }
-      if ((input.timing != TriggerTiming::kBefore && input.timing != TriggerTiming::kAfter &&
-           input.timing != TriggerTiming::kInsteadOf) ||
-          (input.event != TriggerEvent::kInsert && input.event != TriggerEvent::kDelete &&
-           input.event != TriggerEvent::kUpdate)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTrigger, index,
+      if ((input.timing != TriggerTiming::Before && input.timing != TriggerTiming::After &&
+           input.timing != TriggerTiming::InsteadOf) ||
+          (input.event != TriggerEvent::Insert && input.event != TriggerEvent::Delete &&
+           input.event != TriggerEvent::Update)) {
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Trigger, index,
                                        "trigger timing or event is invalid"));
       }
-      if (!input.update_columns.empty() && input.event != TriggerEvent::kUpdate) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTrigger, index,
+      if (!input.update_columns.empty() && input.event != TriggerEvent::Update) {
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Trigger, index,
                                        "trigger UPDATE OF columns require an UPDATE event"));
       }
       for (const std::string& col : input.update_columns) {
         if (col.empty() || ContainsNull(col)) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                         CatalogObjectKind::kTrigger, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                         CatalogObjectKind::Trigger, index,
                                          "trigger UPDATE OF column name is invalid"));
         }
       }
       if (input.when_expression.has_value()) {
         if (auto status =
                 ValidateExpression(*input.when_expression, input.definition,
-                                   CatalogObjectKind::kTrigger, index, CatalogMemberKind::kNone, 0);
+                                   CatalogObjectKind::Trigger, index, CatalogMemberKind::None, 0);
             !status.has_value()) {
           return status;
         }
       }
-      if ((input.scope != SchemaScope::kMain && input.scope != SchemaScope::kTemp) ||
-          (input.target_scope != SchemaScope::kMain && input.target_scope != SchemaScope::kTemp) ||
-          (input.scope == SchemaScope::kMain && input.target_scope != SchemaScope::kMain)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTrigger, index,
+      if ((input.scope != SchemaScope::Main && input.scope != SchemaScope::Temp) ||
+          (input.target_scope != SchemaScope::Main && input.target_scope != SchemaScope::Temp) ||
+          (input.scope == SchemaScope::Main && input.target_scope != SchemaScope::Main)) {
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Trigger, index,
                                        "trigger schema scope is invalid"));
       }
-      if (input.scope == SchemaScope::kTemp) {
+      if (input.scope == SchemaScope::Temp) {
         has_temp_triggers_ = true;
       }
       triggers_.push_back(CatalogTrigger{
@@ -1008,29 +1005,29 @@ class CatalogBuilder final {
       CatalogVirtualTableInput& input = input_.virtual_tables[index];
       if (input.definition.value >= input_.definitions.size()) {
         return Failure(
-            ValidationError(CatalogValidationCode::kInvalidReference, CatalogObjectKind::kTable,
+            ValidationError(CatalogValidationCode::InvalidReference, CatalogObjectKind::Table,
                             index, "virtual table schema definition reference is out of range"));
       }
       if (!std::holds_alternative<CreateVirtualTableStatement>(
               input_.definitions[input.definition.value].statement())) {
         return Failure(ValidationError(
-            CatalogValidationCode::kDefinitionMismatch, CatalogObjectKind::kTable, index,
+            CatalogValidationCode::DefinitionMismatch, CatalogObjectKind::Table, index,
             "catalog virtual table requires a CREATE VIRTUAL TABLE definition"));
       }
       if (definition_owner_counts_[input.definition.value] != 0U) {
         return Failure(
-            ValidationError(CatalogValidationCode::kDefinitionMismatch, CatalogObjectKind::kTable,
+            ValidationError(CatalogValidationCode::DefinitionMismatch, CatalogObjectKind::Table,
                             index, "schema definition has more than one primary catalog owner"));
       }
       definition_owner_counts_[input.definition.value] = 1U;
       if (input.name.empty() || ContainsNull(input.name)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                       CatalogObjectKind::kTable, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                       CatalogObjectKind::Table, index,
                                        "virtual table name is invalid"));
       }
       if (input.module_name.empty() || ContainsNull(input.module_name)) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
-                                       CatalogObjectKind::kTable, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidString,
+                                       CatalogObjectKind::Table, index,
                                        "virtual table module name is invalid"));
       }
       virtual_tables_.push_back(CatalogVirtualTable{
@@ -1056,16 +1053,16 @@ class CatalogBuilder final {
         if (InsertLookup(table_lookup_, TableId{index}, tables_[index].name,
                          [this](TableId id) -> std::string_view { return tables_[id.value].name; })
                 .has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                         CatalogObjectKind::kTable, index,
+          return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                         CatalogObjectKind::Table, index,
                                          "schema contains duplicate table names"));
         }
       } else {
         for (std::size_t prev = 0; prev < index; ++prev) {
           if (tables_[prev].database_index == tables_[index].database_index &&
               CatalogNamesEqual(tables_[prev].name, tables_[index].name)) {
-            return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                           CatalogObjectKind::kTable, index,
+            return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                           CatalogObjectKind::Table, index,
                                            "schema contains duplicate table names"));
           }
         }
@@ -1084,16 +1081,16 @@ class CatalogBuilder final {
         if (InsertLookup(index_lookup_, IndexId{index}, indexes_[index].name,
                          [this](IndexId id) -> std::string_view { return indexes_[id.value].name; })
                 .has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                         CatalogObjectKind::Index, index,
                                          "schema contains duplicate index names"));
         }
       } else {
         for (std::size_t prev = 0; prev < index; ++prev) {
           if (indexes_[prev].database_index == indexes_[index].database_index &&
               CatalogNamesEqual(indexes_[prev].name, indexes_[index].name)) {
-            return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                           CatalogObjectKind::kIndex, index,
+            return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                           CatalogObjectKind::Index, index,
                                            "schema contains duplicate index names"));
           }
         }
@@ -1103,7 +1100,7 @@ class CatalogBuilder final {
     std::size_t main_view_count = 0U;
     std::size_t temp_view_count = 0U;
     for (const CatalogView& view : views_) {
-      if (view.scope == SchemaScope::kTemp) {
+      if (view.scope == SchemaScope::Temp) {
         ++temp_view_count;
       } else {
         ++main_view_count;
@@ -1112,12 +1109,12 @@ class CatalogBuilder final {
     view_lookup_ = CreateLookup<ViewId>(main_view_count);
     temp_view_lookup_ = CreateLookup<ViewId>(temp_view_count);
     for (std::size_t index = 0; index < views_.size(); ++index) {
-      if (views_[index].scope == SchemaScope::kTemp) {
+      if (views_[index].scope == SchemaScope::Temp) {
         if (InsertLookup(temp_view_lookup_, ViewId{index}, views_[index].name,
                          [this](ViewId id) -> std::string_view { return views_[id.value].name; })
                 .has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                         CatalogObjectKind::kView, index,
+          return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                         CatalogObjectKind::View, index,
                                          "temp schema contains duplicate view names"));
         }
         continue;
@@ -1125,15 +1122,15 @@ class CatalogBuilder final {
       if (InsertLookup(view_lookup_, ViewId{index}, views_[index].name,
                        [this](ViewId id) -> std::string_view { return views_[id.value].name; })
               .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kView, index,
+        return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                       CatalogObjectKind::View, index,
                                        "schema contains duplicate view names"));
       }
       if (FindLookup(std::span<const TableId>{table_lookup_}, views_[index].name,
                      [this](TableId id) -> std::string_view { return tables_[id.value].name; })
               .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kView, index,
+        return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                       CatalogObjectKind::View, index,
                                        "table and view names share the schema namespace"));
       }
     }
@@ -1141,7 +1138,7 @@ class CatalogBuilder final {
     std::size_t main_trigger_count = 0U;
     std::size_t temp_trigger_count = 0U;
     for (const CatalogTrigger& trigger : triggers_) {
-      if (trigger.scope == SchemaScope::kTemp) {
+      if (trigger.scope == SchemaScope::Temp) {
         ++temp_trigger_count;
       } else {
         ++main_trigger_count;
@@ -1151,13 +1148,13 @@ class CatalogBuilder final {
     temp_trigger_lookup_ = CreateLookup<TriggerId>(temp_trigger_count);
     for (std::size_t index = 0; index < triggers_.size(); ++index) {
       auto& lookup =
-          triggers_[index].scope == SchemaScope::kTemp ? temp_trigger_lookup_ : trigger_lookup_;
+          triggers_[index].scope == SchemaScope::Temp ? temp_trigger_lookup_ : trigger_lookup_;
       if (InsertLookup(
               lookup, TriggerId{index}, triggers_[index].name,
               [this](TriggerId id) -> std::string_view { return triggers_[id.value].name; })
               .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kTrigger, index,
+        return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                       CatalogObjectKind::Trigger, index,
                                        "schema contains duplicate trigger names"));
       }
     }
@@ -1170,8 +1167,8 @@ class CatalogBuilder final {
                          return virtual_tables_[id.value].name;
                        })
               .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kTable, index,
+        return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                       CatalogObjectKind::Table, index,
                                        "schema contains duplicate virtual table names"));
       }
       if (FindLookup(std::span<const TableId>{table_lookup_}, vname,
@@ -1180,8 +1177,8 @@ class CatalogBuilder final {
           FindLookup(std::span<const ViewId>{view_lookup_}, vname,
                      [this](ViewId id) -> std::string_view { return views_[id.value].name; })
               .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kTable, index,
+        return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                       CatalogObjectKind::Table, index,
                                        "virtual table name conflicts with table or view"));
       }
     }
@@ -1192,15 +1189,15 @@ class CatalogBuilder final {
         if (FindLookup(std::span<const TableId>{table_lookup_}, indexes_[index].name,
                        [this](TableId id) -> std::string_view { return tables_[id.value].name; })
                 .has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                         CatalogObjectKind::Index, index,
                                          "table and index names share the schema namespace"));
         }
         if (FindLookup(std::span<const ViewId>{view_lookup_}, indexes_[index].name,
                        [this](ViewId id) -> std::string_view { return views_[id.value].name; })
                 .has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                         CatalogObjectKind::Index, index,
                                          "view and index names share the schema namespace"));
         }
         if (FindLookup(std::span<const VirtualTableId>{virtual_table_lookup_}, indexes_[index].name,
@@ -1209,14 +1206,14 @@ class CatalogBuilder final {
                        })
                 .has_value()) {
           return Failure(
-              ValidationError(CatalogValidationCode::kDuplicateName, CatalogObjectKind::kIndex,
-                              index, "virtual table and index names share the schema namespace"));
+              ValidationError(CatalogValidationCode::DuplicateName, CatalogObjectKind::Index, index,
+                              "virtual table and index names share the schema namespace"));
         }
       } else {
         for (const CatalogTable& tbl : tables_) {
           if (tbl.database_index == idx_db && CatalogNamesEqual(tbl.name, indexes_[index].name)) {
-            return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                           CatalogObjectKind::kIndex, index,
+            return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                           CatalogObjectKind::Index, index,
                                            "table and index names share the schema namespace"));
           }
         }
@@ -1224,8 +1221,8 @@ class CatalogBuilder final {
             FindLookup(std::span<const ViewId>{temp_view_lookup_}, indexes_[index].name,
                        [this](ViewId id) -> std::string_view { return views_[id.value].name; })
                 .has_value()) {
-          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::DuplicateName,
+                                         CatalogObjectKind::Index, index,
                                          "view and index names share the schema namespace"));
         }
       }
@@ -1238,8 +1235,8 @@ class CatalogBuilder final {
       for (std::size_t previous = 0; previous < table; ++previous) {
         if (tables_[table].database_index == tables_[previous].database_index &&
             tables_[table].root_page == tables_[previous].root_page) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidRootPage,
-                                         CatalogObjectKind::kTable, table,
+          return Failure(ValidationError(CatalogValidationCode::InvalidRootPage,
+                                         CatalogObjectKind::Table, table,
                                          "two tables share the same root page"));
         }
       }
@@ -1249,33 +1246,33 @@ class CatalogBuilder final {
       const CatalogIndex& catalog_index = indexes_[index];
       const CatalogTable& table = tables_[catalog_index.table.value];
       if (catalog_index.database_index != table.database_index) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidReference,
+                                       CatalogObjectKind::Index, index,
                                        "index and target table belong to different databases"));
       }
       const bool is_without_rowid_primary =
-          table.without_rowid && catalog_index.origin == IndexOrigin::kPrimaryKey;
+          table.without_rowid && catalog_index.origin == IndexOrigin::PrimaryKey;
       for (std::size_t table_index = 0; table_index < tables_.size(); ++table_index) {
         if (catalog_index.database_index != tables_[table_index].database_index ||
             catalog_index.root_page != tables_[table_index].root_page) {
           continue;
         }
         if (!is_without_rowid_primary || table_index != catalog_index.table.value) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidRootPage,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidRootPage,
+                                         CatalogObjectKind::Index, index,
                                          "index root page conflicts with a table root"));
         }
       }
       if (is_without_rowid_primary && catalog_index.root_page != table.root_page) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidRootPage,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidRootPage,
+                                       CatalogObjectKind::Index, index,
                                        "WITHOUT ROWID primary index must share the table root"));
       }
       for (std::size_t previous = 0; previous < index; ++previous) {
         if (catalog_index.database_index == indexes_[previous].database_index &&
             catalog_index.root_page == indexes_[previous].root_page) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidRootPage,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidRootPage,
+                                         CatalogObjectKind::Index, index,
                                          "two indexes share the same root page"));
         }
       }
@@ -1291,29 +1288,29 @@ class CatalogBuilder final {
 
     if (table.rowid_alias.has_value()) {
       if (primary.has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Table, table_index,
                                        "rowid-alias table must not have a primary-key index"));
       }
       for (std::size_t column = 0; column < table.columns.size(); ++column) {
         if (table.columns[column].primary_key != (column == table.rowid_alias->value)) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                         CatalogObjectKind::kTable, table_index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                         CatalogObjectKind::Table, table_index,
                                          "rowid alias must be the only primary-key column",
-                                         CatalogMemberKind::kColumn, column));
+                                         CatalogMemberKind::Column, column));
         }
       }
       return Success();
     }
 
     if (table.without_rowid && !primary.has_value()) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                     CatalogObjectKind::kTable, table_index,
+      return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                     CatalogObjectKind::Table, table_index,
                                      "WITHOUT ROWID table requires a primary-key index"));
     }
     if (has_primary_columns != primary.has_value()) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                     CatalogObjectKind::kTable, table_index,
+      return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                     CatalogObjectKind::Table, table_index,
                                      "primary-key columns and primary-key index disagree"));
     }
     if (!primary.has_value()) {
@@ -1324,10 +1321,10 @@ class CatalogBuilder final {
     for (std::size_t term = 0; term < primary_index.key_term_count; ++term) {
       const auto* column = std::get_if<ColumnId>(&primary_index.terms[term].target);
       if (column == nullptr || !table.columns[column->value].primary_key) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                       CatalogObjectKind::kIndex, primary->value,
+        return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                       CatalogObjectKind::Index, primary->value,
                                        "primary-key term is not a declared primary-key column",
-                                       CatalogMemberKind::kIndexTerm, term));
+                                       CatalogMemberKind::IndexTerm, term));
       }
     }
     for (std::size_t column = 0; column < table.columns.size(); ++column) {
@@ -1337,10 +1334,10 @@ class CatalogBuilder final {
       const auto key_terms = std::span<const CatalogIndexTerm>{primary_index.terms.data(),
                                                                primary_index.key_term_count};
       if (!ContainsColumn(key_terms, ColumnId{column})) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
-                                       CatalogObjectKind::kTable, table_index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidTableShape,
+                                       CatalogObjectKind::Table, table_index,
                                        "primary-key column is absent from the primary index",
-                                       CatalogMemberKind::kColumn, column));
+                                       CatalogMemberKind::Column, column));
       }
     }
     return Success();
@@ -1350,7 +1347,7 @@ class CatalogBuilder final {
     std::vector<std::size_t> ordinal(tables_.size(), 0);
     for (std::size_t index = 0; index < indexes_.size(); ++index) {
       const CatalogIndex& current = indexes_[index];
-      if (current.origin == IndexOrigin::kCreateIndex) {
+      if (current.origin == IndexOrigin::CreateIndex) {
         continue;
       }
       ++ordinal[current.table.value];
@@ -1358,19 +1355,19 @@ class CatalogBuilder final {
                                         "_" + std::to_string(ordinal[current.table.value]);
       if (current.name != expected_name) {
         return Failure(
-            ValidationError(CatalogValidationCode::kInvalidIndexShape, CatalogObjectKind::kIndex,
+            ValidationError(CatalogValidationCode::InvalidIndexShape, CatalogObjectKind::Index,
                             index, "automatic index name does not match its surviving ordinal"));
       }
       for (std::size_t term = 0; term < current.key_term_count; ++term) {
         if (!std::holds_alternative<ColumnId>(current.terms[term].target)) {
           return Failure(ValidationError(
-              CatalogValidationCode::kInvalidIndexShape, CatalogObjectKind::kIndex, index,
-              "automatic index key terms must be columns", CatalogMemberKind::kIndexTerm, term));
+              CatalogValidationCode::InvalidIndexShape, CatalogObjectKind::Index, index,
+              "automatic index key terms must be columns", CatalogMemberKind::IndexTerm, term));
         }
       }
       for (std::size_t previous = 0; previous < index; ++previous) {
         const CatalogIndex& candidate = indexes_[previous];
-        if (candidate.origin == IndexOrigin::kCreateIndex || candidate.table != current.table ||
+        if (candidate.origin == IndexOrigin::CreateIndex || candidate.table != current.table ||
             candidate.key_term_count != current.key_term_count) {
           continue;
         }
@@ -1382,8 +1379,8 @@ class CatalogBuilder final {
           }
         }
         if (equivalent) {
-          return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                         CatalogObjectKind::kIndex, index,
+          return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                         CatalogObjectKind::Index, index,
                                          "equivalent automatic constraints must be folded"));
         }
       }
@@ -1395,10 +1392,10 @@ class CatalogBuilder final {
                                               const CatalogIndexTerm& expected) const {
     const CatalogIndexTerm& actual = indexes_[index].terms[term_index];
     if (!TermsMatch(actual, expected)) {
-      return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                     CatalogObjectKind::kIndex, index,
+      return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                     CatalogObjectKind::Index, index,
                                      "physical index term does not match SQLite layout",
-                                     CatalogMemberKind::kIndexTerm, term_index));
+                                     CatalogMemberKind::IndexTerm, term_index));
     }
     return Success();
   }
@@ -1411,15 +1408,15 @@ class CatalogBuilder final {
 
     if (!table.without_rowid) {
       if (catalog_index.terms.size() != catalog_index.key_term_count + 1U) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                       CatalogObjectKind::Index, index,
                                        "rowid-table index must contain one rowid suffix"));
       }
       if (auto status = ValidateTerm(index, catalog_index.key_term_count,
                                      CatalogIndexTerm{
                                          .target = RowIdIndexTerm{},
                                          .collation_name = "BINARY",
-                                         .order = SortOrder::kAscending,
+                                         .order = SortOrder::Ascending,
                                      });
           !status.has_value()) {
         return status;
@@ -1427,27 +1424,27 @@ class CatalogBuilder final {
     } else {
       const std::optional<IndexId> primary = primary_key_indexes_[catalog_index.table.value];
       if (!primary.has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                       CatalogObjectKind::Index, index,
                                        "WITHOUT ROWID table is missing a primary-key index"));
       }
       const CatalogIndex& primary_index = indexes_[primary->value];
       std::vector<CatalogIndexTerm> expected_auxiliary;
 
-      if (catalog_index.origin == IndexOrigin::kPrimaryKey) {
+      if (catalog_index.origin == IndexOrigin::PrimaryKey) {
         for (std::size_t term = 0; term < catalog_index.key_term_count; ++term) {
           if (!std::holds_alternative<ColumnId>(catalog_index.terms[term].target)) {
-            return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                           CatalogObjectKind::kIndex, index,
+            return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                           CatalogObjectKind::Index, index,
                                            "WITHOUT ROWID primary-key terms must be columns",
-                                           CatalogMemberKind::kIndexTerm, term));
+                                           CatalogMemberKind::IndexTerm, term));
           }
           for (std::size_t previous = 0; previous < term; ++previous) {
             if (SameColumnIdentity(catalog_index.terms[previous], catalog_index.terms[term])) {
               return Failure(ValidationError(
-                  CatalogValidationCode::kInvalidIndexShape, CatalogObjectKind::kIndex, index,
+                  CatalogValidationCode::InvalidIndexShape, CatalogObjectKind::Index, index,
                   "WITHOUT ROWID primary-key duplicates were not normalized",
-                  CatalogMemberKind::kIndexTerm, term));
+                  CatalogMemberKind::IndexTerm, term));
             }
           }
         }
@@ -1459,7 +1456,7 @@ class CatalogBuilder final {
             expected_auxiliary.push_back(CatalogIndexTerm{
                 .target = ColumnId{column},
                 .collation_name = table.columns[column].collation_name,
-                .order = SortOrder::kAscending,
+                .order = SortOrder::Ascending,
             });
           }
         }
@@ -1469,8 +1466,8 @@ class CatalogBuilder final {
         for (const CatalogIndexTerm& primary_term : primary_keys) {
           if (!ContainsColumnIdentity(key_terms, primary_term)) {
             CatalogIndexTerm appended = primary_term;
-            if (catalog_index.origin != IndexOrigin::kCreateIndex) {
-              appended.order = SortOrder::kAscending;
+            if (catalog_index.origin != IndexOrigin::CreateIndex) {
+              appended.order = SortOrder::Ascending;
             }
             expected_auxiliary.push_back(std::move(appended));
           }
@@ -1478,8 +1475,8 @@ class CatalogBuilder final {
       }
 
       if (catalog_index.terms.size() != catalog_index.key_term_count + expected_auxiliary.size()) {
-        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
-                                       CatalogObjectKind::kIndex, index,
+        return Failure(ValidationError(CatalogValidationCode::InvalidIndexShape,
+                                       CatalogObjectKind::Index, index,
                                        "WITHOUT ROWID index has the wrong auxiliary term count"));
       }
       for (std::size_t auxiliary = 0; auxiliary < expected_auxiliary.size(); ++auxiliary) {
@@ -1493,7 +1490,7 @@ class CatalogBuilder final {
 
     bool unique_not_null = catalog_index.unique;
     if (unique_not_null &&
-        !(table.without_rowid && catalog_index.origin == IndexOrigin::kPrimaryKey)) {
+        !(table.without_rowid && catalog_index.origin == IndexOrigin::PrimaryKey)) {
       for (std::size_t term = 0; term < catalog_index.key_term_count; ++term) {
         const auto* column = std::get_if<ColumnId>(&catalog_index.terms[term].target);
         if (column == nullptr) {
@@ -1504,7 +1501,7 @@ class CatalogBuilder final {
           continue;
         }
         const CatalogColumn& catalog_column = table.columns[column->value];
-        const bool non_null = catalog_index.origin == IndexOrigin::kCreateIndex
+        const bool non_null = catalog_index.origin == IndexOrigin::CreateIndex
                                   ? catalog_column.effective_not_null_conflict.has_value()
                                   : catalog_column.declared_not_null_conflict.has_value();
         if (!non_null) {
@@ -1513,7 +1510,7 @@ class CatalogBuilder final {
         }
       }
     }
-    if (table.without_rowid && catalog_index.origin == IndexOrigin::kPrimaryKey) {
+    if (table.without_rowid && catalog_index.origin == IndexOrigin::PrimaryKey) {
       unique_not_null = true;
     }
     catalog_index.unique_not_null = unique_not_null;
@@ -1540,8 +1537,8 @@ class CatalogBuilder final {
   [[nodiscard]] ValidationStatus ValidateDefinitionOwnership() const {
     for (std::size_t definition = 0; definition < definition_owner_counts_.size(); ++definition) {
       if (definition_owner_counts_[definition] == 0U) {
-        return Failure(ValidationError(CatalogValidationCode::kUnownedDefinition,
-                                       CatalogObjectKind::kDefinition, definition,
+        return Failure(ValidationError(CatalogValidationCode::UnownedDefinition,
+                                       CatalogObjectKind::Definition, definition,
                                        "schema definition has no catalog-object owner"));
       }
     }
@@ -1584,24 +1581,24 @@ bool CatalogNamesEqual(std::string_view left, std::string_view right) noexcept {
 
 TypeAffinity DetermineTypeAffinity(std::optional<std::string_view> declared_type) noexcept {
   if (!declared_type.has_value()) {
-    return TypeAffinity::kBlob;
+    return TypeAffinity::Blob;
   }
   const std::string_view type = *declared_type;
   if (ContainsFolded(type, "INT")) {
-    return TypeAffinity::kInteger;
+    return TypeAffinity::Integer;
   }
   if (ContainsFolded(type, "CHAR") || ContainsFolded(type, "CLOB") ||
       ContainsFolded(type, "TEXT")) {
-    return TypeAffinity::kText;
+    return TypeAffinity::Text;
   }
   if (ContainsFolded(type, "BLOB")) {
-    return TypeAffinity::kBlob;
+    return TypeAffinity::Blob;
   }
   if (ContainsFolded(type, "REAL") || ContainsFolded(type, "FLOA") ||
       ContainsFolded(type, "DOUB")) {
-    return TypeAffinity::kReal;
+    return TypeAffinity::Real;
   }
-  return TypeAffinity::kNumeric;
+  return TypeAffinity::Numeric;
 }
 
 std::optional<TypeAffinity> internal::DetermineColumnAffinity(
@@ -1829,29 +1826,29 @@ std::optional<IndexId> CatalogSnapshot::FindIndex(std::string_view name) const n
 }
 
 std::optional<ViewId> CatalogSnapshot::FindView(std::string_view name) const noexcept {
-  if (const auto temp = FindView(name, SchemaScope::kTemp); temp.has_value()) {
+  if (const auto temp = FindView(name, SchemaScope::Temp); temp.has_value()) {
     return temp;
   }
-  return FindView(name, SchemaScope::kMain);
+  return FindView(name, SchemaScope::Main);
 }
 
 std::optional<ViewId> CatalogSnapshot::FindView(std::string_view name,
                                                 SchemaScope scope) const noexcept {
-  const auto& lookup = scope == SchemaScope::kTemp ? temp_view_lookup_ : view_lookup_;
+  const auto& lookup = scope == SchemaScope::Temp ? temp_view_lookup_ : view_lookup_;
   return FindLookup(std::span<const ViewId>{lookup}, name,
                     [this](ViewId id) -> std::string_view { return views_[id.value].name; });
 }
 
 std::optional<TriggerId> CatalogSnapshot::FindTrigger(std::string_view name) const noexcept {
-  if (const auto temp = FindTrigger(name, SchemaScope::kTemp); temp.has_value()) {
+  if (const auto temp = FindTrigger(name, SchemaScope::Temp); temp.has_value()) {
     return temp;
   }
-  return FindTrigger(name, SchemaScope::kMain);
+  return FindTrigger(name, SchemaScope::Main);
 }
 
 std::optional<TriggerId> CatalogSnapshot::FindTrigger(std::string_view name,
                                                       SchemaScope scope) const noexcept {
-  const auto& lookup = scope == SchemaScope::kTemp ? temp_trigger_lookup_ : trigger_lookup_;
+  const auto& lookup = scope == SchemaScope::Temp ? temp_trigger_lookup_ : trigger_lookup_;
   return FindLookup(std::span<const TriggerId>{lookup}, name,
                     [this](TriggerId id) -> std::string_view { return triggers_[id.value].name; });
 }

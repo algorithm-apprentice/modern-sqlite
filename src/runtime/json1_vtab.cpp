@@ -79,7 +79,7 @@ struct JsonRow {
     return std::unexpected(std::move(sql_val.error()));
   }
   SqlValue atom;
-  if (node.kind != JsonNodeKind::kArray && node.kind != JsonNodeKind::kObject) {
+  if (node.kind != JsonNodeKind::Array && node.kind != JsonNodeKind::Object) {
     atom = sql_val->Clone();
   }
   return JsonRow{
@@ -114,8 +114,8 @@ struct EvaluatedStart {
   for (const JsonPathStep& step : path.steps) {
     const JsonNode& node = doc.nodes[cur];
     parent_path = cur_path;
-    if (step.kind == JsonPathStepKind::kObjectKey) {
-      if (node.kind != JsonNodeKind::kObject) {
+    if (step.kind == JsonPathStepKind::ObjectKey) {
+      if (node.kind != JsonNodeKind::Object) {
         return std::nullopt;
       }
       bool found = false;
@@ -131,14 +131,14 @@ struct EvaluatedStart {
       if (!found) {
         return std::nullopt;
       }
-    } else if (step.kind == JsonPathStepKind::kArrayIndex ||
-               step.kind == JsonPathStepKind::kArrayFromEnd) {
-      if (node.kind != JsonNodeKind::kArray) {
+    } else if (step.kind == JsonPathStepKind::ArrayIndex ||
+               step.kind == JsonPathStepKind::ArrayFromEnd) {
+      if (node.kind != JsonNodeKind::Array) {
         return std::nullopt;
       }
       const std::size_t n = node.array_elements.size();
       std::size_t resolved_idx = 0U;
-      if (step.kind == JsonPathStepKind::kArrayIndex) {
+      if (step.kind == JsonPathStepKind::ArrayIndex) {
         if (step.index >= n) {
           return std::nullopt;
         }
@@ -184,7 +184,7 @@ class JsonVtabCursor final : public VirtualTableCursor {
     if (!has_json || arg_idx >= args.size()) {
       return {};
     }
-    if (args[arg_idx].type() == SqlValueType::kNull) {
+    if (args[arg_idx].type() == SqlValueType::Null) {
       return {};
     }
     auto json_text = SqlValueToInputJsonText(args[arg_idx++]);
@@ -194,22 +194,22 @@ class JsonVtabCursor final : public VirtualTableCursor {
     json_arg_ = SqlValue::Text(*json_text);
     auto parsed = ParseJson(*json_text, kParseDefault);
     if (!parsed.has_value()) {
-      return std::unexpected(Error::Create(ErrorCode::kGeneric, std::move(parsed.error().message)));
+      return std::unexpected(Error::Create(ErrorCode::Generic, std::move(parsed.error().message)));
     }
     const JsonDocument& doc = *parsed;
 
     JsonPath start_path;
     std::string raw_root_str;
     if (has_root && arg_idx < args.size()) {
-      if (args[arg_idx].type() == SqlValueType::kNull) {
+      if (args[arg_idx].type() == SqlValueType::Null) {
         root_arg_ = SqlValue{};
         return {};
       }
-      if (args[arg_idx].type() == SqlValueType::kBlob) {
+      if (args[arg_idx].type() == SqlValueType::Blob) {
         const ByteView blob = args[arg_idx].blob_value().value_or(ByteView{});
         raw_root_str.assign(reinterpret_cast<const char*>(blob.data()), blob.size());
       } else {
-        const SqlValue path_text = CastValue(args[arg_idx].Clone(), CastTarget::kText);
+        const SqlValue path_text = CastValue(args[arg_idx].Clone(), CastTarget::Text);
         raw_root_str.assign(path_text.text_value().value_or(Utf8View{}).bytes());
       }
       root_arg_ = SqlValue::Text(raw_root_str);
@@ -227,7 +227,7 @@ class JsonVtabCursor final : public VirtualTableCursor {
 
     if (!is_tree_) {
       const JsonNode& target = doc.nodes[start->target_id];
-      if (target.kind == JsonNodeKind::kArray) {
+      if (target.kind == JsonNodeKind::Array) {
         rows_.reserve(target.array_elements.size());
         for (std::size_t i = 0U; i < target.array_elements.size(); ++i) {
           std::string fk = start->root_fullkey;
@@ -243,7 +243,7 @@ class JsonVtabCursor final : public VirtualTableCursor {
           }
           rows_.push_back(std::move(*row));
         }
-      } else if (target.kind == JsonNodeKind::kObject) {
+      } else if (target.kind == JsonNodeKind::Object) {
         rows_.reserve(target.object_members.size());
         for (std::size_t i = 0U; i < target.object_members.size(); ++i) {
           std::string fk = start->root_fullkey;
@@ -299,7 +299,7 @@ class JsonVtabCursor final : public VirtualTableCursor {
       rows_.push_back(std::move(*row));
 
       const JsonNode& node = doc.nodes[frame.node_id];
-      if (node.kind == JsonNodeKind::kArray) {
+      if (node.kind == JsonNodeKind::Array) {
         for (std::size_t idx = node.array_elements.size(); idx > 0U; --idx) {
           const std::size_t i = idx - 1U;
           std::string child_fk = frame.fullkey;
@@ -314,7 +314,7 @@ class JsonVtabCursor final : public VirtualTableCursor {
               .path = frame.fullkey,
           });
         }
-      } else if (node.kind == JsonNodeKind::kObject) {
+      } else if (node.kind == JsonNodeKind::Object) {
         for (std::size_t idx = node.object_members.size(); idx > 0U; --idx) {
           const std::size_t i = idx - 1U;
           std::string child_fk = frame.fullkey;
@@ -404,7 +404,7 @@ class JsonVtab final : public VirtualTable {
     bool unusable_hidden_eq = false;
     for (std::size_t i = 0U; i < info.constraints.size(); ++i) {
       const auto& c = info.constraints[i];
-      if (c.op != VirtualTableConstraintOp::kEq) {
+      if (c.op != VirtualTableConstraintOp::Eq) {
         continue;
       }
       if (c.column == kColJson) {
@@ -423,7 +423,7 @@ class JsonVtab final : public VirtualTable {
     }
     if (unusable_hidden_eq) {
       return std::unexpected(
-          Error::Create(ErrorCode::kConstraint, "hidden json/root constraint is not usable"));
+          Error::Create(ErrorCode::Constraint, "hidden json/root constraint is not usable"));
     }
     unsigned int mask = 0U;
     int next_argv = 1;
@@ -474,7 +474,7 @@ class JsonVtabModule final : public VirtualTableModule {
       std::string_view /*db_name*/, std::string_view /*table_name*/,
       std::span<const std::string_view> /*args*/) override {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, std::string{name_} + " is eponymous-only"));
+        Error::Create(ErrorCode::Generic, std::string{name_} + " is eponymous-only"));
   }
 
   [[nodiscard]] Result<std::shared_ptr<VirtualTable>> Connect(

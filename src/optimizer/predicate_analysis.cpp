@@ -77,13 +77,13 @@ class NativeNonNullRowProof final {
             continue;
           }
           if (const auto* comparison = std::get_if<BoundComparisonExpression>(&payload);
-              comparison != nullptr && comparison->comparison == SqlComparison::kIsNot) {
+              comparison != nullptr && comparison->comparison == SqlComparison::IsNot) {
             const auto* right = Get(comparison->right);
             if (right == nullptr) {
               return false;
             }
             if (const auto* literal = std::get_if<BoundLiteralExpression>(&right->payload);
-                literal != nullptr && literal->value.type() == SqlValueType::kNull) {
+                literal != nullptr && literal->value.type() == SqlValueType::Null) {
               id = comparison->left;
               state = State::Walker;
               continue;
@@ -99,7 +99,7 @@ class NativeNonNullRowProof final {
             continue;
           }
           if (const auto* binary = std::get_if<BoundBinaryExpression>(&payload);
-              binary != nullptr && binary->operation == BoundBinaryOperation::kLogicalAnd) {
+              binary != nullptr && binary->operation == BoundBinaryOperation::LogicalAnd) {
             continuations_.push_back(Continuation{
                 .right = binary->right, .state = State::AndTail, .requires_both = false});
             id = binary->left;
@@ -143,16 +143,16 @@ class NativeNonNullRowProof final {
           result = leaf->source == source_;
         } else if (const auto* binary = std::get_if<BoundBinaryExpression>(&payload);
                    binary != nullptr) {
-          const bool both = binary->operation == BoundBinaryOperation::kLogicalAnd ||
-                            binary->operation == BoundBinaryOperation::kLogicalOr;
+          const bool both = binary->operation == BoundBinaryOperation::LogicalAnd ||
+                            binary->operation == BoundBinaryOperation::LogicalOr;
           continuations_.push_back(
               Continuation{.right = binary->right, .state = State::Walker, .requires_both = both});
           id = binary->left;
           continue;
         } else if (const auto* comparison = std::get_if<BoundComparisonExpression>(&payload);
                    comparison != nullptr) {
-          if (comparison->comparison == SqlComparison::kIs ||
-              comparison->comparison == SqlComparison::kIsNot) {
+          if (comparison->comparison == SqlComparison::Is ||
+              comparison->comparison == SqlComparison::IsNot) {
             result = false;
           } else {
             continuations_.push_back(Continuation{
@@ -243,7 +243,7 @@ class NativeNonNullRowProof final {
 }
 
 [[nodiscard]] bool IsSetBarrier(CompoundOperator operation) noexcept {
-  return operation == CompoundOperator::kExcept || operation == CompoundOperator::kIntersect;
+  return operation == CompoundOperator::Except || operation == CompoundOperator::Intersect;
 }
 
 [[nodiscard]] std::uint64_t SaturatingAdd(std::uint64_t left, std::uint64_t right) noexcept {
@@ -262,13 +262,13 @@ class NativeNonNullRowProof final {
 
 [[nodiscard]] std::uint64_t AffinityWidthUnits(TypeAffinity affinity) noexcept {
   switch (affinity) {
-    case TypeAffinity::kNone:
-    case TypeAffinity::kText:
-    case TypeAffinity::kBlob:
+    case TypeAffinity::None:
+    case TypeAffinity::Text:
+    case TypeAffinity::Blob:
       return 5;
-    case TypeAffinity::kInteger:
-    case TypeAffinity::kReal:
-    case TypeAffinity::kNumeric:
+    case TypeAffinity::Integer:
+    case TypeAffinity::Real:
+    case TypeAffinity::Numeric:
       return 1;
   }
   return 5;
@@ -299,7 +299,7 @@ void MarkRequiredSourceValues(const BoundQueryView& bound_select, BoundSourceId 
   };
   if (!binder_detail::VisitSourceLeaves(bound_select.expressions(), bound_select.source_columns(),
                                         id, CaptureLookup(bound_select),
-                                        BoundSourceDependency::kValue, visitor)) {
+                                        BoundSourceDependency::Value, visitor)) {
     std::terminate();
   }
 }
@@ -385,12 +385,12 @@ void MarkRequiredSourceValues(const BoundQueryView& bound_select, BoundSourceId 
 
 void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
                           ReadAccessCandidate& candidate) {
-  if (candidate.published.kind != PhysicalAccessKind::kIndexScan) {
+  if (candidate.published.kind != PhysicalAccessKind::IndexScan) {
     return;
   }
   for (const ReadAccessCandidate& loop : loops) {
     if (loop.source_position != candidate.source_position ||
-        loop.published.kind != PhysicalAccessKind::kIndexScan) {
+        loop.published.kind != PhysicalAccessKind::IndexScan) {
       continue;
     }
     auto& cost = candidate.published.cost;
@@ -417,8 +417,8 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
     const auto& next = candidate.published.cost;
     const bool candidate_dependencies =
         (loop.prerequisites & candidate.prerequisites) == candidate.prerequisites;
-    if (loop.published.kind == PhysicalAccessKind::kAutomaticIndex &&
-        candidate.published.kind == PhysicalAccessKind::kIndexScan &&
+    if (loop.published.kind == PhysicalAccessKind::AutomaticIndex &&
+        candidate.published.kind == PhysicalAccessKind::IndexScan &&
         candidate.published.equality_term_count != 0U && candidate_dependencies) {
       return index;
     }
@@ -436,8 +436,8 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
 }
 
 [[nodiscard]] bool IsNumericIndexAffinity(TypeAffinity affinity) noexcept {
-  return affinity == TypeAffinity::kNumeric || affinity == TypeAffinity::kInteger ||
-         affinity == TypeAffinity::kReal;
+  return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
+         affinity == TypeAffinity::Real;
 }
 
 [[nodiscard]] bool TermIsEquivalence(const BoundQueryView& bound, const BoundSelectCore& core,
@@ -447,9 +447,9 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
       bound.expression(TransparentPredicateId(bound, term.predicate));
   const auto* comparison = std::get_if<BoundComparisonExpression>(&expression.payload);
   if (comparison == nullptr || term.outer_on || expression.properties.has_explicit_collation ||
-      (comparison->comparison != SqlComparison::kEqual &&
-       comparison->comparison != SqlComparison::kIs) ||
-      (comparison->comparison == SqlComparison::kIs && !core.table_sources.empty() &&
+      (comparison->comparison != SqlComparison::Equal &&
+       comparison->comparison != SqlComparison::Is) ||
+      (comparison->comparison == SqlComparison::Is && !core.table_sources.empty() &&
        SourceIsLeftOfRightJoin(joins, 0U))) {
     return false;
   }
@@ -519,7 +519,7 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
     return std::nullopt;
   }
   const auto* lit = std::get_if<BoundLiteralExpression>(&bound.expression(pat_id).payload);
-  if (lit == nullptr || lit->value.type() != SqlValueType::kText) {
+  if (lit == nullptr || lit->value.type() != SqlValueType::Text) {
     return std::nullopt;
   }
   const auto text_opt = lit->value.text_value();
@@ -596,7 +596,7 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
         return std::optional<InListConstraint>{};
       }
       const BoundQuery& sq = bound.owner().query(sq_id);
-      if (sq.destination != BoundQueryDestination::kMembership || sq.output_columns.size() != 1U ||
+      if (sq.destination != BoundQueryDestination::Membership || sq.output_columns.size() != 1U ||
           sq.recursive != nullptr) {
         return std::optional<InListConstraint>{};
       }
@@ -656,7 +656,7 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
   }
 
   if (const auto* bin = std::get_if<BoundBinaryExpression>(&payload);
-      bin != nullptr && bin->operation == BoundBinaryOperation::kLogicalOr) {
+      bin != nullptr && bin->operation == BoundBinaryOperation::LogicalOr) {
     constexpr std::size_t kMaxOrDisjuncts = 64U;
     std::vector<BoundExpressionId> stack{bin->right, bin->left};
     std::vector<BoundExpressionId> disjuncts;
@@ -667,7 +667,7 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
         return std::optional<InListConstraint>{};
       }
       if (const auto* sub_or = std::get_if<BoundBinaryExpression>(&bound.expression(cur).payload);
-          sub_or != nullptr && sub_or->operation == BoundBinaryOperation::kLogicalOr) {
+          sub_or != nullptr && sub_or->operation == BoundBinaryOperation::LogicalOr) {
         if (disjuncts.size() + stack.size() + 2U > kMaxOrDisjuncts) {
           return std::optional<InListConstraint>{};
         }
@@ -685,7 +685,7 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
     }
 
     std::optional<LoopColumnReference> target_col;
-    TypeAffinity common_affinity = TypeAffinity::kNone;
+    TypeAffinity common_affinity = TypeAffinity::None;
     BoundCollationId common_collation{0};
     std::vector<BoundExpressionId> values;
     values.reserve(disjuncts.size());
@@ -693,7 +693,7 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
 
     for (const BoundExpressionId disj_id : disjuncts) {
       const auto* cmp = std::get_if<BoundComparisonExpression>(&bound.expression(disj_id).payload);
-      if (cmp == nullptr || cmp->comparison != SqlComparison::kEqual) {
+      if (cmp == nullptr || cmp->comparison != SqlComparison::Equal) {
         return std::optional<InListConstraint>{};
       }
       const auto lcol = LoopColumnOf(bound, core, cmp->left);
@@ -782,13 +782,13 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
         std::uint64_t prod = 1U;
         for (const BoundTableSource& src : select->table_sources) {
           std::uint64_t src_rows = kDefaultEstimatedRows;
-          if (src.kind == BoundSourceKind::kCatalogTable && src.table.has_value()) {
+          if (src.kind == BoundSourceKind::CatalogTable && src.table.has_value()) {
             src_rows = owner.catalog()
                            ->table(*src.table)
                            .statistics.estimated_rows.value_or(kDefaultEstimatedRows);
-          } else if (src.kind == BoundSourceKind::kSubquery && src.subquery.has_value()) {
+          } else if (src.kind == BoundSourceKind::Subquery && src.subquery.has_value()) {
             src_rows = EstimateSubqueryRowsDepth(owner, *src.subquery, depth + 1U);
-          } else if (src.kind == BoundSourceKind::kRecursiveWorkingTable) {
+          } else if (src.kind == BoundSourceKind::RecursiveWorkingTable) {
             src_rows = 1U;
           }
           prod = std::min(SaturatingMultiply(prod, std::max<std::uint64_t>(src_rows, 1U)),
@@ -835,7 +835,7 @@ OptimizerError OptimizerFailure(OptimizerErrorCode code, std::string_view detail
 }
 
 OptimizerError InvariantFailure(std::string_view detail) {
-  return OptimizerFailure(OptimizerErrorCode::kInternalInvariant, detail);
+  return OptimizerFailure(OptimizerErrorCode::InternalInvariant, detail);
 }
 
 bool OrderingTermsEqual(const BoundOrderingTerm& left, const BoundOrderingTerm& right) noexcept {
@@ -847,34 +847,34 @@ bool OrderingTermsEqual(const BoundOrderingTerm& left, const BoundOrderingTerm& 
 
 SqlTruthValue LogicalNot(SqlTruthValue value) noexcept {
   switch (value) {
-    case SqlTruthValue::kFalse:
-      return SqlTruthValue::kTrue;
-    case SqlTruthValue::kTrue:
-      return SqlTruthValue::kFalse;
-    case SqlTruthValue::kNull:
-      return SqlTruthValue::kNull;
+    case SqlTruthValue::False:
+      return SqlTruthValue::True;
+    case SqlTruthValue::True:
+      return SqlTruthValue::False;
+    case SqlTruthValue::Null:
+      return SqlTruthValue::Null;
   }
-  return SqlTruthValue::kNull;
+  return SqlTruthValue::Null;
 }
 
 SqlTruthValue LogicalAnd(SqlTruthValue left, SqlTruthValue right) noexcept {
-  if (left == SqlTruthValue::kFalse || right == SqlTruthValue::kFalse) {
-    return SqlTruthValue::kFalse;
+  if (left == SqlTruthValue::False || right == SqlTruthValue::False) {
+    return SqlTruthValue::False;
   }
-  if (left == SqlTruthValue::kTrue && right == SqlTruthValue::kTrue) {
-    return SqlTruthValue::kTrue;
+  if (left == SqlTruthValue::True && right == SqlTruthValue::True) {
+    return SqlTruthValue::True;
   }
-  return SqlTruthValue::kNull;
+  return SqlTruthValue::Null;
 }
 
 SqlTruthValue LogicalOr(SqlTruthValue left, SqlTruthValue right) noexcept {
-  if (left == SqlTruthValue::kTrue || right == SqlTruthValue::kTrue) {
-    return SqlTruthValue::kTrue;
+  if (left == SqlTruthValue::True || right == SqlTruthValue::True) {
+    return SqlTruthValue::True;
   }
-  if (left == SqlTruthValue::kFalse && right == SqlTruthValue::kFalse) {
-    return SqlTruthValue::kFalse;
+  if (left == SqlTruthValue::False && right == SqlTruthValue::False) {
+    return SqlTruthValue::False;
   }
-  return SqlTruthValue::kNull;
+  return SqlTruthValue::Null;
 }
 
 LogEst PredicateTruthProbability(const BoundQueryView& bound, BoundExpressionId id) noexcept {
@@ -926,14 +926,14 @@ std::expected<void, OptimizerError> ReduceNativeJoins(const BoundQueryView& boun
       continue;
     }
     if (left) {
-      joins[position] = SourceJoinPreservesRight(joins[position]) ? SourceJoinKind::kRight
-                                                                  : SourceJoinKind::kInner;
+      joins[position] =
+          SourceJoinPreservesRight(joins[position]) ? SourceJoinKind::Right : SourceJoinKind::Inner;
     }
     if (right) {
       for (std::size_t later = position + 1U; later < joins.size(); ++later) {
         if (SourceJoinPreservesRight(joins[later])) {
-          joins[later] = SourceJoinPreservesLeft(joins[later]) ? SourceJoinKind::kLeft
-                                                               : SourceJoinKind::kInner;
+          joins[later] =
+              SourceJoinPreservesLeft(joins[later]) ? SourceJoinKind::Left : SourceJoinKind::Inner;
         }
       }
     }
@@ -1053,7 +1053,7 @@ std::vector<ReadPredicateTerm> CollectLoopTerms(const BoundQueryView& bound,
           .predicate = predicate,
           .conjunct_position = position++,
           .origin =
-              owner.has_value() ? PhysicalPredicateOrigin::kOn : PhysicalPredicateOrigin::kWhere,
+              owner.has_value() ? PhysicalPredicateOrigin::On : PhysicalPredicateOrigin::Where,
           .on_source = owner,
       });
       return true;
@@ -1088,11 +1088,11 @@ bool CanFilterAutomaticIndex(const BoundQueryView& bound, const BoundSelectCore&
 }
 
 SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTableSource& source) {
-  if (source.kind == BoundSourceKind::kSchemaTable) {
+  if (source.kind == BoundSourceKind::SchemaTable) {
     return SourceInfo{
         .single_row = false,
         .id = source.id,
-        .source_kind = BoundSourceKind::kSchemaTable,
+        .source_kind = BoundSourceKind::SchemaTable,
         .table = std::nullopt,
         .root_page = RootPageId{1},
         .estimated_rows = kDefaultEstimatedRows,
@@ -1100,11 +1100,11 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
         .rowid_eligible = true,
     };
   }
-  if (source.kind == BoundSourceKind::kVirtualTable) {
+  if (source.kind == BoundSourceKind::VirtualTable) {
     return SourceInfo{
         .single_row = false,
         .id = source.id,
-        .source_kind = BoundSourceKind::kVirtualTable,
+        .source_kind = BoundSourceKind::VirtualTable,
         .table = std::nullopt,
         .subquery = std::nullopt,
         .root_page = RootPageId{},
@@ -1113,10 +1113,10 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
         .rowid_eligible = false,
     };
   }
-  if (source.kind == BoundSourceKind::kSubquery ||
-      source.kind == BoundSourceKind::kRecursiveWorkingTable) {
+  if (source.kind == BoundSourceKind::Subquery ||
+      source.kind == BoundSourceKind::RecursiveWorkingTable) {
     const std::uint64_t estimated =
-        source.kind == BoundSourceKind::kRecursiveWorkingTable
+        source.kind == BoundSourceKind::RecursiveWorkingTable
             ? 1U
             : (source.subquery.has_value() ? EstimateSubqueryRows(bound_select, *source.subquery)
                                            : kDefaultEstimatedRows);
@@ -1147,7 +1147,7 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
   return SourceInfo{
       .single_row = false,
       .id = source.id,
-      .source_kind = BoundSourceKind::kCatalogTable,
+      .source_kind = BoundSourceKind::CatalogTable,
       .table = table_id,
       .root_page = table.root_page,
       .estimated_rows = estimated_rows,
@@ -1161,7 +1161,7 @@ SourceInfo ResolveCoreSource(const BoundQueryView& bound_select, std::size_t cor
   if (core.table_sources.empty()) {
     return SourceInfo{
         .single_row = true,
-        .source_kind = BoundSourceKind::kCatalogTable,
+        .source_kind = BoundSourceKind::CatalogTable,
         .table = std::nullopt,
         .root_page = RootPageId{},
         .estimated_rows = 1,
@@ -1188,7 +1188,7 @@ bool UsesUnionLimitOne(const BoundQueryView& bound_select, std::size_t compound_
   const std::span<const CompoundOperator> operations = bound_select.compound_operators();
   if (!bound_select.order_by().empty() || !IsUnionLimitOne(bound_select) ||
       compound_index >= operations.size() ||
-      operations[compound_index] != CompoundOperator::kUnion) {
+      operations[compound_index] != CompoundOperator::Union) {
     return false;
   }
   return std::ranges::none_of(operations.subspan(compound_index + 1U), IsSetBarrier);
@@ -1210,7 +1210,7 @@ std::optional<std::size_t> OrderedUnionLimitOneCoreStart(const BoundQueryView& b
     }
   }
   if (std::ranges::none_of(operations.subspan(operation_start), [](CompoundOperator operation) {
-        return operation == CompoundOperator::kUnion;
+        return operation == CompoundOperator::Union;
       })) {
     return std::nullopt;
   }
@@ -1221,7 +1221,7 @@ bool UsesOrderedUnionAllRuntimeLimit(const BoundQueryView& bound_select, bool se
   const std::span<const CompoundOperator> operations = bound_select.compound_operators();
   return !set_then_order && !bound_select.order_by().empty() && bound_select.limit() != nullptr &&
          !operations.empty() && std::ranges::all_of(operations, [](CompoundOperator operation) {
-           return operation == CompoundOperator::kUnionAll;
+           return operation == CompoundOperator::UnionAll;
          });
 }
 
@@ -1261,7 +1261,7 @@ ReadPredicateAnalysis AnalyzeReadPredicate(const BoundQueryView& bound_select,
     analysis.guards.reserve(terms.size());
     for (const BoundExpressionId term : terms) {
       const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, term);
-      if (truth.has_value() && *truth == SqlTruthValue::kTrue) {
+      if (truth.has_value() && *truth == SqlTruthValue::True) {
         continue;
       }
       analysis.guards.push_back(term);
@@ -1274,7 +1274,7 @@ ReadPredicateAnalysis AnalyzeReadPredicate(const BoundQueryView& bound_select,
   for (std::size_t index = 0; index < terms.size(); ++index) {
     const BoundExpressionId term = terms[index];
     const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, term);
-    if (truth.has_value() && *truth == SqlTruthValue::kTrue) {
+    if (truth.has_value() && *truth == SqlTruthValue::True) {
       continue;
     }
     if (IsStatementGuard(bound_select, term)) {
@@ -1344,18 +1344,18 @@ bool IsSupportedIndexShape(const BoundQueryView& bound_select, const CatalogTabl
 
 SqlComparison ReverseComparison(SqlComparison comparison) noexcept {
   switch (comparison) {
-    case SqlComparison::kLess:
-      return SqlComparison::kGreater;
-    case SqlComparison::kLessEqual:
-      return SqlComparison::kGreaterEqual;
-    case SqlComparison::kGreater:
-      return SqlComparison::kLess;
-    case SqlComparison::kGreaterEqual:
-      return SqlComparison::kLessEqual;
-    case SqlComparison::kEqual:
-    case SqlComparison::kNotEqual:
-    case SqlComparison::kIs:
-    case SqlComparison::kIsNot:
+    case SqlComparison::Less:
+      return SqlComparison::Greater;
+    case SqlComparison::LessEqual:
+      return SqlComparison::GreaterEqual;
+    case SqlComparison::Greater:
+      return SqlComparison::Less;
+    case SqlComparison::GreaterEqual:
+      return SqlComparison::LessEqual;
+    case SqlComparison::Equal:
+    case SqlComparison::NotEqual:
+    case SqlComparison::Is:
+    case SqlComparison::IsNot:
       return comparison;
   }
   return comparison;
@@ -1408,7 +1408,7 @@ RequiredSourceValues DiscoverRequiredSourceValues(const BoundQueryView& bound_se
                                    &required_rowid);
         }
         if (bound_select.aggregate_functions()[invocation.function.value()].extremum ==
-            BoundAggregateExtremumKind::kNone) {
+            BoundAggregateExtremumKind::None) {
           for (const BoundOrderingTerm& term : invocation.order_by) {
             MarkRequiredSourceValues(bound_select, source_id, term.expression, &required_columns,
                                      &required_rowid);
@@ -1476,7 +1476,7 @@ bool IsNullLiteral(const BoundQueryView& bound_select, BoundExpressionId id) noe
     return false;
   }
   const auto* literal = std::get_if<BoundLiteralExpression>(&bound_select.expression(id).payload);
-  return literal != nullptr && literal->value.type() == SqlValueType::kNull;
+  return literal != nullptr && literal->value.type() == SqlValueType::Null;
 }
 
 LogEst DefaultPrefixLogEst(std::size_t equality_count) noexcept {
@@ -1565,7 +1565,7 @@ AccessPathCandidate PublishIndexCandidate(const BoundQueryView& bound_select,
     setup = 0;
   }
   return AccessPathCandidate{
-      .kind = PhysicalAccessKind::kIndexScan,
+      .kind = PhysicalAccessKind::IndexScan,
       .cost =
           AccessPathCost{
               .setup_log_est = setup,
@@ -1597,7 +1597,7 @@ bool LoopUsesTerm(const ReadAccessCandidate& loop, std::size_t term) {
 }
 
 std::size_t LoopTermCount(const ReadAccessCandidate& loop) noexcept {
-  return loop.published.kind == PhysicalAccessKind::kRowIdLookup
+  return loop.published.kind == PhysicalAccessKind::RowIdLookup
              ? 1U
              : static_cast<std::size_t>(loop.published.equality_term_count) +
                    loop.published.range_bound_count;
@@ -1632,7 +1632,7 @@ bool InsertWhereLoop(WhereLoopPlan& plan, ReadAccessCandidate& candidate, std::s
 }
 
 bool IsJoinBarrier(SourceJoinKind join) noexcept {
-  return join == SourceJoinKind::kCross || SourceJoinPreservesLeft(join) ||
+  return join == SourceJoinKind::Cross || SourceJoinPreservesLeft(join) ||
          SourceJoinPreservesRight(join);
 }
 
@@ -1712,8 +1712,8 @@ std::size_t ComputePathWidth(WhereLoopPlan& plan, const BoundSelectCore& core) {
 
 bool LoopIsNoBetter(const BoundQueryView& bound, const ReadAccessCandidate& candidate,
                     const ReadAccessCandidate& baseline) noexcept {
-  if (candidate.published.kind != PhysicalAccessKind::kIndexScan ||
-      baseline.published.kind != PhysicalAccessKind::kIndexScan) {
+  if (candidate.published.kind != PhysicalAccessKind::IndexScan ||
+      baseline.published.kind != PhysicalAccessKind::IndexScan) {
     return true;
   }
   const auto width = [&](const ReadAccessCandidate& loop) {
@@ -1725,8 +1725,8 @@ bool LoopIsNoBetter(const BoundQueryView& bound, const ReadAccessCandidate& cand
 }
 
 bool IndexAffinityMatches(TypeAffinity comparison, TypeAffinity column) noexcept {
-  if (comparison == TypeAffinity::kText) {
-    return column == TypeAffinity::kText;
+  if (comparison == TypeAffinity::Text) {
+    return column == TypeAffinity::Text;
   }
   return !IsNumericIndexAffinity(comparison) || IsNumericIndexAffinity(column);
 }
@@ -1734,12 +1734,11 @@ bool IndexAffinityMatches(TypeAffinity comparison, TypeAffinity column) noexcept
 TypeAffinity IndexProbeAffinity(const BoundQueryView& bound, BoundExpressionId key,
                                 TypeAffinity column) noexcept {
   const TypeAffinity operand = bound.expression(key).properties.affinity;
-  if (operand != TypeAffinity::kNone && column != TypeAffinity::kNone) {
-    return IsNumericIndexAffinity(operand) || IsNumericIndexAffinity(column)
-               ? TypeAffinity::kNumeric
-               : TypeAffinity::kBlob;
+  if (operand != TypeAffinity::None && column != TypeAffinity::None) {
+    return IsNumericIndexAffinity(operand) || IsNumericIndexAffinity(column) ? TypeAffinity::Numeric
+                                                                             : TypeAffinity::Blob;
   }
-  return operand == TypeAffinity::kNone ? column : operand;
+  return operand == TypeAffinity::None ? column : operand;
 }
 
 std::optional<LoopColumnReference> LoopColumnOf(const BoundQueryView& bound,
@@ -1758,10 +1757,10 @@ std::optional<LoopColumnReference> LoopColumnOf(const BoundQueryView& bound,
     const auto& declaration = core.table_sources[*source];
     const auto& bound_column = bound.source_columns()[identity->column->value()];
     column =
-        (declaration.kind == BoundSourceKind::kSchemaTable ||
-         declaration.kind == BoundSourceKind::kSubquery ||
-         declaration.kind == BoundSourceKind::kRecursiveWorkingTable ||
-         declaration.kind == BoundSourceKind::kVirtualTable)
+        (declaration.kind == BoundSourceKind::SchemaTable ||
+         declaration.kind == BoundSourceKind::Subquery ||
+         declaration.kind == BoundSourceKind::RecursiveWorkingTable ||
+         declaration.kind == BoundSourceKind::VirtualTable)
             ? std::optional{ColumnId{identity->column->value() - declaration.source_column_begin}}
             : bound_column.catalog_column;
     if (!column.has_value()) {
@@ -1774,8 +1773,8 @@ std::optional<LoopColumnReference> LoopColumnOf(const BoundQueryView& bound,
 bool IsSmallIntegerKey(const BoundQueryView& bound, BoundExpressionId key) {
   key = TransparentPredicateId(bound, key);
   if (const auto* unary = std::get_if<BoundUnaryExpression>(&bound.expression(key).payload);
-      unary != nullptr && (unary->operation == BoundUnaryOperation::kPositive ||
-                           unary->operation == BoundUnaryOperation::kNegative)) {
+      unary != nullptr && (unary->operation == BoundUnaryOperation::Positive ||
+                           unary->operation == BoundUnaryOperation::Negative)) {
     key = TransparentPredicateId(bound, unary->operand);
   }
   if (std::holds_alternative<BoundLiteralTokenExpression>(bound.expression(key).payload)) {
@@ -1783,7 +1782,7 @@ bool IsSmallIntegerKey(const BoundQueryView& bound, BoundExpressionId key) {
     return value.has_value() && *value >= -1 && *value <= 1;
   }
   const auto* literal = std::get_if<BoundLiteralExpression>(&bound.expression(key).payload);
-  if (literal == nullptr || literal->value.type() != SqlValueType::kInteger) {
+  if (literal == nullptr || literal->value.type() != SqlValueType::Integer) {
     return false;
   }
   const auto integer = literal->value.integer_value();
@@ -1809,7 +1808,7 @@ bool HasMinMaxOrder(const BoundQueryView& bound, const BoundSelectCore& core) {
   return !invocation.distinct && invocation.order_by.empty() && !invocation.filter.has_value() &&
          invocation.arguments.size() == 1U &&
          bound.aggregate_functions()[invocation.function.value()].extremum !=
-             BoundAggregateExtremumKind::kNone;
+             BoundAggregateExtremumKind::None;
 }
 
 bool RequestsInputDistinct(const BoundQueryView& bound, const BoundSelectCore& core,
@@ -1819,7 +1818,7 @@ bool RequestsInputDistinct(const BoundQueryView& bound, const BoundSelectCore& c
     return invocations.size() == 1U &&
            bound.aggregate_invocations()[invocations[0].value()].distinct;
   }
-  return core.quantifier == SelectQuantifier::kDistinct && ordered_terms <= kMaximumOrderedTerms &&
+  return core.quantifier == SelectQuantifier::Distinct && ordered_terms <= kMaximumOrderedTerms &&
          BoundQueryRequiresResultValues(bound.query(), bound.expressions());
 }
 

@@ -49,7 +49,7 @@ template <typename T>
 void Exec(WriteSession& session, std::string_view sql) {
   auto prepared = Must(session.Prepare(Utf8View{sql}));
   ASSERT_TRUE(prepared.statement.has_value());
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
   }
   ASSERT_TRUE(prepared.statement->Finalize().has_value());
 }
@@ -61,7 +61,7 @@ void Exec(WriteSession& session, std::string_view sql) {
     throw std::runtime_error("expected statement");
   }
   std::vector<std::vector<SqlValue>> rows;
-  while (Must(prepared.statement->Step()) == WriteStep::kRow) {
+  while (Must(prepared.statement->Step()) == WriteStep::Row) {
     std::vector<SqlValue> row;
     row.reserve(prepared.statement->row().size());
     for (const SqlValue& cell : prepared.statement->row()) {
@@ -232,15 +232,15 @@ TEST(CoreExpressionsTest, IsNullNotNullAndBetweenMatchSQLiteSemantics) {
                                    "NULL NOT BETWEEN 1 AND 10");
   ASSERT_EQ(1U, between_nulls.size());
   EXPECT_EQ(0, *between_nulls[0][0].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][1].type());
-  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][2].type());
+  EXPECT_EQ(SqlValueType::Null, between_nulls[0][1].type());
+  EXPECT_EQ(SqlValueType::Null, between_nulls[0][2].type());
   EXPECT_EQ(0, *between_nulls[0][3].integer_value());
   EXPECT_EQ(1, *between_nulls[0][4].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][5].type());
-  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][6].type());
+  EXPECT_EQ(SqlValueType::Null, between_nulls[0][5].type());
+  EXPECT_EQ(SqlValueType::Null, between_nulls[0][6].type());
   EXPECT_EQ(1, *between_nulls[0][7].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][8].type());
-  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][9].type());
+  EXPECT_EQ(SqlValueType::Null, between_nulls[0][8].type());
+  EXPECT_EQ(SqlValueType::Null, between_nulls[0][9].type());
 
   // Collation propagation and WHERE filtering on real table rows.
   const auto collations = Query(
@@ -284,7 +284,7 @@ TEST(CoreExpressionsTest, SearchedAndSimpleCaseMatchSQLiteSemanticsAndShortCircu
   ASSERT_EQ(1U, searched.size());
   EXPECT_EQ(10, *searched[0][0].integer_value());
   EXPECT_EQ(30, *searched[0][1].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, searched[0][2].type());
+  EXPECT_EQ(SqlValueType::Null, searched[0][2].type());
   EXPECT_EQ(42, *searched[0][3].integer_value());
   EXPECT_EQ(99, *searched[0][4].integer_value());
 
@@ -300,7 +300,7 @@ TEST(CoreExpressionsTest, SearchedAndSimpleCaseMatchSQLiteSemanticsAndShortCircu
   ASSERT_EQ(1U, simple.size());
   EXPECT_EQ("b", simple[0][0].text_value()->bytes());
   EXPECT_EQ("else", simple[0][1].text_value()->bytes());
-  EXPECT_EQ(SqlValueType::kNull, simple[0][2].type());
+  EXPECT_EQ(SqlValueType::Null, simple[0][2].type());
   EXPECT_EQ(1, *simple[0][3].integer_value());
   EXPECT_EQ(1, *simple[0][4].integer_value());
   EXPECT_EQ(42, *simple[0][5].integer_value());
@@ -533,8 +533,8 @@ TEST(CoreExpressionsTest, InSubqueryMatchesSQLiteEndToEnd) {
   EXPECT_EQ(0, *basic[0][8].integer_value());
   EXPECT_EQ(1, *basic[0][9].integer_value());
   EXPECT_EQ(1, *basic[0][10].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, basic[0][11].type());
-  EXPECT_EQ(SqlValueType::kNull, basic[0][12].type());
+  EXPECT_EQ(SqlValueType::Null, basic[0][11].type());
+  EXPECT_EQ(SqlValueType::Null, basic[0][12].type());
   EXPECT_EQ(1, *basic[0][13].integer_value());
   EXPECT_EQ(1, *basic[0][14].integer_value());
 
@@ -577,8 +577,8 @@ TEST(CoreExpressionsTest, InSubqueryMatchesSQLiteEndToEnd) {
   EXPECT_EQ(0, *correlated[2][1].integer_value());
   EXPECT_EQ(1, *correlated[2][2].integer_value());
   // id=4: NULL IN (NULL) -> NULL, NULL
-  EXPECT_EQ(SqlValueType::kNull, correlated[3][1].type());
-  EXPECT_EQ(SqlValueType::kNull, correlated[3][2].type());
+  EXPECT_EQ(SqlValueType::Null, correlated[3][1].type());
+  EXPECT_EQ(SqlValueType::Null, correlated[3][2].type());
 
   const auto corr_where = Query(session,
                                 "SELECT g.id FROM groups g "
@@ -683,9 +683,9 @@ TEST(CoreExpressionsTest, InSubqueryReviewRegressionsPrivateRegionsCompoundsReal
   EXPECT_EQ(1, *compound_rules[0][1].integer_value());
   EXPECT_EQ(0, *compound_rules[0][2].integer_value());
   EXPECT_EQ(1, *compound_rules[0][3].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, compound_rules[0][4].type());
+  EXPECT_EQ(SqlValueType::Null, compound_rules[0][4].type());
   EXPECT_EQ(1, *compound_rules[0][5].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, compound_rules[0][6].type());
+  EXPECT_EQ(SqlValueType::Null, compound_rules[0][6].type());
   EXPECT_EQ(1, *compound_rules[0][7].integer_value());
   EXPECT_EQ(0, *compound_rules[0][8].integer_value());
   EXPECT_EQ(0, *compound_rules[0][9].integer_value());
@@ -748,14 +748,14 @@ TEST(CoreExpressionsTest, InSubqueryReviewRegressionsPrivateRegionsCompoundsReal
   auto prepared = Must(session.Prepare(Utf8View{"SELECT id FROM t1 WHERE i IN (SELECT ?1)"}));
   ASSERT_TRUE(prepared.statement.has_value());
   ASSERT_TRUE(prepared.statement->Bind(1, SqlValue::Integer(1)).has_value());
-  EXPECT_EQ(WriteStep::kRow, Must(prepared.statement->Step()));
+  EXPECT_EQ(WriteStep::Row, Must(prepared.statement->Step()));
   EXPECT_EQ(1, *prepared.statement->row()[0].integer_value());
-  EXPECT_EQ(WriteStep::kDone, Must(prepared.statement->Step()));
+  EXPECT_EQ(WriteStep::Done, Must(prepared.statement->Step()));
   ASSERT_TRUE(prepared.statement->Reset().has_value());
   ASSERT_TRUE(prepared.statement->Bind(1, SqlValue::Integer(2)).has_value());
-  EXPECT_EQ(WriteStep::kRow, Must(prepared.statement->Step()));
+  EXPECT_EQ(WriteStep::Row, Must(prepared.statement->Step()));
   EXPECT_EQ(2, *prepared.statement->row()[0].integer_value());
-  EXPECT_EQ(WriteStep::kDone, Must(prepared.statement->Step()));
+  EXPECT_EQ(WriteStep::Done, Must(prepared.statement->Step()));
   ASSERT_TRUE(prepared.statement->Finalize().has_value());
 }
 
@@ -832,15 +832,15 @@ TEST(CoreExpressionsTest, DerivedTablesBasicCompoundsJoinsAggregatesAndNesting) 
         "SELECT id FROM (SELECT id FROM t UNION ALL SELECT k FROM u) d ORDER BY id LIMIT ?1"}));
     ASSERT_TRUE(prep.statement.has_value());
     ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(2)).has_value());
-    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Row, Must(prep.statement->Step()));
     EXPECT_EQ(1, *prep.statement->row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Row, Must(prep.statement->Step()));
     EXPECT_EQ(1, *prep.statement->row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Done, Must(prep.statement->Step()));
     ASSERT_TRUE(prep.statement->Reset().has_value());
     ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(-1)).has_value());
     int count = 0;
-    while (Must(prep.statement->Step()) == WriteStep::kRow) {
+    while (Must(prep.statement->Step()) == WriteStep::Row) {
       ++count;
     }
     EXPECT_EQ(5, count);
@@ -865,7 +865,7 @@ TEST(CoreExpressionsTest, DerivedTablesBasicCompoundsJoinsAggregatesAndNesting) 
         "SELECT a.id, b.v FROM (SELECT id FROM t) a LEFT JOIN (SELECT k, v FROM u) b ON a.id = b.k "
         "ORDER BY a.id");
     ASSERT_EQ(3U, left.size());
-    EXPECT_EQ(SqlValueType::kNull, left[2][1].type());
+    EXPECT_EQ(SqlValueType::Null, left[2][1].type());
 
     const auto right_dups =
         Query(session,
@@ -877,9 +877,9 @@ TEST(CoreExpressionsTest, DerivedTablesBasicCompoundsJoinsAggregatesAndNesting) 
     EXPECT_EQ("r1", right_dups[0][2].text_value()->bytes());
     EXPECT_EQ(1, *right_dups[1][0].integer_value());
     EXPECT_EQ("r2", right_dups[1][2].text_value()->bytes());
-    EXPECT_EQ(SqlValueType::kNull, right_dups[2][0].type());
+    EXPECT_EQ(SqlValueType::Null, right_dups[2][0].type());
     EXPECT_EQ(9, *right_dups[2][1].integer_value());
-    EXPECT_EQ(SqlValueType::kNull, right_dups[3][0].type());
+    EXPECT_EQ(SqlValueType::Null, right_dups[3][0].type());
     EXPECT_EQ(9, *right_dups[3][1].integer_value());
 
     const auto full_join =
@@ -888,14 +888,14 @@ TEST(CoreExpressionsTest, DerivedTablesBasicCompoundsJoinsAggregatesAndNesting) 
               "(SELECT 1 AS k, 'hit' AS v UNION ALL SELECT 9, 'miss') d ON t.id = d.k "
               "ORDER BY t.id, d.k");
     ASSERT_EQ(4U, full_join.size());
-    EXPECT_EQ(SqlValueType::kNull, full_join[0][0].type());
+    EXPECT_EQ(SqlValueType::Null, full_join[0][0].type());
     EXPECT_EQ("miss", full_join[0][1].text_value()->bytes());
     EXPECT_EQ(1, *full_join[1][0].integer_value());
     EXPECT_EQ("hit", full_join[1][1].text_value()->bytes());
     EXPECT_EQ(2, *full_join[2][0].integer_value());
-    EXPECT_EQ(SqlValueType::kNull, full_join[2][1].type());
+    EXPECT_EQ(SqlValueType::Null, full_join[2][1].type());
     EXPECT_EQ(3, *full_join[3][0].integer_value());
-    EXPECT_EQ(SqlValueType::kNull, full_join[3][1].type());
+    EXPECT_EQ(SqlValueType::Null, full_join[3][1].type());
 
     const auto natural_join = Query(session,
                                     "SELECT * FROM (SELECT id AS k, x FROM t) a NATURAL JOIN "
@@ -927,7 +927,7 @@ TEST(CoreExpressionsTest, DerivedTablesBasicCompoundsJoinsAggregatesAndNesting) 
     const auto empty_agg = Query(session, "SELECT count(*), sum(a) FROM (SELECT 1 AS a WHERE 0)");
     ASSERT_EQ(1U, empty_agg.size());
     EXPECT_EQ(0, *empty_agg[0][0].integer_value());
-    EXPECT_EQ(SqlValueType::kNull, empty_agg[0][1].type());
+    EXPECT_EQ(SqlValueType::Null, empty_agg[0][1].type());
 
     const auto grouped_inner =
         Query(session,
@@ -1101,7 +1101,7 @@ TEST(CoreExpressionsTest, DerivedTablesTortureCoroutinesJoinsParamsAndEdgeCases)
     ASSERT_EQ(3U, inner_sub.size());
     EXPECT_EQ("u1", inner_sub[0][1].text_value()->bytes());
     EXPECT_EQ("u2", inner_sub[1][1].text_value()->bytes());
-    EXPECT_EQ(SqlValueType::kNull, inner_sub[2][1].type());
+    EXPECT_EQ(SqlValueType::Null, inner_sub[2][1].type());
 
     const auto inner_in = Query(
         session, "SELECT id FROM (SELECT id FROM t WHERE id IN (SELECT k FROM u)) d ORDER BY id");
@@ -1146,14 +1146,14 @@ TEST(CoreExpressionsTest, DerivedTablesTortureCoroutinesJoinsParamsAndEdgeCases)
         session,
         "SELECT d.a, t.id FROM (SELECT 1 AS a WHERE 0) d RIGHT JOIN t ON d.a = t.id ORDER BY t.id");
     ASSERT_EQ(3U, empty_right_join.size());
-    EXPECT_EQ(SqlValueType::kNull, empty_right_join[0][0].type());
+    EXPECT_EQ(SqlValueType::Null, empty_right_join[0][0].type());
     EXPECT_EQ(1, *empty_right_join[0][1].integer_value());
 
     const auto empty_full_join = Query(
         session,
         "SELECT t.id, d.a FROM t FULL JOIN (SELECT 1 AS a WHERE 0) d ON t.id = d.a ORDER BY t.id");
     ASSERT_EQ(3U, empty_full_join.size());
-    EXPECT_EQ(SqlValueType::kNull, empty_full_join[2][1].type());
+    EXPECT_EQ(SqlValueType::Null, empty_full_join[2][1].type());
 
     const auto qual_stars =
         Query(session, "SELECT d1.*, d2.* FROM (SELECT 1 AS a) d1 JOIN (SELECT 2 AS a) d2");
@@ -1175,20 +1175,20 @@ TEST(CoreExpressionsTest, DerivedTablesTortureCoroutinesJoinsParamsAndEdgeCases)
     ASSERT_TRUE(prep.statement.has_value());
     ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(20)).has_value());
     ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Integer(10)).has_value());
-    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Row, Must(prep.statement->Step()));
     EXPECT_EQ(10, *prep.statement->row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Row, Must(prep.statement->Step()));
     EXPECT_EQ(20, *prep.statement->row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Done, Must(prep.statement->Step()));
 
     ASSERT_TRUE(prep.statement->Reset().has_value());
     ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(5)).has_value());
     ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Integer(3)).has_value());
-    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Row, Must(prep.statement->Step()));
     EXPECT_EQ(3, *prep.statement->row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Row, Must(prep.statement->Step()));
     EXPECT_EQ(5, *prep.statement->row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    EXPECT_EQ(WriteStep::Done, Must(prep.statement->Step()));
     ASSERT_TRUE(prep.statement->Finalize().has_value());
   }
 
@@ -1226,13 +1226,13 @@ TEST(CoreExpressionsTest, DerivedTablesTortureCoroutinesJoinsParamsAndEdgeCases)
     ASSERT_EQ(1U, early.size());
     EXPECT_EQ(1, *early[0][0].integer_value());
     EXPECT_EQ(20, *early[0][1].integer_value());
-    EXPECT_EQ(SqlValueType::kNull, early[0][2].type());
+    EXPECT_EQ(SqlValueType::Null, early[0][2].type());
 
     const auto nulls = Query(session,
                              "SELECT column1, count(*) FROM (VALUES (NULL), (NULL), (1)) d GROUP "
                              "BY column1 ORDER BY column1");
     ASSERT_EQ(2U, nulls.size());
-    EXPECT_EQ(SqlValueType::kNull, nulls[0][0].type());
+    EXPECT_EQ(SqlValueType::Null, nulls[0][0].type());
     EXPECT_EQ(2, *nulls[0][1].integer_value());
     EXPECT_EQ(1, *nulls[1][0].integer_value());
     EXPECT_EQ(1, *nulls[1][1].integer_value());
@@ -1275,13 +1275,13 @@ TEST(CoreExpressionsTest, DerivedTablesTortureCoroutinesJoinsParamsAndEdgeCases)
       auto prep = Must(session.Prepare(Utf8View{sql}));
       ASSERT_TRUE(prep.statement.has_value());
       ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(1)).has_value());
-      EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+      EXPECT_EQ(WriteStep::Row, Must(prep.statement->Step()));
       EXPECT_EQ(1, *prep.statement->row()[0].integer_value());
-      EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+      EXPECT_EQ(WriteStep::Done, Must(prep.statement->Step()));
       ASSERT_TRUE(prep.statement->Reset().has_value());
       ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(-1)).has_value());
       int rows = 0;
-      while (Must(prep.statement->Step()) == WriteStep::kRow) {
+      while (Must(prep.statement->Step()) == WriteStep::Row) {
         ++rows;
       }
       EXPECT_GE(rows, 2);
@@ -1494,9 +1494,9 @@ TEST(CoreExpressionsTest, CommonTableExpressionsNonRecursiveAndScoping) {
       ASSERT_TRUE(prep.statement.has_value());
       ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(999)).has_value());
       ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Integer(21)).has_value());
-      EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+      EXPECT_EQ(WriteStep::Row, Must(prep.statement->Step()));
       EXPECT_EQ(42, *prep.statement->row()[0].integer_value());
-      EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+      EXPECT_EQ(WriteStep::Done, Must(prep.statement->Step()));
       ASSERT_TRUE(prep.statement->Finalize().has_value());
     }
   }
@@ -2023,14 +2023,14 @@ TEST(CoreExpressionsTest, RecursiveCommonTableExpressionsEndToEnd) {
       ASSERT_TRUE(lim_param.statement.has_value());
       ASSERT_TRUE(lim_param.statement->Bind(1, SqlValue::Integer(2)).has_value());
       int count = 0;
-      while (Must(lim_param.statement->Step()) == WriteStep::kRow) {
+      while (Must(lim_param.statement->Step()) == WriteStep::Row) {
         ++count;
       }
       EXPECT_EQ(2, count);
       ASSERT_TRUE(lim_param.statement->Reset().has_value());
       ASSERT_TRUE(lim_param.statement->Bind(1, SqlValue::Integer(4)).has_value());
       count = 0;
-      while (Must(lim_param.statement->Step()) == WriteStep::kRow) {
+      while (Must(lim_param.statement->Step()) == WriteStep::Row) {
         ++count;
       }
       EXPECT_EQ(4, count);
@@ -2048,10 +2048,10 @@ TEST(CoreExpressionsTest, RecursiveCommonTableExpressionsEndToEnd) {
         ASSERT_TRUE(prep.statement.has_value());
         const auto stepped = prep.statement->Step();
         ASSERT_FALSE(stepped.has_value());
-        EXPECT_EQ(ErrorCode::kTypeMismatch, stepped.error().code());
+        EXPECT_EQ(ErrorCode::TypeMismatch, stepped.error().code());
         const auto finalized = prep.statement->Finalize();
         ASSERT_FALSE(finalized.has_value());
-        EXPECT_EQ(ErrorCode::kTypeMismatch, finalized.error().code());
+        EXPECT_EQ(ErrorCode::TypeMismatch, finalized.error().code());
       }
     }
 

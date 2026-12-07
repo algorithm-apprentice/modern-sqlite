@@ -104,19 +104,19 @@ bool fail_allocations = false;
         .name = "items_name",
         .table = TableId{0},
         .root_page = RootPageId{3},
-        .origin = IndexOrigin::kCreateIndex,
+        .origin = IndexOrigin::CreateIndex,
         .key_term_count = 1,
         .terms =
             {
                 CatalogIndexTerm{
                     .target = ColumnId{1},
                     .collation_name = "BINARY",
-                    .order = SortOrder::kAscending,
+                    .order = SortOrder::Ascending,
                 },
                 CatalogIndexTerm{
                     .target = RowIdIndexTerm{},
                     .collation_name = "BINARY",
-                    .order = SortOrder::kAscending,
+                    .order = SortOrder::Ascending,
                 },
             },
     });

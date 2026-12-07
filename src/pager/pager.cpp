@@ -33,35 +33,35 @@ constexpr std::array<std::byte, 16> kDatabaseMagic{
 };
 
 [[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::kMisuse, std::move(message));
+  return Error::Create(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] Error NotDatabase(std::string message) {
-  return Error::Create(ErrorCode::kNotDatabase, std::move(message));
+  return Error::Create(ErrorCode::NotDatabase, std::move(message));
 }
 
 [[nodiscard]] Error Corruption(std::string message) {
-  return Error::Create(ErrorCode::kCorruption, std::move(message));
+  return Error::Create(ErrorCode::Corruption, std::move(message));
 }
 
 [[nodiscard]] Error Internal(std::string message) {
-  return Error::Create(ErrorCode::kInternal, std::move(message));
+  return Error::Create(ErrorCode::Internal, std::move(message));
 }
 
 [[nodiscard]] Error TooLarge(std::string message) {
-  return Error::Create(ErrorCode::kTooLarge, std::move(message));
+  return Error::Create(ErrorCode::TooLarge, std::move(message));
 }
 
 [[nodiscard]] Error Protocol(std::string message) {
-  return Error::Create(ErrorCode::kProtocol, std::move(message));
+  return Error::Create(ErrorCode::Protocol, std::move(message));
 }
 
 [[nodiscard]] Error Busy(std::string message) {
-  return Error::Create(ErrorCode::kBusy, std::move(message));
+  return Error::Create(ErrorCode::Busy, std::move(message));
 }
 
 [[nodiscard]] Error Interrupted(std::string message) {
-  return Error::Create(ErrorCode::kInterrupted, std::move(message));
+  return Error::Create(ErrorCode::Interrupted, std::move(message));
 }
 
 [[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
@@ -158,15 +158,15 @@ Result<std::unique_ptr<Pager>> Pager::Open(Vfs& vfs, std::string_view path, Page
       return std::unexpected(std::move(full_path.error()));
     }
     auto opened = vfs.Open(*full_path, FileOpenOptions{
-                                           .kind = FileKind::kMainDatabase,
-                                           .access = FileAccessMode::kReadOnly,
+                                           .kind = FileKind::MainDatabase,
+                                           .access = FileAccessMode::ReadOnly,
                                        });
     if (!opened.has_value()) {
       return std::unexpected(std::move(opened.error()));
     }
 
     return std::make_unique<Pager>(ConstructionKey{}, vfs, std::move(*full_path),
-                                   std::move(opened->file), options, StorageMode::kReadOnly);
+                                   std::move(opened->file), options, StorageMode::ReadOnly);
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -185,8 +185,8 @@ Result<std::unique_ptr<Pager>> Pager::OpenWritable(Vfs& vfs, std::string_view pa
       return std::unexpected(std::move(full_path.error()));
     }
     auto opened = vfs.Open(*full_path, FileOpenOptions{
-                                           .kind = FileKind::kMainDatabase,
-                                           .access = FileAccessMode::kReadWrite,
+                                           .kind = FileKind::MainDatabase,
+                                           .access = FileAccessMode::ReadWrite,
                                            .create = options.create_if_missing,
                                        });
     if (!opened.has_value()) {
@@ -211,7 +211,7 @@ Result<std::unique_ptr<Pager>> Pager::OpenWritable(Vfs& vfs, std::string_view pa
 
     return std::make_unique<Pager>(
         ConstructionKey{}, vfs, std::move(*full_path), std::move(opened->file), options.pager,
-        StorageMode::kRollbackJournal, *properties, std::move(*rollback), *sector_size);
+        StorageMode::RollbackJournal, *properties, std::move(*rollback), *sector_size);
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -225,8 +225,8 @@ Result<std::unique_ptr<Pager>> Pager::OpenEphemeral(Vfs& vfs, PagerOptions optio
     }
 
     auto opened = vfs.Open(std::nullopt, FileOpenOptions{
-                                             .kind = FileKind::kTransientDatabase,
-                                             .access = FileAccessMode::kReadWrite,
+                                             .kind = FileKind::TransientDatabase,
+                                             .access = FileAccessMode::ReadWrite,
                                              .create = true,
                                              .exclusive_create = true,
                                              .delete_on_close = true,
@@ -235,7 +235,7 @@ Result<std::unique_ptr<Pager>> Pager::OpenEphemeral(Vfs& vfs, PagerOptions optio
       return std::unexpected(std::move(opened.error()));
     }
     return std::make_unique<Pager>(ConstructionKey{}, vfs, std::string{}, std::move(opened->file),
-                                   options, StorageMode::kEphemeral);
+                                   options, StorageMode::Ephemeral);
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -254,7 +254,7 @@ Result<std::unique_ptr<Pager>> Pager::OpenEphemeralMemory(Vfs& services, PagerOp
       return std::unexpected(TooLarge("in-memory ephemeral Pager page limit is not representable"));
     }
     return std::make_unique<Pager>(ConstructionKey{}, services, std::string{},
-                                   std::unique_ptr<File>{}, options, StorageMode::kEphemeral);
+                                   std::unique_ptr<File>{}, options, StorageMode::Ephemeral);
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -277,13 +277,13 @@ Pager::Pager(ConstructionKey, Vfs& vfs, std::string path, std::unique_ptr<File> 
       lifetime_token_(std::make_shared<pager_internal::PagerLifetime>(
           pager_internal::PagerLifetime{.pager = this})) {
   assert(file_ != nullptr || memory_ephemeral());
-  assert((storage_mode_ == StorageMode::kRollbackJournal) == (rollback_journal_ != nullptr));
-  assert(storage_mode_ != StorageMode::kEphemeral || path_.empty());
+  assert((storage_mode_ == StorageMode::RollbackJournal) == (rollback_journal_ != nullptr));
+  assert(storage_mode_ != StorageMode::Ephemeral || path_.empty());
 }
 
 Pager::~Pager() {
   if (wal_ != nullptr) {
-    [[maybe_unused]] const auto closed = wal_->Close(synchronous_mode() != SynchronousMode::kOff);
+    [[maybe_unused]] const auto closed = wal_->Close(synchronous_mode() != SynchronousMode::Off);
     wal_.reset();
   }
   lifetime_token_->pager = nullptr;
@@ -384,7 +384,7 @@ Status Pager::AcquireLockWithBusy(DatabaseLock target, std::uint32_t initial_bus
       database_lock_ = target;
       return {};
     }
-    if (locked.error().code() != ErrorCode::kBusy) {
+    if (locked.error().code() != ErrorCode::Busy) {
       return locked;
     }
     auto retry = WaitBusy(busy_attempts);
@@ -406,16 +406,16 @@ Status Pager::BeginRead() {
 }
 
 Status Pager::BeginRead(std::uint32_t& busy_attempts) {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (state_ != PagerState::kOpen) {
+  if (state_ != PagerState::Open) {
     return std::unexpected(Misuse("a read transaction is already active"));
   }
   if (IsInterrupted()) {
     return std::unexpected(Interrupted("read transaction was interrupted"));
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     try {
       auto applied = ApplySnapshot(Snapshot{
           .header = std::nullopt,
@@ -429,13 +429,13 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
     } catch (const std::bad_alloc&) {
       return std::unexpected(Error::OutOfMemory());
     }
-    state_ = PagerState::kReader;
+    state_ = PagerState::Reader;
     return {};
   }
   if (options_.exclusive_in_memory && exclusive_snapshot_valid_ && wal_ == nullptr &&
-      database_lock_ == DatabaseLock::kNone) {
+      database_lock_ == DatabaseLock::None) {
     current_page_count_ = exclusive_cached_page_count_;
-    state_ = PagerState::kReader;
+    state_ = PagerState::Reader;
     return {};
   }
   if (wal_ != nullptr) {
@@ -454,10 +454,10 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
     if (IsInterrupted()) {
       return std::unexpected(Interrupted("read transaction was interrupted"));
     }
-    auto locked = file_->Lock(DatabaseLock::kShared);
+    auto locked = file_->Lock(DatabaseLock::Shared);
     SyncDatabaseLock();
     if (!locked.has_value()) {
-      if (locked.error().code() == ErrorCode::kBusy) {
+      if (locked.error().code() == ErrorCode::Busy) {
         auto retry = WaitBusy(busy_attempts);
         if (!retry.has_value()) {
           return std::unexpected(std::move(retry.error()));
@@ -471,18 +471,18 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
       }
       return std::unexpected(std::move(locked.error()));
     }
-    database_lock_ = DatabaseLock::kShared;
+    database_lock_ = DatabaseLock::Shared;
 
     try {
       auto recovered = RecoverHotJournalIfNeeded();
       if (!recovered.has_value()) {
-        if (recovered.error().code() == ErrorCode::kBusy) {
+        if (recovered.error().code() == ErrorCode::Busy) {
           Error busy_error = std::move(recovered.error());
-          if (database_lock_ != DatabaseLock::kNone) {
+          if (database_lock_ != DatabaseLock::None) {
             auto cleaned = FailBegin(std::move(busy_error));
             busy_error = std::move(cleaned.error());
           }
-          if (database_lock_ == DatabaseLock::kNone && busy_error.code() == ErrorCode::kBusy) {
+          if (database_lock_ == DatabaseLock::None && busy_error.code() == ErrorCode::Busy) {
             auto retry = WaitBusy(busy_attempts);
             if (!retry.has_value()) {
               return std::unexpected(std::move(retry.error()));
@@ -525,16 +525,16 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
       return FailBegin(Error::OutOfMemory());
     }
 
-    state_ = PagerState::kReader;
+    state_ = PagerState::Reader;
     return {};
   }
 }
 
 Status Pager::EndRead() {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (state_ != PagerState::kReader) {
+  if (state_ != PagerState::Reader) {
     return std::unexpected(Misuse("no read transaction is active"));
   }
   assert(cache_ != nullptr);
@@ -546,17 +546,17 @@ Status Pager::EndRead() {
 }
 
 Status Pager::CleanupReadState() {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
   if (in_write_transaction()) {
     return std::unexpected(Misuse("cannot clean up read state during a write transaction"));
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
     if (cache_ != nullptr && cache_->pin_count() != 0) {
       return std::unexpected(Busy("cannot clean up read state with pinned pages"));
     }
-    state_ = PagerState::kOpen;
+    state_ = PagerState::Open;
     current_header_.reset();
     current_page_count_ = 0;
     return {};
@@ -569,7 +569,7 @@ Status Pager::CleanupReadState() {
     if (!ended.has_value()) {
       return ended;
     }
-    state_ = PagerState::kOpen;
+    state_ = PagerState::Open;
     current_page_count_ = 0;
     if (!wal_snapshot_valid_) {
       current_header_.reset();
@@ -578,46 +578,46 @@ Status Pager::CleanupReadState() {
       wal_needs_auto_checkpoint_ = false;
       InvalidateWalSnapshotCache();
       current_header_.reset();
-      [[maybe_unused]] const auto ckpt = wal_->Checkpoint(WalCheckpointMode::kPassive, nullptr,
+      [[maybe_unused]] const auto ckpt = wal_->Checkpoint(WalCheckpointMode::Passive, nullptr,
                                                           interrupt_flag_, WalCheckpointSyncMode());
     }
     return {};
   }
-  if (options_.exclusive_in_memory && wal_ == nullptr && database_lock_ == DatabaseLock::kNone) {
+  if (options_.exclusive_in_memory && wal_ == nullptr && database_lock_ == DatabaseLock::None) {
     if (cache_ != nullptr && cache_->pin_count() != 0) {
       return std::unexpected(Busy("cannot clean up read state with pinned pages"));
     }
-    state_ = PagerState::kOpen;
+    state_ = PagerState::Open;
     current_page_count_ = 0;
     if (!exclusive_snapshot_valid_) {
       current_header_.reset();
     }
     return {};
   }
-  if (database_lock_ == DatabaseLock::kNone) {
+  if (database_lock_ == DatabaseLock::None) {
     return {};
   }
   if (cache_ != nullptr && cache_->pin_count() != 0) {
     return std::unexpected(Busy("cannot clean up read state with pinned pages"));
   }
 
-  auto unlocked = file_->Unlock(DatabaseLock::kNone);
+  auto unlocked = file_->Unlock(DatabaseLock::None);
   if (!unlocked.has_value()) {
     SyncDatabaseLock();
     return std::unexpected(std::move(unlocked.error()));
   }
-  database_lock_ = DatabaseLock::kNone;
-  state_ = PagerState::kOpen;
+  database_lock_ = DatabaseLock::None;
+  state_ = PagerState::Open;
   current_header_.reset();
   current_page_count_ = 0;
   return {};
 }
 
 Status Pager::ValidatePageNumber(PageNumber page_number) const {
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
-  if (state_ == PagerState::kWriterFinished) {
+  if (state_ == PagerState::WriterFinished) {
     return std::unexpected(Misuse("page validation is unavailable while write cleanup is pending"));
   }
   if (!in_read_transaction()) {
@@ -640,8 +640,8 @@ Status Pager::ValidatePageNumber(PageNumber page_number) const {
 std::optional<ReadPagePin> Pager::TryReadCachedPage(PageNumber page_number) noexcept {
   if (page_number.value() != 0U && page_number.value() <= current_page_count_ &&
       page_number.value() != cached_locking_page_ && cached_locking_page_ != 0U &&
-      (state_ == PagerState::kReader ||
-       (state_ == PagerState::kWriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
+      (state_ == PagerState::Reader ||
+       (state_ == PagerState::WriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
         !write_failure_code().has_value() && cache_ != nullptr &&
         (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
     if (auto hit = cache_->TryLookupFast(page_number); hit.has_value()) {
@@ -654,8 +654,8 @@ std::optional<ReadPagePin> Pager::TryReadCachedPage(PageNumber page_number) noex
 Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
   if (page_number.value() != 0U && page_number.value() <= current_page_count_ &&
       page_number.value() != cached_locking_page_ && cached_locking_page_ != 0U &&
-      (state_ == PagerState::kReader ||
-       (state_ == PagerState::kWriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
+      (state_ == PagerState::Reader ||
+       (state_ == PagerState::WriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
         !write_failure_code().has_value() && cache_ != nullptr &&
         (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
     if (auto hit = cache_->TryLookupFast(page_number); hit.has_value()) {
@@ -705,11 +705,11 @@ Result<bool> Pager::ReadOverflowDirect(PageNumber page_number,
     }
     file_properties_ = *properties;
   }
-  if (!file_properties_->device_characteristics.Has(DeviceCapability::kSubpageRead)) {
+  if (!file_properties_->device_characteristics.Has(DeviceCapability::SubpageRead)) {
     return false;
   }
   const auto offset = static_cast<std::uint64_t>(page_number.value() - 1U) * page_size().value();
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPagesRead, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PagesRead, 1U);
   auto read = file_->ReadAt(link_and_payload, FileOffset{offset});
   if (!read.has_value()) {
     return std::unexpected(std::move(read.error()));
@@ -738,14 +738,14 @@ Result<Pager::Snapshot> Pager::ReadSnapshot() {
   }
 
   if (database_size->value() == 0) {
-    auto wal_exists = vfs_->Access(wal_path_, FileAccessQuery::kExists);
+    auto wal_exists = vfs_->Access(wal_path_, FileAccessQuery::Exists);
     if (!wal_exists.has_value()) {
       return std::unexpected(std::move(wal_exists.error()));
     }
     if (*wal_exists) {
       auto wal = vfs_->Open(wal_path_, FileOpenOptions{
-                                           .kind = FileKind::kWriteAheadLog,
-                                           .access = FileAccessMode::kReadOnly,
+                                           .kind = FileKind::WriteAheadLog,
+                                           .access = FileAccessMode::ReadOnly,
                                        });
       if (!wal.has_value()) {
         return std::unexpected(std::move(wal.error()));
@@ -848,7 +848,7 @@ Result<bool> Pager::CheckHotJournal(FileSize database_size) {
     return false;
   }
 
-  auto exists = vfs_->Access(journal_path_, FileAccessQuery::kExists);
+  auto exists = vfs_->Access(journal_path_, FileAccessQuery::Exists);
   if (!exists.has_value()) {
     return std::unexpected(std::move(exists.error()));
   }
@@ -865,12 +865,12 @@ Result<bool> Pager::CheckHotJournal(FileSize database_size) {
   }
 
   auto journal = vfs_->Open(journal_path_, FileOpenOptions{
-                                               .kind = FileKind::kMainJournal,
-                                               .access = FileAccessMode::kReadOnly,
+                                               .kind = FileKind::MainJournal,
+                                               .access = FileAccessMode::ReadOnly,
                                            });
   if (!journal.has_value()) {
-    if (journal.error().code() == ErrorCode::kCannotOpen) {
-      auto still_exists = vfs_->Access(journal_path_, FileAccessQuery::kExists);
+    if (journal.error().code() == ErrorCode::CannotOpen) {
+      auto still_exists = vfs_->Access(journal_path_, FileAccessQuery::Exists);
       if (still_exists.has_value() && !*still_exists) {
         return false;
       }
@@ -886,7 +886,7 @@ Result<bool> Pager::CheckHotJournal(FileSize database_size) {
 }
 
 Status Pager::CheckWal() {
-  auto exists = vfs_->Access(wal_path_, FileAccessQuery::kExists);
+  auto exists = vfs_->Access(wal_path_, FileAccessQuery::Exists);
   if (!exists.has_value()) {
     return std::unexpected(std::move(exists.error()));
   }
@@ -895,8 +895,8 @@ Status Pager::CheckWal() {
   }
 
   auto wal = vfs_->Open(wal_path_, FileOpenOptions{
-                                       .kind = FileKind::kWriteAheadLog,
-                                       .access = FileAccessMode::kReadOnly,
+                                       .kind = FileKind::WriteAheadLog,
+                                       .access = FileAccessMode::ReadOnly,
                                    });
   if (!wal.has_value()) {
     return std::unexpected(std::move(wal.error()));
@@ -940,11 +940,11 @@ Status Pager::SetEmptyDatabasePageSize(ByteCount page_size) {
   if (!IsValidPageSize(page_size)) {
     return {};
   }
-  if (state_ == PagerState::kError) {
+  if (state_ == PagerState::Error) {
     return StoredError();
   }
   if (current_page_count_ != 0U || current_header_.has_value() || in_read_transaction() ||
-      in_write_transaction() || state_ != PagerState::kOpen) {
+      in_write_transaction() || state_ != PagerState::Open) {
     return {};
   }
   if (memory_ephemeral()) {
@@ -1021,16 +1021,16 @@ Status Pager::ApplySnapshot(Snapshot snapshot) {
 }
 
 Status Pager::FailBegin(Error setup_error) {
-  if (state_ == PagerState::kError || database_lock_ == DatabaseLock::kNone) {
+  if (state_ == PagerState::Error || database_lock_ == DatabaseLock::None) {
     return std::unexpected(std::move(setup_error));
   }
-  auto unlocked = file_->Unlock(DatabaseLock::kNone);
+  auto unlocked = file_->Unlock(DatabaseLock::None);
   if (unlocked.has_value()) {
-    database_lock_ = DatabaseLock::kNone;
+    database_lock_ = DatabaseLock::None;
     return std::unexpected(std::move(setup_error));
   }
   SyncDatabaseLock();
-  if (setup_error.code() == ErrorCode::kOutOfMemory) {
+  if (setup_error.code() == ErrorCode::OutOfMemory) {
     return std::unexpected(std::move(unlocked.error()));
   }
 
@@ -1042,7 +1042,7 @@ Status Pager::FailBegin(Error setup_error) {
 }
 
 Status Pager::ReleaseRetainedLock() {
-  assert(state_ == PagerState::kOpen);
+  assert(state_ == PagerState::Open);
   return CleanupReadState();
 }
 
@@ -1058,7 +1058,7 @@ Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive
       return std::move(found->value());
     }
   } else {
-    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheMisses, 1U);
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::CacheMisses, 1U);
   }
   if (memory_ephemeral()) {
     return std::unexpected(Internal("in-memory ephemeral page is absent from the cache"));
@@ -1074,7 +1074,7 @@ Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive
   if (!fill.has_value()) {
     return std::unexpected(std::move(fill.error()));
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPagesRead, 1U);
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::PagesRead, 1U);
   if (wal_ != nullptr && wal_->has_readable_frames()) {
     auto frame = wal_->FindFrame(page_number);
     if (!frame.has_value()) {
@@ -1107,7 +1107,7 @@ Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive
 
 Status Pager::StoredError() const {
   try {
-    return std::unexpected(Error::Create(persistent_error_.value_or(ErrorCode::kInternal),
+    return std::unexpected(Error::Create(persistent_error_.value_or(ErrorCode::Internal),
                                          "pager is in a persistent error state"));
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());

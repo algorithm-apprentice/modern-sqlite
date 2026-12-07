@@ -14,7 +14,7 @@ bool BoundLiteralTokenExpression::operator==(
   if (kind != other.kind) {
     return false;
   }
-  if (kind == LiteralKind::kInteger) {
+  if (kind == LiteralKind::Integer) {
     const auto left = NonnegativeIntegerLiteralValue(token.bytes());
     const auto right = NonnegativeIntegerLiteralValue(other.token.bytes());
     if (left.has_value() && right.has_value()) {
@@ -28,7 +28,7 @@ std::expected<SqlValue, BindError> MaterializeBoundLiteral(
     const BoundLiteralTokenExpression& literal, SourceSpan span, bool negative) {
   if (!IsValueLiteralKind(literal.kind) ||
       !LiteralTokenMatchesKind(literal.kind, literal.token.bytes())) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "literal token does not match its bound kind"));
   }
   return MaterializeLiteralValue(literal.kind, literal.token.bytes(), span, negative);
@@ -37,7 +37,7 @@ std::expected<SqlValue, BindError> MaterializeBoundLiteral(
 std::expected<void, BindError> ValidateDistinctAggregateArgumentCount(std::size_t argument_count,
                                                                       SourceSpan span) {
   if (argument_count != 1U) {
-    return std::unexpected(ValueBinderError(BindErrorCode::kWrongFunctionArity, span,
+    return std::unexpected(ValueBinderError(BindErrorCode::WrongFunctionArity, span,
                                             "DISTINCT aggregates must have exactly one argument"));
   }
   return {};
@@ -83,7 +83,7 @@ std::optional<std::int32_t> BoundExpressionIntegerLiteralValue(
     const BoundExpression& expression = expressions[id.value()];
     if (const auto* literal = std::get_if<BoundLiteralTokenExpression>(&expression.payload);
         literal != nullptr) {
-      if (literal->kind != LiteralKind::kInteger) {
+      if (literal->kind != LiteralKind::Integer) {
         return std::nullopt;
       }
       const auto magnitude = NonnegativeIntegerLiteralValue(literal->token.bytes());
@@ -104,12 +104,12 @@ std::optional<std::int32_t> BoundExpressionIntegerLiteralValue(
     }
     const auto* unary = std::get_if<BoundUnaryExpression>(&expression.payload);
     if (unary == nullptr ||
-        (unary->operation != BoundUnaryOperation::kPositive &&
-         unary->operation != BoundUnaryOperation::kNegative) ||
+        (unary->operation != BoundUnaryOperation::Positive &&
+         unary->operation != BoundUnaryOperation::Negative) ||
         unary->operand >= id) {
       return std::nullopt;
     }
-    negative = negative != (unary->operation == BoundUnaryOperation::kNegative);
+    negative = negative != (unary->operation == BoundUnaryOperation::Negative);
     id = unary->operand;
   }
   return std::nullopt;
@@ -196,10 +196,10 @@ bool BoundQueryHasSingleRowDemand(const BoundQuery& query,
 
 bool BoundQueryCanOmitSetComparisons(const BoundQuery& query,
                                      std::span<const BoundExpression> expressions) noexcept {
-  return query.destination != BoundQueryDestination::kClient && query.order_by.empty() &&
+  return query.destination != BoundQueryDestination::Client && query.order_by.empty() &&
          BoundQueryHasSingleRowDemand(query, expressions) &&
          std::ranges::all_of(query.compound_operators, [](CompoundOperator operation) {
-           return operation == CompoundOperator::kUnion || operation == CompoundOperator::kUnionAll;
+           return operation == CompoundOperator::Union || operation == CompoundOperator::UnionAll;
          });
 }
 
@@ -207,19 +207,19 @@ bool BoundQueryRequiresResultValues(const BoundQuery& query,
                                     std::span<const BoundExpression> expressions) noexcept {
   const bool compares_rows = std::ranges::any_of(
       query.compound_operators,
-      [](CompoundOperator operation) { return operation != CompoundOperator::kUnionAll; });
-  return query.destination != BoundQueryDestination::kExists ||
+      [](CompoundOperator operation) { return operation != CompoundOperator::UnionAll; });
+  return query.destination != BoundQueryDestination::Exists ||
          (compares_rows && !BoundQueryCanOmitSetComparisons(query, expressions));
 }
 
 bool BoundValuesGenerateOnlyFirstRow(const BoundQuery& query,
                                      BoundValuesEvaluationSchedule schedule,
                                      std::span<const BoundValuesChunk> chunks) noexcept {
-  return (query.destination == BoundQueryDestination::kScalar ||
-          query.destination == BoundQueryDestination::kExists) &&
-         query.core_count == 1U && schedule == BoundValuesEvaluationSchedule::kConsumerFiltered &&
+  return (query.destination == BoundQueryDestination::Scalar ||
+          query.destination == BoundQueryDestination::Exists) &&
+         query.core_count == 1U && schedule == BoundValuesEvaluationSchedule::ConsumerFiltered &&
          std::ranges::all_of(chunks, [](const BoundValuesChunk& chunk) {
-           return chunk.schedule == BoundValuesEvaluationSchedule::kConsumerFiltered;
+           return chunk.schedule == BoundValuesEvaluationSchedule::ConsumerFiltered;
          });
 }
 
@@ -252,14 +252,14 @@ std::optional<BoundCollationId> BoundCompoundResultCollation(
 bool BoundQueryHasCompoundOrderWrapper(const BoundQuery& query) noexcept {
   return std::ranges::any_of(
              query.compound_operators,
-             [](CompoundOperator operation) { return operation != CompoundOperator::kUnionAll; }) &&
+             [](CompoundOperator operation) { return operation != CompoundOperator::UnionAll; }) &&
          std::ranges::any_of(query.order_by,
                              [](const BoundOrderingTerm& term) { return term.explicit_collation; });
 }
 
 bool BoundCompoundRequiresMerge(CompoundOperator operation, bool ordered, bool limit_one) noexcept {
-  return ordered || (operation != CompoundOperator::kUnionAll &&
-                     (operation != CompoundOperator::kUnion || !limit_one));
+  return ordered || (operation != CompoundOperator::UnionAll &&
+                     (operation != CompoundOperator::Union || !limit_one));
 }
 
 std::optional<std::size_t> BoundCompoundSplit(std::span<const CompoundOperator> operations,
@@ -270,8 +270,7 @@ std::optional<std::size_t> BoundCompoundSplit(std::span<const CompoundOperator> 
   const CompoundOperator operation = operations.back();
   constexpr std::size_t kMinimumBalancedInputs = 4;
   std::size_t inputs = 1;
-  if (merge &&
-      (operation == CompoundOperator::kUnionAll || operation == CompoundOperator::kUnion)) {
+  if (merge && (operation == CompoundOperator::UnionAll || operation == CompoundOperator::Union)) {
     for (std::size_t index = operations.size(); index != 0U && operations[index - 1U] == operation;
          --index) {
       ++inputs;
@@ -287,43 +286,43 @@ BoundExpressionKind BoundExpressionKindOf(const BoundExpression& expression) noe
 
 std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
   switch (kind) {
-    case BoundExpressionKind::kLiteral:
+    case BoundExpressionKind::Literal:
       return "literal";
     case BoundExpressionKind::LiteralToken:
       return "literal_token";
-    case BoundExpressionKind::kColumn:
+    case BoundExpressionKind::Column:
       return "column";
-    case BoundExpressionKind::kRowId:
+    case BoundExpressionKind::RowId:
       return "rowid";
-    case BoundExpressionKind::kParameter:
+    case BoundExpressionKind::Parameter:
       return "parameter";
-    case BoundExpressionKind::kUnary:
+    case BoundExpressionKind::Unary:
       return "unary";
-    case BoundExpressionKind::kBinary:
+    case BoundExpressionKind::Binary:
       return "binary";
-    case BoundExpressionKind::kComparison:
+    case BoundExpressionKind::Comparison:
       return "comparison";
-    case BoundExpressionKind::kTruthTest:
+    case BoundExpressionKind::TruthTest:
       return "truth_test";
-    case BoundExpressionKind::kAliasReference:
+    case BoundExpressionKind::AliasReference:
       return "alias_reference";
-    case BoundExpressionKind::kScalarCall:
+    case BoundExpressionKind::ScalarCall:
       return "scalar_call";
-    case BoundExpressionKind::kAggregateCall:
+    case BoundExpressionKind::AggregateCall:
       return "aggregate_call";
-    case BoundExpressionKind::kWindowCall:
+    case BoundExpressionKind::WindowCall:
       return "window_call";
-    case BoundExpressionKind::kSubquery:
+    case BoundExpressionKind::Subquery:
       return "subquery";
     case BoundExpressionKind::In:
       return "in";
-    case BoundExpressionKind::kCoalesce:
+    case BoundExpressionKind::Coalesce:
       return "coalesce";
-    case BoundExpressionKind::kConditional:
+    case BoundExpressionKind::Conditional:
       return "conditional";
-    case BoundExpressionKind::kLikelihood:
+    case BoundExpressionKind::Likelihood:
       return "likelihood";
-    case BoundExpressionKind::kCollate:
+    case BoundExpressionKind::Collate:
       return "collate";
     case BoundExpressionKind::Cast:
       return "cast";
@@ -331,11 +330,11 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
       return "between";
     case BoundExpressionKind::Case:
       return "case";
-    case BoundExpressionKind::kCurrentTime:
+    case BoundExpressionKind::CurrentTime:
       return "current_time";
-    case BoundExpressionKind::kRaise:
+    case BoundExpressionKind::Raise:
       return "raise";
-    case BoundExpressionKind::kAffinity:
+    case BoundExpressionKind::Affinity:
       return "affinity";
   }
   return "unknown";
@@ -343,79 +342,79 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
 
 std::string_view BindErrorCodeName(BindErrorCode code) noexcept {
   switch (code) {
-    case BindErrorCode::kInvalidInput:
+    case BindErrorCode::InvalidInput:
       return "invalid_input";
-    case BindErrorCode::kUnsupportedFeature:
+    case BindErrorCode::UnsupportedFeature:
       return "unsupported_feature";
-    case BindErrorCode::kNoSuchTable:
+    case BindErrorCode::NoSuchTable:
       return "no_such_table";
-    case BindErrorCode::kNoSuchColumn:
+    case BindErrorCode::NoSuchColumn:
       return "no_such_column";
-    case BindErrorCode::kAmbiguousColumn:
+    case BindErrorCode::AmbiguousColumn:
       return "ambiguous_column";
-    case BindErrorCode::kNoTablesSpecified:
+    case BindErrorCode::NoTablesSpecified:
       return "no_tables_specified";
-    case BindErrorCode::kNoSuchFunction:
+    case BindErrorCode::NoSuchFunction:
       return "no_such_function";
-    case BindErrorCode::kWrongFunctionArity:
+    case BindErrorCode::WrongFunctionArity:
       return "wrong_function_arity";
-    case BindErrorCode::kAggregateMisuse:
+    case BindErrorCode::AggregateMisuse:
       return "aggregate_misuse";
-    case BindErrorCode::kHavingWithoutAggregate:
+    case BindErrorCode::HavingWithoutAggregate:
       return "having_without_aggregate";
-    case BindErrorCode::kNoSuchCollation:
+    case BindErrorCode::NoSuchCollation:
       return "no_such_collation";
-    case BindErrorCode::kOrderByTermOutOfRange:
+    case BindErrorCode::OrderByTermOutOfRange:
       return "order_by_term_out_of_range";
-    case BindErrorCode::kGroupByTermOutOfRange:
+    case BindErrorCode::GroupByTermOutOfRange:
       return "group_by_term_out_of_range";
-    case BindErrorCode::kCompoundOrderByTerm:
+    case BindErrorCode::CompoundOrderByTerm:
       return "compound_order_by_term";
-    case BindErrorCode::kCompoundColumnCount:
+    case BindErrorCode::CompoundColumnCount:
       return "compound_column_count";
-    case BindErrorCode::kValuesColumnCount:
+    case BindErrorCode::ValuesColumnCount:
       return "values_column_count";
-    case BindErrorCode::kInvalidLiteral:
+    case BindErrorCode::InvalidLiteral:
       return "invalid_literal";
     case BindErrorCode::InvalidDefault:
       return "invalid_default";
-    case BindErrorCode::kInvalidVariableNumber:
+    case BindErrorCode::InvalidVariableNumber:
       return "invalid_variable_number";
-    case BindErrorCode::kParameterLimitExceeded:
+    case BindErrorCode::ParameterLimitExceeded:
       return "parameter_limit_exceeded";
-    case BindErrorCode::kFunctionArgumentLimitExceeded:
+    case BindErrorCode::FunctionArgumentLimitExceeded:
       return "function_argument_limit_exceeded";
-    case BindErrorCode::kAggregateTermLimitExceeded:
+    case BindErrorCode::AggregateTermLimitExceeded:
       return "aggregate_term_limit_exceeded";
-    case BindErrorCode::kResultColumnLimitExceeded:
+    case BindErrorCode::ResultColumnLimitExceeded:
       return "result_column_limit_exceeded";
-    case BindErrorCode::kColumnCountMismatch:
+    case BindErrorCode::ColumnCountMismatch:
       return "column_count_mismatch";
-    case BindErrorCode::kDuplicateColumn:
+    case BindErrorCode::DuplicateColumn:
       return "duplicate_column";
-    case BindErrorCode::kTableAlreadyExists:
+    case BindErrorCode::TableAlreadyExists:
       return "table_already_exists";
-    case BindErrorCode::kIndexAlreadyExists:
+    case BindErrorCode::IndexAlreadyExists:
       return "index_already_exists";
-    case BindErrorCode::kViewAlreadyExists:
+    case BindErrorCode::ViewAlreadyExists:
       return "view_already_exists";
-    case BindErrorCode::kTriggerAlreadyExists:
+    case BindErrorCode::TriggerAlreadyExists:
       return "trigger_already_exists";
-    case BindErrorCode::kNoSuchIndex:
+    case BindErrorCode::NoSuchIndex:
       return "no_such_index";
-    case BindErrorCode::kNoSuchView:
+    case BindErrorCode::NoSuchView:
       return "no_such_view";
-    case BindErrorCode::kNoSuchTrigger:
+    case BindErrorCode::NoSuchTrigger:
       return "no_such_trigger";
-    case BindErrorCode::kObjectNameReserved:
+    case BindErrorCode::ObjectNameReserved:
       return "object_name_reserved";
-    case BindErrorCode::kIndexedTableUnsupported:
+    case BindErrorCode::IndexedTableUnsupported:
       return "indexed_table_unsupported";
-    case BindErrorCode::kJoinConditionScope:
+    case BindErrorCode::JoinConditionScope:
       return "join_condition_scope";
-    case BindErrorCode::kExpressionDepthExceeded:
+    case BindErrorCode::ExpressionDepthExceeded:
       return "expression_depth_exceeded";
-    case BindErrorCode::kInternalInvariant:
+    case BindErrorCode::InternalInvariant:
       return "internal_invariant";
   }
   return "unknown";
@@ -423,51 +422,51 @@ std::string_view BindErrorCodeName(BindErrorCode code) noexcept {
 
 ErrorCode BindError::base_error_code() const noexcept {
   switch (code) {
-    case BindErrorCode::kInvalidInput:
-      return ErrorCode::kMisuse;
-    case BindErrorCode::kParameterLimitExceeded:
-    case BindErrorCode::kAggregateTermLimitExceeded:
-    case BindErrorCode::kResultColumnLimitExceeded:
-      return ErrorCode::kTooLarge;
-    case BindErrorCode::kOrderByTermOutOfRange:
-    case BindErrorCode::kGroupByTermOutOfRange:
-    case BindErrorCode::kCompoundOrderByTerm:
-    case BindErrorCode::kCompoundColumnCount:
-    case BindErrorCode::kValuesColumnCount:
-      return ErrorCode::kGeneric;
-    case BindErrorCode::kIndexedTableUnsupported:
-      return ErrorCode::kProtocol;
-    case BindErrorCode::kInternalInvariant:
-      return ErrorCode::kInternal;
-    case BindErrorCode::kUnsupportedFeature:
-    case BindErrorCode::kNoSuchTable:
-    case BindErrorCode::kNoSuchColumn:
-    case BindErrorCode::kAmbiguousColumn:
-    case BindErrorCode::kJoinConditionScope:
-    case BindErrorCode::kExpressionDepthExceeded:
-    case BindErrorCode::kNoTablesSpecified:
-    case BindErrorCode::kNoSuchFunction:
-    case BindErrorCode::kWrongFunctionArity:
-    case BindErrorCode::kFunctionArgumentLimitExceeded:
-    case BindErrorCode::kAggregateMisuse:
-    case BindErrorCode::kHavingWithoutAggregate:
-    case BindErrorCode::kNoSuchCollation:
-    case BindErrorCode::kInvalidLiteral:
+    case BindErrorCode::InvalidInput:
+      return ErrorCode::Misuse;
+    case BindErrorCode::ParameterLimitExceeded:
+    case BindErrorCode::AggregateTermLimitExceeded:
+    case BindErrorCode::ResultColumnLimitExceeded:
+      return ErrorCode::TooLarge;
+    case BindErrorCode::OrderByTermOutOfRange:
+    case BindErrorCode::GroupByTermOutOfRange:
+    case BindErrorCode::CompoundOrderByTerm:
+    case BindErrorCode::CompoundColumnCount:
+    case BindErrorCode::ValuesColumnCount:
+      return ErrorCode::Generic;
+    case BindErrorCode::IndexedTableUnsupported:
+      return ErrorCode::Protocol;
+    case BindErrorCode::InternalInvariant:
+      return ErrorCode::Internal;
+    case BindErrorCode::UnsupportedFeature:
+    case BindErrorCode::NoSuchTable:
+    case BindErrorCode::NoSuchColumn:
+    case BindErrorCode::AmbiguousColumn:
+    case BindErrorCode::JoinConditionScope:
+    case BindErrorCode::ExpressionDepthExceeded:
+    case BindErrorCode::NoTablesSpecified:
+    case BindErrorCode::NoSuchFunction:
+    case BindErrorCode::WrongFunctionArity:
+    case BindErrorCode::FunctionArgumentLimitExceeded:
+    case BindErrorCode::AggregateMisuse:
+    case BindErrorCode::HavingWithoutAggregate:
+    case BindErrorCode::NoSuchCollation:
+    case BindErrorCode::InvalidLiteral:
     case BindErrorCode::InvalidDefault:
-    case BindErrorCode::kInvalidVariableNumber:
-    case BindErrorCode::kColumnCountMismatch:
-    case BindErrorCode::kDuplicateColumn:
-    case BindErrorCode::kTableAlreadyExists:
-    case BindErrorCode::kIndexAlreadyExists:
-    case BindErrorCode::kViewAlreadyExists:
-    case BindErrorCode::kTriggerAlreadyExists:
-    case BindErrorCode::kNoSuchIndex:
-    case BindErrorCode::kNoSuchView:
-    case BindErrorCode::kNoSuchTrigger:
-    case BindErrorCode::kObjectNameReserved:
-      return ErrorCode::kGeneric;
+    case BindErrorCode::InvalidVariableNumber:
+    case BindErrorCode::ColumnCountMismatch:
+    case BindErrorCode::DuplicateColumn:
+    case BindErrorCode::TableAlreadyExists:
+    case BindErrorCode::IndexAlreadyExists:
+    case BindErrorCode::ViewAlreadyExists:
+    case BindErrorCode::TriggerAlreadyExists:
+    case BindErrorCode::NoSuchIndex:
+    case BindErrorCode::NoSuchView:
+    case BindErrorCode::NoSuchTrigger:
+    case BindErrorCode::ObjectNameReserved:
+      return ErrorCode::Generic;
   }
-  return ErrorCode::kInternal;
+  return ErrorCode::Internal;
 }
 
 BindEnvironment BindEnvironment::Core() noexcept {
@@ -497,7 +496,7 @@ std::expected<bool, BindError> NativeBoundExpressionsEquivalent(const BoundSelec
                                                                 BoundExpressionId left_id,
                                                                 BoundExpressionId right_id) {
   if (owner.impl_ == nullptr) {
-    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, {},
+    return std::unexpected(BinderError(BindErrorCode::InvalidInput, {},
                                        "native comparison requires a valid owner and expressions"));
   }
   auto valid = owner.impl_->ValidateNativeComparisonOperands(left_id, right_id);
@@ -511,7 +510,7 @@ std::expected<bool, BindError> NativeBoundExpressionMatchesInteger(const BoundSe
                                                                    BoundExpressionId id,
                                                                    std::int32_t value) {
   if (owner.impl_ == nullptr) {
-    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, {},
+    return std::unexpected(BinderError(BindErrorCode::InvalidInput, {},
                                        "native comparison requires a valid owner and expressions"));
   }
   auto valid = owner.impl_->ValidateNativeComparisonOperands(id, id);
@@ -595,8 +594,8 @@ void BoundSelect::MaskColumnExpressionToNull(BoundExpressionId id) noexcept {
   }
   BoundExpression& expr = impl_->expressions[id.value()];
   expr.payload = BoundLiteralExpression{};
-  expr.properties.affinity = TypeAffinity::kNone;
-  expr.properties.truth_hint = BoundTruthHint::kNone;
+  expr.properties.affinity = TypeAffinity::None;
+  expr.properties.truth_hint = BoundTruthHint::None;
 }
 
 const BoundQuery& BoundSelect::root_query() const noexcept { return impl_->root_query; }
@@ -718,7 +717,7 @@ const BoundSelect* BoundInsert::query_owner() const noexcept {
 }
 
 ConflictAction BoundInsert::conflict_action() const noexcept {
-  return impl_ != nullptr ? impl_->conflict : ConflictAction::kDefault;
+  return impl_ != nullptr ? impl_->conflict : ConflictAction::Default;
 }
 
 std::span<const BoundInsertValue> BoundInsert::values() const noexcept {
@@ -807,7 +806,7 @@ const BoundSelect* BoundUpdate::query_owner() const noexcept {
 }
 
 ConflictAction BoundUpdate::conflict_action() const noexcept {
-  return impl_ != nullptr ? impl_->conflict : ConflictAction::kDefault;
+  return impl_ != nullptr ? impl_->conflict : ConflictAction::Default;
 }
 
 std::span<const BoundUpdateAssignment> BoundUpdate::assignments() const noexcept {
@@ -1059,7 +1058,7 @@ CatalogVersion BoundAnalyze::required_catalog_version() const noexcept {
 }
 
 BoundAnalyzeScope BoundAnalyze::scope() const noexcept {
-  return impl_ != nullptr ? impl_->scope : BoundAnalyzeScope::kDatabase;
+  return impl_ != nullptr ? impl_->scope : BoundAnalyzeScope::Database;
 }
 
 std::string_view BoundAnalyze::scope_name() const noexcept {

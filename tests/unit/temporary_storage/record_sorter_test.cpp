@@ -54,7 +54,7 @@ template <typename Enum>
 class SorterEnvironment final {
  public:
   explicit SorterEnvironment(ByteCount threshold = ByteCount{1U << 20U},
-                             TemporaryStoreMode mode = TemporaryStoreMode::kMemory)
+                             TemporaryStoreMode mode = TemporaryStoreMode::Memory)
       : pager_(TakeValue(Pager::Open(vfs_, test::kWritePagerInputPath))),
         factory_(TakeValue(TemporaryStorageFactory::Create(vfs_, BeginRead(*pager_),
                                                            TemporaryStorageOptions{
@@ -103,7 +103,7 @@ class PosixSorterEnvironment final {
     factory_.emplace(
         TakeValue(TemporaryStorageFactory::Create(vfs_, *pager_,
                                                   TemporaryStorageOptions{
-                                                      .mode = TemporaryStoreMode::kFile,
+                                                      .mode = TemporaryStoreMode::File,
                                                       .sorter_memory_threshold = threshold,
                                                   })));
     storage_.emplace(TakeValue(factory_->CreateStatementStorage()));
@@ -155,10 +155,10 @@ class PosixSorterEnvironment final {
       .key_field_count = 2,
       .key_columns =
           {
-              IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kAscending,
-                               IndexNullPlacement::kLast},
-              IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                               IndexNullPlacement::kFirst},
+              IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Ascending,
+                               IndexNullPlacement::Last},
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                               IndexNullPlacement::First},
           },
   };
 }
@@ -211,29 +211,29 @@ struct BlobRecordSpec {
 }
 
 TEST(RecordSorterApi, ExposesStableStatesAndMoveOnlyOwnership) {
-  EXPECT_EQ("writing", RecordSorterStateName(RecordSorterState::kWriting));
-  EXPECT_EQ("positioned", RecordSorterStateName(RecordSorterState::kPositioned));
-  EXPECT_EQ("exhausted", RecordSorterStateName(RecordSorterState::kExhausted));
-  EXPECT_EQ("closed", RecordSorterStateName(RecordSorterState::kClosed));
+  EXPECT_EQ("writing", RecordSorterStateName(RecordSorterState::Writing));
+  EXPECT_EQ("positioned", RecordSorterStateName(RecordSorterState::Positioned));
+  EXPECT_EQ("exhausted", RecordSorterStateName(RecordSorterState::Exhausted));
+  EXPECT_EQ("closed", RecordSorterStateName(RecordSorterState::Closed));
   EXPECT_EQ("unknown",
             RecordSorterStateName(static_cast<RecordSorterState>(255)));  // NOLINT
 
   SorterEnvironment environment;
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(TwoKeyDescriptor()));
   EXPECT_TRUE(sorter.valid());
-  EXPECT_EQ(RecordSorterState::kWriting, sorter.state());
+  EXPECT_EQ(RecordSorterState::Writing, sorter.state());
   EXPECT_EQ(0U, sorter.record_count());
   EXPECT_EQ(ByteCount{0}, sorter.memory_usage());
 
   RecordSorter moved = std::move(sorter);
   // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_FALSE(sorter.valid());
-  EXPECT_EQ(RecordSorterState::kClosed, sorter.state());
+  EXPECT_EQ(RecordSorterState::Closed, sorter.state());
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_TRUE(moved.valid());
   moved.Close();
   EXPECT_FALSE(moved.valid());
-  EXPECT_EQ(RecordSorterState::kClosed, moved.state());
+  EXPECT_EQ(RecordSorterState::Closed, moved.state());
   moved.Close();
 }
 
@@ -243,7 +243,7 @@ TEST(RecordSorterApi, KeepsBorrowedStatementStateStableAcrossStorageMove) {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{128},
                                                 }));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -296,13 +296,13 @@ TEST(RecordSorter, StablySortsOwnedRecordsByConfiguredKeyPrefix) {
       "first-a-two", "second-a-two", "a-one", "b-two", "null",
   };
   for (std::size_t index = 0; index < expected.size(); ++index) {
-    ASSERT_EQ(RecordSorterState::kPositioned, sorter.state());
+    ASSERT_EQ(RecordSorterState::Positioned, sorter.state());
     const RecordView current = TakeValue(sorter.current_record());
     EXPECT_EQ(expected[index], TextField(current, 2));
     const bool positioned = TakeValue(sorter.Next());
     EXPECT_EQ(index + 1U < expected.size(), positioned);
   }
-  EXPECT_EQ(RecordSorterState::kExhausted, sorter.state());
+  EXPECT_EQ(RecordSorterState::Exhausted, sorter.state());
 }
 
 TEST(RecordSorter, ComparesCurrentPrefixAndIgnoresPayloadTail) {
@@ -373,7 +373,7 @@ TEST(RecordSorter, DirectlyEncodesValuesIntoTheMemoryOwner) {
 TEST(RecordSorter, GrowsBulkArenaGeometricallyAndPreservesWideStableRecords) {
   constexpr std::size_t kFieldCount = 33;
   constexpr std::size_t kRecordCount = 256;
-  SorterEnvironment environment{ByteCount{1U << 16U}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{1U << 16U}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(RecordSorterDescriptor{
       .field_count = kFieldCount,
       .key_field_count = 1,
@@ -412,7 +412,7 @@ TEST(RecordSorter, GrowsBulkArenaGeometricallyAndPreservesWideStableRecords) {
 
 TEST(RecordSorter, KeepsGeometricGrowthAfterCrossingAMultiOwnerFairShare) {
   constexpr std::size_t kRecordCount = 1000;
-  SorterEnvironment environment{ByteCount{1U << 16U}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{1U << 16U}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   RecordSorter sibling = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
 
@@ -442,12 +442,12 @@ TEST(RecordSorter, EnforcesLifecycleAndResetSemantics) {
   EXPECT_FALSE(sorter.current_record().has_value());
   EXPECT_FALSE(sorter.Next().has_value());
   EXPECT_TRUE(sorter.Rewind().has_value());
-  EXPECT_EQ(RecordSorterState::kExhausted, sorter.state());
+  EXPECT_EQ(RecordSorterState::Exhausted, sorter.state());
   EXPECT_FALSE(sorter.current_record().has_value());
   EXPECT_FALSE(sorter.Next().has_value());
 
   EXPECT_TRUE(sorter.Reset().has_value());
-  EXPECT_EQ(RecordSorterState::kWriting, sorter.state());
+  EXPECT_EQ(RecordSorterState::Writing, sorter.state());
   std::vector<SqlValue> fields;
   fields.push_back(SqlValue::Text("x"));
   fields.push_back(SqlValue::Integer(1));
@@ -471,14 +471,14 @@ TEST(RecordSorter, RejectsMalformedWrongShapeAndOverBudgetRecordsWithoutMutation
 
   const auto malformed = sorter.Insert(ByteBuffer{});
   ASSERT_FALSE(malformed.has_value());
-  EXPECT_EQ(ErrorCode::kCorruption, malformed.error().code());
+  EXPECT_EQ(ErrorCode::Corruption, malformed.error().code());
 
   std::vector<SqlValue> short_fields;
   short_fields.push_back(SqlValue::Text("x"));
   short_fields.push_back(SqlValue::Integer(1));
   const auto wrong_shape = sorter.Insert(Encode(short_fields));
   ASSERT_FALSE(wrong_shape.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, wrong_shape.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, wrong_shape.error().code());
   EXPECT_EQ(0U, sorter.record_count());
 
   SorterEnvironment tiny_environment{ByteCount{1}};
@@ -489,7 +489,7 @@ TEST(RecordSorter, RejectsMalformedWrongShapeAndOverBudgetRecordsWithoutMutation
   valid_fields.push_back(SqlValue::Text("payload"));
   const auto over_budget = tiny.Insert(Encode(valid_fields));
   ASSERT_FALSE(over_budget.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, over_budget.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, over_budget.error().code());
   EXPECT_EQ(0U, tiny.record_count());
   EXPECT_EQ(ByteCount{0}, tiny.memory_usage());
 }
@@ -529,7 +529,7 @@ TEST(RecordSorter, RejectsInvalidDescriptorsBeforeAllocatingRuntimeState) {
           .key_columns =
               {
                   IndexColumnOrder{BinaryCollation(), InvalidEnumValue<IndexSortDirection>(2),
-                                   IndexNullPlacement::kFirst},
+                                   IndexNullPlacement::First},
               },
       },
       RecordSorterDescriptor{
@@ -549,12 +549,12 @@ TEST(RecordSorter, RejectsInvalidDescriptorsBeforeAllocatingRuntimeState) {
   for (const RecordSorterDescriptor& descriptor : invalid) {
     const auto rejected = environment.storage().CreateRecordSorter(descriptor);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
   }
 }
 
 TEST(RecordSorter, SpillsBeforeThresholdCrossingAndAppendsTwoPmasAtRewind) {
-  SorterEnvironment environment{ByteCount{400}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{400}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(TwoKeyDescriptor()));
 
   const std::string first_payload(180U, 'f');
@@ -603,7 +603,7 @@ TEST(RecordSorter, SpillsBeforeThresholdCrossingAndAppendsTwoPmasAtRewind) {
 }
 
 TEST(RecordSorter, SupportsRepeatedPageSizedPmasThroughDirectInsertion) {
-  SorterEnvironment environment{ByteCount{test::kWritePagerPageSize}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{test::kWritePagerPageSize}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   constexpr std::int64_t kRecordCount = 64;
   for (std::int64_t key = kRecordCount; key > 0; --key) {
@@ -626,7 +626,7 @@ TEST(RecordSorter, SupportsRepeatedPageSizedPmasThroughDirectInsertion) {
 }
 
 TEST(RecordSorter, AvoidsPublishedRunMergeWhenSelfSpillCreatesExactHeadroom) {
-  SorterEnvironment environment{ByteCount{test::kWritePagerPageSize}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{test::kWritePagerPageSize}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   constexpr std::int64_t kRecordCount = 19;
   for (std::int64_t key = kRecordCount; key > 0; --key) {
@@ -643,25 +643,25 @@ TEST(RecordSorter, AvoidsPublishedRunMergeWhenSelfSpillCreatesExactHeadroom) {
 }
 
 TEST(RecordSorter, PreflightsDirectPmaMetadataAtTinyThresholds) {
-  SorterEnvironment probe{ByteCount{128}, TemporaryStoreMode::kFile};
+  SorterEnvironment probe{ByteCount{128}, TemporaryStoreMode::File};
   RecordSorter probe_sorter = TakeValue(probe.storage().CreateRecordSorter(OneKeyDescriptor()));
   ASSERT_TRUE(probe_sorter.Insert(BlobRecord({.key = 1, .payload_size = 900U})).has_value());
   const std::size_t metadata_bytes = probe_sorter.memory_usage().value();
   ASSERT_GT(metadata_bytes, 1U);
   probe_sorter.Close();
 
-  SorterEnvironment below{ByteCount{metadata_bytes - 1U}, TemporaryStoreMode::kFile};
+  SorterEnvironment below{ByteCount{metadata_bytes - 1U}, TemporaryStoreMode::File};
   RecordSorter rejected = TakeValue(below.storage().CreateRecordSorter(OneKeyDescriptor()));
   const auto failed = rejected.Insert(BlobRecord({.key = 1, .payload_size = 900U}));
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, failed.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, failed.error().code());
   EXPECT_FALSE(rejected.valid());
   EXPECT_EQ(0U, below.vfs().pathless_open_count());
   EXPECT_EQ(0U, below.vfs().total_subjournal_writes());
 
   for (const std::size_t threshold : {metadata_bytes, metadata_bytes + 1U}) {
     SCOPED_TRACE(threshold);
-    SorterEnvironment accepted{ByteCount{threshold}, TemporaryStoreMode::kFile};
+    SorterEnvironment accepted{ByteCount{threshold}, TemporaryStoreMode::File};
     RecordSorter sorter = TakeValue(accepted.storage().CreateRecordSorter(OneKeyDescriptor()));
     ASSERT_TRUE(sorter.Insert(BlobRecord({.key = 1, .payload_size = 900U})).has_value());
     EXPECT_TRUE(sorter.has_spilled());
@@ -671,7 +671,7 @@ TEST(RecordSorter, PreflightsDirectPmaMetadataAtTinyThresholds) {
 }
 
 TEST(RecordSorter, ExcludesRequesterDuringBulkGrowthAndRetriesAfterSelfPressure) {
-  SorterEnvironment environment{ByteCount{512}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{512}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   constexpr std::int64_t kRecordCount = 40;
   for (std::int64_t key = kRecordCount; key > 0; --key) {
@@ -695,7 +695,7 @@ TEST(RecordSorter, ExcludesRequesterDuringBulkGrowthAndRetriesAfterSelfPressure)
 
 TEST(RecordSorter, BuffersPmaIoByPageInsteadOfRecord) {
   constexpr std::int64_t kRows = 512;
-  SorterEnvironment environment{ByteCount{16384}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{16384}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   for (std::int64_t key = kRows; key > 0; --key) {
     ASSERT_TRUE(sorter.Insert(BlobRecord({.key = key, .payload_size = 32U})).has_value());
@@ -717,7 +717,7 @@ TEST(RecordSorter, BuffersPmaIoByPageInsteadOfRecord) {
 }
 
 TEST(RecordSorter, ClipsBufferedIoToMidPageSharedExtents) {
-  SorterEnvironment environment{ByteCount{64}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{64}, TemporaryStoreMode::File};
   RecordSorter first = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   RecordSorter second = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   ASSERT_TRUE(first.Insert(BlobRecord({.key = 1, .payload_size = 31U})).has_value());
@@ -753,7 +753,7 @@ TEST(RecordSorter, ClipsBufferedIoToMidPageSharedExtents) {
 }
 
 TEST(RecordSorter, ReadsVarintsAndPayloadsAcrossPhysicalPageBoundaries) {
-  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   ByteBuffer first = BlobRecordWithStorageSize(1, test::kWritePagerPageSize - 1U);
   const auto first_blob =
@@ -787,7 +787,7 @@ TEST(RecordSorter, FlushesPageSizedAndOversizedRecordsBeforeExactExtentEof) {
   };
   for (const std::size_t storage_size : storage_sizes) {
     SCOPED_TRACE(storage_size);
-    SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::kFile};
+    SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
     RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
     ASSERT_TRUE(sorter.Insert(BlobRecordWithStorageSize(1, storage_size)).has_value());
     EXPECT_EQ(storage_size, environment.vfs().pathless_file_bytes().size());
@@ -805,13 +805,13 @@ TEST(RecordSorter, FlushesPageSizedAndOversizedRecordsBeforeExactExtentEof) {
 TEST(RecordSorter, PoisonsStatementOnFullOrFinalPmaFlushFailure) {
   for (std::size_t successful_flushes = 0; successful_flushes < 3U; ++successful_flushes) {
     SCOPED_TRACE(successful_flushes);
-    SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::kFile};
+    SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
     RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
-    environment.vfs().FailPathlessWriteAfter(successful_flushes, ErrorCode::kIo);
+    environment.vfs().FailPathlessWriteAfter(successful_flushes, ErrorCode::Io);
     const auto failed =
         sorter.Insert(BlobRecordWithStorageSize(1, test::kWritePagerPageSize * 2U + 1U));
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_FALSE(sorter.valid());
     EXPECT_TRUE(environment.storage().failed());
     EXPECT_EQ(successful_flushes, environment.vfs().total_subjournal_writes());
@@ -830,14 +830,14 @@ TEST(RecordSorter, RejectsShortPmaRefillsWithoutPublishingARecord) {
   };
   for (const auto& [successful_refills, maximum_bytes] : faults) {
     SCOPED_TRACE(successful_refills);
-    SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::kFile};
+    SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
     RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
     ASSERT_TRUE(sorter.Insert(BlobRecordWithStorageSize(1, test::kWritePagerPageSize * 2U + 1U))
                     .has_value());
     environment.vfs().ShortPathlessReadAfter(successful_refills, maximum_bytes);
     const auto failed = sorter.Rewind();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, failed.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, failed.error().code());
     EXPECT_FALSE(sorter.valid());
     EXPECT_TRUE(environment.storage().failed());
     EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());
@@ -859,7 +859,7 @@ TEST(RecordSorter, RejectsMalformedPmaHeadersPayloadsAndFieldShapes) {
   };
   for (const CorruptionKind kind : kinds) {
     SCOPED_TRACE(static_cast<int>(kind));
-    SorterEnvironment environment{ByteCount{40}, TemporaryStoreMode::kFile};
+    SorterEnvironment environment{ByteCount{40}, TemporaryStoreMode::File};
     RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
     const std::array<SqlValue, 2> fields{SqlValue::Integer(0), SqlValue::Integer(0)};
     ASSERT_TRUE(sorter.Insert(Encode(fields)).has_value());
@@ -885,7 +885,7 @@ TEST(RecordSorter, RejectsMalformedPmaHeadersPayloadsAndFieldShapes) {
     }
     const auto failed = sorter.Rewind();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kCorruption, failed.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, failed.error().code());
     EXPECT_FALSE(sorter.valid());
     EXPECT_TRUE(environment.storage().failed());
     EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());
@@ -893,7 +893,7 @@ TEST(RecordSorter, RejectsMalformedPmaHeadersPayloadsAndFieldShapes) {
 }
 
 TEST(RecordSorter, ReleasesBufferedReadersOnResetAndCloseBeforeEof) {
-  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   for (std::int64_t key = 2; key >= 1; --key) {
     ASSERT_TRUE(sorter.Insert(BlobRecord({.key = key, .payload_size = 900U})).has_value());
@@ -910,7 +910,7 @@ TEST(RecordSorter, ReleasesBufferedReadersOnResetAndCloseBeforeEof) {
 }
 
 TEST(RecordSorter, SharesOneLazyStatementPmaFileAndReusesReleasedExtents) {
-  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
   RecordSorter first = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   RecordSorter second = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
 
@@ -941,7 +941,7 @@ TEST(RecordSorter, SharesOneLazyStatementPmaFileAndReusesReleasedExtents) {
 }
 
 TEST(RecordSorter, CoalescesFreeExtentsAndChoosesTheLowestOffsetFit) {
-  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
   RecordSorter first = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   RecordSorter second = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   RecordSorter tail = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
@@ -966,7 +966,7 @@ TEST(RecordSorter, CoalescesFreeExtentsAndChoosesTheLowestOffsetFit) {
 }
 
 TEST(RecordSorter, SpillsLargestSorterUnderStatementMemoryPressure) {
-  SorterEnvironment environment{ByteCount{512}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{512}, TemporaryStoreMode::File};
   RecordSorter first = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   RecordSorter second = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
 
@@ -982,7 +982,7 @@ TEST(RecordSorter, SpillsLargestSorterUnderStatementMemoryPressure) {
 }
 
 TEST(RecordSorter, DoesNotSpillSparseArenasWhenALaterSorterOpens) {
-  SorterEnvironment environment{ByteCount{1024}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{1024}, TemporaryStoreMode::File};
   RecordSorter first = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   RecordSorter second = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   const std::array<SqlValue, 2> first_values{
@@ -1011,7 +1011,7 @@ TEST(RecordSorter, DoesNotSpillSparseArenasWhenALaterSorterOpens) {
 }
 
 TEST(RecordSorter, PreservesTieOrderWhenOversizedRecordFollowsMemoryRun) {
-  SorterEnvironment environment{ByteCount{256}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{256}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   ASSERT_TRUE(sorter.Insert(BlobRecord({.key = 1, .payload_size = 16U})).has_value());
   ASSERT_TRUE(sorter.Insert(BlobRecord({.key = 1, .payload_size = 900U})).has_value());
@@ -1036,7 +1036,7 @@ TEST(RecordSorter, PreservesTieOrderWhenOversizedRecordFollowsMemoryRun) {
 }
 
 TEST(RecordSorter, NeverPressureSpillsAPositionedSibling) {
-  SorterEnvironment environment{ByteCount{700}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{700}, TemporaryStoreMode::File};
   RecordSorter positioned = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   RecordSorter writer = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
 
@@ -1047,19 +1047,19 @@ TEST(RecordSorter, NeverPressureSpillsAPositionedSibling) {
   ASSERT_TRUE(writer.Insert(BlobRecord({.key = 3, .payload_size = 250U})).has_value());
 
   EXPECT_EQ(1, TakeValue(current.field(0)).integer_value());
-  EXPECT_EQ(RecordSorterState::kPositioned, positioned.state());
+  EXPECT_EQ(RecordSorterState::Positioned, positioned.state());
   EXPECT_TRUE(writer.has_spilled());
 }
 
 TEST(RecordSorter, CoexistsWithRelationArenaWithinTwoStatementFiles) {
-  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{128}, TemporaryStoreMode::File};
   EphemeralRelation relation =
       TakeValue(environment.storage().CreateEphemeralRelation(OneKeyRelationDescriptor()));
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
 
   ASSERT_TRUE(
       relation
-          .Insert(BlobRecord({.key = 1, .payload_size = 900U}), EphemeralInsertMode::kKeepExisting)
+          .Insert(BlobRecord({.key = 1, .payload_size = 900U}), EphemeralInsertMode::KeepExisting)
           .has_value());
   ASSERT_TRUE(sorter.Insert(BlobRecord({.key = 2, .payload_size = 900U})).has_value());
   EXPECT_TRUE(relation.file_backed());
@@ -1135,7 +1135,7 @@ TEST(RecordSorter, PreservesStableTiesAcrossPmaRuns) {
 }
 
 TEST(RecordSorter, PoisonsStatementAndDefersFileCleanupAfterSpillFailures) {
-  SorterEnvironment write_failure{ByteCount{400}, TemporaryStoreMode::kFile};
+  SorterEnvironment write_failure{ByteCount{400}, TemporaryStoreMode::File};
   RecordSorter writer = TakeValue(write_failure.storage().CreateRecordSorter(TwoKeyDescriptor()));
   RecordSorter sibling = TakeValue(write_failure.storage().CreateRecordSorter(TwoKeyDescriptor()));
   std::vector<SqlValue> fields;
@@ -1143,28 +1143,28 @@ TEST(RecordSorter, PoisonsStatementAndDefersFileCleanupAfterSpillFailures) {
   fields.push_back(SqlValue::Integer(1));
   fields.push_back(SqlValue::Text(std::string(180U, 'p')));
   ASSERT_TRUE(writer.Insert(Encode(fields)).has_value());
-  write_failure.vfs().FailPathlessWriteAfter(0, ErrorCode::kIo);
+  write_failure.vfs().FailPathlessWriteAfter(0, ErrorCode::Io);
   const auto failed_write = writer.Insert(Encode(fields));
   ASSERT_FALSE(failed_write.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed_write.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed_write.error().code());
   EXPECT_FALSE(writer.valid());
   EXPECT_TRUE(write_failure.storage().failed());
   const auto sibling_after_failure = sibling.Insert(Encode(fields));
   ASSERT_FALSE(sibling_after_failure.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, sibling_after_failure.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, sibling_after_failure.error().code());
   EXPECT_FALSE(sibling.valid());
   EXPECT_TRUE(write_failure.vfs().pathless_file_present());
   write_failure.ResetStorage();
   EXPECT_FALSE(write_failure.vfs().pathless_file_present());
 
-  SorterEnvironment read_failure{ByteCount{400}, TemporaryStoreMode::kFile};
+  SorterEnvironment read_failure{ByteCount{400}, TemporaryStoreMode::File};
   RecordSorter reader = TakeValue(read_failure.storage().CreateRecordSorter(TwoKeyDescriptor()));
   ASSERT_TRUE(reader.Insert(Encode(fields)).has_value());
   ASSERT_TRUE(reader.Insert(Encode(fields)).has_value());
-  read_failure.vfs().FailPathlessReadAfter(0, ErrorCode::kIo);
+  read_failure.vfs().FailPathlessReadAfter(0, ErrorCode::Io);
   const auto failed_read = reader.Rewind();
   ASSERT_FALSE(failed_read.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed_read.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed_read.error().code());
   EXPECT_FALSE(reader.valid());
   EXPECT_TRUE(read_failure.storage().failed());
   EXPECT_TRUE(read_failure.vfs().pathless_file_present());
@@ -1173,7 +1173,7 @@ TEST(RecordSorter, PoisonsStatementAndDefersFileCleanupAfterSpillFailures) {
 }
 
 TEST(RecordSorter, PreservesInputExtentsUntilMergedOutputPublication) {
-  SorterEnvironment environment{ByteCount{2048}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{2048}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   for (std::int64_t key = 20; key >= 1; --key) {
     ASSERT_TRUE(sorter.Insert(BlobRecord({.key = key, .payload_size = 3000U})).has_value());
@@ -1182,10 +1182,10 @@ TEST(RecordSorter, PreservesInputExtentsUntilMergedOutputPublication) {
   const ByteView before = environment.vfs().pathless_file_bytes();
   const std::vector<std::byte> input_bytes(before.begin(), before.end());
 
-  environment.vfs().FailPathlessWriteAfter(1, ErrorCode::kIo);
+  environment.vfs().FailPathlessWriteAfter(1, ErrorCode::Io);
   const auto failed = sorter.Rewind();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_FALSE(sorter.valid());
   EXPECT_TRUE(environment.storage().failed());
   EXPECT_TRUE(environment.vfs().pathless_file_present());
@@ -1197,7 +1197,7 @@ TEST(RecordSorter, PreservesInputExtentsUntilMergedOutputPublication) {
 }
 
 TEST(RecordSorter, PoisonsStatementOnLateSharedPmaReadFailure) {
-  SorterEnvironment environment{ByteCount{4096}, TemporaryStoreMode::kFile};
+  SorterEnvironment environment{ByteCount{4096}, TemporaryStoreMode::File};
   RecordSorter sorter = TakeValue(environment.storage().CreateRecordSorter(OneKeyDescriptor()));
   for (std::int64_t key = 8; key >= 1; --key) {
     ASSERT_TRUE(sorter.Insert(BlobRecord({.key = key, .payload_size = 200U})).has_value());
@@ -1209,14 +1209,14 @@ TEST(RecordSorter, PoisonsStatementOnLateSharedPmaReadFailure) {
   ASSERT_EQ(1U, sorter.spilled_run_count());
   ASSERT_TRUE(sorter.Rewind().has_value());
   const std::size_t reads_before = environment.vfs().total_pathless_reads();
-  environment.vfs().FailPathlessReadAfter(0, ErrorCode::kIo);
+  environment.vfs().FailPathlessReadAfter(0, ErrorCode::Io);
 
   ASSERT_TRUE(TakeValue(sorter.Next()));
   EXPECT_EQ(2, TakeValue(TakeValue(sorter.current_record()).field(0)).integer_value());
   EXPECT_EQ(reads_before, environment.vfs().total_pathless_reads());
   const auto failed = sorter.Next();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_FALSE(sorter.valid());
   EXPECT_TRUE(environment.storage().failed());
   EXPECT_EQ(ByteCount{0}, environment.storage().retained_bytes());

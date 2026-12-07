@@ -62,7 +62,7 @@ LoweringResult<void> PlanLowerer::EmitIndexKeyExpression(
       if (!accepted.has_value()) {
         return std::unexpected(std::move(accepted.error()));
       }
-      if (auto jumped = EmitJumpIf(home, JumpCondition::kIfNotNull, *accepted);
+      if (auto jumped = EmitJumpIf(home, JumpCondition::IfNotNull, *accepted);
           !jumped.has_value()) {
         return jumped;
       }
@@ -76,7 +76,7 @@ LoweringResult<void> PlanLowerer::EmitIndexKeyExpression(
       }
       return BindLabel(*accepted);
     }
-    return EmitJumpIf(home, JumpCondition::kIfNull, *null_target);
+    return EmitJumpIf(home, JumpCondition::IfNull, *null_target);
   }
   return {};
 }
@@ -95,9 +95,9 @@ LoweringResult<void> PlanLowerer::EmitPopulateInKeyRelation(RelationId relation,
     }
   }
   const TypeAffinity effective_affinity =
-      is_rowid ? TypeAffinity::kInteger
-               : (in_source.affinity == TypeAffinity::kReal ? TypeAffinity::kNumeric
-                                                            : in_source.affinity);
+      is_rowid
+          ? TypeAffinity::Integer
+          : (in_source.affinity == TypeAffinity::Real ? TypeAffinity::Numeric : in_source.affinity);
   if (in_source.subquery.has_value()) {
     const BoundQueryId query_id = *in_source.subquery;
     if (query_id.value() == 0U || query_id.value() > statement_.query_frames.size()) {
@@ -114,11 +114,11 @@ LoweringResult<void> PlanLowerer::EmitPopulateInKeyRelation(RelationId relation,
     if (auto emitted = EmitExpression(val_expr, key_register); !emitted.has_value()) {
       return emitted;
     }
-    if (auto skipped = EmitJumpIf(key_register, JumpCondition::kIfNull, *skip);
+    if (auto skipped = EmitJumpIf(key_register, JumpCondition::IfNull, *skip);
         !skipped.has_value()) {
       return skipped;
     }
-    if (effective_affinity != TypeAffinity::kNone && effective_affinity != TypeAffinity::kBlob) {
+    if (effective_affinity != TypeAffinity::None && effective_affinity != TypeAffinity::Blob) {
       if (auto coerced = Append(ApplyAffinityInstruction{
               .input = key_register,
               .affinity = effective_affinity,
@@ -130,7 +130,7 @@ LoweringResult<void> PlanLowerer::EmitPopulateInKeyRelation(RelationId relation,
     }
     auto inserted = ConvertProgramResult(
         AssumeValue(builder_).EmitInsertRelation(relation, key_register, 1,
-                                                 RelationInsertMode::kKeepExisting, *skip),
+                                                 RelationInsertMode::KeepExisting, *skip),
         "unable to insert IN-list key into relation");
     if (!inserted.has_value()) {
       return std::unexpected(std::move(inserted.error()));
@@ -225,7 +225,7 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(
       return copied;
     }
     const TypeAffinity key_affinity =
-        affinity == TypeAffinity::kReal ? TypeAffinity::kNumeric : affinity;
+        affinity == TypeAffinity::Real ? TypeAffinity::Numeric : affinity;
     return Append(ApplyAffinityInstruction{
         .input = destination,
         .affinity = key_affinity,
@@ -343,7 +343,7 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanStart(const PhysicalIndexScan
     }
     auto sought = ConvertProgramResult(
         AssumeValue(builder_).EmitSeekIndex(cursor, first, count, scan.exhausted,
-                                            IndexSeekMode::kGreaterOrEqual),
+                                            IndexSeekMode::GreaterOrEqual),
         "unable to position LIKE/GLOB prefix scan");
     if (!sought.has_value()) {
       return std::unexpected(std::move(sought.error()));
@@ -378,7 +378,7 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanStart(const PhysicalIndexScan
     }
     auto blob_sought = ConvertProgramResult(
         AssumeValue(builder_).EmitSeekIndex(cursor, first, count, scan.exhausted,
-                                            IndexSeekMode::kGreaterOrEqual),
+                                            IndexSeekMode::GreaterOrEqual),
         "unable to position LIKE/GLOB blob fallback scan");
     if (!blob_sought.has_value()) {
       return std::unexpected(std::move(blob_sought.error()));
@@ -407,7 +407,7 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanStart(const PhysicalIndexScan
       count > 1U ? AssumeValue(builder_).EmitSeekIndex(
                        cursor, first, count - 1U, scan.exhausted,
                        lowering_internal::ResolveIndexSeekMode(index.direction, true))
-                 : (index.direction == PhysicalScanDirection::kReverse
+                 : (index.direction == PhysicalScanDirection::Reverse
                         ? AssumeValue(builder_).EmitLast(cursor, scan.exhausted)
                         : AssumeValue(builder_).EmitRewind(cursor, scan.exhausted));
   auto restarted =
@@ -434,13 +434,13 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanEndCheck(const PhysicalIndexS
     return std::unexpected(std::move(accepted.error()));
   }
   if (scan.like_blob_fallback) {
-    if (auto selected = EmitJumpIf(scan.pass, JumpCondition::kIfFalse, *second);
+    if (auto selected = EmitJumpIf(scan.pass, JumpCondition::IfFalse, *second);
         !selected.has_value()) {
       return selected;
     }
     auto checked1 = ConvertProgramResult(
         AssumeValue(builder_).EmitCheckIndexRange(cursor, first, count, scan.exhausted,
-                                                  IndexRangeEndMode::kExclusive),
+                                                  IndexRangeEndMode::Exclusive),
         "unable to check LIKE/GLOB upper bound");
     if (!checked1.has_value()) {
       return std::unexpected(std::move(checked1.error()));
@@ -454,7 +454,7 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanEndCheck(const PhysicalIndexS
     if (count > 1U) {
       auto checked2 = ConvertProgramResult(
           AssumeValue(builder_).EmitCheckIndexRange(cursor, first, count - 1U, scan.exhausted,
-                                                    IndexRangeEndMode::kInclusive),
+                                                    IndexRangeEndMode::Inclusive),
           "unable to check LIKE/GLOB blob fallback prefix");
       if (!checked2.has_value()) {
         return std::unexpected(std::move(checked2.error()));
@@ -476,7 +476,7 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanEndCheck(const PhysicalIndexS
     }
     return {};
   };
-  if (auto selected = EmitJumpIf(scan.pass, JumpCondition::kIfFalse, *second);
+  if (auto selected = EmitJumpIf(scan.pass, JumpCondition::IfFalse, *second);
       !selected.has_value()) {
     return selected;
   }
@@ -512,7 +512,7 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanCompletion(const IndexNullSca
       !cleared.has_value()) {
     return cleared;
   }
-  if (auto finished = EmitJumpIf(scan.pass, JumpCondition::kIfFalse, completion);
+  if (auto finished = EmitJumpIf(scan.pass, JumpCondition::IfFalse, completion);
       !finished.has_value()) {
     return finished;
   }
@@ -528,7 +528,7 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
     return std::unexpected(std::move(resolved_traversal.error()));
   }
   const IndexTraversal& traversal = *resolved_traversal;
-  const bool reverse = index.direction == PhysicalScanDirection::kReverse;
+  const bool reverse = index.direction == PhysicalScanDirection::Reverse;
   const bool has_start_key = traversal.has_start_key;
   const bool has_end_key = traversal.has_end_key;
   const PhysicalInKeySource* in_source = nullptr;
@@ -647,7 +647,7 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
       return read_key;
     }
     if (auto skipped =
-            EmitJumpIf(in_scan->key_reg, JumpCondition::kIfNull, in_scan->advance_unpositioned);
+            EmitJumpIf(in_scan->key_reg, JumpCondition::IfNull, in_scan->advance_unpositioned);
         !skipped.has_value()) {
       return skipped;
     }
@@ -871,7 +871,7 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     return std::unexpected(std::move(resolved_traversal.error()));
   }
   const IndexTraversal& traversal = *resolved_traversal;
-  const bool reverse = index.direction == PhysicalScanDirection::kReverse;
+  const bool reverse = index.direction == PhysicalScanDirection::Reverse;
   const bool has_start_key = traversal.has_start_key;
   const bool has_end_key = traversal.has_end_key;
   const PhysicalInKeySource* in_source = nullptr;
@@ -994,7 +994,7 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
       return read_key;
     }
     if (auto skipped =
-            EmitJumpIf(in_scan->key_reg, JumpCondition::kIfNull, in_scan->advance_unpositioned);
+            EmitJumpIf(in_scan->key_reg, JumpCondition::IfNull, in_scan->advance_unpositioned);
         !skipped.has_value()) {
       return skipped;
     }
@@ -1354,7 +1354,7 @@ LoweringResult<void> PlanLowerer::EmitTableScan() {
   if (!advance.has_value()) {
     return std::unexpected(std::move(advance.error()));
   }
-  if (table_scan_->source_kind == BoundSourceKind::kVirtualTable) {
+  if (table_scan_->source_kind == BoundSourceKind::VirtualTable) {
     if (!table_scan_->virtual_table.has_value()) {
       return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
     }
@@ -1365,7 +1365,7 @@ LoweringResult<void> PlanLowerer::EmitTableScan() {
     }
   } else {
     const ProgramResult<InstructionAddress> positioned =
-        table_scan_->direction == PhysicalScanDirection::kForward
+        table_scan_->direction == PhysicalScanDirection::Forward
             ? AssumeValue(builder_).EmitRewind(AssumeValue(read_registers_->cursor),
                                                AssumeValue(empty))
             : AssumeValue(builder_).EmitLast(AssumeValue(read_registers_->cursor),
@@ -1406,8 +1406,8 @@ LoweringResult<void> PlanLowerer::EmitTableScan() {
     return bound;
   }
   const ProgramResult<InstructionAddress> advanced =
-      (table_scan_->source_kind == BoundSourceKind::kVirtualTable ||
-       table_scan_->direction == PhysicalScanDirection::kForward)
+      (table_scan_->source_kind == BoundSourceKind::VirtualTable ||
+       table_scan_->direction == PhysicalScanDirection::Forward)
           ? AssumeValue(builder_).EmitNext(AssumeValue(read_registers_->cursor),
                                            AssumeValue(row_loop))
           : AssumeValue(builder_).EmitPrevious(AssumeValue(read_registers_->cursor),
@@ -1514,7 +1514,7 @@ LoweringResult<void> PlanLowerer::EmitRowIdLookup(const PhysicalRowIdLookupNode&
       return read_key;
     }
     if (auto skipped =
-            EmitJumpIf(*read_registers_->in_key_register, JumpCondition::kIfNull, *in_adv_unpos);
+            EmitJumpIf(*read_registers_->in_key_register, JumpCondition::IfNull, *in_adv_unpos);
         !skipped.has_value()) {
       return skipped;
     }

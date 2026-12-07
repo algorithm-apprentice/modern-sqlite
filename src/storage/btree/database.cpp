@@ -24,7 +24,7 @@ constexpr std::size_t kOverflowPageListGrowthFactor = 2U;
 
 [[nodiscard]] Error CursorMisuse(std::string_view message) noexcept {
   try {
-    return Error::Create(ErrorCode::kMisuse, std::string{message});
+    return Error::Create(ErrorCode::Misuse, std::string{message});
   } catch (const std::bad_alloc&) {
     return Error::OutOfMemory();
   } catch (const std::length_error&) {
@@ -231,7 +231,7 @@ Result<std::optional<PageNumber>> OverflowPageCandidate(PageNumber current,
   }
   if (current.value() > page_count) {
     return std::unexpected(
-        Error::Create(ErrorCode::kCorruption, "current overflow page is outside the snapshot"));
+        Error::Create(ErrorCode::Corruption, "current overflow page is outside the snapshot"));
   }
   std::uint64_t candidate = static_cast<std::uint64_t>(current.value()) + 1U;
   while (candidate <= page_count) {
@@ -306,7 +306,7 @@ Result<std::optional<PageNumber>> CursorState::ReadOverflowLink(PageNumber curre
       if (!entry.has_value()) {
         return std::unexpected(std::move(entry.error()));
       }
-      if (entry->type == PointerMapType::kLaterOverflow && entry->parent == current) {
+      if (entry->type == PointerMapType::LaterOverflow && entry->parent == current) {
         return *candidate;
       }
     }
@@ -329,7 +329,7 @@ Status CursorState::ReadPayloadRange(const BtreeCellView& cell, BtreePageGeometr
   const std::size_t payload_offset = offset.value();
   if (payload_offset > payload_size || destination.size() > payload_size - payload_offset) {
     return std::unexpected(
-        Error::Create(ErrorCode::kOutOfRange, "B-tree payload range is out of bounds"));
+        Error::Create(ErrorCode::OutOfRange, "B-tree payload range is out of bounds"));
   }
   if (destination.empty() && extent == PayloadReadExtent::RequestedRange) {
     return {};
@@ -343,7 +343,7 @@ Status CursorState::ReadPayloadRange(const BtreeCellView& cell, BtreePageGeometr
   const std::size_t capacity = geometry.overflow_payload_capacity().value();
   if (walk_end > local_size && 1U + (walk_end - local_size - 1U) / capacity > pager.page_count()) {
     return std::unexpected(Error::Create(
-        ErrorCode::kCorruption, "B-tree payload range cannot fit in the current snapshot"));
+        ErrorCode::Corruption, "B-tree payload range cannot fit in the current snapshot"));
   }
 
   const auto copy_overlap = [this, payload_offset, range_end, destination](
@@ -357,7 +357,7 @@ Status CursorState::ReadPayloadRange(const BtreeCellView& cell, BtreePageGeometr
     std::memcpy(destination.data() + (first - payload_offset),
                 source.data() + (first - source_offset), count);
     if (access_ == CursorAccess::Read) {
-      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBytesCopied, count);
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BytesCopied, count);
     }
   };
   copy_overlap(cell.local_payload(), 0U);
@@ -392,10 +392,10 @@ Status CursorState::ReadPayloadRange(const BtreeCellView& cell, BtreePageGeometr
   while (source_offset < walk_end) {
     if (!next_page.has_value()) {
       return std::unexpected(
-          Error::Create(ErrorCode::kCorruption, "B-tree overflow chain ends prematurely"));
+          Error::Create(ErrorCode::Corruption, "B-tree overflow chain ends prematurely"));
     }
     if (next_page->value() > pager.page_count()) {
-      return std::unexpected(Error::Create(ErrorCode::kCorruption,
+      return std::unexpected(Error::Create(ErrorCode::Corruption,
                                            "B-tree overflow page is outside the current snapshot"));
     }
     overflow_pages_[index] = *next_page;
@@ -434,7 +434,7 @@ Status CursorState::ReadPayloadRange(const BtreeCellView& cell, BtreePageGeometr
           return std::unexpected(std::move(read.error()));
         }
         if (direct && access_ == CursorAccess::Read) {
-          MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBytesCopied, saved.size() * 2U);
+          MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BytesCopied, saved.size() * 2U);
         }
       }
     }

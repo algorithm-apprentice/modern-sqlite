@@ -103,18 +103,18 @@ struct OperationResult {
 [[nodiscard]] OperationResult Execute(modern_sqlite::IndexBtreeCursor& cursor,
                                       std::span<const modern_sqlite::SqlValue> key, bool seek) {
   if (seek) {
-    const auto result = cursor.Seek(key, modern_sqlite::BtreeSeekMode::kEqual);
+    const auto result = cursor.Seek(key, modern_sqlite::BtreeSeekMode::Equal);
     return OperationResult{
         .succeeded = result.has_value(),
         .equivalent = result.has_value() && *result,
-        .error = result.has_value() ? modern_sqlite::ErrorCode::kGeneric : result.error().code(),
+        .error = result.has_value() ? modern_sqlite::ErrorCode::Generic : result.error().code(),
     };
   }
   const auto result = cursor.CompareCurrent(key);
   return OperationResult{
       .succeeded = result.has_value(),
       .equivalent = result.has_value() && *result == std::weak_ordering::equivalent,
-      .error = result.has_value() ? modern_sqlite::ErrorCode::kGeneric : result.error().code(),
+      .error = result.has_value() ? modern_sqlite::ErrorCode::Generic : result.error().code(),
   };
 }
 
@@ -163,7 +163,7 @@ template <typename Operation>
   bool correct = baseline.invariant_holds && baseline.allocations == expected_allocations;
   for (std::size_t failure = 0; failure < baseline.allocations; ++failure) {
     const Outcome outcome =
-        ObserveAllocation(name, operation, failure, modern_sqlite::ErrorCode::kOutOfMemory);
+        ObserveAllocation(name, operation, failure, modern_sqlite::ErrorCode::OutOfMemory);
     correct = outcome.invariant_holds && correct;
   }
   const Outcome after_message =
@@ -232,8 +232,8 @@ template <typename Operation>
 [[nodiscard]] bool CheckComparisonInfoOwnership() {
   using namespace modern_sqlite;
   const std::array columns{IndexColumnOrder{},
-                           IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                                            IndexNullPlacement::kLast}};
+                           IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending,
+                                            IndexNullPlacement::Last}};
   const bool created = ExhaustOwnedAllocations(
       "comparison info copy", [&] { return IndexComparisonInfo::CopyOf(columns); }, 1,
       std::nullopt);
@@ -246,13 +246,13 @@ template <typename Operation>
         if (!copied.columns().empty() || moved.columns().data() != original.columns().data() ||
             moved.columns().size() != columns.size()) {
           return std::unexpected(
-              Error::Create(ErrorCode::kInternal, "comparison info sharing changed its storage"));
+              Error::Create(ErrorCode::Internal, "comparison info sharing changed its storage"));
         }
         return {};
       },
       0, std::nullopt);
   const bool empty = CheckDiagnostic(
-      "empty comparison info", [] { return IndexComparisonInfo::CopyOf({}); }, ErrorCode::kMisuse);
+      "empty comparison info", [] { return IndexComparisonInfo::CopyOf({}); }, ErrorCode::Misuse);
   return created && shared && empty;
 }
 
@@ -280,7 +280,7 @@ template <typename Operation>
   const bool malformed = ExhaustOwnedAllocations(
       "overwide index unpack",
       [&] { return UnpackedIndexRecord::Decode(overwide.view(), full_info); }, 2,
-      ErrorCode::kCorruption);
+      ErrorCode::Corruption);
   return decoded && short_decoded && malformed;
 }
 
@@ -314,7 +314,7 @@ template <typename Operation>
     failing_allocation = 0U;
     const auto failed_save = BtreeDatabaseTestPeer::SaveCursors(*database, root);
     failing_allocation.reset();
-    if (failed_save.has_value() || failed_save.error().code() != ErrorCode::kOutOfMemory ||
+    if (failed_save.has_value() || failed_save.error().code() != ErrorCode::OutOfMemory ||
         !cursor.valid() || pager.cache_pin_count() != 1U) {
       std::fprintf(stderr, "index save OOM released or invalidated the original path\n");
       return false;
@@ -331,7 +331,7 @@ template <typename Operation>
     failing_allocation = 0U;
     const auto failed_restore = cursor.RestorePosition();
     failing_allocation.reset();
-    if (failed_restore.has_value() || failed_restore.error().code() != ErrorCode::kOutOfMemory ||
+    if (failed_restore.has_value() || failed_restore.error().code() != ErrorCode::OutOfMemory ||
         cursor.HasPosition() || TakeValue(cursor.RestorePosition()) ||
         vfs.total_database_reads() != reads) {
       std::fprintf(stderr, "index unpack OOM lost its error or retried restoration\n");
@@ -352,9 +352,9 @@ template <typename Operation>
     RequireStatus(BtreeDatabaseTestPeer::SaveCursors(*database, root));
     const auto header = TakeValue(pager.ReadPage(PageNumber{1}));
     const std::size_t before_io = vfs.total_database_reads();
-    vfs.FailDatabaseReadAfter(0U, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
     const auto failed_io = cursor.RestorePosition();
-    if (failed_io.has_value() || failed_io.error().code() != ErrorCode::kIo ||
+    if (failed_io.has_value() || failed_io.error().code() != ErrorCode::Io ||
         cursor.HasPosition() || TakeValue(cursor.RestorePosition()) ||
         vfs.total_database_reads() != before_io + 1U) {
       std::fprintf(stderr, "index root I/O restore lost its error or retried\n");
@@ -374,8 +374,8 @@ template <typename Operation>
     failing_allocation = 1U;
     const auto partial = BtreeDatabaseTestPeer::SaveCursors(*database, root);
     failing_allocation.reset();
-    if (partial.has_value() || partial.error().code() != ErrorCode::kOutOfMemory ||
-        !first.valid() || !second.HasMoved() || pager.cache_pin_count() != 1U) {
+    if (partial.has_value() || partial.error().code() != ErrorCode::OutOfMemory || !first.valid() ||
+        !second.HasMoved() || pager.cache_pin_count() != 1U) {
       std::fprintf(stderr, "index list-save OOM did not preserve the earlier successful save\n");
       return false;
     }
@@ -409,7 +409,7 @@ template <typename Operation>
     failing_allocation = 1U;
     const auto partial = database->RollbackToSavepoint(savepoint);
     failing_allocation.reset();
-    if (partial.has_value() || partial.error().code() != ErrorCode::kOutOfMemory || !tail.valid() ||
+    if (partial.has_value() || partial.error().code() != ErrorCode::OutOfMemory || !tail.valid() ||
         !head.HasMoved() || pager.cache_pin_count() != 1U ||
         pager.write_transaction_generation() != generation ||
         vfs.total_journal_writes() != writes) {
@@ -478,7 +478,7 @@ template <typename Operation>
     const auto failed_save = ObserveAllocation(
         "saved overflow key",
         [&] { return BtreeDatabaseTestPeer::SaveCursors(*database, index_root); }, 0U,
-        ErrorCode::kOutOfMemory);
+        ErrorCode::OutOfMemory);
     if (!failed_save.invariant_holds || !index.valid() || pager.cache_pin_count() != pins ||
         BtreeDatabaseTestPeer::OverflowPages(state).valid ||
         BtreeDatabaseTestPeer::OverflowPages(state).pages.data() != cache.pages.data()) {
@@ -503,7 +503,7 @@ template <typename Operation>
     failing_allocation = 0U;
     const auto failed_error = index.First();
     failing_allocation.reset();
-    if (failed_error.has_value() || failed_error.error().code() != ErrorCode::kOutOfMemory) {
+    if (failed_error.has_value() || failed_error.error().code() != ErrorCode::OutOfMemory) {
       return false;
     }
     constexpr int kSqliteAbortRollback = 516;
@@ -534,13 +534,13 @@ template <typename Operation>
       const auto generation = pager.write_transaction_generation();
       allocation_index.store(0, std::memory_order_relaxed);
       if (fail_io) {
-        vfs.FailDatabaseReadAfter(0U, ErrorCode::kIo);
+        vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
       } else {
         failing_allocation = 0U;
       }
       const auto failed = database->TripCursors(BtreeCursorTripMode::WriteOnly);
       failing_allocation.reset();
-      const auto cause = fail_io ? ErrorCode::kIo : ErrorCode::kOutOfMemory;
+      const auto cause = fail_io ? ErrorCode::Io : ErrorCode::OutOfMemory;
       if (failed.has_value() || failed.error().code() != cause || pager.cache_pin_count() != 0U ||
           vfs.total_journal_writes() != writes ||
           pager.write_transaction_generation() != generation ||
@@ -589,7 +589,7 @@ template <typename Operation>
       [&] { return IndexBtreeCursor::Open(*database, PageNumber{76}, info); }, 1, std::nullopt);
   const bool zero_root = CheckDiagnostic(
       "cursor misuse", [&] { return TableBtreeCursor::Open(*database, PageNumber{0}); },
-      ErrorCode::kMisuse);
+      ErrorCode::Misuse);
   const bool released = pager->EndRead().has_value();
   return table && index && shared_index && zero_root && released;
 }
@@ -635,7 +635,7 @@ template <typename Operation>
     failing_allocation = 0U;
     const auto failed = cursor.RestorePosition();
     failing_allocation.reset();
-    if (failed.has_value() || failed.error().code() != ErrorCode::kOutOfMemory ||
+    if (failed.has_value() || failed.error().code() != ErrorCode::OutOfMemory ||
         cursor.HasPosition() || TakeValue(cursor.RestorePosition()) ||
         pager.cache_pin_count() != 1U) {
       std::fprintf(stderr, "table peer OOM restore retried or retained an invalid position\n");
@@ -646,9 +646,9 @@ template <typename Operation>
     }
     RequireStatus(BtreeDatabaseTestPeer::SaveCursors(*database, root));
     const std::size_t reads_before_failure = vfs.total_database_reads();
-    vfs.FailDatabaseReadAfter(0U, ErrorCode::kIo);
+    vfs.FailDatabaseReadAfter(0U, ErrorCode::Io);
     const auto io_failed = cursor.RestorePosition();
-    if (io_failed.has_value() || io_failed.error().code() != ErrorCode::kIo ||
+    if (io_failed.has_value() || io_failed.error().code() != ErrorCode::Io ||
         cursor.HasPosition() || TakeValue(cursor.RestorePosition()) ||
         vfs.total_database_reads() != reads_before_failure + 1U) {
       std::fprintf(stderr, "table peer I/O restore lost its error or retried its root walk\n");
@@ -691,7 +691,7 @@ template <typename Cursor>
   for (const bool overflow : {false, true}) {
     {
       auto cursor = TakeValue(TableBtreeCursor::Open(*database, PageNumber{2}));
-      if (!TakeValue(cursor.Seek(overflow ? 44 : 1, BtreeSeekMode::kEqual))) {
+      if (!TakeValue(cursor.Seek(overflow ? 44 : 1, BtreeSeekMode::Equal))) {
         return false;
       }
       correct = CheckCopies(cursor, overflow) && correct;
@@ -766,12 +766,12 @@ template <typename Cursor>
       const auto& state = *cursors.front().identity;
       const auto list = [&] { return BtreeDatabaseTestPeer::OverflowPages(state); };
       std::array<std::byte, 1> byte{};
-      if (!TakeValue(cursor.Seek(3, BtreeSeekMode::kEqual)) ||
+      if (!TakeValue(cursor.Seek(3, BtreeSeekMode::Equal)) ||
           !ExhaustOwnedAllocations(
               "local overflow-list admission",
               [&] { return cursor.ReadPayload(ByteOffset{0}, byte); }, 0U, std::nullopt) ||
           list().capacity != 0U || list().valid ||
-          !TakeValue(cursor.Seek(1, BtreeSeekMode::kEqual))) {
+          !TakeValue(cursor.Seek(1, BtreeSeekMode::Equal))) {
         return false;
       }
       const auto small_offset = TakeValue(cursor.payload()).local_bytes().size();
@@ -779,7 +779,7 @@ template <typename Cursor>
       const auto reads = vfs.total_database_reads();
       const auto pins = pager.cache_pin_count();
       const auto cold =
-          ObserveAllocation("cold overflow list", read_small, 0U, ErrorCode::kOutOfMemory);
+          ObserveAllocation("cold overflow list", read_small, 0U, ErrorCode::OutOfMemory);
       if (!cold.invariant_holds || cold.allocations != 1U || list().capacity != 0U ||
           list().valid || !list().pages.empty() || vfs.total_database_reads() != reads ||
           pager.cache_pin_count() != pins || !cursor.valid()) {
@@ -795,7 +795,7 @@ template <typename Cursor>
       }
       const auto old = list();
       const auto first_page = old.pages.front();
-      if (!TakeValue(cursor.Seek(2, BtreeSeekMode::kEqual))) {
+      if (!TakeValue(cursor.Seek(2, BtreeSeekMode::Equal))) {
         return false;
       }
       const auto large = TakeValue(cursor.payload());
@@ -803,7 +803,7 @@ template <typename Cursor>
         return cursor.ReadPayload(ByteOffset{large.local_bytes().size()}, byte);
       };
       const auto growth =
-          ObserveAllocation("overflow-list growth", read_large, 0U, ErrorCode::kOutOfMemory);
+          ObserveAllocation("overflow-list growth", read_large, 0U, ErrorCode::OutOfMemory);
       if (!growth.invariant_holds || growth.allocations != 1U || list().valid ||
           list().capacity != old.capacity || list().pages.data() != old.pages.data() ||
           list().pages.size() != old.pages.size() || list().pages.front() != first_page) {
@@ -819,7 +819,7 @@ template <typename Cursor>
         return false;
       }
       const auto capacity = list().capacity;
-      if (!TakeValue(cursor.Seek(1, BtreeSeekMode::kEqual)) ||
+      if (!TakeValue(cursor.Seek(1, BtreeSeekMode::Equal)) ||
           !ExhaustOwnedAllocations("high-water overflow-list reuse", read_small, 0U,
                                    std::nullopt) ||
           list().capacity != capacity || !list().valid) {
@@ -882,12 +882,12 @@ template <typename Cursor>
     correct =
         CheckDiagnostic(
             "zero borrowed prefix",
-            [&] { return index.ReadRecordPrefix(0, retained_prefix, size); }, ErrorCode::kMisuse) &&
+            [&] { return index.ReadRecordPrefix(0, retained_prefix, size); }, ErrorCode::Misuse) &&
         correct;
     correct = CheckDiagnostic(
                   "limited borrowed prefix",
                   [&] { return index.ReadRecordPrefix(1, retained_prefix, ByteCount{0}); },
-                  ErrorCode::kTooLarge) &&
+                  ErrorCode::TooLarge) &&
               correct;
   }
   return pager->EndRead().has_value() && correct;
@@ -913,7 +913,7 @@ void Write32(modern_sqlite::ByteBuffer& bytes, std::size_t offset, std::uint32_t
   if (cell_offset != 512) {
     Write16(page, 3, 1);
     const bool interior =
-        type == BtreePageType::kInteriorTable || type == BtreePageType::kInteriorIndex;
+        type == BtreePageType::InteriorTable || type == BtreePageType::InteriorIndex;
     Write16(page, interior ? 12U : 8U, static_cast<std::uint16_t>(cell_offset));
   }
   return page;
@@ -924,14 +924,14 @@ void Write32(modern_sqlite::ByteBuffer& bytes, std::size_t offset, std::uint32_t
   const auto geometry = TakeValue(BtreePageGeometry::Create(ByteCount{512}, ByteCount{512}));
   bool correct = true;
   const auto check = [&]<typename Operation>(const char* name, Operation&& operation,
-                                             ErrorCode code = ErrorCode::kCorruption) {
+                                             ErrorCode code = ErrorCode::Corruption) {
     correct = CheckDiagnostic(name, operation, code) && correct;
   };
-  ByteBuffer bad_type = DiagnosticPage(BtreePageType::kLeafTable);
+  ByteBuffer bad_type = DiagnosticPage(BtreePageType::LeafTable);
   bad_type.mutable_view()[0] = std::byte{0};
   check("page type propagation",
         [&] { return BtreePageView::Parse(bad_type.view(), PageNumber{2}, geometry); });
-  const ByteBuffer right_child = DiagnosticPage(BtreePageType::kInteriorTable);
+  const ByteBuffer right_child = DiagnosticPage(BtreePageType::InteriorTable);
   check("right child propagation",
         [&] { return BtreePageView::Parse(right_child.view(), PageNumber{2}, geometry); });
 
@@ -942,51 +942,51 @@ void Write32(modern_sqlite::ByteBuffer& bytes, std::size_t offset, std::uint32_t
     }
     return page->cell(0);
   };
-  const ByteBuffer empty = DiagnosticPage(BtreePageType::kLeafTable);
-  check("cell range propagation", [&] { return first_cell(empty); }, ErrorCode::kOutOfRange);
-  ByteBuffer invalid_offset = DiagnosticPage(BtreePageType::kLeafTable, 511);
+  const ByteBuffer empty = DiagnosticPage(BtreePageType::LeafTable);
+  check("cell range propagation", [&] { return first_cell(empty); }, ErrorCode::OutOfRange);
+  ByteBuffer invalid_offset = DiagnosticPage(BtreePageType::LeafTable, 511);
   Write16(invalid_offset, 8, 512);
   check("cell offset propagation", [&] { return first_cell(invalid_offset); });
-  ByteBuffer child = DiagnosticPage(BtreePageType::kInteriorTable, 507);
+  ByteBuffer child = DiagnosticPage(BtreePageType::InteriorTable, 507);
   Write32(child, 8, 1);
   child.mutable_view()[511] = std::byte{0x80};
   check("left child propagation", [&] { return first_cell(child); });
   ByteBuffer interior_rowid = ByteBuffer::CopyOf(child.view());
   Write32(interior_rowid, 507, 1);
   check("interior rowid propagation", [&] { return first_cell(interior_rowid); });
-  ByteBuffer payload = DiagnosticPage(BtreePageType::kLeafTable, 511);
+  ByteBuffer payload = DiagnosticPage(BtreePageType::LeafTable, 511);
   payload.mutable_view()[511] = std::byte{0x80};
   check("payload varint propagation", [&] { return first_cell(payload); });
-  const ByteBuffer rowid = DiagnosticPage(BtreePageType::kLeafTable, 511);
+  const ByteBuffer rowid = DiagnosticPage(BtreePageType::LeafTable, 511);
   check("table rowid propagation", [&] { return first_cell(rowid); });
-  ByteBuffer first_overflow = DiagnosticPage(BtreePageType::kLeafTable, 466);
+  ByteBuffer first_overflow = DiagnosticPage(BtreePageType::LeafTable, 466);
   first_overflow.mutable_view()[466] = std::byte{0x83};
   first_overflow.mutable_view()[467] = std::byte{0x74};
   first_overflow.mutable_view()[468] = std::byte{1};
   check("first overflow propagation", [&] { return first_cell(first_overflow); });
 
-  ByteBuffer chain = DiagnosticPage(BtreePageType::kLeafTable);
+  ByteBuffer chain = DiagnosticPage(BtreePageType::LeafTable);
   Write32(chain, 0, 0xffffffffU);
   check("overflow link propagation",
         [&] { return OverflowPageView::Parse(chain.view(), geometry); });
   check("freelist link propagation",
         [&] { return FreelistTrunkView::Parse(chain.view(), geometry); });
-  ByteBuffer trunk = DiagnosticPage(BtreePageType::kLeafTable);
+  ByteBuffer trunk = DiagnosticPage(BtreePageType::LeafTable);
   Write32(trunk, 0, 0);
   Write32(trunk, 4, 1);
   check("freelist leaf propagation",
         [&] { return FreelistTrunkView::Parse(trunk.view(), geometry); });
-  ByteBuffer map = DiagnosticPage(BtreePageType::kLeafTable);
+  ByteBuffer map = DiagnosticPage(BtreePageType::LeafTable);
   std::ranges::fill(map.mutable_view(), std::byte{0});
-  map.mutable_view()[0] = static_cast<std::byte>(PointerMapType::kBtreeChild);
+  map.mutable_view()[0] = static_cast<std::byte>(PointerMapType::BtreeChild);
   check(
       "pointer map parse propagation",
       [&] { return PointerMapView::Parse(map.view(), PageNumber{0}, geometry); },
-      ErrorCode::kMisuse);
+      ErrorCode::Misuse);
   const auto pointer_map = TakeValue(PointerMapView::Parse(map.view(), PageNumber{2}, geometry));
   check(
       "pointer map target propagation", [&] { return pointer_map.entry(PageNumber{0}); },
-      ErrorCode::kMisuse);
+      ErrorCode::Misuse);
   check("pointer map parent propagation", [&] { return pointer_map.entry(PageNumber{3}); });
   return correct;
 }
@@ -1075,7 +1075,7 @@ void Write32(modern_sqlite::ByteBuffer& bytes, std::size_t offset, std::uint32_t
   }
   for (std::size_t failure = 0; failure < baseline.allocations; ++failure) {
     const Outcome outcome = RunCase(wide_header, seek, requested_fields, failure,
-                                    modern_sqlite::ErrorCode::kOutOfMemory);
+                                    modern_sqlite::ErrorCode::OutOfMemory);
     if (!outcome.invariant_holds) {
       return false;
     }
@@ -1119,7 +1119,7 @@ int main() try {
         return 1;
       }
     }
-    if (!ExhaustAllocations(false, seek, 3, modern_sqlite::ErrorCode::kCorruption)) {
+    if (!ExhaustAllocations(false, seek, 3, modern_sqlite::ErrorCode::Corruption)) {
       return 1;
     }
   }

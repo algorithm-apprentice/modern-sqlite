@@ -290,7 +290,7 @@ class AggregateModifierEmitter final {
     if (!ready.has_value()) {
       return std::unexpected(std::move(ready.error()));
     }
-    if (auto jumped = EmitJumpIf(seen.seen_row_register, JumpCondition::kIfFalse, *first);
+    if (auto jumped = EmitJumpIf(seen.seen_row_register, JumpCondition::IfFalse, *first);
         !jumped.has_value()) {
       return jumped;
     }
@@ -414,7 +414,7 @@ class AggregateModifierEmitter final {
             auto inserted =
                 ConvertProgramResult(input_.builder.EmitInsertRelation(
                                          AssumeValue(state.relation), arguments, 1,
-                                         RelationInsertMode::kKeepExisting, AssumeValue(next)),
+                                         RelationInsertMode::KeepExisting, AssumeValue(next)),
                                      "unable to emit aggregate DISTINCT membership");
             if (!inserted.has_value()) {
               return std::unexpected(std::move(inserted.error()));
@@ -441,7 +441,7 @@ class AggregateModifierEmitter final {
             auto inserted =
                 ConvertProgramResult(input_.builder.EmitInsertRelation(
                                          AssumeValue(state.relation), argument, 1,
-                                         RelationInsertMode::kKeepExisting, AssumeValue(next)),
+                                         RelationInsertMode::KeepExisting, AssumeValue(next)),
                                      "unable to emit ordered aggregate DISTINCT membership");
             if (!inserted.has_value()) {
               return std::unexpected(std::move(inserted.error()));
@@ -461,7 +461,7 @@ class AggregateModifierEmitter final {
             auto inserted =
                 ConvertProgramResult(input_.builder.EmitInsertRelation(
                                          AssumeValue(state.relation), state.record_first, 1,
-                                         RelationInsertMode::kReplaceExisting, AssumeValue(next)),
+                                         RelationInsertMode::ReplaceExisting, AssumeValue(next)),
                                      "unable to emit unique ordered aggregate insertion");
             if (!inserted.has_value()) {
               return std::unexpected(std::move(inserted.error()));

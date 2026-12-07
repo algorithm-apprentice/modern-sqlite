@@ -188,7 +188,7 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
     if (const auto* compound =
             std::get_if<PhysicalCompoundNode>(&read_plan_->nodes()[index].payload)) {
       compound_root = PhysicalNodeId{static_cast<std::uint32_t>(index)};
-      native = native || compound->strategy == PhysicalCompoundStrategy::kOrderedMerge;
+      native = native || compound->strategy == PhysicalCompoundStrategy::OrderedMerge;
     }
   }
   if (native) {
@@ -202,7 +202,7 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
       (bound_select_->query_cores().size() != 1U || !bound_select_->compound_operators().empty() ||
        (std::holds_alternative<BoundSelectCore>(bound_select_->query_cores().front()) &&
         (std::get<BoundSelectCore>(bound_select_->query_cores().front()).quantifier ==
-             SelectQuantifier::kDistinct ||
+             SelectQuantifier::Distinct ||
          std::get<BoundSelectCore>(bound_select_->query_cores().front()).table_sources.size() >
              1U)));
   LoweringResult<void> inspected =
@@ -226,11 +226,11 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
     }
   }
   read_plan_kind_ = native_compound_root_.has_value() ? ReadPlanKind::NativeCompound
-                    : grouped_aggregate_query_        ? ReadPlanKind::kGroupedAggregate
-                    : global_aggregate_query_         ? ReadPlanKind::kGlobalAggregate
-                    : streaming_query_                ? ReadPlanKind::kStreaming
-                    : distinct_ != nullptr            ? ReadPlanKind::kDistinct
-                                                      : ReadPlanKind::kOrdinary;
+                    : grouped_aggregate_query_        ? ReadPlanKind::GroupedAggregate
+                    : global_aggregate_query_         ? ReadPlanKind::GlobalAggregate
+                    : streaming_query_                ? ReadPlanKind::Streaming
+                    : distinct_ != nullptr            ? ReadPlanKind::Distinct
+                                                      : ReadPlanKind::Ordinary;
   LoweringResult<void> layout = native_compound_root_.has_value() ? BuildNativeRegisterLayout()
                                 : streaming_aggregate_query_
                                     ? BuildStreamingAggregateRegisterLayout()
@@ -251,9 +251,9 @@ bool PlanLowerer::RequiresReadSnapshot() const noexcept {
   }
   const bool has_persistent_source =
       std::ranges::any_of(bound_select_->table_sources(), [](const BoundTableSource& source) {
-        return source.kind != BoundSourceKind::kSubquery &&
-               source.kind != BoundSourceKind::kRecursiveWorkingTable &&
-               source.kind != BoundSourceKind::kVirtualTable;
+        return source.kind != BoundSourceKind::Subquery &&
+               source.kind != BoundSourceKind::RecursiveWorkingTable &&
+               source.kind != BoundSourceKind::VirtualTable;
       });
   return streaming_requires_snapshot_ || (!streaming_query_ && has_persistent_source);
 }
@@ -453,15 +453,15 @@ LoweringResult<void> PlanLowerer::BuildReadDescriptors() {
 
 LoweringResult<void> PlanLowerer::EmitReadPlan() {
   switch (read_plan_kind_) {
-    case ReadPlanKind::kOrdinary:
+    case ReadPlanKind::Ordinary:
       return EmitPlan();
-    case ReadPlanKind::kDistinct:
+    case ReadPlanKind::Distinct:
       return EmitDistinctPlan();
-    case ReadPlanKind::kStreaming:
+    case ReadPlanKind::Streaming:
       return EmitStreamingPlan();
-    case ReadPlanKind::kGlobalAggregate:
+    case ReadPlanKind::GlobalAggregate:
       return EmitGlobalAggregatePlan();
-    case ReadPlanKind::kGroupedAggregate:
+    case ReadPlanKind::GroupedAggregate:
       return EmitGroupedAggregatePlan();
     case ReadPlanKind::NativeCompound:
       return EmitNativeCompoundPlan();
@@ -650,7 +650,7 @@ LoweringResult<void> PlanLowerer::EmitNestedQueryBody() {
     return std::unexpected(InternalFailure("query emission retains an active output context"));
   }
   read_registers_->limit_initialized = false;
-  read_registers_->ordering_runtime = OrderingRuntime::kNone;
+  read_registers_->ordering_runtime = OrderingRuntime::None;
   read_registers_->aggregate_expression_source =
       lowering_internal::AggregateExpressionSource::AccessRow;
   read_registers_->grouped_output_phase = false;
@@ -660,9 +660,9 @@ LoweringResult<void> PlanLowerer::EmitNestedQueryBody() {
   }
   subquery_completion_ = *completed;
   const SubqueryCallBinding& call = statement_.subqueries[bound_select_->query().id.value() - 1U];
-  if (bound_select_->query().destination != BoundQueryDestination::kMembership &&
-      bound_select_->query().destination != BoundQueryDestination::kMaterialized) {
-    auto initial = bound_select_->query().destination == BoundQueryDestination::kExists
+  if (bound_select_->query().destination != BoundQueryDestination::Membership &&
+      bound_select_->query().destination != BoundQueryDestination::Materialized) {
+    auto initial = bound_select_->query().destination == BoundQueryDestination::Exists
                        ? EnsureZeroConstant()
                        : EnsureNullConstant();
     if (!initial.has_value()) {
@@ -684,7 +684,7 @@ LoweringResult<void> PlanLowerer::EmitQueueQuery(PlanLowerer& parent,
                                                  RecursiveQueueTarget queue_target,
                                                  std::optional<RelationId> working_relation) {
   if (bound_select_ == nullptr ||
-      bound_select_->query().destination != BoundQueryDestination::kMaterialized) {
+      bound_select_->query().destination != BoundQueryDestination::Materialized) {
     return std::unexpected(InternalFailure("recursive child query has an invalid destination"));
   }
   if (!bound_select_->query().captures.empty()) {
@@ -760,7 +760,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
         .field_count = static_cast<std::uint32_t>(order_count + col_count),
         .key_field_count = static_cast<std::uint32_t>(order_count + 1U),
         .key_columns = {},
-        .relation_purpose = RelationPurpose::kQueue,
+        .relation_purpose = RelationPurpose::Queue,
     };
     queue_desc.key_columns.reserve(order_count + 1U);
     for (const BoundRecursiveOrderTerm& term : rec.order_by) {
@@ -770,17 +770,17 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
       }
       queue_desc.key_columns.push_back(OrderingColumnMetadata{
           .collation = *symbol,
-          .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
-                                                        : BytecodeSortOrder::kAscending,
-          .null_placement = term.null_placement == BoundNullPlacement::kLast
-                                ? BytecodeNullPlacement::kLast
-                                : BytecodeNullPlacement::kFirst,
+          .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                       : BytecodeSortOrder::Ascending,
+          .null_placement = term.null_placement == BoundNullPlacement::Last
+                                ? BytecodeNullPlacement::Last
+                                : BytecodeNullPlacement::First,
       });
     }
     queue_desc.key_columns.push_back(OrderingColumnMetadata{
         .collation = *binary,
-        .order = BytecodeSortOrder::kAscending,
-        .null_placement = BytecodeNullPlacement::kFirst,
+        .order = BytecodeSortOrder::Ascending,
+        .null_placement = BytecodeNullPlacement::First,
     });
     auto added_queue =
         ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(queue_desc)),
@@ -793,7 +793,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
         .field_count = static_cast<std::uint32_t>(col_count),
         .key_field_count = 1U,
         .key_columns = {OrderingColumnMetadata{.collation = *binary}},
-        .relation_purpose = RelationPurpose::kMaterialized,
+        .relation_purpose = RelationPurpose::Materialized,
     };
     auto added_cur = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(cur_desc)),
                                           "unable to add recursive working relation descriptor");
@@ -807,7 +807,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
           .field_count = static_cast<std::uint32_t>(col_count),
           .key_field_count = static_cast<std::uint32_t>(col_count),
           .key_columns = {},
-          .relation_purpose = RelationPurpose::kMembership,
+          .relation_purpose = RelationPurpose::Membership,
       };
       seen_desc.key_columns.reserve(col_count);
       for (const BoundCollationId collation : rec.union_collations) {
@@ -858,7 +858,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
         !converted.has_value()) {
       return converted;
     }
-    if (auto zero_jump = EmitJumpIf(limit_reg, JumpCondition::kIfFalse, *done);
+    if (auto zero_jump = EmitJumpIf(limit_reg, JumpCondition::IfFalse, *done);
         !zero_jump.has_value()) {
       return zero_jump;
     }
@@ -889,8 +889,8 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
         return converted;
       }
       if (auto compared = Append(CompareInstruction{
-              .comparison = SqlComparison::kLess,
-              .affinity = TypeAffinity::kNumeric,
+              .comparison = SqlComparison::Less,
+              .affinity = TypeAffinity::Numeric,
               .collation = *binary,
               .left = offset_reg,
               .right = zero_reg,
@@ -903,7 +903,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
       if (!nonnegative.has_value()) {
         return std::unexpected(std::move(nonnegative.error()));
       }
-      if (auto jumped = EmitJumpIf(cmp_reg, JumpCondition::kIfFalse, *nonnegative);
+      if (auto jumped = EmitJumpIf(cmp_reg, JumpCondition::IfFalse, *nonnegative);
           !jumped.has_value()) {
         return jumped;
       }
@@ -916,8 +916,8 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
       }
     }
     if (auto compared = Append(CompareInstruction{
-            .comparison = SqlComparison::kLess,
-            .affinity = TypeAffinity::kNumeric,
+            .comparison = SqlComparison::Less,
+            .affinity = TypeAffinity::Numeric,
             .collation = *binary,
             .left = limit_reg,
             .right = zero_reg,
@@ -990,12 +990,12 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     if (!emit_row.has_value()) {
       return std::unexpected(std::move(emit_row.error()));
     }
-    if (auto jumped = EmitJumpIf(offset_reg, JumpCondition::kIfFalse, *emit_row);
+    if (auto jumped = EmitJumpIf(offset_reg, JumpCondition::IfFalse, *emit_row);
         !jumped.has_value()) {
       return jumped;
     }
     if (auto dec = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
+            .operation = BinaryOperation::Subtract,
             .left = offset_reg,
             .right = one_reg,
             .output = offset_reg,
@@ -1017,9 +1017,9 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     return std::unexpected(std::move(out_inserted.error()));
   }
   if (auto ins = ConvertProgramResult(
-          AssumeValue(builder_).EmitInsertRelation(
-              output_relation, regs.row_base, static_cast<std::uint32_t>(col_count),
-              RelationInsertMode::kKeepExisting, *out_inserted),
+          AssumeValue(builder_).EmitInsertRelation(output_relation, regs.row_base,
+                                                   static_cast<std::uint32_t>(col_count),
+                                                   RelationInsertMode::KeepExisting, *out_inserted),
           "unable to emit recursive output row insertion");
       !ins.has_value()) {
     return std::unexpected(std::move(ins.error()));
@@ -1032,12 +1032,12 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     const RegisterId limit_reg = AssumeValue(regs.limit_reg);
     const RegisterId one_reg = AssumeValue(regs.one_reg);
     const RegisterId neg_limit_reg = AssumeValue(regs.neg_limit_reg);
-    if (auto unlimited = EmitJumpIf(neg_limit_reg, JumpCondition::kIfTrue, *run_step);
+    if (auto unlimited = EmitJumpIf(neg_limit_reg, JumpCondition::IfTrue, *run_step);
         !unlimited.has_value()) {
       return unlimited;
     }
     if (auto dec = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
+            .operation = BinaryOperation::Subtract,
             .left = limit_reg,
             .right = one_reg,
             .output = limit_reg,
@@ -1045,7 +1045,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
         !dec.has_value()) {
       return dec;
     }
-    if (auto reached = EmitJumpIf(limit_reg, JumpCondition::kIfFalse, *loop_done);
+    if (auto reached = EmitJumpIf(limit_reg, JumpCondition::IfFalse, *loop_done);
         !reached.has_value()) {
       return reached;
     }
@@ -1061,9 +1061,9 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     return std::unexpected(std::move(cur_inserted.error()));
   }
   if (auto ins = ConvertProgramResult(
-          AssumeValue(builder_).EmitInsertRelation(
-              cur_relation, regs.row_base, static_cast<std::uint32_t>(col_count),
-              RelationInsertMode::kKeepExisting, *cur_inserted),
+          AssumeValue(builder_).EmitInsertRelation(cur_relation, regs.row_base,
+                                                   static_cast<std::uint32_t>(col_count),
+                                                   RelationInsertMode::KeepExisting, *cur_inserted),
           "unable to emit recursive working-row insertion");
       !ins.has_value()) {
     return std::unexpected(std::move(ins.error()));
@@ -1113,7 +1113,7 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
 
 LoweringResult<void> PlanLowerer::EmitMaterializedQuery(PlanLowerer& parent, RelationId relation) {
   if (bound_select_ == nullptr ||
-      bound_select_->query().destination != BoundQueryDestination::kMaterialized) {
+      bound_select_->query().destination != BoundQueryDestination::Materialized) {
     return std::unexpected(InternalFailure("materialized query has an invalid destination"));
   }
   if (bound_select_->query().recursive != nullptr) {
@@ -1154,7 +1154,7 @@ LoweringResult<void> PlanLowerer::EmitMaterializedQuery(PlanLowerer& parent, Rel
 LoweringResult<void> PlanLowerer::EmitMembershipQuery(PlanLowerer& parent, RelationId relation,
                                                       TypeAffinity affinity) {
   if (bound_select_ == nullptr ||
-      bound_select_->query().destination != BoundQueryDestination::kMembership) {
+      bound_select_->query().destination != BoundQueryDestination::Membership) {
     return std::unexpected(InternalFailure("membership query has an invalid destination"));
   }
   if (bound_select_->query().output_columns.size() != 1U) {
@@ -1214,30 +1214,30 @@ namespace modern_sqlite {
 
 ErrorCode PlanLoweringError::base_error_code() const noexcept {
   switch (code) {
-    case PlanLoweringErrorCode::kInvalidInput:
-      return ErrorCode::kMisuse;
-    case PlanLoweringErrorCode::kUnsupportedPlan:
-      return ErrorCode::kGeneric;
-    case PlanLoweringErrorCode::kResourceLimit:
-      return ErrorCode::kTooLarge;
-    case PlanLoweringErrorCode::kInternalInvariant:
-      return ErrorCode::kInternal;
+    case PlanLoweringErrorCode::InvalidInput:
+      return ErrorCode::Misuse;
+    case PlanLoweringErrorCode::UnsupportedPlan:
+      return ErrorCode::Generic;
+    case PlanLoweringErrorCode::ResourceLimit:
+      return ErrorCode::TooLarge;
+    case PlanLoweringErrorCode::InternalInvariant:
+      return ErrorCode::Internal;
     case PlanLoweringErrorCode::LiteralMaterialization:
     case PlanLoweringErrorCode::AggregateDistinctShape:
-      return bind_error() != nullptr ? bind_error()->base_error_code() : ErrorCode::kInternal;
+      return bind_error() != nullptr ? bind_error()->base_error_code() : ErrorCode::Internal;
   }
-  return ErrorCode::kInternal;
+  return ErrorCode::Internal;
 }
 
 std::string_view PlanLoweringErrorCodeName(PlanLoweringErrorCode code) noexcept {
   switch (code) {
-    case PlanLoweringErrorCode::kInvalidInput:
+    case PlanLoweringErrorCode::InvalidInput:
       return "invalid_input";
-    case PlanLoweringErrorCode::kUnsupportedPlan:
+    case PlanLoweringErrorCode::UnsupportedPlan:
       return "unsupported_plan";
-    case PlanLoweringErrorCode::kResourceLimit:
+    case PlanLoweringErrorCode::ResourceLimit:
       return "resource_limit";
-    case PlanLoweringErrorCode::kInternalInvariant:
+    case PlanLoweringErrorCode::InternalInvariant:
       return "internal_invariant";
     case PlanLoweringErrorCode::LiteralMaterialization:
       return "literal_materialization";
@@ -1250,7 +1250,7 @@ std::string_view PlanLoweringErrorCodeName(PlanLoweringErrorCode code) noexcept 
 LowerPlanResult LowerPlan(const PhysicalPlan& plan, ProgramLimits limits) {
   if (!plan.valid()) {
     return std::unexpected(PlanLoweringError{
-        .code = PlanLoweringErrorCode::kInvalidInput,
+        .code = PlanLoweringErrorCode::InvalidInput,
         .detail = "physical plan is invalid",
     });
   }
@@ -1261,7 +1261,7 @@ LowerPlanResult LowerPlan(const PhysicalPlan& plan, ProgramLimits limits) {
 LowerPlanResult LowerPlan(const PhysicalMutationPlan& plan, ProgramLimits limits) {
   if (!plan.valid()) {
     return std::unexpected(PlanLoweringError{
-        .code = PlanLoweringErrorCode::kInvalidInput,
+        .code = PlanLoweringErrorCode::InvalidInput,
         .detail = "physical mutation plan is invalid",
     });
   }

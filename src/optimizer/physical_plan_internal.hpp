@@ -136,7 +136,7 @@ inline constexpr std::string_view kTwoPassNullOrderExplanation = " TWO-PASS NULL
 struct SourceInfo {
   bool single_row = false;
   BoundSourceId id{0};
-  BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
   std::optional<TableId> table{};
   std::optional<BoundQueryId> subquery{};
   RootPageId root_page{};
@@ -169,7 +169,7 @@ struct InListConstraint {
   LoopColumnReference column{};
   std::vector<BoundExpressionId> values{};
   std::optional<BoundQueryId> subquery{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   BoundCollationId collation{0};
   SourceMask rhs_prerequisites = 0;
   bool from_or = false;
@@ -178,7 +178,7 @@ struct InListConstraint {
 struct ReadPredicateTerm {
   BoundExpressionId predicate{0};
   std::size_t conjunct_position = 0;
-  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::kWhere;
+  PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::Where;
   std::optional<BoundSourceId> on_source{};
   std::optional<BoundSourceId> constraint_owner{};
   SourceMask prerequisites = 0;
@@ -244,7 +244,7 @@ struct ReadAccessCandidate {
   SourceMask prerequisites = 0;
   std::size_t sort_index = 0;
   bool transitive = false;
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   std::optional<PhysicalVirtualTablePlan> virtual_table{};
 };
 
@@ -332,7 +332,7 @@ void CollectConjuncts(const Bound& bound_select, BoundExpressionId id,
   if (IsValidExpressionId(bound_select, transparent)) {
     const BoundExpression& expression = bound_select.expression(transparent);
     if (const auto* binary = std::get_if<BoundBinaryExpression>(&expression.payload);
-        binary != nullptr && binary->operation == BoundBinaryOperation::kLogicalAnd) {
+        binary != nullptr && binary->operation == BoundBinaryOperation::LogicalAnd) {
       CollectConjuncts(bound_select, binary->left, output);
       CollectConjuncts(bound_select, binary->right, output);
       return;
@@ -347,7 +347,7 @@ template <typename Bound>
   if (IsValidExpressionId(bound_select, transparent)) {
     const BoundExpression& expression = bound_select.expression(transparent);
     if (const auto* binary = std::get_if<BoundBinaryExpression>(&expression.payload);
-        binary != nullptr && binary->operation == BoundBinaryOperation::kLogicalAnd) {
+        binary != nullptr && binary->operation == BoundBinaryOperation::LogicalAnd) {
       return CountConjuncts(bound_select, binary->left) +
              CountConjuncts(bound_select, binary->right);
     }
@@ -362,7 +362,7 @@ template <typename Bound, typename Visitor>
   if (IsValidExpressionId(bound_select, transparent)) {
     const BoundExpression& expression = bound_select.expression(transparent);
     if (const auto* binary = std::get_if<BoundBinaryExpression>(&expression.payload);
-        binary != nullptr && binary->operation == BoundBinaryOperation::kLogicalAnd) {
+        binary != nullptr && binary->operation == BoundBinaryOperation::LogicalAnd) {
       return VisitConjuncts(bound_select, binary->left, visitor) &&
              VisitConjuncts(bound_select, binary->right, visitor);
     }
@@ -389,7 +389,7 @@ template <typename Bound>
     return EvaluateSqlTruth(literal->value);
   }
   if (const auto* unary = std::get_if<BoundUnaryExpression>(&expression.payload);
-      unary != nullptr && unary->operation == BoundUnaryOperation::kLogicalNot) {
+      unary != nullptr && unary->operation == BoundUnaryOperation::LogicalNot) {
     const std::optional<SqlTruthValue> operand = ConstantTruth(bound_select, unary->operand);
     return operand.has_value() ? std::optional<SqlTruthValue>{LogicalNot(*operand)} : std::nullopt;
   }
@@ -397,16 +397,16 @@ template <typename Bound>
       binary != nullptr) {
     const std::optional<SqlTruthValue> left = ConstantTruth(bound_select, binary->left);
     const std::optional<SqlTruthValue> right = ConstantTruth(bound_select, binary->right);
-    if (binary->operation == BoundBinaryOperation::kLogicalAnd) {
-      if ((left.has_value() && *left == SqlTruthValue::kFalse) ||
-          (right.has_value() && *right == SqlTruthValue::kFalse)) {
-        return SqlTruthValue::kFalse;
+    if (binary->operation == BoundBinaryOperation::LogicalAnd) {
+      if ((left.has_value() && *left == SqlTruthValue::False) ||
+          (right.has_value() && *right == SqlTruthValue::False)) {
+        return SqlTruthValue::False;
       }
       if (left.has_value() && right.has_value()) {
         return LogicalAnd(*left, *right);
       }
     }
-    if (binary->operation == BoundBinaryOperation::kLogicalOr && left.has_value() &&
+    if (binary->operation == BoundBinaryOperation::LogicalOr && left.has_value() &&
         right.has_value()) {
       return LogicalOr(*left, *right);
     }
@@ -418,11 +418,11 @@ template <typename Bound>
     if (!operand.has_value()) {
       return std::nullopt;
     }
-    const bool expected = truth->expected == BoundTruthValue::kTrue
-                              ? *operand == SqlTruthValue::kTrue
-                              : *operand == SqlTruthValue::kFalse;
+    const bool expected = truth->expected == BoundTruthValue::True
+                              ? *operand == SqlTruthValue::True
+                              : *operand == SqlTruthValue::False;
     const bool result = truth->negated ? !expected : expected;
-    return result ? SqlTruthValue::kTrue : SqlTruthValue::kFalse;
+    return result ? SqlTruthValue::True : SqlTruthValue::False;
   }
   return std::nullopt;
 }
@@ -641,8 +641,8 @@ template <typename Bound>
   }
   const auto* comparison =
       std::get_if<BoundComparisonExpression>(&bound_select.expression(transparent).payload);
-  if (comparison == nullptr || (comparison->comparison != SqlComparison::kEqual &&
-                                comparison->comparison != SqlComparison::kIs)) {
+  if (comparison == nullptr || (comparison->comparison != SqlComparison::Equal &&
+                                comparison->comparison != SqlComparison::Is)) {
     return std::nullopt;
   }
   const bool left_rowid = IsRowIdReference(bound_select, source, comparison->left);
@@ -700,7 +700,7 @@ template <typename Bound>
     analysis.guards.reserve(terms.size());
     for (const BoundExpressionId term : terms) {
       const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, term);
-      if (truth.has_value() && *truth == SqlTruthValue::kTrue) {
+      if (truth.has_value() && *truth == SqlTruthValue::True) {
         continue;
       }
       analysis.guards.push_back(term);
@@ -712,7 +712,7 @@ template <typename Bound>
   std::size_t unknown_count = 0;
   for (const BoundExpressionId term : terms) {
     const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, term);
-    if (truth.has_value() && *truth == SqlTruthValue::kTrue) {
+    if (truth.has_value() && *truth == SqlTruthValue::True) {
       continue;
     }
     if (IsStatementGuard(bound_select, term)) {
@@ -745,7 +745,7 @@ template <typename Bound>
     std::size_t residual_write = 0;
     for (std::size_t index = 0; index < terms.size(); ++index) {
       if (const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, terms[index]);
-          truth.has_value() && *truth == SqlTruthValue::kTrue) {
+          truth.has_value() && *truth == SqlTruthValue::True) {
         continue;
       }
       if (IsStatementGuard(bound_select, terms[index])) {
@@ -760,7 +760,7 @@ template <typename Bound>
     std::size_t guard_write = 0;
     for (std::size_t index = 0; index < terms.size(); ++index) {
       if (const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, terms[index]);
-          truth.has_value() && *truth == SqlTruthValue::kTrue) {
+          truth.has_value() && *truth == SqlTruthValue::True) {
         continue;
       }
       if (IsStatementGuard(bound_select, terms[index])) {
@@ -773,7 +773,7 @@ template <typename Bound>
     std::size_t residual_write = 0;
     for (std::size_t index = 0; index < terms.size(); ++index) {
       const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, terms[index]);
-      if ((truth.has_value() && *truth == SqlTruthValue::kTrue) ||
+      if ((truth.has_value() && *truth == SqlTruthValue::True) ||
           (selected_term.has_value() && index == *selected_term)) {
         continue;
       }
@@ -799,16 +799,16 @@ template <typename Bound>
 [[nodiscard]] SqlComparison ReverseComparison(SqlComparison comparison) noexcept;
 
 enum class IndexConstraintKind : std::uint8_t {
-  kEquality,
-  kLower,
-  kUpper,
-  kBetween,
-  kLikePrefix,
-  kInList,
+  Equality,
+  Lower,
+  Upper,
+  Between,
+  LikePrefix,
+  InList,
 };
 
 struct IndexConstraintMatch {
-  IndexConstraintKind kind = IndexConstraintKind::kEquality;
+  IndexConstraintKind kind = IndexConstraintKind::Equality;
   BoundExpressionId key{0};
   BoundExpressionId upper_key{0};
   BoundExpressionId predicate{0};
@@ -947,7 +947,7 @@ struct NonjoinedCoreAccessAnalysis {
   std::size_t selected_access = 0;
   std::vector<bool> selected_terms{};
   std::vector<BoundExpressionId> residuals{};
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   std::uint32_t ordered_prefix = 0;
   LogEst output_log_est = 0;
   bool search_limited = false;
@@ -1007,10 +1007,10 @@ struct AggregateCorePlan {
   std::vector<ReadAccessCandidate> access_candidates{};
   std::optional<std::size_t> selected_access{};
   std::vector<BoundExpressionId> residuals{};
-  PhysicalAggregateStrategy strategy = PhysicalAggregateStrategy::kGlobal;
+  PhysicalAggregateStrategy strategy = PhysicalAggregateStrategy::Global;
   std::optional<PhysicalMinMaxPlan> min_max{};
   std::vector<PhysicalGroupingOrderTerm> grouping_order{};
-  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   bool at_most_one_row = false;
   bool order_satisfied = false;
   LogEst output_log_est = 0;

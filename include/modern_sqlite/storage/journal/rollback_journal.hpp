@@ -17,7 +17,7 @@ inline constexpr std::size_t kDefaultStatementJournalSpillBytes = 64U * 1024U;
 
 struct RollbackJournalOptions {
   ByteCount legacy_page_size{4096};
-  DirectorySync delete_directory_sync{DirectorySync::kNo};
+  DirectorySync delete_directory_sync{DirectorySync::No};
   std::optional<ByteCount> statement_journal_spill_threshold{
       ByteCount{kDefaultStatementJournalSpillBytes}};
   bool in_memory = false;

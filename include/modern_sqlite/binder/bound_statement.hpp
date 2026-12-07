@@ -24,22 +24,22 @@ struct BoundMutationColumn {
   ColumnId column{};
   std::string_view name{};
   std::optional<std::string_view> declared_type{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   bool not_null = false;
-  ConflictAction not_null_conflict = ConflictAction::kDefault;
+  ConflictAction not_null_conflict = ConflictAction::Default;
   bool has_default = false;
   bool omitted_in_insert = false;
   std::shared_ptr<const SqlValue> default_value{};
   std::optional<BoundExpressionId> default_expression{};
   std::shared_ptr<const SqlValue> missing_record_value{};
   bool rowid_alias = false;
-  GeneratedColumnKind generated_kind = GeneratedColumnKind::kNone;
+  GeneratedColumnKind generated_kind = GeneratedColumnKind::None;
   std::optional<std::uint32_t> storage_index{};
 };
 
 struct BoundGeneratedColumn {
   ColumnId column{};
-  GeneratedColumnKind kind = GeneratedColumnKind::kVirtual;
+  GeneratedColumnKind kind = GeneratedColumnKind::Virtual;
   BoundExpressionId expression{0};
 };
 
@@ -47,7 +47,7 @@ struct BoundIndexTerm {
   std::optional<ColumnId> column{};
   bool rowid = false;
   std::string_view collation_name = "BINARY";
-  SortOrder order = SortOrder::kAscending;
+  SortOrder order = SortOrder::Ascending;
 };
 
 struct BoundIndexMaintenance {
@@ -56,7 +56,7 @@ struct BoundIndexMaintenance {
   bool unique = false;
   bool unique_not_null = false;
   bool is_primary_key = false;
-  ConflictAction conflict_action = ConflictAction::kDefault;
+  ConflictAction conflict_action = ConflictAction::Default;
   std::uint32_t key_term_count = 0;
   std::vector<BoundIndexTerm> terms{};
 };
@@ -75,7 +75,7 @@ struct BoundMutationTarget {
   SourceSpan span{};
   std::vector<BoundMutationColumn> columns{};
   std::optional<ColumnId> rowid_alias{};
-  ConflictAction rowid_primary_key_conflict = ConflictAction::kDefault;
+  ConflictAction rowid_primary_key_conflict = ConflictAction::Default;
   bool autoincrement = false;
   bool strict = false;
   bool has_virtual_columns = false;
@@ -224,7 +224,7 @@ struct BoundCreateColumn {
   ColumnId column{};
   std::string name{};
   std::optional<std::string> declared_type{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   bool not_null = false;
   // Offsets refer to the owning BoundCreateTable::source().
   std::optional<SourceSpan> default_expression{};
@@ -233,9 +233,9 @@ struct BoundCreateColumn {
 
 struct BoundCreateIndexTerm {
   ColumnId column{};
-  TypeAffinity affinity = TypeAffinity::kNone;
+  TypeAffinity affinity = TypeAffinity::None;
   std::string collation_name{};
-  SortOrder order = SortOrder::kAscending;
+  SortOrder order = SortOrder::Ascending;
   bool rowid = false;
 };
 
@@ -318,14 +318,14 @@ class BoundCreateIndex final {
 };
 
 enum class BoundAnalyzeScope : std::uint8_t {
-  kDatabase,
-  kTable,
-  kIndex,
+  Database,
+  Table,
+  Index,
 };
 
 struct BoundAnalyzeIndexColumn {
   std::string collation_name{};
-  SortOrder order = SortOrder::kAscending;
+  SortOrder order = SortOrder::Ascending;
 };
 
 struct BoundAnalyzeIndex {
@@ -375,18 +375,18 @@ class BoundAnalyze final {
 };
 
 enum class BoundSchemaDdlKind : std::uint8_t {
-  kCreateView,
-  kDropView,
-  kCreateTrigger,
-  kDropTrigger,
+  CreateView,
+  DropView,
+  CreateTrigger,
+  DropTrigger,
 };
 
 struct BoundSchemaDdl {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
-  BoundSchemaDdlKind kind = BoundSchemaDdlKind::kCreateView;
-  SchemaScope scope = SchemaScope::kMain;
-  SchemaScope target_scope = SchemaScope::kMain;
+  BoundSchemaDdlKind kind = BoundSchemaDdlKind::CreateView;
+  SchemaScope scope = SchemaScope::Main;
+  SchemaScope target_scope = SchemaScope::Main;
   std::string object_type{};
   std::string object_name{};
   std::string target_name{};
@@ -395,38 +395,38 @@ struct BoundSchemaDdl {
 };
 
 enum class BoundPragmaKind : std::uint8_t {
-  kNoOp,
-  kRecursiveTriggers,
-  kForeignKeys,
-  kDeferForeignKeys,
-  kForeignKeyCheck,
-  kForeignKeyList,
-  kTableInfo,
-  kTableXInfo,
-  kIndexList,
-  kIndexInfo,
-  kIndexXInfo,
-  kTableList,
-  kDatabaseList,
-  kIntegrityCheck,
-  kQuickCheck,
-  kJournalMode,
-  kWalCheckpoint,
-  kWalAutoCheckpoint,
-  kSynchronous,
-  kPageSize,
-  kCacheSize,
-  kPageCount,
-  kFreelistCount,
-  kUserVersion,
-  kSchemaVersion,
-  kApplicationId,
-  kEncoding,
-  kBusyTimeout,
+  NoOp,
+  RecursiveTriggers,
+  ForeignKeys,
+  DeferForeignKeys,
+  ForeignKeyCheck,
+  ForeignKeyList,
+  TableInfo,
+  TableXInfo,
+  IndexList,
+  IndexInfo,
+  IndexXInfo,
+  TableList,
+  DatabaseList,
+  IntegrityCheck,
+  QuickCheck,
+  JournalMode,
+  WalCheckpoint,
+  WalAutoCheckpoint,
+  Synchronous,
+  PageSize,
+  CacheSize,
+  PageCount,
+  FreelistCount,
+  UserVersion,
+  SchemaVersion,
+  ApplicationId,
+  Encoding,
+  BusyTimeout,
 };
 
 struct BoundPragma {
-  BoundPragmaKind kind = BoundPragmaKind::kNoOp;
+  BoundPragmaKind kind = BoundPragmaKind::NoOp;
   std::optional<bool> bool_value{};
   std::optional<std::int64_t> int_value{};
   std::optional<std::string> text_value{};
@@ -438,16 +438,16 @@ struct BoundPragma {
 };
 
 enum class BoundAlterTableKind : std::uint8_t {
-  kRenameTable,
-  kRenameColumn,
-  kAddColumn,
-  kDropColumn,
+  RenameTable,
+  RenameColumn,
+  AddColumn,
+  DropColumn,
 };
 
 struct BoundAlterTable {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
-  BoundAlterTableKind kind = BoundAlterTableKind::kRenameTable;
+  BoundAlterTableKind kind = BoundAlterTableKind::RenameTable;
   std::uint16_t database_index = kMainDatabaseIndex;
   std::string schema_name = "main";
   TableId table_id{};
@@ -471,8 +471,8 @@ struct BoundAlterTable {
 };
 
 enum class BoundDropObjectKind : std::uint8_t {
-  kTable,
-  kIndex,
+  Table,
+  Index,
 };
 
 struct BoundDropObject {
@@ -484,7 +484,7 @@ struct BoundDropObject {
   std::vector<RootPageId> root_pages_to_drop{};
   std::optional<TableId> table_id{};
   std::optional<VirtualTableId> virtual_table_id{};
-  BoundDropObjectKind kind = BoundDropObjectKind::kTable;
+  BoundDropObjectKind kind = BoundDropObjectKind::Table;
   bool no_op = false;
   bool clear_sqlite_sequence = false;
   bool is_sqlite_stat_table = false;
@@ -517,7 +517,7 @@ struct BoundCreateVirtualTable {
 };
 
 struct BoundCreateTableAsSelectColumn {
-  TypeAffinity affinity = TypeAffinity::kBlob;
+  TypeAffinity affinity = TypeAffinity::Blob;
   bool flex_numeric = false;
 };
 
@@ -555,15 +555,15 @@ struct TriggerBindContext {
   const TriggerRowValues* excluded_row = nullptr;
   const TriggerRowValues* returning_row = nullptr;
   std::string_view returning_table_name{};
-  ConflictAction conflict_override = ConflictAction::kDefault;
+  ConflictAction conflict_override = ConflictAction::Default;
 };
 
 struct BoundBeginTransaction {
-  BeginTransactionMode mode = BeginTransactionMode::kDeferred;
+  BeginTransactionMode mode = BeginTransactionMode::Deferred;
 };
 
 struct BoundCommitTransaction {
-  CommitTransactionSyntax syntax = CommitTransactionSyntax::kCommit;
+  CommitTransactionSyntax syntax = CommitTransactionSyntax::Commit;
 };
 
 struct BoundRollbackTransaction {};

@@ -18,15 +18,15 @@ namespace {
 constexpr std::uint64_t kPendingByte = 0x40000000ULL;
 
 [[nodiscard]] Error Misuse(std::string message) {
-  return Error::Create(ErrorCode::kMisuse, std::move(message));
+  return Error::Create(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] Error Internal(std::string message) {
-  return Error::Create(ErrorCode::kInternal, std::move(message));
+  return Error::Create(ErrorCode::Internal, std::move(message));
 }
 
 [[nodiscard]] Error TooLarge(std::string message) {
-  return Error::Create(ErrorCode::kTooLarge, std::move(message));
+  return Error::Create(ErrorCode::TooLarge, std::move(message));
 }
 
 [[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
@@ -113,7 +113,7 @@ struct PlaybackExpectation {
   target_started = false;
   const std::optional<JournalPlaybackInfo> info = playback.info();
   if (!info.has_value()) {
-    if (expected.kind == JournalPlaybackKind::kSavepointRollback) {
+    if (expected.kind == JournalPlaybackKind::SavepointRollback) {
       return std::unexpected(
           Internal("journal backend omitted required savepoint playback metadata"));
     }
@@ -125,7 +125,7 @@ struct PlaybackExpectation {
     return valid_info;
   }
 
-  const bool suppress_duplicates = info->kind == JournalPlaybackKind::kSavepointRollback;
+  const bool suppress_duplicates = info->kind == JournalPlaybackKind::SavepointRollback;
   std::optional<PageBitvec> restored_pages;
   if (suppress_duplicates) {
     auto initialized = InitializePageSet(restored_pages, info->original_page_count);
@@ -167,7 +167,7 @@ struct PlaybackExpectation {
           *image.main_journal_durability != RollbackImageDurability::Unsynchronized) {
         return std::unexpected(Internal("journal backend returned invalid image durability"));
       }
-    } else if (info->kind != JournalPlaybackKind::kSavepointRollback) {
+    } else if (info->kind != JournalPlaybackKind::SavepointRollback) {
       return std::unexpected(Internal("main-journal playback requires image durability"));
     }
 
@@ -334,7 +334,7 @@ Status JournalTransaction::CapturePage(JournalPageImage image) {
 }
 
 bool JournalTransaction::NeedsCapture(PageNumber page_number) const noexcept {
-  if (state_ != JournalTransactionState::kActive || !IsValidPageNumber(page_number)) {
+  if (state_ != JournalTransactionState::Active || !IsValidPageNumber(page_number)) {
     return false;
   }
 
@@ -348,7 +348,7 @@ bool JournalTransaction::NeedsCapture(PageNumber page_number) const noexcept {
 }
 
 bool JournalTransaction::NeedsMainJournalCapture(PageNumber page_number) const noexcept {
-  if (state_ != JournalTransactionState::kActive || !IsValidPageNumber(page_number)) {
+  if (state_ != JournalTransactionState::Active || !IsValidPageNumber(page_number)) {
     return false;
   }
   return page_number.value() <= info_.original_page_count &&
@@ -372,7 +372,7 @@ Result<JournalSavepointId> JournalTransaction::CreateSavepoint(std::uint32_t cur
   auto initialized = InitializePageSet(pages, current_page_count);
   if (!initialized.has_value()) {
     const ErrorCode code = initialized.error().code();
-    if (code != ErrorCode::kOutOfMemory) {
+    if (code != ErrorCode::OutOfMemory) {
       EnterFailed(code);
     }
     return std::unexpected(std::move(initialized.error()));
@@ -397,7 +397,7 @@ Result<JournalSavepointId> JournalTransaction::CreateSavepoint(std::uint32_t cur
   if (!created.has_value()) {
     savepoints_.pop_back();
     const ErrorCode code = created.error().code();
-    if (code != ErrorCode::kOutOfMemory) {
+    if (code != ErrorCode::OutOfMemory) {
       EnterFailed(code);
     }
     return std::unexpected(std::move(created.error()));
@@ -451,14 +451,14 @@ Status JournalTransaction::RollbackToSavepoint(JournalSavepointId savepoint,
     return std::unexpected(std::move(opened.error()));
   }
   if (*opened == nullptr) {
-    EnterFailed(ErrorCode::kInternal);
+    EnterFailed(ErrorCode::Internal);
     return std::unexpected(Internal("journal backend returned a null savepoint playback"));
   }
 
   bool target_started = false;
   auto applied = ApplyPlayback(**opened, target,
                                PlaybackExpectation{
-                                   .kind = JournalPlaybackKind::kSavepointRollback,
+                                   .kind = JournalPlaybackKind::SavepointRollback,
                                    .page_size = info_.page_size,
                                    .original_page_count = scope.original_page_count,
                                },
@@ -574,7 +574,7 @@ Status JournalTransaction::AuthorizeDatabaseResize(std::span<const PageNumber> r
 }
 
 void JournalTransaction::ReportDatabaseFailure(ErrorCode code) noexcept {
-  if (state_ == JournalTransactionState::kActive) {
+  if (state_ == JournalTransactionState::Active) {
     EnterFailed(code);
   }
 }
@@ -608,7 +608,7 @@ Status JournalTransaction::Commit() {
   try {
     finalized = backend_->DoFinalizeCommit();
   } catch (const std::bad_alloc&) {
-    EnterError(ErrorCode::kOutOfMemory);
+    EnterError(ErrorCode::OutOfMemory);
     return std::unexpected(Error::OutOfMemory());
   }
   if (!finalized.has_value()) {
@@ -616,16 +616,16 @@ Status JournalTransaction::Commit() {
     EnterError(code);
     return std::unexpected(std::move(finalized.error()));
   }
-  state_ = JournalTransactionState::kFinished;
+  state_ = JournalTransactionState::Finished;
   failure_code_.reset();
   return {};
 }
 
 Status JournalTransaction::Rollback(JournalRecoveryTarget& target) {
-  if (state_ == JournalTransactionState::kError) {
+  if (state_ == JournalTransactionState::Error) {
     return StoredFailure();
   }
-  if (state_ == JournalTransactionState::kFinished) {
+  if (state_ == JournalTransactionState::Finished) {
     return std::unexpected(Misuse("journal transaction is already finished"));
   }
 
@@ -636,21 +636,21 @@ Status JournalTransaction::Rollback(JournalRecoveryTarget& target) {
     return std::unexpected(std::move(opened.error()));
   }
   if (*opened == nullptr) {
-    EnterError(ErrorCode::kInternal);
+    EnterError(ErrorCode::Internal);
     return std::unexpected(Internal("journal backend returned a null transaction playback"));
   }
 
   bool target_started = false;
   auto applied = ApplyPlayback(**opened, target,
                                PlaybackExpectation{
-                                   .kind = JournalPlaybackKind::kTransactionRollback,
+                                   .kind = JournalPlaybackKind::TransactionRollback,
                                    .page_size = info_.page_size,
                                    .original_page_count = info_.original_page_count,
                                },
                                true, target_started);
   if (!applied.has_value()) {
     const ErrorCode code = applied.error().code();
-    if (target_started || code == ErrorCode::kInternal) {
+    if (target_started || code == ErrorCode::Internal) {
       EnterError(code);
     } else {
       EnterFailed(code);
@@ -663,7 +663,7 @@ Status JournalTransaction::Rollback(JournalRecoveryTarget& target) {
   try {
     finalized = backend_->DoFinalizeRollback();
   } catch (const std::bad_alloc&) {
-    EnterError(ErrorCode::kOutOfMemory);
+    EnterError(ErrorCode::OutOfMemory);
     return std::unexpected(Error::OutOfMemory());
   }
   if (!finalized.has_value()) {
@@ -672,7 +672,7 @@ Status JournalTransaction::Rollback(JournalRecoveryTarget& target) {
     return std::unexpected(std::move(finalized.error()));
   }
 
-  state_ = JournalTransactionState::kFinished;
+  state_ = JournalTransactionState::Finished;
   failure_code_.reset();
   main_journal_dirty_ = false;
   database_synced_ = false;
@@ -681,21 +681,21 @@ Status JournalTransaction::Rollback(JournalRecoveryTarget& target) {
 
 Status JournalTransaction::RequireActive() const {
   switch (state_) {
-    case JournalTransactionState::kActive:
+    case JournalTransactionState::Active:
       return {};
-    case JournalTransactionState::kFailed:
-    case JournalTransactionState::kError:
+    case JournalTransactionState::Failed:
+    case JournalTransactionState::Error:
       return StoredFailure();
-    case JournalTransactionState::kFinished:
+    case JournalTransactionState::Finished:
       return std::unexpected(Misuse("journal transaction is already finished"));
   }
   return std::unexpected(Internal("journal transaction has an unknown state"));
 }
 
 Status JournalTransaction::StoredFailure() const {
-  const ErrorCode code = failure_code_.value_or(ErrorCode::kInternal);
+  const ErrorCode code = failure_code_.value_or(ErrorCode::Internal);
   return std::unexpected(
-      Error::Create(code, state_ == JournalTransactionState::kFailed
+      Error::Create(code, state_ == JournalTransactionState::Failed
                               ? "journal transaction requires rollback"
                               : "journal transaction is in a persistent error state"));
 }
@@ -721,8 +721,8 @@ void JournalTransaction::EnterFailed(ErrorCode code) noexcept {
   if (!failure_code_.has_value()) {
     failure_code_ = code;
   }
-  if (state_ != JournalTransactionState::kError) {
-    state_ = JournalTransactionState::kFailed;
+  if (state_ != JournalTransactionState::Error) {
+    state_ = JournalTransactionState::Failed;
   }
   database_synced_ = false;
 }
@@ -731,7 +731,7 @@ void JournalTransaction::EnterError(ErrorCode code) noexcept {
   if (!failure_code_.has_value()) {
     failure_code_ = code;
   }
-  state_ = JournalTransactionState::kError;
+  state_ = JournalTransactionState::Error;
   database_synced_ = false;
 }
 
@@ -752,7 +752,7 @@ Status RecoverHotJournal(JournalBackend& backend, JournalRecoveryTarget& target)
   bool target_started = false;
   auto applied = ApplyPlayback(**opened, target,
                                PlaybackExpectation{
-                                   .kind = JournalPlaybackKind::kHotRecovery,
+                                   .kind = JournalPlaybackKind::HotRecovery,
                                    .page_size = std::nullopt,
                                    .original_page_count = std::nullopt,
                                },

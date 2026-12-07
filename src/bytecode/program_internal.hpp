@@ -41,36 +41,36 @@ void ReserveBuilderAppend(std::vector<T>& values) {
 }
 
 enum class CursorState : std::uint8_t {
-  kClosed = 0,
-  kUnpositioned = 1,
-  kPositioned = 2,
+  Closed = 0,
+  Unpositioned = 1,
+  Positioned = 2,
   IndexAppend = 3,
 };
 
 enum class CapabilityState : std::uint8_t {
-  kClosed = 0,
-  kWriting = 1,
-  kCandidatePending = 2,
-  kPositioned = 3,
-  kExhausted = 4,
-  kLookupReady = 5,
-  kLookupMaybeReady = 6,
+  Closed = 0,
+  Writing = 1,
+  CandidatePending = 2,
+  Positioned = 3,
+  Exhausted = 4,
+  LookupReady = 5,
+  LookupMaybeReady = 6,
   MembershipMaybeReady = 7,
 };
 
 enum class AggregateCapabilityState : std::uint8_t {
-  kClosed = 0,
-  kAccumulating = 1,
-  kFinalized = 2,
+  Closed = 0,
+  Accumulating = 1,
+  Finalized = 2,
 };
 
 [[nodiscard]] inline bool IsLookupReadinessState(CapabilityState state) noexcept {
-  return state == CapabilityState::kWriting || state == CapabilityState::kLookupReady ||
-         state == CapabilityState::kLookupMaybeReady;
+  return state == CapabilityState::Writing || state == CapabilityState::LookupReady ||
+         state == CapabilityState::LookupMaybeReady;
 }
 
 [[nodiscard]] inline bool IsMembershipReadinessState(CapabilityState state) noexcept {
-  return state == CapabilityState::kClosed || state == CapabilityState::kLookupReady ||
+  return state == CapabilityState::Closed || state == CapabilityState::LookupReady ||
          state == CapabilityState::MembershipMaybeReady;
 }
 
@@ -116,13 +116,13 @@ template <typename T>
 }
 
 [[nodiscard]] inline constexpr bool IsEphemeralCursor(CursorStorageKind kind) noexcept {
-  return kind == CursorStorageKind::kEphemeralIndex || kind == CursorStorageKind::kEphemeralTable;
+  return kind == CursorStorageKind::EphemeralIndex || kind == CursorStorageKind::EphemeralTable;
 }
 
 [[nodiscard]] inline bool IsValid(SubroutineKind kind) noexcept {
   switch (kind) {
-    case SubroutineKind::kValue:
-    case SubroutineKind::kRead:
+    case SubroutineKind::Value:
+    case SubroutineKind::Read:
       return true;
   }
   return false;
@@ -136,24 +136,24 @@ template <typename T>
 }
 
 enum class OwnedByteMeasure : std::uint8_t {
-  kLogicalSize,
-  kRetainedCapacity,
+  LogicalSize,
+  RetainedCapacity,
 };
 
 template <typename T>
 [[nodiscard]] inline std::size_t ElementCount(const std::vector<T>& values,
                                               OwnedByteMeasure measure) noexcept {
-  return measure == OwnedByteMeasure::kRetainedCapacity ? values.capacity() : values.size();
+  return measure == OwnedByteMeasure::RetainedCapacity ? values.capacity() : values.size();
 }
 
 [[nodiscard]] inline std::size_t StringBytes(const std::string& value,
                                              OwnedByteMeasure measure) noexcept {
-  return measure == OwnedByteMeasure::kRetainedCapacity ? value.capacity() : value.size();
+  return measure == OwnedByteMeasure::RetainedCapacity ? value.capacity() : value.size();
 }
 
 [[nodiscard]] inline std::size_t DynamicValueBytes(const SqlValue& value,
                                                    OwnedByteMeasure measure) noexcept {
-  if (measure == OwnedByteMeasure::kRetainedCapacity) {
+  if (measure == OwnedByteMeasure::RetainedCapacity) {
     return value.owned_capacity_bytes();
   }
   if (const auto text = value.text_value(); text.has_value()) {
@@ -167,12 +167,12 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(TypeAffinity affinity) noexcept {
   switch (affinity) {
-    case TypeAffinity::kNone:
-    case TypeAffinity::kBlob:
-    case TypeAffinity::kText:
-    case TypeAffinity::kNumeric:
-    case TypeAffinity::kInteger:
-    case TypeAffinity::kReal:
+    case TypeAffinity::None:
+    case TypeAffinity::Blob:
+    case TypeAffinity::Text:
+    case TypeAffinity::Numeric:
+    case TypeAffinity::Integer:
+    case TypeAffinity::Real:
       return true;
   }
   return false;
@@ -180,8 +180,8 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(TableRecordAffinityMode mode) noexcept {
   switch (mode) {
-    case TableRecordAffinityMode::kApplyColumnAffinity:
-    case TableRecordAffinityMode::kAffinityPreapplied:
+    case TableRecordAffinityMode::ApplyColumnAffinity:
+    case TableRecordAffinityMode::AffinityPreapplied:
       return true;
   }
   return false;
@@ -189,11 +189,11 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(CastTarget target) noexcept {
   switch (target) {
-    case CastTarget::kInteger:
-    case CastTarget::kReal:
-    case CastTarget::kNumeric:
-    case CastTarget::kText:
-    case CastTarget::kBlob:
+    case CastTarget::Integer:
+    case CastTarget::Real:
+    case CastTarget::Numeric:
+    case CastTarget::Text:
+    case CastTarget::Blob:
       return true;
   }
   return false;
@@ -201,14 +201,14 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(SqlComparison comparison) noexcept {
   switch (comparison) {
-    case SqlComparison::kEqual:
-    case SqlComparison::kNotEqual:
-    case SqlComparison::kLess:
-    case SqlComparison::kLessEqual:
-    case SqlComparison::kGreater:
-    case SqlComparison::kGreaterEqual:
-    case SqlComparison::kIs:
-    case SqlComparison::kIsNot:
+    case SqlComparison::Equal:
+    case SqlComparison::NotEqual:
+    case SqlComparison::Less:
+    case SqlComparison::LessEqual:
+    case SqlComparison::Greater:
+    case SqlComparison::GreaterEqual:
+    case SqlComparison::Is:
+    case SqlComparison::IsNot:
       return true;
   }
   return false;
@@ -216,11 +216,11 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(CursorStorageKind kind) noexcept {
   switch (kind) {
-    case CursorStorageKind::kRowIdTable:
-    case CursorStorageKind::kIndex:
-    case CursorStorageKind::kEphemeralIndex:
-    case CursorStorageKind::kEphemeralTable:
-    case CursorStorageKind::kVirtualTable:
+    case CursorStorageKind::RowIdTable:
+    case CursorStorageKind::Index:
+    case CursorStorageKind::EphemeralIndex:
+    case CursorStorageKind::EphemeralTable:
+    case CursorStorageKind::VirtualTable:
       return true;
   }
   return false;
@@ -228,8 +228,8 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(WriteCursorStorageKind kind) noexcept {
   switch (kind) {
-    case WriteCursorStorageKind::kRowIdTable:
-    case WriteCursorStorageKind::kIndex:
+    case WriteCursorStorageKind::RowIdTable:
+    case WriteCursorStorageKind::Index:
       return true;
   }
   return false;
@@ -237,14 +237,14 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(ProgramStatementKind kind) noexcept {
   switch (kind) {
-    case ProgramStatementKind::kSelect:
-    case ProgramStatementKind::kInsert:
-    case ProgramStatementKind::kUpdate:
-    case ProgramStatementKind::kDelete:
-    case ProgramStatementKind::kCreateTable:
-    case ProgramStatementKind::kCreateIndex:
-    case ProgramStatementKind::kSchemaDdl:
-    case ProgramStatementKind::kAnalyze:
+    case ProgramStatementKind::Select:
+    case ProgramStatementKind::Insert:
+    case ProgramStatementKind::Update:
+    case ProgramStatementKind::Delete:
+    case ProgramStatementKind::CreateTable:
+    case ProgramStatementKind::CreateIndex:
+    case ProgramStatementKind::SchemaDdl:
+    case ProgramStatementKind::Analyze:
       return true;
   }
   return false;
@@ -252,9 +252,9 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(Stat1ClearScope scope) noexcept {
   switch (scope) {
-    case Stat1ClearScope::kDatabase:
-    case Stat1ClearScope::kTable:
-    case Stat1ClearScope::kIndex:
+    case Stat1ClearScope::Database:
+    case Stat1ClearScope::Table:
+    case Stat1ClearScope::Index:
       return true;
   }
   return false;
@@ -273,8 +273,8 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(ProgramTransactionAccess access) noexcept {
   switch (access) {
-    case ProgramTransactionAccess::kRead:
-    case ProgramTransactionAccess::kWrite:
+    case ProgramTransactionAccess::Read:
+    case ProgramTransactionAccess::Write:
       return true;
   }
   return false;
@@ -282,8 +282,8 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(ProgramRollbackMode mode) noexcept {
   switch (mode) {
-    case ProgramRollbackMode::kTransaction:
-    case ProgramRollbackMode::kStatement:
+    case ProgramRollbackMode::TransactionScope:
+    case ProgramRollbackMode::StatementScope:
       return true;
   }
   return false;
@@ -291,9 +291,9 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(CursorFieldSourceKind kind) noexcept {
   switch (kind) {
-    case CursorFieldSourceKind::kRecordField:
-    case CursorFieldSourceKind::kRowId:
-    case CursorFieldSourceKind::kNull:
+    case CursorFieldSourceKind::RecordField:
+    case CursorFieldSourceKind::RowId:
+    case CursorFieldSourceKind::Null:
       return true;
   }
   return false;
@@ -301,9 +301,9 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(MissingFieldValueKind kind) noexcept {
   switch (kind) {
-    case MissingFieldValueKind::kNull:
-    case MissingFieldValueKind::kConstant:
-    case MissingFieldValueKind::kUnsupported:
+    case MissingFieldValueKind::Null:
+    case MissingFieldValueKind::Constant:
+    case MissingFieldValueKind::Unsupported:
       return true;
   }
   return false;
@@ -311,8 +311,8 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(BytecodeSortOrder order) noexcept {
   switch (order) {
-    case BytecodeSortOrder::kAscending:
-    case BytecodeSortOrder::kDescending:
+    case BytecodeSortOrder::Ascending:
+    case BytecodeSortOrder::Descending:
       return true;
   }
   return false;
@@ -320,8 +320,8 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(BytecodeNullPlacement placement) noexcept {
   switch (placement) {
-    case BytecodeNullPlacement::kFirst:
-    case BytecodeNullPlacement::kLast:
+    case BytecodeNullPlacement::First:
+    case BytecodeNullPlacement::Last:
       return true;
   }
   return false;
@@ -329,8 +329,8 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(RelationInsertMode mode) noexcept {
   switch (mode) {
-    case RelationInsertMode::kKeepExisting:
-    case RelationInsertMode::kReplaceExisting:
+    case RelationInsertMode::KeepExisting:
+    case RelationInsertMode::ReplaceExisting:
       return true;
   }
   return false;
@@ -338,11 +338,11 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(RowIdSeekMode mode) noexcept {
   switch (mode) {
-    case RowIdSeekMode::kEqual:
-    case RowIdSeekMode::kGreaterOrEqual:
-    case RowIdSeekMode::kGreater:
-    case RowIdSeekMode::kLessOrEqual:
-    case RowIdSeekMode::kLess:
+    case RowIdSeekMode::Equal:
+    case RowIdSeekMode::GreaterOrEqual:
+    case RowIdSeekMode::Greater:
+    case RowIdSeekMode::LessOrEqual:
+    case RowIdSeekMode::Less:
       return true;
   }
   return false;
@@ -350,11 +350,11 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(IndexSeekMode mode) noexcept {
   switch (mode) {
-    case IndexSeekMode::kEqual:
-    case IndexSeekMode::kGreaterOrEqual:
-    case IndexSeekMode::kGreater:
-    case IndexSeekMode::kLessOrEqual:
-    case IndexSeekMode::kLess:
+    case IndexSeekMode::Equal:
+    case IndexSeekMode::GreaterOrEqual:
+    case IndexSeekMode::Greater:
+    case IndexSeekMode::LessOrEqual:
+    case IndexSeekMode::Less:
       return true;
   }
   return false;
@@ -362,10 +362,10 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(IndexRangeEndMode mode) noexcept {
   switch (mode) {
-    case IndexRangeEndMode::kInclusive:
-    case IndexRangeEndMode::kExclusive:
-    case IndexRangeEndMode::kReverseInclusive:
-    case IndexRangeEndMode::kReverseExclusive:
+    case IndexRangeEndMode::Inclusive:
+    case IndexRangeEndMode::Exclusive:
+    case IndexRangeEndMode::ReverseInclusive:
+    case IndexRangeEndMode::ReverseExclusive:
       return true;
   }
   return false;
@@ -373,9 +373,9 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(UnaryOperation operation) noexcept {
   switch (operation) {
-    case UnaryOperation::kNegate:
-    case UnaryOperation::kBitwiseNot:
-    case UnaryOperation::kLogicalNot:
+    case UnaryOperation::Negate:
+    case UnaryOperation::BitwiseNot:
+    case UnaryOperation::LogicalNot:
       return true;
   }
   return false;
@@ -383,18 +383,18 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(BinaryOperation operation) noexcept {
   switch (operation) {
-    case BinaryOperation::kAdd:
-    case BinaryOperation::kSubtract:
-    case BinaryOperation::kMultiply:
-    case BinaryOperation::kDivide:
-    case BinaryOperation::kRemainder:
-    case BinaryOperation::kConcatenate:
-    case BinaryOperation::kBitwiseAnd:
-    case BinaryOperation::kBitwiseOr:
-    case BinaryOperation::kShiftLeft:
-    case BinaryOperation::kShiftRight:
-    case BinaryOperation::kLogicalAnd:
-    case BinaryOperation::kLogicalOr:
+    case BinaryOperation::Add:
+    case BinaryOperation::Subtract:
+    case BinaryOperation::Multiply:
+    case BinaryOperation::Divide:
+    case BinaryOperation::Remainder:
+    case BinaryOperation::Concatenate:
+    case BinaryOperation::BitwiseAnd:
+    case BinaryOperation::BitwiseOr:
+    case BinaryOperation::ShiftLeft:
+    case BinaryOperation::ShiftRight:
+    case BinaryOperation::LogicalAnd:
+    case BinaryOperation::LogicalOr:
       return true;
   }
   return false;
@@ -402,12 +402,12 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(JumpCondition condition) noexcept {
   switch (condition) {
-    case JumpCondition::kIfTrue:
-    case JumpCondition::kIfFalse:
-    case JumpCondition::kIfTrueOrNull:
-    case JumpCondition::kIfFalseOrNull:
-    case JumpCondition::kIfNull:
-    case JumpCondition::kIfNotNull:
+    case JumpCondition::IfTrue:
+    case JumpCondition::IfFalse:
+    case JumpCondition::IfTrueOrNull:
+    case JumpCondition::IfFalseOrNull:
+    case JumpCondition::IfNull:
+    case JumpCondition::IfNotNull:
       return true;
   }
   return false;
@@ -415,10 +415,10 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(BytecodeConflictAction action) noexcept {
   switch (action) {
-    case BytecodeConflictAction::kAbort:
-    case BytecodeConflictAction::kRollback:
-    case BytecodeConflictAction::kFail:
-    case BytecodeConflictAction::kIgnore:
+    case BytecodeConflictAction::Abort:
+    case BytecodeConflictAction::Rollback:
+    case BytecodeConflictAction::Fail:
+    case BytecodeConflictAction::Ignore:
       return true;
   }
   return false;
@@ -426,11 +426,11 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(StrictColumnType type) noexcept {
   switch (type) {
-    case StrictColumnType::kInt:
-    case StrictColumnType::kReal:
-    case StrictColumnType::kText:
-    case StrictColumnType::kBlob:
-    case StrictColumnType::kAny:
+    case StrictColumnType::Int:
+    case StrictColumnType::Real:
+    case StrictColumnType::Text:
+    case StrictColumnType::Blob:
+    case StrictColumnType::Any:
       return true;
   }
   return false;
@@ -438,9 +438,9 @@ template <typename T>
 
 [[nodiscard]] inline bool IsValid(CurrentTimeKind kind) noexcept {
   switch (kind) {
-    case CurrentTimeKind::kDate:
-    case CurrentTimeKind::kTime:
-    case CurrentTimeKind::kTimestamp:
+    case CurrentTimeKind::Date:
+    case CurrentTimeKind::Time:
+    case CurrentTimeKind::Timestamp:
       return true;
   }
   return false;

@@ -58,7 +58,7 @@ void RequireStatus(Status status) {
 
 void ExecuteDone(WriteSession& session, std::string_view sql) {
   WriteStatement statement = PrepareOne(session, sql);
-  EXPECT_EQ(WriteStep::kDone, TakeValue(statement.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(statement.Step()));
 }
 
 [[nodiscard]] std::vector<std::vector<SqlValue>> QueryRows(WriteSession& session,
@@ -67,7 +67,7 @@ void ExecuteDone(WriteSession& session, std::string_view sql) {
   std::vector<std::vector<SqlValue>> rows;
   while (true) {
     const WriteStep step = TakeValue(statement.Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       return rows;
     }
     std::vector<SqlValue> row;
@@ -150,12 +150,12 @@ TEST(WriteSession, SkipsIneffectiveInsertValuesAcrossResetsAndErrors) {
   RequireStatus(insert.Bind(1, SqlValue::Text("first")));
   RequireStatus(insert.Bind(2, SqlValue::Integer(9)));
   RequireStatus(insert.Bind(3, SqlValue::Integer(31)));
-  EXPECT_EQ(WriteStep::kDone, TakeValue(insert.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(insert.Step()));
   RequireStatus(insert.Reset());
   RequireStatus(insert.Bind(1, SqlValue::Text("second")));
   RequireStatus(insert.Bind(2, SqlValue::Integer(10)));
   RequireStatus(insert.Bind(3, SqlValue::Integer(32)));
-  EXPECT_EQ(WriteStep::kDone, TakeValue(insert.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(insert.Step()));
   RequireStatus(insert.Finalize());
   EXPECT_EQ(32, session.last_insert_rowid());
   auto rows = QueryRows(session, "SELECT id,a,b FROM items ORDER BY id");
@@ -171,7 +171,7 @@ TEST(WriteSession, SkipsIneffectiveInsertValuesAcrossResetsAndErrors) {
       PrepareOne(session, "INSERT INTO items(id,a,a,b) VALUES(33,abs(-9223372036854775808),7,9)");
   const auto rejected = failing.Step();
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   EXPECT_EQ(0U, session.changes());
   EXPECT_FALSE(failing.Finalize().has_value());
   EXPECT_TRUE(session.autocommit());
@@ -202,14 +202,14 @@ TEST(WriteSession, CreatesLiteralDefaultsWithoutGeneratingUnselectedValues) {
   EXPECT_EQ(1, rows[0][0].integer_value());
   EXPECT_EQ(2, rows[0][1].integer_value());
   EXPECT_EQ(3, rows[0][2].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, rows[0][3].type());
+  EXPECT_EQ(SqlValueType::Null, rows[0][3].type());
   EXPECT_EQ(5, rows[0][4].integer_value());
   EXPECT_EQ("kept", Text(rows[0][5]));
   EXPECT_EQ("5.0", Text(rows[1][5]));
   const auto rejected =
       session.Prepare(Utf8View{"INSERT INTO declared(b,c,d,e,f) VALUES(2,3,NULL,5,'ignored')"});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   EXPECT_NE(std::string_view::npos, rejected.error().message().find("hex literal too big"));
   EXPECT_TRUE(session.autocommit());
   EXPECT_EQ(2U, QueryRows(session, "SELECT a FROM declared").size());
@@ -228,7 +228,7 @@ TEST(WriteSession, RejectsNonconstantCreateDefaultsBeforeDatabaseMutation) {
     const std::string sql = "CREATE TABLE rejected(a DEFAULT" + std::string{expression} + ")";
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     EXPECT_NE(std::string_view::npos,
               rejected.error().message().find("default value of column [a] is not constant"));
     EXPECT_TRUE(session.autocommit());
@@ -265,7 +265,7 @@ TEST(WriteSession, KeepsLastDeclaredDefaultAcrossCatalogReloads) {
     for (const auto& row : rows) {
       EXPECT_EQ(2, row[0].integer_value());
       EXPECT_EQ("5.0", Text(row[1]));
-      EXPECT_EQ(SqlValueType::kNull, row[2].type());
+      EXPECT_EQ(SqlValueType::Null, row[2].type());
     }
     const auto schema = QueryRows(session, "SELECT sql FROM sqlite_schema WHERE name='repeated'");
     ASSERT_EQ(1U, schema.size());
@@ -283,8 +283,8 @@ TEST(WriteSession, KeepsGeneratedDefaultsIndependentOfMissingRecordExtraction) {
   ASSERT_EQ(3U, rows.size());
   EXPECT_EQ("5.00", Text(rows[0][0]));
   EXPECT_EQ("-0009223372036854775808", Text(rows[0][1]));
-  EXPECT_EQ(SqlValueType::kNull, rows[1][0].type());
-  EXPECT_EQ(SqlValueType::kNull, rows[1][1].type());
+  EXPECT_EQ(SqlValueType::Null, rows[1][0].type());
+  EXPECT_EQ(SqlValueType::Null, rows[1][1].type());
   EXPECT_EQ("5.0", Text(rows[2][0]));
   EXPECT_EQ("-9223372036854775808", Text(rows[2][1]));
   ExecuteDone(session, "UPDATE spelling SET a=4 WHERE a=1");
@@ -308,7 +308,7 @@ TEST(WriteSession, SelectsWideHexadecimalGenerationErrorsOnlyForOmittedDefaults)
   const auto rejected =
       session.Prepare(Utf8View{"INSERT INTO hexadecimal(a,negative,signed_minimum) VALUES(5,0,9)"});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   EXPECT_NE(std::string_view::npos, rejected.error().message().find("hex literal too big"));
   EXPECT_TRUE(session.autocommit());
   const auto rows = QueryRows(session, "SELECT a FROM hexadecimal ORDER BY a");
@@ -334,14 +334,14 @@ TEST(WriteSession, GeneratesUnaryDefaultsIndependentlyOfOldRecordExtraction) {
   ASSERT_EQ(1U, old_row.size());
   EXPECT_EQ(-5, old_row[0][0].integer_value());
   EXPECT_EQ("-5", Text(old_row[0][1]));
-  EXPECT_EQ(SqlValueType::kNull, old_row[0][2].type());
+  EXPECT_EQ(SqlValueType::Null, old_row[0][2].type());
   ExecuteDone(session, "INSERT INTO unary_defaults(a) VALUES(5)");
   const auto generated = QueryRows(
       session, "SELECT negative_text,negative_blob,negative_null FROM unary_defaults WHERE a=5");
   ASSERT_EQ(1U, generated.size());
   EXPECT_EQ(-5.0, generated[0][0].real_value());
   EXPECT_EQ("-5.0", Text(generated[0][1]));
-  EXPECT_EQ(SqlValueType::kNull, generated[0][2].type());
+  EXPECT_EQ(SqlValueType::Null, generated[0][2].type());
   EXPECT_TRUE(session.autocommit());
   EXPECT_EQ(4U, QueryRows(session, "SELECT a FROM unary_defaults").size());
   ExecuteDone(session, "DELETE FROM unary_defaults WHERE a=3");
@@ -385,7 +385,7 @@ TEST(WriteSession, PreservesNativeExpressionConstructorErrorCodesWithoutRelaxing
   }
   const auto rejected_depth = fixture.Get().Prepare(Utf8View{depth});
   ASSERT_FALSE(rejected_depth.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected_depth.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected_depth.error().code());
 }
 
 TEST(WriteSession, AppliesValuesConstructionBeforeMutationNameAndValueBinding) {
@@ -400,7 +400,7 @@ TEST(WriteSession, AppliesValuesConstructionBeforeMutationNameAndValueBinding) {
   const auto rejected =
       session.Prepare(Utf8View{"UPDATE u SET v=(VALUES(min('a' COLLATE missing,'b')),(2)),v=9"});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
   EXPECT_NE(std::string::npos, rejected.error().ToString().find("missing"));
   rows = QueryRows(session, "SELECT v FROM u");
   ASSERT_EQ(1U, rows.size());
@@ -411,10 +411,10 @@ TEST(WriteSession, AppliesValuesConstructionBeforeMutationNameAndValueBinding) {
         session, "UPDATE u SET v=iif(TRUE=0,v+1,EXISTS(VALUES(abs(-9223372036854775808)),(2)))");
     const auto failed = failing.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(ErrorCode::Generic, failed.error().code());
     const auto reset = failing.Reset();
     ASSERT_FALSE(reset.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, reset.error().code());
+    EXPECT_EQ(ErrorCode::Generic, reset.error().code());
   }
   rows = QueryRows(session, "SELECT TRUE,v FROM u ORDER BY rowid");
   ASSERT_EQ(2U, rows.size());
@@ -452,7 +452,7 @@ TEST(WriteSession, RetainsValuesMetadataFailuresAndPriorMutationScope) {
       SCOPED_TRACE(sql);
       const auto rejected = session.Prepare(Utf8View{sql});
       ASSERT_FALSE(rejected.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+      EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
       EXPECT_NE(std::string::npos,
                 rejected.error().ToString().find("no such collation sequence: missing_collation"));
       EXPECT_EQ(changes, session.changes());
@@ -510,7 +510,7 @@ TEST(WriteSession, CompletesEachMutationSelectNameRootBeforeLaterNames) {
     SCOPED_TRACE(test.sql);
     const auto rejected = session.Prepare(Utf8View{test.sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     EXPECT_NE(std::string::npos, rejected.error().ToString().find(test.diagnostic));
   }
   const auto rows = QueryRows(session, "SELECT x FROM t");
@@ -519,7 +519,7 @@ TEST(WriteSession, CompletesEachMutationSelectNameRootBeforeLaterNames) {
 }
 
 TEST(WriteSession, ExecutesNativeInListsInMutationsAndPreservesStatementRollback) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -535,7 +535,7 @@ TEST(WriteSession, ExecutesNativeInListsInMutationsAndPreservesStatementRollback
           session, "UPDATE t SET v=10+(id IN (1,iif(id=3,abs(-9223372036854775808),0),99))");
       const auto result = failing.Step();
       ASSERT_FALSE(result.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, result.error().code());
+      EXPECT_EQ(ErrorCode::Generic, result.error().code());
     }
     const auto rows = QueryRows(session, "SELECT id,v FROM t ORDER BY id");
     ASSERT_EQ(2U, rows.size());
@@ -549,7 +549,7 @@ TEST(WriteSession, ExecutesNativeInListsInMutationsAndPreservesStatementRollback
 }
 
 TEST(WriteSession, SharesNativeIgnoredLiteralDemandAndRetainsAtomicFailure) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -560,7 +560,7 @@ TEST(WriteSession, SharesNativeIgnoredLiteralDemandAndRetainsAtomicFailure) {
     ExecuteDone(session, "UPDATE u SET v=-0x10000000000000000,v=10");
     const auto required = session.Prepare(Utf8View{"UPDATE u SET v=0x10000000000000000 WHERE 0"});
     ASSERT_FALSE(required.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, required.error().code());
+    EXPECT_EQ(ErrorCode::Generic, required.error().code());
     EXPECT_NE(std::string::npos, required.error().ToString().find("hex literal too big"));
     const auto missing =
         session.Prepare(Utf8View{"UPDATE u SET missing_column=0x10000000000000000,v=11"});
@@ -573,10 +573,10 @@ TEST(WriteSession, SharesNativeIgnoredLiteralDemandAndRetainsAtomicFailure) {
                                 "abs(-9223372036854775808))");
       const auto failed = failing.Step();
       ASSERT_FALSE(failed.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+      EXPECT_EQ(ErrorCode::Generic, failed.error().code());
       const auto reset = failing.Reset();
       ASSERT_FALSE(reset.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, reset.error().code());
+      EXPECT_EQ(ErrorCode::Generic, reset.error().code());
     }
     auto rows = QueryRows(session, "SELECT id,v FROM u ORDER BY id");
     ASSERT_EQ(2U, rows.size());
@@ -594,7 +594,7 @@ TEST(WriteSession, SharesNativeIgnoredLiteralDemandAndRetainsAtomicFailure) {
 }
 
 TEST(WriteSession, RetainsNativeQueryFlagErrorsAndStatementRollbackAcrossMutationHosts) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -617,7 +617,7 @@ TEST(WriteSession, RetainsNativeQueryFlagErrorsAndStatementRollbackAcrossMutatio
         auto statement = PrepareOne(session, sql);
         const auto failed = statement.Step();
         ASSERT_FALSE(failed.has_value());
-        EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+        EXPECT_EQ(ErrorCode::Generic, failed.error().code());
         EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
       }
       const auto rows = QueryRows(session, "SELECT id,v FROM u ORDER BY id");
@@ -636,7 +636,7 @@ TEST(WriteSession, RetainsNativeQueryFlagErrorsAndStatementRollbackAcrossMutatio
 }
 
 TEST(WriteSession, SharesNativeLogicalQueryValuesAndKeepsStatementRollback) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -661,7 +661,7 @@ TEST(WriteSession, SharesNativeLogicalQueryValuesAndKeepsStatementRollback) {
           session, "UPDATE u SET v=iif(id=1,v+1,abs(0) OR (SELECT abs(-9223372036854775808)))");
       const auto failed = failing.Step();
       ASSERT_FALSE(failed.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+      EXPECT_EQ(ErrorCode::Generic, failed.error().code());
       EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
     }
     rows = QueryRows(session, "SELECT id,v FROM u ORDER BY id");
@@ -678,7 +678,7 @@ TEST(WriteSession, SharesNativeLogicalQueryValuesAndKeepsStatementRollback) {
 }
 
 TEST(WriteSession, ConstructsNativeExpressionsAcrossMutationHostsAndRollback) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -700,7 +700,7 @@ TEST(WriteSession, ConstructsNativeExpressionsAcrossMutationHostsAndRollback) {
       SCOPED_TRACE(sql);
       const auto rejected = session.Prepare(Utf8View{sql});
       ASSERT_FALSE(rejected.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+      EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     }
     ExecuteDone(session, "INSERT INTO u VALUES(2,7)");
     {
@@ -708,10 +708,10 @@ TEST(WriteSession, ConstructsNativeExpressionsAcrossMutationHostsAndRollback) {
           session, "UPDATE u SET v=iif(id=1,missing_name AND 0,abs(-9223372036854775808))");
       const auto failed = failing.Step();
       ASSERT_FALSE(failed.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+      EXPECT_EQ(ErrorCode::Generic, failed.error().code());
       const auto reset = failing.Reset();
       ASSERT_FALSE(reset.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, reset.error().code());
+      EXPECT_EQ(ErrorCode::Generic, reset.error().code());
     }
     rows = QueryRows(session, "SELECT id,v FROM u ORDER BY id");
     ASSERT_EQ(2U, rows.size());
@@ -722,7 +722,7 @@ TEST(WriteSession, ConstructsNativeExpressionsAcrossMutationHostsAndRollback) {
 }
 
 TEST(WriteSession, RetainsNativeWrapperFailuresAndStatementRollback) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     for (const bool explicit_transaction : {false, true}) {
       SCOPED_TRACE(explicit_transaction);
@@ -752,7 +752,7 @@ TEST(WriteSession, RetainsNativeWrapperFailuresAndStatementRollback) {
           auto statement = PrepareOne(session, sql);
           const auto failed = statement.Step();
           ASSERT_FALSE(failed.has_value());
-          EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+          EXPECT_EQ(ErrorCode::Generic, failed.error().code());
           EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
         }
         const auto rows = QueryRows(session, "SELECT id,v FROM u ORDER BY id");
@@ -776,7 +776,7 @@ TEST(WriteSession, RetainsNativeWrapperFailuresAndStatementRollback) {
 }
 
 TEST(WriteSession, ExecutesUncorrelatedMutationQueriesThroughSharedReadProducers) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -811,7 +811,7 @@ TEST(WriteSession, ExecutesUncorrelatedMutationQueriesThroughSharedReadProducers
 }
 
 TEST(WriteSession, ResetsSharedMutationQueryCachesAndBindsEveryQueryParameter) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -822,12 +822,12 @@ TEST(WriteSession, ResetsSharedMutationQueryCachesAndBindsEveryQueryParameter) {
     auto statement = PrepareOne(session, "UPDATE u SET v=(SELECT ?1)+(SELECT count(*) FROM u)");
     EXPECT_EQ(1U, statement.parameter_count());
     RequireStatus(statement.Bind(1, SqlValue::Integer(10)));
-    EXPECT_EQ(WriteStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ(2U, session.changes());
     RequireStatus(statement.Reset());
     ExecuteDone(session, "INSERT INTO u VALUES(3,30)");
     RequireStatus(statement.Bind(1, SqlValue::Integer(20)));
-    EXPECT_EQ(WriteStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(statement.Step()));
     EXPECT_EQ(3U, session.changes());
     RequireStatus(statement.Finalize());
     const auto updated = QueryRows(session, "SELECT v FROM u ORDER BY id");
@@ -838,14 +838,14 @@ TEST(WriteSession, ResetsSharedMutationQueryCachesAndBindsEveryQueryParameter) {
     ExecuteDone(session, "INSERT INTO u VALUES(4,(SELECT v FROM u WHERE 0))");
     const auto empty = QueryRows(session, "SELECT v FROM u WHERE id=4");
     ASSERT_EQ(1U, empty.size());
-    EXPECT_EQ(SqlValueType::kNull, empty[0][0].type());
+    EXPECT_EQ(SqlValueType::Null, empty[0][0].type());
     EXPECT_GT(fixture.vfs->total_database_syncs(), 0U);
     EXPECT_GT(fixture.vfs->total_journal_syncs(), 0U);
   }
 }
 
 TEST(WriteSession, RollsBackLatePrivateQueryErrorsAndRetainsEarlierExplicitWrites) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     for (const bool explicit_transaction : {false, true}) {
       SCOPED_TRACE(static_cast<unsigned>(mode));
       SCOPED_TRACE(explicit_transaction);
@@ -864,7 +864,7 @@ TEST(WriteSession, RollsBackLatePrivateQueryErrorsAndRetainsEarlierExplicitWrite
           PrepareOne(session, "UPDATE u SET v=iif(id=3,(SELECT abs(-9223372036854775808)),v+1)");
       const auto failure = failing.Step();
       ASSERT_FALSE(failure.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, failure.error().code());
+      EXPECT_EQ(ErrorCode::Generic, failure.error().code());
       EXPECT_EQ(!explicit_transaction, session.autocommit());
       EXPECT_EQ(0U, session.changes());
       const auto rows = QueryRows(session, "SELECT id,v FROM u ORDER BY id");
@@ -875,7 +875,7 @@ TEST(WriteSession, RollsBackLatePrivateQueryErrorsAndRetainsEarlierExplicitWrite
       }
       const auto reset = failing.Reset();
       ASSERT_FALSE(reset.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, reset.error().code());
+      EXPECT_EQ(ErrorCode::Generic, reset.error().code());
       if (explicit_transaction) {
         ExecuteDone(session, "ROLLBACK");
       }
@@ -888,7 +888,7 @@ TEST(WriteSession, RollsBackLatePrivateQueryErrorsAndRetainsEarlierExplicitWrite
 }
 
 TEST(WriteSession, ReusesNestedLocalCapturesAggregatesAndCompoundQueryProducersInMutations) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -940,7 +940,7 @@ TEST(WriteSession, RejectsMutationTargetCapturesWithoutPublishingPartialWrites) 
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     EXPECT_TRUE(session.autocommit());
   }
   const auto rows = QueryRows(session, "SELECT id,v FROM u");
@@ -950,7 +950,7 @@ TEST(WriteSession, RejectsMutationTargetCapturesWithoutPublishingPartialWrites) 
 }
 
 TEST(WriteSession, ChecksAllUpdateNamesButEvaluatesOnlyRightmostValues) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{.temporary_storage = TemporaryStorageOptions{.mode = mode}}};
@@ -979,7 +979,7 @@ TEST(WriteSession, ChecksAllUpdateNamesButEvaluatesOnlyRightmostValues) {
       SCOPED_TRACE(sql);
       const auto rejected = session.Prepare(Utf8View{sql});
       ASSERT_FALSE(rejected.has_value());
-      EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+      EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     }
     const auto missing =
         session.Prepare(Utf8View{"UPDATE u SET missing_target=(SELECT missing_rhs),v=7"});
@@ -1007,9 +1007,9 @@ TEST(WriteSession, ChecksNewRowidsBeforeEvaluatingOrdinaryUpdateQueries) {
   };
   for (const Case test : {
            Case{"UPDATE u SET v=(SELECT 1 LIMIT 'x'),id=(SELECT abs(-9223372036854775808))",
-                ErrorCode::kGeneric},
+                ErrorCode::Generic},
            Case{"UPDATE u SET v=(SELECT abs(-9223372036854775808)),id=(SELECT 'x')",
-                ErrorCode::kTypeMismatch},
+                ErrorCode::TypeMismatch},
        }) {
     SCOPED_TRACE(test.sql);
     {
@@ -1040,7 +1040,7 @@ TEST(WriteSession, ReportsAggregateMisuseTransitivelyDuringUpdateNameOnlyBinding
     SCOPED_TRACE(sql);
     const auto rejected = session.Prepare(Utf8View{sql});
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, rejected.error().code());
+    EXPECT_EQ(ErrorCode::Generic, rejected.error().code());
     EXPECT_NE(std::string::npos,
               rejected.error().ToString().find("misuse of aggregate function sum()"));
     EXPECT_TRUE(session.autocommit());
@@ -1048,7 +1048,7 @@ TEST(WriteSession, ReportsAggregateMisuseTransitivelyDuringUpdateNameOnlyBinding
 }
 
 TEST(WriteSession, UsesConfiguredAutomaticLookupAndReleasesItAcrossResetAndFinalize) {
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kFile, TemporaryStoreMode::kMemory}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::File, TemporaryStoreMode::Memory}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{
         WriteSessionOptions{
@@ -1056,7 +1056,7 @@ TEST(WriteSession, UsesConfiguredAutomaticLookupAndReleasesItAcrossResetAndFinal
                 TemporaryStorageOptions{
                     .mode = mode,
                     .sorter_memory_threshold =
-                        mode == TemporaryStoreMode::kFile ? ByteCount{1024} : ByteCount{1},
+                        mode == TemporaryStoreMode::File ? ByteCount{1024} : ByteCount{1},
                 },
         },
     };
@@ -1075,35 +1075,35 @@ TEST(WriteSession, UsesConfiguredAutomaticLookupAndReleasesItAcrossResetAndFinal
                                           "SELECT p.id,r.id,r.payload,r.v FROM p LEFT JOIN r "
                                           "ON r.k=p.k COLLATE NOCASE WHERE p.id<=?1");
     RequireStatus(statement.Bind(1, SqlValue::Integer(3)));
-    ASSERT_EQ(WriteStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(1, statement.row()[0].integer_value());
     EXPECT_EQ(10, statement.row()[1].integer_value());
     EXPECT_EQ("first", Text(statement.row()[2]));
-    EXPECT_EQ(SqlValueType::kReal, statement.row()[3].type());
+    EXPECT_EQ(SqlValueType::Real, statement.row()[3].type());
     EXPECT_EQ(2.0, statement.row()[3].real_value());
-    EXPECT_EQ(mode == TemporaryStoreMode::kFile, fixture.vfs->pathless_file_present());
+    EXPECT_EQ(mode == TemporaryStoreMode::File, fixture.vfs->pathless_file_present());
     const SqlValue retained = statement.row()[2].Clone();
-    ASSERT_EQ(WriteStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(11, statement.row()[1].integer_value());
     EXPECT_EQ("second", Text(statement.row()[2]));
     for (const std::int64_t id : {2, 3}) {
-      ASSERT_EQ(WriteStep::kRow, TakeValue(statement.Step()));
+      ASSERT_EQ(WriteStep::Row, TakeValue(statement.Step()));
       EXPECT_EQ(id, statement.row()[0].integer_value());
       for (std::size_t field = 1; field < statement.row().size(); ++field) {
-        EXPECT_EQ(SqlValueType::kNull, statement.row()[field].type());
+        EXPECT_EQ(SqlValueType::Null, statement.row()[field].type());
       }
     }
-    EXPECT_EQ(WriteStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(statement.Step()));
     EXPECT_FALSE(fixture.vfs->pathless_file_present());
     EXPECT_EQ("first", Text(retained));
     RequireStatus(statement.Reset());
     RequireStatus(statement.Bind(1, SqlValue::Integer(1)));
-    ASSERT_EQ(WriteStep::kRow, TakeValue(statement.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(statement.Step()));
     EXPECT_EQ(10, statement.row()[1].integer_value());
     RequireStatus(statement.Reset());
     EXPECT_FALSE(fixture.vfs->pathless_file_present());
     RequireStatus(statement.Bind(1, SqlValue::Integer(0)));
-    EXPECT_EQ(WriteStep::kDone, TakeValue(statement.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(statement.Step()));
     EXPECT_FALSE(fixture.vfs->pathless_file_present());
     RequireStatus(statement.Finalize());
 
@@ -1117,7 +1117,7 @@ TEST(WriteSession, UsesConfiguredAutomaticLookupAndReleasesItAcrossResetAndFinal
         session, "SELECT count(r.id),sum(r.v) FROM p LEFT JOIN r ON r.k IS p.k COLLATE NOCASE");
     ASSERT_EQ(1U, nulls.size());
     EXPECT_EQ(3, nulls[0][0].integer_value());
-    EXPECT_EQ(SqlValueType::kReal, nulls[0][1].type());
+    EXPECT_EQ(SqlValueType::Real, nulls[0][1].type());
     EXPECT_EQ(6.0, nulls[0][1].real_value());
     EXPECT_FALSE(fixture.vfs->pathless_file_present());
     EXPECT_TRUE(session.autocommit());
@@ -1140,20 +1140,20 @@ TEST(WriteSession, JoinsEmptyAndNewlyWrittenSourcesWithoutInventingRows) {
   ASSERT_EQ(2U, full_empty_right.size());
   for (std::size_t index = 0; index < full_empty_right.size(); ++index) {
     EXPECT_EQ(static_cast<std::int64_t>(index + 1U), full_empty_right[index][0].integer_value());
-    EXPECT_EQ(SqlValueType::kNull, full_empty_right[index][1].type());
+    EXPECT_EQ(SqlValueType::Null, full_empty_right[index][1].type());
   }
   const auto full_empty_left =
       QueryRows(session, "SELECT b.id,a.id FROM b FULL JOIN a ON a.id=b.id ORDER BY a.id");
   ASSERT_EQ(2U, full_empty_left.size());
   for (std::size_t index = 0; index < full_empty_left.size(); ++index) {
-    EXPECT_EQ(SqlValueType::kNull, full_empty_left[index][0].type());
+    EXPECT_EQ(SqlValueType::Null, full_empty_left[index][0].type());
     EXPECT_EQ(static_cast<std::int64_t>(index + 1U), full_empty_left[index][1].integer_value());
   }
   const auto right_empty_prefix =
       QueryRows(session, "SELECT b.id,a.id FROM b RIGHT JOIN a ON a.id=b.id ORDER BY a.id");
   ASSERT_EQ(2U, right_empty_prefix.size());
   for (std::size_t index = 0; index < right_empty_prefix.size(); ++index) {
-    EXPECT_EQ(SqlValueType::kNull, right_empty_prefix[index][0].type());
+    EXPECT_EQ(SqlValueType::Null, right_empty_prefix[index][0].type());
     EXPECT_EQ(static_cast<std::int64_t>(index + 1U), right_empty_prefix[index][1].integer_value());
   }
   for (const std::string_view condition : {"", " ON a.id=b.id", " USING(id)"}) {
@@ -1162,15 +1162,15 @@ TEST(WriteSession, JoinsEmptyAndNewlyWrittenSourcesWithoutInventingRows) {
     ASSERT_EQ(2U, rows.size());
     for (std::size_t index = 0; index < rows.size(); ++index) {
       EXPECT_EQ(static_cast<std::int64_t>(index + 1U), rows[index][0].integer_value());
-      EXPECT_EQ(SqlValueType::kNull, rows[index][1].type());
-      EXPECT_EQ(SqlValueType::kNull, rows[index][2].type());
+      EXPECT_EQ(SqlValueType::Null, rows[index][1].type());
+      EXPECT_EQ(SqlValueType::Null, rows[index][2].type());
     }
   }
   ExecuteDone(session, "INSERT INTO b VALUES(2)");
   const auto matched =
       QueryRows(session, "SELECT a.id,b.id FROM a LEFT JOIN b ON a.id=b.id ORDER BY a.id");
   ASSERT_EQ(2U, matched.size());
-  EXPECT_EQ(SqlValueType::kNull, matched[0][1].type());
+  EXPECT_EQ(SqlValueType::Null, matched[0][1].type());
   EXPECT_EQ(2, matched[1][1].integer_value());
   EXPECT_TRUE(
       QueryRows(session, "SELECT a.id FROM a LEFT JOIN b ON a.id=b.id WHERE b.id>99").empty());
@@ -1197,16 +1197,16 @@ TEST(WriteSession, ComparesUsingColumnsWithCanonicalAffinityAndNullSemantics) {
   EXPECT_EQ("A", Text(forward[0][0]));
   EXPECT_EQ("n", Text(forward[1][0]));
   for (std::size_t index = 0; index < forward.size(); ++index) {
-    EXPECT_EQ(SqlValueType::kNull, forward[index][1].type());
-    EXPECT_EQ(SqlValueType::kNull, forward[index][3].type());
+    EXPECT_EQ(SqlValueType::Null, forward[index][1].type());
+    EXPECT_EQ(SqlValueType::Null, forward[index][3].type());
   }
-  EXPECT_EQ(SqlValueType::kNull, forward[2][0].type());
+  EXPECT_EQ(SqlValueType::Null, forward[2][0].type());
   const auto reversed =
       QueryRows(session, "SELECT k,l.k,rvalue,lvalue FROM r LEFT JOIN l USING(k) ORDER BY rvalue");
   ASSERT_EQ(2U, reversed.size());
   for (const auto& row : reversed) {
-    EXPECT_EQ(SqlValueType::kNull, row[1].type());
-    EXPECT_EQ(SqlValueType::kNull, row[3].type());
+    EXPECT_EQ(SqlValueType::Null, row[1].type());
+    EXPECT_EQ(SqlValueType::Null, row[3].type());
   }
   ExecuteDone(session, "CREATE TABLE numeric_key(k INTEGER,rvalue INTEGER)");
   ExecuteDone(session, "INSERT INTO numeric_key VALUES(1,40)");
@@ -1237,7 +1237,7 @@ TEST(WriteSession, ExecutesWritablePipelineAndPublishesConnectionState) {
   EXPECT_EQ(2U, insert.parameter_count());
   RequireStatus(insert.Bind(1, SqlValue::Text("alpha")));
   RequireStatus(insert.Bind(2, SqlValue::Integer(7)));
-  EXPECT_EQ(WriteStep::kDone, TakeValue(insert.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(insert.Step()));
   EXPECT_EQ(1U, session.changes());
   EXPECT_EQ(1, session.last_insert_rowid());
 
@@ -1245,12 +1245,12 @@ TEST(WriteSession, ExecutesWritablePipelineAndPublishesConnectionState) {
       PrepareOne(session, "INSERT INTO Items(id,Name) VALUES(1,'duplicate')");
   const auto duplicate_result = duplicate.Step();
   ASSERT_FALSE(duplicate_result.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate_result.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate_result.error().code());
   EXPECT_EQ(0U, session.changes());
   EXPECT_EQ(1, session.last_insert_rowid());
   const Status duplicate_finalize = duplicate.Finalize();
   ASSERT_FALSE(duplicate_finalize.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate_finalize.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate_finalize.error().code());
 
   auto rows = QueryRows(session, "SELECT id,Name,Score FROM Items");
   ASSERT_EQ(1U, rows.size());
@@ -1284,7 +1284,7 @@ TEST(WriteSession, JournalFreeFullErrorRollsBackTheExplicitTransaction) {
   WriteStatement insert = PrepareOne(session, "INSERT INTO Items(Name) VALUES('full')");
   const auto failed = insert.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kFull, failed.error().code());
+  EXPECT_EQ(ErrorCode::Full, failed.error().code());
   EXPECT_TRUE(session.autocommit());
   EXPECT_TRUE(QueryRows(session, "SELECT id FROM Items").empty());
 }
@@ -1313,11 +1313,11 @@ TEST(WriteSession, NoOpDdlKeepsReadAdmissionAndPriorScope) {
       const auto writes = fixture.vfs->total_database_writes();
       const auto syncs = fixture.vfs->total_database_syncs();
       const auto journals = fixture.vfs->total_journal_writes();
-      fixture.vfs->FailNextDatabaseLock(DatabaseLock::kReserved, ErrorCode::kBusy);
-      ASSERT_EQ(WriteStep::kDone, TakeValue(statement.Step()));
-      EXPECT_EQ(scope == 0U   ? DatabaseLock::kNone
-                : scope == 3U ? DatabaseLock::kReserved
-                              : DatabaseLock::kShared,
+      fixture.vfs->FailNextDatabaseLock(DatabaseLock::Reserved, ErrorCode::Busy);
+      ASSERT_EQ(WriteStep::Done, TakeValue(statement.Step()));
+      EXPECT_EQ(scope == 0U   ? DatabaseLock::None
+                : scope == 3U ? DatabaseLock::Reserved
+                              : DatabaseLock::Shared,
                 fixture.vfs->database_lock());
       EXPECT_EQ(scope == 0U, session.autocommit());
       EXPECT_EQ(writes, fixture.vfs->total_database_writes());
@@ -1326,7 +1326,7 @@ TEST(WriteSession, NoOpDdlKeepsReadAdmissionAndPriorScope) {
       EXPECT_EQ(1U, session.changes());
       EXPECT_EQ(scope == 3U ? 2 : 1, session.last_insert_rowid());
       RequireStatus(statement.Reset());
-      EXPECT_EQ(WriteStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(WriteStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Finalize());
       const auto rows = QueryRows(session, "SELECT id,v FROM t ORDER BY id");
       ASSERT_EQ(scope == 3U ? 2U : 1U, rows.size());
@@ -1337,7 +1337,7 @@ TEST(WriteSession, NoOpDdlKeepsReadAdmissionAndPriorScope) {
         auto actual_write = PrepareOne(session, "INSERT INTO t VALUES(3,'blocked')");
         const auto blocked = actual_write.Step();
         ASSERT_FALSE(blocked.has_value());
-        EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+        EXPECT_EQ(ErrorCode::Busy, blocked.error().code());
       }
       if (scope != 0U) {
         if (scope == 2U) {
@@ -1372,22 +1372,22 @@ TEST(WriteSession, RepreparesDdlUsingReplacementAccess) {
         ExecuteDone(session, "ROLLBACK");
       }
       if (!becomes_no_op) {
-        fixture.vfs->FailNextDatabaseLock(DatabaseLock::kReserved, ErrorCode::kBusy);
+        fixture.vfs->FailNextDatabaseLock(DatabaseLock::Reserved, ErrorCode::Busy);
       }
       const auto first = statement.Step();
       if (becomes_no_op) {
         ASSERT_TRUE(first.has_value());
-        EXPECT_EQ(WriteStep::kDone, *first);
+        EXPECT_EQ(WriteStep::Done, *first);
         RequireStatus(statement.Reset());
-        fixture.vfs->FailNextDatabaseLock(DatabaseLock::kReserved, ErrorCode::kBusy);
+        fixture.vfs->FailNextDatabaseLock(DatabaseLock::Reserved, ErrorCode::Busy);
       } else {
         ASSERT_FALSE(first.has_value());
-        EXPECT_EQ(ErrorCode::kBusy, first.error().code());
+        EXPECT_EQ(ErrorCode::Busy, first.error().code());
         const auto reset = statement.Reset();
         ASSERT_FALSE(reset.has_value());
-        EXPECT_EQ(ErrorCode::kBusy, reset.error().code());
+        EXPECT_EQ(ErrorCode::Busy, reset.error().code());
       }
-      EXPECT_EQ(WriteStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(WriteStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Finalize());
       const auto schema = QueryRows(session, "SELECT name FROM sqlite_schema WHERE name='target'");
       ASSERT_EQ(1U, schema.size());
@@ -1406,7 +1406,7 @@ TEST(WriteSession, NoOpDdlReadFailuresRetainNativeRollbackPolicy) {
        {"CREATE TABLE IF NOT EXISTS t(a UNIQUE)",
         "CREATE INDEX IF NOT EXISTS t_v ON t(no_such_column)", "SELECT id FROM t"}) {
     for (const auto failure :
-         {ErrorCode::kInterrupted, ErrorCode::kIo, ErrorCode::kFull, ErrorCode::kOutOfMemory}) {
+         {ErrorCode::Interrupted, ErrorCode::Io, ErrorCode::Full, ErrorCode::OutOfMemory}) {
       SCOPED_TRACE(sql);
       SCOPED_TRACE(static_cast<unsigned>(failure));
       SessionFixture fixture;
@@ -1423,7 +1423,7 @@ TEST(WriteSession, NoOpDdlReadFailuresRetainNativeRollbackPolicy) {
       ASSERT_FALSE(failed.has_value());
       EXPECT_EQ(failure, failed.error().code());
       const bool read_only = std::string_view{sql}.starts_with("SELECT");
-      const bool full = failure != ErrorCode::kInterrupted || !read_only;
+      const bool full = failure != ErrorCode::Interrupted || !read_only;
       EXPECT_EQ(full, session.autocommit());
       EXPECT_EQ(writes, fixture.vfs->total_database_writes());
       EXPECT_EQ(syncs, fixture.vfs->total_database_syncs());
@@ -1432,7 +1432,7 @@ TEST(WriteSession, NoOpDdlReadFailuresRetainNativeRollbackPolicy) {
       const auto reset = statement.Reset();
       ASSERT_FALSE(reset.has_value());
       EXPECT_EQ(failure, reset.error().code());
-      EXPECT_EQ(read_only ? WriteStep::kRow : WriteStep::kDone, TakeValue(statement.Step()));
+      EXPECT_EQ(read_only ? WriteStep::Row : WriteStep::Done, TakeValue(statement.Step()));
       RequireStatus(statement.Finalize());
       if (!full) {
         ExecuteDone(session, "ROLLBACK");
@@ -1480,7 +1480,7 @@ TEST(WriteSession, MapsTransactionsSavepointsAndRollbackVisibility) {
   WriteStatement duplicate = PrepareOne(session, "INSERT INTO Items VALUES(9,'duplicate')");
   const auto duplicate_result = duplicate.Step();
   ASSERT_FALSE(duplicate_result.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate_result.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate_result.error().code());
   EXPECT_EQ(0U, session.changes());
   EXPECT_FALSE(session.autocommit());
   auto retained = QueryRows(session, "SELECT Name FROM Items WHERE id=9");
@@ -1511,7 +1511,7 @@ TEST(WriteSession, MapsTransactionsSavepointsAndRollbackVisibility) {
   WriteStatement invalid_commit = PrepareOne(session, "COMMIT");
   const auto failed = invalid_commit.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
 }
 
 TEST(WriteSession, EnforcesStatementLifecycleResetAndBusyRules) {
@@ -1522,22 +1522,22 @@ TEST(WriteSession, EnforcesStatementLifecycleResetAndBusyRules) {
   ExecuteDone(session, "INSERT INTO Items VALUES(2,'two')");
 
   WriteStatement select = PrepareOne(session, "SELECT id FROM Items");
-  EXPECT_EQ(WriteStep::kRow, TakeValue(select.Step()));
+  EXPECT_EQ(WriteStep::Row, TakeValue(select.Step()));
   WriteStatement blocked = PrepareOne(session, "DELETE FROM Items WHERE id=2");
   const auto busy = blocked.Step();
   ASSERT_FALSE(busy.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
+  EXPECT_EQ(ErrorCode::Busy, busy.error().code());
   RequireStatus(select.Reset());
-  EXPECT_EQ(WriteStep::kDone, TakeValue(blocked.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(blocked.Step()));
 
   WriteStatement reusable = PrepareOne(session, "INSERT INTO Items VALUES(?1,?2)");
   RequireStatus(reusable.Bind(1, SqlValue::Integer(3)));
   RequireStatus(reusable.Bind(2, SqlValue::Text("three")));
-  EXPECT_EQ(WriteStep::kDone, TakeValue(reusable.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(reusable.Step()));
   RequireStatus(reusable.Reset());
   RequireStatus(reusable.Bind(1, SqlValue::Integer(4)));
   RequireStatus(reusable.Bind(2, SqlValue::Text("four")));
-  EXPECT_EQ(WriteStep::kDone, TakeValue(reusable.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(reusable.Step()));
 
   const auto rows = QueryRows(session, "SELECT id FROM Items");
   ASSERT_EQ(3U, rows.size());
@@ -1550,7 +1550,7 @@ TEST(WriteSession, AcceptsTemporaryStorageOptionsAndRejectsInvalidConfiguration)
   const WriteSessionOptions options{
       .temporary_storage =
           TemporaryStorageOptions{
-              .mode = TemporaryStoreMode::kMemory,
+              .mode = TemporaryStoreMode::Memory,
               .sorter_memory_threshold = ByteCount{8192},
           },
   };
@@ -1573,13 +1573,13 @@ TEST(WriteSession, AcceptsTemporaryStorageOptionsAndRejectsInvalidConfiguration)
   const std::filesystem::path path = directory.DatabasePath();
   const auto path_rejected = WriteSession::Open(path.string(), invalid);
   ASSERT_FALSE(path_rejected.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, path_rejected.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, path_rejected.error().code());
   EXPECT_FALSE(std::filesystem::exists(path));
 
   const auto rejected = WriteSession::Open(std::make_unique<test::WritePagerFixedVfs>(false),
                                            test::kWritePagerDatabasePath, invalid);
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, rejected.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, rejected.error().code());
 }
 
 TEST(WriteSession, PropagatesTemporaryStoreModeToStatementJournalSpillPolicy) {
@@ -1588,7 +1588,7 @@ TEST(WriteSession, PropagatesTemporaryStoreModeToStatementJournalSpillPolicy) {
   constexpr std::size_t kFileCapacity = 256U * 1024U;
   using LargeWriteVfs = test::WritePagerMemoryVfs<kFileCapacity>;
 
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kFile, TemporaryStoreMode::kMemory}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::File, TemporaryStoreMode::Memory}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     auto owned_vfs = std::make_unique<LargeWriteVfs>(false);
     LargeWriteVfs* const vfs = owned_vfs.get();
@@ -1615,7 +1615,7 @@ TEST(WriteSession, PropagatesTemporaryStoreModeToStatementJournalSpillPolicy) {
     ExecuteDone(session, "SAVEPOINT retained");
     const std::string savepoint_replacement(kPayloadBytes, 'z');
     ExecuteDone(session, "UPDATE Items SET payload='" + savepoint_replacement + "'");
-    EXPECT_EQ(mode == TemporaryStoreMode::kFile, vfs->pathless_open_count() > 0U);
+    EXPECT_EQ(mode == TemporaryStoreMode::File, vfs->pathless_open_count() > 0U);
     ExecuteDone(session, "ROLLBACK TO retained");
     ExecuteDone(session, "RELEASE retained");
     ExecuteDone(session, "ROLLBACK");
@@ -1653,7 +1653,7 @@ TEST(WriteSession, MaintainsIndexesForDmlStatements) {
                                         "VALUES(5000,'category-other',7,1,x'01')");
   const auto duplicate_step = duplicate.Step();
   ASSERT_FALSE(duplicate_step.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate_step.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate_step.error().code());
   EXPECT_EQ(0U, session.changes());
   EXPECT_TRUE(QueryRows(session, "SELECT id FROM items WHERE category='category-other'").empty());
 
@@ -1701,11 +1701,11 @@ TEST(WriteSession, CreatesPopulatesAndPublishesIndexes) {
   EXPECT_EQ("CREATE UNIQUE INDEX items_name_score ON Items(Name COLLATE NOCASE DESC,Score)",
             Text(schema[0][0]));
 
-  ASSERT_EQ(WriteStep::kRow, TakeValue(prepared.Step()));
+  ASSERT_EQ(WriteStep::Row, TakeValue(prepared.Step()));
   ASSERT_EQ(2U, prepared.row().size());
   EXPECT_EQ(1, prepared.row()[0].integer_value());
   EXPECT_EQ(7.0, prepared.row()[1].real_value());
-  EXPECT_EQ(WriteStep::kDone, TakeValue(prepared.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(prepared.Step()));
 
   ExecuteDone(session,
               "CREATE UNIQUE INDEX IF NOT EXISTS items_name_score "
@@ -1715,7 +1715,7 @@ TEST(WriteSession, CreatesPopulatesAndPublishesIndexes) {
   WriteStatement duplicate = PrepareOne(session, "INSERT INTO Items VALUES(5,'ALPHA',7)");
   const auto duplicate_step = duplicate.Step();
   ASSERT_FALSE(duplicate_step.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, duplicate_step.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, duplicate_step.error().code());
   EXPECT_EQ(0U, session.changes());
   EXPECT_TRUE(QueryRows(session, "SELECT id FROM Items WHERE id=5").empty());
 }
@@ -1754,7 +1754,7 @@ TEST(WriteSession, RollsBackFailedUniqueIndexPopulation) {
   WriteStatement unique = PrepareOne(session, "CREATE UNIQUE INDEX items_name ON Items(Name)");
   const auto failed = unique.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, failed.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, failed.error().code());
   EXPECT_EQ(1U, session.changes());
   EXPECT_EQ(2, session.last_insert_rowid());
   EXPECT_TRUE(QueryRows(session, "SELECT name FROM sqlite_schema WHERE name='items_name'").empty());
@@ -1804,7 +1804,7 @@ TEST(WriteSession, AnalyzesIndexPrefixesAndPublishesStatistics) {
   ExecuteDone(session, "ANALYZE main");
   const auto plain = QueryRows(session, "SELECT idx,stat FROM sqlite_stat1 WHERE tbl='Plain'");
   ASSERT_EQ(1U, plain.size());
-  EXPECT_EQ(SqlValueType::kNull, plain[0][0].type());
+  EXPECT_EQ(SqlValueType::Null, plain[0][0].type());
   EXPECT_EQ("3", Text(plain[0][1]));
   EXPECT_TRUE(QueryRows(session, "SELECT stat FROM sqlite_stat1 WHERE tbl='Empty'").empty());
 
@@ -1892,14 +1892,14 @@ TEST(WriteSession, RunsSourceFreeProgramsWithoutDatabaseAdmission) {
   ExecuteDone(session, "INSERT INTO Items VALUES(1)");
   WriteStatement scalar = PrepareOne(session, "SELECT ?1");
   const std::size_t reads_before = fixture.vfs->total_database_reads();
-  fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::kIo);
+  fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::Io);
 
   for (const std::int64_t value : {7, 9}) {
     RequireStatus(scalar.Bind(1, SqlValue::Integer(value)));
-    EXPECT_EQ(WriteStep::kRow, TakeValue(scalar.Step()));
+    EXPECT_EQ(WriteStep::Row, TakeValue(scalar.Step()));
     ASSERT_EQ(1U, scalar.row().size());
     EXPECT_EQ(value, scalar.row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kDone, TakeValue(scalar.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(scalar.Step()));
     RequireStatus(scalar.Reset());
     EXPECT_EQ(reads_before, fixture.vfs->total_database_reads());
     EXPECT_EQ(1U, session.changes());
@@ -1910,7 +1910,7 @@ TEST(WriteSession, RunsSourceFreeProgramsWithoutDatabaseAdmission) {
   WriteStatement reader = PrepareOne(session, "SELECT id FROM Items");
   const auto failed = reader.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_EQ(reads_before + 1U, fixture.vfs->total_database_reads());
 }
 
@@ -1921,7 +1921,7 @@ TEST(WriteSession, ExecutesDeferredTransactionCommandsWithoutCatalogReadPrefligh
     WriteSession& session = fixture.Get();
     ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
     const std::size_t reads_before = fixture.vfs->total_database_reads();
-    fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::kIo);
+    fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::Io);
 
     ExecuteDone(session, sql);
     EXPECT_FALSE(session.autocommit());
@@ -1932,7 +1932,7 @@ TEST(WriteSession, ExecutesDeferredTransactionCommandsWithoutCatalogReadPrefligh
     WriteStatement reader = PrepareOne(session, "SELECT id FROM Items");
     const auto failed = reader.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_EQ(reads_before + 1U, fixture.vfs->total_database_reads());
   }
 }
@@ -1942,7 +1942,7 @@ TEST(WriteSession, BeginsImmediateTransactionsWithOnlyTheirRequiredDatabaseRead)
   WriteSession& session = fixture.Get();
   ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
   const std::size_t reads_before = fixture.vfs->total_database_reads();
-  fixture.vfs->FailDatabaseReadAfter(1U, ErrorCode::kIo);
+  fixture.vfs->FailDatabaseReadAfter(1U, ErrorCode::Io);
 
   ExecuteDone(session, "BEGIN IMMEDIATE");
   EXPECT_FALSE(session.autocommit());
@@ -1953,13 +1953,13 @@ TEST(WriteSession, BeginsImmediateTransactionsWithOnlyTheirRequiredDatabaseRead)
 }
 
 TEST(WriteSession, KeepsSuspendedReadersWhileSourceFreeSortersUseTheirConfiguredStorage) {
-  for (const auto mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const auto mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     SCOPED_TRACE(static_cast<unsigned>(mode));
     SessionFixture fixture{WriteSessionOptions{
         .temporary_storage = TemporaryStorageOptions{
             .mode = mode,
             .sorter_memory_threshold =
-                mode == TemporaryStoreMode::kMemory ? ByteCount{4096} : ByteCount{256}}}};
+                mode == TemporaryStoreMode::Memory ? ByteCount{4096} : ByteCount{256}}}};
     WriteSession& session = fixture.Get();
     ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
     ExecuteDone(session, "INSERT INTO Items VALUES(1)");
@@ -1972,27 +1972,27 @@ TEST(WriteSession, KeepsSuspendedReadersWhileSourceFreeSortersUseTheirConfigured
     RequireStatus(scalar.Bind(1, SqlValue::Text(second)));
     RequireStatus(scalar.Bind(2, SqlValue::Text(first)));
     RequireStatus(scalar.Bind(3, SqlValue::Text(third)));
-    ASSERT_EQ(WriteStep::kRow, TakeValue(reader.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(reader.Step()));
     EXPECT_EQ(1, reader.row()[0].integer_value());
     const std::size_t reads_before = fixture.vfs->total_database_reads();
 
-    ASSERT_EQ(WriteStep::kRow, TakeValue(scalar.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(scalar.Step()));
     EXPECT_EQ(first, Text(scalar.row()[0]));
-    EXPECT_EQ(mode == TemporaryStoreMode::kFile, fixture.vfs->pathless_file_present());
+    EXPECT_EQ(mode == TemporaryStoreMode::File, fixture.vfs->pathless_file_present());
     RequireStatus(scalar.Reset());
     EXPECT_FALSE(fixture.vfs->pathless_file_present());
     for (const auto* expected : {&first, &second, &third}) {
-      ASSERT_EQ(WriteStep::kRow, TakeValue(scalar.Step()));
+      ASSERT_EQ(WriteStep::Row, TakeValue(scalar.Step()));
       EXPECT_EQ(*expected, Text(scalar.row()[0]));
     }
-    EXPECT_EQ(WriteStep::kDone, TakeValue(scalar.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(scalar.Step()));
     RequireStatus(scalar.Finalize());
     EXPECT_FALSE(fixture.vfs->pathless_file_present());
     EXPECT_EQ(reads_before, fixture.vfs->total_database_reads());
 
-    ASSERT_EQ(WriteStep::kRow, TakeValue(reader.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(reader.Step()));
     EXPECT_EQ(2, reader.row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kDone, TakeValue(reader.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(reader.Step()));
     EXPECT_EQ(1U, session.changes());
     EXPECT_EQ(2, session.last_insert_rowid());
   }
@@ -2004,10 +2004,10 @@ TEST(WriteSession, DoesNotLetNonReadersFinishAnotherStatementsPendingCommit) {
   ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
   ExecuteDone(session, "INSERT INTO Items VALUES(1)");
   WriteStatement insert = PrepareOne(session, "INSERT INTO Items VALUES(2)");
-  fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::kNone, ErrorCode::kIo);
+  fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::None, ErrorCode::Io);
   const auto failed = insert.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   const std::size_t reads_before = fixture.vfs->total_database_reads();
   const std::size_t writes_before = fixture.vfs->total_database_writes();
   const std::size_t deletes_before = fixture.vfs->total_journal_deletes();
@@ -2015,7 +2015,7 @@ TEST(WriteSession, DoesNotLetNonReadersFinishAnotherStatementsPendingCommit) {
   WriteStatement scalar = PrepareOne(session, "SELECT 7");
   const auto blocked = scalar.Step();
   ASSERT_FALSE(blocked.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, blocked.error().code());
+  EXPECT_EQ(ErrorCode::Misuse, blocked.error().code());
   EXPECT_EQ("transaction cleanup must finish before a new statement", blocked.error().message());
   EXPECT_EQ(reads_before, fixture.vfs->total_database_reads());
   EXPECT_EQ(writes_before, fixture.vfs->total_database_writes());
@@ -2026,7 +2026,7 @@ TEST(WriteSession, DoesNotLetNonReadersFinishAnotherStatementsPendingCommit) {
     WriteStatement ddl = PrepareOne(session, sql);
     const auto blocked_ddl = ddl.Step();
     ASSERT_FALSE(blocked_ddl.has_value());
-    EXPECT_EQ(ErrorCode::kMisuse, blocked_ddl.error().code());
+    EXPECT_EQ(ErrorCode::Misuse, blocked_ddl.error().code());
     EXPECT_EQ(reads_before, fixture.vfs->total_database_reads());
     EXPECT_EQ(writes_before, fixture.vfs->total_database_writes());
     EXPECT_EQ(deletes_before, fixture.vfs->total_journal_deletes());
@@ -2034,14 +2034,14 @@ TEST(WriteSession, DoesNotLetNonReadersFinishAnotherStatementsPendingCommit) {
 
   const auto reset = insert.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+  EXPECT_EQ(ErrorCode::Io, reset.error().code());
   EXPECT_EQ(writes_before, fixture.vfs->total_database_writes());
   const auto scalar_reset = scalar.Reset();
   ASSERT_FALSE(scalar_reset.has_value());
-  EXPECT_EQ(ErrorCode::kMisuse, scalar_reset.error().code());
-  ASSERT_EQ(WriteStep::kRow, TakeValue(scalar.Step()));
+  EXPECT_EQ(ErrorCode::Misuse, scalar_reset.error().code());
+  ASSERT_EQ(WriteStep::Row, TakeValue(scalar.Step()));
   EXPECT_EQ(7, scalar.row()[0].integer_value());
-  EXPECT_EQ(WriteStep::kDone, TakeValue(scalar.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(scalar.Step()));
   const auto rows = QueryRows(session, "SELECT id FROM Items ORDER BY id");
   ASSERT_EQ(2U, rows.size());
   EXPECT_EQ(1, rows[0][0].integer_value());
@@ -2054,7 +2054,7 @@ TEST(WriteSession, DefersWarmPreparationReadFailuresToExecution) {
   ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
   ExecuteDone(session, "INSERT INTO Items VALUES(1)");
   const std::size_t reads_before = fixture.vfs->total_database_reads();
-  fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::kIo);
+  fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::Io);
 
   auto prepared = session.Prepare(Utf8View{"SELECT id FROM Items WHERE id=?1"});
   ASSERT_TRUE(prepared.has_value());
@@ -2066,14 +2066,14 @@ TEST(WriteSession, DefersWarmPreparationReadFailuresToExecution) {
 
   const auto failed = prepared->statement->Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   EXPECT_GT(fixture.vfs->total_database_reads(), reads_before);
   const auto finalized = prepared->statement->Finalize();
   ASSERT_FALSE(finalized.has_value());
-  EXPECT_EQ(ErrorCode::kIo, finalized.error().code());
+  EXPECT_EQ(ErrorCode::Io, finalized.error().code());
 
   WriteStatement retried = PrepareOne(session, "SELECT id FROM Items");
-  ASSERT_EQ(WriteStep::kRow, TakeValue(retried.Step()));
+  ASSERT_EQ(WriteStep::Row, TakeValue(retried.Step()));
   EXPECT_EQ(1, retried.row()[0].integer_value());
   RequireStatus(retried.Finalize());
 }
@@ -2097,7 +2097,7 @@ TEST(WriteSession, KeepsInitializedSchemasAfterDmlRollback) {
       ExecuteDone(session, "ROLLBACK");
     }
     const std::size_t reads_before = fixture.vfs->total_database_reads();
-    fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::kIo);
+    fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::Io);
     auto prepared = session.Prepare(Utf8View{"SELECT id FROM Items"});
     ASSERT_TRUE(prepared.has_value());
     ASSERT_TRUE(prepared->statement.has_value());
@@ -2121,8 +2121,8 @@ TEST(WriteSession, InvalidatesInitializedSchemasAfterDdlRollback) {
     ExecuteDone(session, named ? "ROLLBACK TO s" : "ROLLBACK");
     const auto missing = session.Prepare(Utf8View{"SELECT id FROM Removed"});
     ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, missing.error().code());
-    EXPECT_EQ(WriteStep::kDone, TakeValue(retained.Step()));
+    EXPECT_EQ(ErrorCode::Generic, missing.error().code());
+    EXPECT_EQ(WriteStep::Done, TakeValue(retained.Step()));
     RequireStatus(retained.Finalize());
     if (named) {
       ExecuteDone(session, "ROLLBACK");
@@ -2137,10 +2137,10 @@ TEST(WriteSession, ReloadsAfterSchemaRollbackRatherThanUsingRetainedMetadata) {
   ExecuteDone(session, "BEGIN");
   ExecuteDone(session, "CREATE TABLE Removed(id INTEGER PRIMARY KEY)");
   ExecuteDone(session, "ROLLBACK");
-  fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::kIo);
+  fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::Io);
   const auto failed = session.Prepare(Utf8View{"SELECT id FROM Items"});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   auto recovered = session.Prepare(Utf8View{"SELECT id FROM Items"});
   ASSERT_TRUE(recovered.has_value());
   ASSERT_TRUE(recovered->statement.has_value());
@@ -2148,7 +2148,7 @@ TEST(WriteSession, ReloadsAfterSchemaRollbackRatherThanUsingRetainedMetadata) {
 }
 
 TEST(WriteSession, PreservesExplicitTransactionsAcrossPreparationProbeFailures) {
-  for (const ErrorCode failure : {ErrorCode::kIo, ErrorCode::kOutOfMemory}) {
+  for (const ErrorCode failure : {ErrorCode::Io, ErrorCode::OutOfMemory}) {
     SCOPED_TRACE(static_cast<unsigned>(failure));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
@@ -2157,11 +2157,11 @@ TEST(WriteSession, PreservesExplicitTransactionsAcrossPreparationProbeFailures) 
     fixture.vfs->FailDatabaseReadAfter(0U, failure);
     const auto failed = session.Prepare(Utf8View{"INSERT INTO absent_table VALUES(1)"});
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(failure == ErrorCode::kOutOfMemory ? ErrorCode::kOutOfMemory : ErrorCode::kGeneric,
+    EXPECT_EQ(failure == ErrorCode::OutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::Generic,
               failed.error().code());
     EXPECT_FALSE(session.autocommit());
     WriteStatement valid = PrepareOne(session, "SELECT id FROM Items");
-    EXPECT_EQ(WriteStep::kDone, TakeValue(valid.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(valid.Step()));
     RequireStatus(valid.Finalize());
     EXPECT_FALSE(session.autocommit());
     ExecuteDone(session, "ROLLBACK");
@@ -2217,11 +2217,11 @@ TEST(WriteSession, DistinguishesEarlyTableErrorsFromIndexCollisionProvenance) {
     WriteSession& session = fixture.Get();
     ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
     const std::size_t reads_before = fixture.vfs->total_database_reads();
-    fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::kOutOfMemory);
+    fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::OutOfMemory);
     const auto failed = session.Prepare(
         Utf8View{table_error ? "CREATE TABLE Items(x)" : "CREATE INDEX Items ON Items(id)"});
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(table_error ? ErrorCode::kOutOfMemory : ErrorCode::kGeneric, failed.error().code());
+    EXPECT_EQ(table_error ? ErrorCode::OutOfMemory : ErrorCode::Generic, failed.error().code());
     EXPECT_EQ(reads_before + (table_error ? 1U : 0U), fixture.vfs->total_database_reads());
   }
 }
@@ -2233,14 +2233,14 @@ TEST(WriteSession, RetainsCleanupAndInvalidityAfterKnownSchemaProbeFailure) {
   ExecuteDone(replacement.Get(), "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
   ExecuteDone(replacement.Get(), "CREATE TABLE Added(id INTEGER PRIMARY KEY)");
   fixture.vfs->LoadDatabase(replacement.vfs->database_bytes());
-  fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::kNone, ErrorCode::kIo);
+  fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::None, ErrorCode::Io);
   const auto failed = fixture.Get().Prepare(Utf8View{"SELECT id FROM Added"});
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
-  fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::kIo);
+  EXPECT_EQ(ErrorCode::Generic, failed.error().code());
+  fixture.vfs->FailDatabaseReadAfter(0U, ErrorCode::Io);
   const auto stale = fixture.Get().Prepare(Utf8View{"SELECT id FROM Items"});
   ASSERT_FALSE(stale.has_value());
-  EXPECT_EQ(ErrorCode::kIo, stale.error().code());
+  EXPECT_EQ(ErrorCode::Io, stale.error().code());
   auto recovered = fixture.Get().Prepare(Utf8View{"SELECT id FROM Added"});
   ASSERT_TRUE(recovered.has_value());
   ASSERT_TRUE(recovered->statement.has_value());
@@ -2252,17 +2252,17 @@ TEST(WriteSession, PublishesSchemaBeforeTerminalCleanupCompletes) {
   WriteSession& session = fixture.Get();
   ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
   WriteStatement create = PrepareOne(session, "CREATE TABLE Added(id INTEGER PRIMARY KEY)");
-  fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::kNone, ErrorCode::kIo);
+  fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::None, ErrorCode::Io);
   const auto failed = create.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
   auto visible = session.Prepare(Utf8View{"SELECT id FROM Added"});
   ASSERT_TRUE(visible.has_value());
   ASSERT_TRUE(visible->statement.has_value());
   RequireStatus(visible->statement->Finalize());
   const auto reset = create.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kIo, reset.error().code());
+  EXPECT_EQ(ErrorCode::Io, reset.error().code());
   RequireStatus(create.Finalize());
   EXPECT_TRUE(QueryRows(session, "SELECT id FROM Added").empty());
 }
@@ -2277,9 +2277,9 @@ TEST(WriteSession, RepreparesAcrossSchemaChangesAndReloadsRolledBackCatalogs) {
   ExecuteDone(session, "BEGIN");
   ExecuteDone(session, "CREATE TABLE Temp(id INTEGER PRIMARY KEY)");
   EXPECT_TRUE(QueryRows(session, "SELECT id FROM Temp").empty());
-  EXPECT_EQ(WriteStep::kRow, TakeValue(prepared.Step()));
+  EXPECT_EQ(WriteStep::Row, TakeValue(prepared.Step()));
   EXPECT_EQ("one", Text(prepared.row()[0]));
-  EXPECT_EQ(WriteStep::kDone, TakeValue(prepared.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(prepared.Step()));
   ExecuteDone(session, "ROLLBACK");
 
   const auto rows = QueryRows(session, "SELECT Name FROM Items WHERE id=1");
@@ -2287,7 +2287,7 @@ TEST(WriteSession, RepreparesAcrossSchemaChangesAndReloadsRolledBackCatalogs) {
   EXPECT_EQ("one", Text(rows[0][0]));
   const auto missing = session.Prepare(Utf8View{"SELECT id FROM Temp"});
   ASSERT_FALSE(missing.has_value());
-  EXPECT_EQ(ErrorCode::kGeneric, missing.error().code());
+  EXPECT_EQ(ErrorCode::Generic, missing.error().code());
 }
 
 TEST(WriteSession, PreparedStatementsRetainZombieSessionState) {
@@ -2302,9 +2302,9 @@ TEST(WriteSession, PreparedStatementsRetainZombieSessionState) {
   }
 
   ASSERT_TRUE(survivor.has_value());
-  EXPECT_EQ(WriteStep::kRow, TakeValue(survivor->Step()));
+  EXPECT_EQ(WriteStep::Row, TakeValue(survivor->Step()));
   EXPECT_EQ("one", Text(survivor->row()[0]));
-  EXPECT_EQ(WriteStep::kDone, TakeValue(survivor->Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(survivor->Step()));
   RequireStatus(survivor->Finalize());
 }
 
@@ -2316,10 +2316,10 @@ TEST(WriteSession, RetiresImplicitSuccessAfterAutomaticCommitRollback) {
   WriteStatement insert = PrepareOne(session, "INSERT INTO Items VALUES(?1)");
   RequireStatus(insert.Bind(1, SqlValue::Integer(2)));
 
-  fixture.vfs->FailNextDatabaseLock(DatabaseLock::kExclusive, ErrorCode::kBusy);
+  fixture.vfs->FailNextDatabaseLock(DatabaseLock::Exclusive, ErrorCode::Busy);
   const auto failed = insert.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, failed.error().code());
+  EXPECT_EQ(ErrorCode::Busy, failed.error().code());
   EXPECT_TRUE(session.autocommit());
   EXPECT_EQ(0U, session.changes());
   EXPECT_EQ(2, session.last_insert_rowid());
@@ -2329,10 +2329,10 @@ TEST(WriteSession, RetiresImplicitSuccessAfterAutomaticCommitRollback) {
 
   const auto reset = insert.Reset();
   ASSERT_FALSE(reset.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, reset.error().code());
+  EXPECT_EQ(ErrorCode::Busy, reset.error().code());
   EXPECT_EQ(failed.error().ToString(), reset.error().ToString());
   ASSERT_TRUE(insert.Bind(1, SqlValue::Integer(2)).has_value());
-  EXPECT_EQ(WriteStep::kDone, TakeValue(insert.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(insert.Step()));
   EXPECT_TRUE(session.autocommit());
   EXPECT_EQ(1U, session.changes());
   const auto retried_rows = QueryRows(session, "SELECT id FROM Items ORDER BY id");
@@ -2341,7 +2341,7 @@ TEST(WriteSession, RetiresImplicitSuccessAfterAutomaticCommitRollback) {
 }
 
 TEST(WriteSession, RebindsAfterRetiredImplicitCompletion) {
-  for (const ErrorCode failure : {ErrorCode::kBusy, ErrorCode::kIo}) {
+  for (const ErrorCode failure : {ErrorCode::Busy, ErrorCode::Io}) {
     SCOPED_TRACE(static_cast<int>(failure));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
@@ -2349,7 +2349,7 @@ TEST(WriteSession, RebindsAfterRetiredImplicitCompletion) {
     ExecuteDone(session, "INSERT INTO Items VALUES(1)");
     WriteStatement insert = PrepareOne(session, "INSERT INTO Items VALUES(?1)");
     RequireStatus(insert.Bind(1, SqlValue::Integer(2)));
-    fixture.vfs->FailNextDatabaseLock(DatabaseLock::kExclusive, failure);
+    fixture.vfs->FailNextDatabaseLock(DatabaseLock::Exclusive, failure);
     const auto failed = insert.Step();
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failure, failed.error().code());
@@ -2359,7 +2359,7 @@ TEST(WriteSession, RebindsAfterRetiredImplicitCompletion) {
     ASSERT_FALSE(reset.has_value());
     EXPECT_EQ(failed.error().ToString(), reset.error().ToString());
     ASSERT_TRUE(insert.Bind(1, SqlValue::Integer(3)).has_value());
-    EXPECT_EQ(WriteStep::kDone, TakeValue(insert.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(insert.Step()));
     EXPECT_EQ(3, session.last_insert_rowid());
     EXPECT_EQ(1U, session.changes());
     const auto rows = QueryRows(session, "SELECT id FROM Items ORDER BY id");
@@ -2370,7 +2370,7 @@ TEST(WriteSession, RebindsAfterRetiredImplicitCompletion) {
 }
 
 TEST(WriteSession, ReexecutesAfterRetiredImplicitCompletionWithoutReset) {
-  for (const ErrorCode failure : {ErrorCode::kBusy, ErrorCode::kIo}) {
+  for (const ErrorCode failure : {ErrorCode::Busy, ErrorCode::Io}) {
     SCOPED_TRACE(static_cast<int>(failure));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
@@ -2378,14 +2378,14 @@ TEST(WriteSession, ReexecutesAfterRetiredImplicitCompletionWithoutReset) {
     ExecuteDone(session, "INSERT INTO Items VALUES(1)");
     WriteStatement insert = PrepareOne(session, "INSERT INTO Items VALUES(?1)");
     RequireStatus(insert.Bind(1, SqlValue::Integer(2)));
-    fixture.vfs->FailNextDatabaseLock(DatabaseLock::kExclusive, failure);
+    fixture.vfs->FailNextDatabaseLock(DatabaseLock::Exclusive, failure);
     const auto failed = insert.Step();
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failure, failed.error().code());
     EXPECT_EQ(0U, session.changes());
     EXPECT_TRUE(session.autocommit());
 
-    EXPECT_EQ(WriteStep::kDone, TakeValue(insert.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(insert.Step()));
     EXPECT_EQ(1U, session.changes());
     EXPECT_EQ(2, session.last_insert_rowid());
     const auto rows = QueryRows(session, "SELECT id FROM Items ORDER BY id");
@@ -2395,14 +2395,14 @@ TEST(WriteSession, ReexecutesAfterRetiredImplicitCompletionWithoutReset) {
 }
 
 TEST(WriteSession, FinalizesRetiredImplicitCompletionWithOriginalError) {
-  for (const ErrorCode failure : {ErrorCode::kBusy, ErrorCode::kIo}) {
+  for (const ErrorCode failure : {ErrorCode::Busy, ErrorCode::Io}) {
     SCOPED_TRACE(static_cast<int>(failure));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
     ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
     ExecuteDone(session, "INSERT INTO Items VALUES(1)");
     WriteStatement insert = PrepareOne(session, "INSERT INTO Items VALUES(2)");
-    fixture.vfs->FailNextDatabaseLock(DatabaseLock::kExclusive, failure);
+    fixture.vfs->FailNextDatabaseLock(DatabaseLock::Exclusive, failure);
     const auto failed = insert.Step();
     ASSERT_FALSE(failed.has_value());
     const auto finalized = insert.Finalize();
@@ -2422,14 +2422,14 @@ TEST(WriteSession, FinalizesRetiredImplicitCompletionWithOriginalError) {
 }
 
 TEST(WriteSession, DiscardsRolledBackCatalogCompletionBeforeReexecution) {
-  for (const ErrorCode failure : {ErrorCode::kBusy, ErrorCode::kIo}) {
+  for (const ErrorCode failure : {ErrorCode::Busy, ErrorCode::Io}) {
     SCOPED_TRACE(static_cast<int>(failure));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
     ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
     ExecuteDone(session, "INSERT INTO Items VALUES(1)");
     WriteStatement create = PrepareOne(session, "CREATE TABLE New(id INTEGER PRIMARY KEY)");
-    fixture.vfs->FailNextDatabaseLock(DatabaseLock::kExclusive, failure);
+    fixture.vfs->FailNextDatabaseLock(DatabaseLock::Exclusive, failure);
     const auto failed = create.Step();
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failure, failed.error().code());
@@ -2438,12 +2438,12 @@ TEST(WriteSession, DiscardsRolledBackCatalogCompletionBeforeReexecution) {
     EXPECT_EQ(1, session.last_insert_rowid());
     const auto missing = session.Prepare(Utf8View{"SELECT id FROM New"});
     ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, missing.error().code());
+    EXPECT_EQ(ErrorCode::Generic, missing.error().code());
 
     const auto reset = create.Reset();
     ASSERT_FALSE(reset.has_value());
     EXPECT_EQ(failed.error().ToString(), reset.error().ToString());
-    EXPECT_EQ(WriteStep::kDone, TakeValue(create.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(create.Step()));
     EXPECT_EQ(1U, session.changes());
     EXPECT_EQ(1, session.last_insert_rowid());
     EXPECT_TRUE(QueryRows(session, "SELECT id FROM New").empty());
@@ -2451,7 +2451,7 @@ TEST(WriteSession, DiscardsRolledBackCatalogCompletionBeforeReexecution) {
 }
 
 TEST(WriteSession, RetainsDurableDmlCompletionAcrossCleanupFailures) {
-  for (const DatabaseLock lock : {DatabaseLock::kShared, DatabaseLock::kNone}) {
+  for (const DatabaseLock lock : {DatabaseLock::Shared, DatabaseLock::None}) {
     SCOPED_TRACE(static_cast<int>(lock));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
@@ -2459,10 +2459,10 @@ TEST(WriteSession, RetainsDurableDmlCompletionAcrossCleanupFailures) {
     ExecuteDone(session, "INSERT INTO Items VALUES(1,10)");
     ExecuteDone(session, "INSERT INTO Items VALUES(2,20)");
     WriteStatement update = PrepareOne(session, "UPDATE Items SET Value=Value+1");
-    fixture.vfs->FailNextDatabaseUnlock(lock, ErrorCode::kIo);
+    fixture.vfs->FailNextDatabaseUnlock(lock, ErrorCode::Io);
     const auto failed = update.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_EQ(1U, session.changes());
     const std::size_t writes = fixture.vfs->total_database_writes();
 
@@ -2482,17 +2482,17 @@ TEST(WriteSession, RetainsDurableDmlCompletionAcrossCleanupFailures) {
 }
 
 TEST(WriteSession, RetainsDurableCatalogCompletionAcrossCleanupFailures) {
-  for (const DatabaseLock lock : {DatabaseLock::kShared, DatabaseLock::kNone}) {
+  for (const DatabaseLock lock : {DatabaseLock::Shared, DatabaseLock::None}) {
     SCOPED_TRACE(static_cast<int>(lock));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
     ExecuteDone(session, "CREATE TABLE Items(id INTEGER PRIMARY KEY)");
     ExecuteDone(session, "INSERT INTO Items VALUES(1)");
     WriteStatement create = PrepareOne(session, "CREATE TABLE New(id INTEGER PRIMARY KEY)");
-    fixture.vfs->FailNextDatabaseUnlock(lock, ErrorCode::kIo);
+    fixture.vfs->FailNextDatabaseUnlock(lock, ErrorCode::Io);
     const auto failed = create.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     const std::size_t writes = fixture.vfs->total_database_writes();
 
     const auto reset = create.Reset();
@@ -2520,10 +2520,10 @@ TEST(WriteSession, ClearsEveryRolledBackDmlChangeCount) {
     ExecuteDone(session, "INSERT INTO Items VALUES(1,10)");
     ExecuteDone(session, "INSERT INTO Items VALUES(2,20)");
     WriteStatement mutation = PrepareOne(session, sql);
-    fixture.vfs->FailNextDatabaseLock(DatabaseLock::kExclusive, ErrorCode::kIo);
+    fixture.vfs->FailNextDatabaseLock(DatabaseLock::Exclusive, ErrorCode::Io);
     const auto failed = mutation.Step();
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_EQ(ErrorCode::Io, failed.error().code());
     EXPECT_TRUE(session.autocommit());
     EXPECT_EQ(0U, session.changes());
     EXPECT_EQ(sql.starts_with("INSERT") ? 3 : 2, session.last_insert_rowid());
@@ -2537,7 +2537,7 @@ TEST(WriteSession, ClearsEveryRolledBackDmlChangeCount) {
 }
 
 TEST(WriteSession, RollsBackCommandResourceErrorsBeforeCommitBecomesDurable) {
-  for (const ErrorCode failure : {ErrorCode::kOutOfMemory, ErrorCode::kFull, ErrorCode::kIo}) {
+  for (const ErrorCode failure : {ErrorCode::OutOfMemory, ErrorCode::Full, ErrorCode::Io}) {
     SCOPED_TRACE(static_cast<unsigned>(failure));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
@@ -2563,7 +2563,7 @@ TEST(WriteSession, RollsBackCommandResourceErrorsBeforeCommitBecomesDurable) {
 }
 
 TEST(WriteSession, RetainsDurableCommandCleanupAcrossResourceErrors) {
-  for (const ErrorCode failure : {ErrorCode::kOutOfMemory, ErrorCode::kFull, ErrorCode::kIo}) {
+  for (const ErrorCode failure : {ErrorCode::OutOfMemory, ErrorCode::Full, ErrorCode::Io}) {
     SCOPED_TRACE(static_cast<unsigned>(failure));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
@@ -2572,7 +2572,7 @@ TEST(WriteSession, RetainsDurableCommandCleanupAcrossResourceErrors) {
     ExecuteDone(session, "BEGIN");
     ExecuteDone(session, "INSERT INTO Items VALUES(2)");
     WriteStatement commit = PrepareOne(session, "COMMIT");
-    fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::kNone, failure);
+    fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::None, failure);
     const auto failed = commit.Step();
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failure, failed.error().code());
@@ -2580,7 +2580,7 @@ TEST(WriteSession, RetainsDurableCommandCleanupAcrossResourceErrors) {
     const std::size_t writes = fixture.vfs->total_database_writes();
     const std::size_t deletes = fixture.vfs->total_journal_deletes();
 
-    EXPECT_EQ(WriteStep::kDone, TakeValue(commit.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(commit.Step()));
     EXPECT_TRUE(session.autocommit());
     EXPECT_EQ(writes, fixture.vfs->total_database_writes());
     EXPECT_EQ(deletes, fixture.vfs->total_journal_deletes());
@@ -2601,11 +2601,11 @@ TEST(WriteSession, RetriesTransactionControlCleanupBeforeCatalogRefresh) {
   ExecuteDone(session, "INSERT INTO Items VALUES(1)");
 
   WriteStatement commit = PrepareOne(session, "COMMIT");
-  fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::kNone, ErrorCode::kIo);
+  fixture.vfs->FailNextDatabaseUnlock(DatabaseLock::None, ErrorCode::Io);
   const auto failed = commit.Step();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(ErrorCode::kIo, failed.error().code());
-  EXPECT_EQ(WriteStep::kDone, TakeValue(commit.Step()));
+  EXPECT_EQ(ErrorCode::Io, failed.error().code());
+  EXPECT_EQ(WriteStep::Done, TakeValue(commit.Step()));
   EXPECT_TRUE(session.autocommit());
 
   const auto rows = QueryRows(session, "SELECT id FROM Items");
@@ -2614,7 +2614,7 @@ TEST(WriteSession, RetriesTransactionControlCleanupBeforeCatalogRefresh) {
 }
 
 TEST(WriteSession, RetriesOnlyPendingFullRollbackCleanupBeforeFreshExecution) {
-  for (const auto lock : {DatabaseLock::kShared, DatabaseLock::kNone}) {
+  for (const auto lock : {DatabaseLock::Shared, DatabaseLock::None}) {
     SCOPED_TRACE(static_cast<int>(lock));
     SessionFixture fixture;
     WriteSession& session = fixture.Get();
@@ -2622,15 +2622,15 @@ TEST(WriteSession, RetriesOnlyPendingFullRollbackCleanupBeforeFreshExecution) {
     ExecuteDone(session, "BEGIN");
     ExecuteDone(session, "INSERT INTO Items VALUES(1)");
     auto rollback = PrepareOne(session, "ROLLBACK");
-    fixture.vfs->FailNextDatabaseUnlock(lock, ErrorCode::kIo);
+    fixture.vfs->FailNextDatabaseUnlock(lock, ErrorCode::Io);
 
     const auto first = rollback.Step();
 
     ASSERT_FALSE(first.has_value());
-    EXPECT_EQ(ErrorCode::kIo, first.error().code());
+    EXPECT_EQ(ErrorCode::Io, first.error().code());
     EXPECT_FALSE(session.autocommit());
     const auto deletes = fixture.vfs->total_journal_deletes();
-    EXPECT_EQ(WriteStep::kDone, TakeValue(rollback.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(rollback.Step()));
     EXPECT_TRUE(session.autocommit());
     EXPECT_EQ(deletes, fixture.vfs->total_journal_deletes());
     EXPECT_TRUE(QueryRows(session, "SELECT id FROM Items").empty());
@@ -2638,7 +2638,7 @@ TEST(WriteSession, RetriesOnlyPendingFullRollbackCleanupBeforeFreshExecution) {
     const auto fresh = rollback.Step();
 
     ASSERT_FALSE(fresh.has_value());
-    EXPECT_EQ(ErrorCode::kGeneric, fresh.error().code());
+    EXPECT_EQ(ErrorCode::Generic, fresh.error().code());
     EXPECT_TRUE(session.autocommit());
   }
 }
@@ -2670,11 +2670,11 @@ TEST(WriteSession, ZeroPinPointLookupsHandleEdgeCasesMutationsAndEarlyReset) {
     ASSERT_TRUE(ins.TryBindInt64Fast(1, i));
     ASSERT_TRUE(ins.TryBindInt64Fast(2, i * 10));
     ASSERT_TRUE(ins.TryBindInt64Fast(3, i * 100));
-    WriteStep step = WriteStep::kDone;
+    WriteStep step = WriteStep::Done;
     if (!ins.TryStepFast(step)) {
       step = TakeValue(ins.Step());
     }
-    ASSERT_EQ(WriteStep::kDone, step);
+    ASSERT_EQ(WriteStep::Done, step);
   }
   // Insert duplicate key, REAL key, and NULL key to exercise fallback & mixed-type boundaries.
   ExecuteDone(session, "INSERT INTO t VALUES (401, 2000, 99999, 'dup')");
@@ -2683,7 +2683,7 @@ TEST(WriteSession, ZeroPinPointLookupsHandleEdgeCasesMutationsAndEarlyReset) {
   ExecuteDone(session, "COMMIT");
 
   auto step_fast_or_slow = [](WriteStatement& st) -> WriteStep {
-    WriteStep out = WriteStep::kDone;
+    WriteStep out = WriteStep::Done;
     if (st.TryStepFast(out)) {
       return out;
     }
@@ -2693,20 +2693,20 @@ TEST(WriteSession, ZeroPinPointLookupsHandleEdgeCasesMutationsAndEarlyReset) {
   // 1. Table rowid point lookup: hit, miss, NULL, REAL, early Reset() after kRow.
   auto pt = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
   ASSERT_TRUE(pt.TryBindInt64Fast(1, 200));
-  ASSERT_EQ(WriteStep::kRow, step_fast_or_slow(pt));
+  ASSERT_EQ(WriteStep::Row, step_fast_or_slow(pt));
   EXPECT_EQ(20000, pt.row()[0].integer_value());
   // Early reset without stepping to kDone must clean up fast single-row stream state cleanly.
   RequireStatus(pt.Reset());
   ASSERT_TRUE(pt.TryBindInt64Fast(1, 999999));
-  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(pt));
+  EXPECT_EQ(WriteStep::Done, step_fast_or_slow(pt));
   ASSERT_TRUE(pt.TryResetFast());
   RequireStatus(pt.Bind(1, SqlValue{}));
-  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(pt));
+  EXPECT_EQ(WriteStep::Done, step_fast_or_slow(pt));
   RequireStatus(pt.Reset());
   RequireStatus(pt.Bind(1, SqlValue::Real(200.0)));
-  ASSERT_EQ(WriteStep::kRow, step_fast_or_slow(pt));
+  ASSERT_EQ(WriteStep::Row, step_fast_or_slow(pt));
   EXPECT_EQ(20000, pt.row()[0].integer_value());
-  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(pt));
+  EXPECT_EQ(WriteStep::Done, step_fast_or_slow(pt));
   RequireStatus(pt.Reset());
 
   // 2. Index covering & non-covering point lookup: warm PivotHint, check unique hit, dup fallback,
@@ -2714,15 +2714,15 @@ TEST(WriteSession, ZeroPinPointLookupsHandleEdgeCasesMutationsAndEarlyReset) {
   auto idx_pt = PrepareOne(session, "SELECT v FROM t WHERE k = ?1");
   for (std::int64_t probe : {10, 100, 500, 1500, 3990, 4000}) {
     ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, probe));
-    ASSERT_EQ(WriteStep::kRow, step_fast_or_slow(idx_pt));
+    ASSERT_EQ(WriteStep::Row, step_fast_or_slow(idx_pt));
     EXPECT_EQ(probe * 10, idx_pt.row()[0].integer_value());
-    EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(idx_pt));
+    EXPECT_EQ(WriteStep::Done, step_fast_or_slow(idx_pt));
     ASSERT_TRUE(idx_pt.TryResetFast());
   }
   // Duplicate key k=2000 must fall back and return BOTH rows!
   ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, 2000));
   std::vector<std::int64_t> dup_vals;
-  while (step_fast_or_slow(idx_pt) == WriteStep::kRow) {
+  while (step_fast_or_slow(idx_pt) == WriteStep::Row) {
     dup_vals.push_back(*idx_pt.row()[0].integer_value());
   }
   ASSERT_EQ(2U, dup_vals.size());
@@ -2733,12 +2733,12 @@ TEST(WriteSession, ZeroPinPointLookupsHandleEdgeCasesMutationsAndEarlyReset) {
   // Mutate indexed key to verify PivotHint + HeaderHint invalidation!
   ExecuteDone(session, "UPDATE t SET k = 1505, v = 54321 WHERE id = 150");
   ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, 1500));
-  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(idx_pt));
+  EXPECT_EQ(WriteStep::Done, step_fast_or_slow(idx_pt));
   RequireStatus(idx_pt.Reset());
   ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, 1505));
-  ASSERT_EQ(WriteStep::kRow, step_fast_or_slow(idx_pt));
+  ASSERT_EQ(WriteStep::Row, step_fast_or_slow(idx_pt));
   EXPECT_EQ(54321, idx_pt.row()[0].integer_value());
-  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(idx_pt));
+  EXPECT_EQ(WriteStep::Done, step_fast_or_slow(idx_pt));
 }
 
 TEST(WriteSession, ZeroPinRangeAndJoinAggregatesHandleDuplicatesNullsAndFallbackAtomicity) {
@@ -2754,7 +2754,7 @@ TEST(WriteSession, ZeroPinRangeAndJoinAggregatesHandleDuplicatesNullsAndFallback
     ASSERT_TRUE(ins.TryBindInt64Fast(1, i));
     ASSERT_TRUE(ins.TryBindInt64Fast(2, k));
     ASSERT_TRUE(ins.TryBindInt64Fast(3, v));
-    ASSERT_EQ(WriteStep::kDone, TakeValue(ins.Step()));
+    ASSERT_EQ(WriteStep::Done, TakeValue(ins.Step()));
     if (k >= 200 && k <= 600) {
       expected_range_sum += v;
     }
@@ -2805,11 +2805,11 @@ TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics)
     const std::int64_t v = (i % 5 == 0) ? 127 : ((i % 11 == 0) ? 0 : i * 2);
     ASSERT_TRUE(ins.TryBindInt64Fast(2, k));
     ASSERT_TRUE(ins.TryBindInt64Fast(3, v));
-    WriteStep step = WriteStep::kDone;
+    WriteStep step = WriteStep::Done;
     if (!ins.TryStepFast(step)) {
       step = TakeValue(ins.Step());
     }
-    ASSERT_EQ(WriteStep::kDone, step);
+    ASSERT_EQ(WriteStep::Done, step);
     if (!ins.TryResetFast()) {
       RequireStatus(ins.Reset());
     }
@@ -2820,10 +2820,10 @@ TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics)
   RequireStatus(ins.Bind(3, SqlValue{}));
   const auto nn_err = ins.Step();
   ASSERT_FALSE(nn_err.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, nn_err.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, nn_err.error().code());
   const auto nn_reset = ins.Reset();
   ASSERT_FALSE(nn_reset.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, nn_reset.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, nn_reset.error().code());
   ExecuteDone(session, "COMMIT");
 
   // Build both ASC and DESC indexes via bottom-up bulk builder (height-3 on 512-byte pages!).
@@ -2834,7 +2834,7 @@ TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics)
   auto dup_idx = PrepareOne(session, "CREATE UNIQUE INDEX idx_k_uniq ON t(k)");
   const auto uniq_err = dup_idx.Step();
   ASSERT_FALSE(uniq_err.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, uniq_err.error().code());
+  EXPECT_EQ(ErrorCode::Constraint, uniq_err.error().code());
 
   // Verify fast in-place UPDATE across clean->dirty transition, 0->1 / 127->128 width transitions,
   // missing rowid, NULL rowid, and savepoint rollback.
@@ -2842,26 +2842,26 @@ TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics)
   auto upd = PrepareOne(session, "UPDATE t SET v = v + 1 WHERE id = ?1");
   for (std::int64_t i = 1; i <= kRows; i += 2) {
     ASSERT_TRUE(upd.TryBindInt64Fast(1, i));
-    WriteStep step = WriteStep::kDone;
+    WriteStep step = WriteStep::Done;
     if (!upd.TryStepFast(step)) {
       step = TakeValue(upd.Step());
     }
-    ASSERT_EQ(WriteStep::kDone, step);
+    ASSERT_EQ(WriteStep::Done, step);
     if (!upd.TryResetFast()) {
       RequireStatus(upd.Reset());
     }
   }
   // Missing rowid and NULL rowid must be no-ops.
   ASSERT_TRUE(upd.TryBindInt64Fast(1, kRows + 999));
-  WriteStep miss_step = WriteStep::kDone;
+  WriteStep miss_step = WriteStep::Done;
   if (!upd.TryStepFast(miss_step)) {
     miss_step = TakeValue(upd.Step());
   }
-  ASSERT_EQ(WriteStep::kDone, miss_step);
+  ASSERT_EQ(WriteStep::Done, miss_step);
   EXPECT_EQ(0U, session.changes());
   RequireStatus(upd.Reset());
   RequireStatus(upd.Bind(1, SqlValue{}));
-  ASSERT_EQ(WriteStep::kDone, TakeValue(upd.Step()));
+  ASSERT_EQ(WriteStep::Done, TakeValue(upd.Step()));
   EXPECT_EQ(0U, session.changes());
   RequireStatus(upd.Reset());
 
@@ -2869,11 +2869,11 @@ TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics)
   ExecuteDone(session, "SAVEPOINT sp_fast");
   for (std::int64_t i = 2; i <= kRows; i += 4) {
     ASSERT_TRUE(upd.TryBindInt64Fast(1, i));
-    WriteStep step = WriteStep::kDone;
+    WriteStep step = WriteStep::Done;
     if (!upd.TryStepFast(step)) {
       step = TakeValue(upd.Step());
     }
-    ASSERT_EQ(WriteStep::kDone, step);
+    ASSERT_EQ(WriteStep::Done, step);
     RequireStatus(upd.Reset());
   }
   ExecuteDone(session, "ROLLBACK TO sp_fast");
@@ -3044,7 +3044,7 @@ TEST(WriteSession, FastHashJoinAggregatesHandleNullsDuplicatesOverflowAndFallbac
       session, "SELECT count(*), sum(a.v + empty_b.w) FROM a JOIN empty_b ON a.k = empty_b.k");
   ASSERT_EQ(1U, empty_rows.size());
   EXPECT_EQ(0, empty_rows[0][0].integer_value());
-  EXPECT_EQ(SqlValueType::kNull, empty_rows[0][1].type());
+  EXPECT_EQ(SqlValueType::Null, empty_rows[0][1].type());
 
   // Arithmetic overflow promotes to REAL via seamless fallback.
   ExecuteDone(session, "INSERT INTO a VALUES(52, 777, 9223372036854775800)");
@@ -3053,7 +3053,7 @@ TEST(WriteSession, FastHashJoinAggregatesHandleNullsDuplicatesOverflowAndFallbac
       QueryRows(session, "SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.k = b.k");
   ASSERT_EQ(1U, ovf_rows.size());
   EXPECT_EQ(exp_cnt + 1, ovf_rows[0][0].integer_value());
-  EXPECT_EQ(SqlValueType::kReal, ovf_rows[0][1].type());
+  EXPECT_EQ(SqlValueType::Real, ovf_rows[0][1].type());
 }
 
 TEST(WriteSession, FastWindowQueriesHandlePartitionsOrderingLimitPeerTiesAndOverflow) {
@@ -3102,7 +3102,7 @@ TEST(WriteSession, FastWindowQueriesHandlePartitionsOrderingLimitPeerTiesAndOver
     EXPECT_EQ(2, rows[2][0].integer_value());
     EXPECT_EQ(120, rows[2][1].integer_value());
     EXPECT_EQ(5, rows[3][0].integer_value());
-    EXPECT_EQ(SqlValueType::kNull, rows[3][1].type());
+    EXPECT_EQ(SqlValueType::Null, rows[3][1].type());
     EXPECT_EQ(6, rows[4][0].integer_value());
     EXPECT_EQ(7, rows[4][1].integer_value());
     EXPECT_EQ(1, rows[5][0].integer_value());
@@ -3158,15 +3158,15 @@ TEST(WriteSession, PreparedReadCacheReusesProgramsRecyclesVmsAndInvalidatesClean
   for (int i = 1; i <= 3; ++i) {
     auto st = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
     RequireStatus(st.Bind(1, SqlValue::Integer(i)));
-    ASSERT_EQ(WriteStep::kRow, TakeValue(st.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(st.Step()));
     EXPECT_EQ(i * 100, st.row()[0].integer_value());
-    ASSERT_EQ(WriteStep::kDone, TakeValue(st.Step()));
+    ASSERT_EQ(WriteStep::Done, TakeValue(st.Step()));
     RequireStatus(st.Finalize());
   }
   {
     // Unbound parameter on recycled VM must evaluate as NULL (0 matching rows).
     auto st = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
-    EXPECT_EQ(WriteStep::kDone, TakeValue(st.Step()));
+    EXPECT_EQ(WriteStep::Done, TakeValue(st.Step()));
     RequireStatus(st.Finalize());
   }
 
@@ -3176,12 +3176,12 @@ TEST(WriteSession, PreparedReadCacheReusesProgramsRecyclesVmsAndInvalidatesClean
     auto st2 = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
     RequireStatus(st1.Bind(1, SqlValue::Integer(1)));
     RequireStatus(st2.Bind(1, SqlValue::Integer(3)));
-    ASSERT_EQ(WriteStep::kRow, TakeValue(st1.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(st1.Step()));
     EXPECT_EQ(100, st1.row()[0].integer_value());
-    ASSERT_EQ(WriteStep::kDone, TakeValue(st1.Step()));
-    ASSERT_EQ(WriteStep::kRow, TakeValue(st2.Step()));
+    ASSERT_EQ(WriteStep::Done, TakeValue(st1.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(st2.Step()));
     EXPECT_EQ(300, st2.row()[0].integer_value());
-    ASSERT_EQ(WriteStep::kDone, TakeValue(st2.Step()));
+    ASSERT_EQ(WriteStep::Done, TakeValue(st2.Step()));
     RequireStatus(st1.Finalize());
     RequireStatus(st2.Finalize());
   }
@@ -3193,7 +3193,7 @@ TEST(WriteSession, PreparedReadCacheReusesProgramsRecyclesVmsAndInvalidatesClean
     ASSERT_TRUE(out.statement.has_value());
     EXPECT_EQ(" SELECT 99;", kMultiSql.substr(out.next_offset.value()));
     RequireStatus(out.statement->Bind(1, SqlValue::Integer(2)));
-    ASSERT_EQ(WriteStep::kRow, TakeValue(out.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(out.statement->Step()));
     EXPECT_EQ(200, out.statement->row()[0].integer_value());
     RequireStatus(out.statement->Finalize());
   }
@@ -3208,7 +3208,7 @@ TEST(WriteSession, PreparedReadCacheReusesProgramsRecyclesVmsAndInvalidatesClean
   {
     auto st = PrepareOne(session, "SELECT * FROM t WHERE id = 1");
     ASSERT_EQ(3U, st.result_columns().size());
-    ASSERT_EQ(WriteStep::kRow, TakeValue(st.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(st.Step()));
     EXPECT_EQ(42, st.row()[2].integer_value());
     RequireStatus(st.Finalize());
   }
@@ -3217,7 +3217,7 @@ TEST(WriteSession, PreparedReadCacheReusesProgramsRecyclesVmsAndInvalidatesClean
   for (int i = 0; i < 80; ++i) {
     const std::string q = "SELECT " + std::to_string(i) + " + v FROM t WHERE id = 1";
     auto st = PrepareOne(session, q);
-    ASSERT_EQ(WriteStep::kRow, TakeValue(st.Step()));
+    ASSERT_EQ(WriteStep::Row, TakeValue(st.Step()));
     EXPECT_EQ(100 + i, st.row()[0].integer_value());
     RequireStatus(st.Finalize());
   }

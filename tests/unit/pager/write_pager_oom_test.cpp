@@ -46,7 +46,7 @@ std::optional<std::size_t> failing_allocation;
 struct ScenarioOutcome {
   std::size_t allocations = 0;
   bool succeeded = false;
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool invariant_holds = false;
 };
 
@@ -68,7 +68,7 @@ template <typename Runner>
   }
   for (std::size_t failure = 0; failure < baseline.allocations; ++failure) {
     const ScenarioOutcome outcome = runner(failure);
-    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::kOutOfMemory ||
+    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::OutOfMemory ||
         !outcome.invariant_holds) {
       return false;
     }
@@ -77,13 +77,13 @@ template <typename Runner>
 }
 
 [[nodiscard]] modern_sqlite::ErrorCode ErrorCodeOf(const modern_sqlite::Status& status) noexcept {
-  return status.has_value() ? modern_sqlite::ErrorCode::kGeneric : status.error().code();
+  return status.has_value() ? modern_sqlite::ErrorCode::Generic : status.error().code();
 }
 
 template <typename T>
 [[nodiscard]] modern_sqlite::ErrorCode ErrorCodeOf(
     const modern_sqlite::Result<T>& result) noexcept {
-  return result.has_value() ? modern_sqlite::ErrorCode::kGeneric : result.error().code();
+  return result.has_value() ? modern_sqlite::ErrorCode::Generic : result.error().code();
 }
 
 [[nodiscard]] bool HasOriginalDatabase(
@@ -211,8 +211,8 @@ template <typename T>
   const std::size_t allocations = Disarm();
   bool retryable = begun.has_value();
   if (!begun.has_value()) {
-    retryable = pager->state() == modern_sqlite::PagerState::kOpen &&
-                vfs.database_lock() == modern_sqlite::DatabaseLock::kNone &&
+    retryable = pager->state() == modern_sqlite::PagerState::Open &&
+                vfs.database_lock() == modern_sqlite::DatabaseLock::None &&
                 pager->BeginRead().has_value();
   }
   return ScenarioOutcome{
@@ -254,8 +254,8 @@ template <typename T>
   bool invariant = true;
   if (!begun.has_value()) {
     invariant =
-        pager->state() == modern_sqlite::PagerState::kOpen &&
-        vfs.database_lock() == modern_sqlite::DatabaseLock::kNone &&
+        pager->state() == modern_sqlite::PagerState::Open &&
+        vfs.database_lock() == modern_sqlite::DatabaseLock::None &&
         pager->page_size() == modern_sqlite::ByteCount{modern_sqlite::test::kWritePagerPageSize} &&
         pager->cache_page_count() == cached_pages && pager->data_version() == data_version &&
         pager->BeginRead().has_value();
@@ -294,8 +294,7 @@ template <typename T>
   const std::size_t allocations = Disarm();
   bool retryable = begun.has_value();
   if (!begun.has_value()) {
-    retryable =
-        pager->state() == modern_sqlite::PagerState::kOpen && pager->BeginRead().has_value();
+    retryable = pager->state() == modern_sqlite::PagerState::Open && pager->BeginRead().has_value();
   }
   pager.reset();
   retryable = retryable && !vfs.pathless_file_present();
@@ -329,11 +328,11 @@ template <typename T>
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error = ErrorCodeOf(page);
   page = std::unexpected(
-      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kGeneric, "release test pin"));
+      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Generic, "release test pin"));
   pager.reset();
   return ScenarioOutcome{
       .allocations = allocations,
-      .succeeded = error == modern_sqlite::ErrorCode::kGeneric,
+      .succeeded = error == modern_sqlite::ErrorCode::Generic,
       .error = error,
       .invariant_holds = !vfs.pathless_file_present(),
   };
@@ -358,8 +357,7 @@ template <typename T>
   const std::size_t allocations = Disarm();
   bool retryable = begun.has_value();
   if (!begun.has_value()) {
-    retryable =
-        pager->state() == modern_sqlite::PagerState::kOpen && pager->BeginRead().has_value();
+    retryable = pager->state() == modern_sqlite::PagerState::Open && pager->BeginRead().has_value();
   }
   return ScenarioOutcome{
       .allocations = allocations,
@@ -392,7 +390,7 @@ template <typename T>
   const modern_sqlite::ErrorCode error = ErrorCodeOf(page);
   bool retryable = page.has_value();
   page = std::unexpected(
-      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kGeneric, "release test pin"));
+      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Generic, "release test pin"));
   if (!retryable) {
     auto retried = pager->AllocatePage();
     retryable =
@@ -400,7 +398,7 @@ template <typename T>
   }
   return ScenarioOutcome{
       .allocations = allocations,
-      .succeeded = error == modern_sqlite::ErrorCode::kGeneric,
+      .succeeded = error == modern_sqlite::ErrorCode::Generic,
       .error = error,
       .invariant_holds = retryable && !vfs.pathless_file_present(),
   };
@@ -420,16 +418,16 @@ template <typename T>
   const modern_sqlite::ErrorCode error = ErrorCodeOf(page);
   bool retryable = page.has_value() && page->frame().bytes()[100] == std::byte{2};
   page = std::unexpected(
-      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kGeneric, "release test pin"));
-  if (error != modern_sqlite::ErrorCode::kGeneric) {
+      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Generic, "release test pin"));
+  if (error != modern_sqlite::ErrorCode::Generic) {
     auto retried = pager->ReadPage(modern_sqlite::PageNumber{2});
     retryable = retried.has_value() && retried->frame().bytes()[100] == std::byte{2};
   }
   return ScenarioOutcome{
       .allocations = allocations,
-      .succeeded = error == modern_sqlite::ErrorCode::kGeneric,
+      .succeeded = error == modern_sqlite::ErrorCode::Generic,
       .error = error,
-      .invariant_holds = retryable && pager->state() == modern_sqlite::PagerState::kReader,
+      .invariant_holds = retryable && pager->state() == modern_sqlite::PagerState::Reader,
   };
 }
 
@@ -446,13 +444,13 @@ template <typename T>
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error = ErrorCodeOf(page);
   page = std::unexpected(
-      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kGeneric, "release test pin"));
+      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Generic, "release test pin"));
   const bool rolled_back = pager->Rollback().has_value();
   return ScenarioOutcome{
       .allocations = allocations,
-      .succeeded = error == modern_sqlite::ErrorCode::kGeneric,
+      .succeeded = error == modern_sqlite::ErrorCode::Generic,
       .error = error,
-      .invariant_holds = rolled_back && pager->state() == modern_sqlite::PagerState::kReader &&
+      .invariant_holds = rolled_back && pager->state() == modern_sqlite::PagerState::Reader &&
                          HasOriginalDatabase(vfs),
   };
 }
@@ -474,13 +472,13 @@ template <typename T>
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error = ErrorCodeOf(page);
   page = std::unexpected(
-      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kGeneric, "release test pin"));
+      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Generic, "release test pin"));
   const bool rolled_back = pager->Rollback().has_value();
   return ScenarioOutcome{
       .allocations = allocations,
-      .succeeded = error == modern_sqlite::ErrorCode::kGeneric,
+      .succeeded = error == modern_sqlite::ErrorCode::Generic,
       .error = error,
-      .invariant_holds = rolled_back && pager->state() == modern_sqlite::PagerState::kReader &&
+      .invariant_holds = rolled_back && pager->state() == modern_sqlite::PagerState::Reader &&
                          HasOriginalDatabase(vfs),
   };
 }
@@ -569,7 +567,7 @@ template <typename T>
   const auto committed = pager->Commit();
   const std::size_t allocations = Disarm();
   bool invariant =
-      committed.has_value() && pager->state() == modern_sqlite::PagerState::kReader &&
+      committed.has_value() && pager->state() == modern_sqlite::PagerState::Reader &&
       vfs.database_bytes()[modern_sqlite::test::kWritePagerPageSize + 100U] == std::byte{0x7f} &&
       !vfs.journal_present();
   if (!committed.has_value()) {
@@ -596,11 +594,11 @@ template <typename T>
   const std::size_t allocations = Disarm();
   const modern_sqlite::ErrorCode error = ErrorCodeOf(page);
   page = std::unexpected(
-      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::kGeneric, "release test pin"));
+      modern_sqlite::Error::Create(modern_sqlite::ErrorCode::Generic, "release test pin"));
   const bool rolled_back = pager->Rollback().has_value();
   return ScenarioOutcome{
       .allocations = allocations,
-      .succeeded = error == modern_sqlite::ErrorCode::kGeneric,
+      .succeeded = error == modern_sqlite::ErrorCode::Generic,
       .error = error,
       .invariant_holds = rolled_back && pager->page_count() == 2U && HasOriginalDatabase(vfs),
   };
@@ -694,7 +692,7 @@ template <typename T>
   const auto restored = pager->Rollback();
   const std::size_t allocations = Disarm();
   bool invariant = restored.has_value() && HasOriginalDatabase(vfs);
-  if (!restored.has_value() && pager->state() != modern_sqlite::PagerState::kError) {
+  if (!restored.has_value() && pager->state() != modern_sqlite::PagerState::Error) {
     invariant = pager->Rollback().has_value() && HasOriginalDatabase(vfs);
   }
   return ScenarioOutcome{
@@ -728,7 +726,7 @@ template <typename T>
   const std::size_t allocations = Disarm();
   bool invariant = recovered.has_value() && HasOriginalDatabase(vfs) && !vfs.journal_present();
   if (!recovered.has_value()) {
-    if (pager->state() == modern_sqlite::PagerState::kOpen) {
+    if (pager->state() == modern_sqlite::PagerState::Open) {
       invariant =
           pager->BeginRead().has_value() && HasOriginalDatabase(vfs) && !vfs.journal_present();
     } else {

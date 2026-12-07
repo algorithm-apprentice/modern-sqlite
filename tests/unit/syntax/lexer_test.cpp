@@ -145,7 +145,7 @@ TEST(Lexer, MatchesPinnedSqliteRawTokenVectors) {
       EXPECT_EQ(expected.offset, previous_end);
       EXPECT_EQ(actual.span.end(), lexer.position());
 
-      if (actual.kind == TokenKind::kEndOfInput) {
+      if (actual.kind == TokenKind::EndOfInput) {
         EXPECT_TRUE(actual.span.empty());
         EXPECT_TRUE(lexer.finished());
         EXPECT_EQ(actual, lexer.Next());
@@ -161,23 +161,23 @@ TEST(Lexer, ReportsPositionAndFinishedStateAtPhysicalAndNullEnds) {
   Lexer empty{Utf8View{}};
   EXPECT_EQ(0U, empty.position().value());
   EXPECT_TRUE(empty.finished());
-  EXPECT_EQ(TokenKind::kEndOfInput, empty.Next().kind);
+  EXPECT_EQ(TokenKind::EndOfInput, empty.Next().kind);
 
   Lexer physical_end{Utf8View{"abc"}};
   EXPECT_FALSE(physical_end.finished());
   const Token identifier = physical_end.Next();
-  EXPECT_EQ(TokenKind::kIdentifier, identifier.kind);
+  EXPECT_EQ(TokenKind::Identifier, identifier.kind);
   EXPECT_EQ(3U, physical_end.position().value());
   EXPECT_TRUE(physical_end.finished());
-  EXPECT_EQ(TokenKind::kEndOfInput, physical_end.Next().kind);
+  EXPECT_EQ(TokenKind::EndOfInput, physical_end.Next().kind);
 
   const std::string with_null{"a\0tail", 6};
   Lexer logical_end{Utf8View{with_null}};
-  EXPECT_EQ(TokenKind::kIdentifier, logical_end.Next().kind);
+  EXPECT_EQ(TokenKind::Identifier, logical_end.Next().kind);
   EXPECT_EQ(1U, logical_end.position().value());
   EXPECT_TRUE(logical_end.finished());
   const Token end = logical_end.Next();
-  EXPECT_EQ(TokenKind::kEndOfInput, end.kind);
+  EXPECT_EQ(TokenKind::EndOfInput, end.kind);
   EXPECT_EQ(1U, end.span.begin().value());
   EXPECT_EQ(1U, end.span.end().value());
 }
@@ -185,26 +185,25 @@ TEST(Lexer, ReportsPositionAndFinishedStateAtPhysicalAndNullEnds) {
 TEST(Lexer, ExposesRawTriviaAndKeywordClassification) {
   Lexer lexer{Utf8View{" \t/*x*/ SELECT WINDOW OVER FILTER true WITHIN"}};
   const std::vector<TokenKind> expected{
-      TokenKind::kWhitespace, TokenKind::kComment,    TokenKind::kWhitespace,
-      TokenKind::kSelect,     TokenKind::kWhitespace, TokenKind::kWindow,
-      TokenKind::kWhitespace, TokenKind::kOver,       TokenKind::kWhitespace,
-      TokenKind::kFilter,     TokenKind::kWhitespace, TokenKind::kIdentifier,
-      TokenKind::kWhitespace, TokenKind::kIdentifier, TokenKind::kEndOfInput,
+      TokenKind::Whitespace, TokenKind::Comment,    TokenKind::Whitespace, TokenKind::Select,
+      TokenKind::Whitespace, TokenKind::Window,     TokenKind::Whitespace, TokenKind::Over,
+      TokenKind::Whitespace, TokenKind::Filter,     TokenKind::Whitespace, TokenKind::Identifier,
+      TokenKind::Whitespace, TokenKind::Identifier, TokenKind::EndOfInput,
   };
 
   for (const TokenKind kind : expected) {
     const Token token = lexer.Next();
     ASSERT_EQ(kind, token.kind);
-    EXPECT_EQ(kind == TokenKind::kWhitespace || kind == TokenKind::kComment, IsTrivia(kind));
+    EXPECT_EQ(kind == TokenKind::Whitespace || kind == TokenKind::Comment, IsTrivia(kind));
   }
 
-  EXPECT_TRUE(IsKeyword(TokenKind::kSelect));
-  EXPECT_TRUE(IsKeyword(TokenKind::kWindow));
-  EXPECT_TRUE(IsKeyword(TokenKind::kOver));
-  EXPECT_TRUE(IsKeyword(TokenKind::kFilter));
-  EXPECT_FALSE(IsKeyword(TokenKind::kIdentifier));
-  EXPECT_FALSE(IsKeyword(TokenKind::kString));
-  EXPECT_FALSE(IsKeyword(TokenKind::kEndOfInput));
+  EXPECT_TRUE(IsKeyword(TokenKind::Select));
+  EXPECT_TRUE(IsKeyword(TokenKind::Window));
+  EXPECT_TRUE(IsKeyword(TokenKind::Over));
+  EXPECT_TRUE(IsKeyword(TokenKind::Filter));
+  EXPECT_FALSE(IsKeyword(TokenKind::Identifier));
+  EXPECT_FALSE(IsKeyword(TokenKind::String));
+  EXPECT_FALSE(IsKeyword(TokenKind::EndOfInput));
 }
 
 TEST(Lexer, ReturnsStableNamesForEveryUnderlyingValue) {

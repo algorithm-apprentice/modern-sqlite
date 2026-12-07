@@ -58,7 +58,7 @@ static_assert(!CanBorrowNumeric<const SqlValue>);
   return SqlValue::Blob(ByteBuffer::CopyOf(AsBytes(bytes)));
 }
 
-void ExpectNull(const SqlValue& value) { EXPECT_EQ(SqlValueType::kNull, value.type()); }
+void ExpectNull(const SqlValue& value) { EXPECT_EQ(SqlValueType::Null, value.type()); }
 
 TEST(SqlValue, HashesNumericMembershipWithThePinnedBinaryAlgorithm) {
   struct Case {
@@ -145,9 +145,9 @@ TEST(SqlValue, BorrowsExistingArithmeticScalarsAndUsesOnlyExplicitConversionScra
         value, scratch, SqlValueAccess::NumericOperandPolicy::Arithmetic);
     ASSERT_TRUE(scratch.has_value());
     EXPECT_EQ(&*scratch, &numeric);
-    ASSERT_EQ(SqlValueType::kReal, numeric.type());
+    ASSERT_EQ(SqlValueType::Real, numeric.type());
     EXPECT_EQ(1.5, numeric.real_value());
-    EXPECT_EQ(blob ? SqlValueType::kBlob : SqlValueType::kText, value.type());
+    EXPECT_EQ(blob ? SqlValueType::Blob : SqlValueType::Text, value.type());
     EXPECT_EQ("1.5tail", blob ? AsStringView(*value.blob_value()) : value.text_value()->bytes());
   }
 }
@@ -169,32 +169,32 @@ TEST(SqlValue, BorrowsFunctionScalarsAndUnconvertedBytesWithoutReplacingScratch)
         input, scratch, SqlValueAccess::NumericOperandPolicy::Function);
     EXPECT_EQ(&input, &numeric);
     EXPECT_EQ(input.type(), numeric.type());
-    ASSERT_EQ(SqlValueType::kText, scratch->type());
+    ASSERT_EQ(SqlValueType::Text, scratch->type());
     EXPECT_EQ(scratch_data, scratch->text_value()->data());
     EXPECT_EQ(256U, scratch->text_value()->bytes().size());
   }
 }
 
 void ExpectInteger(const SqlValue& value, std::int64_t expected) {
-  ASSERT_EQ(SqlValueType::kInteger, value.type());
+  ASSERT_EQ(SqlValueType::Integer, value.type());
   ASSERT_TRUE(value.integer_value().has_value());
   EXPECT_EQ(expected, *value.integer_value());
 }
 
 void ExpectReal(const SqlValue& value, double expected) {
-  ASSERT_EQ(SqlValueType::kReal, value.type());
+  ASSERT_EQ(SqlValueType::Real, value.type());
   ASSERT_TRUE(value.real_value().has_value());
   EXPECT_EQ(expected, *value.real_value());
 }
 
 void ExpectText(const SqlValue& value, std::string_view expected) {
-  ASSERT_EQ(SqlValueType::kText, value.type());
+  ASSERT_EQ(SqlValueType::Text, value.type());
   ASSERT_TRUE(value.text_value().has_value());
   EXPECT_EQ(expected, value.text_value()->bytes());
 }
 
 void ExpectBlob(const SqlValue& value, std::string_view expected) {
-  ASSERT_EQ(SqlValueType::kBlob, value.type());
+  ASSERT_EQ(SqlValueType::Blob, value.type());
   ASSERT_TRUE(value.blob_value().has_value());
   EXPECT_EQ(expected, AsStringView(*value.blob_value()));
 }
@@ -215,7 +215,7 @@ TEST(SqlValue, SubtractsBorrowedOperandsBeforePublishingAliasedResults) {
   const auto storage = SqlValueAccess::PrepareBytes(output, ByteCount{128});
   ASSERT_TRUE(storage.has_value());
   const auto* backing = storage->data();
-  SqlValueAccess::CommitBytes(output, ByteCount{128}, SqlValueType::kBlob);
+  SqlValueAccess::CommitBytes(output, ByteCount{128}, SqlValueType::Blob);
   const auto left = SqlValue::Integer(0);
   const auto right = BlobValue("0.0");
   SqlValueAccess::Subtract(output, left, right);
@@ -357,7 +357,7 @@ TEST(SqlValue, PreparesColumnStorageWithoutPublishingPartialBytes) {
   ExpectNull(value);
   EXPECT_EQ(address, output->data());
   std::ranges::fill(*output, std::byte{0x5a});
-  SqlValueAccess::CommitBytes(value, ByteCount{64}, SqlValueType::kBlob);
+  SqlValueAccess::CommitBytes(value, ByteCount{64}, SqlValueType::Blob);
   ASSERT_TRUE(value.blob_value().has_value());
   EXPECT_EQ(64U, value.blob_value()->size());
   EXPECT_TRUE(std::ranges::all_of(*value.blob_value(),
@@ -369,13 +369,13 @@ TEST(SqlValue, PreparesColumnStorageWithoutPublishingPartialBytes) {
   ASSERT_TRUE(output.has_value());
   ExpectNull(value);
   ASSERT_TRUE(CopyBytes(*output, AsBytes(text)).has_value());
-  SqlValueAccess::CommitBytes(value, ByteCount{text.size()}, SqlValueType::kText);
+  SqlValueAccess::CommitBytes(value, ByteCount{text.size()}, SqlValueType::Text);
   ExpectText(value, text);
   EXPECT_EQ(address, AsBytes(value.text_value()->bytes()).data());
   const auto rejected =
       SqlValueAccess::PrepareBytes(value, ByteCount{std::numeric_limits<std::size_t>::max()});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, rejected.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, rejected.error().code());
   ExpectNull(value);
   EXPECT_EQ(capacity, value.owned_capacity_bytes());
 }
@@ -387,7 +387,7 @@ TEST(SqlValue, SharedColumnOwnersRemainImmutableAndCloneIndependently) {
         ByteCount{text.size() + SqlValueAccess::kSharedColumnTerminatorBytes.value()});
     ASSERT_TRUE(CopyBytes(storage->mutable_view(), AsBytes(text)).has_value());
     std::weak_ptr<const ByteBuffer> lifetime = storage;
-    const auto type = blob ? SqlValueType::kBlob : SqlValueType::kText;
+    const auto type = blob ? SqlValueType::Blob : SqlValueType::Text;
     SqlValue first;
     SqlValue second;
     SqlValueAccess::ShareColumnBytes(first, storage, ByteCount{text.size()}, type);
@@ -519,7 +519,7 @@ TEST(SqlValue, CanonicalRetentionRejectsReserveOverflowWithoutChangingStorage) {
   const auto rejected = SqlValueAccess::RetainBytes(
       storage, storage.view(), ByteCount{std::numeric_limits<std::size_t>::max()});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ErrorCode::kTooLarge, rejected.error().code());
+  EXPECT_EQ(ErrorCode::TooLarge, rejected.error().code());
   EXPECT_EQ(address, storage.view().data());
   EXPECT_EQ("original", AsStringView(storage.view()));
 }
@@ -633,9 +633,9 @@ TEST(SqlValue, NormalizesNaNToNullAndPreservesInfinityAndSignedZero) {
 }
 
 TEST(SqlAffinity, NoneAndBlobAffinityAreNoOps) {
-  const SqlValue text = ApplyAffinity(TextValue("01"), TypeAffinity::kNone);
-  const SqlValue blob = ApplyAffinity(BlobValue("123"), TypeAffinity::kBlob);
-  const SqlValue integer = ApplyAffinity(SqlValue::Integer(7), TypeAffinity::kBlob);
+  const SqlValue text = ApplyAffinity(TextValue("01"), TypeAffinity::None);
+  const SqlValue blob = ApplyAffinity(BlobValue("123"), TypeAffinity::Blob);
+  const SqlValue integer = ApplyAffinity(SqlValue::Integer(7), TypeAffinity::Blob);
 
   ExpectText(text, "01");
   ExpectBlob(blob, "123");
@@ -655,7 +655,7 @@ TEST(SqlAffinity, TextAffinityUsesSQLiteNumericRendering) {
   };
 
   for (auto& [input, expected] : cases) {
-    ExpectText(ApplyAffinity(std::move(input), TypeAffinity::kText), expected);
+    ExpectText(ApplyAffinity(std::move(input), TypeAffinity::Text), expected);
   }
 }
 
@@ -690,7 +690,7 @@ TEST(SqlAffinity, TextAffinityMatchesSQLiteSeventeenDigitRealRendering) {
   for (const Case& test_case : cases) {
     SCOPED_TRACE(test_case.expected);
     ExpectText(
-        ApplyAffinity(SqlValue::Real(std::bit_cast<double>(test_case.bits)), TypeAffinity::kText),
+        ApplyAffinity(SqlValue::Real(std::bit_cast<double>(test_case.bits)), TypeAffinity::Text),
         test_case.expected);
   }
 }
@@ -706,11 +706,10 @@ TEST(SqlAffinity, SQLiteRealRenderingRoundTripsFiniteBinary64Values) {
       continue;
     }
 
-    const SqlValue text =
-        CastValue(SqlValue::Real(std::bit_cast<double>(state)), CastTarget::kText);
+    const SqlValue text = CastValue(SqlValue::Real(std::bit_cast<double>(state)), CastTarget::Text);
     const auto text_view = text.text_value();
     ASSERT_TRUE(text_view.has_value());
-    const SqlValue parsed = CastValue(TextValue(text_view->bytes()), CastTarget::kReal);
+    const SqlValue parsed = CastValue(TextValue(text_view->bytes()), CastTarget::Real);
 
     ASSERT_TRUE(parsed.real_value().has_value());
     EXPECT_EQ(state, std::bit_cast<std::uint64_t>(*parsed.real_value()))
@@ -726,55 +725,55 @@ TEST(SqlAffinity, NumericAndIntegerAffinityConvertCompleteDecimalSpellings) {
     double real;
   };
   const std::array cases{
-      Case{.input = "01", .type = SqlValueType::kInteger, .integer = 1, .real = 0.0},
-      Case{.input = "1.0", .type = SqlValueType::kInteger, .integer = 1, .real = 0.0},
-      Case{.input = "1e0", .type = SqlValueType::kInteger, .integer = 1, .real = 0.0},
-      Case{.input = " 1 ", .type = SqlValueType::kInteger, .integer = 1, .real = 0.0},
+      Case{.input = "01", .type = SqlValueType::Integer, .integer = 1, .real = 0.0},
+      Case{.input = "1.0", .type = SqlValueType::Integer, .integer = 1, .real = 0.0},
+      Case{.input = "1e0", .type = SqlValueType::Integer, .integer = 1, .real = 0.0},
+      Case{.input = " 1 ", .type = SqlValueType::Integer, .integer = 1, .real = 0.0},
       Case{
           .input = "9223372036854775807",
-          .type = SqlValueType::kInteger,
+          .type = SqlValueType::Integer,
           .integer = std::numeric_limits<std::int64_t>::max(),
           .real = 0.0,
       },
       Case{
           .input = "-9223372036854775808",
-          .type = SqlValueType::kInteger,
+          .type = SqlValueType::Integer,
           .integer = std::numeric_limits<std::int64_t>::min(),
           .real = 0.0,
       },
       Case{
           .input = "9223372036854775808",
-          .type = SqlValueType::kReal,
+          .type = SqlValueType::Real,
           .integer = 0,
           .real = 9223372036854775808.0,
       },
       Case{
           .input = "-9223372036854775809",
-          .type = SqlValueType::kReal,
+          .type = SqlValueType::Real,
           .integer = 0,
           .real = -9223372036854775808.0,
       },
       Case{
           .input = "9000000000000000001.",
-          .type = SqlValueType::kInteger,
+          .type = SqlValueType::Integer,
           .integer = 9000000000000000000,
           .real = 0.0,
       },
       Case{
           .input = "1e309",
-          .type = SqlValueType::kReal,
+          .type = SqlValueType::Real,
           .integer = 0,
           .real = std::numeric_limits<double>::infinity(),
       },
-      Case{.input = "1e-400", .type = SqlValueType::kInteger, .integer = 0, .real = 0.0},
+      Case{.input = "1e-400", .type = SqlValueType::Integer, .integer = 0, .real = 0.0},
   };
 
   for (const Case& test_case : cases) {
     SCOPED_TRACE(test_case.input);
-    const SqlValue numeric = ApplyAffinity(TextValue(test_case.input), TypeAffinity::kNumeric);
-    const SqlValue integer = ApplyAffinity(TextValue(test_case.input), TypeAffinity::kInteger);
+    const SqlValue numeric = ApplyAffinity(TextValue(test_case.input), TypeAffinity::Numeric);
+    const SqlValue integer = ApplyAffinity(TextValue(test_case.input), TypeAffinity::Integer);
     for (const SqlValue* result : {&numeric, &integer}) {
-      if (test_case.type == SqlValueType::kInteger) {
+      if (test_case.type == SqlValueType::Integer) {
         ExpectInteger(*result, test_case.integer);
       } else {
         ExpectReal(*result, test_case.real);
@@ -786,9 +785,9 @@ TEST(SqlAffinity, NumericAndIntegerAffinityConvertCompleteDecimalSpellings) {
 TEST(SqlAffinity, NumericAffinityLeavesIncompleteAndNonDecimalTextUnchanged) {
   for (const std::string_view input : {"1x", "", " ", "0x10", "+", "."}) {
     SCOPED_TRACE(input);
-    ExpectText(ApplyAffinity(TextValue(input), TypeAffinity::kNumeric), input);
+    ExpectText(ApplyAffinity(TextValue(input), TypeAffinity::Numeric), input);
   }
-  ExpectBlob(ApplyAffinity(BlobValue("123"), TypeAffinity::kNumeric), "123");
+  ExpectBlob(ApplyAffinity(BlobValue("123"), TypeAffinity::Numeric), "123");
 }
 
 TEST(SqlAffinity, NumericAffinityRetainsNonNumericTextStorage) {
@@ -797,7 +796,7 @@ TEST(SqlAffinity, NumericAffinityRetainsNonNumericTextStorage) {
   ASSERT_TRUE(input_view.has_value());
   const char* const original_data = input_view->data();
 
-  const SqlValue result = ApplyAffinity(std::move(input), TypeAffinity::kNumeric);
+  const SqlValue result = ApplyAffinity(std::move(input), TypeAffinity::Numeric);
 
   const auto result_view = result.text_value();
   ASSERT_TRUE(result_view.has_value());
@@ -805,21 +804,21 @@ TEST(SqlAffinity, NumericAffinityRetainsNonNumericTextStorage) {
 }
 
 TEST(SqlAffinity, RealAffinityMaterializesRealValuesOnlyForNumericInputs) {
-  ExpectReal(ApplyAffinity(SqlValue::Integer(7), TypeAffinity::kReal), 7.0);
-  ExpectReal(ApplyAffinity(TextValue("1"), TypeAffinity::kReal), 1.0);
-  ExpectReal(ApplyAffinity(TextValue("1.25"), TypeAffinity::kReal), 1.25);
-  const SqlValue negative_zero = ApplyAffinity(TextValue("-0.0"), TypeAffinity::kReal);
+  ExpectReal(ApplyAffinity(SqlValue::Integer(7), TypeAffinity::Real), 7.0);
+  ExpectReal(ApplyAffinity(TextValue("1"), TypeAffinity::Real), 1.0);
+  ExpectReal(ApplyAffinity(TextValue("1.25"), TypeAffinity::Real), 1.25);
+  const SqlValue negative_zero = ApplyAffinity(TextValue("-0.0"), TypeAffinity::Real);
   ASSERT_TRUE(negative_zero.real_value().has_value());
   EXPECT_FALSE(std::signbit(*negative_zero.real_value()));
-  ExpectText(ApplyAffinity(TextValue("1x"), TypeAffinity::kReal), "1x");
-  ExpectBlob(ApplyAffinity(BlobValue("1"), TypeAffinity::kReal), "1");
-  ExpectNull(ApplyAffinity(SqlValue{}, TypeAffinity::kReal));
+  ExpectText(ApplyAffinity(TextValue("1x"), TypeAffinity::Real), "1x");
+  ExpectBlob(ApplyAffinity(BlobValue("1"), TypeAffinity::Real), "1");
+  ExpectNull(ApplyAffinity(SqlValue{}, TypeAffinity::Real));
 }
 
 TEST(SqlNumericType, PreservesRealSyntaxAndUsesOriginalLengthIntegerFallback) {
   struct Case {
     std::string_view bytes;
-    SqlValueType type = SqlValueType::kInteger;
+    SqlValueType type = SqlValueType::Integer;
     std::int64_t integer = 0;
     double real = 0.0;
   };
@@ -827,34 +826,34 @@ TEST(SqlNumericType, PreservesRealSyntaxAndUsesOriginalLengthIntegerFallback) {
       Case{.bytes = std::string_view{"1\0e2", 4}, .integer = 1},
       Case{.bytes = std::string_view{"1 \0e2", 5}, .integer = 1},
       Case{.bytes = std::string_view{"9007199254740992\0x", 18},
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = 9007199254740992.0},
       Case{.bytes = "9007199254740993", .integer = INT64_C(9007199254740993)},
       Case{.bytes = std::string_view{"2251799813685247\0x", 18},
            .integer = INT64_C(2251799813685247)},
       Case{.bytes = std::string_view{"2251799813685248\0x", 18},
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = 2251799813685248.0},
       Case{.bytes = std::string_view{"-2251799813685248\0x", 19},
            .integer = -INT64_C(2251799813685248)},
       Case{.bytes = std::string_view{"-2251799813685249\0x", 19},
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = -2251799813685249.0},
       Case{.bytes = "9223372036854775807", .integer = std::numeric_limits<std::int64_t>::max()},
       Case{.bytes = "-9223372036854775808", .integer = std::numeric_limits<std::int64_t>::min()},
       Case{.bytes = std::string_view{"9223372036854775807\0x", 21},
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = 9223372036854775808.0},
       Case{.bytes = std::string_view{"-9223372036854775808\0x", 22},
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = -9223372036854775808.0},
-      Case{.bytes = std::string_view{"1.0\0x", 5}, .type = SqlValueType::kReal, .real = 1.0},
-      Case{.bytes = std::string_view{"1e0\0x", 5}, .type = SqlValueType::kReal, .real = 1.0},
-      Case{.bytes = "1e-400", .type = SqlValueType::kReal},
+      Case{.bytes = std::string_view{"1.0\0x", 5}, .type = SqlValueType::Real, .real = 1.0},
+      Case{.bytes = std::string_view{"1e0\0x", 5}, .type = SqlValueType::Real, .real = 1.0},
+      Case{.bytes = "1e-400", .type = SqlValueType::Real},
       Case{.bytes = "1e309",
-           .type = SqlValueType::kReal,
+           .type = SqlValueType::Real,
            .real = std::numeric_limits<double>::infinity()},
-      Case{.bytes = "-0.0", .type = SqlValueType::kReal, .real = -0.0},
+      Case{.bytes = "-0.0", .type = SqlValueType::Real, .real = -0.0},
       Case{.bytes = std::string_view{"-0\0e2", 5}},
   };
   for (const Case& test : cases) {
@@ -870,7 +869,7 @@ TEST(SqlNumericType, PreservesRealSyntaxAndUsesOriginalLengthIntegerFallback) {
     EXPECT_EQ(input_data, input.text_value()->data());
     EXPECT_EQ(test.bytes, input.text_value()->bytes());
     for (const SqlValue* observed : {&value, &borrowed}) {
-      if (test.type == SqlValueType::kInteger) {
+      if (test.type == SqlValueType::Integer) {
         ExpectInteger(*observed, test.integer);
       } else {
         ExpectReal(*observed, test.real);
@@ -920,8 +919,8 @@ TEST(SqlNumericType, RetainsUnconvertedOwnershipAndDistinctConversionPolicies) {
              std::numeric_limits<double>::infinity());
 
   ExpectReal(ApplyNumericType(TextValue("1.0")), 1.0);
-  ExpectInteger(ApplyAffinity(TextValue("1.0"), TypeAffinity::kNumeric), 1);
-  ExpectInteger(CastValue(TextValue("1.0"), CastTarget::kNumeric), 1);
+  ExpectInteger(ApplyAffinity(TextValue("1.0"), TypeAffinity::Numeric), 1);
+  ExpectInteger(CastValue(TextValue("1.0"), CastTarget::Numeric), 1);
   ExpectReal(CoerceNumericForArithmetic(TextValue("1.0")), 1.0);
 }
 
@@ -947,26 +946,26 @@ TEST(SqlCast, IntegerConsumesPrefixesTruncatesAndSaturates) {
   };
   for (const Case& test_case : cases) {
     SCOPED_TRACE(test_case.input);
-    ExpectInteger(CastValue(TextValue(test_case.input), CastTarget::kInteger), test_case.expected);
+    ExpectInteger(CastValue(TextValue(test_case.input), CastTarget::Integer), test_case.expected);
   }
 
-  ExpectInteger(CastValue(SqlValue::Real(3.9), CastTarget::kInteger), 3);
-  ExpectInteger(CastValue(SqlValue::Real(-3.9), CastTarget::kInteger), -3);
+  ExpectInteger(CastValue(SqlValue::Real(3.9), CastTarget::Integer), 3);
+  ExpectInteger(CastValue(SqlValue::Real(-3.9), CastTarget::Integer), -3);
   ExpectInteger(
-      CastValue(SqlValue::Real(std::numeric_limits<double>::infinity()), CastTarget::kInteger),
+      CastValue(SqlValue::Real(std::numeric_limits<double>::infinity()), CastTarget::Integer),
       std::numeric_limits<std::int64_t>::max());
-  ExpectInteger(CastValue(BlobValue("42x"), CastTarget::kInteger), 42);
-  ExpectNull(CastValue(SqlValue{}, CastTarget::kInteger));
+  ExpectInteger(CastValue(BlobValue("42x"), CastTarget::Integer), 42);
+  ExpectNull(CastValue(SqlValue{}, CastTarget::Integer));
 }
 
 TEST(SqlCast, RealConsumesDecimalPrefixesAndDefaultsToZero) {
-  ExpectReal(CastValue(TextValue("123.5abc"), CastTarget::kReal), 123.5);
-  ExpectReal(CastValue(TextValue("abc"), CastTarget::kReal), 0.0);
-  ExpectReal(CastValue(TextValue("1e309"), CastTarget::kReal),
+  ExpectReal(CastValue(TextValue("123.5abc"), CastTarget::Real), 123.5);
+  ExpectReal(CastValue(TextValue("abc"), CastTarget::Real), 0.0);
+  ExpectReal(CastValue(TextValue("1e309"), CastTarget::Real),
              std::numeric_limits<double>::infinity());
-  ExpectReal(CastValue(SqlValue::Integer(42), CastTarget::kReal), 42.0);
-  ExpectReal(CastValue(BlobValue("-2.5x"), CastTarget::kReal), -2.5);
-  ExpectNull(CastValue(SqlValue{}, CastTarget::kReal));
+  ExpectReal(CastValue(SqlValue::Integer(42), CastTarget::Real), 42.0);
+  ExpectReal(CastValue(BlobValue("-2.5x"), CastTarget::Real), -2.5);
+  ExpectNull(CastValue(SqlValue{}, CastTarget::Real));
 }
 
 TEST(SqlCast, RealUsesSQLiteDecimalToBinaryRounding) {
@@ -989,38 +988,38 @@ TEST(SqlCast, RealUsesSQLiteDecimalToBinaryRounding) {
 
   for (const Case& test_case : cases) {
     SCOPED_TRACE(test_case.input);
-    const SqlValue result = CastValue(TextValue(test_case.input), CastTarget::kReal);
+    const SqlValue result = CastValue(TextValue(test_case.input), CastTarget::Real);
     ASSERT_TRUE(result.real_value().has_value());
     EXPECT_EQ(test_case.expected_bits, std::bit_cast<std::uint64_t>(*result.real_value()));
   }
 }
 
 TEST(SqlCast, NumericUsesPrefixParsingAndSQLiteExactIntegerRange) {
-  ExpectInteger(CastValue(TextValue("123abc"), CastTarget::kNumeric), 123);
-  ExpectInteger(CastValue(TextValue("1.0"), CastTarget::kNumeric), 1);
-  ExpectInteger(CastValue(TextValue("9.223372036e14"), CastTarget::kNumeric), 922337203600000);
-  ExpectReal(CastValue(TextValue("9.223372036e15"), CastTarget::kNumeric), 9223372036000000.0);
-  ExpectInteger(CastValue(TextValue("2251799813685247.0"), CastTarget::kNumeric), 2251799813685247);
-  ExpectReal(CastValue(TextValue("2251799813685248.0"), CastTarget::kNumeric), 2251799813685248.0);
-  ExpectInteger(CastValue(TextValue("-2251799813685248.0"), CastTarget::kNumeric),
+  ExpectInteger(CastValue(TextValue("123abc"), CastTarget::Numeric), 123);
+  ExpectInteger(CastValue(TextValue("1.0"), CastTarget::Numeric), 1);
+  ExpectInteger(CastValue(TextValue("9.223372036e14"), CastTarget::Numeric), 922337203600000);
+  ExpectReal(CastValue(TextValue("9.223372036e15"), CastTarget::Numeric), 9223372036000000.0);
+  ExpectInteger(CastValue(TextValue("2251799813685247.0"), CastTarget::Numeric), 2251799813685247);
+  ExpectReal(CastValue(TextValue("2251799813685248.0"), CastTarget::Numeric), 2251799813685248.0);
+  ExpectInteger(CastValue(TextValue("-2251799813685248.0"), CastTarget::Numeric),
                 -2251799813685248);
-  ExpectInteger(CastValue(TextValue("abc"), CastTarget::kNumeric), 0);
+  ExpectInteger(CastValue(TextValue("abc"), CastTarget::Numeric), 0);
 
-  const SqlValue existing_real = CastValue(SqlValue::Real(13.0), CastTarget::kNumeric);
+  const SqlValue existing_real = CastValue(SqlValue::Real(13.0), CastTarget::Numeric);
   ExpectReal(existing_real, 13.0);
 }
 
 TEST(SqlCast, TextAndBlobCastsUseCanonicalTextBytes) {
-  ExpectText(CastValue(SqlValue::Integer(123), CastTarget::kText), "123");
-  ExpectText(CastValue(SqlValue::Real(1.0), CastTarget::kText), "1.0");
-  ExpectText(CastValue(SqlValue::Real(-0.0), CastTarget::kText), "0.0");
-  ExpectText(CastValue(BlobValue(std::string{"a\0b", 3}), CastTarget::kText),
+  ExpectText(CastValue(SqlValue::Integer(123), CastTarget::Text), "123");
+  ExpectText(CastValue(SqlValue::Real(1.0), CastTarget::Text), "1.0");
+  ExpectText(CastValue(SqlValue::Real(-0.0), CastTarget::Text), "0.0");
+  ExpectText(CastValue(BlobValue(std::string{"a\0b", 3}), CastTarget::Text),
              std::string{"a\0b", 3});
-  ExpectBlob(CastValue(TextValue(std::string{"a\0b", 3}), CastTarget::kBlob),
+  ExpectBlob(CastValue(TextValue(std::string{"a\0b", 3}), CastTarget::Blob),
              std::string{"a\0b", 3});
-  ExpectBlob(CastValue(SqlValue::Real(1.0), CastTarget::kBlob), "1.0");
-  ExpectNull(CastValue(SqlValue{}, CastTarget::kText));
-  ExpectNull(CastValue(SqlValue{}, CastTarget::kBlob));
+  ExpectBlob(CastValue(SqlValue::Real(1.0), CastTarget::Blob), "1.0");
+  ExpectNull(CastValue(SqlValue{}, CastTarget::Text));
+  ExpectNull(CastValue(SqlValue{}, CastTarget::Blob));
 }
 
 TEST(SqlNumericCoercion, ObservesRealNumbersWithoutChangingArgumentStorage) {
@@ -1066,12 +1065,12 @@ TEST(SqlNumericCoercion, BitwiseIntegerConversionDoesNotRequireOwnedCopies) {
 }
 
 TEST(SqlNumericCoercion, TruthConversionMatchesSQLiteNumericPrefixes) {
-  EXPECT_EQ(EvaluateSqlTruth(SqlValue{}), SqlTruthValue::kNull);
-  EXPECT_EQ(EvaluateSqlTruth(SqlValue::Integer(0)), SqlTruthValue::kFalse);
-  EXPECT_EQ(EvaluateSqlTruth(SqlValue::Real(-0.0)), SqlTruthValue::kFalse);
-  EXPECT_EQ(EvaluateSqlTruth(TextValue("2x")), SqlTruthValue::kTrue);
-  EXPECT_EQ(EvaluateSqlTruth(TextValue("abc")), SqlTruthValue::kFalse);
-  EXPECT_EQ(EvaluateSqlTruth(BlobValue("-3.5tail")), SqlTruthValue::kTrue);
+  EXPECT_EQ(EvaluateSqlTruth(SqlValue{}), SqlTruthValue::Null);
+  EXPECT_EQ(EvaluateSqlTruth(SqlValue::Integer(0)), SqlTruthValue::False);
+  EXPECT_EQ(EvaluateSqlTruth(SqlValue::Real(-0.0)), SqlTruthValue::False);
+  EXPECT_EQ(EvaluateSqlTruth(TextValue("2x")), SqlTruthValue::True);
+  EXPECT_EQ(EvaluateSqlTruth(TextValue("abc")), SqlTruthValue::False);
+  EXPECT_EQ(EvaluateSqlTruth(BlobValue("-3.5tail")), SqlTruthValue::True);
 }
 
 TEST(SqlValueComparison, OrdersSQLiteStorageClassesAndBinaryPayloads) {
@@ -1123,32 +1122,31 @@ TEST(SqlValueComparison, ExposesExactPrimitiveNumericOrdering) {
 
 TEST(SqlComparison, PropagatesNullForOrdinaryOperators) {
   for (const SqlComparison comparison :
-       {SqlComparison::kEqual, SqlComparison::kNotEqual, SqlComparison::kLess,
-        SqlComparison::kLessEqual, SqlComparison::kGreater, SqlComparison::kGreaterEqual}) {
-    EXPECT_EQ(SqlTruthValue::kNull,
+       {SqlComparison::Equal, SqlComparison::NotEqual, SqlComparison::Less,
+        SqlComparison::LessEqual, SqlComparison::Greater, SqlComparison::GreaterEqual}) {
+    EXPECT_EQ(SqlTruthValue::Null,
               EvaluateSqlComparison(SqlValue{}, SqlValue::Integer(1), comparison));
-    EXPECT_EQ(SqlTruthValue::kNull,
+    EXPECT_EQ(SqlTruthValue::Null,
               EvaluateSqlComparison(SqlValue::Integer(1), SqlValue{}, comparison));
   }
-  EXPECT_EQ(SqlTruthValue::kTrue, EvaluateSqlComparison(SqlValue::Integer(1), SqlValue::Real(1.0),
-                                                        SqlComparison::kEqual));
-  EXPECT_EQ(SqlTruthValue::kFalse,
-            EvaluateSqlComparison(SqlValue::Integer(1), TextValue("1"), SqlComparison::kEqual));
+  EXPECT_EQ(SqlTruthValue::True,
+            EvaluateSqlComparison(SqlValue::Integer(1), SqlValue::Real(1.0), SqlComparison::Equal));
+  EXPECT_EQ(SqlTruthValue::False,
+            EvaluateSqlComparison(SqlValue::Integer(1), TextValue("1"), SqlComparison::Equal));
 }
 
 TEST(SqlComparison, IsAndIsNotCompareNullAsAValue) {
-  EXPECT_EQ(SqlTruthValue::kTrue,
-            EvaluateSqlComparison(SqlValue{}, SqlValue{}, SqlComparison::kIs));
-  EXPECT_EQ(SqlTruthValue::kFalse,
-            EvaluateSqlComparison(SqlValue{}, SqlValue{}, SqlComparison::kIsNot));
-  EXPECT_EQ(SqlTruthValue::kFalse,
-            EvaluateSqlComparison(SqlValue::Integer(1), SqlValue{}, SqlComparison::kIs));
-  EXPECT_EQ(SqlTruthValue::kTrue,
-            EvaluateSqlComparison(SqlValue::Integer(1), SqlValue{}, SqlComparison::kIsNot));
-  EXPECT_EQ(SqlTruthValue::kTrue,
-            EvaluateSqlComparison(SqlValue::Integer(1), SqlValue::Real(1.0), SqlComparison::kIs));
-  EXPECT_EQ(SqlTruthValue::kFalse,
-            EvaluateSqlComparison(SqlValue::Integer(1), TextValue("1"), SqlComparison::kIs));
+  EXPECT_EQ(SqlTruthValue::True, EvaluateSqlComparison(SqlValue{}, SqlValue{}, SqlComparison::Is));
+  EXPECT_EQ(SqlTruthValue::False,
+            EvaluateSqlComparison(SqlValue{}, SqlValue{}, SqlComparison::IsNot));
+  EXPECT_EQ(SqlTruthValue::False,
+            EvaluateSqlComparison(SqlValue::Integer(1), SqlValue{}, SqlComparison::Is));
+  EXPECT_EQ(SqlTruthValue::True,
+            EvaluateSqlComparison(SqlValue::Integer(1), SqlValue{}, SqlComparison::IsNot));
+  EXPECT_EQ(SqlTruthValue::True,
+            EvaluateSqlComparison(SqlValue::Integer(1), SqlValue::Real(1.0), SqlComparison::Is));
+  EXPECT_EQ(SqlTruthValue::False,
+            EvaluateSqlComparison(SqlValue::Integer(1), TextValue("1"), SqlComparison::Is));
 }
 
 }  // namespace

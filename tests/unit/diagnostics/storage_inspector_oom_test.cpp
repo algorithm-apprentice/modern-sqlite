@@ -32,15 +32,15 @@ int main() {
   fail_allocations = true;
   const auto rendered = modern_sqlite::RenderStorageInspectionJson(report);
   fail_allocations = false;
-  if (rendered.has_value() || rendered.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+  if (rendered.has_value() || rendered.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
     return 1;
   }
 
   fail_allocations = true;
   const auto fatal =
-      modern_sqlite::RenderStorageInspectionErrorJson(modern_sqlite::ErrorCode::kCannotOpen);
+      modern_sqlite::RenderStorageInspectionErrorJson(modern_sqlite::ErrorCode::CannotOpen);
   fail_allocations = false;
-  if (fatal.has_value() || fatal.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+  if (fatal.has_value() || fatal.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
     return 1;
   }
   return 0;

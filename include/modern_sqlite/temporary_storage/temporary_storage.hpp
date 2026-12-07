@@ -37,12 +37,12 @@ class BoundedTopNAccess;
 }  // namespace temporary_storage_detail
 
 enum class TemporaryStoreMode : std::uint8_t {
-  kFile,
-  kMemory,
+  File,
+  Memory,
 };
 
 struct TemporaryStorageOptions {
-  TemporaryStoreMode mode = TemporaryStoreMode::kFile;
+  TemporaryStoreMode mode = TemporaryStoreMode::File;
   std::optional<ByteCount> sorter_memory_threshold{};
 
   constexpr auto operator<=>(const TemporaryStorageOptions&) const noexcept = default;
@@ -165,11 +165,11 @@ struct RecordSorterDescriptor {
 };
 
 enum class EphemeralRelationPurpose : std::uint8_t {
-  kMembership,
-  kLookup,
+  Membership,
+  Lookup,
   ReusableMembership,
-  kMaterialized,
-  kQueue,
+  Materialized,
+  Queue,
 };
 
 struct EphemeralRelationDescriptor {
@@ -178,29 +178,29 @@ struct EphemeralRelationDescriptor {
   // Referenced collations must outlive every relation created from the descriptor.
   std::vector<IndexColumnOrder> key_columns{};
   RecordCodecOptions record_options{};
-  EphemeralRelationPurpose purpose = EphemeralRelationPurpose::kMembership;
+  EphemeralRelationPurpose purpose = EphemeralRelationPurpose::Membership;
   bool track_nulls = false;
   bool prefer_in_memory_hash = false;
 };
 
 enum class EphemeralInsertMode : std::uint8_t {
-  kKeepExisting,
-  kReplaceExisting,
+  KeepExisting,
+  ReplaceExisting,
 };
 
 enum class EphemeralInsertResult : std::uint8_t {
-  kInserted,
-  kDuplicate,
-  kReplaced,
+  Inserted,
+  Duplicate,
+  Replaced,
 };
 
 enum class EphemeralRelationState : std::uint8_t {
-  kWriting,
-  kPositioned,
-  kExhausted,
-  kClosed,
-  kLookupReady,
-  kLookupPositioned,
+  Writing,
+  Positioned,
+  Exhausted,
+  Closed,
+  LookupReady,
+  LookupPositioned,
 };
 
 [[nodiscard]] std::string_view EphemeralRelationStateName(EphemeralRelationState state) noexcept;
@@ -262,10 +262,10 @@ class EphemeralRelation final {
 };
 
 enum class RecordSorterState : std::uint8_t {
-  kWriting,
-  kPositioned,
-  kExhausted,
-  kClosed,
+  Writing,
+  Positioned,
+  Exhausted,
+  Closed,
 };
 
 [[nodiscard]] std::string_view RecordSorterStateName(RecordSorterState state) noexcept;
@@ -314,16 +314,16 @@ class RecordSorter final {
 };
 
 enum class BoundedTopNState : std::uint8_t {
-  kWriting,
-  kCandidatePending,
-  kPositioned,
-  kExhausted,
-  kClosed,
+  Writing,
+  CandidatePending,
+  Positioned,
+  Exhausted,
+  Closed,
 };
 
 enum class TopNCheckResult : std::uint8_t {
-  kRejected,
-  kAccepted,
+  Rejected,
+  Accepted,
 };
 
 [[nodiscard]] std::string_view BoundedTopNStateName(BoundedTopNState state) noexcept;

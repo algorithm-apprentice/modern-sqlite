@@ -11,87 +11,87 @@
 namespace modern_sqlite {
 
 enum class ErrorCode : std::int32_t {
-  kGeneric = 1,
-  kInternal = 2,
-  kPermissionDenied = 3,
-  kAborted = 4,
-  kBusy = 5,
-  kLocked = 6,
-  kOutOfMemory = 7,
-  kReadOnly = 8,
-  kInterrupted = 9,
-  kIo = 10,
-  kCorruption = 11,
-  kNotFound = 12,
-  kFull = 13,
-  kCannotOpen = 14,
-  kProtocol = 15,
-  kEmpty = 16,
-  kSchemaChanged = 17,
-  kTooLarge = 18,
-  kConstraint = 19,
-  kTypeMismatch = 20,
-  kMisuse = 21,
-  kNoLargeFileSupport = 22,
-  kAuthorization = 23,
-  kFormat = 24,
-  kOutOfRange = 25,
-  kNotDatabase = 26,
+  Generic = 1,
+  Internal = 2,
+  PermissionDenied = 3,
+  Aborted = 4,
+  Busy = 5,
+  Locked = 6,
+  OutOfMemory = 7,
+  ReadOnly = 8,
+  Interrupted = 9,
+  Io = 10,
+  Corruption = 11,
+  NotFound = 12,
+  Full = 13,
+  CannotOpen = 14,
+  Protocol = 15,
+  Empty = 16,
+  SchemaChanged = 17,
+  TooLarge = 18,
+  Constraint = 19,
+  TypeMismatch = 20,
+  Misuse = 21,
+  NoLargeFileSupport = 22,
+  Authorization = 23,
+  Format = 24,
+  OutOfRange = 25,
+  NotDatabase = 26,
 };
 
 [[nodiscard]] constexpr std::string_view ErrorCodeName(ErrorCode code) noexcept {
   switch (code) {
-    case ErrorCode::kGeneric:
+    case ErrorCode::Generic:
       return "generic";
-    case ErrorCode::kInternal:
+    case ErrorCode::Internal:
       return "internal";
-    case ErrorCode::kPermissionDenied:
+    case ErrorCode::PermissionDenied:
       return "permission_denied";
-    case ErrorCode::kAborted:
+    case ErrorCode::Aborted:
       return "aborted";
-    case ErrorCode::kBusy:
+    case ErrorCode::Busy:
       return "busy";
-    case ErrorCode::kLocked:
+    case ErrorCode::Locked:
       return "locked";
-    case ErrorCode::kOutOfMemory:
+    case ErrorCode::OutOfMemory:
       return "out_of_memory";
-    case ErrorCode::kReadOnly:
+    case ErrorCode::ReadOnly:
       return "read_only";
-    case ErrorCode::kInterrupted:
+    case ErrorCode::Interrupted:
       return "interrupted";
-    case ErrorCode::kIo:
+    case ErrorCode::Io:
       return "io";
-    case ErrorCode::kCorruption:
+    case ErrorCode::Corruption:
       return "corruption";
-    case ErrorCode::kNotFound:
+    case ErrorCode::NotFound:
       return "not_found";
-    case ErrorCode::kFull:
+    case ErrorCode::Full:
       return "full";
-    case ErrorCode::kCannotOpen:
+    case ErrorCode::CannotOpen:
       return "cannot_open";
-    case ErrorCode::kProtocol:
+    case ErrorCode::Protocol:
       return "protocol";
-    case ErrorCode::kEmpty:
+    case ErrorCode::Empty:
       return "empty";
-    case ErrorCode::kSchemaChanged:
+    case ErrorCode::SchemaChanged:
       return "schema_changed";
-    case ErrorCode::kTooLarge:
+    case ErrorCode::TooLarge:
       return "too_large";
-    case ErrorCode::kConstraint:
+    case ErrorCode::Constraint:
       return "constraint";
-    case ErrorCode::kTypeMismatch:
+    case ErrorCode::TypeMismatch:
       return "type_mismatch";
-    case ErrorCode::kMisuse:
+    case ErrorCode::Misuse:
       return "misuse";
-    case ErrorCode::kNoLargeFileSupport:
+    case ErrorCode::NoLargeFileSupport:
       return "no_large_file_support";
-    case ErrorCode::kAuthorization:
+    case ErrorCode::Authorization:
       return "authorization";
-    case ErrorCode::kFormat:
+    case ErrorCode::Format:
       return "format";
-    case ErrorCode::kOutOfRange:
+    case ErrorCode::OutOfRange:
       return "out_of_range";
-    case ErrorCode::kNotDatabase:
+    case ErrorCode::NotDatabase:
       return "not_database";
   }
   return "unknown";
@@ -102,8 +102,8 @@ enum class ErrorCode : std::int32_t {
 }
 
 enum class SqliteCodeMappingError {
-  kNotAnError,
-  kUnknownPrimaryCode,
+  NotAnError,
+  UnknownPrimaryCode,
 };
 
 class Error final {

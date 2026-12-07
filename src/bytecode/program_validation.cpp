@@ -137,7 +137,7 @@ class InstructionChecker final {
     auto& owner = owners[id.value()];
     if (owner.has_value() && *owner != region) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidSubroutineControl, instruction, id.value()));
+          ErrorAt(ProgramErrorCode::InvalidSubroutineControl, instruction, id.value()));
     }
     owner = region;
     return {};
@@ -145,7 +145,7 @@ class InstructionChecker final {
 
   [[nodiscard]] ProgramResult<void> CheckRegister(RegisterId id, std::size_t instruction) const {
     if (id.value() >= input.register_count) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegister, instruction, id.value()));
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegister, instruction, id.value()));
     }
     return {};
   }
@@ -156,7 +156,7 @@ class InstructionChecker final {
     const std::uint64_t end = begin + count;
     if (begin > input.register_count || end > input.register_count) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidRegisterRange, instruction.value(), end));
+          ErrorAt(ProgramErrorCode::InvalidRegisterRange, instruction.value(), end));
     }
     return {};
   }
@@ -165,7 +165,7 @@ class InstructionChecker final {
       CursorId id, std::size_t instruction,
       CursorOperandAccess access = CursorOperandAccess::Exclusive) {
     if (id.value() >= input.cursors.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursor, instruction, id.value()));
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursor, instruction, id.value()));
     }
     if (ownership.has_value() &&
         (access == CursorOperandAccess::Exclusive || input.coroutines.empty())) {
@@ -182,7 +182,7 @@ class InstructionChecker final {
 
   [[nodiscard]] ProgramResult<void> CheckWriteCursor(WriteCursorId id, std::size_t instruction) {
     if (id.value() >= input.write_cursors.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursor, instruction, id.value()));
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursor, instruction, id.value()));
     }
     return ownership.has_value() ? CheckOwner(ownership->write_cursors, id, instruction)
                                  : ProgramResult<void>{};
@@ -190,7 +190,7 @@ class InstructionChecker final {
 
   [[nodiscard]] ProgramResult<void> CheckSorter(SorterId id, std::size_t instruction) {
     if (id.value() >= input.sorters.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidSorter, instruction, id.value()));
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidSorter, instruction, id.value()));
     }
     if (ownership.has_value()) {
       const InstructionOwnership active_ownership = *ownership;
@@ -207,7 +207,7 @@ class InstructionChecker final {
 
   [[nodiscard]] ProgramResult<void> CheckTopN(TopNId id, std::size_t instruction) {
     if (id.value() >= input.top_ns.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidTopN, instruction, id.value()));
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidTopN, instruction, id.value()));
     }
     return ownership.has_value() ? CheckOwner(ownership->top_ns, id, instruction)
                                  : ProgramResult<void>{};
@@ -215,7 +215,7 @@ class InstructionChecker final {
 
   [[nodiscard]] ProgramResult<void> CheckRelation(RelationId id, std::size_t instruction) {
     if (id.value() >= input.relations.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRelation, instruction, id.value()));
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRelation, instruction, id.value()));
     }
     return ownership.has_value() ? CheckOwner(ownership->relations, id, instruction)
                                  : ProgramResult<void>{};
@@ -225,14 +225,14 @@ class InstructionChecker final {
                                                           std::size_t instruction) const {
     if (id.value() >= input.record_comparisons.size()) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidRecordComparison, instruction, id.value()));
+          ErrorAt(ProgramErrorCode::InvalidRecordComparison, instruction, id.value()));
     }
     return {};
   }
 
   [[nodiscard]] ProgramResult<void> CheckAggregate(AggregateId id, std::size_t instruction) {
     if (id.value() >= input.aggregates.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregate, instruction, id.value()));
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidAggregate, instruction, id.value()));
     }
     return ownership.has_value() ? CheckOwner(ownership->aggregates, id, instruction)
                                  : ProgramResult<void>{};
@@ -240,7 +240,7 @@ class InstructionChecker final {
 
   [[nodiscard]] ProgramResult<void> CheckSymbol(SymbolId id, std::size_t instruction) const {
     if (id.value() >= input.symbols.size()) {
-      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidSymbol, instruction, id.value()));
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidSymbol, instruction, id.value()));
     }
     return {};
   }
@@ -249,7 +249,7 @@ class InstructionChecker final {
                                                 std::size_t instruction) const {
     if (address.value() >= input.instructions.size()) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kInvalidBranchTarget, instruction, address.value()));
+          ErrorAt(ProgramErrorCode::InvalidBranchTarget, instruction, address.value()));
     }
     return {};
   }
@@ -278,35 +278,35 @@ class InstructionChecker final {
       return {};
     } else if constexpr (std::is_same_v<Operation, CurrentTimeInstruction>) {
       if (!IsValid(operation.kind)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, HaltConstraintInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert &&
-          input.statement_kind != ProgramStatementKind::kUpdate &&
-          input.statement_kind != ProgramStatementKind::kDelete) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert &&
+          input.statement_kind != ProgramStatementKind::Update &&
+          input.statement_kind != ProgramStatementKind::Delete) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
-      if (!IsValid(operation.action) || operation.action == BytecodeConflictAction::kIgnore) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+      if (!IsValid(operation.action) || operation.action == BytecodeConflictAction::Ignore) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (operation.message.value() >= input.constants.size() ||
-          input.constants[operation.message.value()].type() != SqlValueType::kText) {
+          input.constants[operation.message.value()].type() != SqlValueType::Text) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidConstant, index, operation.message.value()));
+            ErrorAt(ProgramErrorCode::InvalidConstant, index, operation.message.value()));
       }
       return {};
     } else if constexpr (std::is_same_v<Operation, RaiseInstruction>) {
       if (!IsValid(operation.action)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
-      if (operation.action == BytecodeConflictAction::kIgnore) {
+      if (operation.action == BytecodeConflictAction::Ignore) {
         if (operation.message.has_value()) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegister, index));
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegister, index));
         }
       } else {
         if (!operation.message.has_value()) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegister, index));
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegister, index));
         }
         if (auto result = CheckRegister(*operation.message, index); !result) {
           return result;
@@ -315,19 +315,19 @@ class InstructionChecker final {
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, StrictTypeCheckInstruction>) {
       if (!IsValid(operation.type)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (operation.message.value() >= input.constants.size() ||
-          input.constants[operation.message.value()].type() != SqlValueType::kText) {
+          input.constants[operation.message.value()].type() != SqlValueType::Text) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidConstant, index, operation.message.value()));
+            ErrorAt(ProgramErrorCode::InvalidConstant, index, operation.message.value()));
       }
       return CheckRegister(operation.value, index);
     } else if constexpr (std::is_same_v<Operation, CallSubroutineInstruction> ||
                          std::is_same_v<Operation, ReturnSubroutineInstruction>) {
       if (operation.subroutine.value() >= input.subroutines.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidSubroutine, index, operation.subroutine.value()));
+            ErrorAt(ProgramErrorCode::InvalidSubroutine, index, operation.subroutine.value()));
       }
       return {};
     } else if constexpr (std::is_same_v<Operation, InitCoroutineInstruction> ||
@@ -351,7 +351,7 @@ class InstructionChecker final {
           const std::uint64_t destination = operation.first_destination->value();
           if (source < destination + descriptor.output_count &&
               destination < source + descriptor.output_count) {
-            return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index));
+            return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegisterRange, index));
           }
         }
         return CheckTarget(operation.exhausted_target, index);
@@ -361,13 +361,13 @@ class InstructionChecker final {
     } else if constexpr (std::is_same_v<Operation, LoadConstantInstruction>) {
       if (operation.constant.value() >= input.constants.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidConstant, index, operation.constant.value()));
+            ErrorAt(ProgramErrorCode::InvalidConstant, index, operation.constant.value()));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, LoadParameterInstruction>) {
       if (operation.parameter.value() >= input.parameter_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidParameter, index, operation.parameter.value()));
+            ErrorAt(ProgramErrorCode::InvalidParameter, index, operation.parameter.value()));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, CopyInstruction>) {
@@ -377,7 +377,7 @@ class InstructionChecker final {
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, EncodeRecordInstruction>) {
       if (operation.value_count == 0U) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegisterRange, index));
       }
       if (auto result = CheckRange(operation.first_value, operation.value_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -389,12 +389,12 @@ class InstructionChecker final {
       }
       if (operation.output.value() >= operation.first_value.value() &&
           operation.output.value() - operation.first_value.value() < operation.value_count) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegisterRange, index));
       }
       return {};
     } else if constexpr (std::is_same_v<Operation, MoveInstruction>) {
       if (operation.count == 0U) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegisterRange, index));
       }
       const InstructionAddress address{static_cast<std::uint32_t>(index)};
       if (auto result = CheckRange(operation.first_input, operation.count, address); !result) {
@@ -405,12 +405,12 @@ class InstructionChecker final {
       }
       if (operation.first_input.value() < operation.first_output.value() + operation.count &&
           operation.first_output.value() < operation.first_input.value() + operation.count) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegisterRange, index));
       }
       return {};
     } else if constexpr (std::is_same_v<Operation, UnaryInstruction>) {
       if (!IsValid(operation.operation)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (auto result = CheckRegister(operation.input, index); !result) {
         return result;
@@ -418,7 +418,7 @@ class InstructionChecker final {
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, BinaryInstruction>) {
       if (!IsValid(operation.operation)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (auto result = CheckRegister(operation.left, index); !result) {
         return result;
@@ -429,7 +429,7 @@ class InstructionChecker final {
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, ApplyAffinityInstruction>) {
       if (!IsValid(operation.affinity)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (auto result = CheckRegister(operation.input, index); !result) {
         return result;
@@ -444,7 +444,7 @@ class InstructionChecker final {
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, CastInstruction>) {
       if (!IsValid(operation.target)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (auto result = CheckRegister(operation.input, index); !result) {
         return result;
@@ -452,7 +452,7 @@ class InstructionChecker final {
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, CompareInstruction>) {
       if (!IsValid(operation.comparison) || !IsValid(operation.affinity)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (auto result = CheckSymbol(operation.collation, index); !result) {
         return result;
@@ -481,7 +481,7 @@ class InstructionChecker final {
       return CheckTarget(operation.target, index);
     } else if constexpr (std::is_same_v<Operation, JumpIfInstruction>) {
       if (!IsValid(operation.condition)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (auto result = CheckRegister(operation.input, index); !result) {
         return result;
@@ -494,12 +494,12 @@ class InstructionChecker final {
       }
       return CheckTarget(operation.already_seen_target, index);
     } else if constexpr (std::is_same_v<Operation, ResultRowInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kSelect) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Select) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (operation.count != input.result_columns.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kResultShapeMismatch, index, operation.count));
+            ErrorAt(ProgramErrorCode::ResultShapeMismatch, index, operation.count));
       }
       return CheckRange(operation.first, operation.count,
                         InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -519,23 +519,23 @@ class InstructionChecker final {
       }
       if (mutation_cursor_ids[operation.cursor.value()]) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index, operation.cursor.value()));
       }
       return {};
     } else if constexpr (std::is_same_v<Operation, OpenMutationCursorInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kDelete &&
-          input.statement_kind != ProgramStatementKind::kUpdate &&
-          input.statement_kind != ProgramStatementKind::kSchemaDdl) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Delete &&
+          input.statement_kind != ProgramStatementKind::Update &&
+          input.statement_kind != ProgramStatementKind::SchemaDdl) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
-      if (input.transaction_access != ProgramTransactionAccess::kWrite) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.transaction_access != ProgramTransactionAccess::Write) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kRowIdOperationRequiresRowIdTable, index,
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::RowIdTable) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::RowIdOperationRequiresRowIdTable, index,
                                        operation.cursor.value()));
       }
       return ProgramResult<void>{};
@@ -545,7 +545,7 @@ class InstructionChecker final {
       }
       if (input.write_cursors[operation.cursor.value()].pending_root) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return ProgramResult<void>{};
     } else if constexpr (std::is_same_v<Operation, CloseWriteCursorInstruction>) {
@@ -554,9 +554,9 @@ class InstructionChecker final {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kVirtualTable) {
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::VirtualTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (operation.has_idx_str) {
         if (auto result = CheckSymbol(operation.idx_str, index); !result) {
@@ -567,7 +567,7 @@ class InstructionChecker final {
         if (operation.first_argument.value() > input.register_count ||
             operation.argument_count > input.register_count - operation.first_argument.value()) {
           return std::unexpected(
-              ErrorAt(ProgramErrorCode::kInvalidRegister, index, operation.first_argument.value()));
+              ErrorAt(ProgramErrorCode::InvalidRegister, index, operation.first_argument.value()));
         }
       }
       return CheckTarget(operation.empty_target, index);
@@ -575,39 +575,39 @@ class InstructionChecker final {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex ||
-          input.cursors[operation.cursor.value()].storage == CursorStorageKind::kVirtualTable) {
+      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralIndex ||
+          input.cursors[operation.cursor.value()].storage == CursorStorageKind::VirtualTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckTarget(operation.empty_target, index);
     } else if constexpr (std::is_same_v<Operation, NextInstruction>) {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex) {
+      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralIndex) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckTarget(operation.next_target, index);
     } else if constexpr (std::is_same_v<Operation, LastInstruction>) {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex ||
-          input.cursors[operation.cursor.value()].storage == CursorStorageKind::kVirtualTable) {
+      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralIndex ||
+          input.cursors[operation.cursor.value()].storage == CursorStorageKind::VirtualTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckTarget(operation.empty_target, index);
     } else if constexpr (std::is_same_v<Operation, PreviousInstruction>) {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex ||
-          input.cursors[operation.cursor.value()].storage == CursorStorageKind::kVirtualTable) {
+      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::EphemeralIndex ||
+          input.cursors[operation.cursor.value()].storage == CursorStorageKind::VirtualTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckTarget(operation.previous_target, index);
     } else if constexpr (std::is_same_v<Operation, ClearRowIdListInstruction>) {
@@ -629,10 +629,10 @@ class InstructionChecker final {
         return result;
       }
       if (!IsValid(operation.mode)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kRowIdOperationRequiresRowIdTable, index,
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::RowIdTable) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::RowIdOperationRequiresRowIdTable, index,
                                        operation.cursor.value()));
       }
       if (auto result = CheckRegister(operation.key, index); !result) {
@@ -643,8 +643,8 @@ class InstructionChecker final {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kRowIdOperationRequiresRowIdTable, index,
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::RowIdTable) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::RowIdOperationRequiresRowIdTable, index,
                                        operation.cursor.value()));
       }
       return CheckRegister(operation.key, index);
@@ -654,16 +654,16 @@ class InstructionChecker final {
         return result;
       }
       if (!IsValid(operation.mode)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kIndex) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kIndexOperationRequiresIndex, index,
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::Index) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::IndexOperationRequiresIndex, index,
                                        operation.cursor.value()));
       }
       const ReadCursorDescriptor& cursor = input.cursors[operation.cursor.value()];
       if (operation.key_count == 0U || operation.key_count > cursor.index_columns.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
       }
       if (auto result = CheckRange(operation.first_key, operation.key_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -681,14 +681,14 @@ class InstructionChecker final {
         return result;
       }
       const ReadCursorDescriptor& cursor = input.cursors[operation.cursor.value()];
-      if (cursor.storage != CursorStorageKind::kEphemeralIndex || !cursor.relation.has_value()) {
+      if (cursor.storage != CursorStorageKind::EphemeralIndex || !cursor.relation.has_value()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       const OrderingRecordDescriptor& relation = input.relations[cursor.relation->value()];
       if (operation.key_count == 0U || operation.key_count > relation.key_field_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
       }
       if (auto result = CheckRange(operation.first_key, operation.key_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -708,12 +708,12 @@ class InstructionChecker final {
       }
       if (operation.field.value() >= input.cursors[operation.cursor.value()].fields.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidField, index, operation.field.value()));
+            ErrorAt(ProgramErrorCode::InvalidField, index, operation.field.value()));
       }
       if constexpr (std::is_same_v<Operation, ReadFieldInstruction>) {
         if (operation.missing_value_affinity.has_value() &&
             !IsValid(*operation.missing_value_affinity)) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
         }
       } else {
         if (auto result = CheckSymbol(operation.function, index); !result) {
@@ -729,10 +729,10 @@ class InstructionChecker final {
           !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable &&
-          input.cursors[operation.cursor.value()].storage != CursorStorageKind::kEphemeralTable &&
-          input.cursors[operation.cursor.value()].storage != CursorStorageKind::kVirtualTable) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kRowIdOperationRequiresRowIdTable, index,
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::RowIdTable &&
+          input.cursors[operation.cursor.value()].storage != CursorStorageKind::EphemeralTable &&
+          input.cursors[operation.cursor.value()].storage != CursorStorageKind::VirtualTable) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::RowIdOperationRequiresRowIdTable, index,
                                        operation.cursor.value()));
       }
       return CheckRegister(operation.output, index);
@@ -744,27 +744,27 @@ class InstructionChecker final {
   [[nodiscard]] ProgramResult<void> CheckMutationAndSchemaInstructions(const Operation& operation,
                                                                        std::size_t index) {
     if constexpr (std::is_same_v<Operation, ResolveInsertRowIdInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert &&
-          input.statement_kind != ProgramStatementKind::kCreateTable &&
-          input.statement_kind != ProgramStatementKind::kCreateIndex &&
-          input.statement_kind != ProgramStatementKind::kSchemaDdl &&
-          input.statement_kind != ProgramStatementKind::kAnalyze) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert &&
+          input.statement_kind != ProgramStatementKind::CreateTable &&
+          input.statement_kind != ProgramStatementKind::CreateIndex &&
+          input.statement_kind != ProgramStatementKind::SchemaDdl &&
+          input.statement_kind != ProgramStatementKind::Analyze) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
+          WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (auto result = CheckRegister(operation.input, index); !result) {
         return result;
       }
       if (operation.autoinc_max.has_value()) {
-        if (input.statement_kind != ProgramStatementKind::kInsert) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+        if (input.statement_kind != ProgramStatementKind::Insert) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
         }
         if (auto result = CheckRegister(*operation.autoinc_max, index); !result) {
           return result;
@@ -772,17 +772,17 @@ class InstructionChecker final {
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, CheckRowIdExistsInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert &&
-          input.statement_kind != ProgramStatementKind::kUpdate) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert &&
+          input.statement_kind != ProgramStatementKind::Update) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
+          WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (auto result = CheckRegister(operation.rowid, index); !result) {
         return result;
@@ -794,17 +794,17 @@ class InstructionChecker final {
       }
       return CheckTarget(operation.not_found_target, index);
     } else if constexpr (std::is_same_v<Operation, FindUniqueIndexConflictInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert &&
-          input.statement_kind != ProgramStatementKind::kUpdate) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert &&
+          input.statement_kind != ProgramStatementKind::Update) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       const WriteCursorDescriptor& cursor = input.write_cursors[operation.cursor.value()];
-      if (cursor.storage != WriteCursorStorageKind::kIndex || !cursor.unique) {
+      if (cursor.storage != WriteCursorStorageKind::Index || !cursor.unique) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (auto result = CheckRange(operation.first_key, cursor.key_term_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -821,12 +821,12 @@ class InstructionChecker final {
       }
       return CheckTarget(operation.no_conflict_target, index);
     } else if constexpr (std::is_same_v<Operation, DeleteConflictingRowInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert &&
-          input.statement_kind != ProgramStatementKind::kUpdate) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert &&
+          input.statement_kind != ProgramStatementKind::Update) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (operation.descriptor.value() >= input.conflict_deletes.size()) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index,
                                        operation.descriptor.value()));
       }
       const ConflictDeleteDescriptor& desc = input.conflict_deletes[operation.descriptor.value()];
@@ -841,21 +841,21 @@ class InstructionChecker final {
       return CheckRegister(operation.rowid, index);
     } else if constexpr (std::is_same_v<Operation, LoadAutoIncrementInstruction> ||
                          std::is_same_v<Operation, StoreAutoIncrementInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.sequence_cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.sequence_cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index,
+          WriteCursorStorageKind::RowIdTable) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index,
                                        operation.sequence_cursor.value()));
       }
       if (operation.table_name.value() >= input.constants.size() ||
-          input.constants[operation.table_name.value()].type() != SqlValueType::kText) {
+          input.constants[operation.table_name.value()].type() != SqlValueType::Text) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidConstant, index, operation.table_name.value()));
+            ErrorAt(ProgramErrorCode::InvalidConstant, index, operation.table_name.value()));
       }
       const RegisterId first = [&]() {
         if constexpr (std::is_same_v<Operation, LoadAutoIncrementInstruction>) {
@@ -866,65 +866,65 @@ class InstructionChecker final {
       }();
       return CheckRange(first, 3U, InstructionAddress(static_cast<std::uint32_t>(index)));
     } else if constexpr (std::is_same_v<Operation, UpdateAutoIncrementMaxInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckRegister(operation.max_register, index); !result) {
         return result;
       }
       return CheckRegister(operation.candidate_rowid, index);
     } else if constexpr (std::is_same_v<Operation, CheckInsertRowIdInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
+          WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckRegister(operation.rowid, index);
     } else if constexpr (std::is_same_v<Operation, CheckUpdateRowIdInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kUpdate) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Update) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
+          WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (auto result = CheckRegister(operation.old_rowid, index); !result) {
         return result;
       }
       return CheckRegister(operation.new_rowid, index);
     } else if constexpr (std::is_same_v<Operation, BuildTableRecordInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert &&
-          input.statement_kind != ProgramStatementKind::kUpdate &&
-          input.statement_kind != ProgramStatementKind::kCreateTable &&
-          input.statement_kind != ProgramStatementKind::kCreateIndex &&
-          input.statement_kind != ProgramStatementKind::kSchemaDdl &&
-          input.statement_kind != ProgramStatementKind::kAnalyze) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert &&
+          input.statement_kind != ProgramStatementKind::Update &&
+          input.statement_kind != ProgramStatementKind::CreateTable &&
+          input.statement_kind != ProgramStatementKind::CreateIndex &&
+          input.statement_kind != ProgramStatementKind::SchemaDdl &&
+          input.statement_kind != ProgramStatementKind::Analyze) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (!IsValid(operation.affinity_mode)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
+          WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (operation.value_count != input.write_cursors[operation.cursor.value()].columns.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.value_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.value_count));
       }
       if (auto result = CheckRange(operation.first_value, operation.value_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -933,22 +933,22 @@ class InstructionChecker final {
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, CheckUniqueIndexInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert &&
-          input.statement_kind != ProgramStatementKind::kUpdate &&
-          input.statement_kind != ProgramStatementKind::kCreateIndex) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert &&
+          input.statement_kind != ProgramStatementKind::Update &&
+          input.statement_kind != ProgramStatementKind::CreateIndex) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       const WriteCursorDescriptor& cursor = input.write_cursors[operation.cursor.value()];
-      if (cursor.storage != WriteCursorStorageKind::kIndex || !cursor.unique) {
+      if (cursor.storage != WriteCursorStorageKind::Index || !cursor.unique) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (operation.key_count != cursor.key_term_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
       }
       if (auto result = CheckRange(operation.first_key, operation.key_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -962,21 +962,21 @@ class InstructionChecker final {
     } else if constexpr (std::is_same_v<Operation, InsertIndexInstruction> ||
                          std::is_same_v<Operation, DeleteIndexInstruction>) {
       const bool insert = std::is_same_v<Operation, InsertIndexInstruction>;
-      if ((insert && input.statement_kind != ProgramStatementKind::kInsert &&
-           input.statement_kind != ProgramStatementKind::kUpdate &&
-           input.statement_kind != ProgramStatementKind::kCreateIndex) ||
-          (!insert && input.statement_kind != ProgramStatementKind::kDelete &&
-           input.statement_kind != ProgramStatementKind::kUpdate)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if ((insert && input.statement_kind != ProgramStatementKind::Insert &&
+           input.statement_kind != ProgramStatementKind::Update &&
+           input.statement_kind != ProgramStatementKind::CreateIndex) ||
+          (!insert && input.statement_kind != ProgramStatementKind::Delete &&
+           input.statement_kind != ProgramStatementKind::Update)) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       const WriteCursorDescriptor& cursor = input.write_cursors[operation.cursor.value()];
-      if (cursor.storage != WriteCursorStorageKind::kIndex ||
+      if (cursor.storage != WriteCursorStorageKind::Index ||
           operation.value_count != cursor.index_columns.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.value_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.value_count));
       }
       return CheckRange(operation.first_value, operation.value_count,
                         InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -986,78 +986,78 @@ class InstructionChecker final {
       }
       if (!input.sorters[operation.sorter.value()].index_refill_cursor.has_value()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index, operation.sorter.value()));
+            ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index, operation.sorter.value()));
       }
       return ProgramResult<void>{};
     } else if constexpr (std::is_same_v<Operation, InsertTableInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kInsert &&
-          input.statement_kind != ProgramStatementKind::kCreateTable &&
-          input.statement_kind != ProgramStatementKind::kCreateIndex &&
-          input.statement_kind != ProgramStatementKind::kSchemaDdl &&
-          input.statement_kind != ProgramStatementKind::kAnalyze) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Insert &&
+          input.statement_kind != ProgramStatementKind::CreateTable &&
+          input.statement_kind != ProgramStatementKind::CreateIndex &&
+          input.statement_kind != ProgramStatementKind::SchemaDdl &&
+          input.statement_kind != ProgramStatementKind::Analyze) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
+          WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (auto result = CheckRegister(operation.rowid, index); !result) {
         return result;
       }
       return CheckRegister(operation.record, index);
     } else if constexpr (std::is_same_v<Operation, DeleteTableInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kDelete) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Delete) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
+          WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckRegister(operation.rowid, index);
     } else if constexpr (std::is_same_v<Operation, DeleteCurrentTableInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kDelete &&
-          input.statement_kind != ProgramStatementKind::kSchemaDdl) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Delete &&
+          input.statement_kind != ProgramStatementKind::SchemaDdl) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kRowIdOperationRequiresRowIdTable, index,
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::RowIdTable) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::RowIdOperationRequiresRowIdTable, index,
                                        operation.cursor.value()));
       }
       return CheckTarget(operation.exhausted_target, index);
     } else if constexpr (std::is_same_v<Operation, UpdateCurrentTableInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kUpdate) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Update) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kRowIdOperationRequiresRowIdTable, index,
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::RowIdTable) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::RowIdOperationRequiresRowIdTable, index,
                                        operation.cursor.value()));
       }
       return CheckRegister(operation.record, index);
     } else if constexpr (std::is_same_v<Operation, UpdateTableInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kUpdate) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Update) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       if (input.write_cursors[operation.cursor.value()].storage !=
-          WriteCursorStorageKind::kRowIdTable) {
+          WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       if (auto result = CheckRegister(operation.old_rowid, index); !result) {
         return result;
@@ -1067,100 +1067,100 @@ class InstructionChecker final {
       }
       return CheckRegister(operation.record, index);
     } else if constexpr (std::is_same_v<Operation, EnsureDatabaseInitializedInstruction>) {
-      if ((input.statement_kind != ProgramStatementKind::kCreateTable &&
-           input.statement_kind != ProgramStatementKind::kSchemaDdl) ||
-          input.transaction_access != ProgramTransactionAccess::kWrite) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if ((input.statement_kind != ProgramStatementKind::CreateTable &&
+           input.statement_kind != ProgramStatementKind::SchemaDdl) ||
+          input.transaction_access != ProgramTransactionAccess::Write) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       return ProgramResult<void>{};
     } else if constexpr (std::is_same_v<Operation, CreateTableRootInstruction>) {
-      const bool create_table = input.statement_kind == ProgramStatementKind::kCreateTable &&
+      const bool create_table = input.statement_kind == ProgramStatementKind::CreateTable &&
                                 !operation.cursor.has_value();
       const bool analyze =
-          input.statement_kind == ProgramStatementKind::kAnalyze && operation.cursor.has_value();
+          input.statement_kind == ProgramStatementKind::Analyze && operation.cursor.has_value();
       if ((!create_table && !analyze) ||
-          input.transaction_access != ProgramTransactionAccess::kWrite) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+          input.transaction_access != ProgramTransactionAccess::Write) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (operation.cursor.has_value()) {
         if (auto result = CheckWriteCursor(*operation.cursor, index); !result) {
           return result;
         }
         const WriteCursorDescriptor& cursor = input.write_cursors[operation.cursor->value()];
-        if (cursor.storage != WriteCursorStorageKind::kRowIdTable || !cursor.pending_root) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index,
-                                         operation.cursor->value()));
+        if (cursor.storage != WriteCursorStorageKind::RowIdTable || !cursor.pending_root) {
+          return std::unexpected(
+              ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor->value()));
         }
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, CreateIndexRootInstruction>) {
-      if ((input.statement_kind != ProgramStatementKind::kCreateIndex &&
-           input.statement_kind != ProgramStatementKind::kCreateTable) ||
-          input.transaction_access != ProgramTransactionAccess::kWrite) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if ((input.statement_kind != ProgramStatementKind::CreateIndex &&
+           input.statement_kind != ProgramStatementKind::CreateTable) ||
+          input.transaction_access != ProgramTransactionAccess::Write) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       const WriteCursorDescriptor& cursor = input.write_cursors[operation.cursor.value()];
-      if (cursor.storage != WriteCursorStorageKind::kIndex || !cursor.pending_root) {
+      if (cursor.storage != WriteCursorStorageKind::Index || !cursor.pending_root) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, ClearStat1Instruction>) {
-      if (input.statement_kind != ProgramStatementKind::kAnalyze || !IsValid(operation.scope)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Analyze || !IsValid(operation.scope)) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
         return result;
       }
       const WriteCursorDescriptor& cursor = input.write_cursors[operation.cursor.value()];
-      if (cursor.storage != WriteCursorStorageKind::kRowIdTable) {
+      if (cursor.storage != WriteCursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
-      if ((operation.scope == Stat1ClearScope::kDatabase) != !operation.name.has_value()) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegister, index));
+      if ((operation.scope == Stat1ClearScope::Database) != !operation.name.has_value()) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRegister, index));
       }
       return operation.name.has_value() ? CheckRegister(*operation.name, index)
                                         : ProgramResult<void>{};
     } else if constexpr (std::is_same_v<Operation, ComputeIndexStat1Instruction>) {
-      if (input.statement_kind != ProgramStatementKind::kAnalyze) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Analyze) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (!IsValid(operation.policy)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
       const ReadCursorDescriptor& cursor = input.cursors[operation.cursor.value()];
-      if (cursor.storage != CursorStorageKind::kIndex || operation.key_term_count == 0U ||
+      if (cursor.storage != CursorStorageKind::Index || operation.key_term_count == 0U ||
           operation.key_term_count > cursor.index_columns.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, ComputeTableStat1Instruction>) {
-      if (input.statement_kind != ProgramStatementKind::kAnalyze) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if (input.statement_kind != ProgramStatementKind::Analyze) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable) {
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::RowIdTable) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+            ErrorAt(ProgramErrorCode::InvalidCursorDescriptor, index, operation.cursor.value()));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, IncrementSchemaCookieInstruction>) {
-      if ((input.statement_kind != ProgramStatementKind::kCreateTable &&
-           input.statement_kind != ProgramStatementKind::kCreateIndex &&
-           input.statement_kind != ProgramStatementKind::kSchemaDdl &&
-           input.statement_kind != ProgramStatementKind::kAnalyze) ||
-          input.transaction_access != ProgramTransactionAccess::kWrite) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
+      if ((input.statement_kind != ProgramStatementKind::CreateTable &&
+           input.statement_kind != ProgramStatementKind::CreateIndex &&
+           input.statement_kind != ProgramStatementKind::SchemaDdl &&
+           input.statement_kind != ProgramStatementKind::Analyze) ||
+          input.transaction_access != ProgramTransactionAccess::Write) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       return CheckRegister(operation.output, index);
     } else {
@@ -1181,7 +1181,7 @@ class InstructionChecker final {
       const OrderingRecordDescriptor& descriptor = input.sorters[operation.sorter.value()];
       if (operation.value_count != descriptor.field_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.value_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.value_count));
       }
       return CheckRange(operation.first_value, operation.value_count,
                         InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -1200,7 +1200,7 @@ class InstructionChecker final {
         return result;
       }
       if (operation.field >= input.sorters[operation.sorter.value()].field_count) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidField, index, operation.field));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidField, index, operation.field));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, NextSorterInstruction>) {
@@ -1220,7 +1220,7 @@ class InstructionChecker final {
       const OrderingRecordDescriptor& descriptor = input.top_ns[operation.top_n.value()];
       if (operation.key_count != descriptor.key_field_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
       }
       if (auto result = CheckRange(operation.first_key, operation.key_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -1235,7 +1235,7 @@ class InstructionChecker final {
       const OrderingRecordDescriptor& descriptor = input.top_ns[operation.top_n.value()];
       if (operation.value_count != descriptor.field_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.value_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.value_count));
       }
       return CheckRange(operation.first_value, operation.value_count,
                         InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -1254,7 +1254,7 @@ class InstructionChecker final {
         return result;
       }
       if (operation.field >= input.top_ns[operation.top_n.value()].field_count) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidField, index, operation.field));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidField, index, operation.field));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, NextTopNInstruction>) {
@@ -1287,12 +1287,12 @@ class InstructionChecker final {
         return result;
       }
       const auto purpose = input.relations[operation.relation.value()].relation_purpose;
-      if (purpose != RelationPurpose::kLookup &&
+      if (purpose != RelationPurpose::Lookup &&
           !(std::is_same_v<Operation, SealRelationInstruction> &&
             (purpose == RelationPurpose::ReusableMembership ||
              purpose == RelationPurpose::ScopedMembership ||
-             purpose == RelationPurpose::kMaterialized))) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+             purpose == RelationPurpose::Materialized))) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       if constexpr (std::is_same_v<Operation, CheckRelationLookupInstruction>) {
@@ -1314,14 +1314,14 @@ class InstructionChecker final {
           (std::is_same_v<Operation, ProbeRelationMembershipInstruction> &&
            descriptor.relation_purpose == RelationPurpose::ScopedMembership);
       if (!valid_purpose) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       if constexpr (std::is_same_v<Operation, CheckRelationMembershipInstruction>) {
         return CheckTarget(operation.ready_target, index);
       } else {
         if (!descriptor.track_nulls && operation.missing_target != operation.null_target) {
-          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+          return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                          operation.relation.value()));
         }
         if (auto result = CheckRegister(operation.key, index); !result) {
@@ -1340,18 +1340,18 @@ class InstructionChecker final {
         return result;
       }
       if (!IsValid(operation.mode)) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidEnumValue, index));
       }
       const OrderingRecordDescriptor& descriptor = input.relations[operation.relation.value()];
-      if ((descriptor.relation_purpose == RelationPurpose::kMaterialized ||
-           descriptor.relation_purpose == RelationPurpose::kQueue) &&
-          operation.mode != RelationInsertMode::kKeepExisting) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+      if ((descriptor.relation_purpose == RelationPurpose::Materialized ||
+           descriptor.relation_purpose == RelationPurpose::Queue) &&
+          operation.mode != RelationInsertMode::KeepExisting) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       if (operation.value_count != descriptor.field_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.value_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.value_count));
       }
       if (auto result = CheckRange(operation.first_value, operation.value_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -1364,14 +1364,14 @@ class InstructionChecker final {
         return result;
       }
       const OrderingRecordDescriptor& descriptor = input.relations[operation.relation.value()];
-      if (descriptor.relation_purpose == RelationPurpose::kMaterialized ||
-          descriptor.relation_purpose == RelationPurpose::kQueue) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+      if (descriptor.relation_purpose == RelationPurpose::Materialized ||
+          descriptor.relation_purpose == RelationPurpose::Queue) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       if (operation.key_count != descriptor.key_field_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
       }
       if (auto result = CheckRange(operation.first_key, operation.key_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -1384,14 +1384,14 @@ class InstructionChecker final {
         return result;
       }
       const OrderingRecordDescriptor& descriptor = input.relations[operation.relation.value()];
-      if (descriptor.relation_purpose == RelationPurpose::kMaterialized ||
-          descriptor.relation_purpose == RelationPurpose::kQueue) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+      if (descriptor.relation_purpose == RelationPurpose::Materialized ||
+          descriptor.relation_purpose == RelationPurpose::Queue) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       if (operation.key_count != descriptor.key_field_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
       }
       return CheckRange(operation.first_key, operation.key_count,
                         InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -1400,8 +1400,8 @@ class InstructionChecker final {
         return result;
       }
       if (input.relations[operation.relation.value()].relation_purpose !=
-          RelationPurpose::kMembership) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+          RelationPurpose::Membership) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       return CheckTarget(operation.empty_target, index);
@@ -1410,12 +1410,12 @@ class InstructionChecker final {
         return result;
       }
       if (input.relations[operation.relation.value()].relation_purpose !=
-          RelationPurpose::kMembership) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+          RelationPurpose::Membership) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       if (operation.field >= input.relations[operation.relation.value()].field_count) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidField, index, operation.field));
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidField, index, operation.field));
       }
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, NextRelationInstruction>) {
@@ -1423,8 +1423,8 @@ class InstructionChecker final {
         return result;
       }
       if (input.relations[operation.relation.value()].relation_purpose !=
-          RelationPurpose::kMembership) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+          RelationPurpose::Membership) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       return CheckTarget(operation.next_target, index);
@@ -1433,14 +1433,14 @@ class InstructionChecker final {
         return result;
       }
       const OrderingRecordDescriptor& descriptor = input.relations[operation.relation.value()];
-      if (descriptor.relation_purpose != RelationPurpose::kQueue) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+      if (descriptor.relation_purpose != RelationPurpose::Queue) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.relation.value()));
       }
       const std::uint32_t payload_count = descriptor.field_count + 1U - descriptor.key_field_count;
       if (operation.output_count != payload_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.output_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.output_count));
       }
       if (auto result = CheckRange(operation.first_output, operation.output_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
@@ -1451,7 +1451,7 @@ class InstructionChecker final {
     } else if constexpr (std::is_same_v<Operation, EvaluateWindowInstruction>) {
       if (operation.window.value() >= input.windows.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidAggregate, index, operation.window.value()));
+            ErrorAt(ProgramErrorCode::InvalidAggregate, index, operation.window.value()));
       }
       if (auto result = CheckRelation(operation.input_relation, index); !result) {
         return result;
@@ -1460,22 +1460,22 @@ class InstructionChecker final {
         return result;
       }
       if (operation.input_relation == operation.output_relation) {
-        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index,
                                        operation.output_relation.value()));
       }
       const WindowDescriptor& win = input.windows[operation.window.value()];
       const OrderingRecordDescriptor& in_rel = input.relations[operation.input_relation.value()];
       const OrderingRecordDescriptor& out_rel = input.relations[operation.output_relation.value()];
-      if (in_rel.relation_purpose != RelationPurpose::kMaterialized ||
-          out_rel.relation_purpose != RelationPurpose::kMaterialized ||
+      if (in_rel.relation_purpose != RelationPurpose::Materialized ||
+          out_rel.relation_purpose != RelationPurpose::Materialized ||
           in_rel.field_count != win.input_field_count ||
           out_rel.field_count != win.passthrough_count + win.invocations.size()) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index, operation.window.value()));
+            ErrorAt(ProgramErrorCode::InvalidOrderingDescriptor, index, operation.window.value()));
       }
       if (operation.bound_count != win.bound_count) {
         return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.bound_count));
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.bound_count));
       }
       if (operation.bound_count > 0U) {
         return CheckRange(operation.first_bound, operation.bound_count,

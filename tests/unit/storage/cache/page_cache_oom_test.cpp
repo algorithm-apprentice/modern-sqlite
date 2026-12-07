@@ -92,7 +92,7 @@ int main() try {
         .capacity_pages = 4,
     });
     Disarm();
-    if (cache.has_value() || cache.error().code() != ErrorCode::kOutOfMemory) {
+    if (cache.has_value() || cache.error().code() != ErrorCode::OutOfMemory) {
       return 1;
     }
   }
@@ -110,7 +110,7 @@ int main() try {
   Arm(0);
   auto failed_insert = cache->Insert(PageNumber{1}, std::move(first_page));
   Disarm();
-  if (failed_insert.has_value() || failed_insert.error().code() != ErrorCode::kOutOfMemory ||
+  if (failed_insert.has_value() || failed_insert.error().code() != ErrorCode::OutOfMemory ||
       cache->page_count() != 0U) {
     return 1;
   }
@@ -118,7 +118,7 @@ int main() try {
   if (!retried.has_value()) {
     return 1;
   }
-  retried = std::unexpected(Error::Create(ErrorCode::kGeneric, "release retry pin"));
+  retried = std::unexpected(Error::Create(ErrorCode::Generic, "release retry pin"));
 
   for (std::uint32_t page = 2; page <= 256; ++page) {
     auto inserted = cache->Insert(PageNumber{page}, MakePage(static_cast<std::uint8_t>(page)));
@@ -141,7 +141,7 @@ int main() try {
   Arm(0);
   const auto blocked = dont_write->mutable_bytes();
   Disarm();
-  if (blocked.has_value() || blocked.error().code() != ErrorCode::kOutOfMemory) {
+  if (blocked.has_value() || blocked.error().code() != ErrorCode::OutOfMemory) {
     return 1;
   }
   return 0;

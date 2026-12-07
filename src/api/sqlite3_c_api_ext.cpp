@@ -139,7 +139,7 @@ struct WindowCallbackOwner final {
     std::optional<ByteBuffer>& storage, std::span<const SqlValue> args,
     const WindowCallbackOwner* owner, void (*fn)(sqlite3_context*, int, sqlite3_value**)) try {
   if (owner == nullptr || fn == nullptr) {
-    return std::unexpected(Error::Create(ErrorCode::kInternal, "invalid window callback owner"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "invalid window callback owner"));
   }
   sqlite3_context ctx;
   ctx.db = owner->db;
@@ -193,7 +193,7 @@ struct WindowCallbackOwner final {
                                                           const WindowCallbackOwner* owner,
                                                           void (*fn)(sqlite3_context*)) try {
   if (owner == nullptr || fn == nullptr) {
-    return std::unexpected(Error::Create(ErrorCode::kInternal, "invalid window callback owner"));
+    return std::unexpected(Error::Create(ErrorCode::Internal, "invalid window callback owner"));
   }
   sqlite3_context ctx;
   ctx.db = owner->db;
@@ -436,7 +436,7 @@ int sqlite3_create_window_function(sqlite3* db, const char* zFunctionName,
   if (session == nullptr) {
     return fail(SQLITE_MISUSE, "invalid database handle");
   }
-  const int max_fn_args = session->Limit(WriteSession::LimitId::kFunctionArg, -1);
+  const int max_fn_args = session->Limit(WriteSession::LimitId::FunctionArg, -1);
   if (zFunctionName == nullptr || zFunctionName[0] == '\0' || nArg < -1 || nArg > max_fn_args) {
     return fail(SQLITE_MISUSE, "invalid function name or argument count");
   }
@@ -455,8 +455,8 @@ int sqlite3_create_window_function(sqlite3* db, const char* zFunctionName,
       nArg < 0 ? FunctionArity::AtLeast(0U) : FunctionArity::Exact(static_cast<std::size_t>(nArg));
   const FunctionDeterminism determinism =
       (static_cast<unsigned int>(eTextRep) & static_cast<unsigned int>(SQLITE_DETERMINISTIC)) != 0U
-          ? FunctionDeterminism::kDeterministic
-          : FunctionDeterminism::kNonDeterministic;
+          ? FunctionDeterminism::Deterministic
+          : FunctionDeterminism::NonDeterministic;
 
   if (!has_step && !has_final && !has_value && !has_inverse) {
     auto removed = session->RemoveFunction(zFunctionName, arity);

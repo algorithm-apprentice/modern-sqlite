@@ -223,7 +223,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         self.assertIn("name: quality-shard (${{ matrix.shard }})", workers)
         self.assertIn("runs-on: macos-26-intel", workers)
         self.assertIn(
-            "timeout-minutes: ${{ github.event_name == 'pull_request' && 35 || 10 }}",
+            "timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 10 }}",
             workers,
         )
         self.assertIn("max-parallel: 3", workers)

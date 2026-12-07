@@ -14,10 +14,10 @@
 namespace modern_sqlite {
 
 enum class CodingError {
-  kInputTooShort,
-  kOutputTooSmall,
-  kInvalidChecksumLength,
-  kOverflow,
+  InputTooShort,
+  OutputTooSmall,
+  InvalidChecksumLength,
+  Overflow,
 };
 
 template <typename T>
@@ -65,7 +65,7 @@ inline void StoreBigEndian(std::span<std::byte, sizeof(T)> output, T value) noex
 template <FixedWidthUnsignedInteger T>
 [[nodiscard]] inline CodingResult<T> ReadBigEndian(ByteView input) noexcept {
   if (input.size() < sizeof(T)) {
-    return std::unexpected(CodingError::kInputTooShort);
+    return std::unexpected(CodingError::InputTooShort);
   }
   return LoadBigEndian<T>(input.template first<sizeof(T)>());
 }
@@ -73,7 +73,7 @@ template <FixedWidthUnsignedInteger T>
 template <FixedWidthUnsignedInteger T>
 [[nodiscard]] inline CodingResult<void> WriteBigEndian(MutableByteView output, T value) noexcept {
   if (output.size() < sizeof(T)) {
-    return std::unexpected(CodingError::kOutputTooSmall);
+    return std::unexpected(CodingError::OutputTooSmall);
   }
   StoreBigEndian<T>(output.template first<sizeof(T)>(), value);
   return {};
@@ -103,7 +103,7 @@ struct DecodedVarint {
 
 [[nodiscard]] inline CodingResult<DecodedVarint> DecodeSqliteVarintFast(ByteView input) noexcept {
   if (input.empty()) {
-    return std::unexpected(CodingError::kInputTooShort);
+    return std::unexpected(CodingError::InputTooShort);
   }
   const auto first = std::to_integer<std::uint8_t>(input[0]);
   if (first < 0x80U) {
@@ -134,8 +134,8 @@ struct DecodedVarint {
                                                            std::uint32_t seed) noexcept;
 
 enum class WalChecksumByteOrder {
-  kLittleEndian,
-  kBigEndian,
+  LittleEndian,
+  BigEndian,
 };
 
 struct WalChecksum {

@@ -43,7 +43,7 @@ struct LogicalSingleRowNode {
 struct LogicalScanNode {
   std::size_t core_index = 0;
   BoundSourceId source{0};
-  BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
   std::optional<TableId> table{};
   std::optional<BoundQueryId> subquery{};
 };
@@ -66,17 +66,17 @@ struct LogicalProjectionNode {
 };
 
 enum class OrderEvaluationSchedule : std::uint8_t {
-  kPayloadThenKeys,
-  kKeysThenAdmissionThenPayload,
+  PayloadThenKeys,
+  KeysThenAdmissionThenPayload,
 };
 
 enum class SortOutputFieldKind : std::uint8_t {
-  kKey,
-  kPayload,
+  Key,
+  Payload,
 };
 
 struct SortOutputField {
-  SortOutputFieldKind kind = SortOutputFieldKind::kPayload;
+  SortOutputFieldKind kind = SortOutputFieldKind::Payload;
   std::uint32_t field_index = 0;
 
   constexpr auto operator<=>(const SortOutputField&) const noexcept = default;
@@ -87,7 +87,7 @@ struct LogicalOrderNode {
   std::vector<BoundOrderingTerm> terms{};
   std::vector<BoundExpressionId> payload_expressions{};
   std::vector<SortOutputField> output_fields{};
-  OrderEvaluationSchedule schedule = OrderEvaluationSchedule::kPayloadThenKeys;
+  OrderEvaluationSchedule schedule = OrderEvaluationSchedule::PayloadThenKeys;
 };
 
 struct LogicalOutputNode {
@@ -95,12 +95,12 @@ struct LogicalOutputNode {
 };
 
 enum class LogicalOrderValueKind : std::uint8_t {
-  kExpression,
-  kInputField,
+  Expression,
+  InputField,
 };
 
 struct LogicalOrderValue {
-  LogicalOrderValueKind kind = LogicalOrderValueKind::kExpression;
+  LogicalOrderValueKind kind = LogicalOrderValueKind::Expression;
   std::optional<BoundExpressionId> expression{};
   std::uint32_t field_index = 0;
 
@@ -112,7 +112,7 @@ struct LogicalCoreOrderLayout {
   std::vector<LogicalOrderValue> key_values{};
   std::vector<LogicalOrderValue> payload_values{};
   std::vector<SortOutputField> output_fields{};
-  OrderEvaluationSchedule schedule = OrderEvaluationSchedule::kPayloadThenKeys;
+  OrderEvaluationSchedule schedule = OrderEvaluationSchedule::PayloadThenKeys;
 
   constexpr auto operator<=>(const LogicalCoreOrderLayout&) const noexcept = default;
 };
@@ -137,7 +137,7 @@ struct LogicalDistinctNode {
 struct LogicalCompoundNode {
   LogicalNodeId left;
   LogicalNodeId right;
-  CompoundOperator operation = CompoundOperator::kUnion;
+  CompoundOperator operation = CompoundOperator::Union;
   std::vector<BoundCollationId> collations{};
 };
 
@@ -156,7 +156,7 @@ struct LogicalJoinNode {
   LogicalNodeId left;
   LogicalNodeId right;
   std::size_t core_index = 0;
-  SourceJoinKind join = SourceJoinKind::kCross;
+  SourceJoinKind join = SourceJoinKind::Cross;
   std::optional<BoundExpressionId> on{};
 };
 
@@ -181,35 +181,35 @@ struct LogicalNode {
 };
 
 enum class LogicalNodeKind : std::uint8_t {
-  kSingleRow,
-  kScan,
-  kFilter,
-  kLimit,
-  kProjection,
-  kOrder,
-  kOutput,
-  kValues,
-  kDistinct,
-  kCompound,
-  kAdvancedOrder,
-  kAggregate,
-  kHaving,
-  kJoin,
-  kRecursive,
-  kWindow,
+  SingleRow,
+  Scan,
+  Filter,
+  Limit,
+  Projection,
+  Order,
+  Output,
+  Values,
+  Distinct,
+  Compound,
+  AdvancedOrder,
+  Aggregate,
+  Having,
+  Join,
+  Recursive,
+  Window,
 };
 
 [[nodiscard]] LogicalNodeKind LogicalNodeKindOf(const LogicalNode& node) noexcept;
 [[nodiscard]] std::string_view LogicalNodeKindName(LogicalNodeKind kind) noexcept;
 
 enum class LogicalPlanErrorCode : std::uint8_t {
-  kInvalidInput,
-  kUnsupportedFeature,
-  kInternalInvariant,
+  InvalidInput,
+  UnsupportedFeature,
+  InternalInvariant,
 };
 
 struct LogicalPlanError {
-  LogicalPlanErrorCode code = LogicalPlanErrorCode::kInternalInvariant;
+  LogicalPlanErrorCode code = LogicalPlanErrorCode::InternalInvariant;
   std::string detail{};
 
   [[nodiscard]] ErrorCode base_error_code() const noexcept;
@@ -339,13 +339,13 @@ using LogicalMutationPayload =
                  LogicalAnalyzeMutation>;
 
 enum class LogicalMutationKind : std::uint8_t {
-  kInsert,
-  kUpdate,
-  kDelete,
-  kCreateTable,
-  kCreateIndex,
-  kSchemaDdl,
-  kAnalyze,
+  Insert,
+  Update,
+  Delete,
+  CreateTable,
+  CreateIndex,
+  SchemaDdl,
+  Analyze,
 };
 
 [[nodiscard]] LogicalMutationKind LogicalMutationKindOf(

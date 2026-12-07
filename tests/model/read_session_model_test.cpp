@@ -106,26 +106,26 @@ void RequireStatus(Status status) {
 }
 
 void ExpectInteger(const SqlValue& value, std::int64_t expected) {
-  ASSERT_EQ(SqlValueType::kInteger, value.type());
+  ASSERT_EQ(SqlValueType::Integer, value.type());
   ASSERT_TRUE(value.integer_value().has_value());
   EXPECT_EQ(expected, *value.integer_value());
 }
 
 void ExpectText(const SqlValue& value, std::string_view expected) {
-  ASSERT_EQ(SqlValueType::kText, value.type());
+  ASSERT_EQ(SqlValueType::Text, value.type());
   ASSERT_TRUE(value.text_value().has_value());
   EXPECT_EQ(expected, value.text_value()->bytes());
 }
 
 void ExpectReal(const SqlValue& value, double expected) {
-  ASSERT_EQ(SqlValueType::kReal, value.type());
+  ASSERT_EQ(SqlValueType::Real, value.type());
   ASSERT_TRUE(value.real_value().has_value());
   EXPECT_DOUBLE_EQ(expected, *value.real_value());
 }
 
 void ExpectNullable(const SqlValue& value, std::optional<std::int64_t> expected) {
   if (!expected.has_value()) {
-    EXPECT_EQ(SqlValueType::kNull, value.type());
+    EXPECT_EQ(SqlValueType::Null, value.type());
     return;
   }
   ExpectInteger(value, *expected);
@@ -136,7 +136,7 @@ void ExpectRowStep(ReadStatement& statement) {
   if (!step.has_value()) {
     throw std::runtime_error(step.error().ToString());
   }
-  if (*step != ReadStep::kRow) {
+  if (*step != ReadStep::Row) {
     throw std::runtime_error{"model expected a row"};
   }
 }
@@ -146,7 +146,7 @@ void ExpectDoneStep(ReadStatement& statement) {
   if (!step.has_value()) {
     throw std::runtime_error(step.error().ToString());
   }
-  if (*step != ReadStep::kDone) {
+  if (*step != ReadStep::Done) {
     throw std::runtime_error{"model expected statement completion"};
   }
 }
@@ -323,7 +323,7 @@ void BindValue(ReadStatement& statement, const ModelValue& value) {
 
 void ExpectValue(const SqlValue& actual, const ModelValue& expected) {
   if (std::holds_alternative<std::monostate>(expected)) {
-    EXPECT_EQ(SqlValueType::kNull, actual.type());
+    EXPECT_EQ(SqlValueType::Null, actual.type());
   } else if (const auto* integer = std::get_if<std::int64_t>(&expected); integer != nullptr) {
     ExpectInteger(actual, *integer);
   } else {
@@ -487,10 +487,10 @@ void RunOrderedLimit(ReadSession& session, const std::array<std::uint64_t, 4>& w
 }
 
 enum class ModelCompoundOperator : std::uint8_t {
-  kUnion,
-  kUnionAll,
-  kExcept,
-  kIntersect,
+  Union,
+  UnionAll,
+  Except,
+  Intersect,
 };
 
 [[nodiscard]] ModelCompoundOperator GeneratedCompoundOperator(std::uint64_t word) noexcept {
@@ -499,13 +499,13 @@ enum class ModelCompoundOperator : std::uint8_t {
 
 [[nodiscard]] std::string_view CompoundOperatorSql(ModelCompoundOperator operation) noexcept {
   switch (operation) {
-    case ModelCompoundOperator::kUnion:
+    case ModelCompoundOperator::Union:
       return "UNION";
-    case ModelCompoundOperator::kUnionAll:
+    case ModelCompoundOperator::UnionAll:
       return "UNION ALL";
-    case ModelCompoundOperator::kExcept:
+    case ModelCompoundOperator::Except:
       return "EXCEPT";
-    case ModelCompoundOperator::kIntersect:
+    case ModelCompoundOperator::Intersect:
       return "INTERSECT";
   }
   return "UNION";
@@ -532,7 +532,7 @@ using NullableInteger = std::optional<std::int64_t>;
 [[nodiscard]] std::vector<NullableInteger> ApplyCompound(std::span<const NullableInteger> left,
                                                          std::span<const NullableInteger> right,
                                                          ModelCompoundOperator operation) {
-  if (operation == ModelCompoundOperator::kUnionAll) {
+  if (operation == ModelCompoundOperator::UnionAll) {
     std::vector<NullableInteger> output{left.begin(), left.end()};
     output.insert(output.end(), right.begin(), right.end());
     return output;
@@ -541,7 +541,7 @@ using NullableInteger = std::optional<std::int64_t>;
   const std::vector<NullableInteger> unique_right = UniqueValues(right);
   std::vector<NullableInteger> output;
   switch (operation) {
-    case ModelCompoundOperator::kUnion:
+    case ModelCompoundOperator::Union:
       output = unique_left;
       for (const NullableInteger& value : unique_right) {
         if (!ContainsValue(output, value)) {
@@ -549,21 +549,21 @@ using NullableInteger = std::optional<std::int64_t>;
         }
       }
       break;
-    case ModelCompoundOperator::kExcept:
+    case ModelCompoundOperator::Except:
       for (const NullableInteger& value : unique_left) {
         if (!ContainsValue(unique_right, value)) {
           output.push_back(value);
         }
       }
       break;
-    case ModelCompoundOperator::kIntersect:
+    case ModelCompoundOperator::Intersect:
       for (const NullableInteger& value : unique_left) {
         if (ContainsValue(unique_right, value)) {
           output.push_back(value);
         }
       }
       break;
-    case ModelCompoundOperator::kUnionAll:
+    case ModelCompoundOperator::UnionAll:
       break;
   }
   return output;
@@ -580,7 +580,7 @@ void SortModelValues(std::vector<NullableInteger>& values) {
 
 void ExpectNullableValue(const SqlValue& actual, const NullableInteger& expected) {
   if (!expected.has_value()) {
-    EXPECT_EQ(SqlValueType::kNull, actual.type());
+    EXPECT_EQ(SqlValueType::Null, actual.type());
     return;
   }
   ExpectInteger(actual, *expected);
@@ -735,9 +735,9 @@ void RunGlobalAggregate(ReadSession& session, const std::array<std::uint64_t, 4>
   ExpectInteger(statement.row()[0], static_cast<std::int64_t>(count));
   ExpectInteger(statement.row()[1], static_cast<std::int64_t>(nullable_count));
   if (count == 0U) {
-    EXPECT_EQ(SqlValueType::kNull, statement.row()[2].type());
+    EXPECT_EQ(SqlValueType::Null, statement.row()[2].type());
     ExpectReal(statement.row()[3], 0.0);
-    EXPECT_EQ(SqlValueType::kNull, statement.row()[4].type());
+    EXPECT_EQ(SqlValueType::Null, statement.row()[4].type());
   } else {
     ExpectInteger(statement.row()[2], sum);
     ExpectReal(statement.row()[3], static_cast<double>(sum));
@@ -813,7 +813,7 @@ void RunGroupedAggregate(ReadSession& session, const std::array<std::uint64_t, 4
     if (concatenated.has_value()) {
       ExpectText(statement.row()[5], *concatenated);
     } else {
-      EXPECT_EQ(SqlValueType::kNull, statement.row()[5].type());
+      EXPECT_EQ(SqlValueType::Null, statement.row()[5].type());
     }
   }
   ExpectDoneStep(statement);
@@ -1136,7 +1136,7 @@ TEST(ReadSessionModel, MatchesCorrelatedRowsGroupsAndNullExtendedSourcesAcrossRe
     const ReadSessionOptions options{
         .temporary_storage =
             TemporaryStorageOptions{
-                .mode = file_backed ? TemporaryStoreMode::kFile : TemporaryStoreMode::kMemory,
+                .mode = file_backed ? TemporaryStoreMode::File : TemporaryStoreMode::Memory,
                 .sorter_memory_threshold = ByteCount{32U * 1024U}},
     };
     ReadSession session = TakeValue(ReadSession::Open(FixturePath().string(), options));
@@ -1225,7 +1225,7 @@ TEST(ReadSessionModel, MatchesOuterExpressionAliasesAcrossRebindingsAndBackends)
     const ReadSessionOptions options{
         .temporary_storage =
             TemporaryStorageOptions{
-                .mode = file_backed ? TemporaryStoreMode::kFile : TemporaryStoreMode::kMemory,
+                .mode = file_backed ? TemporaryStoreMode::File : TemporaryStoreMode::Memory,
                 .sorter_memory_threshold = ByteCount{32U * 1024U}},
     };
     ReadSession session = TakeValue(ReadSession::Open(FixturePath().string(), options));
@@ -1368,10 +1368,10 @@ TEST(ReadSessionModel, MatchesDeterministicVectorModel) {
   RunGroupedAggregate(session, complete_grouped_words);
 
   constexpr std::array<ModelCompoundOperator, 4> operations{
-      ModelCompoundOperator::kUnion,
-      ModelCompoundOperator::kUnionAll,
-      ModelCompoundOperator::kExcept,
-      ModelCompoundOperator::kIntersect,
+      ModelCompoundOperator::Union,
+      ModelCompoundOperator::UnionAll,
+      ModelCompoundOperator::Except,
+      ModelCompoundOperator::Intersect,
   };
   const std::array<std::uint64_t, 4> matrix_words{
       UINT64_C(0x19),

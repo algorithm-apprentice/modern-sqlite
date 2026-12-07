@@ -74,47 +74,47 @@ struct CatalogVersion {
 };
 
 enum class CatalogValidationCode : std::uint8_t {
-  kInvalidString,
-  kDuplicateName,
-  kInvalidReference,
-  kDefinitionMismatch,
-  kInvalidTableShape,
-  kInvalidIndexShape,
-  kInvalidRootPage,
-  kInvalidStatistics,
-  kUnownedDefinition,
+  InvalidString,
+  DuplicateName,
+  InvalidReference,
+  DefinitionMismatch,
+  InvalidTableShape,
+  InvalidIndexShape,
+  InvalidRootPage,
+  InvalidStatistics,
+  UnownedDefinition,
 };
 
 enum class CatalogObjectKind : std::uint8_t {
-  kSchema,
-  kDefinition,
-  kTable,
-  kIndex,
-  kView,
-  kTrigger,
+  Schema,
+  Definition,
+  Table,
+  Index,
+  View,
+  Trigger,
 };
 
 enum class CatalogMemberKind : std::uint8_t {
-  kNone,
-  kColumn,
-  kCheckExpression,
-  kDefaultExpression,
-  kIndexTerm,
-  kPartialPredicate,
-  kStatisticValue,
+  None,
+  Column,
+  CheckExpression,
+  DefaultExpression,
+  IndexTerm,
+  PartialPredicate,
+  StatisticValue,
 };
 
 struct CatalogValidationLocation {
-  CatalogObjectKind owner_kind = CatalogObjectKind::kSchema;
+  CatalogObjectKind owner_kind = CatalogObjectKind::Schema;
   std::size_t owner_index = 0;
-  CatalogMemberKind member_kind = CatalogMemberKind::kNone;
+  CatalogMemberKind member_kind = CatalogMemberKind::None;
   std::size_t member_index = 0;
 
   constexpr auto operator<=>(const CatalogValidationLocation&) const noexcept = default;
 };
 
 struct CatalogValidationError {
-  CatalogValidationCode code = CatalogValidationCode::kInvalidReference;
+  CatalogValidationCode code = CatalogValidationCode::InvalidReference;
   CatalogValidationLocation location{};
   std::string detail{};
 };
@@ -135,13 +135,13 @@ using CatalogIndexTermTarget = std::variant<ColumnId, SchemaExpression, RowIdInd
 struct CatalogIndexTerm {
   CatalogIndexTermTarget target = ColumnId{};
   std::string collation_name = "BINARY";
-  SortOrder order = SortOrder::kAscending;
+  SortOrder order = SortOrder::Ascending;
 };
 
 enum class IndexOrigin : std::uint8_t {
-  kCreateIndex,
-  kUniqueConstraint,
-  kPrimaryKey,
+  CreateIndex,
+  UniqueConstraint,
+  PrimaryKey,
 };
 
 struct TableStatistics {
@@ -159,9 +159,9 @@ struct IndexStatistics {
 };
 
 enum class GeneratedColumnKind : std::uint8_t {
-  kNone,
-  kVirtual,
-  kStored,
+  None,
+  Virtual,
+  Stored,
 };
 
 struct CatalogColumnInput {
@@ -172,7 +172,7 @@ struct CatalogColumnInput {
   bool primary_key = false;
   std::optional<SchemaExpression> default_expression{};
   std::shared_ptr<const SqlValue> missing_record_value{};
-  GeneratedColumnKind generated_kind = GeneratedColumnKind::kNone;
+  GeneratedColumnKind generated_kind = GeneratedColumnKind::None;
   std::optional<SchemaExpression> generated_expression{};
 };
 
@@ -180,9 +180,9 @@ struct CatalogForeignKey {
   std::vector<ColumnId> child_columns{};
   std::string parent_table{};
   std::vector<std::string> parent_columns{};
-  ForeignKeyAction on_delete = ForeignKeyAction::kNoAction;
-  ForeignKeyAction on_update = ForeignKeyAction::kNoAction;
-  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::kNone;
+  ForeignKeyAction on_delete = ForeignKeyAction::NoAction;
+  ForeignKeyAction on_update = ForeignKeyAction::NoAction;
+  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::None;
   std::uint32_t fkid = 0;
 };
 
@@ -205,7 +205,7 @@ struct CatalogTableInput {
   std::vector<SchemaExpression> check_constraints{};
   std::vector<CatalogForeignKey> foreign_keys{};
   std::optional<ColumnId> rowid_alias{};
-  ConflictAction rowid_primary_key_conflict = ConflictAction::kDefault;
+  ConflictAction rowid_primary_key_conflict = ConflictAction::Default;
   bool without_rowid = false;
   bool strict = false;
   bool autoincrement = false;
@@ -219,7 +219,7 @@ struct CatalogIndexInput {
   RootPageId root_page{};
   std::uint16_t database_index = kMainDatabaseIndex;
   std::string schema_name = "main";
-  IndexOrigin origin = IndexOrigin::kCreateIndex;
+  IndexOrigin origin = IndexOrigin::CreateIndex;
   bool unique = false;
   std::optional<ConflictAction> conflict_action{};
   std::size_t key_term_count = 0;
@@ -231,27 +231,27 @@ struct CatalogIndexInput {
 struct CatalogColumn {
   std::string name{};
   std::optional<std::string> declared_type{};
-  TypeAffinity affinity = TypeAffinity::kBlob;
+  TypeAffinity affinity = TypeAffinity::Blob;
   std::string collation_name = "BINARY";
   std::optional<ConflictAction> declared_not_null_conflict{};
   std::optional<ConflictAction> effective_not_null_conflict{};
   bool primary_key = false;
   std::optional<SchemaExpression> default_expression{};
   std::shared_ptr<const SqlValue> missing_record_value{};
-  GeneratedColumnKind generated_kind = GeneratedColumnKind::kNone;
+  GeneratedColumnKind generated_kind = GeneratedColumnKind::None;
   std::optional<SchemaExpression> generated_expression{};
   // Dense on-disk B-tree record index for non-virtual (ordinary and STORED) columns; nullopt for
   // VIRTUAL columns.
   std::optional<std::uint32_t> storage_index{};
 
   [[nodiscard]] bool is_generated() const noexcept {
-    return generated_kind != GeneratedColumnKind::kNone;
+    return generated_kind != GeneratedColumnKind::None;
   }
   [[nodiscard]] bool is_virtual() const noexcept {
-    return generated_kind == GeneratedColumnKind::kVirtual;
+    return generated_kind == GeneratedColumnKind::Virtual;
   }
   [[nodiscard]] bool is_stored() const noexcept {
-    return generated_kind == GeneratedColumnKind::kStored;
+    return generated_kind == GeneratedColumnKind::Stored;
   }
 };
 
@@ -265,7 +265,7 @@ struct CatalogTable {
   std::vector<SchemaExpression> check_constraints{};
   std::vector<CatalogForeignKey> foreign_keys{};
   std::optional<ColumnId> rowid_alias{};
-  ConflictAction rowid_primary_key_conflict = ConflictAction::kDefault;
+  ConflictAction rowid_primary_key_conflict = ConflictAction::Default;
   bool without_rowid = false;
   bool strict = false;
   bool autoincrement = false;
@@ -282,7 +282,7 @@ struct CatalogIndex {
   RootPageId root_page{};
   std::uint16_t database_index = kMainDatabaseIndex;
   std::string schema_name = "main";
-  IndexOrigin origin = IndexOrigin::kCreateIndex;
+  IndexOrigin origin = IndexOrigin::CreateIndex;
   bool unique = false;
   bool unique_not_null = false;
   std::optional<ConflictAction> conflict_action{};
@@ -293,27 +293,27 @@ struct CatalogIndex {
 };
 
 enum class SchemaScope : std::uint8_t {
-  kMain = 0,
-  kTemp = 1,
+  Main = 0,
+  Temp = 1,
 };
 
 struct CatalogViewInput {
   SchemaDefinitionId definition{};
   std::string name{};
   std::vector<std::string> column_names{};
-  SchemaScope scope = SchemaScope::kMain;
+  SchemaScope scope = SchemaScope::Main;
 };
 
 struct CatalogTriggerInput {
   SchemaDefinitionId definition{};
   std::string name{};
   std::string target_name{};
-  TriggerTiming timing = TriggerTiming::kBefore;
-  TriggerEvent event = TriggerEvent::kInsert;
+  TriggerTiming timing = TriggerTiming::Before;
+  TriggerEvent event = TriggerEvent::Insert;
   std::vector<std::string> update_columns{};
   std::optional<SchemaExpression> when_expression{};
-  SchemaScope scope = SchemaScope::kMain;
-  SchemaScope target_scope = SchemaScope::kMain;
+  SchemaScope scope = SchemaScope::Main;
+  SchemaScope target_scope = SchemaScope::Main;
 };
 
 struct CatalogVirtualTableInput {
@@ -327,19 +327,19 @@ struct CatalogView {
   SchemaDefinitionId definition{};
   std::string name{};
   std::vector<std::string> column_names{};
-  SchemaScope scope = SchemaScope::kMain;
+  SchemaScope scope = SchemaScope::Main;
 };
 
 struct CatalogTrigger {
   SchemaDefinitionId definition{};
   std::string name{};
   std::string target_name{};
-  TriggerTiming timing = TriggerTiming::kBefore;
-  TriggerEvent event = TriggerEvent::kInsert;
+  TriggerTiming timing = TriggerTiming::Before;
+  TriggerEvent event = TriggerEvent::Insert;
   std::vector<std::string> update_columns{};
   std::optional<SchemaExpression> when_expression{};
-  SchemaScope scope = SchemaScope::kMain;
-  SchemaScope target_scope = SchemaScope::kMain;
+  SchemaScope scope = SchemaScope::Main;
+  SchemaScope target_scope = SchemaScope::Main;
 };
 
 struct CatalogVirtualTable {

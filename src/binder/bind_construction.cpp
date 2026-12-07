@@ -11,7 +11,7 @@ BindExpected<void> StatementBinder::AssignParameter(const ParameterOccurrence& o
   std::optional<std::string> name;
   if (token == "?") {
     if (maximum_slot >= options_.maximum_parameters) {
-      return std::unexpected(BinderError(BindErrorCode::kParameterLimitExceeded, occurrence.span,
+      return std::unexpected(BinderError(BindErrorCode::ParameterLimitExceeded, occurrence.span,
                                          "too many SQL variables"));
     }
     slot = maximum_slot + 1U;
@@ -21,7 +21,7 @@ BindExpected<void> StatementBinder::AssignParameter(const ParameterOccurrence& o
         std::from_chars(token.data() + 1, token.data() + token.size(), parsed, 10);
     if (conversion.ec != std::errc{} || conversion.ptr != token.data() + token.size() ||
         parsed == 0U || parsed > options_.maximum_parameters) {
-      return std::unexpected(BinderError(BindErrorCode::kInvalidVariableNumber, occurrence.span,
+      return std::unexpected(BinderError(BindErrorCode::InvalidVariableNumber, occurrence.span,
                                          "variable number must be between ?1 and ?" +
                                              std::to_string(options_.maximum_parameters)));
     }
@@ -39,7 +39,7 @@ BindExpected<void> StatementBinder::AssignParameter(const ParameterOccurrence& o
     }
     if (slot == 0) {
       if (maximum_slot >= options_.maximum_parameters) {
-        return std::unexpected(BinderError(BindErrorCode::kParameterLimitExceeded, occurrence.span,
+        return std::unexpected(BinderError(BindErrorCode::ParameterLimitExceeded, occurrence.span,
                                            "too many SQL variables"));
       }
       slot = maximum_slot + 1U;
@@ -73,8 +73,8 @@ bool StatementBinder::NeedsConstructionNormalization() const {
            std::holds_alternative<InExpression>(expression.payload) ||
            std::holds_alternative<SubqueryExpression>(expression.payload) ||
            (binary != nullptr &&
-            (binary->op == BinaryOperator::kAnd || binary->op == BinaryOperator::kIs ||
-             binary->op == BinaryOperator::kIsNot));
+            (binary->op == BinaryOperator::And || binary->op == BinaryOperator::Is ||
+             binary->op == BinaryOperator::IsNot));
   });
 }
 
@@ -187,18 +187,18 @@ std::optional<bool> StatementBinder::ParserConstantTerminal(ExpressionId id,
       [&](const auto& payload) -> std::optional<bool> {
         using Payload = std::decay_t<decltype(payload)>;
         if constexpr (std::is_same_v<Payload, LiteralExpression>) {
-          if (payload.kind == LiteralKind::kTrue || payload.kind == LiteralKind::kFalse) {
-            syntax_normalization_[id.value].constant = payload.kind == LiteralKind::kTrue
+          if (payload.kind == LiteralKind::True || payload.kind == LiteralKind::False) {
+            syntax_normalization_[id.value].constant = payload.kind == LiteralKind::True
                                                            ? ParserConstant::TrueBoolean
                                                            : ParserConstant::FalseBoolean;
             return true;
           }
-          if (payload.kind == LiteralKind::kString && SpanText(payload.token).starts_with('"')) {
+          if (payload.kind == LiteralKind::String && SpanText(payload.token).starts_with('"')) {
             return false;
           }
-          return payload.kind != LiteralKind::kCurrentDate &&
-                 payload.kind != LiteralKind::kCurrentTime &&
-                 payload.kind != LiteralKind::kCurrentTimestamp;
+          return payload.kind != LiteralKind::CurrentDate &&
+                 payload.kind != LiteralKind::CurrentTime &&
+                 payload.kind != LiteralKind::CurrentTimestamp;
         } else if constexpr (std::is_same_v<Payload, VariableExpression>) {
           return true;
         } else if constexpr (std::is_same_v<Payload, IdentifierExpression>) {
@@ -222,10 +222,10 @@ std::optional<bool> StatementBinder::ParserConstantTerminal(ExpressionId id,
           return std::nullopt;
         } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
           if (mode == ParserConstantMode::NoIs &&
-              (payload.op == BinaryOperator::kIs || payload.op == BinaryOperator::kIsNot)) {
+              (payload.op == BinaryOperator::Is || payload.op == BinaryOperator::IsNot)) {
             const auto* right = std::get_if<LiteralExpression>(
                 &ParenthesesTransparentExpression(payload.right).payload);
-            if (right != nullptr && right->kind == LiteralKind::kNull) {
+            if (right != nullptr && right->kind == LiteralKind::Null) {
               return std::nullopt;
             }
             return false;
@@ -257,7 +257,7 @@ std::optional<ExpressionId> StatementBinder::ParserConstantChild(ExpressionId id
   }
   if (const auto* binary = std::get_if<BinaryExpression>(&payload);
       binary != nullptr && mode == ParserConstantMode::NoIs &&
-      (binary->op == BinaryOperator::kIs || binary->op == BinaryOperator::kIsNot)) {
+      (binary->op == BinaryOperator::Is || binary->op == BinaryOperator::IsNot)) {
     return index == 0U ? std::optional{binary->left} : std::nullopt;
   }
   return SyntaxHeightChild(id, index);
@@ -391,12 +391,12 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
       normalized.membership = InSyntaxForm::SingletonEquality;
     }
   } else if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
-             literal != nullptr && literal->kind == LiteralKind::kInteger &&
-             IntegerLiteralTruthHint(SpanText(literal->token)) == BoundTruthHint::kAlwaysFalse) {
+             literal != nullptr && literal->kind == LiteralKind::Integer &&
+             IntegerLiteralTruthHint(SpanText(literal->token)) == BoundTruthHint::AlwaysFalse) {
     normalized.constant = ParserConstant::FalseInteger;
   } else if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload);
              unary != nullptr) {
-    normalized.unary_positive = unary->op == UnaryOperator::kPositive;
+    normalized.unary_positive = unary->op == UnaryOperator::Positive;
     normalized.explicit_collation = syntax_normalization_[unary->operand.value].explicit_collation;
   } else if (const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
              binary != nullptr) {
@@ -406,16 +406,16 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
       const auto constant = syntax_normalization_[child.value].constant;
       return constant == ParserConstant::FalseBoolean || constant == ParserConstant::FalseInteger;
     };
-    if (binary->op == BinaryOperator::kAnd && !normalized.has_local_function &&
+    if (binary->op == BinaryOperator::And && !normalized.has_local_function &&
         (known_false(binary->left) || known_false(binary->right))) {
       normalized.constant = ParserConstant::FalseInteger;
-    } else if ((binary->op == BinaryOperator::kIs || binary->op == BinaryOperator::kIsNot) &&
+    } else if ((binary->op == BinaryOperator::Is || binary->op == BinaryOperator::IsNot) &&
                IsParserFoldedNullTestOperand(binary->left)) {
       const auto* right =
           std::get_if<LiteralExpression>(&ParenthesesTransparentExpression(binary->right).payload);
-      if (right != nullptr && right->kind == LiteralKind::kNull) {
-        normalized.constant = binary->op == BinaryOperator::kIs ? ParserConstant::FalseInteger
-                                                                : ParserConstant::TrueInteger;
+      if (right != nullptr && right->kind == LiteralKind::Null) {
+        normalized.constant = binary->op == BinaryOperator::Is ? ParserConstant::FalseInteger
+                                                               : ParserConstant::TrueInteger;
       }
     }
   } else if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&expression.payload);
@@ -487,7 +487,7 @@ BindExpected<void> StatementBinder::PrepareConstructionValuesRow(const ValuesCor
                                                                  BoundValuesProducerId producer,
                                                                  ExpressionPreparationPhase phase) {
   if (core.rows[row].size() > options_.maximum_result_columns) {
-    return std::unexpected(BinderError(BindErrorCode::kResultColumnLimitExceeded, core.span,
+    return std::unexpected(BinderError(BindErrorCode::ResultColumnLimitExceeded, core.span,
                                        "too many columns in result set"));
   }
   struct RestorePreparationPhase {
@@ -508,7 +508,7 @@ BindExpected<void> StatementBinder::PrepareConstructionValuesRow(const ValuesCor
   const BindScope scope{
       .source_columns = false,
       .result_aliases = false,
-      .aggregates = AggregatePermission::kProhibited,
+      .aggregates = AggregatePermission::Prohibited,
   };
   for (std::size_t column = 0; column < core.rows[row].size(); ++column) {
     const ExpressionId expression = core.rows[row][column];
@@ -520,7 +520,7 @@ BindExpected<void> StatementBinder::PrepareConstructionValuesRow(const ValuesCor
       }
       auto& roots = impl_->native_values_generation_roots;
       if (roots.size() == roots.max_size()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant,
                                            tree_.expression(expression).span,
                                            "VALUES generation root count overflow"));
       }
@@ -545,7 +545,7 @@ BindExpected<void> StatementBinder::ConstructValuesRow(NativeValuesConstruction&
     construction.chunks.push_back(BoundValuesChunk{
         .row_begin = 0,
         .row_count = 1,
-        .schedule = BoundValuesEvaluationSchedule::kConsumerFiltered,
+        .schedule = BoundValuesEvaluationSchedule::ConsumerFiltered,
     });
     return {};
   }
@@ -565,7 +565,7 @@ BindExpected<void> StatementBinder::ConstructValuesRow(NativeValuesConstruction&
     coroutine = constant_row(construction.current_row, ParserConstantMode::Normal);
     if (coroutine) {
       if (*next_values_producer_id_ == std::numeric_limits<std::uint32_t>::max()) {
-        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, core.span,
+        return std::unexpected(BinderError(BindErrorCode::InternalInvariant, core.span,
                                            "native VALUES producer ID overflow"));
       }
       producer = BoundValuesProducerId{(*next_values_producer_id_)++};
@@ -581,16 +581,16 @@ BindExpected<void> StatementBinder::ConstructValuesRow(NativeValuesConstruction&
     construction.chunks.push_back(BoundValuesChunk{
         .row_begin = row,
         .row_count = 1,
-        .schedule = BoundValuesEvaluationSchedule::kConsumerFiltered,
+        .schedule = BoundValuesEvaluationSchedule::ConsumerFiltered,
     });
     return {};
   }
   if (core.rows[row].size() != core.rows[construction.current_row].size()) {
-    return std::unexpected(BinderError(BindErrorCode::kValuesColumnCount, core.span,
+    return std::unexpected(BinderError(BindErrorCode::ValuesColumnCount, core.span,
                                        "all VALUES must have the same number of terms"));
   }
   if (!producer.has_value()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, core.span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, core.span,
                                        "native VALUES producer identity is missing"));
   }
   if (auto prepared = PrepareConstructionValuesRow(core, row, *producer,
@@ -599,7 +599,7 @@ BindExpected<void> StatementBinder::ConstructValuesRow(NativeValuesConstruction&
     return prepared;
   }
   BoundValuesChunk& chunk = construction.chunks.back();
-  chunk.schedule = BoundValuesEvaluationSchedule::kProducerEager;
+  chunk.schedule = BoundValuesEvaluationSchedule::ProducerEager;
   ++chunk.row_count;
   construction.producer = producer;
   return {};
@@ -655,7 +655,7 @@ BindExpected<void> StatementBinder::NormalizeConstruction() {
     });
   });
   if (overflow) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, {},
                                        "native construction event count overflow"));
   }
   events.reserve(event_count);

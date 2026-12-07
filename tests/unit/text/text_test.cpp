@@ -95,14 +95,14 @@ TEST(SourceSpan, RejectsReversedOverflowingAndOutOfRangeSpans) {
   const auto long_span = SourceSpan::FromBounds(ByteOffset{1}, ByteOffset{6});
 
   ASSERT_FALSE(reversed.has_value());
-  EXPECT_EQ(SourceSpanError::kReversedBounds, reversed.error());
+  EXPECT_EQ(SourceSpanError::ReversedBounds, reversed.error());
   ASSERT_FALSE(overflowing.has_value());
-  EXPECT_EQ(SourceSpanError::kOffsetOverflow, overflowing.error());
+  EXPECT_EQ(SourceSpanError::OffsetOverflow, overflowing.error());
   ASSERT_TRUE(long_span.has_value());
 
   const auto out_of_range = Slice(Utf8View{"hello"}, *long_span);
   ASSERT_FALSE(out_of_range.has_value());
-  EXPECT_EQ(SourceSpanError::kOutOfRange, out_of_range.error());
+  EXPECT_EQ(SourceSpanError::OutOfRange, out_of_range.error());
 }
 
 TEST(Utf8Decode, AcceptsEveryUnicodeEncodingBoundary) {
@@ -158,9 +158,9 @@ TEST(Utf8Decode, ReportsEndAndOutOfRangeOffsets) {
   const auto past_end = DecodeUtf8(Utf8View{"a"}, ByteOffset{2});
 
   ASSERT_FALSE(at_end.has_value());
-  EXPECT_EQ(ExpectedUtf8Error(Utf8ErrorKind::kEndOfInput, 1), at_end.error());
+  EXPECT_EQ(ExpectedUtf8Error(Utf8ErrorKind::EndOfInput, 1), at_end.error());
   ASSERT_FALSE(past_end.has_value());
-  EXPECT_EQ(ExpectedUtf8Error(Utf8ErrorKind::kOffsetOutOfRange, 2), past_end.error());
+  EXPECT_EQ(ExpectedUtf8Error(Utf8ErrorKind::OffsetOutOfRange, 2), past_end.error());
 }
 
 TEST(Utf8Decode, RejectsMalformedSequencesAtTheFirstFailingByte) {
@@ -171,35 +171,35 @@ TEST(Utf8Decode, RejectsMalformedSequencesAtTheFirstFailingByte) {
   const std::array cases{
       Case{
           .text = ByteString({0x80}),
-          .expected = ExpectedUtf8Error(Utf8ErrorKind::kUnexpectedContinuationByte, 0),
+          .expected = ExpectedUtf8Error(Utf8ErrorKind::UnexpectedContinuationByte, 0),
       },
       Case{
           .text = ByteString({0xc0, 0x80}),
-          .expected = ExpectedUtf8Error(Utf8ErrorKind::kOverlongEncoding, 0),
+          .expected = ExpectedUtf8Error(Utf8ErrorKind::OverlongEncoding, 0),
       },
       Case{
           .text = ByteString({0xe0, 0x80, 0x80}),
-          .expected = ExpectedUtf8Error(Utf8ErrorKind::kOverlongEncoding, 0),
+          .expected = ExpectedUtf8Error(Utf8ErrorKind::OverlongEncoding, 0),
       },
       Case{
           .text = ByteString({0xe2, 0x28, 0xa1}),
-          .expected = ExpectedUtf8Error(Utf8ErrorKind::kInvalidContinuationByte, 1),
+          .expected = ExpectedUtf8Error(Utf8ErrorKind::InvalidContinuationByte, 1),
       },
       Case{
           .text = ByteString({0xe2, 0x82}),
-          .expected = ExpectedUtf8Error(Utf8ErrorKind::kTruncatedSequence, 2),
+          .expected = ExpectedUtf8Error(Utf8ErrorKind::TruncatedSequence, 2),
       },
       Case{
           .text = ByteString({0xed, 0xa0, 0x80}),
-          .expected = ExpectedUtf8Error(Utf8ErrorKind::kSurrogateCodePoint, 0),
+          .expected = ExpectedUtf8Error(Utf8ErrorKind::SurrogateCodePoint, 0),
       },
       Case{
           .text = ByteString({0xf4, 0x90, 0x80, 0x80}),
-          .expected = ExpectedUtf8Error(Utf8ErrorKind::kCodePointOutOfRange, 0),
+          .expected = ExpectedUtf8Error(Utf8ErrorKind::CodePointOutOfRange, 0),
       },
       Case{
           .text = ByteString({0xf5, 0x80, 0x80, 0x80}),
-          .expected = ExpectedUtf8Error(Utf8ErrorKind::kCodePointOutOfRange, 0),
+          .expected = ExpectedUtf8Error(Utf8ErrorKind::CodePointOutOfRange, 0),
       },
   };
 
@@ -219,7 +219,7 @@ TEST(Utf8Decode, ValidationReportsErrorsWithoutChangingRawBytes) {
   const auto count = CountUtf8CodePoints(view);
 
   ASSERT_FALSE(validation.has_value());
-  EXPECT_EQ(ExpectedUtf8Error(Utf8ErrorKind::kInvalidContinuationByte, 2), validation.error());
+  EXPECT_EQ(ExpectedUtf8Error(Utf8ErrorKind::InvalidContinuationByte, 2), validation.error());
   ASSERT_FALSE(count.has_value());
   EXPECT_EQ(validation.error(), count.error());
   EXPECT_EQ(std::string_view{text}, view.bytes());

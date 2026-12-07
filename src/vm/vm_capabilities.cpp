@@ -19,8 +19,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResultRowInstruction& oper
   column_cache_counter_ = (column_cache_counter_ + 2U) | 1U;
   row_first_ = operation.first.value();
   row_count_ = operation.count;
-  state_ = VmState::kRow;
-  return VmStep::kRow;
+  state_ = VmState::Row;
+  return VmStep::Row;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenSorterInstruction& operation) {
   std::optional<RecordSorter>& runtime = sorters_[operation.sorter.value()];
@@ -51,8 +51,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterInstruction& o
 DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertEncodedSorterInstruction& operation) {
   RecordSorter& runtime = VerifiedOpen(sorters_[operation.sorter.value()]);
   const SqlValue& record = Register(operation.record);
-  if (record.type() != SqlValueType::kBlob) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "sorter record is not a BLOB"));
+  if (record.type() != SqlValueType::Blob) {
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "sorter record is not a BLOB"));
   }
   auto inserted = runtime.InsertEncoded(SqlValueAccess::Blob(record));
   if (!inserted.has_value()) {
@@ -67,7 +67,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindSorterInstruction& o
     RuntimeWriteCursor& index = WriteCursor(*target);
     if (!index.index.has_value() || index.index_refill.has_value()) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "index refill requires an unused index writer"));
+          VmError(ErrorCode::Misuse, "index refill requires an unused index writer"));
     }
     auto cursor = index.index->OpenAppendCursor();
     if (!cursor.has_value()) {
@@ -79,7 +79,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindSorterInstruction& o
   if (!rewound.has_value()) {
     return std::unexpected(std::move(rewound.error()));
   }
-  if (runtime.state() == RecordSorterState::kExhausted) {
+  if (runtime.state() == RecordSorterState::Exhausted) {
     program_counter_ = operation.empty_target.value();
   }
   return std::nullopt;
@@ -125,18 +125,17 @@ Result<std::size_t> Vm::Impl::ReadTopNBound(RegisterId input) const {
   const auto bound = Register(input).integer_value();
   if (!bound.has_value() || *bound < 0) {
     return std::unexpected(
-        VmError(ErrorCode::kTypeMismatch, "top-N bound must be a nonnegative integer"));
+        VmError(ErrorCode::TypeMismatch, "top-N bound must be a nonnegative integer"));
   }
   const auto unsigned_bound = static_cast<std::uint64_t>(*bound);
   if (unsigned_bound > std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "top-N bound is too large"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "top-N bound is too large"));
   }
   return static_cast<std::size_t>(unsigned_bound);
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenTopNInstruction& operation) {
   if (temporary_storage_ == nullptr) {
-    return std::unexpected(
-        VmError(ErrorCode::kMisuse, "top-N bytecode requires temporary storage"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "top-N bytecode requires temporary storage"));
   }
   std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
   assert(!runtime.has_value());
@@ -165,7 +164,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckTopNInstruction& oper
   if (!checked.has_value()) {
     return std::unexpected(std::move(checked.error()));
   }
-  if (*checked == TopNCheckResult::kRejected) {
+  if (*checked == TopNCheckResult::Rejected) {
     program_counter_ = operation.rejected_target.value();
   }
   return std::nullopt;
@@ -204,8 +203,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTopNInstruction& ope
 DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertEncodedTopNInstruction& operation) {
   BoundedTopN& runtime = VerifiedOpen(top_ns_[operation.top_n.value()]);
   const SqlValue& record = Register(operation.record);
-  if (record.type() != SqlValueType::kBlob) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "top-N record is not a BLOB"));
+  if (record.type() != SqlValueType::Blob) {
+    return std::unexpected(VmError(ErrorCode::TypeMismatch, "top-N record is not a BLOB"));
   }
   auto inserted = runtime.InsertEncoded(SqlValueAccess::Blob(record));
   if (!inserted.has_value()) {
@@ -219,7 +218,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindTopNInstruction& ope
   if (!rewound.has_value()) {
     return std::unexpected(std::move(rewound.error()));
   }
-  if (runtime.state() == BoundedTopNState::kExhausted) {
+  if (runtime.state() == BoundedTopNState::Exhausted) {
     program_counter_ = operation.empty_target.value();
   }
   return std::nullopt;
@@ -290,28 +289,28 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertRelationInstruction&
                                                                     operation.value_count);
   InvalidateRelationBorrower(operation.relation);
   const auto purpose = program_->relation(operation.relation).relation_purpose;
-  if (purpose == RelationPurpose::kMaterialized) {
+  if (purpose == RelationPurpose::Materialized) {
     auto appended = runtime.AppendRow(values);
     if (!appended.has_value()) {
       return std::unexpected(std::move(appended.error()));
     }
     return std::nullopt;
   }
-  if (purpose == RelationPurpose::kQueue) {
+  if (purpose == RelationPurpose::Queue) {
     auto enqueued = runtime.EnqueueRow(values);
     if (!enqueued.has_value()) {
       return std::unexpected(std::move(enqueued.error()));
     }
     return std::nullopt;
   }
-  const EphemeralInsertMode mode = operation.mode == RelationInsertMode::kReplaceExisting
-                                       ? EphemeralInsertMode::kReplaceExisting
-                                       : EphemeralInsertMode::kKeepExisting;
+  const EphemeralInsertMode mode = operation.mode == RelationInsertMode::ReplaceExisting
+                                       ? EphemeralInsertMode::ReplaceExisting
+                                       : EphemeralInsertMode::KeepExisting;
   auto inserted = runtime.InsertValues(values, mode);
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
   }
-  if (*inserted != EphemeralInsertResult::kInserted) {
+  if (*inserted != EphemeralInsertResult::Inserted) {
     program_counter_ = operation.duplicate_target.value();
   }
   return std::nullopt;
@@ -383,7 +382,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindRelationInstruction&
   if (!rewound.has_value()) {
     return std::unexpected(std::move(rewound.error()));
   }
-  if (runtime.state() == EphemeralRelationState::kExhausted) {
+  if (runtime.state() == EphemeralRelationState::Exhausted) {
     program_counter_ = operation.empty_target.value();
   }
   return std::nullopt;
@@ -443,11 +442,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseRelationInstruction& 
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRelationLookupInstruction& operation) {
   const EphemeralRelation& relation = Relation(operation.relation);
   const EphemeralRelationState state = relation.state();
-  if (state == EphemeralRelationState::kWriting) {
+  if (state == EphemeralRelationState::Writing) {
     return std::nullopt;
   }
-  assert(state == EphemeralRelationState::kLookupReady ||
-         state == EphemeralRelationState::kLookupPositioned);
+  assert(state == EphemeralRelationState::LookupReady ||
+         state == EphemeralRelationState::LookupPositioned);
   program_counter_ = relation.record_count() == 0U ? operation.empty_target.value()
                                                    : operation.ready_target.value();
   return std::nullopt;
@@ -458,16 +457,16 @@ DispatchResult Vm::Impl::Execute(std::uint32_t address,
   if (!runtime.has_value()) {
     return Execute(address, OpenRelationInstruction{.relation = operation.relation});
   }
-  assert(runtime->state() == EphemeralRelationState::kLookupReady);
+  assert(runtime->state() == EphemeralRelationState::LookupReady);
   program_counter_ = operation.ready_target.value();
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t,
                                  const ProbeRelationMembershipInstruction& operation) {
   EphemeralRelation& relation = Relation(operation.relation);
-  assert(relation.state() == EphemeralRelationState::kLookupReady);
+  assert(relation.state() == EphemeralRelationState::LookupReady);
   const SqlValue& key = registers_[operation.key.value()];
-  if (key.type() == SqlValueType::kNull) {
+  if (key.type() == SqlValueType::Null) {
     program_counter_ = relation.record_count() == 0U ? operation.missing_target.value()
                                                      : operation.null_target.value();
     return std::nullopt;
@@ -518,12 +517,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CompareRecordsInstruction&
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const HaltInstruction&) {
   ClearExecution();
-  state_ = VmState::kDone;
-  return VmStep::kDone;
+  state_ = VmState::Done;
+  return VmStep::Done;
 }
 DispatchResult Vm::Impl::CopyRegister(RegisterId destination, const SqlValue& source) {
   if (ValueByteSize(source) > limits_.maximum_value_bytes) {
-    return std::unexpected(VmError(ErrorCode::kTooLarge, "value exceeds the VM value limit"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "value exceeds the VM value limit"));
   }
   auto copied = SqlValueAccess::Copy(registers_[destination.value()], source);
   if (!copied.has_value()) {
@@ -545,11 +544,11 @@ DispatchResult Vm::Impl::SetRegister(RegisterId destination, double value) {
 }
 DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlTruthValue value) {
   switch (value) {
-    case SqlTruthValue::kNull:
+    case SqlTruthValue::Null:
       return SetNullRegister(destination);
-    case SqlTruthValue::kFalse:
+    case SqlTruthValue::False:
       return SetRegister(destination, std::int64_t{0});
-    case SqlTruthValue::kTrue:
+    case SqlTruthValue::True:
       return SetRegister(destination, std::int64_t{1});
   }
   assert(false && "unknown SQL truth value");
@@ -557,16 +556,16 @@ DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlTruthValue value
 }
 DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlValue value) {
   switch (value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return SetNullRegister(destination);
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return SetRegister(destination, SqlValueAccess::Integer(value));
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return SetRegister(destination, SqlValueAccess::Real(value));
-    case SqlValueType::kText:
-    case SqlValueType::kBlob:
+    case SqlValueType::Text:
+    case SqlValueType::Blob:
       if (ValueByteSize(value) > limits_.maximum_value_bytes) {
-        return std::unexpected(VmError(ErrorCode::kTooLarge, "value exceeds the VM value limit"));
+        return std::unexpected(VmError(ErrorCode::TooLarge, "value exceeds the VM value limit"));
       }
       registers_[destination.value()] = std::move(value);
       return std::nullopt;
@@ -578,29 +577,29 @@ DispatchResult Vm::Impl::SetRecordField(RegisterId destination, const RecordFiel
   SqlValue& target = registers_[destination.value()];
   Status copied;
   switch (field.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       SqlValueAccess::SetNull(target);
       break;
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       SqlValueAccess::SetInteger(target, VerifiedOpen(field.integer_value()));
       break;
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       SqlValueAccess::SetReal(target, VerifiedOpen(field.real_value()));
       break;
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const Utf8View text = VerifiedOpen(field.text_value());
       if (text.size_bytes() > limits_.maximum_value_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::kTooLarge, "record text field exceeds the VM value limit"));
+            VmError(ErrorCode::TooLarge, "record text field exceeds the VM value limit"));
       }
       copied = SqlValueAccess::CopyText(target, text);
       break;
     }
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const ByteView blob = VerifiedOpen(field.blob_value());
       if (blob.size() > limits_.maximum_value_bytes) {
         return std::unexpected(
-            VmError(ErrorCode::kTooLarge, "record blob field exceeds the VM value limit"));
+            VmError(ErrorCode::TooLarge, "record blob field exceeds the VM value limit"));
       }
       copied = SqlValueAccess::CopyBlob(target, blob);
       break;
@@ -788,7 +787,7 @@ Result<bool> Vm::Impl::ReadSharedRecordField(RuntimeCursor& runtime, std::uint32
     const std::size_t trailing = SqlValueAccess::kSharedColumnTerminatorBytes.value();
     if (size > std::numeric_limits<std::size_t>::max() - trailing) {
       return std::unexpected(
-          VmError(ErrorCode::kTooLarge, "shared column length exceeds the size limit"));
+          VmError(ErrorCode::TooLarge, "shared column length exceeds the size limit"));
     }
     auto bytes = std::make_shared<ByteBuffer>(ByteCount{size + trailing});
     auto read = ReadRecordPayload(runtime, field.offset, bytes->mutable_view().first(size));
@@ -804,7 +803,7 @@ Result<bool> Vm::Impl::ReadSharedRecordField(RuntimeCursor& runtime, std::uint32
   }
   SqlValueAccess::ShareColumnBytes(
       registers_[output.value()], cache.bytes, field.size,
-      (field.serial_type & 1U) != 0U ? SqlValueType::kText : SqlValueType::kBlob);
+      (field.serial_type & 1U) != 0U ? SqlValueType::Text : SqlValueType::Blob);
   return true;
 }
 Result<bool> Vm::Impl::ReadRecordField(RuntimeCursor& runtime, std::uint32_t field_index,
@@ -822,8 +821,8 @@ Result<bool> Vm::Impl::ReadRecordField(RuntimeCursor& runtime, std::uint32_t fie
                      size <= runtime.row_bytes.size() - field.offset.value();
   if (!local && consumer != nullptr) {
     SqlValueType type = field.type();
-    if (consumer->real_affinity && type == SqlValueType::kInteger) {
-      type = SqlValueType::kReal;
+    if (consumer->real_affinity && type == SqlValueType::Integer) {
+      type = SqlValueType::Real;
     }
     auto value = consumer->function.InvokeColumnMetadata(type, field.size);
     if (!value.has_value()) {
@@ -840,8 +839,7 @@ Result<bool> Vm::Impl::ReadRecordField(RuntimeCursor& runtime, std::uint32_t fie
     }
   }
   if (size > limits_.maximum_value_bytes) {
-    return std::unexpected(
-        VmError(ErrorCode::kTooLarge, "record field exceeds the VM value limit"));
+    return std::unexpected(VmError(ErrorCode::TooLarge, "record field exceeds the VM value limit"));
   }
   ByteView encoded;
   std::array<std::byte, sizeof(std::uint64_t)> scalar{};
@@ -875,7 +873,7 @@ Result<bool> Vm::Impl::ReadRecordField(RuntimeCursor& runtime, std::uint32_t fie
     }
     SqlValueAccess::CommitBytes(
         target, field.size,
-        (field.serial_type & 1U) != 0U ? SqlValueType::kText : SqlValueType::kBlob);
+        (field.serial_type & 1U) != 0U ? SqlValueType::Text : SqlValueType::Blob);
     return true;
   }
   auto decoded = RecordFieldView::ParseColumn(field.serial_type, encoded);
@@ -895,7 +893,7 @@ void Vm::Impl::ClearRow() noexcept {
 Result<StatementTemporaryStorage*> Vm::Impl::EnsureStatementTemporaryStorage() {
   if (temporary_storage_ == nullptr) {
     return std::unexpected(
-        VmError(ErrorCode::kMisuse, "temporary bytecode requires temporary storage"));
+        VmError(ErrorCode::Misuse, "temporary bytecode requires temporary storage"));
   }
   if (!statement_temporary_storage_.has_value()) {
     auto created = temporary_storage_->CreateStatementStorage();
@@ -962,7 +960,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
         auto& runtime = relations_[index];
         if (scope.has_value() &&
             program_->relation(id).relation_purpose == RelationPurpose::ReusableMembership &&
-            runtime.has_value() && runtime->state() == EphemeralRelationState::kLookupReady) {
+            runtime.has_value() && runtime->state() == EphemeralRelationState::LookupReady) {
           continue;
         }
         runtime.reset();
@@ -979,7 +977,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
 }
 void Vm::Impl::ClearExecution() noexcept {
   if (!execution_dirty_) {
-    if (fast_stream_.kind == vm_detail::FastStreamKind::kSingleRowDone) {
+    if (fast_stream_.kind == vm_detail::FastStreamKind::SingleRowDone) {
       const std::uint32_t first = fast_stream_.single_row_first;
       const std::uint8_t count = fast_stream_.single_row_count;
       for (std::uint8_t i = 0U; i < count; ++i) {
@@ -1004,7 +1002,7 @@ void Vm::Impl::ClearExecution() noexcept {
     statement_temporary_storage_.reset();
   }
   for (SqlValue& value : registers_) {
-    if (value.type() != SqlValueType::kNull) {
+    if (value.type() != SqlValueType::Null) {
       SqlValueAccess::ClearForReuse(value);
     }
   }
@@ -1022,12 +1020,12 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
                                 std::optional<std::uint64_t> catalog_generation) {
   const SchemaVersionRequirement expected = program_->schema_version();
   if (!pager.in_read_transaction() && program_->requires_database_snapshot()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "an active database snapshot is required"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "an active database snapshot is required"));
   }
   if (!catalog_generation.has_value() || *catalog_generation != expected.generation) {
     schema_expired_ = true;
     return std::unexpected(
-        VmError(ErrorCode::kSchemaChanged, "the bytecode catalog generation is stale"));
+        VmError(ErrorCode::SchemaChanged, "the bytecode catalog generation is stale"));
   }
   if (!pager.in_read_transaction()) {
     schema_expired_ = false;
@@ -1038,14 +1036,14 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
   if (schema_cookie != expected.schema_cookie) {
     schema_expired_ = true;
     return std::unexpected(
-        VmError(ErrorCode::kSchemaChanged, "the bytecode schema version is stale"));
+        VmError(ErrorCode::SchemaChanged, "the bytecode schema version is stale"));
   }
   schema_expired_ = false;
 
   const std::uint32_t raw_schema_format = header == nullptr ? 0U : header->schema_format();
   const std::uint32_t raw_encoding = header == nullptr ? 0U : header->text_encoding();
   if (raw_schema_format == 4U && raw_encoding == 1U) {
-    record_options_.schema_format = DatabaseSchemaFormat::kFour;
+    record_options_.schema_format = DatabaseSchemaFormat::Four;
     return {};
   }
   auto schema_format = NormalizeSchemaFormat(raw_schema_format);
@@ -1056,16 +1054,16 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
   if (!encoding.has_value()) {
     return std::unexpected(std::move(encoding.error()));
   }
-  if (*encoding != DatabaseTextEncoding::kUtf8) {
+  if (*encoding != DatabaseTextEncoding::Utf8) {
     return std::unexpected(
-        VmError(ErrorCode::kProtocol, "the VM currently supports only UTF-8 databases"));
+        VmError(ErrorCode::Protocol, "the VM currently supports only UTF-8 databases"));
   }
   record_options_.schema_format = *schema_format;
   return {};
 }
 
 bool Vm::Impl::TryAttachExecutionContextFast(VmExecutionContext context) noexcept {
-  if (state_ != VmState::kReady || pager_ != nullptr || context.pager_ == nullptr ||
+  if (state_ != VmState::Ready || pager_ != nullptr || context.pager_ == nullptr ||
       !context.extra_databases_.empty() || program_->uses_extra_databases()) {
     return false;
   }
@@ -1078,7 +1076,7 @@ bool Vm::Impl::TryAttachExecutionContextFast(VmExecutionContext context) noexcep
     last_validated_pager_ = context.pager_;
     last_validated_temp_ = context.temporary_storage_;
   }
-  if (program_->transaction_access() == ProgramTransactionAccess::kWrite &&
+  if (program_->transaction_access() == ProgramTransactionAccess::Write &&
       context.writer_ == nullptr) {
     return false;
   }
@@ -1099,7 +1097,7 @@ bool Vm::Impl::TryAttachExecutionContextFast(VmExecutionContext context) noexcep
       return false;
     }
     schema_expired_ = false;
-    record_options_.schema_format = DatabaseSchemaFormat::kFour;
+    record_options_.schema_format = DatabaseSchemaFormat::Four;
   }
   database_ = context.database_;
   pager_ = context.pager_;
@@ -1142,7 +1140,7 @@ bool Vm::Impl::CheckProgressCallback(std::uint64_t delta_ops) noexcept {
 }
 
 bool Vm::Impl::TryDetachExecutionContextFast() noexcept {
-  if (pager_ == nullptr || state_ == VmState::kRow || state_ == VmState::Running) {
+  if (pager_ == nullptr || state_ == VmState::Row || state_ == VmState::Running) {
     return false;
   }
   if (execution_dirty_) {
@@ -1161,7 +1159,7 @@ bool Vm::Impl::TryDetachExecutionContextFast() noexcept {
 }
 
 bool Vm::Impl::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept {
-  if (state_ != VmState::kReady || parameter.value() >= parameters_.size()) {
+  if (state_ != VmState::Ready || parameter.value() >= parameters_.size()) {
     return false;
   }
   SqlValueAccess::SetInteger(parameters_[parameter.value()], value);
@@ -1169,7 +1167,7 @@ bool Vm::Impl::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexc
 }
 
 bool Vm::Impl::TryBindTextFast(ParameterId parameter, std::string_view text) noexcept {
-  if (state_ != VmState::kReady || parameter.value() >= parameters_.size() ||
+  if (state_ != VmState::Ready || parameter.value() >= parameters_.size() ||
       text.size() > limits_.maximum_value_bytes) {
     return false;
   }
@@ -1177,7 +1175,7 @@ bool Vm::Impl::TryBindTextFast(ParameterId parameter, std::string_view text) noe
 }
 
 bool Vm::Impl::TryResetFast() noexcept {
-  if (state_ != VmState::kDone || pager_ != nullptr || execution_dirty_ || !rowid_list_.empty() ||
+  if (state_ != VmState::Done || pager_ != nullptr || execution_dirty_ || !rowid_list_.empty() ||
       pending_fast_error_.has_value()) {
     return false;
   }
@@ -1185,8 +1183,8 @@ bool Vm::Impl::TryResetFast() noexcept {
   executed_instruction_count_ = 0;
   change_count_ = 0;
   last_insert_rowid_event_.reset();
-  failure_action_ = VmFailureAction::kAbort;
-  state_ = VmState::kReady;
+  failure_action_ = VmFailureAction::Abort;
+  state_ = VmState::Ready;
   return true;
 }
 
@@ -1215,7 +1213,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReturnSubroutineInstructio
 DispatchResult Vm::Impl::Execute(std::uint32_t, const InitCoroutineInstruction& operation) {
   auto& coroutine = coroutines_[operation.coroutine.value()];
   if (coroutine.phase == CoroutinePhase::Running || coroutine.phase == CoroutinePhase::Suspended) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "cannot initialize a live coroutine"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "cannot initialize a live coroutine"));
   }
   coroutine = CoroutineContinuation{
       .resume_address = program_->coroutine(operation.coroutine).entry,
@@ -1230,7 +1228,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResumeCoroutineInstruction
     return std::nullopt;
   }
   if (coroutine.phase != CoroutinePhase::Suspended) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine is not resumable"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "coroutine is not resumable"));
   }
   coroutine.return_address = InstructionAddress{program_counter_};
   coroutine.exhausted_target = operation.exhausted_target;
@@ -1244,7 +1242,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t address,
   const auto& descriptor = program_->coroutine(operation.coroutine);
   if (coroutine.phase != CoroutinePhase::Running || address < descriptor.entry.value() ||
       address >= descriptor.end.value()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine cannot yield here"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "coroutine cannot yield here"));
   }
   const std::uint32_t returned = coroutine.return_address.value();
   assert(returned != 0U && returned <= program_->instructions().size());
@@ -1271,7 +1269,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t address, const EndCoroutineInstru
   const auto& descriptor = program_->coroutine(operation.coroutine);
   if (coroutine.phase != CoroutinePhase::Running || address < descriptor.entry.value() ||
       address >= descriptor.end.value()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine cannot end here"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "coroutine cannot end here"));
   }
   coroutine.phase = CoroutinePhase::Ended;
   program_counter_ = coroutine.exhausted_target.value();
@@ -1282,7 +1280,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CancelCoroutineInstruction
     if (program_->coroutine_contains(operation.coroutine,
                                      CoroutineId{static_cast<std::uint32_t>(index)}) &&
         coroutines_[index].phase == CoroutinePhase::Running) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot cancel a running coroutine"));
+      return std::unexpected(VmError(ErrorCode::Misuse, "cannot cancel a running coroutine"));
     }
   }
   CloseCapabilities(operation.coroutine);
@@ -1322,15 +1320,15 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StepAggregateInstruction& 
   if (!operation.effect_output.has_value()) {
     return std::nullopt;
   }
-  BytecodeAggregateStepEffect output = BytecodeAggregateStepEffect::kNoRepresentativePreference;
+  BytecodeAggregateStepEffect output = BytecodeAggregateStepEffect::NoRepresentativePreference;
   switch (*effect) {
-    case AggregateStepEffect::kNoRepresentativePreference:
+    case AggregateStepEffect::NoRepresentativePreference:
       break;
-    case AggregateStepEffect::kKeepRepresentative:
-      output = BytecodeAggregateStepEffect::kKeepRepresentative;
+    case AggregateStepEffect::KeepRepresentative:
+      output = BytecodeAggregateStepEffect::KeepRepresentative;
       break;
-    case AggregateStepEffect::kReplaceRepresentative:
-      output = BytecodeAggregateStepEffect::kReplaceRepresentative;
+    case AggregateStepEffect::ReplaceRepresentative:
+      output = BytecodeAggregateStepEffect::ReplaceRepresentative;
       break;
   }
   return SetRegister(*operation.effect_output, static_cast<std::int64_t>(output));
@@ -1366,7 +1364,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseAggregateInstruction&
 Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
+      return std::unexpected(VmError(ErrorCode::Misuse, "cannot bind a moved-from VM"));
     }
     return impl_->Bind(parameter, value);
   } catch (const std::bad_alloc&) {
@@ -1377,7 +1375,7 @@ Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
 Status Vm::BindInt64(ParameterId parameter, std::int64_t value) {
   try {
     if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
+      return std::unexpected(VmError(ErrorCode::Misuse, "cannot bind a moved-from VM"));
     }
     return impl_->BindInt64(parameter, value);
   } catch (const std::bad_alloc&) {
@@ -1388,7 +1386,7 @@ Status Vm::BindInt64(ParameterId parameter, std::int64_t value) {
 Status Vm::TransferBindingsFrom(Vm& source) {
   try {
     if (impl_ == nullptr || source.impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "binding transfer requires valid VMs"));
+      return std::unexpected(VmError(ErrorCode::Misuse, "binding transfer requires valid VMs"));
     }
     return impl_->TransferBindingsFrom(*source.impl_);
   } catch (const std::bad_alloc&) {
@@ -1400,7 +1398,7 @@ Status Vm::ClearBindings() {
   try {
     if (impl_ == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "cannot clear bindings on a moved-from VM"));
+          VmError(ErrorCode::Misuse, "cannot clear bindings on a moved-from VM"));
     }
     return impl_->ClearBindings();
   } catch (const std::bad_alloc&) {
@@ -1412,7 +1410,7 @@ Status Vm::AttachExecutionContext(VmExecutionContext context) {
   try {
     if (impl_ == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "cannot attach execution context to a moved-from VM"));
+          VmError(ErrorCode::Misuse, "cannot attach execution context to a moved-from VM"));
     }
     return impl_->AttachExecutionContext(context);
   } catch (const std::bad_alloc&) {
@@ -1422,24 +1420,24 @@ Status Vm::AttachExecutionContext(VmExecutionContext context) {
 
 Status Vm::Impl::Initialize() {
   if (functions_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "VM environment is incomplete"));
+    return std::unexpected(VmError(ErrorCode::Misuse, "VM environment is incomplete"));
   }
   subroutine_continuations_.reserve(program_->verification_metrics().maximum_subroutine_depth);
   for (const Collation* collation : available_collations_) {
     if (collation == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "VM environment contains a null collation"));
+          VmError(ErrorCode::Misuse, "VM environment contains a null collation"));
     }
   }
   for (const SqlValue& constant : program_->constants()) {
     if (ValueByteSize(constant) > limits_.maximum_value_bytes) {
       return std::unexpected(
-          VmError(ErrorCode::kTooLarge, "bytecode constant exceeds the VM value limit"));
+          VmError(ErrorCode::TooLarge, "bytecode constant exceeds the VM value limit"));
     }
   }
 
   for (const ReadCursorDescriptor& descriptor : program_->cursors()) {
-    if (descriptor.storage != CursorStorageKind::kIndex) {
+    if (descriptor.storage != CursorStorageKind::Index) {
       continue;
     }
     for (const IndexColumnMetadata& column : descriptor.index_columns) {
@@ -1450,7 +1448,7 @@ Status Vm::Impl::Initialize() {
     }
   }
   for (const WriteCursorDescriptor& descriptor : program_->write_cursors()) {
-    if (descriptor.storage != WriteCursorStorageKind::kIndex) {
+    if (descriptor.storage != WriteCursorStorageKind::Index) {
       continue;
     }
     for (const IndexColumnMetadata& column : descriptor.index_columns) {
@@ -1513,7 +1511,7 @@ Status Vm::Impl::Initialize() {
     for (std::size_t inv_idx = 0; inv_idx < win_desc.invocations.size(); ++inv_idx) {
       const WindowInvocationDescriptor& inv_desc = win_desc.invocations[inv_idx];
       auto& runtime_inv = runtime_win.invocations[inv_idx];
-      if (inv_desc.kind == BytecodeWindowFunctionKind::kAggregate) {
+      if (inv_desc.kind == BytecodeWindowFunctionKind::Aggregate) {
         auto function = functions_->ResolveAggregate(
             program_->symbol(vm_detail::VerifiedOpen(inv_desc.aggregate_function)),
             inv_desc.argument_fields.size());
@@ -1588,7 +1586,7 @@ Status Vm::DetachExecutionContext() {
   try {
     if (impl_ == nullptr) {
       return std::unexpected(
-          VmError(ErrorCode::kMisuse, "cannot detach execution context from a moved-from VM"));
+          VmError(ErrorCode::Misuse, "cannot detach execution context from a moved-from VM"));
     }
     return impl_->DetachExecutionContext();
   } catch (const std::bad_alloc&) {
@@ -1614,7 +1612,7 @@ bool Vm::TryDetachExecutionContextFast() noexcept {
 
 bool Vm::TryResetFast() noexcept { return impl_ != nullptr && impl_->TryResetFast(); }
 
-VmState Vm::state() const noexcept { return impl_ == nullptr ? VmState::kInvalid : impl_->state_; }
+VmState Vm::state() const noexcept { return impl_ == nullptr ? VmState::Invalid : impl_->state_; }
 
 bool Vm::has_execution_context() const noexcept {
   return impl_ != nullptr && impl_->pager_ != nullptr;
@@ -1643,7 +1641,7 @@ std::optional<std::int64_t> Vm::last_insert_rowid_event() const noexcept {
 }
 
 VmFailureAction Vm::failure_action() const noexcept {
-  return impl_ == nullptr ? VmFailureAction::kAbort : impl_->failure_action_;
+  return impl_ == nullptr ? VmFailureAction::Abort : impl_->failure_action_;
 }
 
 }  // namespace modern_sqlite

@@ -65,7 +65,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
   try {
     const auto field = view.field(view.field_count());
     fail_allocations.store(false, std::memory_order_relaxed);
-    if (field.has_value() || field.error().code() != modern_sqlite::ErrorCode::kOutOfMemory) {
+    if (field.has_value() || field.error().code() != modern_sqlite::ErrorCode::OutOfMemory) {
       std::fprintf(stderr, "record field diagnostic did not return typed OOM\n");
       return false;
     }
@@ -88,11 +88,11 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
         CompareSqlValues(actual[index], expected[index]) != std::strong_ordering::equal) {
       return false;
     }
-    if (actual[index].type() == SqlValueType::kText &&
+    if (actual[index].type() == SqlValueType::Text &&
         actual[index].text_value()->data() == expected[index].text_value()->data()) {
       return false;
     }
-    if (actual[index].type() == SqlValueType::kBlob &&
+    if (actual[index].type() == SqlValueType::Blob &&
         actual[index].blob_value()->data() == expected[index].blob_value()->data()) {
       return false;
     }
@@ -119,7 +119,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
       const auto decoded = DecodeRecord(encoded->view());
       failing_allocation.reset();
       correct = failure.has_value()
-                    ? !decoded.has_value() && decoded.error().code() == ErrorCode::kOutOfMemory
+                    ? !decoded.has_value() && decoded.error().code() == ErrorCode::OutOfMemory
                     : decoded.has_value() && MatchesOwnedValues(*decoded, values) &&
                           allocation_index.load(std::memory_order_relaxed) == 3U;
     } catch (const std::bad_alloc&) {
@@ -153,7 +153,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
     if (!field.has_value()) {
       return false;
     }
-    const bool bytes = field->type() == SqlValueType::kText || field->type() == SqlValueType::kBlob;
+    const bool bytes = field->type() == SqlValueType::Text || field->type() == SqlValueType::Blob;
     ByteBuffer storage{ByteCount{1}};
     const auto* original_address = storage.view().data();
     const std::size_t live_before = live_allocations.load(std::memory_order_relaxed);
@@ -161,7 +161,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
     fail_allocations.store(true, std::memory_order_relaxed);
     const auto rejected = field->CopyTo(storage);
     fail_allocations.store(false, std::memory_order_relaxed);
-    if (bytes ? rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory
+    if (bytes ? rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory
               : !rejected.has_value()) {
       return false;
     }
@@ -206,7 +206,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
     fail_allocations.store(true, std::memory_order_relaxed);
     const auto rejected = layout.Prepare(2);
     fail_allocations.store(false, std::memory_order_relaxed);
-    if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory ||
+    if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
         !layout.Prepare(2).has_value()) {
       return false;
     }
@@ -228,8 +228,8 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
     const auto bad_size = RecordFieldView::ParseColumn(1, {});
     fail_allocations.store(false, std::memory_order_relaxed);
     correct = correct && !bad_index.has_value() &&
-              bad_index.error().code() == ErrorCode::kOutOfMemory && !bad_size.has_value() &&
-              bad_size.error().code() == ErrorCode::kOutOfMemory;
+              bad_index.error().code() == ErrorCode::OutOfMemory && !bad_size.has_value() &&
+              bad_size.error().code() == ErrorCode::OutOfMemory;
   }
   return correct && live_before == live_allocations.load(std::memory_order_relaxed);
 }

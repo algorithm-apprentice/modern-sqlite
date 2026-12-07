@@ -450,22 +450,22 @@ struct DoubleFormatSpec {
 
 int ValueTypeToSqlite(SqlValueType type) noexcept {
   switch (type) {
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return SQLITE_INTEGER;
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return SQLITE_FLOAT;
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return SQLITE_TEXT;
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return SQLITE_BLOB;
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return SQLITE_NULL;
   }
   return SQLITE_NULL;
 }
 
 const unsigned char* ValueAsText(const sqlite3_value& val) noexcept {
-  if (val.value.type() == SqlValueType::kNull) {
+  if (val.value.type() == SqlValueType::Null) {
     return nullptr;
   }
   if (!val.cached_text.has_value()) {
@@ -475,7 +475,7 @@ const unsigned char* ValueAsText(const sqlite3_value& val) noexcept {
       } else if (const auto bv = val.value.blob_value(); bv.has_value()) {
         val.cached_text.emplace(reinterpret_cast<const char*>(bv->data()), bv->size());
       } else {
-        const SqlValue text_val = CastValue(val.value.Clone(), CastTarget::kText);
+        const SqlValue text_val = CastValue(val.value.Clone(), CastTarget::Text);
         const auto converted = text_val.text_value();
         val.cached_text.emplace(converted.has_value() ? converted->bytes() : std::string_view{});
       }
@@ -487,7 +487,7 @@ const unsigned char* ValueAsText(const sqlite3_value& val) noexcept {
 }
 
 const void* ValueAsBlob(const sqlite3_value& val) noexcept {
-  if (val.value.type() == SqlValueType::kNull) {
+  if (val.value.type() == SqlValueType::Null) {
     return nullptr;
   }
   if (const auto bv = val.value.blob_value(); bv.has_value()) {
@@ -505,18 +505,18 @@ const void* ValueAsBlob(const sqlite3_value& val) noexcept {
 
 int ValueBytes(const sqlite3_value& val) noexcept {
   switch (val.value.type()) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return 0;
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const auto bv = val.value.blob_value();
       return bv.has_value() ? static_cast<int>(bv->size()) : 0;
     }
-    case SqlValueType::kText: {
+    case SqlValueType::Text: {
       const auto tv = val.value.text_value();
       return tv.has_value() ? static_cast<int>(tv->size_bytes()) : 0;
     }
-    case SqlValueType::kInteger:
-    case SqlValueType::kReal: {
+    case SqlValueType::Integer:
+    case SqlValueType::Real: {
       [[maybe_unused]] const unsigned char* const txt = ValueAsText(val);
       return val.cached_text.has_value() ? static_cast<int>(val.cached_text->size()) : 0;
     }
@@ -525,14 +525,14 @@ int ValueBytes(const sqlite3_value& val) noexcept {
 }
 
 std::int64_t ValueAsInt64(const sqlite3_value& val) noexcept {
-  if (val.value.type() == SqlValueType::kNull) {
+  if (val.value.type() == SqlValueType::Null) {
     return 0;
   }
   if (const auto iv = val.value.integer_value(); iv.has_value()) {
     return *iv;
   }
   try {
-    const SqlValue coerced = CastValue(val.value.Clone(), CastTarget::kInteger);
+    const SqlValue coerced = CastValue(val.value.Clone(), CastTarget::Integer);
     return coerced.integer_value().value_or(0);
   } catch (...) {
     return 0;
@@ -540,7 +540,7 @@ std::int64_t ValueAsInt64(const sqlite3_value& val) noexcept {
 }
 
 double ValueAsDouble(const sqlite3_value& val) noexcept {
-  if (val.value.type() == SqlValueType::kNull) {
+  if (val.value.type() == SqlValueType::Null) {
     return 0.0;
   }
   if (const auto rv = val.value.real_value(); rv.has_value()) {
@@ -550,7 +550,7 @@ double ValueAsDouble(const sqlite3_value& val) noexcept {
     return static_cast<double>(*iv);
   }
   try {
-    const SqlValue coerced = CastValue(val.value.Clone(), CastTarget::kReal);
+    const SqlValue coerced = CastValue(val.value.Clone(), CastTarget::Real);
     return coerced.real_value().value_or(0.0);
   } catch (...) {
     return 0.0;
@@ -816,7 +816,7 @@ int sqlite3_value_numeric_type(sqlite3_value* value) {  // NOLINT(misc-const-cor
   if (value == nullptr) {
     return SQLITE_NULL;
   }
-  if (value->value.type() == SqlValueType::kText) {
+  if (value->value.type() == SqlValueType::Text) {
     try {
       const SqlValue num = ApplyNumericType(value->value.Clone());
       return ValueTypeToSqlite(num.type());
@@ -1171,78 +1171,78 @@ int sqlite3_complete(const char* sql) {
   // ... BEGIN ...; END; while ignoring CASE ... END inside trigger statements and CREATE TABLE
   // trigger(...)).
   enum class State : std::uint8_t {
-    kInvalid = 0,
-    kStart = 1,
-    kNormal = 2,
-    kCreate = 3,
-    kTrigger1 = 4,
-    kTrigger2 = 5,
-    kTriggerSemi = 6,
-    kTriggerEnd = 7,
-    kExplain = 8,
+    Invalid = 0,
+    Start = 1,
+    Normal = 2,
+    Create = 3,
+    Trigger1 = 4,
+    Trigger2 = 5,
+    TriggerSemi = 6,
+    TriggerEnd = 7,
+    Explain = 8,
   };
   enum class Tok : std::uint8_t {
-    kSemi = 0,
-    kWs = 1,
-    kOther = 2,
-    kExplain = 3,
-    kCreate = 4,
-    kTemp = 5,
-    kTrigger = 6,
-    kEnd = 7,
+    Semi = 0,
+    Ws = 1,
+    Other = 2,
+    Explain = 3,
+    Create = 4,
+    Temp = 5,
+    Trigger = 6,
+    End = 7,
   };
 
   constexpr std::array<std::array<State, 8>, 9> kTrans = {{
       // kInvalid
-      {State::kInvalid, State::kInvalid, State::kInvalid, State::kInvalid, State::kInvalid,
-       State::kInvalid, State::kInvalid, State::kInvalid},
+      {State::Invalid, State::Invalid, State::Invalid, State::Invalid, State::Invalid,
+       State::Invalid, State::Invalid, State::Invalid},
       // kStart
-      {State::kStart, State::kStart, State::kNormal, State::kExplain, State::kCreate,
-       State::kNormal, State::kNormal, State::kNormal},
+      {State::Start, State::Start, State::Normal, State::Explain, State::Create, State::Normal,
+       State::Normal, State::Normal},
       // kNormal
-      {State::kStart, State::kNormal, State::kNormal, State::kNormal, State::kNormal,
-       State::kNormal, State::kNormal, State::kNormal},
+      {State::Start, State::Normal, State::Normal, State::Normal, State::Normal, State::Normal,
+       State::Normal, State::Normal},
       // kCreate
-      {State::kStart, State::kCreate, State::kNormal, State::kNormal, State::kNormal,
-       State::kCreate, State::kTrigger1, State::kNormal},
+      {State::Start, State::Create, State::Normal, State::Normal, State::Normal, State::Create,
+       State::Trigger1, State::Normal},
       // kTrigger1 (seen CREATE [TEMP] TRIGGER)
-      {State::kTriggerSemi, State::kTrigger1, State::kTrigger2, State::kTrigger2, State::kTrigger2,
-       State::kTrigger2, State::kTrigger2, State::kTrigger2},
+      {State::TriggerSemi, State::Trigger1, State::Trigger2, State::Trigger2, State::Trigger2,
+       State::Trigger2, State::Trigger2, State::Trigger2},
       // kTrigger2 (inside trigger body/header)
-      {State::kTriggerSemi, State::kTrigger2, State::kTrigger2, State::kTrigger2, State::kTrigger2,
-       State::kTrigger2, State::kTrigger2, State::kTrigger2},
+      {State::TriggerSemi, State::Trigger2, State::Trigger2, State::Trigger2, State::Trigger2,
+       State::Trigger2, State::Trigger2, State::Trigger2},
       // kTriggerSemi (immediately after `;` inside trigger)
-      {State::kTriggerSemi, State::kTriggerSemi, State::kTrigger2, State::kTrigger2,
-       State::kTrigger2, State::kTrigger2, State::kTrigger2, State::kTriggerEnd},
+      {State::TriggerSemi, State::TriggerSemi, State::Trigger2, State::Trigger2, State::Trigger2,
+       State::Trigger2, State::Trigger2, State::TriggerEnd},
       // kTriggerEnd (seen `; END` inside trigger)
-      {State::kStart, State::kTriggerEnd, State::kTrigger2, State::kTrigger2, State::kTrigger2,
-       State::kTrigger2, State::kTrigger2, State::kTrigger2},
+      {State::Start, State::TriggerEnd, State::Trigger2, State::Trigger2, State::Trigger2,
+       State::Trigger2, State::Trigger2, State::Trigger2},
       // kExplain
-      {State::kStart, State::kExplain, State::kNormal, State::kExplain, State::kCreate,
-       State::kNormal, State::kNormal, State::kNormal},
+      {State::Start, State::Explain, State::Normal, State::Explain, State::Create, State::Normal,
+       State::Normal, State::Normal},
   }};
 
-  State state = State::kInvalid;
+  State state = State::Invalid;
   const char* p = sql;
   while (*p != '\0') {
     const auto ch = static_cast<unsigned char>(*p);
-    Tok tok = Tok::kOther;
+    Tok tok = Tok::Other;
     if (IsAsciiSpace(ch)) {
       ++p;
-      tok = Tok::kWs;
+      tok = Tok::Ws;
     } else if (*p == ';') {
       ++p;
-      tok = Tok::kSemi;
+      tok = Tok::Semi;
     } else if (*p == '-' && p[1] == '-') {
       p += 2;
       while (*p != '\0' && *p != '\n') {
         ++p;
       }
       if (*p == '\0') {
-        return state == State::kStart ? 1 : 0;
+        return state == State::Start ? 1 : 0;
       }
       ++p;
-      tok = Tok::kWs;
+      tok = Tok::Ws;
     } else if (*p == '/' && p[1] == '*') {
       p += 2;
       while (*p != '\0' && !(*p == '*' && p[1] == '/')) {
@@ -1252,7 +1252,7 @@ int sqlite3_complete(const char* sql) {
         return 0;
       }
       p += 2;
-      tok = Tok::kWs;
+      tok = Tok::Ws;
     } else if (*p == '\'' || *p == '"' || *p == '`') {
       const char quote = *p++;
       bool closed = false;
@@ -1271,7 +1271,7 @@ int sqlite3_complete(const char* sql) {
       if (!closed) {
         return 0;
       }
-      tok = Tok::kOther;
+      tok = Tok::Other;
     } else if (*p == '[') {
       ++p;
       while (*p != '\0' && *p != ']') {
@@ -1281,7 +1281,7 @@ int sqlite3_complete(const char* sql) {
         return 0;
       }
       ++p;
-      tok = Tok::kOther;
+      tok = Tok::Other;
     } else if (IsAsciiAlpha(ch) || *p == '_') {
       const char* const start = p++;
       while (IsAsciiAlnum(static_cast<unsigned char>(*p)) || *p == '_') {
@@ -1289,33 +1289,33 @@ int sqlite3_complete(const char* sql) {
       }
       const std::string_view word{start, static_cast<std::size_t>(p - start)};
       if (WordEqualsNoCase(word, "CREATE")) {
-        tok = Tok::kCreate;
+        tok = Tok::Create;
       } else if (WordEqualsNoCase(word, "TEMP") || WordEqualsNoCase(word, "TEMPORARY")) {
-        tok = Tok::kTemp;
+        tok = Tok::Temp;
       } else if (WordEqualsNoCase(word, "TRIGGER")) {
-        tok = Tok::kTrigger;
+        tok = Tok::Trigger;
       } else if (WordEqualsNoCase(word, "END")) {
-        tok = Tok::kEnd;
+        tok = Tok::End;
       } else if (WordEqualsNoCase(word, "EXPLAIN") || WordEqualsNoCase(word, "QUERY") ||
                  WordEqualsNoCase(word, "PLAN")) {
-        tok = Tok::kExplain;
+        tok = Tok::Explain;
       } else {
-        tok = Tok::kOther;
+        tok = Tok::Other;
       }
     } else {
       ++p;
-      tok = Tok::kOther;
+      tok = Tok::Other;
     }
 
-    if (state == State::kInvalid) {
-      if (tok == Tok::kWs) {
+    if (state == State::Invalid) {
+      if (tok == Tok::Ws) {
         continue;
       }
-      state = State::kStart;
+      state = State::Start;
     }
     state = kTrans[static_cast<std::size_t>(state)][static_cast<std::size_t>(tok)];
   }
-  return state == State::kStart ? 1 : 0;
+  return state == State::Start ? 1 : 0;
 }
 
 const char* sqlite3_compileoption_get(int n) {

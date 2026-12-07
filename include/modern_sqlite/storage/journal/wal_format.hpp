@@ -44,16 +44,16 @@ inline constexpr std::uint8_t kWalRecoverLock = 2U;
 }
 
 enum class JournalMode : std::uint8_t {
-  kDelete = 0,
-  kWal = 1,
+  Delete = 0,
+  Wal = 1,
 };
 
 enum class WalCheckpointMode : std::uint8_t {
-  kPassive = 0,
-  kFull = 1,
-  kRestart = 2,
-  kTruncate = 3,
-  kNoOp = 4,
+  Passive = 0,
+  Full = 1,
+  Restart = 2,
+  Truncate = 3,
+  NoOp = 4,
 };
 
 struct WalCheckpointResult {
@@ -65,7 +65,7 @@ struct WalCheckpointResult {
 };
 
 struct WalHeader {
-  WalChecksumByteOrder checksum_order = WalChecksumByteOrder::kLittleEndian;
+  WalChecksumByteOrder checksum_order = WalChecksumByteOrder::LittleEndian;
   std::uint32_t format_version = kWalFormatVersion;
   ByteCount page_size{4096};
   std::uint32_t checkpoint_sequence = 0;

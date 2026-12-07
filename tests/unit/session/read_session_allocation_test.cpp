@@ -125,7 +125,7 @@ int main() try {
 
   ResetCount();
   const auto constant_row = constant.Step();
-  if (!constant_row.has_value() || *constant_row != ReadStep::kRow || !NoAllocations()) {
+  if (!constant_row.has_value() || *constant_row != ReadStep::Row || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
@@ -134,7 +134,7 @@ int main() try {
   }
   ResetCount();
   const auto constant_done = constant.Step();
-  if (!constant_done.has_value() || *constant_done != ReadStep::kDone || !NoAllocations()) {
+  if (!constant_done.has_value() || *constant_done != ReadStep::Done || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
@@ -147,11 +147,11 @@ int main() try {
     return FailedCheck();
   }
   auto lookup_row = lookup.Step();
-  if (!lookup_row.has_value() || *lookup_row != ReadStep::kRow) {
+  if (!lookup_row.has_value() || *lookup_row != ReadStep::Row) {
     return FailedCheck();
   }
   auto lookup_done = lookup.Step();
-  if (!lookup_done.has_value() || *lookup_done != ReadStep::kDone || !lookup.Reset().has_value()) {
+  if (!lookup_done.has_value() || *lookup_done != ReadStep::Done || !lookup.Reset().has_value()) {
     return FailedCheck();
   }
 
@@ -161,7 +161,7 @@ int main() try {
   }
   ResetCount();
   lookup_row = lookup.Step();
-  if (!lookup_row.has_value() || *lookup_row != ReadStep::kRow || !AtMostAllocations(3U)) {
+  if (!lookup_row.has_value() || *lookup_row != ReadStep::Row || !AtMostAllocations(3U)) {
     return FailedCheck();
   }
   ResetCount();
@@ -171,7 +171,7 @@ int main() try {
   }
   ResetCount();
   lookup_done = lookup.Step();
-  if (!lookup_done.has_value() || *lookup_done != ReadStep::kDone || !NoAllocations()) {
+  if (!lookup_done.has_value() || *lookup_done != ReadStep::Done || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
@@ -181,25 +181,25 @@ int main() try {
 
   ResetCount();
   const auto ordered_first = ordered.Step();
-  if (!ordered_first.has_value() || *ordered_first != ReadStep::kRow ||
+  if (!ordered_first.has_value() || *ordered_first != ReadStep::Row ||
       ordered.row()[0].integer_value().value_or(0) != 3 || !AtMostAllocations(32U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto ordered_second = ordered.Step();
-  if (!ordered_second.has_value() || *ordered_second != ReadStep::kRow ||
+  if (!ordered_second.has_value() || *ordered_second != ReadStep::Row ||
       ordered.row()[0].integer_value().value_or(0) != 2 || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
   const auto ordered_third = ordered.Step();
-  if (!ordered_third.has_value() || *ordered_third != ReadStep::kRow ||
+  if (!ordered_third.has_value() || *ordered_third != ReadStep::Row ||
       ordered.row()[0].integer_value().value_or(0) != 1 || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
   const auto ordered_done = ordered.Step();
-  if (!ordered_done.has_value() || *ordered_done != ReadStep::kDone || !NoAllocations()) {
+  if (!ordered_done.has_value() || *ordered_done != ReadStep::Done || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
@@ -209,25 +209,25 @@ int main() try {
 
   ResetCount();
   const auto compound_first = compound.Step();
-  if (!compound_first.has_value() || *compound_first != ReadStep::kRow ||
+  if (!compound_first.has_value() || *compound_first != ReadStep::Row ||
       compound.row()[0].integer_value().value_or(0) != 1 || !AtMostAllocations(256U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto compound_second = compound.Step();
-  if (!compound_second.has_value() || *compound_second != ReadStep::kRow ||
+  if (!compound_second.has_value() || *compound_second != ReadStep::Row ||
       compound.row()[0].integer_value().value_or(0) != 2 || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
   const auto compound_third = compound.Step();
-  if (!compound_third.has_value() || *compound_third != ReadStep::kRow ||
+  if (!compound_third.has_value() || *compound_third != ReadStep::Row ||
       compound.row()[0].integer_value().value_or(0) != 3 || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
   const auto compound_done = compound.Step();
-  if (!compound_done.has_value() || *compound_done != ReadStep::kDone || !NoAllocations()) {
+  if (!compound_done.has_value() || *compound_done != ReadStep::Done || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
@@ -237,7 +237,7 @@ int main() try {
 
   ResetCount();
   const auto aggregate_row = aggregate.Step();
-  if (!aggregate_row.has_value() || *aggregate_row != ReadStep::kRow ||
+  if (!aggregate_row.has_value() || *aggregate_row != ReadStep::Row ||
       aggregate.row().size() != 3U ||
       aggregate.row()[0].integer_value() != std::optional<std::int64_t>{3} ||
       !AtMostAllocations(64U)) {
@@ -245,7 +245,7 @@ int main() try {
   }
   ResetCount();
   const auto aggregate_done = aggregate.Step();
-  if (!aggregate_done.has_value() || *aggregate_done != ReadStep::kDone || !NoAllocations()) {
+  if (!aggregate_done.has_value() || *aggregate_done != ReadStep::Done || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
@@ -255,22 +255,21 @@ int main() try {
 
   ResetCount();
   const auto grouped_first = grouped.Step();
-  if (!grouped_first.has_value() || *grouped_first != ReadStep::kRow ||
-      grouped.row().size() != 3U ||
+  if (!grouped_first.has_value() || *grouped_first != ReadStep::Row || grouped.row().size() != 3U ||
       grouped.row()[0].integer_value() != std::optional<std::int64_t>{0} ||
       !AtMostAllocations(256U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto grouped_second = grouped.Step();
-  if (!grouped_second.has_value() || *grouped_second != ReadStep::kRow ||
+  if (!grouped_second.has_value() || *grouped_second != ReadStep::Row ||
       grouped.row()[0].integer_value() != std::optional<std::int64_t>{1} ||
       !AtMostAllocations(2U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto grouped_done = grouped.Step();
-  if (!grouped_done.has_value() || *grouped_done != ReadStep::kDone || !NoAllocations()) {
+  if (!grouped_done.has_value() || *grouped_done != ReadStep::Done || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
@@ -280,19 +279,19 @@ int main() try {
 
   ResetCount();
   const auto modifier_first = modifiers.Step();
-  if (!modifier_first.has_value() || *modifier_first != ReadStep::kRow ||
+  if (!modifier_first.has_value() || *modifier_first != ReadStep::Row ||
       modifiers.row().size() != 3U || !AtMostAllocations(256U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto modifier_second = modifiers.Step();
-  if (!modifier_second.has_value() || *modifier_second != ReadStep::kRow ||
+  if (!modifier_second.has_value() || *modifier_second != ReadStep::Row ||
       !AtMostAllocations(64U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto modifier_done = modifiers.Step();
-  if (!modifier_done.has_value() || *modifier_done != ReadStep::kDone || !NoAllocations()) {
+  if (!modifier_done.has_value() || *modifier_done != ReadStep::Done || !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
@@ -302,19 +301,19 @@ int main() try {
 
   ResetCount();
   const auto aggregate_distinct_first = aggregate_distinct.Step();
-  if (!aggregate_distinct_first.has_value() || *aggregate_distinct_first != ReadStep::kRow ||
+  if (!aggregate_distinct_first.has_value() || *aggregate_distinct_first != ReadStep::Row ||
       aggregate_distinct.row().size() != 1U || !AtMostAllocations(256U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto aggregate_distinct_second = aggregate_distinct.Step();
-  if (!aggregate_distinct_second.has_value() || *aggregate_distinct_second != ReadStep::kRow ||
+  if (!aggregate_distinct_second.has_value() || *aggregate_distinct_second != ReadStep::Row ||
       !AtMostAllocations(2U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto aggregate_distinct_done = aggregate_distinct.Step();
-  if (!aggregate_distinct_done.has_value() || *aggregate_distinct_done != ReadStep::kDone ||
+  if (!aggregate_distinct_done.has_value() || *aggregate_distinct_done != ReadStep::Done ||
       !NoAllocations()) {
     return FailedCheck();
   }
@@ -325,19 +324,19 @@ int main() try {
 
   ResetCount();
   const auto aggregate_compound_first = aggregate_compound.Step();
-  if (!aggregate_compound_first.has_value() || *aggregate_compound_first != ReadStep::kRow ||
+  if (!aggregate_compound_first.has_value() || *aggregate_compound_first != ReadStep::Row ||
       aggregate_compound.row().size() != 1U || !AtMostAllocations(256U)) {
     return FailedCheck();
   }
   ResetCount();
   const auto aggregate_compound_second = aggregate_compound.Step();
-  if (!aggregate_compound_second.has_value() || *aggregate_compound_second != ReadStep::kRow ||
+  if (!aggregate_compound_second.has_value() || *aggregate_compound_second != ReadStep::Row ||
       !NoAllocations()) {
     return FailedCheck();
   }
   ResetCount();
   const auto aggregate_compound_done = aggregate_compound.Step();
-  if (!aggregate_compound_done.has_value() || *aggregate_compound_done != ReadStep::kDone ||
+  if (!aggregate_compound_done.has_value() || *aggregate_compound_done != ReadStep::Done ||
       !NoAllocations()) {
     return FailedCheck();
   }

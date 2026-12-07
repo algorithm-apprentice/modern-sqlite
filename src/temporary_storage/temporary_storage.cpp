@@ -612,8 +612,8 @@ struct StatementState {
   [[nodiscard]] Result<std::unique_ptr<File>> OpenSorterFile() const {
     try {
       auto opened = factory->vfs_->Open(std::nullopt, FileOpenOptions{
-                                                          .kind = FileKind::kTemporaryJournal,
-                                                          .access = FileAccessMode::kReadWrite,
+                                                          .kind = FileKind::TemporaryJournal,
+                                                          .access = FileAccessMode::ReadWrite,
                                                           .create = true,
                                                           .exclusive_create = true,
                                                           .delete_on_close = true,
@@ -1054,7 +1054,7 @@ Result<TemporaryStorageFactory> TemporaryStorageFactory::Create(Vfs& vfs, const 
 }
 
 bool TemporaryStorageFactory::file_spill_enabled() const noexcept {
-  return options_.mode == TemporaryStoreMode::kFile;
+  return options_.mode == TemporaryStoreMode::File;
 }
 
 ByteCount TemporaryStorageFactory::sorter_memory_threshold() const noexcept {

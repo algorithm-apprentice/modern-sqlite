@@ -426,7 +426,7 @@ TEST(FormalStorageInvariants, PageCacheTransitionModelMatchesNaiveSpecification)
 [[nodiscard]] std::vector<ByteBuffer> DrainAllRecords(EphemeralRelation& rel) {
   MustOk(rel.Rewind(), "Rewind");
   std::vector<ByteBuffer> out;
-  while (rel.state() == EphemeralRelationState::kPositioned) {
+  while (rel.state() == EphemeralRelationState::Positioned) {
     const RecordView rec = Must(rel.current_record(), "current_record");
     out.push_back(ByteBuffer::CopyOf(rec.encoded()));
     if (!Must(rel.Next(), "Next")) {
@@ -448,7 +448,7 @@ TEST(FormalStorageInvariants, EphemeralRelationHashMatchesBtreeAcrossAllSqlBound
   const auto factory =
       Must(TemporaryStorageFactory::Create(vfs, db->pager(),
                                            TemporaryStorageOptions{
-                                               .mode = TemporaryStoreMode::kMemory,
+                                               .mode = TemporaryStoreMode::Memory,
                                                .sorter_memory_threshold = ByteCount{4U << 20U},
                                            }),
            "factory");
@@ -464,12 +464,12 @@ TEST(FormalStorageInvariants, EphemeralRelationHashMatchesBtreeAcrossAllSqlBound
   for (const Collation* col : collations) {
     SCOPED_TRACE(std::string{col->name()});
     for (const EphemeralInsertMode mode :
-         {EphemeralInsertMode::kKeepExisting, EphemeralInsertMode::kReplaceExisting}) {
+         {EphemeralInsertMode::KeepExisting, EphemeralInsertMode::ReplaceExisting}) {
       const EphemeralRelationDescriptor desc_hash{
           .field_count = 2,
           .key_field_count = 1,
           .key_columns = {IndexColumnOrder{*col}},
-          .purpose = EphemeralRelationPurpose::kMembership,
+          .purpose = EphemeralRelationPurpose::Membership,
           .prefer_in_memory_hash = true,
       };
       EphemeralRelationDescriptor desc_btree = desc_hash;
@@ -532,14 +532,14 @@ TEST(FormalStorageInvariants, EphemeralRelationSpillRefinementMatchesPureBtree) 
     const auto factory_hash =
         Must(TemporaryStorageFactory::Create(vfs, db->pager(),
                                              TemporaryStorageOptions{
-                                                 .mode = TemporaryStoreMode::kFile,
+                                                 .mode = TemporaryStoreMode::File,
                                                  .sorter_memory_threshold = ByteCount{threshold},
                                              }),
              "factory_hash");
     const auto factory_ref =
         Must(TemporaryStorageFactory::Create(vfs, db->pager(),
                                              TemporaryStorageOptions{
-                                                 .mode = TemporaryStoreMode::kFile,
+                                                 .mode = TemporaryStoreMode::File,
                                                  .sorter_memory_threshold = ByteCount{threshold},
                                              }),
              "factory_ref");
@@ -552,12 +552,12 @@ TEST(FormalStorageInvariants, EphemeralRelationSpillRefinementMatchesPureBtree) 
         .key_field_count = 2,
         .key_columns =
             {
-                IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kAscending,
-                                 IndexNullPlacement::kFirst},
-                IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                                 IndexNullPlacement::kLast},
+                IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Ascending,
+                                 IndexNullPlacement::First},
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                                 IndexNullPlacement::Last},
             },
-        .purpose = EphemeralRelationPurpose::kMembership,
+        .purpose = EphemeralRelationPurpose::Membership,
         .prefer_in_memory_hash = true,
     };
     EphemeralRelationDescriptor desc_r = desc_h;
@@ -579,8 +579,8 @@ TEST(FormalStorageInvariants, EphemeralRelationSpillRefinementMatchesPureBtree) 
               : ((rng() % 2U == 0U) ? SqlValue::Integer(static_cast<std::int64_t>(rng() % 20U) - 5)
                                     : SqlValue::Real(static_cast<double>(rng() % 20U) - 5.0));
       if (op < 6) {
-        const auto mode = (rng() % 2U == 0U) ? EphemeralInsertMode::kKeepExisting
-                                             : EphemeralInsertMode::kReplaceExisting;
+        const auto mode = (rng() % 2U == 0U) ? EphemeralInsertMode::KeepExisting
+                                             : EphemeralInsertMode::ReplaceExisting;
         const std::array<SqlValue, 3> row = {k1.Clone(), k2.Clone(), SqlValue::Integer(step)};
         const ByteBuffer enc = Must(EncodeRecord(row), "enc");
         ASSERT_EQ(Must(rel_h.InsertEncoded(enc.view(), mode), "ins h"),
@@ -610,7 +610,7 @@ TEST(FormalStorageInvariants, EphemeralRelationSpillRefinementMatchesPureBtree) 
         .field_count = 3,
         .key_field_count = 1,
         .key_columns = {IndexColumnOrder{BinaryCollation()}},
-        .purpose = EphemeralRelationPurpose::kMaterialized,
+        .purpose = EphemeralRelationPurpose::Materialized,
         .prefer_in_memory_hash = true,
     };
     EphemeralRelationDescriptor mat_r = mat_h;
@@ -694,10 +694,10 @@ TEST(FormalStorageInvariants, BtreeTableAndIndexRefinementAgainstStdMap) {
         const bool replace = (rng() % 2U == 0U);
         const Status st = tbl.Insert(
             rowid, ByteView{reinterpret_cast<const std::byte*>(payload.data()), payload.size()},
-            replace ? BtreeInsertMode::kReplace : BtreeInsertMode::kInsertOnly);
+            replace ? BtreeInsertMode::Replace : BtreeInsertMode::InsertOnly);
         if (model.contains(rowid) && !replace) {
           ASSERT_FALSE(st.has_value());
-          ASSERT_EQ(ErrorCode::kConstraint, st.error().code());
+          ASSERT_EQ(ErrorCode::Constraint, st.error().code());
         } else {
           MustOk(st, "table insert");
           model[rowid] = std::move(payload);
@@ -735,17 +735,17 @@ TEST(FormalStorageInvariants, BtreeTableAndIndexRefinementAgainstStdMap) {
         }
       };
       const auto eq_it = model.find(target);
-      check_mode(BtreeSeekMode::kEqual,
+      check_mode(BtreeSeekMode::Equal,
                  eq_it == model.end() ? std::nullopt : std::optional{eq_it->first});
       const auto ge_it = model.lower_bound(target);
-      check_mode(BtreeSeekMode::kGreaterOrEqual,
+      check_mode(BtreeSeekMode::GreaterOrEqual,
                  ge_it == model.end() ? std::nullopt : std::optional{ge_it->first});
       const auto gt_it = model.upper_bound(target);
-      check_mode(BtreeSeekMode::kGreater,
+      check_mode(BtreeSeekMode::Greater,
                  gt_it == model.end() ? std::nullopt : std::optional{gt_it->first});
-      check_mode(BtreeSeekMode::kLessOrEqual,
+      check_mode(BtreeSeekMode::LessOrEqual,
                  gt_it == model.begin() ? std::nullopt : std::optional{std::prev(gt_it)->first});
-      check_mode(BtreeSeekMode::kLess,
+      check_mode(BtreeSeekMode::Less,
                  ge_it == model.begin() ? std::nullopt : std::optional{std::prev(ge_it)->first});
     }
   }
@@ -819,7 +819,7 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
   const auto factory =
       Must(TemporaryStorageFactory::Create(vfs, db->pager(),
                                            TemporaryStorageOptions{
-                                               .mode = TemporaryStoreMode::kMemory,
+                                               .mode = TemporaryStoreMode::Memory,
                                                .sorter_memory_threshold = ByteCount{4U << 20U},
                                            }),
            "factory");
@@ -830,16 +830,16 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
 
   for (const std::size_t bound : {0U, 1U, 5U, 17U, 64U}) {
     for (const IndexSortDirection dir :
-         {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
-      for (const IndexNullPlacement np : {IndexNullPlacement::kFirst, IndexNullPlacement::kLast}) {
+         {IndexSortDirection::Ascending, IndexSortDirection::Descending}) {
+      for (const IndexNullPlacement np : {IndexNullPlacement::First, IndexNullPlacement::Last}) {
         RecordSorterDescriptor desc{
             .field_count = 3,
             .key_field_count = 2,
             .key_columns =
                 {
                     IndexColumnOrder{NoCaseCollation(), dir, np},
-                    IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                                     IndexNullPlacement::kFirst},
+                    IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                     IndexNullPlacement::First},
                 },
         };
         RecordSorterDescriptor heap_desc = desc;
@@ -870,7 +870,7 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
           ASSERT_EQ(fast_res, ref_res);
           ASSERT_EQ(heap_res, ref_res);
 
-          if (fast_res == TopNCheckResult::kAccepted) {
+          if (fast_res == TopNCheckResult::Accepted) {
             const ByteBuffer rec_buf = Must(EncodeRecord(row), "enc rec");
             MustOk(top_n_fast.InsertEncoded(rec_buf.view()), "ins fast");
             MustOk(top_n_heap.InsertEncoded(rec_buf.view()), "ins heap");
@@ -894,9 +894,9 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
 
         const std::size_t expected_count = std::min(bound, all_items.size());
         for (std::size_t pos = 0U; pos < expected_count; ++pos) {
-          ASSERT_EQ(BoundedTopNState::kPositioned, top_n_fast.state());
-          ASSERT_EQ(BoundedTopNState::kPositioned, top_n_heap.state());
-          ASSERT_EQ(BoundedTopNState::kPositioned, top_n_ref.state());
+          ASSERT_EQ(BoundedTopNState::Positioned, top_n_fast.state());
+          ASSERT_EQ(BoundedTopNState::Positioned, top_n_heap.state());
+          ASSERT_EQ(BoundedTopNState::Positioned, top_n_ref.state());
           const RecordView rec_f = Must(top_n_fast.current_record(), "cur fast");
           const RecordView rec_h = Must(top_n_heap.current_record(), "cur heap");
           const RecordView rec_r = Must(top_n_ref.current_record(), "cur ref");
@@ -916,8 +916,8 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
           ASSERT_EQ(nh, nr);
           ASSERT_EQ(pos + 1U < expected_count, nf);
         }
-        EXPECT_EQ(BoundedTopNState::kExhausted, top_n_fast.state());
-        EXPECT_EQ(BoundedTopNState::kExhausted, top_n_heap.state());
+        EXPECT_EQ(BoundedTopNState::Exhausted, top_n_fast.state());
+        EXPECT_EQ(BoundedTopNState::Exhausted, top_n_heap.state());
       }
     }
   }
@@ -937,7 +937,7 @@ TEST(FormalStorageInvariants, EphemeralRelationCooperativelySpillsUnderSiblingSo
   const auto factory =
       Must(TemporaryStorageFactory::Create(vfs, db->pager(),
                                            TemporaryStorageOptions{
-                                               .mode = TemporaryStoreMode::kFile,
+                                               .mode = TemporaryStoreMode::File,
                                                .sorter_memory_threshold = ByteCount{8192},
                                            }),
            "factory");
@@ -947,7 +947,7 @@ TEST(FormalStorageInvariants, EphemeralRelationCooperativelySpillsUnderSiblingSo
       .field_count = 1,
       .key_field_count = 1,
       .key_columns = {IndexColumnOrder{BinaryCollation()}},
-      .purpose = EphemeralRelationPurpose::kMembership,
+      .purpose = EphemeralRelationPurpose::Membership,
       .prefer_in_memory_hash = true,
   };
   const RecordSorterDescriptor sort_desc{
@@ -965,11 +965,11 @@ TEST(FormalStorageInvariants, EphemeralRelationCooperativelySpillsUnderSiblingSo
     const std::string payload = "category-" + std::to_string(i % 150) + "-padding-payload";
     const std::array<SqlValue, 1> r1_vals = {SqlValue::Text(payload)};
     const ByteBuffer r1_enc = Must(EncodeRecord(r1_vals), "enc r1");
-    (void)Must(rel1.InsertEncoded(r1_enc.view(), EphemeralInsertMode::kKeepExisting), "ins rel1");
+    (void)Must(rel1.InsertEncoded(r1_enc.view(), EphemeralInsertMode::KeepExisting), "ins rel1");
 
     const std::array<SqlValue, 1> r2_vals = {SqlValue::Integer(i % 80)};
     const ByteBuffer r2_enc = Must(EncodeRecord(r2_vals), "enc r2");
-    (void)Must(rel2.InsertEncoded(r2_enc.view(), EphemeralInsertMode::kKeepExisting), "ins rel2");
+    (void)Must(rel2.InsertEncoded(r2_enc.view(), EphemeralInsertMode::KeepExisting), "ins rel2");
 
     const std::array<SqlValue, 2> s1_vals = {SqlValue::Integer(i), SqlValue::Text(payload)};
     MustOk(srt1.Insert(s1_vals), "ins srt1");
@@ -987,7 +987,7 @@ TEST(FormalStorageInvariants, EphemeralRelationCooperativelySpillsUnderSiblingSo
 
   MustOk(srt1.Rewind(), "rewind srt1");
   std::size_t s1_count = 0U;
-  while (srt1.state() == RecordSorterState::kPositioned) {
+  while (srt1.state() == RecordSorterState::Positioned) {
     ++s1_count;
     if (!Must(srt1.Next(), "next srt1")) {
       break;
@@ -997,7 +997,7 @@ TEST(FormalStorageInvariants, EphemeralRelationCooperativelySpillsUnderSiblingSo
 
   MustOk(rel2.Rewind(), "rewind rel2");
   std::size_t r2_count = 0U;
-  while (rel2.state() == EphemeralRelationState::kPositioned) {
+  while (rel2.state() == EphemeralRelationState::Positioned) {
     ++r2_count;
     if (!Must(rel2.Next(), "next rel2")) {
       break;
@@ -1067,7 +1067,7 @@ TEST(FormalStorageInvariants, RecordSorterSortablePrefixMatchesReferenceStableSo
   }
 
   std::mt19937_64 rng{0x5047'2026ULL};  // NOLINT(bugprone-random-generator-seed)
-  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::Memory, TemporaryStoreMode::File}) {
     const auto factory =
         Must(TemporaryStorageFactory::Create(vfs, db->pager(),
                                              TemporaryStorageOptions{
@@ -1078,17 +1078,17 @@ TEST(FormalStorageInvariants, RecordSorterSortablePrefixMatchesReferenceStableSo
     auto storage = Must(factory.CreateStatementStorage(), "storage");
     for (const Collation* coll : {&BinaryCollation(), &NoCaseCollation(), &RTrimCollation()}) {
       for (const IndexSortDirection dir :
-           {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+           {IndexSortDirection::Ascending, IndexSortDirection::Descending}) {
         for (const IndexNullPlacement nulls :
-             {IndexNullPlacement::kFirst, IndexNullPlacement::kLast}) {
+             {IndexNullPlacement::First, IndexNullPlacement::Last}) {
           const RecordSorterDescriptor desc{
               .field_count = 3,
               .key_field_count = 2,
               .key_columns =
                   {
                       IndexColumnOrder{*coll, dir, nulls},
-                      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                                       IndexNullPlacement::kFirst},
+                      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                       IndexNullPlacement::First},
                   },
           };
           auto sorter = Must(storage.CreateRecordSorter(desc), "create sorter");
@@ -1120,7 +1120,7 @@ TEST(FormalStorageInvariants, RecordSorterSortablePrefixMatchesReferenceStableSo
           });
           MustOk(sorter.Rewind(), "rewind");
           for (std::size_t pos = 0U; pos < items.size(); ++pos) {
-            ASSERT_EQ(RecordSorterState::kPositioned, sorter.state());
+            ASSERT_EQ(RecordSorterState::Positioned, sorter.state());
             const RecordView rec = Must(sorter.current_record(), "cur");
             const auto dec = Must(DecodeRecord(rec.encoded()), "dec");
             ASSERT_EQ(3U, dec.size());
@@ -1130,7 +1130,7 @@ TEST(FormalStorageInvariants, RecordSorterSortablePrefixMatchesReferenceStableSo
             const bool has_next = Must(sorter.Next(), "next");
             ASSERT_EQ(pos + 1U < items.size(), has_next);
           }
-          EXPECT_EQ(RecordSorterState::kExhausted, sorter.state());
+          EXPECT_EQ(RecordSorterState::Exhausted, sorter.state());
         }
       }
     }
@@ -1166,7 +1166,7 @@ TEST(FormalStorageInvariants, RightmostLeafTableInsertAndFastIndexAppendRefineSt
     const ByteBuffer rec = Must(
         EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(id * 7), SqlValue::Text(payload)}),
         "enc");
-    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::kInsertOnly), "seq insert");
+    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::InsertOnly), "seq insert");
     model[id] = payload;
   }
   // Phase 2: Interleave non-rightmost delete, savepoint rollback, and more rightmost appends.
@@ -1175,7 +1175,7 @@ TEST(FormalStorageInvariants, RightmostLeafTableInsertAndFastIndexAppendRefineSt
     const ByteBuffer rec =
         Must(EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(id), SqlValue::Text("tmp")}),
              "enc tmp");
-    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::kInsertOnly), "sp insert");
+    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::InsertOnly), "sp insert");
   }
   MustOk(db->RollbackToSavepoint(sp), "rollback sp");
   // Savepoint rollback advances write generation; reopen writer session and handles.
@@ -1189,7 +1189,7 @@ TEST(FormalStorageInvariants, RightmostLeafTableInsertAndFastIndexAppendRefineSt
     const ByteBuffer rec = Must(
         EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(id * 7), SqlValue::Text(payload)}),
         "enc post sp");
-    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::kInsertOnly), "post sp insert");
+    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::InsertOnly), "post sp insert");
     model[id] = payload;
   }
   // Delete some rows including the max rowid, then re-append.
@@ -1203,7 +1203,7 @@ TEST(FormalStorageInvariants, RightmostLeafTableInsertAndFastIndexAppendRefineSt
         Must(EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(std::int64_t{1250} * 7),
                                                   SqlValue::Text(payload)}),
              "enc re");
-    MustOk(tbl.Insert(1250, rec.view(), BtreeInsertMode::kInsertOnly), "re insert");
+    MustOk(tbl.Insert(1250, rec.view(), BtreeInsertMode::InsertOnly), "re insert");
     model[1250] = payload;
   }
 
@@ -1314,9 +1314,9 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
   const std::array<const Collation*, 3> collations{&BinaryCollation(), &NoCaseCollation(),
                                                    &RTrimCollation()};
   const std::array<EqualPrefixResult, 3> biases{
-      EqualPrefixResult::kLess, EqualPrefixResult::kEquivalent, EqualPrefixResult::kGreater};
-  const std::array<DatabaseSchemaFormat, 2> formats{DatabaseSchemaFormat::kFour,
-                                                    DatabaseSchemaFormat::kOne};
+      EqualPrefixResult::Less, EqualPrefixResult::Equivalent, EqualPrefixResult::Greater};
+  const std::array<DatabaseSchemaFormat, 2> formats{DatabaseSchemaFormat::Four,
+                                                    DatabaseSchemaFormat::One};
 
   // Test 2-field records (hdr == 3 path) and 3-field records (general small-header path).
   for (const DatabaseSchemaFormat sf : formats) {
@@ -1338,13 +1338,13 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
         const std::array<SqlValue, 1> key1{boundary_values[j].Clone()};
         for (const Collation* coll : collations) {
           for (const IndexSortDirection dir :
-               {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+               {IndexSortDirection::Ascending, IndexSortDirection::Descending}) {
             for (const IndexNullPlacement np :
-                 {IndexNullPlacement::kFirst, IndexNullPlacement::kLast}) {
+                 {IndexNullPlacement::First, IndexNullPlacement::Last}) {
               const std::array<IndexColumnOrder, 2> cols{
                   IndexColumnOrder{*coll, dir, np},
-                  IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                                   IndexNullPlacement::kFirst},
+                  IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                   IndexNullPlacement::First},
               };
               for (const EqualPrefixResult bias : biases) {
                 const auto fast =
@@ -1359,18 +1359,18 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
         const std::array<SqlValue, 2> key2{
             boundary_values[j].Clone(), boundary_values[(j + 1U) % boundary_values.size()].Clone()};
         const std::array<IndexColumnOrder, 3> cols3{
-            IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
-                             IndexNullPlacement::kLast},
-            IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                             IndexNullPlacement::kFirst},
-            IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                             IndexNullPlacement::kFirst},
+            IndexColumnOrder{NoCaseCollation(), IndexSortDirection::Descending,
+                             IndexNullPlacement::Last},
+            IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                             IndexNullPlacement::First},
+            IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                             IndexNullPlacement::First},
         };
         const auto fast3 = Must(
-            CompareEncodedIndexRecord(enc3.view(), key2, cols3, EqualPrefixResult::kGreater, opts),
+            CompareEncodedIndexRecord(enc3.view(), key2, cols3, EqualPrefixResult::Greater, opts),
             "fast3");
         const auto ref3 =
-            Must(CompareIndexRecord(ref_view3, key2, cols3, EqualPrefixResult::kGreater), "ref3");
+            Must(CompareIndexRecord(ref_view3, key2, cols3, EqualPrefixResult::Greater), "ref3");
         ASSERT_EQ(ref3.ordering, fast3.ordering);
         ASSERT_EQ(ref3.equivalent_prefix, fast3.equivalent_prefix);
       }
@@ -1385,10 +1385,10 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
         std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x2A},
     };
     const std::array<IndexColumnOrder, 2> cols{
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
     };
     const std::array<SqlValue, 1> null_key{SqlValue{}};
     const std::array<SqlValue, 1> int_key{SqlValue::Integer(0)};
@@ -1413,8 +1413,8 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
     EXPECT_FALSE(CompareEncodedIndexRecord(ByteView{trailing}, key, cols).has_value());
     EXPECT_FALSE(CompareEncodedIndexRecord(ByteView{reserved}, key, cols).has_value());
     EXPECT_FALSE(
-        CompareEncodedIndexRecord(ByteView{fmt1_const}, key, cols, EqualPrefixResult::kEquivalent,
-                                  RecordCodecOptions{.schema_format = DatabaseSchemaFormat::kOne})
+        CompareEncodedIndexRecord(ByteView{fmt1_const}, key, cols, EqualPrefixResult::Equivalent,
+                                  RecordCodecOptions{.schema_format = DatabaseSchemaFormat::One})
             .has_value());
   }
 
@@ -1434,16 +1434,12 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
   MustOk(ws.InitializeDatabase(), "init");
 
   const std::array<IndexColumnOrder, 2> asc_cols{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kFirst},
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
   };
   const std::array<IndexColumnOrder, 2> desc_cols{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                       IndexNullPlacement::kLast},
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
   };
   const auto asc_info = Must(IndexComparisonInfo::CopyOf(asc_cols), "asc info");
   const auto desc_info = Must(IndexComparisonInfo::CopyOf(desc_cols), "desc info");
@@ -1498,8 +1494,8 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
                                             : (static_cast<std::int64_t>(rng() % 340U) - 170);
         const std::array<SqlValue, 1> qkey{SqlValue::Integer(q)};
         for (const BtreeSeekMode mode :
-             {BtreeSeekMode::kEqual, BtreeSeekMode::kGreaterOrEqual, BtreeSeekMode::kGreater,
-              BtreeSeekMode::kLessOrEqual, BtreeSeekMode::kLess}) {
+             {BtreeSeekMode::Equal, BtreeSeekMode::GreaterOrEqual, BtreeSeekMode::Greater,
+              BtreeSeekMode::LessOrEqual, BtreeSeekMode::Less}) {
           const bool found = Must(cur.Seek(qkey, mode), "seek");
           // Compute exact expected match in `sorted` under `desc`.
           const auto cmp_key = [desc, q](std::int64_t lv) {
@@ -1507,25 +1503,25 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
             return desc ? -c : c;
           };
           std::optional<std::pair<std::int64_t, std::int64_t>> expected;
-          if (mode == BtreeSeekMode::kEqual) {
+          if (mode == BtreeSeekMode::Equal) {
             const auto it =
                 std::ranges::find_if(sorted, [&](const auto& e) { return cmp_key(e.first) == 0; });
             if (it != sorted.end()) {
               expected = *it;
             }
-          } else if (mode == BtreeSeekMode::kGreaterOrEqual) {
+          } else if (mode == BtreeSeekMode::GreaterOrEqual) {
             const auto it =
                 std::ranges::find_if(sorted, [&](const auto& e) { return cmp_key(e.first) >= 0; });
             if (it != sorted.end()) {
               expected = *it;
             }
-          } else if (mode == BtreeSeekMode::kGreater) {
+          } else if (mode == BtreeSeekMode::Greater) {
             const auto it =
                 std::ranges::find_if(sorted, [&](const auto& e) { return cmp_key(e.first) > 0; });
             if (it != sorted.end()) {
               expected = *it;
             }
-          } else if (mode == BtreeSeekMode::kLessOrEqual) {
+          } else if (mode == BtreeSeekMode::LessOrEqual) {
             for (const auto& e : std::views::reverse(sorted)) {
               if (cmp_key(e.first) <= 0) {
                 expected = e;
@@ -1548,7 +1544,7 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
             const std::int64_t got_k = dec[0].integer_value().value_or(0);
             const std::int64_t got_rid = dec[1].integer_value().value_or(0);
             EXPECT_EQ(expected->first, got_k);
-            if (mode != BtreeSeekMode::kEqual) {
+            if (mode != BtreeSeekMode::Equal) {
               EXPECT_EQ(expected->second, got_rid);
             }
             const auto cmp_cur = Must(cur.CompareCurrent(qkey), "compare current");
@@ -1637,7 +1633,7 @@ TEST(FormalStorageInvariants, TableBtreeUpdateExistingRefinesReferenceModel) {
   // growing/shrinking local updates, overflow<->local transitions, and missing rowids.
   {
     auto peer = Must(TableBtreeCursor::Open(*db, root), "open peer");
-    ASSERT_TRUE(Must(peer.Seek(180, BtreeSeekMode::kEqual), "peer seek 180"));
+    ASSERT_TRUE(Must(peer.Seek(180, BtreeSeekMode::Equal), "peer seek 180"));
 
     // Update the EXACT row the peer cursor is sitting on (same-size local in-place).
     const std::size_t peer_sz = model[180].size();
@@ -1755,9 +1751,9 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
   fields.push_back(SqlValue::Blob(ByteBuffer{ByteCount{57}}));
   fields.push_back(SqlValue::Blob(ByteBuffer{ByteCount{58}}));
 
-  for (const DatabaseSchemaFormat fmt : {DatabaseSchemaFormat::kOne, DatabaseSchemaFormat::kFour}) {
+  for (const DatabaseSchemaFormat fmt : {DatabaseSchemaFormat::One, DatabaseSchemaFormat::Four}) {
     const RecordCodecOptions opts{.schema_format = fmt};
-    const bool allow_fmt4 = fmt >= DatabaseSchemaFormat::kFour;
+    const bool allow_fmt4 = fmt >= DatabaseSchemaFormat::Four;
     // Test 1-byte header records (all fields <= 57 bytes).
     std::vector<SqlValue> small_row;
     for (std::size_t i = 0U; i < fields.size(); ++i) {
@@ -1774,31 +1770,31 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
       const FastRecordScalar s1 = layout.TryReadLocalScalar(encoded.view(), i, i > 0U, allow_fmt4);
       const FastRecordScalar s2 = TryReadInlineRecordField(encoded.view(), i, allow_fmt4);
       ASSERT_EQ(s1.kind, s2.kind) << "field=" << i;
-      ASSERT_NE(FastRecordScalarKind::kFallback, s1.kind) << "field=" << i;
+      ASSERT_NE(FastRecordScalarKind::Fallback, s1.kind) << "field=" << i;
       switch (ref_field.type()) {
-        case SqlValueType::kNull:
-          EXPECT_EQ(FastRecordScalarKind::kNull, s1.kind);
+        case SqlValueType::Null:
+          EXPECT_EQ(FastRecordScalarKind::Null, s1.kind);
           break;
-        case SqlValueType::kInteger:
-          EXPECT_EQ(FastRecordScalarKind::kInteger, s1.kind);
+        case SqlValueType::Integer:
+          EXPECT_EQ(FastRecordScalarKind::Integer, s1.kind);
           EXPECT_EQ(ref_field.integer_value(), s1.integer_value);
           EXPECT_EQ(ref_field.integer_value(), s2.integer_value);
           break;
-        case SqlValueType::kReal:
-          EXPECT_EQ(FastRecordScalarKind::kReal, s1.kind);
+        case SqlValueType::Real:
+          EXPECT_EQ(FastRecordScalarKind::Real, s1.kind);
           EXPECT_EQ(ref_field.real_value(), s1.real_value);
           EXPECT_EQ(ref_field.real_value(), s2.real_value);
           break;
-        case SqlValueType::kText: {
-          EXPECT_EQ(FastRecordScalarKind::kText, s1.kind);
+        case SqlValueType::Text: {
+          EXPECT_EQ(FastRecordScalarKind::Text, s1.kind);
           const auto tv = ref_field.text_value();
           ASSERT_TRUE(tv.has_value());
           EXPECT_EQ(tv->bytes(), AsStringView(s1.bytes_value));
           EXPECT_EQ(tv->bytes(), AsStringView(s2.bytes_value));
           break;
         }
-        case SqlValueType::kBlob: {
-          EXPECT_EQ(FastRecordScalarKind::kBlob, s1.kind);
+        case SqlValueType::Blob: {
+          EXPECT_EQ(FastRecordScalarKind::Blob, s1.kind);
           const auto bv = ref_field.blob_value();
           ASSERT_TRUE(bv.has_value());
           EXPECT_TRUE(std::ranges::equal(*bv, s1.bytes_value));
@@ -1811,9 +1807,9 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
     const ByteBuffer wide_enc =
         Must(EncodeRecord(std::array<SqlValue, 2>{fields[13].Clone(), fields[17].Clone()}, opts),
              "enc wide");
-    EXPECT_EQ(FastRecordScalarKind::kFallback,
+    EXPECT_EQ(FastRecordScalarKind::Fallback,
               TryReadInlineRecordField(wide_enc.view(), 0U, allow_fmt4).kind);
-    EXPECT_EQ(FastRecordScalarKind::kFallback,
+    EXPECT_EQ(FastRecordScalarKind::Fallback,
               TryReadInlineRecordField(wide_enc.view(), 1U, allow_fmt4).kind);
   }
 
@@ -1836,7 +1832,7 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
   const auto factory =
       Must(TemporaryStorageFactory::Create(vfs, db->pager(),
                                            TemporaryStorageOptions{
-                                               .mode = TemporaryStoreMode::kMemory,
+                                               .mode = TemporaryStoreMode::Memory,
                                                .sorter_memory_threshold = ByteCount{4U << 20U},
                                            }),
            "factory");
@@ -1851,7 +1847,7 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
         .key_columns = {IndexColumnOrder{BinaryCollation(), dir0, nulls0}},
     };
     if (key_count == 2U) {
-      desc.key_columns.emplace_back(BinaryCollation(), dir1, IndexNullPlacement::kFirst);
+      desc.key_columns.emplace_back(BinaryCollation(), dir1, IndexNullPlacement::First);
     }
     auto sorter = Must(storage.CreateRecordSorter(desc), "create sorter");
     struct RowItem {
@@ -1907,11 +1903,11 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
 
     MustOk(sorter.Rewind(), "rewind");
     for (std::size_t i = 0U; i < expected.size(); ++i) {
-      ASSERT_EQ(RecordSorterState::kPositioned, sorter.state()) << "row=" << i;
+      ASSERT_EQ(RecordSorterState::Positioned, sorter.state()) << "row=" << i;
       ByteView raw{};
       ASSERT_TRUE(sorter.TryBorrowCurrentBytes(raw));
       const FastRecordScalar seq_scalar = TryReadInlineRecordField(raw, 2U, true);
-      ASSERT_EQ(FastRecordScalarKind::kInteger, seq_scalar.kind);
+      ASSERT_EQ(FastRecordScalarKind::Integer, seq_scalar.kind);
       EXPECT_EQ(expected[i].seq, seq_scalar.integer_value)
           << "mismatch key_count=" << key_count << " nondec=" << nondecreasing_k1
           << " exact=" << include_exact_only << " row=" << i;
@@ -1919,17 +1915,17 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
       ASSERT_TRUE(sorter.TryNextInMemory(advanced));
       EXPECT_EQ(i + 1U < expected.size(), advanced);
     }
-    EXPECT_EQ(RecordSorterState::kExhausted, sorter.state());
+    EXPECT_EQ(RecordSorterState::Exhausted, sorter.state());
   };
 
   for (const IndexSortDirection d0 :
-       {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
-    for (const IndexNullPlacement n0 : {IndexNullPlacement::kFirst, IndexNullPlacement::kLast}) {
-      run_radix_case(1U, true, true, d0, n0, IndexSortDirection::kAscending);
-      run_radix_case(1U, true, false, d0, n0, IndexSortDirection::kAscending);
-      run_radix_case(2U, true, true, d0, n0, IndexSortDirection::kAscending);
-      run_radix_case(2U, false, true, d0, n0, IndexSortDirection::kDescending);
-      run_radix_case(2U, false, false, d0, n0, IndexSortDirection::kAscending);
+       {IndexSortDirection::Ascending, IndexSortDirection::Descending}) {
+    for (const IndexNullPlacement n0 : {IndexNullPlacement::First, IndexNullPlacement::Last}) {
+      run_radix_case(1U, true, true, d0, n0, IndexSortDirection::Ascending);
+      run_radix_case(1U, true, false, d0, n0, IndexSortDirection::Ascending);
+      run_radix_case(2U, true, true, d0, n0, IndexSortDirection::Ascending);
+      run_radix_case(2U, false, true, d0, n0, IndexSortDirection::Descending);
+      run_radix_case(2U, false, false, d0, n0, IndexSortDirection::Ascending);
     }
   }
 }
@@ -1964,9 +1960,9 @@ TEST(FormalStorageInvariants, BtreeFastLookupsHintsAndAppendEncodedRefineReferen
       kInt48Half,
       std::numeric_limits<std::int64_t>::max(),
   };
-  for (const DatabaseSchemaFormat fmt : {DatabaseSchemaFormat::kOne, DatabaseSchemaFormat::kFour}) {
+  for (const DatabaseSchemaFormat fmt : {DatabaseSchemaFormat::One, DatabaseSchemaFormat::Four}) {
     const RecordCodecOptions opts{.schema_format = fmt};
-    const bool allow_fmt4 = fmt >= DatabaseSchemaFormat::kFour;
+    const bool allow_fmt4 = fmt >= DatabaseSchemaFormat::Four;
     for (std::size_t i = 0U; i < kEdgeInts.size(); ++i) {
       const std::int64_t a = kEdgeInts[i];
       const std::int64_t b = kEdgeInts[(i * 7U + 3U) % kEdgeInts.size()];
@@ -1998,7 +1994,7 @@ TEST(FormalStorageInvariants, BtreeFastLookupsHintsAndAppendEncodedRefineReferen
   {
     const std::array<SqlValue, 2> zeros{SqlValue::Integer(0), SqlValue::Integer(1)};
     const ByteBuffer enc4 =
-        Must(EncodeRecord(zeros, RecordCodecOptions{.schema_format = DatabaseSchemaFormat::kFour}),
+        Must(EncodeRecord(zeros, RecordCodecOptions{.schema_format = DatabaseSchemaFormat::Four}),
              "enc4 zeros");
     std::int64_t da = 0;
     std::int64_t db = 0;
@@ -2089,7 +2085,7 @@ TEST(FormalStorageInvariants, BtreeFastLookupsHintsAndAppendEncodedRefineReferen
     TableLeafHint valid_hint{};
     {
       auto cur = Must(TableBtreeCursor::Open(*db, root), "open cur");
-      const auto sk = Must(cur.SeekWithLocal(rid, BtreeSeekMode::kEqual), "seek with local");
+      const auto sk = Must(cur.SeekWithLocal(rid, BtreeSeekMode::Equal), "seek with local");
       ASSERT_TRUE(sk.found && sk.has_local);
       EXPECT_EQ(rid, sk.rowid);
       PageNumber lp{};
@@ -2157,10 +2153,8 @@ TEST(FormalStorageInvariants, BtreeFastLookupsHintsAndAppendEncodedRefineReferen
 
   // Part D: AppendSortedEncoded + Interior Index TryBorrowLocalPayload + SeekWithLocal refinement.
   const std::array<IndexColumnOrder, 2> idx_cols{
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kFirst},
-      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
   };
   const auto idx_info = Must(IndexComparisonInfo::CopyOf(idx_cols), "idx info");
   auto idx_writer = Must(writer.CreateIndexBtree(idx_info), "create idx");
@@ -2203,7 +2197,7 @@ TEST(FormalStorageInvariants, BtreeFastLookupsHintsAndAppendEncodedRefineReferen
     auto icur = Must(IndexBtreeCursor::Open(*db, idx_root, idx_info), "open idx cur");
     for (const auto& [k, rid] : idx_entries) {
       const std::array<SqlValue, 1> probe{SqlValue::Integer(k)};
-      const auto sk = Must(icur.SeekWithLocal(probe, BtreeSeekMode::kEqual), "idx seek local");
+      const auto sk = Must(icur.SeekWithLocal(probe, BtreeSeekMode::Equal), "idx seek local");
       ASSERT_TRUE(sk.found);
       ASSERT_TRUE(sk.has_local);
       ByteView borrowed{};
@@ -2308,10 +2302,10 @@ TEST(FormalStorageInvariants, PageFrameHeaderCacheWritableBorrowAndTwoInt64Index
     MustOk(db->RollbackToSavepoint(sp), "rollback sp");
     MustOk(db->pager().ReleaseSavepoint(sp), "release sp");
     auto cur = Must(TableBtreeCursor::Open(*db, t_root), "cur verify");
-    const auto sk = Must(cur.SeekWithLocal(10, BtreeSeekMode::kEqual), "seek 10");
+    const auto sk = Must(cur.SeekWithLocal(10, BtreeSeekMode::Equal), "seek 10");
     ASSERT_TRUE(sk.found && sk.has_local);
     const FastRecordScalar f1 = TryReadInlineRecordField(sk.local_payload, 1U, true);
-    ASSERT_EQ(FastRecordScalarKind::kInteger, f1.kind);
+    ASSERT_EQ(FastRecordScalarKind::Integer, f1.kind);
     EXPECT_EQ(70, f1.integer_value);
   }
 
@@ -2319,20 +2313,19 @@ TEST(FormalStorageInvariants, PageFrameHeaderCacheWritableBorrowAndTwoInt64Index
   {
     const auto temp_factory =
         Must(TemporaryStorageFactory::Create(
-                 vfs, db->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}),
+                 vfs, db->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::Memory}),
              "temp factory");
     auto stmt_temp = Must(temp_factory.CreateStatementStorage(), "stmt temp");
-    for (const DatabaseSchemaFormat fmt :
-         {DatabaseSchemaFormat::kOne, DatabaseSchemaFormat::kFour}) {
+    for (const DatabaseSchemaFormat fmt : {DatabaseSchemaFormat::One, DatabaseSchemaFormat::Four}) {
       RecordSorterDescriptor desc{};
       desc.field_count = 3;
       desc.key_field_count = 2;
       desc.record_options = RecordCodecOptions{.schema_format = fmt};
       desc.key_columns = {
-          IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                           IndexNullPlacement::kFirst},
-          IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
-                           IndexNullPlacement::kLast},
+          IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                           IndexNullPlacement::First},
+          IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                           IndexNullPlacement::Last},
       };
       auto s_fast = Must(stmt_temp.CreateRecordSorter(desc), "s_fast");
       auto s_ref = Must(stmt_temp.CreateRecordSorter(desc), "s_ref");
@@ -2385,18 +2378,18 @@ TEST(FormalStorageInvariants, PageFrameHeaderCacheWritableBorrowAndTwoInt64Index
   // shortcuts.
   auto w3 = Must(BtreeWriteSession::Open(*db), "w3");
   for (const IndexSortDirection dir0 :
-       {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+       {IndexSortDirection::Ascending, IndexSortDirection::Descending}) {
     const std::array<IndexColumnOrder, 2> cols{
-        IndexColumnOrder{BinaryCollation(), dir0, IndexNullPlacement::kFirst},
-        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
-                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), dir0, IndexNullPlacement::First},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                         IndexNullPlacement::First},
     };
     const auto info = Must(IndexComparisonInfo::CopyOf(cols), "info");
     auto idx_w = Must(w3.CreateIndexBtree(info), "create idx_w");
     const PageNumber idx_root = idx_w.root_page();
 
     std::vector<std::pair<std::int64_t, std::int64_t>> ref_rows;
-    std::mt19937_64 rng(dir0 == IndexSortDirection::kAscending ? 101U : 202U);
+    std::mt19937_64 rng(dir0 == IndexSortDirection::Ascending ? 101U : 202U);
     for (std::int64_t rid = 1; rid <= 350; ++rid) {
       const auto k = static_cast<std::int64_t>((rng() % 180U)) - 90;
       const std::array<SqlValue, 2> vals{SqlValue::Integer(k), SqlValue::Integer(rid)};
@@ -2405,7 +2398,7 @@ TEST(FormalStorageInvariants, PageFrameHeaderCacheWritableBorrowAndTwoInt64Index
     }
     std::ranges::sort(ref_rows, [dir0](const auto& a, const auto& b) {
       if (a.first != b.first) {
-        return dir0 == IndexSortDirection::kAscending ? (a.first < b.first) : (a.first > b.first);
+        return dir0 == IndexSortDirection::Ascending ? (a.first < b.first) : (a.first > b.first);
       }
       return a.second < b.second;
     });
@@ -2434,9 +2427,9 @@ TEST(FormalStorageInvariants, PageFrameHeaderCacheWritableBorrowAndTwoInt64Index
       auto cur = Must(IndexBtreeCursor::Open(*db, idx_root, info), "seek idx");
       for (std::int64_t probe = -95; probe <= 95; probe += 3) {
         const std::array<SqlValue, 1> key{SqlValue::Integer(probe)};
-        const auto sk_ge = Must(cur.SeekWithLocal(key, BtreeSeekMode::kGreaterOrEqual), "ge");
+        const auto sk_ge = Must(cur.SeekWithLocal(key, BtreeSeekMode::GreaterOrEqual), "ge");
         const auto it_ge = std::ranges::find_if(ref_rows, [probe, dir0](const auto& p) {
-          return dir0 == IndexSortDirection::kAscending ? (p.first >= probe) : (p.first <= probe);
+          return dir0 == IndexSortDirection::Ascending ? (p.first >= probe) : (p.first <= probe);
         });
         ASSERT_EQ(it_ge != ref_rows.end(), sk_ge.found) << "ge probe=" << probe;
         if (sk_ge.found) {
@@ -2448,11 +2441,11 @@ TEST(FormalStorageInvariants, PageFrameHeaderCacheWritableBorrowAndTwoInt64Index
           EXPECT_EQ(it_ge->second, drid);
         }
 
-        const auto sk_le = Must(cur.SeekWithLocal(key, BtreeSeekMode::kLessOrEqual), "le");
+        const auto sk_le = Must(cur.SeekWithLocal(key, BtreeSeekMode::LessOrEqual), "le");
         std::optional<std::pair<std::int64_t, std::int64_t>> expected_le;
         for (const auto& p : ref_rows) {
           const bool ok =
-              dir0 == IndexSortDirection::kAscending ? (p.first <= probe) : (p.first >= probe);
+              dir0 == IndexSortDirection::Ascending ? (p.first <= probe) : (p.first >= probe);
           if (ok) {
             expected_le = p;
           }

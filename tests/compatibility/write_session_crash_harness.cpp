@@ -110,7 +110,7 @@ template <typename T>
   WriteStatement statement = std::move(*prepared->statement);
   const Result<WriteStep> stepped = statement.Step();
   const Status finalized = statement.Finalize();
-  return stepped.has_value() && *stepped == WriteStep::kDone && finalized.has_value();
+  return stepped.has_value() && *stepped == WriteStep::Done && finalized.has_value();
 }
 
 [[nodiscard]] bool ExecuteExpectedError(WriteSession& session, std::string_view sql,
@@ -134,14 +134,14 @@ template <typename T>
   std::vector<ExpectedRow> rows;
   while (true) {
     const WriteStep stepped = TakeValue(statement.Step());
-    if (stepped == WriteStep::kDone) {
+    if (stepped == WriteStep::Done) {
       if (!statement.Finalize().has_value()) {
         throw std::runtime_error{"crash harness could not finalize its validation query"};
       }
       return rows;
     }
-    if (statement.row().size() != 2U || statement.row()[0].type() != SqlValueType::kInteger ||
-        statement.row()[1].type() != SqlValueType::kText) {
+    if (statement.row().size() != 2U || statement.row()[0].type() != SqlValueType::Integer ||
+        statement.row()[1].type() != SqlValueType::Text) {
       throw std::runtime_error{"crash harness read an invalid row shape"};
     }
     rows.push_back(ExpectedRow{
@@ -156,17 +156,17 @@ template <typename T>
   WriteStatement statement =
       PrepareOne(session, "SELECT name FROM sqlite_schema WHERE name='Temp'");
   const WriteStep first = TakeValue(statement.Step());
-  if (first == WriteStep::kDone) {
+  if (first == WriteStep::Done) {
     if (!statement.Finalize().has_value()) {
       throw std::runtime_error{"crash harness could not finalize its catalog query"};
     }
     return false;
   }
-  if (statement.row().size() != 1U || statement.row()[0].type() != SqlValueType::kText ||
+  if (statement.row().size() != 1U || statement.row()[0].type() != SqlValueType::Text ||
       TakeOptional(statement.row()[0].text_value(), "schema name is missing").bytes() != "Temp") {
     throw std::runtime_error{"crash harness read an invalid catalog row"};
   }
-  if (TakeValue(statement.Step()) != WriteStep::kDone || !statement.Finalize().has_value()) {
+  if (TakeValue(statement.Step()) != WriteStep::Done || !statement.Finalize().has_value()) {
     throw std::runtime_error{"crash harness catalog query returned duplicate rows"};
   }
   return true;
@@ -181,13 +181,13 @@ template <typename T>
 
 [[nodiscard]] std::string QuerySingleText(WriteSession& session, std::string_view sql) {
   WriteStatement statement = PrepareOne(session, sql);
-  if (TakeValue(statement.Step()) != WriteStep::kRow || statement.row().size() != 1U ||
-      statement.row()[0].type() != SqlValueType::kText) {
+  if (TakeValue(statement.Step()) != WriteStep::Row || statement.row().size() != 1U ||
+      statement.row()[0].type() != SqlValueType::Text) {
     throw std::runtime_error{"crash harness read an invalid text query result"};
   }
   const std::string value{
       TakeOptional(statement.row()[0].text_value(), "text query value is missing").bytes()};
-  if (TakeValue(statement.Step()) != WriteStep::kDone || !statement.Finalize().has_value()) {
+  if (TakeValue(statement.Step()) != WriteStep::Done || !statement.Finalize().has_value()) {
     throw std::runtime_error{"crash harness text query returned duplicate rows"};
   }
   return value;
@@ -291,7 +291,7 @@ template <typename T>
   return ExecuteDone(session, "BEGIN") &&
          ExecuteDone(session, "INSERT INTO Items VALUES(4,'kept')") &&
          ExecuteExpectedError(session, "INSERT INTO Items VALUES(4,'duplicate')",
-                              ErrorCode::kConstraint) &&
+                              ErrorCode::Constraint) &&
          ExecuteDone(session, "COMMIT");
 }
 

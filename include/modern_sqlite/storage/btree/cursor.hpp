@@ -22,11 +22,11 @@ class BtreePageView;
 inline constexpr std::size_t kMaximumBtreeDepth = 20;
 
 enum class BtreeSeekMode : std::uint8_t {
-  kEqual,
-  kGreaterOrEqual,
-  kGreater,
-  kLessOrEqual,
-  kLess,
+  Equal,
+  GreaterOrEqual,
+  Greater,
+  LessOrEqual,
+  Less,
 };
 
 class BtreePayloadView final {

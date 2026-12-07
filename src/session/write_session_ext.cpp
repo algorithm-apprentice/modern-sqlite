@@ -122,14 +122,14 @@ constexpr int kAuthSavepoint = 32;
     const int rc =
         CallAuthorizer(authorizer, kAuthFunction, nullptr, fn.name.c_str(), nullptr, nullptr);
     if (rc != kAuthOk) {
-      return std::unexpected(ExtError(ErrorCode::kAuthorization, "not authorized"));
+      return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
     }
   }
   for (const BoundAggregateFunction& fn : agg_fns) {
     const int rc =
         CallAuthorizer(authorizer, kAuthFunction, nullptr, fn.name.c_str(), nullptr, nullptr);
     if (rc != kAuthOk) {
-      return std::unexpected(ExtError(ErrorCode::kAuthorization, "not authorized"));
+      return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
     }
   }
   return kAuthOk;
@@ -141,10 +141,10 @@ constexpr int kAuthSavepoint = 32;
   if (emit_select_action) {
     const int rc = CallAuthorizer(authorizer, kAuthSelect, nullptr, nullptr, nullptr, nullptr);
     if (rc == kAuthIgnore) {
-      return session_detail::AuthorizationOutcome::kIgnoreStatement;
+      return session_detail::AuthorizationOutcome::IgnoreStatement;
     }
     if (rc != kAuthOk) {
-      return std::unexpected(ExtError(ErrorCode::kAuthorization, "not authorized"));
+      return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
     }
   }
   if (auto fn_ok = AuthorizeFunctions(authorizer, select.functions(), select.aggregate_functions());
@@ -206,7 +206,7 @@ constexpr int kAuthSavepoint = 32;
           col_decisions[col_idx] = decision;
           if (decision != kAuthOk && decision != kAuthIgnore) {
             return std::unexpected(
-                ExtError(ErrorCode::kAuthorization,
+                ExtError(ErrorCode::Authorization,
                          "access to " + resolved->first + "." + col_name + " is prohibited"));
           }
         } else {
@@ -226,72 +226,72 @@ constexpr int kAuthSavepoint = 32;
           select.MaskColumnExpressionToNull(
               BoundExpressionId{static_cast<std::uint32_t>(expr_idx)});
         } else if (rc != kAuthOk) {
-          return std::unexpected(ExtError(ErrorCode::kAuthorization,
+          return std::unexpected(ExtError(ErrorCode::Authorization,
                                           "access to " + resolved->first + ".rowid is prohibited"));
         }
       }
     }
   }
-  return session_detail::AuthorizationOutcome::kAllow;
+  return session_detail::AuthorizationOutcome::Allow;
 }
 
 [[nodiscard]] const char* PragmaNameForKind(BoundPragmaKind kind) noexcept {
   switch (kind) {
-    case BoundPragmaKind::kNoOp:
+    case BoundPragmaKind::NoOp:
       return "pragma";
-    case BoundPragmaKind::kRecursiveTriggers:
+    case BoundPragmaKind::RecursiveTriggers:
       return "recursive_triggers";
-    case BoundPragmaKind::kForeignKeys:
+    case BoundPragmaKind::ForeignKeys:
       return "foreign_keys";
-    case BoundPragmaKind::kDeferForeignKeys:
+    case BoundPragmaKind::DeferForeignKeys:
       return "defer_foreign_keys";
-    case BoundPragmaKind::kForeignKeyCheck:
+    case BoundPragmaKind::ForeignKeyCheck:
       return "foreign_key_check";
-    case BoundPragmaKind::kForeignKeyList:
+    case BoundPragmaKind::ForeignKeyList:
       return "foreign_key_list";
-    case BoundPragmaKind::kTableInfo:
+    case BoundPragmaKind::TableInfo:
       return "table_info";
-    case BoundPragmaKind::kTableXInfo:
+    case BoundPragmaKind::TableXInfo:
       return "table_xinfo";
-    case BoundPragmaKind::kIndexList:
+    case BoundPragmaKind::IndexList:
       return "index_list";
-    case BoundPragmaKind::kIndexInfo:
+    case BoundPragmaKind::IndexInfo:
       return "index_info";
-    case BoundPragmaKind::kIndexXInfo:
+    case BoundPragmaKind::IndexXInfo:
       return "index_xinfo";
-    case BoundPragmaKind::kTableList:
+    case BoundPragmaKind::TableList:
       return "table_list";
-    case BoundPragmaKind::kDatabaseList:
+    case BoundPragmaKind::DatabaseList:
       return "database_list";
-    case BoundPragmaKind::kIntegrityCheck:
+    case BoundPragmaKind::IntegrityCheck:
       return "integrity_check";
-    case BoundPragmaKind::kQuickCheck:
+    case BoundPragmaKind::QuickCheck:
       return "quick_check";
-    case BoundPragmaKind::kJournalMode:
+    case BoundPragmaKind::JournalMode:
       return "journal_mode";
-    case BoundPragmaKind::kWalCheckpoint:
+    case BoundPragmaKind::WalCheckpoint:
       return "wal_checkpoint";
-    case BoundPragmaKind::kWalAutoCheckpoint:
+    case BoundPragmaKind::WalAutoCheckpoint:
       return "wal_autocheckpoint";
-    case BoundPragmaKind::kSynchronous:
+    case BoundPragmaKind::Synchronous:
       return "synchronous";
-    case BoundPragmaKind::kPageSize:
+    case BoundPragmaKind::PageSize:
       return "page_size";
-    case BoundPragmaKind::kCacheSize:
+    case BoundPragmaKind::CacheSize:
       return "cache_size";
-    case BoundPragmaKind::kPageCount:
+    case BoundPragmaKind::PageCount:
       return "page_count";
-    case BoundPragmaKind::kFreelistCount:
+    case BoundPragmaKind::FreelistCount:
       return "freelist_count";
-    case BoundPragmaKind::kUserVersion:
+    case BoundPragmaKind::UserVersion:
       return "user_version";
-    case BoundPragmaKind::kSchemaVersion:
+    case BoundPragmaKind::SchemaVersion:
       return "schema_version";
-    case BoundPragmaKind::kApplicationId:
+    case BoundPragmaKind::ApplicationId:
       return "application_id";
-    case BoundPragmaKind::kEncoding:
+    case BoundPragmaKind::Encoding:
       return "encoding";
-    case BoundPragmaKind::kBusyTimeout:
+    case BoundPragmaKind::BusyTimeout:
       return "busy_timeout";
   }
   return "pragma";
@@ -312,15 +312,15 @@ constexpr int kAuthSavepoint = 32;
 
 [[nodiscard]] std::string_view SqlValueTypeName(SqlValueType type) noexcept {
   switch (type) {
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return "null";
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return "integer";
-    case SqlValueType::kReal:
+    case SqlValueType::Real:
       return "real";
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return "text";
-    case SqlValueType::kBlob:
+    case SqlValueType::Blob:
       return "blob";
   }
   return "unknown";
@@ -345,18 +345,18 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
                                                      BoundStatement& statement,
                                                      const CatalogSnapshot& catalog) {
   if (authorizer.callback == nullptr) {
-    return AuthorizationOutcome::kAllow;
+    return AuthorizationOutcome::Allow;
   }
   const auto check_action = [&](int action, const char* arg1, const char* arg2,
                                 const char* db_name) -> Result<AuthorizationOutcome> {
     const int rc = CallAuthorizer(authorizer, action, arg1, arg2, db_name, nullptr);
     if (rc == kAuthOk) {
-      return AuthorizationOutcome::kAllow;
+      return AuthorizationOutcome::Allow;
     }
     if (rc == kAuthIgnore) {
-      return AuthorizationOutcome::kIgnoreStatement;
+      return AuthorizationOutcome::IgnoreStatement;
     }
-    return std::unexpected(ExtError(ErrorCode::kAuthorization, "not authorized"));
+    return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
   };
 
   if (auto* sel = std::get_if<BoundSelect>(&statement); sel != nullptr) {
@@ -366,7 +366,7 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
     const std::string tbl{ins->target().table_name};
     const std::string db = SchemaNameForDatabaseIndex(catalog, ins->target().database_index);
     auto top = check_action(kAuthInsert, tbl.c_str(), nullptr, db.c_str());
-    if (!top.has_value() || *top == AuthorizationOutcome::kIgnoreStatement) {
+    if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
       return top;
     }
     if (auto fn_ok = AuthorizeFunctions(authorizer, ins->functions(), {}); !fn_ok.has_value()) {
@@ -379,7 +379,7 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
         return sub;
       }
     }
-    return AuthorizationOutcome::kAllow;
+    return AuthorizationOutcome::Allow;
   }
   if (const auto* upd = std::get_if<BoundUpdate>(&statement); upd != nullptr) {
     const std::string tbl{upd->target().table_name};
@@ -399,12 +399,12 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
       if (!rc.has_value()) {
         return rc;
       }
-      if (*rc != AuthorizationOutcome::kIgnoreStatement) {
+      if (*rc != AuthorizationOutcome::IgnoreStatement) {
         all_ignored = false;
       }
     }
     if (all_ignored) {
-      return AuthorizationOutcome::kIgnoreStatement;
+      return AuthorizationOutcome::IgnoreStatement;
     }
     if (auto fn_ok = AuthorizeFunctions(authorizer, upd->functions(), {}); !fn_ok.has_value()) {
       return std::unexpected(std::move(fn_ok.error()));
@@ -416,13 +416,13 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
         return sub;
       }
     }
-    return AuthorizationOutcome::kAllow;
+    return AuthorizationOutcome::Allow;
   }
   if (const auto* del = std::get_if<BoundDelete>(&statement); del != nullptr) {
     const std::string tbl{del->target().table_name};
     const std::string db = SchemaNameForDatabaseIndex(catalog, del->target().database_index);
     auto top = check_action(kAuthDelete, tbl.c_str(), nullptr, db.c_str());
-    if (!top.has_value() || *top == AuthorizationOutcome::kIgnoreStatement) {
+    if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
       return top;
     }
     if (auto fn_ok = AuthorizeFunctions(authorizer, del->functions(), {}); !fn_ok.has_value()) {
@@ -435,7 +435,7 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
         return sub;
       }
     }
-    return AuthorizationOutcome::kAllow;
+    return AuthorizationOutcome::Allow;
   }
   if (const auto* ct = std::get_if<BoundCreateTable>(&statement); ct != nullptr) {
     const bool is_temp = ct->database_index() == kTempDatabaseIndex;
@@ -448,13 +448,13 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
     const bool is_temp = ctas->database_index == kTempDatabaseIndex;
     auto top = check_action(is_temp ? kAuthCreateTempTable : kAuthCreateTable,
                             ctas->table_name.c_str(), nullptr, ctas->schema_name.c_str());
-    if (!top.has_value() || *top == AuthorizationOutcome::kIgnoreStatement) {
+    if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
       return top;
     }
     if (ctas->query.has_value()) {
       return AuthorizeSelect(authorizer, *ctas->query, catalog, true);
     }
-    return AuthorizationOutcome::kAllow;
+    return AuthorizationOutcome::Allow;
   }
   if (const auto* ci = std::get_if<BoundCreateIndex>(&statement); ci != nullptr) {
     const bool is_temp = ci->database_index() == kTempDatabaseIndex;
@@ -465,19 +465,19 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
                         db.c_str());
   }
   if (const auto* ddl = std::get_if<BoundSchemaDdl>(&statement); ddl != nullptr) {
-    const bool is_temp = ddl->scope == SchemaScope::kTemp;
+    const bool is_temp = ddl->scope == SchemaScope::Temp;
     const char* db = is_temp ? "temp" : "main";
     switch (ddl->kind) {
-      case BoundSchemaDdlKind::kCreateView:
+      case BoundSchemaDdlKind::CreateView:
         return check_action(is_temp ? kAuthCreateTempView : kAuthCreateView,
                             ddl->object_name.c_str(), nullptr, db);
-      case BoundSchemaDdlKind::kDropView:
+      case BoundSchemaDdlKind::DropView:
         return check_action(is_temp ? kAuthDropTempView : kAuthDropView, ddl->object_name.c_str(),
                             nullptr, db);
-      case BoundSchemaDdlKind::kCreateTrigger:
+      case BoundSchemaDdlKind::CreateTrigger:
         return check_action(is_temp ? kAuthCreateTempTrigger : kAuthCreateTrigger,
                             ddl->object_name.c_str(), ddl->target_name.c_str(), db);
-      case BoundSchemaDdlKind::kDropTrigger:
+      case BoundSchemaDdlKind::DropTrigger:
         return check_action(is_temp ? kAuthDropTempTrigger : kAuthDropTrigger,
                             ddl->object_name.c_str(), ddl->target_name.c_str(), db);
     }
@@ -488,7 +488,7 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
       return check_action(kAuthDropVtable, drop->object_name.c_str(), nullptr,
                           drop->schema_name.c_str());
     }
-    if (drop->kind == BoundDropObjectKind::kTable) {
+    if (drop->kind == BoundDropObjectKind::Table) {
       return check_action(is_temp ? kAuthDropTempTable : kAuthDropTable, drop->object_name.c_str(),
                           nullptr, drop->schema_name.c_str());
     }
@@ -511,8 +511,8 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
     const char* db =
         pr->attached_schema_name.has_value()
             ? pr->attached_schema_name->c_str()
-            : (pr->schema_scope.has_value() && *pr->schema_scope == SchemaScope::kTemp ? "temp"
-                                                                                       : "main");
+            : (pr->schema_scope.has_value() && *pr->schema_scope == SchemaScope::Temp ? "temp"
+                                                                                      : "main");
     return check_action(kAuthPragma, name, arg2, db);
   }
   if (std::holds_alternative<BoundBeginTransaction>(statement)) {
@@ -547,12 +547,12 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
     const std::string target{an->scope_name()};
     return check_action(kAuthAnalyze, target.empty() ? nullptr : target.c_str(), nullptr, "main");
   }
-  return AuthorizationOutcome::kAllow;
+  return AuthorizationOutcome::Allow;
 }
 
 Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStatement& statement) {
-  const int var_limit = limits.Get(WriteSession::LimitId::kVariableNumber);
-  const int fn_arg_limit = limits.Get(WriteSession::LimitId::kFunctionArg);
+  const int var_limit = limits.Get(WriteSession::LimitId::VariableNumber);
+  const int fn_arg_limit = limits.Get(WriteSession::LimitId::FunctionArg);
   const auto check_exprs = [&](std::span<const BoundExpression> exprs,
                                std::span<const BoundScalarFunction> fns) -> Status {
     if (fn_arg_limit < 0) {
@@ -566,23 +566,23 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
                                      ? fns[call->function.value()].name
                                      : std::string{"function"};
         return std::unexpected(
-            ExtError(ErrorCode::kGeneric, "too many arguments on function " + name));
+            ExtError(ErrorCode::Generic, "too many arguments on function " + name));
       }
       if (const auto* coal = std::get_if<BoundCoalesceExpression>(&expr.payload);
           coal != nullptr && coal->arguments.size() > max_args) {
         return std::unexpected(
-            ExtError(ErrorCode::kGeneric, "too many arguments on function coalesce"));
+            ExtError(ErrorCode::Generic, "too many arguments on function coalesce"));
       }
       if (const auto* cond = std::get_if<BoundConditionalExpression>(&expr.payload);
           cond != nullptr && cond->arguments.size() > max_args) {
-        return std::unexpected(ExtError(ErrorCode::kGeneric, "too many arguments on function iif"));
+        return std::unexpected(ExtError(ErrorCode::Generic, "too many arguments on function iif"));
       }
     }
     return {};
   };
   const auto check_select = [&](const BoundSelect& sel) -> Status {
     if (var_limit >= 0 && sel.parameters().size() > static_cast<std::size_t>(var_limit)) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "too many SQL variables"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(sel.expressions(), sel.functions()); !st.has_value()) {
       return st;
@@ -596,7 +596,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
                                        ? agg_fns[inv.function.value()].name
                                        : std::string{"aggregate"};
           return std::unexpected(
-              ExtError(ErrorCode::kGeneric, "too many arguments on function " + name));
+              ExtError(ErrorCode::Generic, "too many arguments on function " + name));
         }
       }
     }
@@ -607,7 +607,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
   }
   if (const auto* ins = std::get_if<BoundInsert>(&statement); ins != nullptr) {
     if (var_limit >= 0 && ins->parameters().size() > static_cast<std::size_t>(var_limit)) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "too many SQL variables"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(ins->expressions(), ins->functions()); !st.has_value()) {
       return st;
@@ -617,7 +617,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
     }
   } else if (const auto* upd = std::get_if<BoundUpdate>(&statement); upd != nullptr) {
     if (var_limit >= 0 && upd->parameters().size() > static_cast<std::size_t>(var_limit)) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "too many SQL variables"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(upd->expressions(), upd->functions()); !st.has_value()) {
       return st;
@@ -627,7 +627,7 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
     }
   } else if (const auto* del = std::get_if<BoundDelete>(&statement); del != nullptr) {
     if (var_limit >= 0 && del->parameters().size() > static_cast<std::size_t>(var_limit)) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "too many SQL variables"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
     }
     if (auto st = check_exprs(del->expressions(), del->functions()); !st.has_value()) {
       return st;
@@ -647,7 +647,7 @@ Status CheckNonVmProgressHook(const VmProgressHandler& handler) {
   void* const ud = handler.user_data;
   if (cb != nullptr && handler.interval > 0U) {
     if (cb(ud) != 0) {
-      return std::unexpected(ExtError(ErrorCode::kInterrupted, "interrupted"));
+      return std::unexpected(ExtError(ErrorCode::Interrupted, "interrupted"));
     }
   }
   return {};
@@ -657,7 +657,7 @@ Status InvokeCommitHookIfSet(const SessionTransactionHooks& hooks) {
   const auto cb = hooks.commit_callback;
   void* const ud = hooks.commit_user_data;
   if (cb != nullptr && cb(ud) != 0) {
-    return std::unexpected(ExtError(ErrorCode::kConstraint, "constraint failed"));
+    return std::unexpected(ExtError(ErrorCode::Constraint, "constraint failed"));
   }
   return {};
 }
@@ -694,8 +694,8 @@ int WriteSession::Limit(LimitId id, int new_value) noexcept {
   if (new_value >= 0) {
     const int clamped = std::min(new_value, session_detail::SessionLimitsState::kMaximums[slot]);
     state_->limits.values[slot] = clamped;
-    if (id == LimitId::kLength || id == LimitId::kSqlLength || id == LimitId::kVariableNumber ||
-        id == LimitId::kFunctionArg) {
+    if (id == LimitId::Length || id == LimitId::SqlLength || id == LimitId::VariableNumber ||
+        id == LimitId::FunctionArg) {
       state_->prepared_cache.Clear();
     }
   }
@@ -864,17 +864,17 @@ Result<WriteSession::CapturedDatabaseImage> WriteSession::SerializeDatabase(
     std::string_view schema) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
     const auto target = state_->ResolveTargetSchema(schema);
     if (!target.has_value()) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "unknown database"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "unknown database"));
     }
     auto stmt = target->coordinator->BeginStatement(
-        TransactionStatementOptions{.access = StatementAccess::kRead});
+        TransactionStatementOptions{.access = StatementAccess::Read});
     if (!stmt.has_value()) {
       return std::unexpected(std::move(stmt.error()));
     }
@@ -894,8 +894,8 @@ Result<WriteSession::CapturedDatabaseImage> WriteSession::SerializeDatabase(
     const std::uint64_t total_bytes_u64 =
         static_cast<std::uint64_t>(page_count) * static_cast<std::uint64_t>(page_size);
     if (total_bytes_u64 > std::numeric_limits<std::size_t>::max()) {
-      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::kTooLarge);
-      return std::unexpected(ExtError(ErrorCode::kTooLarge, "serialized database is too large"));
+      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::TooLarge);
+      return std::unexpected(ExtError(ErrorCode::TooLarge, "serialized database is too large"));
     }
     ByteBuffer out{ByteCount{static_cast<std::size_t>(total_bytes_u64)}};
     for (std::uint32_t p = 1U; p <= page_count; ++p) {
@@ -906,8 +906,8 @@ Result<WriteSession::CapturedDatabaseImage> WriteSession::SerializeDatabase(
       }
       const ByteView view = pin->frame().bytes();
       if (view.size() != page_size) {
-        [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::kCorruption);
-        return std::unexpected(ExtError(ErrorCode::kCorruption, "short page during serialize"));
+        [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Corruption);
+        return std::unexpected(ExtError(ErrorCode::Corruption, "short page during serialize"));
       }
       const std::size_t offset = static_cast<std::size_t>(p - 1U) * page_size;
       std::memcpy(out.mutable_view().data() + offset, view.data(), page_size);
@@ -925,15 +925,15 @@ Result<WriteSession::CapturedDatabaseImage> WriteSession::SerializeDatabase(
 Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image, bool read_only) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
     }
     if (!schema.empty() && !CatalogNamesEqual(schema, "main")) {
       return std::unexpected(
-          ExtError(ErrorCode::kGeneric, "deserialize is only supported for the main database"));
+          ExtError(ErrorCode::Generic, "deserialize is only supported for the main database"));
     }
     if (state_->coordinator.statement_active() || !state_->coordinator.autocommit()) {
       return std::unexpected(ExtError(
-          ErrorCode::kBusy, "cannot deserialize while a transaction or statement is active"));
+          ErrorCode::Busy, "cannot deserialize while a transaction or statement is active"));
     }
 
     static constexpr std::array<char, 16> kSqliteHeaderMagic = {
@@ -946,8 +946,8 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
     auto new_vfs = std::make_unique<MemoryVfs>();
     {
       auto file = new_vfs->Open(":memory:", FileOpenOptions{
-                                                .kind = FileKind::kMainDatabase,
-                                                .access = FileAccessMode::kReadWrite,
+                                                .kind = FileKind::MainDatabase,
+                                                .access = FileAccessMode::ReadWrite,
                                                 .create = true,
                                             });
       if (!file.has_value()) {
@@ -962,10 +962,10 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
 
     std::optional<Error> deferred_corrupt_error;
     if (obviously_corrupt) {
-      deferred_corrupt_error = ExtError(ErrorCode::kNotDatabase, "file is not a database");
+      deferred_corrupt_error = ExtError(ErrorCode::NotDatabase, "file is not a database");
     }
     Result<std::unique_ptr<BtreeDatabase>> new_db =
-        std::unexpected(ExtError(ErrorCode::kInternal, "uninitialized"));
+        std::unexpected(ExtError(ErrorCode::Internal, "uninitialized"));
     const auto open_memory_db = [&](MemoryVfs& vfs_ref,
                                     bool ro) -> Result<std::unique_ptr<BtreeDatabase>> {
       if (ro) {
@@ -983,16 +983,16 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
 
     new_db = open_memory_db(*new_vfs, read_only);
     if (!new_db.has_value()) {
-      if (new_db.error().code() == ErrorCode::kNotDatabase ||
-          new_db.error().code() == ErrorCode::kCorruption ||
-          new_db.error().code() == ErrorCode::kFormat) {
+      if (new_db.error().code() == ErrorCode::NotDatabase ||
+          new_db.error().code() == ErrorCode::Corruption ||
+          new_db.error().code() == ErrorCode::Format) {
         // Defer corrupt-image detection during deserialize until the first SQL query.
-        deferred_corrupt_error = ExtError(ErrorCode::kNotDatabase, "file is not a database");
+        deferred_corrupt_error = ExtError(ErrorCode::NotDatabase, "file is not a database");
         new_vfs = std::make_unique<MemoryVfs>();
         {
           auto file = new_vfs->Open(":memory:", FileOpenOptions{
-                                                    .kind = FileKind::kMainDatabase,
-                                                    .access = FileAccessMode::kReadWrite,
+                                                    .kind = FileKind::MainDatabase,
+                                                    .access = FileAccessMode::ReadWrite,
                                                     .create = true,
                                                 });
           if (!file.has_value()) {
@@ -1008,7 +1008,7 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
 
     BtreeDatabase* const db_identity = new_db->get();
     TemporaryStorageOptions temp_opts;
-    temp_opts.mode = TemporaryStoreMode::kMemory;
+    temp_opts.mode = TemporaryStoreMode::Memory;
     auto new_temp_storage =
         TemporaryStorageFactory::Create(*new_vfs, db_identity->pager(), temp_opts);
     if (!new_temp_storage.has_value()) {
@@ -1048,17 +1048,17 @@ Result<std::pair<std::uint32_t, std::uint32_t>> WriteSession::DatabasePageGeomet
     std::string_view schema) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
     const auto target = state_->ResolveTargetSchema(schema);
     if (!target.has_value()) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "unknown database"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "unknown database"));
     }
     auto stmt = target->coordinator->BeginStatement(
-        TransactionStatementOptions{.access = StatementAccess::kRead});
+        TransactionStatementOptions{.access = StatementAccess::Read});
     if (!stmt.has_value()) {
       return std::unexpected(std::move(stmt.error()));
     }
@@ -1077,20 +1077,20 @@ Result<ByteBuffer> WriteSession::ReadDatabasePage(std::string_view schema,
                                                   std::uint32_t page_number) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
     }
     if (page_number == 0U) {
-      return std::unexpected(ExtError(ErrorCode::kOutOfRange, "page number must be >= 1"));
+      return std::unexpected(ExtError(ErrorCode::OutOfRange, "page number must be >= 1"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
     const auto target = state_->ResolveTargetSchema(schema);
     if (!target.has_value()) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "unknown database"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "unknown database"));
     }
     auto stmt = target->coordinator->BeginStatement(
-        TransactionStatementOptions{.access = StatementAccess::kRead});
+        TransactionStatementOptions{.access = StatementAccess::Read});
     if (!stmt.has_value()) {
       return std::unexpected(std::move(stmt.error()));
     }
@@ -1117,22 +1117,21 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
                                               std::uint32_t page_size) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
     const auto target = state_->ResolveTargetSchema(schema);
     if (!target.has_value()) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "unknown database"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "unknown database"));
     }
     if (target->read_only) {
-      return std::unexpected(
-          ExtError(ErrorCode::kReadOnly, "attempt to write a readonly database"));
+      return std::unexpected(ExtError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
     }
     if (!target->coordinator->autocommit() || target->coordinator->statement_active()) {
       return std::unexpected(
-          ExtError(ErrorCode::kGeneric, "cannot backup into a database with an open transaction"));
+          ExtError(ErrorCode::Generic, "cannot backup into a database with an open transaction"));
     }
     if (pages.empty()) {
       if (target->is_main && state_->in_memory) {
@@ -1147,7 +1146,7 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
         ByteBuffer flat{ByteCount{pages.size() * page_size}};
         for (std::size_t i = 0U; i < pages.size(); ++i) {
           if (pages[i].size() != page_size) {
-            return std::unexpected(ExtError(ErrorCode::kMisuse, "mismatched page buffer size"));
+            return std::unexpected(ExtError(ErrorCode::Misuse, "mismatched page buffer size"));
           }
           std::memcpy(flat.mutable_view().data() + (i * page_size), pages[i].data(), page_size);
         }
@@ -1160,8 +1159,8 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
     }
 
     auto stmt = target->coordinator->BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite,
-        .rollback = StatementRollbackMode::kTransaction,
+        .access = StatementAccess::Write,
+        .rollback = StatementRollbackMode::TransactionScope,
         .uses_statement_journal = false,
         .read_only = false,
     });
@@ -1170,9 +1169,8 @@ Status WriteSession::ReplaceDatabaseFromPages(std::string_view schema,
     }
     TransactionWriter* const writer = stmt->writer();
     if (writer == nullptr) {
-      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::kInternal);
-      return std::unexpected(
-          ExtError(ErrorCode::kInternal, "backup requires a transaction writer"));
+      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Internal);
+      return std::unexpected(ExtError(ErrorCode::Internal, "backup requires a transaction writer"));
     }
     if (auto replaced = writer->ReplaceDatabasePages(pages); !replaced.has_value()) {
       [[maybe_unused]] const Status rb = stmt->Rollback(replaced.error().code());
@@ -1199,7 +1197,7 @@ Result<WriteSession::BlobHandleState> WriteSession::OpenBlob(std::string_view sc
                                                              std::int64_t rowid, bool writable) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
     }
     if (state_->pending_deserialized_error.has_value()) {
       return std::unexpected(*state_->pending_deserialized_error);
@@ -1208,30 +1206,29 @@ Result<WriteSession::BlobHandleState> WriteSession::OpenBlob(std::string_view sc
       return std::unexpected(std::move(refreshed.error()));
     }
     if (state_->catalog == nullptr) {
-      return std::unexpected(ExtError(ErrorCode::kInternal, "catalog unavailable"));
+      return std::unexpected(ExtError(ErrorCode::Internal, "catalog unavailable"));
     }
     const std::string_view eff_schema = schema.empty() ? "main" : schema;
     const auto target = state_->ResolveTargetSchema(eff_schema);
     if (!target.has_value()) {
       return std::unexpected(
-          ExtError(ErrorCode::kGeneric,
+          ExtError(ErrorCode::Generic,
                    "no such table: " + std::string{eff_schema} + "." + std::string{table}));
     }
     if (writable && target->read_only) {
-      return std::unexpected(
-          ExtError(ErrorCode::kReadOnly, "attempt to write a readonly database"));
+      return std::unexpected(ExtError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
     }
 
     const auto found_table_id = state_->catalog->FindTable(table, target->database_index);
     if (!found_table_id.has_value()) {
       return std::unexpected(
-          ExtError(ErrorCode::kGeneric,
+          ExtError(ErrorCode::Generic,
                    "no such table: " + std::string{eff_schema} + "." + std::string{table}));
     }
     const CatalogTable& found_table = state_->catalog->table(*found_table_id);
     if (found_table.without_rowid) {
       return std::unexpected(
-          ExtError(ErrorCode::kGeneric, "cannot open table without rowid: " + found_table.name));
+          ExtError(ErrorCode::Generic, "cannot open table without rowid: " + found_table.name));
     }
 
     std::optional<std::size_t> stored_slot;
@@ -1244,7 +1241,7 @@ Result<WriteSession::BlobHandleState> WriteSession::OpenBlob(std::string_view sc
       if (CatalogNamesEqual(col.name, column)) {
         if (col.is_generated()) {
           return std::unexpected(
-              ExtError(ErrorCode::kGeneric, "cannot open generated column for incremental I/O"));
+              ExtError(ErrorCode::Generic, "cannot open generated column for incremental I/O"));
         }
         found_col = &col;
         found_col_id = ColumnId{static_cast<std::uint32_t>(col_idx)};
@@ -1257,11 +1254,11 @@ Result<WriteSession::BlobHandleState> WriteSession::OpenBlob(std::string_view sc
     }
     if (found_col == nullptr || !found_col_id.has_value() || !stored_slot.has_value()) {
       return std::unexpected(
-          ExtError(ErrorCode::kGeneric, "no such column: \"" + std::string{column} + "\""));
+          ExtError(ErrorCode::Generic, "no such column: \"" + std::string{column} + "\""));
     }
     if (writable && ColumnIsIndexed(*state_->catalog, *found_table_id, *found_col_id)) {
       return std::unexpected(
-          ExtError(ErrorCode::kGeneric, "cannot open indexed column for writing"));
+          ExtError(ErrorCode::Generic, "cannot open indexed column for writing"));
     }
 
     BlobHandleState handle{
@@ -1292,7 +1289,7 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
   try {
     if (!valid()) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
     }
     if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
       blob.expired = true;
@@ -1301,10 +1298,10 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
     const auto target = state_->ResolveTargetSchema(blob.schema);
     if (!target.has_value() || blob.table_root_page < 2U) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::kAborted, "blob handle expired"));
+      return std::unexpected(ExtError(ErrorCode::Aborted, "blob handle expired"));
     }
     auto stmt = target->coordinator->BeginStatement(
-        TransactionStatementOptions{.access = StatementAccess::kRead});
+        TransactionStatementOptions{.access = StatementAccess::Read});
     if (!stmt.has_value()) {
       blob.expired = true;
       return std::unexpected(std::move(stmt.error()));
@@ -1317,7 +1314,7 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
         blob.expired = true;
         return std::unexpected(std::move(cursor.error()));
       }
-      auto found = cursor->Seek(rowid, BtreeSeekMode::kEqual);
+      auto found = cursor->Seek(rowid, BtreeSeekMode::Equal);
       if (!found.has_value()) {
         [[maybe_unused]] const Status rb = stmt->Rollback(found.error().code());
         blob.expired = true;
@@ -1328,7 +1325,7 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
         [[maybe_unused]] const Status ok = stmt->Succeed();
         blob.expired = true;
         return std::unexpected(
-            ExtError(ErrorCode::kGeneric, "no such rowid: " + std::to_string(rowid)));
+            ExtError(ErrorCode::Generic, "no such rowid: " + std::to_string(rowid)));
       }
       auto payload = cursor->CopyPayload();
       if (!payload.has_value()) {
@@ -1357,14 +1354,14 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
     }
     if (blob.stored_slot >= decoded->size()) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "cannot open value of type null"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "cannot open value of type null"));
     }
     const SqlValue& cell = (*decoded)[blob.stored_slot];
-    if (cell.type() == SqlValueType::kBlob) {
+    if (cell.type() == SqlValueType::Blob) {
       const auto bv = cell.blob_value();
       blob.data = bv.has_value() ? ByteBuffer::CopyOf(*bv) : ByteBuffer{};
       blob.is_text = false;
-    } else if (cell.type() == SqlValueType::kText) {
+    } else if (cell.type() == SqlValueType::Text) {
       const auto tv = cell.text_value();
       if (tv.has_value() && !tv->empty()) {
         blob.data = ByteBuffer::CopyOf(
@@ -1376,7 +1373,7 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
     } else {
       blob.expired = true;
       return std::unexpected(
-          ExtError(ErrorCode::kGeneric,
+          ExtError(ErrorCode::Generic,
                    "cannot open value of type " + std::string{SqlValueTypeName(cell.type())}));
     }
     blob.rowid = rowid;
@@ -1391,15 +1388,15 @@ Status WriteSession::ReopenBlob(BlobHandleState& blob, std::int64_t rowid) {
 
 Status WriteSession::ReadBlob(BlobHandleState& blob, std::size_t offset, MutableByteView dst) {
   if (!valid()) {
-    return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+    return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
   }
   if (blob.expired || blob.catalog_generation != state_->catalog_generation) {
     blob.expired = true;
-    return std::unexpected(ExtError(ErrorCode::kAborted, "abort due to ROLLBACK"));
+    return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
   }
   const std::size_t blob_len = blob.data.size().value();
   if (offset > blob_len || dst.size() > blob_len - offset) {
-    return std::unexpected(ExtError(ErrorCode::kGeneric, "invalid offset or length"));
+    return std::unexpected(ExtError(ErrorCode::Generic, "invalid offset or length"));
   }
   if (blob.mutation_generation != state_->mutation_generation) {
     // Re-validate row existence and length against the live table in case SQL updated/deleted it.
@@ -1424,7 +1421,7 @@ Status WriteSession::ReadBlob(BlobHandleState& blob, std::size_t offset, Mutable
     if (!refreshed.has_value() || probe.data.size().value() != expected_len ||
         probe.is_text != expected_text) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::kAborted, "abort due to ROLLBACK"));
+      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     blob.data = std::move(probe.data);
     blob.mutation_generation = state_->mutation_generation;
@@ -1438,18 +1435,18 @@ Status WriteSession::ReadBlob(BlobHandleState& blob, std::size_t offset, Mutable
 Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteView src) {
   try {
     if (!valid()) {
-      return std::unexpected(ExtError(ErrorCode::kMisuse, "write session is invalid"));
+      return std::unexpected(ExtError(ErrorCode::Misuse, "write session is invalid"));
     }
     if (!blob.writable) {
-      return std::unexpected(ExtError(ErrorCode::kReadOnly, "readonly blob handle"));
+      return std::unexpected(ExtError(ErrorCode::ReadOnly, "readonly blob handle"));
     }
     if (blob.expired || blob.catalog_generation != state_->catalog_generation) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::kAborted, "abort due to ROLLBACK"));
+      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     const std::size_t blob_len = blob.data.size().value();
     if (offset > blob_len || src.size() > blob_len - offset) {
-      return std::unexpected(ExtError(ErrorCode::kGeneric, "invalid offset or length"));
+      return std::unexpected(ExtError(ErrorCode::Generic, "invalid offset or length"));
     }
     if (src.empty()) {
       return {};
@@ -1460,15 +1457,14 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
     const auto target = state_->ResolveTargetSchema(blob.schema);
     if (!target.has_value()) {
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::kAborted, "blob handle expired"));
+      return std::unexpected(ExtError(ErrorCode::Aborted, "blob handle expired"));
     }
     if (target->read_only) {
-      return std::unexpected(
-          ExtError(ErrorCode::kReadOnly, "attempt to write a readonly database"));
+      return std::unexpected(ExtError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
     }
     auto stmt = target->coordinator->BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite,
-        .rollback = StatementRollbackMode::kStatement,
+        .access = StatementAccess::Write,
+        .rollback = StatementRollbackMode::StatementScope,
         .uses_statement_journal = true,
         .read_only = false,
     });
@@ -1477,8 +1473,8 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
     }
     TransactionWriter* const writer = stmt->writer();
     if (writer == nullptr) {
-      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::kInternal);
-      return std::unexpected(ExtError(ErrorCode::kInternal, "blob write requires a writer"));
+      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Internal);
+      return std::unexpected(ExtError(ErrorCode::Internal, "blob write requires a writer"));
     }
     ByteBuffer payload_copy{};
     {
@@ -1488,12 +1484,12 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
         blob.expired = true;
         return std::unexpected(std::move(cursor.error()));
       }
-      auto found = cursor->Seek(blob.rowid, BtreeSeekMode::kEqual);
+      auto found = cursor->Seek(blob.rowid, BtreeSeekMode::Equal);
       if (!found.has_value() || !*found) {
         cursor->Close();
-        [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::kAborted);
+        [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
         blob.expired = true;
-        return std::unexpected(ExtError(ErrorCode::kAborted, "abort due to ROLLBACK"));
+        return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
       }
       auto payload = cursor->CopyPayload();
       if (!payload.has_value()) {
@@ -1514,20 +1510,20 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
       return std::unexpected(std::move(decoded.error()));
     }
     if (blob.stored_slot >= decoded->size()) {
-      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::kAborted);
+      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::kAborted, "abort due to ROLLBACK"));
+      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
     const SqlValue& live = (*decoded)[blob.stored_slot];
     const bool live_ok =
-        (blob.is_text && live.type() == SqlValueType::kText && live.text_value().has_value() &&
+        (blob.is_text && live.type() == SqlValueType::Text && live.text_value().has_value() &&
          live.text_value()->bytes().size() == blob_len) ||
-        (!blob.is_text && live.type() == SqlValueType::kBlob && live.blob_value().has_value() &&
+        (!blob.is_text && live.type() == SqlValueType::Blob && live.blob_value().has_value() &&
          live.blob_value()->size() == blob_len);
     if (!live_ok) {
-      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::kAborted);
+      [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
       blob.expired = true;
-      return std::unexpected(ExtError(ErrorCode::kAborted, "abort due to ROLLBACK"));
+      return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
     }
 
     ByteBuffer updated = ByteBuffer::CopyOf(blob.data.view());
@@ -1556,9 +1552,9 @@ Status WriteSession::WriteBlob(BlobHandleState& blob, std::size_t offset, ByteVi
         return std::unexpected(std::move(updated_row.error()));
       }
       if (!*updated_row) {
-        [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::kAborted);
+        [[maybe_unused]] const Status rb = stmt->Rollback(ErrorCode::Aborted);
         blob.expired = true;
-        return std::unexpected(ExtError(ErrorCode::kAborted, "abort due to ROLLBACK"));
+        return std::unexpected(ExtError(ErrorCode::Aborted, "abort due to ROLLBACK"));
       }
     }
     if (auto ok = stmt->Succeed(); !ok.has_value()) {

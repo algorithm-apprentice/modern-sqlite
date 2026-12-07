@@ -27,11 +27,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
               .boolean_keyword = true,
           },
           ExpressionProperties{
-              .affinity = TypeAffinity::kNone,
+              .affinity = TypeAffinity::None,
               .collation = std::nullopt,
               .explicit_collation = false,
-              .truth_hint = NamesEqual(parts->front(), "true") ? BoundTruthHint::kAlwaysTrue
-                                                               : BoundTruthHint::kAlwaysFalse,
+              .truth_hint = NamesEqual(parts->front(), "true") ? BoundTruthHint::AlwaysTrue
+                                                               : BoundTruthHint::AlwaysFalse,
           },
           ExpressionFlagSource::Syntax);
     }
@@ -41,7 +41,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
       }
       if (!active_value_required_) {
         return AppendLiteralToken(
-            LiteralExpression{.kind = LiteralKind::kString, .token = identifier.name.parts.front()},
+            LiteralExpression{.kind = LiteralKind::String, .token = identifier.name.parts.front()},
             identifier.name.span, {});
       }
       return AppendExpression(
@@ -137,7 +137,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
       }
       const TypeAffinity affinity = index < row->column_affinities.size()
                                         ? row->column_affinities[index]
-                                        : TypeAffinity::kNone;
+                                        : TypeAffinity::None;
       const SqlValue value = index < row->values.size() ? row->values[index].Clone() : SqlValue{};
       auto expr = AppendExpression(span, BoundLiteralExpression{.value = value.Clone()},
                                    ExpressionProperties{
@@ -156,7 +156,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerCo
     auto expr =
         AppendExpression(span, BoundLiteralExpression{.value = SqlValue::Integer(row->rowid)},
                          ExpressionProperties{
-                             .affinity = TypeAffinity::kInteger,
+                             .affinity = TypeAffinity::Integer,
                              .collation = std::nullopt,
                              .explicit_collation = false,
                          },
@@ -179,7 +179,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindExpressionTemplateCopy(
   const std::size_t previous_size = query_bindings_.size();
   if (binding_width > query_bindings_.max_size() - previous_size) {
     return std::unexpected(
-        BinderError(BindErrorCode::kInternalInvariant, span, "query binding cache size overflow"));
+        BinderError(BindErrorCode::InternalInvariant, span, "query binding cache size overflow"));
   }
   const std::size_t previous_base = query_binding_base_;
   query_bindings_.resize(previous_size + binding_width);
@@ -225,7 +225,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindResultDefinitionCopy(
     const ResultDefinition& definition, const NameScopeView& definition_scope, BindScope copy_scope,
     SourceSpan span) {
   if (!definition.syntax.has_value()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "result definition copy has no syntax"));
   }
   return BindExpressionTemplateCopy(*definition.syntax, definition_scope, copy_scope, span, true);
@@ -260,8 +260,8 @@ BindScope StatementBinder::ResultValueScope(const NameScopeView& definition_scop
   return BindScope{
       .source_columns = definition_scope.scope.source_columns,
       .result_aliases = false,
-      .aggregates = AggregatePermission::kAllowed,
-      .windows = WindowPermission::kAllowed,
+      .aggregates = AggregatePermission::Allowed,
+      .windows = WindowPermission::Allowed,
       .requires_value = true,
   };
 }
@@ -270,7 +270,7 @@ BindExpected<void> StatementBinder::ValidateResultDefinition(std::size_t definit
                                                              const NameScopeView& definition_scope,
                                                              SourceSpan span) {
   if (definition_index >= definition_scope.result_definitions.size()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "result definition validation index is invalid"));
   }
   const ResultDefinition& definition = definition_scope.result_definitions[definition_index];
@@ -340,16 +340,16 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
     AliasAggregatePermissions permissions, std::optional<BoundQueryId> context) {
   if (result_index >= definition_scope.result_columns.size() ||
       result_index >= definition_scope.result_definitions.size()) {
-    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+    return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "result alias definition is unavailable"));
   }
   const BoundExpressionId target = definition_scope.result_columns[result_index].expression;
   const ResultDefinition& definition = definition_scope.result_definitions[result_index];
   const ExpressionProperties properties = Properties(target);
   if (properties.contains_window &&
-      (context.has_value() || definition_scope.scope.windows != WindowPermission::kAllowed)) {
+      (context.has_value() || definition_scope.scope.windows != WindowPermission::Allowed)) {
     return std::unexpected(BinderError(
-        BindErrorCode::kAggregateMisuse, span,
+        BindErrorCode::AggregateMisuse, span,
         "misuse of aliased window function " + definition_scope.result_columns[result_index].name));
   }
   if (properties.references_aggregate) {
@@ -362,19 +362,19 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
       return true;
     };
     if (!VisitQueryDependencies(impl_->expressions, impl_->source_columns, target, CaptureLookup(),
-                                BoundSourceDependency::kBinding, dependency)) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                                BoundSourceDependency::Binding, dependency)) {
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                          "aggregate alias has invalid dependencies"));
     }
     if (definition_owns_aggregate &&
-        (permissions.definition == AggregatePermission::kProhibited ||
-         (context.has_value() && permissions.definition == AggregatePermission::kGrouping))) {
-      return std::unexpected(BinderError(BindErrorCode::kAggregateMisuse, span,
+        (permissions.definition == AggregatePermission::Prohibited ||
+         (context.has_value() && permissions.definition == AggregatePermission::Grouping))) {
+      return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,
                                          "misuse of aggregate function through result alias"));
     }
-    if (context.has_value() && permissions.consumer == AggregatePermission::kGrouping) {
+    if (context.has_value() && permissions.consumer == AggregatePermission::Grouping) {
       return std::unexpected(
-          BinderError(BindErrorCode::kAggregateMisuse, span,
+          BinderError(BindErrorCode::AggregateMisuse, span,
                       "aggregate functions are not allowed in the GROUP BY clause"));
     }
   }
@@ -383,10 +383,9 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
         std::get_if<BoundSubqueryExpression>(&impl_->expressions[target.value()].payload);
     if (subquery != nullptr) {
       const BoundQuery& query = Query(subquery->query);
-      if (query.destination == BoundQueryDestination::kScalar &&
-          query.output_columns.size() != 1U) {
+      if (query.destination == BoundQueryDestination::Scalar && query.output_columns.size() != 1U) {
         return std::unexpected(
-            BinderError(BindErrorCode::kColumnCountMismatch, span, "row value misused"));
+            BinderError(BindErrorCode::ColumnCountMismatch, span, "row value misused"));
       }
     }
   }
@@ -396,7 +395,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
     comparison_names_->encountered_query = true;
   } else if (definition.has_subqueries) {
     if (!definition.syntax.has_value()) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+      return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                          "query-containing result definition has no syntax"));
     }
     const BindScope copy_scope{
@@ -538,11 +537,11 @@ BindExpected<void> StatementBinder::ValidateRequiredResultDefinitions() {
                                                    BindScope{
                                                        .source_columns = true,
                                                        .result_aliases = false,
-                                                       .aggregates = AggregatePermission::kAllowed,
-                                                       .windows = WindowPermission::kAllowed,
+                                                       .aggregates = AggregatePermission::Allowed,
+                                                       .windows = WindowPermission::Allowed,
                                                        .requires_value = true,
                                                    },
-                                                   AggregateOccurrencePhase::kResult);
+                                                   AggregateOccurrencePhase::Result);
     if (auto validated = ValidateResultDefinitionsInSyntaxOrder(names); !validated.has_value()) {
       return validated;
     }
@@ -625,7 +624,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
       resolved_name.append(qualification->name).push_back('.');
     }
     resolved_name.append(name);
-    return SchemaLookupError(BindErrorCode::kAmbiguousColumn, span,
+    return SchemaLookupError(BindErrorCode::AmbiguousColumn, span,
                              "ambiguous column name: " + resolved_name);
   };
   const auto record_matched = [&](const SourceState& source,
@@ -640,10 +639,10 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
       }
       const auto owner = std::ranges::find(table_sources, source.id, &BoundTableSource::id);
       if (owner != table_sources.end()) {
-        if (owner->join == SourceJoinKind::kRight) {
+        if (owner->join == SourceJoinKind::Right) {
           matched_column = column;
           matched_value.reset();
-        } else if (owner->join == SourceJoinKind::kFull) {
+        } else if (owner->join == SourceJoinKind::Full) {
           auto left =
               matched_value.has_value()
                   ? BindExpected<BoundExpressionId>{*matched_value}
@@ -777,7 +776,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindRowId(BoundSourceId source,
                                                            ExpressionFlagSource flag_source) {
   return AppendExpression(span, BoundRowIdExpression{.source = source},
                           ExpressionProperties{
-                              .affinity = TypeAffinity::kInteger,
+                              .affinity = TypeAffinity::Integer,
                               .collation = std::nullopt,
                               .explicit_collation = false,
                           },
@@ -785,7 +784,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindRowId(BoundSourceId source,
 }
 
 BindExpected<BoundExpressionId> StatementBinder::NoSuchColumn(SourceSpan span) const {
-  return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchColumn, span,
+  return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchColumn, span,
                                            "no such column: " + std::string{SpanText(span)}));
 }
 

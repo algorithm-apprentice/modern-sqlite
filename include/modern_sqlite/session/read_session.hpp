@@ -20,8 +20,8 @@
 namespace modern_sqlite {
 
 enum class ReadStep : std::uint8_t {
-  kRow,
-  kDone,
+  Row,
+  Done,
 };
 
 class ReadSession;

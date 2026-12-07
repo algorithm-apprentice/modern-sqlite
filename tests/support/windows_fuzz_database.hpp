@@ -84,7 +84,7 @@ class PrivateDatabase final {
     const auto utf8 = children_.front().u8string();
     path_.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
     auto opened = vfs_.Open(path_, FileOpenOptions{
-                                       .access = FileAccessMode::kReadWrite,
+                                       .access = FileAccessMode::ReadWrite,
                                        .create = true,
                                        .exclusive_create = true,
                                        .no_follow = true,

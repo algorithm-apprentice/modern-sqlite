@@ -90,115 +90,115 @@ InstructionKind InstructionKindOf(const Instruction& instruction) noexcept {
 
 std::string_view InstructionKindName(InstructionKind kind) noexcept {
   switch (kind) {
-    case InstructionKind::kHalt:
+    case InstructionKind::Halt:
       return "halt";
-    case InstructionKind::kLoadConstant:
+    case InstructionKind::LoadConstant:
       return "load_constant";
-    case InstructionKind::kLoadParameter:
+    case InstructionKind::LoadParameter:
       return "load_parameter";
-    case InstructionKind::kCopy:
+    case InstructionKind::Copy:
       return "copy";
-    case InstructionKind::kUnary:
+    case InstructionKind::Unary:
       return "unary";
-    case InstructionKind::kBinary:
+    case InstructionKind::Binary:
       return "binary";
-    case InstructionKind::kApplyAffinity:
+    case InstructionKind::ApplyAffinity:
       return "apply_affinity";
-    case InstructionKind::kMustBeInteger:
+    case InstructionKind::MustBeInteger:
       return "must_be_integer";
-    case InstructionKind::kRealAffinity:
+    case InstructionKind::RealAffinity:
       return "real_affinity";
-    case InstructionKind::kRealStorageAffinity:
+    case InstructionKind::RealStorageAffinity:
       return "real_storage_affinity";
-    case InstructionKind::kCast:
+    case InstructionKind::Cast:
       return "cast";
-    case InstructionKind::kOpenRead:
+    case InstructionKind::OpenRead:
       return "open_read";
-    case InstructionKind::kOpenMutation:
+    case InstructionKind::OpenMutation:
       return "open_mutation";
-    case InstructionKind::kOpenWrite:
+    case InstructionKind::OpenWrite:
       return "open_write";
-    case InstructionKind::kClose:
+    case InstructionKind::Close:
       return "close";
-    case InstructionKind::kCloseWrite:
+    case InstructionKind::CloseWrite:
       return "close_write";
-    case InstructionKind::kRewind:
+    case InstructionKind::Rewind:
       return "rewind";
-    case InstructionKind::kNext:
+    case InstructionKind::Next:
       return "next";
-    case InstructionKind::kLast:
+    case InstructionKind::Last:
       return "last";
-    case InstructionKind::kPrevious:
+    case InstructionKind::Previous:
       return "previous";
-    case InstructionKind::kNullRow:
+    case InstructionKind::NullRow:
       return "null_row";
-    case InstructionKind::kCallSubroutine:
+    case InstructionKind::CallSubroutine:
       return "call_subroutine";
-    case InstructionKind::kReturnSubroutine:
+    case InstructionKind::ReturnSubroutine:
       return "return_subroutine";
-    case InstructionKind::kClearRowIdList:
+    case InstructionKind::ClearRowIdList:
       return "clear_rowid_list";
-    case InstructionKind::kAppendRowIdList:
+    case InstructionKind::AppendRowIdList:
       return "append_rowid_list";
-    case InstructionKind::kRewindRowIdList:
+    case InstructionKind::RewindRowIdList:
       return "rewind_rowid_list";
-    case InstructionKind::kNextRowIdList:
+    case InstructionKind::NextRowIdList:
       return "next_rowid_list";
-    case InstructionKind::kSeekRowId:
+    case InstructionKind::SeekRowId:
       return "seek_rowid";
-    case InstructionKind::kSeekTableRowId:
+    case InstructionKind::SeekTableRowId:
       return "seek_table_rowid";
-    case InstructionKind::kSeekIndex:
+    case InstructionKind::SeekIndex:
       return "seek_index";
-    case InstructionKind::kCheckIndexRange:
+    case InstructionKind::CheckIndexRange:
       return "check_index_range";
-    case InstructionKind::kReadField:
+    case InstructionKind::ReadField:
       return "read_field";
-    case InstructionKind::kReadRowId:
+    case InstructionKind::ReadRowId:
       return "read_rowid";
-    case InstructionKind::kResolveInsertRowId:
+    case InstructionKind::ResolveInsertRowId:
       return "resolve_insert_rowid";
-    case InstructionKind::kCheckInsertRowId:
+    case InstructionKind::CheckInsertRowId:
       return "check_insert_rowid";
-    case InstructionKind::kCheckUpdateRowId:
+    case InstructionKind::CheckUpdateRowId:
       return "check_update_rowid";
-    case InstructionKind::kBuildTableRecord:
+    case InstructionKind::BuildTableRecord:
       return "build_table_record";
-    case InstructionKind::kCheckUniqueIndex:
+    case InstructionKind::CheckUniqueIndex:
       return "check_unique_index";
-    case InstructionKind::kInsertIndex:
+    case InstructionKind::InsertIndex:
       return "insert_index";
     case InstructionKind::InsertSorterIndex:
       return "insert_sorter_index";
-    case InstructionKind::kDeleteIndex:
+    case InstructionKind::DeleteIndex:
       return "delete_index";
-    case InstructionKind::kInsertTable:
+    case InstructionKind::InsertTable:
       return "insert_table";
-    case InstructionKind::kDeleteTable:
+    case InstructionKind::DeleteTable:
       return "delete_table";
-    case InstructionKind::kDeleteCurrentTable:
+    case InstructionKind::DeleteCurrentTable:
       return "delete_current_table";
-    case InstructionKind::kUpdateCurrentTable:
+    case InstructionKind::UpdateCurrentTable:
       return "update_current_table";
-    case InstructionKind::kUpdateTable:
+    case InstructionKind::UpdateTable:
       return "update_table";
-    case InstructionKind::kEnsureDatabaseInitialized:
+    case InstructionKind::EnsureDatabaseInitialized:
       return "ensure_database_initialized";
-    case InstructionKind::kCreateTableRoot:
+    case InstructionKind::CreateTableRoot:
       return "create_table_root";
-    case InstructionKind::kCreateIndexRoot:
+    case InstructionKind::CreateIndexRoot:
       return "create_index_root";
-    case InstructionKind::kClearStat1:
+    case InstructionKind::ClearStat1:
       return "clear_stat1";
-    case InstructionKind::kComputeIndexStat1:
+    case InstructionKind::ComputeIndexStat1:
       return "compute_index_stat1";
-    case InstructionKind::kComputeTableStat1:
+    case InstructionKind::ComputeTableStat1:
       return "compute_table_stat1";
-    case InstructionKind::kIncrementSchemaCookie:
+    case InstructionKind::IncrementSchemaCookie:
       return "increment_schema_cookie";
-    case InstructionKind::kCompare:
+    case InstructionKind::Compare:
       return "compare";
-    case InstructionKind::kCallScalar:
+    case InstructionKind::CallScalar:
       return "call_scalar";
     case InstructionKind::CallColumnScalar:
       return "call_column_scalar";
@@ -220,99 +220,99 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
       return "insert_encoded_sorter";
     case InstructionKind::InsertEncodedTopN:
       return "insert_encoded_top_n";
-    case InstructionKind::kJump:
+    case InstructionKind::Jump:
       return "jump";
-    case InstructionKind::kJumpIf:
+    case InstructionKind::JumpIf:
       return "jump_if";
-    case InstructionKind::kResultRow:
+    case InstructionKind::ResultRow:
       return "result_row";
-    case InstructionKind::kOpenSorter:
+    case InstructionKind::OpenSorter:
       return "open_sorter";
-    case InstructionKind::kInsertSorter:
+    case InstructionKind::InsertSorter:
       return "insert_sorter";
-    case InstructionKind::kRewindSorter:
+    case InstructionKind::RewindSorter:
       return "rewind_sorter";
-    case InstructionKind::kReadSorterField:
+    case InstructionKind::ReadSorterField:
       return "read_sorter_field";
-    case InstructionKind::kNextSorter:
+    case InstructionKind::NextSorter:
       return "next_sorter";
-    case InstructionKind::kResetSorter:
+    case InstructionKind::ResetSorter:
       return "reset_sorter";
-    case InstructionKind::kCloseSorter:
+    case InstructionKind::CloseSorter:
       return "close_sorter";
-    case InstructionKind::kOpenTopN:
+    case InstructionKind::OpenTopN:
       return "open_top_n";
-    case InstructionKind::kCheckTopN:
+    case InstructionKind::CheckTopN:
       return "check_top_n";
-    case InstructionKind::kInsertTopN:
+    case InstructionKind::InsertTopN:
       return "insert_top_n";
-    case InstructionKind::kRewindTopN:
+    case InstructionKind::RewindTopN:
       return "rewind_top_n";
-    case InstructionKind::kReadTopNField:
+    case InstructionKind::ReadTopNField:
       return "read_top_n_field";
-    case InstructionKind::kNextTopN:
+    case InstructionKind::NextTopN:
       return "next_top_n";
-    case InstructionKind::kResetTopN:
+    case InstructionKind::ResetTopN:
       return "reset_top_n";
-    case InstructionKind::kCloseTopN:
+    case InstructionKind::CloseTopN:
       return "close_top_n";
-    case InstructionKind::kOpenRelation:
+    case InstructionKind::OpenRelation:
       return "open_relation";
-    case InstructionKind::kInsertRelation:
+    case InstructionKind::InsertRelation:
       return "insert_relation";
-    case InstructionKind::kContainsRelation:
+    case InstructionKind::ContainsRelation:
       return "contains_relation";
-    case InstructionKind::kDeleteRelation:
+    case InstructionKind::DeleteRelation:
       return "delete_relation";
-    case InstructionKind::kRewindRelation:
+    case InstructionKind::RewindRelation:
       return "rewind_relation";
-    case InstructionKind::kReadRelationField:
+    case InstructionKind::ReadRelationField:
       return "read_relation_field";
-    case InstructionKind::kNextRelation:
+    case InstructionKind::NextRelation:
       return "next_relation";
-    case InstructionKind::kPopRelation:
+    case InstructionKind::PopRelation:
       return "pop_relation";
-    case InstructionKind::kResetRelation:
+    case InstructionKind::ResetRelation:
       return "reset_relation";
-    case InstructionKind::kCloseRelation:
+    case InstructionKind::CloseRelation:
       return "close_relation";
-    case InstructionKind::kCompareRecords:
+    case InstructionKind::CompareRecords:
       return "compare_records";
-    case InstructionKind::kOpenAggregate:
+    case InstructionKind::OpenAggregate:
       return "open_aggregate";
-    case InstructionKind::kStepAggregate:
+    case InstructionKind::StepAggregate:
       return "step_aggregate";
-    case InstructionKind::kFinalizeAggregate:
+    case InstructionKind::FinalizeAggregate:
       return "finalize_aggregate";
-    case InstructionKind::kResetAggregate:
+    case InstructionKind::ResetAggregate:
       return "reset_aggregate";
-    case InstructionKind::kCloseAggregate:
+    case InstructionKind::CloseAggregate:
       return "close_aggregate";
-    case InstructionKind::kEvaluateWindow:
+    case InstructionKind::EvaluateWindow:
       return "evaluate_window";
-    case InstructionKind::kCurrentTime:
+    case InstructionKind::CurrentTime:
       return "current_time";
-    case InstructionKind::kHaltConstraint:
+    case InstructionKind::HaltConstraint:
       return "halt_constraint";
-    case InstructionKind::kCheckRowIdExists:
+    case InstructionKind::CheckRowIdExists:
       return "check_rowid_exists";
-    case InstructionKind::kFindUniqueIndexConflict:
+    case InstructionKind::FindUniqueIndexConflict:
       return "find_unique_index_conflict";
-    case InstructionKind::kDeleteConflictingRow:
+    case InstructionKind::DeleteConflictingRow:
       return "delete_conflicting_row";
-    case InstructionKind::kLoadAutoIncrement:
+    case InstructionKind::LoadAutoIncrement:
       return "load_autoincrement";
-    case InstructionKind::kUpdateAutoIncrementMax:
+    case InstructionKind::UpdateAutoIncrementMax:
       return "update_autoincrement_max";
-    case InstructionKind::kStoreAutoIncrement:
+    case InstructionKind::StoreAutoIncrement:
       return "store_autoincrement";
-    case InstructionKind::kRaise:
+    case InstructionKind::Raise:
       return "raise";
-    case InstructionKind::kStrictTypeCheck:
+    case InstructionKind::StrictTypeCheck:
       return "strict_type_check";
-    case InstructionKind::kFilterVirtualCursor:
+    case InstructionKind::FilterVirtualCursor:
       return "filter_virtual_cursor";
-    case InstructionKind::kCheckRelationLookup:
+    case InstructionKind::CheckRelationLookup:
       return "check_relation_lookup";
     case InstructionKind::CheckRelationMembership:
       return "check_relation_membership";
@@ -320,11 +320,11 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
       return "probe_relation_membership";
     case InstructionKind::Once:
       return "once";
-    case InstructionKind::kSealRelation:
+    case InstructionKind::SealRelation:
       return "seal_relation";
-    case InstructionKind::kSeekRelationPrefix:
+    case InstructionKind::SeekRelationPrefix:
       return "seek_relation_prefix";
-    case InstructionKind::kNextRelationPrefix:
+    case InstructionKind::NextRelationPrefix:
       return "next_relation_prefix";
   }
   return "unknown";
@@ -332,74 +332,74 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
 
 ErrorCode ProgramError::base_error_code() const noexcept {
   switch (code) {
-    case ProgramErrorCode::kInstructionLimitExceeded:
-    case ProgramErrorCode::kRegisterLimitExceeded:
-    case ProgramErrorCode::kCursorLimitExceeded:
-    case ProgramErrorCode::kSorterLimitExceeded:
-    case ProgramErrorCode::kTopNLimitExceeded:
-    case ProgramErrorCode::kRelationLimitExceeded:
-    case ProgramErrorCode::kRecordComparisonLimitExceeded:
-    case ProgramErrorCode::kParameterLimitExceeded:
-    case ProgramErrorCode::kConstantLimitExceeded:
-    case ProgramErrorCode::kSymbolLimitExceeded:
-    case ProgramErrorCode::kResultColumnLimitExceeded:
-    case ProgramErrorCode::kLabelLimitExceeded:
-    case ProgramErrorCode::kOwnedBytesLimitExceeded:
-    case ProgramErrorCode::kAnalysisLimitExceeded:
-    case ProgramErrorCode::kAnalysisWorkLimitExceeded:
-    case ProgramErrorCode::kAggregateLimitExceeded:
-      return ErrorCode::kTooLarge;
-    case ProgramErrorCode::kEmptyProgram:
-    case ProgramErrorCode::kInvalidRootPage:
-    case ProgramErrorCode::kInvalidCursorDescriptor:
-    case ProgramErrorCode::kInvalidExecutionMetadata:
-    case ProgramErrorCode::kInvalidRegister:
-    case ProgramErrorCode::kInvalidRegisterRange:
-    case ProgramErrorCode::kInvalidParameter:
-    case ProgramErrorCode::kInvalidConstant:
-    case ProgramErrorCode::kInvalidSymbol:
-    case ProgramErrorCode::kInvalidCursor:
-    case ProgramErrorCode::kInvalidSorter:
-    case ProgramErrorCode::kInvalidTopN:
-    case ProgramErrorCode::kInvalidRelation:
-    case ProgramErrorCode::kInvalidRecordComparison:
-    case ProgramErrorCode::kInvalidOrderingDescriptor:
-    case ProgramErrorCode::kInvalidField:
-    case ProgramErrorCode::kInvalidBranchTarget:
-    case ProgramErrorCode::kInvalidEnumValue:
-    case ProgramErrorCode::kInvalidText:
-    case ProgramErrorCode::kResultShapeMismatch:
-    case ProgramErrorCode::kBranchRequiresLabel:
-    case ProgramErrorCode::kInvalidBuilder:
-    case ProgramErrorCode::kForeignLabel:
-    case ProgramErrorCode::kInvalidLabel:
-    case ProgramErrorCode::kLabelAlreadyBound:
-    case ProgramErrorCode::kUnboundLabel:
-    case ProgramErrorCode::kLabelTargetOutOfRange:
-    case ProgramErrorCode::kUninitializedRegister:
-    case ProgramErrorCode::kCursorAlreadyOpen:
-    case ProgramErrorCode::kCursorAlreadyClosed:
-    case ProgramErrorCode::kCursorNotOpen:
-    case ProgramErrorCode::kCursorNotPositioned:
-    case ProgramErrorCode::kCursorStateConflict:
-    case ProgramErrorCode::kCapabilityAlreadyOpen:
-    case ProgramErrorCode::kCapabilityAlreadyClosed:
-    case ProgramErrorCode::kCapabilityNotOpen:
-    case ProgramErrorCode::kCapabilityNotWriting:
-    case ProgramErrorCode::kCapabilityNotPositioned:
-    case ProgramErrorCode::kCapabilityStateConflict:
-    case ProgramErrorCode::kTopNCandidatePending:
-    case ProgramErrorCode::kTopNCandidateRequired:
-    case ProgramErrorCode::kRowIdOperationRequiresRowIdTable:
-    case ProgramErrorCode::kIndexOperationRequiresIndex:
-    case ProgramErrorCode::kFallthroughPastEnd:
-    case ProgramErrorCode::kUnreachableInstruction:
-    case ProgramErrorCode::kInvalidAggregate:
-    case ProgramErrorCode::kInvalidAggregateDescriptor:
-    case ProgramErrorCode::kInvalidSubroutine:
-    case ProgramErrorCode::kInvalidSubroutineDescriptor:
-    case ProgramErrorCode::kRecursiveSubroutine:
-    case ProgramErrorCode::kInvalidSubroutineControl:
+    case ProgramErrorCode::InstructionLimitExceeded:
+    case ProgramErrorCode::RegisterLimitExceeded:
+    case ProgramErrorCode::CursorLimitExceeded:
+    case ProgramErrorCode::SorterLimitExceeded:
+    case ProgramErrorCode::TopNLimitExceeded:
+    case ProgramErrorCode::RelationLimitExceeded:
+    case ProgramErrorCode::RecordComparisonLimitExceeded:
+    case ProgramErrorCode::ParameterLimitExceeded:
+    case ProgramErrorCode::ConstantLimitExceeded:
+    case ProgramErrorCode::SymbolLimitExceeded:
+    case ProgramErrorCode::ResultColumnLimitExceeded:
+    case ProgramErrorCode::LabelLimitExceeded:
+    case ProgramErrorCode::OwnedBytesLimitExceeded:
+    case ProgramErrorCode::AnalysisLimitExceeded:
+    case ProgramErrorCode::AnalysisWorkLimitExceeded:
+    case ProgramErrorCode::AggregateLimitExceeded:
+      return ErrorCode::TooLarge;
+    case ProgramErrorCode::EmptyProgram:
+    case ProgramErrorCode::InvalidRootPage:
+    case ProgramErrorCode::InvalidCursorDescriptor:
+    case ProgramErrorCode::InvalidExecutionMetadata:
+    case ProgramErrorCode::InvalidRegister:
+    case ProgramErrorCode::InvalidRegisterRange:
+    case ProgramErrorCode::InvalidParameter:
+    case ProgramErrorCode::InvalidConstant:
+    case ProgramErrorCode::InvalidSymbol:
+    case ProgramErrorCode::InvalidCursor:
+    case ProgramErrorCode::InvalidSorter:
+    case ProgramErrorCode::InvalidTopN:
+    case ProgramErrorCode::InvalidRelation:
+    case ProgramErrorCode::InvalidRecordComparison:
+    case ProgramErrorCode::InvalidOrderingDescriptor:
+    case ProgramErrorCode::InvalidField:
+    case ProgramErrorCode::InvalidBranchTarget:
+    case ProgramErrorCode::InvalidEnumValue:
+    case ProgramErrorCode::InvalidText:
+    case ProgramErrorCode::ResultShapeMismatch:
+    case ProgramErrorCode::BranchRequiresLabel:
+    case ProgramErrorCode::InvalidBuilder:
+    case ProgramErrorCode::ForeignLabel:
+    case ProgramErrorCode::InvalidLabel:
+    case ProgramErrorCode::LabelAlreadyBound:
+    case ProgramErrorCode::UnboundLabel:
+    case ProgramErrorCode::LabelTargetOutOfRange:
+    case ProgramErrorCode::UninitializedRegister:
+    case ProgramErrorCode::CursorAlreadyOpen:
+    case ProgramErrorCode::CursorAlreadyClosed:
+    case ProgramErrorCode::CursorNotOpen:
+    case ProgramErrorCode::CursorNotPositioned:
+    case ProgramErrorCode::CursorStateConflict:
+    case ProgramErrorCode::CapabilityAlreadyOpen:
+    case ProgramErrorCode::CapabilityAlreadyClosed:
+    case ProgramErrorCode::CapabilityNotOpen:
+    case ProgramErrorCode::CapabilityNotWriting:
+    case ProgramErrorCode::CapabilityNotPositioned:
+    case ProgramErrorCode::CapabilityStateConflict:
+    case ProgramErrorCode::TopNCandidatePending:
+    case ProgramErrorCode::TopNCandidateRequired:
+    case ProgramErrorCode::RowIdOperationRequiresRowIdTable:
+    case ProgramErrorCode::IndexOperationRequiresIndex:
+    case ProgramErrorCode::FallthroughPastEnd:
+    case ProgramErrorCode::UnreachableInstruction:
+    case ProgramErrorCode::InvalidAggregate:
+    case ProgramErrorCode::InvalidAggregateDescriptor:
+    case ProgramErrorCode::InvalidSubroutine:
+    case ProgramErrorCode::InvalidSubroutineDescriptor:
+    case ProgramErrorCode::RecursiveSubroutine:
+    case ProgramErrorCode::InvalidSubroutineControl:
     case ProgramErrorCode::InvalidCoroutine:
     case ProgramErrorCode::InvalidCoroutineDescriptor:
     case ProgramErrorCode::InvalidCoroutineControl:
@@ -407,9 +407,9 @@ ErrorCode ProgramError::base_error_code() const noexcept {
     case ProgramErrorCode::CoroutineStateConflict:
     case ProgramErrorCode::CoroutineRegisterConflict:
     case ProgramErrorCode::InvalidOnceSite:
-      return ErrorCode::kMisuse;
+      return ErrorCode::Misuse;
   }
-  return ErrorCode::kInternal;
+  return ErrorCode::Internal;
 }
 
 namespace {
@@ -422,7 +422,7 @@ namespace {
   if (auto checked = CheckExecutionMetadata(input); !checked) {
     return std::unexpected(checked.error());
   }
-  auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::kRetainedCapacity);
+  auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::RetainedCapacity);
   if (!owned_bytes) {
     return std::unexpected(owned_bytes.error());
   }
@@ -457,7 +457,7 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
   if (auto checked = CheckExecutionMetadata(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::kLogicalSize);
+  if (auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::LogicalSize);
       !owned_bytes) {
     return std::unexpected(owned_bytes.error());
   }
@@ -488,7 +488,7 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckExecutionMetadata(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::kLogicalSize);
+  if (auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::LogicalSize);
       !owned_bytes) {
     return std::unexpected(owned_bytes.error());
   }
@@ -652,15 +652,15 @@ ProgramResult<ProgramBuilder> ProgramBuilder::Create(SchemaVersionRequirement sc
                                                      ProgramResourceCounts resources,
                                                      ProgramLimits limits) {
   if (static_cast<std::size_t>(resources.registers) > limits.maximum_registers) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kRegisterLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::RegisterLimitExceeded));
   }
   if (static_cast<std::size_t>(resources.parameters) > limits.maximum_parameters) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kParameterLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::ParameterLimitExceeded));
   }
   static std::atomic<std::uint64_t> next_owner{1};
   const std::uint64_t owner = next_owner.fetch_add(1, std::memory_order_relaxed);
   if (owner == 0) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidLabel));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidLabel));
   }
   return ProgramBuilder(owner, schema_version, resources, limits);
 }
@@ -673,7 +673,7 @@ ProgramResult<RegisterId> ProgramBuilder::AllocateRegisters(std::size_t count) {
       std::min(limits_.maximum_registers,
                static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()));
   if (count > limit - input_.register_count) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kRegisterLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::RegisterLimitExceeded));
   }
   const RegisterId first{input_.register_count};
   input_.register_count += static_cast<std::uint32_t>(count);
@@ -686,7 +686,7 @@ ProgramResult<OnceId> ProgramBuilder::AddOnceSite() {
   }
   if (input_.once_site_count >= limits_.maximum_instructions ||
       input_.once_site_count == std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInstructionLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   return OnceId{input_.once_site_count++};
 }
@@ -696,7 +696,7 @@ ProgramResult<void> ProgramBuilder::ReserveOwnedBytes(std::size_t bytes) noexcep
     return usable;
   }
   if (bytes > limits_.maximum_owned_bytes - owned_bytes_) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   owned_bytes_ += bytes;
   return {};
@@ -708,11 +708,11 @@ ProgramResult<ConstantId> ProgramBuilder::AddConstant(SqlValue value) {
   }
   if (input_.constants.size() >= limits_.maximum_constants ||
       input_.constants.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kConstantLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::ConstantLimitExceeded));
   }
   std::size_t bytes = sizeof(SqlValue);
-  if (!CheckedAdd(DynamicValueBytes(value, OwnedByteMeasure::kLogicalSize), &bytes)) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+  if (!CheckedAdd(DynamicValueBytes(value, OwnedByteMeasure::LogicalSize), &bytes)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
     return std::unexpected(reserved.error());
@@ -733,14 +733,14 @@ ProgramResult<SymbolId> ProgramBuilder::AddSymbol(std::string symbol) {
   }
   if (input_.symbols.size() >= limits_.maximum_symbols ||
       input_.symbols.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kSymbolLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::SymbolLimitExceeded));
   }
   if (!IsValidText(symbol, false)) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidText));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidText));
   }
   std::size_t bytes = sizeof(std::string);
   if (!CheckedAdd(symbol.size(), &bytes)) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
     return std::unexpected(reserved.error());
@@ -761,11 +761,11 @@ ProgramResult<CursorId> ProgramBuilder::AddCursor(ReadCursorDescriptor cursor) {
   }
   if (input_.cursors.size() >= limits_.maximum_cursors ||
       input_.cursors.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kCursorLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::CursorLimitExceeded));
   }
   const std::size_t bytes = CursorOwnedBytes(cursor);
   if (bytes == std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
     return std::unexpected(reserved.error());
@@ -775,7 +775,7 @@ ProgramResult<CursorId> ProgramBuilder::AddCursor(ReadCursorDescriptor cursor) {
     input_.cursors.push_back(std::move(cursor));
     input_.requires_database_snapshot |=
         (!IsEphemeralCursor(input_.cursors.back().storage) &&
-         input_.cursors.back().storage != CursorStorageKind::kVirtualTable);
+         input_.cursors.back().storage != CursorStorageKind::VirtualTable);
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
@@ -790,11 +790,11 @@ ProgramResult<WriteCursorId> ProgramBuilder::AddWriteCursor(WriteCursorDescripto
   if (input_.cursors.size() >= limits_.maximum_cursors ||
       input_.write_cursors.size() >= limits_.maximum_cursors - input_.cursors.size() ||
       input_.write_cursors.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kCursorLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::CursorLimitExceeded));
   }
   const std::size_t bytes = CursorOwnedBytes(cursor);
   if (bytes == std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
     return std::unexpected(reserved.error());
@@ -816,11 +816,11 @@ ProgramResult<SorterId> ProgramBuilder::AddSorter(OrderingRecordDescriptor sorte
   }
   if (input_.sorters.size() >= limits_.maximum_sorters ||
       input_.sorters.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kSorterLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::SorterLimitExceeded));
   }
   const std::size_t bytes = OrderingOwnedBytes(sorter);
   if (bytes == std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
     return std::unexpected(reserved.error());
@@ -841,11 +841,11 @@ ProgramResult<TopNId> ProgramBuilder::AddTopN(OrderingRecordDescriptor top_n) {
   }
   if (input_.top_ns.size() >= limits_.maximum_top_ns ||
       input_.top_ns.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kTopNLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::TopNLimitExceeded));
   }
   const std::size_t bytes = OrderingOwnedBytes(top_n);
   if (bytes == std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
     return std::unexpected(reserved.error());
@@ -866,11 +866,11 @@ ProgramResult<RelationId> ProgramBuilder::AddRelation(OrderingRecordDescriptor r
   }
   if (input_.relations.size() >= limits_.maximum_relations ||
       input_.relations.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kRelationLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::RelationLimitExceeded));
   }
   const std::size_t bytes = OrderingOwnedBytes(relation);
   if (bytes == std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
     return std::unexpected(reserved.error());
@@ -892,11 +892,11 @@ ProgramResult<RecordComparisonId> ProgramBuilder::AddRecordComparison(
   }
   if (input_.record_comparisons.size() >= limits_.maximum_record_comparisons ||
       input_.record_comparisons.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kRecordComparisonLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::RecordComparisonLimitExceeded));
   }
   const std::size_t bytes = RecordComparisonOwnedBytes(comparison);
   if (bytes == std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
     return std::unexpected(reserved.error());
@@ -917,7 +917,7 @@ ProgramResult<AggregateId> ProgramBuilder::AddAggregate(AggregateDescriptor aggr
   }
   if (input_.aggregates.size() >= limits_.maximum_aggregates ||
       input_.aggregates.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kAggregateLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::AggregateLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(sizeof(AggregateDescriptor)); !reserved) {
     return std::unexpected(reserved.error());
@@ -938,17 +938,17 @@ ProgramResult<WindowId> ProgramBuilder::AddWindow(WindowDescriptor window) {
   }
   if (input_.windows.size() >= limits_.maximum_aggregates ||
       input_.windows.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kAggregateLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::AggregateLimitExceeded));
   }
   std::size_t bytes = sizeof(WindowDescriptor);
   if (!AddArrayBytes<WindowInvocationDescriptor>(window.invocations.size(), &bytes)) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const WindowInvocationDescriptor& inv : window.invocations) {
     if (!AddArrayBytes<WindowColumnKeyDescriptor>(inv.partition_by.size(), &bytes) ||
         !AddArrayBytes<WindowColumnKeyDescriptor>(inv.order_by.size(), &bytes) ||
         !AddArrayBytes<std::uint32_t>(inv.argument_fields.size(), &bytes)) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
@@ -971,17 +971,17 @@ ProgramResult<ConflictDeleteId> ProgramBuilder::AddConflictDelete(
   }
   if (input_.conflict_deletes.size() >= limits_.maximum_cursors ||
       input_.conflict_deletes.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kCursorLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::CursorLimitExceeded));
   }
   std::size_t bytes = sizeof(ConflictDeleteDescriptor);
   if (!AddArrayBytes<std::optional<ConstantId>>(descriptor.missing_column_constants.size(),
                                                 &bytes) ||
       !AddArrayBytes<ConflictDeleteIndexEntry>(descriptor.indexes.size(), &bytes)) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   for (const ConflictDeleteIndexEntry& entry : descriptor.indexes) {
     if (!AddArrayBytes<std::optional<std::uint32_t>>(entry.term_columns.size(), &bytes)) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
   if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
@@ -1006,11 +1006,11 @@ ProgramResult<SubroutineId> ProgramBuilder::AddSubroutine(Label entry, Label las
     return std::unexpected(checked.error());
   }
   if (!IsValid(kind)) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidEnumValue));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidEnumValue));
   }
   if (subroutine_regions_.size() >= limits_.maximum_instructions ||
       subroutine_regions_.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInstructionLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(sizeof(SubroutineDescriptor)); !reserved) {
     return std::unexpected(reserved.error());
@@ -1036,11 +1036,11 @@ ProgramResult<CoroutineId> ProgramBuilder::AddCoroutine(Label entry, Label last,
     return std::unexpected(checked.error());
   }
   if (kind != CoroutineKind::Value && kind != CoroutineKind::Read) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidEnumValue));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidEnumValue));
   }
   if (coroutine_regions_.size() >= limits_.maximum_instructions ||
       coroutine_regions_.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInstructionLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   if (first_output.value() > input_.register_count ||
       output_count > input_.register_count - first_output.value()) {
@@ -1084,7 +1084,7 @@ ProgramResult<void> ProgramBuilder::SetExecutionMetadata(
   input_.rollback_mode = rollback_mode;
   input_.write_effects = write_effects;
   input_.mutation_result = mutation_result;
-  if (transaction_access == ProgramTransactionAccess::kWrite) {
+  if (transaction_access == ProgramTransactionAccess::Write) {
     input_.requires_database_snapshot = true;
   }
   return {};
@@ -1112,7 +1112,7 @@ ProgramResult<void> ProgramBuilder::ReserveInstructionCapacity(std::size_t count
   }
   if (count > limits_.maximum_instructions || count > std::numeric_limits<std::uint32_t>::max() ||
       count > pending_.max_size()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInstructionLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   pending_.reserve(count);
   return {};
@@ -1124,7 +1124,7 @@ ProgramResult<void> ProgramBuilder::ReserveLabelCapacity(std::size_t count) {
   }
   if (count > limits_.maximum_labels || count > std::numeric_limits<std::uint32_t>::max() ||
       count > label_addresses_.max_size()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kLabelLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::LabelLimitExceeded));
   }
   label_addresses_.reserve(count);
   return {};
@@ -1136,7 +1136,7 @@ ProgramResult<Label> ProgramBuilder::CreateLabel() {
   }
   if (label_addresses_.size() >= limits_.maximum_labels ||
       label_addresses_.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kLabelLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::LabelLimitExceeded));
   }
   ReserveBuilderAppend(label_addresses_);
   label_addresses_.push_back(kUnboundLabel);
@@ -1145,7 +1145,7 @@ ProgramResult<Label> ProgramBuilder::CreateLabel() {
 
 ProgramResult<void> ProgramBuilder::CheckUsable() const noexcept {
   if (owner_ == 0) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidBuilder));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidBuilder));
   }
   return {};
 }
@@ -1155,10 +1155,10 @@ ProgramResult<void> ProgramBuilder::CheckLabel(Label label) const noexcept {
     return usable;
   }
   if (label.owner_ != owner_) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kForeignLabel));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::ForeignLabel));
   }
   if (label.index_ >= label_addresses_.size()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInvalidLabel));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidLabel));
   }
   return {};
 }
@@ -1168,7 +1168,7 @@ ProgramResult<void> ProgramBuilder::BindLabel(Label label) {
     return checked;
   }
   if (label_addresses_[label.index_] != kUnboundLabel) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kLabelAlreadyBound));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::LabelAlreadyBound));
   }
   label_addresses_[label.index_] = pending_.size();
   return {};
@@ -1180,7 +1180,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPending(PendingInstructi
   }
   if (pending_.size() >= limits_.maximum_instructions ||
       pending_.size() >= std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kInstructionLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InstructionLimitExceeded));
   }
   if (auto reserved = ReserveOwnedBytes(sizeof(Instruction)); !reserved) {
     return std::unexpected(reserved.error());
@@ -1201,39 +1201,39 @@ ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction
     return std::unexpected(usable.error());
   }
   switch (InstructionKindOf(instruction)) {
-    case InstructionKind::kRewind:
-    case InstructionKind::kFilterVirtualCursor:
-    case InstructionKind::kNext:
-    case InstructionKind::kLast:
-    case InstructionKind::kPrevious:
-    case InstructionKind::kRewindRowIdList:
-    case InstructionKind::kNextRowIdList:
-    case InstructionKind::kRewindSorter:
-    case InstructionKind::kNextSorter:
-    case InstructionKind::kCheckTopN:
-    case InstructionKind::kRewindTopN:
-    case InstructionKind::kNextTopN:
-    case InstructionKind::kInsertRelation:
-    case InstructionKind::kContainsRelation:
-    case InstructionKind::kRewindRelation:
-    case InstructionKind::kNextRelation:
-    case InstructionKind::kPopRelation:
-    case InstructionKind::kCheckRelationLookup:
+    case InstructionKind::Rewind:
+    case InstructionKind::FilterVirtualCursor:
+    case InstructionKind::Next:
+    case InstructionKind::Last:
+    case InstructionKind::Previous:
+    case InstructionKind::RewindRowIdList:
+    case InstructionKind::NextRowIdList:
+    case InstructionKind::RewindSorter:
+    case InstructionKind::NextSorter:
+    case InstructionKind::CheckTopN:
+    case InstructionKind::RewindTopN:
+    case InstructionKind::NextTopN:
+    case InstructionKind::InsertRelation:
+    case InstructionKind::ContainsRelation:
+    case InstructionKind::RewindRelation:
+    case InstructionKind::NextRelation:
+    case InstructionKind::PopRelation:
+    case InstructionKind::CheckRelationLookup:
     case InstructionKind::CheckRelationMembership:
     case InstructionKind::ProbeRelationMembership:
-    case InstructionKind::kSeekRelationPrefix:
-    case InstructionKind::kNextRelationPrefix:
-    case InstructionKind::kSeekRowId:
-    case InstructionKind::kSeekIndex:
-    case InstructionKind::kCheckIndexRange:
-    case InstructionKind::kDeleteCurrentTable:
-    case InstructionKind::kCheckRowIdExists:
-    case InstructionKind::kFindUniqueIndexConflict:
+    case InstructionKind::SeekRelationPrefix:
+    case InstructionKind::NextRelationPrefix:
+    case InstructionKind::SeekRowId:
+    case InstructionKind::SeekIndex:
+    case InstructionKind::CheckIndexRange:
+    case InstructionKind::DeleteCurrentTable:
+    case InstructionKind::CheckRowIdExists:
+    case InstructionKind::FindUniqueIndexConflict:
     case InstructionKind::ResumeCoroutine:
-    case InstructionKind::kJump:
-    case InstructionKind::kJumpIf:
+    case InstructionKind::Jump:
+    case InstructionKind::JumpIf:
     case InstructionKind::Once:
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kBranchRequiresLabel));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::BranchRequiresLabel));
     default:
       break;
   }
@@ -1595,26 +1595,26 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
   for (std::size_t index = 0; index < label_addresses_.size(); ++index) {
     if (label_addresses_[index] == kUnboundLabel) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kUnboundLabel, ProgramError::kNoInstruction, index));
+          ErrorAt(ProgramErrorCode::UnboundLabel, ProgramError::kNoInstruction, index));
     }
     if (label_addresses_[index] >= pending_.size()) {
       return std::unexpected(
-          ErrorAt(ProgramErrorCode::kLabelTargetOutOfRange, ProgramError::kNoInstruction, index));
+          ErrorAt(ProgramErrorCode::LabelTargetOutOfRange, ProgramError::kNoInstruction, index));
     }
   }
   if (result_columns.size() > limits_.maximum_result_columns ||
       result_columns.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kResultColumnLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::ResultColumnLimitExceeded));
   }
   std::size_t result_bytes = 0;
   for (const auto& column : result_columns) {
     const std::size_t bytes = ColumnOwnedBytes(column);
     if (bytes == std::numeric_limits<std::size_t>::max() || !CheckedAdd(bytes, &result_bytes)) {
-      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
     }
   }
   if (result_bytes > limits_.maximum_owned_bytes - owned_bytes_) {
-    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
 
   input_.instructions.reserve(pending_.size());

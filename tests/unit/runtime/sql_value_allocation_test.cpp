@@ -66,7 +66,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
     SqlValue moved{std::move(source)};
     SqlValue destination = SqlValue::Integer(1);
     destination = std::move(moved);
-    correct = source.type() == SqlValueType::kNull && moved.type() == SqlValueType::kNull &&
+    correct = source.type() == SqlValueType::Null && moved.type() == SqlValueType::Null &&
               destination.text_value()->bytes() == "inline" &&
               clone.text_value()->bytes() == "inline" &&
               destination.text_value()->data() != clone.text_value()->data();
@@ -148,7 +148,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
               value.owned_capacity_bytes() == capacity &&
               allocation_count.load(std::memory_order_relaxed) == 0U;
     SqlValueAccess::Release(value);
-    correct = correct && value.type() == SqlValueType::kNull && value.owned_capacity_bytes() == 0U;
+    correct = correct && value.type() == SqlValueType::Null && value.owned_capacity_bytes() == 0U;
     fail_allocations.store(false, std::memory_order_relaxed);
   }
   return correct && live_before == live_allocations.load(std::memory_order_relaxed);
@@ -172,7 +172,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
                                  : SqlValueAccess::CopyText(value, Utf8View{AsStringView(source)});
       fail_allocations.store(false, std::memory_order_relaxed);
       const ByteView preserved = blob ? *value.blob_value() : AsBytes(value.text_value()->bytes());
-      correct = !rejected.has_value() && rejected.error().code() == ErrorCode::kOutOfMemory &&
+      correct = !rejected.has_value() && rejected.error().code() == ErrorCode::OutOfMemory &&
                 preserved.data() == address && AsStringView(preserved) == text &&
                 value.owned_capacity_bytes() == capacity &&
                 live_allocations.load(std::memory_order_relaxed) == owned_live;
@@ -194,7 +194,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
   fail_allocations.store(true, std::memory_order_relaxed);
   const auto rejected = SqlValueAccess::RetainBytes(storage, storage.view(), ByteCount{2});
   fail_allocations.store(false, std::memory_order_relaxed);
-  if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory ||
+  if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
       address != storage.view().data() || AsStringView(storage.view()) != "payload" ||
       live_before != live_allocations.load(std::memory_order_relaxed)) {
     return false;
@@ -218,7 +218,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
   fail_allocations.store(true, std::memory_order_relaxed);
   const auto rejected = SqlValueAccess::CopyText(value, Utf8View{text});
   fail_allocations.store(false, std::memory_order_relaxed);
-  return !rejected.has_value() && rejected.error().code() == ErrorCode::kOutOfMemory &&
+  return !rejected.has_value() && rejected.error().code() == ErrorCode::OutOfMemory &&
          value.text_value()->bytes() == "short" && value.text_value()->data() == address &&
          value.owned_capacity_bytes() == capacity &&
          live_before == live_allocations.load(std::memory_order_relaxed);
@@ -277,7 +277,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
   fail_allocations.store(true, std::memory_order_relaxed);
   const auto rejected = SqlValueAccess::Copy(destination, source);
   fail_allocations.store(false, std::memory_order_relaxed);
-  if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory ||
+  if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
       destination.text_value()->bytes() != "old" ||
       destination.owned_capacity_bytes() != capacity || source.text_value()->bytes() != text) {
     return false;
@@ -305,8 +305,8 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
     fail_allocations.store(true, std::memory_order_relaxed);
     const auto cold = SqlValueAccess::PrepareBytes(value, ByteCount{512});
     fail_allocations.store(false, std::memory_order_relaxed);
-    if (cold.has_value() || cold.error().code() != ErrorCode::kOutOfMemory ||
-        value.type() != SqlValueType::kNull || value.owned_capacity_bytes() != 0U) {
+    if (cold.has_value() || cold.error().code() != ErrorCode::OutOfMemory ||
+        value.type() != SqlValueType::Null || value.owned_capacity_bytes() != 0U) {
       return false;
     }
     auto initial = SqlValueAccess::PrepareBytes(value, ByteCount{16});
@@ -314,15 +314,15 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
       return false;
     }
     std::ranges::fill(*initial, std::byte{0x61});
-    SqlValueAccess::CommitBytes(value, ByteCount{16}, SqlValueType::kText);
+    SqlValueAccess::CommitBytes(value, ByteCount{16}, SqlValueType::Text);
     const auto* address = initial->data();
     const auto capacity = value.owned_capacity_bytes();
     const auto owned_live = live_allocations.load(std::memory_order_relaxed);
     fail_allocations.store(true, std::memory_order_relaxed);
     const auto grown = SqlValueAccess::PrepareBytes(value, ByteCount{512});
     fail_allocations.store(false, std::memory_order_relaxed);
-    correct = !grown.has_value() && grown.error().code() == ErrorCode::kOutOfMemory &&
-              value.type() == SqlValueType::kNull && value.owned_capacity_bytes() == capacity &&
+    correct = !grown.has_value() && grown.error().code() == ErrorCode::OutOfMemory &&
+              value.type() == SqlValueType::Null && value.owned_capacity_bytes() == capacity &&
               live_allocations.load(std::memory_order_relaxed) == owned_live;
     allocation_count.store(0, std::memory_order_relaxed);
     fail_allocations.store(true, std::memory_order_relaxed);
@@ -330,7 +330,7 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
     correct = correct && reused.has_value() && reused->data() == address;
     if (reused.has_value()) {
       correct = CopyBytes(*reused, AsBytes("data")).has_value() && correct;
-      SqlValueAccess::CommitBytes(value, ByteCount{4}, SqlValueType::kBlob);
+      SqlValueAccess::CommitBytes(value, ByteCount{4}, SqlValueType::Blob);
       correct = correct && AsStringView(*value.blob_value()) == "data" &&
                 allocation_count.load(std::memory_order_relaxed) == 0U;
     }

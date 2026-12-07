@@ -23,24 +23,24 @@ class TemporaryStorageFactory;
 class TransactionWriter;
 
 enum class VmState : std::uint8_t {
-  kReady,
+  Ready,
   Running,
-  kRow,
-  kDone,
-  kError,
-  kInvalid,
+  Row,
+  Done,
+  Error,
+  Invalid,
 };
 
 enum class VmStep : std::uint8_t {
-  kRow,
-  kDone,
+  Row,
+  Done,
 };
 
 enum class VmFailureAction : std::uint8_t {
-  kAbort,
-  kRollback,
-  kFail,
-  kIgnore,
+  Abort,
+  Rollback,
+  Fail,
+  Ignore,
 };
 
 struct VmLimits {

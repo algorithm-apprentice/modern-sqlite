@@ -64,13 +64,13 @@ struct JournalSavepoint {
 };
 
 enum class JournalPlaybackKind : std::uint8_t {
-  kTransactionRollback,
-  kSavepointRollback,
-  kHotRecovery,
+  TransactionRollback,
+  SavepointRollback,
+  HotRecovery,
 };
 
 struct JournalPlaybackInfo {
-  JournalPlaybackKind kind = JournalPlaybackKind::kTransactionRollback;
+  JournalPlaybackKind kind = JournalPlaybackKind::TransactionRollback;
   ByteCount page_size;
   std::uint32_t original_page_count = 0;
 
@@ -143,10 +143,10 @@ class JournalBackend {
 };
 
 enum class JournalTransactionState : std::uint8_t {
-  kActive,
-  kFailed,
-  kFinished,
-  kError,
+  Active,
+  Failed,
+  Finished,
+  Error,
 };
 
 class JournalTransaction final {
@@ -215,7 +215,7 @@ class JournalTransaction final {
   std::optional<PageBitvec> transaction_pages_;
   std::vector<SavepointState> savepoints_;
   std::uint64_t next_savepoint_id_ = 1;
-  JournalTransactionState state_ = JournalTransactionState::kActive;
+  JournalTransactionState state_ = JournalTransactionState::Active;
   std::optional<ErrorCode> failure_code_;
   bool main_journal_dirty_ = true;
   bool journal_ever_synced_ = false;

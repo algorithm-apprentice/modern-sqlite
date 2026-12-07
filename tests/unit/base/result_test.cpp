@@ -21,37 +21,37 @@ constexpr int ExtendedSqliteCode(int primary_code, int extension) {
 }
 
 constexpr std::array<std::pair<ErrorCode, int>, 26> kPrimaryCodes{{
-    {ErrorCode::kGeneric, 1},
-    {ErrorCode::kInternal, 2},
-    {ErrorCode::kPermissionDenied, 3},
-    {ErrorCode::kAborted, 4},
-    {ErrorCode::kBusy, 5},
-    {ErrorCode::kLocked, 6},
-    {ErrorCode::kOutOfMemory, 7},
-    {ErrorCode::kReadOnly, 8},
-    {ErrorCode::kInterrupted, 9},
-    {ErrorCode::kIo, 10},
-    {ErrorCode::kCorruption, 11},
-    {ErrorCode::kNotFound, 12},
-    {ErrorCode::kFull, 13},
-    {ErrorCode::kCannotOpen, 14},
-    {ErrorCode::kProtocol, 15},
-    {ErrorCode::kEmpty, 16},
-    {ErrorCode::kSchemaChanged, 17},
-    {ErrorCode::kTooLarge, 18},
-    {ErrorCode::kConstraint, 19},
-    {ErrorCode::kTypeMismatch, 20},
-    {ErrorCode::kMisuse, 21},
-    {ErrorCode::kNoLargeFileSupport, 22},
-    {ErrorCode::kAuthorization, 23},
-    {ErrorCode::kFormat, 24},
-    {ErrorCode::kOutOfRange, 25},
-    {ErrorCode::kNotDatabase, 26},
+    {ErrorCode::Generic, 1},
+    {ErrorCode::Internal, 2},
+    {ErrorCode::PermissionDenied, 3},
+    {ErrorCode::Aborted, 4},
+    {ErrorCode::Busy, 5},
+    {ErrorCode::Locked, 6},
+    {ErrorCode::OutOfMemory, 7},
+    {ErrorCode::ReadOnly, 8},
+    {ErrorCode::Interrupted, 9},
+    {ErrorCode::Io, 10},
+    {ErrorCode::Corruption, 11},
+    {ErrorCode::NotFound, 12},
+    {ErrorCode::Full, 13},
+    {ErrorCode::CannotOpen, 14},
+    {ErrorCode::Protocol, 15},
+    {ErrorCode::Empty, 16},
+    {ErrorCode::SchemaChanged, 17},
+    {ErrorCode::TooLarge, 18},
+    {ErrorCode::Constraint, 19},
+    {ErrorCode::TypeMismatch, 20},
+    {ErrorCode::Misuse, 21},
+    {ErrorCode::NoLargeFileSupport, 22},
+    {ErrorCode::Authorization, 23},
+    {ErrorCode::Format, 24},
+    {ErrorCode::OutOfRange, 25},
+    {ErrorCode::NotDatabase, 26},
 }};
 
 Result<int> ReadValue(bool fail) {
   if (fail) {
-    return std::unexpected(Error::Create(ErrorCode::kIo, "read failed"));
+    return std::unexpected(Error::Create(ErrorCode::Io, "read failed"));
   }
   return 7;
 }
@@ -81,7 +81,7 @@ TEST(Result, PropagatesTypedFailureWithoutDefaultValue) {
   const Result<std::string> result = FormatValue(true);
 
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(ErrorCode::kIo, result.error().code());
+  EXPECT_EQ(ErrorCode::Io, result.error().code());
   EXPECT_EQ("read failed", result.error().message());
 }
 
@@ -108,26 +108,26 @@ TEST(Error, PrimaryCodesMatchSQLite) {
 }
 
 TEST(Error, HasStableCodeNames) {
-  EXPECT_EQ("generic", ErrorCodeName(ErrorCode::kGeneric));
-  EXPECT_EQ("permission_denied", ErrorCodeName(ErrorCode::kPermissionDenied));
-  EXPECT_EQ("out_of_memory", ErrorCodeName(ErrorCode::kOutOfMemory));
-  EXPECT_EQ("io", ErrorCodeName(ErrorCode::kIo));
-  EXPECT_EQ("schema_changed", ErrorCodeName(ErrorCode::kSchemaChanged));
-  EXPECT_EQ("no_large_file_support", ErrorCodeName(ErrorCode::kNoLargeFileSupport));
-  EXPECT_EQ("not_database", ErrorCodeName(ErrorCode::kNotDatabase));
+  EXPECT_EQ("generic", ErrorCodeName(ErrorCode::Generic));
+  EXPECT_EQ("permission_denied", ErrorCodeName(ErrorCode::PermissionDenied));
+  EXPECT_EQ("out_of_memory", ErrorCodeName(ErrorCode::OutOfMemory));
+  EXPECT_EQ("io", ErrorCodeName(ErrorCode::Io));
+  EXPECT_EQ("schema_changed", ErrorCodeName(ErrorCode::SchemaChanged));
+  EXPECT_EQ("no_large_file_support", ErrorCodeName(ErrorCode::NoLargeFileSupport));
+  EXPECT_EQ("not_database", ErrorCodeName(ErrorCode::NotDatabase));
 }
 
 TEST(Error, StoresMessageAndFormatsDiagnostics) {
-  const Error error = Error::Create(ErrorCode::kCorruption, "malformed page");
+  const Error error = Error::Create(ErrorCode::Corruption, "malformed page");
 
-  EXPECT_EQ(ErrorCode::kCorruption, error.code());
+  EXPECT_EQ(ErrorCode::Corruption, error.code());
   EXPECT_EQ("malformed page", error.message());
   EXPECT_EQ("corruption: malformed page", error.ToString());
 }
 
 TEST(Error, CapturesFactoryCallSite) {
   const std::uint_least32_t expected_line = __LINE__ + 1;
-  const Error error = Error::Create(ErrorCode::kInternal, "broken invariant");
+  const Error error = Error::Create(ErrorCode::Internal, "broken invariant");
 
   EXPECT_EQ(expected_line, error.location().line());
   EXPECT_NE(std::string_view{error.location().file_name()}.find("result_test.cpp"),
@@ -140,7 +140,7 @@ TEST(Error, PreservesExtendedIoCode) {
   const auto result = Error::FromSqliteCode(kSqliteIoErrorRead, "read failed");
 
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(ErrorCode::kIo, result->code());
+  EXPECT_EQ(ErrorCode::Io, result->code());
   EXPECT_EQ(10, result->primary_sqlite_code());
   EXPECT_EQ(kSqliteIoErrorRead, result->sqlite_code());
   EXPECT_TRUE(result->is_extended());
@@ -153,7 +153,7 @@ TEST(Error, PreservesExtendedConstraintCode) {
   const auto result = Error::FromSqliteCode(kSqliteConstraintUnique, "duplicate key");
 
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(ErrorCode::kConstraint, result->code());
+  EXPECT_EQ(ErrorCode::Constraint, result->code());
   EXPECT_EQ(kSqliteConstraintUnique, result->sqlite_code());
 }
 
@@ -166,7 +166,7 @@ TEST(Error, RejectsNonErrorSQLiteCodes) {
     const auto result = Error::FromSqliteCode(sqlite_code, "not an error");
 
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(SqliteCodeMappingError::kNotAnError, result.error());
+    EXPECT_EQ(SqliteCodeMappingError::NotAnError, result.error());
   }
 }
 
@@ -177,7 +177,7 @@ TEST(Error, RejectsUnknownSQLitePrimaryCode) {
     const auto result = Error::FromSqliteCode(sqlite_code, "unknown");
 
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(SqliteCodeMappingError::kUnknownPrimaryCode, result.error());
+    EXPECT_EQ(SqliteCodeMappingError::UnknownPrimaryCode, result.error());
   }
 }
 

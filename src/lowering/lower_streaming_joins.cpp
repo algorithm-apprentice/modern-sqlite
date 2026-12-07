@@ -188,7 +188,7 @@ LoweringResult<void> PlanLowerer::EmitStreamingMembership(const StreamingCorePla
       ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
                                *core.relation, read_registers_->result_block_first,
                                static_cast<std::uint32_t>(bound_select_->result_columns().size()),
-                               RelationInsertMode::kKeepExisting, duplicate),
+                               RelationInsertMode::KeepExisting, duplicate),
                            "unable to emit streaming DISTINCT membership");
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
@@ -409,7 +409,7 @@ LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
     const std::uint32_t position = field++;
     return EmitCursorFieldValue(cursor, CursorFieldId{position},
                                 RegisterId{first.value() + position},
-                                table.columns[column.value].affinity == TypeAffinity::kReal);
+                                table.columns[column.value].affinity == TypeAffinity::Real);
   };
   for (const PhysicalIndexEquality& equality : automatic.equalities) {
     if (auto read = emit_column(equality.column); !read.has_value()) {
@@ -428,7 +428,7 @@ LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
   }
   auto inserted = ConvertProgramResult(
       AssumeValue(builder_).EmitInsertRelation(*source.automatic_relation, first, field + 1U,
-                                               RelationInsertMode::kKeepExisting, *advance),
+                                               RelationInsertMode::KeepExisting, *advance),
       "unable to insert automatic covering record");
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
@@ -465,10 +465,10 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
   const auto* automatic = std::get_if<PhysicalAutomaticIndexNode>(&source.access->payload);
   const auto* table_scan = std::get_if<PhysicalTableScanNode>(&source.access->payload);
   const bool reverse =
-      (index_scan != nullptr && index_scan->direction == PhysicalScanDirection::kReverse) ||
-      (rowid_range != nullptr && rowid_range->direction == PhysicalScanDirection::kReverse) ||
-      (table_scan != nullptr && table_scan->source_kind != BoundSourceKind::kVirtualTable &&
-       table_scan->direction == PhysicalScanDirection::kReverse);
+      (index_scan != nullptr && index_scan->direction == PhysicalScanDirection::Reverse) ||
+      (rowid_range != nullptr && rowid_range->direction == PhysicalScanDirection::Reverse) ||
+      (table_scan != nullptr && table_scan->source_kind != BoundSourceKind::VirtualTable &&
+       table_scan->direction == PhysicalScanDirection::Reverse);
   const bool has_inner = depth + 1U < core.joined_sources.size();
   const bool left = source.join != nullptr && SourceJoinPreservesLeft(source.join->join);
   const bool right = source.join != nullptr && SourceJoinPreservesRight(source.join->join);
@@ -630,7 +630,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
           !read_key.has_value()) {
         return read_key;
       }
-      if (auto skipped = EmitJumpIf(*source.in_key_register, JumpCondition::kIfNull, *in_advance);
+      if (auto skipped = EmitJumpIf(*source.in_key_register, JumpCondition::IfNull, *in_advance);
           !skipped.has_value()) {
         return skipped;
       }
@@ -771,7 +771,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
           !read_key.has_value()) {
         return read_key;
       }
-      if (auto skipped = EmitJumpIf(*source.in_key_register, JumpCondition::kIfNull, *in_advance);
+      if (auto skipped = EmitJumpIf(*source.in_key_register, JumpCondition::IfNull, *in_advance);
           !skipped.has_value()) {
         return skipped;
       }
@@ -831,7 +831,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       }
     }
   } else if (const auto* joined_scan = std::get_if<PhysicalTableScanNode>(&source.access->payload);
-             joined_scan != nullptr && joined_scan->source_kind == BoundSourceKind::kVirtualTable) {
+             joined_scan != nullptr && joined_scan->source_kind == BoundSourceKind::VirtualTable) {
     if (!joined_scan->virtual_table.has_value()) {
       return std::unexpected(InternalFailure("joined virtual table scan missing BestIndex plan"));
     }
@@ -924,7 +924,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
     auto inserted = ConvertProgramResult(
         AssumeValue(builder_).EmitInsertRelation(
             *source.right_matches, *source.right_key_first, source.right_key_count,
-            RelationInsertMode::kKeepExisting, replay->published),
+            RelationInsertMode::KeepExisting, replay->published),
         "unable to record RIGHT match");
     if (!inserted.has_value()) {
       return std::unexpected(std::move(inserted.error()));
@@ -1010,7 +1010,7 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
         return std::unexpected(std::move(ordinary.error()));
       }
       if (auto normal =
-              EmitJumpIf(AssumeValue(source.replay_mode), JumpCondition::kIfFalse, *ordinary);
+              EmitJumpIf(AssumeValue(source.replay_mode), JumpCondition::IfFalse, *ordinary);
           !normal.has_value()) {
         return normal;
       }
@@ -1140,8 +1140,8 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
     return bound;
   }
   if (right) {
-    if (auto finished = EmitJumpIf(AssumeValue(source.replay_mode), JumpCondition::kIfTrue,
-                                   replay->replay_done);
+    if (auto finished =
+            EmitJumpIf(AssumeValue(source.replay_mode), JumpCondition::IfTrue, replay->replay_done);
         !finished.has_value()) {
       return finished;
     }
@@ -1151,7 +1151,7 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
     if (!exhausted.has_value()) {
       return std::unexpected(std::move(exhausted.error()));
     }
-    if (auto skip = EmitJumpIf(AssumeValue(source.matched), JumpCondition::kIfTrue, *exhausted);
+    if (auto skip = EmitJumpIf(AssumeValue(source.matched), JumpCondition::IfTrue, *exhausted);
         !skip.has_value()) {
       return skip;
     }
@@ -1203,7 +1203,7 @@ LoweringResult<void> PlanLowerer::EmitRightJoinReplay(const StreamingCorePlan& c
   const CursorId cursor = source.table_cursor.value_or(AssumeValue(source.cursor));
   const Label exhausted = replay.replay_exhausted.value_or(replay.replay_done);
   if (const auto* joined_scan = std::get_if<PhysicalTableScanNode>(&source.access->payload);
-      joined_scan != nullptr && joined_scan->source_kind == BoundSourceKind::kVirtualTable) {
+      joined_scan != nullptr && joined_scan->source_kind == BoundSourceKind::VirtualTable) {
     if (!joined_scan->virtual_table.has_value()) {
       return std::unexpected(InternalFailure("RIGHT replay virtual table missing BestIndex plan"));
     }
@@ -1553,7 +1553,7 @@ LoweringResult<void> PlanLowerer::EmitValuesExpression(BoundExpressionId id, Reg
   const RestoreConstantFactoring restore{
       .mode = statement_.constant_factoring,
       .previous = std::exchange(statement_.constant_factoring,
-                                schedule == BoundValuesEvaluationSchedule::kProducerEager
+                                schedule == BoundValuesEvaluationSchedule::ProducerEager
                                     ? ConstantFactoring::Enabled
                                     : statement_.constant_factoring),
   };
@@ -1561,7 +1561,7 @@ LoweringResult<void> PlanLowerer::EmitValuesExpression(BoundExpressionId id, Reg
   const bool leaf = std::holds_alternative<BoundLiteralExpression>(payload) ||
                     std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
                     std::holds_alternative<BoundParameterExpression>(payload);
-  if (schedule == BoundValuesEvaluationSchedule::kProducerEager &&
+  if (schedule == BoundValuesEvaluationSchedule::ProducerEager &&
       statement_.has_function_once_candidates && !leaf) {
     if (!statement_.original_values_once.has_value()) {
       const BoundSelect* owner = QueryOwner();
@@ -1595,7 +1595,7 @@ LoweringResult<void> PlanLowerer::EmitValuesExpression(BoundExpressionId id, Reg
     definition.emitted = true;
     return {};
   }
-  return schedule == BoundValuesEvaluationSchedule::kProducerEager
+  return schedule == BoundValuesEvaluationSchedule::ProducerEager
              ? EmitExpression(id, destination)
              : EmitProjectionValue(id, destination, output_mode);
 }
@@ -1615,7 +1615,7 @@ LoweringResult<void> PlanLowerer::EmitStreamingValuesCore(const BoundValuesCore&
         if (!next_row.has_value()) {
           return std::unexpected(std::move(next_row.error()));
         }
-        if (schedule == BoundValuesEvaluationSchedule::kConsumerFiltered) {
+        if (schedule == BoundValuesEvaluationSchedule::ConsumerFiltered) {
           if (auto offset = EmitOffset(*next_row); !offset.has_value()) {
             return offset;
           }
@@ -1628,7 +1628,7 @@ LoweringResult<void> PlanLowerer::EmitStreamingValuesCore(const BoundValuesCore&
             return emitted;
           }
         }
-        if (schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+        if (schedule == BoundValuesEvaluationSchedule::ProducerEager) {
           if (auto offset = EmitOffset(*next_row); !offset.has_value()) {
             return offset;
           }

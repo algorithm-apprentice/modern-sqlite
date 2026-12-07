@@ -72,7 +72,7 @@ int main() {
       const modern_sqlite::Token token = lexer.Next();
       checksum += static_cast<std::uint64_t>(token.span.length().value()) +
                   static_cast<std::uint64_t>(token.kind);
-      if (token.kind == modern_sqlite::TokenKind::kEndOfInput) {
+      if (token.kind == modern_sqlite::TokenKind::EndOfInput) {
         break;
       }
     }

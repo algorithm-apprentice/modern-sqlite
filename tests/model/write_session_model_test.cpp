@@ -98,34 +98,34 @@ class TemporaryDirectory final {
 };
 
 enum class ActionKind : std::uint8_t {
-  kCreateMain,
-  kCreateMainNoOp,
-  kCreateTemp,
-  kCreateTempNoOp,
-  kCreateIndex,
-  kAnalyze,
-  kInsertExplicit,
-  kInsertDefault,
-  kInsertDuplicate,
-  kInsertNotNull,
-  kInsertFractional,
-  kUpdateExact,
-  kUpdateScan,
-  kMoveRowId,
-  kDeleteExact,
-  kDeleteScan,
-  kBegin,
-  kCommit,
-  kRollback,
-  kSavepoint,
-  kRelease,
-  kRollbackTo,
-  kSelectSnapshot,
-  kReopen,
+  CreateMain,
+  CreateMainNoOp,
+  CreateTemp,
+  CreateTempNoOp,
+  CreateIndex,
+  Analyze,
+  InsertExplicit,
+  InsertDefault,
+  InsertDuplicate,
+  InsertNotNull,
+  InsertFractional,
+  UpdateExact,
+  UpdateScan,
+  MoveRowId,
+  DeleteExact,
+  DeleteScan,
+  Begin,
+  Commit,
+  Rollback,
+  Savepoint,
+  Release,
+  RollbackTo,
+  SelectSnapshot,
+  Reopen,
 };
 
 struct Action {
-  ActionKind kind = ActionKind::kSelectSnapshot;
+  ActionKind kind = ActionKind::SelectSnapshot;
   std::int64_t first = 0;
   std::int64_t second = 0;
   std::string text;
@@ -160,9 +160,9 @@ struct SavepointModel {
 };
 
 enum class ModelTransactionKind : std::uint8_t {
-  kNone,
-  kExplicit,
-  kSavepoint,
+  None,
+  Explicit,
+  Savepoint,
 };
 
 struct ExpectedOutcome {
@@ -196,7 +196,7 @@ struct EngineOutcome {
 class ReferenceModel final {
  public:
   [[nodiscard]] bool autocommit() const noexcept {
-    return transaction_kind_ == ModelTransactionKind::kNone;
+    return transaction_kind_ == ModelTransactionKind::None;
   }
 
   [[nodiscard]] std::size_t savepoint_count() const noexcept { return savepoints_.size(); }
@@ -239,72 +239,72 @@ class ReferenceModel final {
 
   [[nodiscard]] ExpectedOutcome Apply(const Action& action) {
     switch (action.kind) {
-      case ActionKind::kCreateMain:
+      case ActionKind::CreateMain:
         if (database_.items_visible) {
-          return PrepareError(ErrorCode::kGeneric);
+          return PrepareError(ErrorCode::Generic);
         }
         database_.items_visible = true;
         return {};
-      case ActionKind::kCreateMainNoOp:
+      case ActionKind::CreateMainNoOp:
         return {};
-      case ActionKind::kCreateTemp:
+      case ActionKind::CreateTemp:
         if (database_.temp_visible) {
-          return PrepareError(ErrorCode::kGeneric);
+          return PrepareError(ErrorCode::Generic);
         }
         database_.temp_visible = true;
         return {};
-      case ActionKind::kCreateTempNoOp:
+      case ActionKind::CreateTempNoOp:
         return {};
-      case ActionKind::kCreateIndex:
+      case ActionKind::CreateIndex:
         if (!database_.items_visible) {
-          return PrepareError(ErrorCode::kGeneric);
+          return PrepareError(ErrorCode::Generic);
         }
         if (database_.index_visible) {
-          return PrepareError(ErrorCode::kGeneric);
+          return PrepareError(ErrorCode::Generic);
         }
         database_.index_visible = true;
         return {};
-      case ActionKind::kAnalyze:
+      case ActionKind::Analyze:
         if (!database_.items_visible) {
-          return PrepareError(ErrorCode::kGeneric);
+          return PrepareError(ErrorCode::Generic);
         }
         database_.stat1_visible = true;
         return {};
-      case ActionKind::kInsertExplicit:
+      case ActionKind::InsertExplicit:
         return InsertExplicit(action.first, action.second, action.text);
-      case ActionKind::kInsertDefault:
+      case ActionKind::InsertDefault:
         return InsertDefault();
-      case ActionKind::kInsertDuplicate:
-      case ActionKind::kInsertNotNull:
+      case ActionKind::InsertDuplicate:
+      case ActionKind::InsertNotNull:
         changes_ = 0;
-        return StepError(ErrorCode::kConstraint);
-      case ActionKind::kInsertFractional:
+        return StepError(ErrorCode::Constraint);
+      case ActionKind::InsertFractional:
         changes_ = 0;
-        return StepError(ErrorCode::kTypeMismatch);
-      case ActionKind::kUpdateExact:
+        return StepError(ErrorCode::TypeMismatch);
+      case ActionKind::UpdateExact:
         return UpdateExact(action);
-      case ActionKind::kUpdateScan:
+      case ActionKind::UpdateScan:
         return UpdateScan(action.first, action.text);
-      case ActionKind::kMoveRowId:
+      case ActionKind::MoveRowId:
         return MoveRowId(action.first, action.second);
-      case ActionKind::kDeleteExact:
+      case ActionKind::DeleteExact:
         return DeleteExact(action.first);
-      case ActionKind::kDeleteScan:
+      case ActionKind::DeleteScan:
         return DeleteScan(action.first);
-      case ActionKind::kBegin:
+      case ActionKind::Begin:
         return Begin();
-      case ActionKind::kCommit:
+      case ActionKind::Commit:
         return Commit();
-      case ActionKind::kRollback:
+      case ActionKind::Rollback:
         return Rollback();
-      case ActionKind::kSavepoint:
+      case ActionKind::Savepoint:
         return Savepoint(action.text);
-      case ActionKind::kRelease:
+      case ActionKind::Release:
         return Release(action.text);
-      case ActionKind::kRollbackTo:
+      case ActionKind::RollbackTo:
         return RollbackTo(action.text);
-      case ActionKind::kSelectSnapshot:
-      case ActionKind::kReopen:
+      case ActionKind::SelectSnapshot:
+      case ActionKind::Reopen:
         return {};
     }
     throw std::runtime_error{"write model action kind is invalid"};
@@ -323,7 +323,7 @@ class ReferenceModel final {
                                                std::string_view name) {
     if (database_.rows.contains(rowid)) {
       changes_ = 0;
-      return StepError(ErrorCode::kConstraint);
+      return StepError(ErrorCode::Constraint);
     }
     database_.rows.emplace(rowid, ModelRow{
                                       .name = std::string{name},
@@ -379,7 +379,7 @@ class ReferenceModel final {
     }
     if (source != destination && database_.rows.contains(destination)) {
       changes_ = 0;
-      return StepError(ErrorCode::kConstraint);
+      return StepError(ErrorCode::Constraint);
     }
     if (source != destination) {
       ModelRow row = std::move(found->second);
@@ -407,38 +407,38 @@ class ReferenceModel final {
 
   [[nodiscard]] ExpectedOutcome Begin() {
     if (!autocommit()) {
-      return StepError(ErrorCode::kGeneric);
+      return StepError(ErrorCode::Generic);
     }
     transaction_base_ = database_;
-    transaction_kind_ = ModelTransactionKind::kExplicit;
+    transaction_kind_ = ModelTransactionKind::Explicit;
     return {};
   }
 
   [[nodiscard]] ExpectedOutcome Commit() {
     if (autocommit()) {
-      return StepError(ErrorCode::kGeneric);
+      return StepError(ErrorCode::Generic);
     }
     transaction_base_.reset();
     savepoints_.clear();
-    transaction_kind_ = ModelTransactionKind::kNone;
+    transaction_kind_ = ModelTransactionKind::None;
     return {};
   }
 
   [[nodiscard]] ExpectedOutcome Rollback() {
     if (autocommit()) {
-      return StepError(ErrorCode::kGeneric);
+      return StepError(ErrorCode::Generic);
     }
     database_ = TakeOptional(std::move(transaction_base_), "model transaction base is missing");
     transaction_base_.reset();
     savepoints_.clear();
-    transaction_kind_ = ModelTransactionKind::kNone;
+    transaction_kind_ = ModelTransactionKind::None;
     return {};
   }
 
   [[nodiscard]] ExpectedOutcome Savepoint(std::string_view name) {
     if (autocommit()) {
       transaction_base_ = database_;
-      transaction_kind_ = ModelTransactionKind::kSavepoint;
+      transaction_kind_ = ModelTransactionKind::Savepoint;
     }
     savepoints_.push_back(SavepointModel{
         .name = std::string{name},
@@ -450,16 +450,16 @@ class ReferenceModel final {
   [[nodiscard]] ExpectedOutcome Release(std::string_view name) {
     const auto found = FindSavepoint(name);
     if (!found.has_value()) {
-      return StepError(ErrorCode::kGeneric);
+      return StepError(ErrorCode::Generic);
     }
     const std::size_t found_index = found.value();
     const bool commits_transaction =
-        transaction_kind_ == ModelTransactionKind::kSavepoint && found_index == 0U;
+        transaction_kind_ == ModelTransactionKind::Savepoint && found_index == 0U;
     savepoints_.erase(savepoints_.begin() + static_cast<std::ptrdiff_t>(found_index),
                       savepoints_.end());
     if (commits_transaction) {
       transaction_base_.reset();
-      transaction_kind_ = ModelTransactionKind::kNone;
+      transaction_kind_ = ModelTransactionKind::None;
     }
     return {};
   }
@@ -467,7 +467,7 @@ class ReferenceModel final {
   [[nodiscard]] ExpectedOutcome RollbackTo(std::string_view name) {
     const auto found = FindSavepoint(name);
     if (!found.has_value()) {
-      return StepError(ErrorCode::kGeneric);
+      return StepError(ErrorCode::Generic);
     }
     const std::size_t found_index = found.value();
     database_ = savepoints_[found_index].snapshot;
@@ -488,60 +488,60 @@ class ReferenceModel final {
   DatabaseModel database_;
   std::optional<DatabaseModel> transaction_base_;
   std::vector<SavepointModel> savepoints_;
-  ModelTransactionKind transaction_kind_ = ModelTransactionKind::kNone;
+  ModelTransactionKind transaction_kind_ = ModelTransactionKind::None;
   std::uint64_t changes_ = 0;
   std::int64_t last_insert_rowid_ = 0;
 };
 
 [[nodiscard]] std::string_view ActionKindName(ActionKind kind) noexcept {
   switch (kind) {
-    case ActionKind::kCreateMain:
+    case ActionKind::CreateMain:
       return "create-main";
-    case ActionKind::kCreateMainNoOp:
+    case ActionKind::CreateMainNoOp:
       return "create-main-noop";
-    case ActionKind::kCreateTemp:
+    case ActionKind::CreateTemp:
       return "create-temp";
-    case ActionKind::kCreateTempNoOp:
+    case ActionKind::CreateTempNoOp:
       return "create-temp-noop";
-    case ActionKind::kCreateIndex:
+    case ActionKind::CreateIndex:
       return "create-index";
-    case ActionKind::kAnalyze:
+    case ActionKind::Analyze:
       return "analyze";
-    case ActionKind::kInsertExplicit:
+    case ActionKind::InsertExplicit:
       return "insert-explicit";
-    case ActionKind::kInsertDefault:
+    case ActionKind::InsertDefault:
       return "insert-default";
-    case ActionKind::kInsertDuplicate:
+    case ActionKind::InsertDuplicate:
       return "insert-duplicate";
-    case ActionKind::kInsertNotNull:
+    case ActionKind::InsertNotNull:
       return "insert-not-null";
-    case ActionKind::kInsertFractional:
+    case ActionKind::InsertFractional:
       return "insert-fractional";
-    case ActionKind::kUpdateExact:
+    case ActionKind::UpdateExact:
       return "update-exact";
-    case ActionKind::kUpdateScan:
+    case ActionKind::UpdateScan:
       return "update-scan";
-    case ActionKind::kMoveRowId:
+    case ActionKind::MoveRowId:
       return "move-rowid";
-    case ActionKind::kDeleteExact:
+    case ActionKind::DeleteExact:
       return "delete-exact";
-    case ActionKind::kDeleteScan:
+    case ActionKind::DeleteScan:
       return "delete-scan";
-    case ActionKind::kBegin:
+    case ActionKind::Begin:
       return "begin";
-    case ActionKind::kCommit:
+    case ActionKind::Commit:
       return "commit";
-    case ActionKind::kRollback:
+    case ActionKind::Rollback:
       return "rollback";
-    case ActionKind::kSavepoint:
+    case ActionKind::Savepoint:
       return "savepoint";
-    case ActionKind::kRelease:
+    case ActionKind::Release:
       return "release";
-    case ActionKind::kRollbackTo:
+    case ActionKind::RollbackTo:
       return "rollback-to";
-    case ActionKind::kSelectSnapshot:
+    case ActionKind::SelectSnapshot:
       return "select";
-    case ActionKind::kReopen:
+    case ActionKind::Reopen:
       return "reopen";
   }
   return "unknown";
@@ -556,48 +556,48 @@ class ReferenceModel final {
 
 [[nodiscard]] std::vector<GeneratedAction> FixedPrelude() {
   const std::vector<Action> actions{
-      {.kind = ActionKind::kCreateMain, .text = {}},
-      {.kind = ActionKind::kCreateMainNoOp, .text = {}},
-      {.kind = ActionKind::kInsertExplicit, .first = 1, .second = 1, .text = "alpha"},
-      {.kind = ActionKind::kInsertDefault, .text = {}},
-      {.kind = ActionKind::kCreateIndex, .text = {}},
-      {.kind = ActionKind::kAnalyze, .text = {}},
-      {.kind = ActionKind::kInsertDuplicate, .first = 1, .second = 9, .text = "duplicate"},
-      {.kind = ActionKind::kInsertNotNull, .first = 3, .text = {}},
-      {.kind = ActionKind::kInsertFractional, .first = 7, .text = {}},
-      {.kind = ActionKind::kUpdateExact, .first = 1, .second = 2, .text = "updated"},
-      {.kind = ActionKind::kUpdateScan, .first = 1, .text = "x"},
-      {.kind = ActionKind::kMoveRowId, .first = 1, .second = 5, .text = {}},
-      {.kind = ActionKind::kDeleteExact, .first = 2, .text = {}},
-      {.kind = ActionKind::kBegin, .text = {}},
-      {.kind = ActionKind::kInsertExplicit, .first = 9, .second = 9, .text = "kept"},
-      {.kind = ActionKind::kInsertDuplicate, .first = 9, .second = 10, .text = "duplicate"},
-      {.kind = ActionKind::kSavepoint, .text = "MiXeD"},
-      {.kind = ActionKind::kInsertExplicit, .first = 10, .second = 10, .text = "temporary"},
-      {.kind = ActionKind::kRollbackTo, .text = "mixed"},
-      {.kind = ActionKind::kRelease, .text = "MIXED"},
-      {.kind = ActionKind::kCreateTemp, .text = {}},
-      {.kind = ActionKind::kRollback, .text = {}},
-      {.kind = ActionKind::kSavepoint, .text = "outer"},
-      {.kind = ActionKind::kCreateTemp, .text = {}},
-      {.kind = ActionKind::kInsertExplicit, .first = 11, .second = 11, .text = "savepoint"},
-      {.kind = ActionKind::kRollbackTo, .text = "OUTER"},
-      {.kind = ActionKind::kRelease, .text = "outer"},
-      {.kind = ActionKind::kCommit, .text = {}},
-      {.kind = ActionKind::kBegin, .text = {}},
-      {.kind = ActionKind::kCreateTemp, .text = {}},
-      {.kind = ActionKind::kCommit, .text = {}},
-      {.kind = ActionKind::kReopen, .text = {}},
-      {.kind = ActionKind::kBegin, .text = {}},
-      {.kind = ActionKind::kBegin, .text = {}},
-      {.kind = ActionKind::kRollback, .text = {}},
-      {.kind = ActionKind::kSavepoint, .text = "dup"},
-      {.kind = ActionKind::kSavepoint, .text = "DUP"},
-      {.kind = ActionKind::kInsertExplicit, .first = 12, .second = 12, .text = "duplicate-name"},
-      {.kind = ActionKind::kRollbackTo, .text = "dup"},
-      {.kind = ActionKind::kRelease, .text = "DuP"},
-      {.kind = ActionKind::kRelease, .text = "dup"},
-      {.kind = ActionKind::kSelectSnapshot, .text = {}},
+      {.kind = ActionKind::CreateMain, .text = {}},
+      {.kind = ActionKind::CreateMainNoOp, .text = {}},
+      {.kind = ActionKind::InsertExplicit, .first = 1, .second = 1, .text = "alpha"},
+      {.kind = ActionKind::InsertDefault, .text = {}},
+      {.kind = ActionKind::CreateIndex, .text = {}},
+      {.kind = ActionKind::Analyze, .text = {}},
+      {.kind = ActionKind::InsertDuplicate, .first = 1, .second = 9, .text = "duplicate"},
+      {.kind = ActionKind::InsertNotNull, .first = 3, .text = {}},
+      {.kind = ActionKind::InsertFractional, .first = 7, .text = {}},
+      {.kind = ActionKind::UpdateExact, .first = 1, .second = 2, .text = "updated"},
+      {.kind = ActionKind::UpdateScan, .first = 1, .text = "x"},
+      {.kind = ActionKind::MoveRowId, .first = 1, .second = 5, .text = {}},
+      {.kind = ActionKind::DeleteExact, .first = 2, .text = {}},
+      {.kind = ActionKind::Begin, .text = {}},
+      {.kind = ActionKind::InsertExplicit, .first = 9, .second = 9, .text = "kept"},
+      {.kind = ActionKind::InsertDuplicate, .first = 9, .second = 10, .text = "duplicate"},
+      {.kind = ActionKind::Savepoint, .text = "MiXeD"},
+      {.kind = ActionKind::InsertExplicit, .first = 10, .second = 10, .text = "temporary"},
+      {.kind = ActionKind::RollbackTo, .text = "mixed"},
+      {.kind = ActionKind::Release, .text = "MIXED"},
+      {.kind = ActionKind::CreateTemp, .text = {}},
+      {.kind = ActionKind::Rollback, .text = {}},
+      {.kind = ActionKind::Savepoint, .text = "outer"},
+      {.kind = ActionKind::CreateTemp, .text = {}},
+      {.kind = ActionKind::InsertExplicit, .first = 11, .second = 11, .text = "savepoint"},
+      {.kind = ActionKind::RollbackTo, .text = "OUTER"},
+      {.kind = ActionKind::Release, .text = "outer"},
+      {.kind = ActionKind::Commit, .text = {}},
+      {.kind = ActionKind::Begin, .text = {}},
+      {.kind = ActionKind::CreateTemp, .text = {}},
+      {.kind = ActionKind::Commit, .text = {}},
+      {.kind = ActionKind::Reopen, .text = {}},
+      {.kind = ActionKind::Begin, .text = {}},
+      {.kind = ActionKind::Begin, .text = {}},
+      {.kind = ActionKind::Rollback, .text = {}},
+      {.kind = ActionKind::Savepoint, .text = "dup"},
+      {.kind = ActionKind::Savepoint, .text = "DUP"},
+      {.kind = ActionKind::InsertExplicit, .first = 12, .second = 12, .text = "duplicate-name"},
+      {.kind = ActionKind::RollbackTo, .text = "dup"},
+      {.kind = ActionKind::Release, .text = "DuP"},
+      {.kind = ActionKind::Release, .text = "dup"},
+      {.kind = ActionKind::SelectSnapshot, .text = {}},
   };
 
   std::vector<GeneratedAction> generated;
@@ -633,7 +633,7 @@ class ReferenceModel final {
   const std::uint64_t selector = words[0] % 20U;
   if (model.database().rows.size() >= kMaximumRows && selector <= 3U) {
     return Action{
-        .kind = ActionKind::kDeleteScan,
+        .kind = ActionKind::DeleteScan,
         .first = static_cast<std::int64_t>(words[1] % 129U) - 32,
         .text = {},
     };
@@ -642,24 +642,24 @@ class ReferenceModel final {
   switch (selector) {
     case 0:
       return Action{
-          .kind = ActionKind::kInsertExplicit,
+          .kind = ActionKind::InsertExplicit,
           .first = model.FreeRowId(words[1]),
           .second = static_cast<std::int64_t>(words[2] % 101U) - 50,
           .text = "row-" + std::to_string(words[3] % 1000U),
       };
     case 1:
-      return Action{.kind = ActionKind::kInsertDefault, .text = {}};
+      return Action{.kind = ActionKind::InsertDefault, .text = {}};
     case 2: {
       const std::optional<std::int64_t> existing = model.ExistingRow(words[1]);
       return existing.has_value()
                  ? Action{
-                       .kind = ActionKind::kInsertDuplicate,
+                       .kind = ActionKind::InsertDuplicate,
                        .first = existing.value(),
                        .second = static_cast<std::int64_t>(words[2] % 101U),
                        .text = "duplicate",
                    }
                  : Action{
-                       .kind = ActionKind::kInsertExplicit,
+                       .kind = ActionKind::InsertExplicit,
                        .first = model.FreeRowId(words[1]),
                        .second = 1,
                        .text = "first",
@@ -667,14 +667,13 @@ class ReferenceModel final {
     }
     case 3:
       return Action{
-          .kind =
-              (words[1] & 1U) == 0U ? ActionKind::kInsertNotNull : ActionKind::kInsertFractional,
+          .kind = (words[1] & 1U) == 0U ? ActionKind::InsertNotNull : ActionKind::InsertFractional,
           .first = static_cast<std::int64_t>(words[2] % 257U) - 64,
           .text = {},
       };
     case 4:
       return Action{
-          .kind = ActionKind::kUpdateExact,
+          .kind = ActionKind::UpdateExact,
           .first =
               model.ExistingRow(words[1]).value_or(static_cast<std::int64_t>(words[1] % 257U) - 64),
           .second = static_cast<std::int64_t>(words[2] % 101U) - 50,
@@ -682,13 +681,13 @@ class ReferenceModel final {
       };
     case 5:
       return Action{
-          .kind = ActionKind::kUpdateScan,
+          .kind = ActionKind::UpdateScan,
           .first = static_cast<std::int64_t>(words[1] % 257U) - 64,
           .text = (words[2] & 1U) == 0U ? "a" : "z",
       };
     case 6:
       return Action{
-          .kind = ActionKind::kMoveRowId,
+          .kind = ActionKind::MoveRowId,
           .first =
               model.ExistingRow(words[1]).value_or(static_cast<std::int64_t>(words[1] % 257U) - 64),
           .second = (words[2] & 1U) == 0U
@@ -698,57 +697,57 @@ class ReferenceModel final {
       };
     case 7:
       return Action{
-          .kind = ActionKind::kDeleteExact,
+          .kind = ActionKind::DeleteExact,
           .first =
               model.ExistingRow(words[1]).value_or(static_cast<std::int64_t>(words[1] % 257U) - 64),
           .text = {},
       };
     case 8:
       return Action{
-          .kind = ActionKind::kDeleteScan,
+          .kind = ActionKind::DeleteScan,
           .first = static_cast<std::int64_t>(words[1] % 257U) - 64,
           .text = {},
       };
     case 9:
-      return Action{.kind = ActionKind::kBegin, .text = {}};
+      return Action{.kind = ActionKind::Begin, .text = {}};
     case 10:
-      return Action{.kind = ActionKind::kCommit, .text = {}};
+      return Action{.kind = ActionKind::Commit, .text = {}};
     case 11:
-      return Action{.kind = ActionKind::kRollback, .text = {}};
+      return Action{.kind = ActionKind::Rollback, .text = {}};
     case 12:
       if (model.savepoint_count() >= kMaximumSavepoints) {
         return Action{
-            .kind = ActionKind::kRelease,
+            .kind = ActionKind::Release,
             .text = MixedCase(model.ExistingSavepoint(words[1]), words[2]),
         };
       }
       return Action{
-          .kind = ActionKind::kSavepoint,
+          .kind = ActionKind::Savepoint,
           .text = std::string{kSavepointNames[words[1] % kSavepointNames.size()]},
       };
     case 13:
       return Action{
-          .kind = ActionKind::kRelease,
+          .kind = ActionKind::Release,
           .text = (words[1] % 4U) == 0U ? "missing"
                                         : MixedCase(model.ExistingSavepoint(words[2]), words[3]),
       };
     case 14:
       return Action{
-          .kind = ActionKind::kRollbackTo,
+          .kind = ActionKind::RollbackTo,
           .text = (words[1] % 4U) == 0U ? "missing"
                                         : MixedCase(model.ExistingSavepoint(words[2]), words[3]),
       };
     case 15:
-      return Action{.kind = ActionKind::kSelectSnapshot, .text = {}};
+      return Action{.kind = ActionKind::SelectSnapshot, .text = {}};
     case 16:
-      return model.autocommit() ? Action{.kind = ActionKind::kReopen, .text = {}}
-                                : Action{.kind = ActionKind::kSelectSnapshot, .text = {}};
+      return model.autocommit() ? Action{.kind = ActionKind::Reopen, .text = {}}
+                                : Action{.kind = ActionKind::SelectSnapshot, .text = {}};
     case 17:
-      return Action{.kind = ActionKind::kCreateTempNoOp, .text = {}};
+      return Action{.kind = ActionKind::CreateTempNoOp, .text = {}};
     case 18:
-      return Action{.kind = ActionKind::kCreateIndex, .text = {}};
+      return Action{.kind = ActionKind::CreateIndex, .text = {}};
     case 19:
-      return Action{.kind = ActionKind::kAnalyze, .text = {}};
+      return Action{.kind = ActionKind::Analyze, .text = {}};
     default:
       break;
   }
@@ -787,7 +786,7 @@ class ReferenceModel final {
       outcome.error = stepped.error().code();
       break;
     }
-    if (*stepped == WriteStep::kDone) {
+    if (*stepped == WriteStep::Done) {
       break;
     }
   }
@@ -805,7 +804,7 @@ class ReferenceModel final {
 
 [[nodiscard]] EngineOutcome ExecuteAction(WriteSession& session, const Action& action) {
   switch (action.kind) {
-    case ActionKind::kCreateMain:
+    case ActionKind::CreateMain:
       return ExecuteSql(session,
                         "CREATE TABLE Items("
                         "id INTEGER PRIMARY KEY,"
@@ -813,17 +812,17 @@ class ReferenceModel final {
                         "Score REAL,"
                         "Payload BLOB"
                         ")");
-    case ActionKind::kCreateMainNoOp:
+    case ActionKind::CreateMainNoOp:
       return ExecuteSql(session, "CREATE TABLE IF NOT EXISTS Items(ignored TEXT)");
-    case ActionKind::kCreateTemp:
+    case ActionKind::CreateTemp:
       return ExecuteSql(session, "CREATE TABLE Temp(id INTEGER PRIMARY KEY)");
-    case ActionKind::kCreateTempNoOp:
+    case ActionKind::CreateTempNoOp:
       return ExecuteSql(session, "CREATE TABLE IF NOT EXISTS Temp(id INTEGER PRIMARY KEY)");
-    case ActionKind::kCreateIndex:
+    case ActionKind::CreateIndex:
       return ExecuteSql(session, "CREATE INDEX items_score ON Items(Score DESC)");
-    case ActionKind::kAnalyze:
+    case ActionKind::Analyze:
       return ExecuteSql(session, "ANALYZE Items");
-    case ActionKind::kInsertExplicit: {
+    case ActionKind::InsertExplicit: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Integer(action.first));
       bindings.push_back(SqlValue::Text(action.text));
@@ -832,9 +831,9 @@ class ReferenceModel final {
       return ExecuteSql(session, "INSERT INTO Items(id,Name,Score,Payload) VALUES(?1,?2,?3,?4)",
                         std::move(bindings));
     }
-    case ActionKind::kInsertDefault:
+    case ActionKind::InsertDefault:
       return ExecuteSql(session, "INSERT INTO Items DEFAULT VALUES");
-    case ActionKind::kInsertDuplicate: {
+    case ActionKind::InsertDuplicate: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Integer(action.first));
       bindings.push_back(SqlValue::Text(action.text));
@@ -843,19 +842,19 @@ class ReferenceModel final {
       return ExecuteSql(session, "INSERT INTO Items(id,Name,Score,Payload) VALUES(?1,?2,?3,?4)",
                         std::move(bindings));
     }
-    case ActionKind::kInsertNotNull: {
+    case ActionKind::InsertNotNull: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Integer(action.first));
       bindings.emplace_back();
       return ExecuteSql(session, "INSERT INTO Items(id,Name) VALUES(?1,?2)", std::move(bindings));
     }
-    case ActionKind::kInsertFractional: {
+    case ActionKind::InsertFractional: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Real(static_cast<double>(action.first) + 0.5));
       return ExecuteSql(session, "INSERT INTO Items(id,Name) VALUES(?1,'fractional')",
                         std::move(bindings));
     }
-    case ActionKind::kUpdateExact: {
+    case ActionKind::UpdateExact: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Text(action.text));
       bindings.push_back(SqlValue::Integer(action.second));
@@ -863,44 +862,44 @@ class ReferenceModel final {
       return ExecuteSql(session, "UPDATE Items SET Name=?1,Score=?2 WHERE id=?3",
                         std::move(bindings));
     }
-    case ActionKind::kUpdateScan: {
+    case ActionKind::UpdateScan: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Text(action.text));
       bindings.push_back(SqlValue::Integer(action.first));
       return ExecuteSql(session, "UPDATE Items SET Name=Name||?1 WHERE id>=?2",
                         std::move(bindings));
     }
-    case ActionKind::kMoveRowId: {
+    case ActionKind::MoveRowId: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Integer(action.second));
       bindings.push_back(SqlValue::Integer(action.first));
       return ExecuteSql(session, "UPDATE Items SET id=?1 WHERE id=?2", std::move(bindings));
     }
-    case ActionKind::kDeleteExact: {
+    case ActionKind::DeleteExact: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Integer(action.first));
       return ExecuteSql(session, "DELETE FROM Items WHERE id=?1", std::move(bindings));
     }
-    case ActionKind::kDeleteScan: {
+    case ActionKind::DeleteScan: {
       std::vector<SqlValue> bindings;
       bindings.push_back(SqlValue::Integer(action.first));
       return ExecuteSql(session, "DELETE FROM Items WHERE id>=?1", std::move(bindings));
     }
-    case ActionKind::kBegin:
+    case ActionKind::Begin:
       return ExecuteSql(session, "BEGIN");
-    case ActionKind::kCommit:
+    case ActionKind::Commit:
       return ExecuteSql(session, "COMMIT");
-    case ActionKind::kRollback:
+    case ActionKind::Rollback:
       return ExecuteSql(session, "ROLLBACK");
-    case ActionKind::kSavepoint:
+    case ActionKind::Savepoint:
       return ExecuteSql(session, "SAVEPOINT " + action.text);
-    case ActionKind::kRelease:
+    case ActionKind::Release:
       return ExecuteSql(session, "RELEASE " + action.text);
-    case ActionKind::kRollbackTo:
+    case ActionKind::RollbackTo:
       return ExecuteSql(session, "ROLLBACK TO " + action.text);
-    case ActionKind::kSelectSnapshot:
+    case ActionKind::SelectSnapshot:
       return ExecuteSql(session, "SELECT id,Name,Score,Payload FROM Items");
-    case ActionKind::kReopen:
+    case ActionKind::Reopen:
       return {};
   }
   throw std::runtime_error{"write model cannot execute an invalid action"};
@@ -912,7 +911,7 @@ class ReferenceModel final {
   std::vector<std::vector<SqlValue>> rows;
   while (true) {
     const WriteStep stepped = TakeValue(statement.Step());
-    if (stepped == WriteStep::kDone) {
+    if (stepped == WriteStep::Done) {
       RequireStatus(statement.Finalize());
       return rows;
     }
@@ -972,7 +971,7 @@ void CompareCatalogVisibility(WriteSession& session, std::string_view name, bool
     Fail(trace, "catalog visibility differs");
   }
   if (expected) {
-    if (rows[0].size() != 1U || rows[0][0].type() != SqlValueType::kText ||
+    if (rows[0].size() != 1U || rows[0][0].type() != SqlValueType::Text ||
         TakeOptional(rows[0][0].text_value(), "catalog name is not text").bytes() != name) {
       Fail(trace, "catalog row differs");
     }
@@ -990,30 +989,30 @@ void CompareRows(WriteSession& session, const DatabaseModel& expected, std::stri
   auto expected_row = expected.rows.begin();
   for (std::size_t index = 0; index < rows.size(); ++index, ++expected_row) {
     const std::vector<SqlValue>& row = rows[index];
-    if (row.size() != 4U || row[0].type() != SqlValueType::kInteger ||
+    if (row.size() != 4U || row[0].type() != SqlValueType::Integer ||
         TakeOptional(row[0].integer_value(), "rowid is not integer") != expected_row->first ||
-        row[1].type() != SqlValueType::kText ||
+        row[1].type() != SqlValueType::Text ||
         TakeOptional(row[1].text_value(), "name is not text").bytes() !=
             expected_row->second.name) {
       Fail(trace, "row identity or name differs");
     }
 
     if (!expected_row->second.score.has_value()) {
-      if (row[2].type() != SqlValueType::kNull) {
+      if (row[2].type() != SqlValueType::Null) {
         Fail(trace, "NULL score differs");
       }
-    } else if (row[2].type() != SqlValueType::kReal ||
+    } else if (row[2].type() != SqlValueType::Real ||
                TakeOptional(row[2].real_value(), "score is not real") !=
                    expected_row->second.score.value()) {
       Fail(trace, "REAL score differs");
     }
 
     if (!expected_row->second.payload.has_value()) {
-      if (row[3].type() != SqlValueType::kNull) {
+      if (row[3].type() != SqlValueType::Null) {
         Fail(trace, "NULL payload differs");
       }
     } else {
-      if (row[3].type() != SqlValueType::kBlob) {
+      if (row[3].type() != SqlValueType::Blob) {
         Fail(trace, "payload storage class differs");
       }
       const ByteView actual = TakeOptional(row[3].blob_value(), "payload is not blob");
@@ -1056,7 +1055,7 @@ void RunDeterministicWriteSessionModel() {
   std::vector<GeneratedAction> actions = FixedPrelude();
   actions.reserve(kModelActions);
   for (const GeneratedAction& generated : actions) {
-    if (generated.action.kind == ActionKind::kReopen) {
+    if (generated.action.kind == ActionKind::Reopen) {
       model.ResetConnectionState();
     } else {
       static_cast<void>(model.Apply(generated.action));
@@ -1074,7 +1073,7 @@ void RunDeterministicWriteSessionModel() {
         .words = words,
     });
     const Action& action = actions.back().action;
-    if (action.kind == ActionKind::kReopen) {
+    if (action.kind == ActionKind::Reopen) {
       model.ResetConnectionState();
     } else {
       static_cast<void>(model.Apply(action));
@@ -1085,7 +1084,7 @@ void RunDeterministicWriteSessionModel() {
   progress.Report("generated", 0, "original 256-action population");
   std::vector<std::string> history;
   history.reserve(actions.size());
-  std::array<bool, static_cast<std::size_t>(ActionKind::kReopen) + 1U> covered{};
+  std::array<bool, static_cast<std::size_t>(ActionKind::Reopen) + 1U> covered{};
   for (std::size_t index = 0; index < actions.size(); ++index) {
     const GeneratedAction& generated = actions[index];
     covered[static_cast<std::size_t>(generated.action.kind)] = true;
@@ -1093,7 +1092,7 @@ void RunDeterministicWriteSessionModel() {
     progress.Report("begin", index, trace);
     ExpectedOutcome expected;
     EngineOutcome actual;
-    if (generated.action.kind == ActionKind::kReopen) {
+    if (generated.action.kind == ActionKind::Reopen) {
       if (!model.autocommit()) {
         Fail(trace, "generator attempted reopen during a transaction");
       }
@@ -1116,7 +1115,7 @@ void RunDeterministicWriteSessionModel() {
 
   if (!model.autocommit()) {
     progress.Report("final-rollback", kModelActions, "original final model rollback");
-    const Action rollback{.kind = ActionKind::kRollback, .text = {}};
+    const Action rollback{.kind = ActionKind::Rollback, .text = {}};
     const ExpectedOutcome expected = model.Apply(rollback);
     const EngineOutcome actual = ExecuteAction(session, rollback);
     CompareOutcome(expected, actual, "final model rollback");

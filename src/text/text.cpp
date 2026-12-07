@@ -21,10 +21,10 @@ namespace {
 Utf8DecodeResult DecodeUtf8(Utf8View value, ByteOffset offset) noexcept {
   const std::string_view bytes = value.bytes();
   if (offset.value() > bytes.size()) {
-    return Utf8Failure(Utf8ErrorKind::kOffsetOutOfRange, offset.value());
+    return Utf8Failure(Utf8ErrorKind::OffsetOutOfRange, offset.value());
   }
   if (offset.value() == bytes.size()) {
-    return Utf8Failure(Utf8ErrorKind::kEndOfInput, offset.value());
+    return Utf8Failure(Utf8ErrorKind::EndOfInput, offset.value());
   }
 
   const std::uint8_t first = ByteAt(bytes, offset.value());
@@ -35,13 +35,13 @@ Utf8DecodeResult DecodeUtf8(Utf8View value, ByteOffset offset) noexcept {
     };
   }
   if (first < 0xc0U) {
-    return Utf8Failure(Utf8ErrorKind::kUnexpectedContinuationByte, offset.value());
+    return Utf8Failure(Utf8ErrorKind::UnexpectedContinuationByte, offset.value());
   }
   if (first < 0xc2U) {
-    return Utf8Failure(Utf8ErrorKind::kOverlongEncoding, offset.value());
+    return Utf8Failure(Utf8ErrorKind::OverlongEncoding, offset.value());
   }
   if (first > 0xf4U) {
-    return Utf8Failure(Utf8ErrorKind::kCodePointOutOfRange, offset.value());
+    return Utf8Failure(Utf8ErrorKind::CodePointOutOfRange, offset.value());
   }
 
   std::size_t width = 0;
@@ -64,24 +64,24 @@ Utf8DecodeResult DecodeUtf8(Utf8View value, ByteOffset offset) noexcept {
   const std::size_t remaining = bytes.size() - offset.value();
   for (std::size_t index = 1; index < width; ++index) {
     if (index >= remaining) {
-      return Utf8Failure(Utf8ErrorKind::kTruncatedSequence, bytes.size());
+      return Utf8Failure(Utf8ErrorKind::TruncatedSequence, bytes.size());
     }
     const std::size_t byte_offset = offset.value() + index;
     const std::uint8_t continuation = ByteAt(bytes, byte_offset);
     if ((continuation & 0xc0U) != 0x80U) {
-      return Utf8Failure(Utf8ErrorKind::kInvalidContinuationByte, byte_offset);
+      return Utf8Failure(Utf8ErrorKind::InvalidContinuationByte, byte_offset);
     }
     code_point = (code_point << 6U) | (continuation & 0x3fU);
   }
 
   if (code_point < minimum) {
-    return Utf8Failure(Utf8ErrorKind::kOverlongEncoding, offset.value());
+    return Utf8Failure(Utf8ErrorKind::OverlongEncoding, offset.value());
   }
   if (code_point >= 0xd800U && code_point <= 0xdfffU) {
-    return Utf8Failure(Utf8ErrorKind::kSurrogateCodePoint, offset.value());
+    return Utf8Failure(Utf8ErrorKind::SurrogateCodePoint, offset.value());
   }
   if (code_point > 0x10ffffU) {
-    return Utf8Failure(Utf8ErrorKind::kCodePointOutOfRange, offset.value());
+    return Utf8Failure(Utf8ErrorKind::CodePointOutOfRange, offset.value());
   }
 
   return DecodedUtf8{

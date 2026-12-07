@@ -67,8 +67,8 @@ int main() try {
 
   ProgramInput input;
   input.schema_version = SchemaVersionRequirement{.schema_cookie = 1, .generation = 2};
-  input.statement_kind = ProgramStatementKind::kInsert;
-  input.transaction_access = ProgramTransactionAccess::kWrite;
+  input.statement_kind = ProgramStatementKind::Insert;
+  input.transaction_access = ProgramTransactionAccess::Write;
   input.mutation_result = MutationResultMetadata{
       .publishes_changes = true,
       .publishes_last_insert_rowid = true,
@@ -88,8 +88,8 @@ int main() try {
           {
               OrderingColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
-                  .null_placement = BytecodeNullPlacement::kFirst,
+                  .order = BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
               },
           },
   });
@@ -100,8 +100,8 @@ int main() try {
           {
               OrderingColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kDescending,
-                  .null_placement = BytecodeNullPlacement::kLast,
+                  .order = BytecodeSortOrder::Descending,
+                  .null_placement = BytecodeNullPlacement::Last,
               },
           },
   });
@@ -112,8 +112,8 @@ int main() try {
           {
               OrderingColumnMetadata{
                   .collation = SymbolId(0),
-                  .order = BytecodeSortOrder::kAscending,
-                  .null_placement = BytecodeNullPlacement::kFirst,
+                  .order = BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
               },
           },
   });
@@ -126,8 +126,8 @@ int main() try {
                   .ordering =
                       {
                           .collation = SymbolId(0),
-                          .order = BytecodeSortOrder::kAscending,
-                          .null_placement = BytecodeNullPlacement::kFirst,
+                          .order = BytecodeSortOrder::Ascending,
+                          .null_placement = BytecodeNullPlacement::First,
                       },
               },
           },
@@ -137,7 +137,7 @@ int main() try {
       .columns =
           {
               WriteColumnDescriptor{
-                  .affinity = TypeAffinity::kText,
+                  .affinity = TypeAffinity::Text,
                   .not_null = false,
                   .rowid_alias = false,
                   .default_value = ConstantId(0),
@@ -148,7 +148,7 @@ int main() try {
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
-      .storage = WriteCursorStorageKind::kRowIdTable,
+      .storage = WriteCursorStorageKind::RowIdTable,
   });
   input.instructions = {HaltInstruction{}};
 
@@ -216,15 +216,15 @@ int main() try {
   null_input.register_count = 1;
   null_input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(2),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 1,
-      .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0}},
+      .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0}},
       .index_columns = {},
   });
   null_input.result_columns.push_back(ResultColumnMetadata{
       .name = "rowid",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kInteger,
+      .affinity = TypeAffinity::Integer,
   });
   null_input.instructions = {
       OpenReadCursorInstruction{.cursor = CursorId(0)},
@@ -243,7 +243,7 @@ int main() try {
   subroutine_input.result_columns.push_back(ResultColumnMetadata{
       .name = "value",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kText,
+      .affinity = TypeAffinity::Text,
   });
   subroutine_input.subroutines.push_back(
       SubroutineDescriptor{.entry = InstructionAddress(3), .end = InstructionAddress(5)});
@@ -337,7 +337,7 @@ int main() try {
   read_coroutine_input.register_count = 1;
   read_coroutine_input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(2),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 1,
       .fields = {},
       .index_columns = {},
@@ -391,7 +391,7 @@ int main() try {
   read_subroutine_input.register_count = 1;
   read_subroutine_input.cursors.push_back(ReadCursorDescriptor{
       .root_page = RootPageNumber(2),
-      .storage = CursorStorageKind::kRowIdTable,
+      .storage = CursorStorageKind::RowIdTable,
       .record_field_count = 1,
       .fields = {},
       .index_columns = {},
@@ -399,12 +399,12 @@ int main() try {
   read_subroutine_input.result_columns.push_back(ResultColumnMetadata{
       .name = "rowid",
       .declared_type = std::nullopt,
-      .affinity = TypeAffinity::kInteger,
+      .affinity = TypeAffinity::Integer,
   });
   read_subroutine_input.subroutines.push_back(SubroutineDescriptor{
       .entry = InstructionAddress(3),
       .end = InstructionAddress(8),
-      .kind = SubroutineKind::kRead,
+      .kind = SubroutineKind::Read,
   });
   read_subroutine_input.instructions = {
       CallSubroutineInstruction{.subroutine = SubroutineId(0)},

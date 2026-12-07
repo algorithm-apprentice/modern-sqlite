@@ -50,7 +50,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   ASSERT_TRUE(prepared.statement.has_value()) << sql;
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
   }
@@ -74,7 +74,7 @@ Status TryExec(WriteSession& session, std::string_view sql) {
       [[maybe_unused]] const Status fin = prepared->statement->Finalize();
       return std::unexpected(std::move(step.error()));
     }
-    if (*step == WriteStep::kDone) {
+    if (*step == WriteStep::Done) {
       break;
     }
   }
@@ -89,7 +89,7 @@ std::vector<std::vector<SqlValue>> Query(WriteSession& session, std::string_view
   std::vector<std::vector<SqlValue>> rows;
   while (true) {
     const auto step = Must(prepared.statement->Step());
-    if (step == WriteStep::kDone) {
+    if (step == WriteStep::Done) {
       break;
     }
     std::vector<SqlValue> row;
@@ -178,9 +178,9 @@ TEST(VacuumTest, InPlaceVacuumReclaimsSpaceAndPreservesSchemaObjects) {
     // Prepare a statement before VACUUM to confirm schema invalidation & recompile work cleanly.
     auto stmt = Must(session.Prepare(Utf8View{"SELECT count(*) FROM docs"}));
     ASSERT_TRUE(stmt.statement.has_value());
-    ASSERT_EQ(WriteStep::kRow, Must(stmt.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, Must(stmt.statement->Step()));
     EXPECT_EQ(3, *stmt.statement->row()[0].integer_value());
-    ASSERT_EQ(WriteStep::kDone, Must(stmt.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, Must(stmt.statement->Step()));
     ASSERT_TRUE(stmt.statement->Reset().has_value());
 
     // Execute in-place VACUUM!
@@ -197,9 +197,9 @@ TEST(VacuumTest, InPlaceVacuumReclaimsSpaceAndPreservesSchemaObjects) {
     EXPECT_EQ("ok", QueryText(session, "PRAGMA integrity_check"));
 
     // Previously prepared statement still runs cleanly after VACUUM!
-    ASSERT_EQ(WriteStep::kRow, Must(stmt.statement->Step()));
+    ASSERT_EQ(WriteStep::Row, Must(stmt.statement->Step()));
     EXPECT_EQ(3, *stmt.statement->row()[0].integer_value());
-    ASSERT_EQ(WriteStep::kDone, Must(stmt.statement->Step()));
+    ASSERT_EQ(WriteStep::Done, Must(stmt.statement->Step()));
     ASSERT_TRUE(stmt.statement->Finalize().has_value());
 
     // Verify AUTOINCREMENT sequence preserved (next insert gets id 61, NOT 4!) and trigger fires!
@@ -304,7 +304,7 @@ TEST(VacuumTest, VacuumIntoCreatesCleanSnapshotSupportsReadOnlyAndRejectsErrors)
       auto prep = Must(src.Prepare(Utf8View{"VACUUM main INTO ?"}));
       ASSERT_TRUE(prep.statement.has_value());
       ASSERT_TRUE(prep.statement->Bind(1U, SqlValue::Text(param_snap_path.string())).has_value());
-      ASSERT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+      ASSERT_EQ(WriteStep::Done, Must(prep.statement->Step()));
       ASSERT_TRUE(prep.statement->Finalize().has_value());
     }
 
@@ -328,7 +328,7 @@ TEST(VacuumTest, VacuumIntoCreatesCleanSnapshotSupportsReadOnlyAndRejectsErrors)
     {
       auto active = Must(src.Prepare(Utf8View{"SELECT id FROM items ORDER BY id"}));
       ASSERT_TRUE(active.statement.has_value());
-      ASSERT_EQ(WriteStep::kRow, Must(active.statement->Step()));
+      ASSERT_EQ(WriteStep::Row, Must(active.statement->Step()));
       EXPECT_FALSE(TryExec(src, "VACUUM").has_value());
       ASSERT_TRUE(active.statement->Finalize().has_value());
     }
@@ -339,7 +339,7 @@ TEST(VacuumTest, VacuumIntoCreatesCleanSnapshotSupportsReadOnlyAndRejectsErrors)
     WriteSession ro = Must(WriteSession::Open(src_path.string(), {.read_only = true}));
     const Status inplace_ro = TryExec(ro, "VACUUM");
     ASSERT_FALSE(inplace_ro.has_value());
-    EXPECT_EQ(ErrorCode::kReadOnly, inplace_ro.error().code());
+    EXPECT_EQ(ErrorCode::ReadOnly, inplace_ro.error().code());
 
     const auto ro_snap = dir.file("ro_snap.db");
     Exec(ro, "VACUUM INTO " + SqlQuotePath(ro_snap));

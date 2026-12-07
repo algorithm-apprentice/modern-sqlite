@@ -23,7 +23,7 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
 }
 
 [[nodiscard]] Result<std::optional<JsonDocument>> ParseInputDocument(const SqlValue& arg) {
-  if (arg.type() == SqlValueType::kNull) {
+  if (arg.type() == SqlValueType::Null) {
     return std::optional<JsonDocument>{std::nullopt};
   }
   auto text = SqlValueToInputJsonText(arg);
@@ -32,26 +32,26 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
   }
   auto parsed = ParseJson(*text, kParseDefault);
   if (!parsed.has_value()) {
-    return std::unexpected(JsonFnError(ErrorCode::kGeneric, std::move(parsed.error().message)));
+    return std::unexpected(JsonFnError(ErrorCode::Generic, std::move(parsed.error().message)));
   }
   return std::optional<JsonDocument>{std::move(*parsed)};
 }
 
 [[nodiscard]] std::string PathArgToString(const SqlValue& arg) {
   switch (arg.type()) {
-    case SqlValueType::kText:
+    case SqlValueType::Text:
       return std::string{arg.text_value().value_or(Utf8View{}).bytes()};
-    case SqlValueType::kBlob: {
+    case SqlValueType::Blob: {
       const ByteView blob = arg.blob_value().value_or(ByteView{});
       return std::string{reinterpret_cast<const char*>(blob.data()), blob.size()};
     }
-    case SqlValueType::kInteger:
+    case SqlValueType::Integer:
       return std::to_string(arg.integer_value().value_or(0));
-    case SqlValueType::kReal: {
+    case SqlValueType::Real: {
       const double d = arg.real_value().value_or(0.0);
       return internal::FormatSqliteReal(d == 0.0 ? 0.0 : d);
     }
-    case SqlValueType::kNull:
+    case SqlValueType::Null:
       return std::string{};
   }
   return std::string{};
@@ -65,7 +65,7 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
   }
   if ((arguments.size() % 2U) == 0U) {
     return std::unexpected(JsonFnError(
-        ErrorCode::kGeneric, std::string{fn_name} + "() needs an odd number of arguments"));
+        ErrorCode::Generic, std::string{fn_name} + "() needs an odd number of arguments"));
   }
   auto doc_opt = ParseInputDocument(arguments[0]);
   if (!doc_opt.has_value()) {
@@ -77,9 +77,9 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
   }
   JsonDocument& doc = *maybe_doc;
   for (std::size_t i = 1U; i + 1U < arguments.size(); i += 2U) {
-    if (arguments[i].type() == SqlValueType::kNull) {
-      if (arguments[i + 1U].type() == SqlValueType::kBlob) {
-        return std::unexpected(JsonFnError(ErrorCode::kGeneric, "JSON cannot hold BLOB values"));
+    if (arguments[i].type() == SqlValueType::Null) {
+      if (arguments[i + 1U].type() == SqlValueType::Blob) {
+        return std::unexpected(JsonFnError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
       }
       continue;
     }
@@ -98,9 +98,9 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
 [[nodiscard]] Result<SqlValue> RunArrowOperator(std::span<const SqlValue> arguments,
                                                 bool extract_sql_value) {
   if (arguments.size() != 2U) {
-    return std::unexpected(JsonFnError(ErrorCode::kGeneric, "wrong number of arguments"));
+    return std::unexpected(JsonFnError(ErrorCode::Generic, "wrong number of arguments"));
   }
-  if (arguments[0].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   // Parse LHS before short-circuiting NULL RHS so '{bad}' -> NULL reports malformed JSON.
@@ -109,7 +109,7 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
     return std::unexpected(std::move(doc_opt.error()));
   }
   const std::optional<JsonDocument>& maybe_doc = *doc_opt;
-  if (!maybe_doc.has_value() || arguments[1].type() == SqlValueType::kNull) {
+  if (!maybe_doc.has_value() || arguments[1].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   auto path = ParseArrowPath(arguments[1]);
@@ -130,7 +130,7 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
 Result<SqlValue> JsonFunction(const ScalarFunctionContext& /*context*/,
                               std::span<const SqlValue> arguments) {
   if (arguments.size() != 1U) {
-    return std::unexpected(JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json()"));
+    return std::unexpected(JsonFnError(ErrorCode::Generic, "wrong number of arguments to json()"));
   }
   auto doc_opt = ParseInputDocument(arguments[0]);
   if (!doc_opt.has_value()) {
@@ -147,23 +147,23 @@ Result<SqlValue> JsonValidFunction(const ScalarFunctionContext& /*context*/,
                                    std::span<const SqlValue> arguments) {
   if (arguments.empty() || arguments.size() > 2U) {
     return std::unexpected(
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_valid()"));
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_valid()"));
   }
   std::uint32_t flags = kParseAllowRfc8259;
   if (arguments.size() == 2U) {
-    if (arguments[1].type() == SqlValueType::kNull) {
+    if (arguments[1].type() == SqlValueType::Null) {
       return std::unexpected(JsonFnError(
-          ErrorCode::kGeneric, "FLAGS parameter to json_valid() must be between 1 and 15"));
+          ErrorCode::Generic, "FLAGS parameter to json_valid() must be between 1 and 15"));
     }
-    const SqlValue numeric = CastValue(arguments[1].Clone(), CastTarget::kInteger);
+    const SqlValue numeric = CastValue(arguments[1].Clone(), CastTarget::Integer);
     const std::int64_t raw_flags = numeric.integer_value().value_or(0);
     if (raw_flags < 1 || raw_flags > 15) {
       return std::unexpected(JsonFnError(
-          ErrorCode::kGeneric, "FLAGS parameter to json_valid() must be between 1 and 15"));
+          ErrorCode::Generic, "FLAGS parameter to json_valid() must be between 1 and 15"));
     }
     flags = static_cast<std::uint32_t>(raw_flags);
   }
-  if (arguments[0].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   auto text = SqlValueToInputJsonText(arguments[0]);
@@ -178,9 +178,9 @@ Result<SqlValue> JsonErrorPositionFunction(const ScalarFunctionContext& /*contex
                                            std::span<const SqlValue> arguments) {
   if (arguments.size() != 1U) {
     return std::unexpected(
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_error_position()"));
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_error_position()"));
   }
-  if (arguments[0].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   auto text = SqlValueToInputJsonText(arguments[0]);
@@ -198,7 +198,7 @@ Result<SqlValue> JsonPrettyFunction(const ScalarFunctionContext& /*context*/,
                                     std::span<const SqlValue> arguments) {
   if (arguments.empty() || arguments.size() > 2U) {
     return std::unexpected(
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_pretty()"));
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_pretty()"));
   }
   auto doc_opt = ParseInputDocument(arguments[0]);
   if (!doc_opt.has_value()) {
@@ -209,8 +209,8 @@ Result<SqlValue> JsonPrettyFunction(const ScalarFunctionContext& /*context*/,
     return SqlValue{};
   }
   std::string indent_storage{"    "};
-  if (arguments.size() == 2U && arguments[1].type() != SqlValueType::kNull) {
-    const SqlValue as_text = CastValue(arguments[1].Clone(), CastTarget::kText);
+  if (arguments.size() == 2U && arguments[1].type() != SqlValueType::Null) {
+    const SqlValue as_text = CastValue(arguments[1].Clone(), CastTarget::Text);
     indent_storage.assign(as_text.text_value().value_or(Utf8View{}).bytes());
   }
   auto pretty =
@@ -236,12 +236,12 @@ Result<SqlValue> JsonArrayFunction(const ScalarFunctionContext& /*context*/,
     }
     if (elem->size() > kJsonMaxOutputBytes.value() ||
         out.size() > kJsonMaxOutputBytes.value() - elem->size()) {
-      return std::unexpected(JsonFnError(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(JsonFnError(ErrorCode::TooLarge, "string or blob too big"));
     }
     out.append(*elem);
   }
   if (out.size() >= kJsonMaxOutputBytes.value()) {
-    return std::unexpected(JsonFnError(ErrorCode::kTooLarge, "string or blob too big"));
+    return std::unexpected(JsonFnError(ErrorCode::TooLarge, "string or blob too big"));
   }
   out.push_back(']');
   return MakeJsonTextValue(std::move(out));
@@ -251,13 +251,13 @@ Result<SqlValue> JsonObjectFunction(const ScalarFunctionContext& /*context*/,
                                     std::span<const SqlValue> arguments) {
   if ((arguments.size() % 2U) != 0U) {
     return std::unexpected(
-        JsonFnError(ErrorCode::kGeneric, "json_object() requires an even number of arguments"));
+        JsonFnError(ErrorCode::Generic, "json_object() requires an even number of arguments"));
   }
   std::string out;
   out.push_back('{');
   for (std::size_t i = 0U; i < arguments.size(); i += 2U) {
-    if (arguments[i].type() != SqlValueType::kText) {
-      return std::unexpected(JsonFnError(ErrorCode::kGeneric, "json_object() labels must be TEXT"));
+    if (arguments[i].type() != SqlValueType::Text) {
+      return std::unexpected(JsonFnError(ErrorCode::Generic, "json_object() labels must be TEXT"));
     }
     if (i > 0U) {
       out.push_back(',');
@@ -270,12 +270,12 @@ Result<SqlValue> JsonObjectFunction(const ScalarFunctionContext& /*context*/,
     }
     if (val->size() > kJsonMaxOutputBytes.value() ||
         out.size() > kJsonMaxOutputBytes.value() - val->size()) {
-      return std::unexpected(JsonFnError(ErrorCode::kTooLarge, "string or blob too big"));
+      return std::unexpected(JsonFnError(ErrorCode::TooLarge, "string or blob too big"));
     }
     out.append(*val);
   }
   if (out.size() >= kJsonMaxOutputBytes.value()) {
-    return std::unexpected(JsonFnError(ErrorCode::kTooLarge, "string or blob too big"));
+    return std::unexpected(JsonFnError(ErrorCode::TooLarge, "string or blob too big"));
   }
   out.push_back('}');
   return MakeJsonTextValue(std::move(out));
@@ -285,7 +285,7 @@ Result<SqlValue> JsonArrayLengthFunction(const ScalarFunctionContext& /*context*
                                          std::span<const SqlValue> arguments) {
   if (arguments.empty() || arguments.size() > 2U) {
     return std::unexpected(
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_array_length()"));
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_array_length()"));
   }
   auto doc_opt = ParseInputDocument(arguments[0]);
   if (!doc_opt.has_value()) {
@@ -298,7 +298,7 @@ Result<SqlValue> JsonArrayLengthFunction(const ScalarFunctionContext& /*context*
   const JsonDocument& doc = *maybe_doc;
   std::uint32_t target_id = doc.root;
   if (arguments.size() == 2U) {
-    if (arguments[1].type() == SqlValueType::kNull) {
+    if (arguments[1].type() == SqlValueType::Null) {
       return SqlValue{};
     }
     const std::string path_str = PathArgToString(arguments[1]);
@@ -313,7 +313,7 @@ Result<SqlValue> JsonArrayLengthFunction(const ScalarFunctionContext& /*context*
     target_id = *found;
   }
   const JsonNode& node = doc.nodes[target_id];
-  if (node.kind == JsonNodeKind::kArray) {
+  if (node.kind == JsonNodeKind::Array) {
     return SqlValue::Integer(static_cast<std::int64_t>(node.array_elements.size()));
   }
   return SqlValue::Integer(0);
@@ -323,7 +323,7 @@ Result<SqlValue> JsonTypeFunction(const ScalarFunctionContext& /*context*/,
                                   std::span<const SqlValue> arguments) {
   if (arguments.empty() || arguments.size() > 2U) {
     return std::unexpected(
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_type()"));
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_type()"));
   }
   auto doc_opt = ParseInputDocument(arguments[0]);
   if (!doc_opt.has_value()) {
@@ -336,7 +336,7 @@ Result<SqlValue> JsonTypeFunction(const ScalarFunctionContext& /*context*/,
   const JsonDocument& doc = *maybe_doc;
   std::uint32_t target_id = doc.root;
   if (arguments.size() == 2U) {
-    if (arguments[1].type() == SqlValueType::kNull) {
+    if (arguments[1].type() == SqlValueType::Null) {
       return SqlValue{};
     }
     const std::string path_str = PathArgToString(arguments[1]);
@@ -357,7 +357,7 @@ Result<SqlValue> JsonQuoteFunction(const ScalarFunctionContext& /*context*/,
                                    std::span<const SqlValue> arguments) {
   if (arguments.size() != 1U) {
     return std::unexpected(
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_quote()"));
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_quote()"));
   }
   auto json_text = SqlValueToJsonText(arguments[0], kJsonMaxOutputBytes);
   if (!json_text.has_value()) {
@@ -381,7 +381,7 @@ Result<SqlValue> JsonExtractFunction(const ScalarFunctionContext& /*context*/,
   }
   const JsonDocument& doc = *maybe_doc;
   if (arguments.size() == 2U) {
-    if (arguments[1].type() == SqlValueType::kNull) {
+    if (arguments[1].type() == SqlValueType::Null) {
       return SqlValue{};
     }
     const std::string path_str = PathArgToString(arguments[1]);
@@ -400,7 +400,7 @@ Result<SqlValue> JsonExtractFunction(const ScalarFunctionContext& /*context*/,
   std::string out;
   out.push_back('[');
   for (std::size_t i = 1U; i < arguments.size(); ++i) {
-    if (arguments[i].type() == SqlValueType::kNull) {
+    if (arguments[i].type() == SqlValueType::Null) {
       return SqlValue{};
     }
     const std::string path_str = PathArgToString(arguments[i]);
@@ -421,13 +421,13 @@ Result<SqlValue> JsonExtractFunction(const ScalarFunctionContext& /*context*/,
       }
       if (elem->size() > kJsonMaxOutputBytes.value() ||
           out.size() > kJsonMaxOutputBytes.value() - elem->size()) {
-        return std::unexpected(JsonFnError(ErrorCode::kTooLarge, "string or blob too big"));
+        return std::unexpected(JsonFnError(ErrorCode::TooLarge, "string or blob too big"));
       }
       out.append(*elem);
     }
   }
   if (out.size() >= kJsonMaxOutputBytes.value()) {
-    return std::unexpected(JsonFnError(ErrorCode::kTooLarge, "string or blob too big"));
+    return std::unexpected(JsonFnError(ErrorCode::TooLarge, "string or blob too big"));
   }
   out.push_back(']');
   return MakeJsonTextValue(std::move(out));
@@ -445,22 +445,22 @@ Result<SqlValue> JsonDoubleArrowFunction(const ScalarFunctionContext& /*context*
 
 Result<SqlValue> JsonInsertFunction(const ScalarFunctionContext& /*context*/,
                                     std::span<const SqlValue> arguments) {
-  return RunMutationFunction(arguments, JsonMutationMode::kInsert, "json_insert");
+  return RunMutationFunction(arguments, JsonMutationMode::Insert, "json_insert");
 }
 
 Result<SqlValue> JsonReplaceFunction(const ScalarFunctionContext& /*context*/,
                                      std::span<const SqlValue> arguments) {
-  return RunMutationFunction(arguments, JsonMutationMode::kReplace, "json_replace");
+  return RunMutationFunction(arguments, JsonMutationMode::Replace, "json_replace");
 }
 
 Result<SqlValue> JsonSetFunction(const ScalarFunctionContext& /*context*/,
                                  std::span<const SqlValue> arguments) {
-  return RunMutationFunction(arguments, JsonMutationMode::kSet, "json_set");
+  return RunMutationFunction(arguments, JsonMutationMode::Set, "json_set");
 }
 
 Result<SqlValue> JsonArrayInsertFunction(const ScalarFunctionContext& /*context*/,
                                          std::span<const SqlValue> arguments) {
-  return RunMutationFunction(arguments, JsonMutationMode::kArrayInsert, "json_array_insert");
+  return RunMutationFunction(arguments, JsonMutationMode::ArrayInsert, "json_array_insert");
 }
 
 Result<SqlValue> JsonRemoveFunction(const ScalarFunctionContext& /*context*/,
@@ -478,7 +478,7 @@ Result<SqlValue> JsonRemoveFunction(const ScalarFunctionContext& /*context*/,
   }
   JsonDocument& doc = *maybe_doc;
   for (std::size_t i = 1U; i < arguments.size(); ++i) {
-    if (arguments[i].type() == SqlValueType::kNull) {
+    if (arguments[i].type() == SqlValueType::Null) {
       return SqlValue{};
     }
     const std::string path_str = PathArgToString(arguments[i]);
@@ -497,9 +497,9 @@ Result<SqlValue> JsonPatchFunction(const ScalarFunctionContext& /*context*/,
                                    std::span<const SqlValue> arguments) {
   if (arguments.size() != 2U) {
     return std::unexpected(
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_patch()"));
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_patch()"));
   }
-  if (arguments[0].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   auto target_opt = ParseInputDocument(arguments[0]);
@@ -507,7 +507,7 @@ Result<SqlValue> JsonPatchFunction(const ScalarFunctionContext& /*context*/,
     return std::unexpected(std::move(target_opt.error()));
   }
   std::optional<JsonDocument>& maybe_target = *target_opt;
-  if (!maybe_target.has_value() || arguments[1].type() == SqlValueType::kNull) {
+  if (!maybe_target.has_value() || arguments[1].type() == SqlValueType::Null) {
     return SqlValue{};
   }
   auto patch_opt = ParseInputDocument(arguments[1]);
@@ -535,7 +535,7 @@ Status StepJsonGroupArray(JsonGroupAggregateState& state, const AggregateFunctio
   }
   if (arguments.size() != 1U) {
     state.error =
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_group_array()");
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_group_array()");
     return std::unexpected(*state.error);
   }
   const std::size_t limit = context.maximum_value_bytes().value();
@@ -546,7 +546,7 @@ Status StepJsonGroupArray(JsonGroupAggregateState& state, const AggregateFunctio
   }
   const std::size_t extra = (state.has_entry ? 1U : 0U) + elem->size() + 2U;
   if (extra > limit || state.buffer.size() > limit - extra) {
-    state.error = JsonFnError(ErrorCode::kTooLarge, "string or blob too big");
+    state.error = JsonFnError(ErrorCode::TooLarge, "string or blob too big");
     return std::unexpected(*state.error);
   }
   if (state.has_entry) {
@@ -564,14 +564,14 @@ Status StepJsonGroupObject(JsonGroupAggregateState& state, const AggregateFuncti
   }
   if (arguments.size() != 2U) {
     state.error =
-        JsonFnError(ErrorCode::kGeneric, "wrong number of arguments to json_group_object()");
+        JsonFnError(ErrorCode::Generic, "wrong number of arguments to json_group_object()");
     return std::unexpected(*state.error);
   }
-  if (arguments[0].type() == SqlValueType::kNull) {
+  if (arguments[0].type() == SqlValueType::Null) {
     return {};
   }
   const std::size_t limit = context.maximum_value_bytes().value();
-  const SqlValue key_text = CastValue(arguments[0].Clone(), CastTarget::kText);
+  const SqlValue key_text = CastValue(arguments[0].Clone(), CastTarget::Text);
   std::string escaped_key;
   AppendJsonEscapedString(escaped_key, key_text.text_value().value_or(Utf8View{}).bytes());
   auto val = SqlValueToJsonText(arguments[1], context.maximum_value_bytes());
@@ -583,7 +583,7 @@ Status StepJsonGroupObject(JsonGroupAggregateState& state, const AggregateFuncti
   if (escaped_key.size() > limit || val->size() > limit - escaped_key.size() ||
       overhead > limit - escaped_key.size() - val->size() ||
       state.buffer.size() > limit - escaped_key.size() - val->size() - overhead) {
-    state.error = JsonFnError(ErrorCode::kTooLarge, "string or blob too big");
+    state.error = JsonFnError(ErrorCode::TooLarge, "string or blob too big");
     return std::unexpected(*state.error);
   }
   if (state.has_entry) {

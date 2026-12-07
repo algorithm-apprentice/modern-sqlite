@@ -46,7 +46,7 @@ bool inject_failure = false;
 }
 
 [[nodiscard]] bool IsOutOfMemory(const modern_sqlite::Error& error) noexcept {
-  return error.code() == modern_sqlite::ErrorCode::kOutOfMemory;
+  return error.code() == modern_sqlite::ErrorCode::OutOfMemory;
 }
 
 [[nodiscard]] const modern_sqlite::AggregateFunction* Resolve(std::string_view name,
@@ -301,10 +301,10 @@ struct StepOutcome {
         return false;
       }
       if (name == "sum" && &input == &inputs.front()) {
-        if (result->type() != SqlValueType::kInteger || result->integer_value() != 8) {
+        if (result->type() != SqlValueType::Integer || result->integer_value() != 8) {
           return false;
         }
-      } else if (result->type() != SqlValueType::kReal ||
+      } else if (result->type() != SqlValueType::Real ||
                  result->real_value() != (name == "avg" ? 4.0 : 8.0)) {
         return false;
       }
@@ -332,14 +332,14 @@ struct StepOutcome {
         return false;
       }
       if (name == "abs") {
-        if (result->type() != SqlValueType::kReal || result->real_value() != 7.0) {
+        if (result->type() != SqlValueType::Real || result->real_value() != 7.0) {
           return false;
         }
       } else if (&input == &inputs.front()) {
-        if (result->type() != SqlValueType::kInteger || result->integer_value() != 1) {
+        if (result->type() != SqlValueType::Integer || result->integer_value() != 1) {
           return false;
         }
-      } else if (result->type() != SqlValueType::kNull) {
+      } else if (result->type() != SqlValueType::Null) {
         return false;
       }
     }
@@ -405,11 +405,11 @@ int main() try {
     modern_sqlite::SqlValueType type;
   };
   const std::array numeric_cases{
-      NumericCase{.text = std::string(256U, '7'), .type = modern_sqlite::SqlValueType::kReal},
+      NumericCase{.text = std::string(256U, '7'), .type = modern_sqlite::SqlValueType::Real},
       NumericCase{.text = std::string(256U, '0') + std::string{"1\0e2", 4},
-                  .type = modern_sqlite::SqlValueType::kInteger},
+                  .type = modern_sqlite::SqlValueType::Integer},
       NumericCase{.text = std::string(256U, '0') + std::string{"9007199254740992\0x", 18},
-                  .type = modern_sqlite::SqlValueType::kReal},
+                  .type = modern_sqlite::SqlValueType::Real},
   };
   constexpr std::size_t kOriginalNumericAllocationCeiling = 2;
   constexpr std::size_t kNumericStateAllocations = 1;

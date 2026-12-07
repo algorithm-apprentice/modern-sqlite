@@ -128,7 +128,7 @@ if (session.has_value()) {
   auto prepared = session->Prepare(modern_sqlite::Utf8View{"SELECT 40 + 2;"});
   if (prepared.has_value() && prepared->statement.has_value()) {
     auto step = prepared->statement->Step();
-    if (step.has_value() && *step == modern_sqlite::WriteStep::kRow) {
+    if (step.has_value() && *step == modern_sqlite::WriteStep::Row) {
       auto answer = prepared->statement->row()[0].integer_value();  // 42
     }
     [[maybe_unused]] auto done = prepared->statement->Finalize();

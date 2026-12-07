@@ -70,46 +70,46 @@ class FileReadResult {
 };
 
 enum class SyncMode : std::uint8_t {
-  kNormal,
-  kFull,
+  Normal,
+  Full,
 };
 
 struct SyncOptions {
-  SyncMode mode = SyncMode::kNormal;
+  SyncMode mode = SyncMode::Normal;
   bool data_only = false;
 
   constexpr bool operator==(const SyncOptions&) const noexcept = default;
 };
 
 enum class DatabaseLock : std::uint8_t {
-  kNone,
-  kShared,
-  kReserved,
-  kPending,
-  kExclusive,
+  None,
+  Shared,
+  Reserved,
+  Pending,
+  Exclusive,
 };
 
 // Invoked on lock contention with the number of prior busy-handler calls for
-// the current operation. Returns true to retry or false to fail with kBusy.
+// the current operation. Returns true to retry or false to fail with ErrorCode::Busy.
 using BusyHandler = std::function<bool(std::uint32_t prior_invocations)>;
 
 enum class DeviceCapability : std::uint32_t {
-  kAtomic = 1U << 0U,
-  kAtomic512 = 1U << 1U,
-  kAtomic1K = 1U << 2U,
-  kAtomic2K = 1U << 3U,
-  kAtomic4K = 1U << 4U,
-  kAtomic8K = 1U << 5U,
-  kAtomic16K = 1U << 6U,
-  kAtomic32K = 1U << 7U,
-  kAtomic64K = 1U << 8U,
-  kSafeAppend = 1U << 9U,
-  kSequential = 1U << 10U,
-  kUndeletableWhenOpen = 1U << 11U,
-  kPowersafeOverwrite = 1U << 12U,
-  kImmutable = 1U << 13U,
-  kBatchAtomic = 1U << 14U,
-  kSubpageRead = 1U << 15U,
+  Atomic = 1U << 0U,
+  Atomic512 = 1U << 1U,
+  Atomic1K = 1U << 2U,
+  Atomic2K = 1U << 3U,
+  Atomic4K = 1U << 4U,
+  Atomic8K = 1U << 5U,
+  Atomic16K = 1U << 6U,
+  Atomic32K = 1U << 7U,
+  Atomic64K = 1U << 8U,
+  SafeAppend = 1U << 9U,
+  Sequential = 1U << 10U,
+  UndeletableWhenOpen = 1U << 11U,
+  PowersafeOverwrite = 1U << 12U,
+  Immutable = 1U << 13U,
+  BatchAtomic = 1U << 14U,
+  SubpageRead = 1U << 15U,
 };
 
 class DeviceCharacteristics {
@@ -151,23 +151,23 @@ struct SharedMemoryLockRange {
 };
 
 enum class SharedMemoryMapMode : std::uint8_t {
-  kExistingOnly,
-  kExtend,
+  ExistingOnly,
+  Extend,
 };
 
 enum class SharedMemoryLockOperation : std::uint8_t {
-  kLock,
-  kUnlock,
+  Lock,
+  Unlock,
 };
 
 enum class SharedMemoryLockMode : std::uint8_t {
-  kShared,
-  kExclusive,
+  Shared,
+  Exclusive,
 };
 
 enum class SharedMemoryUnmapMode : std::uint8_t {
-  kKeep,
-  kDelete,
+  Keep,
+  Delete,
 };
 
 class File {
@@ -225,24 +225,24 @@ class File {
 };
 
 enum class FileKind : std::uint8_t {
-  kMainDatabase,
-  kTemporaryDatabase,
-  kTransientDatabase,
-  kMainJournal,
-  kTemporaryJournal,
-  kSubjournal,
-  kSuperJournal,
-  kWriteAheadLog,
+  MainDatabase,
+  TemporaryDatabase,
+  TransientDatabase,
+  MainJournal,
+  TemporaryJournal,
+  Subjournal,
+  SuperJournal,
+  WriteAheadLog,
 };
 
 enum class FileAccessMode : std::uint8_t {
-  kReadOnly,
-  kReadWrite,
+  ReadOnly,
+  ReadWrite,
 };
 
 struct FileOpenOptions {
-  FileKind kind = FileKind::kMainDatabase;
-  FileAccessMode access = FileAccessMode::kReadOnly;
+  FileKind kind = FileKind::MainDatabase;
+  FileAccessMode access = FileAccessMode::ReadOnly;
   bool create = false;
   bool exclusive_create = false;
   bool delete_on_close = false;
@@ -254,18 +254,18 @@ struct FileOpenOptions {
 
 struct OpenedFile {
   std::unique_ptr<File> file;
-  FileAccessMode access = FileAccessMode::kReadOnly;
+  FileAccessMode access = FileAccessMode::ReadOnly;
 };
 
 enum class DirectorySync : std::uint8_t {
-  kNo,
-  kYes,
+  No,
+  Yes,
 };
 
 enum class FileAccessQuery : std::uint8_t {
-  kExists,
-  kRead,
-  kReadWrite,
+  Exists,
+  Read,
+  ReadWrite,
 };
 
 using WallClockTime = std::chrono::time_point<std::chrono::system_clock, std::chrono::milliseconds>;

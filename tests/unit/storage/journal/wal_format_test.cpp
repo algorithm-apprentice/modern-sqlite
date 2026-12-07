@@ -59,7 +59,7 @@ TEST(WalFormatTest, PageSizeEncodingAndRegionMath) {
 
 TEST(WalFormatTest, WalHeaderRoundTripsAndValidatesChecksums) {
   for (const WalChecksumByteOrder order :
-       {WalChecksumByteOrder::kLittleEndian, WalChecksumByteOrder::kBigEndian}) {
+       {WalChecksumByteOrder::LittleEndian, WalChecksumByteOrder::BigEndian}) {
     WalHeader hdr{
         .checksum_order = order,
         .format_version = kWalFormatVersion,
@@ -94,7 +94,7 @@ TEST(WalFormatTest, WalHeaderRoundTripsAndValidatesChecksums) {
 
 TEST(WalFormatTest, WalFrameChainingDetectsSaltAndChecksumCorruption) {
   WalHeader hdr{
-      .checksum_order = WalChecksumByteOrder::kLittleEndian,
+      .checksum_order = WalChecksumByteOrder::LittleEndian,
       .format_version = kWalFormatVersion,
       .page_size = ByteCount{512},
       .checkpoint_sequence = 1U,

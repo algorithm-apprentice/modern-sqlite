@@ -18,30 +18,30 @@
 namespace modern_sqlite {
 
 enum class VirtualTableConstraintOp : std::uint8_t {
-  kEq = 2U,
-  kGt = 4U,
-  kLe = 8U,
-  kLt = 16U,
-  kGe = 32U,
-  kMatch = 64U,
-  kLike = 65U,
-  kGlob = 66U,
-  kRegexp = 67U,
-  kNe = 68U,
-  kIsNot = 69U,
-  kIsNotNull = 70U,
-  kIsNull = 71U,
-  kIs = 72U,
-  kLimit = 73U,
-  kOffset = 74U,
-  kFunction = 150U,
+  Eq = 2U,
+  Gt = 4U,
+  Le = 8U,
+  Lt = 16U,
+  Ge = 32U,
+  Match = 64U,
+  Like = 65U,
+  Glob = 66U,
+  Regexp = 67U,
+  Ne = 68U,
+  IsNot = 69U,
+  IsNotNull = 70U,
+  IsNull = 71U,
+  Is = 72U,
+  Limit = 73U,
+  Offset = 74U,
+  Function = 150U,
 };
 
 constexpr std::uint32_t kVirtualTableScanUnique = 1U;
 
 struct VirtualTableConstraint {
   int column = -1;
-  VirtualTableConstraintOp op = VirtualTableConstraintOp::kEq;
+  VirtualTableConstraintOp op = VirtualTableConstraintOp::Eq;
   bool usable = true;
   std::string collation_name{};
 };
@@ -82,25 +82,25 @@ struct VirtualTableSchema {
 };
 
 enum class VirtualTableConflictAction : std::uint8_t {
-  kRollback = 1U,
-  kIgnore = 2U,
-  kFail = 3U,
-  kAbort = 4U,
-  kReplace = 5U,
+  Rollback = 1U,
+  Ignore = 2U,
+  Fail = 3U,
+  Abort = 4U,
+  Replace = 5U,
 };
 
 struct VirtualTableUpdateRequest {
   enum class Kind : std::uint8_t {
-    kDelete,
-    kInsert,
-    kUpdate,
+    Delete,
+    Insert,
+    Update,
   };
 
-  Kind kind = Kind::kInsert;
+  Kind kind = Kind::Insert;
   std::optional<std::int64_t> old_rowid{};
   std::optional<std::int64_t> new_rowid{};
   std::vector<SqlValue> column_values{};
-  VirtualTableConflictAction on_conflict = VirtualTableConflictAction::kAbort;
+  VirtualTableConflictAction on_conflict = VirtualTableConflictAction::Abort;
 };
 
 struct VirtualTableContentRow {
@@ -116,12 +116,12 @@ struct VirtualTableShadowPersistence {
 
 struct VirtualTableShadowWriteOp {
   enum class Kind : std::uint8_t {
-    kUpsert,
-    kDelete,
-    kDeleteAll,
+    Upsert,
+    Delete,
+    DeleteAll,
   };
 
-  Kind kind = Kind::kUpsert;
+  Kind kind = Kind::Upsert;
   std::int64_t rowid = 0;
   std::vector<SqlValue> columns{};
 };
@@ -159,7 +159,7 @@ class VirtualTable {
 
   [[nodiscard]] virtual bool supports_update() const noexcept { return false; }
   [[nodiscard]] virtual Result<std::int64_t> Update(const VirtualTableUpdateRequest&) {
-    return std::unexpected(Error::Create(ErrorCode::kReadOnly, "virtual table is read-only"));
+    return std::unexpected(Error::Create(ErrorCode::ReadOnly, "virtual table is read-only"));
   }
   [[nodiscard]] virtual Status Begin() { return {}; }
   [[nodiscard]] virtual Status Sync() { return {}; }
@@ -167,7 +167,7 @@ class VirtualTable {
   [[nodiscard]] virtual Status Rollback() { return {}; }
   [[nodiscard]] virtual Status Rename(std::string_view) {
     return std::unexpected(
-        Error::Create(ErrorCode::kGeneric, "virtual table does not support RENAME"));
+        Error::Create(ErrorCode::Generic, "virtual table does not support RENAME"));
   }
   [[nodiscard]] virtual Status Destroy() { return {}; }
 

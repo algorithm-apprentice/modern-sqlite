@@ -59,39 +59,39 @@ inline constexpr std::size_t kMaxFastWindowRows = 250'000U;
 inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
 
 [[nodiscard]] inline bool IsFastBuiltinAggregate(BuiltinAggregateKind kind) noexcept {
-  return kind == BuiltinAggregateKind::kCount || kind == BuiltinAggregateKind::kSum ||
-         kind == BuiltinAggregateKind::kTotal || kind == BuiltinAggregateKind::kMinimum ||
-         kind == BuiltinAggregateKind::kMaximum || kind == BuiltinAggregateKind::kAverage;
+  return kind == BuiltinAggregateKind::Count || kind == BuiltinAggregateKind::Sum ||
+         kind == BuiltinAggregateKind::Total || kind == BuiltinAggregateKind::Minimum ||
+         kind == BuiltinAggregateKind::Maximum || kind == BuiltinAggregateKind::Average;
 }
 
 [[nodiscard]] inline bool IsBtreeReadCursor(const BytecodeProgram& program, CursorId id) noexcept {
   const auto storage = program.cursor(id).storage;
-  return storage == CursorStorageKind::kRowIdTable || storage == CursorStorageKind::kIndex;
+  return storage == CursorStorageKind::RowIdTable || storage == CursorStorageKind::Index;
 }
 
 [[nodiscard]] inline bool IsSupportedIntBinaryOp(BinaryOperation op) noexcept {
-  return op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract ||
-         op == BinaryOperation::kMultiply;
+  return op == BinaryOperation::Add || op == BinaryOperation::Subtract ||
+         op == BinaryOperation::Multiply;
 }
 
 [[nodiscard]] inline bool ApplyFastIntBinaryOp(BinaryOperation op, std::int64_t lhs,
                                                std::int64_t rhs, std::int64_t& out) noexcept {
   switch (op) {
-    case BinaryOperation::kAdd:
+    case BinaryOperation::Add:
       if ((rhs > 0 && lhs > std::numeric_limits<std::int64_t>::max() - rhs) ||
           (rhs < 0 && lhs < std::numeric_limits<std::int64_t>::min() - rhs)) {
         return false;
       }
       out = lhs + rhs;
       return true;
-    case BinaryOperation::kSubtract:
+    case BinaryOperation::Subtract:
       if ((rhs < 0 && lhs > std::numeric_limits<std::int64_t>::max() + rhs) ||
           (rhs > 0 && lhs < std::numeric_limits<std::int64_t>::min() + rhs)) {
         return false;
       }
       out = lhs - rhs;
       return true;
-    case BinaryOperation::kMultiply: {
+    case BinaryOperation::Multiply: {
       if (lhs == 0 || rhs == 0) {
         out = 0;
         return true;
@@ -117,7 +117,7 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
 
 [[nodiscard]] inline bool StepFastIntAgg(BuiltinAggregateKind kind, FastAggregateAccum& acc,
                                          std::int64_t val, bool is_null) noexcept {
-  if (kind == BuiltinAggregateKind::kCount) {
+  if (kind == BuiltinAggregateKind::Count) {
     if (!is_null) {
       if (acc.count == std::numeric_limits<std::int64_t>::max()) {
         return false;
@@ -131,8 +131,8 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
     acc.active = true;
     return true;
   }
-  if (kind == BuiltinAggregateKind::kSum || kind == BuiltinAggregateKind::kTotal ||
-      kind == BuiltinAggregateKind::kAverage) {
+  if (kind == BuiltinAggregateKind::Sum || kind == BuiltinAggregateKind::Total ||
+      kind == BuiltinAggregateKind::Average) {
     if ((val > 0 && acc.value > std::numeric_limits<std::int64_t>::max() - val) ||
         (val < 0 && acc.value < std::numeric_limits<std::int64_t>::min() - val) ||
         acc.count == std::numeric_limits<std::int64_t>::max()) {
@@ -143,7 +143,7 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
     acc.active = true;
     return true;
   }
-  if (kind == BuiltinAggregateKind::kMinimum) {
+  if (kind == BuiltinAggregateKind::Minimum) {
     if (!acc.has_value || val < acc.value) {
       acc.value = val;
       acc.has_value = true;
@@ -151,7 +151,7 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
     acc.active = true;
     return true;
   }
-  if (kind == BuiltinAggregateKind::kMaximum) {
+  if (kind == BuiltinAggregateKind::Maximum) {
     if (!acc.has_value || val > acc.value) {
       acc.value = val;
       acc.has_value = true;
@@ -201,9 +201,9 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
       remaining &= ~(1U << field);
       FastRecordScalar& dst = out[field_to_slot[field]];
       if (st == 0U) {
-        dst.kind = FastRecordScalarKind::kNull;
+        dst.kind = FastRecordScalarKind::Null;
       } else if (st == 8U || st == 9U) {
-        dst.kind = FastRecordScalarKind::kInteger;
+        dst.kind = FastRecordScalarKind::Integer;
         dst.integer_value = static_cast<std::int64_t>(st - 8U);
       } else if (st <= 6U) {
         const std::byte* const p = base + offset;
@@ -259,12 +259,12 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
             break;
           }
         }
-        dst.kind = FastRecordScalarKind::kInteger;
+        dst.kind = FastRecordScalarKind::Integer;
         dst.integer_value = v;
       } else if (st == 7U) {
-        dst.kind = FastRecordScalarKind::kReal;
+        dst.kind = FastRecordScalarKind::Real;
       } else {
-        dst.kind = (st & 1U) != 0U ? FastRecordScalarKind::kText : FastRecordScalarKind::kBlob;
+        dst.kind = (st & 1U) != 0U ? FastRecordScalarKind::Text : FastRecordScalarKind::Blob;
         dst.bytes_value = ByteView{base + offset, sz};
       }
     }
@@ -279,7 +279,7 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
     while (remaining != 0U) {
       const auto bit = static_cast<unsigned>(std::countr_zero(remaining));
       remaining &= remaining - 1U;
-      out[field_to_slot[bit]].kind = FastRecordScalarKind::kMissing;
+      out[field_to_slot[bit]].kind = FastRecordScalarKind::Missing;
     }
   }
   return true;
@@ -384,7 +384,7 @@ struct CompiledLikePred {
       return std::nullopt;
     }
     out_reg = rr->output;
-    return FastReadColumn{.kind = FastReadSourceKind::kRowId, .record_field = 0};
+    return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0};
   }
   if (const auto* rf = std::get_if<ReadFieldInstruction>(&insn); rf != nullptr) {
     if (rf->cursor != cursor || rf->missing_value_affinity.has_value()) {
@@ -395,15 +395,15 @@ struct CompiledLikePred {
       return std::nullopt;
     }
     const CursorFieldSource& src = cdesc.fields[rf->field.value()];
-    if (src.kind == CursorFieldSourceKind::kRowId) {
+    if (src.kind == CursorFieldSourceKind::RowId) {
       out_reg = rf->output;
-      return FastReadColumn{.kind = FastReadSourceKind::kRowId, .record_field = 0};
+      return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0};
     }
-    if (src.kind == CursorFieldSourceKind::kRecordField &&
+    if (src.kind == CursorFieldSourceKind::RecordField &&
         src.record_field <= kMaxInlineFieldIndex &&
-        src.missing_value_kind == MissingFieldValueKind::kNull) {
+        src.missing_value_kind == MissingFieldValueKind::Null) {
       out_reg = rf->output;
-      return FastReadColumn{.kind = FastReadSourceKind::kRecordField,
+      return FastReadColumn{.kind = FastReadSourceKind::RecordField,
                             .record_field = src.record_field};
     }
   }
@@ -413,12 +413,12 @@ struct CompiledLikePred {
 [[nodiscard]] inline FastRecordScalar ReadFastColumn(ByteView payload, std::int64_t rowid,
                                                      bool has_rowid, const FastReadColumn& col,
                                                      bool allow_format4) noexcept {
-  if (col.kind == FastReadSourceKind::kRowId) {
+  if (col.kind == FastReadSourceKind::RowId) {
     if (!has_rowid) {
       return {};
     }
     return FastRecordScalar{
-        .kind = FastRecordScalarKind::kInteger,
+        .kind = FastRecordScalarKind::Integer,
         .integer_value = rowid,
     };
   }
@@ -480,14 +480,14 @@ struct CompiledLikePred {
 
 [[nodiscard]] inline SqlComparison CommuteComparison(SqlComparison cmp) noexcept {
   switch (cmp) {
-    case SqlComparison::kLess:
-      return SqlComparison::kGreater;
-    case SqlComparison::kLessEqual:
-      return SqlComparison::kGreaterEqual;
-    case SqlComparison::kGreater:
-      return SqlComparison::kLess;
-    case SqlComparison::kGreaterEqual:
-      return SqlComparison::kLessEqual;
+    case SqlComparison::Less:
+      return SqlComparison::Greater;
+    case SqlComparison::LessEqual:
+      return SqlComparison::GreaterEqual;
+    case SqlComparison::Greater:
+      return SqlComparison::Less;
+    case SqlComparison::GreaterEqual:
+      return SqlComparison::LessEqual;
     default:
       return cmp;
   }
@@ -496,17 +496,17 @@ struct CompiledLikePred {
 [[nodiscard]] inline bool EvalIntComparison(SqlComparison cmp, std::int64_t lhs,
                                             std::int64_t rhs) noexcept {
   switch (cmp) {
-    case SqlComparison::kEqual:
+    case SqlComparison::Equal:
       return lhs == rhs;
-    case SqlComparison::kNotEqual:
+    case SqlComparison::NotEqual:
       return lhs != rhs;
-    case SqlComparison::kLess:
+    case SqlComparison::Less:
       return lhs < rhs;
-    case SqlComparison::kLessEqual:
+    case SqlComparison::LessEqual:
       return lhs <= rhs;
-    case SqlComparison::kGreater:
+    case SqlComparison::Greater:
       return lhs > rhs;
-    case SqlComparison::kGreaterEqual:
+    case SqlComparison::GreaterEqual:
       return lhs >= rhs;
     default:
       return false;
@@ -592,15 +592,15 @@ struct CompiledLikePred {
         if (pos + 1U >= next_idx || plan.pred_count >= kMaxFastFilterPreds ||
             cmp->left.value() >= kMaxRegs || cmp->right.value() >= kMaxRegs ||
             program.symbol(cmp->collation) != BinaryCollation().name() ||
-            (cmp->affinity != TypeAffinity::kNone && cmp->affinity != TypeAffinity::kInteger &&
-             cmp->affinity != TypeAffinity::kNumeric) ||
-            cmp->comparison == SqlComparison::kIs || cmp->comparison == SqlComparison::kIsNot) {
+            (cmp->affinity != TypeAffinity::None && cmp->affinity != TypeAffinity::Integer &&
+             cmp->affinity != TypeAffinity::Numeric) ||
+            cmp->comparison == SqlComparison::Is || cmp->comparison == SqlComparison::IsNot) {
           valid = false;
           break;
         }
         const auto* jif = std::get_if<JumpIfInstruction>(&insns[pos + 1U]);
         if (jif == nullptr || jif->input != cmp->output ||
-            jif->condition != JumpCondition::kIfFalseOrNull || jif->target.value() != next_idx) {
+            jif->condition != JumpCondition::IfFalseOrNull || jif->target.value() != next_idx) {
           valid = false;
           break;
         }
@@ -609,17 +609,17 @@ struct CompiledLikePred {
         const auto lconst = reg_to_const[cmp->left.value()];
         const auto rconst = reg_to_const[cmp->right.value()];
         if (lcol != 0xFFU && rconst.has_value() &&
-            program.constant(*rconst).type() == SqlValueType::kInteger) {
+            program.constant(*rconst).type() == SqlValueType::Integer) {
           plan.preds[plan.pred_count++] = FastFilterPred{
-              .kind = FastFilterPred::Kind::kIntCompare,
+              .kind = FastFilterPred::Kind::IntCompare,
               .read_col_slot = lcol,
               .comparison = cmp->comparison,
               .int_const = SqlValueAccess::Integer(program.constant(*rconst)),
           };
         } else if (rcol != 0xFFU && lconst.has_value() &&
-                   program.constant(*lconst).type() == SqlValueType::kInteger) {
+                   program.constant(*lconst).type() == SqlValueType::Integer) {
           plan.preds[plan.pred_count++] = FastFilterPred{
-              .kind = FastFilterPred::Kind::kIntCompare,
+              .kind = FastFilterPred::Kind::IntCompare,
               .read_col_slot = rcol,
               .comparison = CommuteComparison(cmp->comparison),
               .int_const = SqlValueAccess::Integer(program.constant(*lconst)),
@@ -640,7 +640,7 @@ struct CompiledLikePred {
         }
         const auto* jif = std::get_if<JumpIfInstruction>(&insns[pos + 1U]);
         if (jif == nullptr || jif->input != call->output ||
-            jif->condition != JumpCondition::kIfFalseOrNull || jif->target.value() != next_idx) {
+            jif->condition != JumpCondition::IfFalseOrNull || jif->target.value() != next_idx) {
           valid = false;
           break;
         }
@@ -651,13 +651,13 @@ struct CompiledLikePred {
           break;
         }
         const SqlValue& pat_val = program.constant(*pat_const);
-        if (pat_val.type() != SqlValueType::kText ||
+        if (pat_val.type() != SqlValueType::Text ||
             SqlValueAccess::Text(pat_val).bytes().size() > kMaximumLikePatternBytes) {
           valid = false;
           break;
         }
         plan.preds[plan.pred_count++] = FastFilterPred{
-            .kind = FastFilterPred::Kind::kTextLike,
+            .kind = FastFilterPred::Kind::TextLike,
             .read_col_slot = text_col,
             .pattern_const = *pat_const,
         };
@@ -687,7 +687,7 @@ struct CompiledLikePred {
           }
           op.has_argument = true;
           op.read_col_slot = reg_to_col[step->first_argument.value()];
-        } else if (bkind != BuiltinAggregateKind::kCount) {
+        } else if (bkind != BuiltinAggregateKind::Count) {
           valid = false;
           break;
         }
@@ -700,7 +700,7 @@ struct CompiledLikePred {
     }
 
     if (valid && plan.pred_count > 0U && plan.agg_count > 0U) {
-      out.kind = FastKernelKind::kFastFilteredScanAgg;
+      out.kind = FastKernelKind::FastFilteredScanAgg;
       out.entry_pc = plan.loop_pc;
       out.filtered_scan_agg = plan;
       return true;
@@ -722,7 +722,7 @@ struct CompiledLikePred {
     return false;
   }
   const OrderingRecordDescriptor& rdesc = program.relation(RelationId{0});
-  if (rdesc.relation_purpose != RelationPurpose::kLookup || rdesc.key_columns.empty() ||
+  if (rdesc.relation_purpose != RelationPurpose::Lookup || rdesc.key_columns.empty() ||
       program.symbol(rdesc.key_columns[0].collation) != BinaryCollation().name()) {
     return false;
   }
@@ -740,7 +740,7 @@ struct CompiledLikePred {
     }
     const auto* outer_next = std::get_if<NextInstruction>(&insns[outer_next_pc]);
     if (outer_next == nullptr || outer_next->next_target.value() != check_pc ||
-        program.cursor(outer_next->cursor).storage != CursorStorageKind::kRowIdTable) {
+        program.cursor(outer_next->cursor).storage != CursorStorageKind::RowIdTable) {
       continue;
     }
     const CursorId outer_cursor = outer_next->cursor;
@@ -750,7 +750,7 @@ struct CompiledLikePred {
     const auto* rew_b = std::get_if<RewindInstruction>(&insns[check_pc + 2U]);
     if (open_b == nullptr || rew_b == nullptr || open_b->cursor != rew_b->cursor ||
         open_b->cursor == outer_cursor ||
-        program.cursor(open_b->cursor).storage != CursorStorageKind::kRowIdTable) {
+        program.cursor(open_b->cursor).storage != CursorStorageKind::RowIdTable) {
       continue;
     }
     const CursorId build_cursor = open_b->cursor;
@@ -810,7 +810,7 @@ struct CompiledLikePred {
       continue;
     }
     const auto* jnull = std::get_if<JumpIfInstruction>(&insns[ppos]);
-    if (jnull == nullptr || jnull->condition != JumpCondition::kIfNull ||
+    if (jnull == nullptr || jnull->condition != JumpCondition::IfNull ||
         jnull->input != outer_key_reg || jnull->target.value() != outer_next_pc) {
       continue;
     }
@@ -823,12 +823,12 @@ struct CompiledLikePred {
         ++ppos;
       }
     }
-    TypeAffinity key_affinity = TypeAffinity::kNone;
+    TypeAffinity key_affinity = TypeAffinity::None;
     if (ppos < outer_next_pc) {
       if (const auto* aff = std::get_if<ApplyAffinityInstruction>(&insns[ppos]); aff != nullptr) {
         if (aff->input != probe_key_reg ||
-            (aff->affinity != TypeAffinity::kNone && aff->affinity != TypeAffinity::kInteger &&
-             aff->affinity != TypeAffinity::kNumeric)) {
+            (aff->affinity != TypeAffinity::None && aff->affinity != TypeAffinity::Integer &&
+             aff->affinity != TypeAffinity::Numeric)) {
           continue;
         }
         probe_key_reg = aff->output;
@@ -842,7 +842,7 @@ struct CompiledLikePred {
     const auto* seek_p = std::get_if<SeekRelationPrefixInstruction>(&insns[ppos]);
     if (seek_p == nullptr || seek_p->first_key != probe_key_reg || seek_p->key_count != 1U ||
         seek_p->missing_target.value() != outer_next_pc ||
-        program.cursor(seek_p->cursor).storage != CursorStorageKind::kEphemeralIndex) {
+        program.cursor(seek_p->cursor).storage != CursorStorageKind::EphemeralIndex) {
       continue;
     }
     const CursorId view_cursor = seek_p->cursor;
@@ -855,11 +855,11 @@ struct CompiledLikePred {
 
     // Parse inner aggregate body: inner_pc .. outer_next_pc - 2
     struct JoinRegOrigin {
-      enum class Kind : std::uint8_t { kNone = 0, kCol = 1, kBinary = 2 };
-      Kind kind = Kind::kNone;
+      enum class Kind : std::uint8_t { None = 0, Col = 1, Binary = 2 };
+      Kind kind = Kind::None;
       bool lhs_is_outer = false;
       bool rhs_is_outer = false;
-      BinaryOperation op = BinaryOperation::kAdd;
+      BinaryOperation op = BinaryOperation::Add;
       FastReadColumn lhs_col{};
       FastReadColumn rhs_col{};
     };
@@ -887,7 +887,7 @@ struct CompiledLikePred {
           break;
         }
         origins[out_reg.value()] = JoinRegOrigin{
-            .kind = JoinRegOrigin::Kind::kCol,
+            .kind = JoinRegOrigin::Kind::Col,
             .lhs_is_outer = true,
             .lhs_col = *src,
         };
@@ -905,7 +905,7 @@ struct CompiledLikePred {
           break;
         }
         const CursorFieldSource& vsrc = vdesc.fields[rf->field.value()];
-        if (vsrc.kind != CursorFieldSourceKind::kRecordField ||
+        if (vsrc.kind != CursorFieldSourceKind::RecordField ||
             vsrc.record_field >= build_col_count) {
           body_ok = false;
           break;
@@ -922,7 +922,7 @@ struct CompiledLikePred {
           }
         }
         origins[rf->output.value()] = JoinRegOrigin{
-            .kind = JoinRegOrigin::Kind::kCol,
+            .kind = JoinRegOrigin::Kind::Col,
             .lhs_is_outer = false,
             .lhs_col = build_cols[bf],
         };
@@ -937,12 +937,12 @@ struct CompiledLikePred {
         }
         const JoinRegOrigin& lo = origins[bin->left.value()];
         const JoinRegOrigin& ro = origins[bin->right.value()];
-        if (lo.kind != JoinRegOrigin::Kind::kCol || ro.kind != JoinRegOrigin::Kind::kCol) {
+        if (lo.kind != JoinRegOrigin::Kind::Col || ro.kind != JoinRegOrigin::Kind::Col) {
           body_ok = false;
           break;
         }
         origins[bin->output.value()] = JoinRegOrigin{
-            .kind = JoinRegOrigin::Kind::kBinary,
+            .kind = JoinRegOrigin::Kind::Binary,
             .lhs_is_outer = lo.lhs_is_outer,
             .rhs_is_outer = ro.lhs_is_outer,
             .op = bin->operation,
@@ -972,18 +972,18 @@ struct CompiledLikePred {
             break;
           }
           const JoinRegOrigin& ao = origins[sa->first_argument.value()];
-          if (ao.kind == JoinRegOrigin::Kind::kNone) {
+          if (ao.kind == JoinRegOrigin::Kind::None) {
             body_ok = false;
             break;
           }
           term.has_argument = true;
-          term.is_binary = (ao.kind == JoinRegOrigin::Kind::kBinary);
+          term.is_binary = (ao.kind == JoinRegOrigin::Kind::Binary);
           term.binary_op = ao.op;
           term.lhs_is_outer = ao.lhs_is_outer;
           term.rhs_is_outer = ao.rhs_is_outer;
           term.lhs_col = ao.lhs_col;
           term.rhs_col = ao.rhs_col;
-        } else if (bkind != BuiltinAggregateKind::kCount) {
+        } else if (bkind != BuiltinAggregateKind::Count) {
           body_ok = false;
           break;
         }
@@ -995,7 +995,7 @@ struct CompiledLikePred {
     }
 
     if (body_ok && plan.agg_count > 0U) {
-      out.kind = FastKernelKind::kFastHashJoinAgg;
+      out.kind = FastKernelKind::FastHashJoinAgg;
       out.entry_pc = plan.check_pc;
       out.hash_join_agg = plan;
       return true;
@@ -1024,33 +1024,33 @@ struct CompiledLikePred {
   const WindowInvocationDescriptor& inv = wdesc.invocations[0];
   const RuntimeWindowInvocation& inv_rt = windows[0].invocations[0];
   if (inv.partition_by.size() > 1U || inv.order_by.size() != 1U || inv.filter_field.has_value() ||
-      inv.exclude != BytecodeWindowFrameExclude::kNoOthers) {
+      inv.exclude != BytecodeWindowFrameExclude::NoOthers) {
     return false;
   }
   if (inv.partition_by.size() == 1U &&
-      (inv.partition_by[0].null_placement != BytecodeNullPlacement::kFirst ||
+      (inv.partition_by[0].null_placement != BytecodeNullPlacement::First ||
        inv_rt.partition_collations[0]->name() != BinaryCollation().name())) {
     return false;
   }
-  if (inv.order_by[0].null_placement != BytecodeNullPlacement::kFirst ||
+  if (inv.order_by[0].null_placement != BytecodeNullPlacement::First ||
       inv_rt.order_collations[0]->name() != BinaryCollation().name()) {
     return false;
   }
-  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::kOther;
+  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::Other;
   bool has_agg_arg = false;
   std::uint8_t agg_arg_col = 0U;
-  if (inv.kind == BytecodeWindowFunctionKind::kAggregate) {
+  if (inv.kind == BytecodeWindowFunctionKind::Aggregate) {
     if (inv_rt.aggregate_function == nullptr) {
       return false;
     }
     agg_kind = inv_rt.aggregate_function->builtin_kind();
-    if (agg_kind != BuiltinAggregateKind::kSum && agg_kind != BuiltinAggregateKind::kTotal &&
-        agg_kind != BuiltinAggregateKind::kCount) {
+    if (agg_kind != BuiltinAggregateKind::Sum && agg_kind != BuiltinAggregateKind::Total &&
+        agg_kind != BuiltinAggregateKind::Count) {
       return false;
     }
-    if (inv.start_kind != BytecodeWindowFrameBoundKind::kUnboundedPreceding ||
-        (inv.end_kind != BytecodeWindowFrameBoundKind::kCurrentRow &&
-         inv.end_kind != BytecodeWindowFrameBoundKind::kUnboundedFollowing) ||
+    if (inv.start_kind != BytecodeWindowFrameBoundKind::UnboundedPreceding ||
+        (inv.end_kind != BytecodeWindowFrameBoundKind::CurrentRow &&
+         inv.end_kind != BytecodeWindowFrameBoundKind::UnboundedFollowing) ||
         inv.argument_fields.size() > 1U) {
       return false;
     }
@@ -1058,9 +1058,9 @@ struct CompiledLikePred {
       has_agg_arg = true;
       agg_arg_col = static_cast<std::uint8_t>(inv.argument_fields[0]);
     }
-  } else if (inv.kind != BytecodeWindowFunctionKind::kRowNumber &&
-             inv.kind != BytecodeWindowFunctionKind::kRank &&
-             inv.kind != BytecodeWindowFunctionKind::kDenseRank) {
+  } else if (inv.kind != BytecodeWindowFunctionKind::RowNumber &&
+             inv.kind != BytecodeWindowFunctionKind::Rank &&
+             inv.kind != BytecodeWindowFunctionKind::DenseRank) {
     return false;
   }
 
@@ -1105,7 +1105,7 @@ struct CompiledLikePred {
   if (cls_tbl == nullptr || nxt_tbl == nullptr || ins_in == nullptr ||
       cls_tbl->cursor != nxt_tbl->cursor || ins_in->relation != ev.input_relation ||
       ins_in->value_count != wdesc.input_field_count ||
-      program.cursor(cls_tbl->cursor).storage != CursorStorageKind::kRowIdTable) {
+      program.cursor(cls_tbl->cursor).storage != CursorStorageKind::RowIdTable) {
     return false;
   }
   const CursorId tbl_cursor = cls_tbl->cursor;
@@ -1147,8 +1147,8 @@ struct CompiledLikePred {
   }
   const CursorId out_cursor = open_out->cursor;
   const ReadCursorDescriptor& odesc = program.cursor(out_cursor);
-  if (odesc.storage != CursorStorageKind::kEphemeralTable &&
-      odesc.storage != CursorStorageKind::kEphemeralIndex) {
+  if (odesc.storage != CursorStorageKind::EphemeralTable &&
+      odesc.storage != CursorStorageKind::EphemeralIndex) {
     return false;
   }
   f += 4U;
@@ -1165,7 +1165,7 @@ struct CompiledLikePred {
       return false;
     }
     const CursorFieldSource& osrc = odesc.fields[rf->field.value()];
-    if (osrc.kind != CursorFieldSourceKind::kRecordField || osrc.record_field == 0U ||
+    if (osrc.kind != CursorFieldSourceKind::RecordField || osrc.record_field == 0U ||
         osrc.record_field > wdesc.passthrough_count + 1U) {
       return false;
     }
@@ -1197,9 +1197,9 @@ struct CompiledLikePred {
     const auto* j_done = std::get_if<JumpIfInstruction>(&insns[f + 2U]);
     const auto* nxt_out = std::get_if<NextInstruction>(&insns[f + 3U]);
     if (j_unlim != nullptr && dec != nullptr && j_done != nullptr && nxt_out != nullptr &&
-        j_unlim->condition == JumpCondition::kIfTrue && j_unlim->target.value() == f + 3U &&
-        dec->operation == BinaryOperation::kSubtract && dec->output == dec->left &&
-        j_done->condition == JumpCondition::kIfFalse && j_done->input == dec->output &&
+        j_unlim->condition == JumpCondition::IfTrue && j_unlim->target.value() == f + 3U &&
+        dec->operation == BinaryOperation::Subtract && dec->output == dec->left &&
+        j_done->condition == JumpCondition::IfFalse && j_done->input == dec->output &&
         j_done->target.value() < insns.size() &&
         std::holds_alternative<HaltInstruction>(insns[j_done->target.value()]) &&
         nxt_out->cursor == out_cursor && nxt_out->next_target.value() == out_loop_pc) {
@@ -1236,10 +1236,10 @@ struct CompiledLikePred {
   plan.has_partition = !inv.partition_by.empty();
   if (plan.has_partition) {
     plan.partition_input_col = static_cast<std::uint8_t>(inv.partition_by[0].field_index);
-    plan.partition_desc = inv.partition_by[0].order == BytecodeSortOrder::kDescending;
+    plan.partition_desc = inv.partition_by[0].order == BytecodeSortOrder::Descending;
   }
   plan.order_input_col = static_cast<std::uint8_t>(inv.order_by[0].field_index);
-  plan.order_desc = inv.order_by[0].order == BytecodeSortOrder::kDescending;
+  plan.order_desc = inv.order_by[0].order == BytecodeSortOrder::Descending;
   plan.win_kind = inv.kind;
   plan.agg_kind = agg_kind;
   plan.has_agg_arg = has_agg_arg;
@@ -1251,7 +1251,7 @@ struct CompiledLikePred {
   plan.limit_one_reg = limit_one_reg;
   plan.unlimited_reg = unlimited_reg;
 
-  out.kind = FastKernelKind::kFastWindowQuery;
+  out.kind = FastKernelKind::FastWindowQuery;
   out.entry_pc = plan.open_tbl_pc;
   out.window_query = plan;
   return true;
@@ -1271,17 +1271,17 @@ bool Vm::Impl::TryAnalyzeJoinFilterWindowKernels() noexcept {
 
 Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
     std::uint64_t& step_instruction_count) {
-  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::kFour;
+  const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
 
   switch (fast_kernels_.kind) {
     // ========================================================================
     // Executor 1: Filtered / LIKE Global Scan Aggregate
     // ========================================================================
-    case FastKernelKind::kFastFilteredScanAgg: {
+    case FastKernelKind::FastFilteredScanAgg: {
       const FastFilteredScanAggPlan& plan = fast_kernels_.filtered_scan_agg;
       RuntimeCursor& rt = cursors_[plan.cursor.value()];
       if (rt.row_state != RuntimeCursor::RowState::Ordinary) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
 
       std::array<FastAggregateAccum, kMaxFastAggregates> accs{};
@@ -1289,7 +1289,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         RuntimeAggregate& agg_rt = aggregates_[plan.aggs[a].aggregate_index];
         if (!agg_rt.state.has_value() ||
             !agg_rt.function->TryReadFastAccum(*agg_rt.state, accs[a])) {
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
         }
       }
       const auto commit_aggs = [&]() noexcept {
@@ -1301,7 +1301,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
 
       std::array<CompiledLikePred, kMaxFastFilterPreds> like_preds{};
       for (std::uint8_t p = 0U; p < plan.pred_count; ++p) {
-        if (plan.preds[p].kind == FastFilterPred::Kind::kTextLike) {
+        if (plan.preds[p].kind == FastFilterPred::Kind::TextLike) {
           like_preds[p] = CompileLikePattern(
               SqlValueAccess::Text(program_->constant(plan.preds[p].pattern_const)).bytes());
         }
@@ -1312,7 +1312,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
       bool can_single_pass = true;
       std::array<std::uint8_t, 32> field_to_slot{};
       for (std::uint8_t c = 0U; c < plan.read_col_count; ++c) {
-        if (plan.read_cols[c].kind == FastReadSourceKind::kRowId) {
+        if (plan.read_cols[c].kind == FastReadSourceKind::RowId) {
           need_rowid = true;
         } else if (plan.read_cols[c].record_field < 32U) {
           need_record_mask |= (1U << plan.read_cols[c].record_field);
@@ -1340,8 +1340,8 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               return;
             }
             for (std::uint8_t c = 0U; c < plan.read_col_count; ++c) {
-              if (plan.read_cols[c].kind == FastReadSourceKind::kRowId) {
-                cols[c].kind = FastRecordScalarKind::kInteger;
+              if (plan.read_cols[c].kind == FastReadSourceKind::RowId) {
+                cols[c].kind = FastRecordScalarKind::Integer;
                 cols[c].integer_value = rid;
               }
             }
@@ -1355,12 +1355,11 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         for (std::uint8_t p = 0U; p < plan.pred_count; ++p) {
           const FastFilterPred& pred = plan.preds[p];
           const FastRecordScalar& val = cols[pred.read_col_slot];
-          if (val.kind == FastRecordScalarKind::kNull ||
-              val.kind == FastRecordScalarKind::kMissing) {
+          if (val.kind == FastRecordScalarKind::Null || val.kind == FastRecordScalarKind::Missing) {
             return;
           }
-          if (pred.kind == FastFilterPred::Kind::kIntCompare) {
-            if (val.kind != FastRecordScalarKind::kInteger) {
+          if (pred.kind == FastFilterPred::Kind::IntCompare) {
+            if (val.kind != FastRecordScalarKind::Integer) {
               need_fallback = true;
               return;
             }
@@ -1368,7 +1367,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               return;
             }
           } else {
-            if (val.kind != FastRecordScalarKind::kText) {
+            if (val.kind != FastRecordScalarKind::Text) {
               need_fallback = true;
               return;
             }
@@ -1389,10 +1388,10 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
             }
           } else {
             const FastRecordScalar& val = cols[op.read_col_slot];
-            if (val.kind == FastRecordScalarKind::kNull ||
-                val.kind == FastRecordScalarKind::kMissing) {
+            if (val.kind == FastRecordScalarKind::Null ||
+                val.kind == FastRecordScalarKind::Missing) {
               (void)StepFastIntAgg(op.kind, trial[a], 0, true);
-            } else if (val.kind == FastRecordScalarKind::kInteger) {
+            } else if (val.kind == FastRecordScalarKind::Integer) {
               if (!StepFastIntAgg(op.kind, trial[a], val.integer_value, false)) {
                 need_fallback = true;
                 return;
@@ -1414,8 +1413,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         std::uint64_t rows_scanned = 0U;
         while (true) {
           if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
-            return std::unexpected(
-                VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+            return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
           }
           BtreeLeafBatch batch{};
           if (!cursor.TryBorrowLeafBatch(batch)) {
@@ -1428,7 +1426,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
                   commit_aggs();
                   rt.ClearRecordCache();
                   program_counter_ = plan.loop_pc;
-                  return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+                  return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
                 }
                 ++rows_scanned;
                 auto adv = cursor.Next();
@@ -1444,7 +1442,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
             commit_aggs();
             rt.ClearRecordCache();
             program_counter_ = plan.loop_pc;
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
           }
           for (std::size_t idx = batch.current_index; idx < batch.cell_count; ++idx) {
             ByteView payload{};
@@ -1456,7 +1454,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               commit_aggs();
               rt.ClearRecordCache();
               program_counter_ = plan.loop_pc;
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
             }
             bool need_fb = false;
             eval_row(payload, rid, kIsTable, need_fb);
@@ -1465,7 +1463,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               commit_aggs();
               rt.ClearRecordCache();
               program_counter_ = plan.loop_pc;
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
             }
             ++rows_scanned;
           }
@@ -1481,7 +1479,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         commit_aggs();
         rt.ClearRecordCache();
         step_instruction_count += rows_scanned * 4U + 4U;
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kJumpToPc,
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::JumpToPc,
                                  .next_pc = plan.next_pc + 1U};
       };
 
@@ -1491,24 +1489,24 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
       if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
         return run_cursor(*idx);
       }
-      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
     }
 
     // ========================================================================
     // Executor 2: Automatic-Index L1-Resident Hash Join Aggregate
     // ========================================================================
-    case FastKernelKind::kFastHashJoinAgg: {
+    case FastKernelKind::FastHashJoinAgg: {
       const FastHashJoinAggPlan& plan = fast_kernels_.hash_join_agg;
       if (database_ == nullptr) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
       RuntimeCursor& outer_rt = cursors_[plan.outer_cursor.value()];
       if (outer_rt.row_state != RuntimeCursor::RowState::Ordinary) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
       auto* outer_tbl = std::get_if<TableBtreeCursor>(&outer_rt.storage);
       if (outer_tbl == nullptr) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
 
       std::array<FastAggregateAccum, kMaxFastAggregates> accs{};
@@ -1516,7 +1514,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         RuntimeAggregate& agg_rt = aggregates_[plan.aggs[a].aggregate_index];
         if (!agg_rt.state.has_value() ||
             !agg_rt.function->TryReadFastAccum(*agg_rt.state, accs[a])) {
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
         }
       }
       const auto commit_aggs = [&]() noexcept {
@@ -1547,23 +1545,23 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         if (!bfirst.has_value()) {
           return std::unexpected(std::move(bfirst.error()));
         }
-        const bool build_need_rowid = plan.build_key_col.kind == FastReadSourceKind::kRowId ||
+        const bool build_need_rowid = plan.build_key_col.kind == FastReadSourceKind::RowId ||
                                       (plan.has_build_payload_col &&
-                                       plan.build_payload_col.kind == FastReadSourceKind::kRowId);
+                                       plan.build_payload_col.kind == FastReadSourceKind::RowId);
         if (*bfirst) {
           while (true) {
             if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
               return std::unexpected(
-                  VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+                  VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
             }
             BtreeLeafBatch batch{};
             if (!opened_build->TryBorrowLeafBatch(batch)) {
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                        .disable_fast_entry = true};
             }
             if (entries.size() + (batch.cell_count - batch.current_index) >
                 kMaxFastHashJoinBuildRows) {
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                        .disable_fast_entry = true};
             }
             for (std::size_t idx = batch.current_index; idx < batch.cell_count; ++idx) {
@@ -1571,17 +1569,16 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               std::int64_t rid = 0;
               if (!batch.page->TryDecodeLeafLocalCell(idx, payload,
                                                       build_need_rowid ? &rid : nullptr)) {
-                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                          .disable_fast_entry = true};
               }
               const FastRecordScalar k =
                   ReadFastColumn(payload, rid, true, plan.build_key_col, allow_format4);
-              if (k.kind == FastRecordScalarKind::kNull ||
-                  k.kind == FastRecordScalarKind::kMissing) {
+              if (k.kind == FastRecordScalarKind::Null || k.kind == FastRecordScalarKind::Missing) {
                 continue;
               }
-              if (k.kind != FastRecordScalarKind::kInteger) {
-                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              if (k.kind != FastRecordScalarKind::Integer) {
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                          .disable_fast_entry = true};
               }
               std::int64_t pv = 0;
@@ -1589,13 +1586,13 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               if (plan.has_build_payload_col) {
                 const FastRecordScalar pcol =
                     ReadFastColumn(payload, rid, true, plan.build_payload_col, allow_format4);
-                if (pcol.kind == FastRecordScalarKind::kNull ||
-                    pcol.kind == FastRecordScalarKind::kMissing) {
+                if (pcol.kind == FastRecordScalarKind::Null ||
+                    pcol.kind == FastRecordScalarKind::Missing) {
                   pnull = true;
-                } else if (pcol.kind == FastRecordScalarKind::kInteger) {
+                } else if (pcol.kind == FastRecordScalarKind::Integer) {
                   pv = pcol.integer_value;
                 } else {
-                  return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+                  return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                            .disable_fast_entry = true};
                 }
               }
@@ -1619,7 +1616,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         if (entries.empty()) {
           step_instruction_count += 16U;
           outer_rt.ClearRecordCache();
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kJumpToPc,
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::JumpToPc,
                                    .next_pc = plan.outer_next_pc + 1U};
         }
 
@@ -1636,14 +1633,14 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         }
 
         // 2. Stream outer table via BtreeLeafBatch and probe L1 hash table directly.
-        bool outer_need_rowid = plan.outer_key_col.kind == FastReadSourceKind::kRowId;
+        bool outer_need_rowid = plan.outer_key_col.kind == FastReadSourceKind::RowId;
         for (std::uint8_t a = 0U; a < plan.agg_count; ++a) {
           const JoinAggTerm& t = plan.aggs[a];
-          if (t.has_argument && t.lhs_is_outer && t.lhs_col.kind == FastReadSourceKind::kRowId) {
+          if (t.has_argument && t.lhs_is_outer && t.lhs_col.kind == FastReadSourceKind::RowId) {
             outer_need_rowid = true;
           }
           if (t.has_argument && t.is_binary && t.rhs_is_outer &&
-              t.rhs_col.kind == FastReadSourceKind::kRowId) {
+              t.rhs_col.kind == FastReadSourceKind::RowId) {
             outer_need_rowid = true;
           }
         }
@@ -1655,15 +1652,14 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
 
         while (true) {
           if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
-            return std::unexpected(
-                VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+            return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
           }
           BtreeLeafBatch batch{};
           if (!outer_tbl->TryBorrowLeafBatch(batch)) {
             commit_aggs();
             outer_rt.ClearRecordCache();
             program_counter_ = plan.check_pc;
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                      .disable_fast_entry = true};
           }
           for (std::size_t idx = batch.current_index; idx < batch.cell_count; ++idx) {
@@ -1675,22 +1671,21 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               commit_aggs();
               outer_rt.ClearRecordCache();
               program_counter_ = plan.check_pc;
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                        .disable_fast_entry = true};
             }
             const FastRecordScalar ok =
                 ReadFastColumn(opayload, orid, true, plan.outer_key_col, allow_format4);
-            if (ok.kind == FastRecordScalarKind::kNull ||
-                ok.kind == FastRecordScalarKind::kMissing) {
+            if (ok.kind == FastRecordScalarKind::Null || ok.kind == FastRecordScalarKind::Missing) {
               ++outer_rows;
               continue;
             }
-            if (ok.kind != FastRecordScalarKind::kInteger) {
+            if (ok.kind != FastRecordScalarKind::Integer) {
               outer_tbl->CommitLeafIndex(idx);
               commit_aggs();
               outer_rt.ClearRecordCache();
               program_counter_ = plan.check_pc;
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                        .disable_fast_entry = true};
             }
             ++outer_rows;
@@ -1729,12 +1724,12 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
                   if (is_outer) {
                     const FastRecordScalar s =
                         ReadFastColumn(opayload, orid, true, col, allow_format4);
-                    if (s.kind == FastRecordScalarKind::kNull ||
-                        s.kind == FastRecordScalarKind::kMissing) {
+                    if (s.kind == FastRecordScalarKind::Null ||
+                        s.kind == FastRecordScalarKind::Missing) {
                       out = JoinSideVal{.val = 0, .is_null = true};
                       return true;
                     }
-                    if (s.kind != FastRecordScalarKind::kInteger) {
+                    if (s.kind != FastRecordScalarKind::Integer) {
                       return false;
                     }
                     out = JoinSideVal{.val = s.integer_value, .is_null = false};
@@ -1785,7 +1780,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               commit_aggs();
               outer_rt.ClearRecordCache();
               program_counter_ = plan.check_pc;
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                        .disable_fast_entry = true};
             }
             for (std::uint8_t a = 0U; a < plan.agg_count; ++a) {
@@ -1806,10 +1801,10 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         outer_rt.ClearRecordCache();
         step_instruction_count +=
             static_cast<std::uint64_t>(entries.size()) * 4U + outer_rows * 4U + match_rows * 4U;
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kJumpToPc,
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::JumpToPc,
                                  .next_pc = plan.outer_next_pc + 1U};
       } catch (const std::bad_alloc&) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                  .disable_fast_entry = true};
       }
     }
@@ -1817,32 +1812,32 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
     // ========================================================================
     // Executor 3: Leaf-Batch Single-Window Query (zero ephemeral relation I/O)
     // ========================================================================
-    case FastKernelKind::kFastWindowQuery: {
+    case FastKernelKind::FastWindowQuery: {
       const FastWindowQueryPlan& plan = fast_kernels_.window_query;
       if (database_ == nullptr) {
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
 
       std::size_t limit_count = std::numeric_limits<std::size_t>::max();
       if (plan.has_limit) {
         const SqlValue& unlim_val = registers_[plan.unlimited_reg.value()];
         const bool unlimited =
-            unlim_val.type() == SqlValueType::kInteger && SqlValueAccess::Integer(unlim_val) != 0;
+            unlim_val.type() == SqlValueType::Integer && SqlValueAccess::Integer(unlim_val) != 0;
         if (!unlimited) {
           const SqlValue& lim_val = registers_[plan.limit_reg.value()];
           const SqlValue& one_val = registers_[plan.limit_one_reg.value()];
-          if (lim_val.type() != SqlValueType::kInteger ||
-              one_val.type() != SqlValueType::kInteger || SqlValueAccess::Integer(one_val) != 1) {
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+          if (lim_val.type() != SqlValueType::Integer || one_val.type() != SqlValueType::Integer ||
+              SqlValueAccess::Integer(one_val) != 1) {
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
           }
           const std::int64_t lim = SqlValueAccess::Integer(lim_val);
           if (lim <= 0) {
             relations_[plan.input_relation.value()].reset();
             relations_[plan.output_relation.value()].reset();
             ClearExecution();
-            state_ = VmState::kDone;
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kReturnStep,
-                                     .step = VmStep::kDone};
+            state_ = VmState::Done;
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::ReturnStep,
+                                     .step = VmStep::Done};
           }
           limit_count = static_cast<std::size_t>(lim);
         }
@@ -1871,8 +1866,8 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         std::vector<PartInfo> parts;
         std::vector<std::uint32_t> part_buckets;
         constexpr std::uint32_t kEmptyPart = std::numeric_limits<std::uint32_t>::max();
-        enum class PartType : std::uint8_t { kNone = 0, kText = 1, kInteger = 2 };
-        PartType part_type = PartType::kNone;
+        enum class PartType : std::uint8_t { None = 0, Text = 1, Integer = 2 };
+        PartType part_type = PartType::None;
 
         // Deduplicate input columns for single-pass record decoding.
         std::array<FastReadColumn, kMaxFastReadCols> uniq_cols{};
@@ -1887,7 +1882,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
           input_to_slot[c] = slot;
         }
         for (std::uint8_t s = 0U; s < uniq_count; ++s) {
-          if (uniq_cols[s].kind == FastReadSourceKind::kRowId) {
+          if (uniq_cols[s].kind == FastReadSourceKind::RowId) {
             need_rowid = true;
           } else if (uniq_cols[s].record_field < 32U) {
             need_record_mask |= (1U << uniq_cols[s].record_field);
@@ -1919,9 +1914,9 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
           relations_[plan.input_relation.value()].reset();
           relations_[plan.output_relation.value()].reset();
           ClearExecution();
-          state_ = VmState::kDone;
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kReturnStep,
-                                   .step = VmStep::kDone};
+          state_ = VmState::Done;
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::ReturnStep,
+                                   .step = VmStep::Done};
         }
 
         const auto rehash_parts = [&]() {
@@ -1952,35 +1947,34 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
 
         while (true) {
           if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
-            return std::unexpected(
-                VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+            return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
           }
           BtreeLeafBatch batch{};
           if (!opened->TryBorrowLeafBatch(batch)) {
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                      .disable_fast_entry = true};
           }
           if (rows.size() + (batch.cell_count - batch.current_index) > kMaxFastWindowRows) {
-            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+            return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                      .disable_fast_entry = true};
           }
           for (std::size_t idx = batch.current_index; idx < batch.cell_count; ++idx) {
             ByteView payload{};
             std::int64_t rid = 0;
             if (!batch.page->TryDecodeLeafLocalCell(idx, payload, need_rowid ? &rid : nullptr)) {
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                        .disable_fast_entry = true};
             }
             if (can_single_pass && need_record_mask != 0U) {
               if (!TryDecodeRecordFieldsFast(payload, need_record_mask, field_to_slot, cols.data(),
                                              allow_format4)) {
-                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                          .disable_fast_entry = true};
               }
               if (need_rowid) {
                 for (std::uint8_t s = 0U; s < uniq_count; ++s) {
-                  if (uniq_cols[s].kind == FastReadSourceKind::kRowId) {
-                    cols[s].kind = FastRecordScalarKind::kInteger;
+                  if (uniq_cols[s].kind == FastReadSourceKind::RowId) {
+                    cols[s].kind = FastRecordScalarKind::Integer;
                     cols[s].integer_value = rid;
                   }
                 }
@@ -1993,8 +1987,8 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
 
             CompactWinRow r{};
             const FastRecordScalar& oc = cols[ord_slot];
-            if (oc.kind != FastRecordScalarKind::kInteger) {
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+            if (oc.kind != FastRecordScalarKind::Integer) {
+              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                        .disable_fast_entry = true};
             }
             r.ord = oc.integer_value;
@@ -2004,26 +1998,26 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
                 continue;
               }
               const FastRecordScalar& ps = cols[input_to_slot[p]];
-              if (ps.kind == FastRecordScalarKind::kNull ||
-                  ps.kind == FastRecordScalarKind::kMissing) {
+              if (ps.kind == FastRecordScalarKind::Null ||
+                  ps.kind == FastRecordScalarKind::Missing) {
                 r.flags |= static_cast<std::uint8_t>(1U << p);
-              } else if (ps.kind == FastRecordScalarKind::kInteger) {
+              } else if (ps.kind == FastRecordScalarKind::Integer) {
                 r.pass[p] = ps.integer_value;
               } else {
-                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                          .disable_fast_entry = true};
               }
             }
 
             if (plan.has_agg_arg) {
               const FastRecordScalar& ac = cols[agg_slot];
-              if (ac.kind == FastRecordScalarKind::kNull ||
-                  ac.kind == FastRecordScalarKind::kMissing) {
+              if (ac.kind == FastRecordScalarKind::Null ||
+                  ac.kind == FastRecordScalarKind::Missing) {
                 r.flags |= 4U;
-              } else if (ac.kind == FastRecordScalarKind::kInteger) {
+              } else if (ac.kind == FastRecordScalarKind::Integer) {
                 r.val = ac.integer_value;
               } else {
-                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                          .disable_fast_entry = true};
               }
             }
@@ -2031,11 +2025,11 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
             if (plan.has_partition) {
               const FastRecordScalar& pc = cols[part_slot];
               std::uint32_t pid = kEmptyPart;
-              if (pc.kind == FastRecordScalarKind::kText) {
-                if (part_type == PartType::kNone) {
-                  part_type = PartType::kText;
-                } else if (part_type != PartType::kText) {
-                  return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              if (pc.kind == FastRecordScalarKind::Text) {
+                if (part_type == PartType::None) {
+                  part_type = PartType::Text;
+                } else if (part_type != PartType::Text) {
+                  return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                            .disable_fast_entry = true};
                 }
                 const std::string_view sv{reinterpret_cast<const char*>(pc.bytes_value.data()),
@@ -2048,7 +2042,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
                   const std::uint32_t cur = part_buckets[slot];
                   if (cur == kEmptyPart) {
                     if (text_arena.size() > std::numeric_limits<std::uint32_t>::max() - sv.size()) {
-                      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+                      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                                .disable_fast_entry = true};
                     }
                     pid = static_cast<std::uint32_t>(parts.size());
@@ -2076,11 +2070,11 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
                   }
                   slot = (slot + 1U) & mask;
                 }
-              } else if (pc.kind == FastRecordScalarKind::kInteger) {
-                if (part_type == PartType::kNone) {
-                  part_type = PartType::kInteger;
-                } else if (part_type != PartType::kInteger) {
-                  return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+              } else if (pc.kind == FastRecordScalarKind::Integer) {
+                if (part_type == PartType::None) {
+                  part_type = PartType::Integer;
+                } else if (part_type != PartType::Integer) {
+                  return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                            .disable_fast_entry = true};
                 }
                 const std::int64_t kv = pc.integer_value;
@@ -2111,7 +2105,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
                   slot = (slot + 1U) & mask;
                 }
               } else {
-                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                          .disable_fast_entry = true};
               }
               r.part_id = pid;
@@ -2152,8 +2146,8 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
             const std::uint8_t src = plan.out_src_fields[oi];
             if (src < plan.passthrough_count) {
               out_row.values[oi] = ((r.flags & static_cast<std::uint8_t>(1U << src)) != 0U)
-                                       ? FastGroupValue{.kind = FastGroupValue::Kind::kNull}
-                                       : FastGroupValue{.kind = FastGroupValue::Kind::kInteger,
+                                       ? FastGroupValue{.kind = FastGroupValue::Kind::Null}
+                                       : FastGroupValue{.kind = FastGroupValue::Kind::Integer,
                                                         .integer = r.pass[src]};
             } else {
               out_row.values[oi] = win_val;
@@ -2165,13 +2159,13 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         const auto eval_partition = [&](std::span<const CompactWinRow> part,
                                         std::size_t part_emit_count) -> Status {
           const std::size_t p_len = part.size();
-          if (plan.win_kind == BytecodeWindowFunctionKind::kRowNumber) {
+          if (plan.win_kind == BytecodeWindowFunctionKind::RowNumber) {
             for (std::size_t i = 0U; i < part_emit_count; ++i) {
-              push_out(part[i], FastGroupValue{.kind = FastGroupValue::Kind::kInteger,
+              push_out(part[i], FastGroupValue{.kind = FastGroupValue::Kind::Integer,
                                                .integer = static_cast<std::int64_t>(i + 1U)});
             }
-          } else if (plan.win_kind == BytecodeWindowFunctionKind::kRank ||
-                     plan.win_kind == BytecodeWindowFunctionKind::kDenseRank) {
+          } else if (plan.win_kind == BytecodeWindowFunctionKind::Rank ||
+                     plan.win_kind == BytecodeWindowFunctionKind::DenseRank) {
             std::int64_t dense = 0;
             std::size_t g = 0U;
             while (g < part_emit_count) {
@@ -2180,48 +2174,48 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
                 ++gend;
               }
               ++dense;
-              const std::int64_t rval = plan.win_kind == BytecodeWindowFunctionKind::kRank
+              const std::int64_t rval = plan.win_kind == BytecodeWindowFunctionKind::Rank
                                             ? static_cast<std::int64_t>(g + 1U)
                                             : dense;
               const std::size_t lim_g = std::min(gend, part_emit_count);
               for (std::size_t i = g; i < lim_g; ++i) {
                 push_out(part[i],
-                         FastGroupValue{.kind = FastGroupValue::Kind::kInteger, .integer = rval});
+                         FastGroupValue{.kind = FastGroupValue::Kind::Integer, .integer = rval});
               }
               g = gend;
             }
-          } else if (plan.end_kind == BytecodeWindowFrameBoundKind::kUnboundedFollowing) {
+          } else if (plan.end_kind == BytecodeWindowFrameBoundKind::UnboundedFollowing) {
             std::int64_t acc = 0;
             double racc = 0.0;
             bool has_val = false;
             for (std::size_t i = 0U; i < p_len; ++i) {
               const bool is_null = (part[i].flags & 4U) != 0U;
-              if (plan.agg_kind == BuiltinAggregateKind::kCount) {
+              if (plan.agg_kind == BuiltinAggregateKind::Count) {
                 if (!plan.has_agg_arg || !is_null) {
                   ++acc;
                 }
               } else if (!is_null) {
                 has_val = true;
-                if (plan.agg_kind == BuiltinAggregateKind::kTotal) {
+                if (plan.agg_kind == BuiltinAggregateKind::Total) {
                   racc += static_cast<double>(part[i].val);
                 } else {
                   const std::int64_t iv = part[i].val;
                   if ((iv > 0 && acc > std::numeric_limits<std::int64_t>::max() - iv) ||
                       (iv < 0 && acc < std::numeric_limits<std::int64_t>::min() - iv)) {
-                    return std::unexpected(Error::Create(ErrorCode::kGeneric, "integer overflow"));
+                    return std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
                   }
                   acc += iv;
                 }
               }
             }
             const FastGroupValue wv =
-                plan.agg_kind == BuiltinAggregateKind::kCount
-                    ? FastGroupValue{.kind = FastGroupValue::Kind::kInteger, .integer = acc}
-                    : (plan.agg_kind == BuiltinAggregateKind::kTotal
-                           ? FastGroupValue{.kind = FastGroupValue::Kind::kReal, .real = racc}
-                           : (has_val ? FastGroupValue{.kind = FastGroupValue::Kind::kInteger,
+                plan.agg_kind == BuiltinAggregateKind::Count
+                    ? FastGroupValue{.kind = FastGroupValue::Kind::Integer, .integer = acc}
+                    : (plan.agg_kind == BuiltinAggregateKind::Total
+                           ? FastGroupValue{.kind = FastGroupValue::Kind::Real, .real = racc}
+                           : (has_val ? FastGroupValue{.kind = FastGroupValue::Kind::Integer,
                                                        .integer = acc}
-                                      : FastGroupValue{.kind = FastGroupValue::Kind::kNull}));
+                                      : FastGroupValue{.kind = FastGroupValue::Kind::Null}));
             for (std::size_t i = 0U; i < part_emit_count; ++i) {
               push_out(part[i], wv);
             }
@@ -2229,7 +2223,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
             std::int64_t acc = 0;
             double racc = 0.0;
             bool has_val = false;
-            const bool by_rows = (plan.frame_units == BytecodeWindowFrameUnits::kRows);
+            const bool by_rows = (plan.frame_units == BytecodeWindowFrameUnits::Rows);
             std::size_t i = 0U;
             while (i < part_emit_count) {
               std::size_t gend = i + 1U;
@@ -2240,33 +2234,32 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
               }
               for (std::size_t k = i; k < gend; ++k) {
                 const bool is_null = (part[k].flags & 4U) != 0U;
-                if (plan.agg_kind == BuiltinAggregateKind::kCount) {
+                if (plan.agg_kind == BuiltinAggregateKind::Count) {
                   if (!plan.has_agg_arg || !is_null) {
                     ++acc;
                   }
                 } else if (!is_null) {
                   has_val = true;
-                  if (plan.agg_kind == BuiltinAggregateKind::kTotal) {
+                  if (plan.agg_kind == BuiltinAggregateKind::Total) {
                     racc += static_cast<double>(part[k].val);
                   } else {
                     const std::int64_t iv = part[k].val;
                     if ((iv > 0 && acc > std::numeric_limits<std::int64_t>::max() - iv) ||
                         (iv < 0 && acc < std::numeric_limits<std::int64_t>::min() - iv)) {
-                      return std::unexpected(
-                          Error::Create(ErrorCode::kGeneric, "integer overflow"));
+                      return std::unexpected(Error::Create(ErrorCode::Generic, "integer overflow"));
                     }
                     acc += iv;
                   }
                 }
               }
               const FastGroupValue wv =
-                  plan.agg_kind == BuiltinAggregateKind::kCount
-                      ? FastGroupValue{.kind = FastGroupValue::Kind::kInteger, .integer = acc}
-                      : (plan.agg_kind == BuiltinAggregateKind::kTotal
-                             ? FastGroupValue{.kind = FastGroupValue::Kind::kReal, .real = racc}
-                             : (has_val ? FastGroupValue{.kind = FastGroupValue::Kind::kInteger,
+                  plan.agg_kind == BuiltinAggregateKind::Count
+                      ? FastGroupValue{.kind = FastGroupValue::Kind::Integer, .integer = acc}
+                      : (plan.agg_kind == BuiltinAggregateKind::Total
+                             ? FastGroupValue{.kind = FastGroupValue::Kind::Real, .real = racc}
+                             : (has_val ? FastGroupValue{.kind = FastGroupValue::Kind::Integer,
                                                          .integer = acc}
-                                        : FastGroupValue{.kind = FastGroupValue::Kind::kNull}));
+                                        : FastGroupValue{.kind = FastGroupValue::Kind::Null}));
               const std::size_t lim_g = std::min(gend, part_emit_count);
               for (std::size_t k = i; k < lim_g; ++k) {
                 push_out(part[k], wv);
@@ -2295,7 +2288,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
             part_order[pid] = pid;
           }
           const bool pdesc = plan.partition_desc;
-          if (part_type == PartType::kText) {
+          if (part_type == PartType::Text) {
             const char* const adata = text_arena.data();
             std::ranges::sort(part_order, [&](std::uint32_t a, std::uint32_t b) noexcept {
               const std::string_view sa{adata + parts[a].text_off, parts[a].text_len};
@@ -2360,7 +2353,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
         relations_[plan.input_relation.value()].reset();
         relations_[plan.output_relation.value()].reset();
         step_instruction_count += static_cast<std::uint64_t>(total_rows) * 3U + 16U;
-        fast_stream_.kind = FastStreamKind::kGroupRows;
+        fast_stream_.kind = FastStreamKind::GroupRows;
         fast_stream_.index = 0U;
         fast_stream_.group_result_first = plan.result_first;
         fast_stream_.group_output_count = plan.output_count;
@@ -2369,22 +2362,22 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunJoinFilterWindowKernel(
           return std::unexpected(std::move(first_step.error()));
         }
         if (!first_step->has_value()) {
-          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+          return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                    .disable_fast_entry = true};
         }
         return FastKernelOutcome{
-            .kind = FastKernelOutcome::Kind::kReturnStep,
+            .kind = FastKernelOutcome::Kind::ReturnStep,
             .step = **first_step,
         };
       } catch (const std::bad_alloc&) {
         fast_stream_.Reset();
-        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback,
+        return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
                                  .disable_fast_entry = true};
       }
     }
 
     default:
-      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
   }
 }
 

@@ -94,7 +94,7 @@ template <typename T>
 struct Outcome {
   std::size_t allocations = 0;
   bool succeeded = false;
-  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::kGeneric;
+  modern_sqlite::ErrorCode error = modern_sqlite::ErrorCode::Generic;
   bool cleaned = false;
 };
 
@@ -106,7 +106,7 @@ struct Outcome {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{128},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
@@ -130,7 +130,7 @@ struct Outcome {
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
   const bool succeeded = inserted.has_value();
-  const ErrorCode error = succeeded ? ErrorCode::kGeneric : inserted.error().code();
+  const ErrorCode error = succeeded ? ErrorCode::Generic : inserted.error().code();
   if (sorter.valid()) {
     sorter.Close();
   }
@@ -152,7 +152,7 @@ struct Outcome {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{1024},
                                                 }));
   std::optional<StatementTemporaryStorage> storage;
@@ -177,7 +177,7 @@ struct Outcome {
   inject_failure = false;
   const std::size_t allocations = allocation_index.load(std::memory_order_relaxed);
   const bool succeeded = rewound.has_value();
-  const ErrorCode error = succeeded ? ErrorCode::kGeneric : rewound.error().code();
+  const ErrorCode error = succeeded ? ErrorCode::Generic : rewound.error().code();
   bool positioned = !succeeded;
   if (succeeded) {
     const auto record = sorter.current_record();
@@ -205,7 +205,7 @@ template <typename Runner>
   }
   for (std::size_t failure = 0; failure < baseline.allocations; ++failure) {
     const Outcome outcome = runner(failure);
-    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::kOutOfMemory ||
+    if (outcome.succeeded || outcome.error != modern_sqlite::ErrorCode::OutOfMemory ||
         !outcome.cleaned) {
       return false;
     }
@@ -222,7 +222,7 @@ template <typename Runner>
     const TemporaryStorageFactory factory =
         TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                   TemporaryStorageOptions{
-                                                      .mode = TemporaryStoreMode::kFile,
+                                                      .mode = TemporaryStoreMode::File,
                                                       .sorter_memory_threshold = ByteCount{128},
                                                   }));
     StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -234,7 +234,7 @@ template <typename Runner>
     inject_failure = true;
     const Status rejected = sorter.Insert(std::move(record));
     inject_failure = false;
-    if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory ||
+    if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
         sorter.valid() || vfs.pathless_open_count() != 0U || vfs.total_subjournal_writes() != 0U ||
         storage.retained_bytes() != ByteCount{0}) {
       return false;
@@ -247,7 +247,7 @@ template <typename Runner>
     const TemporaryStorageFactory factory =
         TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                   TemporaryStorageOptions{
-                                                      .mode = TemporaryStoreMode::kFile,
+                                                      .mode = TemporaryStoreMode::File,
                                                       .sorter_memory_threshold = ByteCount{128},
                                                   }));
     StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -263,7 +263,7 @@ template <typename Runner>
     inject_failure = true;
     const Status rejected = sorter.Insert(std::move(record));
     inject_failure = false;
-    if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory ||
+    if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
         sorter.valid() || vfs.pathless_open_count() != 0U || vfs.total_subjournal_writes() != 0U ||
         storage.retained_bytes() != ByteCount{0}) {
       return false;
@@ -276,7 +276,7 @@ template <typename Runner>
     const TemporaryStorageFactory factory =
         TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                   TemporaryStorageOptions{
-                                                      .mode = TemporaryStoreMode::kFile,
+                                                      .mode = TemporaryStoreMode::File,
                                                       .sorter_memory_threshold = ByteCount{1024},
                                                   }));
     std::optional<StatementTemporaryStorage> storage;
@@ -300,7 +300,7 @@ template <typename Runner>
     inject_failure = true;
     const Status rejected = sorter.Rewind();
     inject_failure = false;
-    if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory ||
+    if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
         sorter.valid() || storage->failed() || vfs.pathless_open_count() != opens_before ||
         vfs.total_subjournal_writes() != writes_before ||
         !std::ranges::equal(bytes_before, vfs.pathless_file_bytes())) {
@@ -325,7 +325,7 @@ template <typename Runner>
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{4096},
                                                 }));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -343,7 +343,7 @@ template <typename Runner>
   const std::array<SqlValue, 2> first = values(1);
   const Status first_failure = sorter.Insert(first);
   inject_failure = false;
-  if (first_failure.has_value() || first_failure.error().code() != ErrorCode::kOutOfMemory ||
+  if (first_failure.has_value() || first_failure.error().code() != ErrorCode::OutOfMemory ||
       !sorter.valid() || sorter.record_count() != 0U || sorter.memory_usage() != ByteCount{0} ||
       vfs.pathless_open_count() != 0U) {
     return false;
@@ -366,7 +366,7 @@ template <typename Runner>
       ++accepted;
       continue;
     }
-    if (inserted.error().code() != ErrorCode::kOutOfMemory || !sorter.valid() ||
+    if (inserted.error().code() != ErrorCode::OutOfMemory || !sorter.valid() ||
         sorter.record_count() != accepted || sorter.memory_usage() != usage_before ||
         vfs.pathless_open_count() != 0U) {
       return false;
@@ -416,7 +416,7 @@ int main() try {
   const TemporaryStorageFactory factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kMemory,
+                                                    .mode = TemporaryStoreMode::Memory,
                                                     .sorter_memory_threshold = ByteCount{1U << 20U},
                                                 }));
   StatementTemporaryStorage storage = TakeValue(factory.CreateStatementStorage());
@@ -438,7 +438,7 @@ int main() try {
     inject_failure = true;
     const Result<RecordSorter> rejected = storage.CreateRecordSorter(descriptor);
     inject_failure = false;
-    if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory) {
+    if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory) {
       return 1;
     }
   }
@@ -453,7 +453,7 @@ int main() try {
   inject_failure = true;
   const Status failed_insert = sorter.Insert(failed_record);
   inject_failure = false;
-  if (failed_insert.has_value() || failed_insert.error().code() != ErrorCode::kOutOfMemory ||
+  if (failed_insert.has_value() || failed_insert.error().code() != ErrorCode::OutOfMemory ||
       sorter.valid() || sorter.record_count() != 0U || sorter.memory_usage() != ByteCount{0}) {
     return 1;
   }
@@ -497,7 +497,7 @@ int main() try {
   const TemporaryStorageFactory file_factory =
       TakeValue(TemporaryStorageFactory::Create(vfs, *pager,
                                                 TemporaryStorageOptions{
-                                                    .mode = TemporaryStoreMode::kFile,
+                                                    .mode = TemporaryStoreMode::File,
                                                     .sorter_memory_threshold = ByteCount{128},
                                                 }));
   std::optional<StatementTemporaryStorage> file_storage;
@@ -537,7 +537,7 @@ int main() try {
     inject_failure = true;
     const Status rejected = candidate.Rewind();
     inject_failure = false;
-    if (rejected.has_value() || rejected.error().code() != ErrorCode::kOutOfMemory ||
+    if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
         candidate.valid() || !vfs.pathless_file_present()) {
       return 1;
     }

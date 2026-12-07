@@ -61,9 +61,9 @@ TEST(CodingEndian, CheckedReadsRejectTruncatedInput) {
   ASSERT_FALSE(sixteen.has_value());
   ASSERT_FALSE(thirty_two.has_value());
   ASSERT_FALSE(sixty_four.has_value());
-  EXPECT_EQ(CodingError::kInputTooShort, sixteen.error());
-  EXPECT_EQ(CodingError::kInputTooShort, thirty_two.error());
-  EXPECT_EQ(CodingError::kInputTooShort, sixty_four.error());
+  EXPECT_EQ(CodingError::InputTooShort, sixteen.error());
+  EXPECT_EQ(CodingError::InputTooShort, thirty_two.error());
+  EXPECT_EQ(CodingError::InputTooShort, sixty_four.error());
 }
 
 TEST(CodingEndian, CheckedWritesRejectSmallDestinationWithoutMutation) {
@@ -73,7 +73,7 @@ TEST(CodingEndian, CheckedWritesRejectSmallDestinationWithoutMutation) {
   const auto result = WriteBigEndian<std::uint64_t>(MutableByteView{bytes}, 0x0102030405060708ULL);
 
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(CodingError::kOutputTooSmall, result.error());
+  EXPECT_EQ(CodingError::OutputTooSmall, result.error());
   EXPECT_TRUE(std::ranges::all_of(bytes, [](std::byte value) { return value == Byte(0xaa); }));
 }
 
@@ -208,7 +208,7 @@ TEST(CodingVarint, RejectsTruncatedInput) {
     const auto decoded = DecodeSqliteVarint(input);
 
     ASSERT_FALSE(decoded.has_value());
-    EXPECT_EQ(CodingError::kInputTooShort, decoded.error());
+    EXPECT_EQ(CodingError::InputTooShort, decoded.error());
   }
 }
 
@@ -219,14 +219,14 @@ TEST(CodingVarint, RejectsSmallDestinationWithoutMutation) {
   const auto encoded = EncodeSqliteVarint(std::numeric_limits<std::uint64_t>::max(), destination);
 
   ASSERT_FALSE(encoded.has_value());
-  EXPECT_EQ(CodingError::kOutputTooSmall, encoded.error());
+  EXPECT_EQ(CodingError::OutputTooSmall, encoded.error());
   EXPECT_TRUE(
       std::ranges::all_of(destination, [](std::byte value) { return value == Byte(0xaa); }));
 }
 
 void ExpectOverflow(const CodingResult<std::int64_t>& result) {
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(CodingError::kOverflow, result.error());
+  EXPECT_EQ(CodingError::Overflow, result.error());
 }
 
 void ExpectValue(std::int64_t expected, const CodingResult<std::int64_t>& result) {
@@ -296,12 +296,12 @@ TEST(CodingChecksum, MatchesBigEndianWalGoldenVectorAndExtension) {
     sequential[index] = Byte(static_cast<std::uint8_t>(index));
   }
 
-  const auto complete = ComputeWalChecksum(sequential, WalChecksumByteOrder::kBigEndian);
+  const auto complete = ComputeWalChecksum(sequential, WalChecksumByteOrder::BigEndian);
   const auto first =
-      ComputeWalChecksum(ByteView{sequential}.first(8), WalChecksumByteOrder::kBigEndian);
+      ComputeWalChecksum(ByteView{sequential}.first(8), WalChecksumByteOrder::BigEndian);
   ASSERT_TRUE(first.has_value());
   const auto extended =
-      ComputeWalChecksum(ByteView{sequential}.subspan(8), WalChecksumByteOrder::kBigEndian, *first);
+      ComputeWalChecksum(ByteView{sequential}.subspan(8), WalChecksumByteOrder::BigEndian, *first);
 
   ASSERT_TRUE(complete.has_value());
   ASSERT_TRUE(extended.has_value());
@@ -315,12 +315,12 @@ TEST(CodingChecksum, MatchesLittleEndianWalGoldenVectorAndExtension) {
     sequential[index] = Byte(static_cast<std::uint8_t>(index));
   }
 
-  const auto complete = ComputeWalChecksum(sequential, WalChecksumByteOrder::kLittleEndian);
+  const auto complete = ComputeWalChecksum(sequential, WalChecksumByteOrder::LittleEndian);
   const auto first =
-      ComputeWalChecksum(ByteView{sequential}.first(8), WalChecksumByteOrder::kLittleEndian);
+      ComputeWalChecksum(ByteView{sequential}.first(8), WalChecksumByteOrder::LittleEndian);
   ASSERT_TRUE(first.has_value());
   const auto extended = ComputeWalChecksum(ByteView{sequential}.subspan(8),
-                                           WalChecksumByteOrder::kLittleEndian, *first);
+                                           WalChecksumByteOrder::LittleEndian, *first);
 
   ASSERT_TRUE(complete.has_value());
   ASSERT_TRUE(extended.has_value());
@@ -334,17 +334,17 @@ TEST(CodingChecksum, RejectsInvalidWalChecksumLengths) {
 
   for (const ByteView input :
        {ByteView{}, ByteView{bytes}.first(7), ByteView{bytes}.first(9), ByteView{oversized}}) {
-    const auto checksum = ComputeWalChecksum(input, WalChecksumByteOrder::kBigEndian);
+    const auto checksum = ComputeWalChecksum(input, WalChecksumByteOrder::BigEndian);
 
     ASSERT_FALSE(checksum.has_value());
-    EXPECT_EQ(CodingError::kInvalidChecksumLength, checksum.error());
+    EXPECT_EQ(CodingError::InvalidChecksumLength, checksum.error());
   }
 }
 
 TEST(CodingChecksum, AcceptsMaximumWalChecksumLength) {
   const std::vector<std::byte> input(65536);
 
-  const auto checksum = ComputeWalChecksum(input, WalChecksumByteOrder::kBigEndian);
+  const auto checksum = ComputeWalChecksum(input, WalChecksumByteOrder::BigEndian);
 
   ASSERT_TRUE(checksum.has_value());
   EXPECT_EQ((WalChecksum{}), *checksum);

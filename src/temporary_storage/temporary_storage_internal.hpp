@@ -35,25 +35,25 @@ namespace temporary_storage_detail {
 }
 
 [[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return MakeError(ErrorCode::Misuse, message);
 }
 
 [[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kTooLarge, message);
+  return MakeError(ErrorCode::TooLarge, message);
 }
 
 [[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kCorruption, message);
+  return MakeError(ErrorCode::Corruption, message);
 }
 
 [[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kInternal, message);
+  return MakeError(ErrorCode::Internal, message);
 }
 
 [[nodiscard]] inline bool IsValid(TemporaryStoreMode mode) noexcept {
   switch (mode) {
-    case TemporaryStoreMode::kFile:
-    case TemporaryStoreMode::kMemory:
+    case TemporaryStoreMode::File:
+    case TemporaryStoreMode::Memory:
       return true;
   }
   return false;
@@ -61,22 +61,21 @@ namespace temporary_storage_detail {
 
 [[nodiscard]] inline bool IsValid(RecordSchemaFormat format) noexcept {
   switch (format) {
-    case RecordSchemaFormat::kOne:
-    case RecordSchemaFormat::kTwo:
-    case RecordSchemaFormat::kThree:
-    case RecordSchemaFormat::kFour:
+    case RecordSchemaFormat::One:
+    case RecordSchemaFormat::Two:
+    case RecordSchemaFormat::Three:
+    case RecordSchemaFormat::Four:
       return true;
   }
   return false;
 }
 
 [[nodiscard]] inline bool IsValid(IndexSortDirection direction) noexcept {
-  return direction == IndexSortDirection::kAscending ||
-         direction == IndexSortDirection::kDescending;
+  return direction == IndexSortDirection::Ascending || direction == IndexSortDirection::Descending;
 }
 
 [[nodiscard]] inline bool IsValid(IndexNullPlacement placement) noexcept {
-  return placement == IndexNullPlacement::kFirst || placement == IndexNullPlacement::kLast;
+  return placement == IndexNullPlacement::First || placement == IndexNullPlacement::Last;
 }
 
 [[nodiscard]] inline Result<void> ValidateRecordSorterDescriptor(

@@ -33,11 +33,11 @@ using session_detail::CombineErrors;
 using session_detail::ParseFailure;
 
 enum class StatementState : std::uint8_t {
-  kReady,
-  kRow,
-  kDone,
-  kError,
-  kFinalized,
+  Ready,
+  Row,
+  Done,
+  Error,
+  Finalized,
 };
 
 [[nodiscard]] Error SessionError(ErrorCode code, std::string message) {
@@ -45,15 +45,15 @@ enum class StatementState : std::uint8_t {
 }
 
 [[nodiscard]] Error Misuse(std::string message) {
-  return SessionError(ErrorCode::kMisuse, std::move(message));
+  return SessionError(ErrorCode::Misuse, std::move(message));
 }
 
 [[nodiscard]] Error Internal(std::string message) {
-  return SessionError(ErrorCode::kInternal, std::move(message));
+  return SessionError(ErrorCode::Internal, std::move(message));
 }
 
 [[nodiscard]] Error TooLarge(std::string message) {
-  return SessionError(ErrorCode::kTooLarge, std::move(message));
+  return SessionError(ErrorCode::TooLarge, std::move(message));
 }
 
 [[nodiscard]] Error BindFailure(const BindError& error) {
@@ -262,7 +262,7 @@ struct ReadStatement::Impl final {
   ~Impl() { FinalizeNoThrow(); }
 
   [[nodiscard]] bool valid() const noexcept {
-    return lifecycle != StatementState::kFinalized && execution != nullptr;
+    return lifecycle != StatementState::Finalized && execution != nullptr;
   }
 
   [[nodiscard]] Result<void> Recompile() {
@@ -293,11 +293,11 @@ struct ReadStatement::Impl final {
   }
 
   [[nodiscard]] Result<ReadStep> Fail(Error error) {
-    if (error.code() == ErrorCode::kInterrupted && state->active_readers == 0U) {
+    if (error.code() == ErrorCode::Interrupted && state->active_readers == 0U) {
       state->interrupted.store(false, std::memory_order_release);
     }
     last_error = error;
-    lifecycle = StatementState::kError;
+    lifecycle = StatementState::Error;
     return std::unexpected(std::move(error));
   }
 
@@ -327,19 +327,19 @@ struct ReadStatement::Impl final {
     if (!cleanup.has_value()) {
       return std::unexpected(std::move(cleanup.error()));
     }
-    if (lifecycle != StatementState::kRow) {
-      if (lifecycle == StatementState::kDone || lifecycle == StatementState::kError) {
+    if (lifecycle != StatementState::Row) {
+      if (lifecycle == StatementState::Done || lifecycle == StatementState::Error) {
         auto reset = execution->vm.Reset();
         if (!reset.has_value()) {
           return Fail(std::move(reset.error()));
         }
         last_error.reset();
-        lifecycle = StatementState::kReady;
+        lifecycle = StatementState::Ready;
       }
     }
 
     bool prepared_before_entry = false;
-    if (lifecycle == StatementState::kReady && execution->vm.schema_expired()) {
+    if (lifecycle == StatementState::Ready && execution->vm.schema_expired()) {
       auto recompiled = Recompile();
       if (!recompiled.has_value()) {
         return Fail(std::move(recompiled.error()));
@@ -362,16 +362,16 @@ struct ReadStatement::Impl final {
       return std::unexpected(CombineErrors(primary, cleanup.error(), "runtime read-state cleanup"));
     }
     last_error.reset();
-    lifecycle = StatementState::kReady;
+    lifecycle = StatementState::Ready;
     return Recompile();
   }
 
   [[nodiscard]] Result<ReadStep> StepExecution() {
-    if (lifecycle == StatementState::kReady) {
+    if (lifecycle == StatementState::Ready) {
       if (execution->program->requires_database_snapshot()) {
         auto acquired = state->AcquireReadReference();
         if (!acquired.has_value()) {
-          if (acquired.error().code() == ErrorCode::kInterrupted && state->active_readers == 0U) {
+          if (acquired.error().code() == ErrorCode::Interrupted && state->active_readers == 0U) {
             state->interrupted.store(false, std::memory_order_release);
           }
           return Fail(std::move(acquired.error()));
@@ -386,7 +386,7 @@ struct ReadStatement::Impl final {
       if (!attached.has_value()) {
         Error error = session_detail::ReconcileSchemaGuardFailure(
             *state, execution->vm.schema_expired(), std::move(attached.error()));
-        if (error.code() == ErrorCode::kOutOfMemory) {
+        if (error.code() == ErrorCode::OutOfMemory) {
           FailForOutOfMemory();
           return std::unexpected(Error::OutOfMemory());
         }
@@ -400,9 +400,9 @@ struct ReadStatement::Impl final {
           *state, execution->vm.schema_expired(), std::move(stepped.error()));
       return FailAndRelease(std::move(error));
     }
-    if (*stepped == VmStep::kRow) {
-      lifecycle = StatementState::kRow;
-      return ReadStep::kRow;
+    if (*stepped == VmStep::Row) {
+      lifecycle = StatementState::Row;
+      return ReadStep::Row;
     }
 
     auto detached = execution->vm.DetachExecutionContext();
@@ -416,8 +416,8 @@ struct ReadStatement::Impl final {
         return Fail(std::move(released.error()));
       }
     }
-    lifecycle = StatementState::kDone;
-    return ReadStep::kDone;
+    lifecycle = StatementState::Done;
+    return ReadStep::Done;
   }
 
   [[nodiscard]] Status Reset() {
@@ -435,7 +435,7 @@ struct ReadStatement::Impl final {
     }
 
     std::optional<Error> previous;
-    if (lifecycle == StatementState::kError && last_error.has_value()) {
+    if (lifecycle == StatementState::Error && last_error.has_value()) {
       previous = std::move(last_error);
       last_error.reset();
     }
@@ -451,12 +451,12 @@ struct ReadStatement::Impl final {
                           ? CombineErrors(*previous, released.error(), "read transaction cleanup")
                           : std::move(released.error());
         last_error = error;
-        lifecycle = StatementState::kError;
+        lifecycle = StatementState::Error;
         return std::unexpected(std::move(error));
       }
     }
-    const bool was_running = lifecycle == StatementState::kRow;
-    lifecycle = StatementState::kReady;
+    const bool was_running = lifecycle == StatementState::Row;
+    lifecycle = StatementState::Ready;
     if (was_running && state->active_readers == 0U) {
       state->interrupted.store(false, std::memory_order_release);
     }
@@ -467,12 +467,12 @@ struct ReadStatement::Impl final {
   }
 
   [[nodiscard]] Status Finalize() {
-    if (lifecycle == StatementState::kFinalized) {
+    if (lifecycle == StatementState::Finalized) {
       return {};
     }
 
     std::optional<Error> primary;
-    if (lifecycle == StatementState::kError && last_error.has_value()) {
+    if (lifecycle == StatementState::Error && last_error.has_value()) {
       primary = std::move(last_error);
     }
     if (execution != nullptr) {
@@ -499,14 +499,14 @@ struct ReadStatement::Impl final {
       }
     }
 
-    if (lifecycle == StatementState::kRow && state != nullptr && state->active_readers == 0U) {
+    if (lifecycle == StatementState::Row && state != nullptr && state->active_readers == 0U) {
       state->interrupted.store(false, std::memory_order_release);
     }
     execution.reset();
     parameter_names.clear();
     sql.clear();
     last_error.reset();
-    lifecycle = StatementState::kFinalized;
+    lifecycle = StatementState::Finalized;
     state.reset();
     if (primary.has_value()) {
       return std::unexpected(std::move(*primary));
@@ -530,18 +530,18 @@ struct ReadStatement::Impl final {
         [[maybe_unused]] const auto released = state->ReleaseReadReference();
       }
       last_error = Error::OutOfMemory();
-      lifecycle = StatementState::kError;
+      lifecycle = StatementState::Error;
     } catch (const std::bad_alloc&) {
       last_error.reset();
-      lifecycle = StatementState::kError;
+      lifecycle = StatementState::Error;
     } catch (const std::length_error&) {
       last_error.reset();
-      lifecycle = StatementState::kError;
+      lifecycle = StatementState::Error;
     }
   }
 
   void FinalizeNoThrow() noexcept {
-    if (lifecycle == StatementState::kFinalized) {
+    if (lifecycle == StatementState::Finalized) {
       return;
     }
     try {
@@ -559,7 +559,7 @@ struct ReadStatement::Impl final {
     } catch (const std::length_error&) {
       holds_read_reference = false;
     }
-    if (lifecycle == StatementState::kRow && state != nullptr && state->active_readers == 0U) {
+    if (lifecycle == StatementState::Row && state != nullptr && state->active_readers == 0U) {
       state->interrupted.store(false, std::memory_order_release);
     }
     holds_read_reference = false;
@@ -567,7 +567,7 @@ struct ReadStatement::Impl final {
     parameter_names.clear();
     sql.clear();
     last_error.reset();
-    lifecycle = StatementState::kFinalized;
+    lifecycle = StatementState::Finalized;
     state.reset();
   }
 
@@ -576,7 +576,7 @@ struct ReadStatement::Impl final {
   std::vector<std::optional<std::string>> parameter_names;
   std::unique_ptr<StatementExecution> execution;
   std::optional<Error> last_error;
-  StatementState lifecycle = StatementState::kReady;
+  StatementState lifecycle = StatementState::Ready;
   bool holds_read_reference = false;
 };
 
@@ -636,12 +636,12 @@ Status ReadStatement::Bind(std::size_t parameter_index_value, const SqlValue& va
     if (!valid()) {
       return std::unexpected(Misuse("cannot bind a finalized statement"));
     }
-    if (impl_->lifecycle != StatementState::kReady) {
+    if (impl_->lifecycle != StatementState::Ready) {
       return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
-          SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
+          SessionError(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
     return impl_->execution->vm.Bind(
         ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
@@ -753,7 +753,7 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
     }
     if (!std::holds_alternative<SelectStatement>(parsed->tree->statement())) {
       return std::unexpected(
-          SessionError(ErrorCode::kGeneric, "read session only supports SELECT statements"));
+          SessionError(ErrorCode::Generic, "read session only supports SELECT statements"));
     }
 
     const std::size_t consumed = parsed->next_offset.value();
@@ -773,7 +773,7 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
     auto compiled =
         session_detail::CompilePreparedStatement(*state_, std::move(tree), Utf8View{retained_sql});
     if (!compiled.has_value()) {
-      if (compiled.error().code() == ErrorCode::kInterrupted && state_->active_readers == 0U) {
+      if (compiled.error().code() == ErrorCode::Interrupted && state_->active_readers == 0U) {
         state_->interrupted.store(false, std::memory_order_release);
       }
       return std::unexpected(std::move(compiled.error()));
@@ -817,11 +817,11 @@ bool ReadSession::is_interrupted() const noexcept {
 }
 
 DatabaseLock ReadSession::database_lock() const noexcept {
-  return valid() ? state_->pager->database_lock() : DatabaseLock::kNone;
+  return valid() ? state_->pager->database_lock() : DatabaseLock::None;
 }
 
 bool ReadSession::wal_mode() const noexcept {
-  return valid() && state_->pager->journal_mode() == JournalMode::kWal;
+  return valid() && state_->pager->journal_mode() == JournalMode::Wal;
 }
 
 }  // namespace modern_sqlite

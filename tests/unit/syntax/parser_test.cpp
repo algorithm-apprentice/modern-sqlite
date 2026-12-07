@@ -167,20 +167,20 @@ TEST(Parser, ParsesFlatScalarExistsAndValuesQueryOwners) {
   ASSERT_EQ(2U, root.result_columns.size());
   const auto& scalar =
       std::get<SubqueryExpression>(tree.expression(root.result_columns[0].expression).payload);
-  EXPECT_EQ(SubqueryKind::kScalar, scalar.kind);
+  EXPECT_EQ(SubqueryKind::Scalar, scalar.kind);
   const auto& scalar_core = std::get<SelectCore>(tree.select_query(scalar.query).first);
   const auto& inner_exists = std::get<SubqueryExpression>(
       tree.expression(scalar_core.result_columns[0].expression).payload);
-  EXPECT_EQ(SubqueryKind::kExists, inner_exists.kind);
+  EXPECT_EQ(SubqueryKind::Exists, inner_exists.kind);
   EXPECT_EQ(2U, std::get<ValuesCore>(tree.select_query(inner_exists.query).first).rows.size());
   const auto& exists =
       std::get<SubqueryExpression>(tree.expression(root.result_columns[1].expression).payload);
   const auto& child = tree.select_query(exists.query);
-  EXPECT_EQ(SubqueryKind::kExists, exists.kind);
+  EXPECT_EQ(SubqueryKind::Exists, exists.kind);
   ASSERT_TRUE(child.limit.has_value());
   EXPECT_TRUE(child.limit->offset.has_value());
   ASSERT_EQ(1U, child.order_by.size());
-  EXPECT_EQ(SortOrder::kDescending, child.order_by[0].order);
+  EXPECT_EQ(SortOrder::Descending, child.order_by[0].order);
 }
 
 TEST(Parser, SharesRecursionBudgetAcrossNestedQueryAndExpressionScopes) {
@@ -194,7 +194,7 @@ TEST(Parser, SharesRecursionBudgetAcrossNestedQueryAndExpressionScopes) {
   EXPECT_TRUE(ParseOne(Utf8View{nested(8)}).has_value());
   const auto rejected = ParseOne(Utf8View{nested(32)});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ParseErrorCode::kParserDepthExceeded, rejected.error().code);
+  EXPECT_EQ(ParseErrorCode::ParserDepthExceeded, rejected.error().code);
 }
 
 [[nodiscard]] const UpdateStatement& Update(const SyntaxTree& tree) {
@@ -259,44 +259,44 @@ struct ParserCorpusCase {
 }
 
 TEST(ParserApi, ProvidesStableNamesAndMessages) {
-  EXPECT_EQ("illegal_token", ParseErrorCodeName(ParseErrorCode::kIllegalToken));
-  EXPECT_EQ("unexpected_token", ParseErrorCodeName(ParseErrorCode::kUnexpectedToken));
-  EXPECT_EQ("unsupported_syntax", ParseErrorCodeName(ParseErrorCode::kUnsupportedSyntax));
-  EXPECT_EQ("resource_limit_exceeded", ParseErrorCodeName(ParseErrorCode::kResourceLimitExceeded));
+  EXPECT_EQ("illegal_token", ParseErrorCodeName(ParseErrorCode::IllegalToken));
+  EXPECT_EQ("unexpected_token", ParseErrorCodeName(ParseErrorCode::UnexpectedToken));
+  EXPECT_EQ("unsupported_syntax", ParseErrorCodeName(ParseErrorCode::UnsupportedSyntax));
+  EXPECT_EQ("resource_limit_exceeded", ParseErrorCodeName(ParseErrorCode::ResourceLimitExceeded));
   EXPECT_EQ("expression_depth_exceeded",
-            ParseErrorCodeName(ParseErrorCode::kExpressionDepthExceeded));
-  EXPECT_EQ("parser_depth_exceeded", ParseErrorCodeName(ParseErrorCode::kParserDepthExceeded));
-  EXPECT_EQ("internal_invariant", ParseErrorCodeName(ParseErrorCode::kInternalInvariant));
+            ParseErrorCodeName(ParseErrorCode::ExpressionDepthExceeded));
+  EXPECT_EQ("parser_depth_exceeded", ParseErrorCodeName(ParseErrorCode::ParserDepthExceeded));
+  EXPECT_EQ("internal_invariant", ParseErrorCodeName(ParseErrorCode::InternalInvariant));
   EXPECT_EQ("unknown",
             ParseErrorCodeName(static_cast<ParseErrorCode>(255)));  // NOLINT
 
-  EXPECT_EQ("statement", ParseExpectationName(ParseExpectation::kStatement));
-  EXPECT_EQ("expression", ParseExpectationName(ParseExpectation::kExpression));
+  EXPECT_EQ("statement", ParseExpectationName(ParseExpectation::SqlStatement));
+  EXPECT_EQ("expression", ParseExpectationName(ParseExpectation::Expression));
   EXPECT_EQ("comma_or_right_parenthesis",
-            ParseExpectationName(ParseExpectation::kCommaOrRightParenthesis));
+            ParseExpectationName(ParseExpectation::CommaOrRightParenthesis));
   EXPECT_EQ("unknown",
             ParseExpectationName(static_cast<ParseExpectation>(255)));  // NOLINT
 
   EXPECT_EQ("unrecognized token",
-            ParseErrorMessage(ParseError{.code = ParseErrorCode::kIllegalToken}));
+            ParseErrorMessage(ParseError{.code = ParseErrorCode::IllegalToken}));
   EXPECT_EQ("incomplete input", ParseErrorMessage(ParseError{
-                                    .code = ParseErrorCode::kUnexpectedToken,
-                                    .actual = TokenKind::kEndOfInput,
+                                    .code = ParseErrorCode::UnexpectedToken,
+                                    .actual = TokenKind::EndOfInput,
                                 }));
   EXPECT_EQ("syntax error", ParseErrorMessage(ParseError{
-                                .code = ParseErrorCode::kUnexpectedToken,
-                                .actual = TokenKind::kSelect,
+                                .code = ParseErrorCode::UnexpectedToken,
+                                .actual = TokenKind::Select,
                             }));
   EXPECT_EQ("unsupported syntax",
-            ParseErrorMessage(ParseError{.code = ParseErrorCode::kUnsupportedSyntax}));
+            ParseErrorMessage(ParseError{.code = ParseErrorCode::UnsupportedSyntax}));
   EXPECT_EQ("resource limit exceeded",
-            ParseErrorMessage(ParseError{.code = ParseErrorCode::kResourceLimitExceeded}));
+            ParseErrorMessage(ParseError{.code = ParseErrorCode::ResourceLimitExceeded}));
   EXPECT_EQ("expression depth exceeded",
-            ParseErrorMessage(ParseError{.code = ParseErrorCode::kExpressionDepthExceeded}));
+            ParseErrorMessage(ParseError{.code = ParseErrorCode::ExpressionDepthExceeded}));
   EXPECT_EQ("parser depth exceeded",
-            ParseErrorMessage(ParseError{.code = ParseErrorCode::kParserDepthExceeded}));
+            ParseErrorMessage(ParseError{.code = ParseErrorCode::ParserDepthExceeded}));
   EXPECT_EQ("internal parser invariant failed",
-            ParseErrorMessage(ParseError{.code = ParseErrorCode::kInternalInvariant}));
+            ParseErrorMessage(ParseError{.code = ParseErrorCode::InternalInvariant}));
 }
 
 TEST(ParserDml, ParsesSingleRowInsertAndDefaultValues) {
@@ -351,7 +351,7 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
     const Statement& statement = RequiredTree(output).statement();
     const auto* begin = std::get_if<BeginTransactionStatement>(&statement);
     ASSERT_NE(nullptr, begin);
-    EXPECT_EQ(BeginTransactionMode::kDeferred, begin->mode);
+    EXPECT_EQ(BeginTransactionMode::Deferred, begin->mode);
     EXPECT_FALSE(begin->transaction_keyword);
   }
   {
@@ -360,7 +360,7 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
     const Statement& statement = RequiredTree(output).statement();
     const auto* begin = std::get_if<BeginTransactionStatement>(&statement);
     ASSERT_NE(nullptr, begin);
-    EXPECT_EQ(BeginTransactionMode::kImmediate, begin->mode);
+    EXPECT_EQ(BeginTransactionMode::Immediate, begin->mode);
     EXPECT_TRUE(begin->transaction_keyword);
   }
   {
@@ -369,7 +369,7 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
     const Statement& statement = RequiredTree(output).statement();
     const auto* begin = std::get_if<BeginTransactionStatement>(&statement);
     ASSERT_NE(nullptr, begin);
-    EXPECT_EQ(BeginTransactionMode::kDeferred, begin->mode);
+    EXPECT_EQ(BeginTransactionMode::Deferred, begin->mode);
     EXPECT_TRUE(begin->transaction_keyword);
   }
   {
@@ -378,7 +378,7 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
     const Statement& statement = RequiredTree(output).statement();
     const auto* begin = std::get_if<BeginTransactionStatement>(&statement);
     ASSERT_NE(nullptr, begin);
-    EXPECT_EQ(BeginTransactionMode::kExclusive, begin->mode);
+    EXPECT_EQ(BeginTransactionMode::Exclusive, begin->mode);
     EXPECT_TRUE(begin->transaction_keyword);
   }
   {
@@ -387,7 +387,7 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
     const Statement& statement = RequiredTree(output).statement();
     const auto* begin = std::get_if<BeginTransactionStatement>(&statement);
     ASSERT_NE(nullptr, begin);
-    EXPECT_EQ(BeginTransactionMode::kExclusive, begin->mode);
+    EXPECT_EQ(BeginTransactionMode::Exclusive, begin->mode);
     EXPECT_FALSE(begin->transaction_keyword);
   }
   {
@@ -396,7 +396,7 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
     const Statement& statement = RequiredTree(output).statement();
     const auto* commit = std::get_if<CommitTransactionStatement>(&statement);
     ASSERT_NE(nullptr, commit);
-    EXPECT_EQ(CommitTransactionSyntax::kCommit, commit->syntax);
+    EXPECT_EQ(CommitTransactionSyntax::Commit, commit->syntax);
     EXPECT_FALSE(commit->transaction_keyword);
   }
   {
@@ -405,7 +405,7 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
     const Statement& statement = RequiredTree(output).statement();
     const auto* commit = std::get_if<CommitTransactionStatement>(&statement);
     ASSERT_NE(nullptr, commit);
-    EXPECT_EQ(CommitTransactionSyntax::kEnd, commit->syntax);
+    EXPECT_EQ(CommitTransactionSyntax::End, commit->syntax);
     EXPECT_TRUE(commit->transaction_keyword);
   }
   {
@@ -483,7 +483,7 @@ TEST(ParserDml, RejectsDeferredWritableSqlExtensions) {
        }) {
     const ParseResult parsed = ParseOne(Utf8View{sql});
     ASSERT_FALSE(parsed.has_value()) << sql;
-    EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, parsed.error().code) << sql;
+    EXPECT_EQ(ParseErrorCode::UnsupportedSyntax, parsed.error().code) << sql;
   }
   for (const std::string_view sql : {
            "UPDATE t INDEXED BY i SET a=1",
@@ -509,7 +509,7 @@ TEST(ParserDml, RejectsMalformedWritableStatementsAsSyntaxErrors) {
        }) {
     const ParseResult parsed = ParseOne(Utf8View{sql});
     ASSERT_FALSE(parsed.has_value()) << sql;
-    EXPECT_EQ(ParseErrorCode::kUnexpectedToken, parsed.error().code) << sql;
+    EXPECT_EQ(ParseErrorCode::UnexpectedToken, parsed.error().code) << sql;
   }
 }
 
@@ -517,7 +517,7 @@ TEST(ParserApi, EnforcesConfigurableSourceAndListLimits) {
   ParseResult oversized_source =
       ParseOne(Utf8View{"SELECT 1"}, ParseOptions{.maximum_source_bytes = 7});
   ASSERT_FALSE(oversized_source.has_value());
-  EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, oversized_source.error().code);
+  EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, oversized_source.error().code);
 
   for (const std::string_view sql : {
            "SELECT 1, 2",
@@ -530,7 +530,7 @@ TEST(ParserApi, EnforcesConfigurableSourceAndListLimits) {
        }) {
     const ParseResult oversized_list = ParseOne(Utf8View{sql}, ParseOptions{.maximum_columns = 1});
     ASSERT_FALSE(oversized_list.has_value()) << sql;
-    EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, oversized_list.error().code) << sql;
+    EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, oversized_list.error().code) << sql;
   }
 }
 
@@ -558,11 +558,11 @@ TEST(Parser, MatchesPinnedSqliteDifferentialCorpusPolicy) {
       EXPECT_TRUE(result->tree.has_value());
     } else {
       ASSERT_FALSE(result.has_value());
-      ParseErrorCode expected = ParseErrorCode::kUnexpectedToken;
+      ParseErrorCode expected = ParseErrorCode::UnexpectedToken;
       if (test_case.modern_outcome == "unsupported") {
-        expected = ParseErrorCode::kUnsupportedSyntax;
+        expected = ParseErrorCode::UnsupportedSyntax;
       } else if (test_case.modern_outcome == "illegal") {
-        expected = ParseErrorCode::kIllegalToken;
+        expected = ParseErrorCode::IllegalToken;
       } else {
         ASSERT_EQ("unexpected", test_case.modern_outcome);
       }
@@ -649,12 +649,12 @@ TEST(Parser, BuildsAllInitialPrimaryExpressionKindsWithoutDecoding) {
       std::get<LiteralExpression>(tree.expression(FindExpression(tree, "x'CAFE'")).payload);
   const auto& current =
       std::get<LiteralExpression>(tree.expression(FindExpression(tree, "CURRENT_DATE")).payload);
-  EXPECT_EQ(LiteralKind::kNull, null_literal.kind);
-  EXPECT_EQ(LiteralKind::kInteger, integer.kind);
-  EXPECT_EQ(LiteralKind::kReal, real.kind);
-  EXPECT_EQ(LiteralKind::kString, string.kind);
-  EXPECT_EQ(LiteralKind::kBlob, blob.kind);
-  EXPECT_EQ(LiteralKind::kCurrentDate, current.kind);
+  EXPECT_EQ(LiteralKind::Null, null_literal.kind);
+  EXPECT_EQ(LiteralKind::Integer, integer.kind);
+  EXPECT_EQ(LiteralKind::Real, real.kind);
+  EXPECT_EQ(LiteralKind::String, string.kind);
+  EXPECT_EQ(LiteralKind::Blob, blob.kind);
+  EXPECT_EQ(LiteralKind::CurrentDate, current.kind);
 
   EXPECT_TRUE(std::holds_alternative<VariableExpression>(
       tree.expression(FindExpression(tree, "?1")).payload));
@@ -687,32 +687,32 @@ TEST(Parser, ClassifiesHexadecimalQuotedNumbersAsIntegers) {
   const SyntaxTree& tree = RequiredTree(output);
   const auto& hexadecimal = std::get<LiteralExpression>(ResultExpression(tree, 0).payload);
   const auto& decimal = std::get<LiteralExpression>(ResultExpression(tree, 1).payload);
-  EXPECT_EQ(LiteralKind::kInteger, hexadecimal.kind);
-  EXPECT_EQ(LiteralKind::kReal, decimal.kind);
+  EXPECT_EQ(LiteralKind::Integer, hexadecimal.kind);
+  EXPECT_EQ(LiteralKind::Real, decimal.kind);
 }
 
 TEST(Parser, AppliesPinnedPrecedenceAndAssociativity) {
   const ParseOutput output = ParseOrThrow("SELECT NOT a = b OR c AND d + e * f");
   const SyntaxTree& tree = RequiredTree(output);
   const auto& root = std::get<BinaryExpression>(ResultExpression(tree).payload);
-  EXPECT_EQ(BinaryOperator::kOr, root.op);
+  EXPECT_EQ(BinaryOperator::Or, root.op);
 
   const auto& logical_not = std::get<UnaryExpression>(tree.expression(root.left).payload);
-  EXPECT_EQ(UnaryOperator::kNot, logical_not.op);
+  EXPECT_EQ(UnaryOperator::Not, logical_not.op);
   const auto& equality = std::get<BinaryExpression>(tree.expression(logical_not.operand).payload);
-  EXPECT_EQ(BinaryOperator::kEqual, equality.op);
+  EXPECT_EQ(BinaryOperator::Equal, equality.op);
 
   const auto& logical_and = std::get<BinaryExpression>(tree.expression(root.right).payload);
-  EXPECT_EQ(BinaryOperator::kAnd, logical_and.op);
+  EXPECT_EQ(BinaryOperator::And, logical_and.op);
   const auto& addition = std::get<BinaryExpression>(tree.expression(logical_and.right).payload);
-  EXPECT_EQ(BinaryOperator::kAdd, addition.op);
+  EXPECT_EQ(BinaryOperator::Add, addition.op);
   const auto& multiplication = std::get<BinaryExpression>(tree.expression(addition.right).payload);
-  EXPECT_EQ(BinaryOperator::kMultiply, multiplication.op);
+  EXPECT_EQ(BinaryOperator::Multiply, multiplication.op);
 
   const ParseOutput left_associative = ParseOrThrow("SELECT 10 - 3 - 2");
   const SyntaxTree& left_tree = RequiredTree(left_associative);
   const auto& outer = std::get<BinaryExpression>(ResultExpression(left_tree).payload);
-  EXPECT_EQ(BinaryOperator::kSubtract, outer.op);
+  EXPECT_EQ(BinaryOperator::Subtract, outer.op);
   EXPECT_TRUE(std::holds_alternative<BinaryExpression>(left_tree.expression(outer.left).payload));
   EXPECT_TRUE(std::holds_alternative<LiteralExpression>(left_tree.expression(outer.right).payload));
 }
@@ -723,34 +723,34 @@ TEST(Parser, MapsEverySupportedOperator) {
     BinaryOperator expected;
   };
   constexpr std::array binary_cases{
-      BinaryCase{.spelling = "OR", .expected = BinaryOperator::kOr},
-      BinaryCase{.spelling = "AND", .expected = BinaryOperator::kAnd},
-      BinaryCase{.spelling = "<", .expected = BinaryOperator::kLess},
-      BinaryCase{.spelling = "<=", .expected = BinaryOperator::kLessOrEqual},
-      BinaryCase{.spelling = ">", .expected = BinaryOperator::kGreater},
-      BinaryCase{.spelling = ">=", .expected = BinaryOperator::kGreaterOrEqual},
-      BinaryCase{.spelling = "=", .expected = BinaryOperator::kEqual},
-      BinaryCase{.spelling = "!=", .expected = BinaryOperator::kNotEqual},
-      BinaryCase{.spelling = "IS", .expected = BinaryOperator::kIs},
-      BinaryCase{.spelling = "IS NOT", .expected = BinaryOperator::kIsNot},
-      BinaryCase{.spelling = "+", .expected = BinaryOperator::kAdd},
-      BinaryCase{.spelling = "-", .expected = BinaryOperator::kSubtract},
-      BinaryCase{.spelling = "*", .expected = BinaryOperator::kMultiply},
-      BinaryCase{.spelling = "/", .expected = BinaryOperator::kDivide},
-      BinaryCase{.spelling = "%", .expected = BinaryOperator::kRemainder},
-      BinaryCase{.spelling = "<<", .expected = BinaryOperator::kLeftShift},
-      BinaryCase{.spelling = ">>", .expected = BinaryOperator::kRightShift},
-      BinaryCase{.spelling = "&", .expected = BinaryOperator::kBitwiseAnd},
-      BinaryCase{.spelling = "|", .expected = BinaryOperator::kBitwiseOr},
-      BinaryCase{.spelling = "||", .expected = BinaryOperator::kConcatenate},
-      BinaryCase{.spelling = "LIKE", .expected = BinaryOperator::kLike},
-      BinaryCase{.spelling = "NOT LIKE", .expected = BinaryOperator::kNotLike},
-      BinaryCase{.spelling = "GLOB", .expected = BinaryOperator::kGlob},
-      BinaryCase{.spelling = "NOT GLOB", .expected = BinaryOperator::kNotGlob},
-      BinaryCase{.spelling = "REGEXP", .expected = BinaryOperator::kRegexp},
-      BinaryCase{.spelling = "NOT REGEXP", .expected = BinaryOperator::kNotRegexp},
-      BinaryCase{.spelling = "MATCH", .expected = BinaryOperator::kMatch},
-      BinaryCase{.spelling = "NOT MATCH", .expected = BinaryOperator::kNotMatch},
+      BinaryCase{.spelling = "OR", .expected = BinaryOperator::Or},
+      BinaryCase{.spelling = "AND", .expected = BinaryOperator::And},
+      BinaryCase{.spelling = "<", .expected = BinaryOperator::Less},
+      BinaryCase{.spelling = "<=", .expected = BinaryOperator::LessOrEqual},
+      BinaryCase{.spelling = ">", .expected = BinaryOperator::Greater},
+      BinaryCase{.spelling = ">=", .expected = BinaryOperator::GreaterOrEqual},
+      BinaryCase{.spelling = "=", .expected = BinaryOperator::Equal},
+      BinaryCase{.spelling = "!=", .expected = BinaryOperator::NotEqual},
+      BinaryCase{.spelling = "IS", .expected = BinaryOperator::Is},
+      BinaryCase{.spelling = "IS NOT", .expected = BinaryOperator::IsNot},
+      BinaryCase{.spelling = "+", .expected = BinaryOperator::Add},
+      BinaryCase{.spelling = "-", .expected = BinaryOperator::Subtract},
+      BinaryCase{.spelling = "*", .expected = BinaryOperator::Multiply},
+      BinaryCase{.spelling = "/", .expected = BinaryOperator::Divide},
+      BinaryCase{.spelling = "%", .expected = BinaryOperator::Remainder},
+      BinaryCase{.spelling = "<<", .expected = BinaryOperator::LeftShift},
+      BinaryCase{.spelling = ">>", .expected = BinaryOperator::RightShift},
+      BinaryCase{.spelling = "&", .expected = BinaryOperator::BitwiseAnd},
+      BinaryCase{.spelling = "|", .expected = BinaryOperator::BitwiseOr},
+      BinaryCase{.spelling = "||", .expected = BinaryOperator::Concatenate},
+      BinaryCase{.spelling = "LIKE", .expected = BinaryOperator::Like},
+      BinaryCase{.spelling = "NOT LIKE", .expected = BinaryOperator::NotLike},
+      BinaryCase{.spelling = "GLOB", .expected = BinaryOperator::Glob},
+      BinaryCase{.spelling = "NOT GLOB", .expected = BinaryOperator::NotGlob},
+      BinaryCase{.spelling = "REGEXP", .expected = BinaryOperator::Regexp},
+      BinaryCase{.spelling = "NOT REGEXP", .expected = BinaryOperator::NotRegexp},
+      BinaryCase{.spelling = "MATCH", .expected = BinaryOperator::Match},
+      BinaryCase{.spelling = "NOT MATCH", .expected = BinaryOperator::NotMatch},
   };
 
   for (const BinaryCase& test_case : binary_cases) {
@@ -767,10 +767,10 @@ TEST(Parser, MapsEverySupportedOperator) {
     UnaryOperator expected;
   };
   constexpr std::array unary_cases{
-      UnaryCase{.spelling = "+", .expected = UnaryOperator::kPositive},
-      UnaryCase{.spelling = "-", .expected = UnaryOperator::kNegative},
-      UnaryCase{.spelling = "~", .expected = UnaryOperator::kBitwiseNot},
-      UnaryCase{.spelling = "NOT ", .expected = UnaryOperator::kNot},
+      UnaryCase{.spelling = "+", .expected = UnaryOperator::Positive},
+      UnaryCase{.spelling = "-", .expected = UnaryOperator::Negative},
+      UnaryCase{.spelling = "~", .expected = UnaryOperator::BitwiseNot},
+      UnaryCase{.spelling = "NOT ", .expected = UnaryOperator::Not},
   };
   for (const UnaryCase& test_case : unary_cases) {
     SCOPED_TRACE(test_case.spelling);
@@ -831,8 +831,8 @@ TEST(Parser, ParsesAggregateClausesAndFunctionModifiers) {
   EXPECT_EQ("x", SpanText(tree, tree.expression(aggregate.arguments[0]).span));
   ASSERT_EQ(1U, aggregate.order_by.size());
   EXPECT_EQ("y DESC NULLS LAST", SpanText(tree, aggregate.order_by[0].span));
-  EXPECT_EQ(SortOrder::kDescending, aggregate.order_by[0].order);
-  EXPECT_EQ(NullOrder::kLast, aggregate.order_by[0].null_order);
+  EXPECT_EQ(SortOrder::Descending, aggregate.order_by[0].order);
+  EXPECT_EQ(NullOrder::Last, aggregate.order_by[0].null_order);
   ASSERT_TRUE(aggregate.filter.has_value());
   EXPECT_EQ("z", SpanText(tree, tree.expression(*aggregate.filter).span));
 
@@ -895,14 +895,14 @@ TEST(Parser, PreservesZeroArgumentOrderingStarFiltersAndCompoundArmClauses) {
 TEST(Parser, RejectsAQuantifiedFunctionWildcard) {
   ParseResult result = ParseOne(Utf8View{"SELECT f(ALL *)"});
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, result.error().code);
-  EXPECT_EQ(TokenKind::kAsterisk, result.error().actual);
-  EXPECT_EQ(ParseExpectation::kExpression, result.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, result.error().code);
+  EXPECT_EQ(TokenKind::Asterisk, result.error().actual);
+  EXPECT_EQ(ParseExpectation::Expression, result.error().expected);
 
   ParseResult malformed_order = ParseOne(Utf8View{"SELECT f(ORDER)"});
   ASSERT_FALSE(malformed_order.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, malformed_order.error().code);
-  EXPECT_EQ(TokenKind::kOrder, malformed_order.error().actual);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, malformed_order.error().code);
+  EXPECT_EQ(TokenKind::Order, malformed_order.error().actual);
 }
 
 TEST(Parser, RejectsMalformedAggregateSyntaxAndDeferredWindows) {
@@ -914,68 +914,68 @@ TEST(Parser, RejectsMalformedAggregateSyntaxAndDeferredWindows) {
   constexpr std::array cases{
       Case{
           .sql = "SELECT 1 GROUP",
-          .actual = TokenKind::kEndOfInput,
-          .expected = ParseExpectation::kExpression,
+          .actual = TokenKind::EndOfInput,
+          .expected = ParseExpectation::Expression,
       },
       Case{
           .sql = "SELECT 1 GROUP BY",
-          .actual = TokenKind::kEndOfInput,
-          .expected = ParseExpectation::kExpression,
+          .actual = TokenKind::EndOfInput,
+          .expected = ParseExpectation::Expression,
       },
       Case{
           .sql = "SELECT 1 GROUP BY 1,",
-          .actual = TokenKind::kEndOfInput,
-          .expected = ParseExpectation::kExpression,
+          .actual = TokenKind::EndOfInput,
+          .expected = ParseExpectation::Expression,
       },
       Case{
           .sql = "SELECT 1 HAVING",
-          .actual = TokenKind::kEndOfInput,
-          .expected = ParseExpectation::kExpression,
+          .actual = TokenKind::EndOfInput,
+          .expected = ParseExpectation::Expression,
       },
       Case{
           .sql = "SELECT f(ORDER BY)",
-          .actual = TokenKind::kRightParenthesis,
-          .expected = ParseExpectation::kExpression,
+          .actual = TokenKind::RightParenthesis,
+          .expected = ParseExpectation::Expression,
       },
       Case{
           .sql = "SELECT f(1 ORDER BY 2,)",
-          .actual = TokenKind::kRightParenthesis,
-          .expected = ParseExpectation::kExpression,
+          .actual = TokenKind::RightParenthesis,
+          .expected = ParseExpectation::Expression,
       },
       Case{
           .sql = "SELECT f(* ORDER BY 1)",
-          .actual = TokenKind::kOrder,
-          .expected = ParseExpectation::kCommaOrRightParenthesis,
+          .actual = TokenKind::Order,
+          .expected = ParseExpectation::CommaOrRightParenthesis,
       },
       Case{
           .sql = "SELECT f() FILTER ()",
-          .actual = TokenKind::kRightParenthesis,
-          .expected = ParseExpectation::kExpression,
+          .actual = TokenKind::RightParenthesis,
+          .expected = ParseExpectation::Expression,
       },
       Case{
           .sql = "SELECT f() FILTER (WHERE)",
-          .actual = TokenKind::kRightParenthesis,
-          .expected = ParseExpectation::kExpression,
+          .actual = TokenKind::RightParenthesis,
+          .expected = ParseExpectation::Expression,
       },
       Case{
           .sql = "SELECT f() FILTER (WHERE 1",
-          .actual = TokenKind::kEndOfInput,
-          .expected = ParseExpectation::kRightParenthesis,
+          .actual = TokenKind::EndOfInput,
+          .expected = ParseExpectation::RightParenthesis,
       },
       Case{
           .sql = "SELECT (sum(1)) FILTER (WHERE 1)",
-          .actual = TokenKind::kFilter,
-          .expected = ParseExpectation::kEndOfStatement,
+          .actual = TokenKind::Filter,
+          .expected = ParseExpectation::EndOfStatement,
       },
       Case{
           .sql = "SELECT sum(1) FILTER (WHERE 1) FILTER (WHERE 1)",
-          .actual = TokenKind::kFilter,
-          .expected = ParseExpectation::kEndOfStatement,
+          .actual = TokenKind::Filter,
+          .expected = ParseExpectation::EndOfStatement,
       },
       Case{
           .sql = "VALUES(1) GROUP BY 1",
-          .actual = TokenKind::kGroup,
-          .expected = ParseExpectation::kEndOfStatement,
+          .actual = TokenKind::Group,
+          .expected = ParseExpectation::EndOfStatement,
       },
   };
 
@@ -983,7 +983,7 @@ TEST(Parser, RejectsMalformedAggregateSyntaxAndDeferredWindows) {
     SCOPED_TRACE(test_case.sql);
     const ParseResult parsed = ParseOne(Utf8View{test_case.sql});
     ASSERT_FALSE(parsed.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnexpectedToken, parsed.error().code);
+    EXPECT_EQ(ParseErrorCode::UnexpectedToken, parsed.error().code);
     EXPECT_EQ(test_case.actual, parsed.error().actual);
     EXPECT_EQ(test_case.expected, parsed.error().expected);
   }
@@ -1002,11 +1002,11 @@ TEST(Parser, ParsesOwnedCommaCrossSourcesAndPreservesOperatorSpans) {
   const SyntaxTree& tree = RequiredTree(output);
   const SelectCore& core = FirstSelectCore(tree);
   ASSERT_EQ(3U, core.from.size());
-  EXPECT_EQ(SourceJoinKind::kFirst, core.from[0].join);
+  EXPECT_EQ(SourceJoinKind::First, core.from[0].join);
   EXPECT_FALSE(core.from[0].join_span.has_value());
-  EXPECT_EQ(SourceJoinKind::kComma, core.from[1].join);
+  EXPECT_EQ(SourceJoinKind::Comma, core.from[1].join);
   EXPECT_EQ(",", SpanText(tree, RequiredOptional(core.from[1].join_span)));
-  EXPECT_EQ(SourceJoinKind::kCross, core.from[2].join);
+  EXPECT_EQ(SourceJoinKind::Cross, core.from[2].join);
   EXPECT_EQ("CROSS JOIN", SpanText(tree, RequiredOptional(core.from[2].join_span)));
   EXPECT_EQ("c", SpanText(tree, core.from[2].name.span));
   EXPECT_EQ("c", SpanText(tree, RequiredOptional(core.from[2].alias)));
@@ -1019,11 +1019,11 @@ TEST(Parser, ParsesConditionalJoinOperatorsAndOwnedOnSpans) {
   const SyntaxTree& tree = RequiredTree(output);
   const auto& sources = FirstSelectCore(tree).from;
   ASSERT_EQ(4U, sources.size());
-  EXPECT_EQ(SourceJoinKind::kInner, sources[1].join);
+  EXPECT_EQ(SourceJoinKind::Inner, sources[1].join);
   EXPECT_EQ("JOIN", SpanText(tree, RequiredOptional(sources[1].join_span)));
-  EXPECT_EQ(SourceJoinKind::kLeft, sources[2].join);
+  EXPECT_EQ(SourceJoinKind::Left, sources[2].join);
   EXPECT_EQ("LEFT OUTER JOIN", SpanText(tree, RequiredOptional(sources[2].join_span)));
-  EXPECT_EQ(SourceJoinKind::kInner, sources[3].join);
+  EXPECT_EQ(SourceJoinKind::Inner, sources[3].join);
   EXPECT_EQ("a.id=b.id", SpanText(tree, tree.expression(RequiredOptional(sources[1].on)).span));
   EXPECT_EQ("b.id=c.id", SpanText(tree, tree.expression(RequiredOptional(sources[2].on)).span));
   EXPECT_EQ("d.id=a.id", SpanText(tree, tree.expression(RequiredOptional(sources[3].on)).span));
@@ -1049,10 +1049,10 @@ TEST(Parser, PreservesNaturalModifiersAndOrderedUsingNameSpans) {
   EXPECT_EQ("id", SpanText(tree, using_clause.columns[2]));
   EXPECT_EQ(using_clause.span.end(), sources[1].span.end());
   EXPECT_TRUE(sources[2].natural);
-  EXPECT_EQ(SourceJoinKind::kLeft, sources[2].join);
+  EXPECT_EQ(SourceJoinKind::Left, sources[2].join);
   EXPECT_EQ("NATURAL LEFT OUTER JOIN", SpanText(tree, RequiredOptional(sources[2].join_span)));
   EXPECT_TRUE(sources[3].natural);
-  EXPECT_EQ(SourceJoinKind::kCross, sources[3].join);
+  EXPECT_EQ(SourceJoinKind::Cross, sources[3].join);
   for (const std::string_view operation : {"JOIN", "INNER JOIN", "LEFT JOIN", "CROSS JOIN", ","}) {
     const auto parsed = ParseOrThrow("SELECT * FROM a " + std::string{operation} + " b USING(id)");
     EXPECT_TRUE(FirstSelectCore(RequiredTree(parsed)).from[1].using_clause.has_value());
@@ -1061,7 +1061,7 @@ TEST(Parser, PreservesNaturalModifiersAndOrderedUsingNameSpans) {
   EXPECT_TRUE(ParseOne(Utf8View{"SELECT 1 FROM a JOIN b USING(x,x)"}, options).has_value());
   const auto excessive = ParseOne(Utf8View{"SELECT 1 FROM a JOIN b USING(x,x,x)"}, options);
   ASSERT_FALSE(excessive.has_value());
-  EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, excessive.error().code);
+  EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, excessive.error().code);
 }
 
 TEST(Parser, PreservesRightOuterAndNaturalRightOperators) {
@@ -1070,7 +1070,7 @@ TEST(Parser, PreservesRightOuterAndNaturalRightOperators) {
     const auto parsed = ParseOrThrow("SELECT * FROM a " + std::string{operation} + " b");
     const SyntaxTree& tree = RequiredTree(parsed);
     const auto& source = FirstSelectCore(tree).from[1];
-    EXPECT_EQ(SourceJoinKind::kRight, source.join);
+    EXPECT_EQ(SourceJoinKind::Right, source.join);
     EXPECT_EQ(operation, SpanText(tree, RequiredOptional(source.join_span)));
     EXPECT_EQ(operation.starts_with("NATURAL"), source.natural);
   }
@@ -1082,7 +1082,7 @@ TEST(Parser, PreservesFullOuterAndNaturalFullOperators) {
     const auto parsed = ParseOrThrow("SELECT * FROM a " + std::string{operation} + " b");
     const SyntaxTree& tree = RequiredTree(parsed);
     const auto& source = FirstSelectCore(tree).from[1];
-    EXPECT_EQ(SourceJoinKind::kFull, source.join);
+    EXPECT_EQ(SourceJoinKind::Full, source.join);
     EXPECT_EQ(operation, SpanText(tree, RequiredOptional(source.join_span)));
     EXPECT_EQ(operation.starts_with("NATURAL"), source.natural);
     EXPECT_TRUE(SourceJoinPreservesLeft(source.join));
@@ -1124,7 +1124,7 @@ TEST(Parser, RejectsIncompleteAndUnimplementedJoinFormsWithoutAPrefix) {
     SCOPED_TRACE(sql);
     const auto parsed = ParseOne(Utf8View{sql});
     ASSERT_FALSE(parsed.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnexpectedToken, parsed.error().code);
+    EXPECT_EQ(ParseErrorCode::UnexpectedToken, parsed.error().code);
   }
   const std::array supported{
       "SELECT * FROM a,(b JOIN c)",
@@ -1150,7 +1150,7 @@ TEST(Parser, EnforcesThePinnedSixtyFourSourceLimit) {
   sql += ",t AS last_source";
   const auto rejected = ParseOne(Utf8View{sql});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, rejected.error().code);
+  EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, rejected.error().code);
 }
 
 TEST(Parser, ParsesSelectClausesAndNormalizesLimitForms) {
@@ -1160,7 +1160,7 @@ TEST(Parser, ParsesSelectClausesAndNormalizesLimitForms) {
   const SyntaxTree& tree = RequiredTree(output);
   const SelectStatement& select = Select(tree);
   const SelectCore& core = FirstSelectCore(tree);
-  EXPECT_EQ(SelectQuantifier::kDistinct, core.quantifier);
+  EXPECT_EQ(SelectQuantifier::Distinct, core.quantifier);
   ASSERT_EQ(2U, core.result_columns.size());
   ASSERT_TRUE(core.result_columns[0].alias.has_value());
   ASSERT_TRUE(core.result_columns[1].alias.has_value());
@@ -1174,15 +1174,15 @@ TEST(Parser, ParsesSelectClausesAndNormalizesLimitForms) {
   EXPECT_EQ("a > 0", SpanText(tree, tree.expression(RequiredOptional(core.where)).span));
   ASSERT_TRUE(select.limit.has_value());
   const LimitClause& limit = RequiredOptional(select.limit);
-  EXPECT_EQ(LimitSyntax::kOffsetKeyword, limit.syntax);
+  EXPECT_EQ(LimitSyntax::OffsetKeyword, limit.syntax);
   EXPECT_EQ("10", SpanText(tree, tree.expression(limit.limit).span));
   EXPECT_EQ("2", SpanText(tree, tree.expression(RequiredOptional(limit.offset)).span));
 
   const ParseOutput comma_output = ParseOrThrow("SELECT ALL 1 LIMIT 2, 3");
   const SyntaxTree& comma_tree = RequiredTree(comma_output);
   const LimitClause& comma_limit = RequiredOptional(Select(comma_tree).limit);
-  EXPECT_EQ(SelectQuantifier::kAll, FirstSelectCore(comma_tree).quantifier);
-  EXPECT_EQ(LimitSyntax::kComma, comma_limit.syntax);
+  EXPECT_EQ(SelectQuantifier::All, FirstSelectCore(comma_tree).quantifier);
+  EXPECT_EQ(LimitSyntax::Comma, comma_limit.syntax);
   EXPECT_EQ("3", SpanText(comma_tree, comma_tree.expression(comma_limit.limit).span));
   EXPECT_EQ("2",
             SpanText(comma_tree, comma_tree.expression(RequiredOptional(comma_limit.offset)).span));
@@ -1211,14 +1211,14 @@ TEST(Parser, ParsesValuesAndCompoundSelectStatements) {
   EXPECT_EQ("'b'", SpanText(tree, tree.expression(values.rows[1][1]).span));
 
   ASSERT_EQ(2U, select.compounds.size());
-  EXPECT_EQ(CompoundOperator::kUnionAll, select.compounds[0].operation);
+  EXPECT_EQ(CompoundOperator::UnionAll, select.compounds[0].operation);
   EXPECT_EQ("UNION ALL SELECT DISTINCT 3 AS x", SpanText(tree, select.compounds[0].span));
   const auto& middle = std::get<SelectCore>(select.compounds[0].core);
-  EXPECT_EQ(SelectQuantifier::kDistinct, middle.quantifier);
+  EXPECT_EQ(SelectQuantifier::Distinct, middle.quantifier);
   ASSERT_EQ(1U, middle.result_columns.size());
   EXPECT_EQ("x", SpanText(tree, RequiredOptional(middle.result_columns[0].alias)));
 
-  EXPECT_EQ(CompoundOperator::kExcept, select.compounds[1].operation);
+  EXPECT_EQ(CompoundOperator::Except, select.compounds[1].operation);
   EXPECT_EQ("EXCEPT SELECT 4", SpanText(tree, select.compounds[1].span));
   const auto& right = std::get<SelectCore>(select.compounds[1].core);
   ASSERT_EQ(1U, right.result_columns.size());
@@ -1235,8 +1235,8 @@ TEST(Parser, ParsesValuesAndCompoundSelectStatements) {
   const ParseOutput mixed = ParseOrThrow("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3");
   const SelectStatement& mixed_select = Select(RequiredTree(mixed));
   ASSERT_EQ(2U, mixed_select.compounds.size());
-  EXPECT_EQ(CompoundOperator::kUnion, mixed_select.compounds[0].operation);
-  EXPECT_EQ(CompoundOperator::kIntersect, mixed_select.compounds[1].operation);
+  EXPECT_EQ(CompoundOperator::Union, mixed_select.compounds[0].operation);
+  EXPECT_EQ(CompoundOperator::Intersect, mixed_select.compounds[1].operation);
 
   const std::string tailed = "VALUES(1),(2); SELECT 3";
   ParseResult first_statement = ParseOne(Utf8View{tailed});
@@ -1250,21 +1250,21 @@ TEST(Parser, RejectsMalformedAndMisplacedCompoundClauses) {
     TokenKind actual;
   };
   constexpr std::array cases{
-      Case{.sql = "VALUES", .actual = TokenKind::kEndOfInput},
-      Case{.sql = "VALUES()", .actual = TokenKind::kRightParenthesis},
-      Case{.sql = "VALUES(1),", .actual = TokenKind::kEndOfInput},
-      Case{.sql = "SELECT 1 UNION", .actual = TokenKind::kEndOfInput},
-      Case{.sql = "SELECT 1 UNION DISTINCT SELECT 2", .actual = TokenKind::kDistinct},
-      Case{.sql = "SELECT 1 ORDER BY 1 UNION SELECT 2", .actual = TokenKind::kUnion},
-      Case{.sql = "SELECT 1 LIMIT 1 EXCEPT SELECT 2", .actual = TokenKind::kExcept},
-      Case{.sql = "VALUES(1) ORDER BY 1", .actual = TokenKind::kOrder},
-      Case{.sql = "SELECT 1 UNION VALUES(2) LIMIT 1", .actual = TokenKind::kLimit},
+      Case{.sql = "VALUES", .actual = TokenKind::EndOfInput},
+      Case{.sql = "VALUES()", .actual = TokenKind::RightParenthesis},
+      Case{.sql = "VALUES(1),", .actual = TokenKind::EndOfInput},
+      Case{.sql = "SELECT 1 UNION", .actual = TokenKind::EndOfInput},
+      Case{.sql = "SELECT 1 UNION DISTINCT SELECT 2", .actual = TokenKind::Distinct},
+      Case{.sql = "SELECT 1 ORDER BY 1 UNION SELECT 2", .actual = TokenKind::Union},
+      Case{.sql = "SELECT 1 LIMIT 1 EXCEPT SELECT 2", .actual = TokenKind::Except},
+      Case{.sql = "VALUES(1) ORDER BY 1", .actual = TokenKind::Order},
+      Case{.sql = "SELECT 1 UNION VALUES(2) LIMIT 1", .actual = TokenKind::Limit},
   };
   for (const Case& test_case : cases) {
     SCOPED_TRACE(test_case.sql);
     const ParseResult result = ParseOne(Utf8View{test_case.sql});
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnexpectedToken, result.error().code);
+    EXPECT_EQ(ParseErrorCode::UnexpectedToken, result.error().code);
     EXPECT_EQ(test_case.actual, result.error().actual);
   }
 }
@@ -1273,18 +1273,18 @@ TEST(Parser, EnforcesCompoundAndValuesResourceLimitsWithoutRowRecursion) {
   const ParseResult no_terms =
       ParseOne(Utf8View{"SELECT 1"}, ParseOptions{.maximum_compound_terms = 0});
   ASSERT_FALSE(no_terms.has_value());
-  EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, no_terms.error().code);
+  EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, no_terms.error().code);
 
   const ParseResult too_many_terms = ParseOne(Utf8View{"SELECT 1 UNION SELECT 2 EXCEPT SELECT 3"},
                                               ParseOptions{.maximum_compound_terms = 2});
   ASSERT_FALSE(too_many_terms.has_value());
-  EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, too_many_terms.error().code);
-  EXPECT_EQ(TokenKind::kExcept, too_many_terms.error().actual);
+  EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, too_many_terms.error().code);
+  EXPECT_EQ(TokenKind::Except, too_many_terms.error().actual);
 
   const ParseResult too_many_values =
       ParseOne(Utf8View{"VALUES(1,2)"}, ParseOptions{.maximum_columns = 1});
   ASSERT_FALSE(too_many_values.has_value());
-  EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, too_many_values.error().code);
+  EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, too_many_values.error().code);
 
   std::string many_rows{"VALUES"};
   for (std::size_t index = 0; index < 1'000U; ++index) {
@@ -1307,8 +1307,8 @@ TEST(Parser, EnforcesCompoundAndValuesResourceLimitsWithoutRowRecursion) {
   maximum_terms.append(" UNION ALL SELECT 500");
   const ParseResult over_default_limit = ParseOne(Utf8View{maximum_terms});
   ASSERT_FALSE(over_default_limit.has_value());
-  EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, over_default_limit.error().code);
-  EXPECT_EQ(TokenKind::kUnion, over_default_limit.error().actual);
+  EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, over_default_limit.error().code);
+  EXPECT_EQ(TokenKind::Union, over_default_limit.error().actual);
 }
 
 TEST(Parser, ParsesOrderByTermsWithDirectionNullPlacementAndLimit) {
@@ -1323,8 +1323,8 @@ TEST(Parser, ParsesOrderByTermsWithDirectionNullPlacementAndLimit) {
   const OrderingTerm& first = select.order_by[0];
   EXPECT_EQ("x COLLATE nocase DESC NULLS FIRST", SpanText(tree, first.span));
   EXPECT_EQ("x COLLATE nocase", SpanText(tree, tree.expression(first.expression).span));
-  EXPECT_EQ(SortOrder::kDescending, first.order);
-  EXPECT_EQ(NullOrder::kFirst, first.null_order);
+  EXPECT_EQ(SortOrder::Descending, first.order);
+  EXPECT_EQ(NullOrder::First, first.null_order);
   const auto* first_collate =
       std::get_if<CollateExpression>(&tree.expression(first.expression).payload);
   ASSERT_NE(nullptr, first_collate);
@@ -1333,8 +1333,8 @@ TEST(Parser, ParsesOrderByTermsWithDirectionNullPlacementAndLimit) {
   const OrderingTerm& second = select.order_by[1];
   EXPECT_EQ("+b ASC NULLS LAST", SpanText(tree, second.span));
   EXPECT_EQ("+b", SpanText(tree, tree.expression(second.expression).span));
-  EXPECT_EQ(SortOrder::kAscending, second.order);
-  EXPECT_EQ(NullOrder::kLast, second.null_order);
+  EXPECT_EQ(SortOrder::Ascending, second.order);
+  EXPECT_EQ(NullOrder::Last, second.null_order);
   ASSERT_TRUE(select.limit.has_value());
   EXPECT_EQ("3", SpanText(tree, tree.expression(select.limit->limit).span));
   EXPECT_EQ("1", SpanText(tree, tree.expression(RequiredOptional(select.limit->offset)).span));
@@ -1346,22 +1346,22 @@ TEST(Parser, RejectsMalformedAndOversizedOrderByLists) {
     TokenKind actual;
   };
   constexpr std::array cases{
-      Case{.sql = "SELECT 1 ORDER BY", .actual = TokenKind::kEndOfInput},
-      Case{.sql = "SELECT 1 ORDER BY 1,", .actual = TokenKind::kEndOfInput},
-      Case{.sql = "SELECT 1 ORDER BY 1 NULLS", .actual = TokenKind::kEndOfInput},
-      Case{.sql = "SELECT 1 ORDER BY 1 NULLS middle", .actual = TokenKind::kIdentifier},
+      Case{.sql = "SELECT 1 ORDER BY", .actual = TokenKind::EndOfInput},
+      Case{.sql = "SELECT 1 ORDER BY 1,", .actual = TokenKind::EndOfInput},
+      Case{.sql = "SELECT 1 ORDER BY 1 NULLS", .actual = TokenKind::EndOfInput},
+      Case{.sql = "SELECT 1 ORDER BY 1 NULLS middle", .actual = TokenKind::Identifier},
   };
   for (const Case& test : cases) {
     const ParseResult parsed = ParseOne(Utf8View{test.sql});
     ASSERT_FALSE(parsed.has_value()) << test.sql;
-    EXPECT_EQ(ParseErrorCode::kUnexpectedToken, parsed.error().code) << test.sql;
+    EXPECT_EQ(ParseErrorCode::UnexpectedToken, parsed.error().code) << test.sql;
     EXPECT_EQ(test.actual, parsed.error().actual) << test.sql;
   }
 
   const ParseResult oversized =
       ParseOne(Utf8View{"SELECT 1 ORDER BY 1,2"}, ParseOptions{.maximum_columns = 1});
   ASSERT_FALSE(oversized.has_value());
-  EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, oversized.error().code);
+  EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, oversized.error().code);
   EXPECT_EQ("2", SpanText(Utf8View{"SELECT 1 ORDER BY 1,2"}, oversized.error().span));
 
   for (const std::string_view sql : {
@@ -1371,7 +1371,7 @@ TEST(Parser, RejectsMalformedAndOversizedOrderByLists) {
     const ParseResult aggregate_oversized =
         ParseOne(Utf8View{sql}, ParseOptions{.maximum_columns = 1});
     ASSERT_FALSE(aggregate_oversized.has_value()) << sql;
-    EXPECT_EQ(ParseErrorCode::kResourceLimitExceeded, aggregate_oversized.error().code) << sql;
+    EXPECT_EQ(ParseErrorCode::ResourceLimitExceeded, aggregate_oversized.error().code) << sql;
   }
 }
 
@@ -1381,18 +1381,18 @@ TEST(Parser, TreatsWildcardsAsCompleteResultColumns) {
     TokenKind actual;
   };
   constexpr std::array cases{
-      Case{.sql = "SELECT * + 1", .actual = TokenKind::kPlus},
-      Case{.sql = "SELECT * AS x", .actual = TokenKind::kAs},
-      Case{.sql = "SELECT t.* x FROM t", .actual = TokenKind::kIdentifier},
+      Case{.sql = "SELECT * + 1", .actual = TokenKind::Plus},
+      Case{.sql = "SELECT * AS x", .actual = TokenKind::As},
+      Case{.sql = "SELECT t.* x FROM t", .actual = TokenKind::Identifier},
   };
 
   for (const Case& test_case : cases) {
     SCOPED_TRACE(test_case.sql);
     ParseResult result = ParseOne(Utf8View{test_case.sql});
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnexpectedToken, result.error().code);
+    EXPECT_EQ(ParseErrorCode::UnexpectedToken, result.error().code);
     EXPECT_EQ(test_case.actual, result.error().actual);
-    EXPECT_EQ(ParseExpectation::kEndOfStatement, result.error().expected);
+    EXPECT_EQ(ParseExpectation::EndOfStatement, result.error().expected);
   }
 }
 
@@ -1409,16 +1409,16 @@ TEST(Parser, AppliesExactIdentifierClassesAndContextualWindowKeywords) {
 
   ParseResult indexed_alias = ParseOne(Utf8View{"SELECT 1 INDEXED"});
   ASSERT_FALSE(indexed_alias.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, indexed_alias.error().code);
-  EXPECT_EQ(TokenKind::kIndexed, indexed_alias.error().actual);
-  EXPECT_EQ(ParseExpectation::kEndOfStatement, indexed_alias.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, indexed_alias.error().code);
+  EXPECT_EQ(TokenKind::Indexed, indexed_alias.error().actual);
+  EXPECT_EQ(ParseExpectation::EndOfStatement, indexed_alias.error().expected);
   EXPECT_EQ(16U, indexed_alias.error().next_offset.value());
 
   ParseResult indexed_type = ParseOne(Utf8View{"CREATE TABLE t(a INDEXED)"});
   ASSERT_FALSE(indexed_type.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, indexed_type.error().code);
-  EXPECT_EQ(TokenKind::kIndexed, indexed_type.error().actual);
-  EXPECT_EQ(ParseExpectation::kCommaOrRightParenthesis, indexed_type.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, indexed_type.error().code);
+  EXPECT_EQ(TokenKind::Indexed, indexed_type.error().actual);
+  EXPECT_EQ(ParseExpectation::CommaOrRightParenthesis, indexed_type.error().expected);
 
   const ParseOutput over_parsed = ParseOrThrow("SELECT sum(x) OVER ()");
   const SyntaxTree& over_tree = RequiredTree(over_parsed);
@@ -1455,15 +1455,15 @@ TEST(Parser, ParsesWindowSpecificationsFramesAndNamedWindows) {
   EXPECT_EQ("w", SpanText(tree, RequiredOptional(call0.over->base_name)));
   EXPECT_EQ(2U, call0.over->partition_by.size());
   ASSERT_EQ(1U, call0.over->order_by.size());
-  EXPECT_EQ(SortOrder::kDescending, call0.over->order_by[0].order);
-  EXPECT_EQ(NullOrder::kFirst, call0.over->order_by[0].null_order);
+  EXPECT_EQ(SortOrder::Descending, call0.over->order_by[0].order);
+  EXPECT_EQ(NullOrder::First, call0.over->order_by[0].null_order);
   ASSERT_TRUE(call0.over->frame.has_value());
-  EXPECT_EQ(WindowFrameUnits::kRows, call0.over->frame->units);
-  EXPECT_EQ(WindowFrameBoundKind::kPreceding, call0.over->frame->start.kind);
+  EXPECT_EQ(WindowFrameUnits::Rows, call0.over->frame->units);
+  EXPECT_EQ(WindowFrameBoundKind::Preceding, call0.over->frame->start.kind);
   EXPECT_TRUE(call0.over->frame->start.offset.has_value());
-  EXPECT_EQ(WindowFrameBoundKind::kFollowing, call0.over->frame->end.kind);
+  EXPECT_EQ(WindowFrameBoundKind::Following, call0.over->frame->end.kind);
   EXPECT_TRUE(call0.over->frame->end.offset.has_value());
-  EXPECT_EQ(WindowFrameExclude::kTies, call0.over->frame->exclude);
+  EXPECT_EQ(WindowFrameExclude::Ties, call0.over->frame->exclude);
 
   const auto& call1 =
       std::get<FunctionCallExpression>(tree.expression(core.result_columns[1].expression).payload);
@@ -1474,11 +1474,11 @@ TEST(Parser, ParsesWindowSpecificationsFramesAndNamedWindows) {
   EXPECT_EQ("w", SpanText(tree, core.windows[0].name));
   EXPECT_EQ("w2", SpanText(tree, core.windows[1].name));
   ASSERT_TRUE(core.windows[1].specification.frame.has_value());
-  EXPECT_EQ(WindowFrameUnits::kGroups, core.windows[1].specification.frame->units);
-  EXPECT_EQ(WindowFrameBoundKind::kUnboundedPreceding,
+  EXPECT_EQ(WindowFrameUnits::Groups, core.windows[1].specification.frame->units);
+  EXPECT_EQ(WindowFrameBoundKind::UnboundedPreceding,
             core.windows[1].specification.frame->start.kind);
-  EXPECT_EQ(WindowFrameBoundKind::kCurrentRow, core.windows[1].specification.frame->end.kind);
-  EXPECT_EQ(WindowFrameExclude::kGroup, core.windows[1].specification.frame->exclude);
+  EXPECT_EQ(WindowFrameBoundKind::CurrentRow, core.windows[1].specification.frame->end.kind);
+  EXPECT_EQ(WindowFrameExclude::Group, core.windows[1].specification.frame->exclude);
 
   // Syntax errors for illegal UNBOUNDED frame bounds.
   EXPECT_FALSE(ParseOne(Utf8View{"SELECT sum(x) OVER (ROWS UNBOUNDED FOLLOWING)"}).has_value());
@@ -1498,39 +1498,39 @@ TEST(Parser, DistinguishesExplicitAndBareAliasAndTypeNameClasses) {
 
   ParseResult bare_join_alias = ParseOne(Utf8View{"SELECT 1 left"});
   ASSERT_FALSE(bare_join_alias.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, bare_join_alias.error().code);
-  EXPECT_EQ(TokenKind::kJoinKeyword, bare_join_alias.error().actual);
-  EXPECT_EQ(ParseExpectation::kEndOfStatement, bare_join_alias.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, bare_join_alias.error().code);
+  EXPECT_EQ(TokenKind::JoinKeyword, bare_join_alias.error().actual);
+  EXPECT_EQ(ParseExpectation::EndOfStatement, bare_join_alias.error().expected);
 
   ParseResult join_keyword_type = ParseOne(Utf8View{"CREATE TABLE t(a left)"});
   ASSERT_FALSE(join_keyword_type.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, join_keyword_type.error().code);
-  EXPECT_EQ(TokenKind::kJoinKeyword, join_keyword_type.error().actual);
-  EXPECT_EQ(ParseExpectation::kCommaOrRightParenthesis, join_keyword_type.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, join_keyword_type.error().code);
+  EXPECT_EQ(TokenKind::JoinKeyword, join_keyword_type.error().actual);
+  EXPECT_EQ(ParseExpectation::CommaOrRightParenthesis, join_keyword_type.error().expected);
 }
 
 TEST(Parser, GivesSpecialExpressionKeywordsPriorityOverFallbackNames) {
   ParseResult current_time_call = ParseOne(Utf8View{"SELECT current_date()"});
   ASSERT_FALSE(current_time_call.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, current_time_call.error().code);
-  EXPECT_EQ(TokenKind::kLeftParenthesis, current_time_call.error().actual);
-  EXPECT_EQ(ParseExpectation::kEndOfStatement, current_time_call.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, current_time_call.error().code);
+  EXPECT_EQ(TokenKind::LeftParenthesis, current_time_call.error().actual);
+  EXPECT_EQ(ParseExpectation::EndOfStatement, current_time_call.error().expected);
 
   ParseResult qualified_current = ParseOne(Utf8View{"SELECT CURRENT_DATE.x"});
   ASSERT_FALSE(qualified_current.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, qualified_current.error().code);
-  EXPECT_EQ(TokenKind::kDot, qualified_current.error().actual);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, qualified_current.error().code);
+  EXPECT_EQ(TokenKind::Dot, qualified_current.error().actual);
 
   ParseResult cast_name = ParseOne(Utf8View{"SELECT cast;"});
   ASSERT_FALSE(cast_name.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, cast_name.error().code);
-  EXPECT_EQ(TokenKind::kSemicolon, cast_name.error().actual);
-  EXPECT_EQ(ParseExpectation::kExpression, cast_name.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, cast_name.error().code);
+  EXPECT_EQ(TokenKind::Semicolon, cast_name.error().actual);
+  EXPECT_EQ(ParseExpectation::Expression, cast_name.error().expected);
 
   ParseResult raise_name = ParseOne(Utf8View{"SELECT raise;"});
   ASSERT_FALSE(raise_name.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, raise_name.error().code);
-  EXPECT_EQ(TokenKind::kSemicolon, raise_name.error().actual);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, raise_name.error().code);
+  EXPECT_EQ(TokenKind::Semicolon, raise_name.error().actual);
 }
 
 TEST(Parser, MapsDefaultProductionsWithoutPrematureNameResolution) {
@@ -1554,13 +1554,13 @@ TEST(Parser, MapsDefaultProductionsWithoutPrematureNameResolution) {
       std::get<LiteralExpression>(tree.expression(default_expression(1)).payload);
   const auto& word_literal =
       std::get<LiteralExpression>(tree.expression(default_expression(2)).payload);
-  EXPECT_EQ(LiteralKind::kTrue, true_literal.kind);
-  EXPECT_EQ(LiteralKind::kFalse, false_literal.kind);
-  EXPECT_EQ(LiteralKind::kString, word_literal.kind);
+  EXPECT_EQ(LiteralKind::True, true_literal.kind);
+  EXPECT_EQ(LiteralKind::False, false_literal.kind);
+  EXPECT_EQ(LiteralKind::String, word_literal.kind);
   EXPECT_EQ("word", SpanText(tree, word_literal.token));
 
   const auto& negative = std::get<UnaryExpression>(tree.expression(default_expression(3)).payload);
-  EXPECT_EQ(UnaryOperator::kNegative, negative.op);
+  EXPECT_EQ(UnaryOperator::Negative, negative.op);
   const auto& parenthesized =
       std::get<ParenthesizedExpression>(tree.expression(default_expression(4)).payload);
   EXPECT_TRUE(
@@ -1594,16 +1594,16 @@ TEST(Parser, ParsesCreateTableConstraintsTypesAndOptions) {
   const ColumnConstraint& primary_constraint = table.columns[0].constraints[0];
   EXPECT_EQ("pk", SpanText(tree, RequiredOptional(primary_constraint.name)));
   const auto& primary = std::get<PrimaryKeyColumnConstraint>(primary_constraint.payload);
-  EXPECT_EQ(SortOrder::kDescending, primary.order);
-  EXPECT_EQ(ConflictAction::kReplace, primary.conflict);
+  EXPECT_EQ(SortOrder::Descending, primary.order);
+  EXPECT_EQ(ConflictAction::Replace, primary.conflict);
   EXPECT_TRUE(primary.autoincrement);
 
   ASSERT_EQ(5U, table.columns[1].constraints.size());
-  EXPECT_EQ(ConflictAction::kAbort,
+  EXPECT_EQ(ConflictAction::Abort,
             std::get<NullColumnConstraint>(table.columns[1].constraints[0].payload).conflict);
-  EXPECT_EQ(ConflictAction::kFail,
+  EXPECT_EQ(ConflictAction::Fail,
             std::get<NotNullColumnConstraint>(table.columns[1].constraints[1].payload).conflict);
-  EXPECT_EQ(ConflictAction::kIgnore,
+  EXPECT_EQ(ConflictAction::Ignore,
             std::get<UniqueColumnConstraint>(table.columns[1].constraints[2].payload).conflict);
   EXPECT_EQ(
       "nocase",
@@ -1616,12 +1616,12 @@ TEST(Parser, ParsesCreateTableConstraintsTypesAndOptions) {
   ASSERT_EQ(3U, table.constraints.size());
   const auto& table_primary = std::get<PrimaryKeyTableConstraint>(table.constraints[0].payload);
   EXPECT_TRUE(table_primary.autoincrement);
-  EXPECT_EQ(ConflictAction::kRollback, table_primary.conflict);
+  EXPECT_EQ(ConflictAction::Rollback, table_primary.conflict);
   const auto& unique = std::get<UniqueTableConstraint>(table.constraints[1].payload);
   ASSERT_EQ(1U, unique.terms.size());
   EXPECT_EQ("binary", SpanText(tree, RequiredOptional(unique.terms[0].collation)));
-  EXPECT_EQ(SortOrder::kDescending, unique.terms[0].order);
-  EXPECT_EQ(ConflictAction::kFail, unique.conflict);
+  EXPECT_EQ(SortOrder::Descending, unique.terms[0].order);
+  EXPECT_EQ(ConflictAction::Fail, unique.conflict);
   EXPECT_TRUE(std::holds_alternative<CheckTableConstraint>(table.constraints[2].payload));
 }
 
@@ -1638,9 +1638,9 @@ TEST(Parser, ParsesCreateIndexTermsAndPartialPredicate) {
   ASSERT_EQ(2U, index.terms.size());
   EXPECT_EQ("lower(name)", SpanText(tree, tree.expression(index.terms[0].expression).span));
   EXPECT_EQ("nocase", SpanText(tree, RequiredOptional(index.terms[0].collation)));
-  EXPECT_EQ(SortOrder::kDescending, index.terms[0].order);
+  EXPECT_EQ(SortOrder::Descending, index.terms[0].order);
   EXPECT_EQ("id + 1", SpanText(tree, tree.expression(index.terms[1].expression).span));
-  EXPECT_EQ(SortOrder::kAscending, index.terms[1].order);
+  EXPECT_EQ(SortOrder::Ascending, index.terms[1].order);
   ASSERT_TRUE(index.where.has_value());
   const ExpressionId where = RequiredOptional(index.where);
   EXPECT_EQ("active = true", SpanText(tree, tree.expression(where).span));
@@ -1691,34 +1691,34 @@ TEST(Parser, ParsesAnalyzeDatabaseTableAndIndexForms) {
 
   const ParseResult invalid = ParseOne(Utf8View{"ANALYZE main.items.extra"});
   ASSERT_FALSE(invalid.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, invalid.error().code);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, invalid.error().code);
 }
 
 TEST(Parser, ReportsDeterministicLexicalAndSyntaxErrorsWithTails) {
   const std::string illegal_sql = "SELECT @ trailing";
   ParseResult illegal = ParseOne(Utf8View{illegal_sql});
   ASSERT_FALSE(illegal.has_value());
-  EXPECT_EQ(ParseErrorCode::kIllegalToken, illegal.error().code);
-  EXPECT_EQ(TokenKind::kIllegal, illegal.error().actual);
-  EXPECT_EQ(ParseExpectation::kNone, illegal.error().expected);
+  EXPECT_EQ(ParseErrorCode::IllegalToken, illegal.error().code);
+  EXPECT_EQ(TokenKind::Illegal, illegal.error().actual);
+  EXPECT_EQ(ParseExpectation::None, illegal.error().expected);
   EXPECT_EQ("@", SpanText(Utf8View{illegal_sql}, illegal.error().span));
   EXPECT_EQ(7U, illegal.error().next_offset.value());
 
   const std::string unexpected_sql = "SELECT 1 SELECT 2";
   ParseResult unexpected = ParseOne(Utf8View{unexpected_sql});
   ASSERT_FALSE(unexpected.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, unexpected.error().code);
-  EXPECT_EQ(TokenKind::kSelect, unexpected.error().actual);
-  EXPECT_EQ(ParseExpectation::kEndOfStatement, unexpected.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, unexpected.error().code);
+  EXPECT_EQ(TokenKind::Select, unexpected.error().actual);
+  EXPECT_EQ(ParseExpectation::EndOfStatement, unexpected.error().expected);
   EXPECT_EQ("SELECT", SpanText(Utf8View{unexpected_sql}, unexpected.error().span));
   EXPECT_EQ(15U, unexpected.error().next_offset.value());
 
   const std::string incomplete_sql = "SELECT (1";
   ParseResult incomplete = ParseOne(Utf8View{incomplete_sql});
   ASSERT_FALSE(incomplete.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, incomplete.error().code);
-  EXPECT_EQ(TokenKind::kEndOfInput, incomplete.error().actual);
-  EXPECT_EQ(ParseExpectation::kRightParenthesis, incomplete.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, incomplete.error().code);
+  EXPECT_EQ(TokenKind::EndOfInput, incomplete.error().actual);
+  EXPECT_EQ(ParseExpectation::RightParenthesis, incomplete.error().expected);
   EXPECT_TRUE(incomplete.error().span.empty());
   EXPECT_EQ(incomplete_sql.size(), incomplete.error().next_offset.value());
   EXPECT_EQ("incomplete input", ParseErrorMessage(incomplete.error()));
@@ -1727,28 +1727,28 @@ TEST(Parser, ReportsDeterministicLexicalAndSyntaxErrorsWithTails) {
   ParseResult prefixed = ParseOne(Utf8View{prefixed_sql});
   ASSERT_FALSE(prefixed.has_value());
   const std::size_t second_select = prefixed_sql.rfind("SELECT");
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, prefixed.error().code);
-  EXPECT_EQ(TokenKind::kSelect, prefixed.error().actual);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, prefixed.error().code);
+  EXPECT_EQ(TokenKind::Select, prefixed.error().actual);
   EXPECT_EQ(second_select, prefixed.error().span.begin().value());
   EXPECT_EQ(second_select + std::string_view{"SELECT"}.size(), prefixed.error().span.end().value());
   EXPECT_EQ(prefixed.error().span.end(), prefixed.error().next_offset);
 
   ParseResult incomplete_create = ParseOne(Utf8View{"CREATE;"});
   ASSERT_FALSE(incomplete_create.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, incomplete_create.error().code);
-  EXPECT_EQ(TokenKind::kSemicolon, incomplete_create.error().actual);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, incomplete_create.error().code);
+  EXPECT_EQ(TokenKind::Semicolon, incomplete_create.error().actual);
 
   ParseResult invalid_ddl_tail = ParseOne(Utf8View{"CREATE TABLE t(a) ORDER BY a"});
   ASSERT_FALSE(invalid_ddl_tail.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, invalid_ddl_tail.error().code);
-  EXPECT_EQ(TokenKind::kOrder, invalid_ddl_tail.error().actual);
-  EXPECT_EQ(ParseExpectation::kEndOfStatement, invalid_ddl_tail.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, invalid_ddl_tail.error().code);
+  EXPECT_EQ(TokenKind::Order, invalid_ddl_tail.error().actual);
+  EXPECT_EQ(ParseExpectation::EndOfStatement, invalid_ddl_tail.error().expected);
 
   ParseResult missing_table_option = ParseOne(Utf8View{"CREATE TABLE t(a) WITHOUT;"});
   ASSERT_FALSE(missing_table_option.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnexpectedToken, missing_table_option.error().code);
-  EXPECT_EQ(TokenKind::kSemicolon, missing_table_option.error().actual);
-  EXPECT_EQ(ParseExpectation::kTableOption, missing_table_option.error().expected);
+  EXPECT_EQ(ParseErrorCode::UnexpectedToken, missing_table_option.error().code);
+  EXPECT_EQ(TokenKind::Semicolon, missing_table_option.error().actual);
+  EXPECT_EQ(ParseExpectation::TableOption, missing_table_option.error().expected);
 }
 
 TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
@@ -1758,17 +1758,17 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
   };
   constexpr std::array cases{
       Case{.sql = "SELECT * FROM (SELECT 1) INDEXED BY idx",
-           .first_unsupported = TokenKind::kIndexed},
-      Case{.sql = "SELECT * FROM (SELECT 1) NOT INDEXED", .first_unsupported = TokenKind::kNot},
+           .first_unsupported = TokenKind::Indexed},
+      Case{.sql = "SELECT * FROM (SELECT 1) NOT INDEXED", .first_unsupported = TokenKind::Not},
   };
 
   for (const Case& test_case : cases) {
     SCOPED_TRACE(test_case.sql);
     ParseResult result = ParseOne(Utf8View{test_case.sql});
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, result.error().code);
+    EXPECT_EQ(ParseErrorCode::UnsupportedSyntax, result.error().code);
     EXPECT_EQ(test_case.first_unsupported, result.error().actual);
-    EXPECT_EQ(ParseExpectation::kNone, result.error().expected);
+    EXPECT_EQ(ParseExpectation::None, result.error().expected);
     EXPECT_EQ(result.error().span.end(), result.error().next_offset);
   }
 }
@@ -1790,9 +1790,9 @@ TEST(Parser, EnforcesConstructionDepthWithoutRecursiveDestruction) {
   const std::string rejected_sql = make_addition(kMaximumExpressionConstructionDepth + 1U);
   ParseResult rejected = ParseOne(Utf8View{rejected_sql});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ParseErrorCode::kExpressionDepthExceeded, rejected.error().code);
-  EXPECT_EQ(TokenKind::kPlus, rejected.error().actual);
-  EXPECT_EQ(ParseExpectation::kNone, rejected.error().expected);
+  EXPECT_EQ(ParseErrorCode::ExpressionDepthExceeded, rejected.error().code);
+  EXPECT_EQ(TokenKind::Plus, rejected.error().actual);
+  EXPECT_EQ(ParseExpectation::None, rejected.error().expected);
 }
 
 TEST(Parser, EnforcesConservativeRecursiveParserDepth) {
@@ -1810,9 +1810,9 @@ TEST(Parser, EnforcesConservativeRecursiveParserDepth) {
   const std::string rejected_sql = make_parentheses(kMaximumParserRecursionDepth);
   ParseResult rejected = ParseOne(Utf8View{rejected_sql});
   ASSERT_FALSE(rejected.has_value());
-  EXPECT_EQ(ParseErrorCode::kParserDepthExceeded, rejected.error().code);
-  EXPECT_EQ(TokenKind::kLeftParenthesis, rejected.error().actual);
-  EXPECT_EQ(ParseExpectation::kExpression, rejected.error().expected);
+  EXPECT_EQ(ParseErrorCode::ParserDepthExceeded, rejected.error().code);
+  EXPECT_EQ(TokenKind::LeftParenthesis, rejected.error().actual);
+  EXPECT_EQ(ParseExpectation::Expression, rejected.error().expected);
 
   const auto make_ordered_functions = [](std::size_t nesting) {
     std::string sql = "SELECT ";
@@ -1831,9 +1831,9 @@ TEST(Parser, EnforcesConservativeRecursiveParserDepth) {
   const ParseResult rejected_ordering =
       ParseOne(Utf8View{make_ordered_functions(kMaximumParserRecursionDepth)});
   ASSERT_FALSE(rejected_ordering.has_value());
-  EXPECT_EQ(ParseErrorCode::kParserDepthExceeded, rejected_ordering.error().code);
-  EXPECT_EQ(TokenKind::kInteger, rejected_ordering.error().actual);
-  EXPECT_EQ(ParseExpectation::kExpression, rejected_ordering.error().expected);
+  EXPECT_EQ(ParseErrorCode::ParserDepthExceeded, rejected_ordering.error().code);
+  EXPECT_EQ(TokenKind::Integer, rejected_ordering.error().actual);
+  EXPECT_EQ(ParseExpectation::Expression, rejected_ordering.error().expected);
 }
 
 TEST(Parser, ParsesWithClausesOnSelectValuesSubqueriesAndMutations) {
@@ -1847,10 +1847,9 @@ TEST(Parser, ParsesWithClausesOnSelectValuesSubqueriesAndMutations) {
     EXPECT_TRUE(select.with_clause->recursive);
     ASSERT_EQ(2U, select.with_clause->expressions.size());
     EXPECT_EQ(2U, select.with_clause->expressions[0].columns.size());
-    EXPECT_EQ(CteMaterialization::kMaterialized,
-              select.with_clause->expressions[0].materialization);
+    EXPECT_EQ(CteMaterialization::Materialized, select.with_clause->expressions[0].materialization);
     EXPECT_TRUE(select.with_clause->expressions[1].columns.empty());
-    EXPECT_EQ(CteMaterialization::kNotMaterialized,
+    EXPECT_EQ(CteMaterialization::NotMaterialized,
               select.with_clause->expressions[1].materialization);
   }
   for (const std::string_view sql : {
@@ -1916,12 +1915,12 @@ TEST(ParserTest, ParsesAlterTableStatements) {
   {
     auto parsed = ParseOne(Utf8View{"ALTER TABLE t ADD CONSTRAINT c CHECK(a > 0)"});
     ASSERT_FALSE(parsed.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, parsed.error().code);
+    EXPECT_EQ(ParseErrorCode::UnsupportedSyntax, parsed.error().code);
   }
   {
     auto parsed = ParseOne(Utf8View{"ALTER TABLE t ADD CHECK(a > 0)"});
     ASSERT_FALSE(parsed.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, parsed.error().code);
+    EXPECT_EQ(ParseErrorCode::UnsupportedSyntax, parsed.error().code);
   }
   {
     auto parsed = ParseOne(Utf8View{"ALTER TABLE t ADD COLUMN c INT DEFAULT 5 CHECK(c > 0)"});
@@ -1968,7 +1967,7 @@ TEST(Parser, ParsesDropTableIndexAndCreateTableAsSelect) {
     ASSERT_TRUE(parsed.has_value());
     const auto* drop = std::get_if<DropStatement>(&parsed->tree->statement());
     ASSERT_NE(drop, nullptr);
-    EXPECT_EQ(drop->kind, DropObjectKind::kTable);
+    EXPECT_EQ(drop->kind, DropObjectKind::Table);
     EXPECT_FALSE(drop->if_exists);
   }
   {
@@ -1976,7 +1975,7 @@ TEST(Parser, ParsesDropTableIndexAndCreateTableAsSelect) {
     ASSERT_TRUE(parsed.has_value());
     const auto* drop = std::get_if<DropStatement>(&parsed->tree->statement());
     ASSERT_NE(drop, nullptr);
-    EXPECT_EQ(drop->kind, DropObjectKind::kTable);
+    EXPECT_EQ(drop->kind, DropObjectKind::Table);
     EXPECT_TRUE(drop->if_exists);
     EXPECT_EQ(drop->name.parts.size(), 2U);
   }
@@ -1985,7 +1984,7 @@ TEST(Parser, ParsesDropTableIndexAndCreateTableAsSelect) {
     ASSERT_TRUE(parsed.has_value());
     const auto* drop = std::get_if<DropStatement>(&parsed->tree->statement());
     ASSERT_NE(drop, nullptr);
-    EXPECT_EQ(drop->kind, DropObjectKind::kIndex);
+    EXPECT_EQ(drop->kind, DropObjectKind::Index);
     EXPECT_FALSE(drop->if_exists);
   }
   {
@@ -1993,7 +1992,7 @@ TEST(Parser, ParsesDropTableIndexAndCreateTableAsSelect) {
     ASSERT_TRUE(parsed.has_value());
     const auto* drop = std::get_if<DropStatement>(&parsed->tree->statement());
     ASSERT_NE(drop, nullptr);
-    EXPECT_EQ(drop->kind, DropObjectKind::kIndex);
+    EXPECT_EQ(drop->kind, DropObjectKind::Index);
     EXPECT_TRUE(drop->if_exists);
     EXPECT_EQ(drop->name.parts.size(), 2U);
   }
