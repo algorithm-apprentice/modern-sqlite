@@ -347,6 +347,8 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
   }
 
   DropExecutionOutcome outcome{};
+  std::optional<std::string> shadow_table_to_drop;
+  std::optional<RootPageId> shadow_root_to_drop;
   if (drop.kind == BoundDropObjectKind::kTable && drop.is_virtual_table) {
     const VirtualTableRegistry* reg = ctx.registrations != nullptr
                                           ? ctx.registrations->virtual_table_registry()
@@ -365,6 +367,15 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
     if (vtab->has_open_cursors()) {
       return std::unexpected(
           DdlError(ErrorCode::kLocked, "database table is locked: " + drop.object_name));
+    }
+    const VirtualTableShadowPersistence shadow = vtab->shadow_persistence();
+    if (shadow.uses_content_shadow_table && !shadow.content_table_name.empty()) {
+      const auto shadow_id =
+          ctx.current_catalog->FindTable(shadow.content_table_name, drop.database_index);
+      if (shadow_id.has_value()) {
+        shadow_table_to_drop = std::string{shadow.content_table_name};
+        shadow_root_to_drop = ctx.current_catalog->table(*shadow_id).root_page;
+      }
     }
   } else if (drop.kind == BoundDropObjectKind::kTable) {
     if (drop.database_index == kMainDatabaseIndex) {
@@ -441,8 +452,11 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
         const auto row_tbl = (*decoded)[2].text_value();
         bool matches = false;
         if (drop.kind == BoundDropObjectKind::kTable) {
-          matches = row_type.has_value() && row_tbl.has_value() &&
-                    CatalogNamesEqual(row_tbl->bytes(), drop.object_name) &&
+          const bool tbl_match =
+              row_tbl.has_value() && (CatalogNamesEqual(row_tbl->bytes(), drop.object_name) ||
+                                      (shadow_table_to_drop.has_value() &&
+                                       CatalogNamesEqual(row_tbl->bytes(), *shadow_table_to_drop)));
+          matches = row_type.has_value() && tbl_match &&
                     (CatalogNamesEqual(row_type->bytes(), "table") ||
                      CatalogNamesEqual(row_type->bytes(), "index") ||
                      CatalogNamesEqual(row_type->bytes(), "trigger"));
@@ -479,6 +493,12 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
       return std::unexpected(std::move(ok.error()));
     }
     if (auto dropped = ctx.writer->DropBtree(PageNumber{root.value}); !dropped.has_value()) {
+      return std::unexpected(std::move(dropped.error()));
+    }
+  }
+  if (shadow_root_to_drop.has_value() && shadow_root_to_drop->value >= 2U) {
+    if (auto dropped = ctx.writer->DropBtree(PageNumber{shadow_root_to_drop->value});
+        !dropped.has_value()) {
       return std::unexpected(std::move(dropped.error()));
     }
   }

@@ -536,8 +536,7 @@ StatementBinder::BindingStepResult StatementBinder::BeginBinding(BindingFrame& f
                                     frame.scope);
             }
           }
-          if (payload.op == BinaryOperator::kRegexp || payload.op == BinaryOperator::kNotRegexp ||
-              payload.op == BinaryOperator::kMatch || payload.op == BinaryOperator::kNotMatch) {
+          if (payload.op == BinaryOperator::kRegexp || payload.op == BinaryOperator::kNotRegexp) {
             return CompleteBinding(RejectExpression(BindErrorCode::kUnsupportedFeature,
                                                     expression.span,
                                                     "pattern operators are not supported"));
@@ -1210,12 +1209,16 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBinaryBinding(const Binar
                             properties, ExpressionFlagSource::Syntax);
   }
   if (binary.op == BinaryOperator::kLike || binary.op == BinaryOperator::kNotLike ||
-      binary.op == BinaryOperator::kGlob || binary.op == BinaryOperator::kNotGlob) {
+      binary.op == BinaryOperator::kGlob || binary.op == BinaryOperator::kNotGlob ||
+      binary.op == BinaryOperator::kMatch || binary.op == BinaryOperator::kNotMatch) {
     const bool is_glob =
         binary.op == BinaryOperator::kGlob || binary.op == BinaryOperator::kNotGlob;
-    const bool negated =
-        binary.op == BinaryOperator::kNotLike || binary.op == BinaryOperator::kNotGlob;
-    const std::string_view fn_name = is_glob ? "glob" : "like";
+    const bool is_match =
+        binary.op == BinaryOperator::kMatch || binary.op == BinaryOperator::kNotMatch;
+    const bool negated = binary.op == BinaryOperator::kNotLike ||
+                         binary.op == BinaryOperator::kNotGlob ||
+                         binary.op == BinaryOperator::kNotMatch;
+    const std::string_view fn_name = is_match ? "match" : (is_glob ? "glob" : "like");
     auto resolved = environment_.functions().Resolve(fn_name, 2U);
     if (!resolved.has_value()) {
       return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchFunction, span,

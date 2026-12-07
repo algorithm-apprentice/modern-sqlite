@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "fts5_vtab.hpp"
 #include "json1_internal.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
@@ -966,7 +967,7 @@ std::shared_ptr<VirtualTableModule> CreateGenerateSeriesModule() {
 
 bool IsCoreVirtualTableModuleName(std::string_view name) noexcept {
   return AsciiEqualNoCase(name, "generate_series") || AsciiEqualNoCase(name, "json_each") ||
-         AsciiEqualNoCase(name, "json_tree");
+         AsciiEqualNoCase(name, "json_tree") || AsciiEqualNoCase(name, "fts5");
 }
 
 const VirtualTableRegistry& CoreVirtualTableRegistry() {
@@ -983,6 +984,7 @@ const VirtualTableRegistry& CoreVirtualTableRegistry() {
     add_core(CreateGenerateSeriesModule());
     add_core(json1::CreateJsonEachModule());
     add_core(json1::CreateJsonTreeModule());
+    mods.push_back(fts5_detail::CreateFts5Module());
     return VirtualTableRegistry{std::move(mods), {}, std::move(epon)};
   }();
   return kCore;

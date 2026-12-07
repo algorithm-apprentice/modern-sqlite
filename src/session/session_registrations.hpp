@@ -17,6 +17,10 @@
 #include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 
+namespace modern_sqlite {
+class BtreeDatabase;
+}  // namespace modern_sqlite
+
 namespace modern_sqlite::session_detail {
 
 // Immutable snapshot of active functions and collations for one session generation.
@@ -84,7 +88,9 @@ class SessionRegistrationTable final {
   [[nodiscard]] std::shared_ptr<VirtualTableModule> FindModule(std::string_view name) const;
   [[nodiscard]] std::shared_ptr<VirtualTable> FindConnectedVirtualTable(
       std::string_view table_name) const;
-  [[nodiscard]] Status SyncConnectedVirtualTables(const CatalogSnapshot& catalog);
+  [[nodiscard]] Status SyncConnectedVirtualTables(const CatalogSnapshot& catalog,
+                                                  BtreeDatabase* database = nullptr,
+                                                  std::uint32_t schema_format = 4U);
 
  private:
   struct CustomScalarEntry {

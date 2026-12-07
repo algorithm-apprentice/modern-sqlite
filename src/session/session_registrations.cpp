@@ -13,8 +13,12 @@
 
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
+#include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
+#include "modern_sqlite/storage/btree/cursor.hpp"
+#include "modern_sqlite/storage/btree/database.hpp"
+#include "modern_sqlite/storage/database_format.hpp"
 
 namespace modern_sqlite::session_detail {
 namespace {
@@ -384,7 +388,9 @@ std::shared_ptr<VirtualTable> SessionRegistrationTable::FindConnectedVirtualTabl
   return snapshot_->virtual_table_registry()->FindConnectedTable(table_name);
 }
 
-Status SessionRegistrationTable::SyncConnectedVirtualTables(const CatalogSnapshot& catalog) try {
+Status SessionRegistrationTable::SyncConnectedVirtualTables(const CatalogSnapshot& catalog,
+                                                            BtreeDatabase* database,
+                                                            std::uint32_t schema_format) try {
   if (connected_tables_.empty() && catalog.virtual_tables().empty()) {
     return {};
   }
@@ -428,6 +434,44 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(const CatalogSnapsho
     auto inst = mod->Connect("main", cvtab.name, arg_views);
     if (!inst.has_value()) {
       continue;
+    }
+    const VirtualTableShadowPersistence shadow = (*inst)->shadow_persistence();
+    if (shadow.uses_content_shadow_table && database != nullptr &&
+        !shadow.content_table_name.empty()) {
+      const auto shadow_id = catalog.FindTable(shadow.content_table_name, kMainDatabaseIndex);
+      if (shadow_id.has_value()) {
+        const CatalogTable& shadow_tbl = catalog.table(*shadow_id);
+        const auto norm_fmt = NormalizeSchemaFormat(schema_format);
+        if (norm_fmt.has_value() && shadow_tbl.root_page.value >= 2U) {
+          const RecordCodecOptions rec_opts{
+              .schema_format = static_cast<RecordSchemaFormat>(*norm_fmt),
+          };
+          std::vector<VirtualTableContentRow> loaded_rows;
+          auto cursor = TableBtreeCursor::Open(*database, PageNumber{shadow_tbl.root_page.value});
+          if (cursor.has_value()) {
+            auto pos = cursor->First();
+            while (pos.has_value() && *pos) {
+              auto rid = cursor->rowid();
+              auto payload = cursor->CopyPayload();
+              if (rid.has_value() && payload.has_value()) {
+                auto decoded = DecodeRecord(payload->view(), rec_opts);
+                if (decoded.has_value()) {
+                  VirtualTableContentRow row{.rowid = *rid, .columns = {}};
+                  if (decoded->size() > 1U) {
+                    row.columns.reserve(decoded->size() - 1U);
+                    for (std::size_t c = 1U; c < decoded->size(); ++c) {
+                      row.columns.push_back(std::move((*decoded)[c]));
+                    }
+                  }
+                  loaded_rows.push_back(std::move(row));
+                }
+              }
+              pos = cursor->Next();
+            }
+          }
+          [[maybe_unused]] const Status loaded = (*inst)->LoadPersistedRows(loaded_rows);
+        }
+      }
     }
     next_connected.push_back(ConnectedVirtualTableEntry{
         .table_name = cvtab.name,

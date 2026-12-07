@@ -1526,6 +1526,21 @@ class WhereLoopBuilder final {
             bindings.push_back(ConstraintBinding{.expr = cmp->left, .term_index = ti});
           }
         }
+      } else if (const auto* call = std::get_if<BoundScalarCallExpression>(&payload);
+                 call != nullptr && call->arguments.size() == 2U &&
+                 call->function.value() < bound_.functions().size() &&
+                 CatalogNamesEqual(bound_.functions()[call->function.value()].name, "match")) {
+        // MATCH binds as match(pattern, column_expr).
+        const auto target_col = extract_vtab_col(call->arguments[1]);
+        if (target_col.has_value() && *target_col >= 0) {
+          info.constraints.push_back(VirtualTableConstraint{
+              .column = *target_col,
+              .op = VirtualTableConstraintOp::kMatch,
+              .usable = expr_usable(call->arguments[0]),
+              .collation_name = "BINARY",
+          });
+          bindings.push_back(ConstraintBinding{.expr = call->arguments[0], .term_index = ti});
+        }
       }
     }
 

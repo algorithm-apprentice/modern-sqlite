@@ -103,6 +103,29 @@ struct VirtualTableUpdateRequest {
   VirtualTableConflictAction on_conflict = VirtualTableConflictAction::kAbort;
 };
 
+struct VirtualTableContentRow {
+  std::int64_t rowid = 0;
+  std::vector<SqlValue> columns{};
+};
+
+struct VirtualTableShadowPersistence {
+  bool uses_content_shadow_table = false;
+  std::string_view content_table_name{};
+  std::size_t content_column_count = 0U;
+};
+
+struct VirtualTableShadowWriteOp {
+  enum class Kind : std::uint8_t {
+    kUpsert,
+    kDelete,
+    kDeleteAll,
+  };
+
+  Kind kind = Kind::kUpsert;
+  std::int64_t rowid = 0;
+  std::vector<SqlValue> columns{};
+};
+
 class VirtualTableCursor {
  public:
   VirtualTableCursor() = default;
@@ -147,6 +170,14 @@ class VirtualTable {
         Error::Create(ErrorCode::kGeneric, "virtual table does not support RENAME"));
   }
   [[nodiscard]] virtual Status Destroy() { return {}; }
+
+  [[nodiscard]] virtual VirtualTableShadowPersistence shadow_persistence() const noexcept {
+    return {};
+  }
+  [[nodiscard]] virtual Status LoadPersistedRows(std::span<const VirtualTableContentRow>) {
+    return {};
+  }
+  [[nodiscard]] virtual std::vector<VirtualTableShadowWriteOp> TakeShadowWriteOps() { return {}; }
 };
 
 class VirtualTableModule {
