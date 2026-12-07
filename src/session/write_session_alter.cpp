@@ -916,8 +916,9 @@ using trigger_internal::SliceSpan;
       if (new_col.is_virtual()) {
         const std::string check_sql = "SELECT count(" + QuoteIdent(new_col.name) + ") FROM " +
                                       QualifiedTargetSql(**reloaded, new_tbl.name);
-        auto res = RunReadOnlyQuery(*reloaded, next_generation, *ctx.database,
-                                    ctx.temporary_storage, ctx.interrupted, check_sql, {});
+        auto res =
+            RunReadOnlyQuery(*reloaded, next_generation, *ctx.database, ctx.temporary_storage,
+                             ctx.interrupted, check_sql, {}, ctx.registrations);
         if (!res.has_value()) {
           return std::unexpected(std::move(res.error()));
         }
@@ -937,7 +938,7 @@ using trigger_internal::SliceSpan;
       const std::string nn_sql = "SELECT 1 FROM " + QualifiedTargetSql(**reloaded, new_tbl.name) +
                                  " WHERE " + QuoteIdent(new_col.name) + " IS NULL LIMIT 1";
       auto res = RunReadOnlyQuery(*reloaded, next_generation, *ctx.database, ctx.temporary_storage,
-                                  ctx.interrupted, nn_sql, {});
+                                  ctx.interrupted, nn_sql, {}, ctx.registrations);
       if (!res.has_value()) {
         return std::unexpected(std::move(res.error()));
       }
@@ -956,7 +957,7 @@ using trigger_internal::SliceSpan;
       const std::string ck_sql = "SELECT 1 FROM " + QualifiedTargetSql(**reloaded, new_tbl.name) +
                                  " WHERE NOT (" + std::string{expr_sql} + ") LIMIT 1";
       auto res = RunReadOnlyQuery(*reloaded, next_generation, *ctx.database, ctx.temporary_storage,
-                                  ctx.interrupted, ck_sql, {});
+                                  ctx.interrupted, ck_sql, {}, ctx.registrations);
       if (!res.has_value()) {
         return std::unexpected(std::move(res.error()));
       }

@@ -105,6 +105,13 @@ struct SessionLimitsState {
     }
     return values[static_cast<std::size_t>(idx)];
   }
+
+  [[nodiscard]] VmLimits vm_limits() const noexcept {
+    const int len = Get(WriteSession::LimitId::Length);
+    return VmLimits{
+        .maximum_value_bytes = len > 0 ? static_cast<std::size_t>(len) : 0U,
+    };
+  }
 };
 
 struct SessionAuthorizerState {

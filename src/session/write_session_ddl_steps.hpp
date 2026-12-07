@@ -27,6 +27,20 @@
 
 namespace modern_sqlite::session_detail {
 
+[[nodiscard]] inline Error DdlStepError(ErrorCode code, std::string message) {
+  return Error::Create(code, std::move(message));
+}
+
+[[nodiscard]] inline Error DdlStepInternal(std::string message) {
+  return Error::Create(ErrorCode::Internal, std::move(message));
+}
+
+template <typename SessionState>
+inline void InvalidateCatalog(SessionState& state) noexcept {
+  state.expired_catalog_generation = state.catalog_generation;
+  state.catalog_initialized = false;
+}
+
 template <typename SessionState>
 [[nodiscard]] Status SyncShadowTablesIfCurrentSchema(SessionState& state) {
   if (state.catalog == nullptr || !state.vtab_tx.touched.empty()) {
@@ -47,6 +61,309 @@ template <typename SessionState>
       state.pager->header() != nullptr ? state.pager->header()->schema_format() : 4U;
   return state.registrations.SyncConnectedVirtualTables(*state.catalog, state.database, fmt,
                                                         live_data_version, state.vtab_tx.touched);
+}
+
+template <typename Statement, typename Fn, typename OnOom>
+[[nodiscard]] Result<WriteStep> WithDdlOomGuard(Statement& stmt, Fn&& fn, OnOom&& on_oom) {
+  try {
+    return fn();
+  } catch (const std::bad_alloc&) {
+    on_oom();
+    return std::unexpected(stmt.FailForOutOfMemory(true));
+  } catch (const std::length_error&) {
+    on_oom();
+    return std::unexpected(stmt.FailForOutOfMemory(true));
+  }
+}
+
+template <typename Statement, typename Fn>
+[[nodiscard]] Result<WriteStep> WithDdlOomGuard(Statement& stmt, Fn&& fn) {
+  return WithDdlOomGuard(stmt, std::forward<Fn>(fn), []() noexcept {});
+}
+
+template <typename Statement>
+[[nodiscard]] Status BeginStatementOrFail(Statement& stmt,
+                                          const TransactionStatementOptions& opts) {
+  auto tx = stmt.state->coordinator.BeginStatement(opts);
+  if (!tx.has_value()) {
+    if (tx.error().code() == ErrorCode::Interrupted) {
+      stmt.state->interrupted.store(false, std::memory_order_release);
+      return std::unexpected(stmt.Fail(std::move(tx.error())).error());
+    }
+    if (tx.error().code() == ErrorCode::Busy) {
+      return std::unexpected(stmt.Fail(std::move(tx.error())).error());
+    }
+    return std::unexpected(stmt.FailAndRollback(std::move(tx.error())).error());
+  }
+  stmt.active_statement.emplace(std::move(*tx));
+  return {};
+}
+
+template <typename Statement>
+[[nodiscard]] Result<WriteStep> FailRollbackCombined(Statement& stmt, Error primary,
+                                                     std::string_view rollback_ctx) {
+  const Status rolled = stmt.RollbackActiveStatement(primary.code());
+  if (!rolled.has_value()) {
+    return stmt.Fail(CombineErrors(primary, rolled.error(), rollback_ctx));
+  }
+  return stmt.Fail(std::move(primary));
+}
+
+template <typename SessionState>
+[[nodiscard]] DropExecutionContext BuildDropExecutionContext(
+    SessionState& state, BtreeDatabase* database, TransactionWriter* writer,
+    std::uint32_t schema_format, const SessionRegistrationSnapshot* reg_snap) noexcept {
+  return DropExecutionContext{
+      .database = database,
+      .writer = writer,
+      .current_catalog = state.catalog,
+      .catalog_generation = state.catalog_generation,
+      .schema_format = schema_format,
+      .temporary_storage = &state.temporary_storage,
+      .interrupted = &state.interrupted,
+      .recursive_triggers = state.recursive_triggers,
+      .foreign_keys = state.foreign_keys,
+      .defer_foreign_keys = state.defer_foreign_keys,
+      .deferred_fk_violations = state.deferred_fk_violations,
+      .deferred_imm_fk_violations = state.deferred_imm_fk_violations,
+      .registrations = reg_snap,
+  };
+}
+
+struct VersionedDdlDescriptor {
+  bool present = false;
+  CatalogVersion required_version{};
+  std::uint16_t target_db = kMainDatabaseIndex;
+  bool no_op = false;
+  bool always_write_main = false;
+};
+
+struct VersionedDdlAcquireOptions {
+  std::string_view label{};
+  bool check_interrupted_before_tx = false;
+  bool ensure_temp_database = false;
+  bool begin_extra_when_any_attached = false;
+  bool sync_shadow_tables = false;
+  bool allow_downgrade_to_data_statement = false;
+};
+
+struct AcquiredDdlTransaction {
+  bool downgraded_to_data_statement = false;
+  bool no_op = false;
+  bool was_autocommit = false;
+  BtreeDatabase* target_database = nullptr;
+  Pager* target_pager = nullptr;
+  TransactionWriter* writer = nullptr;
+};
+
+template <typename Statement, typename DescribeFn>
+[[nodiscard]] Result<AcquiredDdlTransaction> AcquireVersionedDdlTransaction(
+    Statement& stmt, bool already_recompiled, const VersionedDdlAcquireOptions& opts,
+    DescribeFn&& describe) {
+  static_cast<void>(already_recompiled);
+  bool retried_live_cookie = false;
+  while (true) {
+    VersionedDdlDescriptor desc = describe();
+    if (!desc.present) {
+      return std::unexpected(
+          stmt.Fail(DdlStepInternal(std::string{opts.label} + " execution missing bound command"))
+              .error());
+    }
+    if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
+      if (auto refreshed = stmt.state->RefreshCatalog(); !refreshed.has_value()) {
+        return std::unexpected(stmt.Fail(std::move(refreshed.error())).error());
+      }
+    }
+    if (desc.required_version != stmt.state->catalog->version()) {
+      if (auto recompiled = stmt.Recompile(); !recompiled.has_value()) {
+        return std::unexpected(stmt.Fail(std::move(recompiled.error())).error());
+      }
+      desc = describe();
+      if (!desc.present) {
+        if (opts.allow_downgrade_to_data_statement) {
+          return AcquiredDdlTransaction{.downgraded_to_data_statement = true};
+        }
+        return std::unexpected(
+            stmt.Fail(DdlStepInternal(std::string{opts.label} + " recompile lost bound command"))
+                .error());
+      }
+    }
+    if (opts.check_interrupted_before_tx &&
+        stmt.state->interrupted.load(std::memory_order_acquire)) {
+      stmt.state->interrupted.store(false, std::memory_order_release);
+      return std::unexpected(
+          stmt.Fail(DdlStepError(ErrorCode::Interrupted, "statement execution was interrupted"))
+              .error());
+    }
+    if (opts.ensure_temp_database && !desc.no_op && desc.target_db == kTempDatabaseIndex) {
+      if (auto ensured = stmt.state->EnsureTempDatabase(); !ensured.has_value()) {
+        return std::unexpected(stmt.Fail(std::move(ensured.error())).error());
+      }
+    }
+    const bool was_autocommit = stmt.state->coordinator.autocommit();
+    const bool writes_main =
+        desc.always_write_main || (!desc.no_op && desc.target_db == kMainDatabaseIndex);
+    if (auto begun = BeginStatementOrFail(
+            stmt,
+            TransactionStatementOptions{
+                .access = writes_main ? StatementAccess::Write : StatementAccess::Read,
+                .rollback = StatementRollbackMode::StatementScope,
+                .uses_statement_journal = writes_main,
+                .read_only = !writes_main,
+            });
+        !begun.has_value()) {
+      return std::unexpected(std::move(begun.error()));
+    }
+    BtreeDatabase* target_database = stmt.state->database;
+    Pager* target_pager = stmt.state->pager;
+    TransactionWriter* writer = stmt.active_statement->writer();
+    const std::optional<std::uint16_t> extra_write_db =
+        (!desc.no_op && desc.target_db != kMainDatabaseIndex)
+            ? std::optional<std::uint16_t>{desc.target_db}
+            : std::nullopt;
+    const bool need_extra = extra_write_db.has_value() || (opts.begin_extra_when_any_attached &&
+                                                           !stmt.state->attached_dbs.empty());
+    if (need_extra) {
+      if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
+              extra_write_db, extra_write_db.has_value(), StatementRollbackMode::StatementScope,
+              stmt.extra_statements);
+          !ex.has_value()) {
+        return std::unexpected(stmt.FailAndRollback(std::move(ex.error())).error());
+      }
+      if (extra_write_db.has_value()) {
+        const AttachedDatabaseSlot* const slot = stmt.state->attached_dbs.FindSlot(*extra_write_db);
+        if (slot == nullptr) {
+          return std::unexpected(
+              stmt.FailAndRollback(DdlStepError(ErrorCode::Generic,
+                                                "no such database for " + std::string{opts.label}))
+                  .error());
+        }
+        target_database = slot->database;
+        target_pager = slot->pager;
+        writer = stmt.extra_statements.WriterFor(*extra_write_db);
+      }
+    }
+    if ((desc.always_write_main || !desc.no_op) && writer == nullptr) {
+      return std::unexpected(
+          stmt.FailAndRollback(DdlStepInternal(std::string{opts.label} +
+                                               " execution requires a transaction writer"))
+              .error());
+    }
+    const std::uint32_t live_cookie =
+        stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_cookie() : 0U;
+    if (live_cookie != desc.required_version.schema_cookie) {
+      if (auto rolled = stmt.RollbackActiveStatement(ErrorCode::SchemaChanged);
+          !rolled.has_value()) {
+        return std::unexpected(stmt.Fail(std::move(rolled.error())).error());
+      }
+      InvalidateCatalog(*stmt.state);
+      if (retried_live_cookie) {
+        return std::unexpected(
+            stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"))
+                .error());
+      }
+      if (auto recompiled = stmt.Recompile(); !recompiled.has_value()) {
+        return std::unexpected(stmt.Fail(std::move(recompiled.error())).error());
+      }
+      retried_live_cookie = true;
+      if (opts.allow_downgrade_to_data_statement && !describe().present) {
+        return AcquiredDdlTransaction{.downgraded_to_data_statement = true};
+      }
+      continue;
+    }
+    if (opts.sync_shadow_tables) {
+      if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
+        return std::unexpected(
+            FailRollbackCombined(stmt, std::move(synced.error()), "vtab sync rollback").error());
+      }
+    }
+    return AcquiredDdlTransaction{
+        .downgraded_to_data_statement = false,
+        .no_op = desc.no_op,
+        .was_autocommit = was_autocommit,
+        .target_database = target_database,
+        .target_pager = target_pager,
+        .writer = writer,
+    };
+  }
+}
+
+template <typename Statement, typename VisitRowFn>
+[[nodiscard]] Status EvaluateScalarExpressionVm(Statement& stmt, VisitRowFn&& visit_value) {
+  auto read_tx = stmt.state->coordinator.BeginStatement(
+      TransactionStatementOptions{.access = StatementAccess::Read});
+  if (!read_tx.has_value()) {
+    return std::unexpected(std::move(read_tx.error()));
+  }
+  ExtraStatementGroup extra_reads;
+  // RAII cleanup guarantees read_tx, extra_reads, and VM state are always reset/rolled back even
+  // if visit_value or an internal allocation throws std::bad_alloc / std::length_error.
+  struct ScalarVmGuard final {
+    Vm* vm = nullptr;
+    ExtraStatementGroup* extra = nullptr;
+    TransactionStatement* tx = nullptr;
+    bool armed = true;
+    ~ScalarVmGuard() noexcept {
+      if (!armed) {
+        return;
+      }
+      try {
+        if (vm != nullptr) {
+          [[maybe_unused]] const Status rst = vm->Reset();
+        }
+        if (extra != nullptr) {
+          [[maybe_unused]] const Status ex_rb = extra->Rollback(ErrorCode::OutOfMemory);
+        }
+        if (tx != nullptr) {
+          [[maybe_unused]] const Status rb = tx->Rollback(ErrorCode::OutOfMemory);
+        }
+      } catch (...) {
+        armed = false;
+      }
+    }
+  };
+  ScalarVmGuard guard{.vm = &stmt.execution->vm, .extra = &extra_reads, .tx = &*read_tx};
+  const bool uses_extra = stmt.execution->program->uses_extra_databases();
+  if (uses_extra) {
+    if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
+            std::nullopt, false, StatementRollbackMode::StatementScope, extra_reads);
+        !ex.has_value()) {
+      guard.armed = false;
+      [[maybe_unused]] const Status rb = read_tx->Rollback(ex.error().code());
+      return std::unexpected(std::move(ex.error()));
+    }
+  }
+  const auto generation = stmt.state->catalog_initialized
+                              ? std::optional<std::uint64_t>{stmt.state->catalog_generation}
+                              : std::nullopt;
+  VmExecutionContext vm_ctx{*stmt.state->database, generation, stmt.state->temporary_storage,
+                            &stmt.state->interrupted};
+  if (uses_extra) {
+    vm_ctx.WithExtraDatabases(extra_reads.vm_views);
+  }
+  if (auto attached_vm = stmt.execution->vm.AttachExecutionContext(vm_ctx);
+      !attached_vm.has_value()) {
+    guard.armed = false;
+    [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(attached_vm.error().code());
+    [[maybe_unused]] const Status rb = read_tx->Rollback(attached_vm.error().code());
+    return std::unexpected(std::move(attached_vm.error()));
+  }
+  auto stepped = stmt.execution->vm.Step();
+  if (stepped.has_value() && *stepped == VmStep::Row && !stmt.execution->vm.row().empty()) {
+    visit_value(stmt.execution->vm.row()[0]);
+  }
+  [[maybe_unused]] const Status rst = stmt.execution->vm.Reset();
+  guard.armed = false;
+  if (!stepped.has_value()) {
+    [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(stepped.error().code());
+    [[maybe_unused]] const Status rb = read_tx->Rollback(stepped.error().code());
+    return std::unexpected(std::move(stepped.error()));
+  }
+  [[maybe_unused]] const Status ex_ok = extra_reads.Succeed();
+  if (auto closed = read_tx->Succeed(); !closed.has_value()) {
+    return std::unexpected(std::move(closed.error()));
+  }
+  return {};
 }
 
 inline void AppendExpandedSqlLiteral(const SqlValue& value, std::string& out) {
@@ -186,1170 +503,705 @@ inline void AppendExpandedSqlLiteral(const SqlValue& value, std::string& out) {
   return 1;
 }
 
-[[nodiscard]] inline Error DdlStepError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
-[[nodiscard]] inline Error DdlStepInternal(std::string message) {
-  return Error::Create(ErrorCode::Internal, std::move(message));
-}
-
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepAlterTableImpl(Statement& stmt,
-                                                   bool already_recompiled = false) try {
-  if (!stmt.alter.has_value()) {
-    return stmt.Fail(DdlStepInternal("ALTER TABLE execution missing bound command"));
-  }
-  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
-    auto refreshed = stmt.state->RefreshCatalog();
-    if (!refreshed.has_value()) {
-      return stmt.Fail(std::move(refreshed.error()));
+                                                   bool already_recompiled = false) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    auto acquired = AcquireVersionedDdlTransaction(
+        stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "ALTER TABLE"}, [&]() {
+          return stmt.alter.has_value()
+                     ? VersionedDdlDescriptor{
+                           .present = true,
+                           .required_version = stmt.alter->required_catalog_version,
+                           .target_db = stmt.alter->database_index,
+                       }
+                     : VersionedDdlDescriptor{};
+        });
+    if (!acquired.has_value()) {
+      return std::unexpected(std::move(acquired.error()));
     }
-    if (stmt.alter->required_catalog_version != stmt.state->catalog->version()) {
-      auto recompiled = stmt.Recompile();
-      if (!recompiled.has_value()) {
-        return stmt.Fail(std::move(recompiled.error()));
-      }
-      if (!stmt.alter.has_value()) {
-        return stmt.Fail(DdlStepInternal("ALTER TABLE recompile lost bound command"));
-      }
-      already_recompiled = true;
+    const std::uint32_t current_schema_format =
+        acquired->target_pager->header() != nullptr
+            ? acquired->target_pager->header()->schema_format()
+            : 4U;
+    const auto reg_snap = stmt.state->registrations.snapshot();
+    const AlterTableExecutionContext alter_ctx{
+        .database = acquired->target_database,
+        .writer = acquired->writer,
+        .current_catalog = stmt.state->catalog,
+        .catalog_generation = stmt.state->catalog_generation,
+        .schema_format = current_schema_format,
+        .temporary_storage = &stmt.state->temporary_storage,
+        .interrupted = &stmt.state->interrupted,
+        .foreign_keys = stmt.state->foreign_keys,
+        .registrations = reg_snap.get(),
+    };
+    const Status executed = ExecuteAlterTable(*stmt.alter, alter_ctx);
+    if (!executed.has_value()) {
+      return FailRollbackCombined(stmt, executed.error(), "ALTER TABLE rollback");
     }
-  }
-  const std::uint16_t target_db = stmt.alter->database_index;
-  const StatementAccess main_access =
-      target_db == kMainDatabaseIndex ? StatementAccess::Write : StatementAccess::Read;
-  auto tx = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
-      .access = main_access,
-      .rollback = StatementRollbackMode::StatementScope,
-      .uses_statement_journal = target_db == kMainDatabaseIndex,
-      .read_only = target_db != kMainDatabaseIndex,
+    stmt.success_pending = true;
+    auto completed = stmt.CompletePendingSuccess();
+    InvalidateCatalog(*stmt.state);
+    if (!completed.has_value()) {
+      return stmt.Fail(std::move(completed.error()));
+    }
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
   });
-  if (!tx.has_value()) {
-    if (tx.error().code() == ErrorCode::Interrupted) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
-      return stmt.Fail(std::move(tx.error()));
-    }
-    return tx.error().code() == ErrorCode::Busy ? stmt.Fail(std::move(tx.error()))
-                                                : stmt.FailAndRollback(std::move(tx.error()));
-  }
-  stmt.active_statement.emplace(std::move(*tx));
-  BtreeDatabase* target_database = stmt.state->database;
-  const Pager* target_pager = stmt.state->pager;
-  TransactionWriter* writer = stmt.active_statement->writer();
-  if (target_db != kMainDatabaseIndex) {
-    if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
-            target_db, true, StatementRollbackMode::StatementScope, stmt.extra_statements);
-        !ex.has_value()) {
-      return stmt.FailAndRollback(std::move(ex.error()));
-    }
-    const AttachedDatabaseSlot* const slot = stmt.state->attached_dbs.FindSlot(target_db);
-    if (slot == nullptr) {
-      return stmt.FailAndRollback(
-          DdlStepError(ErrorCode::Generic, "no such database for ALTER TABLE"));
-    }
-    target_database = slot->database;
-    target_pager = slot->pager;
-    writer = stmt.extra_statements.WriterFor(target_db);
-  }
-  if (writer == nullptr) {
-    return stmt.FailAndRollback(
-        DdlStepInternal("ALTER TABLE execution requires a transaction writer"));
-  }
-  if (stmt.state->pager->header() != nullptr &&
-      stmt.state->pager->header()->schema_cookie() !=
-          stmt.alter->required_catalog_version.schema_cookie) {
-    auto rolled = stmt.RollbackActiveStatement();
-    if (!rolled.has_value()) {
-      return stmt.Fail(std::move(rolled.error()));
-    }
-    stmt.state->catalog_initialized = false;
-    if (already_recompiled) {
-      return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
-    }
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
-    }
-    return StepAlterTableImpl(stmt, true);
-  }
-  const std::uint32_t current_schema_format =
-      target_pager->header() != nullptr ? target_pager->header()->schema_format() : 4U;
-  const auto reg_snap = stmt.state->registrations.snapshot();
-  const AlterTableExecutionContext alter_ctx{
-      .database = target_database,
-      .writer = writer,
-      .current_catalog = stmt.state->catalog,
-      .catalog_generation = stmt.state->catalog_generation,
-      .schema_format = current_schema_format,
-      .temporary_storage = &stmt.state->temporary_storage,
-      .interrupted = &stmt.state->interrupted,
-      .foreign_keys = stmt.state->foreign_keys,
-      .registrations = reg_snap.get(),
-  };
-  const Status executed = ExecuteAlterTable(*stmt.alter, alter_ctx);
-  if (!executed.has_value()) {
-    const Status rolled = stmt.RollbackActiveStatement(executed.error().code());
-    if (!rolled.has_value()) {
-      return stmt.Fail(CombineErrors(executed.error(), rolled.error(), "ALTER TABLE rollback"));
-    }
-    return stmt.Fail(executed.error());
-  }
-  if (!stmt.extra_statements.empty()) {
-    if (auto ex_ok = stmt.extra_statements.Succeed(); !ex_ok.has_value()) {
-      [[maybe_unused]] const Status rb = stmt.RollbackActiveStatement(ex_ok.error().code());
-      stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-      stmt.state->catalog_initialized = false;
-      return stmt.Fail(std::move(ex_ok.error()));
-    }
-  }
-  if (auto succeeded = stmt.active_statement->Succeed(); !succeeded.has_value()) {
-    if (!stmt.active_statement->valid()) {
-      stmt.DiscardPendingCompletion();
-    }
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-    return stmt.Fail(std::move(succeeded.error()));
-  }
-  stmt.active_statement.reset();
-  if (stmt.state->coordinator.autocommit()) {
-    stmt.state->ResetTransactionForeignKeyState();
-  }
-  stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-  stmt.state->catalog_initialized = false;
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
 }
 
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepDropObjectImpl(Statement& stmt,
-                                                   bool already_recompiled = false) try {
-  if (!stmt.drop_object.has_value()) {
-    return stmt.Fail(DdlStepInternal("DROP execution missing bound command"));
-  }
-  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
-    auto refreshed = stmt.state->RefreshCatalog();
-    if (!refreshed.has_value()) {
-      return stmt.Fail(std::move(refreshed.error()));
+                                                   bool already_recompiled = false) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    auto acquired = AcquireVersionedDdlTransaction(
+        stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "DROP"}, [&]() {
+          return stmt.drop_object.has_value()
+                     ? VersionedDdlDescriptor{
+                           .present = true,
+                           .required_version = stmt.drop_object->required_catalog_version,
+                           .target_db = stmt.drop_object->database_index,
+                           .no_op = stmt.drop_object->no_op,
+                       }
+                     : VersionedDdlDescriptor{};
+        });
+    if (!acquired.has_value()) {
+      return std::unexpected(std::move(acquired.error()));
     }
-  }
-  if (stmt.drop_object->required_catalog_version != stmt.state->catalog->version()) {
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
+    const std::uint32_t current_schema_format =
+        acquired->target_pager->header() != nullptr
+            ? acquired->target_pager->header()->schema_format()
+            : 4U;
+    const auto reg_snap = stmt.state->registrations.snapshot();
+    const DropExecutionContext drop_ctx =
+        BuildDropExecutionContext(*stmt.state, acquired->target_database, acquired->writer,
+                                  current_schema_format, reg_snap.get());
+    auto executed = ExecuteDropObject(*stmt.drop_object, drop_ctx);
+    if (!executed.has_value()) {
+      const bool was_drop_table =
+          stmt.drop_object.has_value() && stmt.drop_object->kind == BoundDropObjectKind::Table;
+      const ErrorCode err_code = executed.error().code();
+      const Status rolled = stmt.RollbackActiveStatement(err_code);
+      if (was_drop_table && stmt.state->foreign_keys &&
+          (err_code == ErrorCode::Constraint || err_code == ErrorCode::Interrupted ||
+           err_code == ErrorCode::OutOfMemory)) {
+        stmt.state->changes = 0;
+      }
+      if (!rolled.has_value()) {
+        return stmt.Fail(CombineErrors(executed.error(), rolled.error(), "DROP rollback"));
+      }
+      return stmt.Fail(std::move(executed.error()));
     }
-    if (!stmt.drop_object.has_value()) {
-      return stmt.Fail(DdlStepInternal("DROP recompile lost bound command"));
-    }
-    already_recompiled = true;
-  }
-  const bool no_op = stmt.drop_object->no_op;
-  const std::uint16_t target_db = stmt.drop_object->database_index;
-  const bool writes_main = !no_op && target_db == kMainDatabaseIndex;
-  auto tx = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
-      .access = writes_main ? StatementAccess::Write : StatementAccess::Read,
-      .rollback = StatementRollbackMode::StatementScope,
-      .uses_statement_journal = writes_main,
-      .read_only = !writes_main,
-  });
-  if (!tx.has_value()) {
-    if (tx.error().code() == ErrorCode::Interrupted) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
-      return stmt.Fail(std::move(tx.error()));
-    }
-    return tx.error().code() == ErrorCode::Busy ? stmt.Fail(std::move(tx.error()))
-                                                : stmt.FailAndRollback(std::move(tx.error()));
-  }
-  stmt.active_statement.emplace(std::move(*tx));
-  BtreeDatabase* target_database = stmt.state->database;
-  const Pager* target_pager = stmt.state->pager;
-  TransactionWriter* writer = stmt.active_statement->writer();
-  if (!no_op && target_db != kMainDatabaseIndex) {
-    if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
-            target_db, true, StatementRollbackMode::StatementScope, stmt.extra_statements);
-        !ex.has_value()) {
-      return stmt.FailAndRollback(std::move(ex.error()));
-    }
-    const AttachedDatabaseSlot* const slot = stmt.state->attached_dbs.FindSlot(target_db);
-    if (slot == nullptr) {
-      return stmt.FailAndRollback(DdlStepError(ErrorCode::Generic, "no such database for DROP"));
-    }
-    target_database = slot->database;
-    target_pager = slot->pager;
-    writer = stmt.extra_statements.WriterFor(target_db);
-  }
-  if (!no_op && writer == nullptr) {
-    return stmt.FailAndRollback(DdlStepInternal("DROP execution requires a transaction writer"));
-  }
-  const std::uint32_t live_cookie =
-      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_cookie() : 0U;
-  if (live_cookie != stmt.drop_object->required_catalog_version.schema_cookie) {
-    auto rolled = stmt.RollbackActiveStatement();
-    if (!rolled.has_value()) {
-      return stmt.Fail(std::move(rolled.error()));
-    }
-    stmt.state->catalog_initialized = false;
-    if (already_recompiled) {
-      return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
-    }
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
-    }
-    return StepDropObjectImpl(stmt, true);
-  }
-  const std::uint32_t current_schema_format =
-      target_pager->header() != nullptr ? target_pager->header()->schema_format() : 4U;
-  const auto reg_snap = stmt.state->registrations.snapshot();
-  const DropExecutionContext drop_ctx{
-      .database = target_database,
-      .writer = writer,
-      .current_catalog = stmt.state->catalog,
-      .catalog_generation = stmt.state->catalog_generation,
-      .schema_format = current_schema_format,
-      .temporary_storage = &stmt.state->temporary_storage,
-      .interrupted = &stmt.state->interrupted,
-      .recursive_triggers = stmt.state->recursive_triggers,
-      .foreign_keys = stmt.state->foreign_keys,
-      .defer_foreign_keys = stmt.state->defer_foreign_keys,
-      .deferred_fk_violations = stmt.state->deferred_fk_violations,
-      .deferred_imm_fk_violations = stmt.state->deferred_imm_fk_violations,
-      .registrations = reg_snap.get(),
-  };
-  auto executed = ExecuteDropObject(*stmt.drop_object, drop_ctx);
-  if (!executed.has_value()) {
-    const bool was_drop_table =
-        stmt.drop_object.has_value() && stmt.drop_object->kind == BoundDropObjectKind::Table;
-    const ErrorCode err_code = executed.error().code();
-    const Status rolled = stmt.RollbackActiveStatement(err_code);
-    if (was_drop_table && stmt.state->foreign_keys &&
-        (err_code == ErrorCode::Constraint || err_code == ErrorCode::Interrupted ||
-         err_code == ErrorCode::OutOfMemory)) {
+    const std::int64_t next_deferred =
+        stmt.state->deferred_fk_violations + executed->delta_deferred_fk;
+    const std::int64_t next_deferred_imm =
+        stmt.state->deferred_imm_fk_violations + executed->delta_deferred_imm_fk;
+    if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+      auto rolled = stmt.FailAndRollback(
+          DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+      stmt.state->ResetTransactionForeignKeyState(true);
       stmt.state->changes = 0;
+      return rolled;
     }
-    if (!rolled.has_value()) {
-      return stmt.Fail(CombineErrors(executed.error(), rolled.error(), "DROP rollback"));
+    stmt.pending_changes = executed->fk_delete_changes;
+    if (!stmt.state->coordinator.autocommit()) {
+      stmt.pending_deferred_fk = next_deferred;
+      stmt.pending_deferred_imm_fk = next_deferred_imm;
     }
-    return stmt.Fail(std::move(executed.error()));
-  }
-  const std::int64_t next_deferred =
-      stmt.state->deferred_fk_violations + executed->delta_deferred_fk;
-  const std::int64_t next_deferred_imm =
-      stmt.state->deferred_imm_fk_violations + executed->delta_deferred_imm_fk;
-  if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
-    auto rolled =
-        stmt.FailAndRollback(DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
-    stmt.state->ResetTransactionForeignKeyState(true);
-    stmt.state->changes = 0;
-    return rolled;
-  }
-  stmt.pending_changes = executed->fk_delete_changes;
-  if (!stmt.state->coordinator.autocommit()) {
-    stmt.pending_deferred_fk = next_deferred;
-    stmt.pending_deferred_imm_fk = next_deferred_imm;
-  }
-  const bool was_autocommit = stmt.state->coordinator.autocommit();
-  const bool drop_is_table =
-      stmt.drop_object.has_value() && stmt.drop_object->kind == BoundDropObjectKind::Table;
-  const bool drop_is_vtab = stmt.drop_object.has_value() && stmt.drop_object->is_virtual_table;
-  const std::string dropped_name =
-      stmt.drop_object.has_value() ? stmt.drop_object->object_name : "";
-  const auto dropped_vtab_snap =
-      drop_is_vtab ? stmt.state->registrations.FindConnectedVirtualTableSnapshot(dropped_name)
-                   : std::nullopt;
-  stmt.success_pending = true;
-  auto completed = stmt.CompletePendingSuccess();
-  if (!completed.has_value()) {
-    if (!no_op) {
-      stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-      stmt.state->catalog_initialized = false;
+    const bool drop_is_table =
+        stmt.drop_object.has_value() && stmt.drop_object->kind == BoundDropObjectKind::Table;
+    const bool drop_is_vtab = stmt.drop_object.has_value() && stmt.drop_object->is_virtual_table;
+    const std::string dropped_name =
+        stmt.drop_object.has_value() ? stmt.drop_object->object_name : "";
+    const auto dropped_vtab_snap =
+        drop_is_vtab ? stmt.state->registrations.FindConnectedVirtualTableSnapshot(dropped_name)
+                     : std::nullopt;
+    stmt.success_pending = true;
+    auto completed = stmt.CompletePendingSuccess();
+    if (!completed.has_value()) {
+      if (!acquired->no_op) {
+        InvalidateCatalog(*stmt.state);
+      }
+      return stmt.Fail(std::move(completed.error()));
     }
-    return stmt.Fail(std::move(completed.error()));
-  }
-  if (!no_op) {
-    if (drop_is_table) {
-      std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
-        return entry.object_type == "trigger" && entry.target_scope == SchemaScope::Main &&
-               CatalogNamesEqual(entry.target_name, dropped_name);
-      });
-    }
-    if (drop_is_vtab && dropped_vtab_snap.has_value() &&
-        dropped_vtab_snap->entry.instance != nullptr) {
-      if (was_autocommit) {
-        [[maybe_unused]] const Status d = dropped_vtab_snap->entry.instance->Destroy();
-        [[maybe_unused]] const Status r =
-            stmt.state->registrations.RemoveConnectedVirtualTableIfMatches(
-                dropped_name, dropped_vtab_snap->entry.instance.get());
-      } else {
-        stmt.state->vtab_tx.pending_dropped.push_back(PendingVirtualTableEntry{
-            .entry = dropped_vtab_snap->entry,
-            .synced_data_version = dropped_vtab_snap->synced_data_version,
-            .shadow_root_page = dropped_vtab_snap->shadow_root_page,
+    if (!acquired->no_op) {
+      if (drop_is_table) {
+        std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
+          return entry.object_type == "trigger" && entry.target_scope == SchemaScope::Main &&
+                 CatalogNamesEqual(entry.target_name, dropped_name);
         });
       }
+      if (drop_is_vtab && dropped_vtab_snap.has_value() &&
+          dropped_vtab_snap->entry.instance != nullptr) {
+        if (acquired->was_autocommit) {
+          [[maybe_unused]] const Status d = dropped_vtab_snap->entry.instance->Destroy();
+          [[maybe_unused]] const Status r =
+              stmt.state->registrations.RemoveConnectedVirtualTableIfMatches(
+                  dropped_name, dropped_vtab_snap->entry.instance.get());
+        } else {
+          stmt.state->vtab_tx.pending_dropped.push_back(PendingVirtualTableEntry{
+              .entry = dropped_vtab_snap->entry,
+              .synced_data_version = dropped_vtab_snap->synced_data_version,
+              .shadow_root_page = dropped_vtab_snap->shadow_root_page,
+          });
+        }
+      }
+      InvalidateCatalog(*stmt.state);
     }
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
+  });
 }
 
 template <typename Statement>
-[[nodiscard]] Result<WriteStep> StepReindexImpl(Statement& stmt,
-                                                bool already_recompiled = false) try {
-  if (!stmt.reindex.has_value()) {
-    return stmt.Fail(DdlStepInternal("REINDEX execution missing bound command"));
-  }
-  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
-    auto refreshed = stmt.state->RefreshCatalog();
-    if (!refreshed.has_value()) {
-      return stmt.Fail(std::move(refreshed.error()));
+[[nodiscard]] Result<WriteStep> StepReindexImpl(Statement& stmt, bool already_recompiled = false) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    auto acquired = AcquireVersionedDdlTransaction(
+        stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "REINDEX"}, [&]() {
+          return stmt.reindex.has_value()
+                     ? VersionedDdlDescriptor{
+                           .present = true,
+                           .required_version = stmt.reindex->required_catalog_version,
+                           .no_op = stmt.reindex->indexes.empty(),
+                       }
+                     : VersionedDdlDescriptor{};
+        });
+    if (!acquired.has_value()) {
+      return std::unexpected(std::move(acquired.error()));
     }
-  }
-  if (stmt.reindex->required_catalog_version != stmt.state->catalog->version()) {
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
+    const std::uint32_t current_schema_format =
+        stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
+    const auto reg_snap = stmt.state->registrations.snapshot();
+    const DropExecutionContext ctx = BuildDropExecutionContext(
+        *stmt.state, stmt.state->database, acquired->writer, current_schema_format, reg_snap.get());
+    auto executed = ExecuteReindex(*stmt.reindex, ctx);
+    if (!executed.has_value()) {
+      return FailRollbackCombined(stmt, std::move(executed.error()), "REINDEX rollback");
     }
-    if (!stmt.reindex.has_value()) {
-      return stmt.Fail(DdlStepInternal("REINDEX recompile lost bound command"));
+    stmt.success_pending = true;
+    auto completed = stmt.CompletePendingSuccess();
+    if (!completed.has_value()) {
+      return stmt.Fail(std::move(completed.error()));
     }
-    already_recompiled = true;
-  }
-  const bool no_op = stmt.reindex->indexes.empty();
-  auto tx = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
-      .access = no_op ? StatementAccess::Read : StatementAccess::Write,
-      .rollback = StatementRollbackMode::StatementScope,
-      .uses_statement_journal = !no_op,
-      .read_only = no_op,
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
   });
-  if (!tx.has_value()) {
-    if (tx.error().code() == ErrorCode::Interrupted) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
-      return stmt.Fail(std::move(tx.error()));
-    }
-    return tx.error().code() == ErrorCode::Busy ? stmt.Fail(std::move(tx.error()))
-                                                : stmt.FailAndRollback(std::move(tx.error()));
-  }
-  stmt.active_statement.emplace(std::move(*tx));
-  TransactionWriter* const writer = stmt.active_statement->writer();
-  if (!no_op && writer == nullptr) {
-    return stmt.FailAndRollback(DdlStepInternal("REINDEX execution requires a transaction writer"));
-  }
-  const std::uint32_t live_cookie =
-      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_cookie() : 0U;
-  if (live_cookie != stmt.reindex->required_catalog_version.schema_cookie) {
-    auto rolled = stmt.RollbackActiveStatement();
-    if (!rolled.has_value()) {
-      return stmt.Fail(std::move(rolled.error()));
-    }
-    stmt.state->catalog_initialized = false;
-    if (already_recompiled) {
-      return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
-    }
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
-    }
-    return StepReindexImpl(stmt, true);
-  }
-  const std::uint32_t current_schema_format =
-      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
-  const auto reg_snap = stmt.state->registrations.snapshot();
-  const DropExecutionContext ctx{
-      .database = stmt.state->database,
-      .writer = writer,
-      .current_catalog = stmt.state->catalog,
-      .catalog_generation = stmt.state->catalog_generation,
-      .schema_format = current_schema_format,
-      .temporary_storage = &stmt.state->temporary_storage,
-      .interrupted = &stmt.state->interrupted,
-      .recursive_triggers = stmt.state->recursive_triggers,
-      .foreign_keys = stmt.state->foreign_keys,
-      .defer_foreign_keys = stmt.state->defer_foreign_keys,
-      .deferred_fk_violations = stmt.state->deferred_fk_violations,
-      .deferred_imm_fk_violations = stmt.state->deferred_imm_fk_violations,
-      .registrations = reg_snap.get(),
-  };
-  auto executed = ExecuteReindex(*stmt.reindex, ctx);
-  if (!executed.has_value()) {
-    const ErrorCode err_code = executed.error().code();
-    const Status rolled = stmt.RollbackActiveStatement(err_code);
-    if (!rolled.has_value()) {
-      return stmt.Fail(CombineErrors(executed.error(), rolled.error(), "REINDEX rollback"));
-    }
-    return stmt.Fail(std::move(executed.error()));
-  }
-  stmt.success_pending = true;
-  auto completed = stmt.CompletePendingSuccess();
-  if (!completed.has_value()) {
-    return stmt.Fail(std::move(completed.error()));
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
 }
 
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepCreateVirtualTableImpl(Statement& stmt,
-                                                           bool already_recompiled = false) try {
-  if (!stmt.create_vtab.has_value()) {
-    return stmt.Fail(DdlStepInternal("CREATE VIRTUAL TABLE step missing bound plan"));
-  }
-  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
-    if (auto r = stmt.state->RefreshCatalog(); !r.has_value()) {
-      return stmt.Fail(std::move(r.error()));
-    }
-  }
-  if (stmt.create_vtab->required_catalog_version != stmt.state->catalog->version()) {
-    if (auto r = stmt.Recompile(); !r.has_value()) {
-      return stmt.Fail(std::move(r.error()));
-    }
-    if (!stmt.create_vtab.has_value()) {
-      return stmt.Fail(DdlStepInternal("CREATE VIRTUAL TABLE recompile lost bound plan"));
-    }
-    already_recompiled = true;
-  }
-  const bool no_op = stmt.create_vtab->no_op;
-  if (stmt.state->interrupted.load(std::memory_order_acquire)) {
-    stmt.state->interrupted.store(false, std::memory_order_release);
-    return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "statement execution was interrupted"));
-  }
-  const bool is_autocommit = stmt.state->coordinator.autocommit();
-  auto tx = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::Write,
-      .rollback = StatementRollbackMode::StatementScope,
-      .uses_statement_journal = true,
-      .read_only = false,
-  });
-  if (!tx.has_value()) {
-    return already_recompiled && tx.error().code() == ErrorCode::Busy
-               ? stmt.Fail(std::move(tx.error()))
-               : stmt.FailAndRollback(std::move(tx.error()));
-  }
-  stmt.active_statement.emplace(std::move(*tx));
-  TransactionWriter* const writer = stmt.active_statement->writer();
-  if (writer == nullptr) {
-    return stmt.FailAndRollback(
-        DdlStepInternal("CREATE VIRTUAL TABLE requires a transaction writer"));
-  }
-  const std::uint32_t live_cookie =
-      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_cookie() : 0U;
-  if (live_cookie != stmt.create_vtab->required_catalog_version.schema_cookie) {
-    if (auto rb = stmt.RollbackActiveStatement(ErrorCode::SchemaChanged); !rb.has_value()) {
-      return stmt.Fail(std::move(rb.error()));
-    }
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-    if (already_recompiled) {
-      return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
-    }
-    if (auto r = stmt.state->RefreshCatalog(); !r.has_value()) {
-      return stmt.Fail(std::move(r.error()));
-    }
-    if (auto r = stmt.Recompile(); !r.has_value()) {
-      return stmt.Fail(std::move(r.error()));
-    }
-    return StepCreateVirtualTableImpl(stmt, true);
-  }
-  const std::uint32_t fmt =
-      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
-  auto created =
-      ExecuteCreateVirtualTable(*stmt.create_vtab, CreateVirtualTableContext{
-                                                       .pager = stmt.state->pager,
-                                                       .database = stmt.state->database,
-                                                       .writer = writer,
-                                                       .schema_format = fmt,
-                                                       .catalog = stmt.state->catalog,
-                                                       .registrations = &stmt.state->registrations,
+                                                           bool already_recompiled = false) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
+                                                   VersionedDdlAcquireOptions{
+                                                       .label = "CREATE VIRTUAL TABLE",
+                                                       .check_interrupted_before_tx = true,
+                                                   },
+                                                   [&]() {
+                                                     return stmt.create_vtab.has_value()
+                     ? VersionedDdlDescriptor{
+                           .present = true,
+                           .required_version = stmt.create_vtab->required_catalog_version,
+                           .no_op = stmt.create_vtab->no_op,
+                           .always_write_main = true,
+                       }
+                     : VersionedDdlDescriptor{};
                                                    });
-  if (!created.has_value()) {
-    const Status rolled = stmt.RollbackActiveStatement(created.error().code());
-    return stmt.Fail(rolled.has_value() ? std::move(created.error())
-                                        : CombineErrors(created.error(), rolled.error(),
-                                                        "CREATE VIRTUAL TABLE rollback"));
-  }
-  const std::string created_name = stmt.create_vtab->table_name;
-  const std::string created_module = stmt.create_vtab->module_name;
-  const std::vector<std::string> created_args = stmt.create_vtab->module_arguments;
-  stmt.success_pending = true;
-  auto completed = stmt.CompletePendingSuccess();
-  if (!completed.has_value()) {
-    if (!no_op && created->instance != nullptr) {
-      [[maybe_unused]] const Status d = created->instance->Destroy();
-      [[maybe_unused]] const Status r =
-          stmt.state->registrations.RemoveConnectedVirtualTableIfMatches(created_name,
-                                                                         created->instance.get());
+    if (!acquired.has_value()) {
+      return std::unexpected(std::move(acquired.error()));
     }
-    if (!no_op) {
-      stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-      stmt.state->catalog_initialized = false;
+    const std::uint32_t fmt =
+        stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
+    auto created = ExecuteCreateVirtualTable(*stmt.create_vtab,
+                                             CreateVirtualTableContext{
+                                                 .pager = stmt.state->pager,
+                                                 .database = stmt.state->database,
+                                                 .writer = acquired->writer,
+                                                 .schema_format = fmt,
+                                                 .catalog = stmt.state->catalog,
+                                                 .registrations = &stmt.state->registrations,
+                                             });
+    if (!created.has_value()) {
+      return FailRollbackCombined(stmt, std::move(created.error()),
+                                  "CREATE VIRTUAL TABLE rollback");
     }
-    return stmt.Fail(std::move(completed.error()));
-  }
-  if (!no_op && !is_autocommit && created->instance != nullptr) {
-    stmt.state->vtab_tx.pending_created.push_back(PendingVirtualTableEntry{
-        .entry =
-            ConnectedVirtualTableEntry{
-                .table_name = created_name,
-                .module_name = created_module,
-                .module_arguments = created_args,
-                .instance = created->instance,
-            },
-        .synced_data_version = created->synced_data_version,
-        .shadow_root_page = created->shadow_root_page,
-    });
-  }
-  if (!no_op) {
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
+    const std::string created_name = stmt.create_vtab->table_name;
+    const std::string created_module = stmt.create_vtab->module_name;
+    const std::vector<std::string> created_args = stmt.create_vtab->module_arguments;
+    stmt.success_pending = true;
+    auto completed = stmt.CompletePendingSuccess();
+    if (!completed.has_value()) {
+      if (!acquired->no_op && created->instance != nullptr) {
+        [[maybe_unused]] const Status d = created->instance->Destroy();
+        [[maybe_unused]] const Status r =
+            stmt.state->registrations.RemoveConnectedVirtualTableIfMatches(created_name,
+                                                                           created->instance.get());
+      }
+      if (!acquired->no_op) {
+        InvalidateCatalog(*stmt.state);
+      }
+      return stmt.Fail(std::move(completed.error()));
+    }
+    if (!acquired->no_op && !acquired->was_autocommit && created->instance != nullptr) {
+      stmt.state->vtab_tx.pending_created.push_back(PendingVirtualTableEntry{
+          .entry =
+              ConnectedVirtualTableEntry{
+                  .table_name = created_name,
+                  .module_name = created_module,
+                  .module_arguments = created_args,
+                  .instance = created->instance,
+              },
+          .synced_data_version = created->synced_data_version,
+          .shadow_root_page = created->shadow_root_page,
+      });
+    }
+    if (!acquired->no_op) {
+      InvalidateCatalog(*stmt.state);
+    }
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
+  });
 }
 
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepVirtualTableMutationImpl(Statement& stmt,
-                                                             bool already_recompiled = false) try {
-  if (stmt.vtab_mutation == nullptr) {
-    return stmt.Fail(DdlStepInternal("virtual table mutation step missing prepared plan"));
-  }
-  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
-    if (auto r = stmt.state->RefreshCatalog(); !r.has_value()) {
-      return stmt.Fail(std::move(r.error()));
-    }
-  }
-  if (stmt.vtab_mutation->required_catalog_version != stmt.state->catalog->version()) {
-    if (auto r = stmt.Recompile(); !r.has_value()) {
-      return stmt.Fail(std::move(r.error()));
-    }
-    if (stmt.vtab_mutation == nullptr) {
-      return stmt.Fail(DdlStepInternal("virtual table mutation recompile lost prepared plan"));
-    }
-    already_recompiled = true;
-  }
-  if (stmt.state->interrupted.load(std::memory_order_acquire)) {
-    stmt.state->interrupted.store(false, std::memory_order_release);
-    return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "statement execution was interrupted"));
-  }
-  const bool is_autocommit = stmt.state->coordinator.autocommit();
-  auto tx = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::Write,
-      .rollback = StatementRollbackMode::StatementScope,
-      .uses_statement_journal = true,
-      .read_only = false,
-  });
-  if (!tx.has_value()) {
-    if (tx.error().code() == ErrorCode::Interrupted) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
-      return stmt.Fail(std::move(tx.error()));
-    }
-    return tx.error().code() == ErrorCode::Busy ? stmt.Fail(std::move(tx.error()))
-                                                : stmt.FailAndRollback(std::move(tx.error()));
-  }
-  stmt.active_statement.emplace(std::move(*tx));
-  const std::uint32_t live_cookie =
-      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_cookie() : 0U;
-  if (live_cookie != stmt.vtab_mutation->required_catalog_version.schema_cookie) {
-    if (auto rb = stmt.RollbackActiveStatement(ErrorCode::SchemaChanged); !rb.has_value()) {
-      return stmt.Fail(std::move(rb.error()));
-    }
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-    if (already_recompiled) {
-      return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
-    }
-    if (auto r = stmt.state->RefreshCatalog(); !r.has_value()) {
-      return stmt.Fail(std::move(r.error()));
-    }
-    if (auto r = stmt.Recompile(); !r.has_value()) {
-      return stmt.Fail(std::move(r.error()));
-    }
-    return StepVirtualTableMutationImpl(stmt, true);
-  }
-  const std::uint32_t current_schema_format =
-      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
-  if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
-    const Status rolled = stmt.RollbackActiveStatement(synced.error().code());
-    return stmt.Fail(rolled.has_value()
-                         ? std::move(synced.error())
-                         : CombineErrors(synced.error(), rolled.error(), "vtab sync rollback"));
-  }
-  const auto reg_snap = stmt.state->registrations.snapshot();
-  const VmLimits vtab_vm_limits{
-      .maximum_value_bytes = static_cast<std::size_t>(
-          std::max(0, stmt.state->limits.Get(WriteSession::LimitId::Length))),
-  };
-  VirtualTableMutationResult partial_on_fail{};
-  auto executed =
-      ExecuteVirtualTableMutation(*stmt.vtab_mutation, stmt.vtab_parameters,
-                                  VirtualTableMutationContext{
-                                      .database = stmt.state->database,
-                                      .writer = stmt.active_statement->writer(),
-                                      .schema_format = current_schema_format,
-                                      .catalog = stmt.state->catalog,
-                                      .catalog_generation = stmt.state->catalog_generation,
-                                      .temporary_storage = &stmt.state->temporary_storage,
-                                      .interrupted = &stmt.state->interrupted,
-                                      .registrations = reg_snap.get(),
-                                      .tx_state = &stmt.state->vtab_tx,
-                                      .authorizer = &stmt.state->authorizer,
-                                      .limits = &stmt.state->limits,
-                                      .vm_limits = vtab_vm_limits,
-                                  },
-                                  &partial_on_fail);
-  if (!executed.has_value()) {
-    if (stmt.vtab_mutation->conflict_action == ConflictAction::Fail &&
-        executed.error().code() == ErrorCode::Constraint && partial_on_fail.changes > 0U) {
-      if (is_autocommit) {
-        if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx); !synced.has_value()) {
-          RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
-          const Status rolled = stmt.RollbackActiveStatement(synced.error().code());
-          return stmt.Fail(rolled.has_value() ? std::move(synced.error())
-                                              : CombineErrors(synced.error(), rolled.error(),
-                                                              "vtab sync rollback"));
+                                                             bool already_recompiled = false) {
+  return WithDdlOomGuard(
+      stmt,
+      [&]() -> Result<WriteStep> {
+        auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
+                                                       VersionedDdlAcquireOptions{
+                                                           .label = "virtual table mutation",
+                                                           .check_interrupted_before_tx = true,
+                                                           .sync_shadow_tables = true,
+                                                       },
+                                                       [&]() {
+                                                         return stmt.vtab_mutation != nullptr
+                         ? VersionedDdlDescriptor{
+                               .present = true,
+                               .required_version = stmt.vtab_mutation->required_catalog_version,
+                               .always_write_main = true,
+                           }
+                         : VersionedDdlDescriptor{};
+                                                       });
+        if (!acquired.has_value()) {
+          return std::unexpected(std::move(acquired.error()));
         }
-      }
-      stmt.pending_changes = partial_on_fail.changes;
-      stmt.success_pending = true;
-      auto completed = stmt.CompletePendingSuccess();
-      if (!completed.has_value()) {
-        if (is_autocommit || stmt.state->coordinator.autocommit()) {
+        const bool is_autocommit = acquired->was_autocommit;
+        const std::uint32_t current_schema_format =
+            stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format()
+                                                   : 4U;
+        const auto reg_snap = stmt.state->registrations.snapshot();
+        VirtualTableMutationResult partial_on_fail{};
+        auto executed =
+            ExecuteVirtualTableMutation(*stmt.vtab_mutation, stmt.vtab_parameters,
+                                        VirtualTableMutationContext{
+                                            .database = stmt.state->database,
+                                            .writer = acquired->writer,
+                                            .schema_format = current_schema_format,
+                                            .catalog = stmt.state->catalog,
+                                            .catalog_generation = stmt.state->catalog_generation,
+                                            .temporary_storage = &stmt.state->temporary_storage,
+                                            .interrupted = &stmt.state->interrupted,
+                                            .registrations = reg_snap.get(),
+                                            .tx_state = &stmt.state->vtab_tx,
+                                            .authorizer = &stmt.state->authorizer,
+                                            .limits = &stmt.state->limits,
+                                            .vm_limits = stmt.state->limits.vm_limits(),
+                                        },
+                                        &partial_on_fail);
+        if (!executed.has_value()) {
+          if (stmt.vtab_mutation->conflict_action == ConflictAction::Fail &&
+              executed.error().code() == ErrorCode::Constraint && partial_on_fail.changes > 0U) {
+            if (is_autocommit) {
+              if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx);
+                  !synced.has_value()) {
+                RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+                return FailRollbackCombined(stmt, std::move(synced.error()), "vtab sync rollback");
+              }
+            }
+            stmt.pending_changes = partial_on_fail.changes;
+            stmt.success_pending = true;
+            auto completed = stmt.CompletePendingSuccess();
+            if (!completed.has_value()) {
+              if (is_autocommit || stmt.state->coordinator.autocommit()) {
+                RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+              }
+              return stmt.Fail(std::move(completed.error()));
+            }
+            if (partial_on_fail.last_insert_rowid.has_value()) {
+              stmt.state->last_insert_rowid = *partial_on_fail.last_insert_rowid;
+            }
+            if (is_autocommit) {
+              CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+            }
+            return stmt.Fail(std::move(executed.error()));
+          }
+          const std::optional<StatementRollbackMode> mode_override =
+              (stmt.vtab_mutation->conflict_action == ConflictAction::Rollback &&
+               executed.error().code() == ErrorCode::Constraint)
+                  ? std::optional<StatementRollbackMode>{StatementRollbackMode::TransactionScope}
+                  : std::nullopt;
+          const Status rolled =
+              stmt.RollbackActiveStatement(executed.error().code(), mode_override);
+          if (is_autocommit || stmt.state->coordinator.autocommit()) {
+            RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+            if (stmt.state->coordinator.autocommit()) {
+              stmt.state->ResetTransactionForeignKeyState(true);
+            }
+          }
+          return stmt.Fail(rolled.has_value() ? std::move(executed.error())
+                                              : CombineErrors(executed.error(), rolled.error(),
+                                                              "virtual table mutation rollback"));
+        }
+        if (is_autocommit) {
+          if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx); !synced.has_value()) {
+            RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+            return FailRollbackCombined(stmt, std::move(synced.error()), "vtab sync rollback");
+          }
+        }
+        stmt.pending_changes = executed->changes;
+        stmt.success_pending = true;
+        auto completed = stmt.CompletePendingSuccess();
+        if (!completed.has_value()) {
+          if (is_autocommit || stmt.state->coordinator.autocommit()) {
+            RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+          }
+          return stmt.Fail(std::move(completed.error()));
+        }
+        if (executed->last_insert_rowid.has_value()) {
+          stmt.state->last_insert_rowid = *executed->last_insert_rowid;
+        }
+        if (is_autocommit) {
+          CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+        }
+        stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+        return WriteStep::Done;
+      },
+      [&]() noexcept {
+        if (stmt.state != nullptr && stmt.state->coordinator.autocommit()) {
           RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
         }
-        return stmt.Fail(std::move(completed.error()));
-      }
-      if (partial_on_fail.last_insert_rowid.has_value()) {
-        stmt.state->last_insert_rowid = *partial_on_fail.last_insert_rowid;
-      }
-      if (is_autocommit) {
-        CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
-      }
-      return stmt.Fail(std::move(executed.error()));
-    }
-    const std::optional<StatementRollbackMode> mode_override =
-        (stmt.vtab_mutation->conflict_action == ConflictAction::Rollback &&
-         executed.error().code() == ErrorCode::Constraint)
-            ? std::optional<StatementRollbackMode>{StatementRollbackMode::TransactionScope}
-            : std::nullopt;
-    const Status rolled = stmt.RollbackActiveStatement(executed.error().code(), mode_override);
-    if (is_autocommit || stmt.state->coordinator.autocommit()) {
-      RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
-      if (stmt.state->coordinator.autocommit()) {
-        stmt.state->ResetTransactionForeignKeyState(true);
-      }
-    }
-    return stmt.Fail(rolled.has_value() ? std::move(executed.error())
-                                        : CombineErrors(executed.error(), rolled.error(),
-                                                        "virtual table mutation rollback"));
-  }
-  if (is_autocommit) {
-    if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx); !synced.has_value()) {
-      RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
-      const Status rolled = stmt.RollbackActiveStatement(synced.error().code());
-      return stmt.Fail(rolled.has_value()
-                           ? std::move(synced.error())
-                           : CombineErrors(synced.error(), rolled.error(), "vtab sync rollback"));
-    }
-  }
-  stmt.pending_changes = executed->changes;
-  stmt.success_pending = true;
-  auto completed = stmt.CompletePendingSuccess();
-  if (!completed.has_value()) {
-    if (is_autocommit) {
-      RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
-    }
-    return stmt.Fail(std::move(completed.error()));
-  }
-  if (executed->last_insert_rowid.has_value()) {
-    stmt.state->last_insert_rowid = *executed->last_insert_rowid;
-  }
-  if (is_autocommit) {
-    CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  if (stmt.state != nullptr && stmt.state->coordinator.autocommit()) {
-    RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
-  }
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  if (stmt.state != nullptr && stmt.state->coordinator.autocommit()) {
-    RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
-  }
-  return std::unexpected(stmt.FailForOutOfMemory(true));
+      });
 }
 
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepCreateTableAsSelectImpl(Statement& stmt,
-                                                            bool already_recompiled = false) try {
-  if (!stmt.ctas.has_value()) {
-    return stmt.Fail(DdlStepInternal("CREATE TABLE AS SELECT execution missing bound command"));
-  }
-  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
-    auto refreshed = stmt.state->RefreshCatalog();
-    if (!refreshed.has_value()) {
-      return stmt.Fail(std::move(refreshed.error()));
+                                                            bool already_recompiled = false) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
+                                                   VersionedDdlAcquireOptions{
+                                                       .label = "CREATE TABLE AS SELECT",
+                                                       .ensure_temp_database = true,
+                                                       .begin_extra_when_any_attached = true,
+                                                       .sync_shadow_tables = true,
+                                                   },
+                                                   [&]() {
+                                                     return stmt.ctas.has_value()
+                     ? VersionedDdlDescriptor{
+                           .present = true,
+                           .required_version = stmt.ctas->required_catalog_version,
+                           .target_db = stmt.ctas->database_index,
+                           .no_op = stmt.ctas->no_op,
+                       }
+                     : VersionedDdlDescriptor{};
+                                                   });
+    if (!acquired.has_value()) {
+      return std::unexpected(std::move(acquired.error()));
     }
-  }
-  if (stmt.ctas->required_catalog_version != stmt.state->catalog->version()) {
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
+    const CtasExecutionContext ctas_ctx{
+        .database = acquired->target_database,
+        .pager = acquired->target_pager,
+        .writer = acquired->writer,
+        .query_database = stmt.state->database,
+        .extra_databases = stmt.extra_statements.vm_views,
+        .catalog_generation = stmt.state->catalog_generation,
+        .temporary_storage = &stmt.state->temporary_storage,
+        .interrupted = &stmt.state->interrupted,
+    };
+    const Status executed = ExecuteCreateTableAsSelect(
+        *stmt.ctas, stmt.execution != nullptr ? &stmt.execution->vm : nullptr, ctas_ctx);
+    if (!executed.has_value()) {
+      return FailRollbackCombined(stmt, executed.error(), "CREATE TABLE AS SELECT rollback");
     }
-    if (!stmt.ctas.has_value()) {
-      return stmt.Fail(DdlStepInternal("CREATE TABLE AS SELECT recompile lost bound command"));
+    stmt.success_pending = true;
+    auto completed = stmt.CompletePendingSuccess();
+    if (!acquired->no_op) {
+      InvalidateCatalog(*stmt.state);
     }
-    already_recompiled = true;
-  }
-  const bool no_op = stmt.ctas->no_op;
-  const std::uint16_t target_db = stmt.ctas->database_index;
-  if (!no_op && target_db == kTempDatabaseIndex) {
-    if (auto ensured = stmt.state->EnsureTempDatabase(); !ensured.has_value()) {
-      return stmt.Fail(std::move(ensured.error()));
+    if (!completed.has_value()) {
+      return stmt.Fail(std::move(completed.error()));
     }
-  }
-  const bool writes_main = !no_op && target_db == kMainDatabaseIndex;
-  auto tx = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
-      .access = writes_main ? StatementAccess::Write : StatementAccess::Read,
-      .rollback = StatementRollbackMode::StatementScope,
-      .uses_statement_journal = writes_main,
-      .read_only = !writes_main,
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
   });
-  if (!tx.has_value()) {
-    if (tx.error().code() == ErrorCode::Interrupted) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
-      return stmt.Fail(std::move(tx.error()));
-    }
-    return tx.error().code() == ErrorCode::Busy ? stmt.Fail(std::move(tx.error()))
-                                                : stmt.FailAndRollback(std::move(tx.error()));
-  }
-  stmt.active_statement.emplace(std::move(*tx));
-  BtreeDatabase* target_database = stmt.state->database;
-  Pager* target_pager = stmt.state->pager;
-  TransactionWriter* writer = stmt.active_statement->writer();
-  if (!stmt.state->attached_dbs.empty()) {
-    const std::optional<std::uint16_t> extra_write_db =
-        (!no_op && target_db != kMainDatabaseIndex) ? std::optional<std::uint16_t>{target_db}
-                                                    : std::nullopt;
-    if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
-            extra_write_db, extra_write_db.has_value(), StatementRollbackMode::StatementScope,
-            stmt.extra_statements);
-        !ex.has_value()) {
-      return stmt.FailAndRollback(std::move(ex.error()));
-    }
-    if (extra_write_db.has_value()) {
-      const AttachedDatabaseSlot* const slot = stmt.state->attached_dbs.FindSlot(*extra_write_db);
-      if (slot == nullptr) {
-        return stmt.FailAndRollback(
-            DdlStepError(ErrorCode::Generic, "no such database for CREATE TABLE AS SELECT"));
-      }
-      target_database = slot->database;
-      target_pager = slot->pager;
-      writer = stmt.extra_statements.WriterFor(*extra_write_db);
-    }
-  }
-  if (!no_op && writer == nullptr) {
-    return stmt.FailAndRollback(
-        DdlStepInternal("CREATE TABLE AS SELECT execution requires a transaction writer"));
-  }
-  const std::uint32_t live_cookie =
-      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_cookie() : 0U;
-  if (live_cookie != stmt.ctas->required_catalog_version.schema_cookie) {
-    auto rolled = stmt.RollbackActiveStatement();
-    if (!rolled.has_value()) {
-      return stmt.Fail(std::move(rolled.error()));
-    }
-    stmt.state->catalog_initialized = false;
-    if (already_recompiled) {
-      return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
-    }
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
-    }
-    return StepCreateTableAsSelectImpl(stmt, true);
-  }
-  if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
-    return stmt.FailAndRollback(std::move(synced.error()));
-  }
-  const CtasExecutionContext ctas_ctx{
-      .database = target_database,
-      .pager = target_pager,
-      .writer = writer,
-      .query_database = stmt.state->database,
-      .extra_databases = stmt.extra_statements.vm_views,
-      .catalog_generation = stmt.state->catalog_generation,
-      .temporary_storage = &stmt.state->temporary_storage,
-      .interrupted = &stmt.state->interrupted,
-  };
-  const Status executed = ExecuteCreateTableAsSelect(
-      *stmt.ctas, stmt.execution != nullptr ? &stmt.execution->vm : nullptr, ctas_ctx);
-  if (!executed.has_value()) {
-    const Status rolled = stmt.RollbackActiveStatement(executed.error().code());
-    if (!rolled.has_value()) {
-      return stmt.Fail(
-          CombineErrors(executed.error(), rolled.error(), "CREATE TABLE AS SELECT rollback"));
-    }
-    return stmt.Fail(executed.error());
-  }
-  stmt.success_pending = true;
-  auto completed = stmt.CompletePendingSuccess();
-  if (!completed.has_value()) {
-    if (!no_op) {
-      stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-      stmt.state->catalog_initialized = false;
-    }
-    return stmt.Fail(std::move(completed.error()));
-  }
-  if (!no_op) {
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
 }
 
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepTriggeredImpl(Statement& stmt,
-                                                  bool already_recompiled = false) try {
-  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
-    auto refreshed = stmt.state->RefreshCatalog();
-    if (!refreshed.has_value()) {
-      return stmt.Fail(std::move(refreshed.error()));
+                                                  bool already_recompiled = false) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
+                                                   VersionedDdlAcquireOptions{
+                                                       .label = "triggered write",
+                                                       .sync_shadow_tables = true,
+                                                       .allow_downgrade_to_data_statement = true,
+                                                   },
+                                                   [&]() {
+                                                     return stmt.triggered != nullptr
+                     ? VersionedDdlDescriptor{
+                           .present = true,
+                           .required_version = stmt.triggered->required_catalog_version,
+                           .always_write_main = true,
+                       }
+                     : VersionedDdlDescriptor{};
+                                                   });
+    if (!acquired.has_value()) {
+      return std::unexpected(std::move(acquired.error()));
     }
-    if (stmt.triggered->required_catalog_version != stmt.state->catalog->version()) {
-      auto recompiled = stmt.Recompile();
-      if (!recompiled.has_value()) {
-        return stmt.Fail(std::move(recompiled.error()));
-      }
-      already_recompiled = true;
-      if (stmt.triggered == nullptr) {
-        return StepDataStatement(stmt, true);
-      }
-    }
-  }
-  auto statement = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::Write,
-      .rollback = StatementRollbackMode::StatementScope,
-      .uses_statement_journal = true,
-      .read_only = false,
-  });
-  if (!statement.has_value()) {
-    if (statement.error().code() == ErrorCode::Interrupted) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
-      return stmt.Fail(std::move(statement.error()));
-    }
-    return statement.error().code() == ErrorCode::Busy
-               ? stmt.Fail(std::move(statement.error()))
-               : stmt.FailAndRollback(std::move(statement.error()));
-  }
-  stmt.active_statement.emplace(std::move(*statement));
-  TransactionWriter* const writer = stmt.active_statement->writer();
-  if (writer == nullptr) {
-    return stmt.FailAndRollback(
-        DdlStepInternal("triggered write execution requires a transaction writer"));
-  }
-  if (stmt.state->pager->header() != nullptr &&
-      stmt.state->pager->header()->schema_cookie() !=
-          stmt.triggered->required_catalog_version.schema_cookie) {
-    auto rolled = stmt.RollbackActiveStatement();
-    if (!rolled.has_value()) {
-      return stmt.Fail(std::move(rolled.error()));
-    }
-    stmt.state->catalog_initialized = false;
-    if (already_recompiled) {
-      return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
-    }
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
-    }
-    if (stmt.triggered == nullptr) {
+    if (acquired->downgraded_to_data_statement) {
       return StepDataStatement(stmt, true);
     }
-    return StepTriggeredImpl(stmt, true);
-  }
-  if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
-    return stmt.FailAndRollback(std::move(synced.error()));
-  }
-  const auto reg_snap = stmt.state->registrations.snapshot();
-  const TriggeredExecutionContext exec_ctx{
-      .catalog = stmt.state->catalog,
-      .catalog_generation = stmt.state->catalog_generation,
-      .database = stmt.state->database,
-      .writer = writer,
-      .temporary_storage = &stmt.state->temporary_storage,
-      .interrupted = &stmt.state->interrupted,
-      .recursive_triggers = stmt.state->recursive_triggers,
-      .foreign_keys = stmt.state->foreign_keys,
-      .defer_foreign_keys = stmt.state->defer_foreign_keys,
-      .initial_deferred_fk = stmt.state->deferred_fk_violations,
-      .initial_deferred_imm_fk = stmt.state->deferred_imm_fk_violations,
-      .registrations = reg_snap.get(),
-      .authorizer = &stmt.state->authorizer,
-      .limits = &stmt.state->limits,
-      .vm_limits =
-          VmLimits{
-              .maximum_value_bytes = static_cast<std::size_t>(
-                  std::max(0, stmt.state->limits.Get(WriteSession::LimitId::Length))),
-          },
-  };
-  auto outcome = ExecuteTriggeredMutation(exec_ctx, *stmt.triggered, stmt.triggered_parameters);
-  if (!outcome.has_value()) {
-    const auto& fail = outcome.error();
-    if (fail.last_insert_rowid.has_value()) {
-      stmt.state->last_insert_rowid = *fail.last_insert_rowid;
-    }
-    if (fail.error.code() == ErrorCode::Constraint) {
-      if (fail.action == VmFailureAction::Fail) {
-        const std::int64_t next_deferred =
-            stmt.state->deferred_fk_violations + fail.delta_deferred_fk;
-        const std::int64_t next_deferred_imm =
-            stmt.state->deferred_imm_fk_violations + fail.delta_deferred_imm_fk;
-        if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
-          auto rolled = stmt.FailAndRollback(
-              DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+    const auto reg_snap = stmt.state->registrations.snapshot();
+    const TriggeredExecutionContext exec_ctx{
+        .catalog = stmt.state->catalog,
+        .catalog_generation = stmt.state->catalog_generation,
+        .database = stmt.state->database,
+        .writer = acquired->writer,
+        .temporary_storage = &stmt.state->temporary_storage,
+        .interrupted = &stmt.state->interrupted,
+        .recursive_triggers = stmt.state->recursive_triggers,
+        .foreign_keys = stmt.state->foreign_keys,
+        .defer_foreign_keys = stmt.state->defer_foreign_keys,
+        .initial_deferred_fk = stmt.state->deferred_fk_violations,
+        .initial_deferred_imm_fk = stmt.state->deferred_imm_fk_violations,
+        .registrations = reg_snap.get(),
+        .authorizer = &stmt.state->authorizer,
+        .limits = &stmt.state->limits,
+        .vm_limits = stmt.state->limits.vm_limits(),
+    };
+    auto outcome = ExecuteTriggeredMutation(exec_ctx, *stmt.triggered, stmt.triggered_parameters);
+    if (!outcome.has_value()) {
+      const auto& fail = outcome.error();
+      if (fail.last_insert_rowid.has_value()) {
+        stmt.state->last_insert_rowid = *fail.last_insert_rowid;
+      }
+      if (fail.error.code() == ErrorCode::Constraint) {
+        if (fail.action == VmFailureAction::Fail) {
+          const std::int64_t next_deferred =
+              stmt.state->deferred_fk_violations + fail.delta_deferred_fk;
+          const std::int64_t next_deferred_imm =
+              stmt.state->deferred_imm_fk_violations + fail.delta_deferred_imm_fk;
+          if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+            auto rolled = stmt.FailAndRollback(
+                DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+            stmt.state->ResetTransactionForeignKeyState(true);
+            stmt.state->changes = 0;
+            return rolled;
+          }
+          stmt.pending_changes = fail.partial_changes;
+          stmt.success_pending = true;
+          auto completed = stmt.CompletePendingSuccess();
+          if (!completed.has_value()) {
+            return stmt.Fail(
+                CombineErrors(fail.error, completed.error(), "OR FAIL statement completion"));
+          }
+          if (!stmt.state->coordinator.autocommit()) {
+            stmt.state->deferred_fk_violations = next_deferred;
+            stmt.state->deferred_imm_fk_violations = next_deferred_imm;
+          }
+          return stmt.Fail(fail.error);
+        }
+        if (fail.action == VmFailureAction::Rollback) {
+          auto rolled = stmt.FailAndRollback(fail.error, StatementRollbackMode::TransactionScope);
           stmt.state->ResetTransactionForeignKeyState(true);
           stmt.state->changes = 0;
           return rolled;
         }
-        stmt.pending_changes = fail.partial_changes;
-        stmt.success_pending = true;
-        auto completed = stmt.CompletePendingSuccess();
-        if (!completed.has_value()) {
-          return stmt.Fail(
-              CombineErrors(fail.error, completed.error(), "OR FAIL statement completion"));
-        }
-        if (!stmt.state->coordinator.autocommit()) {
-          stmt.state->deferred_fk_violations = next_deferred;
-          stmt.state->deferred_imm_fk_violations = next_deferred_imm;
-        }
-        return stmt.Fail(fail.error);
       }
-      if (fail.action == VmFailureAction::Rollback) {
-        auto rolled = stmt.FailAndRollback(fail.error, StatementRollbackMode::TransactionScope);
-        stmt.state->ResetTransactionForeignKeyState(true);
-        stmt.state->changes = 0;
-        return rolled;
-      }
+      auto rolled = stmt.FailAndRollback(fail.error);
+      stmt.state->changes = 0;
+      return rolled;
     }
-    auto rolled = stmt.FailAndRollback(fail.error);
-    stmt.state->changes = 0;
-    return rolled;
-  }
-  const std::int64_t next_deferred =
-      stmt.state->deferred_fk_violations + outcome->delta_deferred_fk;
-  const std::int64_t next_deferred_imm =
-      stmt.state->deferred_imm_fk_violations + outcome->delta_deferred_imm_fk;
-  if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
-    auto rolled =
-        stmt.FailAndRollback(DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
-    stmt.state->ResetTransactionForeignKeyState(true);
-    stmt.state->changes = 0;
-    return rolled;
-  }
-  if (outcome->last_insert_rowid.has_value()) {
-    stmt.state->last_insert_rowid = *outcome->last_insert_rowid;
-  }
-  stmt.pending_changes = outcome->top_level_changes;
-  if (!stmt.state->coordinator.autocommit()) {
-    stmt.pending_deferred_fk = next_deferred;
-    stmt.pending_deferred_imm_fk = next_deferred_imm;
-  }
-  stmt.success_pending = true;
-  if (!outcome->returning_rows.empty()) {
-    stmt.returning_rows = std::move(outcome->returning_rows);
-    stmt.returning_row_index = 0U;
-    stmt.lifecycle = decltype(stmt.lifecycle)::Row;
-    return WriteStep::Row;
-  }
-  auto completed = stmt.CompletePendingSuccess();
-  if (!completed.has_value()) {
-    return stmt.Fail(std::move(completed.error()));
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
+    const std::int64_t next_deferred =
+        stmt.state->deferred_fk_violations + outcome->delta_deferred_fk;
+    const std::int64_t next_deferred_imm =
+        stmt.state->deferred_imm_fk_violations + outcome->delta_deferred_imm_fk;
+    if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+      auto rolled = stmt.FailAndRollback(
+          DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
+      stmt.state->ResetTransactionForeignKeyState(true);
+      stmt.state->changes = 0;
+      return rolled;
+    }
+    if (outcome->last_insert_rowid.has_value()) {
+      stmt.state->last_insert_rowid = *outcome->last_insert_rowid;
+    }
+    stmt.pending_changes = outcome->top_level_changes;
+    if (!stmt.state->coordinator.autocommit()) {
+      stmt.pending_deferred_fk = next_deferred;
+      stmt.pending_deferred_imm_fk = next_deferred_imm;
+    }
+    stmt.success_pending = true;
+    if (!outcome->returning_rows.empty()) {
+      stmt.returning_rows = std::move(outcome->returning_rows);
+      stmt.returning_row_index = 0U;
+      stmt.lifecycle = decltype(stmt.lifecycle)::Row;
+      return WriteStep::Row;
+    }
+    auto completed = stmt.CompletePendingSuccess();
+    if (!completed.has_value()) {
+      return stmt.Fail(std::move(completed.error()));
+    }
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
+  });
 }
 
 template <typename Statement>
-[[nodiscard]] Result<WriteStep> StepPragmaHeaderWriteImpl(Statement& stmt) try {
-  if (!stmt.pragma.has_value()) {
-    return stmt.Fail(DdlStepInternal("PRAGMA header write missing bound command"));
-  }
-  if (stmt.state->interrupted.load(std::memory_order_acquire)) {
-    stmt.state->interrupted.store(false, std::memory_order_release);
-    return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
-  }
-  auto statement = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
-      .access = StatementAccess::Write,
-      .rollback = StatementRollbackMode::StatementScope,
-      .uses_statement_journal = true,
-      .read_only = false,
-  });
-  if (!statement.has_value()) {
-    if (statement.error().code() == ErrorCode::Interrupted) {
+[[nodiscard]] Result<WriteStep> StepPragmaHeaderWriteImpl(Statement& stmt) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    if (!stmt.pragma.has_value()) {
+      return stmt.Fail(DdlStepInternal("PRAGMA header write missing bound command"));
+    }
+    if (stmt.state->interrupted.load(std::memory_order_acquire)) {
       stmt.state->interrupted.store(false, std::memory_order_release);
-      return stmt.Fail(std::move(statement.error()));
+      return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
     }
-    return statement.error().code() == ErrorCode::Busy
-               ? stmt.Fail(std::move(statement.error()))
-               : stmt.FailAndRollback(std::move(statement.error()));
-  }
-  stmt.active_statement.emplace(std::move(*statement));
-  TransactionWriter* const writer = stmt.active_statement->writer();
-  if (writer == nullptr) {
-    return stmt.FailAndRollback(
-        DdlStepInternal("PRAGMA header write requires a transaction writer"));
-  }
-  if (stmt.state->pager->page_count() == 0U) {
-    if (auto init = writer->InitializeDatabase(); !init.has_value()) {
-      return stmt.FailAndRollback(std::move(init.error()));
+    if (auto begun = BeginStatementOrFail(stmt,
+                                          TransactionStatementOptions{
+                                              .access = StatementAccess::Write,
+                                              .rollback = StatementRollbackMode::StatementScope,
+                                              .uses_statement_journal = true,
+                                              .read_only = false,
+                                          });
+        !begun.has_value()) {
+      return std::unexpected(std::move(begun.error()));
     }
-  }
-  const auto raw_val = static_cast<std::uint32_t>(stmt.pragma->int_value.value_or(0));
-  const bool updates_schema = stmt.pragma->kind == BoundPragmaKind::SchemaVersion;
-  Status updated;
-  if (stmt.pragma->kind == BoundPragmaKind::UserVersion) {
-    updated = writer->SetUserVersion(raw_val);
-  } else if (updates_schema) {
-    updated = writer->SetSchemaCookie(raw_val);
-  } else {
-    updated = writer->SetApplicationId(raw_val);
-  }
-  if (!updated.has_value()) {
-    return stmt.FailAndRollback(std::move(updated.error()));
-  }
-  stmt.success_pending = true;
-  auto completed = stmt.CompletePendingSuccess();
-  if (updates_schema) {
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-  }
-  if (!completed.has_value()) {
-    return stmt.Fail(std::move(completed.error()));
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
+    TransactionWriter* const writer = stmt.active_statement->writer();
+    if (writer == nullptr) {
+      return stmt.FailAndRollback(
+          DdlStepInternal("PRAGMA header write requires a transaction writer"));
+    }
+    if (stmt.state->pager->page_count() == 0U) {
+      if (auto init = writer->InitializeDatabase(); !init.has_value()) {
+        return stmt.FailAndRollback(std::move(init.error()));
+      }
+    }
+    const auto raw_val = static_cast<std::uint32_t>(stmt.pragma->int_value.value_or(0));
+    const bool updates_schema = stmt.pragma->kind == BoundPragmaKind::SchemaVersion;
+    Status updated;
+    if (stmt.pragma->kind == BoundPragmaKind::UserVersion) {
+      updated = writer->SetUserVersion(raw_val);
+    } else if (updates_schema) {
+      updated = writer->SetSchemaCookie(raw_val);
+    } else {
+      updated = writer->SetApplicationId(raw_val);
+    }
+    if (!updated.has_value()) {
+      return stmt.FailAndRollback(std::move(updated.error()));
+    }
+    stmt.success_pending = true;
+    auto completed = stmt.CompletePendingSuccess();
+    if (updates_schema) {
+      InvalidateCatalog(*stmt.state);
+    }
+    if (!completed.has_value()) {
+      return stmt.Fail(std::move(completed.error()));
+    }
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
+  });
 }
 
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepTempSchemaDdlImpl(Statement& stmt,
-                                                      bool already_recompiled = false) try {
-  if (!stmt.temp_ddl.has_value()) {
-    return stmt.Fail(DdlStepInternal("TEMP schema DDL execution missing bound command"));
-  }
-  if (stmt.state->interrupted.load(std::memory_order_acquire)) {
-    stmt.state->interrupted.store(false, std::memory_order_release);
-    return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "TEMP schema DDL was interrupted"));
-  }
-  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
-    auto refreshed = stmt.state->RefreshCatalog();
-    if (!refreshed.has_value()) {
-      return stmt.Fail(std::move(refreshed.error()));
-    }
-  }
-  if (stmt.temp_ddl->required_catalog_version != stmt.state->catalog->version()) {
-    if (already_recompiled) {
-      return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
-    }
-    auto recompiled = stmt.Recompile();
-    if (!recompiled.has_value()) {
-      return stmt.Fail(std::move(recompiled.error()));
-    }
+                                                      bool already_recompiled = false) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
     if (!stmt.temp_ddl.has_value()) {
-      return stmt.Step();
+      return stmt.Fail(DdlStepInternal("TEMP schema DDL execution missing bound command"));
     }
-    return StepTempSchemaDdlImpl(stmt, true);
-  }
-  if (!stmt.temp_ddl->no_op) {
-    auto previous_entries = stmt.state->temp_schema_entries;
-    const bool previous_opened = stmt.state->temp_schema_ever_opened;
-    const BoundSchemaDdl& ddl = *stmt.temp_ddl;
-    switch (ddl.kind) {
-      case BoundSchemaDdlKind::CreateView:
-        stmt.state->temp_schema_entries.push_back(TempSchemaEntry{
-            .object_type = "view",
-            .object_name = ddl.object_name,
-            .target_name = ddl.object_name,
-            .target_scope = SchemaScope::Temp,
-            .sql = ddl.canonical_sql,
-        });
-        stmt.state->temp_schema_ever_opened = true;
-        break;
-      case BoundSchemaDdlKind::CreateTrigger:
-        stmt.state->temp_schema_entries.push_back(TempSchemaEntry{
-            .object_type = "trigger",
-            .object_name = ddl.object_name,
-            .target_name = ddl.target_name,
-            .target_scope = ddl.target_scope,
-            .sql = ddl.canonical_sql,
-        });
-        stmt.state->temp_schema_ever_opened = true;
-        break;
-      case BoundSchemaDdlKind::DropView:
-        std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
-          if (entry.object_type == "view" &&
-              CatalogNamesEqual(entry.object_name, ddl.object_name)) {
-            return true;
-          }
-          if (entry.object_type == "trigger" && entry.target_scope == SchemaScope::Temp &&
-              CatalogNamesEqual(entry.target_name, ddl.object_name)) {
-            return true;
-          }
-          return false;
-        });
-        break;
-      case BoundSchemaDdlKind::DropTrigger:
-        std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
-          return entry.object_type == "trigger" &&
-                 CatalogNamesEqual(entry.object_name, ddl.object_name);
-        });
-        break;
+    if (stmt.state->interrupted.load(std::memory_order_acquire)) {
+      stmt.state->interrupted.store(false, std::memory_order_release);
+      return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "TEMP schema DDL was interrupted"));
     }
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-    auto refreshed = stmt.state->RefreshCatalog();
-    if (!refreshed.has_value()) {
-      stmt.state->temp_schema_entries = std::move(previous_entries);
-      stmt.state->temp_schema_ever_opened = previous_opened;
-      stmt.state->catalog_initialized = false;
-      return stmt.Fail(std::move(refreshed.error()));
+    if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
+      auto refreshed = stmt.state->RefreshCatalog();
+      if (!refreshed.has_value()) {
+        return stmt.Fail(std::move(refreshed.error()));
+      }
     }
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
+    if (stmt.temp_ddl->required_catalog_version != stmt.state->catalog->version()) {
+      if (already_recompiled) {
+        return stmt.Fail(DdlStepError(ErrorCode::SchemaChanged, "database schema has changed"));
+      }
+      auto recompiled = stmt.Recompile();
+      if (!recompiled.has_value()) {
+        return stmt.Fail(std::move(recompiled.error()));
+      }
+      if (!stmt.temp_ddl.has_value()) {
+        return stmt.Step();
+      }
+      return StepTempSchemaDdlImpl(stmt, true);
+    }
+    if (!stmt.temp_ddl->no_op) {
+      auto previous_entries = stmt.state->temp_schema_entries;
+      const bool previous_opened = stmt.state->temp_schema_ever_opened;
+      const BoundSchemaDdl& ddl = *stmt.temp_ddl;
+      switch (ddl.kind) {
+        case BoundSchemaDdlKind::CreateView:
+          stmt.state->temp_schema_entries.push_back(TempSchemaEntry{
+              .object_type = "view",
+              .object_name = ddl.object_name,
+              .target_name = ddl.object_name,
+              .target_scope = SchemaScope::Temp,
+              .sql = ddl.canonical_sql,
+          });
+          stmt.state->temp_schema_ever_opened = true;
+          break;
+        case BoundSchemaDdlKind::CreateTrigger:
+          stmt.state->temp_schema_entries.push_back(TempSchemaEntry{
+              .object_type = "trigger",
+              .object_name = ddl.object_name,
+              .target_name = ddl.target_name,
+              .target_scope = ddl.target_scope,
+              .sql = ddl.canonical_sql,
+          });
+          stmt.state->temp_schema_ever_opened = true;
+          break;
+        case BoundSchemaDdlKind::DropView:
+          std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
+            if (entry.object_type == "view" &&
+                CatalogNamesEqual(entry.object_name, ddl.object_name)) {
+              return true;
+            }
+            if (entry.object_type == "trigger" && entry.target_scope == SchemaScope::Temp &&
+                CatalogNamesEqual(entry.target_name, ddl.object_name)) {
+              return true;
+            }
+            return false;
+          });
+          break;
+        case BoundSchemaDdlKind::DropTrigger:
+          std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
+            return entry.object_type == "trigger" &&
+                   CatalogNamesEqual(entry.object_name, ddl.object_name);
+          });
+          break;
+      }
+      InvalidateCatalog(*stmt.state);
+      auto refreshed = stmt.state->RefreshCatalog();
+      if (!refreshed.has_value()) {
+        stmt.state->temp_schema_entries = std::move(previous_entries);
+        stmt.state->temp_schema_ever_opened = previous_opened;
+        stmt.state->catalog_initialized = false;
+        return stmt.Fail(std::move(refreshed.error()));
+      }
+    }
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
+  });
 }
 
 template <typename Statement>
@@ -1588,272 +1440,184 @@ template <typename Statement>
 }
 
 template <typename Statement>
-[[nodiscard]] Result<WriteStep> StepAttachDetachImpl(Statement& stmt) try {
-  if (!stmt.attach_detach.has_value()) {
-    return stmt.Fail(DdlStepInternal("ATTACH/DETACH execution missing command"));
-  }
-  const AttachDetachCommand& cmd = *stmt.attach_detach;
-  if (!stmt.state->coordinator.autocommit()) {
-    return stmt.Fail(DdlStepError(ErrorCode::Generic,
-                                  cmd.is_attach ? "cannot ATTACH database within transaction"
-                                                : "cannot DETACH database within transaction"));
-  }
-  if (stmt.state->coordinator.statement_active()) {
-    return stmt.Fail(DdlStepError(
-        ErrorCode::Locked,
-        cmd.is_attach ? "database is locked" : ("database " + cmd.schema_name + " is locked")));
-  }
-  if (cmd.is_attach) {
-    std::string file_path;
-    if (cmd.literal_path.has_value()) {
-      file_path = *cmd.literal_path;
-    } else if (stmt.execution != nullptr) {
-      auto read_tx = stmt.state->coordinator.BeginStatement(
-          TransactionStatementOptions{.access = StatementAccess::Read});
-      if (!read_tx.has_value()) {
-        return stmt.Fail(std::move(read_tx.error()));
-      }
-      ExtraStatementGroup extra_reads;
-      const bool uses_extra = stmt.execution->program->uses_extra_databases();
-      if (uses_extra) {
-        if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
-                std::nullopt, false, StatementRollbackMode::StatementScope, extra_reads);
-            !ex.has_value()) {
-          [[maybe_unused]] const Status rb = read_tx->Rollback(ex.error().code());
-          return stmt.Fail(std::move(ex.error()));
-        }
-      }
-      const auto generation = stmt.state->catalog_initialized
-                                  ? std::optional<std::uint64_t>{stmt.state->catalog_generation}
-                                  : std::nullopt;
-      VmExecutionContext ctx{*stmt.state->database, generation, stmt.state->temporary_storage,
-                             &stmt.state->interrupted};
-      if (uses_extra) {
-        ctx.WithExtraDatabases(extra_reads.vm_views);
-      }
-      if (auto attached_vm = stmt.execution->vm.AttachExecutionContext(ctx);
-          !attached_vm.has_value()) {
-        [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(attached_vm.error().code());
-        [[maybe_unused]] const Status rb = read_tx->Rollback(attached_vm.error().code());
-        return stmt.Fail(std::move(attached_vm.error()));
-      }
-      auto stepped = stmt.execution->vm.Step();
-      if (!stepped.has_value()) {
-        [[maybe_unused]] const Status det = stmt.execution->vm.DetachExecutionContext();
-        [[maybe_unused]] const Status rst = stmt.execution->vm.Reset();
-        [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(stepped.error().code());
-        [[maybe_unused]] const Status rb = read_tx->Rollback(stepped.error().code());
-        return stmt.Fail(std::move(stepped.error()));
-      }
-      if (*stepped == VmStep::Row && !stmt.execution->vm.row().empty()) {
-        const SqlValue& val = stmt.execution->vm.row()[0];
-        switch (val.type()) {
-          case SqlValueType::Null:
-            file_path.clear();
-            break;
-          case SqlValueType::Text:
-            if (const auto tv = val.text_value(); tv.has_value()) {
-              file_path = std::string{tv->bytes()};
-            }
-            break;
-          case SqlValueType::Integer:
-            if (const auto iv = val.integer_value(); iv.has_value()) {
-              file_path = std::to_string(*iv);
-            }
-            break;
-          case SqlValueType::Real: {
-            if (const auto rv = val.real_value(); rv.has_value()) {
-              std::array<char, 64> buf{};
-              const int n = std::snprintf(buf.data(), buf.size(), "%.15g", *rv);
-              if (n > 0) {
-                file_path.assign(buf.data(), static_cast<std::size_t>(n));
-              }
-            }
-            break;
-          }
-          case SqlValueType::Blob: {
-            if (const auto bv = val.blob_value(); bv.has_value()) {
-              file_path.assign(reinterpret_cast<const char*>(bv->data()), bv->size());
-            }
-            break;
-          }
-        }
-      }
-      if (stmt.execution->vm.has_execution_context()) {
-        [[maybe_unused]] const Status det = stmt.execution->vm.DetachExecutionContext();
-      }
-      [[maybe_unused]] const Status rst = stmt.execution->vm.Reset();
-      [[maybe_unused]] const Status ex_ok = extra_reads.Succeed();
-      if (auto closed = read_tx->Succeed(); !closed.has_value()) {
-        return stmt.Fail(std::move(closed.error()));
-      }
+[[nodiscard]] Result<WriteStep> StepAttachDetachImpl(Statement& stmt) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    if (!stmt.attach_detach.has_value()) {
+      return stmt.Fail(DdlStepInternal("ATTACH/DETACH execution missing command"));
     }
-    const int attach_limit = stmt.state->limits.Get(WriteSession::LimitId::Attached);
-    if (attach_limit >= 0 &&
-        stmt.state->attached_dbs.attached_count() >= static_cast<std::size_t>(attach_limit)) {
+    const AttachDetachCommand& cmd = *stmt.attach_detach;
+    if (!stmt.state->coordinator.autocommit()) {
+      return stmt.Fail(DdlStepError(ErrorCode::Generic,
+                                    cmd.is_attach ? "cannot ATTACH database within transaction"
+                                                  : "cannot DETACH database within transaction"));
+    }
+    if (stmt.state->coordinator.statement_active()) {
       return stmt.Fail(DdlStepError(
-          ErrorCode::Generic, "too many attached databases - max " + std::to_string(attach_limit)));
+          ErrorCode::Locked,
+          cmd.is_attach ? "database is locked" : ("database " + cmd.schema_name + " is locked")));
     }
-    if (auto attached =
-            stmt.state->attached_dbs.Attach(file_path, cmd.schema_name, &stmt.state->interrupted);
-        !attached.has_value()) {
-      return stmt.Fail(std::move(attached.error()));
+    if (cmd.is_attach) {
+      std::string file_path;
+      if (cmd.literal_path.has_value()) {
+        file_path = *cmd.literal_path;
+      } else if (stmt.execution != nullptr) {
+        auto evaluated = EvaluateScalarExpressionVm(stmt, [&](const SqlValue& val) {
+          switch (val.type()) {
+            case SqlValueType::Null:
+              file_path.clear();
+              break;
+            case SqlValueType::Text:
+              if (const auto tv = val.text_value(); tv.has_value()) {
+                file_path = std::string{tv->bytes()};
+              }
+              break;
+            case SqlValueType::Integer:
+              if (const auto iv = val.integer_value(); iv.has_value()) {
+                file_path = std::to_string(*iv);
+              }
+              break;
+            case SqlValueType::Real: {
+              if (const auto rv = val.real_value(); rv.has_value()) {
+                std::array<char, 64> buf{};
+                const int n = std::snprintf(buf.data(), buf.size(), "%.15g", *rv);
+                if (n > 0) {
+                  file_path.assign(buf.data(), static_cast<std::size_t>(n));
+                }
+              }
+              break;
+            }
+            case SqlValueType::Blob: {
+              if (const auto bv = val.blob_value(); bv.has_value()) {
+                file_path.assign(reinterpret_cast<const char*>(bv->data()), bv->size());
+              }
+              break;
+            }
+          }
+        });
+        if (!evaluated.has_value()) {
+          return stmt.Fail(std::move(evaluated.error()));
+        }
+      }
+      const int attach_limit = stmt.state->limits.Get(WriteSession::LimitId::Attached);
+      if (attach_limit >= 0 &&
+          stmt.state->attached_dbs.attached_count() >= static_cast<std::size_t>(attach_limit)) {
+        return stmt.Fail(DdlStepError(ErrorCode::Generic, "too many attached databases - max " +
+                                                              std::to_string(attach_limit)));
+      }
+      if (auto attached =
+              stmt.state->attached_dbs.Attach(file_path, cmd.schema_name, &stmt.state->interrupted);
+          !attached.has_value()) {
+        return stmt.Fail(std::move(attached.error()));
+      }
+      InvalidateCatalog(*stmt.state);
+      stmt.state->prepared_cache.Clear();
+      if (auto refreshed = stmt.state->RefreshCatalog(); !refreshed.has_value()) {
+        [[maybe_unused]] const Status det = stmt.state->attached_dbs.Detach(cmd.schema_name);
+        stmt.state->catalog_initialized = false;
+        return stmt.Fail(std::move(refreshed.error()));
+      }
+    } else {
+      if (auto detached = stmt.state->attached_dbs.Detach(cmd.schema_name); !detached.has_value()) {
+        return stmt.Fail(std::move(detached.error()));
+      }
+      InvalidateCatalog(*stmt.state);
+      stmt.state->prepared_cache.Clear();
     }
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-    stmt.state->prepared_cache.Clear();
-    if (auto refreshed = stmt.state->RefreshCatalog(); !refreshed.has_value()) {
-      [[maybe_unused]] const Status det = stmt.state->attached_dbs.Detach(cmd.schema_name);
-      stmt.state->catalog_initialized = false;
-      return stmt.Fail(std::move(refreshed.error()));
-    }
-  } else {
-    if (auto detached = stmt.state->attached_dbs.Detach(cmd.schema_name); !detached.has_value()) {
-      return stmt.Fail(std::move(detached.error()));
-    }
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    stmt.state->catalog_initialized = false;
-    stmt.state->prepared_cache.Clear();
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
+  });
 }
 
 template <typename Statement>
-[[nodiscard]] Result<WriteStep> StepVacuumImpl(Statement& stmt) try {
-  if (!stmt.vacuum.has_value()) {
-    return stmt.Fail(DdlStepInternal("VACUUM execution missing command"));
-  }
-  const VacuumCommand& cmd = *stmt.vacuum;
-  if (!stmt.state->coordinator.autocommit()) {
-    return stmt.Fail(DdlStepError(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
-  }
-  if (stmt.state->coordinator.statement_active()) {
-    return stmt.Fail(DdlStepError(ErrorCode::Busy, "cannot VACUUM - SQL statements in progress"));
-  }
-  std::string into_path;
-  if (cmd.has_into) {
-    if (cmd.into_literal_path.has_value()) {
-      into_path = *cmd.into_literal_path;
-    } else if (stmt.execution != nullptr) {
-      auto read_tx = stmt.state->coordinator.BeginStatement(
-          TransactionStatementOptions{.access = StatementAccess::Read});
-      if (!read_tx.has_value()) {
-        return stmt.Fail(std::move(read_tx.error()));
-      }
-      ExtraStatementGroup extra_reads;
-      const bool uses_extra = stmt.execution->program->uses_extra_databases();
-      if (uses_extra) {
-        if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
-                std::nullopt, false, StatementRollbackMode::StatementScope, extra_reads);
-            !ex.has_value()) {
-          [[maybe_unused]] const Status rb = read_tx->Rollback(ex.error().code());
-          return stmt.Fail(std::move(ex.error()));
-        }
-      }
-      const auto generation = stmt.state->catalog_initialized
-                                  ? std::optional<std::uint64_t>{stmt.state->catalog_generation}
-                                  : std::nullopt;
-      VmExecutionContext vm_ctx{*stmt.state->database, generation, stmt.state->temporary_storage,
-                                &stmt.state->interrupted};
-      if (uses_extra) {
-        vm_ctx.WithExtraDatabases(extra_reads.vm_views);
-      }
-      if (auto att = stmt.execution->vm.AttachExecutionContext(vm_ctx); !att.has_value()) {
-        [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(att.error().code());
-        [[maybe_unused]] const Status rb = read_tx->Rollback(att.error().code());
-        return stmt.Fail(std::move(att.error()));
-      }
-      auto stepped = stmt.execution->vm.Step();
-      bool valid_text = false;
-      if (stepped.has_value() && *stepped == VmStep::Row && !stmt.execution->vm.row().empty()) {
-        const SqlValue& val = stmt.execution->vm.row()[0];
-        if (const auto tv = val.text_value(); tv.has_value()) {
-          into_path.assign(tv->bytes());
-          valid_text = true;
-        }
-      }
-      if (stmt.execution->vm.has_execution_context()) {
-        [[maybe_unused]] const Status det = stmt.execution->vm.DetachExecutionContext();
-      }
-      [[maybe_unused]] const Status rst = stmt.execution->vm.Reset();
-      if (!stepped.has_value()) {
-        [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(stepped.error().code());
-        [[maybe_unused]] const Status rb = read_tx->Rollback(stepped.error().code());
-        return stmt.Fail(std::move(stepped.error()));
-      }
-      [[maybe_unused]] const Status ex_ok = extra_reads.Succeed();
-      if (auto closed = read_tx->Succeed(); !closed.has_value()) {
-        return stmt.Fail(std::move(closed.error()));
-      }
-      if (!valid_text) {
-        return stmt.Fail(DdlStepError(ErrorCode::Generic, "non-text filename"));
-      }
-    } else {
-      return stmt.Fail(DdlStepError(ErrorCode::Generic, "non-text filename"));
+[[nodiscard]] Result<WriteStep> StepVacuumImpl(Statement& stmt) {
+  return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    if (!stmt.vacuum.has_value()) {
+      return stmt.Fail(DdlStepInternal("VACUUM execution missing command"));
     }
-  }
-
-  VacuumExecutionContext vac_ctx{
-      .source_database = stmt.state->database,
-      .source_pager = stmt.state->pager,
-      .source_coordinator = &stmt.state->coordinator,
-      .source_read_only = stmt.state->read_only,
-      .interrupted = &stmt.state->interrupted,
-  };
-  if (cmd.database_index != kMainDatabaseIndex) {
-    AttachedDatabaseSlot* const slot = stmt.state->attached_dbs.FindSlot(cmd.database_index);
-    if (slot == nullptr) {
-      if (cmd.database_index == kTempDatabaseIndex) {
-        vac_ctx.source_database = nullptr;
-        vac_ctx.source_pager = nullptr;
-        vac_ctx.source_coordinator = nullptr;
-        vac_ctx.source_read_only = false;
-      } else {
-        return stmt.Fail(DdlStepError(ErrorCode::Generic, "unknown database " + cmd.schema_name));
-      }
-    } else {
-      vac_ctx.source_database = slot->database;
-      vac_ctx.source_pager = slot->pager;
-      vac_ctx.source_coordinator = &slot->coordinator;
-      vac_ctx.source_read_only = slot->read_only;
-    }
-  }
-  if (vac_ctx.source_coordinator != nullptr) {
-    if (!vac_ctx.source_coordinator->autocommit()) {
+    const VacuumCommand& cmd = *stmt.vacuum;
+    if (!stmt.state->coordinator.autocommit()) {
       return stmt.Fail(DdlStepError(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
     }
-    if (vac_ctx.source_coordinator->statement_active()) {
+    if (stmt.state->coordinator.statement_active()) {
       return stmt.Fail(DdlStepError(ErrorCode::Busy, "cannot VACUUM - SQL statements in progress"));
     }
-  }
-
-  if (auto st = ExecuteVacuum(vac_ctx, cmd.has_into, into_path); !st.has_value()) {
-    return stmt.Fail(std::move(st.error()));
-  }
-  if (!cmd.has_into) {
-    ++stmt.state->catalog_generation;
-    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-    ++stmt.state->mutation_generation;
-    stmt.state->catalog_initialized = false;
-    stmt.state->prepared_cache.Clear();
-    if (cmd.database_index == kMainDatabaseIndex) {
-      if (auto cleared = stmt.state->registrations.ClearConnectedVirtualTables();
-          !cleared.has_value()) {
-        return stmt.Fail(std::move(cleared.error()));
+    std::string into_path;
+    if (cmd.has_into) {
+      if (cmd.into_literal_path.has_value()) {
+        into_path = *cmd.into_literal_path;
+      } else if (stmt.execution != nullptr) {
+        bool valid_text = false;
+        auto evaluated = EvaluateScalarExpressionVm(stmt, [&](const SqlValue& val) {
+          if (const auto tv = val.text_value(); tv.has_value()) {
+            into_path.assign(tv->bytes());
+            valid_text = true;
+          }
+        });
+        if (!evaluated.has_value()) {
+          return stmt.Fail(std::move(evaluated.error()));
+        }
+        if (!valid_text) {
+          return stmt.Fail(DdlStepError(ErrorCode::Generic, "non-text filename"));
+        }
+      } else {
+        return stmt.Fail(DdlStepError(ErrorCode::Generic, "non-text filename"));
       }
     }
-  }
-  stmt.lifecycle = decltype(stmt.lifecycle)::Done;
-  return WriteStep::Done;
-} catch (const std::bad_alloc&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
-} catch (const std::length_error&) {
-  return std::unexpected(stmt.FailForOutOfMemory(true));
+
+    VacuumExecutionContext vac_ctx{
+        .source_database = stmt.state->database,
+        .source_pager = stmt.state->pager,
+        .source_coordinator = &stmt.state->coordinator,
+        .source_read_only = stmt.state->read_only,
+        .interrupted = &stmt.state->interrupted,
+    };
+    if (cmd.database_index != kMainDatabaseIndex) {
+      AttachedDatabaseSlot* const slot = stmt.state->attached_dbs.FindSlot(cmd.database_index);
+      if (slot == nullptr) {
+        if (cmd.database_index == kTempDatabaseIndex) {
+          vac_ctx.source_database = nullptr;
+          vac_ctx.source_pager = nullptr;
+          vac_ctx.source_coordinator = nullptr;
+          vac_ctx.source_read_only = false;
+        } else {
+          return stmt.Fail(DdlStepError(ErrorCode::Generic, "unknown database " + cmd.schema_name));
+        }
+      } else {
+        vac_ctx.source_database = slot->database;
+        vac_ctx.source_pager = slot->pager;
+        vac_ctx.source_coordinator = &slot->coordinator;
+        vac_ctx.source_read_only = slot->read_only;
+      }
+    }
+    if (vac_ctx.source_coordinator != nullptr) {
+      if (!vac_ctx.source_coordinator->autocommit()) {
+        return stmt.Fail(
+            DdlStepError(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
+      }
+      if (vac_ctx.source_coordinator->statement_active()) {
+        return stmt.Fail(
+            DdlStepError(ErrorCode::Busy, "cannot VACUUM - SQL statements in progress"));
+      }
+    }
+
+    if (auto st = ExecuteVacuum(vac_ctx, cmd.has_into, into_path); !st.has_value()) {
+      return stmt.Fail(std::move(st.error()));
+    }
+    if (!cmd.has_into) {
+      ++stmt.state->catalog_generation;
+      InvalidateCatalog(*stmt.state);
+      ++stmt.state->mutation_generation;
+      stmt.state->prepared_cache.Clear();
+      if (cmd.database_index == kMainDatabaseIndex) {
+        if (auto cleared = stmt.state->registrations.ClearConnectedVirtualTables();
+            !cleared.has_value()) {
+          return stmt.Fail(std::move(cleared.error()));
+        }
+      }
+    }
+    stmt.lifecycle = decltype(stmt.lifecycle)::Done;
+    return WriteStep::Done;
+  });
 }
 
 template <typename Statement>
@@ -1953,6 +1717,8 @@ template <typename Statement>
   return WriteStep::Done;
 } catch (const std::bad_alloc&) {
   return std::unexpected(stmt.FailForOutOfMemory(true));
+} catch (const std::length_error&) {
+  return std::unexpected(stmt.FailForOutOfMemory(true));
 }
 
 template <typename Statement>
@@ -2002,17 +1768,9 @@ template <typename Statement>
           stmt.state->coordinator.TryBeginStatementFast(stmt_options, fast_token)) {
         stmt.active_fast_statement = fast_token;
       } else {
-        auto statement = stmt.state->coordinator.BeginStatement(stmt_options);
-        if (!statement.has_value()) {
-          if (statement.error().code() == ErrorCode::Interrupted) {
-            stmt.state->interrupted.store(false, std::memory_order_release);
-            return stmt.Fail(std::move(statement.error()));
-          }
-          return statement.error().code() == ErrorCode::Busy
-                     ? stmt.Fail(std::move(statement.error()))
-                     : stmt.FailAndRollback(std::move(statement.error()));
+        if (auto begun = BeginStatementOrFail(stmt, stmt_options); !begun.has_value()) {
+          return std::unexpected(std::move(begun.error()));
         }
-        stmt.active_statement.emplace(std::move(*statement));
       }
       // Reload shadow-backed virtual tables (e.g. FTS5) if an external connection modified the DB
       // since our last sync (only when schema cookie matches and this connection has no
@@ -2087,6 +1845,8 @@ template <typename Statement>
   auto stepped = stmt.execution->vm.Step();
   return FinishSteppedExecutionImpl(stmt, std::move(stepped));
 } catch (const std::bad_alloc&) {
+  return std::unexpected(stmt.FailForOutOfMemory(true));
+} catch (const std::length_error&) {
   return std::unexpected(stmt.FailForOutOfMemory(true));
 }
 

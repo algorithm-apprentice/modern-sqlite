@@ -212,6 +212,7 @@ set(
     src/runtime/virtual_table.cpp
     src/session/read_session.cpp
     src/session/session_registrations.cpp
+    src/session/session_sql_runner.cpp
     src/session/write_session.cpp
     src/session/write_session_alter.cpp
     src/session/write_session_alter_rewrite.cpp
@@ -1238,6 +1239,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/session_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_registrations.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_registrations.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/session_sql_runner.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/session_sql_runner.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.hpp"

@@ -11,15 +11,11 @@
 #include <utility>
 #include <vector>
 
-#include "modern_sqlite/binder/bound_statement.hpp"
-#include "modern_sqlite/bytecode/program.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
-#include "modern_sqlite/lowering/plan_lowering.hpp"
-#include "modern_sqlite/optimizer/physical_plan.hpp"
-#include "modern_sqlite/planner/logical_plan.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
+#include "session_sql_runner.hpp"
 #include "write_session_triggers_internal.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -288,79 +284,23 @@ struct ResolvedForeignKey {
     std::string_view sql, std::span<const SqlValue> params,
     const SessionRegistrationSnapshot* registrations,
     std::span<const VmAttachedDatabase> extra_databases) {
-  auto parsed = ParseOne(Utf8View{sql});
-  if (!parsed.has_value() || !parsed->tree.has_value()) {
-    return std::unexpected(
-        TriggerError(ErrorCode::Generic, "unable to parse foreign_key_check query"));
+  const InternalSqlContext sql_ctx{
+      .catalog = catalog,
+      .catalog_generation = catalog_generation,
+      .database = &database,
+      .temporary_storage = temporary_storage,
+      .interrupted = interrupted,
+      .registrations = registrations,
+      .extra_databases = extra_databases,
+  };
+  auto res = RunInternalReadOnlyQuery(sql_ctx, sql, params);
+  if (!res.has_value()) {
+    return std::unexpected(std::move(res.error()));
   }
-  auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
-  if (!bound.has_value()) {
-    return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
-  }
-  auto logical = BuildLogicalStatementPlan(std::move(*bound));
-  if (!logical.has_value()) {
-    return std::unexpected(TriggerError(logical.error().base_error_code(), logical.error().detail));
-  }
-  auto physical = OptimizeLogicalStatementPlan(
-      std::move(*logical),
-      OptimizerOptions{
-          .allow_file_backed_automatic_indexes =
-              temporary_storage != nullptr && temporary_storage->file_spill_enabled(),
-      });
-  if (!physical.has_value()) {
-    return std::unexpected(
-        TriggerError(physical.error().base_error_code(), physical.error().detail));
-  }
-  const auto* read_plan = std::get_if<PhysicalPlan>(&*physical);
-  if (read_plan == nullptr) {
-    return std::unexpected(TriggerError(ErrorCode::Internal, "expected read plan"));
-  }
-  auto lowered = LowerPlan(*read_plan);
-  if (!lowered.has_value()) {
-    return std::unexpected(TriggerError(lowered.error().base_error_code(), lowered.error().detail));
-  }
-  auto vm = Vm::Create(*lowered, VmEnvOrCore(registrations));
-  if (!vm.has_value()) {
-    return std::unexpected(std::move(vm.error()));
-  }
-  for (std::size_t idx = 0; idx < lowered->parameter_count() && idx < params.size(); ++idx) {
-    if (auto status = vm->Bind(ParameterId{static_cast<std::uint32_t>(idx)}, params[idx]);
-        !status.has_value()) {
-      return std::unexpected(std::move(status.error()));
-    }
-  }
-  VmExecutionContext vm_ctx =
-      temporary_storage != nullptr
-          ? VmExecutionContext{database, catalog_generation, *temporary_storage, interrupted}
-          : VmExecutionContext{database, catalog_generation, interrupted};
-  if (!extra_databases.empty()) {
-    vm_ctx.WithExtraDatabases(extra_databases);
-  }
-  auto attached = vm->AttachExecutionContext(vm_ctx);
-  if (!attached.has_value()) {
-    return std::unexpected(std::move(attached.error()));
-  }
-  SubQueryResult out;
-  for (const auto& col : lowered->result_columns()) {
-    out.column_names.push_back(col.name);
-  }
-  while (true) {
-    auto step = vm->Step();
-    if (!step.has_value()) {
-      if (const auto detached = vm->DetachExecutionContext(); !detached.has_value()) {
-        return std::unexpected(std::move(step.error()));
-      }
-      return std::unexpected(std::move(step.error()));
-    }
-    if (*step == VmStep::Done) {
-      break;
-    }
-    out.rows.push_back(CloneValues(vm->row()));
-  }
-  if (auto detached = vm->DetachExecutionContext(); !detached.has_value()) {
-    return std::unexpected(std::move(detached.error()));
-  }
-  return out;
+  return SubQueryResult{
+      .rows = std::move(res->rows),
+      .column_names = std::move(res->column_names),
+  };
 }
 
 bool TableHasForeignKeyInvolvement(const CatalogSnapshot& catalog,

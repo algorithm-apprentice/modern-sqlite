@@ -635,5 +635,42 @@ TEST(AlterTable, AdversarialReviewRegressions) {
   EXPECT_EQ((std::vector<std::string>{"1|2"}), QueryRows(session, "SELECT a2, b FROM sq_t"));
 }
 
+TEST(AlterTable, CommitHookFiresAndCustomFunctionWorksInAddColumnCheck) {
+  TempDatabase db{"alter-commit-hook"};
+  auto session = Must(WriteSession::Open(db.path().string()));
+
+  // Verify ALTER TABLE invokes autocommit commit hooks (via CompletePendingSuccess).
+  Exec(session, "CREATE TABLE hook_t(a INT)");
+  int commit_calls = 0;
+  auto hook = [](void* ud) -> int {
+    ++(*static_cast<int*>(ud));
+    return 0;
+  };
+  session.SetCommitHook(hook, &commit_calls);
+  Exec(session, "ALTER TABLE hook_t ADD COLUMN b INT DEFAULT 7");
+  EXPECT_EQ(commit_calls, 1);
+  session.SetCommitHook(nullptr, nullptr);
+
+  // Verify ALTER TABLE ADD COLUMN CHECK validation propagates custom scalar functions.
+  auto is_pos = [](const ScalarFunctionContext&, std::span<const SqlValue> args,
+                   void*) -> Result<SqlValue> {
+    if (args.empty() || !args[0].integer_value().has_value()) {
+      return SqlValue::Integer(0);
+    }
+    return SqlValue::Integer(*args[0].integer_value() > 0 ? 1 : 0);
+  };
+  ASSERT_TRUE(session
+                  .RegisterScalarFunction("my_is_pos", FunctionArity::Exact(1),
+                                          FunctionDeterminism::Deterministic, is_pos, nullptr)
+                  .has_value());
+  Exec(session, "CREATE TABLE cf_t(a INT)");
+  Exec(session, "INSERT INTO cf_t VALUES (5)");
+  Exec(session, "ALTER TABLE cf_t ADD COLUMN c INT DEFAULT 3 CHECK (my_is_pos(c) = 1)");
+  EXPECT_EQ((std::vector<std::string>{"5|3"}), QueryRows(session, "SELECT a, c FROM cf_t"));
+  EXPECT_FALSE(
+      TryExec(session, "ALTER TABLE cf_t ADD COLUMN d INT DEFAULT -1 CHECK (my_is_pos(d) = 1)")
+          .has_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

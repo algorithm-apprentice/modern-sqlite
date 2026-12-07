@@ -20,12 +20,10 @@
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/bytecode/program.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
-#include "modern_sqlite/lowering/plan_lowering.hpp"
-#include "modern_sqlite/optimizer/physical_plan.hpp"
-#include "modern_sqlite/planner/logical_plan.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/text/text.hpp"
+#include "session_sql_runner.hpp"
 #include "write_session_ext.hpp"
 #include "write_session_triggers_internal.hpp"
 
@@ -398,180 +396,65 @@ std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::Execut
     std::string_view sql, std::span<const SqlValue> params,
     const TriggerBindContext* trigger_bind_ctx, bool check_authorizer,
     const AuthorizeSelectOptions& auth_opts) {
-  auto parsed = ParseOne(Utf8View{sql});
-  if (!parsed.has_value() || !parsed->tree.has_value()) {
-    return std::unexpected(MakeFailure(
-        TriggerError(ErrorCode::Generic, "unable to parse trigger query: " + std::string{sql})));
+  const InternalSqlContext sql_ctx{
+      .catalog = ctx_.catalog,
+      .catalog_generation = ctx_.catalog_generation,
+      .database = ctx_.database,
+      .writer = ctx_.writer,
+      .temporary_storage = ctx_.temporary_storage,
+      .interrupted = ctx_.interrupted,
+      .registrations = ctx_.registrations,
+      .trigger_bind_context = trigger_bind_ctx,
+      .limits = ctx_.limits,
+      .authorizer = ctx_.authorizer,
+      .auth_options = auth_opts,
+      .vm_limits = ctx_.vm_limits,
+      .check_limits = check_authorizer,
+      .check_authorizer = check_authorizer,
+      .allow_empty_sql = false,
+  };
+  auto res = RunInternalQuery(sql_ctx, sql, params);
+  if (!res.has_value()) {
+    return std::unexpected(MakeFailure(std::move(res.error().error), res.error().action));
   }
-  auto bound = BindStatement(std::move(*parsed->tree), ctx_.catalog,
-                             BindEnvOrCore(ctx_.registrations), BindOptions{}, trigger_bind_ctx);
-  if (!bound.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(bound.error().base_error_code(), bound.error().detail)));
-  }
-  if (check_authorizer && ctx_.limits != nullptr) {
-    if (auto lim = ValidateStatementLimits(*ctx_.limits, *bound); !lim.has_value()) {
-      return std::unexpected(MakeFailure(std::move(lim.error())));
-    }
-  }
-  if (check_authorizer && ctx_.authorizer != nullptr && ctx_.authorizer->callback != nullptr &&
-      ctx_.catalog != nullptr) {
-    auto auth = AuthorizeBoundStatement(*ctx_.authorizer, *bound, *ctx_.catalog, auth_opts);
-    if (!auth.has_value()) {
-      return std::unexpected(MakeFailure(std::move(auth.error())));
-    }
-    if (*auth == AuthorizationOutcome::IgnoreStatement) {
-      return SubQueryResult{};
-    }
-  }
-  auto logical = BuildLogicalStatementPlan(std::move(*bound));
-  if (!logical.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(logical.error().base_error_code(), logical.error().detail)));
-  }
-  auto physical = OptimizeLogicalStatementPlan(
-      std::move(*logical),
-      OptimizerOptions{
-          .allow_file_backed_automatic_indexes =
-              ctx_.temporary_storage != nullptr && ctx_.temporary_storage->file_spill_enabled(),
-      });
-  if (!physical.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(physical.error().base_error_code(), physical.error().detail)));
-  }
-  const auto* read_plan = std::get_if<PhysicalPlan>(&*physical);
-  if (read_plan == nullptr) {
-    return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Internal, "expected SELECT physical plan")));
-  }
-  auto lowered = LowerPlan(*read_plan);
-  if (!lowered.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(lowered.error().base_error_code(), lowered.error().detail)));
-  }
-  auto vm = Vm::Create(*lowered, VmEnvOrCore(ctx_.registrations), ctx_.vm_limits);
-  if (!vm.has_value()) {
-    return std::unexpected(MakeFailure(std::move(vm.error())));
-  }
-  for (std::size_t i = 0; i < params.size() && i < lowered->parameter_count(); ++i) {
-    auto bound_param = vm->Bind(ParameterId{static_cast<std::uint32_t>(i)}, params[i]);
-    if (!bound_param.has_value()) {
-      return std::unexpected(MakeFailure(std::move(bound_param.error())));
-    }
-  }
-  auto attached = vm->AttachExecutionContext(VmExecutionContext{
-      *ctx_.writer, ctx_.catalog_generation, *ctx_.temporary_storage, ctx_.interrupted});
-  if (!attached.has_value()) {
-    return std::unexpected(MakeFailure(std::move(attached.error())));
-  }
-  SubQueryResult output;
-  for (const ResultColumnMetadata& col : lowered->result_columns()) {
-    output.column_names.push_back(col.name);
-  }
-  while (true) {
-    auto stepped = vm->Step();
-    if (!stepped.has_value()) {
-      const VmFailureAction action = vm->failure_action();
-      [[maybe_unused]] const Status detached = vm->DetachExecutionContext();
-      return std::unexpected(MakeFailure(std::move(stepped.error()), action));
-    }
-    if (*stepped == VmStep::Done) {
-      break;
-    }
-    output.rows.push_back(CloneValues(vm->row()));
-  }
-  auto detached = vm->DetachExecutionContext();
-  if (!detached.has_value()) {
-    return std::unexpected(MakeFailure(std::move(detached.error())));
-  }
-  return output;
+  return SubQueryResult{
+      .rows = std::move(res->rows),
+      .column_names = std::move(res->column_names),
+  };
 }
 
 std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteFastPathDml(
     SyntaxTree tree, std::span<const SqlValue> params, const TriggerBindContext* trigger_bind_ctx,
     bool is_top_level, bool check_authorizer, const char* trigger_or_view) {
-  auto bound = BindStatement(std::move(tree), ctx_.catalog, BindEnvOrCore(ctx_.registrations),
-                             BindOptions{}, trigger_bind_ctx);
-  if (!bound.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(bound.error().base_error_code(), bound.error().detail)));
-  }
-  if (check_authorizer && ctx_.limits != nullptr) {
-    if (auto lim = ValidateStatementLimits(*ctx_.limits, *bound); !lim.has_value()) {
-      return std::unexpected(MakeFailure(std::move(lim.error())));
-    }
-  }
-  if (check_authorizer && ctx_.authorizer != nullptr && ctx_.authorizer->callback != nullptr &&
-      ctx_.catalog != nullptr) {
-    auto auth = AuthorizeBoundStatement(*ctx_.authorizer, *bound, *ctx_.catalog,
-                                        AuthorizeSelectOptions{.trigger_or_view = trigger_or_view});
-    if (!auth.has_value()) {
-      return std::unexpected(MakeFailure(std::move(auth.error())));
-    }
-    if (*auth == AuthorizationOutcome::IgnoreStatement) {
-      return SubDmlResult{};
-    }
-  }
-  auto logical = BuildLogicalStatementPlan(std::move(*bound));
-  if (!logical.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(logical.error().base_error_code(), logical.error().detail)));
-  }
-  auto physical = OptimizeLogicalStatementPlan(
-      std::move(*logical),
-      OptimizerOptions{
-          .allow_file_backed_automatic_indexes =
-              ctx_.temporary_storage != nullptr && ctx_.temporary_storage->file_spill_enabled(),
-      });
-  if (!physical.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(physical.error().base_error_code(), physical.error().detail)));
-  }
-  const auto* mutation_plan = std::get_if<PhysicalMutationPlan>(&*physical);
-  if (mutation_plan == nullptr) {
-    return std::unexpected(
-        MakeFailure(TriggerError(ErrorCode::Internal, "expected mutation physical plan")));
-  }
-  auto lowered = LowerPlan(*mutation_plan);
-  if (!lowered.has_value()) {
-    return std::unexpected(
-        MakeFailure(TriggerError(lowered.error().base_error_code(), lowered.error().detail)));
-  }
-  auto vm = Vm::Create(*lowered, VmEnvOrCore(ctx_.registrations), ctx_.vm_limits);
-  if (!vm.has_value()) {
-    return std::unexpected(MakeFailure(std::move(vm.error())));
-  }
-  for (std::size_t i = 0; i < params.size() && i < lowered->parameter_count(); ++i) {
-    auto bound_param = vm->Bind(ParameterId{static_cast<std::uint32_t>(i)}, params[i]);
-    if (!bound_param.has_value()) {
-      return std::unexpected(MakeFailure(std::move(bound_param.error())));
-    }
-  }
-  auto attached = vm->AttachExecutionContext(VmExecutionContext{
-      *ctx_.writer, ctx_.catalog_generation, *ctx_.temporary_storage, ctx_.interrupted});
-  if (!attached.has_value()) {
-    return std::unexpected(MakeFailure(std::move(attached.error())));
-  }
-  auto stepped = vm->Step();
-  if (!stepped.has_value()) {
-    const VmFailureAction action = vm->failure_action();
-    const std::uint64_t vm_changes = vm->change_count();
-    const std::optional<std::int64_t> vm_lid = vm->last_insert_rowid_event();
-    [[maybe_unused]] const Status detached = vm->DetachExecutionContext();
-    return std::unexpected(
-        MakeFailure(std::move(stepped.error()), action,
-                    is_top_level ? std::optional{top_level_changes_ + vm_changes} : std::nullopt,
-                    is_top_level ? vm_lid : std::nullopt));
-  }
-  SubDmlResult result{
-      .changes = vm->change_count(),
-      .last_insert_rowid = vm->last_insert_rowid_event(),
+  const InternalSqlContext sql_ctx{
+      .catalog = ctx_.catalog,
+      .catalog_generation = ctx_.catalog_generation,
+      .database = ctx_.database,
+      .writer = ctx_.writer,
+      .temporary_storage = ctx_.temporary_storage,
+      .interrupted = ctx_.interrupted,
+      .registrations = ctx_.registrations,
+      .trigger_bind_context = trigger_bind_ctx,
+      .limits = ctx_.limits,
+      .authorizer = ctx_.authorizer,
+      .auth_options = AuthorizeSelectOptions{.trigger_or_view = trigger_or_view},
+      .vm_limits = ctx_.vm_limits,
+      .check_limits = check_authorizer,
+      .check_authorizer = check_authorizer,
+      .allow_empty_sql = false,
   };
-  auto detached = vm->DetachExecutionContext();
-  if (!detached.has_value()) {
-    return std::unexpected(MakeFailure(std::move(detached.error())));
+  auto res = RunInternalDml(sql_ctx, std::move(tree), params);
+  if (!res.has_value()) {
+    return std::unexpected(
+        MakeFailure(std::move(res.error().error), res.error().action,
+                    is_top_level ? std::optional{top_level_changes_ + res.error().partial_changes}
+                                 : std::nullopt,
+                    is_top_level ? res.error().last_insert_rowid : std::nullopt));
   }
-  return result;
+  return SubDmlResult{
+      .changes = res->changes,
+      .last_insert_rowid = res->last_insert_rowid,
+  };
 }
 
 std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteFastPathSql(
