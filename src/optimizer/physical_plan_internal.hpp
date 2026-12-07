@@ -158,6 +158,23 @@ struct LoopColumnReference {
   constexpr auto operator<=>(const LoopColumnReference&) const noexcept = default;
 };
 
+struct LikePrefixConstraint {
+  LoopColumnReference column{};
+  std::string lower_prefix{};
+  std::string upper_prefix{};
+  bool nocase = false;
+};
+
+struct InListConstraint {
+  LoopColumnReference column{};
+  std::vector<BoundExpressionId> values{};
+  std::optional<BoundQueryId> subquery{};
+  TypeAffinity affinity = TypeAffinity::kNone;
+  BoundCollationId collation{0};
+  SourceMask rhs_prerequisites = 0;
+  bool from_or = false;
+};
+
 struct ReadPredicateTerm {
   BoundExpressionId predicate{0};
   std::size_t conjunct_position = 0;
@@ -170,6 +187,8 @@ struct ReadPredicateTerm {
   SourceMask right_prerequisites = 0;
   const BoundComparisonExpression* comparison = nullptr;
   const BoundBetweenExpression* between = nullptr;
+  std::optional<LikePrefixConstraint> like_prefix{};
+  std::optional<InListConstraint> in_list{};
   std::optional<LoopColumnReference> left_column{};
   std::optional<LoopColumnReference> right_column{};
   LogEst truth_probability = 1;
@@ -190,6 +209,7 @@ struct RowIdCandidatePlan {
   BoundExpressionId key{0};
   std::size_t selected_term = 0;
   ReadPredicateTerm constraint{};
+  std::optional<PhysicalInKeySource> in_source{};
 };
 
 struct RowIdRangeCandidatePlan {
@@ -783,6 +803,8 @@ enum class IndexConstraintKind : std::uint8_t {
   kLower,
   kUpper,
   kBetween,
+  kLikePrefix,
+  kInList,
 };
 
 struct IndexConstraintMatch {
@@ -793,7 +815,22 @@ struct IndexConstraintMatch {
   std::size_t conjunct_position = 0;
   bool inclusive = false;
   bool reject_null = true;
+  std::string lower_text{};
+  std::string upper_text{};
+  std::optional<PhysicalInKeySource> in_source{};
 };
+
+[[nodiscard]] std::uint64_t EstimateSubqueryRows(const BoundQueryView& bound_select,
+                                                 BoundQueryId subquery_id) noexcept;
+
+[[nodiscard]] LogEst EstimateInKeyCountLogEst(const BoundQueryView& bound_select,
+                                              const PhysicalInKeySource& in_source) noexcept;
+
+[[nodiscard]] inline bool IndexHasInSource(const PhysicalIndexScanNode& node) noexcept {
+  return std::ranges::any_of(node.equalities, [](const PhysicalIndexEquality& equality) noexcept {
+    return equality.in_source.has_value();
+  });
+}
 
 struct RequiredSourceValues {
   std::vector<bool> columns{};

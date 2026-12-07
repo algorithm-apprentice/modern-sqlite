@@ -81,9 +81,73 @@ LoweringResult<void> PlanLowerer::EmitIndexKeyExpression(
   return {};
 }
 
+LoweringResult<void> PlanLowerer::EmitPopulateInKeyRelation(RelationId relation,
+                                                            RegisterId key_register,
+                                                            const PhysicalInKeySource& in_source,
+                                                            bool is_rowid, bool already_open) {
+  if (already_open) {
+    if (auto reset = Append(ResetRelationInstruction{.relation = relation}); !reset.has_value()) {
+      return reset;
+    }
+  } else {
+    if (auto opened = Append(OpenRelationInstruction{.relation = relation}); !opened.has_value()) {
+      return opened;
+    }
+  }
+  const TypeAffinity effective_affinity =
+      is_rowid ? TypeAffinity::kInteger
+               : (in_source.affinity == TypeAffinity::kReal ? TypeAffinity::kNumeric
+                                                            : in_source.affinity);
+  if (in_source.subquery.has_value()) {
+    const BoundQueryId query_id = *in_source.subquery;
+    if (query_id.value() == 0U || query_id.value() > statement_.query_frames.size()) {
+      return std::unexpected(InternalFailure("IN-list subquery has invalid query ownership"));
+    }
+    return statement_.query_frames[query_id.value() - 1U]->EmitMembershipQuery(*this, relation,
+                                                                               effective_affinity);
+  }
+  for (const BoundExpressionId val_expr : in_source.values) {
+    auto skip = CreateLabel();
+    if (!skip.has_value()) {
+      return std::unexpected(std::move(skip.error()));
+    }
+    if (auto emitted = EmitExpression(val_expr, key_register); !emitted.has_value()) {
+      return emitted;
+    }
+    if (auto skipped = EmitJumpIf(key_register, JumpCondition::kIfNull, *skip);
+        !skipped.has_value()) {
+      return skipped;
+    }
+    if (effective_affinity != TypeAffinity::kNone && effective_affinity != TypeAffinity::kBlob) {
+      if (auto coerced = Append(ApplyAffinityInstruction{
+              .input = key_register,
+              .affinity = effective_affinity,
+              .output = key_register,
+          });
+          !coerced.has_value()) {
+        return coerced;
+      }
+    }
+    auto inserted = ConvertProgramResult(
+        AssumeValue(builder_).EmitInsertRelation(relation, key_register, 1,
+                                                 RelationInsertMode::kKeepExisting, *skip),
+        "unable to insert IN-list key into relation");
+    if (!inserted.has_value()) {
+      return std::unexpected(std::move(inserted.error()));
+    }
+    if (auto bound = BindLabel(*skip); !bound.has_value()) {
+      return bound;
+    }
+  }
+  return {};
+}
+
 LoweringResult<void> PlanLowerer::EmitIndexEqualityExpressions(
     std::span<const PhysicalIndexEquality> equalities, std::optional<Label> null_target) {
   for (const auto& equality : equalities) {
+    if (equality.in_source.has_value()) {
+      continue;
+    }
     if (auto emitted = EmitIndexKeyExpression(equality.key, equality.reject_null, null_target);
         !emitted.has_value()) {
       return emitted;
@@ -102,6 +166,9 @@ LoweringResult<void> PlanLowerer::EmitIndexKeyExpressions(
     }
   }
   const auto& bound = phase == IndexKeyPhase::start ? traversal.start : traversal.end;
+  if (bound.expression != nullptr && bound.expression->synthetic_text_key.has_value()) {
+    return {};
+  }
   if (phase == IndexKeyPhase::end && bound.expression != nullptr &&
       !positioned_cursor.has_value()) {
     return std::unexpected(InternalFailure("range-end key has no positioned cursor"));
@@ -118,22 +185,21 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(const PhysicalIndex
     return std::unexpected(InternalFailure("covering index key register block is invalid"));
   }
   return EmitIndexKeyBlock(index, range_bound, *read_registers_->index_key_first,
-                           read_registers_->index_key_capacity, phase);
+                           read_registers_->index_key_capacity, phase,
+                           read_registers_->in_key_register);
 }
 
-LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(const PhysicalIndexScanNode& index,
-                                                             IndexTraversalBound range_bound,
-                                                             RegisterId first,
-                                                             std::uint32_t capacity,
-                                                             IndexKeyPhase phase) {
+LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(
+    const PhysicalIndexScanNode& index, IndexTraversalBound range_bound, RegisterId first,
+    std::uint32_t capacity, IndexKeyPhase phase, std::optional<RegisterId> in_key_register) {
   return EmitIndexKeyBlock(index.equalities, index.range.has_value() ? &*index.range : nullptr,
-                           range_bound, first, capacity, phase);
+                           range_bound, first, capacity, phase, in_key_register);
 }
 
 LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(
     std::span<const PhysicalIndexEquality> equalities, const PhysicalIndexRange* range,
-    IndexTraversalBound range_bound, RegisterId first, std::uint32_t capacity,
-    IndexKeyPhase phase) {
+    IndexTraversalBound range_bound, RegisterId first, std::uint32_t capacity, IndexKeyPhase phase,
+    std::optional<RegisterId> in_key_register) {
   if ((range_bound.expression != nullptr && range_bound.implicit_null) ||
       (range_bound.expression != nullptr && range == nullptr)) {
     return std::unexpected(InternalFailure("covering index range boundary is invalid"));
@@ -168,15 +234,40 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(
   };
   if (phase == IndexKeyPhase::start) {
     for (const PhysicalIndexEquality& equality : equalities) {
+      if (equality.in_source.has_value()) {
+        if (!in_key_register.has_value()) {
+          return std::unexpected(InternalFailure("IN-list index equality has no key register"));
+        }
+        const RegisterId destination{first.value() + static_cast<std::uint32_t>(offset++)};
+        if (auto copied = Append(CopyInstruction{
+                .input = *in_key_register,
+                .output = destination,
+            });
+            !copied.has_value()) {
+          return std::unexpected(std::move(copied.error()));
+        }
+        continue;
+      }
       if (auto copied = copy_term(equality.key, equality.probe_affinity); !copied.has_value()) {
         return std::unexpected(std::move(copied.error()));
       }
     }
   }
   if (range_bound.expression != nullptr) {
-    if (auto copied =
-            copy_term(range_bound.expression->key, range_bound.expression->probe_affinity);
-        !copied.has_value()) {
+    if (range_bound.expression->synthetic_text_key.has_value()) {
+      auto constant = AddConstant(SqlValue::Text(*range_bound.expression->synthetic_text_key));
+      if (!constant.has_value()) {
+        return std::unexpected(std::move(constant.error()));
+      }
+      const RegisterId destination{first.value() + static_cast<std::uint32_t>(offset++)};
+      if (auto loaded =
+              Append(LoadConstantInstruction{.constant = *constant, .output = destination});
+          !loaded.has_value()) {
+        return std::unexpected(std::move(loaded.error()));
+      }
+    } else if (auto copied =
+                   copy_term(range_bound.expression->key, range_bound.expression->probe_affinity);
+               !copied.has_value()) {
       return std::unexpected(std::move(copied.error()));
     }
   } else if (range_bound.implicit_null) {
@@ -194,9 +285,9 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(
 }
 
 LoweringResult<PlanLowerer::IndexNullScan> PlanLowerer::CreateIndexNullScan(
-    const IndexTraversal& traversal, std::optional<RegisterId> pass) {
+    const IndexTraversal& traversal, std::optional<RegisterId> pass, bool like_blob_fallback) {
   if (!pass.has_value()) {
-    return std::unexpected(InternalFailure("two-pass index ordering has no pass register"));
+    return std::unexpected(InternalFailure("two-pass index scan has no pass register"));
   }
   auto second = CreateLabel();
   auto exhausted = CreateLabel();
@@ -219,6 +310,7 @@ LoweringResult<PlanLowerer::IndexNullScan> PlanLowerer::CreateIndexNullScan(
       .second_pass = *second,
       .exhausted = *exhausted,
       .nulls_first = traversal.nulls_first,
+      .like_blob_fallback = like_blob_fallback,
   };
 }
 
@@ -226,7 +318,7 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanStart(const PhysicalIndexScan
                                                          const IndexNullScan& scan, CursorId cursor,
                                                          RegisterId first, std::uint32_t count) {
   if (count == 0U) {
-    return std::unexpected(InternalFailure("two-pass index ordering has no NULL key"));
+    return std::unexpected(InternalFailure("two-pass index scan has no key"));
   }
   auto positioned = CreateLabel();
   auto one = EnsureOneConstant();
@@ -243,6 +335,55 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanStart(const PhysicalIndexScan
   if (auto initialized = Append(LoadConstantInstruction{.constant = *one, .output = scan.pass});
       !initialized.has_value()) {
     return initialized;
+  }
+  if (scan.like_blob_fallback) {
+    if (!index.range.has_value() || !index.range->upper.has_value() ||
+        !index.range->upper->synthetic_text_key.has_value()) {
+      return std::unexpected(InternalFailure("LIKE/GLOB blob fallback missing synthetic upper"));
+    }
+    auto sought = ConvertProgramResult(
+        AssumeValue(builder_).EmitSeekIndex(cursor, first, count, scan.exhausted,
+                                            IndexSeekMode::kGreaterOrEqual),
+        "unable to position LIKE/GLOB prefix scan");
+    if (!sought.has_value()) {
+      return std::unexpected(std::move(sought.error()));
+    }
+    auto upper_const = AddConstant(SqlValue::Text(*index.range->upper->synthetic_text_key));
+    if (!upper_const.has_value()) {
+      return std::unexpected(std::move(upper_const.error()));
+    }
+    const RegisterId range_reg{first.value() + count - 1U};
+    if (auto loaded =
+            Append(LoadConstantInstruction{.constant = *upper_const, .output = range_reg});
+        !loaded.has_value()) {
+      return loaded;
+    }
+    if (auto jumped = EmitJump(*positioned); !jumped.has_value()) {
+      return jumped;
+    }
+    if (auto bound = BindLabel(scan.second_pass); !bound.has_value()) {
+      return bound;
+    }
+    if (auto selected = Append(LoadConstantInstruction{.constant = *zero, .output = scan.pass});
+        !selected.has_value()) {
+      return selected;
+    }
+    auto empty_blob = AddConstant(SqlValue::Blob(ByteBuffer{}));
+    if (!empty_blob.has_value()) {
+      return std::unexpected(std::move(empty_blob.error()));
+    }
+    if (auto loaded = Append(LoadConstantInstruction{.constant = *empty_blob, .output = range_reg});
+        !loaded.has_value()) {
+      return loaded;
+    }
+    auto blob_sought = ConvertProgramResult(
+        AssumeValue(builder_).EmitSeekIndex(cursor, first, count, scan.exhausted,
+                                            IndexSeekMode::kGreaterOrEqual),
+        "unable to position LIKE/GLOB blob fallback scan");
+    if (!blob_sought.has_value()) {
+      return std::unexpected(std::move(blob_sought.error()));
+    }
+    return BindLabel(*positioned);
   }
   auto sought = ConvertProgramResult(
       AssumeValue(builder_).EmitSeekIndex(
@@ -282,7 +423,7 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanEndCheck(const PhysicalIndexS
                                                             CursorId cursor, RegisterId first,
                                                             std::uint32_t count) {
   if (count == 0U) {
-    return std::unexpected(InternalFailure("two-pass index ordering has no NULL end key"));
+    return std::unexpected(InternalFailure("two-pass index scan has no end key"));
   }
   auto second = CreateLabel();
   auto accepted = CreateLabel();
@@ -291,6 +432,35 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanEndCheck(const PhysicalIndexS
   }
   if (!accepted.has_value()) {
     return std::unexpected(std::move(accepted.error()));
+  }
+  if (scan.like_blob_fallback) {
+    if (auto selected = EmitJumpIf(scan.pass, JumpCondition::kIfFalse, *second);
+        !selected.has_value()) {
+      return selected;
+    }
+    auto checked1 = ConvertProgramResult(
+        AssumeValue(builder_).EmitCheckIndexRange(cursor, first, count, scan.exhausted,
+                                                  IndexRangeEndMode::kExclusive),
+        "unable to check LIKE/GLOB upper bound");
+    if (!checked1.has_value()) {
+      return std::unexpected(std::move(checked1.error()));
+    }
+    if (auto jumped = EmitJump(*accepted); !jumped.has_value()) {
+      return jumped;
+    }
+    if (auto bound = BindLabel(*second); !bound.has_value()) {
+      return bound;
+    }
+    if (count > 1U) {
+      auto checked2 = ConvertProgramResult(
+          AssumeValue(builder_).EmitCheckIndexRange(cursor, first, count - 1U, scan.exhausted,
+                                                    IndexRangeEndMode::kInclusive),
+          "unable to check LIKE/GLOB blob fallback prefix");
+      if (!checked2.has_value()) {
+        return std::unexpected(std::move(checked2.error()));
+      }
+    }
+    return BindLabel(*accepted);
   }
   const auto check = [&](std::uint32_t fields, bool inclusive) -> LoweringResult<void> {
     if (fields == 0U) {
@@ -361,11 +531,20 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
   const bool reverse = index.direction == PhysicalScanDirection::kReverse;
   const bool has_start_key = traversal.has_start_key;
   const bool has_end_key = traversal.has_end_key;
-  const bool rejects_null = std::ranges::any_of(index.equalities,
-                                                [](const PhysicalIndexEquality& equality) {
-                                                  return equality.reject_null;
-                                                }) ||
-                            traversal.start.expression != nullptr;
+  const PhysicalInKeySource* in_source = nullptr;
+  for (const PhysicalIndexEquality& equality : index.equalities) {
+    if (equality.in_source.has_value()) {
+      in_source = &*equality.in_source;
+      break;
+    }
+  }
+  const bool rejects_null =
+      std::ranges::any_of(index.equalities,
+                          [](const PhysicalIndexEquality& equality) {
+                            return !equality.in_source.has_value() && equality.reject_null;
+                          }) ||
+      (traversal.start.expression != nullptr &&
+       !traversal.start.expression->synthetic_text_key.has_value());
 
   std::optional<Label> closed_completion;
   if (NeedsPreopenCompletion() || rejects_null) {
@@ -382,8 +561,9 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
     return guards;
   }
   std::optional<IndexNullScan> null_scan;
-  if (index.two_pass_null_order) {
-    auto created = CreateIndexNullScan(traversal, read_registers_->index_null_pass);
+  if (index.two_pass_null_order || index.like_blob_fallback) {
+    auto created =
+        CreateIndexNullScan(traversal, read_registers_->index_null_pass, index.like_blob_fallback);
     if (!created.has_value()) {
       return std::unexpected(std::move(created.error()));
     }
@@ -397,8 +577,51 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
     }
   }
 
+  struct CoveringInScan {
+    RelationId relation;
+    RegisterId key_reg;
+    Label empty_completion;
+    Label loop;
+    Label advance_positioned;
+    Label advance_unpositioned;
+  };
+  std::optional<CoveringInScan> in_scan;
+  if (in_source != nullptr) {
+    if (!read_registers_->in_relation.has_value() ||
+        !read_registers_->in_key_register.has_value()) {
+      return std::unexpected(InternalFailure("covering index IN scan resources are incomplete"));
+    }
+    auto empty_lbl = CreateLabel();
+    auto loop_lbl = CreateLabel();
+    auto adv_pos = CreateLabel();
+    auto adv_unpos = CreateLabel();
+    if (!empty_lbl.has_value() || !loop_lbl.has_value() || !adv_pos.has_value() ||
+        !adv_unpos.has_value()) {
+      return std::unexpected(InternalFailure("unable to create covering index IN labels"));
+    }
+    in_scan = CoveringInScan{
+        .relation = *read_registers_->in_relation,
+        .key_reg = *read_registers_->in_key_register,
+        .empty_completion = *empty_lbl,
+        .loop = *loop_lbl,
+        .advance_positioned = *adv_pos,
+        .advance_unpositioned = *adv_unpos,
+    };
+    if (auto populated = EmitPopulateInKeyRelation(in_scan->relation, in_scan->key_reg, *in_source,
+                                                   false, false);
+        !populated.has_value()) {
+      return populated;
+    }
+    auto rewound_in = ConvertProgramResult(
+        AssumeValue(builder_).EmitRewindRelation(in_scan->relation, in_scan->empty_completion),
+        "unable to rewind covering index IN relation");
+    if (!rewound_in.has_value()) {
+      return std::unexpected(std::move(rewound_in.error()));
+    }
+  }
+
   std::uint32_t start_key_count = 0;
-  if (has_start_key) {
+  if (!in_scan.has_value() && has_start_key) {
     auto key = EmitIndexKeyBlock(index, traversal.start);
     if (!key.has_value()) {
       return std::unexpected(std::move(key.error()));
@@ -409,6 +632,32 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
           Append(OpenReadCursorInstruction{.cursor = AssumeValue(read_registers_->cursor)});
       !opened.has_value()) {
     return opened;
+  }
+
+  if (in_scan.has_value()) {
+    if (auto bound = BindLabel(in_scan->loop); !bound.has_value()) {
+      return bound;
+    }
+    if (auto read_key = Append(ReadRelationFieldInstruction{
+            .relation = in_scan->relation,
+            .field = 0,
+            .output = in_scan->key_reg,
+        });
+        !read_key.has_value()) {
+      return read_key;
+    }
+    if (auto skipped =
+            EmitJumpIf(in_scan->key_reg, JumpCondition::kIfNull, in_scan->advance_unpositioned);
+        !skipped.has_value()) {
+      return skipped;
+    }
+    if (has_start_key) {
+      auto key = EmitIndexKeyBlock(index, traversal.start);
+      if (!key.has_value()) {
+        return std::unexpected(std::move(key.error()));
+      }
+      start_key_count = *key;
+    }
   }
 
   auto unpositioned_completion = CreateLabel();
@@ -423,6 +672,8 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
   if (!advance.has_value()) {
     return std::unexpected(std::move(advance.error()));
   }
+  const Label seek_miss_target =
+      in_scan.has_value() ? in_scan->advance_unpositioned : *unpositioned_completion;
   if (null_scan.has_value()) {
     if (auto started =
             EmitIndexNullScanStart(index, *null_scan, AssumeValue(read_registers_->cursor),
@@ -431,21 +682,20 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
       return started;
     }
   } else if (has_start_key) {
-    auto sought =
-        ConvertProgramResult(EmitIndexTraversalSeek(AssumeValue(builder_), index, traversal,
-                                                    AssumeValue(read_registers_->cursor),
-                                                    AssumeValue(read_registers_->index_key_first),
-                                                    start_key_count, *unpositioned_completion),
-                             "unable to emit covering index seek");
+    auto sought = ConvertProgramResult(
+        EmitIndexTraversalSeek(
+            AssumeValue(builder_), index, traversal, AssumeValue(read_registers_->cursor),
+            AssumeValue(read_registers_->index_key_first), start_key_count, seek_miss_target),
+        "unable to emit covering index seek");
     if (!sought.has_value()) {
       return std::unexpected(std::move(sought.error()));
     }
   } else {
     const ProgramResult<InstructionAddress> positioned =
-        reverse ? AssumeValue(builder_).EmitLast(AssumeValue(read_registers_->cursor),
-                                                 *unpositioned_completion)
-                : AssumeValue(builder_).EmitRewind(AssumeValue(read_registers_->cursor),
-                                                   *unpositioned_completion);
+        reverse
+            ? AssumeValue(builder_).EmitLast(AssumeValue(read_registers_->cursor), seek_miss_target)
+            : AssumeValue(builder_).EmitRewind(AssumeValue(read_registers_->cursor),
+                                               seek_miss_target);
     auto rewound = ConvertProgramResult(positioned, "unable to emit covering index positioning");
     if (!rewound.has_value()) {
       return std::unexpected(std::move(rewound.error()));
@@ -453,9 +703,11 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
   }
 
   std::uint32_t end_key_count = 0;
-  if (has_end_key) {
-    if (auto keys = EmitIndexKeyExpressions(index, traversal, IndexKeyPhase::end,
-                                            *unpositioned_completion, read_registers_->cursor);
+  if (index.like_blob_fallback) {
+    end_key_count = start_key_count;
+  } else if (has_end_key) {
+    if (auto keys = EmitIndexKeyExpressions(index, traversal, IndexKeyPhase::end, seek_miss_target,
+                                            read_registers_->cursor);
         !keys.has_value()) {
       return keys;
     }
@@ -485,10 +737,12 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
       return checked;
     }
   } else if (has_end_key) {
+    const Label end_target =
+        in_scan.has_value() ? in_scan->advance_positioned : *unpositioned_completion;
     auto checked = ConvertProgramResult(
         EmitIndexTraversalEndCheck(
             AssumeValue(builder_), index, traversal, AssumeValue(read_registers_->cursor),
-            AssumeValue(read_registers_->index_key_first), end_key_count, *unpositioned_completion),
+            AssumeValue(read_registers_->index_key_first), end_key_count, end_target),
         "unable to emit covering index end check");
     if (!checked.has_value()) {
       return std::unexpected(std::move(checked.error()));
@@ -525,6 +779,28 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
   if (!next.has_value()) {
     return std::unexpected(std::move(next.error()));
   }
+  if (in_scan.has_value()) {
+    if (auto jumped = EmitJump(in_scan->advance_unpositioned); !jumped.has_value()) {
+      return jumped;
+    }
+    if (auto bound = BindLabel(in_scan->advance_positioned); !bound.has_value()) {
+      return bound;
+    }
+    if (auto cleared = Append(
+            NullRowInstruction{.cursor = AssumeValue(read_registers_->cursor), .enabled = false});
+        !cleared.has_value()) {
+      return cleared;
+    }
+    if (auto bound = BindLabel(in_scan->advance_unpositioned); !bound.has_value()) {
+      return bound;
+    }
+    auto next_in = ConvertProgramResult(
+        AssumeValue(builder_).EmitNextRelation(in_scan->relation, in_scan->loop),
+        "unable to advance covering index IN relation");
+    if (!next_in.has_value()) {
+      return std::unexpected(std::move(next_in.error()));
+    }
+  }
   if (null_scan.has_value()) {
     if (auto completed =
             EmitIndexNullScanCompletion(*null_scan, AssumeValue(read_registers_->cursor),
@@ -536,6 +812,12 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
   if (auto bound = BindLabel(*unpositioned_completion); !bound.has_value()) {
     return bound;
   }
+  if (in_scan.has_value()) {
+    if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
+        !closed.has_value()) {
+      return closed;
+    }
+  }
   if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
     return completed;
   }
@@ -543,7 +825,25 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
     if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
       return bound;
     }
+    if (in_scan.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
     if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
+      return completed;
+    }
+  }
+  if (in_scan.has_value()) {
+    if (auto bound = BindLabel(in_scan->empty_completion); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
       return completed;
     }
   }
@@ -574,11 +874,20 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
   const bool reverse = index.direction == PhysicalScanDirection::kReverse;
   const bool has_start_key = traversal.has_start_key;
   const bool has_end_key = traversal.has_end_key;
-  const bool rejects_null = std::ranges::any_of(index.equalities,
-                                                [](const PhysicalIndexEquality& equality) {
-                                                  return equality.reject_null;
-                                                }) ||
-                            traversal.start.expression != nullptr;
+  const PhysicalInKeySource* in_source = nullptr;
+  for (const PhysicalIndexEquality& equality : index.equalities) {
+    if (equality.in_source.has_value()) {
+      in_source = &*equality.in_source;
+      break;
+    }
+  }
+  const bool rejects_null =
+      std::ranges::any_of(index.equalities,
+                          [](const PhysicalIndexEquality& equality) {
+                            return !equality.in_source.has_value() && equality.reject_null;
+                          }) ||
+      (traversal.start.expression != nullptr &&
+       !traversal.start.expression->synthetic_text_key.has_value());
 
   std::optional<Label> closed_completion;
   if (NeedsPreopenCompletion() || rejects_null) {
@@ -595,8 +904,9 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     return guards;
   }
   std::optional<IndexNullScan> null_scan;
-  if (index.two_pass_null_order) {
-    auto created = CreateIndexNullScan(traversal, read_registers_->index_null_pass);
+  if (index.two_pass_null_order || index.like_blob_fallback) {
+    auto created =
+        CreateIndexNullScan(traversal, read_registers_->index_null_pass, index.like_blob_fallback);
     if (!created.has_value()) {
       return std::unexpected(std::move(created.error()));
     }
@@ -608,8 +918,51 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     return keys;
   }
 
+  struct NoncoveringInScan {
+    RelationId relation;
+    RegisterId key_reg;
+    Label empty_completion;
+    Label loop;
+    Label advance_positioned;
+    Label advance_unpositioned;
+  };
+  std::optional<NoncoveringInScan> in_scan;
+  if (in_source != nullptr) {
+    if (!read_registers_->in_relation.has_value() ||
+        !read_registers_->in_key_register.has_value()) {
+      return std::unexpected(InternalFailure("noncovering index IN scan resources are incomplete"));
+    }
+    auto empty_lbl = CreateLabel();
+    auto loop_lbl = CreateLabel();
+    auto adv_pos = CreateLabel();
+    auto adv_unpos = CreateLabel();
+    if (!empty_lbl.has_value() || !loop_lbl.has_value() || !adv_pos.has_value() ||
+        !adv_unpos.has_value()) {
+      return std::unexpected(InternalFailure("unable to create noncovering index IN labels"));
+    }
+    in_scan = NoncoveringInScan{
+        .relation = *read_registers_->in_relation,
+        .key_reg = *read_registers_->in_key_register,
+        .empty_completion = *empty_lbl,
+        .loop = *loop_lbl,
+        .advance_positioned = *adv_pos,
+        .advance_unpositioned = *adv_unpos,
+    };
+    if (auto populated = EmitPopulateInKeyRelation(in_scan->relation, in_scan->key_reg, *in_source,
+                                                   false, false);
+        !populated.has_value()) {
+      return populated;
+    }
+    auto rewound_in = ConvertProgramResult(
+        AssumeValue(builder_).EmitRewindRelation(in_scan->relation, in_scan->empty_completion),
+        "unable to rewind noncovering index IN relation");
+    if (!rewound_in.has_value()) {
+      return std::unexpected(std::move(rewound_in.error()));
+    }
+  }
+
   std::uint32_t start_key_count = 0;
-  if (has_start_key) {
+  if (!in_scan.has_value() && has_start_key) {
     auto key = EmitIndexKeyBlock(index, traversal.start);
     if (!key.has_value()) {
       return std::unexpected(std::move(key.error()));
@@ -620,10 +973,37 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
       !opened.has_value()) {
     return opened;
   }
-  if (null_scan.has_value()) {
+  const bool eager_table_open = null_scan.has_value() || in_scan.has_value();
+  if (eager_table_open) {
     if (auto opened = Append(OpenReadCursorInstruction{.cursor = table_cursor});
         !opened.has_value()) {
       return opened;
+    }
+  }
+
+  if (in_scan.has_value()) {
+    if (auto bound = BindLabel(in_scan->loop); !bound.has_value()) {
+      return bound;
+    }
+    if (auto read_key = Append(ReadRelationFieldInstruction{
+            .relation = in_scan->relation,
+            .field = 0,
+            .output = in_scan->key_reg,
+        });
+        !read_key.has_value()) {
+      return read_key;
+    }
+    if (auto skipped =
+            EmitJumpIf(in_scan->key_reg, JumpCondition::kIfNull, in_scan->advance_unpositioned);
+        !skipped.has_value()) {
+      return skipped;
+    }
+    if (has_start_key) {
+      auto key = EmitIndexKeyBlock(index, traversal.start);
+      if (!key.has_value()) {
+        return std::unexpected(std::move(key.error()));
+      }
+      start_key_count = *key;
     }
   }
 
@@ -631,10 +1011,12 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
   if (!index_exhausted.has_value()) {
     return std::unexpected(std::move(index_exhausted.error()));
   }
-  auto index_missing = null_scan.has_value() ? index_exhausted : CreateLabel();
+  auto index_missing = eager_table_open ? index_exhausted : CreateLabel();
   if (!index_missing.has_value()) {
     return std::unexpected(std::move(index_missing.error()));
   }
+  const Label seek_miss_target =
+      in_scan.has_value() ? in_scan->advance_unpositioned : *index_missing;
   if (null_scan.has_value()) {
     if (auto started =
             EmitIndexNullScanStart(index, *null_scan, index_cursor,
@@ -646,15 +1028,15 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     auto sought = ConvertProgramResult(
         EmitIndexTraversalSeek(AssumeValue(builder_), index, traversal, index_cursor,
                                AssumeValue(read_registers_->index_key_first), start_key_count,
-                               *index_missing),
+                               seek_miss_target),
         "unable to emit noncovering index seek");
     if (!sought.has_value()) {
       return std::unexpected(std::move(sought.error()));
     }
   } else {
     const ProgramResult<InstructionAddress> positioned =
-        reverse ? AssumeValue(builder_).EmitLast(index_cursor, *index_missing)
-                : AssumeValue(builder_).EmitRewind(index_cursor, *index_missing);
+        reverse ? AssumeValue(builder_).EmitLast(index_cursor, seek_miss_target)
+                : AssumeValue(builder_).EmitRewind(index_cursor, seek_miss_target);
     auto rewound = ConvertProgramResult(positioned, "unable to emit noncovering index positioning");
     if (!rewound.has_value()) {
       return std::unexpected(std::move(rewound.error()));
@@ -662,8 +1044,10 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
   }
 
   std::uint32_t end_key_count = 0;
-  if (has_end_key) {
-    if (auto keys = EmitIndexKeyExpressions(index, traversal, IndexKeyPhase::end, *index_missing,
+  if (index.like_blob_fallback) {
+    end_key_count = start_key_count;
+  } else if (has_end_key) {
+    if (auto keys = EmitIndexKeyExpressions(index, traversal, IndexKeyPhase::end, seek_miss_target,
                                             index_cursor);
         !keys.has_value()) {
       return keys;
@@ -677,7 +1061,7 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
 
   std::optional<Label> first_end;
   std::optional<Label> positioned_completion;
-  if (has_end_key && !null_scan.has_value()) {
+  if (has_end_key && !eager_table_open) {
     auto first = CreateLabel();
     if (!first.has_value()) {
       return std::unexpected(std::move(first.error()));
@@ -705,7 +1089,7 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     return std::unexpected(std::move(advance.error()));
   }
 
-  if (null_scan.has_value()) {
+  if (eager_table_open) {
     if (auto jumped = EmitJump(*subsequent_candidate); !jumped.has_value()) {
       return jumped;
     }
@@ -742,10 +1126,11 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
       return checked;
     }
   } else if (has_end_key) {
+    const Label end_target = in_scan.has_value() ? in_scan->advance_positioned : *index_exhausted;
     auto checked = ConvertProgramResult(
         EmitIndexTraversalEndCheck(AssumeValue(builder_), index, traversal, index_cursor,
                                    AssumeValue(read_registers_->index_key_first), end_key_count,
-                                   *index_exhausted),
+                                   end_target),
         "unable to emit noncovering index end check");
     if (!checked.has_value()) {
       return std::unexpected(std::move(checked.error()));
@@ -783,7 +1168,7 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
   if (auto bound = BindLabel(*advance); !bound.has_value()) {
     return bound;
   }
-  if (null_scan.has_value()) {
+  if (eager_table_open) {
     if (auto cleared = Append(NullRowInstruction{.cursor = table_cursor, .enabled = false});
         !cleared.has_value()) {
       return cleared;
@@ -796,6 +1181,27 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
   if (!next.has_value()) {
     return std::unexpected(std::move(next.error()));
   }
+  if (in_scan.has_value()) {
+    if (auto jumped = EmitJump(in_scan->advance_unpositioned); !jumped.has_value()) {
+      return jumped;
+    }
+    if (auto bound = BindLabel(in_scan->advance_positioned); !bound.has_value()) {
+      return bound;
+    }
+    if (auto cleared = Append(NullRowInstruction{.cursor = index_cursor, .enabled = false});
+        !cleared.has_value()) {
+      return cleared;
+    }
+    if (auto bound = BindLabel(in_scan->advance_unpositioned); !bound.has_value()) {
+      return bound;
+    }
+    auto next_in = ConvertProgramResult(
+        AssumeValue(builder_).EmitNextRelation(in_scan->relation, in_scan->loop),
+        "unable to advance noncovering index IN relation");
+    if (!next_in.has_value()) {
+      return std::unexpected(std::move(next_in.error()));
+    }
+  }
   if (null_scan.has_value()) {
     if (auto completed =
             EmitIndexNullScanCompletion(*null_scan, index_cursor, table_cursor, *index_exhausted);
@@ -805,6 +1211,12 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
   }
   if (auto bound = BindLabel(*index_exhausted); !bound.has_value()) {
     return bound;
+  }
+  if (in_scan.has_value()) {
+    if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
+        !closed.has_value()) {
+      return closed;
+    }
   }
   if (auto completed = EmitReadCompletion(read_registers_->cursor, read_registers_->index_cursor);
       !completed.has_value()) {
@@ -823,17 +1235,35 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
       return bound;
     }
+    if (in_scan.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
     if (auto completed = EmitReadCompletion(read_registers_->cursor, read_registers_->index_cursor);
         !completed.has_value()) {
       return completed;
     }
   }
-  if (!null_scan.has_value()) {
+  if (!eager_table_open) {
     if (auto bound = BindLabel(*index_missing); !bound.has_value()) {
       return bound;
     }
     if (auto completed = EmitReadCompletion(std::nullopt, read_registers_->index_cursor);
         !completed.has_value()) {
+      return completed;
+    }
+  }
+  if (in_scan.has_value()) {
+    if (auto bound = BindLabel(in_scan->empty_completion); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
       return completed;
     }
   }
@@ -1033,6 +1463,142 @@ LoweringResult<void> PlanLowerer::EmitRowIdLookup(const PhysicalRowIdLookupNode&
   if (auto guards = EmitGuards(closed_completion); !guards.has_value()) {
     return guards;
   }
+
+  if (lookup.in_source.has_value()) {
+    if (!read_registers_->in_relation.has_value() ||
+        !read_registers_->in_key_register.has_value()) {
+      return std::unexpected(InternalFailure("rowid IN lookup resources are incomplete"));
+    }
+    auto in_empty = CreateLabel();
+    auto in_loop = CreateLabel();
+    auto in_adv_pos = CreateLabel();
+    auto in_adv_unpos = CreateLabel();
+    if (!in_empty.has_value() || !in_loop.has_value() || !in_adv_pos.has_value() ||
+        !in_adv_unpos.has_value()) {
+      return std::unexpected(InternalFailure("unable to create rowid IN lookup labels"));
+    }
+    std::optional<Label> positioned_completion;
+    if (AppliesLimitToSourceRows()) {
+      auto lbl = CreateLabel();
+      if (!lbl.has_value()) {
+        return std::unexpected(std::move(lbl.error()));
+      }
+      positioned_completion = *lbl;
+    }
+    if (auto populated = EmitPopulateInKeyRelation(*read_registers_->in_relation,
+                                                   *read_registers_->in_key_register,
+                                                   *lookup.in_source, true, false);
+        !populated.has_value()) {
+      return populated;
+    }
+    auto rewound = ConvertProgramResult(
+        AssumeValue(builder_).EmitRewindRelation(*read_registers_->in_relation, *in_empty),
+        "unable to rewind rowid IN relation");
+    if (!rewound.has_value()) {
+      return std::unexpected(std::move(rewound.error()));
+    }
+    if (auto opened =
+            Append(OpenReadCursorInstruction{.cursor = AssumeValue(read_registers_->cursor)});
+        !opened.has_value()) {
+      return opened;
+    }
+    if (auto bound = BindLabel(*in_loop); !bound.has_value()) {
+      return bound;
+    }
+    if (auto read_key = Append(ReadRelationFieldInstruction{
+            .relation = *read_registers_->in_relation,
+            .field = 0,
+            .output = *read_registers_->in_key_register,
+        });
+        !read_key.has_value()) {
+      return read_key;
+    }
+    if (auto skipped =
+            EmitJumpIf(*read_registers_->in_key_register, JumpCondition::kIfNull, *in_adv_unpos);
+        !skipped.has_value()) {
+      return skipped;
+    }
+    auto sought = ConvertProgramResult(
+        AssumeValue(builder_).EmitSeekRowId(AssumeValue(read_registers_->cursor),
+                                            *read_registers_->in_key_register, *in_adv_unpos),
+        "unable to emit rowid IN seek");
+    if (!sought.has_value()) {
+      return std::unexpected(std::move(sought.error()));
+    }
+    if (auto filters = EmitFilters(*in_adv_pos); !filters.has_value()) {
+      return filters;
+    }
+    if (auto offset = EmitOffset(*in_adv_pos); !offset.has_value()) {
+      return offset;
+    }
+    if (auto projection = EmitProjection(*in_adv_pos); !projection.has_value()) {
+      return projection;
+    }
+    if (AppliesLimitToSourceRows()) {
+      if (auto countdown =
+              EmitLimitCountdown({.continue_target = *in_adv_pos,
+                                  .exhausted_target = AssumeValue(positioned_completion)});
+          !countdown.has_value()) {
+        return countdown;
+      }
+    }
+    if (auto bound = BindLabel(*in_adv_pos); !bound.has_value()) {
+      return bound;
+    }
+    if (auto cleared = Append(
+            NullRowInstruction{.cursor = AssumeValue(read_registers_->cursor), .enabled = false});
+        !cleared.has_value()) {
+      return cleared;
+    }
+    if (auto bound = BindLabel(*in_adv_unpos); !bound.has_value()) {
+      return bound;
+    }
+    auto next_in = ConvertProgramResult(
+        AssumeValue(builder_).EmitNextRelation(*read_registers_->in_relation, *in_loop),
+        "unable to advance rowid IN relation");
+    if (!next_in.has_value()) {
+      return std::unexpected(std::move(next_in.error()));
+    }
+    if (auto closed = Append(CloseRelationInstruction{.relation = *read_registers_->in_relation});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
+      return completed;
+    }
+    if (positioned_completion.has_value()) {
+      if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
+        return bound;
+      }
+      if (auto closed = Append(CloseRelationInstruction{.relation = *read_registers_->in_relation});
+          !closed.has_value()) {
+        return closed;
+      }
+      if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
+        return completed;
+      }
+    }
+    if (auto bound = BindLabel(*in_empty); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = Append(CloseRelationInstruction{.relation = *read_registers_->in_relation});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
+      return completed;
+    }
+    if (closed_completion.has_value()) {
+      if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
+        return bound;
+      }
+      if (auto completed = EmitReadCompletion(); !completed.has_value()) {
+        return completed;
+      }
+    }
+    return {};
+  }
+
   if (auto opened =
           Append(OpenReadCursorInstruction{.cursor = AssumeValue(read_registers_->cursor)});
       !opened.has_value()) {
