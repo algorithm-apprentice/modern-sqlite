@@ -1675,14 +1675,30 @@ template <typename Statement>
       vac_ctx.source_read_only = slot->read_only;
     }
   }
+  if (vac_ctx.source_coordinator != nullptr) {
+    if (!vac_ctx.source_coordinator->autocommit()) {
+      return stmt.Fail(DdlStepError(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
+    }
+    if (vac_ctx.source_coordinator->statement_active()) {
+      return stmt.Fail(DdlStepError(ErrorCode::Busy, "cannot VACUUM - SQL statements in progress"));
+    }
+  }
 
   if (auto st = ExecuteVacuum(vac_ctx, cmd.has_into, into_path); !st.has_value()) {
     return stmt.Fail(std::move(st.error()));
   }
   if (!cmd.has_into) {
+    ++stmt.state->catalog_generation;
     stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
+    ++stmt.state->mutation_generation;
     stmt.state->catalog_initialized = false;
     stmt.state->prepared_cache.Clear();
+    if (cmd.database_index == kMainDatabaseIndex) {
+      if (auto cleared = stmt.state->registrations.ClearConnectedVirtualTables();
+          !cleared.has_value()) {
+        return stmt.Fail(std::move(cleared.error()));
+      }
+    }
   }
   stmt.lifecycle = decltype(stmt.lifecycle)::Done;
   return WriteStep::Done;

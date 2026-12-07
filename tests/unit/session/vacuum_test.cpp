@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -358,6 +360,153 @@ TEST(VacuumTest, VacuumIntoCreatesCleanSnapshotSupportsReadOnlyAndRejectsErrors)
     EXPECT_EQ(77, QueryInt(s, "PRAGMA user_version"));
     EXPECT_EQ("ok", QueryText(s, "PRAGMA integrity_check"));
   }
+}
+
+TEST(VacuumTest, VacuumPreservesNonDefaultPageSizeOnFreshConnection) {
+  const TempDir dir{"page-size-8k"};
+  const auto db_path = dir.file("page8k.db");
+
+  {
+    WriteSession s = Must(WriteSession::Open(db_path.string(), {.create_if_missing = true}));
+    Exec(s, "PRAGMA page_size = 8192");
+    Exec(s, "CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)");
+    Exec(s, "BEGIN");
+    for (int i = 1; i <= 40; ++i) {
+      Exec(s, "INSERT INTO t VALUES(" + std::to_string(i) + ", '" + std::string(400, 'x') + "')");
+    }
+    Exec(s, "COMMIT");
+    Exec(s, "DELETE FROM t WHERE id > 10");
+    EXPECT_EQ(8192, QueryInt(s, "PRAGMA page_size"));
+  }
+
+  // Reopen fresh and execute VACUUM as the very first statement (before any read loads header).
+  {
+    WriteSession fresh = Must(WriteSession::Open(db_path.string()));
+    Exec(fresh, "VACUUM");
+    EXPECT_EQ(8192, QueryInt(fresh, "PRAGMA page_size"));
+    EXPECT_EQ(10, QueryInt(fresh, "SELECT count(*) FROM t"));
+    EXPECT_EQ(0, QueryInt(fresh, "PRAGMA freelist_count"));
+    EXPECT_EQ("ok", QueryText(fresh, "PRAGMA integrity_check"));
+  }
+}
+
+TEST(VacuumTest, VacuumAndVacuumIntoSupportFts5AndDroppedAutoincrement) {
+  const TempDir dir{"fts5-autoinc"};
+  const auto db_path = dir.file("fts.db");
+  const auto into_path = dir.file("fts_into.db");
+
+  {
+    WriteSession s = Must(WriteSession::Open(db_path.string(), {.create_if_missing = true}));
+    Exec(s, "CREATE TABLE old_seq(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)");
+    Exec(s, "INSERT INTO old_seq(v) VALUES('a'), ('b')");
+    Exec(s, "DROP TABLE old_seq");
+
+    Exec(s, "CREATE VIRTUAL TABLE docs USING fts5(title, body)");
+    Exec(s, "INSERT INTO docs(rowid, title, body) VALUES(1, 'alpha', 'modern sqlite engine')");
+    Exec(s, "INSERT INTO docs(rowid, title, body) VALUES(2, 'beta', 'temporary row')");
+    Exec(s, "INSERT INTO docs(rowid, title, body) VALUES(3, 'gamma', 'modern full text search')");
+    Exec(s, "DELETE FROM docs WHERE rowid = 2");
+
+    // In-place VACUUM with both an FTS5 table and an orphaned sqlite_sequence table.
+    Exec(s, "VACUUM");
+    EXPECT_EQ(2, QueryInt(s, "SELECT count(*) FROM docs WHERE docs MATCH 'modern'"));
+    EXPECT_EQ(0, QueryInt(s, "SELECT count(*) FROM docs WHERE docs MATCH 'temporary'"));
+    EXPECT_EQ("ok", QueryText(s, "PRAGMA integrity_check"));
+
+    // VACUUM INTO with FTS5 table.
+    Exec(s, "VACUUM INTO " + SqlQuotePath(into_path));
+  }
+
+  {
+    WriteSession copy = Must(WriteSession::Open(into_path.string()));
+    EXPECT_EQ(2, QueryInt(copy, "SELECT count(*) FROM docs WHERE docs MATCH 'modern'"));
+    EXPECT_EQ("ok", QueryText(copy, "PRAGMA integrity_check"));
+  }
+}
+
+TEST(VacuumTest, VacuumAdvancesChangeCounterForConcurrentReaderCacheInvalidation) {
+  const TempDir dir{"change-counter"};
+  const auto db_path = dir.file("cc.db");
+
+  WriteSession writer = Must(WriteSession::Open(db_path.string(), {.create_if_missing = true}));
+  Exec(writer, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+  // Commit several transactions so file_change_counter > 1 (staging DB would have counter == 1).
+  Exec(writer, "INSERT INTO t VALUES(1, 'v1')");
+  Exec(writer, "INSERT INTO t VALUES(2, 'v2')");
+  Exec(writer, "DELETE FROM t WHERE id = 1");
+
+  WriteSession reader = Must(WriteSession::Open(db_path.string()));
+  EXPECT_EQ(1, QueryInt(reader, "SELECT count(*) FROM t"));
+  EXPECT_EQ("v2", QueryText(reader, "SELECT val FROM t WHERE id = 2"));
+
+  // Modify + VACUUM on writer; reader must detect the advanced file_change_counter and invalidate
+  // its page cache rather than serving stale pages.
+  Exec(writer, "UPDATE t SET val = 'after-vacuum' WHERE id = 2");
+  Exec(writer, "VACUUM");
+
+  EXPECT_EQ("after-vacuum", QueryText(reader, "SELECT val FROM t WHERE id = 2"));
+  EXPECT_EQ("ok", QueryText(reader, "PRAGMA integrity_check"));
+}
+
+TEST(VacuumTest, VacuumInvalidatesOpenBlobHandles) {
+  const TempDir dir{"blob-expire"};
+  const auto db_path = dir.file("blob.db");
+
+  WriteSession s = Must(WriteSession::Open(db_path.string(), {.create_if_missing = true}));
+  Exec(s, "CREATE TABLE b(id INTEGER PRIMARY KEY, data BLOB)");
+  Exec(s, "INSERT INTO b VALUES(1, X'01020304')");
+
+  auto blob = Must(s.OpenBlob("main", "b", "data", 1, true));
+  Exec(s, "VACUUM");
+
+  const std::array<std::byte, 4> patch{std::byte{0xAA}, std::byte{0xBB}, std::byte{0xCC},
+                                       std::byte{0xDD}};
+  const Status write_res = s.WriteBlob(blob, 0U, ByteView{patch});
+  EXPECT_FALSE(write_res.has_value());
+  EXPECT_EQ("ok", QueryText(s, "PRAGMA integrity_check"));
+}
+
+TEST(VacuumTest, VacuumIntoRejectsExistingNonAsciiUtf8File) {
+  const TempDir dir{"utf8-into"};
+  const auto db_path = dir.file("src.db");
+  const std::string utf8_name = "caf\xC3\xA9_out.db";
+  std::u8string u8_name;
+  for (const char ch : utf8_name) {
+    u8_name.push_back(static_cast<char8_t>(static_cast<unsigned char>(ch)));
+  }
+  const std::filesystem::path existing_fs =
+      dir.file("x").parent_path() / std::filesystem::path{u8_name};
+  {
+    std::ofstream out(existing_fs, std::ios::binary);
+    ASSERT_TRUE(out.is_open());
+    out << "preserve-me";
+  }
+
+  // Convert full path to UTF-8 string cleanly.
+  const std::u8string full_u8 = existing_fs.u8string();
+  std::string full_utf8;
+  full_utf8.reserve(full_u8.size());
+  for (const char8_t ch : full_u8) {
+    full_utf8.push_back(static_cast<char>(ch));
+  }
+  std::string quoted = "'";
+  for (const char ch : full_utf8) {
+    if (ch == '\'') {
+      quoted.push_back('\'');
+    }
+    quoted.push_back(ch);
+  }
+  quoted.push_back('\'');
+
+  WriteSession s = Must(WriteSession::Open(db_path.string(), {.create_if_missing = true}));
+  Exec(s, "CREATE TABLE t(x INT)");
+  Exec(s, "INSERT INTO t VALUES(1)");
+  const Status res = TryExec(s, "VACUUM INTO " + quoted);
+  EXPECT_FALSE(res.has_value());
+
+  std::ifstream check(existing_fs, std::ios::binary);
+  std::string content((std::istreambuf_iterator<char>(check)), std::istreambuf_iterator<char>());
+  EXPECT_EQ("preserve-me", content);
 }
 
 }  // namespace
