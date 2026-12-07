@@ -29,6 +29,21 @@ option(
   ${PROJECT_IS_TOP_LEVEL}
 )
 option(
+  MODERN_SQLITE_BUILD_SHARED_C_API
+  "Build shared SQLite3 C API library"
+  ON
+)
+option(
+  MODERN_SQLITE_DROPIN_SQLITE3_NAME
+  "Name the shared C API library sqlite3/libsqlite3 instead of modern_sqlite3 (use in isolated prefixes)"
+  OFF
+)
+option(
+  MODERN_SQLITE_INSTALL
+  "Generate CMake install and pkg-config targets"
+  ${PROJECT_IS_TOP_LEVEL}
+)
+option(
   MODERN_SQLITE_WARNINGS_AS_ERRORS
   "Treat Modern SQLite compiler warnings as errors"
   ON
@@ -118,7 +133,12 @@ target_link_libraries(
   PUBLIC
     modern_sqlite_project_options
   PRIVATE
-    modern_sqlite_project_warnings
+    "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
+)
+set_target_properties(
+  modern_sqlite_instrumentation
+  PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
 )
 modern_sqlite_enable_sanitizers(modern_sqlite_instrumentation)
 modern_sqlite_enable_clang_tidy(modern_sqlite_instrumentation)
@@ -256,7 +276,12 @@ target_link_libraries(
   PUBLIC
     modern_sqlite_project_options
   PRIVATE
-    modern_sqlite_project_warnings
+    "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
+)
+set_target_properties(
+  modern_sqlite
+  PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
 )
 modern_sqlite_enable_sanitizers(modern_sqlite)
 modern_sqlite_enable_clang_tidy(modern_sqlite)
@@ -900,10 +925,84 @@ target_link_libraries(
     modern_sqlite_project_options
   PRIVATE
     modern_sqlite::modern_sqlite
-    modern_sqlite_project_warnings
+    "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
+)
+set_target_properties(
+  modern_sqlite_c_api
+  PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
 )
 modern_sqlite_enable_sanitizers(modern_sqlite_c_api)
 modern_sqlite_enable_clang_tidy(modern_sqlite_c_api)
+
+if(MODERN_SQLITE_BUILD_SHARED_C_API)
+  add_library(
+    modern_sqlite_c_api_shared
+    SHARED
+      src/api/sqlite3_c_api.cpp
+      src/api/sqlite3_c_api_util.cpp
+      src/api/sqlite3_c_api_vtab.cpp
+  )
+  add_library(modern_sqlite::c_api_shared ALIAS modern_sqlite_c_api_shared)
+  target_include_directories(
+    modern_sqlite_c_api_shared
+    PUBLIC
+      "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+      "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/modern_sqlite/api>"
+      "$<INSTALL_INTERFACE:include>"
+      "$<INSTALL_INTERFACE:include/modern_sqlite/api>"
+  )
+  target_compile_definitions(
+    modern_sqlite_c_api_shared
+    PRIVATE
+      MODERN_SQLITE_C_API_SHARED_EXPORTS
+    INTERFACE
+      MODERN_SQLITE_C_API_SHARED_IMPORTS
+  )
+  target_link_libraries(
+    modern_sqlite_c_api_shared
+    PRIVATE
+      modern_sqlite::modern_sqlite
+      "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
+  )
+  if(MODERN_SQLITE_DROPIN_SQLITE3_NAME)
+    set(_modern_sqlite_shared_c_api_name sqlite3)
+  else()
+    set(_modern_sqlite_shared_c_api_name modern_sqlite3)
+  endif()
+  set_target_properties(
+    modern_sqlite_c_api_shared
+    PROPERTIES
+      OUTPUT_NAME "${_modern_sqlite_shared_c_api_name}"
+      VERSION 3.54.0
+      SOVERSION 0
+      CXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON
+  )
+  modern_sqlite_enable_sanitizers(modern_sqlite_c_api_shared)
+  modern_sqlite_enable_clang_tidy(modern_sqlite_c_api_shared)
+endif()
+
+add_executable(
+  modern_sqlite_cli
+  tools/modern_sqlite_cli.cpp
+)
+set_target_properties(
+  modern_sqlite_cli
+  PROPERTIES
+    OUTPUT_NAME modern-sqlite
+)
+target_link_libraries(
+  modern_sqlite_cli
+  PRIVATE
+    modern_sqlite::c_api
+)
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_options(modern_sqlite_cli PRIVATE "LINKER:-no_exported_symbols")
+endif()
+modern_sqlite_set_project_warnings(modern_sqlite_cli PRIVATE)
+modern_sqlite_enable_sanitizers(modern_sqlite_cli)
+modern_sqlite_enable_clang_tidy(modern_sqlite_cli)
 
 if(MODERN_SQLITE_ENABLE_INSTRUMENTATION)
   target_compile_definitions(
@@ -914,7 +1013,73 @@ if(MODERN_SQLITE_ENABLE_INSTRUMENTATION)
   target_link_libraries(
     modern_sqlite
     PRIVATE
-      modern_sqlite::instrumentation
+      "$<BUILD_INTERFACE:modern_sqlite::instrumentation>"
+  )
+endif()
+
+if(MODERN_SQLITE_INSTALL)
+  include(GNUInstallDirs)
+  include(CMakePackageConfigHelpers)
+
+  set(_modern_sqlite_install_targets
+      modern_sqlite_project_options
+      modern_sqlite
+      modern_sqlite_c_api
+      modern_sqlite_cli
+      modern_sqlite_inspect
+      modern_sqlite_read_trace
+  )
+  if(MODERN_SQLITE_BUILD_SHARED_C_API)
+    list(APPEND _modern_sqlite_install_targets modern_sqlite_c_api_shared)
+  endif()
+
+  install(
+    TARGETS ${_modern_sqlite_install_targets}
+    EXPORT modern_sqliteTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  )
+  install(
+    DIRECTORY "${PROJECT_SOURCE_DIR}/include/modern_sqlite"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  )
+  install(
+    EXPORT modern_sqliteTargets
+    FILE modern_sqliteTargets.cmake
+    NAMESPACE modern_sqlite::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/modern_sqlite"
+  )
+  configure_package_config_file(
+    "${PROJECT_SOURCE_DIR}/cmake/modern_sqliteConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/modern_sqliteConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/modern_sqlite"
+  )
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/modern_sqliteConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+  )
+  install(
+    FILES
+      "${CMAKE_CURRENT_BINARY_DIR}/modern_sqliteConfig.cmake"
+      "${CMAKE_CURRENT_BINARY_DIR}/modern_sqliteConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/modern_sqlite"
+  )
+  if(MODERN_SQLITE_BUILD_SHARED_C_API)
+    set(MODERN_SQLITE_PC_LIB_NAME "${_modern_sqlite_shared_c_api_name}")
+  else()
+    set(MODERN_SQLITE_PC_LIB_NAME modern_sqlite_c_api)
+  endif()
+  configure_file(
+    "${PROJECT_SOURCE_DIR}/cmake/modern-sqlite.pc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/modern-sqlite.pc"
+    @ONLY
+  )
+  install(
+    FILES "${CMAKE_CURRENT_BINARY_DIR}/modern-sqlite.pc"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
   )
 endif()
 
@@ -1276,6 +1441,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_sql_fuzzer_main.cpp"
   "${PROJECT_SOURCE_DIR}/tests/model/read_session_model_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/model/write_session_model_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tools/modern_sqlite_cli.cpp"
   "${PROJECT_SOURCE_DIR}/tools/modern_sqlite_inspect.cpp"
   "${PROJECT_SOURCE_DIR}/tools/modern_sqlite_read_trace.cpp"
 )

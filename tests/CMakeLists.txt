@@ -1599,6 +1599,61 @@ set_tests_properties(
     TIMEOUT 10
 )
 
+if(MODERN_SQLITE_BUILD_SHARED_C_API)
+  add_executable(
+    modern_sqlite_c_api_shared_test
+    unit/api/c_api_smoke_test.c
+  )
+  target_link_libraries(
+    modern_sqlite_c_api_shared_test
+    PRIVATE
+      modern_sqlite::c_api_shared
+  )
+  set_target_properties(
+    modern_sqlite_c_api_shared_test
+    PROPERTIES
+      C_STANDARD 11
+      C_STANDARD_REQUIRED ON
+      C_EXTENSIONS OFF
+  )
+  if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
+    set_target_properties(modern_sqlite_c_api_shared_test PROPERTIES LINKER_LANGUAGE CXX)
+  endif()
+  if(MSVC)
+    target_compile_options(modern_sqlite_c_api_shared_test PRIVATE /W4 /WX)
+  else()
+    target_compile_options(
+      modern_sqlite_c_api_shared_test
+      PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
+  endif()
+  if(WIN32)
+    add_custom_command(
+      TARGET modern_sqlite_c_api_shared_test
+      POST_BUILD
+      COMMAND
+        "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE:modern_sqlite_c_api_shared>"
+        "$<TARGET_FILE_DIR:modern_sqlite_c_api_shared_test>"
+    )
+  endif()
+  modern_sqlite_enable_sanitizers(modern_sqlite_c_api_shared_test)
+  add_test(
+    NAME api.c_api_shared_c11_smoke
+    COMMAND modern_sqlite_c_api_shared_test
+  )
+  set_tests_properties(
+    api.c_api_shared_c11_smoke
+    PROPERTIES
+      LABELS unit
+      TIMEOUT 10
+  )
+endif()
+
 add_executable(
   modern_sqlite_formal_verification_tests
   formal/storage_invariants_model_test.cpp
@@ -2601,6 +2656,20 @@ set_tests_properties(
   PROPERTIES
     LABELS cli
     TIMEOUT 10
+)
+
+add_test(
+  NAME cli.modern_sqlite_shell
+  COMMAND
+    "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/cli/modern_sqlite_cli_test.py"
+    --binary "$<TARGET_FILE:modern_sqlite_cli>"
+)
+set_tests_properties(
+  cli.modern_sqlite_shell
+  PROPERTIES
+    LABELS cli
+    TIMEOUT 15
 )
 
 add_test(

@@ -10,7 +10,17 @@ extern "C" {
 #endif
 
 #ifndef SQLITE_API
+#if defined(MODERN_SQLITE_C_API_SHARED_EXPORTS)
+#if defined(_WIN32)
+#define SQLITE_API __declspec(dllexport)
+#else
+#define SQLITE_API __attribute__((visibility("default")))
+#endif
+#elif defined(MODERN_SQLITE_C_API_SHARED_IMPORTS) && defined(_WIN32)
+#define SQLITE_API __declspec(dllimport)
+#else
 #define SQLITE_API
+#endif
 #endif
 
 /* Version identity matching pinned SQLite 3.54.0 compatibility target. */
