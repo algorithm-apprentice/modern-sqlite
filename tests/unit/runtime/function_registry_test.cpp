@@ -19,6 +19,7 @@
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
+#include "modern_sqlite/runtime/printf_core.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 
 namespace modern_sqlite {
@@ -1213,6 +1214,72 @@ TEST(CoreFunctionTest, PrintfAndFormatCoverSpecifiersFlagsEdgeCasesAndLimits) {
                                       SqlValue::Real(-std::numeric_limits<double>::infinity()),
                                       SqlValue::Integer(123)}),
       "Inf|-Inf|");
+  ExpectText(
+      InvokeCore("printf",
+                 std::array{TextValue("%08.2f|%#p|%#p|%.0d|%.0x|%z|%td"), SqlValue::Real(-3.5),
+                            SqlValue::Integer(255), SqlValue::Integer(0), SqlValue::Integer(0),
+                            SqlValue::Integer(0), TextValue("hi"), SqlValue::Integer(-9)}),
+      "-0003.50|0xFF|0|0|0|hi|-9");
+  // SQLite 3.54.1 parity: trailing '%', comma+0pad, 0pad+prec/-, #o, NULL prec, -0.0, sign order.
+  ExpectText(InvokeCore("printf", std::array{TextValue("abc%")}), "abc%");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%")}), "%");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%,010d|%,010d|%,010d|%,010u"),
+                                             SqlValue::Integer(5), SqlValue::Integer(-5),
+                                             SqlValue::Integer(1234), SqlValue::Integer(5)}),
+             "0,000,000,005|-000,000,005|0,000,001,234|0,000,000,005");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%05.3d|%05.0d|%-05d|%0*d|%03.5d"),
+                                             SqlValue::Integer(7), SqlValue::Integer(0),
+                                             SqlValue::Integer(7), SqlValue::Integer(-5),
+                                             SqlValue::Integer(42), SqlValue::Integer(7)}),
+             "00007|00000|00007|00042|00007");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%#.5o|%#06o|%#6o|%#06o"),
+                                             SqlValue::Integer(8), SqlValue::Integer(8),
+                                             SqlValue::Integer(8), SqlValue::Integer(0)}),
+             "000010|0000010|   010|000000");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%.2q|%.2Q|%.2w|%5.2Q"), SqlValue{},
+                                             SqlValue{}, SqlValue{}, SqlValue{}}),
+             "(N|NU|(N|   NU");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%f|%+f|%e|%g"), SqlValue::Real(-0.0),
+                                             SqlValue::Real(-0.0), SqlValue::Real(-0.0),
+                                             SqlValue::Real(-0.0)}),
+             "0.000000|+0.000000|0.000000e+00|0");
+  ExpectText(InvokeCore("printf",
+                        std::array{TextValue("%+ d|% +d|%+ f|% +f"), SqlValue::Integer(5),
+                                   SqlValue::Integer(5), SqlValue::Real(5.0), SqlValue::Real(5.0)}),
+             " 5|+5| 5.000000|+5.000000");
+
+  // FormatSqlitePrintfCore must still drain and free subsequent %z arguments after TooLarge.
+  struct DrainProbeSource final : public PrintfArgSource {
+    int z_freed_count = 0;
+    bool saw_zero_scan_limit = false;
+
+    std::int64_t NextInt64(PrintfIntLength) noexcept override { return 42; }
+    std::uint64_t NextUint64(PrintfIntLength) noexcept override { return 42U; }
+    std::uint64_t NextPointer() noexcept override { return 0U; }
+    double NextDouble() noexcept override { return 0.0; }
+    std::int64_t NextDynamicInt() noexcept override { return 0; }
+    Result<PrintfStringArg> NextString(bool free_after_use, std::optional<std::size_t> max_scan_len,
+                                       std::string&) override {
+      if (free_after_use) {
+        ++z_freed_count;
+        if (max_scan_len.has_value() && *max_scan_len == 0U) {
+          saw_zero_scan_limit = true;
+        }
+      }
+      return PrintfStringArg{.value = {}, .is_null = false};
+    }
+    Result<std::string_view> NextChar(std::string& scratch) override {
+      scratch.assign(1U, 'x');
+      return std::string_view{scratch};
+    }
+  };
+  DrainProbeSource probe;
+  const auto overflow = FormatSqlitePrintfCore(
+      "%100d%z%z", probe, PrintfOptions{.max_bytes = 32U, .truncate_at_max = false});
+  ASSERT_FALSE(overflow.has_value());
+  EXPECT_EQ(ErrorCode::TooLarge, overflow.error().code());
+  EXPECT_EQ(2, probe.z_freed_count);
+  EXPECT_TRUE(probe.saw_zero_scan_limit);
 }
 
 TEST(CoreFunctionTest, DateTimeStrftimeAndTimeDiffMatchSqliteSemantics) {
