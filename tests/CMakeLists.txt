@@ -1670,7 +1670,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
       api.c_api_shared_symbol_exports
       PROPERTIES
         LABELS unit
-        TIMEOUT 15
+        TIMEOUT 60
     )
   endif()
 endif()

@@ -88,16 +88,11 @@ def list_pe_exports(path: pathlib.Path) -> list[str]:
 
 def list_unix_exports(path: pathlib.Path) -> list[str]:
     if sys.platform == "darwin":
-        cmd = ["nm", "-gU", "--defined-only", str(path)]
+        # -g: external symbols only, -U: defined only, -j: symbol names only
+        cmd = ["nm", "-gUj", str(path)]
     else:
         cmd = ["nm", "-D", "--defined-only", str(path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        if sys.platform == "darwin":
-            # Fallback for macOS nm variants without --defined-only
-            proc = subprocess.run(["nm", "-gU", str(path)], capture_output=True, text=True, check=True)
-        else:
-            raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout, proc.stderr)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     exports: list[str] = []
     for line in proc.stdout.splitlines():
         parts = line.split()
