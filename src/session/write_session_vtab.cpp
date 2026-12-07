@@ -1246,11 +1246,12 @@ void RollbackVirtualTableTransaction(VirtualTableTransactionState& tx,
   // Restore any dropped virtual tables (in reverse order) back into SessionRegistrationTable so
   // rolled-back drops never leave unregistered stale/ghost instances behind.
   for (std::size_t i = tx.pending_dropped.size(); i > 0U; --i) {
-    const PendingVirtualTableEntry& pending = tx.pending_dropped[i - 1U];
+    PendingVirtualTableEntry& pending = tx.pending_dropped[i - 1U];
     if (pending.entry.instance != nullptr) {
       [[maybe_unused]] const Status restored = registrations.SetConnectedVirtualTable(
-          pending.entry.table_name, pending.entry.module_name, pending.entry.module_arguments,
-          pending.entry.instance, pending.synced_data_version, pending.shadow_root_page);
+          std::move(pending.entry.table_name), std::move(pending.entry.module_name),
+          std::move(pending.entry.module_arguments), std::move(pending.entry.instance),
+          pending.synced_data_version, pending.shadow_root_page);
     }
   }
   tx.touched.clear();
