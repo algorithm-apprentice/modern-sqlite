@@ -296,6 +296,7 @@ class Pager final {
   [[nodiscard]] Status PermutePageNumbers(std::span<const PageNumberRekey> pages);
   [[nodiscard]] Result<WritePagePin> AllocatePage();
   [[nodiscard]] Status TruncateImage(std::uint32_t page_count);
+  [[nodiscard]] Status ReplaceDatabaseImage(std::span<const ByteView> pages);
   [[nodiscard]] Status ValidatePageNumber(PageNumber page_number) const;
   [[nodiscard]] Result<ReadPagePin> ReadPage(PageNumber page_number);
   // Non-Result cache-hit read path; returns std::nullopt on cache miss or slow/error pager state.

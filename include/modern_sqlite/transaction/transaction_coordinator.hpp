@@ -100,6 +100,7 @@ class TransactionWriter final {
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
   [[nodiscard]] Status DropBtree(PageNumber root_page);
+  [[nodiscard]] Status ReplaceDatabasePages(std::span<const ByteView> pages);
 
  private:
   friend class transaction_detail::CoordinatorState;

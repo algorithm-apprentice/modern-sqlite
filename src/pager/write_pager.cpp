@@ -1011,6 +1011,95 @@ Status Pager::TruncateImage(std::uint32_t page_count) {
   return {};
 }
 
+Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
+  if (state_ == PagerState::kError) {
+    return StoredError();
+  }
+  if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+    return std::unexpected(Misuse("image replacement requires an active write transaction"));
+  }
+  if (const auto failure = write_failure_code(); failure.has_value()) {
+    return std::unexpected(MakeError(*failure, "image replacement requires transaction rollback"));
+  }
+  if (write_attempt_sealed_ || final_image_) {
+    return std::unexpected(Misuse("image replacement requires a mutable write transaction"));
+  }
+  if (pages.empty() || pages.size() > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(Misuse("image replacement requires at least one page"));
+  }
+  const std::size_t expected_size = page_size().value();
+  for (const ByteView& page : pages) {
+    if (page.size() != expected_size) {
+      return std::unexpected(Misuse("replacement page size does not match target pager"));
+    }
+  }
+  const auto target_pages = static_cast<std::uint32_t>(pages.size());
+  const std::uint32_t old_schema_cookie =
+      current_header_.has_value() ? current_header_->schema_cookie() : 0U;
+  const std::byte version_byte = wal_ != nullptr ? std::byte{2} : std::byte{1};
+  const auto patch_page_one = [&](MutableByteView dst) -> Status {
+    if (dst.size() < 100U) {
+      return std::unexpected(MakeError(ErrorCode::kCorruption, "replacement page 1 is too small"));
+    }
+    dst[18] = version_byte;
+    dst[19] = version_byte;
+    StoreBigEndian<std::uint32_t>(
+        std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 28, sizeof(std::uint32_t)},
+        target_pages);
+    StoreBigEndian<std::uint32_t>(
+        std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 32, sizeof(std::uint32_t)}, 0U);
+    StoreBigEndian<std::uint32_t>(
+        std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 36, sizeof(std::uint32_t)}, 0U);
+    StoreBigEndian<std::uint32_t>(
+        std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 40, sizeof(std::uint32_t)},
+        old_schema_cookie + 1U);
+    auto parsed = ParseDatabaseHeader(dst);
+    if (!parsed.has_value()) {
+      return std::unexpected(std::move(parsed.error()));
+    }
+    current_header_ = *parsed;
+    return {};
+  };
+
+  for (std::uint32_t p = 1U; p <= target_pages; ++p) {
+    auto pin = p <= current_page_count_ ? WritePage(PageNumber{p}) : AllocatePage();
+    if (!pin.has_value()) {
+      return std::unexpected(std::move(pin.error()));
+    }
+    auto dst = pin->mutable_bytes();
+    if (!dst.has_value()) {
+      return std::unexpected(std::move(dst.error()));
+    }
+    std::memcpy(dst->data(), pages[p - 1U].data(), expected_size);
+    if (p == 1U) {
+      if (auto patched = patch_page_one(*dst); !patched.has_value()) {
+        return patched;
+      }
+    }
+  }
+  if (target_pages < current_page_count_) {
+    // Re-dirty page 1 right before TruncateImage in case cache eviction flushed page 1 earlier.
+    {
+      auto page_one = WritePage(PageNumber{1U});
+      if (!page_one.has_value()) {
+        return std::unexpected(std::move(page_one.error()));
+      }
+      auto dst = page_one->mutable_bytes();
+      if (!dst.has_value()) {
+        return std::unexpected(std::move(dst.error()));
+      }
+      std::memcpy(dst->data(), pages[0].data(), expected_size);
+      if (auto patched = patch_page_one(*dst); !patched.has_value()) {
+        return patched;
+      }
+    }
+    if (auto trunc = TruncateImage(target_pages); !trunc.has_value()) {
+      return trunc;
+    }
+  }
+  return {};
+}
+
 Result<JournalSavepointId> Pager::CreateSavepoint() {
   if (state_ == PagerState::kError) {
     return std::unexpected(StoredError().error());

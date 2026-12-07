@@ -591,13 +591,22 @@ struct BoundDetachDatabase {
   std::string schema_name{};
 };
 
+struct BoundVacuum {
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
+  bool has_into = false;
+  std::optional<std::string> into_literal_path{};
+  std::optional<BoundSelect> into_path_query{};
+  std::vector<std::optional<std::string>> parameter_names{};
+};
+
 using BoundStatement =
     std::variant<BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable,
                  BoundCreateTableAsSelect, BoundCreateIndex, BoundCreateVirtualTable,
                  BoundSchemaDdl, BoundDropObject, BoundReindex, BoundPragma, BoundAlterTable,
                  BoundAnalyze, BoundBeginTransaction, BoundCommitTransaction,
                  BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
-                 BoundRollbackToSavepoint, BoundAttachDatabase, BoundDetachDatabase>;
+                 BoundRollbackToSavepoint, BoundAttachDatabase, BoundDetachDatabase, BoundVacuum>;
 
 using BindStatementResult = std::expected<BoundStatement, BindError>;
 

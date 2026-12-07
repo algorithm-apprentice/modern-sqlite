@@ -233,6 +233,74 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     return BoundStatement{BoundDetachDatabase{.schema_name = std::move(*schema_name)}};
   }
+  if (const auto* vacuum = std::get_if<VacuumStatement>(&tree_.statement()); vacuum != nullptr) {
+    std::uint16_t db_index = kMainDatabaseIndex;
+    std::string schema_name{catalog_->schema_name()};
+    if (vacuum->schema_name.has_value()) {
+      BindExpected<std::string> decoded_schema = Dequote(*vacuum->schema_name);
+      if (!decoded_schema.has_value()) {
+        return std::unexpected(std::move(decoded_schema.error()));
+      }
+      const auto resolved = catalog_->FindSchemaDatabaseIndex(*decoded_schema);
+      if (!resolved.has_value()) {
+        return std::unexpected(BinderError(BindErrorCode::kNoSuchTable, *vacuum->schema_name,
+                                           "unknown database " + *decoded_schema));
+      }
+      db_index = *resolved;
+      const auto canonical = catalog_->SchemaNameForDatabase(db_index);
+      schema_name = canonical.has_value() ? std::string{*canonical} : std::move(*decoded_schema);
+    }
+    if (!vacuum->into_expression.has_value()) {
+      return BoundStatement{BoundVacuum{
+          .database_index = db_index,
+          .schema_name = std::move(schema_name),
+          .has_into = false,
+      }};
+    }
+    const Expression& expr = tree_.expression(*vacuum->into_expression);
+    if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
+        lit != nullptr && lit->kind == LiteralKind::kString) {
+      auto decoded = Dequote(lit->token);
+      if (!decoded.has_value()) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+                                           "invalid VACUUM INTO filename literal"));
+      }
+      return BoundStatement{BoundVacuum{
+          .database_index = db_index,
+          .schema_name = std::move(schema_name),
+          .has_into = true,
+          .into_literal_path = std::move(*decoded),
+      }};
+    }
+    std::string select_sql = "SELECT ";
+    select_sql.append(SpanText(expr.span));
+    auto parsed = ParseOne(Utf8View{select_sql});
+    if (!parsed.has_value() || !parsed->tree.has_value()) {
+      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+                                         "invalid VACUUM INTO filename expression"));
+    }
+    auto bound_query = BindStatement(std::move(*parsed->tree), catalog_, environment_, options_);
+    if (!bound_query.has_value()) {
+      return std::unexpected(std::move(bound_query.error()));
+    }
+    auto* sel = std::get_if<BoundSelect>(&*bound_query);
+    if (sel == nullptr) {
+      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+                                         "VACUUM INTO filename must be a scalar expression"));
+    }
+    std::vector<std::optional<std::string>> param_names;
+    param_names.reserve(sel->parameters().size());
+    for (const BoundParameter& param : sel->parameters()) {
+      param_names.push_back(param.name);
+    }
+    return BoundStatement{BoundVacuum{
+        .database_index = db_index,
+        .schema_name = std::move(schema_name),
+        .has_into = true,
+        .into_path_query = std::move(*sel),
+        .parameter_names = std::move(param_names),
+    }};
+  }
   const SourceSpan span =
       std::visit([](const auto& statement) { return statement.span; }, tree_.statement());
   return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, span,

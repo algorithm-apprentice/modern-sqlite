@@ -199,6 +199,7 @@ set(
     src/session/write_session_triggers_steps.cpp
     src/session/write_session_fk.cpp
     src/session/write_session_upsert_returning.cpp
+    src/session/write_session_vacuum.cpp
     src/session/write_session_vtab.cpp
     src/storage/btree/cursor.cpp
     src/storage/btree/database.cpp
@@ -1077,6 +1078,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_steps.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_upsert_returning.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_vacuum.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_vacuum.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_vtab.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor.cpp"
@@ -1240,6 +1243,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/temp_table_and_attach_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/vacuum_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_main.cpp"
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_runner.cpp"
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_runner.hpp"

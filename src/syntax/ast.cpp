@@ -71,6 +71,7 @@ Status AstValidator::Validate(const Statement& statement) {
           },
           [this](const AttachDatabaseStatement& attach) { return ValidateAttach(attach); },
           [this](const DetachDatabaseStatement& detach) { return ValidateDetach(detach); },
+          [this](const VacuumStatement& vacuum) { return ValidateVacuum(vacuum); },
       },
       statement);
   if (!statement_status.has_value()) {

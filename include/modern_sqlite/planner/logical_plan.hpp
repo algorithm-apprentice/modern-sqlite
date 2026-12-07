@@ -399,7 +399,7 @@ using LogicalStatementPlan =
                  BoundCreateVirtualTable, BoundDropObject, BoundReindex, BoundPragma,
                  BoundAlterTable, BoundBeginTransaction, BoundCommitTransaction,
                  BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
-                 BoundRollbackToSavepoint, BoundAttachDatabase, BoundDetachDatabase>;
+                 BoundRollbackToSavepoint, BoundAttachDatabase, BoundDetachDatabase, BoundVacuum>;
 
 using BuildLogicalStatementPlanResult = std::expected<LogicalStatementPlan, LogicalPlanError>;
 

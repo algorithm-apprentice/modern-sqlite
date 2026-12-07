@@ -992,9 +992,15 @@ class PhysicalStatementPlanBuilder final {
           std::get<BoundAttachDatabase>(std::move(logical_plan)),
       };
     }
+    if (std::holds_alternative<BoundDetachDatabase>(logical_plan)) {
+      return PhysicalStatementPlan{
+          std::in_place_type<BoundDetachDatabase>,
+          std::get<BoundDetachDatabase>(std::move(logical_plan)),
+      };
+    }
     return PhysicalStatementPlan{
-        std::in_place_type<BoundDetachDatabase>,
-        std::get<BoundDetachDatabase>(std::move(logical_plan)),
+        std::in_place_type<BoundVacuum>,
+        std::get<BoundVacuum>(std::move(logical_plan)),
     };
   }
 

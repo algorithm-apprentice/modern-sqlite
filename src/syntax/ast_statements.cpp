@@ -1049,4 +1049,31 @@ Status AstValidator::ValidateDetach(const DetachDatabaseStatement& detach) const
   return {};
 }
 
+Status AstValidator::ValidateVacuum(const VacuumStatement& vacuum) {
+  const Status root_status = ValidateRootSpan(vacuum.span);
+  if (!root_status.has_value()) {
+    return root_status;
+  }
+  if (vacuum.schema_name.has_value()) {
+    const Status name_status = ValidateContainedSpan(*vacuum.schema_name, vacuum.span);
+    if (!name_status.has_value()) {
+      return name_status;
+    }
+    if (vacuum.schema_name->begin() <= vacuum.span.begin()) {
+      return Misuse("VACUUM schema name must follow VACUUM keyword");
+    }
+    if (!vacuum.into_expression.has_value() && vacuum.schema_name->end() != vacuum.span.end()) {
+      return Misuse("VACUUM schema name must end statement when INTO is omitted");
+    }
+  }
+  if (vacuum.into_expression.has_value()) {
+    const Status expr_status =
+        ReferenceExpression(*vacuum.into_expression, vacuum.span, std::nullopt);
+    if (!expr_status.has_value()) {
+      return expr_status;
+    }
+  }
+  return {};
+}
+
 }  // namespace modern_sqlite::syntax_detail

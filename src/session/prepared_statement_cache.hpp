@@ -40,7 +40,8 @@ inline void CopyParameterNames(const Statement& statement,
                       std::is_same_v<T, BoundUpdate> || std::is_same_v<T, BoundDelete>) {
           CopyParameterNames(value, result);
         } else if constexpr (std::is_same_v<T, BoundCreateTableAsSelect> ||
-                             std::is_same_v<T, BoundAttachDatabase>) {
+                             std::is_same_v<T, BoundAttachDatabase> ||
+                             std::is_same_v<T, BoundVacuum>) {
           result = value.parameter_names;
         }
       },
