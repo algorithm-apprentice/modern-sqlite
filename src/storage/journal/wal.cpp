@@ -230,7 +230,11 @@ Wal::Wal(Vfs& vfs, File& db_file, std::string wal_path, std::unique_ptr<File> wa
       wal_path_(std::move(wal_path)),
       wal_file_(std::move(wal_file)),
       page_size_(page_size),
-      read_only_(read_only) {}
+      read_only_(read_only) {
+  static std::atomic<std::uint32_t> next_slot{0U};
+  preferred_read_slot_ =
+      1U + (next_slot.fetch_add(1U, std::memory_order_relaxed) % (kWalReadMarkCount - 1U));
+}
 
 Wal::~Wal() { Detach(); }
 
@@ -783,16 +787,36 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
     std::uint32_t mx_read_mark = 0U;
     std::uint32_t mx_i = 0U;
     const std::uint32_t mx_frame = hdr_.max_frame;
-    for (std::uint32_t i = 1U; i < kWalReadMarkCount; ++i) {
+    const std::uint32_t slot_span = kWalReadMarkCount - 1U;
+    for (std::uint32_t step = 0U; step < slot_span; ++step) {
+      const std::uint32_t i = 1U + (((preferred_read_slot_ - 1U) + step) % slot_span);
       const std::uint32_t mark = LoadReadMark(i);
-      if (mark != kWalReadMarkNotUsed && mx_read_mark <= mark && mark <= mx_frame) {
+      if (mark != kWalReadMarkNotUsed && mark <= mx_frame && (mx_i == 0U || mark > mx_read_mark)) {
         mx_read_mark = mark;
         mx_i = i;
       }
     }
 
+    // Spread concurrent readers across independent read-mark cache lines when our preferred slot
+    // is completely unused (kWalReadMarkNotUsed).
+    if (mx_frame > 0U && mx_read_mark == mx_frame && mx_i != preferred_read_slot_ &&
+        LoadReadMark(preferred_read_slot_) == kWalReadMarkNotUsed) {
+      auto excl =
+          LockSlots(WalReadLockSlot(preferred_read_slot_), 1U, SharedMemoryLockMode::kExclusive);
+      if (excl.has_value()) {
+        StoreReadMark(ReadMarkSlot{preferred_read_slot_}, mx_frame);
+        db_file_.SharedMemoryBarrier();
+        mx_i = preferred_read_slot_;
+        UnlockSlotsNoThrow(WalReadLockSlot(preferred_read_slot_), 1U,
+                           SharedMemoryLockMode::kExclusive);
+      } else if (excl.error().code() != ErrorCode::kBusy) {
+        return excl;
+      }
+    }
+
     if (mx_read_mark < mx_frame || mx_i == 0U) {
-      for (std::uint32_t i = 1U; i < kWalReadMarkCount; ++i) {
+      for (std::uint32_t step = 0U; step < slot_span; ++step) {
+        const std::uint32_t i = 1U + (((preferred_read_slot_ - 1U) + step) % slot_span);
         auto excl = LockSlots(WalReadLockSlot(i), 1U, SharedMemoryLockMode::kExclusive);
         if (excl.has_value()) {
           StoreReadMark(ReadMarkSlot{i}, mx_frame);
@@ -855,10 +879,16 @@ bool Wal::TryBeginReadTransactionUnchangedFast() noexcept {
   std::uint32_t target_slot = 0U;
   const bool use_read_lock_zero = (backfill == mx_frame);
   if (!use_read_lock_zero) {
-    for (std::uint32_t i = 1U; i < kWalReadMarkCount; ++i) {
-      if (LoadReadMark(i) == mx_frame) {
-        target_slot = i;
-        break;
+    if (LoadReadMark(preferred_read_slot_) == mx_frame) {
+      target_slot = preferred_read_slot_;
+    } else {
+      const std::uint32_t slot_span = kWalReadMarkCount - 1U;
+      for (std::uint32_t step = 0U; step < slot_span; ++step) {
+        const std::uint32_t i = 1U + (((preferred_read_slot_ - 1U) + step) % slot_span);
+        if (LoadReadMark(i) == mx_frame) {
+          target_slot = i;
+          break;
+        }
       }
     }
     if (target_slot == 0U) {
