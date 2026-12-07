@@ -206,6 +206,76 @@ TEST(RecordColumnLayout, ChecksBoundsAndRetriesAfterIncompleteHeaderInput) {
   EXPECT_EQ(ErrorCode::Corruption, wrong_payload.error().code());
 }
 
+TEST(RecordColumnLayout, RejectsOversizedSerialVarintAndReportsInlineMissingFields) {
+  RecordColumnLayout layout;
+  ASSERT_TRUE(layout.Prepare(2).has_value());
+
+  // Varint serial type exceeding UINT32_MAX must return Corruption (no clamping).
+  // Header size 7, followed by 6-byte varint 0x81 0x80 0x80 0x80 0x80 0x00 = 2^35.
+  const ByteBuffer huge_serial = Bytes({7, 0x81, 0x80, 0x80, 0x80, 0x80, 0x00});
+  ASSERT_TRUE(layout.Reset(huge_serial.view(), huge_serial.size()).has_value());
+  const auto overflow = layout.field(0, huge_serial.view());
+  ASSERT_FALSE(overflow.has_value());
+  EXPECT_EQ(ErrorCode::Corruption, overflow.error().code());
+
+  // TryReadInlineRecordField returns Missing when index >= field_count on a valid record.
+  const ByteBuffer short_rec = Bytes({2, 8});
+  EXPECT_EQ(FastRecordScalarKind::Missing, TryReadInlineRecordField(short_rec.view(), 1U).kind);
+  EXPECT_EQ(FastRecordScalarKind::Missing, TryReadInlineRecordField(short_rec.view(), 5U).kind);
+
+  // Raw serial-type 7 IEEE-754 NaN payload canonicalizes to SQL NULL in inline/local fast readers.
+  const ByteBuffer nan_rec = Bytes({2, 7, 0x7F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  EXPECT_EQ(FastRecordScalarKind::Null, TryReadInlineRecordField(nan_rec.view(), 0U).kind);
+  EXPECT_EQ(FastRecordScalarKind::Null,
+            layout.TryReadLocalScalar(nan_rec.view(), 0U, /*already_reset=*/false).kind);
+  EXPECT_EQ(0, DecodeRecordSignedIntFast(nan_rec.view(), 10U));
+}
+
+TEST(RecordIntCodecPrimitives, RoundTripsEverySignedIntegerBoundary) {
+  constexpr std::array<std::int64_t, 26> kValues{
+      0,
+      1,
+      -1,
+      -128,
+      -129,
+      127,
+      128,
+      -32768,
+      -32769,
+      32767,
+      32768,
+      -8388608,
+      -8388609,
+      8388607,
+      8388608,
+      std::numeric_limits<std::int32_t>::min(),
+      static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min()) - 1,
+      std::numeric_limits<std::int32_t>::max(),
+      static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()) + 1,
+      -140737488355328LL,
+      -140737488355329LL,
+      140737488355327LL,
+      140737488355328LL,
+      std::numeric_limits<std::int64_t>::min(),
+      std::numeric_limits<std::int64_t>::max(),
+      42,
+  };
+  for (const bool allow_const : {true, false}) {
+    for (const std::int64_t v : kValues) {
+      SCOPED_TRACE(v);
+      const RecordIntSpec spec = SelectRecordIntSpec(v, allow_const);
+      ASSERT_TRUE(IsRecordIntSerialType(spec.serial_type, allow_const));
+      EXPECT_EQ(spec.byte_len, RecordSmallSerialTypeByteSize(spec.serial_type));
+      std::array<std::byte, 16> buf{};
+      EncodeRecordSignedInt(buf.data(), v, spec.byte_len);
+      EXPECT_EQ(v, DecodeRecordSignedInt(buf.data(), spec.serial_type));
+      EXPECT_EQ(v, DecodeRecordSignedIntFast(ByteView{buf.data(), buf.size()}, spec.serial_type));
+      EXPECT_EQ(v,
+                DecodeRecordSignedIntFast(ByteView{buf.data(), spec.byte_len}, spec.serial_type));
+    }
+  }
+}
+
 TEST(RecordFieldView, RetainsValuesInReusableCallerStorageWithoutChangingLogicalBytes) {
   const std::array values{
       SqlValue::Text(std::string(256, 'a')),

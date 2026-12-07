@@ -939,40 +939,12 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
           if (aff.catalog_column.value < tbl.columns.size()) {
             const CatalogColumn& col = tbl.columns[aff.catalog_column.value];
             if (col.declared_type.has_value()) {
-              const std::string_view type_name = *col.declared_type;
-              StrictColumnType strict_type = StrictColumnType::Any;
-              if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
-                strict_type = StrictColumnType::Int;
-              } else if (CatalogNamesEqual(type_name, "REAL")) {
-                strict_type = StrictColumnType::Real;
-              } else if (CatalogNamesEqual(type_name, "TEXT")) {
-                strict_type = StrictColumnType::Text;
-              } else if (CatalogNamesEqual(type_name, "BLOB")) {
-                strict_type = StrictColumnType::Blob;
-              }
-              if (strict_type != StrictColumnType::Any) {
-                auto msg_const =
-                    AddConstant(SqlValue::Text("cannot store value in " + std::string{type_name} +
-                                               " column " + tbl.name + "." + col.name));
-                if (!msg_const.has_value()) {
-                  return std::unexpected(msg_const.error());
-                }
-                if (const auto checked = Append(StrictTypeCheckInstruction{
-                        .value = output,
-                        .message = *msg_const,
-                        .type = strict_type,
-                    });
-                    !checked.has_value()) {
-                  return CompleteValueEmission(output, checked);
-                }
-                if (bound_select_ == nullptr) {
-                  if (const auto marked =
-                          ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
-                                               "unable to mark STRICT virtual check may-abort");
-                      !marked.has_value()) {
-                    return CompleteValueEmission(output, marked);
-                  }
-                }
+              if (const auto checked =
+                      EmitStrictColumnCheck(output, *col.declared_type, tbl.name, col.name,
+                                            /*mark_may_abort=*/bound_select_ == nullptr,
+                                            "unable to mark STRICT virtual check may-abort");
+                  !checked.has_value()) {
+                return CompleteValueEmission(output, checked);
               }
             }
           }

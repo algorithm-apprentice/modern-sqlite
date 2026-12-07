@@ -27,6 +27,16 @@ using vm_detail::RuntimeWindowInvocation;
 using vm_detail::TruthValue;
 using vm_detail::VmError;
 
+struct AggregateCleanupGuard {
+  const AggregateFunction* fn = nullptr;
+  AggregateState* st = nullptr;
+  ~AggregateCleanupGuard() {
+    if (fn != nullptr && st != nullptr && st->valid() && !st->finalized()) {
+      [[maybe_unused]] const auto cleanup = fn->Finalize(*st);
+    }
+  }
+};
+
 [[nodiscard]] int CompareOrderedValue(const SqlValue& left, const SqlValue& right,
                                       const Collation& collation, BytecodeSortOrder order,
                                       BytecodeNullPlacement null_placement) noexcept {
@@ -1025,15 +1035,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
               continue;
             }
             AggregateState state = inv_rt.aggregate_function->CreateState();
-            struct AggregateCleanupGuard {
-              const AggregateFunction* fn = nullptr;
-              AggregateState* st = nullptr;
-              ~AggregateCleanupGuard() {
-                if (fn != nullptr && st != nullptr && st->valid() && !st->finalized()) {
-                  [[maybe_unused]] const auto cleanup = fn->Finalize(*st);
-                }
-              }
-            };
             const AggregateCleanupGuard cleanup_guard{
                 .fn = inv_rt.aggregate_function,
                 .st = &state,
@@ -1074,15 +1075,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
               inv.exclude == BytecodeWindowFrameExclude::NoOthers &&
               inv_rt.aggregate_function->has_inverse()) {
             AggregateState state = inv_rt.aggregate_function->CreateState();
-            struct AggregateCleanupGuard {
-              const AggregateFunction* fn = nullptr;
-              AggregateState* st = nullptr;
-              ~AggregateCleanupGuard() {
-                if (fn != nullptr && st != nullptr && st->valid() && !st->finalized()) {
-                  [[maybe_unused]] const auto cleanup = fn->Finalize(*st);
-                }
-              }
-            };
             const AggregateCleanupGuard cleanup_guard{
                 .fn = inv_rt.aggregate_function,
                 .st = &state,

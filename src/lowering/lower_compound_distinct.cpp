@@ -1125,32 +1125,6 @@ LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
   return {};
 }
 
-LoweringResult<void> PlanLowerer::EmitDistinctOrderValue(const LogicalOrderValue& value,
-                                                         RegisterId destination) {
-  if (value.kind == LogicalOrderValueKind::InputField) {
-    if (value.expression.has_value() ||
-        value.field_index >= bound_select_->result_columns().size()) {
-      return std::unexpected(InternalFailure("DISTINCT order input field is invalid"));
-    }
-    return Append(CopyInstruction{
-        .input = RegisterId{read_registers_->result_block_first.value() + value.field_index},
-        .output = destination,
-    });
-  }
-  if (!value.expression.has_value() || value.field_index != 0U) {
-    return std::unexpected(InternalFailure("DISTINCT order expression is invalid"));
-  }
-  const BoundExpressionId expression = *value.expression;
-  auto home = EmitExpressionAtHome(expression);
-  if (!home.has_value()) {
-    return std::unexpected(std::move(home.error()));
-  }
-  return Append(CopyInstruction{
-      .input = *home,
-      .output = destination,
-  });
-}
-
 LoweringResult<void> PlanLowerer::EmitDistinctOrderedCandidate() {
   if (advanced_order_ == nullptr || !read_registers_->sorter.has_value() ||
       !read_registers_->sorter_record_first.has_value() ||
@@ -1166,7 +1140,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctOrderedCandidate() {
   const SorterId sorter = AssumeValue(read_registers_->sorter);
   const auto key_count = static_cast<std::uint32_t>(layout.key_values.size());
   for (std::size_t index = 0; index < layout.payload_values.size(); ++index) {
-    if (auto emitted = EmitDistinctOrderValue(
+    if (auto emitted = EmitOrderedLayoutValue(
             layout.payload_values[index],
             RegisterId{first.value() + key_count + static_cast<std::uint32_t>(index)});
         !emitted.has_value()) {
@@ -1175,7 +1149,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctOrderedCandidate() {
   }
   for (std::size_t index = 0; index < layout.key_values.size(); ++index) {
     if (auto emitted =
-            EmitDistinctOrderValue(layout.key_values[index],
+            EmitOrderedLayoutValue(layout.key_values[index],
                                    RegisterId{first.value() + static_cast<std::uint32_t>(index)});
         !emitted.has_value()) {
       return emitted;

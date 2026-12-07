@@ -26,11 +26,14 @@
 #include "modern_sqlite/storage/btree/database.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "vm_internal.hpp"
+#include "vm_kernel_helpers.hpp"
 #include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
 namespace {
 
+using vm_detail::ApplyFastIntBinaryOp;
+using vm_detail::EqualAsciiCaseInsensitive;
 using vm_detail::FastFilteredScanAggPlan;
 using vm_detail::FastFilterPred;
 using vm_detail::FastGlobalAggOp;
@@ -42,10 +45,14 @@ using vm_detail::FastReadColumn;
 using vm_detail::FastReadSourceKind;
 using vm_detail::FastStreamKind;
 using vm_detail::FastWindowQueryPlan;
+using vm_detail::FindOrAddReadCol;
+using vm_detail::IsBtreeReadCursor;
+using vm_detail::IsFastBuiltinAggregate;
 using vm_detail::JoinAggTerm;
 using vm_detail::kMaxFastAggregates;
 using vm_detail::kMaxFastFilterPreds;
 using vm_detail::kMaxFastReadCols;
+using vm_detail::ReadFastColumn;
 using vm_detail::RuntimeAggregate;
 using vm_detail::RuntimeCursor;
 using vm_detail::RuntimeWindow;
@@ -58,61 +65,8 @@ inline constexpr std::size_t kMaxFastHashJoinBuildRows = 65'536U;
 inline constexpr std::size_t kMaxFastWindowRows = 250'000U;
 inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
 
-[[nodiscard]] inline bool IsFastBuiltinAggregate(BuiltinAggregateKind kind) noexcept {
-  return kind == BuiltinAggregateKind::Count || kind == BuiltinAggregateKind::Sum ||
-         kind == BuiltinAggregateKind::Total || kind == BuiltinAggregateKind::Minimum ||
-         kind == BuiltinAggregateKind::Maximum || kind == BuiltinAggregateKind::Average;
-}
-
-[[nodiscard]] inline bool IsBtreeReadCursor(const BytecodeProgram& program, CursorId id) noexcept {
-  const auto storage = program.cursor(id).storage;
-  return storage == CursorStorageKind::RowIdTable || storage == CursorStorageKind::Index;
-}
-
 [[nodiscard]] inline bool IsSupportedIntBinaryOp(BinaryOperation op) noexcept {
-  return op == BinaryOperation::Add || op == BinaryOperation::Subtract ||
-         op == BinaryOperation::Multiply;
-}
-
-[[nodiscard]] inline bool ApplyFastIntBinaryOp(BinaryOperation op, std::int64_t lhs,
-                                               std::int64_t rhs, std::int64_t& out) noexcept {
-  switch (op) {
-    case BinaryOperation::Add:
-      if ((rhs > 0 && lhs > std::numeric_limits<std::int64_t>::max() - rhs) ||
-          (rhs < 0 && lhs < std::numeric_limits<std::int64_t>::min() - rhs)) {
-        return false;
-      }
-      out = lhs + rhs;
-      return true;
-    case BinaryOperation::Subtract:
-      if ((rhs < 0 && lhs > std::numeric_limits<std::int64_t>::max() + rhs) ||
-          (rhs > 0 && lhs < std::numeric_limits<std::int64_t>::min() + rhs)) {
-        return false;
-      }
-      out = lhs - rhs;
-      return true;
-    case BinaryOperation::Multiply: {
-      if (lhs == 0 || rhs == 0) {
-        out = 0;
-        return true;
-      }
-      if (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1) {
-        return false;
-      }
-      if (rhs == std::numeric_limits<std::int64_t>::min() && lhs == -1) {
-        return false;
-      }
-      const auto prod = static_cast<std::int64_t>(static_cast<std::uint64_t>(lhs) *
-                                                  static_cast<std::uint64_t>(rhs));
-      if (prod / rhs != lhs) {
-        return false;
-      }
-      out = prod;
-      return true;
-    }
-    default:
-      return false;
-  }
+  return vm_detail::IsBasicIntArithmeticOp(op);
 }
 
 [[nodiscard]] inline bool StepFastIntAgg(BuiltinAggregateKind kind, FastAggregateAccum& acc,
@@ -162,10 +116,6 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
   return false;
 }
 
-[[nodiscard]] inline std::int64_t SignExtendByte(std::uint8_t b) noexcept {
-  return (b & 0x80U) != 0U ? (static_cast<std::int64_t>(b) - 256) : static_cast<std::int64_t>(b);
-}
-
 [[nodiscard]] inline bool TryDecodeRecordFieldsFast(
     ByteView encoded, std::uint32_t need_mask, const std::array<std::uint8_t, 32>& field_to_slot,
     FastRecordScalar* out, bool allow_format4_ints) noexcept {
@@ -187,13 +137,8 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
     if (st >= 0x80U || st == 10U || st == 11U || (!allow_format4_ints && (st == 8U || st == 9U))) {
       return false;
     }
-    std::size_t sz = 0U;
-    if (st >= 12U) {
-      sz = static_cast<std::size_t>((st - 12U) >> 1U);
-    } else {
-      static constexpr std::array<std::uint8_t, 10> kSizes = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
-      sz = kSizes[st];
-    }
+    const std::size_t sz = st >= 12U ? static_cast<std::size_t>((st - 12U) >> 1U)
+                                     : static_cast<std::size_t>(RecordSmallSerialTypeByteSize(st));
     if (offset + sz > len || (pos + 1U == hdr && offset + sz != len)) {
       return false;
     }
@@ -202,67 +147,17 @@ inline constexpr std::size_t kMaximumLikePatternBytes = 50'000U;
       FastRecordScalar& dst = out[field_to_slot[field]];
       if (st == 0U) {
         dst.kind = FastRecordScalarKind::Null;
-      } else if (st == 8U || st == 9U) {
+      } else if (st == 8U || st == 9U || st <= 6U) {
         dst.kind = FastRecordScalarKind::Integer;
-        dst.integer_value = static_cast<std::int64_t>(st - 8U);
-      } else if (st <= 6U) {
-        const std::byte* const p = base + offset;
-        std::int64_t v = 0;
-        switch (st) {
-          case 1U:
-            v = SignExtendByte(std::to_integer<std::uint8_t>(p[0]));
-            break;
-          case 2U: {
-            std::uint16_t raw = 0U;
-            std::memcpy(&raw, p, sizeof(raw));
-            const std::uint16_t be =
-                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-            v = static_cast<std::int16_t>(be);
-            break;
-          }
-          case 3U: {
-            const std::int64_t b0 = SignExtendByte(std::to_integer<std::uint8_t>(p[0]));
-            const std::uint64_t u =
-                (std::bit_cast<std::uint64_t>(b0) << 16U) |
-                (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
-                static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2]));
-            v = std::bit_cast<std::int64_t>(u);
-            break;
-          }
-          case 4U: {
-            std::uint32_t raw = 0U;
-            std::memcpy(&raw, p, sizeof(raw));
-            const std::uint32_t be =
-                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-            v = static_cast<std::int32_t>(be);
-            break;
-          }
-          case 5U: {
-            const std::int64_t b0 = SignExtendByte(std::to_integer<std::uint8_t>(p[0]));
-            std::uint32_t low = 0U;
-            std::memcpy(&low, p + 2U, sizeof(low));
-            const std::uint32_t low_be =
-                std::endian::native == std::endian::little ? std::byteswap(low) : low;
-            const std::uint64_t u =
-                (std::bit_cast<std::uint64_t>(b0) << 40U) |
-                (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
-                static_cast<std::uint64_t>(low_be);
-            v = std::bit_cast<std::int64_t>(u);
-            break;
-          }
-          default: {
-            std::uint64_t raw = 0U;
-            std::memcpy(&raw, p, sizeof(raw));
-            const std::uint64_t be =
-                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-            v = std::bit_cast<std::int64_t>(be);
-            break;
-          }
-        }
-        dst.kind = FastRecordScalarKind::Integer;
-        dst.integer_value = v;
+        dst.integer_value = DecodeRecordSignedInt(base + offset, st);
       } else if (st == 7U) {
-        dst.kind = FastRecordScalarKind::Real;
+        const double dv = DecodeRecordReal(base + offset);
+        if (dv != dv) {
+          dst.kind = FastRecordScalarKind::Null;
+        } else {
+          dst.kind = FastRecordScalarKind::Real;
+          dst.real_value = dv;
+        }
       } else {
         dst.kind = (st & 1U) != 0U ? FastRecordScalarKind::Text : FastRecordScalarKind::Blob;
         dst.bytes_value = ByteView{base + offset, sz};
@@ -375,70 +270,10 @@ struct CompiledLikePred {
   return runtime_detail::MatchLikeUtf8(cp.full_pattern, txt);
 }
 
-[[nodiscard]] std::optional<FastReadColumn> TryDecodeReadSource(const BytecodeProgram& program,
-                                                                CursorId cursor,
-                                                                const Instruction& insn,
-                                                                RegisterId& out_reg) noexcept {
-  if (const auto* rr = std::get_if<ReadRowIdInstruction>(&insn); rr != nullptr) {
-    if (rr->cursor != cursor) {
-      return std::nullopt;
-    }
-    out_reg = rr->output;
-    return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0};
-  }
-  if (const auto* rf = std::get_if<ReadFieldInstruction>(&insn); rf != nullptr) {
-    if (rf->cursor != cursor || rf->missing_value_affinity.has_value()) {
-      return std::nullopt;
-    }
-    const ReadCursorDescriptor& cdesc = program.cursor(cursor);
-    if (rf->field.value() >= cdesc.fields.size()) {
-      return std::nullopt;
-    }
-    const CursorFieldSource& src = cdesc.fields[rf->field.value()];
-    if (src.kind == CursorFieldSourceKind::RowId) {
-      out_reg = rf->output;
-      return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0};
-    }
-    if (src.kind == CursorFieldSourceKind::RecordField &&
-        src.record_field <= kMaxInlineFieldIndex &&
-        src.missing_value_kind == MissingFieldValueKind::Null) {
-      out_reg = rf->output;
-      return FastReadColumn{.kind = FastReadSourceKind::RecordField,
-                            .record_field = src.record_field};
-    }
-  }
-  return std::nullopt;
-}
-
-[[nodiscard]] inline FastRecordScalar ReadFastColumn(ByteView payload, std::int64_t rowid,
-                                                     bool has_rowid, const FastReadColumn& col,
-                                                     bool allow_format4) noexcept {
-  if (col.kind == FastReadSourceKind::RowId) {
-    if (!has_rowid) {
-      return {};
-    }
-    return FastRecordScalar{
-        .kind = FastRecordScalarKind::Integer,
-        .integer_value = rowid,
-    };
-  }
-  return TryReadInlineRecordField(payload, col.record_field, allow_format4);
-}
-
-[[nodiscard]] std::uint8_t FindOrAddReadCol(std::array<FastReadColumn, kMaxFastReadCols>& cols,
-                                            std::uint8_t& count,
-                                            const FastReadColumn& target) noexcept {
-  for (std::uint8_t i = 0U; i < count; ++i) {
-    if (cols[i].kind == target.kind && cols[i].record_field == target.record_field) {
-      return i;
-    }
-  }
-  if (count >= kMaxFastReadCols) {
-    return static_cast<std::uint8_t>(kMaxFastReadCols);
-  }
-  const std::uint8_t slot = count++;
-  cols[slot] = target;
-  return slot;
+[[nodiscard]] inline std::optional<FastReadColumn> TryDecodeReadSource(
+    const BytecodeProgram& program, CursorId cursor, const Instruction& insn,
+    RegisterId& out_reg) noexcept {
+  return vm_detail::TryDecodeReadSource(program, cursor, insn, out_reg, kMaxInlineFieldIndex);
 }
 
 [[nodiscard]] inline std::uint64_t MixHash64(std::int64_t key) noexcept {
@@ -511,20 +346,6 @@ struct CompiledLikePred {
     default:
       return false;
   }
-}
-
-[[nodiscard]] inline bool EqualsAsciiCaseInsensitive(std::string_view a,
-                                                     std::string_view b) noexcept {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < a.size(); ++i) {
-    if (runtime_detail::kAsciiLowerTable[static_cast<unsigned char>(a[i])] !=
-        runtime_detail::kAsciiLowerTable[static_cast<unsigned char>(b[i])]) {
-      return false;
-    }
-  }
-  return true;
 }
 
 // ============================================================================
@@ -634,7 +455,7 @@ struct CompiledLikePred {
       if (const auto* call = std::get_if<CallScalarInstruction>(&insns[pos]); call != nullptr) {
         if (pos + 1U >= next_idx || plan.pred_count >= kMaxFastFilterPreds ||
             call->argument_count != 2U || call->first_argument.value() + 1U >= kMaxRegs ||
-            !EqualsAsciiCaseInsensitive(program.symbol(call->function), "like")) {
+            !EqualAsciiCaseInsensitive(program.symbol(call->function), "like")) {
           valid = false;
           break;
         }

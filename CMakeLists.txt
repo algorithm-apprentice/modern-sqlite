@@ -1530,6 +1530,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_join_filter_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_kernel_helpers.hpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/read_performance.cpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/native_parser_adapter.c"
   "${PROJECT_SOURCE_DIR}/benchmarks/native_parser_adapter.h"

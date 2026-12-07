@@ -672,5 +672,76 @@ TEST(AlterTable, CommitHookFiresAndCustomFunctionWorksInAddColumnCheck) {
           .has_value());
 }
 
+TEST(AlterTable, FastVmKernelsPreserveAddedColumnDefaultsAndRealAndReverseRanges) {
+  TempDatabase db{"alter-fast-kernels"};
+  auto session = Must(WriteSession::Open(db.path().string()));
+
+  // Fast scan aggregate and point lookup kernels must honor ADD COLUMN ... DEFAULT values.
+  Exec(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, r REAL)");
+  Exec(session, "INSERT INTO t VALUES (1, 10, 1.5), (2, 20, 2.5), (3, 30, 9e999 - 9e999)");
+  Exec(session, "CREATE INDEX idx_k ON t(k)");
+  Exec(session, "ALTER TABLE t ADD COLUMN d INT DEFAULT 42");
+
+  EXPECT_EQ((std::vector<std::string>{"126|3|42|42"}),
+            QueryRows(session, "SELECT SUM(d), COUNT(d), MIN(d), MAX(d) FROM t"));
+  EXPECT_EQ((std::vector<std::string>{"42"}), QueryRows(session, "SELECT d FROM t WHERE id = 1"));
+  EXPECT_EQ((std::vector<std::string>{"84"}),
+            QueryRows(session, "SELECT SUM(d) FROM t WHERE k BETWEEN 10 AND 20"));
+
+  // Bulk index build over an added column with a non-NULL default must index the default value.
+  Exec(session, "CREATE INDEX idx_d ON t(d)");
+  EXPECT_EQ((std::vector<std::string>{"3"}),
+            QueryRows(session, "SELECT COUNT(*) FROM t WHERE d = 42"));
+
+  // Reverse index range aggregates (ASC & DESC indexes + 2-column composite bounds).
+  Exec(session, "CREATE TABLE rev(id INTEGER PRIMARY KEY, k INT, k2 INT, v INT)");
+  Exec(session,
+       "INSERT INTO rev VALUES (1, 10, 1, 1), (2, 20, 2, 2), (3, 20, 5, 4), "
+       "(4, 30, 3, 8), (5, 40, 4, 16)");
+  Exec(session, "CREATE INDEX idx_rev_k_desc ON rev(k DESC)");
+  Exec(session, "CREATE INDEX idx_rev_comp ON rev(k, k2 DESC)");
+  EXPECT_EQ((std::vector<std::string>{"30"}),
+            QueryRows(session, "SELECT SUM(v) FROM rev WHERE k >= 20 ORDER BY k DESC"));
+  EXPECT_EQ((std::vector<std::string>{"24"}),
+            QueryRows(session, "SELECT SUM(v) FROM rev WHERE k > 20 ORDER BY k DESC"));
+  EXPECT_EQ((std::vector<std::string>{"15"}),
+            QueryRows(session, "SELECT SUM(v) FROM rev WHERE k <= 30 ORDER BY k DESC"));
+  EXPECT_EQ((std::vector<std::string>{"7"}),
+            QueryRows(session, "SELECT SUM(v) FROM rev WHERE k < 30 ORDER BY k DESC"));
+  EXPECT_EQ((std::vector<std::string>{"6"}),
+            QueryRows(session, "SELECT SUM(v) FROM rev WHERE k = 20 AND k2 >= 2 AND k2 <= 5"));
+  EXPECT_EQ((std::vector<std::string>{"2"}),
+            QueryRows(session, "SELECT SUM(v) FROM rev WHERE k = 20 AND k2 >= 1 AND k2 < 5"));
+
+  // Join aggregate COUNT(added_col) on NULL-default added column + wide (>60B) fallback row.
+  Exec(session, "CREATE TABLE j_outer(id INTEGER PRIMARY KEY, k INT, v INT)");
+  Exec(session, "CREATE TABLE j_inner(id INTEGER PRIMARY KEY, k INT, pad TEXT)");
+  Exec(session, "CREATE INDEX idx_j_inner_k ON j_inner(k)");
+  Exec(session, "INSERT INTO j_outer VALUES (1, 10, 5), (2, 20, 7)");
+  Exec(session,
+       "INSERT INTO j_inner VALUES (1, 10, 'short'), "
+       "(2, 20, '0123456789012345678901234567890123456789012345678901234567890123456789')");
+  Exec(session, "ALTER TABLE j_inner ADD COLUMN extra INT");
+  EXPECT_EQ((std::vector<std::string>{"2|0|NULL"}),
+            QueryRows(session,
+                      "SELECT COUNT(*), COUNT(b.extra), SUM(b.extra + a.v) "
+                      "FROM j_outer a JOIN j_inner b ON a.k = b.k"));
+  Exec(session, "INSERT INTO j_inner VALUES (3, 10, 'x', 9)");
+  EXPECT_EQ((std::vector<std::string>{"3|1|14"}),
+            QueryRows(session,
+                      "SELECT COUNT(*), COUNT(b.extra), SUM(b.extra + a.v) "
+                      "FROM j_outer a JOIN j_inner b ON a.k = b.k"));
+
+  // Filtered scan kernel over REAL column including IEEE NaN (canonicalized to SQL NULL).
+  EXPECT_EQ((std::vector<std::string>{"2|4"}),
+            QueryRows(session, "SELECT COUNT(r), SUM(r) FROM t WHERE k >= 10"));
+  EXPECT_EQ((std::vector<std::string>{"real|1.5", "real|2.5", "null|NULL"}),
+            QueryRows(session, "SELECT typeof(r), r FROM t ORDER BY id"));
+  EXPECT_EQ((std::vector<std::string>{"1"}),
+            QueryRows(session, "SELECT COUNT(*) FROM t WHERE r IS NULL AND k >= 10"));
+  EXPECT_EQ((std::vector<std::string>{"1"}),
+            QueryRows(session, "SELECT COUNT(*) FROM t WHERE r > 2.0 AND k >= 10"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

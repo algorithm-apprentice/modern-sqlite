@@ -35,9 +35,10 @@ namespace {
   return std::nullopt;
 }
 
-class AggregateModifierEmitter final {
+class AggregateModifierEmitter final : private ProgramBuilderEmitter {
  public:
-  explicit AggregateModifierEmitter(const AggregateModifierInput& input) noexcept : input_(input) {
+  explicit AggregateModifierEmitter(const AggregateModifierInput& input) noexcept
+      : ProgramBuilderEmitter(input.builder), input_(input) {
     assert(input_.runtimes.size() == input_.invocations.size());
   }
 
@@ -195,46 +196,6 @@ class AggregateModifierEmitter final {
   }
 
  private:
-  [[nodiscard]] LoweringResult<void> Append(Instruction instruction) {
-    auto appended = ConvertProgramResult(input_.builder.Append(instruction),
-                                         "unable to append a bytecode instruction");
-    if (!appended.has_value()) {
-      return std::unexpected(std::move(appended.error()));
-    }
-    return {};
-  }
-
-  [[nodiscard]] LoweringResult<Label> CreateLabel() {
-    return ConvertProgramResult(input_.builder.CreateLabel(), "unable to create a bytecode label");
-  }
-
-  [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
-    auto bound =
-        ConvertProgramResult(input_.builder.BindLabel(label), "unable to bind a bytecode label");
-    if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
-    }
-    return {};
-  }
-
-  [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
-    auto emitted = ConvertProgramResult(input_.builder.EmitJump(target), kEmitJumpFailureDetail);
-    if (!emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
-    }
-    return {};
-  }
-
-  [[nodiscard]] LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
-                                                Label target) {
-    auto emitted = ConvertProgramResult(input_.builder.EmitJumpIf(input, condition, target),
-                                        kEmitConditionalJumpFailureDetail);
-    if (!emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
-    }
-    return {};
-  }
-
   [[nodiscard]] const AggregateModifierRuntime& Runtime(
       BoundAggregateInvocationId invocation_id) const noexcept {
     assert(invocation_id.value() < input_.runtimes.size());

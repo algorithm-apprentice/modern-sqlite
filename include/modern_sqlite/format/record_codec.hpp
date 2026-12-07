@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_FORMAT_RECORD_CODEC_HPP_
 #define MODERN_SQLITE_FORMAT_RECORD_CODEC_HPP_
 
+#include <array>
 #include <bit>
 #include <compare>
 #include <cstddef>
@@ -189,6 +190,176 @@ struct RecordColumnField {
   [[nodiscard]] SqlValueType type() const noexcept;
 };
 
+struct RecordIntSpec {
+  std::uint8_t serial_type = 0;
+  std::uint8_t byte_len = 0;
+};
+
+[[nodiscard]] constexpr std::uint8_t RecordSmallSerialTypeByteSize(
+    std::uint8_t serial_type) noexcept {
+  constexpr std::array<std::uint8_t, 12> kSizes{0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0};
+  return serial_type < kSizes.size() ? kSizes[serial_type] : 0U;
+}
+
+[[nodiscard]] constexpr bool IsRecordIntSerialType(std::uint8_t serial_type,
+                                                   bool allow_const_ints = true) noexcept {
+  return (serial_type >= 1U && serial_type <= 6U) ||
+         (allow_const_ints && (serial_type == 8U || serial_type == 9U));
+}
+
+[[nodiscard]] constexpr RecordIntSpec SelectRecordIntSpec(std::int64_t value,
+                                                          bool allow_const_ints = true) noexcept {
+  if (allow_const_ints) {
+    if (value == 0) {
+      return RecordIntSpec{.serial_type = 8U, .byte_len = 0U};
+    }
+    if (value == 1) {
+      return RecordIntSpec{.serial_type = 9U, .byte_len = 0U};
+    }
+  }
+  const auto bits = static_cast<std::uint64_t>(value);
+  const std::uint64_t magnitude = value < 0 ? ~bits : bits;
+  if (magnitude <= 127U) {
+    return RecordIntSpec{.serial_type = 1U, .byte_len = 1U};
+  }
+  if (magnitude <= 32767U) {
+    return RecordIntSpec{.serial_type = 2U, .byte_len = 2U};
+  }
+  if (magnitude <= 8388607U) {
+    return RecordIntSpec{.serial_type = 3U, .byte_len = 3U};
+  }
+  if (magnitude <= 2147483647U) {
+    return RecordIntSpec{.serial_type = 4U, .byte_len = 4U};
+  }
+  if (magnitude <= 140737488355327ULL) {
+    return RecordIntSpec{.serial_type = 5U, .byte_len = 6U};
+  }
+  return RecordIntSpec{.serial_type = 6U, .byte_len = 8U};
+}
+
+[[nodiscard]] inline std::int64_t DecodeRecordSignedInt(const std::byte* data,
+                                                        std::uint8_t serial_type) noexcept {
+  switch (serial_type) {
+    case 1U:
+      return static_cast<std::int8_t>(std::to_integer<std::uint8_t>(data[0]));
+    case 2U: {
+      std::uint16_t raw = 0U;
+      std::memcpy(&raw, data, sizeof(raw));
+      return static_cast<std::int16_t>(
+          std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
+    }
+    case 3U: {
+      const auto b0 = static_cast<std::int64_t>(
+          static_cast<std::int8_t>(std::to_integer<std::uint8_t>(data[0])));
+      return std::bit_cast<std::int64_t>(
+          (std::bit_cast<std::uint64_t>(b0) << 16U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(data[1])) << 8U) |
+          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(data[2])));
+    }
+    case 4U: {
+      std::uint32_t raw = 0U;
+      std::memcpy(&raw, data, sizeof(raw));
+      return static_cast<std::int32_t>(
+          std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
+    }
+    case 5U: {
+      const auto b0 = static_cast<std::int64_t>(
+          static_cast<std::int8_t>(std::to_integer<std::uint8_t>(data[0])));
+      std::uint32_t low = 0U;
+      std::memcpy(&low, data + 2U, sizeof(low));
+      const std::uint32_t low_be =
+          std::endian::native == std::endian::little ? std::byteswap(low) : low;
+      return std::bit_cast<std::int64_t>(
+          (std::bit_cast<std::uint64_t>(b0) << 40U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(data[1])) << 32U) |
+          static_cast<std::uint64_t>(low_be));
+    }
+    case 6U: {
+      std::uint64_t raw = 0U;
+      std::memcpy(&raw, data, sizeof(raw));
+      return std::bit_cast<std::int64_t>(
+          std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
+    }
+    case 8U:
+      return 0;
+    case 9U:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+[[nodiscard]] inline std::int64_t DecodeRecordSignedIntFast(ByteView avail_bytes,
+                                                            std::uint8_t serial_type) noexcept {
+  if (serial_type == 8U || serial_type == 9U) {
+    return static_cast<std::int64_t>(serial_type - 8U);
+  }
+  if (avail_bytes.size() >= 8U && serial_type >= 1U && serial_type <= 6U) {
+    constexpr std::array<std::uint8_t, 7> kRightShift{0, 56, 48, 40, 32, 16, 0};
+    std::uint64_t raw = 0U;
+    std::memcpy(&raw, avail_bytes.data(), sizeof(raw));
+    const std::uint64_t be = std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+    const std::uint8_t shift = kRightShift[serial_type];
+    const std::uint64_t shifted = be >> shift;
+    const std::uint64_t sign_bit = std::uint64_t{1} << (63U - shift);
+    return std::bit_cast<std::int64_t>((shifted ^ sign_bit) - sign_bit);
+  }
+  return DecodeRecordSignedInt(avail_bytes.data(), serial_type);
+}
+
+inline void EncodeRecordSignedInt(std::byte* dst, std::int64_t value,
+                                  std::uint8_t byte_len) noexcept {
+  const auto bits = std::bit_cast<std::uint64_t>(value);
+  switch (byte_len) {
+    case 0U:
+      return;
+    case 1U:
+      dst[0] = static_cast<std::byte>(bits & 0xFFU);
+      return;
+    case 2U: {
+      const auto u16 = static_cast<std::uint16_t>(bits);
+      const std::uint16_t be =
+          std::endian::native == std::endian::little ? std::byteswap(u16) : u16;
+      std::memcpy(dst, &be, sizeof(be));
+      return;
+    }
+    case 3U:
+      dst[0] = static_cast<std::byte>((bits >> 16U) & 0xFFU);
+      dst[1] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
+      dst[2] = static_cast<std::byte>(bits & 0xFFU);
+      return;
+    case 4U: {
+      const auto u32 = static_cast<std::uint32_t>(bits);
+      const std::uint32_t be =
+          std::endian::native == std::endian::little ? std::byteswap(u32) : u32;
+      std::memcpy(dst, &be, sizeof(be));
+      return;
+    }
+    case 6U: {
+      dst[0] = static_cast<std::byte>((bits >> 40U) & 0xFFU);
+      dst[1] = static_cast<std::byte>((bits >> 32U) & 0xFFU);
+      const auto low32 = static_cast<std::uint32_t>(bits);
+      const std::uint32_t be =
+          std::endian::native == std::endian::little ? std::byteswap(low32) : low32;
+      std::memcpy(dst + 2U, &be, sizeof(be));
+      return;
+    }
+    default: {
+      const std::uint64_t be =
+          std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
+      std::memcpy(dst, &be, sizeof(be));
+      return;
+    }
+  }
+}
+
+[[nodiscard]] inline double DecodeRecordReal(const std::byte* data) noexcept {
+  std::uint64_t raw = 0U;
+  std::memcpy(&raw, data, sizeof(raw));
+  const std::uint64_t bits = std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+  return std::bit_cast<double>(bits);
+}
+
 enum class FastRecordScalarKind : std::uint8_t {
   Fallback,
   Missing,
@@ -277,13 +448,8 @@ class RecordColumnLayout final {
           }
           return {};
         }
-        std::uint32_t sz = 0U;
-        if (st >= 12U) {
-          sz = static_cast<std::uint32_t>((st - 12U) >> 1U);
-        } else {
-          static constexpr std::uint8_t kSizes[10] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
-          sz = kSizes[st];
-        }
+        const std::uint32_t sz = st >= 12U ? static_cast<std::uint32_t>((st - 12U) >> 1U)
+                                           : RecordSmallSerialTypeByteSize(st);
         fields_[parsed] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
         offset += sz;
         ++pos;
@@ -307,29 +473,14 @@ class RecordColumnLayout final {
     if (st == 0U) {
       return FastRecordScalar{.kind = FastRecordScalarKind::Null};
     }
-    if (st == 8U || st == 9U) {
+    if (st == 8U || st == 9U || st <= 6U) {
       return FastRecordScalar{
           .kind = FastRecordScalarKind::Integer,
-          .integer_value = static_cast<std::int64_t>(st - 8U),
+          .integer_value = DecodeRecordSignedInt(base + e.offset, static_cast<std::uint8_t>(st)),
       };
     }
-    if (st <= 6U) {
-      const std::byte* const p = base + e.offset;
-      std::int64_t v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
-      const std::uint32_t n = st <= 4U ? st : (st == 5U ? 6U : 8U);
-      for (std::uint32_t i = 1U; i < n; ++i) {
-        v = static_cast<std::int64_t>((static_cast<std::uint64_t>(v) << 8U) |
-                                      std::to_integer<std::uint8_t>(p[i]));
-      }
-      return FastRecordScalar{.kind = FastRecordScalarKind::Integer, .integer_value = v};
-    }
     if (st == 7U) {
-      const std::byte* const p = base + e.offset;
-      std::uint64_t bits = 0U;
-      for (std::uint32_t i = 0U; i < 8U; ++i) {
-        bits = (bits << 8U) | std::to_integer<std::uint8_t>(p[i]);
-      }
-      const double dv = std::bit_cast<double>(bits);
+      const double dv = DecodeRecordReal(base + e.offset);
       if (dv != dv) {
         return FastRecordScalar{.kind = FastRecordScalarKind::Null};
       }
@@ -375,63 +526,17 @@ class RecordColumnLayout final {
     const std::uint8_t st0 = std::to_integer<std::uint8_t>(base[1]);
     const std::uint8_t st1 = std::to_integer<std::uint8_t>(base[2]);
     if (static_cast<std::uint8_t>(st0 - 1U) <= 5U && static_cast<std::uint8_t>(st1 - 1U) <= 5U) {
-      const std::size_t sz0 = st0 <= 4U ? st0 : static_cast<std::size_t>((st0 - 2U) << 1U);
-      const std::size_t sz1 = st1 <= 4U ? st1 : static_cast<std::size_t>((st1 - 2U) << 1U);
+      const std::size_t sz0 = RecordSmallSerialTypeByteSize(st0);
+      const std::size_t sz1 = RecordSmallSerialTypeByteSize(st1);
       if (3U + sz0 + sz1 != len) {
         return {};
       }
       const std::uint8_t st = index == 0U ? st0 : st1;
       const std::byte* const p = base + (index == 0U ? 3U : 3U + sz0);
-      std::int64_t v = 0;
-      switch (st) {
-        case 1U:
-          v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
-          break;
-        case 2U: {
-          std::uint16_t raw = 0U;
-          std::memcpy(&raw, p, sizeof(raw));
-          v = static_cast<std::int16_t>(
-              std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
-          break;
-        }
-        case 3U: {
-          const auto b0 = static_cast<std::int64_t>(
-              static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0])));
-          v = std::bit_cast<std::int64_t>(
-              (std::bit_cast<std::uint64_t>(b0) << 16U) |
-              (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
-              static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2])));
-          break;
-        }
-        case 4U: {
-          std::uint32_t raw = 0U;
-          std::memcpy(&raw, p, sizeof(raw));
-          v = static_cast<std::int32_t>(
-              std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
-          break;
-        }
-        case 5U: {
-          const auto b0 = static_cast<std::int64_t>(
-              static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0])));
-          std::uint32_t low = 0U;
-          std::memcpy(&low, p + 2U, sizeof(low));
-          const std::uint32_t low_be =
-              std::endian::native == std::endian::little ? std::byteswap(low) : low;
-          v = std::bit_cast<std::int64_t>(
-              (std::bit_cast<std::uint64_t>(b0) << 40U) |
-              (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
-              static_cast<std::uint64_t>(low_be));
-          break;
-        }
-        default: {
-          std::uint64_t raw = 0U;
-          std::memcpy(&raw, p, sizeof(raw));
-          v = std::bit_cast<std::int64_t>(
-              std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
-          break;
-        }
-      }
-      return FastRecordScalar{.kind = FastRecordScalarKind::Integer, .integer_value = v};
+      return FastRecordScalar{
+          .kind = FastRecordScalarKind::Integer,
+          .integer_value = DecodeRecordSignedInt(p, st),
+      };
     }
   }
   std::size_t pos = 1U;
@@ -442,13 +547,8 @@ class RecordColumnLayout final {
     if (st >= 0x80U || st == 10U || st == 11U || (!allow_format4_ints && (st == 8U || st == 9U))) {
       return {};
     }
-    std::size_t sz = 0U;
-    if (st >= 12U) {
-      sz = static_cast<std::size_t>((st - 12U) >> 1U);
-    } else {
-      static constexpr std::uint8_t kSizes[10] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
-      sz = kSizes[st];
-    }
+    const std::size_t sz = st >= 12U ? static_cast<std::size_t>((st - 12U) >> 1U)
+                                     : static_cast<std::size_t>(RecordSmallSerialTypeByteSize(st));
     if (offset + sz > len || (pos + 1U == hdr && offset + sz != len)) {
       return {};
     }
@@ -456,76 +556,14 @@ class RecordColumnLayout final {
       if (st == 0U) {
         return FastRecordScalar{.kind = FastRecordScalarKind::Null};
       }
-      if (st == 8U || st == 9U) {
+      if (st == 8U || st == 9U || st <= 6U) {
         return FastRecordScalar{
             .kind = FastRecordScalarKind::Integer,
-            .integer_value = static_cast<std::int64_t>(st - 8U),
+            .integer_value = DecodeRecordSignedInt(base + offset, st),
         };
       }
-      if (st <= 6U) {
-        const std::byte* const p = base + offset;
-        std::int64_t v = 0;
-        switch (st) {
-          case 1U:
-            v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
-            break;
-          case 2U: {
-            std::uint16_t raw = 0U;
-            std::memcpy(&raw, p, sizeof(raw));
-            const std::uint16_t be =
-                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-            v = static_cast<std::int16_t>(be);
-            break;
-          }
-          case 3U: {
-            const auto b0 = static_cast<std::int64_t>(
-                static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0])));
-            const std::uint64_t u =
-                (std::bit_cast<std::uint64_t>(b0) << 16U) |
-                (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
-                static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2]));
-            v = std::bit_cast<std::int64_t>(u);
-            break;
-          }
-          case 4U: {
-            std::uint32_t raw = 0U;
-            std::memcpy(&raw, p, sizeof(raw));
-            const std::uint32_t be =
-                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-            v = static_cast<std::int32_t>(be);
-            break;
-          }
-          case 5U: {
-            const auto b0 = static_cast<std::int64_t>(
-                static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0])));
-            std::uint32_t low = 0U;
-            std::memcpy(&low, p + 2U, sizeof(low));
-            const std::uint32_t low_be =
-                std::endian::native == std::endian::little ? std::byteswap(low) : low;
-            const std::uint64_t u =
-                (std::bit_cast<std::uint64_t>(b0) << 40U) |
-                (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
-                static_cast<std::uint64_t>(low_be);
-            v = std::bit_cast<std::int64_t>(u);
-            break;
-          }
-          default: {
-            std::uint64_t raw = 0U;
-            std::memcpy(&raw, p, sizeof(raw));
-            const std::uint64_t be =
-                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-            v = std::bit_cast<std::int64_t>(be);
-            break;
-          }
-        }
-        return FastRecordScalar{.kind = FastRecordScalarKind::Integer, .integer_value = v};
-      }
       if (st == 7U) {
-        std::uint64_t raw = 0U;
-        std::memcpy(&raw, base + offset, sizeof(raw));
-        const std::uint64_t bits =
-            std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-        const double dv = std::bit_cast<double>(bits);
+        const double dv = DecodeRecordReal(base + offset);
         if (dv != dv) {
           return FastRecordScalar{.kind = FastRecordScalarKind::Null};
         }
@@ -540,7 +578,7 @@ class RecordColumnLayout final {
     ++pos;
     ++field;
   }
-  return {};
+  return FastRecordScalar{.kind = FastRecordScalarKind::Missing};
 }
 
 [[nodiscard]] inline bool TryDecodeTwoInt64Record(ByteView encoded, std::int64_t& first_out,
@@ -556,32 +594,17 @@ class RecordColumnLayout final {
   }
   const std::uint8_t st0 = std::to_integer<std::uint8_t>(base[1]);
   const std::uint8_t st1 = std::to_integer<std::uint8_t>(base[2]);
-  const auto is_fast_int = [allow_format4_ints](std::uint8_t st) noexcept -> bool {
-    return (st >= 1U && st <= 6U) || (allow_format4_ints && (st == 8U || st == 9U));
-  };
-  if (!is_fast_int(st0) || !is_fast_int(st1)) {
+  if (!IsRecordIntSerialType(st0, allow_format4_ints) ||
+      !IsRecordIntSerialType(st1, allow_format4_ints)) {
     return false;
   }
-  static constexpr std::uint8_t kSizes[10] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
-  const std::size_t sz0 = kSizes[st0];
-  const std::size_t sz1 = kSizes[st1];
+  const std::size_t sz0 = RecordSmallSerialTypeByteSize(st0);
+  const std::size_t sz1 = RecordSmallSerialTypeByteSize(st1);
   if (3U + sz0 + sz1 != len) {
     return false;
   }
-  const auto decode_int = [](const std::byte* p, std::uint8_t st,
-                             std::size_t sz) noexcept -> std::int64_t {
-    if (st == 8U || st == 9U) {
-      return static_cast<std::int64_t>(st - 8U);
-    }
-    std::int64_t v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
-    for (std::size_t i = 1U; i < sz; ++i) {
-      v = static_cast<std::int64_t>((static_cast<std::uint64_t>(v) << 8U) |
-                                    std::to_integer<std::uint8_t>(p[i]));
-    }
-    return v;
-  };
-  first_out = decode_int(base + 3U, st0, sz0);
-  second_out = decode_int(base + 3U + sz0, st1, sz1);
+  first_out = DecodeRecordSignedInt(base + 3U, st0);
+  second_out = DecodeRecordSignedInt(base + 3U + sz0, st1);
   return true;
 }
 

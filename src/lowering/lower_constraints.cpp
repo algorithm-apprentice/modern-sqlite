@@ -11,6 +11,16 @@
 #include "plan_lowerer_internal.hpp"
 
 namespace modern_sqlite::lowering_detail {
+namespace {
+
+template <typename T>
+struct ScopedRestore {
+  T& slot;
+  T previous;
+  ~ScopedRestore() { slot = std::move(previous); }
+};
+
+}  // namespace
 
 ConflictAction PlanLowerer::EffectiveConflictAction(ConflictAction statement_conflict,
                                                     ConflictAction constraint_conflict) noexcept {
@@ -413,6 +423,36 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
   return {};
 }
 
+LoweringResult<void> PlanLowerer::EmitStrictColumnCheck(
+    RegisterId value, std::string_view type_name, std::string_view table_name,
+    std::string_view column_name, bool mark_may_abort, std::string_view may_abort_detail) {
+  const StrictColumnType strict_type = lowering_internal::ParseStrictColumnType(type_name);
+  if (strict_type == StrictColumnType::Any) {
+    return {};
+  }
+  auto msg_const =
+      AddConstant(SqlValue::Text("cannot store value in " + std::string{type_name} + " column " +
+                                 std::string{table_name} + "." + std::string{column_name}));
+  if (!msg_const.has_value()) {
+    return std::unexpected(msg_const.error());
+  }
+  if (auto emitted = Append(StrictTypeCheckInstruction{
+          .value = value,
+          .message = *msg_const,
+          .type = strict_type,
+      });
+      !emitted.has_value()) {
+    return emitted;
+  }
+  if (mark_may_abort) {
+    if (auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(), may_abort_detail);
+        !marked.has_value()) {
+      return marked;
+    }
+  }
+  return {};
+}
+
 LoweringResult<void> PlanLowerer::EmitStrictTypeChecks(const BoundMutationTarget& target,
                                                        RegisterId first_value_register,
                                                        bool skip_generated) {
@@ -427,37 +467,12 @@ LoweringResult<void> PlanLowerer::EmitStrictTypeChecks(const BoundMutationTarget
     if (skip_generated && col.generated_kind != GeneratedColumnKind::None) {
       continue;
     }
-    const std::string_view type_name = *col.declared_type;
-    StrictColumnType strict_type = StrictColumnType::Any;
-    if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
-      strict_type = StrictColumnType::Int;
-    } else if (CatalogNamesEqual(type_name, "REAL")) {
-      strict_type = StrictColumnType::Real;
-    } else if (CatalogNamesEqual(type_name, "TEXT")) {
-      strict_type = StrictColumnType::Text;
-    } else if (CatalogNamesEqual(type_name, "BLOB")) {
-      strict_type = StrictColumnType::Blob;
-    } else {
-      continue;
-    }
-    auto msg_const =
-        AddConstant(SqlValue::Text("cannot store value in " + std::string{type_name} + " column " +
-                                   std::string{target.table_name} + "." + std::string{col.name}));
-    if (!msg_const.has_value()) {
-      return std::unexpected(msg_const.error());
-    }
-    if (auto emitted = Append(StrictTypeCheckInstruction{
-            .value = RegisterId{static_cast<std::uint32_t>(first_value_register.value() + col_idx)},
-            .message = *msg_const,
-            .type = strict_type,
-        });
-        !emitted.has_value()) {
-      return emitted;
-    }
-    if (auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
-                                           "unable to mark STRICT type check as may-abort");
-        !marked.has_value()) {
-      return marked;
+    if (auto checked = EmitStrictColumnCheck(
+            RegisterId{static_cast<std::uint32_t>(first_value_register.value() + col_idx)},
+            *col.declared_type, target.table_name, col.name, /*mark_may_abort=*/true,
+            "unable to mark STRICT type check as may-abort");
+        !checked.has_value()) {
+      return checked;
     }
   }
   return {};
@@ -470,12 +485,7 @@ LoweringResult<void> PlanLowerer::EmitGeneratedColumns(const BoundMutationTarget
   if (target.generated_columns.empty()) {
     return {};
   }
-  struct RestoreCheckBinding {
-    std::optional<CheckRegisterBinding>& slot;
-    std::optional<CheckRegisterBinding> previous;
-    ~RestoreCheckBinding() { slot = previous; }
-  };
-  const RestoreCheckBinding restore{
+  const ScopedRestore restore{
       .slot = check_register_binding_,
       .previous = std::exchange(check_register_binding_,
                                 CheckRegisterBinding{
@@ -508,37 +518,11 @@ LoweringResult<void> PlanLowerer::EmitGeneratedColumns(const BoundMutationTarget
       }
     }
     if (target.strict && col.declared_type.has_value()) {
-      const std::string_view type_name = *col.declared_type;
-      StrictColumnType strict_type = StrictColumnType::Any;
-      if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
-        strict_type = StrictColumnType::Int;
-      } else if (CatalogNamesEqual(type_name, "REAL")) {
-        strict_type = StrictColumnType::Real;
-      } else if (CatalogNamesEqual(type_name, "TEXT")) {
-        strict_type = StrictColumnType::Text;
-      } else if (CatalogNamesEqual(type_name, "BLOB")) {
-        strict_type = StrictColumnType::Blob;
-      }
-      if (strict_type != StrictColumnType::Any) {
-        auto msg_const = AddConstant(
-            SqlValue::Text("cannot store value in " + std::string{type_name} + " column " +
-                           std::string{target.table_name} + "." + std::string{col.name}));
-        if (!msg_const.has_value()) {
-          return std::unexpected(msg_const.error());
-        }
-        if (auto checked = Append(StrictTypeCheckInstruction{
-                .value = dest,
-                .message = *msg_const,
-                .type = strict_type,
-            });
-            !checked.has_value()) {
-          return checked;
-        }
-        if (auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
+      if (auto checked = EmitStrictColumnCheck(dest, *col.declared_type, target.table_name,
+                                               col.name, /*mark_may_abort=*/true,
                                                "unable to mark generated STRICT check may-abort");
-            !marked.has_value()) {
-          return marked;
-        }
+          !checked.has_value()) {
+        return checked;
       }
     }
   }
@@ -558,12 +542,7 @@ LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget
   if (action == ConflictAction::Replace) {
     action = ConflictAction::Abort;
   }
-  struct RestoreCheckBinding {
-    std::optional<CheckRegisterBinding>& slot;
-    std::optional<CheckRegisterBinding> previous;
-    ~RestoreCheckBinding() { slot = previous; }
-  };
-  const RestoreCheckBinding restore{
+  const ScopedRestore restore{
       .slot = check_register_binding_,
       .previous = std::exchange(check_register_binding_,
                                 CheckRegisterBinding{

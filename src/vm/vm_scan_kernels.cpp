@@ -21,12 +21,13 @@
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "vm_internal.hpp"
+#include "vm_kernel_helpers.hpp"
 
 namespace modern_sqlite {
 namespace {
 
-using vm_detail::BitwiseAnd;
-using vm_detail::BitwiseOr;
+using vm_detail::ApplyFastIntBinaryOp;
+using vm_detail::CheckInt64RangeEnded;
 using vm_detail::FastGlobalAggOp;
 using vm_detail::FastGroupOutputSource;
 using vm_detail::FastGroupOutputTerm;
@@ -36,18 +37,21 @@ using vm_detail::FastKernelKind;
 using vm_detail::FastReadColumn;
 using vm_detail::FastReadSourceKind;
 using vm_detail::FastStreamKind;
+using vm_detail::FindOrAddReadCol;
 using vm_detail::GlobalScanAggregatePlan;
 using vm_detail::HashGroupByPlan;
 using vm_detail::IntUnionPlan;
+using vm_detail::IsBtreeReadCursor;
+using vm_detail::IsFastBuiltinAggregate;
+using vm_detail::IsSupportedIntBinaryOp;
 using vm_detail::kMaxFastAggregates;
 using vm_detail::kMaxFastGroupOutputs;
 using vm_detail::kMaxFastReadCols;
 using vm_detail::kNoFastPc;
+using vm_detail::ReadFastColumn;
 using vm_detail::RuntimeAggregate;
 using vm_detail::RuntimeCursor;
 using vm_detail::ScanTopNRejectPlan;
-using vm_detail::ShiftArguments;
-using vm_detail::ShiftInteger;
 using vm_detail::SortedIntDistinctPlan;
 using vm_detail::UnionBranchScan;
 using vm_detail::VmError;
@@ -55,147 +59,12 @@ using vm_detail::VmFastKernelPlan;
 
 constexpr std::size_t kMaxFastHashGroups = 16384U;
 constexpr std::size_t kMaxFastUnionInts = 524288U;
-constexpr std::size_t kMaxInlineFieldIndex = 7U;
+constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
 
-[[nodiscard]] bool IsFastBuiltinAggregate(BuiltinAggregateKind kind) noexcept {
-  return kind != BuiltinAggregateKind::Other;
-}
-
-[[nodiscard]] bool IsBtreeReadCursor(const BytecodeProgram& program, CursorId cursor) noexcept {
-  const CursorStorageKind kind = program.cursor(cursor).storage;
-  return kind == CursorStorageKind::RowIdTable || kind == CursorStorageKind::Index;
-}
-
-[[nodiscard]] std::optional<FastReadColumn> TryDecodeReadSource(const BytecodeProgram& program,
-                                                                CursorId cursor,
-                                                                const Instruction& ins,
-                                                                RegisterId& out_reg) noexcept {
-  if (const auto* rf = std::get_if<ReadFieldInstruction>(&ins); rf != nullptr) {
-    if (rf->cursor != cursor) {
-      return std::nullopt;
-    }
-    const ReadCursorDescriptor& desc = program.cursor(cursor);
-    const CursorFieldSource& src = desc.fields[rf->field.value()];
-    if (src.kind == CursorFieldSourceKind::RecordField &&
-        src.record_field <= kMaxInlineFieldIndex) {
-      out_reg = rf->output;
-      return FastReadColumn{
-          .kind = FastReadSourceKind::RecordField,
-          .record_field = src.record_field,
-      };
-    }
-    if (src.kind == CursorFieldSourceKind::RowId && desc.storage == CursorStorageKind::RowIdTable) {
-      out_reg = rf->output;
-      return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
-    }
-    return std::nullopt;
-  }
-  if (const auto* rr = std::get_if<ReadRowIdInstruction>(&ins); rr != nullptr) {
-    if (rr->cursor != cursor || program.cursor(cursor).storage != CursorStorageKind::RowIdTable) {
-      return std::nullopt;
-    }
-    out_reg = rr->output;
-    return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
-  }
-  return std::nullopt;
-}
-
-[[nodiscard]] bool IsSupportedIntBinaryOp(BinaryOperation op) noexcept {
-  switch (op) {
-    case BinaryOperation::Add:
-    case BinaryOperation::Subtract:
-    case BinaryOperation::Multiply:
-    case BinaryOperation::BitwiseAnd:
-    case BinaryOperation::BitwiseOr:
-    case BinaryOperation::ShiftLeft:
-    case BinaryOperation::ShiftRight:
-    case BinaryOperation::Remainder:
-    case BinaryOperation::Divide:
-      return true;
-    default:
-      return false;
-  }
-}
-
-[[nodiscard]] inline bool ApplyFastIntBinaryOp(BinaryOperation op, std::int64_t lhs,
-                                               std::int64_t rhs, std::int64_t& out) noexcept {
-  switch (op) {
-    case BinaryOperation::BitwiseAnd:
-      out = BitwiseAnd(lhs, rhs);
-      return true;
-    case BinaryOperation::BitwiseOr:
-      out = BitwiseOr(lhs, rhs);
-      return true;
-    case BinaryOperation::Add:
-      if (const auto r = CheckedAdd(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::Subtract:
-      if (const auto r = CheckedSubtract(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::Multiply:
-      if (const auto r = CheckedMultiply(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::ShiftLeft:
-      out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, true);
-      return true;
-    case BinaryOperation::ShiftRight:
-      out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, false);
-      return true;
-    case BinaryOperation::Divide:
-      if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
-        return false;
-      }
-      out = lhs / rhs;
-      return true;
-    case BinaryOperation::Remainder:
-      if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
-        return false;
-      }
-      out = lhs % rhs;
-      return true;
-    default:
-      return false;
-  }
-}
-
-[[nodiscard]] inline FastRecordScalar ReadFastColumn(ByteView payload, std::int64_t rowid,
-                                                     bool has_rowid, const FastReadColumn& col,
-                                                     bool allow_format4) noexcept {
-  if (col.kind == FastReadSourceKind::RowId) {
-    if (!has_rowid) {
-      return {};
-    }
-    return FastRecordScalar{
-        .kind = FastRecordScalarKind::Integer,
-        .integer_value = rowid,
-    };
-  }
-  return TryReadInlineRecordField(payload, col.record_field, allow_format4);
-}
-
-[[nodiscard]] std::uint8_t FindOrAddReadCol(std::array<FastReadColumn, kMaxFastReadCols>& cols,
-                                            std::uint8_t& count,
-                                            const FastReadColumn& target) noexcept {
-  for (std::uint8_t i = 0U; i < count; ++i) {
-    if (cols[i].kind == target.kind && cols[i].record_field == target.record_field) {
-      return i;
-    }
-  }
-  if (count >= kMaxFastReadCols) {
-    return static_cast<std::uint8_t>(kMaxFastReadCols);
-  }
-  const std::uint8_t slot = count++;
-  cols[slot] = target;
-  return slot;
+[[nodiscard]] inline std::optional<FastReadColumn> TryDecodeReadSource(
+    const BytecodeProgram& program, CursorId cursor, const Instruction& ins,
+    RegisterId& out_reg) noexcept {
+  return vm_detail::TryDecodeReadSource(program, cursor, ins, out_reg, kMaxInlineFieldIndex);
 }
 
 [[nodiscard]] bool TryAnalyzeGlobalScanAggregate(const BytecodeProgram& program,
@@ -972,25 +841,6 @@ void RadixSortInt64(std::vector<std::int64_t>& data, std::vector<std::int64_t>& 
   if (descending) {
     std::ranges::reverse(data);
   }
-}
-
-[[nodiscard]] bool CheckInt64RangeEnded(std::int64_t lv, std::int64_t rv, bool descending,
-                                        IndexRangeEndMode mode) noexcept {
-  int cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
-  if (descending) {
-    cmp = -cmp;
-  }
-  switch (mode) {
-    case IndexRangeEndMode::Inclusive:
-      return cmp > 0;
-    case IndexRangeEndMode::Exclusive:
-      return cmp >= 0;
-    case IndexRangeEndMode::ReverseInclusive:
-      return cmp < 0;
-    case IndexRangeEndMode::ReverseExclusive:
-      return cmp <= 0;
-  }
-  return false;
 }
 
 template <typename CursorT>

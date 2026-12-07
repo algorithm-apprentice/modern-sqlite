@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "modern_sqlite/base/coding.hpp"
+#include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
 
 namespace modern_sqlite {
@@ -249,22 +250,6 @@ Result<BtreePageView> BtreePageView::Parse(ByteView page, PageNumber page_number
 }
 
 namespace {
-
-constexpr std::array<std::uint8_t, 12> kIndexSmallSizes{0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0};
-constexpr std::array<std::uint8_t, 7> kSignedIntRightShift{0, 56, 48, 40, 32, 16, 0};
-
-[[nodiscard]] std::int64_t DecodeSignedInt64Slow(const std::byte* p, std::uint8_t st) noexcept {
-  constexpr std::array<std::uint8_t, 7> kLens{0, 1, 2, 3, 4, 6, 8};
-  const std::size_t n = kLens[st];
-  const auto first_byte = std::to_integer<std::uint8_t>(p[0]);
-  std::int64_t v = (first_byte & 0x80U) != 0U ? static_cast<std::int64_t>(first_byte) - 256
-                                              : static_cast<std::int64_t>(first_byte);
-  for (std::size_t i = 1U; i < n; ++i) {
-    v = static_cast<std::int64_t>((static_cast<std::uint64_t>(v) << 8U) |
-                                  std::to_integer<std::uint8_t>(p[i]));
-  }
-  return v;
-}
 
 struct RowidSearchContext {
   ByteView page;
@@ -814,23 +799,6 @@ struct IndexCellDecodeContext {
   bool allow_const_ints = true;
 };
 
-[[nodiscard]] inline std::int64_t DecodeSignedInt64Fast(ByteView avail_bytes,
-                                                        std::uint8_t st) noexcept {
-  if (st >= 8U) {
-    return static_cast<std::int64_t>(st - 8U);
-  }
-  if (avail_bytes.size() >= 8U) {
-    std::uint64_t raw = 0U;
-    std::memcpy(&raw, avail_bytes.data(), sizeof(raw));
-    const std::uint64_t be = std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-    const std::uint8_t shift = kSignedIntRightShift[st];
-    const std::uint64_t shifted = be >> shift;
-    const std::uint64_t sign_bit = std::uint64_t{1} << (63U - shift);
-    return std::bit_cast<std::int64_t>((shifted ^ sign_bit) - sign_bit);
-  }
-  return DecodeSignedInt64Slow(avail_bytes.data(), st);
-}
-
 [[nodiscard]] bool TryDecodeIndexCellInt64Slow(const IndexCellDecodeContext& ctx, std::size_t index,
                                                std::int64_t& value_out) noexcept {
   const std::byte* const page_data = ctx.page.data();
@@ -871,10 +839,10 @@ struct IndexCellDecodeContext {
     return false;
   }
   const auto st0 = std::to_integer<std::uint8_t>(rec[1]);
-  if (!((st0 >= 1U && st0 <= 6U) || (ctx.allow_const_ints && (st0 == 8U || st0 == 9U)))) {
+  if (!IsRecordIntSerialType(st0, ctx.allow_const_ints)) {
     return false;
   }
-  const std::size_t sz0 = kIndexSmallSizes[st0];
+  const std::size_t sz0 = RecordSmallSerialTypeByteSize(st0);
   std::size_t body = hdr + sz0;
   if (body > payload_size) {
     return false;
@@ -885,7 +853,7 @@ struct IndexCellDecodeContext {
         (!ctx.allow_const_ints && (st == 8U || st == 9U))) {
       return false;
     }
-    const std::size_t sz = st < 12U ? static_cast<std::size_t>(kIndexSmallSizes[st])
+    const std::size_t sz = st < 12U ? static_cast<std::size_t>(RecordSmallSerialTypeByteSize(st))
                                     : static_cast<std::size_t>((st - 12U) >> 1U);
     if (sz > payload_size - body) {
       return false;
@@ -896,7 +864,7 @@ struct IndexCellDecodeContext {
     return false;
   }
   const std::size_t body_offset = offset + cursor + hdr;
-  value_out = DecodeSignedInt64Fast(ByteView{rec + hdr, ctx.usable_size - body_offset}, st0);
+  value_out = DecodeRecordSignedIntFast(ByteView{rec + hdr, ctx.usable_size - body_offset}, st0);
   return true;
 }
 
@@ -912,7 +880,6 @@ struct DecodedTwoInt64 {
 
 [[nodiscard]] bool TryDecodeIndexCellTwoInt64(const IndexCellDecodeContext& ctx, std::size_t index,
                                               DecodedTwoInt64& values_out) noexcept {
-  constexpr std::array<std::uint8_t, 10> kIntSizes{0, 1, 2, 3, 4, 6, 8, 0, 0, 0};
   const std::size_t offset = Load16(ctx.page, ctx.ptr_array + index * 2U);
   if (offset < ctx.cell_content_offset || offset > ctx.max_offset) {
     return false;
@@ -949,29 +916,28 @@ struct DecodedTwoInt64 {
   }
   const auto st0 = std::to_integer<std::uint8_t>(rec[1]);
   const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
-  const auto is_int = [allow = ctx.allow_const_ints](std::uint8_t st) noexcept -> bool {
-    return (st >= 1U && st <= 6U) || (allow && (st == 8U || st == 9U));
-  };
-  if (!is_int(st0) || !is_int(st1)) {
+  if (!IsRecordIntSerialType(st0, ctx.allow_const_ints) ||
+      !IsRecordIntSerialType(st1, ctx.allow_const_ints)) {
     return false;
   }
-  const std::size_t sz0 = kIntSizes[st0];
-  const std::size_t sz1 = kIntSizes[st1];
+  const std::size_t sz0 = RecordSmallSerialTypeByteSize(st0);
+  const std::size_t sz1 = RecordSmallSerialTypeByteSize(st1);
   if (hdr_size == 3U) {
     if (3U + sz0 + sz1 != payload_size) {
       return false;
     }
   } else {
     const auto st2 = std::to_integer<std::uint8_t>(rec[3]);
-    if (!is_int(st2) || 4U + sz0 + sz1 + kIntSizes[st2] != payload_size) {
+    if (!IsRecordIntSerialType(st2, ctx.allow_const_ints) ||
+        4U + sz0 + sz1 + RecordSmallSerialTypeByteSize(st2) != payload_size) {
       return false;
     }
   }
   const std::size_t body0_off = offset + cursor + hdr_size;
   values_out.first =
-      DecodeSignedInt64Fast(ByteView{rec + hdr_size, ctx.usable_size - body0_off}, st0);
-  values_out.second =
-      DecodeSignedInt64Fast(ByteView{rec + hdr_size + sz0, ctx.usable_size - body0_off - sz0}, st1);
+      DecodeRecordSignedIntFast(ByteView{rec + hdr_size, ctx.usable_size - body0_off}, st0);
+  values_out.second = DecodeRecordSignedIntFast(
+      ByteView{rec + hdr_size + sz0, ctx.usable_size - body0_off - sz0}, st1);
   return true;
 }
 

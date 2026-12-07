@@ -322,7 +322,7 @@ int main() try {
                       "SELECT Payload, Name FROM Items WHERE Name=?1 "
                       "ORDER BY id DESC LIMIT ?2 OFFSET ?3"),
   };
-  constexpr std::array<std::size_t, 8> kExpectedAllocations{14U, 24U, 23U, 29U, 27U, 32U, 32U, 36U};
+  constexpr std::array<std::size_t, 8> kExpectedAllocations{14U, 24U, 23U, 29U, 27U, 31U, 31U, 35U};
   std::unique_ptr<BytecodeProgram> published;
   for (std::size_t plan_index = 0; plan_index < physical_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -349,7 +349,7 @@ int main() try {
       PhysicalFixture(indexed_catalog, "SELECT min(Name) FROM Items WHERE Payload=?1"),
       PhysicalFixture(indexed_catalog, "SELECT Payload,min(Name) FROM Items"),
   };
-  constexpr std::array<std::size_t, 5> kExpectedAggregateAllocations{37U, 33U, 40U, 44U, 48U};
+  constexpr std::array<std::size_t, 5> kExpectedAggregateAllocations{37U, 33U, 40U, 43U, 47U};
   std::unique_ptr<BytecodeProgram> aggregate_published;
   for (std::size_t plan_index = 0; plan_index < aggregate_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {

@@ -369,29 +369,6 @@ struct RecordHeader {
   return header;
 }
 
-void WriteSignedInteger(MutableByteView output, std::int64_t value) noexcept {
-  assert(!output.empty());
-  assert(output.size() <= sizeof(value));
-  const auto bits = std::bit_cast<std::uint64_t>(value);
-  for (std::size_t index = 0; index < output.size(); ++index) {
-    const std::size_t shift = (output.size() - index - 1U) * 8U;
-    output[index] = static_cast<std::byte>((bits >> shift) & 0xffU);
-  }
-}
-
-[[nodiscard]] std::int64_t ReadSignedInteger(ByteView input) noexcept {
-  assert(!input.empty());
-  assert(input.size() <= sizeof(std::int64_t));
-  std::uint64_t bits = 0;
-  for (const std::byte byte : input) {
-    bits = (bits << 8U) | std::to_integer<std::uint8_t>(byte);
-  }
-  if (input.size() < sizeof(bits) && (std::to_integer<std::uint8_t>(input.front()) & 0x80U) != 0U) {
-    bits |= std::numeric_limits<std::uint64_t>::max() << (input.size() * 8U);
-  }
-  return std::bit_cast<std::int64_t>(bits);
-}
-
 [[nodiscard]] std::weak_ordering CompareBytes(ByteView left, ByteView right) noexcept {
   const std::size_t common_size = std::min(left.size(), right.size());
   if (common_size != 0) {
@@ -581,44 +558,10 @@ void EncodeMeasuredRecord(std::span<const SqlValue> values, RecordCodecOptions o
         break;
       case SqlValueType::Integer: {
         const std::int64_t integer = Required(value.integer_value());
-        if (allow_const_ints && (integer == 0 || integer == 1)) {
-          code = static_cast<std::uint64_t>(8 + integer);
-          payload_size = 0;
-        } else {
-          const auto unsigned_integer = static_cast<std::uint64_t>(integer);
-          const std::uint64_t magnitude = integer < 0 ? ~unsigned_integer : unsigned_integer;
-          if (magnitude <= 127U) {
-            code = 1;
-            payload_size = 1;
-            dst[body_offset] = static_cast<std::byte>(unsigned_integer & 0xffU);
-          } else if (magnitude <= 32767U) {
-            code = 2;
-            payload_size = 2;
-            dst[body_offset] = static_cast<std::byte>((unsigned_integer >> 8U) & 0xffU);
-            dst[body_offset + 1U] = static_cast<std::byte>(unsigned_integer & 0xffU);
-          } else if (magnitude <= 8388607U) {
-            code = 3;
-            payload_size = 3;
-            dst[body_offset] = static_cast<std::byte>((unsigned_integer >> 16U) & 0xffU);
-            dst[body_offset + 1U] = static_cast<std::byte>((unsigned_integer >> 8U) & 0xffU);
-            dst[body_offset + 2U] = static_cast<std::byte>(unsigned_integer & 0xffU);
-          } else if (magnitude <= 2147483647U) {
-            code = 4;
-            payload_size = 4;
-            dst[body_offset] = static_cast<std::byte>((unsigned_integer >> 24U) & 0xffU);
-            dst[body_offset + 1U] = static_cast<std::byte>((unsigned_integer >> 16U) & 0xffU);
-            dst[body_offset + 2U] = static_cast<std::byte>((unsigned_integer >> 8U) & 0xffU);
-            dst[body_offset + 3U] = static_cast<std::byte>(unsigned_integer & 0xffU);
-          } else if (magnitude <= 140737488355327ULL) {
-            code = 5;
-            payload_size = 6;
-            WriteSignedInteger(output.subspan(body_offset, 6U), integer);
-          } else {
-            code = 6;
-            payload_size = 8;
-            WriteSignedInteger(output.subspan(body_offset, 8U), integer);
-          }
-        }
+        const RecordIntSpec spec = SelectRecordIntSpec(integer, allow_const_ints);
+        code = spec.serial_type;
+        payload_size = spec.byte_len;
+        EncodeRecordSignedInt(dst + body_offset, integer, spec.byte_len);
         break;
       }
       case SqlValueType::Real: {
@@ -678,32 +621,9 @@ Result<RecordSerialType> SelectRecordSerialType(const SqlValue& value, RecordCod
       return RecordSerialType{0, ByteCount{0}, SqlValueType::Null};
     case SqlValueType::Integer: {
       const std::int64_t integer = Required(value.integer_value());
-      if (SupportsIntegerConstants(options.schema_format) && (integer == 0 || integer == 1)) {
-        return RecordSerialType{
-            static_cast<std::uint64_t>(8 + integer),
-            ByteCount{0},
-            SqlValueType::Integer,
-        };
-      }
-
-      const auto unsigned_integer = static_cast<std::uint64_t>(integer);
-      const std::uint64_t magnitude = integer < 0 ? ~unsigned_integer : unsigned_integer;
-      if (magnitude <= 127U) {
-        return RecordSerialType{1, ByteCount{1}, SqlValueType::Integer};
-      }
-      if (magnitude <= 32767U) {
-        return RecordSerialType{2, ByteCount{2}, SqlValueType::Integer};
-      }
-      if (magnitude <= 8388607U) {
-        return RecordSerialType{3, ByteCount{3}, SqlValueType::Integer};
-      }
-      if (magnitude <= 2147483647U) {
-        return RecordSerialType{4, ByteCount{4}, SqlValueType::Integer};
-      }
-      if (magnitude <= 140737488355327ULL) {
-        return RecordSerialType{5, ByteCount{6}, SqlValueType::Integer};
-      }
-      return RecordSerialType{6, ByteCount{8}, SqlValueType::Integer};
+      const RecordIntSpec spec =
+          SelectRecordIntSpec(integer, SupportsIntegerConstants(options.schema_format));
+      return RecordSerialType{spec.serial_type, ByteCount{spec.byte_len}, SqlValueType::Integer};
     }
     case SqlValueType::Real:
       return RecordSerialType{7, ByteCount{8}, SqlValueType::Real};
@@ -852,10 +772,8 @@ RecordFieldView RecordFieldView::DecodePayload(std::uint64_t code, ByteView payl
     case SqlValueType::Null:
       return RecordFieldView{};
     case SqlValueType::Integer:
-      if (code == 8 || code == 9) {
-        return RecordFieldView{static_cast<std::int64_t>(code - 8U)};
-      }
-      return RecordFieldView{ReadSignedInteger(payload)};
+      return RecordFieldView{
+          DecodeRecordSignedInt(payload.data(), static_cast<std::uint8_t>(code))};
     case SqlValueType::Real: {
       const auto bits = LoadBigEndian<std::uint64_t>(payload.first<sizeof(std::uint64_t)>());
       const auto value = std::bit_cast<double>(bits);
@@ -943,8 +861,10 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
       if (!decoded.has_value()) {
         return std::unexpected(Corruption("column serial type varint is truncated"));
       }
-      const auto code = static_cast<std::uint32_t>(
-          std::min<std::uint64_t>(decoded->value, std::numeric_limits<std::uint32_t>::max()));
+      if (decoded->value > std::numeric_limits<std::uint32_t>::max()) {
+        return std::unexpected(Corruption("column serial type exceeds maximum record size"));
+      }
+      const auto code = static_cast<std::uint32_t>(decoded->value);
       fields_[parsed] = Entry{.serial_type = code, .offset = static_cast<std::uint32_t>(offset)};
       offset += SerialTypePayloadSize(code);
       position += decoded->bytes_consumed.value();
@@ -1339,65 +1259,7 @@ namespace {
 }
 
 [[nodiscard]] constexpr bool IsIntegerSerialType(std::uint64_t code) noexcept {
-  return (code >= 1U && code <= 6U) || code == 8U || code == 9U;
-}
-
-[[nodiscard]] std::int64_t DecodeFastInteger(std::uint64_t code, const std::byte* p) noexcept {
-  switch (code) {
-    case 8U:
-      return 0;
-    case 9U:
-      return 1;
-    case 1U: {
-      const auto u = std::to_integer<std::uint8_t>(p[0]);
-      return (u & 0x80U) != 0U ? static_cast<std::int64_t>(u) - 256 : static_cast<std::int64_t>(u);
-    }
-    case 2U: {
-      const auto u = static_cast<std::uint16_t>(
-          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 8U) |
-          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])));
-      return static_cast<std::int64_t>(static_cast<std::int16_t>(u));
-    }
-    case 3U: {
-      const auto b0 = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0]));
-      const std::uint32_t u =
-          (b0 << 16U) | (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
-          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2]));
-      const std::uint32_t ext = (b0 & 0x80U) != 0U ? (u | 0xFF000000U) : u;
-      return static_cast<std::int64_t>(static_cast<std::int32_t>(ext));
-    }
-    case 4U: {
-      const std::uint32_t u =
-          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 24U) |
-          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 16U) |
-          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2])) << 8U) |
-          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[3]));
-      return static_cast<std::int64_t>(static_cast<std::int32_t>(u));
-    }
-    case 5U: {
-      const auto b0 = static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[0]));
-      const std::uint64_t u =
-          (b0 << 40U) | (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2])) << 24U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[3])) << 16U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[4])) << 8U) |
-          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[5]));
-      const std::uint64_t ext = (b0 & 0x80U) != 0U ? (u | 0xFFFF000000000000ULL) : u;
-      return std::bit_cast<std::int64_t>(ext);
-    }
-    default: {
-      const std::uint64_t u =
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[0])) << 56U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 48U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2])) << 40U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[3])) << 32U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[4])) << 24U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[5])) << 16U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[6])) << 8U) |
-          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[7]));
-      return std::bit_cast<std::int64_t>(u);
-    }
-  }
+  return code <= 9U && IsRecordIntSerialType(static_cast<std::uint8_t>(code), true);
 }
 
 [[nodiscard]] std::weak_ordering CompareFastEncodedField(std::uint64_t code,
@@ -1406,7 +1268,7 @@ namespace {
                                                          const SqlValue& rhs,
                                                          const IndexColumnOrder& column) noexcept {
   if (IsIntegerSerialType(code) && rhs.type() == SqlValueType::Integer) {
-    const std::int64_t lv = DecodeFastInteger(code, payload_ptr);
+    const std::int64_t lv = DecodeRecordSignedInt(payload_ptr, static_cast<std::uint8_t>(code));
     const std::int64_t rv = Required(rhs.integer_value());
     std::weak_ordering ord =
         lv < rv ? std::weak_ordering::less
@@ -1442,8 +1304,9 @@ namespace {
     ord = lrank < rrank ? std::weak_ordering::less : std::weak_ordering::greater;
   } else if (lrank == 1) {
     if (ltype == SqlValueType::Integer) {
-      ord = CompareSqlIntegerAndReal(DecodeFastInteger(code, payload_ptr),
-                                     Required(rhs.real_value()));
+      ord = CompareSqlIntegerAndReal(
+          DecodeRecordSignedInt(payload_ptr, static_cast<std::uint8_t>(code)),
+          Required(rhs.real_value()));
     } else if (rhs.type() == SqlValueType::Integer) {
       ord = CompareSqlRealAndInteger(lreal, Required(rhs.integer_value()));
     } else {

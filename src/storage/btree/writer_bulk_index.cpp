@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "modern_sqlite/base/coding.hpp"
+#include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
@@ -20,85 +21,9 @@
 namespace modern_sqlite::btree_internal {
 namespace {
 
-struct EncodedIntSpec {
-  std::uint8_t serial_type = 0;
-  std::uint8_t byte_len = 0;
-};
-
-[[nodiscard]] constexpr EncodedIntSpec IntSerialSpecFormat4(std::int64_t value) noexcept {
-  if (value == 0) {
-    return EncodedIntSpec{.serial_type = 8U, .byte_len = 0U};
-  }
-  if (value == 1) {
-    return EncodedIntSpec{.serial_type = 9U, .byte_len = 0U};
-  }
-  if (value >= -128 && value <= 127) {
-    return EncodedIntSpec{.serial_type = 1U, .byte_len = 1U};
-  }
-  if (value >= -32768 && value <= 32767) {
-    return EncodedIntSpec{.serial_type = 2U, .byte_len = 2U};
-  }
-  if (value >= -8388608 && value <= 8388607) {
-    return EncodedIntSpec{.serial_type = 3U, .byte_len = 3U};
-  }
-  if (value >= std::numeric_limits<std::int32_t>::min() &&
-      value <= std::numeric_limits<std::int32_t>::max()) {
-    return EncodedIntSpec{.serial_type = 4U, .byte_len = 4U};
-  }
-  if (value >= -140737488355328LL && value <= 140737488355327LL) {
-    return EncodedIntSpec{.serial_type = 5U, .byte_len = 6U};
-  }
-  return EncodedIntSpec{.serial_type = 6U, .byte_len = 8U};
-}
-
-inline void WriteBigEndianSigned(std::byte* dst, std::int64_t value, EncodedIntSpec spec) noexcept {
-  const auto bits = std::bit_cast<std::uint64_t>(value);
-  switch (spec.byte_len) {
-    case 0U:
-      return;
-    case 1U:
-      dst[0] = static_cast<std::byte>(bits & 0xFFU);
-      return;
-    case 2U: {
-      const auto u16 = static_cast<std::uint16_t>(bits);
-      const std::uint16_t be =
-          std::endian::native == std::endian::little ? std::byteswap(u16) : u16;
-      std::memcpy(dst, &be, sizeof(be));
-      return;
-    }
-    case 3U:
-      dst[0] = static_cast<std::byte>((bits >> 16U) & 0xFFU);
-      dst[1] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
-      dst[2] = static_cast<std::byte>(bits & 0xFFU);
-      return;
-    case 4U: {
-      const auto u32 = static_cast<std::uint32_t>(bits);
-      const std::uint32_t be =
-          std::endian::native == std::endian::little ? std::byteswap(u32) : u32;
-      std::memcpy(dst, &be, sizeof(be));
-      return;
-    }
-    case 6U: {
-      dst[0] = static_cast<std::byte>((bits >> 40U) & 0xFFU);
-      dst[1] = static_cast<std::byte>((bits >> 32U) & 0xFFU);
-      const auto low32 = static_cast<std::uint32_t>(bits);
-      const std::uint32_t be =
-          std::endian::native == std::endian::little ? std::byteswap(low32) : low32;
-      std::memcpy(dst + 2U, &be, sizeof(be));
-      return;
-    }
-    default: {
-      const std::uint64_t be =
-          std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
-      std::memcpy(dst, &be, sizeof(be));
-      return;
-    }
-  }
-}
-
 [[nodiscard]] constexpr std::size_t LeafCellSize(BulkIndexInt64Pair pair) noexcept {
-  const EncodedIntSpec s0 = IntSerialSpecFormat4(pair.key);
-  const EncodedIntSpec s1 = IntSerialSpecFormat4(pair.rowid);
+  const RecordIntSpec s0 = SelectRecordIntSpec(pair.key, true);
+  const RecordIntSpec s1 = SelectRecordIntSpec(pair.rowid, true);
   // 1B payload length varint + 3B record header + body bytes (always 4..20 bytes).
   return 4U + static_cast<std::size_t>(s0.byte_len) + static_cast<std::size_t>(s1.byte_len);
 }
@@ -108,16 +33,16 @@ inline void WriteBigEndianSigned(std::byte* dst, std::int64_t value, EncodedIntS
 }
 
 inline void WriteLeafIndexCell(std::byte* dst, BulkIndexInt64Pair pair) noexcept {
-  const EncodedIntSpec s0 = IntSerialSpecFormat4(pair.key);
-  const EncodedIntSpec s1 = IntSerialSpecFormat4(pair.rowid);
+  const RecordIntSpec s0 = SelectRecordIntSpec(pair.key, true);
+  const RecordIntSpec s1 = SelectRecordIntSpec(pair.rowid, true);
   const auto payload_len =
       static_cast<std::uint8_t>(3U + static_cast<std::size_t>(s0.byte_len) + s1.byte_len);
   dst[0] = static_cast<std::byte>(payload_len);
   dst[1] = std::byte{3};
   dst[2] = static_cast<std::byte>(s0.serial_type);
   dst[3] = static_cast<std::byte>(s1.serial_type);
-  WriteBigEndianSigned(dst + 4U, pair.key, s0);
-  WriteBigEndianSigned(dst + 4U + s0.byte_len, pair.rowid, s1);
+  EncodeRecordSignedInt(dst + 4U, pair.key, s0.byte_len);
+  EncodeRecordSignedInt(dst + 4U + s0.byte_len, pair.rowid, s1.byte_len);
 }
 
 inline void WriteU16Be(std::byte* dst, std::uint16_t value) noexcept {

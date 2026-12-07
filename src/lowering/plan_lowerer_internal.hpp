@@ -1531,6 +1531,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                                                        std::optional<Label>& skip_row,
                                                        bool only_generated = false);
 
+  [[nodiscard]] LoweringResult<void> EmitStrictColumnCheck(
+      RegisterId value, std::string_view type_name, std::string_view table_name,
+      std::string_view column_name, bool mark_may_abort, std::string_view may_abort_detail);
   [[nodiscard]] LoweringResult<void> EmitStrictTypeChecks(const BoundMutationTarget& target,
                                                           RegisterId first_value_register,
                                                           bool skip_generated = false);
@@ -2532,9 +2535,6 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitDistinctProjection();
 
   [[nodiscard]] LoweringResult<void> EmitDistinctMembership(Label duplicate);
-
-  [[nodiscard]] LoweringResult<void> EmitDistinctOrderValue(const LogicalOrderValue& value,
-                                                            RegisterId destination);
 
   [[nodiscard]] LoweringResult<void> EmitDistinctOrderedCandidate();
 
