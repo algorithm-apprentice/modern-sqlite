@@ -607,8 +607,7 @@ void WriteJsonbStringElement(MutableByteView dst, std::size_t& pos, std::string_
   }
 }
 
-[[nodiscard]] Status CheckedAddSize(std::size_t& total, std::size_t delta,
-                                    std::size_t max_bytes) noexcept {
+[[nodiscard]] Status CheckedAddSize(std::size_t& total, std::size_t delta, std::size_t max_bytes) {
   if (delta > max_bytes || total > max_bytes - delta) {
     return std::unexpected(JsonbError(ErrorCode::TooLarge, "string or blob too big"));
   }
