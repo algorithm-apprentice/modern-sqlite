@@ -728,8 +728,10 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           if (auto r = sub_self(sub_self, sub.recursive->base_query); !r.has_value()) {
             return r;
           }
-          if (auto r = sub_self(sub_self, sub.recursive->step_query); !r.has_value()) {
-            return r;
+          for (const BoundQueryId step_id : sub.recursive->step_queries) {
+            if (auto r = sub_self(sub_self, step_id); !r.has_value()) {
+              return r;
+            }
           }
         }
         if (sub.window != nullptr) {
@@ -1509,8 +1511,10 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       if (auto r = self(self, sub.recursive->base_query); !r.has_value()) {
         return r;
       }
-      if (auto r = self(self, sub.recursive->step_query); !r.has_value()) {
-        return r;
+      for (const BoundQueryId step_id : sub.recursive->step_queries) {
+        if (auto r = self(self, step_id); !r.has_value()) {
+          return r;
+        }
       }
     }
     if (sub.window != nullptr) {

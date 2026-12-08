@@ -718,10 +718,20 @@ class LogicalPlanBuilder final {
       const std::size_t col_count = bound_select.query().output_columns.size();
       const std::size_t query_count = bound_select.owner().query_count();
       if (col_count == 0U || recursive->base_query.value() == 0U ||
-          recursive->base_query.value() >= query_count || recursive->step_query.value() == 0U ||
-          recursive->step_query.value() >= query_count ||
-          recursive->base_query == recursive->step_query) {
+          recursive->base_query.value() >= query_count || recursive->step_queries.empty()) {
         return std::unexpected{InvariantError("recursive query child references are invalid")};
+      }
+      for (std::size_t i = 0U; i < recursive->step_queries.size(); ++i) {
+        const BoundQueryId step_q = recursive->step_queries[i];
+        if (step_q.value() == 0U || step_q.value() >= query_count ||
+            step_q == recursive->base_query) {
+          return std::unexpected{InvariantError("recursive query child references are invalid")};
+        }
+        for (std::size_t j = i + 1U; j < recursive->step_queries.size(); ++j) {
+          if (step_q == recursive->step_queries[j]) {
+            return std::unexpected{InvariantError("recursive query step references duplicate")};
+          }
+        }
       }
       if (recursive->union_distinct && recursive->union_collations.size() != col_count) {
         return std::unexpected{
@@ -749,7 +759,7 @@ class LogicalPlanBuilder final {
           .payload =
               LogicalRecursiveNode{
                   .base_query = recursive->base_query,
-                  .step_query = recursive->step_query,
+                  .step_queries = recursive->step_queries,
               },
       });
       impl->nodes.push_back(LogicalNode{.payload = LogicalOutputNode{.input = LogicalNodeId{0}}});

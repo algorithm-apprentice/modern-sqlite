@@ -249,9 +249,11 @@ class PhysicalPlanBuilder final {
             !invocations[recursive->base_query.value()].has_value()) {
           invocations[recursive->base_query.value()] = outer_loops;
         }
-        if (recursive->step_query.value() < invocations.size() &&
-            !invocations[recursive->step_query.value()].has_value()) {
-          invocations[recursive->step_query.value()] = outer_loops;
+        for (const BoundQueryId step_query : recursive->step_queries) {
+          if (step_query.value() < invocations.size() &&
+              !invocations[step_query.value()].has_value()) {
+            invocations[step_query.value()] = outer_loops;
+          }
         }
       }
       if (recursive->limit.has_value() &&
@@ -268,7 +270,7 @@ class PhysicalPlanBuilder final {
           .payload =
               PhysicalRecursiveNode{
                   .base_query = recursive->base_query,
-                  .step_query = recursive->step_query,
+                  .step_queries = recursive->step_queries,
               },
       });
       impl->nodes.push_back(PhysicalNode{
@@ -1542,8 +1544,14 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
   }
   if (const auto* recursive = std::get_if<PhysicalRecursiveNode>(&nodes.front().payload);
       recursive != nullptr) {
-    return "RECURSIVE BASE " + std::to_string(recursive->base_query.value()) + " STEP " +
-           std::to_string(recursive->step_query.value());
+    std::string out = "RECURSIVE BASE " + std::to_string(recursive->base_query.value()) + " STEP ";
+    for (std::size_t i = 0U; i < recursive->step_queries.size(); ++i) {
+      if (i > 0U) {
+        out.push_back(',');
+      }
+      out.append(std::to_string(recursive->step_queries[i].value()));
+    }
+    return out;
   }
   if (const auto* window = std::get_if<PhysicalWindowNode>(&nodes.front().payload);
       window != nullptr) {

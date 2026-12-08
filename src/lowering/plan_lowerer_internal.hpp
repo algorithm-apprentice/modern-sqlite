@@ -293,7 +293,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   struct RecursiveRelations {
     RelationId queue_relation{0};
-    RelationId cur_relation{0};
+    std::vector<RelationId> cur_relations{};
     std::optional<RelationId> seen_relation{};
   };
 

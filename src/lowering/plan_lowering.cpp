@@ -744,8 +744,13 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
   const std::size_t col_count = bound_select_->query().output_columns.size();
   const std::size_t order_count = rec.order_by.size();
   if (rec.base_query.value() == 0U || rec.base_query.value() > statement_.query_frames.size() ||
-      rec.step_query.value() == 0U || rec.step_query.value() > statement_.query_frames.size()) {
+      rec.step_queries.empty()) {
     return std::unexpected(InternalFailure("recursive CTE child query frame is out of range"));
+  }
+  for (const BoundQueryId step_query : rec.step_queries) {
+    if (step_query.value() == 0U || step_query.value() > statement_.query_frames.size()) {
+      return std::unexpected(InternalFailure("recursive CTE child query frame is out of range"));
+    }
   }
 
   auto binary = EnsureBinarySymbol();
@@ -789,16 +794,21 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
       return std::unexpected(std::move(added_queue.error()));
     }
 
-    OrderingRecordDescriptor cur_desc{
-        .field_count = static_cast<std::uint32_t>(col_count),
-        .key_field_count = 1U,
-        .key_columns = {OrderingColumnMetadata{.collation = *binary}},
-        .relation_purpose = RelationPurpose::Materialized,
-    };
-    auto added_cur = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(cur_desc)),
-                                          "unable to add recursive working relation descriptor");
-    if (!added_cur.has_value()) {
-      return std::unexpected(std::move(added_cur.error()));
+    std::vector<RelationId> added_curs;
+    added_curs.reserve(rec.step_queries.size());
+    for (std::size_t k = 0U; k < rec.step_queries.size(); ++k) {
+      OrderingRecordDescriptor cur_desc{
+          .field_count = static_cast<std::uint32_t>(col_count),
+          .key_field_count = 1U,
+          .key_columns = {OrderingColumnMetadata{.collation = *binary}},
+          .relation_purpose = RelationPurpose::Materialized,
+      };
+      auto added_cur = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(cur_desc)),
+                                            "unable to add recursive working relation descriptor");
+      if (!added_cur.has_value()) {
+        return std::unexpected(std::move(added_cur.error()));
+      }
+      added_curs.push_back(*added_cur);
     }
 
     std::optional<RelationId> added_seen;
@@ -826,13 +836,12 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     }
     recursive_relations_.emplace(RecursiveRelations{
         .queue_relation = *added_queue,
-        .cur_relation = *added_cur,
+        .cur_relations = std::move(added_curs),
         .seen_relation = added_seen,
     });
   }
-  const RecursiveRelations relations = *recursive_relations_;
+  const RecursiveRelations& relations = *recursive_relations_;
   const RelationId queue_relation = relations.queue_relation;
-  const RelationId cur_relation = relations.cur_relation;
   const std::optional<RelationId> seen_relation = relations.seen_relation;
 
   auto done = CreateLabel();
@@ -928,14 +937,16 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     }
   }
 
-  // Open R_queue, R_cur, and optional R_seen.
+  // Open R_queue, per-arm R_cur relations, and optional R_seen.
   if (auto opened = Append(OpenRelationInstruction{.relation = queue_relation});
       !opened.has_value()) {
     return opened;
   }
-  if (auto opened = Append(OpenRelationInstruction{.relation = cur_relation});
-      !opened.has_value()) {
-    return opened;
+  for (const RelationId cur_relation : relations.cur_relations) {
+    if (auto opened = Append(OpenRelationInstruction{.relation = cur_relation});
+        !opened.has_value()) {
+      return opened;
+    }
   }
   if (seen_relation.has_value()) {
     if (auto opened = Append(OpenRelationInstruction{.relation = *seen_relation});
@@ -1055,37 +1066,39 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
     return bound;
   }
 
-  // Populate R_cur with the single popped row and seal it for step_query.
-  auto cur_inserted = CreateLabel();
-  if (!cur_inserted.has_value()) {
-    return std::unexpected(std::move(cur_inserted.error()));
-  }
-  if (auto ins = ConvertProgramResult(
-          AssumeValue(builder_).EmitInsertRelation(cur_relation, regs.row_base,
-                                                   static_cast<std::uint32_t>(col_count),
-                                                   RelationInsertMode::KeepExisting, *cur_inserted),
-          "unable to emit recursive working-row insertion");
-      !ins.has_value()) {
-    return std::unexpected(std::move(ins.error()));
-  }
-  if (auto bound = BindLabel(*cur_inserted); !bound.has_value()) {
-    return bound;
-  }
-  if (auto sealed = Append(SealRelationInstruction{.relation = cur_relation});
-      !sealed.has_value()) {
-    return sealed;
-  }
-
-  // Run step_query borrowing R_cur, sinking produced rows into queue_sink.
-  if (auto step_emitted = statement_.query_frames[rec.step_query.value() - 1U]->EmitQueueQuery(
-          *this, queue_sink, cur_relation);
-      !step_emitted.has_value()) {
-    return step_emitted;
-  }
-
-  // Reset R_cur back to kWriting and loop.
-  if (auto reset = Append(ResetRelationInstruction{.relation = cur_relation}); !reset.has_value()) {
-    return reset;
+  // For each recursive step arm, populate its dedicated 1-row R_cur, run the arm sinking rows
+  // into queue_sink, and reset R_cur back to Writing.
+  for (std::size_t k = 0U; k < rec.step_queries.size(); ++k) {
+    const RelationId cur_relation = relations.cur_relations[k];
+    const BoundQueryId step_query = rec.step_queries[k];
+    auto cur_inserted = CreateLabel();
+    if (!cur_inserted.has_value()) {
+      return std::unexpected(std::move(cur_inserted.error()));
+    }
+    if (auto ins = ConvertProgramResult(
+            AssumeValue(builder_).EmitInsertRelation(
+                cur_relation, regs.row_base, static_cast<std::uint32_t>(col_count),
+                RelationInsertMode::KeepExisting, *cur_inserted),
+            "unable to emit recursive working-row insertion");
+        !ins.has_value()) {
+      return std::unexpected(std::move(ins.error()));
+    }
+    if (auto bound = BindLabel(*cur_inserted); !bound.has_value()) {
+      return bound;
+    }
+    if (auto sealed = Append(SealRelationInstruction{.relation = cur_relation});
+        !sealed.has_value()) {
+      return sealed;
+    }
+    if (auto step_emitted = statement_.query_frames[step_query.value() - 1U]->EmitQueueQuery(
+            *this, queue_sink, cur_relation);
+        !step_emitted.has_value()) {
+      return step_emitted;
+    }
+    if (auto reset = Append(ResetRelationInstruction{.relation = cur_relation});
+        !reset.has_value()) {
+      return reset;
+    }
   }
   if (auto jumped = EmitJump(*loop_top); !jumped.has_value()) {
     return jumped;
@@ -1094,9 +1107,11 @@ LoweringResult<void> PlanLowerer::EmitRecursiveMaterialization(PlanLowerer& pare
   if (auto bound = BindLabel(*loop_done); !bound.has_value()) {
     return bound;
   }
-  if (auto closed = Append(CloseRelationInstruction{.relation = cur_relation});
-      !closed.has_value()) {
-    return closed;
+  for (const RelationId cur_relation : relations.cur_relations) {
+    if (auto closed = Append(CloseRelationInstruction{.relation = cur_relation});
+        !closed.has_value()) {
+      return closed;
+    }
   }
   if (auto closed = Append(CloseRelationInstruction{.relation = queue_relation});
       !closed.has_value()) {

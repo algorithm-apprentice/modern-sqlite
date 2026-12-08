@@ -291,7 +291,7 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
   const BoundQuery& query = ActiveQuery();
   if (query.recursive != nullptr) {
     const BoundQueryId base_id = query.recursive->base_query;
-    const BoundQueryId step_id = query.recursive->step_query;
+    const std::vector<BoundQueryId> step_ids = query.recursive->step_queries;
     const std::optional<BoundLimit> limit = query.recursive->limit;
     const auto consume_child = [&](BoundQueryId child_id) {
       for (const BoundQueryCapture& capture : Query(child_id).captures) {
@@ -302,7 +302,9 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
       }
     };
     consume_child(base_id);
-    consume_child(step_id);
+    for (const BoundQueryId step_id : step_ids) {
+      consume_child(step_id);
+    }
     if (limit.has_value()) {
       consume(limit->limit);
       if (limit->offset.has_value()) {
