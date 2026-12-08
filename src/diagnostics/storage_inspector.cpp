@@ -51,17 +51,13 @@ struct ByteRange {
   std::size_t end = 0;
 };
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
+[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
+  return Error::Make(code, message);
 }
 
-[[nodiscard]] Error Misuse(std::string message) {
-  return MakeError(ErrorCode::Misuse, std::move(message));
-}
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
 
-[[nodiscard]] Error Protocol(std::string message) {
-  return MakeError(ErrorCode::Protocol, std::move(message));
-}
+[[nodiscard]] Error Protocol(std::string_view message) noexcept { return Error::Protocol(message); }
 
 [[nodiscard]] bool IsContinuation(std::uint8_t value) noexcept {
   return value >= 0x80U && value <= 0xbfU;

@@ -54,17 +54,7 @@ namespace {
 }
 
 [[nodiscard]] bool FunctionNamesEqual(std::string_view left, std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t index = 0; index < left.size(); ++index) {
-    const auto left_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(left[index]));
-    const auto right_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(right[index]));
-    if (SqliteToLower(left_byte) != SqliteToLower(right_byte)) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(left, right);
 }
 
 [[nodiscard]] std::int64_t RequiredInteger(const SqlValue& value) noexcept {

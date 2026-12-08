@@ -5,677 +5,141 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
-import dataclasses
-import hashlib
 import json
-import os
 import pathlib
-import re
 import sys
 from typing import Any
 
+if not __package__:
+    _REPO_ROOT = str(pathlib.Path(__file__).resolve().parent.parent)
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
 
-class HarnessError(RuntimeError):
-    pass
+from tools import write_performance as _v1
 
-
-class ChildRunFailure(HarnessError):
-    def __init__(
-        self,
-        message: str,
-        *,
-        command: tuple[str, ...],
-        returncode: int,
-        stdout: bytes,
-        stderr: bytes,
-        elapsed_ns: int,
-        timed_out: bool,
-    ) -> None:
-        super().__init__(message)
-        self.command = command
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-        self.elapsed_ns = elapsed_ns
-        self.timed_out = timed_out
-
-
-class _ArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
-        raise HarnessError(f"{self.prog}: error: {message}")
-
-
-SCHEMA_VERSION = 1
 _SUPPORTED_WORKLOAD_SEMANTICS_VERSIONS = {1, 2}
-SQLITE_PROFILE = "sqlite-oracle-profile-v1"
-SQLITE_VERSION = "3.54.0"
-SQLITE_SOURCE_ID = (
-    "2026-10-02 20:18:07 "
-    "65ec11f05a9ee5b23495427ece76c0550a8ffc28980a8a0c72d556ba0d2290e2"
-)
-MINIMUM_WALL_NS = 20_000_000
-TIMING_REPETITIONS = 3
 
-_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-_DIGEST = re.compile(r"[0-9a-f]{16}\Z")
+SCHEMA_VERSION = _v1.SCHEMA_VERSION
+SQLITE_PROFILE = _v1.SQLITE_PROFILE
+SQLITE_VERSION = _v1.SQLITE_VERSION
+SQLITE_SOURCE_ID = _v1.SQLITE_SOURCE_ID
+MINIMUM_WALL_NS = _v1.MINIMUM_WALL_NS
+TIMING_REPETITIONS = _v1.TIMING_REPETITIONS
+_SHA256 = _v1._SHA256
+_DIGEST = _v1._DIGEST
+_TOP_KEYS = _v1._TOP_KEYS
+_CONFIGURATION_KEYS = _v1._CONFIGURATION_KEYS
+_PROFILE_KEYS = _v1._PROFILE_KEYS
+_ROUND_KEYS = _v1._ROUND_KEYS
+_FIXTURE_KEYS = _v1._FIXTURE_KEYS
+_CASE_KEYS = _v1._CASE_KEYS
+_GUARD_KEYS = _v1._GUARD_KEYS
+_RATIO_KEYS = _v1._RATIO_KEYS
+_KEY_ORDER_KEYS = _v1._KEY_ORDER_KEYS
+_EXPECTED_GROUP_KEYS = _v1._EXPECTED_GROUP_KEYS
+_WORK_KEYS = _v1._WORK_KEYS
+_DATABASE_FINGERPRINT_KEYS = _v1._DATABASE_FINGERPRINT_KEYS
+_REPORT_WORK_KEYS = _v1._REPORT_WORK_KEYS
+_RAW_TIMING_KEYS = _v1._RAW_TIMING_KEYS
+_EFFECTIVE_CONFIGURATION_KEYS = _v1._EFFECTIVE_CONFIGURATION_KEYS
+_REPETITION_KEYS = _v1._REPETITION_KEYS
+_COMPLETION_KEYS = _v1._COMPLETION_KEYS
+_TIMER_KEYS = _v1._TIMER_KEYS
+_RAW_DIAGNOSTIC_KEYS = _v1._RAW_DIAGNOSTIC_KEYS
+_RAW_PROFILE_KEYS = _v1._RAW_PROFILE_KEYS
+_PROFILE_COMPLETION_KEYS = _v1._PROFILE_COMPLETION_KEYS
+_DIAGNOSTIC_COMPLETION_KEYS = _v1._DIAGNOSTIC_COMPLETION_KEYS
+_COUNTER_GROUP_KEYS = _v1._COUNTER_GROUP_KEYS
+MODERN_COUNTER_NAMES = _v1.MODERN_COUNTER_NAMES
+SQLITE_COUNTER_NAMES = _v1.SQLITE_COUNTER_NAMES
+VFS_FILE_COUNTER_NAMES = _v1.VFS_FILE_COUNTER_NAMES
+_VFS_GROUP_KEYS = _v1._VFS_GROUP_KEYS
+_VFS_GLOBAL_KEYS = _v1._VFS_GLOBAL_KEYS
+_BUILD_KEYS = _v1._BUILD_KEYS
+_TOOLCHAIN_KEYS = _v1._TOOLCHAIN_KEYS
+_SOURCE_KEYS = _v1._SOURCE_KEYS
+_SQLITE_IDENTITY_KEYS = _v1._SQLITE_IDENTITY_KEYS
+_IDENTITY_KEYS = _v1._IDENTITY_KEYS
+_GIT_OBJECT = _v1._GIT_OBJECT
+_ARTIFACT_KEYS = _v1._ARTIFACT_KEYS
+_INPUT_KEYS = _v1._INPUT_KEYS
+_BINARY_REFERENCE_KEYS = _v1._BINARY_REFERENCE_KEYS
+_PROCESS_KEYS = _v1._PROCESS_KEYS
+_TIMING_RUN_KEYS = _v1._TIMING_RUN_KEYS
+_DIAGNOSTIC_RUN_KEYS = _v1._DIAGNOSTIC_RUN_KEYS
+_RUN_MANIFEST_KEYS = _v1._RUN_MANIFEST_KEYS
+_SOURCE_STATE_KEYS = _v1._SOURCE_STATE_KEYS
+_HOST_KEYS = _v1._HOST_KEYS
+_EXPECTED_CONFIGURATION = _v1._EXPECTED_CONFIGURATION
+_EXPECTED_PROFILES = _v1._EXPECTED_PROFILES
+_EXPECTED_ROUNDS = _v1._EXPECTED_ROUNDS
+_EXPECTED_KEY_ORDER = _v1._EXPECTED_KEY_ORDER
+_EXPECTED_DIGESTS = _v1._EXPECTED_DIGESTS
+_MATCHED_CONFIGURATION = _v1._MATCHED_CONFIGURATION
+_SQLITE_DEFAULT_CONFIGURATION = _v1._SQLITE_DEFAULT_CONFIGURATION
+_SQLITE_SEMANTIC_COMPILE_OPTIONS = _v1._SQLITE_SEMANTIC_COMPILE_OPTIONS
+_EXPECTED_FIXTURES = _v1._EXPECTED_FIXTURES
+_EXPECTED_CASES = _v1._EXPECTED_CASES
+_FNV_OFFSET = _v1._FNV_OFFSET
+_FNV_PRIME = _v1._FNV_PRIME
+_SQLITE_OPEN_READONLY = _v1._SQLITE_OPEN_READONLY
+_SQLITE_OK = _v1._SQLITE_OK
+_SQLITE_ROW = _v1._SQLITE_ROW
+_SQLITE_DONE = _v1._SQLITE_DONE
 
-_TOP_KEYS = {
-    "schema_version",
-    "workload_semantics_version",
-    "sqlite_profile",
-    "sqlite_semantic_compile_options",
-    "configuration",
-    "diagnostic_work",
-    "profiles",
-    "rounds",
-    "timing_repetitions",
-    "minimum_wall_ns",
-    "fixtures",
-    "cases",
-    "guard",
-    "key_order",
-}
-_CONFIGURATION_KEYS = {
-    "page_size",
-    "cache_pages",
-    "mmap_bytes",
-    "temp_store",
-    "journal_mode",
-    "matched_synchronous",
-    "locking_mode",
-    "thread_mode",
-}
-_PROFILE_KEYS = {"id", "guard", "sqlite_configuration"}
-_ROUND_KEYS = {"index", "case_order", "engine_order"}
-_FIXTURE_KEYS = {
-    "id",
-    "path",
-    "sql_path",
-    "sha256",
-    "sql_sha256",
-    "size_bytes",
-    "page_size",
-    "page_count",
-    "row_count",
-    "value_size",
-    "content_digest",
-    "freelist_count",
-    "schema_cookie",
-}
-_CASE_KEYS = {
-    "id",
-    "kind",
-    "fixture",
-    "primary_unit",
-    "sql",
-    "expected",
-    "transactions",
-    "dml_operations",
-    "row_mutations",
-}
-_GUARD_KEYS = {
-    "profile",
-    "maximum_wall_ratio",
-    "maximum_cpu_ratio",
-}
-_RATIO_KEYS = {"numerator", "denominator"}
-_KEY_ORDER_KEYS = {"algorithm", "seed"}
-_EXPECTED_GROUP_KEYS = {"smoke", "baseline"}
-_WORK_KEYS = {
-    "transactions",
-    "dml_operations",
-    "row_mutations",
-    "changed_rows",
-    "final_rows",
-    "last_insert_rowid",
-    "schema_objects",
-    "digest",
-}
-_DATABASE_FINGERPRINT_KEYS = {
-    "sha256",
-    "size_bytes",
-    "page_count",
-    "freelist_count",
-    "schema_cookie",
-}
-_REPORT_WORK_KEYS = _WORK_KEYS | {"final_database"}
-_RAW_TIMING_KEYS = {
-    "build",
-    "case",
-    "completion",
-    "effective_configuration",
-    "engine",
-    "initial_database",
-    "mode",
-    "profile",
-    "repetitions",
-    "run_kind",
-    "schema_version",
-    "source",
-    "sqlite",
-    "timer",
-    "warmup",
-    "workload_semantics_version",
-}
-_EFFECTIVE_CONFIGURATION_KEYS = {
-    "page_size",
-    "cache_size",
-    "mmap_bytes",
-    "temp_store",
-    "journal_mode",
-    "synchronous",
-    "locking_mode",
-    "thread_mode",
-}
-_REPETITION_KEYS = _REPORT_WORK_KEYS | {"index", "wall_ns", "cpu_ns"}
-_COMPLETION_KEYS = {
-    "fresh_databases",
-    "measured_repetitions",
-    "post_verifications",
-    "pre_verifications",
-    "status",
-    "warmups",
-}
-_TIMER_KEYS = {"wall", "cpu"}
-_RAW_DIAGNOSTIC_KEYS = {
-    "build",
-    "case",
-    "completion",
-    "counters",
-    "diagnostic_schema_version",
-    "effective_configuration",
-    "engine",
-    "initial_database",
-    "mode",
-    "profile",
-    "schema_version",
-    "source",
-    "sqlite",
-    "work",
-    "workload_semantics_version",
-}
-_RAW_PROFILE_KEYS = {
-    "build",
-    "case",
-    "completion",
-    "effective_configuration",
-    "engine",
-    "initial_database",
-    "mode",
-    "profile",
-    "requested_work",
-    "result",
-    "schema_version",
-    "source",
-    "sqlite",
-    "workload_semantics_version",
-}
-_PROFILE_COMPLETION_KEYS = {
-    "fresh_databases",
-    "post_verifications",
-    "pre_verifications",
-    "profile_runs",
-    "status",
-    "warmups",
-}
-_DIAGNOSTIC_COMPLETION_KEYS = {
-    "diagnostic_runs",
-    "fresh_databases",
-    "post_verifications",
-    "pre_verifications",
-    "status",
-    "warmups",
-}
-_COUNTER_GROUP_KEYS = {"modern", "sqlite", "vfs"}
-MODERN_COUNTER_NAMES = (
-    "allocations",
-    "bytes_copied",
-    "vfs_calls",
-    "pages_read",
-    "pages_written",
-    "cache_hits",
-    "cache_misses",
-    "btree_comparisons",
-    "vm_instructions",
-    "planner_work",
-)
-SQLITE_COUNTER_NAMES = (
-    "cache_bytes_current",
-    "cache_hits",
-    "cache_misses",
-    "cache_writes",
-    "changes",
-    "fullscan_steps",
-    "malloc_count_current",
-    "malloc_count_highwater",
-    "malloc_size_highwater",
-    "reprepares",
-    "statement_runs",
-    "total_changes",
-    "vm_steps",
-)
-VFS_FILE_COUNTER_NAMES = (
-    "open_calls",
-    "close_calls",
-    "read_calls",
-    "read_bytes",
-    "write_calls",
-    "write_bytes",
-    "sync_calls",
-    "truncate_calls",
-    "delete_calls",
-    "directory_sync_requests",
-    "lock_calls",
-    "unlock_calls",
-    "access_calls",
-    "full_path_calls",
-)
-_VFS_GROUP_KEYS = {
-    "global",
-    "main_database",
-    "main_journal",
-    "subjournal",
-    "write_ahead_log",
-}
-_VFS_GLOBAL_KEYS = {"random_byte_calls"}
-_BUILD_KEYS = {
-    "architecture",
-    "build_type",
-    "compiler",
-    "cplusplus",
-    "coverage",
-    "instrumentation",
-    "sanitizers",
-    "standard_library",
-}
-_TOOLCHAIN_KEYS = {"id", "version"}
-_SOURCE_KEYS = {"revision", "tree"}
-_SQLITE_IDENTITY_KEYS = {"compile_options", "source_id", "version"}
-_IDENTITY_KEYS = {"build", "mode", "schema_version", "source", "sqlite"}
-_GIT_OBJECT = re.compile(r"[0-9a-f]{40,64}\Z")
-_ARTIFACT_KEYS = {"path", "sha256", "size_bytes"}
-_INPUT_KEYS = {"role", "path", "sha256", "size_bytes"}
-_BINARY_REFERENCE_KEYS = {"path", "sha256", "size_bytes", "identity"}
-_PROCESS_KEYS = {"returncode", "elapsed_ns"}
-_TIMING_RUN_KEYS = {
-    "ordinal",
-    "profile",
-    "round",
-    "case",
-    "engine",
-    "command",
-    "process",
-    "stdout",
-    "stderr",
-}
-_DIAGNOSTIC_RUN_KEYS = _TIMING_RUN_KEYS - {"round"}
-_RUN_MANIFEST_KEYS = {
-    "schema_version",
-    "status",
-    "source",
-    "host",
-    "inputs",
-    "binaries",
-    "timing_runs",
-    "diagnostic_runs",
-    "aggregate",
-}
-_SOURCE_STATE_KEYS = {
-    "revision",
-    "tree",
-    "clean",
-    "status_sha256",
-    "worktree_content_sha256",
-}
-_HOST_KEYS = {
-    "os",
-    "kernel",
-    "architecture",
-    "cpu",
-    "logical_cpu_count",
-    "wall_timer",
-    "cpu_timer",
-}
-
-_EXPECTED_CONFIGURATION = {
-    "page_size": 4096,
-    "cache_pages": 512,
-    "mmap_bytes": 0,
-    "temp_store": "memory",
-    "journal_mode": "delete",
-    "matched_synchronous": "full",
-    "locking_mode": "normal",
-    "thread_mode": "single",
-}
-_EXPECTED_PROFILES = (
-    {
-        "id": "engine-default",
-        "guard": False,
-        "sqlite_configuration": "default",
-    },
-    {
-        "id": "matched-durable",
-        "guard": True,
-        "sqlite_configuration": "explicit",
-    },
-)
-_EXPECTED_ROUNDS = (
-    {
-        "index": 0,
-        "case_order": "canonical",
-        "engine_order": ["modern", "sqlite"],
-    },
-    {
-        "index": 1,
-        "case_order": "reverse",
-        "engine_order": ["sqlite", "modern"],
-    },
-    {
-        "index": 2,
-        "case_order": "canonical",
-        "engine_order": ["modern", "sqlite"],
-    },
-)
-_EXPECTED_KEY_ORDER = {
-    "algorithm": "splitmix64-rejection-fisher-yates-v1",
-    "seed": "d1b54a32d192ed03",
-}
-_EXPECTED_DIGESTS = {
-    "create-table-implicit": {
-        "smoke": "424687ee21154511",
-        "baseline": "67829c991b8509a9",
-    },
-    "insert-point-implicit": {
-        "smoke": "e0552c11f499c717",
-        "baseline": "2138add81b82284d",
-    },
-    "insert-batch-explicit": {
-        "smoke": "d0bea8480021ad75",
-        "baseline": "32312236c967f3ff",
-    },
-    "update-point-implicit": {
-        "smoke": "0a45750b4534b536",
-        "baseline": "518e297c1461308c",
-    },
-    "update-scan-implicit": {
-        "smoke": "dc2ea3dddf5856ff",
-        "baseline": "2821e47c2a7bca80",
-    },
-    "delete-point-implicit": {
-        "smoke": "7839b461492409a8",
-        "baseline": "6de42b7c34551b32",
-    },
-    "delete-scan-implicit": {
-        "smoke": "ff71062fc55ae92f",
-        "baseline": "cbf29ce484222325",
-    },
-    "mixed-batch-commit": {
-        "smoke": "132249e7b75e8215",
-        "baseline": "43efe28707af1ec6",
-    },
-    "mixed-batch-rollback": {
-        "smoke": "32312236c967f3ff",
-        "baseline": "32312236c967f3ff",
-    },
-}
-_MATCHED_CONFIGURATION = {
-    "page_size": 4096,
-    "cache_size": 512,
-    "mmap_bytes": 0,
-    "temp_store": "memory",
-    "journal_mode": "delete",
-    "synchronous": "full",
-    "locking_mode": "normal",
-    "thread_mode": "single",
-}
-_SQLITE_DEFAULT_CONFIGURATION = {
-    **_MATCHED_CONFIGURATION,
-    "cache_size": -2000,
-    "temp_store": "default",
-}
-_SQLITE_SEMANTIC_COMPILE_OPTIONS = [
-    "ATOMIC_INTRINSICS=1",
-    "DEFAULT_AUTOVACUUM",
-    "DEFAULT_CACHE_SIZE=-2000",
-    "DEFAULT_FILE_FORMAT=4",
-    "DEFAULT_JOURNAL_SIZE_LIMIT=-1",
-    "DEFAULT_MMAP_SIZE=0",
-    "DEFAULT_PAGE_SIZE=4096",
-    "DEFAULT_PCACHE_INITSZ=20",
-    "DEFAULT_RECURSIVE_TRIGGERS",
-    "DEFAULT_SECTOR_SIZE=4096",
-    "DEFAULT_SYNCHRONOUS=2",
-    "DEFAULT_WAL_AUTOCHECKPOINT=1000",
-    "DEFAULT_WAL_SYNCHRONOUS=2",
-    "DEFAULT_WORKER_THREADS=0",
-    "DIRECT_OVERFLOW_READ",
-    "DQS=3",
-    "MALLOC_SOFT_LIMIT=1024",
-    "MAX_ATTACHED=10",
-    "MAX_COLUMN=2000",
-    "MAX_COMPOUND_SELECT=500",
-    "MAX_DEFAULT_PAGE_SIZE=8192",
-    "MAX_EXPR_DEPTH=1000",
-    "MAX_FUNCTION_ARG=1000",
-    "MAX_LENGTH=1000000000",
-    "MAX_LIKE_PATTERN_LENGTH=50000",
-    "MAX_MMAP_SIZE=0x7fff0000",
-    "MAX_PAGE_COUNT=0xfffffffe",
-    "MAX_PAGE_SIZE=65536",
-    "MAX_SCHEMA=10000000",
-    "MAX_SQL_LENGTH=1000000000",
-    "MAX_TRIGGER_DEPTH=1000",
-    "MAX_VARIABLE_NUMBER=32766",
-    "MAX_VDBE_OP=250000000",
-    "MAX_WORKER_THREADS=0",
-    "MUTEX_OMIT",
-    "SYSTEM_MALLOC",
-    "TEMP_STORE=1",
-    "THREADSAFE=0",
-]
-_EXPECTED_FIXTURES = {
-    "schema": {
-        "path": "tests/fixtures/write_performance/schema.db",
-        "sql_path": "tests/fixtures/write_performance/schema.sql",
-        "row_count": 0,
-    },
-    "populated": {
-        "path": "tests/fixtures/write_performance/populated.db",
-        "sql_path": "tests/fixtures/write_performance/populated.sql",
-        "row_count": 65_536,
-    },
-}
-_EXPECTED_CASES = {
-    "create-table-implicit": {
-        "kind": "create",
-        "fixture": "zero",
-        "primary_unit": "statement",
-        "sql": [
-            "CREATE TABLE tNNN("
-            "id INTEGER PRIMARY KEY,v BLOB NOT NULL DEFAULT x'')"
-        ],
-        "transactions": 256,
-        "dml_operations": 256,
-        "row_mutations": 0,
-    },
-    "insert-point-implicit": {
-        "kind": "insert_point",
-        "fixture": "schema",
-        "primary_unit": "row",
-        "sql": ["INSERT INTO kv(k,v,version) VALUES(?1,?2,0)"],
-        "transactions": 512,
-        "dml_operations": 512,
-        "row_mutations": 512,
-    },
-    "insert-batch-explicit": {
-        "kind": "insert_batch",
-        "fixture": "schema",
-        "primary_unit": "row",
-        "sql": [
-            "BEGIN",
-            "INSERT INTO kv(k,v,version) VALUES(?1,?2,0)",
-            "COMMIT",
-        ],
-        "transactions": 1,
-        "dml_operations": 65_536,
-        "row_mutations": 65_536,
-    },
-    "update-point-implicit": {
-        "kind": "update_point",
-        "fixture": "populated",
-        "primary_unit": "row",
-        "sql": ["UPDATE kv SET v=?1,version=version+1 WHERE k=?2"],
-        "transactions": 512,
-        "dml_operations": 512,
-        "row_mutations": 512,
-    },
-    "update-scan-implicit": {
-        "kind": "update_scan",
-        "fixture": "populated",
-        "primary_unit": "row",
-        "sql": ["UPDATE kv SET v=?1,version=version+1 WHERE k>=1"],
-        "transactions": 1,
-        "dml_operations": 1,
-        "row_mutations": 65_536,
-    },
-    "delete-point-implicit": {
-        "kind": "delete_point",
-        "fixture": "populated",
-        "primary_unit": "row",
-        "sql": ["DELETE FROM kv WHERE k=?1"],
-        "transactions": 512,
-        "dml_operations": 512,
-        "row_mutations": 512,
-    },
-    "delete-scan-implicit": {
-        "kind": "delete_scan",
-        "fixture": "populated",
-        "primary_unit": "row",
-        "sql": ["DELETE FROM kv WHERE k>=1"],
-        "transactions": 1,
-        "dml_operations": 1,
-        "row_mutations": 65_536,
-    },
-    "mixed-batch-commit": {
-        "kind": "mixed_commit",
-        "fixture": "populated",
-        "primary_unit": "row_mutation",
-        "sql": [
-            "BEGIN",
-            "UPDATE kv SET v=?1,version=version+1 WHERE k=?2",
-            "DELETE FROM kv WHERE k=?1",
-            "INSERT INTO kv(k,v,version) VALUES(?1,?2,0)",
-            "COMMIT",
-        ],
-        "transactions": 1,
-        "dml_operations": 12_288,
-        "row_mutations": 12_288,
-    },
-    "mixed-batch-rollback": {
-        "kind": "mixed_rollback",
-        "fixture": "populated",
-        "primary_unit": "row_mutation",
-        "sql": [
-            "BEGIN",
-            "UPDATE kv SET v=?1,version=version+1 WHERE k=?2",
-            "DELETE FROM kv WHERE k=?1",
-            "INSERT INTO kv(k,v,version) VALUES(?1,?2,0)",
-            "ROLLBACK",
-        ],
-        "transactions": 1,
-        "dml_operations": 12_288,
-        "row_mutations": 12_288,
-    },
-}
-
-_FNV_OFFSET = 0xCBF29CE484222325
-_FNV_PRIME = 0x100000001B3
-_SQLITE_OPEN_READONLY = 0x00000001
-_SQLITE_OK = 0
-_SQLITE_ROW = 100
-_SQLITE_DONE = 101
-
-
-def _duplicate_rejecting_object(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    for key, item in pairs:
-        if key in value:
-            raise HarnessError(f"duplicate JSON key: {key}")
-        value[key] = item
-    return value
-
-
-def _reject_nonfinite(token: str) -> None:
-    raise HarnessError(f"non-finite JSON number is not allowed: {token}")
-
-
-def _require_type(value: Any, expected: type, label: str) -> None:
-    if expected is int:
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise HarnessError(f"{label} must be an integer")
-        return
-    if not isinstance(value, expected):
-        raise HarnessError(f"{label} must be {expected.__name__}")
-
-
-def _require_keys(value: dict[str, Any], expected: set[str], label: str) -> None:
-    if set(value) != expected:
-        raise HarnessError(f"{label} has invalid keys")
-
-
-def _require_positive_integer(value: Any, label: str) -> int:
-    _require_type(value, int, label)
-    if value <= 0:
-        raise HarnessError(f"{label} must be positive")
-    return value
-
-
-def _load_json(path: pathlib.Path) -> dict[str, Any]:
-    if not path.is_file():
-        raise HarnessError(f"workload manifest does not exist: {path}")
-    if path.stat().st_size > 4_194_304:
-        raise HarnessError("workload manifest exceeds the byte limit")
-    try:
-        value = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=_duplicate_rejecting_object,
-            parse_constant=_reject_nonfinite,
-        )
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise HarnessError(f"could not parse workload manifest: {error}") from error
-    _require_type(value, dict, "workload manifest")
-    return value
-
-
-def load_json_bytes_strict(data: bytes, label: str) -> Any:
-    if len(data) > 4 * 1024 * 1024:
-        raise HarnessError(f"{label} exceeds the byte limit")
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise HarnessError(f"{label} is not UTF-8") from error
-    try:
-        return json.loads(
-            text,
-            object_pairs_hook=_duplicate_rejecting_object,
-            parse_constant=_reject_nonfinite,
-        )
-    except HarnessError:
-        raise
-    except json.JSONDecodeError as error:
-        raise HarnessError(f"invalid JSON from {label}: {error}") from error
-
-
-def _read_performance_module() -> Any:
-    if __package__:
-        from tools import read_performance
-    else:
-        import read_performance
-
-    return read_performance
+HarnessError = _v1.HarnessError
+ChildRunFailure = _v1.ChildRunFailure
+_ArgumentParser = _v1._ArgumentParser
+_duplicate_rejecting_object = _v1._duplicate_rejecting_object
+_reject_nonfinite = _v1._reject_nonfinite
+_require_type = _v1._require_type
+_require_keys = _v1._require_keys
+_require_positive_integer = _v1._require_positive_integer
+_load_json = _v1._load_json
+load_json_bytes_strict = _v1.load_json_bytes_strict
+_read_performance_module = _v1._read_performance_module
+_validate_profiles = _v1._validate_profiles
+_validate_rounds = _v1._validate_rounds
+_validate_fixture = _v1._validate_fixture
+_validate_fixtures = _v1._validate_fixtures
+_canonical_work = _v1._canonical_work
+_profile_expected_semantics = _v1._profile_expected_semantics
+_validate_work_object = _v1._validate_work_object
+_validate_database_fingerprint = _v1._validate_database_fingerprint
+_fixture_by_id = _v1._fixture_by_id
+_expected_initial_database = _v1._expected_initial_database
+_validate_report_work = _v1._validate_report_work
+_validate_final_database_state = _v1._validate_final_database_state
+_validate_expected_work = _v1._validate_expected_work
+_validate_case = _v1._validate_case
+_validate_ratio = _v1._validate_ratio
+_validate_guard = _v1._validate_guard
+_validate_key_order = _v1._validate_key_order
+_case_by_id = _v1._case_by_id
+_validate_build_identity = _v1._validate_build_identity
+_validate_source_identity = _v1._validate_source_identity
+_validate_sqlite_identity = _v1._validate_sqlite_identity
+validate_binary_identity = _v1.validate_binary_identity
+read_binary_identity = _v1.read_binary_identity
+_validate_counter_values = _v1._validate_counter_values
+_validate_vfs_counters = _v1._validate_vfs_counters
+TimingChildResult = _v1.TimingChildResult
+DiagnosticChildResult = _v1.DiagnosticChildResult
+build_timing_schedule = _v1.build_timing_schedule
+build_diagnostic_schedule = _v1.build_diagnostic_schedule
+_ratio_within = _v1._ratio_within
+_ratio_less = _v1._ratio_less
+_aggregate_metric = _v1._aggregate_metric
+_repository_input_reference = _v1._repository_input_reference
+_binary_reference = _v1._binary_reference
+_write_child_artifacts = _v1._write_child_artifacts
+_fixture_path_for_case = _v1._fixture_path_for_case
+_validate_binary_reference = _v1._validate_binary_reference
+_validate_source_state = _v1._validate_source_state
+_sha256 = _v1._sha256
+_fnv1a64 = _v1._fnv1a64
+_expected_value = _v1._expected_value
+_fixture_content_digest = _v1._fixture_content_digest
 
 
 def _validate_configuration(value: Any, workload_semantics_version: int) -> None:
@@ -698,378 +162,6 @@ def _validate_configuration(value: Any, workload_semantics_version: int) -> None
         )
 
 
-def _validate_profiles(value: Any) -> None:
-    _require_type(value, list, "profiles")
-    for index, profile in enumerate(value):
-        _require_type(profile, dict, f"profiles[{index}]")
-        _require_keys(profile, _PROFILE_KEYS, f"profiles[{index}]")
-        _require_type(profile["id"], str, f"profiles[{index}].id")
-        _require_type(profile["guard"], bool, f"profiles[{index}].guard")
-        _require_type(
-            profile["sqlite_configuration"],
-            str,
-            f"profiles[{index}].sqlite_configuration",
-        )
-    if value != list(_EXPECTED_PROFILES):
-        raise HarnessError(
-            "profiles must be engine-default then matched-durable"
-        )
-
-
-def _validate_rounds(value: Any) -> None:
-    _require_type(value, list, "rounds")
-    if len(value) != len(_EXPECTED_ROUNDS):
-        raise HarnessError("round count is invalid")
-    for index, (actual, expected) in enumerate(
-        zip(value, _EXPECTED_ROUNDS, strict=True)
-    ):
-        _require_type(actual, dict, f"rounds[{index}]")
-        _require_keys(actual, _ROUND_KEYS, f"rounds[{index}]")
-        _require_type(actual["index"], int, f"rounds[{index}].index")
-        _require_type(
-            actual["case_order"], str, f"rounds[{index}].case_order"
-        )
-        _require_type(
-            actual["engine_order"], list, f"rounds[{index}].engine_order"
-        )
-        for engine_index, engine in enumerate(actual["engine_order"]):
-            _require_type(
-                engine,
-                str,
-                f"rounds[{index}].engine_order[{engine_index}]",
-            )
-        if actual["index"] != index:
-            raise HarnessError(f"round {index} has the wrong index")
-        if actual["case_order"] != expected["case_order"]:
-            raise HarnessError(f"round {index} has the wrong case order")
-        if actual["engine_order"] != expected["engine_order"]:
-            raise HarnessError(f"round {index} has the wrong engine order")
-
-
-def _validate_fixture(value: Any, index: int) -> str:
-    label = f"fixtures[{index}]"
-    _require_type(value, dict, label)
-    _require_keys(value, _FIXTURE_KEYS, label)
-    fixture_id = value["id"]
-    _require_type(fixture_id, str, f"{label}.id")
-    if fixture_id not in _EXPECTED_FIXTURES:
-        raise HarnessError(f"{label}.id is invalid")
-    expected = _EXPECTED_FIXTURES[fixture_id]
-    for key in ("path", "sql_path"):
-        _require_type(value[key], str, f"{label}.{key}")
-        if value[key] != expected[key]:
-            raise HarnessError(f"{label}.{key} is not canonical")
-        path = pathlib.PurePosixPath(value[key])
-        if path.is_absolute() or ".." in path.parts:
-            raise HarnessError(f"{label}.{key} is not repository-relative")
-    for key in ("sha256", "sql_sha256"):
-        _require_type(value[key], str, f"{label}.{key}")
-        if _SHA256.fullmatch(value[key]) is None:
-            raise HarnessError(f"{label}.{key} is not a SHA-256")
-    _require_type(value["content_digest"], str, f"{label}.content_digest")
-    if _DIGEST.fullmatch(value["content_digest"]) is None:
-        raise HarnessError(f"{label}.content_digest is invalid")
-    _require_positive_integer(value["size_bytes"], f"{label}.size_bytes")
-    _require_type(value["page_size"], int, f"{label}.page_size")
-    if value["page_size"] != 4096:
-        raise HarnessError(f"{label}.page_size must be 4096")
-    _require_positive_integer(value["page_count"], f"{label}.page_count")
-    _require_type(value["row_count"], int, f"{label}.row_count")
-    if value["row_count"] != expected["row_count"]:
-        raise HarnessError(f"{label}.row_count is invalid")
-    _require_type(value["value_size"], int, f"{label}.value_size")
-    if value["value_size"] != 256:
-        raise HarnessError(f"{label}.value_size must be 256")
-    _require_type(value["freelist_count"], int, f"{label}.freelist_count")
-    if value["freelist_count"] != 0:
-        raise HarnessError(f"{label}.freelist_count must be zero")
-    _require_type(value["schema_cookie"], int, f"{label}.schema_cookie")
-    if value["schema_cookie"] != 1:
-        raise HarnessError(f"{label}.schema_cookie must be one")
-    return fixture_id
-
-
-def _validate_fixtures(value: Any) -> None:
-    _require_type(value, list, "fixtures")
-    if len(value) != 2:
-        raise HarnessError("fixture count is invalid")
-    ids = [_validate_fixture(fixture, index) for index, fixture in enumerate(value)]
-    if ids != ["schema", "populated"]:
-        raise HarnessError("fixtures must be schema then populated")
-    if value[0]["page_count"] >= 512:
-        raise HarnessError("schema fixture must fit in the 512-page cache")
-    if value[1]["page_count"] <= 512:
-        raise HarnessError("populated fixture must exceed the 512-page cache")
-
-
-def _canonical_work(case_id: str, run_kind: str) -> dict[str, Any]:
-    case = _EXPECTED_CASES[case_id]
-    kind = case["kind"]
-    if run_kind == "baseline":
-        transactions = case["transactions"]
-        dml_operations = case["dml_operations"]
-        row_mutations = case["row_mutations"]
-    elif run_kind == "smoke":
-        transactions = 1
-        dml_operations = {
-            "create": 1,
-            "insert_point": 1,
-            "insert_batch": 8,
-            "update_point": 1,
-            "update_scan": 1,
-            "delete_point": 1,
-            "delete_scan": 1,
-            "mixed_commit": 8,
-            "mixed_rollback": 8,
-        }[kind]
-        row_mutations = {
-            "create": 0,
-            "insert_point": 1,
-            "insert_batch": 8,
-            "update_point": 1,
-            "update_scan": 8,
-            "delete_point": 1,
-            "delete_scan": 8,
-            "mixed_commit": 8,
-            "mixed_rollback": 8,
-        }[kind]
-    else:
-        raise HarnessError("run kind must be smoke or baseline")
-
-    final_rows = 65_536
-    last_insert_rowid = 0
-    schema_objects = 1
-    if kind == "create":
-        final_rows = 0
-        schema_objects = dml_operations
-    elif kind in {"insert_point", "insert_batch"}:
-        final_rows = row_mutations
-        last_insert_rowid = row_mutations
-    elif kind in {"delete_point", "delete_scan"}:
-        final_rows -= row_mutations
-    elif kind in {"mixed_commit", "mixed_rollback"}:
-        updates = row_mutations // 3
-        deletes = row_mutations // 3
-        inserts = row_mutations - updates - deletes
-        last_insert_rowid = 65_536 + inserts
-        if kind == "mixed_commit":
-            final_rows = final_rows - deletes + inserts
-
-    return {
-        "transactions": transactions,
-        "dml_operations": dml_operations,
-        "row_mutations": row_mutations,
-        "changed_rows": 0 if kind == "create" else row_mutations,
-        "final_rows": final_rows,
-        "last_insert_rowid": last_insert_rowid,
-        "schema_objects": schema_objects,
-        "digest": _EXPECTED_DIGESTS[case_id][run_kind],
-    }
-
-
-def _profile_expected_semantics(
-    case_id: str,
-    requested_work: int,
-) -> dict[str, int]:
-    case = _EXPECTED_CASES[case_id]
-    kind = case["kind"]
-    if requested_work <= 0 or requested_work > 65_536:
-        raise HarnessError("profile requested_work is out of range")
-    if kind == "create" and requested_work > 256:
-        raise HarnessError("CREATE profile requested_work is out of range")
-    transactions = (
-        requested_work
-        if kind in {"create", "insert_point", "update_point", "delete_point"}
-        else 1
-    )
-    dml_operations = (
-        1 if kind in {"update_scan", "delete_scan"} else requested_work
-    )
-    row_mutations = 0 if kind == "create" else requested_work
-    final_rows = 65_536
-    last_insert_rowid = 0
-    schema_objects = 1
-    if kind == "create":
-        final_rows = 0
-        schema_objects = requested_work
-    elif kind in {"insert_point", "insert_batch"}:
-        final_rows = requested_work
-        last_insert_rowid = requested_work
-    elif kind in {"delete_point", "delete_scan"}:
-        final_rows -= requested_work
-    elif kind in {"mixed_commit", "mixed_rollback"}:
-        updates = requested_work // 3
-        deletes = requested_work // 3
-        inserts = requested_work - updates - deletes
-        last_insert_rowid = 65_536 + inserts
-        if kind == "mixed_commit":
-            final_rows = final_rows - deletes + inserts
-    return {
-        "transactions": transactions,
-        "dml_operations": dml_operations,
-        "row_mutations": row_mutations,
-        "changed_rows": 0 if kind == "create" else requested_work,
-        "final_rows": final_rows,
-        "last_insert_rowid": last_insert_rowid,
-        "schema_objects": schema_objects,
-    }
-
-
-def _validate_work_object(value: Any, label: str) -> dict[str, Any]:
-    _require_type(value, dict, label)
-    _require_keys(value, _WORK_KEYS, label)
-    for key in _WORK_KEYS - {"digest"}:
-        _require_type(value[key], int, f"{label}.{key}")
-        if value[key] < 0:
-            raise HarnessError(f"{label}.{key} must be nonnegative")
-    _require_type(value["digest"], str, f"{label}.digest")
-    if _DIGEST.fullmatch(value["digest"]) is None:
-        raise HarnessError(f"{label}.digest is invalid")
-    return value
-
-
-def _validate_database_fingerprint(
-    value: Any,
-    label: str,
-) -> dict[str, Any]:
-    _require_type(value, dict, label)
-    _require_keys(value, _DATABASE_FINGERPRINT_KEYS, label)
-    _require_type(value["sha256"], str, f"{label}.sha256")
-    if _SHA256.fullmatch(value["sha256"]) is None:
-        raise HarnessError(f"{label}.sha256 is invalid")
-    for key in (
-        "size_bytes",
-        "page_count",
-        "freelist_count",
-        "schema_cookie",
-    ):
-        _require_type(value[key], int, f"{label}.{key}")
-        if value[key] < 0:
-            raise HarnessError(f"{label}.{key} must be nonnegative")
-    if value["size_bytes"] == 0:
-        if any(
-            value[key] != 0
-            for key in ("page_count", "freelist_count", "schema_cookie")
-        ):
-            raise HarnessError(f"{label} zero-byte metadata is inconsistent")
-    else:
-        if (
-            value["size_bytes"] % 4096 != 0
-            or value["page_count"] != value["size_bytes"] // 4096
-            or value["freelist_count"] > value["page_count"]
-        ):
-            raise HarnessError(f"{label} page metadata is inconsistent")
-    return value
-
-
-def _fixture_by_id(
-    workload_manifest: dict[str, Any],
-    fixture_id: str,
-) -> dict[str, Any]:
-    for fixture in workload_manifest["fixtures"]:
-        if fixture["id"] == fixture_id:
-            return fixture
-    raise HarnessError(f"unknown write performance fixture: {fixture_id}")
-
-
-def _expected_initial_database(
-    workload_manifest: dict[str, Any],
-    case: dict[str, Any],
-) -> dict[str, Any]:
-    if case["fixture"] == "zero":
-        return {
-            "sha256": hashlib.sha256(b"").hexdigest(),
-            "size_bytes": 0,
-            "page_count": 0,
-            "freelist_count": 0,
-            "schema_cookie": 0,
-        }
-    fixture = _fixture_by_id(workload_manifest, case["fixture"])
-    return {
-        "sha256": fixture["sha256"],
-        "size_bytes": fixture["size_bytes"],
-        "page_count": fixture["page_count"],
-        "freelist_count": fixture["freelist_count"],
-        "schema_cookie": fixture["schema_cookie"],
-    }
-
-
-def _validate_report_work(
-    value: Any,
-    *,
-    expected: dict[str, Any],
-    label: str,
-) -> dict[str, Any]:
-    _require_type(value, dict, label)
-    _require_keys(value, _REPORT_WORK_KEYS, label)
-    semantic = {key: value[key] for key in _WORK_KEYS}
-    _validate_work_object(semantic, f"{label} semantic work")
-    if semantic != expected:
-        raise HarnessError(f"{label} does not match the workload manifest")
-    _validate_database_fingerprint(
-        value["final_database"],
-        f"{label}.final_database",
-    )
-    return value
-
-
-def _validate_final_database_state(
-    *,
-    case: dict[str, Any],
-    work: dict[str, Any],
-    initial: dict[str, Any],
-    label: str,
-) -> None:
-    final = work["final_database"]
-    expected_cookie = (
-        work["dml_operations"]
-        if case["kind"] == "create"
-        else initial["schema_cookie"]
-    )
-    if final["schema_cookie"] != expected_cookie:
-        raise HarnessError(f"{label} schema cookie is invalid")
-    if case["kind"] == "mixed_rollback" and final != initial:
-        raise HarnessError(f"{label} rollback database is not byte-identical")
-
-
-def _validate_expected_work(value: Any, case_id: str) -> None:
-    _require_type(value, dict, f"case {case_id}.expected")
-    _require_keys(value, _EXPECTED_GROUP_KEYS, f"case {case_id}.expected")
-    for run_kind in ("smoke", "baseline"):
-        label = f"case {case_id}.expected.{run_kind}"
-        work = _validate_work_object(value[run_kind], label)
-        if work != _canonical_work(case_id, run_kind):
-            raise HarnessError(f"{label} is not canonical")
-
-
-def _validate_case(value: Any, index: int) -> str:
-    label = f"cases[{index}]"
-    _require_type(value, dict, label)
-    _require_keys(value, _CASE_KEYS, label)
-    case_id = value["id"]
-    _require_type(case_id, str, f"{label}.id")
-    if case_id not in _EXPECTED_CASES:
-        raise HarnessError(f"{label}.id is invalid")
-    expected = _EXPECTED_CASES[case_id]
-    for key in ("kind", "fixture", "primary_unit"):
-        _require_type(value[key], str, f"case {case_id}.{key}")
-        if value[key] != expected[key]:
-            raise HarnessError(f"case {case_id}.{key} is not canonical")
-    _require_type(value["sql"], list, f"case {case_id}.sql")
-    if value["sql"] != expected["sql"]:
-        raise HarnessError(f"case {case_id}.sql is not canonical")
-    for sql_index, sql in enumerate(value["sql"]):
-        _require_type(sql, str, f"case {case_id}.sql[{sql_index}]")
-        if not sql or "\0" in sql:
-            raise HarnessError(f"case {case_id}.sql[{sql_index}] is invalid")
-    for key in ("transactions", "dml_operations", "row_mutations"):
-        _require_type(value[key], int, f"case {case_id}.{key}")
-        if value[key] != expected[key]:
-            raise HarnessError(f"case {case_id}.{key} is not canonical")
-    _validate_expected_work(value["expected"], case_id)
-    return case_id
-
-
 def _validate_cases(value: Any, workload_semantics_version: int) -> None:
     _require_type(value, list, "cases")
     ids = [_validate_case(case, index) for index, case in enumerate(value)]
@@ -1078,36 +170,6 @@ def _validate_cases(value: Any, workload_semantics_version: int) -> None:
             "case IDs do not match workload semantics version "
             f"{workload_semantics_version}"
         )
-
-
-def _validate_ratio(value: Any, label: str) -> None:
-    _require_type(value, dict, label)
-    _require_keys(value, _RATIO_KEYS, label)
-    numerator = _require_positive_integer(value["numerator"], f"{label}.numerator")
-    denominator = _require_positive_integer(
-        value["denominator"], f"{label}.denominator"
-    )
-    if numerator != 10 or denominator != 1:
-        raise HarnessError(f"{label} must be 10/1")
-
-
-def _validate_guard(value: Any) -> None:
-    _require_type(value, dict, "guard")
-    _require_keys(value, _GUARD_KEYS, "guard")
-    _require_type(value["profile"], str, "guard.profile")
-    if value["profile"] != "matched-durable":
-        raise HarnessError("guard.profile must be matched-durable")
-    _validate_ratio(value["maximum_wall_ratio"], "guard.maximum_wall_ratio")
-    _validate_ratio(value["maximum_cpu_ratio"], "guard.maximum_cpu_ratio")
-
-
-def _validate_key_order(value: Any) -> None:
-    _require_type(value, dict, "key_order")
-    _require_keys(value, _KEY_ORDER_KEYS, "key_order")
-    for key in _KEY_ORDER_KEYS:
-        _require_type(value[key], str, f"key_order.{key}")
-    if value != _EXPECTED_KEY_ORDER:
-        raise HarnessError("key_order is not canonical")
 
 
 def load_and_validate_workloads(path: pathlib.Path) -> dict[str, Any]:
@@ -1161,139 +223,6 @@ def load_and_validate_workloads(path: pathlib.Path) -> dict[str, Any]:
 def validate_workloads(path: pathlib.Path) -> tuple[int, int]:
     value = load_and_validate_workloads(path)
     return len(value["cases"]), len(value["profiles"])
-
-
-def _case_by_id(
-    workload_manifest: dict[str, Any],
-    case_id: str,
-) -> dict[str, Any]:
-    for case in workload_manifest["cases"]:
-        if case["id"] == case_id:
-            return case
-    raise HarnessError(f"unknown write performance case: {case_id}")
-
-
-def _validate_build_identity(
-    value: Any,
-    *,
-    instrumentation: bool,
-    label: str,
-) -> dict[str, Any]:
-    _require_type(value, dict, label)
-    _require_keys(value, _BUILD_KEYS, label)
-    if value["architecture"] not in {"arm64", "x86_64"}:
-        raise HarnessError(f"{label}.architecture is invalid")
-    if value["build_type"] != "Release":
-        raise HarnessError(f"{label}.build_type must be Release")
-    _require_type(value["cplusplus"], int, f"{label}.cplusplus")
-    if value["cplusplus"] < 202100:
-        raise HarnessError(f"{label}.cplusplus must be C++23")
-    for key in ("coverage", "instrumentation", "sanitizers"):
-        _require_type(value[key], bool, f"{label}.{key}")
-    if (
-        value["coverage"]
-        or value["sanitizers"]
-        or value["instrumentation"] is not instrumentation
-    ):
-        raise HarnessError(f"{label} instrumentation flags are invalid")
-    for key, valid_ids in (
-        ("compiler", {"clang", "gcc", "msvc"}),
-        ("standard_library", {"libc++", "libstdc++", "msvc-stl"}),
-    ):
-        toolchain = value[key]
-        toolchain_label = f"{label}.{key}"
-        _require_type(toolchain, dict, toolchain_label)
-        _require_keys(toolchain, _TOOLCHAIN_KEYS, toolchain_label)
-        if toolchain["id"] not in valid_ids:
-            raise HarnessError(f"{toolchain_label}.id is invalid")
-        _require_type(
-            toolchain["version"],
-            str,
-            f"{toolchain_label}.version",
-        )
-        if not toolchain["version"]:
-            raise HarnessError(f"{toolchain_label}.version must be nonempty")
-    return value
-
-
-def _validate_source_identity(value: Any, label: str) -> dict[str, str]:
-    _require_type(value, dict, label)
-    _require_keys(value, _SOURCE_KEYS, label)
-    for key in _SOURCE_KEYS:
-        _require_type(value[key], str, f"{label}.{key}")
-        if _GIT_OBJECT.fullmatch(value[key]) is None:
-            raise HarnessError(f"{label}.{key} is not a Git object ID")
-    return value
-
-
-def _validate_sqlite_identity(value: Any, label: str) -> dict[str, Any]:
-    _require_type(value, dict, label)
-    _require_keys(value, _SQLITE_IDENTITY_KEYS, label)
-    if value["version"] != SQLITE_VERSION:
-        raise HarnessError(f"{label}.version is not pinned")
-    if value["source_id"] != SQLITE_SOURCE_ID:
-        raise HarnessError(f"{label}.source_id is not pinned")
-    if value["compile_options"] != _SQLITE_SEMANTIC_COMPILE_OPTIONS:
-        raise HarnessError(f"{label}.compile_options are not pinned")
-    return value
-
-
-def validate_binary_identity(
-    value: Any,
-    *,
-    instrumentation: bool,
-) -> dict[str, Any]:
-    _require_type(value, dict, "binary identity")
-    _require_keys(value, _IDENTITY_KEYS, "binary identity")
-    _require_type(
-        value["schema_version"],
-        int,
-        "binary identity.schema_version",
-    )
-    if value["schema_version"] != SCHEMA_VERSION:
-        raise HarnessError("binary identity schema_version must be 1")
-    if value["mode"] != "identity":
-        raise HarnessError("binary identity mode must be identity")
-    _validate_build_identity(
-        value["build"],
-        instrumentation=instrumentation,
-        label="binary identity.build",
-    )
-    _validate_source_identity(value["source"], "binary identity.source")
-    _validate_sqlite_identity(value["sqlite"], "binary identity.sqlite")
-    return value
-
-
-def read_binary_identity(
-    *,
-    binary_path: pathlib.Path,
-    repository_root: pathlib.Path,
-    instrumentation: bool,
-) -> dict[str, Any]:
-    if not binary_path.is_file():
-        raise HarnessError(f"benchmark binary does not exist: {binary_path}")
-    common = _read_performance_module()
-    try:
-        result = common.run_bounded(
-            [str(binary_path), "identity"],
-            cwd=repository_root,
-            timeout_seconds=30.0,
-            stdout_limit=1024 * 1024,
-            stderr_limit=1024 * 1024,
-        )
-    except (common.HarnessError, common.ChildExecutionError) as error:
-        raise HarnessError(str(error)) from error
-    if result.returncode != 0:
-        raise HarnessError(
-            f"benchmark identity failed with exit {result.returncode}"
-        )
-    if result.stderr:
-        raise HarnessError("benchmark identity wrote stderr")
-    identity = load_json_bytes_strict(result.stdout, "benchmark identity")
-    return validate_binary_identity(
-        identity,
-        instrumentation=instrumentation,
-    )
 
 
 def _validate_effective_configuration(
@@ -1525,71 +454,6 @@ def validate_raw_timing_report(
     if completion != expected_completion:
         raise HarnessError(
             "timing report completion does not match the run kind"
-        )
-    return value
-
-
-def _validate_counter_values(
-    value: Any,
-    *,
-    names: tuple[str, ...],
-    label: str,
-) -> dict[str, int]:
-    _require_type(value, dict, label)
-    if set(value) != set(names):
-        family = "Modern" if names == MODERN_COUNTER_NAMES else "SQLite"
-        raise HarnessError(f"{family} counter names are invalid")
-    for name in names:
-        _require_type(value[name], int, f"{label}.{name}")
-        if value[name] < 0:
-            raise HarnessError(f"{label}.{name} must be nonnegative")
-    return value
-
-
-def _validate_vfs_counters(value: Any) -> dict[str, Any]:
-    _require_type(value, dict, "diagnostic report.counters.vfs")
-    _require_keys(value, _VFS_GROUP_KEYS, "diagnostic report.counters.vfs")
-    global_counters = value["global"]
-    _require_type(
-        global_counters,
-        dict,
-        "diagnostic report.counters.vfs.global",
-    )
-    _require_keys(
-        global_counters,
-        _VFS_GLOBAL_KEYS,
-        "diagnostic report.counters.vfs.global",
-    )
-    _require_type(
-        global_counters["random_byte_calls"],
-        int,
-        "diagnostic report.counters.vfs.global.random_byte_calls",
-    )
-    if global_counters["random_byte_calls"] < 0:
-        raise HarnessError(
-            "diagnostic report.counters.vfs.global.random_byte_calls "
-            "must be nonnegative"
-        )
-    for group in (
-        "main_database",
-        "main_journal",
-        "subjournal",
-        "write_ahead_log",
-    ):
-        label = f"diagnostic report.counters.vfs.{group}"
-        counters = value[group]
-        _require_type(counters, dict, label)
-        if set(counters) != set(VFS_FILE_COUNTER_NAMES):
-            raise HarnessError(f"{label} counter names are invalid")
-        for name in VFS_FILE_COUNTER_NAMES:
-            _require_type(counters[name], int, f"{label}.{name}")
-            if counters[name] < 0:
-                raise HarnessError(f"{label}.{name} must be nonnegative")
-        if counters["open_calls"] != counters["close_calls"]:
-            raise HarnessError(f"{label} open and close counts differ")
-    if value["main_database"]["open_calls"] <= 0:
-        raise HarnessError(
-            "Modern diagnostic main-database open count must be positive"
         )
     return value
 
@@ -1842,26 +706,6 @@ def validate_profile_report(
     return value
 
 
-@dataclasses.dataclass(frozen=True)
-class TimingChildResult:
-    command: tuple[str, ...]
-    returncode: int
-    stdout: bytes
-    stderr: bytes
-    elapsed_ns: int
-    report: dict[str, Any]
-
-
-@dataclasses.dataclass(frozen=True)
-class DiagnosticChildResult:
-    command: tuple[str, ...]
-    returncode: int
-    stdout: bytes
-    stderr: bytes
-    elapsed_ns: int
-    report: dict[str, Any]
-
-
 def run_timing_child(
     *,
     binary_path: pathlib.Path,
@@ -2111,136 +955,6 @@ def run_diagnostic_child(
     )
 
 
-def build_timing_schedule(
-    workload_manifest: dict[str, Any],
-) -> list[dict[str, Any]]:
-    case_ids = [case["id"] for case in workload_manifest["cases"]]
-    schedule = []
-    ordinal = 0
-    for profile in workload_manifest["profiles"]:
-        for round_definition in workload_manifest["rounds"]:
-            ordered_cases = (
-                case_ids
-                if round_definition["case_order"] == "canonical"
-                else list(reversed(case_ids))
-            )
-            for case_id in ordered_cases:
-                for engine in round_definition["engine_order"]:
-                    schedule.append(
-                        {
-                            "ordinal": ordinal,
-                            "profile": profile["id"],
-                            "round": round_definition["index"],
-                            "case": case_id,
-                            "engine": engine,
-                        }
-                    )
-                    ordinal += 1
-    return schedule
-
-
-def build_diagnostic_schedule(
-    workload_manifest: dict[str, Any],
-) -> list[dict[str, Any]]:
-    schedule = []
-    ordinal = 0
-    for profile in workload_manifest["profiles"]:
-        for case in workload_manifest["cases"]:
-            for engine in ("modern", "sqlite"):
-                schedule.append(
-                    {
-                        "ordinal": ordinal,
-                        "profile": profile["id"],
-                        "case": case["id"],
-                        "engine": engine,
-                    }
-                )
-                ordinal += 1
-    return schedule
-
-
-def _ratio_within(
-    numerator: int,
-    denominator: int,
-    limit: dict[str, int],
-) -> bool:
-    if denominator <= 0:
-        raise HarnessError("ratio denominator must be positive")
-    return (
-        numerator * limit["denominator"]
-        <= denominator * limit["numerator"]
-    )
-
-
-def _ratio_less(
-    left: tuple[int, int],
-    right: tuple[int, int],
-) -> bool:
-    return left[0] * right[1] < right[0] * left[1]
-
-
-def _aggregate_metric(
-    *,
-    reports: dict[tuple[str, int, str, str], dict[str, Any]],
-    profile: str,
-    case_id: str,
-    field: str,
-) -> dict[str, Any]:
-    common = _read_performance_module()
-    all_samples: dict[str, list[int]] = {"modern": [], "sqlite": []}
-    round_rows = []
-    ratio_pairs = []
-    for round_index in range(3):
-        medians = {}
-        for engine in ("modern", "sqlite"):
-            report = reports[(profile, round_index, case_id, engine)]
-            samples = [row[field] for row in report["repetitions"]]
-            all_samples[engine].extend(samples)
-            medians[engine] = common.median_integer(samples)
-        if medians["sqlite"] <= 0:
-            raise HarnessError(
-                f"{profile} {case_id} {field} SQLite median is not positive"
-            )
-        ratio_pair = (medians["modern"], medians["sqlite"])
-        ratio_pairs.append(ratio_pair)
-        round_rows.append(
-            {
-                "round": round_index,
-                "modern_median_ns": medians["modern"],
-                "sqlite_median_ns": medians["sqlite"],
-                "ratio": common.exact_ratio(*ratio_pair),
-            }
-        )
-    medians = {
-        engine: common.median_integer(samples)
-        for engine, samples in all_samples.items()
-    }
-    if medians["sqlite"] <= 0:
-        raise HarnessError(
-            f"{profile} {case_id} {field} SQLite aggregate median "
-            "is not positive"
-        )
-    minimum = ratio_pairs[0]
-    maximum = ratio_pairs[0]
-    for candidate in ratio_pairs[1:]:
-        if _ratio_less(candidate, minimum):
-            minimum = candidate
-        if _ratio_less(maximum, candidate):
-            maximum = candidate
-    return {
-        "sample_count": len(all_samples["modern"]),
-        "modern_median_ns": medians["modern"],
-        "sqlite_median_ns": medians["sqlite"],
-        "ratio": common.exact_ratio(
-            medians["modern"],
-            medians["sqlite"],
-        ),
-        "round_ratios": round_rows,
-        "minimum_round_ratio": common.exact_ratio(*minimum),
-        "maximum_round_ratio": common.exact_ratio(*maximum),
-    }
-
-
 def aggregate_timing_reports(
     workload_manifest: dict[str, Any],
     reports: dict[tuple[str, int, str, str], dict[str, Any]],
@@ -2339,78 +1053,6 @@ def aggregate_timing_reports(
         "guard_passed": guard_passed,
         "profiles": profile_rows,
     }
-
-
-def _repository_input_reference(
-    *,
-    role: str,
-    path: pathlib.Path,
-    repository_root: pathlib.Path,
-) -> dict[str, Any]:
-    common = _read_performance_module()
-    relative = common._repository_relative_path(
-        path,
-        repository_root,
-        f"{role} input",
-    )
-    return {
-        "role": role,
-        "path": relative,
-        "sha256": _sha256(path),
-        "size_bytes": path.stat().st_size,
-    }
-
-
-def _binary_reference(
-    *,
-    path: pathlib.Path,
-    identity: dict[str, Any],
-    repository_root: pathlib.Path,
-) -> dict[str, Any]:
-    common = _read_performance_module()
-    return {
-        "path": common._repository_relative_path(
-            path,
-            repository_root,
-            "benchmark binary",
-        ),
-        "sha256": _sha256(path),
-        "size_bytes": path.stat().st_size,
-        "identity": identity,
-    }
-
-
-def _write_child_artifacts(
-    *,
-    baseline_path: pathlib.Path,
-    group: str,
-    stem: str,
-    stdout: bytes,
-    stderr: bytes,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    common = _read_performance_module()
-    stdout_path = baseline_path / "raw" / group / f"{stem}.json"
-    stderr_path = baseline_path / "raw" / group / f"{stem}.stderr"
-    common._write_new_bytes(stdout_path, stdout)
-    common._write_new_bytes(stderr_path, stderr)
-    return (
-        common._artifact_reference(stdout_path, baseline_path),
-        common._artifact_reference(stderr_path, baseline_path),
-    )
-
-
-def _fixture_path_for_case(
-    *,
-    repository_root: pathlib.Path,
-    workload_manifest: dict[str, Any],
-    case_id: str,
-    zero_path: pathlib.Path,
-) -> pathlib.Path:
-    case = _case_by_id(workload_manifest, case_id)
-    if case["fixture"] == "zero":
-        return zero_path
-    fixture = _fixture_by_id(workload_manifest, case["fixture"])
-    return repository_root / pathlib.PurePosixPath(fixture["path"])
 
 
 def generate_baseline(
@@ -2772,65 +1414,6 @@ def _validate_input_reference(
     return path
 
 
-def _validate_binary_reference(
-    value: Any,
-    *,
-    instrumentation: bool,
-    label: str,
-) -> None:
-    _require_type(value, dict, label)
-    _require_keys(value, _BINARY_REFERENCE_KEYS, label)
-    for key in ("path", "sha256"):
-        _require_type(value[key], str, f"{label}.{key}")
-    if _SHA256.fullmatch(value["sha256"]) is None:
-        raise HarnessError(f"{label}.sha256 is invalid")
-    _require_type(value["size_bytes"], int, f"{label}.size_bytes")
-    if value["size_bytes"] <= 0:
-        raise HarnessError(f"{label}.size_bytes must be positive")
-    validate_binary_identity(
-        value["identity"],
-        instrumentation=instrumentation,
-    )
-
-
-def _validate_source_state(
-    value: Any,
-    *,
-    repository_root: pathlib.Path,
-    baseline_relative: str,
-    verify_current_source: bool,
-) -> None:
-    _require_type(value, dict, "run manifest.source")
-    _require_keys(value, _SOURCE_STATE_KEYS, "run manifest.source")
-    for key in ("revision", "tree"):
-        _require_type(value[key], str, f"run manifest.source.{key}")
-        if _GIT_OBJECT.fullmatch(value[key]) is None:
-            raise HarnessError(f"run manifest.source.{key} is invalid")
-    if value["clean"] is not True:
-        raise HarnessError("run manifest source must be clean")
-    empty_status = hashlib.sha256(b"").hexdigest()
-    if value["status_sha256"] != empty_status:
-        raise HarnessError("clean source status hash is invalid")
-    for key in ("status_sha256", "worktree_content_sha256"):
-        if _SHA256.fullmatch(value[key]) is None:
-            raise HarnessError(f"run manifest.source.{key} is invalid")
-    if verify_current_source:
-        common = _read_performance_module()
-        current = common._capture_source_state(
-            repository_root,
-            baseline_relative,
-        )
-        if (
-            not current["clean"]
-            or current["status_sha256"] != value["status_sha256"]
-            or current["worktree_content_sha256"]
-            != value["worktree_content_sha256"]
-        ):
-            raise HarnessError(
-                "current source state does not match the write baseline"
-            )
-
-
 def _validate_run_record(
     value: Any,
     *,
@@ -3112,81 +1695,6 @@ def validate_baseline_directory(
     return aggregate
 
 
-def _sha256(path: pathlib.Path) -> str:
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as input_file:
-            while chunk := input_file.read(1024 * 1024):
-                digest.update(chunk)
-    except OSError as error:
-        raise HarnessError(f"cannot hash {path}: {error}") from error
-    return digest.hexdigest()
-
-
-def _fnv1a64(data: bytes, state: int) -> int:
-    for byte in data:
-        state ^= byte
-        state = (state * _FNV_PRIME) & 0xFFFF_FFFF_FFFF_FFFF
-    return state
-
-
-def _expected_value(rowid: int) -> bytes:
-    return f"{rowid:08x}".encode("ascii") + (b"0" * 248)
-
-
-def _fixture_content_digest(
-    common: Any,
-    oracle: Any,
-    database: Any,
-    expected_rows: int,
-) -> str:
-    statement = common._sqlite_prepare(
-        oracle,
-        database,
-        "SELECT k,v,version FROM kv",
-    )
-    state = _FNV_OFFSET
-    rowid = 1
-    try:
-        while True:
-            result = oracle.library.sqlite3_step(statement)
-            if result == _SQLITE_DONE:
-                break
-            if result != _SQLITE_ROW:
-                raise HarnessError(
-                    f"write fixture scan failed with SQLite code {result}"
-                )
-            actual_rowid = int(
-                oracle.library.sqlite3_column_int64(statement, 0)
-            )
-            pointer = oracle.library.sqlite3_column_blob(statement, 1)
-            length = oracle.library.sqlite3_column_bytes(statement, 1)
-            version = int(oracle.library.sqlite3_column_int64(statement, 2))
-            if pointer is None or length != 256:
-                raise HarnessError("write fixture row contains an invalid BLOB")
-            value = ctypes.string_at(pointer, length)
-            if (
-                actual_rowid != rowid
-                or value != _expected_value(rowid)
-                or version != 0
-            ):
-                raise HarnessError(
-                    f"write fixture row {rowid} is not canonical"
-                )
-            state = _fnv1a64(actual_rowid.to_bytes(8, "little"), state)
-            state = _fnv1a64(value, state)
-            state = _fnv1a64(version.to_bytes(8, "little"), state)
-            rowid += 1
-    finally:
-        common._sqlite_finalize(oracle, statement)
-    if rowid - 1 != expected_rows:
-        raise HarnessError(
-            "write fixture row count mismatch: "
-            f"expected {expected_rows}, got {rowid - 1}"
-        )
-    return f"{state:016x}"
-
-
 def create_fixture(
     *,
     profile_path: pathlib.Path,
@@ -3212,197 +1720,19 @@ def create_fixture(
     for path in inputs:
         if not path.is_file():
             raise HarnessError(f"fixture input is not a file: {path}")
-    common.validate_new_output_path(output_path, protected_paths=inputs)
-    profile = common._validate_profile(
-        common.load_json_strict(profile_path),
-        label="SQLite profile",
-    )
     try:
-        sql = sql_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise HarnessError(f"cannot read fixture SQL {sql_path}: {error}") from error
-    if not sql or "\0" in sql:
-        raise HarnessError("fixture SQL must be nonempty UTF-8 without NUL bytes")
-
-    sidecars = [
-        pathlib.Path(f"{output_path}-journal"),
-        pathlib.Path(f"{output_path}-wal"),
-        pathlib.Path(f"{output_path}-shm"),
-    ]
-    if any(os.path.lexists(path) for path in sidecars):
-        raise HarnessError("fixture sidecar paths already exist")
-
-    oracle = common._load_pinned_sqlite(
-        library_path=sqlite_library_path,
-        profile=profile,
-        sqlite_c_path=sqlite_c_path,
-        sqlite_h_path=sqlite_h_path,
-    )
-    try:
-        oracle.create_database(output_path, sql)
-    except Exception as error:
-        if isinstance(error, common.HarnessError):
-            raise HarnessError(str(error)) from error
-        raise
-    if any(os.path.lexists(path) for path in sidecars):
-        raise HarnessError("fixture generation left a sidecar")
-
-    try:
-        header = output_path.read_bytes()[:100]
-        size_bytes = output_path.stat().st_size
-    except OSError as error:
-        raise HarnessError(f"cannot inspect generated fixture: {error}") from error
-    if len(header) != 100 or header[:16] != b"SQLite format 3\0":
-        raise HarnessError("generated fixture does not have a SQLite header")
-    encoded_page_size = int.from_bytes(header[16:18], "big")
-    page_size = 65_536 if encoded_page_size == 1 else encoded_page_size
-    if page_size != 4096 or size_bytes % page_size != 0:
-        raise HarnessError("generated fixture has an invalid page layout")
-    page_count = size_bytes // page_size
-    if int.from_bytes(header[28:32], "big") != page_count:
-        raise HarnessError("generated fixture header page count is invalid")
-
-    database, result = oracle._open(output_path, _SQLITE_OPEN_READONLY)
-    if result != _SQLITE_OK:
-        try:
-            oracle._close(database)
-        finally:
-            raise HarnessError(
-                f"cannot reopen generated write fixture: SQLite code {result}"
-            )
-    try:
-        oracle._configure_connection(database)
-        integrity = common._sqlite_single_text(
-            oracle,
-            database,
-            "PRAGMA integrity_check",
+        common.validate_new_output_path(output_path, protected_paths=inputs)
+        return _v1.create_fixture(
+            profile_path=profile_path,
+            sqlite_library_path=sqlite_library_path,
+            sqlite_c_path=sqlite_c_path,
+            sqlite_h_path=sqlite_h_path,
+            sql_path=sql_path,
+            fixture_id=fixture_id,
+            output_path=output_path,
         )
-        schema_sql = common._sqlite_single_text(
-            oracle,
-            database,
-            "SELECT sql FROM sqlite_schema "
-            "WHERE type='table' AND name='kv'",
-        )
-        column_signature = common._sqlite_single_text(
-            oracle,
-            database,
-            "SELECT group_concat(signature, '|') FROM ("
-            "SELECT cid||':'||name||':'||type||':'||\"notnull\"||':'||"
-            "coalesce(dflt_value,'NULL')||':'||pk||':'||hidden AS signature "
-            "FROM pragma_table_xinfo('kv') ORDER BY cid)",
-        )
-        row_count = common._sqlite_single_integer(
-            oracle,
-            database,
-            "SELECT count(*) FROM kv",
-        )
-        expected_rows = 0 if fixture_id == "schema" else 65_536
-        if (
-            integrity != "ok"
-            or schema_sql
-            != "CREATE TABLE kv(\n"
-            "  k INTEGER PRIMARY KEY,\n"
-            "  v BLOB NOT NULL,\n"
-            "  version INTEGER NOT NULL\n"
-            ")"
-            or column_signature
-            != "0:k:INTEGER:0:NULL:1:0|"
-            "1:v:BLOB:1:NULL:0:0|"
-            "2:version:INTEGER:1:NULL:0:0"
-            or common._sqlite_single_integer(
-                oracle,
-                database,
-                "SELECT count(*) FROM sqlite_schema "
-                "WHERE name NOT LIKE 'sqlite_%'",
-            )
-            != 1
-            or common._sqlite_single_text(
-                oracle,
-                database,
-                "PRAGMA encoding",
-            )
-            != "UTF-8"
-            or common._sqlite_single_integer(
-                oracle,
-                database,
-                "PRAGMA auto_vacuum",
-            )
-            != 0
-            or common._sqlite_single_integer(
-                oracle,
-                database,
-                "PRAGMA application_id",
-            )
-            != 0
-            or common._sqlite_single_integer(
-                oracle,
-                database,
-                "PRAGMA user_version",
-            )
-            != 1
-            or common._sqlite_single_integer(
-                oracle,
-                database,
-                "PRAGMA page_size",
-            )
-            != page_size
-            or common._sqlite_single_integer(
-                oracle,
-                database,
-                "PRAGMA page_count",
-            )
-            != page_count
-            or common._sqlite_single_text(
-                oracle,
-                database,
-                "PRAGMA journal_mode",
-            ).lower()
-            != "delete"
-            or row_count != expected_rows
-        ):
-            raise HarnessError("generated write fixture contract is not canonical")
-        content_digest = _fixture_content_digest(
-            common,
-            oracle,
-            database,
-            expected_rows,
-        )
-        freelist_count = common._sqlite_single_integer(
-            oracle,
-            database,
-            "PRAGMA freelist_count",
-        )
-        schema_cookie = common._sqlite_single_integer(
-            oracle,
-            database,
-            "PRAGMA schema_version",
-        )
-        if freelist_count != 0 or schema_cookie != 1:
-            raise HarnessError(
-                "generated write fixture header state is not canonical"
-            )
-    finally:
-        oracle._close(database)
-
-    if fixture_id == "schema" and page_count >= 512:
-        raise HarnessError("schema fixture does not fit in the 512-page cache")
-    if fixture_id == "populated" and page_count <= 512:
-        raise HarnessError("populated fixture does not exceed the 512-page cache")
-    return {
-        "id": fixture_id,
-        "path": output_path.name,
-        "sql_path": sql_path.name,
-        "sha256": _sha256(output_path),
-        "sql_sha256": _sha256(sql_path),
-        "size_bytes": size_bytes,
-        "page_size": page_size,
-        "page_count": page_count,
-        "row_count": row_count,
-        "value_size": 256,
-        "content_digest": content_digest,
-        "freelist_count": freelist_count,
-        "schema_cookie": schema_cookie,
-    }
+    except common.HarnessError as error:
+        raise HarnessError(str(error)) from error
 
 
 def _parse_arguments() -> argparse.Namespace:

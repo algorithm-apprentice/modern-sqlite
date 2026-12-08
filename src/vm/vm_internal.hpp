@@ -67,28 +67,7 @@ template <typename Optional>
   return *opt;  // NOLINT(bugprone-unchecked-optional-access)
 }
 
-[[nodiscard]] inline bool EqualAsciiCaseInsensitive(std::string_view left,
-                                                    std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t index = 0; index < left.size(); ++index) {
-    auto left_byte = static_cast<unsigned char>(left[index]);
-    auto right_byte = static_cast<unsigned char>(right[index]);
-    if (left_byte >= static_cast<unsigned char>('A') &&
-        left_byte <= static_cast<unsigned char>('Z')) {
-      left_byte = static_cast<unsigned char>(left_byte + static_cast<unsigned char>('a' - 'A'));
-    }
-    if (right_byte >= static_cast<unsigned char>('A') &&
-        right_byte <= static_cast<unsigned char>('Z')) {
-      right_byte = static_cast<unsigned char>(right_byte + static_cast<unsigned char>('a' - 'A'));
-    }
-    if (left_byte != right_byte) {
-      return false;
-    }
-  }
-  return true;
-}
+using modern_sqlite::EqualAsciiCaseInsensitive;
 
 [[nodiscard]] inline std::size_t ValueByteSize(const SqlValue& value) noexcept {
   if (const auto text = value.text_value(); text.has_value()) {

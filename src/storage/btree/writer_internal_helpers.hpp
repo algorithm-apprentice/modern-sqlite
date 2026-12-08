@@ -29,45 +29,37 @@ inline constexpr std::uint32_t kMaximumPageNumber = 0xfffffffeU;
 inline constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
 
 [[nodiscard]] inline Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
+  return Error::Make(code, message);
 }
 
 [[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Misuse, message);
+  return Error::Misuse(message);
 }
 
 [[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Corruption, message);
+  return Error::Corruption(message);
 }
 
 [[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::TooLarge, message);
+  return Error::TooLarge(message);
 }
 
 [[nodiscard]] inline Error Constraint(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Constraint, message);
+  return Error::Constraint(message);
 }
 
 [[nodiscard]] inline Error NotFound(std::string_view message) noexcept {
-  return MakeError(ErrorCode::NotFound, message);
+  return Error::NotFound(message);
 }
 
-[[nodiscard]] inline Error Busy(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Busy, message);
-}
+[[nodiscard]] inline Error Busy(std::string_view message) noexcept { return Error::Busy(message); }
 
 [[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Internal, message);
+  return Error::Internal(message);
 }
 
 [[nodiscard]] inline Error SchemaChanged(std::string_view message) noexcept {
-  return MakeError(ErrorCode::SchemaChanged, message);
+  return Error::SchemaChanged(message);
 }
 
 [[nodiscard]] inline std::uint16_t Load16(ByteView bytes, std::size_t offset) noexcept {

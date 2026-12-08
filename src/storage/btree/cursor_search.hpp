@@ -23,13 +23,7 @@
 namespace modern_sqlite::btree_internal {
 
 [[nodiscard]] inline Error MakeCursorError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
+  return Error::Make(code, message);
 }
 
 [[nodiscard]] inline bool IsValidSeekMode(BtreeSeekMode mode) noexcept {

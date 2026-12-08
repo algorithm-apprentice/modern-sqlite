@@ -62,6 +62,22 @@ enum class SqlTruthValue : std::uint8_t {
   Null,
 };
 
+enum class SortDirection : std::uint8_t {
+  Ascending,
+  Descending,
+};
+
+enum class NullPlacement : std::uint8_t {
+  First,
+  Last,
+};
+
+enum class AggregateExtremumKind : std::uint8_t {
+  None,
+  Minimum,
+  Maximum,
+};
+
 class SqlValue {
  public:
   SqlValue() noexcept = default;

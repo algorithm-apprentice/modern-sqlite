@@ -23,39 +23,17 @@ namespace {
 constexpr std::uint64_t kPendingByte = 0x40000000ULL;
 constexpr std::uint32_t kSqliteVersion = 3'054'000;
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
-}
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Misuse, message);
-}
+[[nodiscard]] Error Busy(std::string_view message) noexcept { return Error::Busy(message); }
 
-[[nodiscard]] Error Busy(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Busy, message);
-}
+[[nodiscard]] Error Locked(std::string_view message) noexcept { return Error::Locked(message); }
 
-[[nodiscard]] Error Locked(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Locked, message);
-}
+[[nodiscard]] Error Protocol(std::string_view message) noexcept { return Error::Protocol(message); }
 
-[[nodiscard]] Error Protocol(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Protocol, message);
-}
+[[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
 
-[[nodiscard]] Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::TooLarge, message);
-}
-
-[[nodiscard]] Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Internal, message);
-}
+[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
 
 [[nodiscard]] std::uint32_t LockingPage(ByteCount page_size) noexcept {
   return static_cast<std::uint32_t>((kPendingByte / static_cast<std::uint64_t>(page_size.value())) +
@@ -223,13 +201,14 @@ Status Pager::BeginWrite() {
     return StoredError();
   }
   if (!writable()) {
-    return std::unexpected(MakeError(ErrorCode::ReadOnly, "pager was not opened for writing"));
+    return std::unexpected(Error::Make(ErrorCode::ReadOnly, "pager was not opened for writing"));
   }
   if (state_ != PagerState::Reader) {
     return std::unexpected(Misuse("write transaction requires reader state"));
   }
   if (IsInterrupted()) {
-    return std::unexpected(MakeError(ErrorCode::Interrupted, "write transaction was interrupted"));
+    return std::unexpected(
+        Error::Make(ErrorCode::Interrupted, "write transaction was interrupted"));
   }
   if (!current_header_.has_value() && exclusive_snapshot_valid_) {
     current_header_ = exclusive_cached_header_;
@@ -301,7 +280,7 @@ Status Pager::ClaimWriteCoordinator() {
     }
     if (const auto failure = write_failure_code(); failure.has_value()) {
       return std::unexpected(
-          MakeError(*failure, "write coordinator claim requires transaction rollback"));
+          Error::Make(*failure, "write coordinator claim requires transaction rollback"));
     }
     if (write_coordinator_claimed_) {
       return std::unexpected(Locked("the write transaction already has a coordinator"));
@@ -362,7 +341,7 @@ Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
       return std::unexpected(Misuse("writable page requires an active write transaction"));
     }
     if (const auto failure = write_failure_code(); failure.has_value()) {
-      return std::unexpected(MakeError(*failure, "writable page requires transaction rollback"));
+      return std::unexpected(Error::Make(*failure, "writable page requires transaction rollback"));
     }
     if (write_attempt_sealed_) {
       return std::unexpected(Misuse("writable page requires commit or rollback cleanup"));
@@ -411,7 +390,7 @@ Result<WritePagePin> Pager::WritePage(ReadPagePin&& read_pin) {
       return std::unexpected(Misuse("writable page requires an active write transaction"));
     }
     if (const auto failure = write_failure_code(); failure.has_value()) {
-      return std::unexpected(MakeError(*failure, "writable page requires transaction rollback"));
+      return std::unexpected(Error::Make(*failure, "writable page requires transaction rollback"));
     }
     if (write_attempt_sealed_) {
       return std::unexpected(Misuse("writable page requires commit or rollback cleanup"));
@@ -569,7 +548,7 @@ Status Pager::WritePage(WritePagePin& write_pin) {
     return std::unexpected(Misuse("writable page requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "writable page requires transaction rollback"));
+    return std::unexpected(Error::Make(*failure, "writable page requires transaction rollback"));
   }
   if (write_attempt_sealed_ || final_image_) {
     return std::unexpected(Misuse("writable page requires a mutable transaction image"));
@@ -611,7 +590,7 @@ Status Pager::MarkPageDontWrite(WritePagePin& write_pin) {
     return std::unexpected(Misuse("DONT_WRITE requires an active mutable write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "DONT_WRITE requires transaction rollback"));
+    return std::unexpected(Error::Make(*failure, "DONT_WRITE requires transaction rollback"));
   }
   if (!cache_->OwnsPinForPager(write_pin.pin_) || !write_pin.pin_.exclusive() ||
       !write_pin.frame().dirty()) {
@@ -638,7 +617,7 @@ Status Pager::MarkPageDontWrite(PageNumber page_number) {
     return std::unexpected(Misuse("DONT_WRITE requires an active mutable write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "DONT_WRITE requires transaction rollback"));
+    return std::unexpected(Error::Make(*failure, "DONT_WRITE requires transaction rollback"));
   }
   auto valid = ValidatePageNumber(page_number);
   if (!valid.has_value()) {
@@ -672,7 +651,7 @@ Result<std::uint32_t> Pager::IncrementSchemaCookie() {
   constexpr std::size_t kSchemaCookieOffset = 40U;
   if (bytes->size() < kSchemaCookieOffset + sizeof(std::uint32_t)) {
     return std::unexpected(
-        MakeError(ErrorCode::Corruption, "database page 1 is too small for the schema cookie"));
+        Error::Make(ErrorCode::Corruption, "database page 1 is too small for the schema cookie"));
   }
   const auto encoded = std::span<const std::byte, sizeof(std::uint32_t)>{
       bytes->data() + kSchemaCookieOffset, sizeof(std::uint32_t)};
@@ -707,7 +686,7 @@ Status Pager::WriteHeaderField32(HeaderField32Offset field, std::uint32_t value)
   const auto offset = static_cast<std::size_t>(field);
   if (bytes->size() < offset + sizeof(std::uint32_t)) {
     return std::unexpected(
-        MakeError(ErrorCode::Corruption, "database page 1 is too small for header field"));
+        Error::Make(ErrorCode::Corruption, "database page 1 is too small for header field"));
   }
   StoreBigEndian<std::uint32_t>(
       std::span<std::byte, sizeof(std::uint32_t)>{bytes->data() + offset, sizeof(std::uint32_t)},
@@ -750,7 +729,7 @@ Status Pager::EnsureMinimumSchemaFormat(std::uint32_t minimum_format) {
   constexpr std::size_t kSchemaFormatOffset = 44U;
   if (bytes->size() < kSchemaFormatOffset + sizeof(std::uint32_t)) {
     return std::unexpected(
-        MakeError(ErrorCode::Corruption, "database page 1 is too small for the schema format"));
+        Error::Make(ErrorCode::Corruption, "database page 1 is too small for the schema format"));
   }
   const auto encoded = std::span<const std::byte, sizeof(std::uint32_t)>{
       bytes->data() + kSchemaFormatOffset, sizeof(std::uint32_t)};
@@ -778,7 +757,7 @@ Status Pager::PermutePageNumbers(std::span<const PageNumberRekey> pages) {
     return std::unexpected(Misuse("page permutation requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "page permutation requires transaction rollback"));
+    return std::unexpected(Error::Make(*failure, "page permutation requires transaction rollback"));
   }
   if (write_attempt_sealed_ || final_image_) {
     return std::unexpected(Misuse("page permutation requires a mutable transaction image"));
@@ -855,7 +834,8 @@ Result<WritePagePin> Pager::AllocatePage() {
       return std::unexpected(Misuse("page allocation requires an active write transaction"));
     }
     if (const auto failure = write_failure_code(); failure.has_value()) {
-      return std::unexpected(MakeError(*failure, "page allocation requires transaction rollback"));
+      return std::unexpected(
+          Error::Make(*failure, "page allocation requires transaction rollback"));
     }
     if (write_attempt_sealed_) {
       return std::unexpected(Misuse("page allocation requires commit or rollback cleanup"));
@@ -959,7 +939,8 @@ Status Pager::TruncateImage(std::uint32_t page_count) {
     return std::unexpected(Misuse("logical truncation requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "logical truncation requires transaction rollback"));
+    return std::unexpected(
+        Error::Make(*failure, "logical truncation requires transaction rollback"));
   }
   if (write_attempt_sealed_) {
     return std::unexpected(Misuse("logical truncation requires commit or rollback cleanup"));
@@ -1019,7 +1000,8 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
     return std::unexpected(Misuse("image replacement requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "image replacement requires transaction rollback"));
+    return std::unexpected(
+        Error::Make(*failure, "image replacement requires transaction rollback"));
   }
   if (write_attempt_sealed_ || final_image_) {
     return std::unexpected(Misuse("image replacement requires a mutable write transaction"));
@@ -1046,7 +1028,7 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
   const std::byte version_byte = wal_ != nullptr ? std::byte{2} : std::byte{1};
   const auto patch_page_one = [&](MutableByteView dst) -> Status {
     if (dst.size() < 100U) {
-      return std::unexpected(MakeError(ErrorCode::Corruption, "replacement page 1 is too small"));
+      return std::unexpected(Error::Make(ErrorCode::Corruption, "replacement page 1 is too small"));
     }
     dst[18] = version_byte;
     dst[19] = version_byte;
@@ -1130,7 +1112,8 @@ Result<JournalSavepointId> Pager::CreateSavepoint() {
     return std::unexpected(Misuse("ephemeral pager does not support savepoints"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "savepoint creation requires transaction rollback"));
+    return std::unexpected(
+        Error::Make(*failure, "savepoint creation requires transaction rollback"));
   }
   if (write_attempt_sealed_) {
     return std::unexpected(Misuse("savepoint creation requires commit or rollback cleanup"));
@@ -1160,7 +1143,8 @@ Status Pager::ReleaseSavepoint(JournalSavepointId savepoint) {
     return std::unexpected(Misuse("savepoint release requires a mutable write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "savepoint release requires transaction rollback"));
+    return std::unexpected(
+        Error::Make(*failure, "savepoint release requires transaction rollback"));
   }
   if (write_attempt_sealed_) {
     return std::unexpected(Misuse("savepoint release requires commit or rollback cleanup"));
@@ -1227,7 +1211,7 @@ Status Pager::Commit() {
     return std::unexpected(Misuse("commit requires an active write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
-    return std::unexpected(MakeError(*failure, "commit requires transaction rollback"));
+    return std::unexpected(Error::Make(*failure, "commit requires transaction rollback"));
   }
   if (cache_ != nullptr && cache_->pin_count() != 0) {
     return std::unexpected(Busy("commit requires all page pins to be released"));
@@ -1481,7 +1465,7 @@ Status Pager::EnsureJournalTransaction() {
       return {};
     }
     const ErrorCode code = journal_transaction_->failure_code().value_or(ErrorCode::Internal);
-    return std::unexpected(MakeError(code, "journal transaction requires full rollback"));
+    return std::unexpected(Error::Make(code, "journal transaction requires full rollback"));
   }
   if (rollback_journal_ == nullptr || journal_sector_size_.value() == 0) {
     return std::unexpected(Internal("writable pager has no rollback journal"));

@@ -22,25 +22,8 @@
 namespace modern_sqlite {
 namespace {
 
-[[nodiscard]] unsigned char AsciiLower(unsigned char ch) noexcept {
-  return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
-}
-
 [[nodiscard]] bool AsciiEqualNoCase(std::string_view lhs, std::string_view rhs) noexcept {
-  if (lhs.size() != rhs.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < lhs.size(); ++i) {
-    if (AsciiLower(static_cast<unsigned char>(lhs[i])) !=
-        AsciiLower(static_cast<unsigned char>(rhs[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-[[nodiscard]] bool IsAsciiSpace(char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+  return EqualAsciiCaseInsensitive(lhs, rhs);
 }
 
 [[nodiscard]] bool IsIdentStart(char ch) noexcept {

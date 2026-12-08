@@ -93,10 +93,7 @@ struct IndexedTermClassification {
   return LoaderError(ErrorCode::Misuse, std::move(message));
 }
 
-[[nodiscard]] bool IsSqliteSpace(char value) noexcept {
-  return value == ' ' || value == '\t' || value == '\n' || value == '\v' || value == '\f' ||
-         value == '\r';
-}
+[[nodiscard]] bool IsSqliteSpace(char value) noexcept { return IsAsciiSpace(value); }
 
 [[nodiscard]] bool EqualsAsciiCaseInsensitive(std::string_view left,
                                               std::string_view right) noexcept {

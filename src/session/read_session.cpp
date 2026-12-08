@@ -31,74 +31,22 @@
 namespace modern_sqlite {
 namespace {
 
+using session_detail::BindFailure;
 using session_detail::CombineErrors;
+using session_detail::LogicalFailure;
+using session_detail::OptimizerFailure;
 using session_detail::ParseFailure;
-
-enum class StatementState : std::uint8_t {
-  Ready,
-  Row,
-  Done,
-  Error,
-  Finalized,
-};
-
-[[nodiscard]] Error SessionError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
-[[nodiscard]] Error Misuse(std::string message) {
-  return SessionError(ErrorCode::Misuse, std::move(message));
-}
-
-[[nodiscard]] Error Internal(std::string message) {
-  return SessionError(ErrorCode::Internal, std::move(message));
-}
-
-[[nodiscard]] Error TooLarge(std::string message) {
-  return SessionError(ErrorCode::TooLarge, std::move(message));
-}
-
-[[nodiscard]] Error BindFailure(const BindError& error) {
-  std::string message{"bind failed with "};
-  message.append(BindErrorCodeName(error.code));
-  message.append(" at byte ");
-  message.append(std::to_string(error.span.begin().value()));
-  if (!error.detail.empty()) {
-    message.append(": ");
-    message.append(error.detail);
-  }
-  return SessionError(error.base_error_code(), std::move(message));
-}
-
-[[nodiscard]] Error LogicalFailure(const LogicalPlanError& error) {
-  std::string message{"logical planning failed with "};
-  message.append(LogicalPlanErrorCodeName(error.code));
-  if (!error.detail.empty()) {
-    message.append(": ");
-    message.append(error.detail);
-  }
-  return SessionError(error.base_error_code(), std::move(message));
-}
-
-[[nodiscard]] Error OptimizerFailure(const OptimizerError& error) {
-  std::string message{"physical optimization failed with "};
-  message.append(OptimizerErrorCodeName(error.code));
-  if (!error.detail.empty()) {
-    message.append(": ");
-    message.append(error.detail);
-  }
-  return SessionError(error.base_error_code(), std::move(message));
-}
+using session_detail::StatementState;
 
 [[nodiscard]] Error LoweringFailure(const PlanLoweringError& error) {
-  std::string message{"read lowering failed with "};
-  message.append(PlanLoweringErrorCodeName(error.code));
-  if (!error.detail.empty()) {
-    message.append(": ");
-    message.append(error.detail);
-  }
-  return SessionError(error.base_error_code(), std::move(message));
+  return session_detail::LoweringFailure(error, "read lowering failed with ");
 }
+
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
+
+[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
+
+[[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
 
 struct StatementExecution {
   StatementExecution(std::unique_ptr<BytecodeProgram> owned_program, Vm owned_vm) noexcept
@@ -643,7 +591,7 @@ Status ReadStatement::Bind(std::size_t parameter_index_value, const SqlValue& va
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
-          SessionError(ErrorCode::OutOfRange, "parameter index is out of range"));
+          Error::Create(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
     return impl_->execution->vm.Bind(
         ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
@@ -755,7 +703,7 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
     }
     if (!std::holds_alternative<SelectStatement>(parsed->tree->statement())) {
       return std::unexpected(
-          SessionError(ErrorCode::Generic, "read session only supports SELECT statements"));
+          Error::Create(ErrorCode::Generic, "read session only supports SELECT statements"));
     }
 
     const std::size_t consumed = parsed->next_offset.value();

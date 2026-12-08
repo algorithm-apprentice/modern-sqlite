@@ -25,29 +25,23 @@ class Pager;
 namespace temporary_storage_detail {
 
 [[nodiscard]] inline Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
+  return Error::Make(code, message);
 }
 
 [[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Misuse, message);
+  return Error::Misuse(message);
 }
 
 [[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::TooLarge, message);
+  return Error::TooLarge(message);
 }
 
 [[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Corruption, message);
+  return Error::Corruption(message);
 }
 
 [[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Internal, message);
+  return Error::Internal(message);
 }
 
 [[nodiscard]] inline bool IsValid(TemporaryStoreMode mode) noexcept {

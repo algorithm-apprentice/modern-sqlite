@@ -313,21 +313,12 @@ void EmitTraceProfileEnd(sqlite3_stmt& stmt) noexcept;
                                        int arg, int* out) noexcept;
 
 [[nodiscard]] inline unsigned char AsciiToLower(unsigned char ch) noexcept {
-  return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
+  return SqliteToLower(ch);
 }
 
 [[nodiscard]] inline bool AsciiCaseInsensitiveEqual(std::string_view left,
                                                     std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < left.size(); ++i) {
-    if (AsciiToLower(static_cast<unsigned char>(left[i])) !=
-        AsciiToLower(static_cast<unsigned char>(right[i]))) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(left, right);
 }
 
 inline constexpr sqlite3_uint64 kMaxValueBytes = 1'000'000'000ULL;

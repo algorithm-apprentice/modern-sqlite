@@ -163,11 +163,7 @@ struct BoundScalarFunction {
   ColumnArgumentUse column_argument_use{};
 };
 
-enum class BoundAggregateExtremumKind : std::uint8_t {
-  None,
-  Minimum,
-  Maximum,
-};
+using BoundAggregateExtremumKind = AggregateExtremumKind;
 
 struct BoundAggregateFunction {
   std::string name{};
@@ -745,10 +741,7 @@ struct BoundValuesChunk {
   BoundValuesEvaluationSchedule schedule = BoundValuesEvaluationSchedule::ConsumerFiltered;
 };
 
-enum class BoundNullPlacement : std::uint8_t {
-  First,
-  Last,
-};
+using BoundNullPlacement = NullPlacement;
 
 struct BoundOrderingTerm {
   BoundExpressionId expression;

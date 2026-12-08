@@ -33,39 +33,21 @@
 namespace modern_sqlite {
 namespace {
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
-}
-
-[[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Misuse, message);
-}
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
 
 [[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Corruption, message);
+  return Error::Corruption(message);
 }
 
-[[nodiscard]] Error NotFound(std::string_view message) noexcept {
-  return MakeError(ErrorCode::NotFound, message);
-}
+[[nodiscard]] Error NotFound(std::string_view message) noexcept { return Error::NotFound(message); }
 
 [[nodiscard]] Error SchemaChanged(std::string_view message) noexcept {
-  return MakeError(ErrorCode::SchemaChanged, message);
+  return Error::SchemaChanged(message);
 }
 
-[[nodiscard]] Error Protocol(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Protocol, message);
-}
+[[nodiscard]] Error Protocol(std::string_view message) noexcept { return Error::Protocol(message); }
 
-[[nodiscard]] Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::TooLarge, message);
-}
+[[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
 
 }  // namespace
 
@@ -99,7 +81,7 @@ class BtreeWriterCore final {
           SchemaChanged("B-tree writer belongs to an obsolete write transaction"));
     }
     if (const auto failure = pager->write_failure_code(); failure.has_value()) {
-      return std::unexpected(MakeError(*failure, "B-tree writer requires transaction rollback"));
+      return std::unexpected(Error::Make(*failure, "B-tree writer requires transaction rollback"));
     }
     return {};
   }
@@ -399,7 +381,7 @@ class BtreeWriterCore final {
 
   [[nodiscard]] Status DropRoot(PageNumber root_page, BtreePageGeometry geometry) {
     if (root_page.value() >= 2U && database_->HasCursors(root_page)) {
-      return std::unexpected(MakeError(ErrorCode::Busy, "B-tree root has open cursors"));
+      return std::unexpected(Error::Make(ErrorCode::Busy, "B-tree root has open cursors"));
     }
     MutationPageOwner owner{*pager_};
     auto dropped = DropBtree(owner, geometry, root_page);
@@ -1350,8 +1332,8 @@ class RetainedMutationCursorState {
     }
     if (!*restored) {
       return std::unexpected(
-          MakeError(saved ? ErrorCode::NotFound : ErrorCode::Misuse,
-                    saved ? "original table row was deleted" : "table cursor is not positioned"));
+          Error::Make(saved ? ErrorCode::NotFound : ErrorCode::Misuse,
+                      saved ? "original table row was deleted" : "table cursor is not positioned"));
     }
     return {};
   }
@@ -1391,7 +1373,7 @@ namespace {
   }
   if (const auto failure = pager.write_failure_code(); failure.has_value()) {
     return std::unexpected(
-        MakeError(*failure, "B-tree write session requires transaction rollback"));
+        Error::Make(*failure, "B-tree write session requires transaction rollback"));
   }
   std::optional<BtreePageGeometry> geometry;
   RecordCodecOptions record_options;

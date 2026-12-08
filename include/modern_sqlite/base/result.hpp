@@ -111,12 +111,115 @@ class Error final {
   [[nodiscard]] static Error Create(
       ErrorCode code, std::string message,
       std::source_location location = std::source_location::current());
+  [[nodiscard]] static Error Make(
+      ErrorCode code, std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept;
   [[nodiscard]] static Error OutOfMemory(
       std::source_location location = std::source_location::current()) noexcept;
+
+  [[nodiscard]] static Error Generic(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Generic, message, location);
+  }
+  [[nodiscard]] static Error Internal(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Internal, message, location);
+  }
+  [[nodiscard]] static Error Busy(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Busy, message, location);
+  }
+  [[nodiscard]] static Error Locked(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Locked, message, location);
+  }
+  [[nodiscard]] static Error ReadOnly(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::ReadOnly, message, location);
+  }
+  [[nodiscard]] static Error Interrupted(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Interrupted, message, location);
+  }
+  [[nodiscard]] static Error Io(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Io, message, location);
+  }
+  [[nodiscard]] static Error Corruption(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Corruption, message, location);
+  }
+  [[nodiscard]] static Error NotFound(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::NotFound, message, location);
+  }
+  [[nodiscard]] static Error Full(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Full, message, location);
+  }
+  [[nodiscard]] static Error CannotOpen(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::CannotOpen, message, location);
+  }
+  [[nodiscard]] static Error Protocol(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Protocol, message, location);
+  }
+  [[nodiscard]] static Error SchemaChanged(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::SchemaChanged, message, location);
+  }
+  [[nodiscard]] static Error TooLarge(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::TooLarge, message, location);
+  }
+  [[nodiscard]] static Error Constraint(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Constraint, message, location);
+  }
+  [[nodiscard]] static Error Misuse(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Misuse, message, location);
+  }
+  [[nodiscard]] static Error Format(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::Format, message, location);
+  }
+  [[nodiscard]] static Error OutOfRange(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::OutOfRange, message, location);
+  }
+  [[nodiscard]] static Error NotDatabase(
+      std::string_view message,
+      std::source_location location = std::source_location::current()) noexcept {
+    return Make(ErrorCode::NotDatabase, message, location);
+  }
 
   [[nodiscard]] static std::expected<Error, SqliteCodeMappingError> FromSqliteCode(
       int sqlite_code, std::string message,
       std::source_location location = std::source_location::current());
+
+  [[nodiscard]] Error WithCleanupFailure(
+      const Error& cleanup, std::string_view context,
+      std::source_location location = std::source_location::current()) const noexcept;
 
   [[nodiscard]] ErrorCode code() const noexcept { return code_; }
   [[nodiscard]] int primary_sqlite_code() const noexcept { return ToSqlitePrimaryCode(code_); }

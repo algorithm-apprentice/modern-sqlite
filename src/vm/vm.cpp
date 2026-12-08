@@ -1756,12 +1756,8 @@ IndexColumnOrder Vm::Impl::RuntimeOrderingColumn(const OrderingColumnMetadata& c
                                                  bool legacy_index) const noexcept {
   return IndexColumnOrder{
       CollationFor(column.collation),
-      !legacy_index && column.order == BytecodeSortOrder::Descending
-          ? IndexSortDirection::Descending
-          : IndexSortDirection::Ascending,
-      !legacy_index && column.null_placement == BytecodeNullPlacement::Last
-          ? IndexNullPlacement::Last
-          : IndexNullPlacement::First,
+      legacy_index ? IndexSortDirection::Ascending : column.order,
+      legacy_index ? IndexNullPlacement::First : column.null_placement,
   };
 }
 std::vector<IndexColumnOrder> Vm::Impl::RuntimeOrderingColumns(

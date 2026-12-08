@@ -2617,13 +2617,200 @@ def _extract_link_flags(
     return shlex.join(retained)
 
 
-def _capture_actual_build_flags(
+def _require_dict_keys(value: Any, expected: set[str], label: str) -> None:
+    _require_type(value, dict, label)
+    _require_exact_keys(value, expected, label)
+
+
+def build_family_cli_parser(*, include_create_fixture: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    if include_create_fixture:
+        create = subparsers.add_parser("create-fixture")
+        create.add_argument("--profile", type=pathlib.Path, required=True)
+        create.add_argument("--sqlite-library", type=pathlib.Path, required=True)
+        create.add_argument("--sqlite-c", type=pathlib.Path, required=True)
+        create.add_argument("--sqlite-h", type=pathlib.Path, required=True)
+        create.add_argument("--sql", type=pathlib.Path, required=True)
+        create.add_argument("--output", type=pathlib.Path, required=True)
+    validate_workloads = subparsers.add_parser("validate-workloads")
+    validate_workloads.add_argument("--repository-root", type=pathlib.Path, required=True)
+    validate_workloads.add_argument("--workloads", type=pathlib.Path, required=True)
+    generate = subparsers.add_parser("generate-baseline")
+    generate.add_argument("--repository-root", type=pathlib.Path, required=True)
+    generate.add_argument("--workloads", type=pathlib.Path, required=True)
+    generate.add_argument("--timing-binary", type=pathlib.Path, required=True)
+    generate.add_argument("--diagnostic-binary", type=pathlib.Path, required=True)
+    generate.add_argument("--sqlite-c", type=pathlib.Path, required=True)
+    generate.add_argument("--sqlite-h", type=pathlib.Path, required=True)
+    generate.add_argument("--output", type=pathlib.Path, required=True)
+    validate = subparsers.add_parser(
+        "validate-baseline", aliases=["validate-historical-baseline"]
+    )
+    validate.add_argument("--repository-root", type=pathlib.Path, required=True)
+    validate.add_argument("--workloads", type=pathlib.Path, required=True)
+    validate.add_argument("--baseline", type=pathlib.Path, required=True)
+    return parser
+
+
+def create_canonical_items_fixture(
     *,
+    profile_path: pathlib.Path,
+    sqlite_library_path: pathlib.Path,
+    sqlite_c_path: pathlib.Path,
+    sqlite_h_path: pathlib.Path,
+    sql_path: pathlib.Path,
+    output_path: pathlib.Path,
+    caller_file: pathlib.Path,
+    label: str,
+    fixture_id: str,
+    page_size_expected: int,
+    page_count_expected: int,
+    row_count_expected: int,
+    payload_size_expected: int,
+    application_id_expected: int,
+    user_version_expected: int,
+    expected_objects: str,
+    stat_index_name: str,
+    expected_stat: str,
+) -> dict[str, Any]:
+    inputs = (
+        profile_path,
+        sqlite_library_path,
+        sqlite_c_path,
+        sqlite_h_path,
+        sql_path,
+        caller_file,
+    )
+    for path in inputs:
+        if not path.is_file():
+            raise HarnessError(f"{label} fixture input is not a file: {path}")
+    validate_new_output_path(output_path, protected_paths=list(inputs))
+    profile = _validate_profile(
+        load_json_strict(profile_path),
+        label="SQLite profile",
+    )
+    try:
+        sql = sql_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise HarnessError(f"cannot read {label} fixture SQL {sql_path}: {error}") from error
+    if not sql or "\0" in sql:
+        raise HarnessError(f"{label} fixture SQL must be nonempty UTF-8 without NUL bytes")
+
+    sidecars = tuple(
+        pathlib.Path(f"{output_path}{suffix}")
+        for suffix in ("-journal", "-wal", "-shm")
+    )
+    if any(os.path.lexists(path) for path in sidecars):
+        raise HarnessError(f"{label} fixture sidecar path already exists")
+
+    oracle = _load_pinned_sqlite(
+        library_path=sqlite_library_path,
+        profile=profile,
+        sqlite_c_path=sqlite_c_path,
+        sqlite_h_path=sqlite_h_path,
+    )
+    try:
+        oracle.create_database(output_path, sql)
+    except Exception as error:
+        if __package__:
+            from tools import read_compatibility
+        else:
+            import read_compatibility
+
+        if isinstance(error, read_compatibility.HarnessError):
+            raise HarnessError(str(error)) from error
+        raise
+    if any(os.path.lexists(path) for path in sidecars):
+        raise HarnessError(f"{label} fixture generation left a sidecar file")
+
+    try:
+        header = output_path.read_bytes()[:100]
+        size_bytes = output_path.stat().st_size
+    except OSError as error:
+        raise HarnessError(f"cannot inspect generated {label} fixture: {error}") from error
+    if len(header) != 100 or header[:16] != b"SQLite format 3\0":
+        raise HarnessError(f"generated {label} fixture has an invalid SQLite header")
+    encoded_page_size = int.from_bytes(header[16:18], "big")
+    page_size = 65536 if encoded_page_size == 1 else encoded_page_size
+    page_count = size_bytes // page_size if page_size != 0 else 0
+    if (
+        page_size != page_size_expected
+        or size_bytes != page_size_expected * page_count_expected
+        or page_count != page_count_expected
+        or int.from_bytes(header[28:32], "big") != page_count_expected
+    ):
+        raise HarnessError(f"generated {label} fixture page layout is not canonical")
+
+    database, result = oracle._open(output_path, _SQLITE_OPEN_READONLY)
+    if result != _SQLITE_OK:
+        oracle._close(database)
+        raise HarnessError(f"cannot reopen generated {label} fixture with SQLite code {result}")
+    try:
+        oracle._configure_connection(database)
+        objects = _sqlite_single_text(
+            oracle,
+            database,
+            "SELECT group_concat(type||':'||name||':'||tbl_name,'|') FROM ("
+            "SELECT type,name,tbl_name FROM sqlite_schema "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name)",
+        )
+        stat_value = _sqlite_single_text(
+            oracle,
+            database,
+            f"SELECT stat FROM sqlite_stat1 WHERE idx='{stat_index_name}'",
+        )
+        if (
+            _sqlite_single_text(oracle, database, "PRAGMA integrity_check") != "ok"
+            or _sqlite_single_text(oracle, database, "PRAGMA journal_mode").lower() != "delete"
+            or _sqlite_single_text(oracle, database, "PRAGMA encoding") != "UTF-8"
+            or _sqlite_single_integer(oracle, database, "PRAGMA page_size") != page_size_expected
+            or _sqlite_single_integer(oracle, database, "PRAGMA page_count") != page_count_expected
+            or _sqlite_single_integer(oracle, database, "PRAGMA auto_vacuum") != 0
+            or _sqlite_single_integer(oracle, database, "PRAGMA application_id")
+            != application_id_expected
+            or _sqlite_single_integer(oracle, database, "PRAGMA user_version")
+            != user_version_expected
+            or _sqlite_single_integer(oracle, database, "SELECT count(*) FROM items")
+            != row_count_expected
+            or _sqlite_single_text(
+                oracle,
+                database,
+                "SELECT min(length(payload))||':'||max(length(payload)) FROM items",
+            )
+            != f"{payload_size_expected}:{payload_size_expected}"
+            or objects != expected_objects
+            or stat_value != expected_stat
+        ):
+            raise HarnessError(f"generated {label} fixture schema or contents are not canonical")
+    finally:
+        oracle._close(database)
+
+    return {
+        "id": fixture_id,
+        "path": output_path.name,
+        "sql_path": sql_path.name,
+        "sha256": _sha256(output_path),
+        "sql_sha256": _sha256(sql_path),
+        "size_bytes": size_bytes,
+        "page_size": page_size_expected,
+        "page_count": page_count_expected,
+        "row_count": row_count_expected,
+        "payload_size": payload_size_expected,
+    }
+
+
+def capture_target_build_flags(
+    *,
+    target: str,
     cache: dict[str, str],
     repository_root: pathlib.Path,
     build_directory: pathlib.Path,
     sqlite_source_directory: pathlib.Path,
+    require_nonempty_compile_commands: bool = False,
+    label_prefix: str = "",
 ) -> dict[str, str]:
+    prefix = f"{label_prefix} " if label_prefix else ""
     if cache["CMAKE_GENERATOR"] != "Ninja":
         raise HarnessError("benchmark provenance requires the pinned Ninja generator")
     compile_commands_path = build_directory / "compile_commands.json"
@@ -2633,7 +2820,7 @@ def _capture_actual_build_flags(
         list,
         "benchmark compile_commands.json",
     )
-    if not compile_commands:
+    if require_nonempty_compile_commands and not compile_commands:
         raise HarnessError("benchmark compile_commands.json must be nonempty")
 
     targets = {
@@ -2646,7 +2833,7 @@ def _capture_actual_build_flags(
             True,
         ),
         "actual_harness_cxx_compile_flags": (
-            "CMakeFiles/modern_sqlite_read_benchmark.dir/",
+            f"CMakeFiles/{target}.dir/",
             True,
         ),
     }
@@ -2691,29 +2878,26 @@ def _capture_actual_build_flags(
             str(build_directory),
             "-t",
             "commands",
-            "modern_sqlite_read_benchmark",
+            target,
         ],
         cwd=repository_root,
-        label="Ninja timing-target command lookup",
+        label=f"Ninja {prefix}timing-target command lookup",
     ).decode("utf-8", errors="strict")
     link_candidates = [
         line
         for line in commands.splitlines()
-        if "modern_sqlite_read_benchmark" in line
+        if target in line
         and " -c " not in line
-        and (
-            " -o modern_sqlite_read_benchmark " in line
-            or "/OUT:MODERN_SQLITE_READ_BENCHMARK" in line.upper()
-        )
+        and (f" -o {target} " in line or f"/OUT:{target}".upper() in line.upper())
     ]
     if len(link_candidates) != 1:
         raise HarnessError(
-            "Ninja command graph must contain one timing executable link command"
+            f"Ninja command graph must contain one {prefix}timing executable link command"
         )
     link_flags = _extract_link_flags(
         link_candidates[0],
         compiler_path=cache["CMAKE_CXX_COMPILER"],
-        output_name="modern_sqlite_read_benchmark",
+        output_name=target,
         repository_root=repository_root,
         build_directory=build_directory,
         sqlite_source_directory=sqlite_source_directory,
@@ -2725,6 +2909,23 @@ def _capture_actual_build_flags(
     )
     captured["actual_timing_link_flags"] = link_flags
     return captured
+
+
+def _capture_actual_build_flags(
+    *,
+    cache: dict[str, str],
+    repository_root: pathlib.Path,
+    build_directory: pathlib.Path,
+    sqlite_source_directory: pathlib.Path,
+) -> dict[str, str]:
+    return capture_target_build_flags(
+        target="modern_sqlite_read_benchmark",
+        cache=cache,
+        repository_root=repository_root,
+        build_directory=build_directory,
+        sqlite_source_directory=sqlite_source_directory,
+        require_nonempty_compile_commands=True,
+    )
 
 
 def _capture_build_provenance(

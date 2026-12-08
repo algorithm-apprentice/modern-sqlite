@@ -38,11 +38,7 @@ constexpr std::size_t kMaximumWidePath = 32'767;
 constexpr std::size_t kTemporarySuffixLength = 15;
 
 [[nodiscard]] Error Failure(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  }
+  return Error::Make(code, message);
 }
 
 [[nodiscard]] Error OsError(std::string_view operation, DWORD error,

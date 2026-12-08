@@ -135,12 +135,6 @@ class ScalarFunction final {
   bool is_builtin_ = true;
 };
 
-enum class AggregateExtremumKind : std::uint8_t {
-  None,
-  Minimum,
-  Maximum,
-};
-
 enum class AggregateStepEffect : std::uint8_t {
   NoRepresentativePreference,
   KeepRepresentative,

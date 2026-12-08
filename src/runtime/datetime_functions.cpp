@@ -31,37 +31,11 @@ inline constexpr std::int64_t kUnixEpochJdMs = 210866760000000LL;  // 2440587.5 
 inline constexpr std::int64_t kMaxValidJdMs = 464269060800000LL;   // 5373484.5 * 86400000
 inline constexpr double kMaxValidJdDouble = 5373484.5;
 
-[[nodiscard]] bool IsAsciiSpace(char c) noexcept {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
-
-[[nodiscard]] bool IsAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
-
-[[nodiscard]] char AsciiLower(char c) noexcept {
-  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
 [[nodiscard]] bool AsciiEqualsNoCase(std::string_view a, std::string_view b) noexcept {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < a.size(); ++i) {
-    if (AsciiLower(a[i]) != AsciiLower(b[i])) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(a, b);
 }
 
-[[nodiscard]] std::string_view TrimAscii(std::string_view s) noexcept {
-  while (!s.empty() && IsAsciiSpace(s.front())) {
-    s.remove_prefix(1U);
-  }
-  while (!s.empty() && IsAsciiSpace(s.back())) {
-    s.remove_suffix(1U);
-  }
-  return s;
-}
+[[nodiscard]] std::string_view TrimAscii(std::string_view s) noexcept { return TrimAsciiSpace(s); }
 
 [[nodiscard]] bool IsLeapYear(int year) noexcept {
   return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);

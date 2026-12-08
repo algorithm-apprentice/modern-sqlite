@@ -216,6 +216,60 @@ inline constexpr auto kSqliteCharacterClasses = BuildSqliteCharacterClasses();
   return value;
 }
 
+[[nodiscard]] constexpr bool IsAsciiSpace(char value) noexcept {
+  return IsSqliteSpace(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
+}
+
+[[nodiscard]] constexpr bool IsAsciiAlpha(char value) noexcept {
+  return IsSqliteAlpha(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
+}
+
+[[nodiscard]] constexpr bool IsAsciiDigit(char value) noexcept {
+  return IsSqliteDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
+}
+
+[[nodiscard]] constexpr bool IsAsciiAlnum(char value) noexcept {
+  return IsSqliteAlnum(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
+}
+
+[[nodiscard]] constexpr bool IsAsciiHexDigit(char value) noexcept {
+  return IsSqliteHexDigit(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
+}
+
+[[nodiscard]] constexpr char ToLowerAscii(char value) noexcept {
+  return static_cast<char>(
+      SqliteToLower(static_cast<std::uint8_t>(static_cast<unsigned char>(value))));
+}
+
+[[nodiscard]] constexpr char ToUpperAscii(char value) noexcept {
+  return static_cast<char>(
+      SqliteToUpper(static_cast<std::uint8_t>(static_cast<unsigned char>(value))));
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+[[nodiscard]] constexpr bool EqualAsciiCaseInsensitive(std::string_view left,
+                                                       std::string_view right) noexcept {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t index = 0U; index < left.size(); ++index) {
+    if (ToLowerAscii(left[index]) != ToLowerAscii(right[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] constexpr std::string_view TrimAsciiSpace(std::string_view value) noexcept {
+  while (!value.empty() && IsAsciiSpace(value.front())) {
+    value.remove_prefix(1U);
+  }
+  while (!value.empty() && IsAsciiSpace(value.back())) {
+    value.remove_suffix(1U);
+  }
+  return value;
+}
+
 }  // namespace modern_sqlite
 
 #endif  // MODERN_SQLITE_TEXT_TEXT_HPP_

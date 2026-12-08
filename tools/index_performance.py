@@ -5,17 +5,14 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import os
 import pathlib
 import sys
 from typing import Any
 
 if __package__:
     from tools import read_performance as common
-    from tools import read_compatibility
 else:
     import read_performance as common
-    import read_compatibility
 
 
 HarnessError = common.HarnessError
@@ -254,144 +251,35 @@ def create_fixture(
     sql_path: pathlib.Path,
     output_path: pathlib.Path,
 ) -> dict[str, Any]:
-    inputs = (
-        profile_path,
-        sqlite_library_path,
-        sqlite_c_path,
-        sqlite_h_path,
-        sql_path,
-        pathlib.Path(__file__),
-    )
-    for path in inputs:
-        if not path.is_file():
-            raise HarnessError(f"index fixture input is not a file: {path}")
-    common.validate_new_output_path(output_path, protected_paths=list(inputs))
-    profile = common._validate_profile(
-        common.load_json_strict(profile_path),
-        label="SQLite profile",
-    )
-    try:
-        sql = sql_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise HarnessError(f"cannot read index fixture SQL {sql_path}: {error}") from error
-    if not sql or "\0" in sql:
-        raise HarnessError("index fixture SQL must be nonempty UTF-8 without NUL bytes")
-
-    sidecars = tuple(
-        pathlib.Path(f"{output_path}{suffix}")
-        for suffix in ("-journal", "-wal", "-shm")
-    )
-    if any(os.path.lexists(path) for path in sidecars):
-        raise HarnessError("index fixture sidecar path already exists")
-
-    oracle = common._load_pinned_sqlite(
-        library_path=sqlite_library_path,
-        profile=profile,
+    return common.create_canonical_items_fixture(
+        profile_path=profile_path,
+        sqlite_library_path=sqlite_library_path,
         sqlite_c_path=sqlite_c_path,
         sqlite_h_path=sqlite_h_path,
-    )
-    try:
-        oracle.create_database(output_path, sql)
-    except read_compatibility.HarnessError as error:
-        raise HarnessError(str(error)) from error
-    if any(os.path.lexists(path) for path in sidecars):
-        raise HarnessError("index fixture generation left a sidecar file")
-
-    try:
-        header = output_path.read_bytes()[:100]
-        size_bytes = output_path.stat().st_size
-    except OSError as error:
-        raise HarnessError(f"cannot inspect generated index fixture: {error}") from error
-    if len(header) != 100 or header[:16] != b"SQLite format 3\0":
-        raise HarnessError("generated index fixture has an invalid SQLite header")
-    encoded_page_size = int.from_bytes(header[16:18], "big")
-    page_size = 65536 if encoded_page_size == 1 else encoded_page_size
-    page_count = size_bytes // page_size if page_size != 0 else 0
-    if (
-        page_size != PAGE_SIZE
-        or size_bytes != PAGE_SIZE * PAGE_COUNT
-        or page_count != PAGE_COUNT
-        or int.from_bytes(header[28:32], "big") != PAGE_COUNT
-    ):
-        raise HarnessError("generated index fixture page layout is not canonical")
-
-    database, result = oracle._open(output_path, common._SQLITE_OPEN_READONLY)
-    if result != common._SQLITE_OK:
-        oracle._close(database)
-        raise HarnessError(f"cannot reopen generated index fixture with SQLite code {result}")
-    try:
-        oracle._configure_connection(database)
-        expected_objects = (
+        sql_path=sql_path,
+        output_path=output_path,
+        caller_file=pathlib.Path(__file__),
+        label="index",
+        fixture_id=FIXTURE_ID,
+        page_size_expected=PAGE_SIZE,
+        page_count_expected=PAGE_COUNT,
+        row_count_expected=ROW_COUNT,
+        payload_size_expected=PAYLOAD_SIZE,
+        application_id_expected=APPLICATION_ID,
+        user_version_expected=USER_VERSION,
+        expected_objects=(
             "index:items_category_score:items|"
             "index:items_flag:items|"
             "index:items_score_desc:items|"
             "table:items:items"
-        )
-        objects = common._sqlite_single_text(
-            oracle,
-            database,
-            "SELECT group_concat(type||':'||name||':'||tbl_name,'|') FROM ("
-            "SELECT type,name,tbl_name FROM sqlite_schema "
-            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name)",
-        )
-        flag_stat = common._sqlite_single_text(
-            oracle,
-            database,
-            "SELECT stat FROM sqlite_stat1 WHERE idx='items_flag'",
-        )
-        if (
-            common._sqlite_single_text(oracle, database, "PRAGMA integrity_check")
-            != "ok"
-            or common._sqlite_single_text(oracle, database, "PRAGMA journal_mode").lower()
-            != "delete"
-            or common._sqlite_single_text(oracle, database, "PRAGMA encoding")
-            != "UTF-8"
-            or common._sqlite_single_integer(oracle, database, "PRAGMA page_size")
-            != PAGE_SIZE
-            or common._sqlite_single_integer(oracle, database, "PRAGMA page_count")
-            != PAGE_COUNT
-            or common._sqlite_single_integer(oracle, database, "PRAGMA auto_vacuum")
-            != 0
-            or common._sqlite_single_integer(oracle, database, "PRAGMA application_id")
-            != APPLICATION_ID
-            or common._sqlite_single_integer(oracle, database, "PRAGMA user_version")
-            != USER_VERSION
-            or common._sqlite_single_integer(
-                oracle,
-                database,
-                "SELECT count(*) FROM items",
-            )
-            != ROW_COUNT
-            or common._sqlite_single_text(
-                oracle,
-                database,
-                "SELECT min(length(payload))||':'||max(length(payload)) FROM items",
-            )
-            != f"{PAYLOAD_SIZE}:{PAYLOAD_SIZE}"
-            or objects != expected_objects
-            or flag_stat != "4096 4096"
-        ):
-            raise HarnessError("generated index fixture schema or contents are not canonical")
-    finally:
-        oracle._close(database)
-
-    return {
-        "id": FIXTURE_ID,
-        "path": output_path.name,
-        "sql_path": sql_path.name,
-        "sha256": common._sha256(output_path),
-        "sql_sha256": common._sha256(sql_path),
-        "size_bytes": size_bytes,
-        "page_size": PAGE_SIZE,
-        "page_count": PAGE_COUNT,
-        "row_count": ROW_COUNT,
-        "payload_size": PAYLOAD_SIZE,
-    }
+        ),
+        stat_index_name="items_flag",
+        expected_stat="4096 4096",
+    )
 
 
 def _require_keys(value: dict[str, Any], expected: set[str], label: str) -> None:
-    common._require_type(value, dict, label)
-    common._require_exact_keys(value, expected, label)
+    common._require_dict_keys(value, expected, label)
 
 
 def validate_workload_manifest(
@@ -832,96 +720,14 @@ def _capture_actual_build_flags(
     build_directory: pathlib.Path,
     sqlite_source_directory: pathlib.Path,
 ) -> dict[str, str]:
-    if cache["CMAKE_GENERATOR"] != "Ninja":
-        raise HarnessError("benchmark provenance requires the pinned Ninja generator")
-    compile_commands = common.load_json_strict(
-        build_directory / "compile_commands.json"
-    )
-    common._require_type(
-        compile_commands,
-        list,
-        "benchmark compile_commands.json",
-    )
-    targets = {
-        "actual_sqlite_c_compile_flags": (
-            "CMakeFiles/modern_sqlite_benchmark_sqlite.dir/",
-            True,
-        ),
-        "actual_modern_cxx_compile_flags": (
-            "CMakeFiles/modern_sqlite.dir/",
-            True,
-        ),
-        "actual_harness_cxx_compile_flags": (
-            "CMakeFiles/modern_sqlite_index_benchmark.dir/",
-            True,
-        ),
-    }
-    captured: dict[str, str] = {}
-    for field, (needle, require_optimization) in targets.items():
-        flags = set()
-        for index, entry in enumerate(compile_commands):
-            common._require_type(
-                entry,
-                dict,
-                f"benchmark compile command {index}",
-            )
-            command = common._require_string(
-                entry.get("command"),
-                f"benchmark compile command {index}.command",
-            )
-            if needle not in command:
-                continue
-            extracted = common._extract_compile_flags(
-                command,
-                repository_root=repository_root,
-                build_directory=build_directory,
-                sqlite_source_directory=sqlite_source_directory,
-            )
-            common._validate_benchmark_flags(
-                extracted,
-                require_optimization=require_optimization,
-                label=field,
-            )
-            flags.add(extracted)
-        if not flags:
-            raise HarnessError(f"no actual compile commands found for {field}")
-        captured[field] = "\n".join(sorted(flags))
-
-    make_program = cache.get("CMAKE_MAKE_PROGRAM")
-    if not make_program:
-        raise HarnessError("CMake cache is missing CMAKE_MAKE_PROGRAM")
-    target = "modern_sqlite_index_benchmark"
-    commands = common._command_output(
-        [make_program, "-C", str(build_directory), "-t", "commands", target],
-        cwd=repository_root,
-        label="Ninja index timing-target command lookup",
-    ).decode("utf-8", errors="strict")
-    link_candidates = [
-        line
-        for line in commands.splitlines()
-        if target in line
-        and " -c " not in line
-        and (f" -o {target} " in line or f"/OUT:{target}".upper() in line.upper())
-    ]
-    if len(link_candidates) != 1:
-        raise HarnessError(
-            "Ninja command graph must contain one index timing executable link command"
-        )
-    link_flags = common._extract_link_flags(
-        link_candidates[0],
-        compiler_path=cache["CMAKE_CXX_COMPILER"],
-        output_name=target,
+    return common.capture_target_build_flags(
+        target="modern_sqlite_index_benchmark",
+        cache=cache,
         repository_root=repository_root,
         build_directory=build_directory,
         sqlite_source_directory=sqlite_source_directory,
+        label_prefix="index",
     )
-    common._validate_benchmark_flags(
-        link_flags,
-        require_optimization=False,
-        label="actual_timing_link_flags",
-    )
-    captured["actual_timing_link_flags"] = link_flags
-    return captured
 
 
 def _configure_common() -> None:
@@ -938,37 +744,7 @@ def _configure_common() -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser()
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    create = subparsers.add_parser("create-fixture")
-    create.add_argument("--profile", type=pathlib.Path, required=True)
-    create.add_argument("--sqlite-library", type=pathlib.Path, required=True)
-    create.add_argument("--sqlite-c", type=pathlib.Path, required=True)
-    create.add_argument("--sqlite-h", type=pathlib.Path, required=True)
-    create.add_argument("--sql", type=pathlib.Path, required=True)
-    create.add_argument("--output", type=pathlib.Path, required=True)
-    validate_workloads = subparsers.add_parser("validate-workloads")
-    validate_workloads.add_argument(
-        "--repository-root",
-        type=pathlib.Path,
-        required=True,
-    )
-    validate_workloads.add_argument("--workloads", type=pathlib.Path, required=True)
-    generate = subparsers.add_parser("generate-baseline")
-    generate.add_argument("--repository-root", type=pathlib.Path, required=True)
-    generate.add_argument("--workloads", type=pathlib.Path, required=True)
-    generate.add_argument("--timing-binary", type=pathlib.Path, required=True)
-    generate.add_argument("--diagnostic-binary", type=pathlib.Path, required=True)
-    generate.add_argument("--sqlite-c", type=pathlib.Path, required=True)
-    generate.add_argument("--sqlite-h", type=pathlib.Path, required=True)
-    generate.add_argument("--output", type=pathlib.Path, required=True)
-    validate = subparsers.add_parser(
-        "validate-baseline", aliases=["validate-historical-baseline"]
-    )
-    validate.add_argument("--repository-root", type=pathlib.Path, required=True)
-    validate.add_argument("--workloads", type=pathlib.Path, required=True)
-    validate.add_argument("--baseline", type=pathlib.Path, required=True)
-    return parser
+    return common.build_family_cli_parser(include_create_fixture=True)
 
 
 def main(argv: list[str] | None = None) -> int:

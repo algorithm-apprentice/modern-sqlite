@@ -1932,7 +1932,7 @@ BindExpected<BoundFunctionId> StatementBinder::InternFunction(const ScalarFuncti
 
 BindExpected<BoundAggregateFunctionId> StatementBinder::InternAggregateFunction(
     const AggregateFunction& function, SourceSpan span) {
-  const BoundAggregateExtremumKind extremum = ToBoundExtremum(function.extremum_kind());
+  const BoundAggregateExtremumKind extremum = function.extremum_kind();
   for (std::size_t index = 0; index < impl_->aggregate_functions.size(); ++index) {
     const BoundAggregateFunction& existing = impl_->aggregate_functions[index];
     if (NamesEqual(existing.name, function.name()) &&

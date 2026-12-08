@@ -23,11 +23,7 @@ namespace {
   return Error::Create(code, std::move(message));
 }
 
-[[nodiscard]] constexpr bool IsAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
-
-[[nodiscard]] constexpr bool IsAsciiHex(char c) noexcept {
-  return IsAsciiDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-}
+[[nodiscard]] constexpr bool IsAsciiHex(char c) noexcept { return IsAsciiHexDigit(c); }
 
 [[nodiscard]] constexpr std::uint32_t HexValue(char c) noexcept {
   if (c >= '0' && c <= '9') {
@@ -39,28 +35,8 @@ namespace {
   return 10U + static_cast<std::uint32_t>(c - 'A');
 }
 
-[[nodiscard]] constexpr bool IsAsciiAlpha(char c) noexcept {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
-[[nodiscard]] constexpr bool IsAsciiAlnum(char c) noexcept {
-  return IsAsciiDigit(c) || IsAsciiAlpha(c);
-}
-
-[[nodiscard]] constexpr char AsciiToLower(char c) noexcept {
-  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
 [[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < a.size(); ++i) {
-    if (AsciiToLower(a[i]) != AsciiToLower(b[i])) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(a, b);
 }
 
 [[nodiscard]] constexpr bool IsRfcSpace(unsigned char c) noexcept {
@@ -349,7 +325,7 @@ class JsonParser final {
       return false;
     }
     for (std::size_t i = 0U; i < kw.size(); ++i) {
-      if (AsciiToLower(input_[pos_ + i]) != AsciiToLower(kw[i])) {
+      if (ToLowerAscii(input_[pos_ + i]) != ToLowerAscii(kw[i])) {
         return false;
       }
     }

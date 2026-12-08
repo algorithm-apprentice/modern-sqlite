@@ -904,84 +904,14 @@ def _capture_actual_build_flags(
     build_directory: pathlib.Path,
     sqlite_source_directory: pathlib.Path,
 ) -> dict[str, str]:
-    if cache["CMAKE_GENERATOR"] != "Ninja":
-        raise HarnessError("benchmark provenance requires the pinned Ninja generator")
-    compile_commands = common.load_json_strict(build_directory / "compile_commands.json")
-    common._require_type(compile_commands, list, "benchmark compile_commands.json")
-    targets = {
-        "actual_sqlite_c_compile_flags": (
-            "CMakeFiles/modern_sqlite_benchmark_sqlite.dir/",
-            True,
-        ),
-        "actual_modern_cxx_compile_flags": ("CMakeFiles/modern_sqlite.dir/", True),
-        "actual_harness_cxx_compile_flags": (
-            "CMakeFiles/modern_sqlite_distinct_compound_benchmark.dir/",
-            True,
-        ),
-    }
-    captured: dict[str, str] = {}
-    for field, (needle, require_optimization) in targets.items():
-        flags = set()
-        for index, entry in enumerate(compile_commands):
-            common._require_type(entry, dict, f"benchmark compile command {index}")
-            command = common._require_string(
-                entry.get("command"),
-                f"benchmark compile command {index}.command",
-            )
-            if needle not in command:
-                continue
-            extracted = common._extract_compile_flags(
-                command,
-                repository_root=repository_root,
-                build_directory=build_directory,
-                sqlite_source_directory=sqlite_source_directory,
-            )
-            common._validate_benchmark_flags(
-                extracted,
-                require_optimization=require_optimization,
-                label=field,
-            )
-            flags.add(extracted)
-        if not flags:
-            raise HarnessError(f"no actual compile commands found for {field}")
-        captured[field] = "\n".join(sorted(flags))
-
-    make_program = cache.get("CMAKE_MAKE_PROGRAM")
-    if not make_program:
-        raise HarnessError("CMake cache is missing CMAKE_MAKE_PROGRAM")
-    target = "modern_sqlite_distinct_compound_benchmark"
-    commands = common._command_output(
-        [make_program, "-C", str(build_directory), "-t", "commands", target],
-        cwd=repository_root,
-        label="Ninja DISTINCT/compound timing-target command lookup",
-    ).decode("utf-8", errors="strict")
-    link_candidates = [
-        line
-        for line in commands.splitlines()
-        if target in line
-        and " -c " not in line
-        and (f" -o {target} " in line or f"/OUT:{target}".upper() in line.upper())
-    ]
-    if len(link_candidates) != 1:
-        raise HarnessError(
-            "Ninja command graph must contain one DISTINCT/compound timing "
-            "executable link command"
-        )
-    link_flags = common._extract_link_flags(
-        link_candidates[0],
-        compiler_path=cache["CMAKE_CXX_COMPILER"],
-        output_name=target,
+    return common.capture_target_build_flags(
+        target="modern_sqlite_distinct_compound_benchmark",
+        cache=cache,
         repository_root=repository_root,
         build_directory=build_directory,
         sqlite_source_directory=sqlite_source_directory,
+        label_prefix="DISTINCT/compound",
     )
-    common._validate_benchmark_flags(
-        link_flags,
-        require_optimization=False,
-        label="actual_timing_link_flags",
-    )
-    captured["actual_timing_link_flags"] = link_flags
-    return captured
 
 
 def _configure_common() -> None:
@@ -1005,28 +935,7 @@ def _restore_common() -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser()
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    validate_workloads = subparsers.add_parser("validate-workloads")
-    validate_workloads.add_argument(
-        "--repository-root", type=pathlib.Path, required=True
-    )
-    validate_workloads.add_argument("--workloads", type=pathlib.Path, required=True)
-    generate = subparsers.add_parser("generate-baseline")
-    generate.add_argument("--repository-root", type=pathlib.Path, required=True)
-    generate.add_argument("--workloads", type=pathlib.Path, required=True)
-    generate.add_argument("--timing-binary", type=pathlib.Path, required=True)
-    generate.add_argument("--diagnostic-binary", type=pathlib.Path, required=True)
-    generate.add_argument("--sqlite-c", type=pathlib.Path, required=True)
-    generate.add_argument("--sqlite-h", type=pathlib.Path, required=True)
-    generate.add_argument("--output", type=pathlib.Path, required=True)
-    validate = subparsers.add_parser(
-        "validate-baseline", aliases=["validate-historical-baseline"]
-    )
-    validate.add_argument("--repository-root", type=pathlib.Path, required=True)
-    validate.add_argument("--workloads", type=pathlib.Path, required=True)
-    validate.add_argument("--baseline", type=pathlib.Path, required=True)
-    return parser
+    return common.build_family_cli_parser(include_create_fixture=False)
 
 
 def main(argv: list[str] | None = None) -> int:

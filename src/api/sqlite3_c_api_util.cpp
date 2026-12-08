@@ -69,15 +69,15 @@ void RecordMemoryDelta(std::int64_t delta) noexcept {
 }
 
 [[nodiscard]] bool IsAsciiSpace(unsigned char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+  return modern_sqlite::IsAsciiSpace(static_cast<char>(ch));
 }
 
 [[nodiscard]] bool IsAsciiAlpha(unsigned char ch) noexcept {
-  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+  return modern_sqlite::IsAsciiAlpha(static_cast<char>(ch));
 }
 
 [[nodiscard]] bool IsAsciiAlnum(unsigned char ch) noexcept {
-  return IsAsciiAlpha(ch) || (ch >= '0' && ch <= '9');
+  return modern_sqlite::IsAsciiAlnum(static_cast<char>(ch));
 }
 
 [[nodiscard]] std::size_t BoundedStrlen(const char* str, std::size_t max_len) noexcept {

@@ -396,18 +396,6 @@ SqlComparison ToSqlComparison(BinaryOperator operation) noexcept {
   }
 }
 
-BoundAggregateExtremumKind ToBoundExtremum(AggregateExtremumKind extremum) noexcept {
-  switch (extremum) {
-    case AggregateExtremumKind::None:
-      return BoundAggregateExtremumKind::None;
-    case AggregateExtremumKind::Minimum:
-      return BoundAggregateExtremumKind::Minimum;
-    case AggregateExtremumKind::Maximum:
-      return BoundAggregateExtremumKind::Maximum;
-  }
-  return BoundAggregateExtremumKind::None;
-}
-
 BindExpected<std::string> DequoteSourceToken(const SyntaxTree& tree, SourceSpan span) {
   auto dequoted = internal::DequoteSqlToken(SourceSpanText(tree, span));
   if (!dequoted.has_value()) {
@@ -821,7 +809,9 @@ NativeExpressionComparison::BoundEquivalenceStep NativeExpressionComparison::Com
 
 NativeExpressionComparison::BoundEquivalenceStep NativeExpressionComparison::CompareAggregateNode(
     BoundEquivalenceFrame& frame) const {
-  assert(frame.left_invocation != nullptr && frame.right_invocation != nullptr);
+  if (frame.left_invocation == nullptr || frame.right_invocation == nullptr) {
+    return false;
+  }
   const BoundAggregateInvocation& left = *frame.left_invocation;
   const BoundAggregateInvocation& right = *frame.right_invocation;
   if (frame.next_child == 0U &&
@@ -856,7 +846,9 @@ NativeExpressionComparison::BoundEquivalenceStep NativeExpressionComparison::Com
                                                .right = right_term.expression,
                                                .pending_parent = pending_parent};
   }
-  assert(left.filter.has_value() && right.filter.has_value());
+  if (!left.filter.has_value() || !right.filter.has_value()) {
+    return false;
+  }
   return EquivalenceChild<BoundExpressionId>{.left = *left.filter, .right = *right.filter};
 }
 

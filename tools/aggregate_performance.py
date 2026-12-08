@@ -380,55 +380,14 @@ def _capture_actual_build_flags(
     *, cache: dict[str, str], repository_root: pathlib.Path, build_directory: pathlib.Path,
     sqlite_source_directory: pathlib.Path,
 ) -> dict[str, str]:
-    if cache["CMAKE_GENERATOR"] != "Ninja":
-        raise HarnessError("aggregate provenance requires the pinned Ninja generator")
-    target = "modern_sqlite_aggregate_benchmark"
-    commands = common.load_json_strict(build_directory / "compile_commands.json")
-    common._require_type(commands, list, "aggregate compile commands")
-    targets = {
-        "actual_sqlite_c_compile_flags": "CMakeFiles/modern_sqlite_benchmark_sqlite.dir/",
-        "actual_modern_cxx_compile_flags": "CMakeFiles/modern_sqlite.dir/",
-        "actual_harness_cxx_compile_flags": f"CMakeFiles/{target}.dir/",
-    }
-    captured = {}
-    for field, needle in targets.items():
-        flags = set()
-        for command in commands:
-            common._require_type(command, dict, "aggregate compile command")
-            text = common._require_string(command.get("command"), "aggregate compile command text")
-            if needle not in text:
-                continue
-            actual = common._extract_compile_flags(
-                text, repository_root=repository_root, build_directory=build_directory,
-                sqlite_source_directory=sqlite_source_directory,
-            )
-            common._validate_benchmark_flags(actual, require_optimization=True, label=field)
-            flags.add(actual)
-        if not flags:
-            raise HarnessError(f"aggregate actual compiler flags missing: {field}")
-        captured[field] = "\n".join(sorted(flags))
-    make_program = cache.get("CMAKE_MAKE_PROGRAM")
-    if not make_program:
-        raise HarnessError("aggregate CMake cache is missing the make program")
-    graph = common._command_output(
-        [make_program, "-C", str(build_directory), "-t", "commands", target],
-        cwd=repository_root, label="aggregate timing link lookup",
-    ).decode("utf-8", errors="strict")
-    links = [
-        line for line in graph.splitlines()
-        if target in line and " -c " not in line
-        and (f" -o {target} " in line or f"/OUT:{target}".upper() in line.upper())
-    ]
-    if len(links) != 1:
-        raise HarnessError("aggregate timing target must have one link command")
-    flags = common._extract_link_flags(
-        links[0], compiler_path=cache["CMAKE_CXX_COMPILER"], output_name=target,
-        repository_root=repository_root, build_directory=build_directory,
+    return common.capture_target_build_flags(
+        target="modern_sqlite_aggregate_benchmark",
+        cache=cache,
+        repository_root=repository_root,
+        build_directory=build_directory,
         sqlite_source_directory=sqlite_source_directory,
+        label_prefix="aggregate",
     )
-    common._validate_benchmark_flags(flags, require_optimization=False, label="aggregate link flags")
-    captured["actual_timing_link_flags"] = flags
-    return captured
 
 
 def _configure_common() -> None:

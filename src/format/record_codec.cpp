@@ -88,26 +88,16 @@ struct RecordMeasurements {
 }
 
 [[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
+  return Error::Make(code, message);
 }
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Misuse, message);
-}
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
 
 [[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Corruption, message);
+  return Error::Corruption(message);
 }
 
-[[nodiscard]] Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::TooLarge, message);
-}
+[[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
 
 [[nodiscard]] Result<void> ValidateOptions(RecordCodecOptions options) {
   if (!IsValidSchemaFormat(options.schema_format)) {
