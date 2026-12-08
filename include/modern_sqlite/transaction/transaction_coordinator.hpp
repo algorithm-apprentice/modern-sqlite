@@ -129,9 +129,11 @@ class TransactionStatement final {
 
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] StatementAccess access() const noexcept;
+  [[nodiscard]] bool has_statement_savepoint() const noexcept;
   [[nodiscard]] TransactionWriter* writer() noexcept;
 
   [[nodiscard]] Status Succeed();
+  [[nodiscard]] Status ReleaseStatementSavepoint();
   [[nodiscard]] Status Rollback(std::optional<ErrorCode> cause = std::nullopt,
                                 std::optional<StatementRollbackMode> mode_override = std::nullopt);
 
@@ -162,6 +164,8 @@ class TransactionCoordinator final {
   [[nodiscard]] bool autocommit() const noexcept;
   [[nodiscard]] TransactionState state() const noexcept;
   [[nodiscard]] bool statement_active() const noexcept;
+  [[nodiscard]] std::size_t active_statement_count() const noexcept;
+  [[nodiscard]] std::size_t active_write_statement_count() const noexcept;
   [[nodiscard]] std::optional<TransactionCompletionKind> pending_completion() const noexcept;
   [[nodiscard]] std::size_t savepoint_count() const noexcept;
   [[nodiscard]] std::optional<PagerState> pager_state() const noexcept;
@@ -205,6 +209,7 @@ class TransactionCoordinator final {
   [[nodiscard]] bool TrySucceedStatementFast(std::uint64_t token) noexcept;
   [[nodiscard]] bool FastStatementValid(std::uint64_t token) const noexcept;
   [[nodiscard]] Status SucceedFastStatement(std::uint64_t token);
+  [[nodiscard]] Status ReleaseFastStatementSavepoint(std::uint64_t token);
   [[nodiscard]] Status RollbackFastStatement(
       std::uint64_t token, std::optional<ErrorCode> cause = std::nullopt,
       std::optional<StatementRollbackMode> mode_override = std::nullopt);

@@ -1866,7 +1866,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction&
   RuntimeCursor& runtime = Cursor(operation.cursor);
   runtime.ClearRecordCache();
   auto& cursor = runtime.VerifiedStorage<TableBtreeCursor>();
-  const std::optional<std::int64_t> rowid = Register(operation.key).integer_value();
+  const SqlValue& key_reg = Register(operation.key);
+  if (key_reg.type() == SqlValueType::Null) {
+    runtime.row_state = RuntimeCursor::RowState::VirtualNull;
+    return std::nullopt;
+  }
+  const std::optional<std::int64_t> rowid = key_reg.integer_value();
   if (!rowid.has_value()) {
     return std::unexpected(
         VmError(ErrorCode::Corruption, "index record contains a non-integer table rowid"));
@@ -1918,9 +1923,25 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekIndexInstruction& oper
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckIndexRangeInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
-  if (runtime.row_state != RuntimeCursor::RowState::Ordinary) {
+  auto restored = RestoreMovedCursor(runtime);
+  if (!restored.has_value()) {
+    return std::unexpected(std::move(restored.error()));
+  }
+  if (runtime.row_state == RuntimeCursor::RowState::VirtualNull) {
     runtime.ClearRecordCache();
     program_counter_ = operation.end_target.value();
+    return std::nullopt;
+  }
+  if (runtime.row_state == RuntimeCursor::RowState::DeletedNull) {
+    runtime.has_fast_local_row = false;
+    runtime.has_fast_rowid = false;
+    runtime.fast_columns_ready = false;
+    runtime.column_cache_status = 0U;
+    runtime.row_bytes = {};
+    runtime.columns.Invalidate();
+    if (!HasPhysicalNeighbor(runtime)) {
+      program_counter_ = operation.end_target.value();
+    }
     return std::nullopt;
   }
   auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();

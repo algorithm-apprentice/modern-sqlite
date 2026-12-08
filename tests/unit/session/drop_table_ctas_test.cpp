@@ -274,7 +274,7 @@ TEST(DropTableAndIndex, TriggersStatsAutoincrementRollbackAndErrors) {
   EXPECT_TRUE(
       QueryRows(session, "SELECT name FROM sqlite_schema WHERE name='sqlite_stat1'").empty());
 
-  // Open cursor on same connection prevents DROP TABLE with kBusy without corrupting DB.
+  // Open cursor on same connection prevents DROP TABLE with Locked without corrupting DB.
   Exec(session, "CREATE TABLE locked_t(id INT)");
   Exec(session, "INSERT INTO locked_t VALUES (1), (2)");
   {
@@ -282,7 +282,7 @@ TEST(DropTableAndIndex, TriggersStatsAutoincrementRollbackAndErrors) {
     ASSERT_EQ(Must(open_stmt.statement->Step()), WriteStep::Row);
     const auto drop_res = TryExec(session, "DROP TABLE locked_t");
     ASSERT_FALSE(drop_res.has_value());
-    EXPECT_EQ(drop_res.error().code(), ErrorCode::Busy);
+    EXPECT_EQ(drop_res.error().code(), ErrorCode::Locked);
     EXPECT_TRUE(open_stmt.statement->Finalize().has_value());
   }
   Exec(session, "DROP TABLE locked_t");

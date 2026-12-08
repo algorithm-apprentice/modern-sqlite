@@ -230,8 +230,9 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
 }
 
 bool Pager::TryBeginFastWalRead() noexcept {
-  if (state_ != PagerState::Open || wal_ == nullptr || !wal_snapshot_valid_ ||
-      !wal_cached_header_.has_value() || cache_ == nullptr || IsInterrupted()) {
+  if (state_ != PagerState::Open || wal_ == nullptr || wal_needs_auto_checkpoint_ ||
+      !wal_snapshot_valid_ || !wal_cached_header_.has_value() || cache_ == nullptr ||
+      IsInterrupted()) {
     return false;
   }
   if (!wal_->TryBeginReadTransactionUnchangedFast()) {

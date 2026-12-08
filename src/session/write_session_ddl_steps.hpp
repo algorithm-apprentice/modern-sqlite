@@ -89,7 +89,10 @@ template <typename Statement>
   auto tx = stmt.state->coordinator.BeginStatement(opts);
   if (!tx.has_value()) {
     if (tx.error().code() == ErrorCode::Interrupted) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
+      if (!stmt.state->coordinator.statement_active() &&
+          !stmt.state->attached_dbs.HasAnyActiveStatement()) {
+        stmt.state->interrupted.store(false, std::memory_order_release);
+      }
       return std::unexpected(stmt.Fail(std::move(tx.error())).error());
     }
     if (tx.error().code() == ErrorCode::Busy) {
@@ -194,7 +197,10 @@ template <typename Statement, typename DescribeFn>
     }
     if (opts.check_interrupted_before_tx &&
         stmt.state->interrupted.load(std::memory_order_acquire)) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
+      if (!stmt.state->coordinator.statement_active() &&
+          !stmt.state->attached_dbs.HasAnyActiveStatement()) {
+        stmt.state->interrupted.store(false, std::memory_order_release);
+      }
       return std::unexpected(
           stmt.Fail(DdlStepError(ErrorCode::Interrupted, "statement execution was interrupted"))
               .error());
@@ -559,6 +565,15 @@ template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepDropObjectImpl(Statement& stmt,
                                                    bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
+    if (stmt.drop_object.has_value() && !stmt.drop_object->no_op &&
+        stmt.state->catalog != nullptr &&
+        stmt.drop_object->required_catalog_version == stmt.state->catalog->version() &&
+        (stmt.drop_object->kind == BoundDropObjectKind::Table ||
+         stmt.drop_object->kind == BoundDropObjectKind::Index) &&
+        (stmt.state->coordinator.statement_active() ||
+         stmt.state->attached_dbs.HasAnyActiveStatement())) {
+      return stmt.Fail(DdlStepError(ErrorCode::Locked, "database table is locked"));
+    }
     auto acquired = AcquireVersionedDdlTransaction(
         stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "DROP"}, [&]() {
           return stmt.drop_object.has_value()
@@ -572,6 +587,16 @@ template <typename Statement>
         });
     if (!acquired.has_value()) {
       return std::unexpected(std::move(acquired.error()));
+    }
+    if (stmt.drop_object.has_value() && !acquired->no_op &&
+        (stmt.drop_object->kind == BoundDropObjectKind::Table ||
+         stmt.drop_object->kind == BoundDropObjectKind::Index)) {
+      const std::size_t own_extra_count = stmt.extra_statements.statements.size();
+      if (stmt.state->coordinator.active_statement_count() > 1U ||
+          stmt.state->attached_dbs.TotalActiveStatementCount() > own_extra_count) {
+        return FailRollbackCombined(
+            stmt, DdlStepError(ErrorCode::Locked, "database table is locked"), "DROP rollback");
+      }
     }
     const std::uint32_t current_schema_format =
         acquired->target_pager->header() != nullptr
@@ -609,10 +634,8 @@ template <typename Statement>
       return rolled;
     }
     stmt.pending_changes = executed->fk_delete_changes;
-    if (!stmt.state->coordinator.autocommit()) {
-      stmt.pending_deferred_fk = next_deferred;
-      stmt.pending_deferred_imm_fk = next_deferred_imm;
-    }
+    stmt.pending_deferred_fk = executed->delta_deferred_fk;
+    stmt.pending_deferred_imm_fk = executed->delta_deferred_imm_fk;
     const bool drop_is_table =
         stmt.drop_object.has_value() && stmt.drop_object->kind == BoundDropObjectKind::Table;
     const bool drop_is_vtab = stmt.drop_object.has_value() && stmt.drop_object->is_virtual_table;
@@ -994,11 +1017,15 @@ template <typename Statement>
       }
       if (fail.error.code() == ErrorCode::Constraint) {
         if (fail.action == VmFailureAction::Fail) {
+          const std::size_t total_writers =
+              stmt.state->coordinator.active_write_statement_count() +
+              stmt.state->attached_dbs.TotalActiveWriteStatementCount();
           const std::int64_t next_deferred =
               stmt.state->deferred_fk_violations + fail.delta_deferred_fk;
           const std::int64_t next_deferred_imm =
               stmt.state->deferred_imm_fk_violations + fail.delta_deferred_imm_fk;
-          if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+          if (stmt.state->coordinator.autocommit() && total_writers <= 1U &&
+              (next_deferred + next_deferred_imm) != 0) {
             auto rolled = stmt.FailAndRollback(
                 DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
             stmt.state->ResetTransactionForeignKeyState(true);
@@ -1006,15 +1033,13 @@ template <typename Statement>
             return rolled;
           }
           stmt.pending_changes = fail.partial_changes;
+          stmt.pending_deferred_fk = fail.delta_deferred_fk;
+          stmt.pending_deferred_imm_fk = fail.delta_deferred_imm_fk;
           stmt.success_pending = true;
           auto completed = stmt.CompletePendingSuccess();
           if (!completed.has_value()) {
             return stmt.Fail(
                 CombineErrors(fail.error, completed.error(), "OR FAIL statement completion"));
-          }
-          if (!stmt.state->coordinator.autocommit()) {
-            stmt.state->deferred_fk_violations = next_deferred;
-            stmt.state->deferred_imm_fk_violations = next_deferred_imm;
           }
           return stmt.Fail(fail.error);
         }
@@ -1029,11 +1054,14 @@ template <typename Statement>
       stmt.state->changes = 0;
       return rolled;
     }
+    const std::size_t total_writers = stmt.state->coordinator.active_write_statement_count() +
+                                      stmt.state->attached_dbs.TotalActiveWriteStatementCount();
     const std::int64_t next_deferred =
         stmt.state->deferred_fk_violations + outcome->delta_deferred_fk;
     const std::int64_t next_deferred_imm =
         stmt.state->deferred_imm_fk_violations + outcome->delta_deferred_imm_fk;
-    if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+    if (stmt.state->coordinator.autocommit() && total_writers <= 1U &&
+        (next_deferred + next_deferred_imm) != 0) {
       auto rolled = stmt.FailAndRollback(
           DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
       stmt.state->ResetTransactionForeignKeyState(true);
@@ -1044,17 +1072,26 @@ template <typename Statement>
       stmt.state->last_insert_rowid = *outcome->last_insert_rowid;
     }
     stmt.pending_changes = outcome->top_level_changes;
-    if (!stmt.state->coordinator.autocommit()) {
-      stmt.pending_deferred_fk = next_deferred;
-      stmt.pending_deferred_imm_fk = next_deferred_imm;
-    }
-    stmt.success_pending = true;
+    stmt.pending_deferred_fk = outcome->delta_deferred_fk;
+    stmt.pending_deferred_imm_fk = outcome->delta_deferred_imm_fk;
     if (!outcome->returning_rows.empty()) {
+      Status sp_released{};
+      if (stmt.active_fast_statement.has_value()) {
+        sp_released = stmt.state->coordinator.ReleaseFastStatementSavepoint(
+            stmt.active_fast_statement->token);
+      } else if (stmt.active_statement.has_value()) {
+        sp_released = stmt.active_statement->ReleaseStatementSavepoint();
+      }
+      if (!sp_released.has_value()) {
+        return stmt.FailAndRollback(std::move(sp_released.error()));
+      }
+      stmt.success_pending = true;
       stmt.returning_rows = std::move(outcome->returning_rows);
       stmt.returning_row_index = 0U;
       stmt.lifecycle = decltype(stmt.lifecycle)::Row;
       return WriteStep::Row;
     }
+    stmt.success_pending = true;
     auto completed = stmt.CompletePendingSuccess();
     if (!completed.has_value()) {
       return stmt.Fail(std::move(completed.error()));
@@ -1071,7 +1108,10 @@ template <typename Statement>
       return stmt.Fail(DdlStepInternal("PRAGMA header write missing bound command"));
     }
     if (stmt.state->interrupted.load(std::memory_order_acquire)) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
+      if (!stmt.state->coordinator.statement_active() &&
+          !stmt.state->attached_dbs.HasAnyActiveStatement()) {
+        stmt.state->interrupted.store(false, std::memory_order_release);
+      }
       return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "PRAGMA execution was interrupted"));
     }
     if (auto begun = BeginStatementOrFail(stmt,
@@ -1128,7 +1168,10 @@ template <typename Statement>
       return stmt.Fail(DdlStepInternal("TEMP schema DDL execution missing bound command"));
     }
     if (stmt.state->interrupted.load(std::memory_order_acquire)) {
-      stmt.state->interrupted.store(false, std::memory_order_release);
+      if (!stmt.state->coordinator.statement_active() &&
+          !stmt.state->attached_dbs.HasAnyActiveStatement()) {
+        stmt.state->interrupted.store(false, std::memory_order_release);
+      }
       return stmt.Fail(DdlStepError(ErrorCode::Interrupted, "TEMP schema DDL was interrupted"));
     }
     if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
@@ -1231,13 +1274,22 @@ template <typename Statement>
               return ex;
             }
             stmt.state->explicit_transaction = true;
-            stmt.state->deferred_fk_violations = 0;
-            stmt.state->deferred_imm_fk_violations = 0;
+            if (stmt.state->coordinator.active_write_statement_count() == 0U &&
+                !stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
+              stmt.state->deferred_fk_violations = 0;
+              stmt.state->deferred_imm_fk_violations = 0;
+            }
             stmt.state->savepoint_fk_stack.clear();
             stmt.state->temp_tx_baseline = stmt.state->temp_schema_entries;
           }
           return begun;
         } else if constexpr (std::is_same_v<T, BoundCommitTransaction>) {
+          if (stmt.state->coordinator.pending_completion() != TransactionCompletionKind::Commit &&
+              (stmt.state->coordinator.active_write_statement_count() > 0U ||
+               stmt.state->attached_dbs.HasAnyActiveWriteStatement())) {
+            return std::unexpected(DdlStepError(
+                ErrorCode::Busy, "cannot commit transaction - SQL statements in progress"));
+          }
           if (!stmt.state->coordinator.autocommit() &&
               (stmt.state->deferred_fk_violations + stmt.state->deferred_imm_fk_violations) != 0) {
             return std::unexpected(
@@ -1286,17 +1338,26 @@ template <typename Statement>
           }
           return committed;
         } else if constexpr (std::is_same_v<T, BoundRollbackTransaction>) {
-          RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+          const bool had_main_tx = !stmt.state->coordinator.autocommit() ||
+                                   stmt.state->coordinator.active_write_statement_count() > 0U ||
+                                   stmt.state->coordinator.pending_completion().has_value();
+          const bool had_attached_tx = stmt.state->attached_dbs.HasAnyTransactionOrActiveWrite();
+          if (had_main_tx || had_attached_tx) {
+            RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+          }
           Status ex_rolled = stmt.state->attached_dbs.RollbackTransaction();
-          Status rolled = stmt.state->coordinator.Rollback();
-          if (rolled.has_value() || stmt.state->coordinator.autocommit()) {
-            stmt.state->ResetTransactionForeignKeyState(true);
-            ++stmt.state->mutation_generation;
-            ++stmt.state->blob_invalidation_generation;
-            InvokeRollbackHookIfSet(stmt.state->tx_hooks);
-            if (!stmt.state->attached_dbs.empty()) {
-              stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
-              stmt.state->catalog_initialized = false;
+          Status rolled =
+              (had_main_tx || !had_attached_tx) ? stmt.state->coordinator.Rollback() : Status{};
+          if (had_main_tx || had_attached_tx) {
+            if (rolled.has_value() || stmt.state->coordinator.autocommit()) {
+              stmt.state->ResetTransactionForeignKeyState(true);
+              ++stmt.state->mutation_generation;
+              ++stmt.state->blob_invalidation_generation;
+              InvokeRollbackHookIfSet(stmt.state->tx_hooks);
+              if (!stmt.state->attached_dbs.empty()) {
+                stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
+                stmt.state->catalog_initialized = false;
+              }
             }
           }
           if (!rolled.has_value()) {
@@ -1304,6 +1365,11 @@ template <typename Statement>
           }
           return ex_rolled;
         } else if constexpr (std::is_same_v<T, BoundSavepoint>) {
+          if (stmt.state->coordinator.active_write_statement_count() > 0U ||
+              stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
+            return std::unexpected(DdlStepError(
+                ErrorCode::Busy, "cannot open savepoint - SQL statements in progress"));
+          }
           Status saved = stmt.state->coordinator.Savepoint(Utf8View{command.name});
           if (saved.has_value()) {
             if (auto ex = stmt.state->attached_dbs.Savepoint(Utf8View{command.name});
@@ -1346,6 +1412,11 @@ template <typename Statement>
           }
           return saved;
         } else if constexpr (std::is_same_v<T, BoundReleaseSavepoint>) {
+          if (stmt.state->coordinator.active_write_statement_count() > 0U ||
+              stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
+            return std::unexpected(DdlStepError(
+                ErrorCode::Busy, "cannot release savepoint - SQL statements in progress"));
+          }
           std::optional<std::size_t> match_index;
           for (std::size_t idx = stmt.state->savepoint_fk_stack.size(); idx > 0U; --idx) {
             if (CatalogNamesEqual(stmt.state->savepoint_fk_stack[idx - 1U].name, command.name)) {
@@ -1461,10 +1532,15 @@ template <typename Statement>
                                     cmd.is_attach ? "cannot ATTACH database within transaction"
                                                   : "cannot DETACH database within transaction"));
     }
-    if (stmt.state->coordinator.statement_active()) {
-      return stmt.Fail(DdlStepError(
-          ErrorCode::Locked,
-          cmd.is_attach ? "database is locked" : ("database " + cmd.schema_name + " is locked")));
+    if (cmd.is_attach) {
+      if (stmt.state->coordinator.active_write_statement_count() > 0U ||
+          stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
+        return stmt.Fail(DdlStepError(ErrorCode::Locked, "database is locked"));
+      }
+    } else if (stmt.state->coordinator.statement_active() ||
+               stmt.state->attached_dbs.HasAnyActiveStatement()) {
+      return stmt.Fail(
+          DdlStepError(ErrorCode::Locked, "database " + cmd.schema_name + " is locked"));
     }
     if (cmd.is_attach) {
       std::string file_path;
@@ -1507,6 +1583,14 @@ template <typename Statement>
         if (!evaluated.has_value()) {
           return stmt.Fail(std::move(evaluated.error()));
         }
+        if (!stmt.state->coordinator.autocommit()) {
+          return stmt.Fail(
+              DdlStepError(ErrorCode::Generic, "cannot ATTACH database within transaction"));
+        }
+        if (stmt.state->coordinator.active_write_statement_count() > 0U ||
+            stmt.state->attached_dbs.HasAnyActiveWriteStatement()) {
+          return stmt.Fail(DdlStepError(ErrorCode::Locked, "database is locked"));
+        }
       }
       const int attach_limit = stmt.state->limits.Get(WriteSession::LimitId::Attached);
       if (attach_limit >= 0 &&
@@ -1548,8 +1632,10 @@ template <typename Statement>
     if (!stmt.state->coordinator.autocommit()) {
       return stmt.Fail(DdlStepError(ErrorCode::Generic, "cannot VACUUM from within a transaction"));
     }
-    if (stmt.state->coordinator.statement_active()) {
-      return stmt.Fail(DdlStepError(ErrorCode::Busy, "cannot VACUUM - SQL statements in progress"));
+    if (stmt.state->coordinator.statement_active() ||
+        stmt.state->attached_dbs.HasAnyActiveStatement()) {
+      return stmt.Fail(
+          DdlStepError(ErrorCode::Generic, "cannot VACUUM - SQL statements in progress"));
     }
     std::string into_path;
     if (cmd.has_into) {
@@ -1606,7 +1692,7 @@ template <typename Statement>
       }
       if (vac_ctx.source_coordinator->statement_active()) {
         return stmt.Fail(
-            DdlStepError(ErrorCode::Busy, "cannot VACUUM - SQL statements in progress"));
+            DdlStepError(ErrorCode::Generic, "cannot VACUUM - SQL statements in progress"));
       }
     }
 
@@ -1693,7 +1779,6 @@ template <typename Statement>
     if (stmt.execution->program->uses_extra_databases()) {
       stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
     }
-    stmt.state->catalog_initialized = false;
     std::vector<AttachedCatalogDatabase> attached_sources;
     BtreeDatabase* temp_db_ptr = nullptr;
     if (!stmt.state->attached_dbs.empty()) {
@@ -1722,6 +1807,10 @@ template <typename Statement>
   stmt.success_pending = true;
   auto completed = stmt.CompletePendingSuccess();
   if (!completed.has_value()) {
+    if (stmt.refreshes_catalog &&
+        stmt.state->coordinator.pending_completion() != TransactionCompletionKind::Commit) {
+      InvalidateCatalog(*stmt.state);
+    }
     return stmt.Fail(std::move(completed.error()));
   }
   stmt.lifecycle = State::Done;
@@ -1970,8 +2059,11 @@ template <typename Statement>
     attached_fast = stmt.execution->vm.TryAttachExecutionContextFast(ctx);
   }
   if (!attached_fast) {
-    if (stmt.active_fast_statement.has_value() &&
-        state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token)) {
+    if (stmt.active_fast_statement.has_value()) {
+      if (!state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token)) {
+        [[maybe_unused]] const Status finished =
+            state.coordinator.SucceedFastStatement(stmt.active_fast_statement->token);
+      }
       stmt.active_fast_statement.reset();
     }
     return false;

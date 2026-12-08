@@ -112,6 +112,10 @@ void BtreeDatabase::RelocateCursor(const btree_internal::CursorState* previous_i
   *link = &replacement;
 }
 
+Status BtreeDatabase::SaveAllCursors() { return SaveCursors(PageNumber{}, nullptr); }
+
+Status BtreeDatabase::SaveCursorsOnRoot(PageNumber root) { return SaveCursors(root, nullptr); }
+
 Status BtreeDatabase::SaveCursors(PageNumber root, btree_internal::CursorState* except) {
   bool found = false;
   for (auto* cursor = cursors_; cursor != nullptr; cursor = cursor->next_) {
@@ -121,8 +125,12 @@ Status BtreeDatabase::SaveCursors(PageNumber root, btree_internal::CursorState* 
     found = true;
     auto saved = cursor->SavePosition();
     if (!saved.has_value()) {
+      ++cursor_invalidation_epoch_;
       return std::unexpected(std::move(saved.error()));
     }
+  }
+  if (found) {
+    ++cursor_invalidation_epoch_;
   }
   if (!found && except != nullptr) {
     except->multiple_ = false;
@@ -150,6 +158,9 @@ Status BtreeDatabase::RollbackToSavepoint(JournalSavepointId savepoint) {
 }
 
 void BtreeDatabase::TripAllCursors(int sqlite_code) noexcept {
+  if (cursors_ != nullptr) {
+    ++cursor_invalidation_epoch_;
+  }
   for (auto* cursor = cursors_; cursor != nullptr; cursor = cursor->next_) {
     cursor->Trip(sqlite_code);
   }
@@ -164,6 +175,9 @@ Status BtreeDatabase::TripCursors(BtreeCursorTripMode mode) {
       break;
     default:
       return std::unexpected(CursorMisuse("B-tree cursor trip mode is invalid"));
+  }
+  if (cursors_ != nullptr) {
+    ++cursor_invalidation_epoch_;
   }
   for (auto* cursor = cursors_; cursor != nullptr; cursor = cursor->next_) {
     if (cursor->access_ == btree_internal::CursorAccess::Read) {

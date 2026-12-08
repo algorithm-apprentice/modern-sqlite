@@ -245,6 +245,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     } else {
       execution_data_version_.reset();
     }
+    cursor_invalidation_epoch_ = CurrentCursorInvalidationEpoch();
   } else {
     ClearRow();
     if (program_->requires_database_snapshot() && !pager_->in_read_transaction()) {
@@ -257,6 +258,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       return FailFast(VmError(ErrorCode::SchemaChanged,
                               "the database snapshot changed while the VM was suspended"));
     }
+    SyncExternalCursorInvalidation();
   }
 
   std::uint64_t step_instruction_count = 0;
@@ -484,6 +486,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         if (CheckProgressCallback(delta)) {
           return fail_step(VmError(ErrorCode::Interrupted, "interrupted"));
         }
+        SyncExternalCursorInvalidation();
       }
       check_limit = (max_instructions - step_instruction_count > check_stride)
                         ? (step_instruction_count + check_stride)
@@ -893,6 +896,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           if (!found.has_value()) {
             return fail_step(std::move(found.error()));
           }
+          SyncExternalCursorInvalidation();
           seek_res = *found;
         }
         if (!seek_res.found) {
@@ -912,7 +916,23 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
           auto& idx = rt.VerifiedStorage<IndexBtreeCursor>();
-          assert(idx.valid());
+          if (!idx.valid()) {
+            break;
+          }
+          const auto check_end = [mode = op.mode](int cmp) noexcept -> bool {
+            switch (mode) {
+              case IndexRangeEndMode::Inclusive:
+                return cmp > 0;
+              case IndexRangeEndMode::Exclusive:
+                return cmp >= 0;
+              case IndexRangeEndMode::ReverseInclusive:
+                return cmp < 0;
+              case IndexRangeEndMode::ReverseExclusive:
+                return cmp <= 0;
+            }
+            assert(false && "BytecodeProgram::Build validates IndexRangeEndMode");
+            std::unreachable();
+          };
           if (op.key_count == 1U && rt.has_fast_local_row &&
               rt.fast_row_counter == fast_row_epoch_) {
             const SqlValue& kv = regs[op.first_key.value()];
@@ -929,25 +949,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
                     cmp = -cmp;
                   }
                   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::BtreeComparisons, 1);
-                  bool ended = false;
-                  switch (op.mode) {
-                    case IndexRangeEndMode::Inclusive:
-                      ended = cmp > 0;
-                      break;
-                    case IndexRangeEndMode::Exclusive:
-                      ended = cmp >= 0;
-                      break;
-                    case IndexRangeEndMode::ReverseInclusive:
-                      ended = cmp < 0;
-                      break;
-                    case IndexRangeEndMode::ReverseExclusive:
-                      ended = cmp <= 0;
-                      break;
-                    default:
-                      assert(false && "BytecodeProgram::Build validates IndexRangeEndMode");
-                      std::unreachable();
-                  }
-                  if (ended) {
+                  if (check_end(cmp)) {
                     pc = instructions + op.end_target.value();
                   }
                   continue;
@@ -960,25 +962,11 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           if (!comparison.has_value()) {
             return fail_step(std::move(comparison.error()));
           }
-          bool ended = false;
-          switch (op.mode) {
-            case IndexRangeEndMode::Inclusive:
-              ended = *comparison == std::weak_ordering::greater;
-              break;
-            case IndexRangeEndMode::Exclusive:
-              ended = *comparison != std::weak_ordering::less;
-              break;
-            case IndexRangeEndMode::ReverseInclusive:
-              ended = *comparison == std::weak_ordering::less;
-              break;
-            case IndexRangeEndMode::ReverseExclusive:
-              ended = *comparison != std::weak_ordering::greater;
-              break;
-            default:
-              assert(false && "BytecodeProgram::Build validates IndexRangeEndMode");
-              std::unreachable();
-          }
-          if (ended) {
+          SyncExternalCursorInvalidation();
+          const int cmp = *comparison == std::weak_ordering::less
+                              ? -1
+                              : (*comparison == std::weak_ordering::greater ? 1 : 0);
+          if (check_end(cmp)) {
             pc = instructions + op.end_target.value();
           }
           continue;
@@ -1214,6 +1202,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         if (!checked.has_value()) {
           return fail_step(std::move(checked.error()));
         }
+        SyncExternalCursorInvalidation();
         if (*checked == TopNCheckResult::Rejected) {
           pc = instructions + op.rejected_target.value();
         }
@@ -1227,6 +1216,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         if (!inserted.has_value()) {
           return fail_step(std::move(inserted.error()));
         }
+        SyncExternalCursorInvalidation();
         continue;
       }
       case InstructionKind::ReadSorterField: {
@@ -1553,6 +1543,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             NotifyUpdateHook(18, SqlValueAccess::Integer(rid_reg));
           }
           fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
           continue;
         }
         const auto next_pc = static_cast<std::uint32_t>(pc - instructions);
@@ -1563,6 +1554,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           return fail_step(std::move(res.error()));
         }
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
         continue;
       }
       case InstructionKind::UpdateTable: {
@@ -1593,6 +1585,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               NotifyUpdateHook(23, old_id);
             }
             fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+            SyncExternalCursorInvalidation();
             continue;
           }
         }
@@ -1604,6 +1597,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           return fail_step(std::move(res.error()));
         }
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
         continue;
       }
       case InstructionKind::InsertSorterIndex: {
@@ -1615,6 +1609,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           return fail_step(std::move(res.error()));
         }
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
         continue;
       }
       case InstructionKind::ResultRow: {
@@ -1623,6 +1618,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         flush_counters();
         column_cache_counter_ = (column_cache_counter_ + 2U) | 1U;
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        has_last_table_leaf_hint_ = false;
         row_first_ = op.first.value();
         row_count_ = op.count;
         state_ = VmState::Row;
@@ -1650,6 +1646,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     if (kind != InstructionKind::ReadField && kind != InstructionKind::ReadRowId) {
       fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
     }
+    SyncExternalCursorInvalidation();
     if (result->has_value()) {
       flush_counters();
       step_out = **result;

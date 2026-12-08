@@ -85,7 +85,8 @@ WriteSession::State::~State() {
   if (coordinator.valid()) {
     coordinator.SetInterruptFlag(nullptr);
   }
-  if (coordinator.valid() && (!coordinator.autocommit() || coordinator.statement_active())) {
+  if (coordinator.valid() &&
+      (!coordinator.autocommit() || coordinator.active_write_statement_count() > 0U)) {
     session_detail::RollbackVirtualTableTransaction(vtab_tx, registrations);
     try {
       [[maybe_unused]] const Status rolled_back = coordinator.Rollback();
@@ -132,8 +133,7 @@ Status WriteSession::State::InitializePrepareCatalog() {
     return {};
   }
   if (coordinator.statement_active()) {
-    return std::unexpected(
-        Error::Create(ErrorCode::Busy, "catalog load is blocked by an active statement"));
+    return RefreshCatalog();
   }
   auto begun = prepare_read.Begin(*pager);
   if (!begun.has_value()) {
@@ -173,12 +173,6 @@ Status WriteSession::State::RefreshCatalog() {
   auto cleaned = CleanupPreparation();
   if (!cleaned.has_value()) {
     return cleaned;
-  }
-  if (coordinator.statement_active()) {
-    return catalog_initialized && catalog != nullptr
-               ? Status{}
-               : Status{std::unexpected(Error::Create(
-                     ErrorCode::Busy, "catalog load is blocked by an active statement"))};
   }
   auto statement =
       coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Read});
@@ -761,14 +755,44 @@ struct WriteStatement::Impl final {
       }
       return rolled;
     }
+    const bool was_autocommit = state->coordinator.autocommit();
+    const std::uint64_t commits_before = state->coordinator.work_counters().pager_commits;
+    const std::size_t total_writers_before = state->coordinator.active_write_statement_count() +
+                                             state->attached_dbs.TotalActiveWriteStatementCount();
+    const bool might_commit_surviving = was_autocommit && total_writers_before == 1U &&
+                                        mode_override != StatementRollbackMode::TransactionScope &&
+                                        cause != ErrorCode::Io && cause != ErrorCode::Interrupted &&
+                                        active_statement.has_value() && active_statement->valid() &&
+                                        active_statement->access() == StatementAccess::Write &&
+                                        active_statement->has_statement_savepoint();
+    if (might_commit_surviving) {
+      const bool fk_violated =
+          (state->deferred_fk_violations + state->deferred_imm_fk_violations) != 0;
+      const bool hook_rejected =
+          !fk_violated && !session_detail::InvokeCommitHookIfSet(state->tx_hooks).has_value();
+      if (fk_violated || hook_rejected) {
+        mode_override = StatementRollbackMode::TransactionScope;
+        if (hook_rejected) {
+          session_detail::InvokeRollbackHookIfSet(state->tx_hooks);
+        }
+      }
+    }
     Status ex_rolled = extra_statements.Rollback(cause.value_or(ErrorCode::Generic));
     Status rolled_back;
     bool still_valid = false;
     if (active_fast_statement.has_value()) {
+      if (!state->coordinator.FastStatementValid(active_fast_statement->token)) {
+        DiscardPendingCompletion();
+        return ex_rolled;
+      }
       rolled_back = state->coordinator.RollbackFastStatement(active_fast_statement->token, cause,
                                                              mode_override);
       still_valid = state->coordinator.FastStatementValid(active_fast_statement->token);
     } else if (active_statement.has_value()) {
+      if (!active_statement->valid()) {
+        DiscardPendingCompletion();
+        return ex_rolled;
+      }
       rolled_back = active_statement->Rollback(cause, mode_override);
       still_valid = active_statement->valid();
     }
@@ -778,18 +802,28 @@ struct WriteStatement::Impl final {
       }
       DiscardPendingCompletion();
     }
-    if (state->coordinator.autocommit()) {
+    const bool committed_surviving =
+        was_autocommit && state->coordinator.work_counters().pager_commits > commits_before;
+    const bool no_active_writers = state->coordinator.active_write_statement_count() == 0U &&
+                                   !state->attached_dbs.HasAnyActiveWriteStatement();
+    if (committed_surviving && state->coordinator.autocommit() && no_active_writers) {
+      session_detail::CommitVirtualTableTransaction(state->vtab_tx, state->registrations);
+      state->ResetTransactionForeignKeyState(false);
+      if (state->pager->journal_mode() == JournalMode::Wal) {
+        session_detail::InvokeWalHookIfSet(state->tx_hooks, "main",
+                                           static_cast<int>(state->pager->page_count()));
+      }
+    } else if (state->coordinator.autocommit() && no_active_writers) {
       session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
-    }
-    if (state->coordinator.autocommit() &&
-        (state->explicit_transaction || !state->savepoint_fk_stack.empty() ||
-         state->deferred_fk_violations != 0 || state->deferred_imm_fk_violations != 0 ||
-         mode_override == StatementRollbackMode::TransactionScope ||
-         (execution != nullptr && !execution->program->read_only()) || triggered != nullptr ||
-         vtab_mutation != nullptr || alter.has_value() || create_vtab.has_value() ||
-         drop_object.has_value() || temp_ddl.has_value() || reindex.has_value() ||
-         ctas.has_value() || (pragma.has_value() && pragma->has_argument))) {
-      state->ResetTransactionForeignKeyState(true);
+      if (state->explicit_transaction || !state->savepoint_fk_stack.empty() ||
+          state->deferred_fk_violations != 0 || state->deferred_imm_fk_violations != 0 ||
+          mode_override == StatementRollbackMode::TransactionScope ||
+          (execution != nullptr && !execution->program->read_only()) || triggered != nullptr ||
+          vtab_mutation != nullptr || alter.has_value() || create_vtab.has_value() ||
+          drop_object.has_value() || temp_ddl.has_value() || reindex.has_value() ||
+          ctas.has_value() || (pragma.has_value() && pragma->has_argument)) {
+        state->ResetTransactionForeignKeyState(true);
+      }
     }
     if (!rolled_back.has_value()) {
       return rolled_back;
@@ -850,14 +884,36 @@ struct WriteStatement::Impl final {
     if (state->coordinator.pending_completion() == TransactionCompletionKind::Rollback) {
       return RollbackActiveStatement();
     }
+    if ((active_fast_statement.has_value() &&
+         !state->coordinator.FastStatementValid(active_fast_statement->token)) ||
+        (active_statement.has_value() && !active_statement->valid()) ||
+        (!extra_statements.empty() && !extra_statements.AllValid())) {
+      [[maybe_unused]] const Status rb = RollbackActiveStatement();
+      DiscardPendingCompletion();
+      return {};
+    }
     const bool is_write_commit = pending_changes.has_value() || refreshes_catalog ||
                                  triggered != nullptr ||
                                  (pragma.has_value() && pragma->has_argument) ||
                                  (execution != nullptr && !execution->program->read_only());
-    if (is_write_commit && state->coordinator.autocommit()) {
+    const std::size_t total_writers = state->coordinator.active_write_statement_count() +
+                                      state->attached_dbs.TotalActiveWriteStatementCount();
+    const std::int64_t final_deferred_fk =
+        state->deferred_fk_violations + pending_deferred_fk.value_or(0);
+    const std::int64_t final_deferred_imm_fk =
+        state->deferred_imm_fk_violations + pending_deferred_imm_fk.value_or(0);
+    if (is_write_commit && state->coordinator.autocommit() && total_writers <= 1U) {
+      if ((final_deferred_fk + final_deferred_imm_fk) != 0) {
+        [[maybe_unused]] const Status rb =
+            RollbackActiveStatement(ErrorCode::Constraint, StatementRollbackMode::TransactionScope);
+        state->ResetTransactionForeignKeyState(true);
+        state->changes = 0;
+        return std::unexpected(Error::Constraint("FOREIGN KEY constraint failed"));
+      }
       if (auto commit_ok = session_detail::InvokeCommitHookIfSet(state->tx_hooks);
           !commit_ok.has_value()) {
-        [[maybe_unused]] const Status rb = RollbackActiveStatement(ErrorCode::Constraint);
+        [[maybe_unused]] const Status rb =
+            RollbackActiveStatement(ErrorCode::Constraint, StatementRollbackMode::TransactionScope);
         session_detail::InvokeRollbackHookIfSet(state->tx_hooks);
         return commit_ok;
       }
@@ -898,15 +954,19 @@ struct WriteStatement::Impl final {
       state->changes = *pending_changes;
       state->total_changes += *pending_changes;
     }
-    if (!state->coordinator.autocommit()) {
+    if (!state->coordinator.autocommit() ||
+        state->coordinator.active_write_statement_count() > 0U ||
+        state->attached_dbs.HasAnyActiveWriteStatement()) {
       if (pending_deferred_fk.has_value()) {
-        state->deferred_fk_violations = *pending_deferred_fk;
+        state->deferred_fk_violations += *pending_deferred_fk;
       }
       if (pending_deferred_imm_fk.has_value()) {
-        state->deferred_imm_fk_violations = *pending_deferred_imm_fk;
+        state->deferred_imm_fk_violations += *pending_deferred_imm_fk;
       }
     }
-    if (is_write_commit && state->coordinator.autocommit()) {
+    if (is_write_commit && state->coordinator.autocommit() &&
+        state->coordinator.active_write_statement_count() == 0U &&
+        !state->attached_dbs.HasAnyActiveWriteStatement()) {
       state->ResetTransactionForeignKeyState();
       if (state->pager->journal_mode() == JournalMode::Wal) {
         session_detail::InvokeWalHookIfSet(state->tx_hooks, "main",
@@ -1135,7 +1195,8 @@ struct WriteStatement::Impl final {
         if (!executed.has_value()) {
           return FailAndRollback(std::move(executed.error()));
         }
-        if (is_rollback) {
+        if (is_rollback && !state->coordinator.statement_active() &&
+            !state->attached_dbs.HasAnyActiveStatement()) {
           state->interrupted.store(false, std::memory_order_release);
         }
         lifecycle = StatementState::Done;

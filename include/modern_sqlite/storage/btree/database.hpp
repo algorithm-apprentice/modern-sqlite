@@ -50,6 +50,12 @@ class BtreeDatabase final {
 
   [[nodiscard]] Pager& pager() noexcept;
   [[nodiscard]] const Pager& pager() const noexcept;
+  [[nodiscard]] std::uint64_t cursor_invalidation_epoch() const noexcept {
+    return cursor_invalidation_epoch_;
+  }
+  void NoteExternalMutation() noexcept { ++cursor_invalidation_epoch_; }
+  [[nodiscard]] Status SaveAllCursors();
+  [[nodiscard]] Status SaveCursorsOnRoot(PageNumber root);
   [[nodiscard]] Status RollbackToSavepoint(JournalSavepointId savepoint);
   [[nodiscard]] Status TripCursors(BtreeCursorTripMode mode);
   [[nodiscard]] Status PrepareRollbackCursors(std::optional<BtreeCursorTripMode> trip_mode);
@@ -72,6 +78,7 @@ class BtreeDatabase final {
 
   std::unique_ptr<Pager> pager_;
   btree_internal::CursorState* cursors_ = nullptr;
+  std::uint64_t cursor_invalidation_epoch_ = 0U;
 };
 
 }  // namespace modern_sqlite
