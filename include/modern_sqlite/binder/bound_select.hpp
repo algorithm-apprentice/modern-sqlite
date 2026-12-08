@@ -830,7 +830,7 @@ struct BoundRecursiveOrderTerm {
 
 struct BoundRecursiveQuery {
   BoundQueryId base_query{0};
-  BoundQueryId step_query{0};
+  std::vector<BoundQueryId> step_queries{};
   bool union_distinct = false;
   std::vector<BoundCollationId> union_collations{};
   std::vector<BoundRecursiveOrderTerm> order_by{};

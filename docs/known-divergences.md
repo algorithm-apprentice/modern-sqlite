@@ -26,7 +26,6 @@ safety defects must be fixed directly rather than parked here.
   - The post-V1.0 performance campaigns (`v1.1.0`, Perf-PRs 1–8) surpassed native SQLite 3.54.1 across both the 14 core `:memory:` benchmarks (**`0.65x` geomean, 14/14 wins** on MSVC `/O2`; **`0.64x`** on GCC 16 `-O3`) and the 17 real-world workloads (**`0.64x` geomean, 17/17 wins** on GCC 16 `-O3`; **`0.65x`, 16/17 wins** on MSVC `/O2`).
   - Optional future tuning opportunities include SIMD/vectorized multi-column record comparison, JIT/threaded-code VM dispatch for arbitrary expressions, and cross-statement retained B-tree write cursors.
 - **Deferred SQLite quirks & long-tail features**:
-  - Multi-arm `WITH RECURSIVE` CTEs (SQLite 3.44+ extension with more than one recursive `UNION`/`UNION ALL` step).
   - `PRAGMA reverse_unordered_selects` (note: `WITHOUT ROWID` full read/write support, DDL/DML/UPSERT/RETURNING/triggers/FKs/VACUUM/covering & non-covering PK/secondary index seeks, and bidirectional SQLite 3.54.0 interop are implemented).
   - Unqualified `PRAGMA foreign_key_check` currently checks loaded tables across all attached schemas rather than scoping solely to `main`.
   - Read-only filesystem WAL-index fallback (`WAL_SHM_RDONLY` / heap-only read-only WAL on non-writable directories).

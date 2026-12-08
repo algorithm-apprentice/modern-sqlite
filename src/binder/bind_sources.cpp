@@ -798,7 +798,7 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareDerivedTableColum
 
 TypeAffinity StatementBinder::DerivedColumnAffinityFromCores(
     std::span<const BoundQueryCore> primary_cores, std::size_t column,
-    std::span<const BoundQueryCore> secondary_cores) const noexcept {
+    std::span<const BoundQueryId> extra_queries) const noexcept {
   enum class SoftKind : std::uint8_t { Neutral, Numeric, Text };
   const auto is_numeric = [](TypeAffinity a) noexcept {
     return a == TypeAffinity::Integer || a == TypeAffinity::Real || a == TypeAffinity::Numeric;
@@ -923,8 +923,14 @@ TypeAffinity StatementBinder::DerivedColumnAffinityFromCores(
   if (const auto early = inspect_cores(primary_cores); early.has_value()) {
     return *early;
   }
-  if (const auto early = inspect_cores(secondary_cores); early.has_value()) {
-    return *early;
+  for (const BoundQueryId qid : extra_queries) {
+    const BoundQuery& extra = Query(qid);
+    if (const auto early =
+            inspect_cores(std::span<const BoundQueryCore>{impl_->query_cores}.subspan(
+                extra.core_begin, extra.core_count));
+        early.has_value()) {
+      return *early;
+    }
   }
   if (!established.has_value()) {
     return TypeAffinity::None;
@@ -945,13 +951,10 @@ TypeAffinity StatementBinder::DerivedColumnAffinity(const BoundQuery& subquery,
                                                     std::size_t column) const noexcept {
   if (subquery.recursive != nullptr) {
     const BoundQuery& base = Query(subquery.recursive->base_query);
-    const BoundQuery& step = Query(subquery.recursive->step_query);
     return DerivedColumnAffinityFromCores(
         std::span<const BoundQueryCore>{impl_->query_cores}.subspan(base.core_begin,
                                                                     base.core_count),
-        column,
-        std::span<const BoundQueryCore>{impl_->query_cores}.subspan(step.core_begin,
-                                                                    step.core_count));
+        column, subquery.recursive->step_queries);
   }
   return DerivedColumnAffinityFromCores(std::span<const BoundQueryCore>{impl_->query_cores}.subspan(
                                             subquery.core_begin, subquery.core_count),

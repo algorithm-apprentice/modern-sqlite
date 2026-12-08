@@ -404,7 +404,7 @@ struct PhysicalNestedLoopJoinNode {
 
 struct PhysicalRecursiveNode {
   BoundQueryId base_query{0};
-  BoundQueryId step_query{0};
+  std::vector<BoundQueryId> step_queries{};
 };
 
 struct PhysicalWindowNode {

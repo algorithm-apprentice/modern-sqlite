@@ -181,7 +181,8 @@ struct ActiveCteEntry {
   SelectQueryId query;
   SourceSpan span;
   std::size_t scope_id = 0;
-  std::size_t recursive_ref_count = 0;
+  std::size_t recursive_arm_count = 0;
+  bool has_multi_recursive_ref_arm = false;
 };
 
 struct ActiveCteScope {
@@ -1141,8 +1142,13 @@ class StatementBinder final {
 
   [[nodiscard]] bool IsExpandingCte(SelectQueryId query) const noexcept;
 
-  [[nodiscard]] BindExpected<std::size_t> CountRecursiveSelfReferences(const SelectStatement& query,
-                                                                       std::string_view name) const;
+  struct RecursiveCteAnalysis {
+    std::size_t recursive_arm_count = 0;
+    bool has_multi_ref_arm = false;
+  };
+
+  [[nodiscard]] BindExpected<RecursiveCteAnalysis> AnalyzeRecursiveCteArms(
+      const SelectStatement& query, std::string_view name) const;
 
   [[nodiscard]] BindExpected<std::size_t> PushCteScope(const WithClause& with);
 
@@ -1151,7 +1157,8 @@ class StatementBinder final {
     std::optional<std::size_t> previous_recursive_table{};
     std::optional<CteRef> cte{};
     bool pushed_expanding = false;
-    bool recursive_step_pending = false;
+    std::size_t recursive_arms_remaining = 0;
+    bool recursive_table_pushed = false;
   };
 
   struct SourceQueryPreparation {
@@ -1558,7 +1565,7 @@ class StatementBinder final {
       ExpressionId id);
 
   [[nodiscard]] BindExpected<std::vector<BoundRecursiveOrderTerm>> BindRecursiveOrderBy(
-      const SelectStatement& query, BoundQueryId base_id, BoundQueryId step_id,
+      const SelectStatement& query, BoundQueryId base_id, std::span<const BoundQueryId> step_ids,
       std::span<const BoundCollationId> column_collations);
 
   [[nodiscard]] BindExpected<BoundQueryId> BindRecursiveCteQuery(CteRef cte_ref, SourceSpan span);
@@ -1761,7 +1768,7 @@ class StatementBinder final {
 
   [[nodiscard]] TypeAffinity DerivedColumnAffinityFromCores(
       std::span<const BoundQueryCore> primary_cores, std::size_t column,
-      std::span<const BoundQueryCore> secondary_cores = {}) const noexcept;
+      std::span<const BoundQueryId> extra_queries = {}) const noexcept;
 
   [[nodiscard]] TypeAffinity DerivedColumnAffinity(const BoundQuery& subquery,
                                                    std::size_t column) const noexcept;

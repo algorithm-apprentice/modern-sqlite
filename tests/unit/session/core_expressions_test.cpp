@@ -2094,5 +2094,256 @@ TEST(CoreExpressionsTest, RecursiveCommonTableExpressionsEndToEnd) {
   }
 }
 
+TEST(CoreExpressionsTest, MultiArmWithRecursiveCtesMatchSqlite) {
+  auto session = Must(WriteSession::Open(":memory:"));
+
+  const auto query_ints = [&](std::string_view sql) {
+    const auto rows = Query(session, sql);
+    std::vector<std::int64_t> out;
+    out.reserve(rows.size());
+    for (const auto& row : rows) {
+      EXPECT_EQ(1U, row.size());
+      EXPECT_TRUE(row[0].integer_value().has_value());
+      out.push_back(row[0].integer_value().value_or(0));
+    }
+    return out;
+  };
+  const auto expect_error = [&](std::string_view sql) {
+    auto prepared = session.Prepare(Utf8View{sql});
+    if (!prepared.has_value()) {
+      return;
+    }
+    auto step = prepared->statement->Step();
+    EXPECT_FALSE(step.has_value()) << "Expected error for: " << sql;
+  };
+
+  // 1. Two recursive UNION ALL arms: exact BFS order [1, 2, 3, 4, 5, 6, 7].
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 3, 4, 5, 6, 7}),
+            query_ints("WITH RECURSIVE t(x) AS ("
+                       "  VALUES(1)"
+                       "  UNION ALL SELECT x * 2 FROM t WHERE x < 4"
+                       "  UNION ALL SELECT x * 2 + 1 FROM t WHERE x < 4"
+                       ") SELECT x FROM t"));
+
+  // 2. Three recursive UNION ALL arms + WITHOUT RECURSIVE keyword.
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 11, 101}),
+            query_ints("WITH t(x) AS ("
+                       "  VALUES(1)"
+                       "  UNION ALL SELECT x + 1 FROM t WHERE x < 2"
+                       "  UNION ALL SELECT x + 10 FROM t WHERE x < 2"
+                       "  UNION ALL SELECT x + 100 FROM t WHERE x < 2"
+                       ") SELECT x FROM t ORDER BY x"));
+
+  // 3. Two recursive UNION arms (deduplication across arms, including base duplicates & NOCASE).
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 3, 4, 5}),
+            query_ints("WITH RECURSIVE t(x) AS ("
+                       "  VALUES(1), (1)"
+                       "  UNION SELECT x + 1 FROM t WHERE x < 4"
+                       "  UNION SELECT x + 2 FROM t WHERE x < 4"
+                       ") SELECT x FROM t ORDER BY x"));
+  const auto nocase_rows = Query(session,
+                                 "WITH RECURSIVE t(s) AS ("
+                                 "  SELECT 'a' COLLATE NOCASE"
+                                 "  UNION SELECT 'A' FROM t WHERE length(s) < 2"
+                                 "  UNION SELECT s || 'b' FROM t WHERE length(s) < 2"
+                                 ") SELECT s FROM t ORDER BY s");
+  ASSERT_EQ(2U, nocase_rows.size());
+  EXPECT_EQ("a", nocase_rows[0][0].text_value()->bytes());
+  EXPECT_EQ("ab", nocase_rows[1][0].text_value()->bytes());
+
+  // 4. Multi-arm base (UNION / EXCEPT) + 2 recursive UNION ALL / UNION arms with exact order.
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 11, 21, 12, 22}),
+            query_ints("WITH RECURSIVE t(x) AS ("
+                       "  VALUES(1), (1) UNION VALUES(2), (2)"
+                       "  UNION ALL SELECT x + 10 FROM t WHERE x < 10"
+                       "  UNION ALL SELECT x + 20 FROM t WHERE x < 10"
+                       ") SELECT x FROM t"));
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 3, 10, 20}),
+            query_ints("WITH RECURSIVE t(x) AS ("
+                       "  VALUES(1), (2) EXCEPT VALUES(2)"
+                       "  UNION SELECT x + 1 FROM t WHERE x < 3"
+                       "  UNION SELECT x * 10 FROM t WHERE x < 3"
+                       ") SELECT x FROM t ORDER BY x"));
+
+  // 5. Priority-queue ORDER BY, DESC, LIMIT, OFFSET across multiple recursive arms.
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 3, 4, 5, 6}),
+            query_ints("WITH RECURSIVE t(x) AS ("
+                       "  VALUES(1)"
+                       "  UNION ALL SELECT x + 1 FROM t WHERE x < 10"
+                       "  UNION ALL SELECT x + 10 FROM t WHERE x < 10"
+                       "  ORDER BY 1 LIMIT 6"
+                       ") SELECT x FROM t"));
+  EXPECT_EQ((std::vector<std::int64_t>{11, 2, 12, 3}),
+            query_ints("WITH RECURSIVE t(x) AS ("
+                       "  VALUES(1)"
+                       "  UNION ALL SELECT x + 1 FROM t WHERE x < 5"
+                       "  UNION ALL SELECT x + 10 FROM t WHERE x < 5"
+                       "  ORDER BY 1 DESC LIMIT 4 OFFSET 1"
+                       ") SELECT x FROM t"));
+
+  // 6. Multi-site reference & two-table graph reachability with UNION dedup.
+  Exec(session, "CREATE TABLE e1(src INT, dst INT)");
+  Exec(session, "CREATE TABLE e2(src INT, dst INT)");
+  Exec(session, "INSERT INTO e1 VALUES (1, 2), (2, 4)");
+  Exec(session, "INSERT INTO e2 VALUES (1, 3), (3, 4), (4, 1)");
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 3, 4}),
+            query_ints("WITH RECURSIVE r(n) AS ("
+                       "  VALUES(1)"
+                       "  UNION SELECT e1.dst FROM r JOIN e1 ON e1.src = r.n"
+                       "  UNION SELECT e2.dst FROM r JOIN e2 ON e2.src = r.n"
+                       ") SELECT a.n FROM r a JOIN r b ON a.n = b.n ORDER BY a.n"));
+
+  // 7. Correlated multi-arm recursive CTE inside scalar subquery.
+  Exec(session, "CREATE TABLE seeds(k INT)");
+  Exec(session, "INSERT INTO seeds VALUES (1), (2)");
+  const auto corr = Query(session,
+                          "SELECT k, ("
+                          "  WITH RECURSIVE t(x) AS ("
+                          "    SELECT k"
+                          "    UNION ALL SELECT x + 1 FROM t WHERE x < k + 1"
+                          "    UNION ALL SELECT x + 10 FROM t WHERE x < k + 1"
+                          "  ) SELECT count(*) FROM t"
+                          ") FROM seeds ORDER BY k");
+  ASSERT_EQ(2U, corr.size());
+  EXPECT_EQ(3, *corr[0][1].integer_value());
+  EXPECT_EQ(3, *corr[1][1].integer_value());
+
+  // 8. Affinity narrowing across arms (arm 2 introduces TEXT -> working column affinity becomes
+  // NONE).
+  const auto aff_rows =
+      Query(session,
+            "WITH RECURSIVE t(v) AS ("
+            "  SELECT CAST(1 AS INT)"
+            "  UNION ALL SELECT v + 1 FROM t WHERE typeof(v) = 'integer' AND v < 2"
+            "  UNION ALL SELECT 'str' FROM t WHERE typeof(v) = 'integer' AND v = 1"
+            ") SELECT typeof(v), v FROM t ORDER BY typeof(v), v");
+  ASSERT_EQ(3U, aff_rows.size());
+  EXPECT_EQ("integer", aff_rows[0][0].text_value()->bytes());
+  EXPECT_EQ("integer", aff_rows[1][0].text_value()->bytes());
+  EXPECT_EQ("text", aff_rows[2][0].text_value()->bytes());
+
+  const auto corr_aff =
+      Query(session,
+            "SELECT k, ("
+            "  WITH RECURSIVE t(v) AS ("
+            "    SELECT seeds.k"
+            "    UNION ALL SELECT v + 1 FROM t WHERE typeof(v) = 'integer' AND v < seeds.k + 1"
+            "    UNION ALL SELECT 'str' FROM t WHERE typeof(v) = 'integer' AND v = seeds.k"
+            "  ) SELECT count(*) FROM t"
+            ") FROM seeds ORDER BY k");
+  ASSERT_EQ(2U, corr_aff.size());
+  EXPECT_EQ(3, *corr_aff[0][1].integer_value());
+  EXPECT_EQ(3, *corr_aff[1][1].integer_value());
+
+  // 8b. Multi-arm recursive CTE inside outer window query, ORDER BY arm-2 alias, LIMIT 0,
+  //     and CTE shadowing inside arms.
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 3}),
+            query_ints("WITH RECURSIVE t(x) AS ("
+                       "  VALUES(1)"
+                       "  UNION ALL SELECT x + 1 FROM t WHERE x < 2"
+                       "  UNION ALL SELECT x + 10 FROM t WHERE x < 2"
+                       ") SELECT row_number() OVER (ORDER BY x) FROM t ORDER BY x"));
+  EXPECT_EQ((std::vector<std::int64_t>{1, 2, 3, 11, 12}),
+            query_ints("WITH RECURSIVE t(x, y) AS ("
+                       "  SELECT 1 AS a, 2 AS b"
+                       "  UNION ALL SELECT x + 1 AS c, y + 1 AS d FROM t WHERE x < 3"
+                       "  UNION ALL SELECT x + 10 AS e, y + 10 AS f FROM t WHERE x < 3"
+                       "  ORDER BY e"
+                       ") SELECT x FROM t"));
+  EXPECT_EQ((std::vector<std::int64_t>{}), query_ints("WITH RECURSIVE t(x) AS ("
+                                                      "  VALUES(1)"
+                                                      "  UNION ALL SELECT x + 1 FROM t WHERE x < 5"
+                                                      "  UNION ALL SELECT x + 10 FROM t WHERE x < 5"
+                                                      "  LIMIT 0"
+                                                      ") SELECT x FROM t"));
+  EXPECT_EQ((std::vector<std::int64_t>{10, 11, 20, 12, 21}),
+            query_ints("WITH RECURSIVE t(x) AS ("
+                       "  WITH t(x) AS (VALUES(10)) SELECT x FROM t"
+                       "  UNION ALL SELECT x + 1 FROM t WHERE x < 12"
+                       "  UNION ALL SELECT x + 10 FROM t WHERE x < 12"
+                       ") SELECT x FROM t"));
+
+  // 9. Error boundaries matching SQLite 3.54.1.
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT max(x) FROM t"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT row_number() OVER () FROM t WHERE x < 3"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3 GROUP BY x"
+      "  UNION ALL SELECT x + 10 FROM t WHERE x < 3"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      "  EXCEPT SELECT x FROM t"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      "  UNION SELECT x + 2 FROM t WHERE x < 3"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION SELECT x + 1 FROM t WHERE x < 3"
+      "  UNION ALL SELECT x + 2 FROM t WHERE x < 3"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      "  UNION ALL VALUES(100)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x >= 100 AND x < 102"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      "  UNION ALL VALUES(50)"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT a.x + b.x FROM t a, t b WHERE a.x < 3"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < (SELECT max(x) FROM t)"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      "  UNION ALL SELECT max(x) FROM t"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x) AS ("
+      "  VALUES(1)"
+      "  UNION ALL SELECT x + 1 FROM t WHERE x < 3"
+      "  UNION ALL SELECT row_number() OVER () FROM t WHERE x < 3"
+      ") SELECT x FROM t");
+  expect_error(
+      "WITH RECURSIVE t(x, y) AS ("
+      "  VALUES(1, 2)"
+      "  UNION ALL SELECT x + 1, y FROM t WHERE x < 3"
+      "  UNION ALL SELECT x FROM t WHERE x < 3"
+      ") SELECT * FROM t");
+}
+
 }  // namespace
 }  // namespace modern_sqlite
