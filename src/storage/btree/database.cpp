@@ -23,13 +23,7 @@ constexpr int kAbortRollbackSqliteCode = 516;
 constexpr std::size_t kOverflowPageListGrowthFactor = 2U;
 
 [[nodiscard]] Error CursorMisuse(std::string_view message) noexcept {
-  try {
-    return Error::Create(ErrorCode::Misuse, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
+  return Error::Misuse(message);
 }
 
 [[nodiscard]] Error CursorTripError(int sqlite_code) noexcept {

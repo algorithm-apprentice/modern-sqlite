@@ -39,35 +39,11 @@ constexpr double kBm25B = 0.75;
   return Error::Create(code, std::move(message));
 }
 
-[[nodiscard]] bool IsAsciiSpace(char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
-}
-
-[[nodiscard]] char AsciiLower(char ch) noexcept {
-  return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
-}
-
 [[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < a.size(); ++i) {
-    if (AsciiLower(a[i]) != AsciiLower(b[i])) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(a, b);
 }
 
-[[nodiscard]] std::string_view TrimAscii(std::string_view s) noexcept {
-  while (!s.empty() && IsAsciiSpace(s.front())) {
-    s.remove_prefix(1U);
-  }
-  while (!s.empty() && IsAsciiSpace(s.back())) {
-    s.remove_suffix(1U);
-  }
-  return s;
-}
+[[nodiscard]] std::string_view TrimAscii(std::string_view s) noexcept { return TrimAsciiSpace(s); }
 
 [[nodiscard]] std::string UnquoteValue(std::string_view raw) {
   raw = TrimAscii(raw);

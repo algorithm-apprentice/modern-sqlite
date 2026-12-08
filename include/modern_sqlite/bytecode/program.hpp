@@ -153,15 +153,8 @@ enum class MissingFieldValueKind : std::uint8_t {
   Unsupported,
 };
 
-enum class BytecodeSortOrder : std::uint8_t {
-  Ascending,
-  Descending,
-};
-
-enum class BytecodeNullPlacement : std::uint8_t {
-  First,
-  Last,
-};
+using BytecodeSortOrder = SortDirection;
+using BytecodeNullPlacement = NullPlacement;
 
 enum class UnaryOperation : std::uint8_t {
   Negate,

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "modern_sqlite/base/coding.hpp"
+#include "modern_sqlite/text/text.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -136,10 +137,7 @@ struct JournalCohort {
   return {};
 }
 
-[[nodiscard]] bool IsHexDigit(char value) noexcept {
-  return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f') ||
-         (value >= 'A' && value <= 'F');
-}
+[[nodiscard]] bool IsHexDigit(char value) noexcept { return IsAsciiHexDigit(value); }
 
 [[nodiscard]] bool IsSuperJournalName(std::string_view name) noexcept {
   if (name.size() < 12U) {

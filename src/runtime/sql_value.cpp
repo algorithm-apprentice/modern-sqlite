@@ -232,7 +232,7 @@ enum class NumericTextConversion : std::uint8_t {
   FunctionNumericType,
 };
 
-[[nodiscard]] constexpr bool IsDigit(char value) noexcept { return value >= '0' && value <= '9'; }
+[[nodiscard]] constexpr bool IsDigit(char value) noexcept { return IsAsciiDigit(value); }
 
 [[nodiscard]] std::size_t SkipSqliteSpaces(std::string_view input, std::size_t offset) noexcept {
   while (offset < input.size() && IsSqliteSpace(static_cast<std::uint8_t>(input[offset]))) {

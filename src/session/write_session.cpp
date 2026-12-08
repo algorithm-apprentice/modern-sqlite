@@ -52,26 +52,11 @@ using session_detail::LogicalFailure;
 using session_detail::LoweringFailure;
 using session_detail::OptimizerFailure;
 using session_detail::ParseFailure;
+using session_detail::StatementState;
 
-enum class StatementState : std::uint8_t {
-  Ready,
-  Row,
-  Done,
-  Error,
-  Finalized,
-};
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
 
-[[nodiscard]] Error SessionError(ErrorCode code, std::string message) {
-  return Error::Create(code, std::move(message));
-}
-
-[[nodiscard]] Error Misuse(std::string message) {
-  return SessionError(ErrorCode::Misuse, std::move(message));
-}
-
-[[nodiscard]] Error Internal(std::string message) {
-  return SessionError(ErrorCode::Internal, std::move(message));
-}
+[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
 
 using session_detail::CompiledStatement;
 using session_detail::TransactionCommand;
@@ -89,7 +74,7 @@ using session_detail::ToStatementAccess;
   if (error.code() != ErrorCode::Misuse) {
     return error;
   }
-  return SessionError(ErrorCode::Generic, std::string{error.message()});
+  return Error::Create(ErrorCode::Generic, std::string{error.message()});
 }
 
 }  // namespace
@@ -148,7 +133,7 @@ Status WriteSession::State::InitializePrepareCatalog() {
   }
   if (coordinator.statement_active()) {
     return std::unexpected(
-        SessionError(ErrorCode::Busy, "catalog load is blocked by an active statement"));
+        Error::Create(ErrorCode::Busy, "catalog load is blocked by an active statement"));
   }
   auto begun = prepare_read.Begin(*pager);
   if (!begun.has_value()) {
@@ -192,7 +177,7 @@ Status WriteSession::State::RefreshCatalog() {
   if (coordinator.statement_active()) {
     return catalog_initialized && catalog != nullptr
                ? Status{}
-               : Status{std::unexpected(SessionError(
+               : Status{std::unexpected(Error::Create(
                      ErrorCode::Busy, "catalog load is blocked by an active statement"))};
   }
   auto statement =
@@ -255,7 +240,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
   }
   if (!compile_allow_virtual_tables &&
       std::holds_alternative<CreateVirtualTableStatement>(tree.statement())) {
-    return std::unexpected(SessionError(ErrorCode::Generic, "unsafe use of virtual table"));
+    return std::unexpected(Error::Create(ErrorCode::Generic, "unsafe use of virtual table"));
   }
   if (auto synced = registrations.SyncConnectedVirtualTables(*catalog, nullptr, 4U, std::nullopt,
                                                              vtab_tx.touched);
@@ -270,7 +255,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
   }
   if (*maybe_vtab_mut != nullptr) {
     if (!compile_allow_virtual_tables) {
-      return std::unexpected(SessionError(ErrorCode::Generic, "unsafe use of virtual table"));
+      return std::unexpected(Error::Create(ErrorCode::Generic, "unsafe use of virtual table"));
     }
     if (auto lim = session_detail::ValidateParameterCountLimit(
             limits, (*maybe_vtab_mut)->parameter_names.size());
@@ -1144,7 +1129,7 @@ struct WriteStatement::Impl final {
       if (transaction.has_value()) {
         const bool is_rollback = std::holds_alternative<BoundRollbackTransaction>(*transaction);
         if (!is_rollback && state->interrupted.load(std::memory_order_acquire)) {
-          return Fail(SessionError(ErrorCode::Interrupted, "transaction command was interrupted"));
+          return Fail(Error::Create(ErrorCode::Interrupted, "transaction command was interrupted"));
         }
         auto executed = ExecuteTransactionCommand();
         if (!executed.has_value()) {
@@ -1709,7 +1694,7 @@ Status WriteStatement::BindInt64(std::size_t parameter_index_value, std::int64_t
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
-          SessionError(ErrorCode::OutOfRange, "parameter index is out of range"));
+          Error::Create(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
     if (impl_->execution != nullptr && !impl_->ctas.has_value()) {
       return impl_->execution->vm.BindInt64(
@@ -1753,7 +1738,7 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
-          SessionError(ErrorCode::OutOfRange, "parameter index is out of range"));
+          Error::Create(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
     if (impl_->execution == nullptr && impl_->triggered == nullptr &&
         impl_->vtab_mutation == nullptr && !impl_->ctas.has_value()) {
@@ -2032,7 +2017,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     }
     const int sql_limit = state_->limits.Get(LimitId::SqlLength);
     if (sql_limit >= 0 && source.size_bytes() > static_cast<std::size_t>(sql_limit)) {
-      return std::unexpected(SessionError(ErrorCode::TooLarge, "statement too long"));
+      return std::unexpected(Error::Create(ErrorCode::TooLarge, "statement too long"));
     }
 #if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
     const auto make_cache_key = [&]() noexcept {

@@ -16,13 +16,12 @@
 #include <utility>
 
 #include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/text/text.hpp"
 
 namespace modern_sqlite {
 namespace {
 
 inline constexpr std::size_t kMaxFormatWidth = 10'000'000U;
-
-[[nodiscard]] bool IsAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
 
 [[nodiscard]] std::size_t Utf8CharLength(std::string_view s, std::size_t pos) noexcept {
   if (pos >= s.size()) {

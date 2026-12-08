@@ -22,6 +22,14 @@
 
 namespace modern_sqlite::session_detail {
 
+enum class StatementState : std::uint8_t {
+  Ready,
+  Row,
+  Done,
+  Error,
+  Finalized,
+};
+
 enum class CatalogGenerationError {
   Overflow,
 };
@@ -35,17 +43,8 @@ enum class CatalogGenerationError {
 }
 
 [[nodiscard]] inline Error CombineErrors(const Error& primary, const Error& cleanup,
-                                         std::string_view context) {
-  std::string message{primary.message()};
-  message.append("; ");
-  message.append(context);
-  message.append(" failed with ");
-  message.append(ErrorCodeName(cleanup.code()));
-  message.append(": ");
-  message.append(cleanup.message());
-  auto combined = Error::FromSqliteCode(primary.sqlite_code(), std::move(message));
-  return combined.has_value() ? std::move(*combined)
-                              : Error::Create(primary.code(), std::string{primary.message()});
+                                         std::string_view context) noexcept {
+  return primary.WithCleanupFailure(cleanup, context);
 }
 
 [[nodiscard]] inline Error ParseFailure(const ParseError& error) {
@@ -105,8 +104,9 @@ enum class CatalogGenerationError {
   return Error::Create(error.base_error_code(), std::move(message));
 }
 
-[[nodiscard]] inline Error LoweringFailure(const PlanLoweringError& error) {
-  std::string message{"plan lowering failed with "};
+[[nodiscard]] inline Error LoweringFailure(const PlanLoweringError& error,
+                                           std::string_view prefix = "plan lowering failed with ") {
+  std::string message{prefix};
   message.append(PlanLoweringErrorCodeName(error.code));
   if (!error.detail.empty()) {
     message.append(": ");

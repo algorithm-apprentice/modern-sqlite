@@ -181,5 +181,48 @@ TEST(Error, RejectsUnknownSQLitePrimaryCode) {
   }
 }
 
+TEST(Error, NamedNoexceptFactoriesAndWithCleanupFailurePreserveCodeAndLocation) {
+  const std::uint_least32_t expected_line = __LINE__ + 1;
+  const Error misuse = Error::Misuse("bad argument");
+  EXPECT_EQ(ErrorCode::Misuse, misuse.code());
+  EXPECT_EQ("bad argument", misuse.message());
+  EXPECT_EQ(expected_line, misuse.location().line());
+
+  const std::uint_least32_t make_line = __LINE__ + 1;
+  const Error made = Error::Make(ErrorCode::Generic, "generic failure");
+  EXPECT_EQ(ErrorCode::Generic, made.code());
+  EXPECT_EQ("generic failure", made.message());
+  EXPECT_EQ(make_line, made.location().line());
+
+  EXPECT_EQ(ErrorCode::Generic, Error::Generic("gen").code());
+  EXPECT_EQ(ErrorCode::Corruption, Error::Corruption("bad page").code());
+  EXPECT_EQ(ErrorCode::TooLarge, Error::TooLarge("too big").code());
+  EXPECT_EQ(ErrorCode::Internal, Error::Internal("bug").code());
+  EXPECT_EQ(ErrorCode::Busy, Error::Busy("locked").code());
+  EXPECT_EQ(ErrorCode::Locked, Error::Locked("table locked").code());
+  EXPECT_EQ(ErrorCode::ReadOnly, Error::ReadOnly("ro").code());
+  EXPECT_EQ(ErrorCode::Interrupted, Error::Interrupted("stop").code());
+  EXPECT_EQ(ErrorCode::Io, Error::Io("io").code());
+  EXPECT_EQ(ErrorCode::NotFound, Error::NotFound("missing").code());
+  EXPECT_EQ(ErrorCode::Full, Error::Full("disk full").code());
+  EXPECT_EQ(ErrorCode::CannotOpen, Error::CannotOpen("open").code());
+  EXPECT_EQ(ErrorCode::Protocol, Error::Protocol("proto").code());
+  EXPECT_EQ(ErrorCode::SchemaChanged, Error::SchemaChanged("schema").code());
+  EXPECT_EQ(ErrorCode::Constraint, Error::Constraint("unique").code());
+  EXPECT_EQ(ErrorCode::Format, Error::Format("fmt").code());
+  EXPECT_EQ(ErrorCode::OutOfRange, Error::OutOfRange("range").code());
+  EXPECT_EQ(ErrorCode::NotDatabase, Error::NotDatabase("notdb").code());
+
+  const auto primary = Error::FromSqliteCode(516, "primary abort");
+  ASSERT_TRUE(primary.has_value());
+  const Error cleanup = Error::Io("disk sync failed");
+  const std::uint_least32_t cleanup_line = __LINE__ + 1;
+  const Error combined = primary->WithCleanupFailure(cleanup, "rollback");
+  EXPECT_EQ(ErrorCode::Aborted, combined.code());
+  EXPECT_EQ(516, combined.sqlite_code());
+  EXPECT_EQ("primary abort; rollback failed with io: disk sync failed", combined.message());
+  EXPECT_EQ(cleanup_line, combined.location().line());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

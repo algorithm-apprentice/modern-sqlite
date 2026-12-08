@@ -80,20 +80,8 @@ using trigger_internal::SliceSpan;
   return "NO ACTION";
 }
 
-[[nodiscard]] bool IsSqliteSpace(char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
-}
-
 [[nodiscard]] std::string TrimAsciiWhitespace(std::string_view text) {
-  std::size_t begin = 0U;
-  std::size_t end = text.size();
-  while (begin < end && IsSqliteSpace(text[begin])) {
-    ++begin;
-  }
-  while (end > begin && IsSqliteSpace(text[end - 1U])) {
-    --end;
-  }
-  return std::string{text.substr(begin, end - begin)};
+  return std::string{TrimAsciiSpace(text)};
 }
 
 [[nodiscard]] std::string FormatDefaultExpression(const CatalogSnapshot& catalog,

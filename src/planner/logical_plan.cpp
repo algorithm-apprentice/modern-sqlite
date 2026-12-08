@@ -59,18 +59,7 @@ namespace {
 
 [[nodiscard]] bool EqualsAsciiCaseInsensitive(std::string_view left,
                                               std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t index = 0; index < left.size(); ++index) {
-    const auto lower = [](char value) {
-      return value >= 'A' && value <= 'Z' ? static_cast<char>(value - 'A' + 'a') : value;
-    };
-    if (lower(left[index]) != lower(right[index])) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(left, right);
 }
 
 [[nodiscard]] std::expected<std::vector<BoundCollationId>, LogicalPlanError> DistinctCollations(

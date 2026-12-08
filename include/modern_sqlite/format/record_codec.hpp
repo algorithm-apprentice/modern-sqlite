@@ -618,15 +618,8 @@ class RecordColumnLayout final {
 [[nodiscard]] Result<std::vector<SqlValue>> DecodeRecord(ByteView encoded,
                                                          RecordCodecOptions options = {});
 
-enum class IndexSortDirection : std::uint8_t {
-  Ascending,
-  Descending,
-};
-
-enum class IndexNullPlacement : std::uint8_t {
-  First,
-  Last,
-};
+using IndexSortDirection = SortDirection;
+using IndexNullPlacement = NullPlacement;
 
 class IndexColumnOrder final {
  public:

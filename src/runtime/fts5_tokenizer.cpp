@@ -10,27 +10,15 @@
 #include <utility>
 #include <vector>
 
+#include "modern_sqlite/text/text.hpp"
+
 namespace modern_sqlite::fts5_detail {
 namespace {
 
-[[nodiscard]] bool IsAsciiSpace(char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
-}
-
-[[nodiscard]] char AsciiLower(char ch) noexcept {
-  return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
-}
+[[nodiscard]] char AsciiLower(char ch) noexcept { return ToLowerAscii(ch); }
 
 [[nodiscard]] bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < a.size(); ++i) {
-    if (AsciiLower(a[i]) != AsciiLower(b[i])) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(a, b);
 }
 
 struct DecodedCodePoint {

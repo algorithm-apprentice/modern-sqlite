@@ -19,29 +19,13 @@ constexpr std::size_t kHashSlots = kUnionBytes / sizeof(std::uint32_t);
 constexpr std::size_t kMaximumHashEntries = kHashSlots / 2U;
 constexpr std::size_t kPointerSlots = kUnionBytes / sizeof(void*);
 
-[[nodiscard]] Error Misuse(const char* message) {
-  try {
-    return Error::Create(ErrorCode::Misuse, message);
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  }
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
+
+[[nodiscard]] Error OutOfRange(std::string_view message) noexcept {
+  return Error::OutOfRange(message);
 }
 
-[[nodiscard]] Error OutOfRange(const char* message) {
-  try {
-    return Error::Create(ErrorCode::OutOfRange, message);
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  }
-}
-
-[[nodiscard]] Error Internal(const char* message) {
-  try {
-    return Error::Create(ErrorCode::Internal, message);
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  }
-}
+[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
 
 }  // namespace
 

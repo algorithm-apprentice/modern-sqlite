@@ -1,6 +1,8 @@
 #include "modern_sqlite/base/result.hpp"
 
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 namespace modern_sqlite {
@@ -94,6 +96,17 @@ Error Error::Create(ErrorCode code, std::string message, std::source_location lo
   };
 }
 
+Error Error::Make(ErrorCode code, std::string_view message,
+                  std::source_location location) noexcept {
+  try {
+    return Error::Create(code, std::string{message}, location);
+  } catch (const std::bad_alloc&) {
+    return Error::OutOfMemory(location);
+  } catch (const std::length_error&) {
+    return Error::OutOfMemory(location);
+  }
+}
+
 Error Error::OutOfMemory(std::source_location location) noexcept {
   return Error{
       ErrorCode::OutOfMemory,
@@ -101,6 +114,24 @@ Error Error::OutOfMemory(std::source_location location) noexcept {
       {},
       location,
   };
+}
+
+Error Error::WithCleanupFailure(const Error& cleanup, std::string_view context,
+                                std::source_location location) const noexcept {
+  try {
+    std::string combined{message_};
+    combined.append("; ");
+    combined.append(context);
+    combined.append(" failed with ");
+    combined.append(ErrorCodeName(cleanup.code()));
+    combined.append(": ");
+    combined.append(cleanup.message());
+    return Error{code_, sqlite_code_, std::move(combined), location};
+  } catch (const std::bad_alloc&) {
+    return Error::OutOfMemory(location);
+  } catch (const std::length_error&) {
+    return Error::OutOfMemory(location);
+  }
 }
 
 std::expected<Error, SqliteCodeMappingError> Error::FromSqliteCode(int sqlite_code,

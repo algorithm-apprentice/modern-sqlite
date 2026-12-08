@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 
 import copy
+import json
 import pathlib
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 REPOSITORY_ROOT = pathlib.Path(__file__).resolve().parents[2]
 if str(REPOSITORY_ROOT) not in sys.path:
@@ -112,6 +115,92 @@ class IndexPerformanceValidationTest(unittest.TestCase):
             case["expected"]["smoke"],
             read_performance._smoke_work(self.manifest, case),
         )
+
+    def test_shared_capture_target_build_flags_and_fixture_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = pathlib.Path(raw)
+            repo = tmp / "repo"
+            build = tmp / "build"
+            sqlite_src = tmp / "sqlite"
+            for directory in (repo, build, sqlite_src):
+                directory.mkdir()
+
+            (build / "compile_commands.json").write_text("[]", encoding="utf-8")
+            cache = {
+                "CMAKE_GENERATOR": "Ninja",
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_CXX_COMPILER": "clang++",
+            }
+            with self.assertRaisesRegex(
+                read_performance.HarnessError,
+                "must be nonempty",
+            ):
+                read_performance.capture_target_build_flags(
+                    target="modern_sqlite_index_benchmark",
+                    cache=cache,
+                    repository_root=repo,
+                    build_directory=build,
+                    sqlite_source_directory=sqlite_src,
+                    require_nonempty_compile_commands=True,
+                )
+
+            commands = [
+                {
+                    "command": (
+                        "clang -O3 -c sqlite3.c -o "
+                        "CMakeFiles/modern_sqlite_benchmark_sqlite.dir/sqlite3.c.o"
+                    )
+                },
+                {
+                    "command": (
+                        "clang++ -O3 -std=c++23 -c db.cpp -o "
+                        "CMakeFiles/modern_sqlite.dir/db.cpp.o"
+                    )
+                },
+                {
+                    "command": (
+                        "clang++ -O3 -std=c++23 -c bench.cpp -o "
+                        "CMakeFiles/modern_sqlite_index_benchmark.dir/bench.cpp.o"
+                    )
+                },
+            ]
+            (build / "compile_commands.json").write_text(
+                json.dumps(commands),
+                encoding="utf-8",
+            )
+            fake_link = (
+                b"clang++ -O3 CMakeFiles/modern_sqlite_index_benchmark.dir/bench.cpp.o "
+                b"-o modern_sqlite_index_benchmark \n"
+            )
+            with mock.patch.object(
+                read_performance,
+                "_command_output",
+                return_value=fake_link,
+            ):
+                captured = read_performance.capture_target_build_flags(
+                    target="modern_sqlite_index_benchmark",
+                    cache=cache,
+                    repository_root=repo,
+                    build_directory=build,
+                    sqlite_source_directory=sqlite_src,
+                    label_prefix="index",
+                )
+            self.assertIn("-O3", captured["actual_harness_cxx_compile_flags"])
+            self.assertIn("-O3", captured["actual_timing_link_flags"])
+
+            missing = tmp / "missing"
+            with self.assertRaisesRegex(
+                read_performance.HarnessError,
+                "index fixture input is not a file",
+            ):
+                index_performance.create_fixture(
+                    profile_path=missing,
+                    sqlite_library_path=missing,
+                    sqlite_c_path=missing,
+                    sqlite_h_path=missing,
+                    sql_path=missing,
+                    output_path=tmp / "out.db",
+                )
 
 
 if __name__ == "__main__":

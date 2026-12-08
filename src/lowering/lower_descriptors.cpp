@@ -138,9 +138,7 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildAggregateOrderDescrip
         .collation = collation_symbols_[term.collation.value()],
         .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
                                                      : BytecodeSortOrder::Ascending,
-        .null_placement = term.null_placement == BoundNullPlacement::Last
-                              ? BytecodeNullPlacement::Last
-                              : BytecodeNullPlacement::First,
+        .null_placement = term.null_placement,
     });
   }
   return descriptor;
@@ -278,9 +276,7 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
           .collation = collation_symbols_[term.collation.value()],
           .order = delivered->order == SortOrder::Descending ? BytecodeSortOrder::Descending
                                                              : BytecodeSortOrder::Ascending,
-          .null_placement = delivered->null_placement == BoundNullPlacement::Last
-                                ? BytecodeNullPlacement::Last
-                                : BytecodeNullPlacement::First,
+          .null_placement = delivered->null_placement,
       });
     }
     auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(descriptor)),
@@ -316,8 +312,7 @@ LoweringResult<OrderingColumnMetadata> PlanLowerer::OrderingColumnFor(
       .collation = collation_symbols_[collation.value()],
       .order = order == SortOrder::Descending ? BytecodeSortOrder::Descending
                                               : BytecodeSortOrder::Ascending,
-      .null_placement = nulls == BoundNullPlacement::Last ? BytecodeNullPlacement::Last
-                                                          : BytecodeNullPlacement::First,
+      .null_placement = nulls,
   };
 }
 
@@ -632,9 +627,7 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
         .collation = collation_symbols_[term.collation.value()],
         .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
                                                      : BytecodeSortOrder::Ascending,
-        .null_placement = term.null_placement == BoundNullPlacement::Last
-                              ? BytecodeNullPlacement::Last
-                              : BytecodeNullPlacement::First,
+        .null_placement = term.null_placement,
     });
   }
   auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(sorter_descriptor)),

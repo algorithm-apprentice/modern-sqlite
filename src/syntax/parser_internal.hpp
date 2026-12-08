@@ -86,17 +86,7 @@ using CompoundOperatorResult = std::expected<ParsedCompoundOperator, ParseError>
 
 [[nodiscard]] inline bool EqualsAsciiCaseInsensitive(std::string_view left,
                                                      std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t index = 0; index < left.size(); ++index) {
-    const auto left_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(left[index]));
-    const auto right_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(right[index]));
-    if (SqliteToLower(left_byte) != SqliteToLower(right_byte)) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(left, right);
 }
 
 [[nodiscard]] inline bool IsFallbackToIdentifier(TokenKind kind) noexcept {

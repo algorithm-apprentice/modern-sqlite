@@ -20,12 +20,6 @@
 namespace modern_sqlite::printf_fn {
 namespace {
 
-[[nodiscard]] bool IsAsciiSpace(char c) noexcept {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
-
-[[nodiscard]] bool IsAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
-
 [[nodiscard]] std::string ValueToText(const SqlValue& value) {
   switch (value.type()) {
     case SqlValueType::Null:

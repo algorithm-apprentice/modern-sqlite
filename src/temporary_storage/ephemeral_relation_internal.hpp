@@ -25,29 +25,23 @@
 namespace modern_sqlite::ephemeral_detail {
 
 [[nodiscard]] inline Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
+  return Error::Make(code, message);
 }
 
 [[nodiscard]] inline Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Misuse, message);
+  return Error::Misuse(message);
 }
 
 [[nodiscard]] inline Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Corruption, message);
+  return Error::Corruption(message);
 }
 
 [[nodiscard]] inline Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Internal, message);
+  return Error::Internal(message);
 }
 
 [[nodiscard]] inline Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::TooLarge, message);
+  return Error::TooLarge(message);
 }
 
 [[nodiscard]] inline bool IsValid(EphemeralInsertMode mode) noexcept {
@@ -125,23 +119,6 @@ enum class BuiltinHashCollation : std::uint8_t {
   NoCase,
   RTrim,
 };
-
-[[nodiscard]] inline bool EqualAsciiCaseInsensitive(std::string_view left,
-                                                    std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < left.size(); ++i) {
-    const auto a = static_cast<unsigned char>(left[i]);
-    const auto b = static_cast<unsigned char>(right[i]);
-    const unsigned char la = (a >= 'A' && a <= 'Z') ? static_cast<unsigned char>(a + 32U) : a;
-    const unsigned char lb = (b >= 'A' && b <= 'Z') ? static_cast<unsigned char>(b + 32U) : b;
-    if (la != lb) {
-      return false;
-    }
-  }
-  return true;
-}
 
 [[nodiscard]] inline std::optional<BuiltinHashCollation> ClassifyHashCollation(
     const Collation& collation) noexcept {

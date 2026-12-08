@@ -19,78 +19,29 @@
 namespace modern_sqlite {
 namespace {
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
-}
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
 
-[[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Misuse, message);
-}
+[[nodiscard]] Error Generic(std::string_view message) noexcept { return Error::Generic(message); }
 
-[[nodiscard]] Error Generic(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Generic, message);
-}
+[[nodiscard]] Error Format(std::string_view message) noexcept { return Error::Format(message); }
 
-[[nodiscard]] Error Format(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Format, message);
-}
+[[nodiscard]] Error Internal(std::string_view message) noexcept { return Error::Internal(message); }
 
-[[nodiscard]] Error Internal(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Internal, message);
-}
-
-[[nodiscard]] Error Busy(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Busy, message);
-}
+[[nodiscard]] Error Busy(std::string_view message) noexcept { return Error::Busy(message); }
 
 [[nodiscard]] Error SchemaChanged(std::string_view message) noexcept {
-  return MakeError(ErrorCode::SchemaChanged, message);
+  return Error::SchemaChanged(message);
 }
 
-[[nodiscard]] Error TooLarge(std::string_view message) noexcept {
-  return MakeError(ErrorCode::TooLarge, message);
-}
+[[nodiscard]] Error TooLarge(std::string_view message) noexcept { return Error::TooLarge(message); }
 
 [[nodiscard]] Error CombineErrors(const Error& primary, const Error& cleanup,
                                   std::string_view context) noexcept {
-  try {
-    std::string message{primary.message()};
-    message.append("; ");
-    message.append(context);
-    message.append(" failed with ");
-    message.append(ErrorCodeName(cleanup.code()));
-    message.append(": ");
-    message.append(cleanup.message());
-    auto combined = Error::FromSqliteCode(primary.sqlite_code(), std::move(message));
-    if (combined.has_value()) {
-      return std::move(*combined);
-    }
-    return MakeError(primary.code(), primary.message());
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
+  return primary.WithCleanupFailure(cleanup, context);
 }
 
 [[nodiscard]] bool EqualSavepointName(std::string_view left, std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t index = 0U; index < left.size(); ++index) {
-    const auto left_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(left[index]));
-    const auto right_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(right[index]));
-    if (SqliteToLower(left_byte) != SqliteToLower(right_byte)) {
-      return false;
-    }
-  }
-  return true;
+  return EqualAsciiCaseInsensitive(left, right);
 }
 
 }  // namespace
@@ -179,7 +130,7 @@ class CoordinatorState final {
       return std::unexpected(Busy("cannot checkpoint WAL with an active statement"));
     }
     if (terminal_phase_ != TerminalPhase::None || pager_->state() != PagerState::Open) {
-      return std::unexpected(MakeError(ErrorCode::Locked, "database table is locked"));
+      return std::unexpected(Error::Make(ErrorCode::Locked, "database table is locked"));
     }
     return pager_->CheckpointWal(mode);
   }
@@ -364,7 +315,7 @@ class CoordinatorState final {
     }
     if (options.access == StatementAccess::Write && !pager_->writable()) {
       return std::unexpected(
-          MakeError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+          Error::Make(ErrorCode::ReadOnly, "attempt to write a readonly database"));
     }
     if (active_.has_value()) {
       return std::unexpected(Busy("another transaction statement is active"));
@@ -797,7 +748,7 @@ class CoordinatorState final {
 
     EndActiveWriterEpoch();
     if (const auto failure = pager_->write_failure_code(); failure.has_value()) {
-      Error error = MakeError(*failure, "write statement requires transaction rollback");
+      Error error = Error::Make(*failure, "write statement requires transaction rollback");
       if (!active->implicit && active->options.rollback == StatementRollbackMode::StatementScope &&
           active->savepoint.has_value()) {
         return std::unexpected(std::move(error));

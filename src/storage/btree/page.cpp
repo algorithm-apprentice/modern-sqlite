@@ -30,26 +30,14 @@ constexpr std::uint32_t kMaximumPageNumber = 0xfffffffeU;
 constexpr std::uint64_t kPendingByte = 0x40000000ULL;
 constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
 
-[[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
-}
-
-[[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Misuse, message);
-}
+[[nodiscard]] Error Misuse(std::string_view message) noexcept { return Error::Misuse(message); }
 
 [[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::Corruption, message);
+  return Error::Corruption(message);
 }
 
 [[nodiscard]] Error OutOfRange(std::string_view message) noexcept {
-  return MakeError(ErrorCode::OutOfRange, message);
+  return Error::OutOfRange(message);
 }
 
 [[nodiscard]] std::uint16_t Load16(ByteView bytes, std::size_t offset) noexcept {

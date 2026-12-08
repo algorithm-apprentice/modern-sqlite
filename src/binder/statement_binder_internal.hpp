@@ -630,8 +630,6 @@ static_assert(kMaximumExpressionConstructionDepth <= std::numeric_limits<std::ui
 
 [[nodiscard]] SqlComparison ToSqlComparison(BinaryOperator operation) noexcept;
 
-[[nodiscard]] BoundAggregateExtremumKind ToBoundExtremum(AggregateExtremumKind extremum) noexcept;
-
 [[nodiscard]] BindExpected<std::string> DequoteSourceToken(const SyntaxTree& tree, SourceSpan span);
 
 [[nodiscard]] BindExpected<DecodedNameParts> DecodeQualifiedName(const SyntaxTree& tree,

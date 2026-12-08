@@ -280,5 +280,61 @@ TEST(SqliteCase, MatchesPinnedAsciiMapsForEveryByte) {
   }
 }
 
+TEST(AsciiUtilities, ClassifyFoldCompareAndTrimCorrectly) {
+  EXPECT_TRUE(IsAsciiSpace(' '));
+  EXPECT_TRUE(IsAsciiSpace('\t'));
+  EXPECT_TRUE(IsAsciiSpace('\n'));
+  EXPECT_TRUE(IsAsciiSpace('\v'));
+  EXPECT_TRUE(IsAsciiSpace('\f'));
+  EXPECT_TRUE(IsAsciiSpace('\r'));
+  EXPECT_FALSE(IsAsciiSpace('a'));
+
+  EXPECT_TRUE(IsAsciiAlpha('A'));
+  EXPECT_TRUE(IsAsciiAlpha('z'));
+  EXPECT_FALSE(IsAsciiAlpha('_'));
+  EXPECT_TRUE(IsAsciiDigit('0'));
+  EXPECT_TRUE(IsAsciiDigit('9'));
+  EXPECT_FALSE(IsAsciiDigit('a'));
+  EXPECT_TRUE(IsAsciiAlnum('7'));
+  EXPECT_TRUE(IsAsciiAlnum('Z'));
+  EXPECT_FALSE(IsAsciiAlnum('-'));
+  EXPECT_TRUE(IsAsciiHexDigit('f'));
+  EXPECT_TRUE(IsAsciiHexDigit('A'));
+  EXPECT_FALSE(IsAsciiHexDigit('g'));
+
+  EXPECT_EQ('a', ToLowerAscii('A'));
+  EXPECT_EQ('z', ToLowerAscii('z'));
+  EXPECT_EQ('A', ToUpperAscii('a'));
+  EXPECT_EQ('Z', ToUpperAscii('Z'));
+
+  EXPECT_TRUE(EqualAsciiCaseInsensitive("Binary", "BINARY"));
+  EXPECT_TRUE(EqualAsciiCaseInsensitive("", ""));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("abc", "abcd"));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive("abc", "abd"));
+
+  EXPECT_EQ("hello world", TrimAsciiSpace(" \t\r\nhello world\v\f "));
+  EXPECT_EQ("", TrimAsciiSpace("   \t\n  "));
+  EXPECT_EQ("", TrimAsciiSpace(""));
+
+  const char high_a = static_cast<char>(0x80U);
+  const char high_b = static_cast<char>(0xffU);
+  EXPECT_FALSE(IsAsciiSpace(high_a));
+  EXPECT_FALSE(IsAsciiSpace(high_b));
+  EXPECT_FALSE(IsAsciiAlpha(high_a));
+  EXPECT_FALSE(IsAsciiDigit(high_a));
+  EXPECT_FALSE(IsAsciiAlnum(high_b));
+  EXPECT_FALSE(IsAsciiHexDigit(high_b));
+  EXPECT_EQ(high_a, ToLowerAscii(high_a));
+  EXPECT_EQ(high_b, ToUpperAscii(high_b));
+
+  const std::string utf8_upper = ByteString({'A', 0xc3, 0x84, 'z'});
+  const std::string utf8_lower = ByteString({'a', 0xc3, 0x84, 'Z'});
+  const std::string utf8_diff = ByteString({'a', 0xc3, 0xa4, 'z'});
+  EXPECT_TRUE(EqualAsciiCaseInsensitive(utf8_upper, utf8_lower));
+  EXPECT_FALSE(EqualAsciiCaseInsensitive(utf8_upper, utf8_diff));
+  const std::string padded_utf8 = ByteString({' ', 0xc3, 0xa4, '\t'});
+  EXPECT_EQ(ByteString({0xc3, 0xa4}), TrimAsciiSpace(padded_utf8));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

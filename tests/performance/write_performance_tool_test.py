@@ -1652,6 +1652,85 @@ class WriteCliSchedulingTest(unittest.TestCase):
                                         "unknown diagnostic child"):
                 cls.setUpClass()
 
+    def test_v2_create_fixture_validation_order_and_protected_path(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = pathlib.Path(raw)
+            existing = tmp / "existing.db"
+            existing.write_bytes(b"already-here")
+            missing = tmp / "missing"
+
+            with self.assertRaisesRegex(
+                write_performance_v2.HarnessError,
+                "fixture ID must be schema or populated",
+            ):
+                write_performance_v2.create_fixture(
+                    profile_path=missing,
+                    sqlite_library_path=missing,
+                    sqlite_c_path=missing,
+                    sqlite_h_path=missing,
+                    sql_path=missing,
+                    fixture_id="bogus",
+                    output_path=existing,
+                )
+
+            with self.assertRaisesRegex(
+                write_performance_v2.HarnessError,
+                "fixture input is not a file",
+            ):
+                write_performance_v2.create_fixture(
+                    profile_path=missing,
+                    sqlite_library_path=missing,
+                    sqlite_c_path=missing,
+                    sqlite_h_path=missing,
+                    sql_path=missing,
+                    fixture_id="schema",
+                    output_path=existing,
+                )
+
+            dummy = tmp / "input.txt"
+            dummy.write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(
+                write_performance_v2.HarnessError,
+                "output path",
+            ):
+                write_performance_v2.create_fixture(
+                    profile_path=dummy,
+                    sqlite_library_path=dummy,
+                    sqlite_c_path=dummy,
+                    sqlite_h_path=dummy,
+                    sql_path=dummy,
+                    fixture_id="schema",
+                    output_path=TOOL_V2,
+                )
+
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOL_V2),
+                    "regenerate-fixture",
+                    "--profile",
+                    str(dummy),
+                    "--sqlite-library",
+                    str(dummy),
+                    "--sqlite-c",
+                    str(dummy),
+                    "--sqlite-h",
+                    str(dummy),
+                    "--sql",
+                    str(dummy),
+                    "--fixture-id",
+                    "schema",
+                    "--output",
+                    str(existing),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(1, completed.returncode)
+            self.assertNotIn("Traceback", completed.stderr)
+            self.assertIn("output path already exists", completed.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
