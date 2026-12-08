@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <span>
+#include <string>
 #include <string_view>
 
 #include "modern_sqlite/base/bytes.hpp"
@@ -114,6 +116,30 @@ using Utf8CountResult = std::expected<std::size_t, Utf8Error>;
 [[nodiscard]] Utf8DecodeResult DecodeUtf8(Utf8View value, ByteOffset offset) noexcept;
 [[nodiscard]] Utf8ValidationResult ValidateUtf8(Utf8View value) noexcept;
 [[nodiscard]] Utf8CountResult CountUtf8CodePoints(Utf8View value) noexcept;
+
+enum class Utf16ByteOrder : std::uint8_t {
+  Native,
+  LittleEndian,
+  BigEndian,
+};
+
+// Encodes UTF-8 bytes into 2-byte aligned, NUL-terminated UTF-16 code units with the requested
+// byte order. Malformed UTF-8 bytes are replaced with U+FFFD.
+[[nodiscard]] std::u16string Utf8ToUtf16(std::string_view utf8,
+                                         Utf16ByteOrder order = Utf16ByteOrder::Native);
+
+// Decodes raw UTF-16 bytes into UTF-8. An odd trailing byte is ignored per SQLite semantics.
+// Leading BOM code units (0xFEFF / 0xFFFE) are stripped and honor BOM byte order when present.
+// Unpaired surrogates are replaced with U+FFFD.
+// If `out_bom_bytes` is non-null, receives the number of leading BOM bytes skipped (0 or 2).
+[[nodiscard]] std::string Utf16ToUtf8(std::span<const std::byte> utf16_bytes,
+                                      Utf16ByteOrder order = Utf16ByteOrder::Native,
+                                      std::size_t* out_bom_bytes = nullptr);
+
+// Returns the number of raw UTF-16 bytes (excluding any leading BOM) that correspond to a UTF-8
+// prefix of `utf8_prefix_bytes` bytes produced by Utf16ToUtf8.
+[[nodiscard]] std::size_t Utf16BytesForUtf8Prefix(std::string_view utf8,
+                                                  std::size_t utf8_prefix_bytes) noexcept;
 
 namespace text_detail {
 

@@ -20,6 +20,7 @@
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/text/text.hpp"
 
 struct sqlite3_mutex final {
   std::recursive_mutex native{};
@@ -79,8 +80,11 @@ struct sqlite3_mutex final {
 
 struct sqlite3_value final {
   modern_sqlite::SqlValue value{};
-  // Lazily materialized UTF-8 text cache for stable pointer lifetime until mutation/step.
+  // Lazily materialized text caches for stable pointer lifetime until mutation/step.
   mutable std::optional<std::string> cached_text{};
+  mutable std::optional<std::u16string> cached_utf16_native{};
+  mutable std::optional<std::u16string> cached_utf16_le{};
+  mutable std::optional<std::u16string> cached_utf16_be{};
   bool protected_value = false;
 };
 
@@ -133,6 +137,8 @@ struct sqlite3_stmt final {
   std::string sql_text{};
   std::vector<std::string> column_names{};
   std::vector<std::optional<std::string>> column_decltypes{};
+  std::vector<std::optional<std::u16string>> column_names_utf16{};
+  std::vector<std::optional<std::u16string>> column_decltypes_utf16{};
   std::vector<std::optional<std::string>> param_names{};
   std::vector<sqlite3_value> column_values{};
   std::uint64_t cached_metadata_version = 0U;
@@ -160,6 +166,14 @@ struct sqlite3_stmt final {
     column_decltypes.clear();
     if (column_decltypes.capacity() > 64U) {
       std::vector<std::optional<std::string>>{}.swap(column_decltypes);
+    }
+    column_names_utf16.clear();
+    if (column_names_utf16.capacity() > 64U) {
+      std::vector<std::optional<std::u16string>>{}.swap(column_names_utf16);
+    }
+    column_decltypes_utf16.clear();
+    if (column_decltypes_utf16.capacity() > 64U) {
+      std::vector<std::optional<std::u16string>>{}.swap(column_decltypes_utf16);
     }
     param_names.clear();
     if (param_names.capacity() > 64U) {
@@ -192,6 +206,7 @@ struct sqlite3 final {
   void* deserialized_owned_buf = nullptr;
   int last_error_code = SQLITE_OK;
   std::string last_error_message{};
+  mutable std::optional<std::u16string> last_error_message_utf16{};
   bool extended_result_codes = false;
   std::atomic<bool> zombie{false};
   std::size_t active_exec_depth = 0U;
@@ -249,14 +264,17 @@ struct sqlite3 final {
   }
 
   void SetOk() noexcept {
-    if (last_error_code != SQLITE_OK || !last_error_message.empty()) {
+    if (last_error_code != SQLITE_OK || !last_error_message.empty() ||
+        last_error_message_utf16.has_value()) {
       last_error_code = SQLITE_OK;
       last_error_message.clear();
+      last_error_message_utf16.reset();
     }
   }
 
   void SetError(int code, std::string_view message) noexcept {
     last_error_code = code;
+    last_error_message_utf16.reset();
     try {
       if (message.empty()) {
         last_error_message.clear();
@@ -430,10 +448,25 @@ inline void InvokeCustomDestructor(sqlite3_destructor_type destructor, const voi
 
 [[nodiscard]] int ValueTypeToSqlite(SqlValueType type) noexcept;
 [[nodiscard]] const unsigned char* ValueAsText(const sqlite3_value& val) noexcept;
+[[nodiscard]] const void* ValueAsText16(const sqlite3_value& val, Utf16ByteOrder order) noexcept;
 [[nodiscard]] const void* ValueAsBlob(const sqlite3_value& val) noexcept;
 [[nodiscard]] int ValueBytes(const sqlite3_value& val) noexcept;
+[[nodiscard]] int ValueBytes16(const sqlite3_value& val) noexcept;
 [[nodiscard]] std::int64_t ValueAsInt64(const sqlite3_value& val) noexcept;
 [[nodiscard]] double ValueAsDouble(const sqlite3_value& val) noexcept;
+
+void RefreshColumnMetadata(sqlite3_stmt& stmt);
+void EnsureRowValues(sqlite3_stmt& stmt);
+
+// Returns raw UTF-16 byte length: for `nByte >= 0`, rounds down to an even byte count
+// (`nByte & ~1U`, preserving embedded NULs); for `nByte < 0`, scans to the first 2-byte NUL.
+// Safe for arbitrary alignment.
+[[nodiscard]] std::size_t MeasureUtf16Bytes(const void* data, int nByte) noexcept;
+
+// Maps SQLite encoding byte (`SQLITE_UTF8`, `SQLITE_UTF16LE`, `SQLITE_UTF16BE`, `SQLITE_UTF16`) to
+// `std::optional<Utf16ByteOrder>` (`std::nullopt` for UTF-8). Returns `false` if invalid.
+[[nodiscard]] bool DecodeTextEncodingByte(unsigned char encoding,
+                                          std::optional<Utf16ByteOrder>& out_utf16) noexcept;
 
 }  // namespace modern_sqlite::c_api_detail
 

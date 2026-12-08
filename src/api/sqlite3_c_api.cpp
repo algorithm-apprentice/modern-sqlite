@@ -140,8 +140,13 @@ class CCollationAdapter final : public Collation {
  public:
   CCollationAdapter(std::string name, void* arg,
                     int (*compare)(void*, int, const void*, int, const void*),
-                    void (*destroy)(void*)) noexcept
-      : name_(std::move(name)), arg_(arg), compare_(compare), destroy_(destroy) {}
+                    void (*destroy)(void*),
+                    std::optional<Utf16ByteOrder> utf16_order = std::nullopt) noexcept
+      : name_(std::move(name)),
+        arg_(arg),
+        compare_(compare),
+        destroy_(destroy),
+        utf16_order_(utf16_order) {}
 
   CCollationAdapter(const CCollationAdapter&) = delete;
   CCollationAdapter& operator=(const CCollationAdapter&) = delete;
@@ -158,6 +163,26 @@ class CCollationAdapter final : public Collation {
 
   [[nodiscard]] std::weak_ordering Compare(Utf8View left, Utf8View right) const noexcept override {
     constexpr auto kMaxInt = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+    if (utf16_order_.has_value()) {
+      try {
+        const std::u16string lhs16 = Utf8ToUtf16(left.bytes(), *utf16_order_);
+        const std::u16string rhs16 = Utf8ToUtf16(right.bytes(), *utf16_order_);
+        const auto lhs_len = static_cast<int>(std::min<std::size_t>(lhs16.size() * 2U, kMaxInt));
+        const auto rhs_len = static_cast<int>(std::min<std::size_t>(rhs16.size() * 2U, kMaxInt));
+        const void* const lhs_ptr = lhs16.empty() ? static_cast<const void*>(u"") : lhs16.data();
+        const void* const rhs_ptr = rhs16.empty() ? static_cast<const void*>(u"") : rhs16.data();
+        const int cmp = compare_(arg_, lhs_len, lhs_ptr, rhs_len, rhs_ptr);
+        if (cmp < 0) {
+          return std::weak_ordering::less;
+        }
+        if (cmp > 0) {
+          return std::weak_ordering::greater;
+        }
+        return std::weak_ordering::equivalent;
+      } catch (...) {
+        return left.bytes() <=> right.bytes();
+      }
+    }
     const auto lhs_len = static_cast<int>(std::min<std::size_t>(left.size_bytes(), kMaxInt));
     const auto rhs_len = static_cast<int>(std::min<std::size_t>(right.size_bytes(), kMaxInt));
     const void* const lhs_ptr = left.bytes().data() != nullptr ? left.bytes().data() : "";
@@ -177,6 +202,7 @@ class CCollationAdapter final : public Collation {
   void* arg_ = nullptr;
   int (*compare_)(void*, int, const void*, int, const void*) = nullptr;
   void (*destroy_)(void*) = nullptr;
+  std::optional<Utf16ByteOrder> utf16_order_{};
 };
 
 struct ExecDepthGuard final {
@@ -263,7 +289,7 @@ struct ExecDepthGuard final {
   return std::unexpected(Error::OutOfMemory());
 }
 
-void RefreshColumnMetadata(sqlite3_stmt& stmt) {
+void RefreshColumnMetadataImpl(sqlite3_stmt& stmt) {
   if (!stmt.statement.has_value()) {
     return;
   }
@@ -297,6 +323,8 @@ void RefreshColumnMetadata(sqlite3_stmt& stmt) {
   }
   stmt.column_names = std::move(new_names);
   stmt.column_decltypes = std::move(new_decltypes);
+  stmt.column_names_utf16.clear();
+  stmt.column_decltypes_utf16.clear();
   stmt.cached_metadata_version = version;
   stmt.column_metadata_populated = true;
 }
@@ -319,7 +347,7 @@ void EnsureParamMetadata(sqlite3_stmt& stmt) {
   stmt.param_names_populated = true;
 }
 
-void EnsureRowValues(sqlite3_stmt& stmt) {
+void EnsureRowValuesImpl(sqlite3_stmt& stmt) {
   if (stmt.column_values_populated) {
     return;
   }
@@ -579,6 +607,11 @@ struct ParsedOpenTarget {
 }
 
 }  // namespace
+
+void RefreshColumnMetadata(sqlite3_stmt& stmt) { RefreshColumnMetadataImpl(stmt); }
+
+void EnsureRowValues(sqlite3_stmt& stmt) { EnsureRowValuesImpl(stmt); }
+
 }  // namespace modern_sqlite::c_api_detail
 
 using namespace modern_sqlite;
@@ -670,15 +703,21 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
   options.create_if_missing = target.create_if_missing;
 
   auto opened = WriteSession::Open(effective_path, options);
+  const bool ext_res = (uflags & static_cast<unsigned int>(SQLITE_OPEN_EXRESCODE)) != 0U;
+  db->extended_result_codes = ext_res;
   if (!opened.has_value()) {
     int rc = MapErrorCode(opened.error().code());
+    const bool is_dir =
+        opened.error().message().find("directories cannot be opened") != std::string_view::npos;
     if (rc != SQLITE_NOMEM && rc != SQLITE_MISUSE) {
-      rc = SQLITE_CANTOPEN;
+      rc = is_dir ? SQLITE_CANTOPEN_ISDIR : SQLITE_CANTOPEN;
     }
-    db->SetError(rc, rc == SQLITE_CANTOPEN ? std::string_view{"unable to open database file"}
-                                           : opened.error().message());
+    const int primary_rc = static_cast<int>(static_cast<unsigned int>(rc) & 0xFFU);
+    db->SetError(rc, primary_rc == SQLITE_CANTOPEN
+                         ? std::string_view{"unable to open database file"}
+                         : opened.error().message());
     *ppDb = db.release();
-    return rc;
+    return ext_res ? rc : primary_rc;
   }
 
   try {
@@ -688,7 +727,6 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
     *ppDb = db.release();
     return SQLITE_NOMEM;
   }
-  db->extended_result_codes = (uflags & static_cast<unsigned int>(SQLITE_OPEN_EXRESCODE)) != 0U;
   db->session.emplace(std::move(*opened));
   db->SetOk();
   *ppDb = db.release();
@@ -752,20 +790,24 @@ int sqlite3_extended_errcode(sqlite3* db) {  // NOLINT(misc-const-correctness)
   if (code == SQLITE_CONSTRAINT) {
     const std::string_view msg = db->last_error_message;
     if (msg.find("CHECK constraint failed") != std::string_view::npos) {
-      return 275;  // SQLITE_CONSTRAINT_CHECK
+      return SQLITE_CONSTRAINT_CHECK;
     }
     if (msg.find("FOREIGN KEY constraint failed") != std::string_view::npos) {
-      return 787;  // SQLITE_CONSTRAINT_FOREIGNKEY
+      return SQLITE_CONSTRAINT_FOREIGNKEY;
     }
     if (msg.find("NOT NULL constraint failed") != std::string_view::npos) {
-      return 1299;  // SQLITE_CONSTRAINT_NOTNULL
+      return SQLITE_CONSTRAINT_NOTNULL;
     }
     if (msg.find("PRIMARY KEY") != std::string_view::npos) {
-      return 1555;  // SQLITE_CONSTRAINT_PRIMARYKEY
+      return SQLITE_CONSTRAINT_PRIMARYKEY;
     }
     if (msg.find("UNIQUE constraint failed") != std::string_view::npos) {
-      return 2067;  // SQLITE_CONSTRAINT_UNIQUE
+      return SQLITE_CONSTRAINT_UNIQUE;
     }
+  }
+  if (code == SQLITE_CANTOPEN &&
+      db->last_error_message.find("directories cannot be opened") != std::string_view::npos) {
+    return SQLITE_CANTOPEN_ISDIR;
   }
   return code;
 }
@@ -1429,22 +1471,37 @@ int sqlite3_bind_text64(sqlite3_stmt* pStmt, int idx, const char* value, sqlite3
     return SQLITE_MISUSE;
   }
   const DbLockGuard lock{pStmt};
-  if (encoding != SQLITE_UTF8) {
+  std::optional<Utf16ByteOrder> utf16_order;
+  if (!DecodeTextEncodingByte(encoding, utf16_order)) {
     InvokeCustomDestructor(destructor, value);
-    pStmt->db->SetError(SQLITE_MISUSE, "only UTF-8 text binding is supported");
+    pStmt->db->SetError(SQLITE_MISUSE, "unsupported text encoding");
     return SQLITE_MISUSE;
   }
   if (value == nullptr) {
     return BindSqlValue(pStmt, idx, SqlValue{});
   }
-  if (nByte > MaxValueBytesForDb(pStmt->db)) {
+  const sqlite3_uint64 max_bytes = MaxValueBytesForDb(pStmt->db);
+  if (nByte > max_bytes) {
     InvokeCustomDestructor(destructor, value);
     pStmt->db->SetError(SQLITE_TOOBIG, "string or blob too big");
     return SQLITE_TOOBIG;
   }
   int rc = SQLITE_OK;
   try {
-    const SqlValue val = SqlValue::Text(std::string{value, static_cast<std::size_t>(nByte)});
+    std::string text;
+    if (utf16_order.has_value()) {
+      const auto raw_bytes = std::span<const std::byte>{reinterpret_cast<const std::byte*>(value),
+                                                        static_cast<std::size_t>(nByte)};
+      text = Utf16ToUtf8(raw_bytes, *utf16_order);
+      if (text.size() > max_bytes) {
+        InvokeCustomDestructor(destructor, value);
+        pStmt->db->SetError(SQLITE_TOOBIG, "string or blob too big");
+        return SQLITE_TOOBIG;
+      }
+    } else {
+      text.assign(value, static_cast<std::size_t>(nByte));
+    }
+    const SqlValue val = SqlValue::Text(std::move(text));
     rc = BindSqlValue(pStmt, idx, val);
   } catch (const std::bad_alloc&) {
     rc = SQLITE_NOMEM;
@@ -2031,9 +2088,9 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
     return fail(SQLITE_MISUSE, "invalid function name or argument count");
   }
   const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0x0FU;
-  if (enc != 0U && enc != static_cast<unsigned int>(SQLITE_UTF8) &&
-      enc != static_cast<unsigned int>(SQLITE_ANY)) {
-    return fail(SQLITE_MISUSE, "only UTF-8 functions are supported");
+  const unsigned int base_enc = enc & ~static_cast<unsigned int>(SQLITE_UTF16_ALIGNED);
+  if (base_enc > static_cast<unsigned int>(SQLITE_ANY)) {
+    return fail(SQLITE_MISUSE, "unsupported function text encoding");
   }
   const bool has_scalar = xFunc != nullptr;
   const bool has_step = xStep != nullptr;
@@ -2136,10 +2193,24 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
   if (session == nullptr || zName == nullptr || zName[0] == '\0') {
     return fail(SQLITE_MISUSE, "invalid arguments to create_collation");
   }
-  const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0x0FU;
-  if (enc != static_cast<unsigned int>(SQLITE_UTF8) &&
-      enc != static_cast<unsigned int>(SQLITE_ANY)) {
-    return fail(SQLITE_MISUSE, "only UTF-8 collations are supported");
+  const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0xFFU;
+  std::optional<Utf16ByteOrder> coll_utf16_order;
+  switch (enc) {
+    case SQLITE_UTF8:
+      coll_utf16_order = std::nullopt;
+      break;
+    case SQLITE_UTF16LE:
+      coll_utf16_order = Utf16ByteOrder::LittleEndian;
+      break;
+    case SQLITE_UTF16BE:
+      coll_utf16_order = Utf16ByteOrder::BigEndian;
+      break;
+    case SQLITE_UTF16:
+    case SQLITE_UTF16_ALIGNED:
+      coll_utf16_order = Utf16ByteOrder::Native;
+      break;
+    default:
+      return fail(SQLITE_MISUSE, "unsupported collation text encoding");
   }
   for (const sqlite3_stmt* active_stmt : db->statements) {
     if (active_stmt != nullptr && active_stmt->has_row) {
@@ -2163,7 +2234,8 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
 
   try {
     std::string coll_name{zName};
-    auto coll = std::make_shared<CCollationAdapter>(std::move(coll_name), pArg, xCompare, xDestroy);
+    auto coll = std::make_shared<CCollationAdapter>(std::move(coll_name), pArg, xCompare, xDestroy,
+                                                    coll_utf16_order);
     destroy_owned_by_holder = true;
     auto st = session->RegisterCollation(std::move(coll));
     if (!st.has_value()) {

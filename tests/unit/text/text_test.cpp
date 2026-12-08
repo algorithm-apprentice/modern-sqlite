@@ -336,5 +336,76 @@ TEST(AsciiUtilities, ClassifyFoldCompareAndTrimCorrectly) {
   EXPECT_EQ(ByteString({0xc3, 0xa4}), TrimAsciiSpace(padded_utf8));
 }
 
+TEST(Utf16Conversion, RoundTripsAsciiBmpSurrogatesBomOddLengthsAndMalformedInput) {
+  // ASCII + BMP CJK (U+4E2D) + supplementary Emoji (U+1F600 -> 0xD83D 0xDE00) + embedded NUL.
+  const std::string sample =
+      std::string{"Hi"} + "\xE4\xB8\xAD" + "\xF0\x9F\x98\x80" + std::string{"\0Z", 2U};
+
+  for (const Utf16ByteOrder order :
+       {Utf16ByteOrder::Native, Utf16ByteOrder::LittleEndian, Utf16ByteOrder::BigEndian}) {
+    const std::u16string encoded = Utf8ToUtf16(sample, order);
+    EXPECT_EQ(7U, encoded.size());  // H, i, 中, high, low, NUL, Z
+    EXPECT_EQ(u'\0', encoded[encoded.size()]);
+    const auto raw = std::span<const std::byte>{reinterpret_cast<const std::byte*>(encoded.data()),
+                                                encoded.size() * 2U};
+    std::size_t bom_bytes = 99U;
+    const std::string decoded = Utf16ToUtf8(raw, order, &bom_bytes);
+    EXPECT_EQ(0U, bom_bytes);
+    EXPECT_EQ(sample, decoded);
+  }
+
+  // Verify explicit LE and BE byte layouts for U+4E2D ('中') + U+1F600 ('😀').
+  const std::string cjk_emoji = std::string{"\xE4\xB8\xAD\xF0\x9F\x98\x80"};
+  const std::u16string le = Utf8ToUtf16(cjk_emoji, Utf16ByteOrder::LittleEndian);
+  const std::u16string be = Utf8ToUtf16(cjk_emoji, Utf16ByteOrder::BigEndian);
+  ASSERT_EQ(3U, le.size());
+  ASSERT_EQ(3U, be.size());
+  const auto* le_b = reinterpret_cast<const std::uint8_t*>(le.data());
+  const auto* be_b = reinterpret_cast<const std::uint8_t*>(be.data());
+  EXPECT_EQ((std::array<std::uint8_t, 6>{0x2D, 0x4E, 0x3D, 0xD8, 0x00, 0xDE}),
+            (std::array<std::uint8_t, 6>{le_b[0], le_b[1], le_b[2], le_b[3], le_b[4], le_b[5]}));
+  EXPECT_EQ((std::array<std::uint8_t, 6>{0x4E, 0x2D, 0xD8, 0x3D, 0xDE, 0x00}),
+            (std::array<std::uint8_t, 6>{be_b[0], be_b[1], be_b[2], be_b[3], be_b[4], be_b[5]}));
+
+  // BOM detection & endianness swap + odd trailing byte truncation.
+  const std::array<std::byte, 7> bom_be_odd{
+      std::byte{0xFE}, std::byte{0xFF}, std::byte{0x00}, std::byte{0x41},
+      std::byte{0x00}, std::byte{0x42}, std::byte{0x99},
+  };
+  std::size_t bom_len = 0U;
+  EXPECT_EQ("AB", Utf16ToUtf8(bom_be_odd, Utf16ByteOrder::LittleEndian, &bom_len));
+  EXPECT_EQ(2U, bom_len);
+
+  const std::array<std::byte, 6> bom_le{
+      std::byte{0xFF}, std::byte{0xFE}, std::byte{0x41},
+      std::byte{0x00}, std::byte{0x42}, std::byte{0x00},
+  };
+  bom_len = 0U;
+  EXPECT_EQ("AB", Utf16ToUtf8(bom_le, Utf16ByteOrder::BigEndian, &bom_len));
+  EXPECT_EQ(2U, bom_len);
+
+  // Unpaired low surrogate (0xDC00) followed by unpaired high surrogate (0xD800) -> U+FFFD each.
+  const std::array<std::byte, 4> bad_surrogates{
+      std::byte{0x00},
+      std::byte{0xDC},
+      std::byte{0x00},
+      std::byte{0xD8},
+  };
+  EXPECT_EQ("\xEF\xBF\xBD\xEF\xBF\xBD", Utf16ToUtf8(bad_surrogates, Utf16ByteOrder::LittleEndian));
+
+  // Malformed UTF-8 byte maps to U+FFFD in UTF-16.
+  const std::string bad_utf8 = ByteString({'A', 0xFF, 'B'});
+  const std::u16string bad_u16 = Utf8ToUtf16(bad_utf8, Utf16ByteOrder::Native);
+  ASSERT_EQ(3U, bad_u16.size());
+  EXPECT_EQ(u'A', bad_u16[0]);
+  EXPECT_EQ(char16_t{0xFFFDU}, bad_u16[1]);
+  EXPECT_EQ(u'B', bad_u16[2]);
+
+  // Prefix byte mapping for multi-statement prepare16 pzTail.
+  const std::string multi = std::string{"SELECT '"} + "\xF0\x9F\x98\x80" + "'; SELECT 2;";
+  EXPECT_EQ(
+      24U, Utf16BytesForUtf8Prefix(multi, 14U));  // 8 ASCII + 1 emoji(2 units) + 2 ASCII = 12 units
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -61,6 +61,14 @@ extern "C" {
 #define SQLITE_ROW 100
 #define SQLITE_DONE 101
 
+/* Extended result codes. */
+#define SQLITE_CANTOPEN_ISDIR 526
+#define SQLITE_CONSTRAINT_CHECK 275
+#define SQLITE_CONSTRAINT_FOREIGNKEY 787
+#define SQLITE_CONSTRAINT_NOTNULL 1299
+#define SQLITE_CONSTRAINT_PRIMARYKEY 1555
+#define SQLITE_CONSTRAINT_UNIQUE 2067
+
 /* Fundamental datatypes. */
 #define SQLITE_INTEGER 1
 #define SQLITE_FLOAT 2
@@ -283,6 +291,7 @@ SQLITE_API sqlite3_int64 sqlite3_memory_highwater(int reset_flag);
 
 /* Database connection lifecycle and state. */
 SQLITE_API int sqlite3_open(const char* filename, sqlite3** ppDb);
+SQLITE_API int sqlite3_open16(const void* filename, sqlite3** ppDb);
 SQLITE_API int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char* zVfs);
 SQLITE_API int sqlite3_close(sqlite3* db);
 SQLITE_API int sqlite3_close_v2(sqlite3* db);
@@ -290,6 +299,7 @@ SQLITE_API int sqlite3_close_v2(sqlite3* db);
 SQLITE_API int sqlite3_errcode(sqlite3* db);
 SQLITE_API int sqlite3_extended_errcode(sqlite3* db);
 SQLITE_API const char* sqlite3_errmsg(sqlite3* db);
+SQLITE_API const void* sqlite3_errmsg16(sqlite3* db);
 SQLITE_API const char* sqlite3_errstr(int rc);
 SQLITE_API int sqlite3_extended_result_codes(sqlite3* db, int onoff);
 
@@ -325,6 +335,13 @@ SQLITE_API int sqlite3_prepare_v2(sqlite3* db, const char* zSql, int nByte, sqli
                                   const char** pzTail);
 SQLITE_API int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int prepFlags,
                                   sqlite3_stmt** ppStmt, const char** pzTail);
+SQLITE_API int sqlite3_prepare16(sqlite3* db, const void* zSql, int nByte, sqlite3_stmt** ppStmt,
+                                 const void** pzTail);
+SQLITE_API int sqlite3_prepare16_v2(sqlite3* db, const void* zSql, int nByte, sqlite3_stmt** ppStmt,
+                                    const void** pzTail);
+SQLITE_API int sqlite3_prepare16_v3(sqlite3* db, const void* zSql, int nByte,
+                                    unsigned int prepFlags, sqlite3_stmt** ppStmt,
+                                    const void** pzTail);
 
 SQLITE_API int sqlite3_step(sqlite3_stmt* pStmt);
 SQLITE_API int sqlite3_reset(sqlite3_stmt* pStmt);
@@ -350,6 +367,8 @@ SQLITE_API int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 va
 SQLITE_API int sqlite3_bind_double(sqlite3_stmt* pStmt, int idx, double value);
 SQLITE_API int sqlite3_bind_text(sqlite3_stmt* pStmt, int idx, const char* value, int nByte,
                                  sqlite3_destructor_type destructor);
+SQLITE_API int sqlite3_bind_text16(sqlite3_stmt* pStmt, int idx, const void* value, int nByte,
+                                   sqlite3_destructor_type destructor);
 SQLITE_API int sqlite3_bind_text64(sqlite3_stmt* pStmt, int idx, const char* value,
                                    sqlite3_uint64 nByte, sqlite3_destructor_type destructor,
                                    unsigned char encoding);
@@ -365,14 +384,18 @@ SQLITE_API int sqlite3_bind_value(sqlite3_stmt* pStmt, int idx, const sqlite3_va
 SQLITE_API int sqlite3_column_count(sqlite3_stmt* pStmt);
 SQLITE_API int sqlite3_data_count(sqlite3_stmt* pStmt);
 SQLITE_API const char* sqlite3_column_name(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API const void* sqlite3_column_name16(sqlite3_stmt* pStmt, int iCol);
 SQLITE_API const char* sqlite3_column_decltype(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API const void* sqlite3_column_decltype16(sqlite3_stmt* pStmt, int iCol);
 
 SQLITE_API int sqlite3_column_type(sqlite3_stmt* pStmt, int iCol);
 SQLITE_API int sqlite3_column_bytes(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API int sqlite3_column_bytes16(sqlite3_stmt* pStmt, int iCol);
 SQLITE_API int sqlite3_column_int(sqlite3_stmt* pStmt, int iCol);
 SQLITE_API sqlite3_int64 sqlite3_column_int64(sqlite3_stmt* pStmt, int iCol);
 SQLITE_API double sqlite3_column_double(sqlite3_stmt* pStmt, int iCol);
 SQLITE_API const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API const void* sqlite3_column_text16(sqlite3_stmt* pStmt, int iCol);
 SQLITE_API const void* sqlite3_column_blob(sqlite3_stmt* pStmt, int iCol);
 SQLITE_API sqlite3_value* sqlite3_column_value(sqlite3_stmt* pStmt, int iCol);
 
@@ -382,6 +405,11 @@ SQLITE_API int sqlite3_create_function(sqlite3* db, const char* zFunctionName, i
                                        void (*xFunc)(sqlite3_context*, int, sqlite3_value**),
                                        void (*xStep)(sqlite3_context*, int, sqlite3_value**),
                                        void (*xFinal)(sqlite3_context*));
+SQLITE_API int sqlite3_create_function16(sqlite3* db, const void* zFunctionName, int nArg,
+                                         int eTextRep, void* pApp,
+                                         void (*xFunc)(sqlite3_context*, int, sqlite3_value**),
+                                         void (*xStep)(sqlite3_context*, int, sqlite3_value**),
+                                         void (*xFinal)(sqlite3_context*));
 SQLITE_API int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName, int nArg,
                                           int eTextRep, void* pApp,
                                           void (*xFunc)(sqlite3_context*, int, sqlite3_value**),
@@ -397,10 +425,14 @@ SQLITE_API int sqlite3_create_window_function(
 SQLITE_API int sqlite3_value_type(sqlite3_value* value);
 SQLITE_API int sqlite3_value_numeric_type(sqlite3_value* value);
 SQLITE_API int sqlite3_value_bytes(sqlite3_value* value);
+SQLITE_API int sqlite3_value_bytes16(sqlite3_value* value);
 SQLITE_API int sqlite3_value_int(sqlite3_value* value);
 SQLITE_API sqlite3_int64 sqlite3_value_int64(sqlite3_value* value);
 SQLITE_API double sqlite3_value_double(sqlite3_value* value);
 SQLITE_API const unsigned char* sqlite3_value_text(sqlite3_value* value);
+SQLITE_API const void* sqlite3_value_text16(sqlite3_value* value);
+SQLITE_API const void* sqlite3_value_text16le(sqlite3_value* value);
+SQLITE_API const void* sqlite3_value_text16be(sqlite3_value* value);
 SQLITE_API const void* sqlite3_value_blob(sqlite3_value* value);
 SQLITE_API sqlite3_value* sqlite3_value_dup(const sqlite3_value* value);
 SQLITE_API void sqlite3_value_free(sqlite3_value* value);
@@ -411,6 +443,12 @@ SQLITE_API void sqlite3_result_int64(sqlite3_context* ctx, sqlite3_int64 value);
 SQLITE_API void sqlite3_result_double(sqlite3_context* ctx, double value);
 SQLITE_API void sqlite3_result_text(sqlite3_context* ctx, const char* value, int nByte,
                                     sqlite3_destructor_type destructor);
+SQLITE_API void sqlite3_result_text16(sqlite3_context* ctx, const void* value, int nByte,
+                                      sqlite3_destructor_type destructor);
+SQLITE_API void sqlite3_result_text16le(sqlite3_context* ctx, const void* value, int nByte,
+                                        sqlite3_destructor_type destructor);
+SQLITE_API void sqlite3_result_text16be(sqlite3_context* ctx, const void* value, int nByte,
+                                        sqlite3_destructor_type destructor);
 SQLITE_API void sqlite3_result_text64(sqlite3_context* ctx, const char* value, sqlite3_uint64 nByte,
                                       sqlite3_destructor_type destructor, unsigned char encoding);
 SQLITE_API void sqlite3_result_blob(sqlite3_context* ctx, const void* value, int nByte,
@@ -421,6 +459,7 @@ SQLITE_API void sqlite3_result_zeroblob(sqlite3_context* ctx, int n);
 SQLITE_API int sqlite3_result_zeroblob64(sqlite3_context* ctx, sqlite3_uint64 n);
 SQLITE_API void sqlite3_result_value(sqlite3_context* ctx, sqlite3_value* value);
 SQLITE_API void sqlite3_result_error(sqlite3_context* ctx, const char* msg, int nByte);
+SQLITE_API void sqlite3_result_error16(sqlite3_context* ctx, const void* msg, int nByte);
 SQLITE_API void sqlite3_result_error_code(sqlite3_context* ctx, int code);
 SQLITE_API void sqlite3_result_error_nomem(sqlite3_context* ctx);
 SQLITE_API void sqlite3_result_error_toobig(sqlite3_context* ctx);
@@ -435,6 +474,9 @@ SQLITE_API void sqlite3_set_auxdata(sqlite3_context* ctx, int iArg, void* pAux,
 /* Custom collations. */
 SQLITE_API int sqlite3_create_collation(sqlite3* db, const char* zName, int eTextRep, void* pArg,
                                         int (*xCompare)(void*, int, const void*, int, const void*));
+SQLITE_API int sqlite3_create_collation16(sqlite3* db, const void* zName, int eTextRep, void* pArg,
+                                          int (*xCompare)(void*, int, const void*, int,
+                                                          const void*));
 SQLITE_API int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, void* pArg,
                                            int (*xCompare)(void*, int, const void*, int,
                                                            const void*),

@@ -1705,6 +1705,10 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
   }
   // NOLINTEND(bugprone-signed-bitwise)
   if (descriptor == -1) {
+    if (errno == EISDIR) {
+      return std::unexpected(
+          Error::Create(ErrorCode::CannotOpen, "directories cannot be opened as files"));
+    }
     return std::unexpected(SystemError(ErrorCode::CannotOpen, "open", path, errno));
   }
 

@@ -809,7 +809,8 @@ TEST(CApi, AdversarialReviewRegressions) {
     EXPECT_EQ(sqlite3_finalize(s), SQLITE_OK);
 
     // M1 & M2 & M3 & M4: URI open, unknown zVfs, bind_blob NULL/-1, stmt_readonly wal_checkpoint,
-    // parameterless bind -> SQLITE_RANGE, create_function UTF-16 rejected.
+    // parameterless bind -> SQLITE_RANGE, create_function UTF-16 accepted & invalid encoding ->
+    // MISUSE.
     constexpr int kOpenRwCreate = static_cast<int>(static_cast<unsigned>(SQLITE_OPEN_READWRITE) |
                                                    static_cast<unsigned>(SQLITE_OPEN_CREATE));
     constexpr int kOpenRwCreateUri = static_cast<int>(static_cast<unsigned>(kOpenRwCreate) |
@@ -823,8 +824,12 @@ TEST(CApi, AdversarialReviewRegressions) {
     EXPECT_EQ(sqlite3_open_v2(":memory:", &bad_vfs, kOpenRwCreate, "no_such_vfs"), SQLITE_ERROR);
     EXPECT_EQ(sqlite3_close(bad_vfs), SQLITE_OK);
 
+    // UTF-16 function registration succeeds; invalid encoding bits (0x06) return SQLITE_MISUSE.
     EXPECT_EQ(sqlite3_create_function_v2(db, "u16", 1, SQLITE_UTF16LE, nullptr, CustomErrorFunc,
                                          nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_create_function_v2(db, "bad_enc", 1, 0x06, nullptr, CustomErrorFunc, nullptr,
+                                         nullptr, nullptr),
               SQLITE_MISUSE);
 
     sqlite3_stmt* pr = nullptr;

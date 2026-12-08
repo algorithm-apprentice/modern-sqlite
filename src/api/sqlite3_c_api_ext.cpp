@@ -9,6 +9,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -21,6 +22,7 @@
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/text/text.hpp"
 #include "sqlite3_c_api_internal.hpp"
 
 struct sqlite3_backup final {
@@ -404,9 +406,9 @@ int sqlite3_create_window_function(sqlite3* db, const char* zFunctionName,
     return fail(SQLITE_MISUSE, "invalid function name or argument count");
   }
   const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0x0FU;
-  if (enc != 0U && enc != static_cast<unsigned int>(SQLITE_UTF8) &&
-      enc != static_cast<unsigned int>(SQLITE_ANY)) {
-    return fail(SQLITE_MISUSE, "only UTF-8 functions are supported");
+  const unsigned int base_enc = enc & ~static_cast<unsigned int>(SQLITE_UTF16_ALIGNED);
+  if (base_enc > static_cast<unsigned int>(SQLITE_ANY)) {
+    return fail(SQLITE_MISUSE, "unsupported window function text encoding");
   }
 
   const bool has_step = xStep != nullptr;
@@ -1125,6 +1127,292 @@ int sqlite3_sleep(int ms) {
   }
   std::this_thread::sleep_for(std::chrono::milliseconds{ms});
   return ms;
+}
+
+int sqlite3_open16(const void* filename, sqlite3** ppDb) {
+  if (ppDb == nullptr) {
+    return SQLITE_MISUSE;
+  }
+  const int flags = static_cast<int>(static_cast<unsigned int>(SQLITE_OPEN_READWRITE) |
+                                     static_cast<unsigned int>(SQLITE_OPEN_CREATE));
+  if (filename == nullptr) {
+    return sqlite3_open_v2(nullptr, ppDb, flags, nullptr);
+  }
+  try {
+    const std::size_t raw_len = MeasureUtf16Bytes(filename, -1);
+    const std::string utf8 = Utf16ToUtf8(
+        std::span<const std::byte>{reinterpret_cast<const std::byte*>(filename), raw_len},
+        Utf16ByteOrder::Native);
+    return sqlite3_open_v2(utf8.c_str(), ppDb, flags, nullptr);
+  } catch (const std::bad_alloc&) {
+    *ppDb = nullptr;
+    return SQLITE_NOMEM;
+  }
+}
+
+const void* sqlite3_errmsg16(sqlite3* db) {  // NOLINT(misc-const-correctness)
+  if (db == nullptr) {
+    return static_cast<const void*>(u"out of memory");
+  }
+  const DbLockGuard lock{db};
+  if (!db->last_error_message_utf16.has_value()) {
+    try {
+      const std::string_view utf8 = db->last_error_message.empty()
+                                        ? std::string_view{sqlite3_errstr(db->last_error_code)}
+                                        : std::string_view{db->last_error_message};
+      db->last_error_message_utf16.emplace(Utf8ToUtf16(utf8, Utf16ByteOrder::Native));
+    } catch (...) {
+      return static_cast<const void*>(u"out of memory");
+    }
+  }
+  return static_cast<const void*>(db->last_error_message_utf16->c_str());
+}
+
+int sqlite3_prepare16(sqlite3* db, const void* zSql, int nByte, sqlite3_stmt** ppStmt,
+                      const void** pzTail) {
+  return sqlite3_prepare16_v3(db, zSql, nByte, 0U, ppStmt, pzTail);
+}
+
+int sqlite3_prepare16_v2(sqlite3* db, const void* zSql, int nByte, sqlite3_stmt** ppStmt,
+                         const void** pzTail) {
+  return sqlite3_prepare16_v3(db, zSql, nByte, 0U, ppStmt, pzTail);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+int sqlite3_prepare16_v3(sqlite3* db, const void* zSql, int nByte, unsigned int prepFlags,
+                         sqlite3_stmt** ppStmt, const void** pzTail) {
+  if (ppStmt != nullptr) {
+    *ppStmt = nullptr;
+  }
+  if (pzTail != nullptr) {
+    *pzTail = nullptr;
+  }
+  if (db == nullptr || ppStmt == nullptr) {
+    return SQLITE_MISUSE;
+  }
+  if (zSql == nullptr) {
+    return sqlite3_prepare_v3(db, nullptr, 0, prepFlags, ppStmt, nullptr);
+  }
+  try {
+    const auto* const bytes = static_cast<const unsigned char*>(zSql);
+    std::size_t sql_bytes = 0U;
+    if (nByte < 0) {
+      sql_bytes = MeasureUtf16Bytes(zSql, -1);
+    } else {
+      const std::size_t limit = static_cast<std::size_t>(nByte) & ~std::size_t{1U};
+      while (sql_bytes + 2U <= limit && (bytes[sql_bytes] != 0U || bytes[sql_bytes + 1U] != 0U)) {
+        sql_bytes += 2U;
+      }
+    }
+    std::size_t bom_bytes = 0U;
+    const std::string utf8 =
+        Utf16ToUtf8(std::span<const std::byte>{reinterpret_cast<const std::byte*>(zSql), sql_bytes},
+                    Utf16ByteOrder::Native, &bom_bytes);
+    if (utf8.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+      const DbLockGuard lock{db};
+      if (!db->zombie.load(std::memory_order_acquire)) {
+        db->SetError(SQLITE_TOOBIG, "statement too long");
+      }
+      return SQLITE_TOOBIG;
+    }
+    const char* utf8_tail = nullptr;
+    const int rc = sqlite3_prepare_v3(db, utf8.c_str(), static_cast<int>(utf8.size()), prepFlags,
+                                      ppStmt, pzTail != nullptr ? &utf8_tail : nullptr);
+    if (pzTail != nullptr && utf8_tail != nullptr) {
+      const auto consumed_utf8 = static_cast<std::size_t>(utf8_tail - utf8.c_str());
+      const std::size_t consumed_utf16 = bom_bytes + Utf16BytesForUtf8Prefix(utf8, consumed_utf8);
+      *pzTail = static_cast<const void*>(bytes + std::min(consumed_utf16, sql_bytes));
+    }
+    return rc;
+  } catch (const std::bad_alloc&) {
+    const DbLockGuard lock{db};
+    if (!db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return SQLITE_NOMEM;
+  }
+}
+
+int sqlite3_bind_text16(sqlite3_stmt* pStmt, int idx, const void* value, int nByte,
+                        sqlite3_destructor_type destructor) {
+  if (pStmt == nullptr || pStmt->db == nullptr || !pStmt->statement.has_value()) {
+    InvokeCustomDestructor(destructor, value);
+    return SQLITE_MISUSE;
+  }
+  if (value == nullptr) {
+    return sqlite3_bind_null(pStmt, idx);
+  }
+  const std::size_t len = MeasureUtf16Bytes(value, nByte);
+  return sqlite3_bind_text64(pStmt, idx, static_cast<const char*>(value),
+                             static_cast<sqlite3_uint64>(len), destructor, SQLITE_UTF16);
+}
+
+const void* sqlite3_column_name16(sqlite3_stmt* pStmt, int iCol) {
+  if (pStmt == nullptr || iCol < 0) {
+    return nullptr;
+  }
+  const DbLockGuard lock{pStmt};
+  try {
+    RefreshColumnMetadata(*pStmt);
+    const auto col = static_cast<std::size_t>(iCol);
+    if (col >= pStmt->column_names.size()) {
+      return nullptr;
+    }
+    if (pStmt->column_names_utf16.size() != pStmt->column_names.size()) {
+      pStmt->column_names_utf16.resize(pStmt->column_names.size());
+    }
+    auto& slot = pStmt->column_names_utf16[col];
+    if (!slot.has_value()) {
+      slot.emplace(Utf8ToUtf16(pStmt->column_names[col], Utf16ByteOrder::Native));
+    }
+    return static_cast<const void*>(slot->c_str());
+  } catch (const std::bad_alloc&) {
+    if (pStmt->db != nullptr) {
+      pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return nullptr;
+  }
+}
+
+const void* sqlite3_column_decltype16(sqlite3_stmt* pStmt, int iCol) {
+  if (pStmt == nullptr || iCol < 0) {
+    return nullptr;
+  }
+  const DbLockGuard lock{pStmt};
+  try {
+    RefreshColumnMetadata(*pStmt);
+    const auto col = static_cast<std::size_t>(iCol);
+    if (col >= pStmt->column_decltypes.size()) {
+      return nullptr;
+    }
+    const auto& decl = pStmt->column_decltypes[col];
+    if (!decl.has_value()) {
+      return nullptr;
+    }
+    if (pStmt->column_decltypes_utf16.size() != pStmt->column_decltypes.size()) {
+      pStmt->column_decltypes_utf16.resize(pStmt->column_decltypes.size());
+    }
+    auto& slot = pStmt->column_decltypes_utf16[col];
+    if (!slot.has_value()) {
+      slot.emplace(Utf8ToUtf16(*decl, Utf16ByteOrder::Native));
+    }
+    return static_cast<const void*>(slot->c_str());
+  } catch (const std::bad_alloc&) {
+    if (pStmt->db != nullptr) {
+      pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return nullptr;
+  }
+}
+
+int sqlite3_column_bytes16(sqlite3_stmt* pStmt, int iCol) {
+  if (pStmt == nullptr || iCol < 0) {
+    return 0;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row) {
+    return 0;
+  }
+  try {
+    EnsureRowValues(*pStmt);
+  } catch (const std::bad_alloc&) {
+    if (pStmt->db != nullptr) {
+      pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return 0;
+  }
+  const auto col = static_cast<std::size_t>(iCol);
+  if (col >= pStmt->column_values.size()) {
+    return 0;
+  }
+  const sqlite3_value& val = pStmt->column_values[col];
+  const int bytes = ValueBytes16(val);
+  if (bytes == 0 && val.value.type() != SqlValueType::Null &&
+      val.value.type() != SqlValueType::Blob && !val.cached_utf16_native.has_value() &&
+      !val.cached_utf16_le.has_value() && !val.cached_utf16_be.has_value() &&
+      pStmt->db != nullptr) {
+    pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+  }
+  return bytes;
+}
+
+const void* sqlite3_column_text16(sqlite3_stmt* pStmt, int iCol) {
+  if (pStmt == nullptr || iCol < 0) {
+    return nullptr;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row) {
+    return nullptr;
+  }
+  try {
+    EnsureRowValues(*pStmt);
+  } catch (const std::bad_alloc&) {
+    if (pStmt->db != nullptr) {
+      pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return nullptr;
+  }
+  const auto col = static_cast<std::size_t>(iCol);
+  if (col >= pStmt->column_values.size()) {
+    return nullptr;
+  }
+  const sqlite3_value& val = pStmt->column_values[col];
+  const void* const txt = ValueAsText16(val, Utf16ByteOrder::Native);
+  if (txt == nullptr && val.value.type() != SqlValueType::Null && pStmt->db != nullptr) {
+    pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+  }
+  return txt;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+int sqlite3_create_function16(sqlite3* db, const void* zFunctionName, int nArg, int eTextRep,
+                              void* pApp, void (*xFunc)(sqlite3_context*, int, sqlite3_value**),
+                              void (*xStep)(sqlite3_context*, int, sqlite3_value**),
+                              void (*xFinal)(sqlite3_context*)) {
+  if (db == nullptr) {
+    return SQLITE_MISUSE;
+  }
+  if (zFunctionName == nullptr) {
+    return sqlite3_create_function_v2(db, nullptr, nArg, eTextRep, pApp, xFunc, xStep, xFinal,
+                                      nullptr);
+  }
+  try {
+    const std::size_t raw_len = MeasureUtf16Bytes(zFunctionName, -1);
+    const std::string utf8 = Utf16ToUtf8(
+        std::span<const std::byte>{reinterpret_cast<const std::byte*>(zFunctionName), raw_len},
+        Utf16ByteOrder::Native);
+    return sqlite3_create_function_v2(db, utf8.c_str(), nArg, eTextRep, pApp, xFunc, xStep, xFinal,
+                                      nullptr);
+  } catch (const std::bad_alloc&) {
+    const DbLockGuard lock{db};
+    if (!db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return SQLITE_NOMEM;
+  }
+}
+
+int sqlite3_create_collation16(sqlite3* db, const void* zName, int eTextRep, void* pArg,
+                               int (*xCompare)(void*, int, const void*, int, const void*)) {
+  if (db == nullptr) {
+    return SQLITE_MISUSE;
+  }
+  if (zName == nullptr) {
+    return sqlite3_create_collation_v2(db, nullptr, eTextRep, pArg, xCompare, nullptr);
+  }
+  try {
+    const std::size_t raw_len = MeasureUtf16Bytes(zName, -1);
+    const std::string utf8 =
+        Utf16ToUtf8(std::span<const std::byte>{reinterpret_cast<const std::byte*>(zName), raw_len},
+                    Utf16ByteOrder::Native);
+    return sqlite3_create_collation_v2(db, utf8.c_str(), eTextRep, pArg, xCompare, nullptr);
+  } catch (const std::bad_alloc&) {
+    const DbLockGuard lock{db};
+    if (!db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return SQLITE_NOMEM;
+  }
 }
 
 }  // extern "C"

@@ -73,6 +73,9 @@ enum class CatalogGenerationError {
 }
 
 [[nodiscard]] inline Error BindFailure(const BindError& error) {
+  if (error.code == BindErrorCode::NoSuchCollation && !error.detail.empty()) {
+    return Error::Create(error.base_error_code(), error.detail);
+  }
   std::string message{"bind failed with "};
   message.append(BindErrorCodeName(error.code));
   message.append(" at byte ");

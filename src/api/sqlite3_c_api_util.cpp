@@ -13,6 +13,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,6 +23,7 @@
 #include "modern_sqlite/runtime/printf_core.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/text/text.hpp"
 #include "sqlite3_c_api_internal.hpp"
 
 namespace modern_sqlite::c_api_detail {
@@ -230,6 +232,28 @@ const unsigned char* ValueAsText(const sqlite3_value& val) noexcept {
   return reinterpret_cast<const unsigned char*>(val.cached_text->c_str());
 }
 
+const void* ValueAsText16(const sqlite3_value& val, Utf16ByteOrder order) noexcept {
+  if (val.value.type() == SqlValueType::Null) {
+    return nullptr;
+  }
+  std::optional<std::u16string>& slot =
+      order == Utf16ByteOrder::LittleEndian
+          ? val.cached_utf16_le
+          : (order == Utf16ByteOrder::BigEndian ? val.cached_utf16_be : val.cached_utf16_native);
+  if (!slot.has_value()) {
+    const unsigned char* const utf8_ptr = ValueAsText(val);
+    if (utf8_ptr == nullptr || !val.cached_text.has_value()) {
+      return nullptr;
+    }
+    try {
+      slot.emplace(Utf8ToUtf16(*val.cached_text, order));
+    } catch (...) {
+      return nullptr;
+    }
+  }
+  return static_cast<const void*>(slot->c_str());
+}
+
 const void* ValueAsBlob(const sqlite3_value& val) noexcept {
   if (val.value.type() == SqlValueType::Null) {
     return nullptr;
@@ -266,6 +290,64 @@ int ValueBytes(const sqlite3_value& val) noexcept {
     }
   }
   return 0;
+}
+
+int ValueBytes16(const sqlite3_value& val) noexcept {
+  if (val.value.type() == SqlValueType::Null) {
+    return 0;
+  }
+  if (val.cached_utf16_native.has_value()) {
+    return static_cast<int>(val.cached_utf16_native->size() * 2U);
+  }
+  if (val.cached_utf16_le.has_value()) {
+    return static_cast<int>(val.cached_utf16_le->size() * 2U);
+  }
+  if (val.cached_utf16_be.has_value()) {
+    return static_cast<int>(val.cached_utf16_be->size() * 2U);
+  }
+  if (val.value.type() == SqlValueType::Blob) {
+    const auto bv = val.value.blob_value();
+    return bv.has_value() ? static_cast<int>(bv->size()) : 0;
+  }
+  [[maybe_unused]] const void* const txt = ValueAsText16(val, Utf16ByteOrder::Native);
+  return val.cached_utf16_native.has_value()
+             ? static_cast<int>(val.cached_utf16_native->size() * 2U)
+             : 0;
+}
+
+std::size_t MeasureUtf16Bytes(const void* data, int nByte) noexcept {
+  if (data == nullptr) {
+    return 0U;
+  }
+  const auto* const bytes = static_cast<const unsigned char*>(data);
+  if (nByte >= 0) {
+    return static_cast<std::size_t>(nByte) & ~std::size_t{1U};
+  }
+  std::size_t offset = 0U;
+  while (bytes[offset] != 0U || bytes[offset + 1U] != 0U) {
+    offset += 2U;
+  }
+  return offset;
+}
+
+bool DecodeTextEncodingByte(unsigned char encoding,
+                            std::optional<Utf16ByteOrder>& out_utf16) noexcept {
+  switch (encoding) {
+    case SQLITE_UTF8:
+      out_utf16 = std::nullopt;
+      return true;
+    case SQLITE_UTF16LE:
+      out_utf16 = Utf16ByteOrder::LittleEndian;
+      return true;
+    case SQLITE_UTF16BE:
+      out_utf16 = Utf16ByteOrder::BigEndian;
+      return true;
+    case SQLITE_UTF16:
+      out_utf16 = Utf16ByteOrder::Native;
+      return true;
+    default:
+      return false;
+  }
 }
 
 std::int64_t ValueAsInt64(const sqlite3_value& val) noexcept {
@@ -575,6 +657,10 @@ int sqlite3_value_bytes(sqlite3_value* value) {  // NOLINT(misc-const-correctnes
   return value != nullptr ? ValueBytes(*value) : 0;
 }
 
+int sqlite3_value_bytes16(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
+  return value != nullptr ? ValueBytes16(*value) : 0;
+}
+
 int sqlite3_value_int(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
   return value != nullptr ? static_cast<int>(ValueAsInt64(*value)) : 0;
 }
@@ -589,6 +675,18 @@ double sqlite3_value_double(sqlite3_value* value) {  // NOLINT(misc-const-correc
 
 const unsigned char* sqlite3_value_text(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
   return value != nullptr ? ValueAsText(*value) : nullptr;
+}
+
+const void* sqlite3_value_text16(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
+  return value != nullptr ? ValueAsText16(*value, Utf16ByteOrder::Native) : nullptr;
+}
+
+const void* sqlite3_value_text16le(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
+  return value != nullptr ? ValueAsText16(*value, Utf16ByteOrder::LittleEndian) : nullptr;
+}
+
+const void* sqlite3_value_text16be(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
+  return value != nullptr ? ValueAsText16(*value, Utf16ByteOrder::BigEndian) : nullptr;
 }
 
 const void* sqlite3_value_blob(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
@@ -673,12 +771,58 @@ void sqlite3_result_text(sqlite3_context* ctx, const char* value, int nByte,
   InvokeCustomDestructor(destructor, value);
 }
 
+void sqlite3_result_text16(sqlite3_context* ctx, const void* value, int nByte,
+                           sqlite3_destructor_type destructor) {
+  if (ctx == nullptr) {
+    InvokeCustomDestructor(destructor, value);
+    return;
+  }
+  if (value == nullptr) {
+    sqlite3_result_null(ctx);
+    return;
+  }
+  const std::size_t len = MeasureUtf16Bytes(value, nByte);
+  sqlite3_result_text64(ctx, static_cast<const char*>(value), static_cast<sqlite3_uint64>(len),
+                        destructor, SQLITE_UTF16);
+}
+
+void sqlite3_result_text16le(sqlite3_context* ctx, const void* value, int nByte,
+                             sqlite3_destructor_type destructor) {
+  if (ctx == nullptr) {
+    InvokeCustomDestructor(destructor, value);
+    return;
+  }
+  if (value == nullptr) {
+    sqlite3_result_null(ctx);
+    return;
+  }
+  const std::size_t len = MeasureUtf16Bytes(value, nByte);
+  sqlite3_result_text64(ctx, static_cast<const char*>(value), static_cast<sqlite3_uint64>(len),
+                        destructor, SQLITE_UTF16LE);
+}
+
+void sqlite3_result_text16be(sqlite3_context* ctx, const void* value, int nByte,
+                             sqlite3_destructor_type destructor) {
+  if (ctx == nullptr) {
+    InvokeCustomDestructor(destructor, value);
+    return;
+  }
+  if (value == nullptr) {
+    sqlite3_result_null(ctx);
+    return;
+  }
+  const std::size_t len = MeasureUtf16Bytes(value, nByte);
+  sqlite3_result_text64(ctx, static_cast<const char*>(value), static_cast<sqlite3_uint64>(len),
+                        destructor, SQLITE_UTF16BE);
+}
+
 void sqlite3_result_text64(sqlite3_context* ctx, const char* value, sqlite3_uint64 nByte,
                            sqlite3_destructor_type destructor, unsigned char encoding) {
-  if (encoding != SQLITE_UTF8) {
+  std::optional<Utf16ByteOrder> utf16_order;
+  if (!DecodeTextEncodingByte(encoding, utf16_order)) {
     InvokeCustomDestructor(destructor, value);
     if (ctx != nullptr) {
-      sqlite3_result_error(ctx, "only UTF-8 text results are supported", -1);
+      sqlite3_result_error(ctx, "unsupported text encoding", -1);
     }
     return;
   }
@@ -690,13 +834,27 @@ void sqlite3_result_text64(sqlite3_context* ctx, const char* value, sqlite3_uint
     sqlite3_result_null(ctx);
     return;
   }
-  if (nByte > MaxValueBytesForDb(ctx->db)) {
+  const sqlite3_uint64 max_bytes = MaxValueBytesForDb(ctx->db);
+  if (nByte > max_bytes) {
     InvokeCustomDestructor(destructor, value);
     sqlite3_result_error_toobig(ctx);
     return;
   }
   try {
-    ctx->result = SqlValue::Text(std::string{value, static_cast<std::size_t>(nByte)});
+    std::string text;
+    if (utf16_order.has_value()) {
+      const auto raw_bytes = std::span<const std::byte>{reinterpret_cast<const std::byte*>(value),
+                                                        static_cast<std::size_t>(nByte)};
+      text = Utf16ToUtf8(raw_bytes, *utf16_order);
+      if (text.size() > max_bytes) {
+        InvokeCustomDestructor(destructor, value);
+        sqlite3_result_error_toobig(ctx);
+        return;
+      }
+    } else {
+      text.assign(value, static_cast<std::size_t>(nByte));
+    }
+    ctx->result = SqlValue::Text(std::move(text));
     ctx->error_code = SQLITE_OK;
     ctx->error_message.clear();
   } catch (const std::bad_alloc&) {
@@ -809,6 +967,26 @@ void sqlite3_result_error(sqlite3_context* ctx, const char* msg, int nByte) {
   try {
     const std::size_t len = nByte < 0 ? std::strlen(msg) : static_cast<std::size_t>(nByte);
     ctx->error_message.assign(msg, len);
+  } catch (const std::bad_alloc&) {
+    ctx->error_code = SQLITE_NOMEM;
+    ctx->error_message.clear();
+  }
+}
+
+void sqlite3_result_error16(sqlite3_context* ctx, const void* msg, int nByte) {
+  if (ctx == nullptr) {
+    return;
+  }
+  ctx->error_code = SQLITE_ERROR;
+  if (msg == nullptr) {
+    ctx->error_message.clear();
+    return;
+  }
+  try {
+    const std::size_t raw_len = MeasureUtf16Bytes(msg, nByte);
+    const auto raw_bytes =
+        std::span<const std::byte>{reinterpret_cast<const std::byte*>(msg), raw_len};
+    ctx->error_message = Utf16ToUtf8(raw_bytes, Utf16ByteOrder::Native);
   } catch (const std::bad_alloc&) {
     ctx->error_code = SQLITE_NOMEM;
     ctx->error_message.clear();
