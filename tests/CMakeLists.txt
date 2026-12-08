@@ -2681,6 +2681,10 @@ set_tests_properties(
     TIMEOUT 10
 )
 
+set(_modern_sqlite_cli_shell_timeout 15)
+if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
+  set(_modern_sqlite_cli_shell_timeout 60)
+endif()
 add_test(
   NAME cli.modern_sqlite_shell
   COMMAND
@@ -2692,7 +2696,7 @@ set_tests_properties(
   cli.modern_sqlite_shell
   PROPERTIES
     LABELS cli
-    TIMEOUT 15
+    TIMEOUT ${_modern_sqlite_cli_shell_timeout}
 )
 
 add_test(
