@@ -1204,7 +1204,7 @@ class CoordinatorState final {
     return (active_read_count_ + active_write_count_) > 0U;
   }
 
-  void AddActiveStatementReserved(ActiveStatement stmt) noexcept {
+  void AddActiveStatementReserved(ActiveStatement stmt) {
     const StatementAccess access = stmt.options.access;
     if (!primary_active_.has_value()) {
       primary_active_.emplace(stmt);
