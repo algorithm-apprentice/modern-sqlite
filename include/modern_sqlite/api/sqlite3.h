@@ -434,6 +434,7 @@ SQLITE_API const void* sqlite3_value_text16(sqlite3_value* value);
 SQLITE_API const void* sqlite3_value_text16le(sqlite3_value* value);
 SQLITE_API const void* sqlite3_value_text16be(sqlite3_value* value);
 SQLITE_API const void* sqlite3_value_blob(sqlite3_value* value);
+SQLITE_API unsigned int sqlite3_value_subtype(sqlite3_value* value);
 SQLITE_API sqlite3_value* sqlite3_value_dup(const sqlite3_value* value);
 SQLITE_API void sqlite3_value_free(sqlite3_value* value);
 
@@ -458,6 +459,7 @@ SQLITE_API void sqlite3_result_blob64(sqlite3_context* ctx, const void* value, s
 SQLITE_API void sqlite3_result_zeroblob(sqlite3_context* ctx, int n);
 SQLITE_API int sqlite3_result_zeroblob64(sqlite3_context* ctx, sqlite3_uint64 n);
 SQLITE_API void sqlite3_result_value(sqlite3_context* ctx, sqlite3_value* value);
+SQLITE_API void sqlite3_result_subtype(sqlite3_context* ctx, unsigned int subtype);
 SQLITE_API void sqlite3_result_error(sqlite3_context* ctx, const char* msg, int nByte);
 SQLITE_API void sqlite3_result_error16(sqlite3_context* ctx, const void* msg, int nByte);
 SQLITE_API void sqlite3_result_error_code(sqlite3_context* ctx, int code);

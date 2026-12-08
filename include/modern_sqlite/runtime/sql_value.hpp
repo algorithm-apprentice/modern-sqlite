@@ -89,12 +89,14 @@ class SqlValue {
         size_(other.size_),
         type_(other.type_),
         flags_(other.flags_),
-        storage_kind_(other.storage_kind_) {
+        storage_kind_(other.storage_kind_),
+        subtype_(other.subtype_) {
     if (other.storage_kind_ != StorageKind::None) {
       MoveStorageFrom(other);
     } else {
       other.type_ = SqlValueType::Null;
       other.flags_ = 0U;
+      other.subtype_ = 0U;
     }
   }
   SqlValue& operator=(SqlValue&& other) noexcept {
@@ -107,11 +109,13 @@ class SqlValue {
       type_ = other.type_;
       flags_ = other.flags_;
       storage_kind_ = other.storage_kind_;
+      subtype_ = other.subtype_;
       if (other.storage_kind_ != StorageKind::None) {
         MoveStorageFrom(other);
       } else {
         other.type_ = SqlValueType::Null;
         other.flags_ = 0U;
+        other.subtype_ = 0U;
       }
     }
     return *this;
@@ -187,25 +191,13 @@ class SqlValue {
     return std::nullopt;
   }
   [[nodiscard]] std::size_t owned_capacity_bytes() const noexcept;
-  [[nodiscard]] std::uint8_t subtype() const noexcept {
-    return (flags_ & kFlagJsonSubtype) != 0U ? kJsonSqlValueSubtype : 0U;
-  }
-  void set_subtype(std::uint8_t subtype) noexcept {
-    if (type_ != SqlValueType::Text) {
-      return;
-    }
-    if (subtype == kJsonSqlValueSubtype) {
-      flags_ = static_cast<std::uint8_t>(flags_ | kFlagJsonSubtype);
-    } else {
-      flags_ = static_cast<std::uint8_t>(flags_ & ~kFlagJsonSubtype);
-    }
-  }
+  [[nodiscard]] std::uint8_t subtype() const noexcept { return subtype_; }
+  void set_subtype(std::uint8_t subtype) noexcept { subtype_ = subtype; }
 
  private:
   friend class SqlValueAccess;
 
   static constexpr std::uint8_t kFlagStaticBorrow = 0x01U;
-  static constexpr std::uint8_t kFlagJsonSubtype = 0x02U;
   static constexpr std::uint8_t kFlagNeedsRelease = 0x04U;
 
   enum class StorageKind : std::uint8_t {
@@ -244,6 +236,7 @@ class SqlValue {
   SqlValueType type_ = SqlValueType::Null;
   std::uint8_t flags_ = 0;
   StorageKind storage_kind_ = StorageKind::None;
+  std::uint8_t subtype_ = 0;
   StorageUnion storage_{};
 };
 

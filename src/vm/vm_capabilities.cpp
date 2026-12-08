@@ -281,6 +281,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenRelationInstruction& o
     return std::unexpected(std::move(created.error()));
   }
   runtime.emplace(std::move(*created));
+  ClearRelationSubtypes(operation.relation);
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertRelationInstruction& operation) {
@@ -293,6 +294,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertRelationInstruction&
     auto appended = runtime.AppendRow(values);
     if (!appended.has_value()) {
       return std::unexpected(std::move(appended.error()));
+    }
+    if (auto sub_st = RecordRelationRowSubtypes(operation.relation, values); !sub_st.has_value()) {
+      return std::unexpected(std::move(sub_st.error()));
     }
     return std::nullopt;
   }
@@ -430,11 +434,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResetRelationInstruction& 
   if (!reset.has_value()) {
     return std::unexpected(std::move(reset.error()));
   }
+  ClearRelationSubtypes(operation.relation);
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseRelationInstruction& operation) {
   std::optional<EphemeralRelation>& slot = relations_[operation.relation.value()];
   InvalidateRelationBorrower(operation.relation);
+  ClearRelationSubtypes(operation.relation);
   VerifiedOpen(slot).Close();
   slot.reset();
   return std::nullopt;
@@ -530,6 +536,28 @@ DispatchResult Vm::Impl::CopyRegister(RegisterId destination, const SqlValue& so
   }
   return std::nullopt;
 }
+void Vm::Impl::InitWindowSubtypeTracking() noexcept {
+  for (const Instruction& insn : program_->instructions()) {
+    if (const auto* ev = std::get_if<EvaluateWindowInstruction>(&insn); ev != nullptr) {
+      if (ev->input_relation.value() < relation_subtypes_.size()) {
+        relation_subtypes_[ev->input_relation.value()].track = true;
+      }
+      if (ev->output_relation.value() < relation_subtypes_.size()) {
+        relation_subtypes_[ev->output_relation.value()].track = true;
+      }
+    }
+  }
+}
+void Vm::Impl::MoveRegisters(RegisterId first_input, RegisterId first_output,
+                             std::uint32_t count) noexcept {
+  for (std::uint32_t index = 0; index < count; ++index) {
+    registers_[first_output.value() + index] = std::move(registers_[first_input.value() + index]);
+  }
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const MoveInstruction& operation) {
+  MoveRegisters(operation.first_input, operation.first_output, operation.count);
+  return std::nullopt;
+}
 DispatchResult Vm::Impl::SetNullRegister(RegisterId destination) {
   SqlValueAccess::SetNull(registers_[destination.value()]);
   return std::nullopt;
@@ -555,13 +583,20 @@ DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlTruthValue value
   std::unreachable();
 }
 DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlValue value) {
+  const std::uint8_t st = value.subtype();
   switch (value.type()) {
     case SqlValueType::Null:
-      return SetNullRegister(destination);
+      SqlValueAccess::SetNull(registers_[destination.value()]);
+      registers_[destination.value()].set_subtype(st);
+      return std::nullopt;
     case SqlValueType::Integer:
-      return SetRegister(destination, SqlValueAccess::Integer(value));
+      SqlValueAccess::SetInteger(registers_[destination.value()], SqlValueAccess::Integer(value));
+      registers_[destination.value()].set_subtype(st);
+      return std::nullopt;
     case SqlValueType::Real:
-      return SetRegister(destination, SqlValueAccess::Real(value));
+      SqlValueAccess::SetReal(registers_[destination.value()], SqlValueAccess::Real(value));
+      registers_[destination.value()].set_subtype(st);
+      return std::nullopt;
     case SqlValueType::Text:
     case SqlValueType::Blob:
       if (ValueByteSize(value) > limits_.maximum_value_bytes) {
@@ -964,6 +999,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
           continue;
         }
         runtime.reset();
+        ClearRelationSubtypes(id);
       }
     }
   }
@@ -1002,7 +1038,7 @@ void Vm::Impl::ClearExecution() noexcept {
     statement_temporary_storage_.reset();
   }
   for (SqlValue& value : registers_) {
-    if (value.type() != SqlValueType::Null) {
+    if (value.type() != SqlValueType::Null || value.subtype() != 0U) {
       SqlValueAccess::ClearForReuse(value);
     }
   }

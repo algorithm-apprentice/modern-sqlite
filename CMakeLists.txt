@@ -169,6 +169,7 @@ set(
     src/runtime/json1_core.cpp
     src/runtime/json1_functions.cpp
     src/runtime/json1_vtab.cpp
+    src/runtime/jsonb_codec.cpp
     src/runtime/printf_core.cpp
     src/runtime/printf_functions.cpp
     src/runtime/sql_value.cpp
@@ -1459,6 +1460,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/printf_functions.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_vtab.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/jsonb_codec.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/jsonb_codec.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/like_match.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.hpp"

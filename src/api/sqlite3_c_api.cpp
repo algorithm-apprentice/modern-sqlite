@@ -380,7 +380,19 @@ void EnsureRowValuesImpl(sqlite3_stmt& stmt) {
     pStmt->db->SetError(SQLITE_RANGE, "column index out of range");
     return SQLITE_RANGE;
   }
-  auto st = pStmt->statement->Bind(static_cast<std::size_t>(idx), value);
+  const SqlValue* bind_target = &value;
+  SqlValue stripped;
+  if (value.subtype() != 0U) {
+    try {
+      stripped = value.Clone();
+      stripped.set_subtype(0U);
+      bind_target = &stripped;
+    } catch (const std::bad_alloc&) {
+      pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+      return SQLITE_NOMEM;
+    }
+  }
+  auto st = pStmt->statement->Bind(static_cast<std::size_t>(idx), *bind_target);
   if (!st.has_value()) {
     const int rc = MapErrorCode(st.error().code());
     pStmt->db->SetError(rc, st.error().message());

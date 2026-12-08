@@ -40,12 +40,15 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
       sorters_(program.sorters().size()),
       top_ns_(program.top_ns().size()),
       relations_(program.relations().size()),
+      relation_subtypes_(program.relations().size()),
       aggregates_(program.aggregates().size()),
       windows_(program.windows().size()),
       record_comparison_columns_(program.record_comparisons().size()),
       coroutines_(program.coroutines().size()),
       once_epochs_(program.once_site_count()),
-      resolved_collations_(program.symbols().size(), nullptr) {}
+      resolved_collations_(program.symbols().size(), nullptr) {
+  InitWindowSubtypeTracking();
+}
 Vm::Impl::~Impl() { ClearExecution(); }
 Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   if (state_ != VmState::Ready || pager_ != nullptr) {
@@ -553,16 +556,20 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         const auto& op = std::get<CopyInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         const SqlValueType type = src.type();
+        const std::uint8_t st = src.subtype();
         if (type == SqlValueType::Integer) {
           SqlValueAccess::SetInteger(regs[op.output.value()], SqlValueAccess::Integer(src));
+          regs[op.output.value()].set_subtype(st);
           continue;
         }
         if (type == SqlValueType::Null) {
           SqlValueAccess::SetNull(regs[op.output.value()]);
+          regs[op.output.value()].set_subtype(st);
           continue;
         }
         if (type == SqlValueType::Real) {
           SqlValueAccess::SetReal(regs[op.output.value()], SqlValueAccess::Real(src));
+          regs[op.output.value()].set_subtype(st);
           continue;
         }
         if (ValueByteSize(src) <= limits_.maximum_value_bytes) {
@@ -1431,8 +1438,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         const auto& op = std::get<ApplyAffinityInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
         const SqlValueType t = src.type();
+        const std::uint8_t st = src.subtype();
         if (t == SqlValueType::Null) {
           SqlValueAccess::SetNull(regs[op.output.value()]);
+          regs[op.output.value()].set_subtype(st);
           continue;
         }
         if (t == SqlValueType::Integer) {
@@ -1443,12 +1452,14 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           }
           if (op.affinity != TypeAffinity::Text) {
             SqlValueAccess::SetInteger(regs[op.output.value()], SqlValueAccess::Integer(src));
+            regs[op.output.value()].set_subtype(st);
             continue;
           }
         } else if (t == SqlValueType::Real) {
           if (op.affinity == TypeAffinity::None || op.affinity == TypeAffinity::Blob ||
               op.affinity == TypeAffinity::Real) {
             SqlValueAccess::SetReal(regs[op.output.value()], SqlValueAccess::Real(src));
+            regs[op.output.value()].set_subtype(st);
             continue;
           }
         } else if ((t == SqlValueType::Text &&
@@ -1965,16 +1976,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EncodeRecordInstruction& o
     return std::unexpected(std::move(encoded.error()));
   }
   SqlValueAccess::CommitBytes(output, *encoded, SqlValueType::Blob);
-  return std::nullopt;
-}
-void Vm::Impl::MoveRegisters(RegisterId first_input, RegisterId first_output,
-                             std::uint32_t count) noexcept {
-  for (std::uint32_t index = 0; index < count; ++index) {
-    registers_[first_output.value() + index] = std::move(registers_[first_input.value() + index]);
-  }
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const MoveInstruction& operation) {
-  MoveRegisters(operation.first_input, operation.first_output, operation.count);
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const UnaryInstruction& operation) {

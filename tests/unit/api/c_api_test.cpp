@@ -2197,4 +2197,216 @@ TEST(Sqlite3CApiTest, MultiConnectionWalConcurrentReadersWritersAndCheckpoint) {
   ASSERT_EQ(sqlite3_close(verify), SQLITE_OK);
 }
 
+TEST(CApiTest, ValueSubtypePropagationAndCapiContracts) {
+  EXPECT_EQ(sqlite3_value_subtype(nullptr), 0U);
+  sqlite3_result_subtype(nullptr, 42U);
+
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+
+  auto fn_get_sub = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    ASSERT_EQ(argc, 1);
+    sqlite3_result_int(ctx, static_cast<int>(sqlite3_value_subtype(argv[0])));
+  };
+  auto fn_set_int = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    ASSERT_EQ(argc, 1);
+    sqlite3_result_int(ctx, 42);
+    sqlite3_result_subtype(ctx, static_cast<unsigned int>(sqlite3_value_int(argv[0])));
+  };
+  auto fn_set_real = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    ASSERT_EQ(argc, 1);
+    sqlite3_result_double(ctx, 3.5);
+    sqlite3_result_subtype(ctx, static_cast<unsigned int>(sqlite3_value_int(argv[0])));
+  };
+  auto fn_set_null = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    ASSERT_EQ(argc, 1);
+    sqlite3_result_null(ctx);
+    sqlite3_result_subtype(ctx, static_cast<unsigned int>(sqlite3_value_int(argv[0])));
+  };
+  auto fn_set_text = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    ASSERT_EQ(argc, 1);
+    sqlite3_result_text(ctx, "hello", 5, SQLITE_TRANSIENT);
+    sqlite3_result_subtype(ctx, static_cast<unsigned int>(sqlite3_value_int(argv[0])));
+  };
+  auto fn_set_blob = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    ASSERT_EQ(argc, 1);
+    static constexpr char kBlob[2] = {'\x01', '\x02'};
+    sqlite3_result_blob(ctx, kBlob, 2, SQLITE_STATIC);
+    sqlite3_result_subtype(ctx, static_cast<unsigned int>(sqlite3_value_int(argv[0])));
+  };
+  auto fn_sub_then_text = [](sqlite3_context* ctx, int, sqlite3_value**) {
+    sqlite3_result_subtype(ctx, 99U);
+    sqlite3_result_text(ctx, "overwritten", -1, SQLITE_STATIC);
+  };
+  auto fn_echo_val = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    ASSERT_EQ(argc, 1);
+    sqlite3_result_value(ctx, argv[0]);
+  };
+  auto agg_step = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    auto* acc = static_cast<unsigned int*>(sqlite3_aggregate_context(ctx, sizeof(unsigned int)));
+    if (acc != nullptr && argc == 1) {
+      *acc += sqlite3_value_subtype(argv[0]);
+    }
+  };
+  auto agg_final = [](sqlite3_context* ctx) {
+    const auto* acc = static_cast<const unsigned int*>(sqlite3_aggregate_context(ctx, 0));
+    sqlite3_result_int(ctx, acc != nullptr ? static_cast<int>(*acc) : 0);
+    sqlite3_result_subtype(ctx, 200U);
+  };
+  auto win_inverse = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    auto* acc = static_cast<unsigned int*>(sqlite3_aggregate_context(ctx, sizeof(unsigned int)));
+    if (acc != nullptr && argc == 1) {
+      *acc -= sqlite3_value_subtype(argv[0]);
+    }
+  };
+  auto win_value = [](sqlite3_context* ctx) {
+    const auto* acc = static_cast<const unsigned int*>(sqlite3_aggregate_context(ctx, 0));
+    sqlite3_result_int(ctx, acc != nullptr ? static_cast<int>(*acc) : 0);
+    sqlite3_result_subtype(ctx, 201U);
+  };
+
+  ASSERT_EQ(sqlite3_create_function_v2(db, "get_sub", 1, SQLITE_UTF8 | SQLITE_SUBTYPE, nullptr,
+                                       fn_get_sub, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "set_int", 1, SQLITE_UTF8 | SQLITE_RESULT_SUBTYPE,
+                                       nullptr, fn_set_int, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "set_real", 1, SQLITE_UTF8 | SQLITE_RESULT_SUBTYPE,
+                                       nullptr, fn_set_real, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "set_null", 1, SQLITE_UTF8 | SQLITE_RESULT_SUBTYPE,
+                                       nullptr, fn_set_null, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "set_text", 1, SQLITE_UTF8 | SQLITE_RESULT_SUBTYPE,
+                                       nullptr, fn_set_text, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "set_blob", 1, SQLITE_UTF8 | SQLITE_RESULT_SUBTYPE,
+                                       nullptr, fn_set_blob, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "sub_then_text", 0, SQLITE_UTF8 | SQLITE_RESULT_SUBTYPE,
+                                       nullptr, fn_sub_then_text, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "echo_val", 1,
+                                       SQLITE_UTF8 | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE,
+                                       nullptr, fn_echo_val, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "sum_subs", 1,
+                                       SQLITE_UTF8 | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE,
+                                       nullptr, nullptr, agg_step, agg_final, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_window_function(
+                db, "win_subs", 1, SQLITE_UTF8 | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE, nullptr,
+                agg_step, agg_final, win_value, win_inverse, nullptr),
+            SQLITE_OK);
+
+  const auto query_int_and_col_sub = [&](const char* sql) -> std::pair<int, unsigned int> {
+    sqlite3_stmt* st = nullptr;
+    EXPECT_EQ(sqlite3_prepare_v2(db, sql, -1, &st, nullptr), SQLITE_OK) << sql;
+    EXPECT_EQ(sqlite3_step(st), SQLITE_ROW) << sql;
+    const int iv = sqlite3_column_int(st, 0);
+    const unsigned int sub = sqlite3_value_subtype(sqlite3_column_value(st, 0));
+    EXPECT_EQ(sqlite3_finalize(st), SQLITE_OK);
+    return {iv, sub};
+  };
+
+  // All 5 SQL types + 8-bit truncation (300 & 0xFF == 44) + result overwrite clearing subtype.
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(set_int(77))").first, 77);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(set_real(88))").first, 88);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(set_null(99))").first, 99);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(set_text(123))").first, 123);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(set_blob(255))").first, 255);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(set_text(300))").first, 44);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(sub_then_text())").first, 0);
+
+  // Built-in JSON vs JSONB subtypes.
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(json('[1,2]'))").first, 74);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(jsonb('[1,2]'))").first, 0);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(json_extract('{\"a\":[1]}', '$.a'))").first, 74);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(jsonb_extract('{\"a\":[1]}', '$.a'))").first, 0);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub('{\"a\":1}' -> '$.a')").first, 74);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub('{\"a\":1}' ->> '$.a')").first, 0);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(json_quote('hi'))").first, 74);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(json_pretty('{}'))").first, 0);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(json_group_array(1))").first, 74);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(jsonb_group_array(1))").first, 0);
+
+  // Column value subtype & sqlite3_result_value & SQL expression propagation.
+  EXPECT_EQ(query_int_and_col_sub("SELECT set_text(77)").second, 77U);
+  EXPECT_EQ(query_int_and_col_sub("SELECT json('[1,2]')").second, 74U);
+  EXPECT_EQ(query_int_and_col_sub("SELECT jsonb('[1,2]')").second, 0U);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(echo_val(set_text(77)))").first, 77);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(COALESCE(NULL, set_text(77)))").first, 77);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(CASE WHEN 1 THEN set_text(77) END)").first, 77);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(IFNULL(NULL, set_text(77)))").first, 77);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(IIF(1, set_text(77), 'x'))").first, 77);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(NULLIF(set_text(77), 'zzz'))").first, 77);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(CAST(set_text(77) AS TEXT))").first, 77);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(CAST(set_text(77) AS INTEGER))").first, 0);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(set_text(77) || '')").first, 0);
+
+  // Custom aggregate & window functions with subtypes.
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE nums(n INT); INSERT INTO nums VALUES (10), (20), (30);",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(query_int_and_col_sub("SELECT sum_subs(set_int(n)) FROM nums"),
+            (std::pair<int, unsigned int>{60, 200U}));
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(sum_subs(set_int(n))) FROM nums").first, 200);
+  EXPECT_EQ(
+      query_int_and_col_sub("SELECT win_subs(set_int(n)) OVER (ORDER BY n) FROM nums LIMIT 1"),
+      (std::pair<int, unsigned int>{10, 201U}));
+
+  // sqlite3_value_dup preserves subtype; sqlite3_bind_value strips subtype; table storage strips.
+  sqlite3_stmt* s1 = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT set_text(77)", -1, &s1, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(s1), SQLITE_ROW);
+  sqlite3_value* dup = sqlite3_value_dup(sqlite3_column_value(s1, 0));
+  ASSERT_NE(dup, nullptr);
+  EXPECT_EQ(sqlite3_value_subtype(dup), 77U);
+  ASSERT_EQ(sqlite3_finalize(s1), SQLITE_OK);
+
+  sqlite3_stmt* s2 = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT get_sub(?1), ?1", -1, &s2, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_value(s2, 1, dup), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(s2), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int(s2, 0), 0);
+  EXPECT_EQ(sqlite3_value_subtype(sqlite3_column_value(s2, 1)), 0U);
+  ASSERT_EQ(sqlite3_finalize(s2), SQLITE_OK);
+  sqlite3_value_free(dup);
+
+  ASSERT_EQ(
+      sqlite3_exec(db, "CREATE TABLE stored(v TEXT); INSERT INTO stored VALUES (set_text(77));",
+                   nullptr, nullptr, nullptr),
+      SQLITE_OK);
+  EXPECT_EQ(query_int_and_col_sub("SELECT get_sub(v) FROM stored").first, 0);
+
+  // P0-7: sqlite3_reset() clears NULL-with-subtype registers cleanly across re-executions.
+  sqlite3_stmt* reset_st = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT CASE WHEN ?1 THEN set_null(99) ELSE NULL END", -1,
+                               &reset_st, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_int(reset_st, 1, 1), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(reset_st), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_value_subtype(sqlite3_column_value(reset_st, 0)), 99U);
+  ASSERT_EQ(sqlite3_reset(reset_st), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_int(reset_st, 1, 0), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(reset_st), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_value_subtype(sqlite3_column_value(reset_st, 0)), 0U);
+  ASSERT_EQ(sqlite3_finalize(reset_st), SQLITE_OK);
+
+  // P1-1: Tight SQLITE_LIMIT_LENGTH uses exact JSONB header size, not worst-case 9 bytes.
+  const int prev_limit = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 10);
+  sqlite3_stmt* lim_st = nullptr;
+  ASSERT_EQ(
+      sqlite3_prepare_v2(db, "SELECT hex(jsonb_group_array(1)), hex(jsonb_group_object('a', 1))",
+                         -1, &lim_st, nullptr),
+      SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(lim_st), SQLITE_ROW);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(lim_st, 0)), "2B1331");
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(lim_st, 1)), "4C17611331");
+  ASSERT_EQ(sqlite3_finalize(lim_st), SQLITE_OK);
+  sqlite3_limit(db, SQLITE_LIMIT_LENGTH, prev_limit);
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
 }  // namespace

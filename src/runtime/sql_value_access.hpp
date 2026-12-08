@@ -87,6 +87,7 @@ class SqlValueAccess {
     }
     value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
+    value.subtype_ = 0U;
   }
   static void SetInteger(SqlValue& value, std::int64_t integer) noexcept {
     if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
@@ -95,12 +96,14 @@ class SqlValueAccess {
     value.data_.integer = integer;
     value.type_ = SqlValueType::Integer;
     value.flags_ = 0U;
+    value.subtype_ = 0U;
   }
   static void SetReal(SqlValue& value, double real) noexcept {
     if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
       value.ReleaseNonRetainedStorage();
     }
     value.flags_ = 0U;
+    value.subtype_ = 0U;
     if (!std::isnan(real)) {
       value.data_.real = real;
       value.type_ = SqlValueType::Real;
@@ -115,10 +118,12 @@ class SqlValueAccess {
     }
     value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
+    value.subtype_ = 0U;
   }
   static void ClearForReuse(SqlValue& value, std::size_t max_retained_bytes = 256U) noexcept {
     value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
+    value.subtype_ = 0U;
     if (value.storage_kind_ == SqlValue::StorageKind::None) {
       return;
     }
@@ -146,27 +151,31 @@ class SqlValueAccess {
     if (&destination == &source) {
       return;
     }
+    const std::uint8_t st = source.subtype_;
     switch (source.type_) {
       case SqlValueType::Null:
         SetNull(destination);
+        destination.subtype_ = st;
         return;
       case SqlValueType::Integer:
         SetInteger(destination, source.data_.integer);
+        destination.subtype_ = st;
         return;
       case SqlValueType::Real:
         SetReal(destination, source.data_.real);
+        destination.subtype_ = st;
         return;
       case SqlValueType::Text: {
         const char* const text_ptr = source.data_.text;
         const std::size_t text_size = source.size_;
-        const auto json_bit = static_cast<std::uint8_t>(source.flags_ & SqlValue::kFlagJsonSubtype);
         if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
           destination.ReleaseNonRetainedStorage();
         }
         destination.data_.text = text_ptr;
         destination.size_ = text_size;
         destination.type_ = SqlValueType::Text;
-        destination.flags_ = static_cast<std::uint8_t>(SqlValue::kFlagStaticBorrow | json_bit);
+        destination.flags_ = SqlValue::kFlagStaticBorrow;
+        destination.subtype_ = st;
         return;
       }
       case SqlValueType::Blob: {
@@ -179,6 +188,7 @@ class SqlValueAccess {
         destination.size_ = blob_size;
         destination.type_ = SqlValueType::Blob;
         destination.flags_ = SqlValue::kFlagStaticBorrow;
+        destination.subtype_ = st;
         return;
       }
     }
@@ -195,6 +205,7 @@ class SqlValueAccess {
     destination.size_ = source.size();
     destination.type_ = SqlValueType::Blob;
     destination.flags_ = SqlValue::kFlagStaticBorrow;
+    destination.subtype_ = 0U;
   }
 
   [[nodiscard]] static Result<ByteView> RetainBytes(ByteBuffer& storage, ByteView source,

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "json1_internal.hpp"
+#include "jsonb_codec.hpp"
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
@@ -187,16 +188,31 @@ class JsonVtabCursor final : public VirtualTableCursor {
     if (args[arg_idx].type() == SqlValueType::Null) {
       return {};
     }
-    auto json_text = SqlValueToInputJsonText(args[arg_idx++]);
-    if (!json_text.has_value()) {
-      return std::unexpected(std::move(json_text.error()));
+    std::optional<JsonDocument> parsed_doc;
+    if (args[arg_idx].type() == SqlValueType::Blob &&
+        IsSuperficialJsonb(args[arg_idx].blob_value().value_or(ByteView{}))) {
+      const SqlValue& blob_arg = args[arg_idx++];
+      json_arg_ = blob_arg.Clone();
+      auto decoded = DecodeJsonb(blob_arg.blob_value().value_or(ByteView{}));
+      if (!decoded.has_value()) {
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, std::move(decoded.error().message)));
+      }
+      parsed_doc.emplace(std::move(*decoded));
+    } else {
+      auto json_text = SqlValueToInputJsonText(args[arg_idx++]);
+      if (!json_text.has_value()) {
+        return std::unexpected(std::move(json_text.error()));
+      }
+      json_arg_ = SqlValue::Text(*json_text);
+      auto parsed = ParseJson(*json_text, kParseDefault);
+      if (!parsed.has_value()) {
+        return std::unexpected(
+            Error::Create(ErrorCode::Generic, std::move(parsed.error().message)));
+      }
+      parsed_doc.emplace(std::move(*parsed));
     }
-    json_arg_ = SqlValue::Text(*json_text);
-    auto parsed = ParseJson(*json_text, kParseDefault);
-    if (!parsed.has_value()) {
-      return std::unexpected(Error::Create(ErrorCode::Generic, std::move(parsed.error().message)));
-    }
-    const JsonDocument& doc = *parsed;
+    const JsonDocument& doc = *parsed_doc;
 
     JsonPath start_path;
     std::string raw_root_str;

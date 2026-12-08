@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -183,8 +184,10 @@ TEST(Json1, BuildersSubtypesTypeAndLength) {
   EXPECT_TRUE(ExpectQueryError(db, "SELECT json_object('a')"));
   EXPECT_TRUE(ExpectQueryError(db, "SELECT json_object(1, 'x')"));
   EXPECT_TRUE(ExpectQueryError(db, "SELECT json_object(NULL, 'x')"));
-  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_array(X'01')"));
-  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_quote(X'01')"));
+  EXPECT_EQ(QueryOne(db, "SELECT json_array(X'01')"), "[true]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_quote(X'01')"), "true");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_array(X'DEADBEEF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_quote(X'DEADBEEF')"));
 
   // Subtype preserved through COALESCE / CASE.
   EXPECT_EQ(QueryOne(db, "SELECT json_array(COALESCE(NULL, json('{\"x\":1}')))"), R"([{"x":1}])");
@@ -530,6 +533,315 @@ TEST(Json1, AdversarialReviewRegressions) {
                       "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM win ORDER BY x"),
             (std::vector<std::vector<std::string>>{
                 {"10", "[10]"}, {"20", "[10,20]"}, {"30", "[20,30]"}}));
+}
+
+TEST(Json1, JsonbEncodingDecodingFunctionsAndInterop) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  // Exact SQLite 3.54.0 byte-for-byte JSONB encoding for scalars, strings, arrays, and objects.
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT hex(jsonb('null')), hex(jsonb('true')), hex(jsonb('false')), "
+                      "hex(jsonb('0')), hex(jsonb('42')), hex(jsonb('-123')), "
+                      "hex(jsonb('1.5')), hex(jsonb('\"\"')), hex(jsonb('\"hello\"')), "
+                      "hex(jsonb('\"a\\nb\"')), hex(jsonb('[]')), hex(jsonb('[1,2]')), "
+                      "hex(jsonb('{}')), hex(jsonb('{\"a\":1}'))"),
+            (std::vector<std::vector<std::string>>{{
+                "00",
+                "01",
+                "02",
+                "1330",
+                "233432",
+                "432D313233",
+                "35312E35",
+                "07",
+                "5768656C6C6F",
+                "48615C6E62",
+                "0B",
+                "4B13311332",
+                "0C",
+                "4C17611331",
+            }}));
+  // Size header boundaries: 11B inline, 12B 1-byte header, 150B 1-byte header, 300B 2-byte header.
+  EXPECT_EQ(QueryOne(db, "SELECT hex(jsonb('\"12345678901\"'))"), "B73132333435363738393031");
+  EXPECT_EQ(QueryOne(db, "SELECT hex(jsonb('\"123456789012\"'))"), "C70C313233343536373839303132");
+  EXPECT_EQ(QueryOne(db,
+                     "SELECT substr(hex(jsonb('\"' || replace(hex(zeroblob(150)), '00', 'a') || "
+                     "'\"')), 1, 6)"),
+            "C79661");
+  EXPECT_EQ(QueryOne(db,
+                     "SELECT substr(hex(jsonb('\"' || replace(hex(zeroblob(300)), '00', 'a') || "
+                     "'\"')), 1, 6)"),
+            "D7012C");
+  EXPECT_EQ(QueryOne(db, "SELECT hex(jsonb(X'7B7D'))"), "0C");
+  EXPECT_EQ(QueryOne(db, "SELECT typeof(jsonb('1')), jsonb(NULL)"), "blob");
+  EXPECT_EQ(QueryRows(db, "SELECT jsonb(NULL), hex(jsonb(123)), hex(jsonb(1.5))"),
+            (std::vector<std::vector<std::string>>{{"NULL", "33313233", "35312E35"}}));
+
+  // Decoding ALL 13 SQLite JSONB element types (including INT5, FLOAT5, TEXT5, TEXTRAW, non-minimal
+  // sizes).
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json(X'4430783161'), json(X'542D30783161'), "
+                      "json(X'262E35'), json(X'26312E'), "
+                      "json(X'495C783431'), json(X'39612262'), "
+                      "json(X'1A22'), json(X'C70161'), "
+                      "json(X'D7000161'), json(X'E70000000161'), json(X'F7000000000000000161')"),
+            (std::vector<std::vector<std::string>>{{
+                "26",
+                "-26",
+                "0.5",
+                "1.0",
+                R"("A")",
+                R"("a\"b")",
+                R"("\"")",
+                R"("a")",
+                R"("a")",
+                R"("a")",
+                R"("a")",
+            }}));
+
+  // json_valid(X, 1..15) matrix: RFC8259 (1), JSON5 (2), JSONB superficial (4), JSONB strict (8).
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_valid(jsonb('{}')), json_valid(jsonb('{}'), 1), "
+                      "json_valid(jsonb('{}'), 4), json_valid(jsonb('{}'), 8), "
+                      "json_valid('{}', 4), json_valid('{}', 8), json_valid('{}', 5), "
+                      "json_valid(jsonb('{}'), 5), json_valid(X'2BFFFF', 4), "
+                      "json_valid(X'2BFFFF', 8), json_valid(X'1C00', 4), json_valid(X'1C00', 8), "
+                      "json_valid(X'1722', 4), json_valid(X'1722', 8), "
+                      "json_valid(X'1A22', 8), json_valid(X'1922', 8), "
+                      "json_valid(X'1822', 8), json_valid(X'1531', 8), json_valid(X'33312E35', 8)"),
+            (std::vector<std::vector<std::string>>{{
+                "0", "0", "1", "1", "0", "0", "1", "1", "1", "0",
+                "1", "0", "1", "0", "1", "1", "0", "0", "0",
+            }}));
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_valid(X'0D', 4), json_valid(X'0000', 4), "
+                      "json_valid(X'1041', 4), json_valid(X'', 4), json_valid(X'FF', 8)"),
+            (std::vector<std::vector<std::string>>{{"0", "0", "0", "0", "0"}}));
+
+  // json_error_position on valid and malformed JSONB.
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_error_position(jsonb('{\"a\":[1,2]}')), "
+                      "json_error_position(X''), json_error_position(X'FF'), "
+                      "json_error_position(X'2BFFFF'), json_error_position(X'4B1331FF'), "
+                      "json_error_position(X'1722'), json_error_position(X'1C00')"),
+            (std::vector<std::vector<std::string>>{{"0", "1", "1", "2", "1", "2", "2"}}));
+
+  // All 12 jsonb_* functions.
+  EXPECT_EQ(QueryOne(db, "SELECT hex(jsonb_array(1, 'hi', NULL))"), "6B133127686900");
+  EXPECT_EQ(QueryOne(db, "SELECT hex(jsonb_object('k', 99))"), "5C176B233939");
+  EXPECT_EQ(QueryOne(db, "SELECT json(jsonb_array(jsonb('[1,2]'), json('[3,4]'), 'a\"b'))"),
+            R"([[1,2],[3,4],"a\"b"])");
+  EXPECT_EQ(QueryOne(db, "SELECT json(jsonb_insert(jsonb('[1,2]'), '$[#]', 3))"), "[1,2,3]");
+  EXPECT_EQ(QueryOne(db, "SELECT json(jsonb_array_insert(jsonb('[1,3]'), '$[1]', 2))"), "[1,2,3]");
+  EXPECT_EQ(QueryOne(db, "SELECT json(jsonb_replace(jsonb('{\"a\":1}'), '$.a', 9))"), R"({"a":9})");
+  EXPECT_EQ(QueryOne(db, "SELECT json(jsonb_set(jsonb('{\"a\":1}'), '$.b', jsonb('[1,2]')))"),
+            R"({"a":1,"b":[1,2]})");
+  EXPECT_EQ(QueryOne(db, "SELECT json(jsonb_remove(jsonb('[1,2,3]'), '$[1]'))"), "[1,3]");
+  EXPECT_EQ(
+      QueryOne(
+          db,
+          "SELECT json(jsonb_patch(jsonb('{\"a\":1,\"b\":2}'), jsonb('{\"b\":null,\"c\":3}')))"),
+      R"({"a":1,"c":3})");
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT typeof(jsonb_extract(jsonb('{\"a\":1,\"b\":[2,3]}'), '$.a')), "
+                      "jsonb_extract(jsonb('{\"a\":1,\"b\":[2,3]}'), '$.a'), "
+                      "typeof(jsonb_extract(jsonb('{\"a\":1,\"b\":[2,3]}'), '$.b')), "
+                      "hex(jsonb_extract(jsonb('{\"a\":1,\"b\":[2,3]}'), '$.b')), "
+                      "typeof(jsonb_extract(jsonb('{\"a\":1,\"b\":2}'), '$.a', '$.b')), "
+                      "json(jsonb_extract(jsonb('{\"a\":1,\"b\":2}'), '$.a', '$.b')), "
+                      "jsonb_extract(jsonb('{\"a\":1}'), NULL), "
+                      "jsonb_extract(jsonb('{\"a\":1}'), '$.a', NULL)"),
+            (std::vector<std::vector<std::string>>{{
+                "integer",
+                "1",
+                "blob",
+                "4B13321333",
+                "blob",
+                "[1,2]",
+                "NULL",
+                "NULL",
+            }}));
+
+  // jsonb_group_array / jsonb_group_object (global, empty, GROUP BY, window + sliding frame).
+  EXPECT_EQ(QueryOne(db, "SELECT hex(jsonb_group_array(x)) FROM (SELECT 1 AS x WHERE 0)"), "0B");
+  EXPECT_EQ(QueryOne(db, "SELECT hex(jsonb_group_object('a', 1)) FROM (SELECT 1 WHERE 0)"), "0C");
+  Exec(db, "CREATE TABLE jb_agg(grp TEXT, k TEXT, v INT)");
+  Exec(db,
+       "INSERT INTO jb_agg VALUES ('g1', 'a', 1), ('g1', 'b', 2), ('g1', NULL, 9), ('g2', 'c', 3)");
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT grp, typeof(jsonb_group_array(v)), json(jsonb_group_array(v)), "
+                      "json(jsonb_group_object(k, v)) FROM jb_agg GROUP BY grp ORDER BY grp"),
+            (std::vector<std::vector<std::string>>{
+                {"g1", "blob", "[1,2,9]", R"({"a":1,"b":2})"},
+                {"g2", "blob", "[3]", R"({"c":3})"},
+            }));
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT v, json(jsonb_group_array(v) OVER (ORDER BY v "
+                      "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) "
+                      "FROM jb_agg WHERE grp='g1' ORDER BY v"),
+            (std::vector<std::vector<std::string>>{
+                {"1", "[1]"},
+                {"2", "[1,2]"},
+                {"9", "[2,9]"},
+            }));
+  EXPECT_EQ(QueryOne(db, "SELECT json_array(json_group_array(1) OVER ())"), "[[1]]");
+
+  // Table-stored JSONB (no subtype) round-trips seamlessly through all JSON/JSONB functions & TVFs.
+  Exec(db, "CREATE TABLE jb_store(id INT, doc BLOB)");
+  Exec(db, "INSERT INTO jb_store VALUES (1, jsonb('{\"a\":[10,20],\"b\":\"hi\"}'))");
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json(doc), json_type(doc, '$.a'), json_array_length(doc, '$.a'), "
+                      "doc -> '$.b', doc ->> '$.b', json_array(doc), json_quote(doc), "
+                      "json(jsonb_array(doc)), json_set('{}', '$.x', doc), "
+                      "json(jsonb_set(jsonb('{}'), '$.x', doc)) FROM jb_store"),
+            (std::vector<std::vector<std::string>>{{
+                R"({"a":[10,20],"b":"hi"})",
+                "array",
+                "2",
+                R"("hi")",
+                "hi",
+                R"([{"a":[10,20],"b":"hi"}])",
+                R"({"a":[10,20],"b":"hi"})",
+                R"([{"a":[10,20],"b":"hi"}])",
+                R"({"x":{"a":[10,20],"b":"hi"}})",
+                R"({"x":{"a":[10,20],"b":"hi"}})",
+            }}));
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT key, typeof(value), value, type, typeof(json) "
+                      "FROM json_each((SELECT doc FROM jb_store))"),
+            (std::vector<std::vector<std::string>>{
+                {"a", "text", "[10,20]", "array", "blob"},
+                {"b", "text", "hi", "text", "blob"},
+            }));
+  EXPECT_EQ(QueryRows(db, "SELECT fullkey, type, value FROM json_tree(jsonb('{\"a\":[1]}'))"),
+            (std::vector<std::vector<std::string>>{
+                {"$", "object", R"({"a":[1]})"},
+                {"$.a", "array", "[1]"},
+                {"$.a[0]", "integer", "1"},
+            }));
+
+  // Malformed & non-JSONB BLOB error boundaries.
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json(X'DEADBEEF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT jsonb(X'DEADBEEF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_array(X'DEADBEEF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT jsonb_array(X'DEADBEEF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_quote(X'DEADBEEF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_array(X'2BFFFF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT jsonb_array(X'2BFFFF')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT jsonb_object(1, 2)"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT jsonb_object('a')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT * FROM json_each(X'DEADBEEF')"));
+
+  // Round 1 Audit Regressions:
+  // P0-1: Text JSON stored as BLOB starting with '[', '{', or '0'..'9' disambiguates cleanly.
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json(CAST('[1,23]' AS BLOB)), json(CAST('{\"a\":12}' AS BLOB)), "
+                      "json(CAST('31.5' AS BLOB)), hex(jsonb(CAST('[1,23]' AS BLOB))), "
+                      "hex(jsonb(CAST('{\"a\":12}' AS BLOB))), "
+                      "json_valid(CAST('[1,23]' AS BLOB), 1), "
+                      "json_valid(CAST('[1,23]' AS BLOB), 4), "
+                      "json_error_position(CAST('[1,23]' AS BLOB))"),
+            (std::vector<std::vector<std::string>>{{
+                "[1,23]",
+                R"({"a":12})",
+                "31.5",
+                "5B1331233233",
+                "5C1761233132",
+                "1",
+                "0",
+                "0",
+            }}));
+  EXPECT_EQ(QueryRows(db, "SELECT key, value FROM json_each(CAST('[1,23]' AS BLOB))"),
+            (std::vector<std::vector<std::string>>{{"0", "1"}, {"1", "23"}}));
+
+  // P0-2: json_valid bitmask OR semantics when both flag 4 and flag 8 are set (flags 12..15).
+  EXPECT_EQ(QueryRows(db, "SELECT json_valid(X'2BFFFF', 12), json_valid(X'2BFFFF', 15)"),
+            (std::vector<std::vector<std::string>>{{"1", "1"}}));
+
+  // P0-3: Multi-byte zero-payload headers for NULL/TRUE/FALSE accepted by flag 4, rejected by 8.
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_valid(X'C000', 4), json_valid(X'C000', 8), "
+                      "json_error_position(X'C000'), json_valid(X'C100', 8), "
+                      "json_valid(X'C200', 8), json_valid(X'D00000', 8), "
+                      "json_valid(X'E000000000', 8), json_valid(X'F00000000000000000', 8)"),
+            (std::vector<std::vector<std::string>>{{"1", "0", "1", "0", "0", "0", "0", "0"}}));
+
+  // P0-4: Exact JSONB depth limit (1000 nested empty arrays valid, 1001 invalid;
+  // 999 arrays around scalar valid, 1000 arrays around scalar invalid).
+  const auto build_nested_jsonb_hex = [](std::size_t depth, std::string_view inner_hex) {
+    std::string cur{inner_hex};
+    for (std::size_t i = 0U; i < depth; ++i) {
+      const std::size_t payload_bytes = cur.size() / 2U;
+      char hdr[16]{};
+      int hdr_len = 0;
+      if (payload_bytes <= 11U) {
+        hdr_len = std::snprintf(hdr, sizeof(hdr), "%02X",
+                                static_cast<unsigned int>((payload_bytes << 4U) | 0x0BU));
+      } else if (payload_bytes <= 0xFFU) {
+        hdr_len =
+            std::snprintf(hdr, sizeof(hdr), "CB%02X", static_cast<unsigned int>(payload_bytes));
+      } else {
+        hdr_len =
+            std::snprintf(hdr, sizeof(hdr), "DB%04X", static_cast<unsigned int>(payload_bytes));
+      }
+      cur = std::string{hdr, static_cast<std::size_t>(hdr_len)} + cur;
+    }
+    return cur;
+  };
+  EXPECT_EQ(QueryOne(db, "SELECT json_valid(X'" + build_nested_jsonb_hex(999U, "0B") + "', 8)"),
+            "1");
+  EXPECT_EQ(QueryOne(db, "SELECT json_valid(X'" + build_nested_jsonb_hex(1000U, "0B") + "', 8)"),
+            "0");
+  EXPECT_EQ(QueryOne(db, "SELECT json_valid(X'" + build_nested_jsonb_hex(999U, "1331") + "', 8)"),
+            "1");
+  EXPECT_EQ(QueryOne(db, "SELECT json_valid(X'" + build_nested_jsonb_hex(1000U, "1331") + "', 8)"),
+            "0");
+
+  // P0-5 & R2-P0-2: kJsonbFloat5 leading-zero floats decode AND re-encode validly as kJsonbFloat5.
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_valid(X'4630312E35', 8), json(X'4630312E35'), "
+                      "json_valid(X'562D30312E35', 8), json(X'562D30312E35'), "
+                      "hex(jsonb_set(jsonb('{\"a\":1}'), '$.a', X'4630312E35')), "
+                      "json_valid(jsonb_set(jsonb('{\"a\":1}'), '$.a', X'4630312E35'), 8), "
+                      "json(jsonb_set(jsonb('{\"a\":1}'), '$.a', X'4630312E35')), "
+                      "json(jsonb_set(jsonb('{\"a\":1}'), '$.a', X'562D30312E35'))"),
+            (std::vector<std::vector<std::string>>{{
+                "1",
+                "01.5",
+                "1",
+                "-01.5",
+                "7C17614630312E35",
+                "1",
+                R"({"a":01.5})",
+                R"({"a":-01.5})",
+            }}));
+
+  // P0-6: Built-in navigation and min/max window functions strip subtypes, while
+  // json_group_array() and passthrough columns preserve them.
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_array(first_value(json('[1]')) OVER ()), "
+                      "json_array(last_value(json('[1]')) OVER ()), "
+                      "json_array(nth_value(json('[1]'), 1) OVER ()), "
+                      "json_array(lag(json('[1]'), 0) OVER ()), "
+                      "json_array(lag(1, 1, json('[1]')) OVER ()), "
+                      "json_array(lead(json('[1]'), 0) OVER ()), "
+                      "json_array(min(json('[1]')) OVER ()), "
+                      "json_array(max(json('[1]')) OVER ()), "
+                      "json_array(json_group_array(json('[1]')) OVER ()), "
+                      "json_array(json('[1]')), row_number() OVER ()"),
+            (std::vector<std::vector<std::string>>{{
+                R"(["[1]"])",
+                R"(["[1]"])",
+                R"(["[1]"])",
+                R"(["[1]"])",
+                R"(["[1]"])",
+                R"(["[1]"])",
+                R"(["[1]"])",
+                R"(["[1]"])",
+                "[[[1]]]",
+                "[[1]]",
+                "1",
+            }}));
 }
 
 }  // namespace

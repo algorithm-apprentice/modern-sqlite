@@ -311,6 +311,17 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
         if (!value.has_value()) {
           return std::unexpected(std::move(value.error()));
         }
+        if (operation.input_relation.value() < relation_subtypes_.size()) {
+          const WindowRelationSubtypeState& in_sub =
+              relation_subtypes_[operation.input_relation.value()];
+          if (!in_sub.subtypes.empty() && row_count < in_sub.row_count &&
+              col < in_sub.field_count) {
+            const std::uint8_t st = in_sub.subtypes[(row_count * in_sub.field_count) + col];
+            if (st != 0U) {
+              value->set_subtype(st);
+            }
+          }
+        }
         flat_rows.push_back(std::move(*value));
       }
       ++row_count;
@@ -320,6 +331,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       }
     }
     // Release input relation slabs back to TemporaryMemoryAccount before writing output.
+    ClearRelationSubtypes(operation.input_relation);
     input.Close();
 
     if (row_count == 0U) {
@@ -645,7 +657,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
           const auto row_at = [&](std::size_t r) noexcept -> const SqlValue* {
             return row_ptr(order[p_begin + r]);
           };
+          const bool strip_result_subtype =
+              inv.kind != BytecodeWindowFunctionKind::Aggregate ||
+              (inv_rt.aggregate_function != nullptr &&
+               inv_rt.aggregate_function->extremum_kind() != AggregateExtremumKind::None);
           const auto set_result = [&](std::size_t r, SqlValue val) noexcept {
+            if (strip_result_subtype) {
+              val.set_subtype(0U);
+            }
             flat_results[(order[p_begin + r] * inv_count) + inv_idx] = std::move(val);
           };
 
@@ -1263,6 +1282,10 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       auto appended = output.AppendRow(out_row);
       if (!appended.has_value()) {
         return std::unexpected(std::move(appended.error()));
+      }
+      if (auto sub_st = RecordRelationRowSubtypes(operation.output_relation, out_row);
+          !sub_st.has_value()) {
+        return std::unexpected(std::move(sub_st.error()));
       }
     }
     return std::nullopt;

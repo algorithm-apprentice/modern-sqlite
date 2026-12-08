@@ -424,6 +424,14 @@ TEST(AggregateFunctionRegistryTest, PublishesCoreMetadataAndSeparateScalarResolu
                         .argument_count = 2,
                         .uses_collation = false,
                         .extremum = AggregateExtremumKind::None},
+      ExpectedAggregate{.name = "jsonb_group_array",
+                        .argument_count = 1,
+                        .uses_collation = false,
+                        .extremum = AggregateExtremumKind::None},
+      ExpectedAggregate{.name = "jsonb_group_object",
+                        .argument_count = 2,
+                        .uses_collation = false,
+                        .extremum = AggregateExtremumKind::None},
   };
 
   EXPECT_EQ(expected.size(), CoreFunctionRegistry().aggregate_functions().size());
