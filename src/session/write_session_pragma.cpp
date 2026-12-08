@@ -871,6 +871,95 @@ class LiveIntegrityRunner final {
                                                      const CatalogIndex& idx,
                                                      IndexComparisonInfo full_cmp) {
     if (idx.partial_predicate.has_value()) {
+      if (tbl.without_rowid) {
+        return {};
+      }
+      const auto rowid_ref = trigger_internal::RowIdReferenceForTable(tbl);
+      if (!rowid_ref.has_value()) {
+        return {};
+      }
+      auto idx_cursor =
+          IndexBtreeCursor::Open(database_, PageNumber{idx.root_page.value}, std::move(full_cmp));
+      if (!idx_cursor.has_value()) {
+        if (IsFatalRuntimeError(idx_cursor.error().code())) {
+          return std::unexpected(std::move(idx_cursor.error()));
+        }
+        AddIssue("Index " + idx.name + ": unable to open cursor for cross-check");
+        return {};
+      }
+      std::string sql = "SELECT ";
+      for (std::size_t t = 0U; t < idx.terms.size(); ++t) {
+        if (t > 0U) {
+          sql.append(", ");
+        }
+        const CatalogIndexTerm& term = idx.terms[t];
+        if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
+          sql.append(QuoteIdent(tbl.columns[col_id->value].name));
+        } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
+          sql.append(*rowid_ref);
+        } else {
+          const auto& expr = std::get<SchemaExpression>(term.target);
+          const SyntaxTree& def_tree = catalog_->definition(expr.definition);
+          sql.push_back('(');
+          sql.append(SliceSpan(def_tree, def_tree.expression(expr.expression).span));
+          sql.push_back(')');
+        }
+      }
+      const SyntaxTree& pred_tree = catalog_->definition(idx.partial_predicate->definition);
+      const std::string_view where_sql =
+          SliceSpan(pred_tree, pred_tree.expression(idx.partial_predicate->expression).span);
+      const std::string tbl_sql = tbl.database_index == kMainDatabaseIndex
+                                      ? QualifiedTargetSql(*catalog_, tbl.name)
+                                      : QuoteIdent(tbl.schema_name) + "." + QuoteIdent(tbl.name);
+      sql.append(" FROM " + tbl_sql + " NOT INDEXED WHERE (" + std::string{where_sql} + ")");
+      const VmAttachedDatabase extra_db_entry{
+          .database_index = database_index_,
+          .database = &database_,
+          .pager = &pager_,
+          .writer = nullptr,
+      };
+      const std::span<const VmAttachedDatabase> extra_dbs =
+          database_index_ != kMainDatabaseIndex
+              ? std::span<const VmAttachedDatabase>{&extra_db_entry, 1U}
+              : std::span<const VmAttachedDatabase>{};
+      auto rows =
+          RunReadOnlyQuery(catalog_, catalog_generation_, main_database_, temporary_storage_,
+                           interrupted_, sql, {}, registrations_, extra_dbs);
+      if (!rows.has_value()) {
+        if (IsFatalRuntimeError(rows.error().code())) {
+          return std::unexpected(std::move(rows.error()));
+        }
+        AddIssue("partial index membership check failed for index " + idx.name);
+        return {};
+      }
+      for (const std::vector<SqlValue>& key_vals : rows->rows) {
+        if (ReachedLimit()) {
+          break;
+        }
+        auto found = idx_cursor->Seek(key_vals, BtreeSeekMode::GreaterOrEqual);
+        if (!found.has_value()) {
+          if (IsFatalRuntimeError(found.error().code())) {
+            return std::unexpected(std::move(found.error()));
+          }
+          AddIssue("Index " + idx.name + ": seek failed during cross-check");
+          return {};
+        }
+        bool matched = false;
+        if (*found) {
+          auto cmp = idx_cursor->CompareCurrent(key_vals);
+          if (!cmp.has_value()) {
+            if (IsFatalRuntimeError(cmp.error().code())) {
+              return std::unexpected(std::move(cmp.error()));
+            }
+            AddIssue("Index " + idx.name + ": key comparison failed during cross-check");
+            return {};
+          }
+          matched = (*cmp == std::weak_ordering::equivalent);
+        }
+        if (!matched) {
+          AddIssue("row missing from index " + idx.name);
+        }
+      }
       return {};
     }
     for (const CatalogIndexTerm& term : idx.terms) {
@@ -1147,8 +1236,8 @@ class LiveIntegrityRunner final {
               database_index_ != kMainDatabaseIndex
                   ? std::span<const VmAttachedDatabase>{&extra_db_entry, 1U}
                   : std::span<const VmAttachedDatabase>{};
-          const std::string cnt_sql =
-              "SELECT count(*) FROM " + tbl_sql + " WHERE " + std::string{where_sql};
+          const std::string cnt_sql = "SELECT count(*) FROM " + tbl_sql + " NOT INDEXED WHERE (" +
+                                      std::string{where_sql} + ")";
           auto res =
               RunReadOnlyQuery(catalog_, catalog_generation_, main_database_, temporary_storage_,
                                interrupted_, cnt_sql, {}, registrations_, extra_dbs);

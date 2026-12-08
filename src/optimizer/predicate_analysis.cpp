@@ -1336,7 +1336,7 @@ std::uint64_t DerivedIndexRowSize(const CatalogSnapshot& catalog,
 
 bool IsSupportedIndexShape(const BoundQueryView& bound_select, const CatalogTable& table,
                            const CatalogIndex& index) noexcept {
-  if (table.without_rowid || index.partial_predicate.has_value() || index.key_term_count == 0U ||
+  if (table.without_rowid || index.key_term_count == 0U ||
       index.key_term_count > std::numeric_limits<std::uint32_t>::max() ||
       index.key_term_count >= index.terms.size() ||
       index.terms.size() != index.key_term_count + 1U ||
@@ -1504,6 +1504,9 @@ LogEst DefaultPrefixLogEst(std::size_t equality_count) noexcept {
 std::uint64_t IndexCardinality(const CatalogIndex& index, std::uint64_t table_rows) noexcept {
   if (index.statistics.has_stat1 && !index.statistics.rows_per_prefix.empty()) {
     return index.statistics.rows_per_prefix.front();
+  }
+  if (index.partial_predicate.has_value()) {
+    return std::max<std::uint64_t>(1U, table_rows / 4U);
   }
   return table_rows;
 }

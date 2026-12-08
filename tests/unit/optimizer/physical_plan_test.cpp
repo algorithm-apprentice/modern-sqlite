@@ -4313,14 +4313,31 @@ TEST(PhysicalPlan, HonorsIndexedByAndNotIndexedHints) {
   EXPECT_EQ(PhysicalAccessKind::IndexScan, forced.selected_candidate()->kind);
   EXPECT_EQ(IndexId{2}, forced.selected_candidate()->index);
 
-  // INDEXED BY targeting an unsupported partial index fails optimization cleanly.
-  BindSelectResult partial_bound = BindSelectStatement(
-      ParseTree("SELECT Category FROM Items INDEXED BY items_partial WHERE Flag=1"), catalog);
-  ASSERT_TRUE(partial_bound.has_value());
-  BuildLogicalPlanResult partial_logical = BuildLogicalPlan(std::move(*partial_bound));
-  ASSERT_TRUE(partial_logical.has_value());
-  OptimizeLogicalPlanResult partial_physical = OptimizeLogicalPlan(std::move(*partial_logical));
-  EXPECT_FALSE(partial_physical.has_value());
+  // INDEXED BY targeting a partial index succeeds when WHERE implies the partial predicate,
+  // and fails cleanly when WHERE does not imply it.
+  const PhysicalPlan partial_ok =
+      OptimizeOrThrow("SELECT Category FROM Items INDEXED BY items_partial WHERE Flag=1", catalog);
+  EXPECT_EQ(PhysicalAccessKind::IndexScan, partial_ok.selected_candidate()->kind);
+  ASSERT_TRUE(partial_ok.selected_candidate()->index.has_value());
+  EXPECT_EQ("items_partial", catalog->index(*partial_ok.selected_candidate()->index).name);
+
+  BindSelectResult partial_bound_miss = BindSelectStatement(
+      ParseTree("SELECT Category FROM Items INDEXED BY items_partial WHERE Flag=2"), catalog);
+  ASSERT_TRUE(partial_bound_miss.has_value());
+  BuildLogicalPlanResult partial_logical_miss = BuildLogicalPlan(std::move(*partial_bound_miss));
+  ASSERT_TRUE(partial_logical_miss.has_value());
+  OptimizeLogicalPlanResult partial_physical_miss =
+      OptimizeLogicalPlan(std::move(*partial_logical_miss));
+  EXPECT_FALSE(partial_physical_miss.has_value());
+
+  BindSelectResult partial_bound_none = BindSelectStatement(
+      ParseTree("SELECT Category FROM Items INDEXED BY items_partial"), catalog);
+  ASSERT_TRUE(partial_bound_none.has_value());
+  BuildLogicalPlanResult partial_logical_none = BuildLogicalPlan(std::move(*partial_bound_none));
+  ASSERT_TRUE(partial_logical_none.has_value());
+  OptimizeLogicalPlanResult partial_physical_none =
+      OptimizeLogicalPlan(std::move(*partial_logical_none));
+  EXPECT_FALSE(partial_physical_none.has_value());
 }
 
 TEST(PhysicalPlan, PreservesPriorGuardsWhenPredicateBecomesEmpty) {
@@ -4470,6 +4487,53 @@ TEST(PhysicalPlan, RejectsMovedFromLogicalInput) {
 
   const OptimizeLogicalPlanResult recovered = OptimizeLogicalPlan(std::move(retained));
   EXPECT_TRUE(recovered.has_value());
+}
+
+TEST(PhysicalPlan, PartialIndexImplicationAndOuterJoinSafety) {
+  const CatalogSnapshotPtr catalog = IndexedCatalog();
+
+  // Range search on Category with Flag=1 implied: optimizer picks items_partial.
+  const PhysicalPlan implied_range =
+      OptimizeOrThrow("SELECT Category FROM Items WHERE Flag=1 AND Category>'a'", catalog);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(implied_range).find("items_partial"))
+      << ExplainPhysicalPlan(implied_range);
+
+  // Conjunction implying Flag=1: optimizer picks items_partial with key search on Category.
+  const PhysicalPlan implied_and =
+      OptimizeOrThrow("SELECT id FROM Items WHERE Flag=1 AND Category='books'", catalog);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(implied_and).find("items_partial"))
+      << ExplainPhysicalPlan(implied_and);
+
+  // Disjunction where BOTH branches imply Flag=1: INDEXED BY items_partial succeeds.
+  const PhysicalPlan implied_or = OptimizeOrThrow(
+      "SELECT Category FROM Items INDEXED BY items_partial "
+      "WHERE (Flag=1 AND Category='a') OR (Flag=1 AND Category='b')",
+      catalog);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(implied_or).find("items_partial"))
+      << ExplainPhysicalPlan(implied_or);
+
+  // Non-implied predicates MUST NOT use items_partial (and reject INDEXED BY items_partial).
+  for (const std::string_view bad_sql : {
+           "SELECT Category FROM Items INDEXED BY items_partial WHERE Flag=2",
+           "SELECT Category FROM Items INDEXED BY items_partial WHERE Flag=1 OR Flag=2",
+           "SELECT Category FROM Items INDEXED BY items_partial WHERE Flag IS NULL",
+           "SELECT a.id, b.id FROM Items AS a INDEXED BY items_partial "
+           "LEFT JOIN Items AS b ON a.id = b.id AND a.Flag = 1",
+       }) {
+    BindSelectResult bound = BindSelectStatement(ParseTree(bad_sql), catalog);
+    ASSERT_TRUE(bound.has_value()) << bad_sql;
+    BuildLogicalPlanResult logical = BuildLogicalPlan(std::move(*bound));
+    ASSERT_TRUE(logical.has_value()) << bad_sql;
+    EXPECT_FALSE(OptimizeLogicalPlan(std::move(*logical)).has_value()) << bad_sql;
+  }
+
+  // Self LEFT JOIN on Category: ON b.Flag=1 CAN use items_partial on the right side!
+  const PhysicalPlan left_join_on_right = OptimizeOrThrow(
+      "SELECT a.id, b.Category FROM Items AS a LEFT JOIN Items AS b "
+      "ON a.Category = b.Category AND b.Flag = 1",
+      catalog);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(left_join_on_right).find("items_partial"))
+      << ExplainPhysicalPlan(left_join_on_right);
 }
 
 }  // namespace

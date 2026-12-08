@@ -349,6 +349,8 @@ struct ConflictDeleteIndexEntry {
   WriteCursorId index_cursor;
   // Nullopt means table rowid; otherwise 0-based table column index.
   std::vector<std::optional<std::uint32_t>> term_columns{};
+  bool partial = false;
+  bool has_virtual_column = false;
 };
 
 struct ConflictDeleteDescriptor {

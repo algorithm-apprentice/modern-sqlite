@@ -2033,6 +2033,30 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
       }
     }
   }
+  if (index.partial_predicate.has_value()) {
+    if (index.partial_references_rowid &&
+        std::ranges::any_of(update.assignments(), [](const BoundUpdateAssignment& assignment) {
+          return assignment.effective && assignment.target.rowid;
+        })) {
+      return true;
+    }
+    for (std::size_t col_idx = 0U;
+         col_idx < index.partial_references_column.size() && col_idx < target.columns.size();
+         ++col_idx) {
+      if (!index.partial_references_column[col_idx]) {
+        continue;
+      }
+      if (target.columns[col_idx].generated_kind != GeneratedColumnKind::None) {
+        return true;
+      }
+      const ColumnId ref_col = target.columns[col_idx].column;
+      for (const BoundUpdateAssignment& assignment : update.assignments()) {
+        if (assignment.effective && assignment.target.column == ref_col) {
+          return true;
+        }
+      }
+    }
+  }
   return false;
 }
 

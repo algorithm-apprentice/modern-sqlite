@@ -50,6 +50,7 @@ add_executable(
   unit/session/foreign_keys_test.cpp
   unit/session/upsert_returning_strict_test.cpp
   unit/session/generated_columns_test.cpp
+  unit/session/partial_index_test.cpp
   unit/session/alter_table_test.cpp
   unit/session/drop_table_ctas_test.cpp
   unit/session/temp_table_and_attach_test.cpp

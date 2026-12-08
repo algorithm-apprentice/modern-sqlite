@@ -154,6 +154,7 @@ LoweringResult<void> PlanLowerer::AddConflictDeleteDescriptor(const BoundMutatio
     const BoundIndexMaintenance& index = target.indexes[index_cursor.target_index];
     ConflictDeleteIndexEntry entry{
         .index_cursor = index_cursor.cursor,
+        .partial = index.partial_predicate.has_value(),
     };
     entry.term_columns.reserve(index.terms.size());
     for (const BoundIndexTerm& term : index.terms) {
@@ -162,6 +163,9 @@ LoweringResult<void> PlanLowerer::AddConflictDeleteDescriptor(const BoundMutatio
         if (!col_index.has_value()) {
           return std::unexpected(
               InternalFailure("conflict delete index term references unknown column"));
+        }
+        if (target.columns[*col_index].generated_kind == GeneratedColumnKind::Virtual) {
+          entry.has_virtual_column = true;
         }
         entry.term_columns.push_back(col_index);
       } else {
@@ -595,6 +599,86 @@ LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget
   return {};
 }
 
+LoweringResult<void> PlanLowerer::EmitPartialIndexGuard(const BoundMutationTarget& target,
+                                                        BoundExpressionId predicate,
+                                                        std::optional<RegisterId> values_first,
+                                                        RegisterId rowid_register,
+                                                        Label skip_label) {
+  const std::optional<CheckRegisterBinding> next_binding =
+      values_first.has_value() ? std::optional<CheckRegisterBinding>{CheckRegisterBinding{
+                                     .values_first = *values_first,
+                                     .rowid_register = rowid_register,
+                                     .source_column_begin = target.check_source_column_begin,
+                                     .column_count = target.columns.size(),
+                                     .rowid_alias = target.rowid_alias,
+                                 }}
+                               : check_register_binding_;
+  const ScopedRestore restore{
+      .slot = check_register_binding_,
+      .previous = std::exchange(check_register_binding_, next_binding),
+  };
+  auto result_reg = EmitExpressionAtHome(predicate);
+  if (!result_reg.has_value()) {
+    return std::unexpected(std::move(result_reg.error()));
+  }
+  auto jumped = ConvertProgramResult(
+      AssumeValue(builder_).EmitJumpIf(*result_reg, JumpCondition::IfFalseOrNull, skip_label),
+      "unable to emit partial index predicate branch");
+  if (!jumped.has_value()) {
+    return std::unexpected(std::move(jumped.error()));
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitGuardedIndexMutation(const BoundMutationTarget& target,
+                                                           const BoundIndexMaintenance& maintenance,
+                                                           WriteCursorId cursor,
+                                                           MutationIndexValueRegisters registers,
+                                                           bool is_insert) {
+  std::optional<Label> skip_index;
+  if (maintenance.partial_predicate.has_value()) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    skip_index = *label;
+    if (auto guard = EmitPartialIndexGuard(target, *maintenance.partial_predicate,
+                                           registers.first_values, registers.rowid, *skip_index);
+        !guard.has_value()) {
+      return guard;
+    }
+  }
+  auto key = EmitMutationIndexKey(target, maintenance, registers);
+  if (!key.has_value()) {
+    return std::unexpected(std::move(key.error()));
+  }
+  if (is_insert) {
+    if (auto inserted = Append(InsertIndexInstruction{
+            .cursor = cursor,
+            .first_value = AssumeValue(mutation_index_key_first_),
+            .value_count = *key,
+        });
+        !inserted.has_value()) {
+      return inserted;
+    }
+  } else {
+    if (auto deleted = Append(DeleteIndexInstruction{
+            .cursor = cursor,
+            .first_value = AssumeValue(mutation_index_key_first_),
+            .value_count = *key,
+        });
+        !deleted.has_value()) {
+      return deleted;
+    }
+  }
+  if (skip_index.has_value()) {
+    if (auto bound = BindLabel(*skip_index); !bound.has_value()) {
+      return bound;
+    }
+  }
+  return {};
+}
+
 LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
     const BoundMutationTarget& target, ConflictAction statement_conflict, RegisterId values_first,
     RegisterId new_rowid_register, std::optional<RegisterId> ignored_rowid_register, bool is_update,
@@ -679,6 +763,19 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
       if ((idx_action == ConflictAction::Replace) != replace_phase) {
         continue;
       }
+      std::optional<Label> skip_index;
+      if (maintenance.partial_predicate.has_value()) {
+        auto label = CreateLabel();
+        if (!label.has_value()) {
+          return std::unexpected(std::move(label.error()));
+        }
+        skip_index = *label;
+        if (auto guard = EmitPartialIndexGuard(target, *maintenance.partial_predicate, values_first,
+                                               new_rowid_register, *skip_index);
+            !guard.has_value()) {
+          return guard;
+        }
+      }
       auto key = EmitMutationIndexKey(target, maintenance,
                                       MutationIndexValueRegisters{
                                           .first_values = values_first,
@@ -702,43 +799,49 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
             !checked.has_value()) {
           return checked;
         }
-        continue;
-      }
-      if (!mutation_conflict_rowid_register_.has_value()) {
-        return std::unexpected(InternalFailure("unique conflict check has no conflict rowid reg"));
-      }
-      auto ok = CreateLabel();
-      if (!ok.has_value()) {
-        return std::unexpected(std::move(ok.error()));
-      }
-      auto found =
-          ConvertProgramResult(AssumeValue(builder_).EmitFindUniqueIndexConflict(
-                                   index_cursor.cursor, AssumeValue(mutation_index_key_first_),
-                                   ignored_rowid_register, *mutation_conflict_rowid_register_, *ok),
-                               "unable to emit unique index conflict check");
-      if (!found.has_value()) {
-        return std::unexpected(std::move(found.error()));
-      }
-      if (replace_phase) {
-        if (!conflict_delete_id_.has_value()) {
-          return std::unexpected(
-              InternalFailure("REPLACE unique check has no conflict delete descriptor"));
-        }
-        if (auto deleted = Append(DeleteConflictingRowInstruction{
-                .descriptor = *conflict_delete_id_,
-                .rowid = *mutation_conflict_rowid_register_,
-            });
-            !deleted.has_value()) {
-          return deleted;
-        }
       } else {
-        if (auto failed = EmitConstraintFailure(idx_action, "UNIQUE constraint failed", skip_row);
-            !failed.has_value()) {
-          return failed;
+        if (!mutation_conflict_rowid_register_.has_value()) {
+          return std::unexpected(
+              InternalFailure("unique conflict check has no conflict rowid reg"));
+        }
+        auto ok = CreateLabel();
+        if (!ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+        auto found = ConvertProgramResult(
+            AssumeValue(builder_).EmitFindUniqueIndexConflict(
+                index_cursor.cursor, AssumeValue(mutation_index_key_first_), ignored_rowid_register,
+                *mutation_conflict_rowid_register_, *ok),
+            "unable to emit unique index conflict check");
+        if (!found.has_value()) {
+          return std::unexpected(std::move(found.error()));
+        }
+        if (replace_phase) {
+          if (!conflict_delete_id_.has_value()) {
+            return std::unexpected(
+                InternalFailure("REPLACE unique check has no conflict delete descriptor"));
+          }
+          if (auto deleted = Append(DeleteConflictingRowInstruction{
+                  .descriptor = *conflict_delete_id_,
+                  .rowid = *mutation_conflict_rowid_register_,
+              });
+              !deleted.has_value()) {
+            return deleted;
+          }
+        } else {
+          if (auto failed = EmitConstraintFailure(idx_action, "UNIQUE constraint failed", skip_row);
+              !failed.has_value()) {
+            return failed;
+          }
+        }
+        if (auto bound = BindLabel(*ok); !bound.has_value()) {
+          return bound;
         }
       }
-      if (auto bound = BindLabel(*ok); !bound.has_value()) {
-        return bound;
+      if (skip_index.has_value()) {
+        if (auto bound = BindLabel(*skip_index); !bound.has_value()) {
+          return bound;
+        }
       }
     }
     return {};
@@ -934,21 +1037,15 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
   }
   for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
     const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
-    auto key = EmitMutationIndexKey(target, maintenance,
-                                    MutationIndexValueRegisters{
-                                        .first_values = AssumeValue(insert_values_first_),
-                                        .rowid = AssumeValue(insert_rowid_register_),
-                                    });
-    if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
-    }
-    if (auto inserted = Append(InsertIndexInstruction{
-            .cursor = index_cursor.cursor,
-            .first_value = AssumeValue(mutation_index_key_first_),
-            .value_count = *key,
-        });
-        !inserted.has_value()) {
-      return inserted;
+    if (auto mutated =
+            EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
+                                     MutationIndexValueRegisters{
+                                         .first_values = AssumeValue(insert_values_first_),
+                                         .rowid = AssumeValue(insert_rowid_register_),
+                                     },
+                                     true);
+        !mutated.has_value()) {
+      return mutated;
     }
   }
   return Append(InsertTableInstruction{

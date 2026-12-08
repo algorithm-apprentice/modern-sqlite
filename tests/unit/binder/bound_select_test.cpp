@@ -3899,10 +3899,47 @@ TEST(StatementBinder, RejectsUnsupportedCreateIndexShapes) {
                            BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
   ExpectStatementBindError("CREATE INDEX expression_index ON Items(Name||'x')", catalog,
                            BindErrorCode::UnsupportedFeature, ErrorCode::Generic, "expressions");
-  ExpectStatementBindError("CREATE INDEX partial_index ON Items(Name) WHERE Score>0", catalog,
-                           BindErrorCode::UnsupportedFeature, ErrorCode::Generic, "partial");
+  ExpectStatementBindError("CREATE INDEX partial_param ON Items(Name) WHERE Score>?1", catalog,
+                           BindErrorCode::InvalidInput, ErrorCode::Misuse, "parameters");
+  ExpectStatementBindError("CREATE INDEX partial_subq ON Items(Name) WHERE Score IN (SELECT 1)",
+                           catalog, BindErrorCode::InvalidInput, ErrorCode::Misuse, "subqueries");
+  ExpectStatementBindError("CREATE INDEX partial_time ON Items(Name) WHERE Name=CURRENT_TIMESTAMP",
+                           catalog, BindErrorCode::InvalidInput, ErrorCode::Misuse,
+                           "non-deterministic");
+  ExpectStatementBindError("CREATE INDEX partial_agg ON Items(Name) WHERE count(Score)>0", catalog,
+                           BindErrorCode::AggregateMisuse, ErrorCode::Generic, "aggregate");
+  ExpectStatementBindError("CREATE INDEX partial_col ON Items(Name) WHERE MissingCol>0", catalog,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
+  ExpectStatementBindError("CREATE INDEX partial_qual ON Items(Name) WHERE Other.Score>0", catalog,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
   ExpectStatementBindError("CREATE INDEX bad_collation ON Items(Name COLLATE missing)", catalog,
                            BindErrorCode::NoSuchCollation, ErrorCode::Generic, "missing");
+  ExpectStatementBindError(
+      "CREATE INDEX partial_bad_coll ON Items(Name) WHERE Name='x' COLLATE missing", catalog,
+      BindErrorCode::NoSuchCollation, ErrorCode::Generic, "missing");
+  // Non-deterministic scalar function in partial index WHERE is rejected.
+  constexpr std::array<ScalarFunction, 1> kNonDetFunctions{
+      ScalarFunction{"volatile_fn", FunctionArity::Exact(0), FunctionDeterminism::NonDeterministic,
+                     FunctionCollationUse::None, StubScalar},
+  };
+  const FunctionRegistry custom_fns{kNonDetFunctions};
+  const std::array<const Collation*, 3> collations{
+      &BinaryCollation(),
+      &NoCaseCollation(),
+      &RTrimCollation(),
+  };
+  const BindStatementResult nondet_bound = BindStatement(
+      ParseTree("CREATE INDEX partial_nondet ON Items(Name) WHERE Score>volatile_fn()"), catalog,
+      BindEnvironment{custom_fns, collations, 17});
+  ASSERT_FALSE(nondet_bound.has_value());
+  EXPECT_EQ(BindErrorCode::InvalidInput, nondet_bound.error().code);
+  EXPECT_NE(std::string_view::npos, nondet_bound.error().detail.find("non-deterministic"));
+
+  const BoundStatement valid_partial = BindStatementOrThrow(
+      "CREATE INDEX partial_index ON Items(Name) WHERE Items.Score>0 AND rowid>0", catalog);
+  const auto& bound_partial = std::get<BoundCreateIndex>(valid_partial);
+  EXPECT_TRUE(bound_partial.partial_predicate().has_value());
+  EXPECT_NE(nullptr, bound_partial.virtual_target());
   ExpectStatementBindError("CREATE INDEX sqlite_private ON Items(Name)", catalog,
                            BindErrorCode::ObjectNameReserved, ErrorCode::Generic, "reserved");
   ExpectStatementBindError("CREATE INDEX Items ON Items(Name)", catalog,

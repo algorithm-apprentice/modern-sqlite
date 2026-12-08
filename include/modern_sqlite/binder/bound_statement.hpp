@@ -59,6 +59,9 @@ struct BoundIndexMaintenance {
   ConflictAction conflict_action = ConflictAction::Default;
   std::uint32_t key_term_count = 0;
   std::vector<BoundIndexTerm> terms{};
+  std::optional<BoundExpressionId> partial_predicate{};
+  std::vector<bool> partial_references_column{};
+  bool partial_references_rowid = false;
 };
 
 struct BoundCheckConstraint {
@@ -307,6 +310,7 @@ class BoundCreateIndex final {
   [[nodiscard]] std::span<const BoundCreateIndexTerm> terms() const noexcept;
   [[nodiscard]] const BoundSelect* query_owner() const noexcept;
   [[nodiscard]] const BoundMutationTarget* virtual_target() const noexcept;
+  [[nodiscard]] std::optional<BoundExpressionId> partial_predicate() const noexcept;
 
  private:
   friend class binder_detail::StatementBinder;

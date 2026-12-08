@@ -832,8 +832,7 @@ class GlobalAggregateAccessEmitter final {
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregateNoncoveringIndexScan(
       const PhysicalIndexScanNode& index) {
     if (index.covering || index.direction != PhysicalScanDirection::Forward ||
-        !cursor_.has_value() || !index_cursor_.has_value() || !index_rowid_register_.has_value() ||
-        (index.equalities.empty() && !index.range.has_value())) {
+        !cursor_.has_value() || !index_cursor_.has_value() || !index_rowid_register_.has_value()) {
       return std::unexpected(
           InternalFailure("global aggregate noncovering index metadata is invalid"));
     }

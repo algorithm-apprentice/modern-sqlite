@@ -350,6 +350,10 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
       return std::unexpected(std::move(checks.error()));
     }
+    if (auto partials = BindTargetPartialIndexPredicates(output->target, true);
+        !partials.has_value()) {
+      return std::unexpected(std::move(partials.error()));
+    }
     MoveCommon(*output);
     return BoundInsert(std::move(output));
   }
@@ -443,6 +447,10 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
       return std::unexpected(std::move(checks.error()));
     }
+    if (auto partials = BindTargetPartialIndexPredicates(output->target, true);
+        !partials.has_value()) {
+      return std::unexpected(std::move(partials.error()));
+    }
     MoveCommon(*output);
     return BoundInsert(std::move(output));
   }
@@ -496,6 +504,10 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   }
   if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
     return std::unexpected(std::move(checks.error()));
+  }
+  if (auto partials = BindTargetPartialIndexPredicates(output->target, true);
+      !partials.has_value()) {
+    return std::unexpected(std::move(partials.error()));
   }
   MoveCommon(*output);
   return BoundInsert(std::move(output));
@@ -625,6 +637,10 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
   if (auto checks = BindTargetCheckConstraints(output->target, false); !checks.has_value()) {
     return std::unexpected(std::move(checks.error()));
   }
+  if (auto partials = BindTargetPartialIndexPredicates(output->target, false);
+      !partials.has_value()) {
+    return std::unexpected(std::move(partials.error()));
+  }
   MoveCommon(*output);
   return BoundUpdate(std::move(output));
 }
@@ -670,6 +686,10 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
     if (auto gen = BindTargetGeneratedColumns(output->target, false); !gen.has_value()) {
       return std::unexpected(std::move(gen.error()));
     }
+  }
+  if (auto partials = BindTargetPartialIndexPredicates(output->target, false);
+      !partials.has_value()) {
+    return std::unexpected(std::move(partials.error()));
   }
   MoveCommon(*output);
   return BoundDelete(std::move(output));
@@ -1430,8 +1450,16 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   }
 
   if (index.where.has_value()) {
-    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, index.span,
-                                       "partial indexes are not supported"));
+    std::vector<std::string> column_names;
+    column_names.reserve(table.columns.size());
+    for (const CatalogColumn& col : table.columns) {
+      column_names.push_back(col.name);
+    }
+    if (auto valid_where = ValidateCreatePartialIndexWhere(*index.where, table.name, column_names,
+                                                           !table.without_rowid);
+        !valid_where.has_value()) {
+      return std::unexpected(std::move(valid_where.error()));
+    }
   }
 
   output->terms.reserve(index.terms.size());
@@ -1506,19 +1534,11 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
       std::ranges::any_of(output->terms, [&](const BoundCreateIndexTerm& t) {
         return t.column.value < table.columns.size() && table.columns[t.column.value].is_virtual();
       });
-  if (indexes_virtual) {
-    if (auto init = InitializeCommon(); !init.has_value()) {
-      return std::unexpected(std::move(init.error()));
+  if (indexes_virtual || index.where.has_value()) {
+    if (auto bound = BindCreateIndexTargetAndPartial(index, *table_id, *output);
+        !bound.has_value()) {
+      return std::unexpected(std::move(bound.error()));
     }
-    auto target = ResolveMutationTarget(index.table);
-    if (!target.has_value()) {
-      return std::unexpected(std::move(target.error()));
-    }
-    if (auto gen = BindTargetGeneratedColumns(*target, true); !gen.has_value()) {
-      return std::unexpected(std::move(gen.error()));
-    }
-    output->virtual_target.emplace(std::move(*target));
-    MoveCommon(*output);
   }
 
   const std::size_t retained_begin = index.name.parts.back().begin().value();
@@ -1916,7 +1936,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
   target.indexes.reserve(table_indexes.size());
   for (const IndexId index_id : table_indexes) {
     const CatalogIndex& index = catalog_->index(index_id);
-    if (index.partial_predicate.has_value() || index.key_term_count == 0U ||
+    if (index.key_term_count == 0U ||
         index.key_term_count > std::numeric_limits<std::uint32_t>::max() ||
         index.terms.size() != index.key_term_count + 1U ||
         !std::holds_alternative<RowIdIndexTerm>(index.terms.back().target)) {
