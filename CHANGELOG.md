@@ -4,14 +4,68 @@ All notable changes to Modern SQLite are documented in this file.
 
 ## [Unreleased]
 
-### Code Quality & Ergonomics
-- **Modern C++23 scoped enum naming (#407, post-`v1.2.0`):** Removed the
-  legacy C / Google-style `k` prefix from all 270 scoped `enum class`
-  declarations (1,681 enumerators, ~23,370 call sites), unifying all 327/327
-  scoped enums on clean `PascalCase` naming across public headers,
-  implementation, tests, tools, and benchmarks.
-- Updated CMake project version metadata to `1.2.0` (`modern-sqlite.pc` and
-  `find_package(modern_sqlite CONFIG)`) and refreshed repository documentation.
+## [1.2.1] - 2026-12-08
+
+Hardening, correctness, security, and architecture maintenance release
+completing the full post-`v1.2.0` 6-persona review remediation (#407–#417)
+with zero P0/P1 findings remaining.
+
+### Storage, Concurrency & Durability
+- **SHM/WAL concurrency, VFS hardening & atomic `VACUUM` (#409):** Unified
+  POSIX and Win32 lock-free shared-memory lock tracking onto shared
+  `ShmLockTable`; hardened WAL recovery, SHM slot transitions, and VFS error
+  handling; and made `VACUUM` / `VACUUM INTO` page replacement atomic.
+
+### FTS5, Transactions & Session Architecture
+- **FTS5 security, multi-connection transactions & limits (#410):** Hardened
+  FTS5 query/tokenizer/vtab bounds and authorization checks, savepoint and
+  multi-connection transaction handling, and `sqlite3_set_authorizer` /
+  `sqlite3_limit` enforcement.
+- **Session DDL scaffolding & internal SQL runner (#411):** Consolidated
+  duplicated DDL step helpers and unified internal session SQL execution onto
+  `session_sql_runner`.
+
+### C11 ABI & Shared Library Exports
+- **C11 ABI memory safety, hooks & symbol exports (#412):** Hardened C11 ABI
+  lifetimes, `sqlite3_update_hook`, incremental BLOB I/O, and online backup
+  error paths; added automated cross-platform shared-library symbol export
+  verification (`tools/check_shared_exports.py`).
+
+### Compiler, VM, `record_codec`, `printf` & CLI
+- **Stage C2 optimizer/lowering & AST/opcode walkers (#413):** Fixed Stage C2
+  optimizer and lowering verifier corner cases and unified duplicated AST and
+  bytecode opcode traversal logic.
+- **Record codec, VM fast kernels & lowering descriptors (#415):** Unified
+  UB-free integer and real record codecs (`SelectRecordIntSpec`,
+  `DecodeRecordSignedInt`, `EncodeRecordSignedInt`, `DecodeRecordReal`), fixed
+  `RecordColumnLayout::field` varint clamping, extracted shared
+  `vm_kernel_helpers.hpp`, fixed VM fast-kernel edge cases (`ADD COLUMN DEFAULT`,
+  reverse range bounds, `change_count_` pre-checks, serial-type-7 `REAL`/NaN),
+  and removed duplicate rowid descriptor allocations.
+- **Unified `printf_core` & hardened `modern-sqlite` CLI (#416):** Unified SQL
+  `printf()`/`format()` and C API `sqlite3_{v,}mprintf`/`sqlite3_{v,}snprintf`
+  onto `runtime/printf_core` (0 diffs across 44 live SQLite 3.54.1 queries;
+  O(1)-memory streaming, `%z` leak fixes on error/truncation, sign-before-zero
+  padding, `-0.0`, `#o`, `%j`/`%t`); hardened `modern-sqlite` CLI (`shell.bail`,
+  strict RFC 8259 JSON, `.dump` edge cases, trigger-aware streaming SQL
+  splitter, `.read` recursion cap, `.databases`, Windows paths, UTF-8 tabular
+  alignment).
+
+### Architecture, Codebase Modernization & Tooling
+- **Modern C++23 scoped enum naming (#407, #408):** Unified all 327/327 scoped
+  `enum class` declarations on clean `PascalCase` enumerators (removing legacy
+  `k`-prefixed enumerators across the codebase).
+- **Build-time layered CMake DAG & header decoupling (#414):** Split
+  `modern_sqlite` into 12 acyclic `STATIC` layer libraries with build-time
+  enforcement, decoupled public `session`/`catalog`/`diagnostics` headers, and
+  added normalized transitive include/I/O/CMake DAG discipline checks.
+- **Base error/ASCII utilities, ordering enums & benchmark tooling dedup (#417):**
+  Added `noexcept` `Error::Make` / 19 named `Error::*` factories /
+  `Error::WithCleanupFailure` in `base/result.hpp` and `constexpr noexcept`
+  ASCII helpers in `text/text.hpp`; consolidated `SortDirection`,
+  `NullPlacement`, and `AggregateExtremumKind` in `runtime/sql_value.hpp`; and
+  deduplicated Python performance benchmark harnesses (~2,057 net lines removed
+  while keeping frozen `tools/write_performance.py` untouched).
 
 ## [1.2.0] - 2026-12-07
 
