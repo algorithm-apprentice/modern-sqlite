@@ -1485,6 +1485,17 @@ TEST(PhysicalPlan, SelectsAutomaticCoveringEqualityWithCompleteSourceMetadata) {
   EXPECT_EQ("automatic_index", PhysicalNodeKindName(PhysicalNodeKindOf(plan.nodes()[1])));
   EXPECT_EQ("automatic_index", PhysicalAccessKindName(PhysicalAccessKind::AutomaticIndex));
   EXPECT_NE(std::string::npos, ExplainPhysicalPlan(plan).find("USING AUTOMATIC COVERING INDEX"));
+
+  const PhysicalPlan rev_plan =
+      OptimizeOrThrow("SELECT b.Value FROM Items a JOIN Items b ON b.Name=a.Name", TestCatalog(),
+                      BindEnvironment::Core(),
+                      OptimizerOptions{
+                          .allow_file_backed_automatic_indexes = true,
+                          .reverse_unordered_selects = true,
+                      });
+  const auto* rev_auto = std::get_if<PhysicalAutomaticIndexNode>(&rev_plan.nodes()[1].payload);
+  ASSERT_NE(nullptr, rev_auto);
+  EXPECT_EQ(PhysicalScanDirection::Reverse, rev_auto->direction);
 }
 
 TEST(PhysicalPlan, ThreadsAutomaticBackendPermissionThroughEveryQueryAndStatementOwner) {

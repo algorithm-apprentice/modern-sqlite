@@ -1018,11 +1018,12 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
 
   // Boolean connection flags.
   if (NamesEqual(name, "recursive_triggers") || NamesEqual(name, "foreign_keys") ||
-      NamesEqual(name, "defer_foreign_keys")) {
+      NamesEqual(name, "defer_foreign_keys") || NamesEqual(name, "reverse_unordered_selects")) {
     const BoundPragmaKind kind =
-        NamesEqual(name, "recursive_triggers") ? BoundPragmaKind::RecursiveTriggers
-        : NamesEqual(name, "foreign_keys")     ? BoundPragmaKind::ForeignKeys
-                                               : BoundPragmaKind::DeferForeignKeys;
+        NamesEqual(name, "recursive_triggers")   ? BoundPragmaKind::RecursiveTriggers
+        : NamesEqual(name, "foreign_keys")       ? BoundPragmaKind::ForeignKeys
+        : NamesEqual(name, "defer_foreign_keys") ? BoundPragmaKind::DeferForeignKeys
+                                                 : BoundPragmaKind::ReverseUnorderedSelects;
     std::optional<bool> bval;
     if (const auto arg = read_arg_text(); arg.has_value()) {
       bval = parse_bool(*arg);

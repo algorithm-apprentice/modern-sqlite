@@ -55,6 +55,7 @@ struct TriggeredExecutionContext {
   bool recursive_triggers = false;
   bool foreign_keys = false;
   bool defer_foreign_keys = false;
+  bool reverse_unordered_selects = false;
   std::int64_t initial_deferred_fk = 0;
   std::int64_t initial_deferred_imm_fk = 0;
   bool suppress_top_level_triggers = false;

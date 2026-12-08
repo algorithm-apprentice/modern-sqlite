@@ -337,6 +337,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         std::move(*logical), OptimizerOptions{
                                  .allow_file_backed_automatic_indexes =
                                      temporary_storage.file_spill_enabled() || in_memory,
+                                 .reverse_unordered_selects = reverse_unordered_selects,
                                  .virtual_tables = reg_snap->virtual_table_registry(),
                              });
     if (!physical.has_value()) {
@@ -427,6 +428,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       std::move(*logical), OptimizerOptions{
                                .allow_file_backed_automatic_indexes =
                                    temporary_storage.file_spill_enabled() || in_memory,
+                               .reverse_unordered_selects = reverse_unordered_selects,
                                .virtual_tables = reg_snap->virtual_table_registry(),
                            });
   if (!physical.has_value()) {
@@ -1117,7 +1119,7 @@ struct WriteStatement::Impl final {
               !state->coordinator.pending_completion().has_value() &&
               (!state->catalog_initialized || state->catalog == nullptr ||
                *required_version != state->catalog->version() ||
-               (triggered != nullptr &&
+               ((triggered != nullptr || ctas.has_value() || vtab_mutation != nullptr) &&
                 compiled_fk_config_generation != state->fk_config_generation) ||
                compiled_registration_generation != state->registrations.generation())) {
             auto recompiled = Recompile();
@@ -1174,6 +1176,7 @@ struct WriteStatement::Impl final {
             .recursive_triggers = &state->recursive_triggers,
             .foreign_keys = &state->foreign_keys,
             .defer_foreign_keys = &state->defer_foreign_keys,
+            .reverse_unordered_selects = &state->reverse_unordered_selects,
             .deferred_fk_violations = &state->deferred_fk_violations,
             .deferred_imm_fk_violations = &state->deferred_imm_fk_violations,
             .configured_cache_size = &state->configured_cache_size,
@@ -2101,6 +2104,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
           .registration_generation = state_->registrations.generation(),
           .allow_virtual_tables = options.allow_virtual_tables,
           .allow_auto_index = state_->temporary_storage.file_spill_enabled() || state_->in_memory,
+          .reverse_unordered_selects = state_->reverse_unordered_selects,
       };
     };
     if (state_->authorizer.callback == nullptr && state_->catalog_initialized &&
@@ -2384,6 +2388,17 @@ void WriteSession::SetRecursiveTriggers(bool enabled) noexcept {
 
 bool WriteSession::recursive_triggers() const noexcept {
   return valid() && state_->recursive_triggers;
+}
+
+void WriteSession::SetReverseUnorderedSelects(bool enabled) noexcept {
+  if (valid() && state_->reverse_unordered_selects != enabled) {
+    state_->reverse_unordered_selects = enabled;
+    ++state_->fk_config_generation;
+  }
+}
+
+bool WriteSession::reverse_unordered_selects() const noexcept {
+  return valid() && state_->reverse_unordered_selects;
 }
 
 Status WriteSession::RegisterScalarFunction(std::string name, FunctionArity arity,

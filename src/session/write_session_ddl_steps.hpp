@@ -133,6 +133,7 @@ template <typename SessionState>
       .recursive_triggers = state.recursive_triggers,
       .foreign_keys = state.foreign_keys,
       .defer_foreign_keys = state.defer_foreign_keys,
+      .reverse_unordered_selects = state.reverse_unordered_selects,
       .deferred_fk_violations = state.deferred_fk_violations,
       .deferred_imm_fk_violations = state.deferred_imm_fk_violations,
       .registrations = reg_snap,
@@ -846,23 +847,24 @@ template <typename Statement>
                                                    : 4U;
         const auto reg_snap = stmt.state->registrations.snapshot();
         VirtualTableMutationResult partial_on_fail{};
-        auto executed =
-            ExecuteVirtualTableMutation(*stmt.vtab_mutation, stmt.vtab_parameters,
-                                        VirtualTableMutationContext{
-                                            .database = stmt.state->database,
-                                            .writer = acquired->writer,
-                                            .schema_format = current_schema_format,
-                                            .catalog = stmt.state->catalog,
-                                            .catalog_generation = stmt.state->catalog_generation,
-                                            .temporary_storage = &stmt.state->temporary_storage,
-                                            .interrupted = &stmt.state->interrupted,
-                                            .registrations = reg_snap.get(),
-                                            .tx_state = &stmt.state->vtab_tx,
-                                            .authorizer = &stmt.state->authorizer,
-                                            .limits = &stmt.state->limits,
-                                            .vm_limits = stmt.state->limits.vm_limits(),
-                                        },
-                                        &partial_on_fail);
+        auto executed = ExecuteVirtualTableMutation(
+            *stmt.vtab_mutation, stmt.vtab_parameters,
+            VirtualTableMutationContext{
+                .database = stmt.state->database,
+                .writer = acquired->writer,
+                .schema_format = current_schema_format,
+                .catalog = stmt.state->catalog,
+                .catalog_generation = stmt.state->catalog_generation,
+                .temporary_storage = &stmt.state->temporary_storage,
+                .interrupted = &stmt.state->interrupted,
+                .registrations = reg_snap.get(),
+                .tx_state = &stmt.state->vtab_tx,
+                .authorizer = &stmt.state->authorizer,
+                .limits = &stmt.state->limits,
+                .vm_limits = stmt.state->limits.vm_limits(),
+                .reverse_unordered_selects = stmt.state->reverse_unordered_selects,
+            },
+            &partial_on_fail);
         if (!executed.has_value()) {
           if (stmt.vtab_mutation->conflict_action == ConflictAction::Fail &&
               executed.error().code() == ErrorCode::Constraint && partial_on_fail.changes > 0U) {
@@ -1040,6 +1042,7 @@ template <typename Statement>
         .recursive_triggers = stmt.state->recursive_triggers,
         .foreign_keys = stmt.state->foreign_keys,
         .defer_foreign_keys = stmt.state->defer_foreign_keys,
+        .reverse_unordered_selects = stmt.state->reverse_unordered_selects,
         .initial_deferred_fk = stmt.state->deferred_fk_violations,
         .initial_deferred_imm_fk = stmt.state->deferred_imm_fk_violations,
         .registrations = reg_snap.get(),

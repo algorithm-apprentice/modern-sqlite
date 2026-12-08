@@ -353,6 +353,8 @@ constexpr int kAuthSavepoint = 32;
       return "foreign_keys";
     case BoundPragmaKind::DeferForeignKeys:
       return "defer_foreign_keys";
+    case BoundPragmaKind::ReverseUnorderedSelects:
+      return "reverse_unordered_selects";
     case BoundPragmaKind::ForeignKeyCheck:
       return "foreign_key_check";
     case BoundPragmaKind::ForeignKeyList:

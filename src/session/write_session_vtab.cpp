@@ -207,7 +207,7 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
 [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> RunInternalSelect(
     std::string_view sql, std::span<const SqlValue> parameters,
     const VirtualTableMutationContext& ctx, const AuthorizeSelectOptions& auth_opts = {},
-    bool check_authorizer = true) {
+    bool check_authorizer = true, bool allow_reverse = false) {
   const InternalSqlContext sql_ctx{
       .catalog = ctx.catalog,
       .catalog_generation = ctx.catalog_generation,
@@ -222,6 +222,7 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
       .check_limits = ctx.limits != nullptr,
       .check_authorizer = check_authorizer,
       .allow_empty_sql = true,
+      .reverse_unordered_selects = allow_reverse && ctx.reverse_unordered_selects,
   };
   auto res = RunInternalReadOnlyQuery(sql_ctx, sql, parameters);
   if (!res.has_value()) {
@@ -779,7 +780,8 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       }
       query_sql.append(SliceSpan(tree, vals->span));
       auto evaluated = RunInternalSelect(query_sql, parameters, ctx,
-                                         AuthorizeSelectOptions{.emit_select_action = false}, true);
+                                         AuthorizeSelectOptions{.emit_select_action = false}, true,
+                                         /*allow_reverse=*/true);
       if (!evaluated.has_value()) {
         return std::unexpected(std::move(evaluated.error()));
       }
@@ -792,7 +794,8 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       }
       query_sql.append(SliceSpan(tree, tree.select_query(sel->query).span));
       auto evaluated = RunInternalSelect(query_sql, parameters, ctx,
-                                         AuthorizeSelectOptions{.emit_select_action = true}, true);
+                                         AuthorizeSelectOptions{.emit_select_action = true}, true,
+                                         /*allow_reverse=*/true);
       if (!evaluated.has_value()) {
         return std::unexpected(std::move(evaluated.error()));
       }

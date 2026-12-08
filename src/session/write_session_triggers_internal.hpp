@@ -321,7 +321,7 @@ class TriggerExecutor final {
   [[nodiscard]] std::expected<SubQueryResult, TriggeredExecutionFailure> ExecuteSubSelect(
       std::string_view sql, std::span<const SqlValue> params,
       const TriggerBindContext* trigger_bind_ctx, bool check_authorizer = false,
-      const AuthorizeSelectOptions& auth_opts = {});
+      const AuthorizeSelectOptions& auth_opts = {}, bool allow_reverse = true);
 
   [[nodiscard]] std::expected<SubDmlResult, TriggeredExecutionFailure> ExecuteFastPathDml(
       SyntaxTree tree, std::span<const SqlValue> params,

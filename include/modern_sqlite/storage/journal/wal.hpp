@@ -82,6 +82,7 @@ class Wal final {
 
   [[nodiscard]] bool in_read_transaction() const noexcept { return read_lock_ >= 0; }
   [[nodiscard]] bool in_write_transaction() const noexcept { return write_lock_; }
+  [[nodiscard]] bool heap_shm_mode() const noexcept { return heap_shm_mode_; }
   [[nodiscard]] bool has_readable_frames() const noexcept {
     return read_lock_ > 0 && hdr_.max_frame != 0U;
   }
@@ -93,6 +94,17 @@ class Wal final {
  private:
   struct ReadMarkSlot {
     std::uint32_t index = 0;
+  };
+
+  struct HeapWalFingerprint {
+    bool has_wal_file = false;
+    std::uint64_t wal_size = 0U;
+    bool has_wal_header = false;
+    std::array<std::byte, kWalHeaderSize> wal_header{};
+    bool has_next_frame_header = false;
+    std::array<std::byte, kWalFrameHeaderSize> next_frame_header{};
+
+    [[nodiscard]] bool operator==(const HeapWalFingerprint&) const noexcept = default;
   };
 
   class ShmLockGuard final {
@@ -127,7 +139,13 @@ class Wal final {
   };
 
   [[nodiscard]] Status EnsureWalFileOpen(bool create_if_missing);
-  [[nodiscard]] Result<MutableByteView> MapRegion(std::uint32_t region_index, bool extend);
+  [[nodiscard]] Status EnterHeapShmMode();
+  [[nodiscard]] Result<HeapWalFingerprint> ProbeHeapWalFingerprint();
+  [[nodiscard]] Status RefreshHeapIndexIfNeeded(bool& snapshot_changed,
+                                                const std::atomic<bool>* interrupt_flag);
+  void ShmBarrier() noexcept;
+  [[nodiscard]] Result<MutableByteView> MapRegion(std::uint32_t region_index, bool extend,
+                                                  bool allow_heap_fallback = false);
   [[nodiscard]] Status LockSlots(std::uint8_t first_slot, std::uint8_t count,
                                  SharedMemoryLockMode mode);
   void UnlockSlotsNoThrow(std::uint8_t first_slot, std::uint8_t count,
@@ -137,9 +155,11 @@ class Wal final {
                                      const std::atomic<bool>* interrupt_flag,
                                      std::uint32_t& busy_attempts);
 
-  [[nodiscard]] Result<bool> TryReadIndexHeader(bool& snapshot_changed);
+  [[nodiscard]] Result<bool> TryReadIndexHeader(bool& snapshot_changed,
+                                                bool allow_heap_fallback = false);
   [[nodiscard]] Status ReadIndexHeader(bool& snapshot_changed,
-                                       const std::atomic<bool>* interrupt_flag);
+                                       const std::atomic<bool>* interrupt_flag,
+                                       bool allow_heap_fallback = false);
   [[nodiscard]] Status RecoverIndex(const std::atomic<bool>* interrupt_flag);
   [[nodiscard]] Status WriteIndexHeader();
   [[nodiscard]] Status AppendToIndex(std::uint32_t frame_number, PageNumber page_number);
@@ -163,6 +183,7 @@ class Wal final {
   std::unique_ptr<File> wal_file_;
   ByteCount page_size_{4096};
   bool read_only_ = false;
+  bool heap_shm_mode_ = false;
   bool closed_ = false;
   bool has_valid_header_ = false;
   bool write_lock_ = false;
@@ -172,6 +193,8 @@ class Wal final {
   WalIndexHeader hdr_{};
   WalIndexHeader write_start_hdr_{};
   std::array<std::uint32_t, kWalIndexHdrSize / sizeof(std::uint32_t)> cached_hdr_words_{};
+  std::optional<HeapWalFingerprint> heap_wal_fingerprint_{};
+  std::vector<ByteBuffer> heap_shm_regions_;
   std::vector<MutableByteView> shm_regions_;
   ByteBuffer frame_write_scratch_;
 };

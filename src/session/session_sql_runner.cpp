@@ -51,6 +51,7 @@ namespace {
   OptimizerOptions opts = OptimizerOptionsOrCore(ctx.registrations);
   opts.allow_file_backed_automatic_indexes =
       ctx.temporary_storage != nullptr && ctx.temporary_storage->file_spill_enabled();
+  opts.reverse_unordered_selects = ctx.reverse_unordered_selects;
   return opts;
 }
 

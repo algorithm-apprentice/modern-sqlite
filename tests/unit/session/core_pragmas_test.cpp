@@ -533,5 +533,264 @@ TEST(CorePragmas, AdversarialReviewRegressions) {
   }
 }
 
+TEST(CorePragmasTest, ReverseUnorderedSelectsMatchesSqlite) {
+  auto session = Must(WriteSession::Open(":memory:"));
+
+  // 1. Default state, column metadata, boolean parsing, and transaction-persistence semantics.
+  EXPECT_FALSE(session.reverse_unordered_selects());
+  {
+    auto prepared = Must(session.Prepare(Utf8View{"PRAGMA reverse_unordered_selects"}));
+    ASSERT_TRUE(prepared.statement.has_value());
+    ASSERT_EQ(prepared.statement->result_columns().size(), 1U);
+    EXPECT_EQ(prepared.statement->result_columns()[0].name, "reverse_unordered_selects");
+    EXPECT_EQ(Must(prepared.statement->Step()), WriteStep::Row);
+    EXPECT_EQ(prepared.statement->row()[0].integer_value(), 0);
+    EXPECT_EQ(Must(prepared.statement->Step()), WriteStep::Done);
+    ASSERT_TRUE(prepared.statement->Finalize().has_value());
+  }
+  for (const auto& [arg, expected] : std::vector<std::pair<std::string_view, std::string>>{
+           {"ON", "1"},
+           {"OFF", "0"},
+           {"true", "1"},
+           {"false", "0"},
+           {"yes", "1"},
+           {"no", "0"},
+           {"1", "1"},
+           {"0", "0"},
+           {"2", "1"},
+           {"garbage", "0"},
+       }) {
+    const std::string sql = "PRAGMA reverse_unordered_selects = " + std::string{arg};
+    EXPECT_TRUE(QueryRows(session, sql).empty()) << sql;
+    EXPECT_EQ(QueryRows(session, "PRAGMA reverse_unordered_selects"),
+              (std::vector<std::string>{expected}))
+        << sql;
+    EXPECT_EQ(session.reverse_unordered_selects(), expected == "1");
+  }
+
+  // 2. Schema setup covering rowid tables, secondary indexes, WITHOUT ROWID, LIKE blobs, joins.
+  Exec(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT)");
+  Exec(session, "CREATE INDEX idx_a ON t(a)");
+  Exec(session, "CREATE INDEX idx_b ON t(b)");
+  Exec(session,
+       "INSERT INTO t VALUES (1, 10, 'abc'), (2, 10, 'abd'), (3, 20, 'abe'), (4, 30, 'xyz')");
+  Exec(session, "CREATE TABLE t2(id INTEGER PRIMARY KEY, x INT)");
+  Exec(session, "INSERT INTO t2 VALUES (1, 10), (2, 10), (3, 20)");
+  Exec(session, "CREATE TABLE wr(k1 INT, k2 INT, v TEXT, PRIMARY KEY(k1, k2)) WITHOUT ROWID");
+  Exec(session, "CREATE INDEX idx_wr_v ON wr(v)");
+  Exec(session, "INSERT INTO wr VALUES (1, 1, 'a'), (1, 2, 'b'), (2, 1, 'c'), (2, 2, 'd')");
+  Exec(session, "CREATE TABLE ties(id INTEGER PRIMARY KEY, g TEXT)");
+  Exec(session, "INSERT INTO ties VALUES (1, 'same'), (2, 'same'), (3, 'same')");
+  Exec(session, "CREATE TABLE lb(id INTEGER PRIMARY KEY, b TEXT)");
+  Exec(session, "CREATE INDEX idx_lb ON lb(b COLLATE NOCASE)");
+  Exec(session, "INSERT INTO lb VALUES (1, 'ab1'), (2, 'ab2'), (3, X'616233')");
+
+  // Baseline with PRAGMA OFF.
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t"), (std::vector<std::string>{"1", "2", "3", "4"}));
+  EXPECT_EQ(QueryRows(session, "SELECT k1, k2 FROM wr"),
+            (std::vector<std::string>{"1|1", "1|2", "2|1", "2|2"}));
+
+  // Toggling inside an explicit transaction takes effect immediately and survives ROLLBACK.
+  Exec(session, "BEGIN");
+  Exec(session, "PRAGMA reverse_unordered_selects = ON");
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t"), (std::vector<std::string>{"4", "3", "2", "1"}));
+  Exec(session, "ROLLBACK");
+  EXPECT_TRUE(session.reverse_unordered_selects());
+  EXPECT_EQ(QueryRows(session, "PRAGMA reverse_unordered_selects"),
+            (std::vector<std::string>{"1"}));
+
+  // 3. Unordered scans reverse across table, rowid range/IN, index eq/range/IN, WITHOUT ROWID,
+  //    and sqlite_master.
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t"), (std::vector<std::string>{"4", "3", "2", "1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t LIMIT 2"), (std::vector<std::string>{"4", "3"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t WHERE id >= 2"),
+            (std::vector<std::string>{"4", "3", "2"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t WHERE id IN (1, 3, 4)"),
+            (std::vector<std::string>{"4", "3", "1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t INDEXED BY idx_a WHERE a = 10"),
+            (std::vector<std::string>{"2", "1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t INDEXED BY idx_a WHERE a >= 10 AND a <= 20"),
+            (std::vector<std::string>{"3", "2", "1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id, b FROM t INDEXED BY idx_a WHERE a >= 10 AND a <= 20"),
+            (std::vector<std::string>{"3|abe", "2|abd", "1|abc"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t INDEXED BY idx_a WHERE a IN (10, 20)"),
+            (std::vector<std::string>{"3", "2", "1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT k1, k2 FROM wr"),
+            (std::vector<std::string>{"2|2", "2|1", "1|2", "1|1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT k1, k2 FROM wr WHERE k1 = 1"),
+            (std::vector<std::string>{"1|2", "1|1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT k1, k2 FROM wr WHERE k1 >= 1"),
+            (std::vector<std::string>{"2|2", "2|1", "1|2", "1|1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT v FROM wr INDEXED BY idx_wr_v"),
+            (std::vector<std::string>{"d", "c", "b", "a"}));
+  EXPECT_EQ(QueryRows(session, "SELECT name FROM sqlite_master WHERE type = 'table'"),
+            (std::vector<std::string>{"lb", "ties", "wr", "t2", "t"}));
+
+  // LIKE with blob fallback must remain semantically exact (no missing or spurious rows).
+  {
+    auto like_rows = QueryRows(session, "SELECT id FROM lb WHERE b LIKE 'ab%'");
+    std::ranges::sort(like_rows);
+    EXPECT_EQ(like_rows, (std::vector<std::string>{"1", "2", "3"}));
+  }
+
+  // 4. Explicit ORDER BY, MIN/MAX index shortcuts, GROUP BY, and DISTINCT are NOT flipped.
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t ORDER BY id"),
+            (std::vector<std::string>{"1", "2", "3", "4"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM t ORDER BY id DESC"),
+            (std::vector<std::string>{"4", "3", "2", "1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id, g FROM ties ORDER BY g"),
+            (std::vector<std::string>{"1|same", "2|same", "3|same"}));
+  EXPECT_EQ(QueryRows(session, "SELECT min(id), max(id) FROM t"),
+            (std::vector<std::string>{"1|4"}));
+  EXPECT_EQ(QueryRows(session, "SELECT min(a) FROM t"), (std::vector<std::string>{"10"}));
+  EXPECT_EQ(QueryRows(session, "SELECT max(a) FROM t"), (std::vector<std::string>{"30"}));
+  EXPECT_EQ(QueryRows(session, "SELECT a, group_concat(id, ',') FROM t GROUP BY a"),
+            (std::vector<std::string>{"10|1,2", "20|3", "30|4"}));
+  EXPECT_EQ(QueryRows(session, "SELECT g, group_concat(id, ',') FROM ties GROUP BY g"),
+            (std::vector<std::string>{"same|1,2,3"}));
+  EXPECT_EQ(QueryRows(session, "SELECT DISTINCT a FROM t"),
+            (std::vector<std::string>{"10", "20", "30"}));
+
+  // 5. Global aggregates (no GROUP BY) scan in reverse across table, rowid range, covering index,
+  //    and non-covering index.
+  EXPECT_EQ(QueryRows(session, "SELECT group_concat(id, ',') FROM t"),
+            (std::vector<std::string>{"4,3,2,1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT group_concat(id, ',') FROM t WHERE id >= 2"),
+            (std::vector<std::string>{"4,3,2"}));
+  EXPECT_EQ(
+      QueryRows(session, "SELECT group_concat(id, ',') FROM t INDEXED BY idx_a WHERE a >= 10"),
+      (std::vector<std::string>{"4,3,2,1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT group_concat(b, ',') FROM t INDEXED BY idx_a WHERE a >= 10"),
+            (std::vector<std::string>{"xyz,abe,abd,abc"}));
+
+  // 6. Joins, subqueries, UNION ALL, WITH RECURSIVE, windows, virtual tables, and DML.
+  EXPECT_EQ(QueryRows(session, "SELECT t.id, t2.id FROM t LEFT JOIN t2 ON t.a = t2.x"),
+            (std::vector<std::string>{"4|NULL", "3|3", "2|2", "2|1", "1|2", "1|1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT t.id, t2.id FROM t JOIN t2 ON t.a = t2.x ORDER BY t.id"),
+            (std::vector<std::string>{"1|1", "1|2", "2|1", "2|2", "3|3"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM (SELECT id FROM t)"),
+            (std::vector<std::string>{"4", "3", "2", "1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM (SELECT id FROM t ORDER BY id)"),
+            (std::vector<std::string>{"1", "2", "3", "4"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id FROM (SELECT id FROM t LIMIT 10)"),
+            (std::vector<std::string>{"4", "3", "2", "1"}));
+  EXPECT_EQ(
+      QueryRows(session, "SELECT id FROM t WHERE id <= 2 UNION ALL SELECT id FROM t WHERE id >= 3"),
+      (std::vector<std::string>{"2", "1", "4", "3"}));
+  EXPECT_EQ(QueryRows(session,
+                      "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 4) "
+                      "SELECT x FROM r"),
+            (std::vector<std::string>{"1", "2", "3", "4"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id, row_number() OVER () FROM t"),
+            (std::vector<std::string>{"4|1", "3|2", "2|3", "1|4"}));
+  EXPECT_EQ(QueryRows(session, "SELECT id, row_number() OVER (ORDER BY id) FROM t"),
+            (std::vector<std::string>{"1|1", "2|2", "3|3", "4|4"}));
+  EXPECT_EQ(QueryRows(session, "SELECT value FROM json_each('[10,20,30]')"),
+            (std::vector<std::string>{"10", "20", "30"}));
+
+  // INSERT ... SELECT reverses unordered SELECT, while UPDATE/DELETE target scans stay forward.
+  Exec(session, "CREATE TABLE dst(seq INTEGER PRIMARY KEY AUTOINCREMENT, v INT)");
+  Exec(session, "INSERT INTO dst(v) SELECT id FROM t");
+  EXPECT_EQ(QueryRows(session, "SELECT seq, v FROM dst ORDER BY seq"),
+            (std::vector<std::string>{"1|4", "2|3", "3|2", "4|1"}));
+  EXPECT_EQ(QueryRows(session, "UPDATE t SET a = a + 1 RETURNING id"),
+            (std::vector<std::string>{"1", "2", "3", "4"}));
+  EXPECT_EQ(QueryRows(session, "DELETE FROM t WHERE id <= 2 RETURNING id"),
+            (std::vector<std::string>{"1", "2"}));
+
+  // 7. Re-executing an existing prepared statement & PreparedReadCache both respect toggles.
+  Exec(session, "PRAGMA reverse_unordered_selects = OFF");
+  auto prepared = Must(session.Prepare(Utf8View{"SELECT k1, k2 FROM wr"}));
+  ASSERT_TRUE(prepared.statement.has_value());
+  const auto run_prepared = [](WriteStatement& stmt) {
+    std::vector<std::string> out;
+    while (Must(stmt.Step()) == WriteStep::Row) {
+      out.push_back(std::to_string(*stmt.row()[0].integer_value()) + "|" +
+                    std::to_string(*stmt.row()[1].integer_value()));
+    }
+    EXPECT_TRUE(stmt.Reset().has_value());
+    return out;
+  };
+  EXPECT_EQ(run_prepared(*prepared.statement),
+            (std::vector<std::string>{"1|1", "1|2", "2|1", "2|2"}));
+  Exec(session, "PRAGMA reverse_unordered_selects = ON");
+  EXPECT_EQ(run_prepared(*prepared.statement),
+            (std::vector<std::string>{"2|2", "2|1", "1|2", "1|1"}));
+  session.SetReverseUnorderedSelects(false);
+  EXPECT_EQ(run_prepared(*prepared.statement),
+            (std::vector<std::string>{"1|1", "1|2", "2|1", "2|2"}));
+  ASSERT_TRUE(prepared.statement->Finalize().has_value());
+
+  // Freshly prepared query after toggling hits the right PreparedReadCache key.
+  EXPECT_EQ(QueryRows(session, "SELECT k1, k2 FROM wr"),
+            (std::vector<std::string>{"1|1", "1|2", "2|1", "2|2"}));
+  session.SetReverseUnorderedSelects(true);
+  EXPECT_EQ(QueryRows(session, "SELECT k1, k2 FROM wr"),
+            (std::vector<std::string>{"2|2", "2|1", "1|2", "1|1"}));
+
+  // 8. P0-2 regressions: triggered INSERT...SELECT, trigger-body INSERT...SELECT, RETURNING,
+  //    WITHOUT ROWID INSERT...SELECT, and triggered UPDATE/DELETE target scan order.
+  Exec(session, "CREATE TABLE src_t(id INTEGER PRIMARY KEY)");
+  Exec(session, "INSERT INTO src_t VALUES (1), (2), (3), (4)");
+  Exec(session, "CREATE TABLE dst_trig(seq INTEGER PRIMARY KEY AUTOINCREMENT, v INT)");
+  Exec(session, "CREATE TABLE trig_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, v INT)");
+  Exec(session,
+       "CREATE TRIGGER tr_dst AFTER INSERT ON dst_trig WHEN NEW.seq = 1 BEGIN "
+       "  INSERT INTO trig_log(v) SELECT id FROM src_t; "
+       "END");
+  Exec(session, "INSERT INTO dst_trig(v) SELECT id FROM src_t");
+  EXPECT_EQ(QueryRows(session, "SELECT seq, v FROM dst_trig ORDER BY seq"),
+            (std::vector<std::string>{"1|4", "2|3", "3|2", "4|1"}));
+  EXPECT_EQ(QueryRows(session, "SELECT seq, v FROM trig_log ORDER BY seq"),
+            (std::vector<std::string>{"1|4", "2|3", "3|2", "4|1"}));
+
+  Exec(session, "CREATE TABLE dst_ret(seq INTEGER PRIMARY KEY AUTOINCREMENT, v INT)");
+  EXPECT_EQ(QueryRows(session, "INSERT INTO dst_ret(v) SELECT id FROM src_t RETURNING v"),
+            (std::vector<std::string>{"4", "3", "2", "1"}));
+
+  Exec(session, "CREATE TABLE dst_wr(seq INT PRIMARY KEY, v INT) WITHOUT ROWID");
+  Exec(session, "INSERT INTO dst_wr(seq, v) SELECT row_number() OVER (), id FROM src_t");
+  EXPECT_EQ(QueryRows(session, "SELECT seq, v FROM dst_wr ORDER BY seq"),
+            (std::vector<std::string>{"1|4", "2|3", "3|2", "4|1"}));
+
+  // Triggered UPDATE/DELETE target row scan stays forward even with reverse_unordered_selects=ON.
+  EXPECT_EQ(QueryRows(session, "UPDATE dst_trig SET v = v + 10 RETURNING seq, v"),
+            (std::vector<std::string>{"1|14", "2|13", "3|12", "4|11"}));
+  EXPECT_EQ(QueryRows(session, "DELETE FROM dst_trig WHERE seq <= 2 RETURNING seq"),
+            (std::vector<std::string>{"1", "2"}));
+
+  // 9. P0-3 regression: prepared CREATE TABLE ... AS SELECT recompiles after PRAGMA toggle.
+  Exec(session, "PRAGMA reverse_unordered_selects = OFF");
+  auto ctas_prep = Must(session.Prepare(Utf8View{"CREATE TABLE ctas_t AS SELECT id FROM src_t"}));
+  ASSERT_TRUE(ctas_prep.statement.has_value());
+  Exec(session, "PRAGMA reverse_unordered_selects = ON");
+  EXPECT_EQ(Must(ctas_prep.statement->Step()), WriteStep::Done);
+  ASSERT_TRUE(ctas_prep.statement->Finalize().has_value());
+  EXPECT_EQ(QueryRows(session, "SELECT rowid, id FROM ctas_t ORDER BY rowid"),
+            (std::vector<std::string>{"1|4", "2|3", "3|2", "4|1"}));
+
+  // 10. P1-6 regressions: global aggregates over IN(...) and reversed AUTOMATIC COVERING INDEX
+  //     with covering columns and NULLs.
+  EXPECT_EQ(QueryRows(session, "SELECT group_concat(id, ',') FROM src_t WHERE id IN (1, 3, 4)"),
+            (std::vector<std::string>{"4,3,1"}));
+  Exec(session, "CREATE TABLE idx_in(id INTEGER PRIMARY KEY, a INT)");
+  Exec(session, "CREATE INDEX idx_in_a ON idx_in(a)");
+  Exec(session, "INSERT INTO idx_in VALUES (1, 10), (2, 10), (3, 20), (4, 30)");
+  EXPECT_EQ(QueryRows(session,
+                      "SELECT group_concat(id, ',') FROM idx_in INDEXED BY idx_in_a "
+                      "WHERE a IN (10, 20)"),
+            (std::vector<std::string>{"3,2,1"}));
+
+  Exec(session, "CREATE TABLE auto_l(id INTEGER PRIMARY KEY, k INT)");
+  Exec(session, "CREATE TABLE auto_r(id INTEGER PRIMARY KEY, k INT, label TEXT)");
+  Exec(session, "INSERT INTO auto_l VALUES (1, 10), (2, 20)");
+  Exec(session,
+       "INSERT INTO auto_r VALUES (1, 10, NULL), (2, 10, 'a'), (3, 10, 'b'), (4, 20, 'c')");
+  EXPECT_EQ(QueryRows(session,
+                      "SELECT auto_l.id, auto_r.id, auto_r.label "
+                      "FROM auto_l JOIN auto_r ON auto_l.k = auto_r.k"),
+            (std::vector<std::string>{"2|4|c", "1|3|b", "1|2|a", "1|1|NULL"}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

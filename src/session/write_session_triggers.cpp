@@ -412,7 +412,7 @@ TriggerRowValues TriggerExecutor::MakeViewTriggerRow(std::span<const std::string
 std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteSubSelect(
     std::string_view sql, std::span<const SqlValue> params,
     const TriggerBindContext* trigger_bind_ctx, bool check_authorizer,
-    const AuthorizeSelectOptions& auth_opts) {
+    const AuthorizeSelectOptions& auth_opts, bool allow_reverse) {
   const InternalSqlContext sql_ctx{
       .catalog = ctx_.catalog,
       .catalog_generation = ctx_.catalog_generation,
@@ -430,6 +430,7 @@ std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::Execut
       .check_limits = check_authorizer,
       .check_authorizer = check_authorizer,
       .allow_empty_sql = false,
+      .reverse_unordered_selects = allow_reverse && ctx_.reverse_unordered_selects,
   };
   auto res = RunInternalQuery(sql_ctx, sql, params);
   if (!res.has_value()) {
@@ -462,6 +463,7 @@ std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteF
       .check_limits = check_authorizer,
       .check_authorizer = check_authorizer,
       .allow_empty_sql = false,
+      .reverse_unordered_selects = ctx_.reverse_unordered_selects,
   };
   auto res = RunInternalDml(sql_ctx, std::move(tree), params);
   if (!res.has_value()) {

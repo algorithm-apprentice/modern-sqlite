@@ -31,6 +31,7 @@ struct DropExecutionContext {
   bool recursive_triggers = false;
   bool foreign_keys = false;
   bool defer_foreign_keys = false;
+  bool reverse_unordered_selects = false;
   std::int64_t deferred_fk_violations = 0;
   std::int64_t deferred_imm_fk_violations = 0;
   const SessionRegistrationSnapshot* registrations = nullptr;

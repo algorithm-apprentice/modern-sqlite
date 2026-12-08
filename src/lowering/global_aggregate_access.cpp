@@ -288,6 +288,9 @@ class GlobalAggregateAccessEmitter final {
     if (!advance.has_value()) {
       return std::unexpected(std::move(advance.error()));
     }
+    const bool reverse = table_scan_ != nullptr &&
+                         table_scan_->source_kind != BoundSourceKind::VirtualTable &&
+                         table_scan_->direction == PhysicalScanDirection::Reverse;
     if (table_scan_ != nullptr && table_scan_->source_kind == BoundSourceKind::VirtualTable) {
       if (!table_scan_->virtual_table.has_value()) {
         return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
@@ -298,8 +301,11 @@ class GlobalAggregateAccessEmitter final {
         return filtered;
       }
     } else {
-      auto rewound = ConvertProgramResult(builder_.EmitRewind(AssumeValue(cursor_), *exhausted),
-                                          "unable to emit global aggregate table rewind");
+      const ProgramResult<InstructionAddress> positioned =
+          reverse ? builder_.EmitLast(AssumeValue(cursor_), *exhausted)
+                  : builder_.EmitRewind(AssumeValue(cursor_), *exhausted);
+      auto rewound =
+          ConvertProgramResult(positioned, "unable to emit global aggregate table positioning");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
       }
@@ -316,8 +322,10 @@ class GlobalAggregateAccessEmitter final {
     if (auto bound = BindLabel(*advance); !bound.has_value()) {
       return bound;
     }
-    auto next = ConvertProgramResult(builder_.EmitNext(AssumeValue(cursor_), *row),
-                                     "unable to emit global aggregate table advance");
+    const ProgramResult<InstructionAddress> advanced =
+        reverse ? builder_.EmitPrevious(AssumeValue(cursor_), *row)
+                : builder_.EmitNext(AssumeValue(cursor_), *row);
+    auto next = ConvertProgramResult(advanced, "unable to emit global aggregate table advance");
     if (!next.has_value()) {
       return std::unexpected(std::move(next.error()));
     }
@@ -540,11 +548,11 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregateCoveringIndexScan(
       const PhysicalIndexScanNode& index) {
-    if (!index.covering || index.direction != PhysicalScanDirection::Forward ||
-        !cursor_.has_value()) {
+    if (!index.covering || !cursor_.has_value()) {
       return std::unexpected(
           InternalFailure("global aggregate covering index metadata is invalid"));
     }
+    const bool reverse = index.direction == PhysicalScanDirection::Reverse;
     auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_.catalog());
     if (!resolved_traversal.has_value()) {
       return std::unexpected(std::move(resolved_traversal.error()));
@@ -626,8 +634,11 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(sought.error()));
       }
     } else {
-      auto rewound = ConvertProgramResult(builder_.EmitRewind(AssumeValue(cursor_), *unpositioned),
-                                          "unable to emit global aggregate index rewind");
+      const ProgramResult<InstructionAddress> positioned =
+          reverse ? builder_.EmitLast(AssumeValue(cursor_), *unpositioned)
+                  : builder_.EmitRewind(AssumeValue(cursor_), *unpositioned);
+      auto rewound =
+          ConvertProgramResult(positioned, "unable to emit global aggregate index positioning");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
       }
@@ -676,8 +687,10 @@ class GlobalAggregateAccessEmitter final {
     if (auto bound = BindLabel(*advance); !bound.has_value()) {
       return bound;
     }
-    auto next = ConvertProgramResult(builder_.EmitNext(AssumeValue(cursor_), *row),
-                                     "unable to emit global aggregate index advance");
+    const ProgramResult<InstructionAddress> advanced =
+        reverse ? builder_.EmitPrevious(AssumeValue(cursor_), *row)
+                : builder_.EmitNext(AssumeValue(cursor_), *row);
+    auto next = ConvertProgramResult(advanced, "unable to emit global aggregate index advance");
     if (!next.has_value()) {
       return std::unexpected(std::move(next.error()));
     }
@@ -832,11 +845,12 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregateNoncoveringIndexScan(
       const PhysicalIndexScanNode& index) {
-    if (index.covering || index.direction != PhysicalScanDirection::Forward ||
-        !cursor_.has_value() || !index_cursor_.has_value() || !index_rowid_register_.has_value()) {
+    if (index.covering || !cursor_.has_value() || !index_cursor_.has_value() ||
+        !index_rowid_register_.has_value()) {
       return std::unexpected(
           InternalFailure("global aggregate noncovering index metadata is invalid"));
     }
+    const bool reverse = index.direction == PhysicalScanDirection::Reverse;
     const CursorId index_cursor = AssumeValue(index_cursor_);
     const CursorId table_cursor = AssumeValue(cursor_);
     auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_.catalog());
@@ -910,8 +924,11 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(sought.error()));
       }
     } else {
-      auto rewound = ConvertProgramResult(builder_.EmitRewind(index_cursor, *index_missing),
-                                          "unable to emit global aggregate noncovering rewind");
+      const ProgramResult<InstructionAddress> positioned =
+          reverse ? builder_.EmitLast(index_cursor, *index_missing)
+                  : builder_.EmitRewind(index_cursor, *index_missing);
+      auto rewound = ConvertProgramResult(
+          positioned, "unable to emit global aggregate noncovering positioning");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
       }
@@ -1012,8 +1029,11 @@ class GlobalAggregateAccessEmitter final {
     if (auto bound = BindLabel(*advance); !bound.has_value()) {
       return bound;
     }
-    auto next = ConvertProgramResult(builder_.EmitNext(index_cursor, *subsequent),
-                                     "unable to emit global aggregate noncovering advance");
+    const ProgramResult<InstructionAddress> advanced =
+        reverse ? builder_.EmitPrevious(index_cursor, *subsequent)
+                : builder_.EmitNext(index_cursor, *subsequent);
+    auto next =
+        ConvertProgramResult(advanced, "unable to emit global aggregate noncovering advance");
     if (!next.has_value()) {
       return std::unexpected(std::move(next.error()));
     }

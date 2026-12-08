@@ -43,6 +43,7 @@ struct InternalSqlContext {
   bool check_limits = false;
   bool check_authorizer = false;
   bool allow_empty_sql = false;
+  bool reverse_unordered_selects = false;
 };
 
 struct InternalQueryResult {

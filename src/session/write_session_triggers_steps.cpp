@@ -541,7 +541,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
                                            .emit_select_action = false,
                                            .skip_leading_projection_exprs = pk_col_count,
                                            .skip_table_only_read_check = true,
-                                       });
+                                       },
+                                       /*allow_reverse=*/false);
   if (!matched_rows.has_value()) {
     return std::unexpected(std::move(matched_rows.error()));
   }
@@ -681,7 +682,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
                                              .emit_select_action = false,
                                              .skip_leading_projection_exprs = pk_idx.key_term_count,
                                              .skip_table_only_read_check = true,
-                                         });
+                                         },
+                                         /*allow_reverse=*/false);
     if (!matched_rows.has_value()) {
       return std::unexpected(std::move(matched_rows.error()));
     }
@@ -711,7 +713,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
                                              .emit_select_action = false,
                                              .skip_leading_projection_exprs = 1U,
                                              .skip_table_only_read_check = true,
-                                         });
+                                         },
+                                         /*allow_reverse=*/false);
     if (!matched_rows.has_value()) {
       return std::unexpected(std::move(matched_rows.error()));
     }

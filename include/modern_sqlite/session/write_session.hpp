@@ -205,6 +205,8 @@ class WriteSession final {
   [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
   void SetRecursiveTriggers(bool enabled) noexcept;
   [[nodiscard]] bool recursive_triggers() const noexcept;
+  void SetReverseUnorderedSelects(bool enabled) noexcept;
+  [[nodiscard]] bool reverse_unordered_selects() const noexcept;
 
   [[nodiscard]] Status RegisterScalarFunction(std::string name, FunctionArity arity,
                                               FunctionDeterminism determinism,

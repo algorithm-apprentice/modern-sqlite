@@ -36,6 +36,7 @@ struct PragmaExecutionContext {
   bool* recursive_triggers = nullptr;
   bool* foreign_keys = nullptr;
   bool* defer_foreign_keys = nullptr;
+  bool* reverse_unordered_selects = nullptr;
   std::int64_t* deferred_fk_violations = nullptr;
   std::int64_t* deferred_imm_fk_violations = nullptr;
   std::int64_t* configured_cache_size = nullptr;
