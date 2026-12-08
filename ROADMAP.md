@@ -84,6 +84,6 @@ multi-core WAL concurrency, interactive CLI tooling, and a thread-safe
 ## Planned Next (`v1.3.0`)
 
 ### Stage D: Ecosystem Parity & High-Value SQL Features
-- [ ] **Single-connection interleaved active statements:** Allow concurrent active read/write `sqlite3_stmt` / session statements on the same connection (lifting `TransactionCoordinator` single-active-statement serialization).
-- [ ] **Partial indexes (`CREATE INDEX ... WHERE <expr>`):** Catalog persistence, planner predicate implication, and DML index maintenance.
-- [ ] **CPython `test_sqlite3` parity polish:** Close remaining P1 ecosystem gaps tracked in `docs/known-divergences.md` (`SQLITE_CANTOPEN_ISDIR`, connection-local UTF-16 adapters, and remaining CPython test cases).
+- [x] **Single-connection interleaved active statements (#419):** Allow concurrent active read/write `sqlite3_stmt` / session statements on the same connection (multi-statement `TransactionCoordinator` refcounts, non-LIFO savepoints, external cursor invalidation, and re-entrant UDF writes).
+- [x] **Partial indexes (`CREATE INDEX ... WHERE <expr>`) (#420):** Full DDL/DML maintenance, catalog persistence, SQLite-aligned predicate implication with outer-join safety and `stat1` cardinality awareness, `PRAGMA integrity_check` membership verification, and bidirectional on-disk interoperability.
+- [x] **CPython `test_sqlite3` parity polish:** `SQLITE_CANTOPEN_ISDIR (526)` (eliminating Win32 directory-open retry stall), clean missing-collation diagnostics, and connection-local UTF-16 C API / collation / function adapters.

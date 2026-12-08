@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -1087,6 +1089,325 @@ TEST(CApiEcosystemTest, SingleConnectionInterleavedStatementsAndReentrantUdfWrit
   EXPECT_EQ(QueryText(db, "PRAGMA integrity_check;"), "ok");
 
   ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(CApiEcosystemTest, CantOpenIsDirMissingCollationAndUtf16Adapters) {
+  // 1. Opening a directory fails immediately with SQLITE_CANTOPEN / SQLITE_CANTOPEN_ISDIR (526),
+  //    without the legacy 1.375s Win32 retry stall.
+  {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("modern-sqlite-isdir-test-" + std::to_string(stamp));
+    std::filesystem::create_directories(dir);
+    struct DirCleanup {
+      std::filesystem::path p;
+      ~DirCleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+      }
+    } cleanup{dir};
+    const std::string dir_str = dir.string();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+      sqlite3* db = nullptr;
+      const int rc = sqlite3_open_v2(dir_str.c_str(), &db,
+                                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+      EXPECT_EQ(rc, SQLITE_CANTOPEN);
+      ASSERT_NE(db, nullptr);
+      EXPECT_EQ(sqlite3_errcode(db), SQLITE_CANTOPEN);
+      EXPECT_EQ(sqlite3_extended_errcode(db), SQLITE_CANTOPEN_ISDIR);
+      EXPECT_EQ(std::string_view{sqlite3_errmsg(db)}, "unable to open database file");
+      EXPECT_EQ(std::string_view{sqlite3_errstr(SQLITE_CANTOPEN_ISDIR)},
+                "unable to open database file");
+      ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    }
+    {
+      sqlite3* db = nullptr;
+      const int rc = sqlite3_open_v2(dir_str.c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
+      EXPECT_EQ(rc, SQLITE_CANTOPEN);
+      ASSERT_NE(db, nullptr);
+      EXPECT_EQ(sqlite3_errcode(db), SQLITE_CANTOPEN);
+      EXPECT_EQ(sqlite3_extended_errcode(db), SQLITE_CANTOPEN_ISDIR);
+      ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    }
+    {
+      sqlite3* db = nullptr;
+      const int rc = sqlite3_open_v2(
+          dir_str.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXRESCODE,
+          nullptr);
+      EXPECT_EQ(rc, SQLITE_CANTOPEN_ISDIR);
+      ASSERT_NE(db, nullptr);
+      EXPECT_EQ(sqlite3_errcode(db), SQLITE_CANTOPEN_ISDIR);
+      EXPECT_EQ(sqlite3_extended_errcode(db), SQLITE_CANTOPEN_ISDIR);
+      ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 1000) << "directory open should fail immediately without retry sleep";
+
+    // Blocker 5: ATTACH DATABASE '<dir>' AS aux reports SQLITE_CANTOPEN / SQLITE_CANTOPEN_ISDIR.
+    {
+      sqlite3* db = nullptr;
+      ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+      const std::string attach_dir = "ATTACH DATABASE '" + dir_str + "' AS aux;";
+      EXPECT_EQ(sqlite3_exec(db, attach_dir.c_str(), nullptr, nullptr, nullptr), SQLITE_CANTOPEN);
+      EXPECT_EQ(sqlite3_errcode(db), SQLITE_CANTOPEN);
+      EXPECT_EQ(sqlite3_extended_errcode(db), SQLITE_CANTOPEN_ISDIR);
+      ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    }
+  }
+
+  // 2. Missing collation error reports exact SQLite message without bind-layer diagnostic prefix.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    sqlite3_stmt* st = nullptr;
+    EXPECT_EQ(sqlite3_prepare_v2(db, "SELECT 'a' = 'b' COLLATE missing_coll;", -1, &st, nullptr),
+              SQLITE_ERROR);
+    EXPECT_EQ(st, nullptr);
+    EXPECT_EQ(std::string_view{sqlite3_errmsg(db)}, "no such collation sequence: missing_coll");
+    const auto* msg16 = static_cast<const char16_t*>(sqlite3_errmsg16(db));
+    ASSERT_NE(msg16, nullptr);
+    EXPECT_EQ(std::u16string_view{msg16}, u"no such collation sequence: missing_coll");
+    EXPECT_EQ(sqlite3_prepare_v2(db, "SELECT 1 ORDER BY 1 COLLATE missing_coll;", -1, &st, nullptr),
+              SQLITE_ERROR);
+    EXPECT_EQ(std::string_view{sqlite3_errmsg(db)}, "no such collation sequence: missing_coll");
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // 3. Connection-local UTF-16 C API adapters: open16, prepare16_v2 (+ multi-stmt pzTail),
+  //    bind_text16/text64, column_{name,decltype,text,bytes}16, value_text16{,le,be}/bytes16,
+  //    result_text16{,le,be}/text64/error16, create_function16/window, create_collation16/v2.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open16(u":memory:", &db), SQLITE_OK);
+    ASSERT_NE(db, nullptr);
+
+    // Multi-statement prepare16_v2 with emoji advances pzTail accurately.
+    const std::u16string multi_sql =
+        u"CREATE TABLE u16t(id INTEGER PRIMARY KEY, label TEXT); "
+        u"INSERT INTO u16t VALUES (1, 'Hi\u4E2D\U0001F600');";
+    const void* cursor = multi_sql.c_str();
+    int stmt_count = 0;
+    while (cursor != nullptr) {
+      const auto* u16_cursor = static_cast<const char16_t*>(cursor);
+      if (*u16_cursor == u'\0') {
+        break;
+      }
+      sqlite3_stmt* st = nullptr;
+      const void* tail = nullptr;
+      ASSERT_EQ(sqlite3_prepare16_v2(db, cursor, -1, &st, &tail), SQLITE_OK);
+      if (st != nullptr) {
+        ++stmt_count;
+        EXPECT_EQ(sqlite3_step(st), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+      }
+      if (tail == cursor) {
+        break;
+      }
+      cursor = tail;
+    }
+    EXPECT_EQ(stmt_count, 2);
+
+    // bind_text16 + bind_text64 (UTF-16LE / UTF-16BE / BOM / odd length / custom destructor).
+    static int destructor_calls = 0;
+    destructor_calls = 0;
+    const auto custom_dtor = [](void*) { ++destructor_calls; };
+    sqlite3_stmt* ins = nullptr;
+    ASSERT_EQ(sqlite3_prepare16_v2(db, u"INSERT INTO u16t VALUES (?1, ?2);", -1, &ins, nullptr),
+              SQLITE_OK);
+
+    // Bind native UTF-16 with negative nByte.
+    const std::u16string val2 = u"Beta\u4E2D\U0001F600";
+    ASSERT_EQ(sqlite3_bind_int(ins, 1, 2), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text16(ins, 2, val2.c_str(), -1, custom_dtor), SQLITE_OK);
+    EXPECT_EQ(destructor_calls, 1);
+    EXPECT_EQ(sqlite3_step(ins), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+
+    // Bind explicit UTF-16BE with BOM + odd trailing byte via bind_text64.
+    const std::array<unsigned char, 9> be_bom_odd = {0xFE, 0xFF, 0x00, 'G', 0x00,
+                                                     'a',  0x00, 'm',  0x99};
+    ASSERT_EQ(sqlite3_bind_int(ins, 1, 3), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text64(ins, 2, reinterpret_cast<const char*>(be_bom_odd.data()),
+                                  be_bom_odd.size(), custom_dtor, SQLITE_UTF16BE),
+              SQLITE_OK);
+    EXPECT_EQ(destructor_calls, 2);
+    EXPECT_EQ(sqlite3_step(ins), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+
+    // Invalid encoding returns SQLITE_MISUSE and still invokes destructor.
+    EXPECT_EQ(sqlite3_bind_text64(ins, 2, "ab", 2, custom_dtor, 0x7F), SQLITE_MISUSE);
+    EXPECT_EQ(destructor_calls, 3);
+    ASSERT_EQ(sqlite3_finalize(ins), SQLITE_OK);
+
+    // column_name16 / column_decltype16 / column_text16 / column_bytes16.
+    sqlite3_stmt* sel = nullptr;
+    ASSERT_EQ(sqlite3_prepare16_v2(db, u"SELECT id, label, NULL FROM u16t ORDER BY id;", -1, &sel,
+                                   nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(std::u16string_view{static_cast<const char16_t*>(sqlite3_column_name16(sel, 0))},
+              u"id");
+    EXPECT_EQ(std::u16string_view{static_cast<const char16_t*>(sqlite3_column_name16(sel, 1))},
+              u"label");
+    EXPECT_EQ(std::u16string_view{static_cast<const char16_t*>(sqlite3_column_decltype16(sel, 1))},
+              u"TEXT");
+    EXPECT_EQ(sqlite3_column_decltype16(sel, 2), nullptr);
+
+    ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+    ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+    const auto* col16 = static_cast<const char16_t*>(sqlite3_column_text16(sel, 1));
+    ASSERT_NE(col16, nullptr);
+    EXPECT_EQ(sqlite3_column_bytes16(sel, 1), static_cast<int>(val2.size() * 2U));
+    EXPECT_EQ((std::u16string_view{col16, val2.size()}), val2);
+    EXPECT_EQ(sqlite3_column_text16(sel, 2), nullptr);
+    EXPECT_EQ(sqlite3_column_bytes16(sel, 2), 0);
+
+    ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+    const auto* col3 = static_cast<const char16_t*>(sqlite3_column_text16(sel, 1));
+    ASSERT_NE(col3, nullptr);
+    EXPECT_EQ(sqlite3_column_bytes16(sel, 1), 6);
+    EXPECT_EQ((std::u16string_view{col3, 3U}), u"Gam");
+    ASSERT_EQ(sqlite3_finalize(sel), SQLITE_OK);
+
+    // UTF-16 scalar function (value_text16le/be + value_bytes16 + result_text16be +
+    // result_error16).
+    const auto echo_be = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+      if (argc != 1) {
+        sqlite3_result_error16(ctx, u"bad arity", -1);
+        return;
+      }
+      const int n16 = sqlite3_value_bytes16(argv[0]);
+      const void* be_ptr = sqlite3_value_text16be(argv[0]);
+      if (be_ptr == nullptr) {
+        sqlite3_result_null(ctx);
+        return;
+      }
+      // NOLINTNEXTLINE(performance-no-int-to-ptr)
+      sqlite3_result_text16be(ctx, be_ptr, n16, SQLITE_TRANSIENT);
+    };
+    const auto fail16 = [](sqlite3_context* ctx, int, sqlite3_value**) {
+      sqlite3_result_error16(ctx, u"boom16", -1);
+    };
+    ASSERT_EQ(sqlite3_create_function16(db, u"echo16", 1, SQLITE_UTF16BE | SQLITE_DETERMINISTIC,
+                                        nullptr, echo_be, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_create_function16(db, u"fail16", 0, SQLITE_UTF16, nullptr, fail16, nullptr,
+                                        nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(QueryText(db, "SELECT echo16(label) FROM u16t WHERE id = 2;"),
+              std::string{"Beta"} + "\xE4\xB8\xAD\xF0\x9F\x98\x80");
+    EXPECT_EQ(sqlite3_exec(db, "SELECT fail16();", nullptr, nullptr, nullptr), SQLITE_ERROR);
+    EXPECT_EQ(std::string_view{sqlite3_errmsg(db)}, "boom16");
+
+    // UTF-16LE and UTF-16BE custom collations receive exact UTF-16 code units and byte lengths.
+    struct CollStats {
+      int calls = 0;
+      bool saw_expected_be_bytes = false;
+    } stats{};
+    const auto reverse_u16be = [](void* ud, int n1, const void* p1, int n2, const void* p2) -> int {
+      auto* s = static_cast<CollStats*>(ud);
+      ++s->calls;
+      const auto* b1 = static_cast<const unsigned char*>(p1);
+      const auto* b2 = static_cast<const unsigned char*>(p2);
+      // In UTF-16BE, ASCII 'a' is {0x00, 0x61} (first byte 0x00).
+      if ((n1 == 2 && b1[0] == 0x00 && b1[1] == 'a') ||
+          (n2 == 2 && b2[0] == 0x00 && b2[1] == 'a')) {
+        s->saw_expected_be_bytes = true;
+      }
+      const int common = std::min(n1, n2);
+      const int cmp = common > 0 ? std::memcmp(b1, b2, static_cast<std::size_t>(common)) : 0;
+      if (cmp != 0) {
+        return -cmp;  // Reverse order!
+      }
+      return n2 - n1;
+    };
+    ASSERT_EQ(sqlite3_create_collation16(db, u"REV16BE", SQLITE_UTF16BE, &stats, reverse_u16be),
+              SQLITE_OK);
+    ASSERT_EQ(
+        sqlite3_exec(db, "CREATE TABLE c16(v TEXT); INSERT INTO c16 VALUES ('a'),('c'),('b');",
+                     nullptr, nullptr, nullptr),
+        SQLITE_OK);
+    EXPECT_EQ(
+        QueryText(
+            db, "SELECT group_concat(v, ',') FROM (SELECT v FROM c16 ORDER BY v COLLATE REV16BE);"),
+        "c,b,a");
+    EXPECT_GT(stats.calls, 0);
+    EXPECT_TRUE(stats.saw_expected_be_bytes);
+
+    // Blocker 4: create_collation_v2 accepts only exact SQLite 3.54.1 encodings
+    // {UTF8, UTF16LE, UTF16BE, UTF16, UTF16_ALIGNED} and rejects SQLITE_ANY & invalid bit combos.
+    for (const int bad_enc :
+         {0, SQLITE_ANY, SQLITE_UTF8 | SQLITE_UTF16_ALIGNED, SQLITE_UTF16LE | SQLITE_UTF16_ALIGNED,
+          SQLITE_UTF16BE | SQLITE_UTF16_ALIGNED, SQLITE_UTF16 | SQLITE_UTF16_ALIGNED,
+          SQLITE_UTF8 | 0x10}) {
+      EXPECT_EQ(
+          sqlite3_create_collation_v2(db, "BAD_COLL", bad_enc, &stats, reverse_u16be, nullptr),
+          SQLITE_MISUSE)
+          << "bad_enc=" << bad_enc;
+    }
+    EXPECT_EQ(sqlite3_create_collation_v2(db, "ALIGNED_COLL", SQLITE_UTF16_ALIGNED, &stats,
+                                          reverse_u16be, nullptr),
+              SQLITE_OK);
+
+    // Blocker 1: ValueBytes16 on BLOB returns UTF-16 byte length after value_text16be/text16le.
+    const auto blob_bytes16_after_be = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+      if (argc != 1) {
+        sqlite3_result_int(ctx, -1);
+        return;
+      }
+      const int before = sqlite3_value_bytes16(argv[0]);
+      const void* be_ptr = sqlite3_value_text16be(argv[0]);
+      const int after = sqlite3_value_bytes16(argv[0]);
+      sqlite3_result_int(ctx, be_ptr != nullptr ? (before * 100 + after) : -2);
+    };
+    ASSERT_EQ(sqlite3_create_function_v2(db, "blob_b16", 1, SQLITE_UTF16BE, nullptr,
+                                         blob_bytes16_after_be, nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(QueryInt64(db, "SELECT blob_b16(X'414243');"), 306);
+
+    // Blocker 3: prepare16 edge cases (db==nullptr, ppStmt==nullptr, nByte==0/1, BOM multi-stmt)
+    // and result_text16* with ctx==nullptr safely invoking custom destructor without dereferencing.
+    EXPECT_EQ(sqlite3_prepare16_v2(nullptr, u"SELECT 1;", -1, nullptr, nullptr), SQLITE_MISUSE);
+    EXPECT_EQ(sqlite3_prepare16_v2(db, u"SELECT 1;", -1, nullptr, nullptr), SQLITE_MISUSE);
+    EXPECT_EQ(sqlite3_create_function16(nullptr, u"f", 0, SQLITE_UTF16, nullptr, nullptr, nullptr,
+                                        nullptr),
+              SQLITE_MISUSE);
+    EXPECT_EQ(sqlite3_create_collation16(nullptr, u"c", SQLITE_UTF16, nullptr, nullptr),
+              SQLITE_MISUSE);
+    {
+      sqlite3_stmt* empty_st = nullptr;
+      EXPECT_EQ(sqlite3_prepare16_v2(db, u"SELECT 1;", 0, &empty_st, nullptr), SQLITE_OK);
+      EXPECT_EQ(empty_st, nullptr);
+      EXPECT_EQ(sqlite3_prepare16_v2(db, u"SELECT 1;", 1, &empty_st, nullptr), SQLITE_OK);
+      EXPECT_EQ(empty_st, nullptr);
+
+      // BOM-prefixed multi-statement UTF-16 SQL advances pzTail past BOM + first statement.
+      const std::u16string bom_multi = std::u16string{char16_t{0xFEFF}} + u"SELECT 11;SELECT 22;";
+      const void* tail1 = nullptr;
+      sqlite3_stmt* s1 = nullptr;
+      ASSERT_EQ(sqlite3_prepare16_v2(db, bom_multi.c_str(), -1, &s1, &tail1), SQLITE_OK);
+      ASSERT_NE(s1, nullptr);
+      ASSERT_NE(tail1, nullptr);
+      ASSERT_EQ(sqlite3_step(s1), SQLITE_ROW);
+      EXPECT_EQ(sqlite3_column_int(s1, 0), 11);
+      ASSERT_EQ(sqlite3_finalize(s1), SQLITE_OK);
+      sqlite3_stmt* s2 = nullptr;
+      ASSERT_EQ(sqlite3_prepare16_v2(db, tail1, -1, &s2, nullptr), SQLITE_OK);
+      ASSERT_NE(s2, nullptr);
+      ASSERT_EQ(sqlite3_step(s2), SQLITE_ROW);
+      EXPECT_EQ(sqlite3_column_int(s2, 0), 22);
+      ASSERT_EQ(sqlite3_finalize(s2), SQLITE_OK);
+    }
+    destructor_calls = 0;
+    sqlite3_result_text16(nullptr, reinterpret_cast<const void*>(std::uintptr_t{0x1000}), -1,
+                          custom_dtor);
+    EXPECT_EQ(destructor_calls, 1);
+
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
 }
 
 }  // namespace

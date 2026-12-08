@@ -323,17 +323,25 @@ class Handle final {
         return std::unexpected(
             OsError("GetFileInformationByHandleEx", ::GetLastError(), ErrorCode::CannotOpen));
       }
-      if ((information.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U ||
-          (options.no_follow &&
-           (information.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)) {
+      if ((information.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
         return std::unexpected(
-            Failure(ErrorCode::CannotOpen, "Windows open rejected a directory or reparse point"));
+            Failure(ErrorCode::CannotOpen, "directories cannot be opened as files"));
+      }
+      if (options.no_follow && (information.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
+        return std::unexpected(
+            Failure(ErrorCode::CannotOpen, "Windows open rejected a reparse point"));
       }
       return opened;
     }
     const DWORD error = ::GetLastError();
+    const DWORD existing_attributes = ::GetFileAttributesW(native->c_str());
+    if (existing_attributes != INVALID_FILE_ATTRIBUTES &&
+        (existing_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
+      return std::unexpected(
+          Failure(ErrorCode::CannotOpen, "directories cannot be opened as files"));
+    }
     if (options.access == FileAccessMode::ReadWrite &&
-        ::GetFileAttributesW(native->c_str()) != INVALID_FILE_ATTRIBUTES) {
+        existing_attributes != INVALID_FILE_ATTRIBUTES) {
       return std::unexpected(OsError("CreateFileW", error, ErrorCode::CannotOpen));
     }
     if (!RetryIo(error, retries)) {
@@ -1243,6 +1251,7 @@ Result<OpenedFile> WindowsVfs::DoOpen(std::optional<std::string_view> path,
     FileAccessMode access = options.access;
     auto opened = OpenHandle(*full, options);
     if (!opened.has_value() && options.allow_read_only_fallback &&
+        opened.error().message().find("directories cannot be opened") == std::string_view::npos &&
         (opened.error().code() == ErrorCode::CannotOpen ||
          opened.error().code() == ErrorCode::PermissionDenied)) {
       options.access = FileAccessMode::ReadOnly;
