@@ -4,6 +4,94 @@ All notable changes to Modern SQLite are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-09
+
+Stage E native SQLite parity release completing all remaining post-`v1.3.0`
+roadmap features: full `WITHOUT ROWID` write support, binary JSONB and general
+8-bit value subtypes (`sqlite3_value_subtype` / `sqlite3_result_subtype`),
+multi-arm `WITH RECURSIVE` CTEs, read-only WAL-index heap fallback
+(`WAL_SHM_RDONLY`), and `PRAGMA reverse_unordered_selects` (#423–#427).
+
+### `WITHOUT ROWID` Full Read/Write Support
+- **Complete `WITHOUT ROWID` DDL, DML, index scans & bidirectional interop (#424):**
+  - Full `CREATE TABLE ... WITHOUT ROWID` persistence (rejecting `AUTOINCREMENT`,
+    requiring an explicit `PRIMARY KEY`, and enforcing `NOT NULL` on all PK
+    columns) alongside `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `REINDEX`,
+    `ANALYZE`, `VACUUM`, and `PRAGMA integrity_check` / `table_info`.
+  - Complete write execution (`INSERT`, `UPDATE`, `DELETE`, `UPSERT`,
+    `RETURNING`, `BEFORE`/`AFTER` triggers, `FOREIGN KEY` actions/checks, and
+    `ON CONFLICT` handling) over SQLite-format index B-trees
+    (`BtreePageType::InteriorIndex` / `BtreePageType::LeafIndex`) with covering
+    and non-covering PK and secondary-index seeks.
+  - Verified full bidirectional on-disk compatibility and `PRAGMA integrity_check`
+    parity against pinned SQLite 3.54.1.
+
+### Binary JSONB & General 8-Bit Value Subtype C API
+- **SQLite 3.45+ JSONB codec, functions & subtype propagation (#425):**
+  - Stored `std::uint8_t subtype_` inside `SqlValue`'s existing padding with
+    zero `sizeof(SqlValue)` growth and exported `sqlite3_value_subtype` and
+    `sqlite3_result_subtype` (**191 exported `sqlite3_*` symbols** total),
+    enforcing SQLite's `SQLITE_RESULT_SUBTYPE` flag contract and clearing
+    subtypes across B-tree storage, `sqlite3_bind_*`, and coroutine boundaries.
+  - Added lazy per-row subtype tracking across materialized window frames
+    (`Vm::Impl::WindowRelationSubtypeState`), stripping subtypes on built-in
+    navigation and `min`/`max` window functions matching SQLite.
+  - Implemented 100% iterative `DecodeJsonb` and two-pass O(N) single-allocation
+    `EncodeJsonb` in `src/runtime/jsonb_codec.{hpp,cpp}`, all 12 `jsonb*`
+    scalar/aggregate/window functions (`jsonb`, `jsonb_array`, `jsonb_object`,
+    `jsonb_extract`, `jsonb_insert`, `jsonb_replace`, `jsonb_set`,
+    `jsonb_array_insert`, `jsonb_remove`, `jsonb_patch`, `jsonb_group_array`,
+    `jsonb_group_object`), and transparent JSONB interoperability across
+    existing JSON1 scalar functions, `json_valid(x, flags)`, `->`/`->>`, and
+    `json_each`/`json_tree` TVFs, verified bidirectionally against live SQLite
+    3.54.1.
+
+### Multi-Arm `WITH RECURSIVE` CTEs
+- **SQLite 3.44+ multi-arm recursive CTE support (#426):**
+  - Generalized `BoundRecursiveQuery`, `LogicalRecursiveNode`, and
+    `PhysicalRecursiveNode` from a single recursive term to an ordered list of
+    recursive arms (`std::vector<BoundQueryId> step_queries`) supporting mixed
+    `UNION` / `UNION ALL` chains across binder, planner, optimizer, and
+    lowering.
+  - Allocated a dedicated 1-row working relation per recursive arm in
+    `PlanLowerer::EmitRecursiveMaterialization`, preserving `BytecodeProgram`'s
+    strict 1-to-1 `relation_borrowers` invariant and matching SQLite 3.54.1
+    execution order and rejection rules.
+
+### Read-Only WAL-Index Fallback (`WAL_SHM_RDONLY`) & `PRAGMA reverse_unordered_selects`
+- **Heap-only read-only WAL-index fallback (`WAL_SHM_RDONLY`) (#427):**
+  - When `-shm` cannot be created or opened read-write (read-only directory,
+    read-only `-shm` file, or read-only filesystem returning `ErrorCode::ReadOnly`
+    or `ErrorCode::PermissionDenied`), `Wal::BeginReadTransaction(!use_wal)`
+    acquires main-DB `DatabaseLock::Shared` and falls back to per-connection
+    private 32 KiB heap WAL-index regions (`heap_shm_mode_` +
+    `heap_shm_regions_`).
+  - Supports multi-region uncheckpointed `-wal` recovery (> 4,062 frames), torn
+    trailing uncommitted frames, cleanly checkpointed WAL databases without
+    `-wal`, O(1) WAL fingerprint reuse across repeated reads, and automatic
+    re-recovery on external `-wal` growth, truncation, or salt restart while
+    rejecting writes, checkpoints, and sidecar deletion cleanly with
+    `ErrorCode::ReadOnly`.
+- **`PRAGMA reverse_unordered_selects` (#427):**
+  - Added connection-level `PRAGMA reverse_unordered_selects` (plus
+    `WriteSession::SetReverseUnorderedSelects` / `reverse_unordered_selects()`,
+    `SQLITE_PRAGMA` authorizer reporting, `PreparedReadCache` key isolation, and
+    automatic prepared-statement recompilation across `SELECT`, triggered DML,
+    `CTAS`, and virtual-table DML).
+  - Reverses unordered `CatalogTable`/`SchemaTable` scans, rowid range/IN
+    lookups, covering/non-covering index scans, automatic covering indexes
+    (reversing non-equality tail columns with `NULLS LAST`), global aggregates,
+    and joins across direct and internal SQL runners while preserving explicit
+    `ORDER BY`, `GROUP BY`, `DISTINCT`, indexed `MIN`/`MAX` shortcuts,
+    subqueries, recursive CTEs, virtual tables, `LIKE` blob fallback, and
+    forward `UPDATE`/`DELETE` target scans matching SQLite 3.54.1.
+
+### Quality & CI
+- **Full-quality `clang-tidy` cleanliness (#423):** Resolved remaining
+  `clang-tidy` warnings in `src/bytecode/program.cpp` and
+  `src/binder/bind_ordering_aggregates.cpp`, restoring 100% green macOS
+  `Full quality` across all translation units.
+
 ## [1.3.0] - 2026-12-08
 
 Stage D ecosystem parity and high-value SQL feature release delivering
