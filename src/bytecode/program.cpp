@@ -1083,7 +1083,7 @@ ProgramResult<void> ProgramBuilder::SetExecutionMetadata(
   input_.transaction_access = transaction_access;
   input_.rollback_mode = rollback_mode;
   input_.write_effects = write_effects;
-  input_.mutation_result = mutation_result;
+  input_.mutation_result = std::move(mutation_result);
   if (transaction_access == ProgramTransactionAccess::Write) {
     input_.requires_database_snapshot = true;
   }

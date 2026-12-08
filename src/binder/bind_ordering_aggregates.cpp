@@ -964,7 +964,12 @@ BindExpected<void> StatementBinder::BindCompoundOrderBy(const SelectStatement& s
   for (std::size_t term_index = 0; term_index < select.order_by.size(); ++term_index) {
     const OrderingTerm& term = select.order_by[term_index];
     const std::optional<std::size_t> result_column = matches[term_index].result_column;
-    assert(result_column.has_value());
+    if (!result_column.has_value()) {
+      return std::unexpected(
+          BinderError(BindErrorCode::CompoundOrderByTerm, term.span,
+                      std::to_string(term_index + 1U) +
+                          " ORDER BY term does not match any column in the result set"));
+    }
     const BoundExpressionId target = output[*result_column].expression;
     BindExpected<BoundExpressionId> expression =
         BindOrderByResultReference(term.expression, target);
