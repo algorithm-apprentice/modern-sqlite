@@ -85,6 +85,7 @@ class PreparedReadCache final {
     std::uint64_t registration_generation = 0U;
     bool allow_virtual_tables = true;
     bool allow_auto_index = false;
+    bool reverse_unordered_selects = false;
   };
 
   struct Hit {
@@ -165,7 +166,9 @@ class PreparedReadCache final {
           entry.catalog_generation == key.catalog_generation &&
           entry.registration_generation == key.registration_generation &&
           entry.allow_virtual_tables == key.allow_virtual_tables &&
-          entry.allow_auto_index == key.allow_auto_index && entry.source_sql == key.source_sql) {
+          entry.allow_auto_index == key.allow_auto_index &&
+          entry.reverse_unordered_selects == key.reverse_unordered_selects &&
+          entry.source_sql == key.source_sql) {
         std::unique_ptr<PreparedStatementExecution> exec;
         if (entry.recycled_execution != nullptr) {
           exec = std::move(entry.recycled_execution);
@@ -221,6 +224,7 @@ class PreparedReadCache final {
       entry.registration_generation = key.registration_generation;
       entry.allow_virtual_tables = key.allow_virtual_tables;
       entry.allow_auto_index = key.allow_auto_index;
+      entry.reverse_unordered_selects = key.reverse_unordered_selects;
       entry.registrations = std::move(registrations);
       entry.program = std::move(program);
       entry.parameter_names = parameter_names;
@@ -272,6 +276,7 @@ class PreparedReadCache final {
     std::uint64_t registration_generation = 0U;
     bool allow_virtual_tables = true;
     bool allow_auto_index = false;
+    bool reverse_unordered_selects = false;
     std::shared_ptr<const SessionRegistrationSnapshot> registrations;
     std::shared_ptr<const BytecodeProgram> program;
     std::vector<std::optional<std::string>> parameter_names;

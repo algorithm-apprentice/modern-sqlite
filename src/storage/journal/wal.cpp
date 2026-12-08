@@ -45,6 +45,10 @@ constexpr int kWalMaxReadRetries = 100;
   return flag != nullptr && flag->load(std::memory_order_acquire);
 }
 
+[[nodiscard]] bool IsReadOnlyShmError(const Error& error) noexcept {
+  return error.code() == ErrorCode::ReadOnly || error.code() == ErrorCode::PermissionDenied;
+}
+
 [[nodiscard]] bool IsAllZeroSalt(const std::array<std::byte, 8>& salt) noexcept {
   return std::ranges::all_of(salt, [](std::byte b) { return b == std::byte{0}; });
 }
@@ -187,6 +191,7 @@ Result<std::unique_ptr<Wal>> Wal::Open(Vfs& vfs, File& db_file, std::string_view
     wal_path.append("-wal");
 
     std::unique_ptr<File> wal_file;
+    bool effective_read_only = read_only;
     if (!read_only) {
       auto opened = vfs.Open(wal_path, FileOpenOptions{
                                            .kind = FileKind::WriteAheadLog,
@@ -194,10 +199,15 @@ Result<std::unique_ptr<Wal>> Wal::Open(Vfs& vfs, File& db_file, std::string_view
                                            .create = true,
                                        });
       if (!opened.has_value()) {
-        return std::unexpected(std::move(opened.error()));
+        if (!IsReadOnlyShmError(opened.error())) {
+          return std::unexpected(std::move(opened.error()));
+        }
+        effective_read_only = true;
+      } else {
+        wal_file = std::move(opened->file);
       }
-      wal_file = std::move(opened->file);
-    } else {
+    }
+    if (effective_read_only) {
       auto exists = vfs.Access(wal_path, FileAccessQuery::Exists);
       if (!exists.has_value()) {
         return std::unexpected(std::move(exists.error()));
@@ -207,7 +217,8 @@ Result<std::unique_ptr<Wal>> Wal::Open(Vfs& vfs, File& db_file, std::string_view
                                              .kind = FileKind::WriteAheadLog,
                                              .access = FileAccessMode::ReadOnly,
                                          });
-        if (!opened.has_value() && opened.error().code() != ErrorCode::CannotOpen) {
+        if (!opened.has_value() && opened.error().code() != ErrorCode::CannotOpen &&
+            opened.error().code() != ErrorCode::NotFound) {
           return std::unexpected(std::move(opened.error()));
         }
         if (opened.has_value()) {
@@ -217,7 +228,7 @@ Result<std::unique_ptr<Wal>> Wal::Open(Vfs& vfs, File& db_file, std::string_view
     }
 
     return std::make_unique<Wal>(vfs, db_file, std::move(wal_path), std::move(wal_file), page_size,
-                                 read_only);
+                                 effective_read_only);
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -254,13 +265,19 @@ void Wal::Detach() noexcept {
       read_lock_ = -1;
     }
     shm_regions_.clear();
+    heap_shm_regions_.clear();
+    heap_wal_fingerprint_.reset();
     if (db_file_.current_lock().has_value()) {
-      [[maybe_unused]] const auto unmapped =
-          db_file_.UnmapSharedMemory(SharedMemoryUnmapMode::Keep);
+      if (!heap_shm_mode_) {
+        [[maybe_unused]] const auto unmapped =
+            db_file_.UnmapSharedMemory(SharedMemoryUnmapMode::Keep);
+      }
       [[maybe_unused]] const auto unlocked = db_file_.Unlock(DatabaseLock::None);
     }
   } catch (...) {
     shm_regions_.clear();
+    heap_shm_regions_.clear();
+    heap_wal_fingerprint_.reset();
   }
   wal_file_.reset();
   closed_ = true;
@@ -280,7 +297,8 @@ Status Wal::EnsureWalFileOpen(bool create_if_missing) {
   if (wal_file_ != nullptr) {
     return {};
   }
-  if (read_only_ || !create_if_missing) {
+  const bool effective_read_only = read_only_ || heap_shm_mode_;
+  if (effective_read_only || !create_if_missing) {
     auto exists = vfs_.Access(wal_path_, FileAccessQuery::Exists);
     if (!exists.has_value()) {
       return std::unexpected(std::move(exists.error()));
@@ -289,27 +307,152 @@ Status Wal::EnsureWalFileOpen(bool create_if_missing) {
       return {};
     }
   }
-  auto opened = vfs_.Open(
-      wal_path_, FileOpenOptions{
-                     .kind = FileKind::WriteAheadLog,
-                     .access = read_only_ ? FileAccessMode::ReadOnly : FileAccessMode::ReadWrite,
-                     .create = !read_only_ && create_if_missing,
-                 });
+  auto opened = vfs_.Open(wal_path_, FileOpenOptions{
+                                         .kind = FileKind::WriteAheadLog,
+                                         .access = effective_read_only ? FileAccessMode::ReadOnly
+                                                                       : FileAccessMode::ReadWrite,
+                                         .create = !effective_read_only && create_if_missing,
+                                     });
   if (!opened.has_value()) {
+    if (effective_read_only && (opened.error().code() == ErrorCode::NotFound ||
+                                opened.error().code() == ErrorCode::CannotOpen)) {
+      return {};
+    }
     return std::unexpected(std::move(opened.error()));
   }
   wal_file_ = std::move(opened->file);
   return {};
 }
 
-Result<MutableByteView> Wal::MapRegion(std::uint32_t region_index, bool extend) try {
+Status Wal::EnterHeapShmMode() {
+  if (heap_shm_mode_) {
+    return {};
+  }
+  if (db_file_.current_lock().value_or(DatabaseLock::None) < DatabaseLock::Shared) {
+    auto locked = db_file_.Lock(DatabaseLock::Shared);
+    if (!locked.has_value()) {
+      return locked;
+    }
+  }
+  [[maybe_unused]] const auto unmapped = db_file_.UnmapSharedMemory(SharedMemoryUnmapMode::Keep);
+  heap_shm_mode_ = true;
+  return {};
+}
+
+Result<Wal::HeapWalFingerprint> Wal::ProbeHeapWalFingerprint() {
+  HeapWalFingerprint fp{};
+  auto ensured = EnsureWalFileOpen(false);
+  if (!ensured.has_value()) {
+    return std::unexpected(std::move(ensured.error()));
+  }
+  if (wal_file_ == nullptr) {
+    return fp;
+  }
+  fp.has_wal_file = true;
+  auto size = wal_file_->Size();
+  if (!size.has_value()) {
+    return std::unexpected(std::move(size.error()));
+  }
+  fp.wal_size = size->value();
+  if (fp.wal_size >= kWalHeaderSize) {
+    auto read = wal_file_->ReadAt(fp.wal_header, FileOffset{0});
+    if (!read.has_value()) {
+      return std::unexpected(std::move(read.error()));
+    }
+    fp.has_wal_header = read->bytes_read().value() == kWalHeaderSize;
+  }
+  if (fp.has_wal_header && hdr_.max_frame < std::numeric_limits<std::uint32_t>::max()) {
+    const std::uint32_t next_frame = hdr_.max_frame + 1U;
+    const std::uint64_t frame_size = kWalFrameHeaderSize + page_size_.value();
+    const std::uint64_t next_offset = WalFrameOffset(next_frame, page_size_);
+    if (next_offset <= fp.wal_size && fp.wal_size - next_offset >= frame_size) {
+      auto read = wal_file_->ReadAt(fp.next_frame_header, FileOffset{next_offset});
+      if (!read.has_value()) {
+        return std::unexpected(std::move(read.error()));
+      }
+      fp.has_next_frame_header = read->bytes_read().value() == kWalFrameHeaderSize;
+    }
+  }
+  return fp;
+}
+
+Status Wal::RefreshHeapIndexIfNeeded(bool& snapshot_changed,
+                                     const std::atomic<bool>* interrupt_flag) {
+  auto current_fp = ProbeHeapWalFingerprint();
+  if (!current_fp.has_value()) {
+    return std::unexpected(std::move(current_fp.error()));
+  }
+  const bool trailing_matching_salt =
+      current_fp->has_next_frame_header &&
+      std::ranges::equal(std::span{current_fp->next_frame_header}.subspan(8U, 8U), hdr_.salt);
+  if (has_valid_header_ && !trailing_matching_salt && heap_wal_fingerprint_.has_value() &&
+      *heap_wal_fingerprint_ == *current_fp) {
+    snapshot_changed = false;
+    return {};
+  }
+  shm_regions_.clear();
+  heap_shm_regions_.clear();
+  heap_wal_fingerprint_.reset();
+  Status recovered = RecoverIndex(interrupt_flag);
+  if (!recovered.has_value()) {
+    return recovered;
+  }
+  snapshot_changed = true;
+  return {};
+}
+
+void Wal::ShmBarrier() noexcept {
+  if (!heap_shm_mode_) {
+    db_file_.SharedMemoryBarrier();
+  }
+}
+
+Result<MutableByteView> Wal::MapRegion(std::uint32_t region_index, bool extend,
+                                       bool allow_heap_fallback) try {
   if (region_index < shm_regions_.size() && !shm_regions_[region_index].empty()) {
+    return shm_regions_[region_index];
+  }
+  if (heap_shm_mode_) {
+    if (!extend) {
+      return MutableByteView{};
+    }
+    const std::size_t target = static_cast<std::size_t>(region_index) + 1U;
+    heap_shm_regions_.reserve(target);
+    shm_regions_.reserve(target);
+    while (heap_shm_regions_.size() < target) {
+      ByteBuffer region{ByteCount{kWalIndexRegionSize}};
+      std::ranges::fill(region.mutable_view(), std::byte{0});
+      const MutableByteView view = region.mutable_view();
+      heap_shm_regions_.push_back(std::move(region));
+      shm_regions_.push_back(view);
+    }
     return shm_regions_[region_index];
   }
   auto mapped = db_file_.MapSharedMemory(
       SharedMemoryRegionIndex{region_index}, ByteCount{kWalIndexRegionSize},
       extend ? SharedMemoryMapMode::Extend : SharedMemoryMapMode::ExistingOnly);
   if (!mapped.has_value()) {
+    if (IsReadOnlyShmError(mapped.error())) {
+      if (allow_heap_fallback && shm_regions_.empty() && region_index == 0U && !write_lock_ &&
+          read_lock_ < 0) {
+        auto entered = EnterHeapShmMode();
+        if (!entered.has_value()) {
+          return std::unexpected(std::move(entered.error()));
+        }
+        if (!extend) {
+          return MutableByteView{};
+        }
+        ByteBuffer region{ByteCount{kWalIndexRegionSize}};
+        std::ranges::fill(region.mutable_view(), std::byte{0});
+        const MutableByteView view = region.mutable_view();
+        heap_shm_regions_.reserve(1U);
+        shm_regions_.reserve(1U);
+        heap_shm_regions_.push_back(std::move(region));
+        shm_regions_.push_back(view);
+        return shm_regions_[0U];
+      }
+      return std::unexpected(Error::Create(ErrorCode::ReadOnly, "WAL shared memory is read-only"));
+    }
     return std::unexpected(std::move(mapped.error()));
   }
   if (!mapped->has_value()) {
@@ -328,12 +471,18 @@ Result<MutableByteView> Wal::MapRegion(std::uint32_t region_index, bool extend) 
 }
 
 Status Wal::LockSlots(std::uint8_t first_slot, std::uint8_t count, SharedMemoryLockMode mode) {
+  if (heap_shm_mode_) {
+    return {};
+  }
   return db_file_.LockSharedMemory(SharedMemoryLockRange{.offset = first_slot, .count = count},
                                    SharedMemoryLockOperation::Lock, mode);
 }
 
 void Wal::UnlockSlotsNoThrow(std::uint8_t first_slot, std::uint8_t count,
                              SharedMemoryLockMode mode) noexcept {
+  if (heap_shm_mode_) {
+    return;
+  }
   try {
     [[maybe_unused]] const auto released =
         db_file_.LockSharedMemory(SharedMemoryLockRange{.offset = first_slot, .count = count},
@@ -454,14 +603,14 @@ Status Wal::WriteIndexHeader() {
                              .first<4U>());
   }
   AtomicStoreHeaderBytes(*region0, 1U, encoded);
-  db_file_.SharedMemoryBarrier();
+  ShmBarrier();
   AtomicStoreHeaderBytes(*region0, 0U, encoded);
   has_valid_header_ = true;
   return {};
 }
 
-Result<bool> Wal::TryReadIndexHeader(bool& snapshot_changed) {
-  auto region0 = MapRegion(0U, false);
+Result<bool> Wal::TryReadIndexHeader(bool& snapshot_changed, bool allow_heap_fallback) {
+  auto region0 = MapRegion(0U, false, allow_heap_fallback);
   if (!region0.has_value()) {
     return std::unexpected(std::move(region0.error()));
   }
@@ -470,14 +619,14 @@ Result<bool> Wal::TryReadIndexHeader(bool& snapshot_changed) {
   }
 
   if (has_valid_header_ && LiveHeaderMatchesCached(0U)) {
-    db_file_.SharedMemoryBarrier();
+    ShmBarrier();
     if (LiveHeaderMatchesCached(1U)) {
       return true;
     }
   }
 
   const WalIndexHeader first = LoadLiveHeader(0U);
-  db_file_.SharedMemoryBarrier();
+  ShmBarrier();
   const WalIndexHeader second = LoadLiveHeader(1U);
   if (first != second) {
     return false;
@@ -505,8 +654,9 @@ Result<bool> Wal::TryReadIndexHeader(bool& snapshot_changed) {
   return true;
 }
 
-Status Wal::ReadIndexHeader(bool& snapshot_changed, const std::atomic<bool>* interrupt_flag) {
-  auto ok = TryReadIndexHeader(snapshot_changed);
+Status Wal::ReadIndexHeader(bool& snapshot_changed, const std::atomic<bool>* interrupt_flag,
+                            bool allow_heap_fallback) {
+  auto ok = TryReadIndexHeader(snapshot_changed, allow_heap_fallback);
   if (!ok.has_value()) {
     return std::unexpected(std::move(ok.error()));
   }
@@ -515,7 +665,7 @@ Status Wal::ReadIndexHeader(bool& snapshot_changed, const std::atomic<bool>* int
   }
 
   // Ensure region 0 is attached before acquiring SHM locks.
-  auto region0 = MapRegion(0U, true);
+  auto region0 = MapRegion(0U, true, allow_heap_fallback);
   if (!region0.has_value()) {
     return std::unexpected(std::move(region0.error()));
   }
@@ -589,7 +739,7 @@ Status Wal::RecoverIndex(const std::atomic<bool>* interrupt_flag) try {
   const std::array<std::byte, kWalIndexHdrSize> zero_hdr{};
   AtomicStoreHeaderBytes(*init_region0, 0U, zero_hdr);
   AtomicStoreHeaderBytes(*init_region0, 1U, zero_hdr);
-  db_file_.SharedMemoryBarrier();
+  ShmBarrier();
 
   hdr_ = WalIndexHeader{};
   hdr_.version = kWalFormatVersion;
@@ -724,8 +874,20 @@ Status Wal::RecoverIndex(const std::atomic<bool>* interrupt_flag) try {
   for (std::uint32_t i = 2U; i < kWalReadMarkCount; ++i) {
     StoreReadMark(ReadMarkSlot{i}, kWalReadMarkNotUsed);
   }
-  db_file_.SharedMemoryBarrier();
-  return WriteIndexHeader();
+  ShmBarrier();
+  auto written = WriteIndexHeader();
+  if (!written.has_value()) {
+    return written;
+  }
+  if (heap_shm_mode_) {
+    auto fp = ProbeHeapWalFingerprint();
+    if (!fp.has_value()) {
+      heap_wal_fingerprint_.reset();
+      return std::unexpected(std::move(fp.error()));
+    }
+    heap_wal_fingerprint_ = *fp;
+  }
+  return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 }
@@ -736,6 +898,18 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
     return std::unexpected(Misuse("WAL read transaction is already active"));
   }
   snapshot_changed = false;
+
+  if (heap_shm_mode_) {
+    if (use_wal) {
+      return std::unexpected(Error::Create(ErrorCode::ReadOnly, "cannot write on a read-only WAL"));
+    }
+    auto refreshed = RefreshHeapIndexIfNeeded(snapshot_changed, interrupt_flag);
+    if (!refreshed.has_value()) {
+      return refreshed;
+    }
+    read_lock_ = hdr_.max_frame == 0U ? 0 : 1;
+    return {};
+  }
 
   for (int attempt = 1; attempt <= kWalMaxReadRetries; ++attempt) {
     if (IsFlagInterrupted(interrupt_flag)) {
@@ -751,28 +925,35 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
     }
 
     if (!use_wal) {
-      auto read_hdr = ReadIndexHeader(snapshot_changed, interrupt_flag);
+      auto read_hdr = ReadIndexHeader(snapshot_changed, interrupt_flag,
+                                      /*allow_heap_fallback=*/true);
       if (!read_hdr.has_value()) {
         if (read_hdr.error().code() == ErrorCode::Busy) {
+          // If no SHM region is mapped yet, Busy came from db_file_.Lock(Shared) in
+          // EnterHeapShmMode(); return immediately so the caller's BusyHandler controls retries.
+          if (shm_regions_.empty() || shm_regions_[0].empty()) {
+            return read_hdr;
+          }
           // If another connection is actively recovering the WAL-index, return kBusy immediately
           // (matching SQLITE_BUSY_RECOVERY) so the connection's BusyHandler controls waiting.
-          if (!shm_regions_.empty() && !shm_regions_[0].empty()) {
-            auto rcvr = LockSlots(kWalRecoverLock, 1U, SharedMemoryLockMode::Shared);
-            if (rcvr.has_value()) {
-              UnlockSlotsNoThrow(kWalRecoverLock, 1U, SharedMemoryLockMode::Shared);
-              continue;
-            }
-            if (rcvr.error().code() == ErrorCode::Busy) {
-              return std::unexpected(Busy("WAL recovery is in progress"));
-            }
-            return rcvr;
+          auto rcvr = LockSlots(kWalRecoverLock, 1U, SharedMemoryLockMode::Shared);
+          if (rcvr.has_value()) {
+            UnlockSlotsNoThrow(kWalRecoverLock, 1U, SharedMemoryLockMode::Shared);
+            continue;
           }
-          continue;
+          if (rcvr.error().code() == ErrorCode::Busy) {
+            return std::unexpected(Busy("WAL recovery is in progress"));
+          }
+          return rcvr;
         }
         return read_hdr;
       }
+      if (heap_shm_mode_) {
+        read_lock_ = hdr_.max_frame == 0U ? 0 : 1;
+        return {};
+      }
     } else {
-      auto region0 = MapRegion(0U, true);
+      auto region0 = MapRegion(0U, true, /*allow_heap_fallback=*/false);
       if (!region0.has_value()) {
         return std::unexpected(std::move(region0.error()));
       }
@@ -781,7 +962,7 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
     const std::uint32_t backfill = LoadBackfill();
     if (!use_wal && backfill == hdr_.max_frame) {
       auto locked = LockSlots(WalReadLockSlot(0U), 1U, SharedMemoryLockMode::Shared);
-      db_file_.SharedMemoryBarrier();
+      ShmBarrier();
       if (locked.has_value()) {
         const WalIndexHeader live = LoadLiveHeader(0U);
         if (live == hdr_) {
@@ -819,13 +1000,13 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
         auto excl =
             LockSlots(WalReadLockSlot(preferred_read_slot_), 1U, SharedMemoryLockMode::Exclusive);
         if (excl.has_value()) {
-          db_file_.SharedMemoryBarrier();
+          ShmBarrier();
           if (LoadLiveHeader(0U) == hdr_ && LoadLiveHeader(1U) == hdr_ &&
               LoadBackfill() <= mx_frame) {
             const std::uint32_t locked_pref = LoadReadMark(preferred_read_slot_);
             if (locked_pref == kWalReadMarkNotUsed || locked_pref < mx_frame) {
               StoreReadMark(ReadMarkSlot{preferred_read_slot_}, mx_frame);
-              db_file_.SharedMemoryBarrier();
+              ShmBarrier();
               mx_i = preferred_read_slot_;
             } else if (locked_pref == mx_frame) {
               mx_i = preferred_read_slot_;
@@ -849,11 +1030,11 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
         const std::uint32_t i = 1U + (((preferred_read_slot_ - 1U) + step) % slot_span);
         auto excl = LockSlots(WalReadLockSlot(i), 1U, SharedMemoryLockMode::Exclusive);
         if (excl.has_value()) {
-          db_file_.SharedMemoryBarrier();
+          ShmBarrier();
           if (LoadLiveHeader(0U) == hdr_ && LoadLiveHeader(1U) == hdr_ &&
               LoadBackfill() <= mx_frame) {
             StoreReadMark(ReadMarkSlot{i}, mx_frame);
-            db_file_.SharedMemoryBarrier();
+            ShmBarrier();
             mx_read_mark = mx_frame;
             mx_i = i;
           } else {
@@ -882,7 +1063,7 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
       }
       return shared;
     }
-    db_file_.SharedMemoryBarrier();
+    ShmBarrier();
 
     const WalIndexHeader live = LoadLiveHeader(0U);
     const std::uint32_t live_mark = LoadReadMark(mx_i);
@@ -901,14 +1082,14 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
 }
 
 bool Wal::TryBeginReadTransactionUnchangedFast() noexcept {
-  if (read_lock_ >= 0 || !has_valid_header_ || shm_regions_.empty() ||
+  if (heap_shm_mode_ || read_lock_ >= 0 || !has_valid_header_ || shm_regions_.empty() ||
       shm_regions_[0].size() < kWalIndexTotalHdrSize) {
     return false;
   }
   if (!LiveHeaderMatchesCached(0U)) {
     return false;
   }
-  db_file_.SharedMemoryBarrier();
+  ShmBarrier();
   if (!LiveHeaderMatchesCached(1U)) {
     return false;
   }
@@ -943,7 +1124,7 @@ bool Wal::TryBeginReadTransactionUnchangedFast() noexcept {
   } catch (...) {
     return false;
   }
-  db_file_.SharedMemoryBarrier();
+  ShmBarrier();
   if (!LiveHeaderMatchesCached(0U) ||
       (!use_read_lock_zero && LoadReadMark(target_slot) != mx_frame)) {
     UnlockSlotsNoThrow(WalReadLockSlot(target_slot), 1U, SharedMemoryLockMode::Shared);
@@ -963,6 +1144,10 @@ Status Wal::EndReadTransaction() {
   if (read_lock_ < 0) {
     return {};
   }
+  if (heap_shm_mode_) {
+    read_lock_ = -1;
+    return {};
+  }
   const auto slot = WalReadLockSlot(static_cast<std::uint32_t>(read_lock_));
   Status unlocked =
       db_file_.LockSharedMemory(SharedMemoryLockRange{.offset = slot, .count = 1U},
@@ -976,6 +1161,10 @@ Status Wal::EndReadTransaction() {
 bool Wal::TryEndReadTransactionFast() noexcept {
   if (write_lock_ || read_lock_ < 0) {
     return false;
+  }
+  if (heap_shm_mode_) {
+    read_lock_ = -1;
+    return true;
   }
   const auto slot = WalReadLockSlot(static_cast<std::uint32_t>(read_lock_));
   try {
@@ -1079,7 +1268,7 @@ Status Wal::ReadFrame(std::uint32_t frame_number, MutableByteView output) {
 }
 
 Status Wal::BeginWriteTransaction() {
-  if (read_only_) {
+  if (read_only_ || heap_shm_mode_) {
     return std::unexpected(Error::Create(ErrorCode::ReadOnly, "cannot write on a read-only WAL"));
   }
   if (read_lock_ < 0) {
@@ -1095,7 +1284,7 @@ Status Wal::BeginWriteTransaction() {
   }
 
   // Verify the reader snapshot is still the latest committed WAL state (SQLITE_BUSY_SNAPSHOT).
-  db_file_.SharedMemoryBarrier();
+  ShmBarrier();
   const WalIndexHeader live = LoadLiveHeader(0U);
   if (live != hdr_) {
     UnlockSlotsNoThrow(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
@@ -1112,6 +1301,9 @@ Status Wal::EndWriteTransaction() {
     return {};
   }
   write_lock_ = false;
+  if (heap_shm_mode_) {
+    return {};
+  }
   return db_file_.LockSharedMemory(SharedMemoryLockRange{.offset = kWalWriteLock, .count = 1U},
                                    SharedMemoryLockOperation::Unlock,
                                    SharedMemoryLockMode::Exclusive);
@@ -1273,7 +1465,7 @@ Status Wal::RestartHeader() {
   for (std::uint32_t i = 2U; i < kWalReadMarkCount; ++i) {
     StoreReadMark(ReadMarkSlot{i}, kWalReadMarkNotUsed);
   }
-  db_file_.SharedMemoryBarrier();
+  ShmBarrier();
   return {};
 }
 
@@ -1469,7 +1661,7 @@ Status Wal::AppendFrames(std::span<const WalFrameWrite> frames, std::uint32_t db
 Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHandler* busy_handler,
                                             const std::atomic<bool>* interrupt_flag,
                                             std::optional<SyncMode> sync_mode) try {
-  if (read_only_) {
+  if (read_only_ || heap_shm_mode_) {
     return std::unexpected(
         Error::Create(ErrorCode::ReadOnly, "cannot checkpoint on a read-only WAL"));
   }
@@ -1625,7 +1817,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
                                          SharedMemoryLockMode::Exclusive};
           const std::uint32_t new_mark = (i == 1U) ? mx_safe_frame : kWalReadMarkNotUsed;
           StoreReadMark(ReadMarkSlot{i}, new_mark);
-          db_file_.SharedMemoryBarrier();
+          ShmBarrier();
         } else if (rlock.error().code() == ErrorCode::Busy) {
           mx_safe_frame = mark;
           active_busy = nullptr;
@@ -1812,7 +2004,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
           }
 
           StoreBackfill(mx_safe_frame);
-          db_file_.SharedMemoryBarrier();
+          ShmBarrier();
         }
       }
     }
@@ -1890,7 +2082,7 @@ Status Wal::Close(bool sync_on_close) {
   }
 
   bool delete_sidecars = false;
-  if (!read_only_ && first_error.has_value()) {
+  if (!read_only_ && !heap_shm_mode_ && first_error.has_value()) {
     // Attempt exclusive DB lock to see if we are the last open connection.
     bool has_shared = db_file_.current_lock().value_or(DatabaseLock::None) >= DatabaseLock::Shared;
     if (!has_shared) {
@@ -1912,8 +2104,12 @@ Status Wal::Close(bool sync_on_close) {
 
   wal_file_.reset();
   shm_regions_.clear();
-  record_error(db_file_.UnmapSharedMemory(delete_sidecars ? SharedMemoryUnmapMode::Delete
-                                                          : SharedMemoryUnmapMode::Keep));
+  heap_shm_regions_.clear();
+  heap_wal_fingerprint_.reset();
+  if (!heap_shm_mode_) {
+    record_error(db_file_.UnmapSharedMemory(delete_sidecars ? SharedMemoryUnmapMode::Delete
+                                                            : SharedMemoryUnmapMode::Keep));
+  }
   if (delete_sidecars) {
     auto deleted = vfs_.Delete(wal_path_, DirectorySync::No);
     if (!deleted.has_value() && deleted.error().code() != ErrorCode::NotFound) {

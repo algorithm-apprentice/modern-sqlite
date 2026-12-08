@@ -90,6 +90,7 @@ struct VirtualTableMutationContext {
   const SessionAuthorizerState* authorizer = nullptr;
   const SessionLimitsState* limits = nullptr;
   VmLimits vm_limits{};
+  bool reverse_unordered_selects = false;
 };
 
 struct VirtualTableMutationResult {

@@ -1138,6 +1138,7 @@ std::expected<AggregateCorePlan, OptimizerError> BuildAggregateCorePlan(
       plan.at_most_one_row = true;
     } else {
       plan.strategy = PhysicalAggregateStrategy::Global;
+      plan.direction = access.direction;
       plan.at_most_one_row = true;
     }
   } else {

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -12,6 +13,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/pager/pager.hpp"
@@ -1192,6 +1197,557 @@ TEST(WalModeTest, FastWalReadsPointUpdatesSavepointsAndColdCacheLookups) {
     EXPECT_EQ(expected, query_one(cold_id, id));
     EXPECT_EQ(expected, query_one(cold_k, id * 13));
   }
+}
+
+class ReadOnlyShmFile final : public File {
+ public:
+  ReadOnlyShmFile(std::unique_ptr<File> inner, ErrorCode shm_error, bool fail_extend_only)
+      : inner_(std::move(inner)), shm_error_(shm_error), fail_extend_only_(fail_extend_only) {}
+
+ protected:
+  [[nodiscard]] Result<ByteCount> DoReadAt(MutableByteView destination,
+                                           FileOffset offset) override {
+    auto res = inner_->ReadAt(destination, offset);
+    if (!res.has_value()) {
+      return std::unexpected(std::move(res.error()));
+    }
+    return res->bytes_read();
+  }
+  [[nodiscard]] Status DoWriteAt(ByteView source, FileOffset offset) override {
+    return inner_->WriteAt(source, offset);
+  }
+  [[nodiscard]] Status DoTruncate(FileSize size) override { return inner_->Truncate(size); }
+  [[nodiscard]] Status DoSync(SyncOptions options) override { return inner_->Sync(options); }
+  [[nodiscard]] Result<FileSize> DoSize() override { return inner_->Size(); }
+  [[nodiscard]] Status DoLock(DatabaseLock lock) override { return inner_->Lock(lock); }
+  [[nodiscard]] Status DoUnlock(DatabaseLock lock) override { return inner_->Unlock(lock); }
+  [[nodiscard]] Result<bool> DoHasReservedLock() override { return inner_->HasReservedLock(); }
+  [[nodiscard]] std::optional<DatabaseLock> DoCurrentLock() const noexcept override {
+    return inner_->current_lock();
+  }
+  [[nodiscard]] FileProperties DoProperties() const noexcept override {
+    auto props = inner_->Properties();
+    return props.has_value() ? *props : FileProperties{};
+  }
+  [[nodiscard]] Result<std::optional<MutableByteView>> DoMapSharedMemory(
+      SharedMemoryRegionIndex, ByteCount, SharedMemoryMapMode mode) override {
+    if (fail_extend_only_ && mode == SharedMemoryMapMode::ExistingOnly) {
+      return std::optional<MutableByteView>{};
+    }
+    return std::unexpected(Error::Create(shm_error_, "simulated read-only shared memory"));
+  }
+  [[nodiscard]] Status DoLockSharedMemory(SharedMemoryLockRange, SharedMemoryLockOperation,
+                                          SharedMemoryLockMode) override {
+    return std::unexpected(Error::Create(shm_error_, "simulated read-only shm lock"));
+  }
+  void DoSharedMemoryBarrier() noexcept override {}
+  [[nodiscard]] Status DoUnmapSharedMemory(SharedMemoryUnmapMode) override { return {}; }
+
+ private:
+  std::unique_ptr<File> inner_;
+  ErrorCode shm_error_;
+  bool fail_extend_only_;
+};
+
+class ReadOnlyShmVfs final : public Vfs {
+ public:
+  explicit ReadOnlyShmVfs(ErrorCode shm_error, bool deny_wal_write = true,
+                          bool fail_extend_only = false)
+      : shm_error_(shm_error),
+        deny_wal_write_(deny_wal_write),
+        fail_extend_only_(fail_extend_only) {}
+
+ protected:
+  [[nodiscard]] Result<OpenedFile> DoOpen(std::optional<std::string_view> path,
+                                          FileOpenOptions options) override {
+    if (deny_wal_write_ && options.kind == FileKind::WriteAheadLog &&
+        options.access == FileAccessMode::ReadWrite) {
+      return std::unexpected(Error::Create(shm_error_, "simulated read-only directory for -wal"));
+    }
+    auto opened = inner_.Open(path, options);
+    if (!opened.has_value()) {
+      return opened;
+    }
+    if (options.kind == FileKind::MainDatabase) {
+      opened->file =
+          std::make_unique<ReadOnlyShmFile>(std::move(opened->file), shm_error_, fail_extend_only_);
+    }
+    return opened;
+  }
+  [[nodiscard]] Status DoDelete(std::string_view path, DirectorySync directory_sync) override {
+    return inner_.Delete(path, directory_sync);
+  }
+  [[nodiscard]] Result<bool> DoAccess(std::string_view path, FileAccessQuery query) override {
+    return inner_.Access(path, query);
+  }
+  [[nodiscard]] Result<std::string> DoFullPath(std::string_view path) override {
+    return inner_.FullPath(path);
+  }
+  [[nodiscard]] Result<ByteCount> DoRandomBytes(MutableByteView output) override {
+    auto res = inner_.RandomBytes(output);
+    if (!res.has_value()) {
+      return std::unexpected(std::move(res.error()));
+    }
+    return ByteCount{output.size()};
+  }
+  [[nodiscard]] Result<std::chrono::microseconds> DoSleepFor(
+      std::chrono::microseconds duration) override {
+    return inner_.SleepFor(duration);
+  }
+  [[nodiscard]] Result<WallClockTime> DoCurrentTime() override { return inner_.CurrentTime(); }
+  [[nodiscard]] ByteCount DoMaximumPathLength() const noexcept override {
+    return inner_.MaximumPathLength();
+  }
+
+ private:
+  NativeVfs inner_;
+  ErrorCode shm_error_;
+  bool deny_wal_write_;
+  bool fail_extend_only_;
+};
+
+TEST(WalModeTest, ReadOnlyShmHeapFallbackReadsUncheckpointedMultiRegionAndRefreshes) {
+  // Exercise both POSIX-style ErrorCode::ReadOnly and Windows-style ErrorCode::PermissionDenied,
+  // plus ExistingOnly vs Extend failure timing.
+  for (const auto [err_code, fail_extend_only] : std::array<std::pair<ErrorCode, bool>, 3>{
+           std::pair{ErrorCode::ReadOnly, false}, std::pair{ErrorCode::PermissionDenied, false},
+           std::pair{ErrorCode::ReadOnly, true}}) {
+    const TempWalDatabase db{"wal-shm-rdonly-vfs"};
+    {
+      WriteSession writer = Must(WriteSession::Open(db.path_string()));
+      EXPECT_TRUE(Must(writer.SetWalMode(true)));
+      writer.SetWalAutoCheckpoint(0U);
+      Exec(writer, "CREATE TABLE T(id INTEGER PRIMARY KEY, val TEXT)");
+      Exec(writer, "INSERT INTO T VALUES(1, 'base1'), (2, 'base2')");
+      (void)Must(writer.CheckpointWal(WriteSession::CheckpointMode::Truncate));
+
+      // Keep a reader open so closing writer does not checkpoint the new WAL frames.
+      WriteSession hold = Must(WriteSession::Open(db.path_string()));
+      Exec(hold, "BEGIN");
+      ASSERT_EQ(Query(hold, "SELECT count(*) FROM T")[0][0].integer_value(), 2);
+      Exec(writer, "INSERT INTO T VALUES(3, 'wal3'), (4, 'wal4')");
+    }
+
+    // Copy .db and uncheckpointed .db-wal WITHOUT -shm, and append torn trailing bytes to -wal.
+    const TempWalDatabase snap{"wal-shm-rdonly-snap"};
+    {
+      WriteSession writer = Must(WriteSession::Open(db.path_string()));
+      writer.SetWalAutoCheckpoint(0U);
+      WriteSession hold = Must(WriteSession::Open(db.path_string()));
+      Exec(hold, "BEGIN");
+      ASSERT_EQ(Query(hold, "SELECT count(*) FROM T")[0][0].integer_value(), 4);
+      Exec(writer, "INSERT INTO T VALUES(5, 'wal5')");
+      std::filesystem::copy_file(db.path(), snap.path(),
+                                 std::filesystem::copy_options::overwrite_existing);
+      ASSERT_TRUE(std::filesystem::exists(db.wal_path()));
+      std::filesystem::copy_file(db.wal_path(), snap.wal_path(),
+                                 std::filesystem::copy_options::overwrite_existing);
+    }
+    ASSERT_FALSE(std::filesystem::exists(snap.shm_path()));
+    {
+      std::ofstream wal_out(snap.wal_path(), std::ios::binary | std::ios::app);
+      ASSERT_TRUE(wal_out.is_open());
+      const std::string torn(128U, '\x5A');
+      wal_out.write(torn.data(), static_cast<std::streamsize>(torn.size()));
+    }
+
+    // 1. Direct Wal + ReadOnlyShmVfs verifies heap_shm_mode_, O(1) reuse, external WAL refresh,
+    //    and ReadOnly rejection of writes/checkpoints.
+    {
+      ReadOnlyShmVfs vfs{err_code, true, fail_extend_only};
+      auto opened = Must(vfs.Open(snap.path_string(), FileOpenOptions{
+                                                          .kind = FileKind::MainDatabase,
+                                                          .access = FileAccessMode::ReadOnly,
+                                                      }));
+      auto wal = Must(Wal::Open(vfs, *opened.file, snap.path_string(), ByteCount{4096}, true));
+      EXPECT_FALSE(wal->heap_shm_mode());
+
+      bool changed = false;
+      ASSERT_TRUE(wal->BeginReadTransaction(changed).has_value());
+      EXPECT_TRUE(wal->heap_shm_mode());
+      EXPECT_TRUE(changed);
+      EXPECT_GT(wal->max_frame(), 0U);
+      EXPECT_FALSE(std::filesystem::exists(snap.shm_path()));
+
+      // Write and checkpoint attempts must cleanly fail with ReadOnly.
+      const auto write_attempt = wal->BeginWriteTransaction();
+      ASSERT_FALSE(write_attempt.has_value());
+      EXPECT_EQ(write_attempt.error().code(), ErrorCode::ReadOnly);
+
+      ASSERT_TRUE(wal->EndReadTransaction().has_value());
+
+      const auto ckpt_attempt =
+          wal->Checkpoint(WalCheckpointMode::Passive, nullptr, nullptr, std::nullopt);
+      ASSERT_FALSE(ckpt_attempt.has_value());
+      EXPECT_EQ(ckpt_attempt.error().code(), ErrorCode::ReadOnly);
+
+      // Second read with unchanged -wal reuses the heap WAL-index without re-recovering.
+      changed = true;
+      ASSERT_TRUE(wal->BeginReadTransaction(changed).has_value());
+      EXPECT_FALSE(changed);
+      EXPECT_GT(wal->max_frame(), 0U);
+      ASSERT_TRUE(wal->EndReadTransaction().has_value());
+
+      // External truncation of -wal must be detected automatically on the next read transaction.
+      std::filesystem::resize_file(snap.wal_path(), 0U);
+      changed = false;
+      ASSERT_TRUE(wal->BeginReadTransaction(changed).has_value());
+      EXPECT_TRUE(changed);
+      EXPECT_EQ(wal->max_frame(), 0U);
+      ASSERT_TRUE(wal->EndReadTransaction().has_value());
+
+      ASSERT_TRUE(wal->Close(false).has_value());
+      EXPECT_TRUE(std::filesystem::exists(snap.wal_path()));
+      EXPECT_FALSE(std::filesystem::exists(snap.shm_path()));
+    }
+
+    // 1b. P0-1 regression: Checkpoint() and BeginReadTransaction(use_wal=true) before any read
+    //     on a writable Wal with read-only -shm must reject with ReadOnly, never enter
+    //     heap_shm_mode_, never truncate -wal, and Close(true) must not delete -wal.
+    {
+      const TempWalDatabase ckpt_snap{"wal-shm-rdonly-ckpt-guard"};
+      {
+        WriteSession writer = Must(WriteSession::Open(db.path_string()));
+        writer.SetWalAutoCheckpoint(0U);
+        WriteSession hold = Must(WriteSession::Open(db.path_string()));
+        Exec(hold, "BEGIN");
+        ASSERT_GE(Query(hold, "SELECT count(*) FROM T")[0][0].integer_value().value_or(0), 1);
+        Exec(writer, "INSERT INTO T VALUES(99, 'guard_wal')");
+        std::filesystem::copy_file(db.path(), ckpt_snap.path(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(db.wal_path(), ckpt_snap.wal_path(),
+                                   std::filesystem::copy_options::overwrite_existing);
+      }
+      const auto wal_size_before = std::filesystem::file_size(ckpt_snap.wal_path());
+      ASSERT_GT(wal_size_before, 0U);
+
+      ReadOnlyShmVfs vfs{err_code, /*deny_wal_write=*/false, fail_extend_only};
+      auto opened = Must(vfs.Open(ckpt_snap.path_string(), FileOpenOptions{
+                                                               .kind = FileKind::MainDatabase,
+                                                               .access = FileAccessMode::ReadWrite,
+                                                           }));
+      auto wal =
+          Must(Wal::Open(vfs, *opened.file, ckpt_snap.path_string(), ByteCount{4096}, false));
+      const auto ckpt =
+          wal->Checkpoint(WalCheckpointMode::Truncate, nullptr, nullptr, std::nullopt);
+      ASSERT_FALSE(ckpt.has_value());
+      EXPECT_EQ(ckpt.error().code(), ErrorCode::ReadOnly);
+      EXPECT_FALSE(wal->heap_shm_mode());
+
+      bool use_wal_changed = false;
+      const auto use_wal_read = wal->BeginReadTransaction(use_wal_changed, /*use_wal=*/true);
+      ASSERT_FALSE(use_wal_read.has_value());
+      EXPECT_EQ(use_wal_read.error().code(), ErrorCode::ReadOnly);
+      EXPECT_FALSE(wal->heap_shm_mode());
+
+      ASSERT_TRUE(wal->Close(true).has_value());
+      EXPECT_TRUE(std::filesystem::exists(ckpt_snap.wal_path()));
+      EXPECT_EQ(std::filesystem::file_size(ckpt_snap.wal_path()), wal_size_before);
+      EXPECT_FALSE(std::filesystem::exists(ckpt_snap.shm_path()));
+
+      // Cleanup the temporary row inserted into db so subsequent loop iterations remain unique.
+      WriteSession cleaner = Must(WriteSession::Open(db.path_string()));
+      Exec(cleaner, "DELETE FROM T WHERE id = 99");
+    }
+
+    // 1c. P1-4 regression: External WAL append (file growth) and WAL restart (same-size new salt)
+    //     are both detected automatically on subsequent heap_shm_mode_ read transactions.
+    {
+      const TempWalDatabase refresh_db{"wal-shm-rdonly-refresh"};
+      {
+        WriteSession w = Must(WriteSession::Open(refresh_db.path_string()));
+        EXPECT_TRUE(Must(w.SetWalMode(true)));
+        w.SetWalAutoCheckpoint(0U);
+        Exec(w, "CREATE TABLE R(id INTEGER PRIMARY KEY, v TEXT)");
+        Exec(w, "INSERT INTO R VALUES(1, 'init')");
+        (void)Must(w.CheckpointWal(WriteSession::CheckpointMode::Truncate));
+      }
+      WriteSession writer = Must(WriteSession::Open(refresh_db.path_string()));
+      writer.SetWalAutoCheckpoint(0U);
+      Exec(writer, "INSERT INTO R VALUES(2, 'frame_a')");
+
+      ReadOnlyShmVfs ro_vfs{err_code, true, fail_extend_only};
+      auto ro_opened =
+          Must(ro_vfs.Open(refresh_db.path_string(), FileOpenOptions{
+                                                         .kind = FileKind::MainDatabase,
+                                                         .access = FileAccessMode::ReadOnly,
+                                                     }));
+      auto ro_wal =
+          Must(Wal::Open(ro_vfs, *ro_opened.file, refresh_db.path_string(), ByteCount{4096}, true));
+      bool changed = false;
+      ASSERT_TRUE(ro_wal->BeginReadTransaction(changed).has_value());
+      EXPECT_TRUE(ro_wal->heap_shm_mode());
+      const std::uint32_t frame_after_a = ro_wal->max_frame();
+      ASSERT_GT(frame_after_a, 0U);
+      ASSERT_TRUE(ro_wal->EndReadTransaction().has_value());
+
+      // External append: writer appends new committed frames -> heap reader detects growth.
+      Exec(writer, "INSERT INTO R VALUES(3, 'frame_b')");
+      changed = false;
+      ASSERT_TRUE(ro_wal->BeginReadTransaction(changed).has_value());
+      EXPECT_TRUE(changed);
+      EXPECT_GT(ro_wal->max_frame(), frame_after_a);
+      ASSERT_TRUE(ro_wal->EndReadTransaction().has_value());
+
+      // External checkpoint + WAL restart (new salt in existing -wal file) -> heap reader detects.
+      (void)Must(writer.CheckpointWal(WriteSession::CheckpointMode::Restart));
+      Exec(writer, "INSERT INTO R VALUES(4, 'frame_c')");
+      changed = false;
+      ASSERT_TRUE(ro_wal->BeginReadTransaction(changed).has_value());
+      EXPECT_TRUE(changed);
+      ASSERT_GT(ro_wal->max_frame(), 0U);
+      ASSERT_TRUE(ro_wal->EndReadTransaction().has_value());
+      ASSERT_TRUE(ro_wal->Close(false).has_value());
+    }
+
+    // 2. Writable Pager + ReadOnlyShmVfs (writable DB, non-writable -shm):
+    //    BeginRead succeeds; BeginWrite rejects with ReadOnly; subsequent BeginRead still works.
+    {
+      ReadOnlyShmVfs vfs{err_code, false, fail_extend_only};
+      auto pager = Must(Pager::OpenWritable(vfs, snap.path_string()));
+      ASSERT_TRUE(pager->BeginRead().has_value());
+      EXPECT_EQ(pager->journal_mode(), JournalMode::Wal);
+      {
+        const auto p1 = Must(pager->ReadPage(PageNumber{1}));
+        EXPECT_EQ(p1->bytes().size(), 4096U);
+      }
+
+      const auto bw = pager->BeginWrite();
+      ASSERT_FALSE(bw.has_value());
+      EXPECT_EQ(bw.error().code(), ErrorCode::ReadOnly);
+      ASSERT_TRUE(pager->EndRead().has_value());
+
+      // Subsequent read after failed write must remain healthy.
+      ASSERT_TRUE(pager->BeginRead().has_value());
+      {
+        const auto p1_again = Must(pager->ReadPage(PageNumber{1}));
+        EXPECT_EQ(p1_again->bytes().size(), 4096U);
+      }
+      ASSERT_TRUE(pager->EndRead().has_value());
+      EXPECT_FALSE(std::filesystem::exists(snap.shm_path()));
+    }
+  }
+
+  // 3. Multi-region heap WAL-index (> 4,100 uncheckpointed frames spanning region 0 and region 1)
+  //    plus cleanly checkpointed WAL DB with no -wal file.
+  {
+    const TempWalDatabase multi{"wal-shm-rdonly-multiregion"};
+    {
+      WriteSession setup = Must(WriteSession::Open(multi.path_string()));
+      EXPECT_TRUE(Must(setup.SetWalMode(true)));
+      Exec(setup, "CREATE TABLE T(id INTEGER PRIMARY KEY, pad BLOB)");
+      Exec(setup, "INSERT INTO T VALUES(1, zeroblob(100))");
+      (void)Must(setup.CheckpointWal(WriteSession::CheckpointMode::Truncate));
+    }
+    {
+      NativeVfs vfs;
+      auto pager = Must(Pager::OpenWritable(vfs, multi.path_string()));
+      pager->SetWalAutoCheckpoint(0U);
+      pager->SetSynchronousMode(SynchronousMode::Off);
+
+      // Write 4,120 WAL frames (exceeding region 0's 4,062-frame capacity into region 1)
+      // without checkpointing, tagging the last byte of page 2 on frame 4120 with 0x7E.
+      for (int i = 0; i < 4120; ++i) {
+        ASSERT_TRUE(pager->BeginRead().has_value());
+        ASSERT_TRUE(pager->BeginWrite().has_value());
+        {
+          auto p2 = Must(pager->WritePage(PageNumber{2}));
+          auto b2 = Must(p2.mutable_bytes());
+          b2[4095] = i == 4119 ? std::byte{0x7E} : static_cast<std::byte>(i & 0x7F);
+        }
+        ASSERT_TRUE(pager->Commit().has_value());
+        ASSERT_TRUE(pager->EndRead().has_value());
+      }
+      // Copy .db and .db-wal before closing so close does not checkpoint!
+      const TempWalDatabase multi_snap{"wal-shm-rdonly-multiregion-snap"};
+      std::filesystem::copy_file(multi.path(), multi_snap.path(),
+                                 std::filesystem::copy_options::overwrite_existing);
+      std::filesystem::copy_file(multi.wal_path(), multi_snap.wal_path(),
+                                 std::filesystem::copy_options::overwrite_existing);
+
+      ReadOnlyShmVfs ro_vfs{ErrorCode::ReadOnly, true, false};
+      auto ro_pager = Must(Pager::Open(ro_vfs, multi_snap.path_string()));
+      ASSERT_TRUE(ro_pager->BeginRead().has_value());
+      EXPECT_EQ(ro_pager->journal_mode(), JournalMode::Wal);
+      {
+        const auto p2 = Must(ro_pager->ReadPage(PageNumber{2}));
+        EXPECT_EQ(p2->bytes()[4095], std::byte{0x7E});
+      }
+      ASSERT_TRUE(ro_pager->EndRead().has_value());
+      EXPECT_FALSE(std::filesystem::exists(multi_snap.shm_path()));
+      pager->SetSynchronousMode(SynchronousMode::Normal);
+    }
+
+    // Now multi was checkpointed and closed (no -wal and no -shm remain).
+    // Reading it under ReadOnlyShmVfs must still succeed with max_frame == 0.
+    ASSERT_FALSE(std::filesystem::exists(multi.wal_path()));
+    ASSERT_FALSE(std::filesystem::exists(multi.shm_path()));
+    {
+      ReadOnlyShmVfs ro_vfs{ErrorCode::PermissionDenied, true, false};
+      auto ro_pager = Must(Pager::Open(ro_vfs, multi.path_string()));
+      ASSERT_TRUE(ro_pager->BeginRead().has_value());
+      EXPECT_EQ(ro_pager->journal_mode(), JournalMode::Wal);
+      {
+        const auto p2 = Must(ro_pager->ReadPage(PageNumber{2}));
+        EXPECT_EQ(p2->bytes()[4095], std::byte{0x7E});
+      }
+      ASSERT_TRUE(ro_pager->EndRead().has_value());
+      EXPECT_FALSE(std::filesystem::exists(multi.shm_path()));
+    }
+  }
+}
+
+TEST(WalModeTest, ReadOnlyOsShmAndReadOnlyDirectorySupportWalReads) {
+  static std::atomic<std::uint64_t> dir_counter{0};
+  const auto nonce =
+      static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path() / ("modern-sqlite-wal-os-ro-" + std::to_string(nonce) +
+                                                "-" + std::to_string(dir_counter.fetch_add(1U)));
+  ASSERT_TRUE(std::filesystem::create_directories(root));
+
+  struct ScopedDirCleanup final {
+    std::filesystem::path dir;
+    ~ScopedDirCleanup() {
+      std::error_code ec;
+      std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::add, ec);
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+        std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::add, ec);
+      }
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{root};
+
+  // Build source WAL DB with checkpointed rows (1, 2) + uncheckpointed WAL row (3).
+  const std::filesystem::path src_db = root / "src.db";
+  const std::filesystem::path ro_shm_dir = root / "ro_shm";
+  const std::filesystem::path zero_shm_dir = root / "zero_shm";
+  const std::filesystem::path ro_dir = root / "ro_dir";
+  ASSERT_TRUE(std::filesystem::create_directories(ro_shm_dir));
+  ASSERT_TRUE(std::filesystem::create_directories(zero_shm_dir));
+  ASSERT_TRUE(std::filesystem::create_directories(ro_dir));
+
+  {
+    WriteSession writer = Must(WriteSession::Open(src_db.string()));
+    EXPECT_TRUE(Must(writer.SetWalMode(true)));
+    writer.SetWalAutoCheckpoint(0U);
+    Exec(writer, "CREATE TABLE T(id INTEGER PRIMARY KEY, v TEXT)");
+    Exec(writer, "INSERT INTO T VALUES(1, 'one'), (2, 'two')");
+    (void)Must(writer.CheckpointWal(WriteSession::CheckpointMode::Truncate));
+
+    WriteSession hold = Must(WriteSession::Open(src_db.string()));
+    Exec(hold, "BEGIN");
+    ASSERT_EQ(Query(hold, "SELECT count(*) FROM T")[0][0].integer_value(), 2);
+    Exec(writer, "INSERT INTO T VALUES(3, 'three')");
+
+    for (const auto& dst : {ro_shm_dir, zero_shm_dir, ro_dir}) {
+      std::filesystem::copy_file(src_db, dst / "test.db");
+      std::filesystem::copy_file(src_db.string() + "-wal", (dst / "test.db").string() + "-wal");
+    }
+    std::filesystem::copy_file(src_db.string() + "-shm",
+                               (ro_shm_dir / "test.db").string() + "-shm");
+    {
+      std::ofstream empty_shm((zero_shm_dir / "test.db").string() + "-shm", std::ios::binary);
+      ASSERT_TRUE(empty_shm.is_open());
+    }
+  }
+
+  const auto make_read_only = [](const std::filesystem::path& p) {
+    std::filesystem::permissions(p,
+                                 std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_write |
+                                     std::filesystem::perms::others_write,
+                                 std::filesystem::perm_options::remove);
+  };
+
+  // Case A: Existing read-only -shm (both valid -shm and 0-byte -shm) with uncheckpointed -wal.
+  for (const auto& dir : {ro_shm_dir, zero_shm_dir}) {
+    const std::filesystem::path db_path = dir / "test.db";
+    const std::filesystem::path shm_path = db_path.string() + "-shm";
+    make_read_only(shm_path);
+
+    // ReadSession and read-only WriteSession read all 3 rows concurrently.
+    {
+      ReadSession r1 = Must(ReadSession::Open(db_path.string()));
+      ReadSession r2 = Must(ReadSession::Open(db_path.string()));
+      const auto rows1 = QueryRead(r1, "SELECT id, v FROM T ORDER BY id");
+      const auto rows2 = QueryRead(r2, "SELECT id, v FROM T ORDER BY id");
+      ASSERT_EQ(rows1.size(), 3U);
+      ASSERT_EQ(rows2.size(), 3U);
+      EXPECT_EQ(rows1[0][1].text_value()->bytes(), "one");
+      EXPECT_EQ(rows1[2][1].text_value()->bytes(), "three");
+      EXPECT_EQ(rows2[2][1].text_value()->bytes(), "three");
+
+      WriteSession ro_ws = Must(WriteSession::Open(db_path.string(), {.read_only = true}));
+      EXPECT_EQ(Query(ro_ws, "PRAGMA journal_mode")[0][0].text_value()->bytes(), "wal");
+      EXPECT_EQ(Query(ro_ws, "SELECT count(*) FROM T")[0][0].integer_value(), 3);
+
+      // While heap_shm_mode readers hold DatabaseLock::Shared, switching journal_mode must report
+      // Busy rather than clobbering -wal underneath active read-only connections.
+      WriteSession peer = Must(WriteSession::Open(db_path.string()));
+      EXPECT_EQ(Query(peer, "SELECT count(*) FROM T")[0][0].integer_value(), 3);
+      const auto busy_switch = TryExec(peer, "PRAGMA journal_mode = delete");
+      ASSERT_FALSE(busy_switch.has_value());
+      EXPECT_EQ(busy_switch.error().code(), ErrorCode::Busy);
+    }
+
+    // Writable DB file with read-only -shm as sole connection: SELECT works, writes/checkpoints
+    // and journal_mode switch return ReadOnly (on POSIX as root, chmod 0444 does not block root).
+    bool enforce_os_ro = true;
+#ifndef _WIN32
+    enforce_os_ro = (::geteuid() != 0);
+#endif
+    if (enforce_os_ro) {
+      // Fresh writable session attempting checkpoint / journal_mode=delete BEFORE any SELECT
+      // must fail with ReadOnly without mutating or deleting -wal.
+      {
+        const auto wal_size_before = std::filesystem::file_size(db_path.string() + "-wal");
+        WriteSession fresh_rw = Must(WriteSession::Open(db_path.string()));
+        const auto ckpt_first = TryExec(fresh_rw, "PRAGMA wal_checkpoint(TRUNCATE)");
+        ASSERT_FALSE(ckpt_first.has_value());
+        EXPECT_EQ(ckpt_first.error().code(), ErrorCode::ReadOnly);
+        const auto jmode_first = TryExec(fresh_rw, "PRAGMA journal_mode = delete");
+        ASSERT_FALSE(jmode_first.has_value());
+        EXPECT_EQ(jmode_first.error().code(), ErrorCode::ReadOnly);
+        EXPECT_EQ(std::filesystem::file_size(db_path.string() + "-wal"), wal_size_before);
+      }
+
+      WriteSession rw_ws = Must(WriteSession::Open(db_path.string()));
+      EXPECT_EQ(Query(rw_ws, "SELECT count(*) FROM T")[0][0].integer_value(), 3);
+      const auto ins = TryExec(rw_ws, "INSERT INTO T VALUES(4, 'four')");
+      ASSERT_FALSE(ins.has_value());
+      EXPECT_EQ(ins.error().code(), ErrorCode::ReadOnly);
+      const auto ckpt = TryExec(rw_ws, "PRAGMA wal_checkpoint(PASSIVE)");
+      ASSERT_FALSE(ckpt.has_value());
+      EXPECT_EQ(ckpt.error().code(), ErrorCode::ReadOnly);
+      const auto jmode = TryExec(rw_ws, "PRAGMA journal_mode = delete");
+      ASSERT_FALSE(jmode.has_value());
+      EXPECT_EQ(jmode.error().code(), ErrorCode::ReadOnly);
+      // Subsequent read remains completely healthy.
+      EXPECT_EQ(Query(rw_ws, "SELECT count(*) FROM T")[0][0].integer_value(), 3);
+    }
+  }
+
+  // Case B (POSIX non-root): Genuine 0555 read-only directory containing .db + -wal with NO -shm.
+#ifndef _WIN32
+  if (::geteuid() != 0) {
+    const std::filesystem::path db_path = ro_dir / "test.db";
+    make_read_only(db_path);
+    make_read_only(db_path.string() + "-wal");
+    make_read_only(ro_dir);
+
+    ReadSession r = Must(ReadSession::Open(db_path.string()));
+    const auto rows = QueryRead(r, "SELECT id, v FROM T ORDER BY id");
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[2][1].text_value()->bytes(), "three");
+
+    WriteSession ro_ws = Must(WriteSession::Open(db_path.string(), {.read_only = true}));
+    EXPECT_EQ(Query(ro_ws, "SELECT count(*) FROM T")[0][0].integer_value(), 3);
+    EXPECT_FALSE(std::filesystem::exists(db_path.string() + "-shm"));
+  }
+#endif
 }
 
 }  // namespace

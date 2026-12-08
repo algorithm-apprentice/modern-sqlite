@@ -50,6 +50,7 @@ enum class PhysicalAccessKind : std::uint8_t {
 
 struct OptimizerOptions {
   bool allow_file_backed_automatic_indexes = false;
+  bool reverse_unordered_selects = false;
   const VirtualTableRegistry* virtual_tables = nullptr;
 
   constexpr auto operator<=>(const OptimizerOptions&) const noexcept = default;

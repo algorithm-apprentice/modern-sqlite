@@ -218,6 +218,7 @@ struct WriteSession::State final {
   bool recursive_triggers = false;
   bool foreign_keys = false;
   bool defer_foreign_keys = false;
+  bool reverse_unordered_selects = false;
   bool explicit_transaction = false;
   bool compile_allow_virtual_tables = true;
   std::int64_t deferred_fk_violations = 0;

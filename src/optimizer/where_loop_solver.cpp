@@ -259,13 +259,23 @@ class WhereLoopBuilder final {
         plan_.ordered_prefix = 0;
       }
     }
+    const bool reverse_unordered =
+        options_.reverse_unordered_selects && order_request_.terms.empty() &&
+        bound_.order_by().empty() && core_.quantifier != SelectQuantifier::Distinct &&
+        (!core_.aggregate.has_value() || core_.aggregate->group_by.empty());
     SourceMask ready = 0;
     for (std::size_t level = 0; level < plan_.level_count; ++level) {
       auto& loop = plan_.loops[plan_.selected[level]];
-      loop.direction = (plan_.reverse_mask & SourceBit(level)) != 0U
-                           ? PhysicalScanDirection::Reverse
-                           : PhysicalScanDirection::Forward;
-      if (auto* index = std::get_if<IndexCandidatePlan>(&loop.payload); index != nullptr) {
+      const BoundSourceKind source_kind = core_.table_sources[loop.source_position].kind;
+      auto* index = std::get_if<IndexCandidatePlan>(&loop.payload);
+      const bool reverse_loop = (plan_.reverse_mask & SourceBit(level)) != 0U ||
+                                (reverse_unordered &&
+                                 (source_kind == BoundSourceKind::CatalogTable ||
+                                  source_kind == BoundSourceKind::SchemaTable) &&
+                                 (index == nullptr || !index->node.like_blob_fallback));
+      loop.direction =
+          reverse_loop ? PhysicalScanDirection::Reverse : PhysicalScanDirection::Forward;
+      if (index != nullptr) {
         index->node.two_pass_null_order =
             (plan_.null_order_mask & SourceBit(level)) != 0U && !index->node.range.has_value() &&
             !index->node.like_blob_fallback && !IndexHasInSource(index->node);
@@ -2232,7 +2242,9 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
   }
   if (const auto* automatic = std::get_if<AutomaticCandidatePlan>(&selected.payload);
       automatic != nullptr) {
-    return automatic->node;
+    PhysicalAutomaticIndexNode node = automatic->node;
+    node.direction = selected.direction;
+    return node;
   }
   if (selected.published.kind != PhysicalAccessKind::TableScan) {
     return std::unexpected(InvariantFailure("joined selected access has an unsupported payload"));

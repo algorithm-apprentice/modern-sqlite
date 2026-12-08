@@ -969,7 +969,14 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
   relation.key_columns.reserve(field_count);
   view.fields.reserve(field_count);
   std::vector<std::optional<std::uint32_t>> field_by_column(table.columns.size());
-  const auto add_column = [&](ColumnId column, SymbolId collation) -> LoweringResult<void> {
+  const BytecodeSortOrder tail_order = automatic.direction == PhysicalScanDirection::Reverse
+                                           ? BytecodeSortOrder::Descending
+                                           : BytecodeSortOrder::Ascending;
+  const BytecodeNullPlacement tail_nulls = automatic.direction == PhysicalScanDirection::Reverse
+                                               ? BytecodeNullPlacement::Last
+                                               : BytecodeNullPlacement::First;
+  const auto add_column = [&](ColumnId column, SymbolId collation, BytecodeSortOrder order,
+                              BytecodeNullPlacement null_placement) -> LoweringResult<void> {
     auto field = CatalogFieldSource(table, column);
     if (!field.has_value()) {
       return std::unexpected(std::move(field.error()));
@@ -978,7 +985,11 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
     construction.fields.push_back(*field);
     view.fields.push_back(
         CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = position});
-    relation.key_columns.push_back(OrderingColumnMetadata{.collation = collation});
+    relation.key_columns.push_back(OrderingColumnMetadata{
+        .collation = collation,
+        .order = order,
+        .null_placement = null_placement,
+    });
     if (!field_by_column[column.value].has_value()) {
       field_by_column[column.value] = position;
     }
@@ -989,7 +1000,9 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
     if (!collation.has_value()) {
       return std::unexpected(std::move(collation.error()));
     }
-    if (auto added = add_column(equality.column, *collation); !added.has_value()) {
+    if (auto added = add_column(equality.column, *collation, BytecodeSortOrder::Ascending,
+                                BytecodeNullPlacement::First);
+        !added.has_value()) {
       return added;
     }
   }
@@ -998,7 +1011,7 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
     return std::unexpected(std::move(binary.error()));
   }
   for (const ColumnId column : automatic.covering_columns) {
-    if (auto added = add_column(column, *binary); !added.has_value()) {
+    if (auto added = add_column(column, *binary, tail_order, tail_nulls); !added.has_value()) {
       return added;
     }
   }
@@ -1007,7 +1020,11 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
       CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
   view.fields.push_back(CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
                                           .record_field = rowid_field.value()});
-  relation.key_columns.push_back(OrderingColumnMetadata{.collation = *binary});
+  relation.key_columns.push_back(OrderingColumnMetadata{
+      .collation = *binary,
+      .order = tail_order,
+      .null_placement = tail_nulls,
+  });
   auto owner = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation)),
                                     "unable to add automatic lookup relation");
   if (!owner.has_value()) {

@@ -1899,18 +1899,14 @@ std::vector<ResultColumnMetadata> PragmaResultColumns(const BoundPragma& pragma)
     case BoundPragmaKind::NoOp:
       return cols;
     case BoundPragmaKind::RecursiveTriggers:
-      if (!pragma.has_argument) {
-        add({"recursive_triggers"});
-      }
-      return cols;
     case BoundPragmaKind::ForeignKeys:
-      if (!pragma.has_argument) {
-        add({"foreign_keys"});
-      }
-      return cols;
     case BoundPragmaKind::DeferForeignKeys:
+    case BoundPragmaKind::ReverseUnorderedSelects:
       if (!pragma.has_argument) {
-        add({"defer_foreign_keys"});
+        add({pragma.kind == BoundPragmaKind::RecursiveTriggers  ? "recursive_triggers"
+             : pragma.kind == BoundPragmaKind::ForeignKeys      ? "foreign_keys"
+             : pragma.kind == BoundPragmaKind::DeferForeignKeys ? "defer_foreign_keys"
+                                                                : "reverse_unordered_selects"});
       }
       return cols;
     case BoundPragmaKind::ForeignKeyCheck:
@@ -2103,6 +2099,16 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
         return std::vector<std::vector<SqlValue>>{};
       }
       return SingleScalarRow(SqlValue::Integer(*ctx.defer_foreign_keys ? 1 : 0));
+
+    case BoundPragmaKind::ReverseUnorderedSelects:
+      if (pragma.bool_value.has_value()) {
+        if (*ctx.reverse_unordered_selects != *pragma.bool_value) {
+          *ctx.reverse_unordered_selects = *pragma.bool_value;
+          ++(*ctx.fk_config_generation);
+        }
+        return std::vector<std::vector<SqlValue>>{};
+      }
+      return SingleScalarRow(SqlValue::Integer(*ctx.reverse_unordered_selects ? 1 : 0));
 
     case BoundPragmaKind::ForeignKeyCheck:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {

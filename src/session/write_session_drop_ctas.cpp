@@ -214,6 +214,7 @@ struct StatTableClearFilter {
       .recursive_triggers = ctx.recursive_triggers,
       .foreign_keys = true,
       .defer_foreign_keys = ctx.defer_foreign_keys,
+      .reverse_unordered_selects = ctx.reverse_unordered_selects,
       .initial_deferred_fk = ctx.deferred_fk_violations,
       .initial_deferred_imm_fk = ctx.deferred_imm_fk_violations,
       .suppress_top_level_triggers = true,

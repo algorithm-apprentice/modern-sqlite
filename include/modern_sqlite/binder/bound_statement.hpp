@@ -408,6 +408,7 @@ enum class BoundPragmaKind : std::uint8_t {
   RecursiveTriggers,
   ForeignKeys,
   DeferForeignKeys,
+  ReverseUnorderedSelects,
   ForeignKeyCheck,
   ForeignKeyList,
   TableInfo,

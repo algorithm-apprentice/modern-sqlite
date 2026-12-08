@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1406,6 +1407,158 @@ TEST(CApiEcosystemTest, CantOpenIsDirMissingCollationAndUtf16Adapters) {
                           custom_dtor);
     EXPECT_EQ(destructor_calls, 1);
 
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+}
+
+TEST(CApiEcosystemTest, WalShmRdonlyAndReverseUnorderedSelects) {
+  // 1. C API sqlite3_open_v2(SQLITE_OPEN_READONLY) reads WAL database with uncheckpointed -wal
+  //    and read-only 0-byte -shm (WAL_SHM_RDONLY heap fallback).
+  {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("modern-sqlite-capi-wal-shm-ro-" + std::to_string(stamp));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    struct Cleanup {
+      std::filesystem::path p;
+      ~Cleanup() {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(p, ec)) {
+          std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_all,
+                                       std::filesystem::perm_options::add, ec);
+        }
+        std::filesystem::remove_all(p, ec);
+      }
+    } cleanup{dir};
+
+    const std::filesystem::path src = dir / "src.db";
+    const std::filesystem::path ro_db = dir / "ro.db";
+    {
+      sqlite3* w = nullptr;
+      sqlite3* hold = nullptr;
+      ASSERT_EQ(sqlite3_open(src.string().c_str(), &w), SQLITE_OK);
+      ASSERT_EQ(sqlite3_exec(w,
+                             "PRAGMA journal_mode=WAL;"
+                             "PRAGMA wal_autocheckpoint=0;"
+                             "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);"
+                             "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');"
+                             "PRAGMA wal_checkpoint(TRUNCATE);",
+                             nullptr, nullptr, nullptr),
+                SQLITE_OK);
+      ASSERT_EQ(sqlite3_open(src.string().c_str(), &hold), SQLITE_OK);
+      ASSERT_EQ(sqlite3_exec(hold, "BEGIN;", nullptr, nullptr, nullptr), SQLITE_OK);
+      EXPECT_EQ(QueryInt64(hold, "SELECT count(*) FROM items;"), 2);
+      ASSERT_EQ(
+          sqlite3_exec(w, "INSERT INTO items VALUES (3, 'gamma');", nullptr, nullptr, nullptr),
+          SQLITE_OK);
+      std::filesystem::copy_file(src, ro_db);
+      std::filesystem::copy_file(src.string() + "-wal", ro_db.string() + "-wal");
+      {
+        std::ofstream empty_shm(ro_db.string() + "-shm", std::ios::binary);
+        ASSERT_TRUE(empty_shm.is_open());
+      }
+      ASSERT_EQ(sqlite3_close(hold), SQLITE_OK);
+      ASSERT_EQ(sqlite3_close(w), SQLITE_OK);
+    }
+
+    std::filesystem::permissions(ro_db.string() + "-shm",
+                                 std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_write |
+                                     std::filesystem::perms::others_write,
+                                 std::filesystem::perm_options::remove);
+
+    sqlite3* ro = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(ro_db.string().c_str(), &ro, SQLITE_OPEN_READONLY, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(QueryText(ro, "PRAGMA journal_mode;"), "wal");
+    EXPECT_EQ(QueryInt64(ro, "SELECT count(*) FROM items;"), 3);
+    EXPECT_EQ(QueryText(ro, "SELECT name FROM items WHERE id = 3;"), "gamma");
+    EXPECT_EQ(sqlite3_exec(ro, "INSERT INTO items VALUES (4, 'delta');", nullptr, nullptr, nullptr),
+              SQLITE_READONLY);
+    ASSERT_EQ(sqlite3_close(ro), SQLITE_OK);
+  }
+
+  // 2. C API PRAGMA reverse_unordered_selects: sqlite3_prepare_v2 auto-recompiles across toggle
+  //    and fires SQLITE_PRAGMA authorizer callback with "reverse_unordered_selects".
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "CREATE TABLE t(id INTEGER PRIMARY KEY);"
+                           "INSERT INTO t VALUES (1), (2), (3);",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+
+    std::vector<std::string> pragma_auth;
+    auto auth_cb = [](void* ud, int code, const char* arg1, const char*, const char*,
+                      const char*) -> int {
+      if (code == SQLITE_PRAGMA && arg1 != nullptr) {
+        static_cast<std::vector<std::string>*>(ud)->emplace_back(arg1);
+      }
+      return SQLITE_OK;
+    };
+    ASSERT_EQ(sqlite3_set_authorizer(db, auth_cb, &pragma_auth), SQLITE_OK);
+
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT id FROM t;", -1, &stmt, nullptr), SQLITE_OK);
+    const auto collect = [](sqlite3_stmt* s) {
+      std::vector<std::int64_t> out;
+      while (true) {
+        const int rc = sqlite3_step(s);
+        if (rc == SQLITE_DONE) {
+          break;
+        }
+        EXPECT_EQ(rc, SQLITE_ROW);
+        out.push_back(sqlite3_column_int64(s, 0));
+      }
+      EXPECT_EQ(sqlite3_reset(s), SQLITE_OK);
+      return out;
+    };
+
+    EXPECT_EQ(collect(stmt), (std::vector<std::int64_t>{1, 2, 3}));
+    ASSERT_EQ(sqlite3_exec(db, "PRAGMA reverse_unordered_selects = ON;", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(collect(stmt), (std::vector<std::int64_t>{3, 2, 1}));
+    ASSERT_EQ(sqlite3_exec(db, "PRAGMA reverse_unordered_selects = 0;", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(collect(stmt), (std::vector<std::int64_t>{1, 2, 3}));
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+
+    EXPECT_EQ(pragma_auth,
+              (std::vector<std::string>{"reverse_unordered_selects", "reverse_unordered_selects"}));
+
+    // Verify reversed join with automatic covering index (covering column + NULLs).
+    ASSERT_EQ(sqlite3_exec(
+                  db,
+                  "PRAGMA reverse_unordered_selects = ON;"
+                  "CREATE TABLE al(id INTEGER PRIMARY KEY, k INT);"
+                  "CREATE TABLE ar(id INTEGER PRIMARY KEY, k INT, label TEXT);"
+                  "INSERT INTO al VALUES (1, 10), (2, 20);"
+                  "INSERT INTO ar VALUES (1, 10, NULL), (2, 10, 'a'), (3, 10, 'b'), (4, 20, 'c');",
+                  nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    {
+      sqlite3_stmt* join_stmt = nullptr;
+      ASSERT_EQ(sqlite3_prepare_v2(db,
+                                   "SELECT al.id, ar.id, COALESCE(ar.label, 'NULL') "
+                                   "FROM al JOIN ar ON al.k = ar.k;",
+                                   -1, &join_stmt, nullptr),
+                SQLITE_OK);
+      std::vector<std::string> rows;
+      while (true) {
+        const int rc = sqlite3_step(join_stmt);
+        if (rc == SQLITE_DONE) {
+          break;
+        }
+        ASSERT_EQ(rc, SQLITE_ROW);
+        const auto* lbl = reinterpret_cast<const char*>(sqlite3_column_text(join_stmt, 2));
+        rows.push_back(std::to_string(sqlite3_column_int64(join_stmt, 0)) + "|" +
+                       std::to_string(sqlite3_column_int64(join_stmt, 1)) + "|" +
+                       std::string{lbl != nullptr ? lbl : ""});
+      }
+      ASSERT_EQ(sqlite3_finalize(join_stmt), SQLITE_OK);
+      EXPECT_EQ(rows, (std::vector<std::string>{"2|4|c", "1|3|b", "1|2|a", "1|1|NULL"}));
+    }
     ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
   }
 }

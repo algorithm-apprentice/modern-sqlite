@@ -1193,8 +1193,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
       } else if (const auto* automatic =
                      std::get_if<PhysicalAutomaticIndexNode>(&source.access->payload);
                  automatic != nullptr) {
-        if (automatic->equalities.empty() ||
-            automatic->direction != PhysicalScanDirection::Forward) {
+        if (automatic->equalities.empty()) {
           return std::unexpected(InternalFailure("automatic index prefix metadata is invalid"));
         }
         auto keys = AllocateRegisters(automatic->equalities.size());
