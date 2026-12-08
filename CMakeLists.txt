@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
   modern_sqlite
-  VERSION 1.2.0
+  VERSION 1.2.1
   DESCRIPTION "A ground-up C++23 reimplementation of SQLite"
   LANGUAGES CXX
 )

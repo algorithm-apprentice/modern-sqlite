@@ -1,7 +1,8 @@
 # Current Development Handoff
 
-All V1.0 milestones (52/52 DAG nodes) and post-V1.0 Stages A, B, and C
-(`v1.1.0` and `v1.2.0`) are complete. Ongoing maintenance and future features
+All V1.0 milestones (52/52 DAG nodes), post-V1.0 Stages A, B, and C
+(`v1.1.0` and `v1.2.0`), and the `v1.2.1` hardening and architecture
+remediation are complete. Ongoing maintenance and future features
 follow [ROADMAP.md](../ROADMAP.md) and [AGENTS.md](../AGENTS.md).
 
 ## Source of Truth
@@ -9,7 +10,7 @@ follow [ROADMAP.md](../ROADMAP.md) and [AGENTS.md](../AGENTS.md).
 | Topic | Canonical File |
 |---|---|
 | Engineering rules & compatibility tiers | [AGENTS.md](../AGENTS.md) |
-| Roadmap & completed releases (`v1.0.0`–`v1.2.0`) | [ROADMAP.md](../ROADMAP.md), [CHANGELOG.md](../CHANGELOG.md) |
+| Roadmap & completed releases (`v1.0.0`–`v1.2.1`) | [ROADMAP.md](../ROADMAP.md), [CHANGELOG.md](../CHANGELOG.md) |
 | Non-blocking P1/P2 divergences | [docs/known-divergences.md](known-divergences.md) |
 | Architecture & layering | [docs/architecture.md](architecture.md) |
 | Machine-readable task graph | [project/module-graph.json](../project/module-graph.json), [project/progress.json](../project/progress.json) |
