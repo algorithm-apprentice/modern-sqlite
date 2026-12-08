@@ -245,7 +245,8 @@ std::string Utf16ToUtf8(std::span<const std::byte> utf16_bytes, Utf16ByteOrder o
 
 std::size_t Utf16BytesForUtf8Prefix(std::string_view utf8, std::size_t utf8_prefix_bytes) noexcept {
   const std::size_t limit = std::min(utf8.size(), utf8_prefix_bytes);
-  const Utf8View view{utf8.substr(0U, limit)};
+  utf8.remove_suffix(utf8.size() - limit);
+  const Utf8View view{utf8};
   std::size_t offset = 0U;
   std::size_t units = 0U;
   while (offset < limit) {
