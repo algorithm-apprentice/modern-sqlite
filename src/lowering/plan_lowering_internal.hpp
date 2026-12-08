@@ -339,12 +339,40 @@ struct RowIdTraversal {
       ResolveIndexRangeEndMode(index.direction, traversal.end.inclusive()));
 }
 
-[[nodiscard]] inline LoweringResult<void> EmitIndexTableLookup(ProgramBuilder& builder,
-                                                               CursorId index_cursor,
-                                                               CursorId table_cursor,
-                                                               RegisterId rowid,
-                                                               bool open_table = false) {
+[[nodiscard]] inline LoweringResult<void> EmitIndexTableLookup(
+    ProgramBuilder& builder, CursorId index_cursor, CursorId table_cursor, RegisterId rowid,
+    bool open_table = false, std::uint32_t without_rowid_pk_count = 0U) {
   constexpr std::string_view kFailure = "unable to append a bytecode instruction";
+  if (without_rowid_pk_count > 0U) {
+    for (std::uint32_t field = 0U; field < without_rowid_pk_count; ++field) {
+      auto read = ConvertProgramResult(builder.Append(ReadFieldInstruction{
+                                           .cursor = index_cursor,
+                                           .field = CursorFieldId{field},
+                                           .output = RegisterId{rowid.value() + field},
+                                       }),
+                                       kFailure);
+      if (!read.has_value()) {
+        return std::unexpected(std::move(read.error()));
+      }
+    }
+    if (open_table) {
+      auto opened = ConvertProgramResult(
+          builder.Append(OpenReadCursorInstruction{.cursor = table_cursor}), kFailure);
+      if (!opened.has_value()) {
+        return std::unexpected(std::move(opened.error()));
+      }
+    }
+    auto sought = ConvertProgramResult(builder.Append(SeekTableRowIdInstruction{
+                                           .cursor = table_cursor,
+                                           .key = rowid,
+                                           .without_rowid_pk_count = without_rowid_pk_count,
+                                       }),
+                                       kFailure);
+    if (!sought.has_value()) {
+      return std::unexpected(std::move(sought.error()));
+    }
+    return {};
+  }
   auto read = ConvertProgramResult(builder.Append(ReadFieldInstruction{
                                        .cursor = index_cursor,
                                        .field = CursorFieldId{0},

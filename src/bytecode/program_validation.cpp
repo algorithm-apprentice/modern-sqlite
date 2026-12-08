@@ -570,7 +570,17 @@ class InstructionChecker final {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::RowIdTable) {
+      const ReadCursorDescriptor& cursor = input.cursors[operation.cursor.value()];
+      if (operation.without_rowid_pk_count > 0U) {
+        if (cursor.storage != CursorStorageKind::Index ||
+            operation.without_rowid_pk_count != cursor.index_key_field_count) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::IndexOperationRequiresIndex, index,
+                                         operation.cursor.value()));
+        }
+        return CheckRange(operation.key, operation.without_rowid_pk_count,
+                          InstructionAddress(static_cast<std::uint32_t>(index)));
+      }
+      if (cursor.storage != CursorStorageKind::RowIdTable) {
         return std::unexpected(ErrorAt(ProgramErrorCode::RowIdOperationRequiresRowIdTable, index,
                                        operation.cursor.value()));
       }

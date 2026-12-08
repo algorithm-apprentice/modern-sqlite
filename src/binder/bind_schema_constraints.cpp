@@ -199,7 +199,7 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
 }
 
 BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
-    ExpressionId root, std::span<const std::string> column_names) const {
+    ExpressionId root, std::span<const std::string> column_names, bool allow_rowid) const {
   std::vector<ExpressionId> pending{root};
   while (!pending.empty()) {
     const ExpressionId current = pending.back();
@@ -241,7 +241,7 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
       const bool exists =
           std::ranges::any_of(column_names,
                               [&](const std::string& col) { return NamesEqual(col, *col_name); }) ||
-          IsRowIdName(*col_name);
+          (allow_rowid && IsRowIdName(*col_name));
       if (!exists) {
         return std::unexpected(
             BinderError(BindErrorCode::NoSuchColumn, span, "no such column: " + *col_name));
@@ -2096,6 +2096,7 @@ BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
       .rowid_alias = table.rowid_alias,
       .rowid_primary_key_conflict = table.rowid_primary_key_conflict,
       .autoincrement = table.autoincrement,
+      .without_rowid = table.without_rowid,
       .strict = table.strict,
       .has_virtual_columns = table.has_virtual_columns,
       .stored_column_count = table.stored_column_count,

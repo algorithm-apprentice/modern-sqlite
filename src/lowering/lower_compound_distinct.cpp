@@ -1436,6 +1436,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
   access.index_scan = index_scan_;
   access.cursor = read_registers_->cursor;
   access.index_cursor = read_registers_->index_cursor;
+  access.index_lookup_pk_count = read_registers_->index_lookup_pk_count;
   access.in_relation = read_registers_->in_relation;
   access.filter = filter_;
   const auto consume = [&](Label advance) -> LoweringResult<void> {
@@ -1874,6 +1875,7 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
     access.index_scan = index_scan_;
     access.cursor = read_registers_->cursor;
     access.index_cursor = read_registers_->index_cursor;
+    access.index_lookup_pk_count = read_registers_->index_lookup_pk_count;
     access.in_relation = read_registers_->in_relation;
     access.filter = filter_;
     const auto consume = [&](Label rejected) -> LoweringResult<void> {
@@ -1936,6 +1938,7 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
           .index_key_first = read_registers_->index_key_first,
           .index_key_capacity = read_registers_->index_key_capacity,
           .index_rowid_register = read_registers_->index_rowid_register,
+          .index_lookup_pk_count = read_registers_->index_lookup_pk_count,
           .rowid_range_end = read_registers_->rowid_range_end,
           .indexed_min_max_null_constant = indexed_min_max_null_constant_,
       },

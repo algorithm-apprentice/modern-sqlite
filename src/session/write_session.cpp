@@ -777,7 +777,7 @@ struct WriteStatement::Impl final {
         }
       }
     }
-    Status ex_rolled = extra_statements.Rollback(cause.value_or(ErrorCode::Generic));
+    Status ex_rolled = extra_statements.Rollback(cause.value_or(ErrorCode::Generic), mode_override);
     Status rolled_back;
     bool still_valid = false;
     if (active_fast_statement.has_value()) {
@@ -801,6 +801,19 @@ struct WriteStatement::Impl final {
         state->changes = 0;
       }
       DiscardPendingCompletion();
+    }
+    if (mode_override == StatementRollbackMode::TransactionScope ||
+        (!was_autocommit && state->coordinator.autocommit())) {
+      if (!state->coordinator.autocommit()) {
+        Status tx_main_rb = state->coordinator.Rollback();
+        if (!tx_main_rb.has_value() && rolled_back.has_value()) {
+          rolled_back = std::move(tx_main_rb);
+        }
+      }
+      Status tx_ex_rb = state->attached_dbs.RollbackTransaction();
+      if (!tx_ex_rb.has_value() && ex_rolled.has_value()) {
+        ex_rolled = std::move(tx_ex_rb);
+      }
     }
     const bool committed_surviving =
         was_autocommit && state->coordinator.work_counters().pager_commits > commits_before;

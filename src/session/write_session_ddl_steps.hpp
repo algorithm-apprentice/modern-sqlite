@@ -117,10 +117,14 @@ template <typename Statement>
 template <typename SessionState>
 [[nodiscard]] DropExecutionContext BuildDropExecutionContext(
     SessionState& state, BtreeDatabase* database, TransactionWriter* writer,
-    std::uint32_t schema_format, const SessionRegistrationSnapshot* reg_snap) noexcept {
+    std::uint32_t schema_format, const SessionRegistrationSnapshot* reg_snap,
+    std::span<const VmAttachedDatabase> extra_databases = {},
+    TransactionWriter* main_writer = nullptr) noexcept {
   return DropExecutionContext{
       .database = database,
       .writer = writer,
+      .main_database = state.database,
+      .main_writer = main_writer,
       .current_catalog = state.catalog,
       .catalog_generation = state.catalog_generation,
       .schema_format = schema_format,
@@ -134,6 +138,7 @@ template <typename SessionState>
       .registrations = reg_snap,
       .update_hook =
           state.tx_hooks.update_hook.callback != nullptr ? &state.tx_hooks.update_hook : nullptr,
+      .extra_databases = extra_databases,
   };
 }
 
@@ -143,6 +148,7 @@ struct VersionedDdlDescriptor {
   std::uint16_t target_db = kMainDatabaseIndex;
   bool no_op = false;
   bool always_write_main = false;
+  bool write_all_extra_writable = false;
 };
 
 struct VersionedDdlAcquireOptions {
@@ -150,6 +156,7 @@ struct VersionedDdlAcquireOptions {
   bool check_interrupted_before_tx = false;
   bool ensure_temp_database = false;
   bool begin_extra_when_any_attached = false;
+  bool write_all_extra_writable = false;
   bool sync_shadow_tables = false;
   bool allow_downgrade_to_data_statement = false;
 };
@@ -234,9 +241,10 @@ template <typename Statement, typename DescribeFn>
     const bool need_extra = extra_write_db.has_value() || (opts.begin_extra_when_any_attached &&
                                                            !stmt.state->attached_dbs.empty());
     if (need_extra) {
+      const bool write_all_extra = opts.write_all_extra_writable || desc.write_all_extra_writable;
       if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
-              extra_write_db, extra_write_db.has_value(), StatementRollbackMode::StatementScope,
-              stmt.extra_statements);
+              extra_write_db, extra_write_db.has_value() || write_all_extra,
+              StatementRollbackMode::StatementScope, stmt.extra_statements, write_all_extra);
           !ex.has_value()) {
         return std::unexpected(stmt.FailAndRollback(std::move(ex.error())).error());
       }
@@ -261,7 +269,8 @@ template <typename Statement, typename DescribeFn>
     }
     const std::uint32_t live_cookie =
         stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_cookie() : 0U;
-    if (live_cookie != desc.required_version.schema_cookie) {
+    if (live_cookie != desc.required_version.schema_cookie ||
+        stmt.state->attached_dbs.NeedsCatalogReload()) {
       if (auto rolled = stmt.RollbackActiveStatement(ErrorCode::SchemaChanged);
           !rolled.has_value()) {
         return std::unexpected(stmt.Fail(std::move(rolled.error())).error());
@@ -575,13 +584,21 @@ template <typename Statement>
       return stmt.Fail(DdlStepError(ErrorCode::Locked, "database table is locked"));
     }
     auto acquired = AcquireVersionedDdlTransaction(
-        stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "DROP"}, [&]() {
+        stmt, already_recompiled,
+        VersionedDdlAcquireOptions{
+            .label = "DROP",
+            .begin_extra_when_any_attached = stmt.state->foreign_keys,
+            .write_all_extra_writable = stmt.state->foreign_keys,
+        },
+        [&]() {
           return stmt.drop_object.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
                            .required_version = stmt.drop_object->required_catalog_version,
                            .target_db = stmt.drop_object->database_index,
                            .no_op = stmt.drop_object->no_op,
+                           .always_write_main =
+                               stmt.state->foreign_keys && !stmt.state->read_only,
                        }
                      : VersionedDdlDescriptor{};
         });
@@ -603,9 +620,10 @@ template <typename Statement>
             ? acquired->target_pager->header()->schema_format()
             : 4U;
     const auto reg_snap = stmt.state->registrations.snapshot();
-    const DropExecutionContext drop_ctx =
-        BuildDropExecutionContext(*stmt.state, acquired->target_database, acquired->writer,
-                                  current_schema_format, reg_snap.get());
+    const DropExecutionContext drop_ctx = BuildDropExecutionContext(
+        *stmt.state, acquired->target_database, acquired->writer, current_schema_format,
+        reg_snap.get(), stmt.extra_statements.vm_views,
+        stmt.active_statement.has_value() ? stmt.active_statement->writer() : nullptr);
     auto executed = ExecuteDropObject(*stmt.drop_object, drop_ctx);
     if (!executed.has_value()) {
       const bool was_drop_table =
@@ -684,16 +702,21 @@ template <typename Statement>
 template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepReindexImpl(Statement& stmt, bool already_recompiled = false) {
   return WithDdlOomGuard(stmt, [&]() -> Result<WriteStep> {
-    auto acquired = AcquireVersionedDdlTransaction(
-        stmt, already_recompiled, VersionedDdlAcquireOptions{.label = "REINDEX"}, [&]() {
-          return stmt.reindex.has_value()
+    auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
+                                                   VersionedDdlAcquireOptions{
+                                                       .label = "REINDEX",
+                                                       .begin_extra_when_any_attached = true,
+                                                       .write_all_extra_writable = true,
+                                                   },
+                                                   [&]() {
+                                                     return stmt.reindex.has_value()
                      ? VersionedDdlDescriptor{
                            .present = true,
                            .required_version = stmt.reindex->required_catalog_version,
                            .no_op = stmt.reindex->indexes.empty(),
                        }
                      : VersionedDdlDescriptor{};
-        });
+                                                   });
     if (!acquired.has_value()) {
       return std::unexpected(std::move(acquired.error()));
     }
@@ -701,7 +724,9 @@ template <typename Statement>
         stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
     const auto reg_snap = stmt.state->registrations.snapshot();
     const DropExecutionContext ctx = BuildDropExecutionContext(
-        *stmt.state, stmt.state->database, acquired->writer, current_schema_format, reg_snap.get());
+        *stmt.state, stmt.state->database, acquired->writer, current_schema_format, reg_snap.get(),
+        stmt.extra_statements.vm_views,
+        stmt.active_statement.has_value() ? stmt.active_statement->writer() : nullptr);
     auto executed = ExecuteReindex(*stmt.reindex, ctx);
     if (!executed.has_value()) {
       return FailRollbackCombined(stmt, std::move(executed.error()), "REINDEX rollback");
@@ -972,15 +997,23 @@ template <typename Statement>
     auto acquired = AcquireVersionedDdlTransaction(stmt, already_recompiled,
                                                    VersionedDdlAcquireOptions{
                                                        .label = "triggered write",
+                                                       .begin_extra_when_any_attached = true,
                                                        .sync_shadow_tables = true,
                                                        .allow_downgrade_to_data_statement = true,
                                                    },
                                                    [&]() {
+                                                     const bool trig_active =
+                                                         stmt.state->catalog != nullptr &&
+                                                         !stmt.state->catalog->triggers().empty();
                                                      return stmt.triggered != nullptr
                      ? VersionedDdlDescriptor{
                            .present = true,
                            .required_version = stmt.triggered->required_catalog_version,
-                           .always_write_main = true,
+                           .target_db = stmt.triggered->target_database_index,
+                           .always_write_main =
+                               stmt.triggered->target_database_index == kMainDatabaseIndex ||
+                               (trig_active && !stmt.state->read_only),
+                           .write_all_extra_writable = trig_active,
                        }
                      : VersionedDdlDescriptor{};
                                                    });
@@ -990,12 +1023,18 @@ template <typename Statement>
     if (acquired->downgraded_to_data_statement) {
       return StepDataStatement(stmt, true);
     }
+    const std::uint32_t current_schema_format =
+        stmt.state->pager != nullptr && stmt.state->pager->header() != nullptr
+            ? stmt.state->pager->header()->schema_format()
+            : 4U;
     const auto reg_snap = stmt.state->registrations.snapshot();
     const TriggeredExecutionContext exec_ctx{
         .catalog = stmt.state->catalog,
         .catalog_generation = stmt.state->catalog_generation,
         .database = stmt.state->database,
-        .writer = acquired->writer,
+        .writer = stmt.active_statement.has_value() ? stmt.active_statement->writer() : nullptr,
+        .extra_databases = stmt.extra_statements.vm_views,
+        .schema_format = current_schema_format,
         .temporary_storage = &stmt.state->temporary_storage,
         .interrupted = &stmt.state->interrupted,
         .recursive_triggers = stmt.state->recursive_triggers,
@@ -1084,6 +1123,12 @@ template <typename Statement>
       }
       if (!sp_released.has_value()) {
         return stmt.FailAndRollback(std::move(sp_released.error()));
+      }
+      if (!stmt.extra_statements.empty()) {
+        auto ex_sp = stmt.extra_statements.ReleaseStatementSavepoints();
+        if (!ex_sp.has_value()) {
+          return stmt.FailAndRollback(std::move(ex_sp.error()));
+        }
       }
       stmt.success_pending = true;
       stmt.returning_rows = std::move(outcome->returning_rows);

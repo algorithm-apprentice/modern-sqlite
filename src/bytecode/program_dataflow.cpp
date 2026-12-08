@@ -1018,7 +1018,11 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequireOpen(operation.cursor); !result) {
       return result;
     }
-    if (auto result = RequireInitialized(operation.key); !result) {
+    if (operation.without_rowid_pk_count > 0U) {
+      if (auto result = RequireRange(operation.key, operation.without_rowid_pk_count); !result) {
+        return result;
+      }
+    } else if (auto result = RequireInitialized(operation.key); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Positioned);

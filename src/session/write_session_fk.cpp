@@ -17,6 +17,7 @@
 #include "modern_sqlite/syntax/parser.hpp"
 #include "session_sql_runner.hpp"
 #include "write_session_triggers_internal.hpp"
+#include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail {
 namespace trigger_internal {
@@ -32,16 +33,23 @@ struct ResolvedForeignKey {
 [[nodiscard]] Result<ResolvedForeignKey> ResolveForeignKeyParent(const CatalogSnapshot& catalog,
                                                                  const CatalogTable& child,
                                                                  const CatalogForeignKey& fk) {
-  const auto parent_id = catalog.FindTable(fk.parent_table);
+  const auto parent_id = catalog.FindTable(fk.parent_table, child.database_index);
   if (!parent_id.has_value()) {
-    if (const auto view_id = catalog.FindView(fk.parent_table); view_id.has_value()) {
-      return std::unexpected(TriggerError(
-          ErrorCode::Generic, "foreign key mismatch - \"" + child.name + "\" referencing \"" +
-                                  catalog.view(*view_id).name + "\""));
+    if (child.database_index == kMainDatabaseIndex || child.database_index == kTempDatabaseIndex) {
+      const SchemaScope view_scope =
+          child.database_index == kTempDatabaseIndex ? SchemaScope::Temp : SchemaScope::Main;
+      if (const auto view_id = catalog.FindView(fk.parent_table, view_scope); view_id.has_value()) {
+        return std::unexpected(TriggerError(
+            ErrorCode::Generic, "foreign key mismatch - \"" + child.name + "\" referencing \"" +
+                                    catalog.view(*view_id).name + "\""));
+      }
     }
+    const std::string_view schema_label =
+        child.database_index != kMainDatabaseIndex && !child.schema_name.empty()
+            ? std::string_view{child.schema_name}
+            : catalog.schema_name();
     return std::unexpected(TriggerError(
-        ErrorCode::Generic,
-        "no such table: " + std::string{catalog.schema_name()} + "." + fk.parent_table));
+        ErrorCode::Generic, "no such table: " + std::string{schema_label} + "." + fk.parent_table));
   }
   const CatalogTable& parent = catalog.table(*parent_id);
   const std::size_t col_count = fk.child_columns.size();
@@ -309,6 +317,9 @@ bool TableHasForeignKeyInvolvement(const CatalogSnapshot& catalog,
     return true;
   }
   for (const CatalogTable& other : catalog.tables()) {
+    if (other.database_index != table.database_index) {
+      continue;
+    }
     for (const CatalogForeignKey& fk : other.foreign_keys) {
       if (CatalogNamesEqual(fk.parent_table, table.name)) {
         return true;
@@ -366,6 +377,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ValidateForeignK
   // SQLite).
   const auto all_tables = ctx_.catalog->tables();
   for (const CatalogTable& child : all_tables) {
+    if (child.database_index != table.database_index) {
+      continue;
+    }
     for (const CatalogForeignKey& fk : child.foreign_keys) {
       if (!CatalogNamesEqual(fk.parent_table, table.name)) {
         continue;
@@ -393,7 +407,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ValidateForeignK
 
 std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeysForRow(
     TableId table_id, const CatalogTable& table, const std::vector<SqlValue>* old_vals,
-    std::int64_t old_rowid, const std::vector<SqlValue>* new_vals, std::int64_t new_rowid,
+    const RowKey* old_key, const std::vector<SqlValue>* new_vals, const RowKey* new_key,
     std::span<const std::string> updated_cols, bool skip_immediate_parent_check) {
   if (!ctx_.foreign_keys) {
     return {};
@@ -410,7 +424,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       if (!coerced.has_value()) {
         return false;
       }
-      const std::string sql = "SELECT 1 FROM " + QualifiedTargetSql(*ctx_.catalog, parent.name) +
+      const std::string sql = "SELECT 1 FROM " + QualifiedTableSql(*ctx_.catalog, parent) +
                               " AS __fk_parent WHERE __fk_parent." +
                               QuoteIdent(parent.columns[resolved.parent_columns[0].value].name) +
                               " = " + std::to_string(*coerced) + " LIMIT 1";
@@ -420,8 +434,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       }
       return !res->rows.empty();
     }
-    std::string sql = "SELECT 1 FROM " + QualifiedTargetSql(*ctx_.catalog, parent.name) +
-                      " AS __fk_parent WHERE ";
+    std::string sql =
+        "SELECT 1 FROM " + QualifiedTableSql(*ctx_.catalog, parent) + " AS __fk_parent WHERE ";
     std::vector<SqlValue> params;
     params.reserve(child_cols.size());
     for (std::size_t i = 0; i < child_cols.size(); ++i) {
@@ -445,12 +459,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
     return !res->rows.empty();
   };
 
-  // Helper: count child rows matching parent row's key (excluding exclude_rowid when self-ref).
+  // Helper: count child rows matching parent row's key (excluding exclude_key when self-ref).
   const auto count_matching_children =
-      [&](const CatalogTable& parent, const CatalogTable& child, const CatalogForeignKey& fk,
-          const ResolvedForeignKey& resolved, const std::vector<SqlValue>& parent_vals,
-          std::int64_t parent_rowid, std::optional<std::int64_t> exclude_rowid)
-      -> std::expected<std::int64_t, TriggeredExecutionFailure> {
+      [&](const CatalogTable& parent, TableId child_id, const CatalogTable& child,
+          const CatalogForeignKey& fk, const ResolvedForeignKey& resolved,
+          const std::vector<SqlValue>& parent_vals, const RowKey* parent_key,
+          const RowKey* exclude_key) -> std::expected<std::int64_t, TriggeredExecutionFailure> {
+    const std::int64_t parent_rowid = parent_key != nullptr ? parent_key->rowid : -1;
     const TriggerRowValues parent_row =
         MakeTableTriggerRow(parent, CloneValues(parent_vals), parent_rowid);
     const TriggerBindContext bind_ctx{
@@ -459,9 +474,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
         .conflict_override = ConflictAction::Abort,
     };
     const std::string pred = BuildChildMatchPredicate(parent, child, fk, resolved, "__fk_child");
-    if (!exclude_rowid.has_value()) {
-      const std::string sql = "SELECT COUNT(*) FROM " +
-                              QualifiedTargetSql(*ctx_.catalog, child.name) +
+    if (exclude_key == nullptr) {
+      const std::string sql = "SELECT COUNT(*) FROM " + QualifiedTableSql(*ctx_.catalog, child) +
                               " AS __fk_child WHERE " + pred;
       auto res = ExecuteSubSelect(sql, {}, &bind_ctx);
       if (!res.has_value()) {
@@ -474,11 +488,36 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       }
       return 0;
     }
+    if (child.without_rowid) {
+      const auto pk_id = ctx_.catalog->primary_key_index(child_id);
+      if (!pk_id.has_value()) {
+        return std::unexpected(MakeFailure(
+            TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+      }
+      std::vector<SqlValue> params;
+      auto pk_where = BuildWithoutRowIdPkWhereClause(child, ctx_.catalog->index(*pk_id),
+                                                     "__fk_child", params, exclude_key->pk_values);
+      if (!pk_where.has_value()) {
+        return std::unexpected(MakeFailure(std::move(pk_where.error())));
+      }
+      const std::string sql = "SELECT COUNT(*) FROM " + QualifiedTableSql(*ctx_.catalog, child) +
+                              " AS __fk_child WHERE " + pred + " AND NOT (" + *pk_where + ")";
+      auto res = ExecuteSubSelect(sql, params, &bind_ctx);
+      if (!res.has_value()) {
+        return std::unexpected(std::move(res.error()));
+      }
+      if (!res->rows.empty() && !res->rows[0].empty()) {
+        if (const auto iv = res->rows[0][0].integer_value(); iv.has_value()) {
+          return *iv;
+        }
+      }
+      return 0;
+    }
+    const std::int64_t exclude_rowid = exclude_key->rowid;
     if (const auto rowid_ref = RowIdReferenceForTable(child); rowid_ref.has_value()) {
-      const std::string sql = "SELECT COUNT(*) FROM " +
-                              QualifiedTargetSql(*ctx_.catalog, child.name) +
+      const std::string sql = "SELECT COUNT(*) FROM " + QualifiedTableSql(*ctx_.catalog, child) +
                               " AS __fk_child WHERE " + pred + " AND __fk_child." + *rowid_ref +
-                              " != " + std::to_string(*exclude_rowid);
+                              " != " + std::to_string(exclude_rowid);
       auto res = ExecuteSubSelect(sql, {}, &bind_ctx);
       if (!res.has_value()) {
         return std::unexpected(std::move(res.error()));
@@ -505,7 +544,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       if (!rid.has_value()) {
         return std::unexpected(MakeFailure(std::move(rid.error())));
       }
-      if (*rid != *exclude_rowid) {
+      if (*rid != exclude_rowid) {
         auto payload = cursor->CopyPayload();
         if (!payload.has_value()) {
           return std::unexpected(MakeFailure(std::move(payload.error())));
@@ -554,8 +593,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
     if (!resolved.has_value()) {
       if (ctx_.suppress_top_level_triggers && depth_ == 0U) {
         const bool is_deferred = fk.deferrable == ForeignKeyDeferrable::DeferrableInitiallyDeferred;
-        if (!ctx_.catalog->FindTable(fk.parent_table).has_value() && old_vals != nullptr &&
-            !IsFkCounterZero(is_deferred) && !KeyContainsNull(*old_vals, fk.child_columns)) {
+        if (!ctx_.catalog->FindTable(fk.parent_table, table.database_index).has_value() &&
+            old_vals != nullptr && !IsFkCounterZero(is_deferred) &&
+            !KeyContainsNull(*old_vals, fk.child_columns)) {
           AdjustFkCounter(is_deferred, -1);
         }
         continue;
@@ -593,6 +633,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
   const auto all_tables = ctx_.catalog->tables();
   for (std::size_t child_idx = 0; child_idx < all_tables.size(); ++child_idx) {
     const CatalogTable& child = all_tables[child_idx];
+    if (child.database_index != table.database_index) {
+      continue;
+    }
     for (const CatalogForeignKey& fk : child.foreign_keys) {
       if (!CatalogNamesEqual(fk.parent_table, table.name)) {
         continue;
@@ -617,10 +660,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       if (new_vals != nullptr) {
         if (!IsFkCounterZero(is_deferred) &&
             !KeyContainsNull(*new_vals, resolved->parent_columns)) {
-          const std::optional<std::int64_t> exclude =
-              is_self_ref ? std::optional<std::int64_t>{new_rowid} : std::nullopt;
-          auto count =
-              count_matching_children(table, child, fk, *resolved, *new_vals, new_rowid, exclude);
+          const RowKey* const exclude = is_self_ref ? new_key : nullptr;
+          auto count = count_matching_children(table, TableId{child_idx}, child, fk, *resolved,
+                                               *new_vals, new_key, exclude);
           if (!count.has_value()) {
             return std::unexpected(std::move(count.error()));
           }
@@ -631,10 +673,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       }
       if (old_vals != nullptr) {
         if (!KeyContainsNull(*old_vals, resolved->parent_columns)) {
-          const std::optional<std::int64_t> exclude =
-              is_self_ref ? std::optional<std::int64_t>{old_rowid} : std::nullopt;
-          auto count =
-              count_matching_children(table, child, fk, *resolved, *old_vals, old_rowid, exclude);
+          const RowKey* const exclude = is_self_ref ? old_key : nullptr;
+          auto count = count_matching_children(table, TableId{child_idx}, child, fk, *resolved,
+                                               *old_vals, old_key, exclude);
           if (!count.has_value()) {
             return std::unexpected(std::move(count.error()));
           }
@@ -658,6 +699,9 @@ void TriggerExecutor::PushFkActions(TableId parent_table_id, TriggerEvent event,
   const CatalogTable& parent = ctx_.catalog->table(parent_table_id);
   bool any_action = false;
   for (const CatalogTable& child : ctx_.catalog->tables()) {
+    if (child.database_index != parent.database_index) {
+      continue;
+    }
     for (const CatalogForeignKey& fk : child.foreign_keys) {
       if (!CatalogNamesEqual(fk.parent_table, parent.name)) {
         continue;
@@ -691,7 +735,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
 
   while (f.child_table_index < all_tables.size()) {
     const CatalogTable& child = all_tables[f.child_table_index];
-    if (f.fk_index >= child.foreign_keys.size()) {
+    if (child.database_index != parent.database_index || f.fk_index >= child.foreign_keys.size()) {
       ++f.child_table_index;
       f.fk_index = 0U;
       continue;
@@ -742,7 +786,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     };
     const std::string check_where =
         BuildChildMatchPredicate(parent, child, fk, *resolved, "__fk_child");
-    const std::string check_sql = "SELECT 1 FROM " + QualifiedTargetSql(*ctx_.catalog, child.name) +
+    const std::string check_sql = "SELECT 1 FROM " + QualifiedTableSql(*ctx_.catalog, child) +
                                   " AS __fk_child WHERE " + check_where + " LIMIT 1";
     auto has_match = ExecuteSubSelect(check_sql, {}, &check_ctx);
     if (!has_match.has_value()) {
@@ -774,6 +818,47 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     std::string dml_where;
     if (!child_shadows_old_new) {
       dml_where = BuildChildMatchPredicate(parent, child, fk, *resolved, "");
+    } else if (child.without_rowid) {
+      const auto pk_id = ctx_.catalog->primary_key_index(TableId{f.child_table_index});
+      if (!pk_id.has_value()) {
+        return std::unexpected(MakeFailure(
+            TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+      }
+      const CatalogIndex& pk_idx = ctx_.catalog->index(*pk_id);
+      std::string pk_select = "SELECT ";
+      for (std::size_t t = 0U; t < pk_idx.key_term_count; ++t) {
+        if (t > 0U) {
+          pk_select.append(", ");
+        }
+        const auto* cid = std::get_if<ColumnId>(&pk_idx.terms[t].target);
+        if (cid == nullptr || cid->value >= child.columns.size()) {
+          return std::unexpected(MakeFailure(
+              TriggerError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
+        }
+        pk_select.append("__fk_child." + QuoteIdent(child.columns[cid->value].name));
+      }
+      pk_select.append(" FROM " + QualifiedTableSql(*ctx_.catalog, child) +
+                       " AS __fk_child WHERE " + check_where);
+      auto matched_pks = ExecuteSubSelect(pk_select, {}, &check_ctx);
+      if (!matched_pks.has_value()) {
+        return std::unexpected(std::move(matched_pks.error()));
+      }
+      if (matched_pks->rows.empty()) {
+        continue;
+      }
+      for (std::size_t r = 0U; r < matched_pks->rows.size(); ++r) {
+        if (r > 0U) {
+          dml_where.append(" OR ");
+        }
+        auto clause =
+            BuildWithoutRowIdPkWhereClause(child, pk_idx, "", bound_params, matched_pks->rows[r]);
+        if (!clause.has_value()) {
+          return std::unexpected(MakeFailure(std::move(clause.error())));
+        }
+        dml_where.push_back('(');
+        dml_where.append(*clause);
+        dml_where.push_back(')');
+      }
     } else {
       const auto child_rowid_ref = RowIdReferenceForTable(child);
       if (!child_rowid_ref.has_value()) {
@@ -788,10 +873,16 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     }
 
     std::string dml_sql;
+    const std::string child_target = child.database_index != kMainDatabaseIndex
+                                         ? QualifiedTableSql(*ctx_.catalog, child)
+                                         : QuoteIdent(child.name);
     if (f.event == TriggerEvent::Delete && action == ForeignKeyAction::Cascade) {
-      dml_sql = "DELETE FROM " + QuoteIdent(child.name) + " WHERE " + dml_where;
+      dml_sql = "DELETE FROM ";
+      dml_sql.append(child_target);
+      dml_sql.append(" WHERE ");
+      dml_sql.append(dml_where);
     } else {
-      dml_sql = "UPDATE " + QuoteIdent(child.name) + " SET ";
+      dml_sql = "UPDATE " + child_target + " SET ";
       for (std::size_t i = 0; i < fk.child_columns.size(); ++i) {
         if (i > 0U) {
           dml_sql.append(", ");
@@ -857,7 +948,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
       });
     }
     auto pushed = PushDmlFrame(dml_sql, std::move(*parsed->tree), param_occs, bound_params,
-                               &check_ctx, false);
+                               &check_ctx, false, nullptr, true);
     if (!pushed.has_value()) {
       return std::unexpected(std::move(pushed.error()));
     }
@@ -877,12 +968,25 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
     const std::optional<std::string>& target_table,
-    const SessionRegistrationSnapshot* registrations) {
+    const SessionRegistrationSnapshot* registrations,
+    std::span<const VmAttachedDatabase> extra_databases) {
   using namespace trigger_internal;
   std::vector<ForeignKeyCheckViolation> violations;
   if (catalog == nullptr) {
     return violations;
   }
+
+  const auto db_for = [&](std::uint16_t db_index) -> BtreeDatabase* {
+    if (db_index == kMainDatabaseIndex) {
+      return &database;
+    }
+    for (const VmAttachedDatabase& extra : extra_databases) {
+      if (extra.database_index == db_index) {
+        return extra.database;
+      }
+    }
+    return nullptr;
+  };
 
   std::vector<TableId> tables_to_check;
   if (target_table.has_value()) {
@@ -918,8 +1022,17 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
     std::vector<std::optional<ResolvedForeignKey>> resolved_fks(fk_order.size());
     for (std::size_t pos = 0; pos < fk_order.size(); ++pos) {
       const CatalogForeignKey& fk = child.foreign_keys[fk_order[pos]];
-      if (!catalog->FindTable(fk.parent_table).has_value() &&
-          !catalog->FindView(fk.parent_table).has_value()) {
+      const bool parent_table_exists =
+          catalog->FindTable(fk.parent_table, child.database_index).has_value();
+      const bool parent_view_exists =
+          (child.database_index == kMainDatabaseIndex ||
+           child.database_index == kTempDatabaseIndex) &&
+          catalog
+              ->FindView(fk.parent_table, child.database_index == kTempDatabaseIndex
+                                              ? SchemaScope::Temp
+                                              : SchemaScope::Main)
+              .has_value();
+      if (!parent_table_exists && !parent_view_exists) {
         continue;
       }
       auto resolved = ResolveForeignKeyParent(*catalog, child, fk);
@@ -943,9 +1056,9 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
       for (const CatalogColumn& col : child.columns) {
         scan_sql.append(", " + QuoteIdent(col.name));
       }
-      scan_sql.append(" FROM " + QualifiedTargetSql(*catalog, child.name));
+      scan_sql.append(" FROM " + QualifiedTableSql(*catalog, child));
       auto scanned = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
-                                      interrupted, scan_sql, {}, registrations);
+                                      interrupted, scan_sql, {}, registrations, extra_databases);
       if (!scanned.has_value()) {
         return std::unexpected(std::move(scanned.error()));
       }
@@ -962,7 +1075,12 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
         rows.push_back(ChildRow{.rowid = rid, .values = std::move(vals)});
       }
     } else if (!child.without_rowid) {
-      auto cursor = TableBtreeCursor::Open(database, PageNumber{child.root_page.value});
+      BtreeDatabase* const child_db = db_for(child.database_index);
+      if (child_db == nullptr) {
+        return std::unexpected(TriggerError(ErrorCode::Internal,
+                                            "attached database unavailable for foreign_key_check"));
+      }
+      auto cursor = TableBtreeCursor::Open(*child_db, PageNumber{child.root_page.value});
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
       }
@@ -1018,9 +1136,9 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
         }
         scan_sql.append(QuoteIdent(child.columns[c].name));
       }
-      scan_sql.append(" FROM " + QualifiedTargetSql(*catalog, child.name));
+      scan_sql.append(" FROM " + QualifiedTableSql(*catalog, child));
       auto scanned = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
-                                      interrupted, scan_sql, {}, registrations);
+                                      interrupted, scan_sql, {}, registrations, extra_databases);
       if (!scanned.has_value()) {
         return std::unexpected(std::move(scanned.error()));
       }
@@ -1051,20 +1169,20 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
           const SqlValue& raw = crow.values[fk.child_columns[0].value];
           if (const auto coerced = LosslessRowIdValue(raw); coerced.has_value()) {
             const std::string sql =
-                "SELECT 1 FROM " + QualifiedTargetSql(*catalog, parent.name) +
+                "SELECT 1 FROM " + QualifiedTableSql(*catalog, parent) +
                 " AS __fk_parent WHERE __fk_parent." +
                 QuoteIdent(parent.columns[resolved.parent_columns[0].value].name) + " = " +
                 std::to_string(*coerced) + " LIMIT 1";
             auto found = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
-                                          interrupted, sql, {}, registrations);
+                                          interrupted, sql, {}, registrations, extra_databases);
             if (!found.has_value()) {
               return std::unexpected(std::move(found.error()));
             }
             matched = !found->rows.empty();
           }
         } else {
-          std::string sql = "SELECT 1 FROM " + QualifiedTargetSql(*catalog, parent.name) +
-                            " AS __fk_parent WHERE ";
+          std::string sql =
+              "SELECT 1 FROM " + QualifiedTableSql(*catalog, parent) + " AS __fk_parent WHERE ";
           std::vector<SqlValue> params;
           params.reserve(fk.child_columns.size());
           for (std::size_t i = 0; i < fk.child_columns.size(); ++i) {
@@ -1082,7 +1200,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
           }
           sql.append(" LIMIT 1");
           auto found = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
-                                        interrupted, sql, params, registrations);
+                                        interrupted, sql, params, registrations, extra_databases);
           if (!found.has_value()) {
             return std::unexpected(std::move(found.error()));
           }

@@ -27,7 +27,8 @@ safety defects must be fixed directly rather than parked here.
   - Optional future tuning opportunities include SIMD/vectorized multi-column record comparison, JIT/threaded-code VM dispatch for arbitrary expressions, and cross-statement retained B-tree write cursors.
 - **Deferred SQLite quirks & long-tail features**:
   - Multi-arm `WITH RECURSIVE` CTEs (SQLite 3.44+ extension with more than one recursive `UNION`/`UNION ALL` step).
-  - `WITHOUT ROWID` write support and `reverse_unordered_selects`.
+  - `PRAGMA reverse_unordered_selects` (note: `WITHOUT ROWID` full read/write support, DDL/DML/UPSERT/RETURNING/triggers/FKs/VACUUM/covering & non-covering PK/secondary index seeks, and bidirectional SQLite 3.54.0 interop are implemented).
+  - Unqualified `PRAGMA foreign_key_check` currently checks loaded tables across all attached schemas rather than scoping solely to `main`.
   - Value subtypes across non-JSON custom C functions.
   - Read-only filesystem WAL-index fallback (`WAL_SHM_RDONLY` / heap-only read-only WAL on non-writable directories).
   - `NTH_VALUE(x, 0)` on an empty frame with explicit `EXCLUDE NO OTHERS`: SQLite routes explicit `EXCLUDE NO OTHERS` through its full-scan path (returning `NULL` on empty frames), whereas Modern SQLite treats explicit and implicit `EXCLUDE NO OTHERS` identically and raises `"second argument to nth_value must be a positive integer"`.

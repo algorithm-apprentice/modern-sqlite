@@ -357,6 +357,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     const BoundTableSource* declaration = nullptr;
     std::optional<CursorId> cursor{};
     std::optional<CursorId> table_cursor{};
+    std::uint32_t table_lookup_pk_count = 0;
     std::optional<RegisterId> access_key_first{};
     std::uint32_t access_key_capacity = 0;
     std::optional<RegisterId> index_null_pass{};
@@ -434,6 +435,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     const PhysicalDistinctNode* distinct = nullptr;
     std::optional<CursorId> cursor{};
     std::optional<CursorId> index_cursor{};
+    std::uint32_t index_lookup_pk_count = 0;
     std::optional<RelationId> in_relation{};
     std::optional<RegisterId> in_key_register{};
     std::optional<RelationId> relation{};
@@ -525,6 +527,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RelationId> in_relation;
     std::optional<RegisterId> in_key_register;
     std::optional<RegisterId> index_rowid_register;
+    std::uint32_t index_lookup_pk_count = 0;
+    std::uint32_t index_lookup_register_capacity = 0;
     std::optional<lowering_internal::RowIdRangeEndRegisters> rowid_range_end;
     std::optional<RegisterId> sorter_record_first;
     std::optional<RegisterId> top_n_bound_register;
@@ -654,9 +658,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> AllocateGlobalLimitRegisters();
 
-  [[nodiscard]] LoweringResult<void> AllocateIndexAccessRegisters(std::size_t key_count,
-                                                                  bool table_lookup,
-                                                                  bool two_pass_null_order);
+  [[nodiscard]] LoweringResult<void> AllocateIndexAccessRegisters(
+      std::size_t key_count, bool table_lookup, bool two_pass_null_order,
+      std::uint32_t minimum_lookup_registers = 1U);
 
   [[nodiscard]] LoweringResult<void> AllocateAccessRegisters(bool nullable_indexed_min_max);
 
@@ -2322,7 +2326,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         return std::unexpected(InternalFailure("streaming index lookup has no rowid register"));
       }
       if (auto sought = EmitIndexTableLookup(AssumeValue(builder_), cursor, *core.cursor,
-                                             *read_registers_->index_rowid_register);
+                                             *read_registers_->index_rowid_register, false,
+                                             core.index_lookup_pk_count);
           !sought.has_value()) {
         return sought;
       }

@@ -3553,8 +3553,17 @@ TEST(StatementBinder, RejectsInvalidOrUnsafeMutationTargetsBeforePlanning) {
                            BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
   ExpectStatementBindError("UPDATE IndexedItems SET Value=no_such_function()", catalog,
                            BindErrorCode::NoSuchFunction, ErrorCode::Generic, "no such function");
-  ExpectStatementBindError("DELETE FROM wr", catalog, BindErrorCode::UnsupportedFeature,
-                           ErrorCode::Generic, "table shape");
+  ExpectStatementBindError("INSERT INTO wr(rowid) VALUES(1)", catalog, BindErrorCode::NoSuchColumn,
+                           ErrorCode::Generic, "no such column");
+  ExpectStatementBindError("UPDATE wr SET rowid=1", catalog, BindErrorCode::NoSuchColumn,
+                           ErrorCode::Generic, "no such column");
+  {
+    const BindStatementResult bound_wr_del = BindStatement(ParseTree("DELETE FROM wr"), catalog);
+    ASSERT_TRUE(bound_wr_del.has_value());
+    const auto* del = std::get_if<BoundDelete>(&*bound_wr_del);
+    ASSERT_NE(nullptr, del);
+    EXPECT_TRUE(del->target().without_rowid);
+  }
   const BindStatementResult dynamic_default =
       BindStatement(ParseTree("INSERT INTO DynamicDefault DEFAULT VALUES"), catalog);
   EXPECT_TRUE(dynamic_default.has_value());
@@ -3947,8 +3956,15 @@ TEST(StatementBinder, RejectsUnsupportedCreateIndexShapes) {
                            "already a table");
   ExpectStatementBindError("CREATE INDEX idx_items_value ON IndexedItems(Value)", catalog,
                            BindErrorCode::IndexAlreadyExists, ErrorCode::Generic, "already exists");
-  ExpectStatementBindError("CREATE INDEX wr_index ON wr(key)", catalog,
-                           BindErrorCode::UnsupportedFeature, ErrorCode::Generic, "table shape");
+  ExpectStatementBindError("CREATE INDEX wr_bad_where ON wr(key) WHERE rowid>0", catalog,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
+  {
+    const BoundStatement wr_index =
+        BindStatementOrThrow("CREATE INDEX wr_index ON wr(key)", catalog);
+    const auto& bound_wr = std::get<BoundCreateIndex>(wr_index);
+    EXPECT_TRUE(bound_wr.without_rowid());
+    EXPECT_TRUE(bound_wr.suffix_terms().empty());
+  }
 }
 
 TEST(StatementBinder, ResolvesAnalyzeDatabaseTableAndIndexScopes) {
@@ -4011,12 +4027,24 @@ TEST(StatementBinder, RejectsUnsupportedCreateTableShapes) {
   ExpectStatementBindError("CREATE TABLE bad(value TEXT DEFAULT (SELECT 1))", catalog,
                            BindErrorCode::InvalidDefault, ErrorCode::Generic, "not constant");
 
-  for (const std::string_view sql : {
-           "CREATE TABLE bad(value TEXT) WITHOUT ROWID",
-       }) {
-    const BindStatementResult bound = BindStatement(ParseTree(sql), catalog);
-    ASSERT_FALSE(bound.has_value()) << sql;
-    EXPECT_EQ(BindErrorCode::UnsupportedFeature, bound.error().code) << sql;
+  ExpectStatementBindError("CREATE TABLE bad(value TEXT) WITHOUT ROWID", catalog,
+                           BindErrorCode::InvalidInput, ErrorCode::Misuse, "PRIMARY KEY missing");
+  ExpectStatementBindError("CREATE TABLE bad(id INTEGER PRIMARY KEY AUTOINCREMENT) WITHOUT ROWID",
+                           catalog, BindErrorCode::InvalidInput, ErrorCode::Misuse,
+                           "AUTOINCREMENT not allowed");
+  ExpectStatementBindError("CREATE TABLE bad(id INT PRIMARY KEY, CHECK(rowid>0)) WITHOUT ROWID",
+                           catalog, BindErrorCode::NoSuchColumn, ErrorCode::Generic,
+                           "no such column");
+  {
+    const BindStatementResult bound = BindStatement(
+        ParseTree("CREATE TABLE wr_ok(k INT PRIMARY KEY, v TEXT) WITHOUT ROWID"), catalog);
+    ASSERT_TRUE(bound.has_value());
+    const auto* create = std::get_if<BoundCreateTable>(&*bound);
+    ASSERT_NE(nullptr, create);
+    EXPECT_TRUE(create->without_rowid());
+    EXPECT_FALSE(create->rowid_alias().has_value());
+    ASSERT_EQ(1U, create->auto_indexes().size());
+    EXPECT_TRUE(create->auto_indexes()[0].is_primary_key);
   }
 
   // CREATE TEMP TABLE binds into the temp schema (database_index = kTempDatabaseIndex).

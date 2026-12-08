@@ -236,6 +236,7 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
         .unique_not_null = cursor.unique_not_null,
         .pending_root = cursor.pending_root,
         .emits_update_hook = cursor.emits_update_hook,
+        .without_rowid_index = cursor.without_rowid_index,
         .storage = cursor.storage,
         .database_index = cursor.database_index,
     });
@@ -610,10 +611,13 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
                                        ProgramError::kNoInstruction, cursor_index));
       }
     } else {
+      const bool invalid_key_count = cursor.without_rowid_index
+                                         ? (cursor.key_term_count > cursor.index_columns.size())
+                                         : (cursor.key_term_count >= cursor.index_columns.size());
       if (!cursor.columns.empty() || cursor.rowid_alias.has_value() ||
           cursor.index_columns.empty() ||
           cursor.index_columns.size() > std::numeric_limits<std::uint32_t>::max() ||
-          cursor.key_term_count == 0U || cursor.key_term_count >= cursor.index_columns.size() ||
+          cursor.key_term_count == 0U || invalid_key_count ||
           (cursor.unique_not_null && !cursor.unique)) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
@@ -647,11 +651,19 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     }
     const WriteCursorDescriptor& cursor = input.write_cursors[target];
     if (cursor.storage != WriteCursorStorageKind::Index || !cursor.pending_root ||
-        sorter.field_count != cursor.index_columns.size() ||
-        sorter.key_field_count != cursor.key_term_count ||
-        sorter.field_count - sorter.key_field_count != 1U ||
-        cursor.index_columns.back().order != BytecodeSortOrder::Ascending) {
+        sorter.field_count != cursor.index_columns.size()) {
       return invalid_refill();
+    }
+    if (cursor.without_rowid_index) {
+      if (sorter.key_field_count != sorter.field_count) {
+        return invalid_refill();
+      }
+    } else {
+      if (sorter.key_field_count != cursor.key_term_count ||
+          sorter.field_count - sorter.key_field_count != 1U ||
+          cursor.index_columns.back().order != BytecodeSortOrder::Ascending) {
+        return invalid_refill();
+      }
     }
     for (std::size_t term = 0; term < sorter.key_columns.size(); ++term) {
       const OrderingColumnMetadata& column = sorter.key_columns[term];

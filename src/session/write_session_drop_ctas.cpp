@@ -144,65 +144,6 @@ struct StatTableClearFilter {
   return {};
 }
 
-[[nodiscard]] Result<bool> IsWithoutRowIdTableEmpty(
-    BtreeDatabase& database, const CatalogSnapshot& catalog, TableId table_id,
-    const SessionRegistrationSnapshot* registrations) {
-  const auto pk_id = catalog.primary_key_index(table_id);
-  if (!pk_id.has_value()) {
-    return std::unexpected(
-        DdlError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
-  }
-  const CatalogIndex& pk_idx = catalog.index(*pk_id);
-  std::vector<IndexColumnOrder> orders;
-  orders.reserve(pk_idx.key_term_count);
-  for (std::size_t t = 0U; t < pk_idx.key_term_count; ++t) {
-    const std::string_view cname = pk_idx.terms[t].collation_name;
-    const Collation& coll = ResolveSessionCollation(CollationsOrEmpty(registrations), cname);
-    const bool desc = pk_idx.terms[t].order == SortOrder::Descending;
-    orders.emplace_back(coll, desc ? IndexSortDirection::Descending : IndexSortDirection::Ascending,
-                        desc ? IndexNullPlacement::Last : IndexNullPlacement::First);
-  }
-  auto comp_info = IndexComparisonInfo::CopyOf(
-      orders, IndexKeyShape{
-                  .key_field_count = pk_idx.key_term_count,
-                  .all_field_count = std::max(pk_idx.terms.size(), pk_idx.key_term_count + 1U),
-              });
-  if (!comp_info.has_value()) {
-    return std::unexpected(std::move(comp_info.error()));
-  }
-  auto cursor =
-      IndexBtreeCursor::Open(database, PageNumber{pk_idx.root_page.value}, std::move(*comp_info));
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  auto positioned = cursor->First();
-  if (!positioned.has_value()) {
-    return std::unexpected(std::move(positioned.error()));
-  }
-  return !(*positioned);
-}
-
-[[nodiscard]] Result<bool> IsTableEmptyForDrop(BtreeDatabase& database,
-                                               const CatalogSnapshot& catalog, TableId table_id,
-                                               const SessionRegistrationSnapshot* registrations) {
-  const CatalogTable& tbl = catalog.table(table_id);
-  if (tbl.root_page.value < 2U) {
-    return true;
-  }
-  if (tbl.without_rowid) {
-    return IsWithoutRowIdTableEmpty(database, catalog, table_id, registrations);
-  }
-  auto cursor = TableBtreeCursor::Open(database, PageNumber{tbl.root_page.value});
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  auto positioned = cursor->First();
-  if (!positioned.has_value()) {
-    return std::unexpected(std::move(positioned.error()));
-  }
-  return !(*positioned);
-}
-
 [[nodiscard]] Result<DropExecutionOutcome> RunForeignKeyDropTableDelete(
     const BoundDropObject& drop, const DropExecutionContext& ctx) {
   DropExecutionOutcome outcome{};
@@ -213,6 +154,9 @@ struct StatTableClearFilter {
 
   bool referenced_by_fk = false;
   for (const CatalogTable& other : ctx.current_catalog->tables()) {
+    if (other.database_index != tbl.database_index) {
+      continue;
+    }
     for (const CatalogForeignKey& fk : other.foreign_keys) {
       if (CatalogNamesEqual(fk.parent_table, tbl.name)) {
         referenced_by_fk = true;
@@ -244,58 +188,12 @@ struct StatTableClearFilter {
     return outcome;
   }
 
-  if (tbl.without_rowid) {
-    auto empty =
-        IsTableEmptyForDrop(*ctx.database, *ctx.current_catalog, *drop.table_id, ctx.registrations);
-    if (!empty.has_value()) {
-      return std::unexpected(std::move(empty.error()));
-    }
-    if (*empty) {
-      outcome.fk_delete_changes = 0U;
-      return outcome;
-    }
-    // Check whether any referencing child table is actually non-empty or deferred child checks
-    // are pending; if not, dropping this WITHOUT ROWID table has no FK effect.
-    bool needs_row_enforcement = has_deferred_child_fk && has_pending_deferred;
-    if (!needs_row_enforcement) {
-      const auto all_tables = ctx.current_catalog->tables();
-      for (std::size_t idx = 0U; idx < all_tables.size(); ++idx) {
-        const CatalogTable& child = all_tables[idx];
-        bool references_tbl = false;
-        for (const CatalogForeignKey& fk : child.foreign_keys) {
-          if (CatalogNamesEqual(fk.parent_table, tbl.name)) {
-            references_tbl = true;
-            break;
-          }
-        }
-        if (!references_tbl) {
-          continue;
-        }
-        auto child_empty = IsTableEmptyForDrop(*ctx.database, *ctx.current_catalog, TableId{idx},
-                                               ctx.registrations);
-        if (!child_empty.has_value()) {
-          return std::unexpected(std::move(child_empty.error()));
-        }
-        if (!(*child_empty)) {
-          needs_row_enforcement = true;
-          break;
-        }
-      }
-    }
-    if (!needs_row_enforcement) {
-      outcome.fk_delete_changes = 0U;
-      return outcome;
-    }
-    return std::unexpected(DdlError(
-        ErrorCode::Generic,
-        "DROP TABLE with active foreign keys on non-empty WITHOUT ROWID table is not supported"));
-  }
-
   const std::string delete_sql =
-      "DELETE FROM " + QualifiedTargetSql(*ctx.current_catalog, tbl.name);
+      "DELETE FROM " + trigger_internal::QualifiedTableSql(*ctx.current_catalog, tbl);
   const TriggeredMutation synthetic_mutation{
       .catalog = ctx.current_catalog,
       .required_catalog_version = ctx.current_catalog->version(),
+      .target_database_index = tbl.database_index,
       .sql = delete_sql,
       .parameter_names = {},
       .parameter_occurrences = {},
@@ -307,8 +205,10 @@ struct StatTableClearFilter {
   const TriggeredExecutionContext trig_ctx{
       .catalog = ctx.current_catalog,
       .catalog_generation = ctx.catalog_generation,
-      .database = ctx.database,
-      .writer = ctx.writer,
+      .database = ctx.main_database != nullptr ? ctx.main_database : ctx.database,
+      .writer = ctx.main_writer,
+      .extra_databases = ctx.extra_databases,
+      .schema_format = ctx.schema_format,
       .temporary_storage = ctx.temporary_storage,
       .interrupted = ctx.interrupted,
       .recursive_triggers = ctx.recursive_triggers,
@@ -390,7 +290,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
       }
     }
   } else if (drop.kind == BoundDropObjectKind::Table) {
-    if (drop.database_index == kMainDatabaseIndex) {
+    {
       auto fk_res = RunForeignKeyDropTableDelete(drop, ctx);
       if (!fk_res.has_value()) {
         return std::unexpected(std::move(fk_res.error()));
@@ -752,6 +652,24 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
     if (tbl.without_rowid && idx.root_page == tbl.root_page) {
       continue;
     }
+    BtreeDatabase* const main_db = ctx.main_database != nullptr ? ctx.main_database : ctx.database;
+    BtreeDatabase* target_db = main_db;
+    TransactionWriter* target_writer = ctx.main_writer != nullptr ? ctx.main_writer : ctx.writer;
+    if (idx.database_index != kMainDatabaseIndex) {
+      target_db = nullptr;
+      target_writer = nullptr;
+      for (const VmAttachedDatabase& extra : ctx.extra_databases) {
+        if (extra.database_index == idx.database_index) {
+          target_db = extra.database;
+          target_writer = extra.writer;
+          break;
+        }
+      }
+      if (target_db == nullptr || target_writer == nullptr) {
+        return std::unexpected(
+            DdlError(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+      }
+    }
 
     std::vector<IndexColumnOrder> orders;
     orders.reserve(idx.terms.size());
@@ -832,15 +750,15 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
             trigger_internal::SliceSpan(def_tree, def_tree.expression(pred.expression).span));
         sql.push_back(')');
       }
-      auto rows = trigger_internal::RunReadOnlyQuery(ctx.current_catalog, ctx.catalog_generation,
-                                                     *ctx.database, ctx.temporary_storage,
-                                                     ctx.interrupted, sql, {}, ctx.registrations);
+      auto rows = trigger_internal::RunReadOnlyQuery(
+          ctx.current_catalog, ctx.catalog_generation, *main_db, ctx.temporary_storage,
+          ctx.interrupted, sql, {}, ctx.registrations, ctx.extra_databases);
       if (!rows.has_value()) {
         return std::unexpected(std::move(rows.error()));
       }
       entries = std::move(rows->rows);
     } else {
-      auto tbl_cursor = TableBtreeCursor::Open(*ctx.database, PageNumber{tbl.root_page.value});
+      auto tbl_cursor = TableBtreeCursor::Open(*target_db, PageNumber{tbl.root_page.value});
       if (!tbl_cursor.has_value()) {
         return std::unexpected(std::move(tbl_cursor.error()));
       }
@@ -944,7 +862,7 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
     }
 
     auto idx_writer =
-        ctx.writer->OpenIndexBtree(PageNumber{idx.root_page.value}, std::move(*full_cmp));
+        target_writer->OpenIndexBtree(PageNumber{idx.root_page.value}, std::move(*full_cmp));
     if (!idx_writer.has_value()) {
       return std::unexpected(std::move(idx_writer.error()));
     }

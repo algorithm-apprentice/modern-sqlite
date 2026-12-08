@@ -80,6 +80,7 @@ struct BoundMutationTarget {
   std::optional<ColumnId> rowid_alias{};
   ConflictAction rowid_primary_key_conflict = ConflictAction::Default;
   bool autoincrement = false;
+  bool without_rowid = false;
   bool strict = false;
   bool has_virtual_columns = false;
   std::uint32_t stored_column_count = 0;
@@ -273,6 +274,7 @@ class BoundCreateTable final {
   [[nodiscard]] std::span<const BoundCreateAutoIndex> auto_indexes() const noexcept;
   [[nodiscard]] bool autoincrement() const noexcept;
   [[nodiscard]] bool creates_sqlite_sequence() const noexcept;
+  [[nodiscard]] bool without_rowid() const noexcept;
 
  private:
   friend class binder_detail::StatementBinder;
@@ -308,6 +310,8 @@ class BoundCreateIndex final {
   [[nodiscard]] bool no_op() const noexcept;
   [[nodiscard]] std::string_view canonical_sql() const noexcept;
   [[nodiscard]] std::span<const BoundCreateIndexTerm> terms() const noexcept;
+  [[nodiscard]] std::span<const BoundCreateIndexTerm> suffix_terms() const noexcept;
+  [[nodiscard]] bool without_rowid() const noexcept;
   [[nodiscard]] const BoundSelect* query_owner() const noexcept;
   [[nodiscard]] const BoundMutationTarget* virtual_target() const noexcept;
   [[nodiscard]] std::optional<BoundExpressionId> partial_predicate() const noexcept;

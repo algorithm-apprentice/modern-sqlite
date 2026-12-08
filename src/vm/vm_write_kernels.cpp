@@ -388,8 +388,8 @@ struct LocatedIntField {
     }
     const WriteCursorId idx_wc = *sdesc.index_refill_cursor;
     const WriteCursorDescriptor& wdesc = program.write_cursor(idx_wc);
-    if (wdesc.storage != WriteCursorStorageKind::Index || wdesc.key_term_count != 1U ||
-        wdesc.index_columns.size() != 2U ||
+    if (wdesc.storage != WriteCursorStorageKind::Index || wdesc.without_rowid_index ||
+        wdesc.key_term_count != 1U || wdesc.index_columns.size() != 2U ||
         wdesc.index_columns[1].order != BytecodeSortOrder::Ascending) {
       continue;
     }

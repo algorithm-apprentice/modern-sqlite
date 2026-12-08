@@ -1336,19 +1336,28 @@ std::uint64_t DerivedIndexRowSize(const CatalogSnapshot& catalog,
 
 bool IsSupportedIndexShape(const BoundQueryView& bound_select, const CatalogTable& table,
                            const CatalogIndex& index) noexcept {
-  if (table.without_rowid || index.key_term_count == 0U ||
+  if (index.key_term_count == 0U ||
       index.key_term_count > std::numeric_limits<std::uint32_t>::max() ||
-      index.key_term_count >= index.terms.size() ||
-      index.terms.size() != index.key_term_count + 1U ||
-      !std::holds_alternative<RowIdIndexTerm>(index.terms.back().target)) {
+      index.terms.size() > std::numeric_limits<std::uint32_t>::max()) {
     return false;
+  }
+  if (table.without_rowid) {
+    if (index.key_term_count > index.terms.size()) {
+      return false;
+    }
+  } else {
+    if (index.key_term_count >= index.terms.size() ||
+        index.terms.size() != index.key_term_count + 1U ||
+        !std::holds_alternative<RowIdIndexTerm>(index.terms.back().target)) {
+      return false;
+    }
   }
   for (std::size_t term_index = 0; term_index < index.terms.size(); ++term_index) {
     const CatalogIndexTerm& term = index.terms[term_index];
     if (!IsRegisteredCollation(bound_select, term.collation_name)) {
       return false;
     }
-    if (term_index < index.key_term_count) {
+    if (table.without_rowid || term_index < index.key_term_count) {
       const auto* column = std::get_if<ColumnId>(&term.target);
       if (column == nullptr || column->value >= table.columns.size() ||
           table.columns[column->value].is_virtual()) {

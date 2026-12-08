@@ -68,8 +68,10 @@ struct ExtraStatementGroup {
   [[nodiscard]] bool empty() const noexcept { return statements.empty(); }
   [[nodiscard]] bool AllValid() const noexcept;
   [[nodiscard]] TransactionWriter* WriterFor(std::uint16_t database_index) noexcept;
+  [[nodiscard]] Status ReleaseStatementSavepoints();
   [[nodiscard]] Status Succeed();
-  [[nodiscard]] Status Rollback(ErrorCode reason);
+  [[nodiscard]] Status Rollback(ErrorCode reason,
+                                std::optional<StatementRollbackMode> mode_override = std::nullopt);
   void Discard() noexcept;
 };
 
@@ -114,7 +116,8 @@ class AttachedDatabaseManager final {
   [[nodiscard]] Status BeginExtraStatements(std::optional<std::uint16_t> write_db_index,
                                             bool uses_statement_journal,
                                             StatementRollbackMode rollback_mode,
-                                            ExtraStatementGroup& out);
+                                            ExtraStatementGroup& out,
+                                            bool write_all_writable = false);
 
   [[nodiscard]] bool HasAnyActiveStatement() const noexcept;
   [[nodiscard]] bool HasAnyActiveWriteStatement() const noexcept;

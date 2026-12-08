@@ -36,6 +36,7 @@ class GlobalAggregateAccessEmitter final {
         index_key_first_(input.index_key_first),
         index_key_capacity_(input.index_key_capacity),
         index_rowid_register_(input.index_rowid_register),
+        index_lookup_pk_count_(input.index_lookup_pk_count),
         rowid_range_end_(input.rowid_range_end),
         indexed_min_max_null_constant_(input.indexed_min_max_null_constant) {}
 
@@ -970,8 +971,9 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(checked.error()));
       }
     }
-    if (auto sought = EmitIndexTableLookup(builder_, index_cursor, table_cursor,
-                                           AssumeValue(index_rowid_register_), true);
+    if (auto sought =
+            EmitIndexTableLookup(builder_, index_cursor, table_cursor,
+                                 AssumeValue(index_rowid_register_), true, index_lookup_pk_count_);
         !sought.has_value()) {
       return sought;
     }
@@ -992,8 +994,9 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(checked.error()));
       }
     }
-    if (auto sought = EmitIndexTableLookup(builder_, index_cursor, table_cursor,
-                                           AssumeValue(index_rowid_register_));
+    if (auto sought =
+            EmitIndexTableLookup(builder_, index_cursor, table_cursor,
+                                 AssumeValue(index_rowid_register_), false, index_lookup_pk_count_);
         !sought.has_value()) {
       return sought;
     }
@@ -1399,7 +1402,7 @@ class GlobalAggregateAccessEmitter final {
       return std::unexpected(InternalFailure("indexed MIN/MAX table lookup has no rowid register"));
     }
     return EmitIndexTableLookup(builder_, index_cursor, *table_cursor,
-                                AssumeValue(index_rowid_register_));
+                                AssumeValue(index_rowid_register_), false, index_lookup_pk_count_);
   }
 
   [[nodiscard]] LoweringResult<void> CloseIndexedMinMaxCursors(
@@ -2013,6 +2016,7 @@ class GlobalAggregateAccessEmitter final {
   std::optional<RegisterId> index_key_first_;
   std::uint32_t index_key_capacity_;
   std::optional<RegisterId> index_rowid_register_;
+  std::uint32_t index_lookup_pk_count_ = 0;
   std::optional<RowIdRangeEndRegisters> rowid_range_end_;
   std::optional<ConstantId> indexed_min_max_null_constant_;
 };

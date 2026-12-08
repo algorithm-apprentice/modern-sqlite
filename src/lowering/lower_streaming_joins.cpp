@@ -8,6 +8,7 @@ void PlanLowerer::SetStreamingCoreContext(const StreamingCorePlan& core) noexcep
   projection_ = core.projection;
   read_registers_->cursor = core.cursor;
   read_registers_->index_cursor = core.index_cursor;
+  read_registers_->index_lookup_pk_count = core.index_lookup_pk_count;
   read_registers_->in_relation = core.in_relation;
   leaf_ = core.leaf;
   table_scan_ = core.table_scan;
@@ -322,7 +323,7 @@ LoweringResult<void> PlanLowerer::EmitRightJoinKey(const StreamingCorePlan& core
       return std::unexpected(InternalFailure("RIGHT identity has no source field"));
     }
     if (auto read = Append(ReadFieldInstruction{
-            .cursor = *source.cursor,
+            .cursor = source.table_cursor.value_or(*source.cursor),
             .field = *mapped_field,
             .output = RegisterId{source.right_key_first->value() + index},
         });
@@ -884,7 +885,8 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       return std::unexpected(InternalFailure("joined table lookup has no rowid register"));
     }
     if (auto sought = EmitIndexTableLookup(AssumeValue(builder_), cursor, *source.table_cursor,
-                                           AssumeValue(read_registers_->index_rowid_register));
+                                           AssumeValue(read_registers_->index_rowid_register),
+                                           false, source.table_lookup_pk_count);
         !sought.has_value()) {
       return sought;
     }
