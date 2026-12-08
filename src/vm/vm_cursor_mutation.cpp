@@ -2114,6 +2114,29 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& oper
     return std::unexpected(std::move(field.error()));
   }
   if (*field) {
+    if ((consumer == nullptr || !consumer->completed) && source.record_field > 0U) {
+      if (const auto* rel_id = std::get_if<RelationId>(&runtime.storage);
+          rel_id != nullptr && rel_id->value() < relation_subtypes_.size()) {
+        const WindowRelationSubtypeState& st = relation_subtypes_[rel_id->value()];
+        const std::size_t col = static_cast<std::size_t>(source.record_field) - 1U;
+        if (!st.subtypes.empty() && col < st.field_count) {
+          const auto rec = Relation(*rel_id).current_record();
+          if (rec.has_value()) {
+            const auto seq_field = rec->field(0U);
+            if (seq_field.has_value()) {
+              if (const auto seq = seq_field->integer_value();
+                  seq.has_value() && *seq >= 1 && std::cmp_less(*seq - 1, st.row_count)) {
+                const auto row_idx = static_cast<std::size_t>(*seq - 1);
+                const std::uint8_t sub = st.subtypes[(row_idx * st.field_count) + col];
+                if (sub != 0U) {
+                  registers_[operation.output.value()].set_subtype(sub);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     return std::nullopt;
   }
   SqlValue value;

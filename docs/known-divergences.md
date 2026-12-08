@@ -29,7 +29,6 @@ safety defects must be fixed directly rather than parked here.
   - Multi-arm `WITH RECURSIVE` CTEs (SQLite 3.44+ extension with more than one recursive `UNION`/`UNION ALL` step).
   - `PRAGMA reverse_unordered_selects` (note: `WITHOUT ROWID` full read/write support, DDL/DML/UPSERT/RETURNING/triggers/FKs/VACUUM/covering & non-covering PK/secondary index seeks, and bidirectional SQLite 3.54.0 interop are implemented).
   - Unqualified `PRAGMA foreign_key_check` currently checks loaded tables across all attached schemas rather than scoping solely to `main`.
-  - Value subtypes across non-JSON custom C functions.
   - Read-only filesystem WAL-index fallback (`WAL_SHM_RDONLY` / heap-only read-only WAL on non-writable directories).
   - `NTH_VALUE(x, 0)` on an empty frame with explicit `EXCLUDE NO OTHERS`: SQLite routes explicit `EXCLUDE NO OTHERS` through its full-scan path (returning `NULL` on empty frames), whereas Modern SQLite treats explicit and implicit `EXCLUDE NO OTHERS` identically and raises `"second argument to nth_value must be a positive integer"`.
   - Multi-row `UPDATE` on a triggerless/constraintless `STRICT` table inside an explicit `BEGIN` transaction: upstream SQLite 3.54.0 omits `sqlite3MayAbort()` inside `sqlite3TableAffinity()` (`OP_TypeCheck`), leaving earlier rows mutated when a later row aborts on a datatype error (whereas adding any `CHECK`/`UNIQUE` constraint causes SQLite to roll back the statement). Modern SQLite always marks `StrictTypeCheckInstruction` as may-abort to preserve statement atomicity consistently.

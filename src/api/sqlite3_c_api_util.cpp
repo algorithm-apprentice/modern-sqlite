@@ -693,6 +693,10 @@ const void* sqlite3_value_blob(sqlite3_value* value) {  // NOLINT(misc-const-cor
   return value != nullptr ? ValueAsBlob(*value) : nullptr;
 }
 
+unsigned int sqlite3_value_subtype(sqlite3_value* value) {  // NOLINT(misc-const-correctness)
+  return value != nullptr ? static_cast<unsigned int>(value->value.subtype()) : 0U;
+}
+
 sqlite3_value* sqlite3_value_dup(const sqlite3_value* value) {
   if (value == nullptr) {
     return nullptr;
@@ -953,6 +957,13 @@ void sqlite3_result_value(sqlite3_context* ctx,
   } catch (const std::bad_alloc&) {
     sqlite3_result_error_nomem(ctx);
   }
+}
+
+void sqlite3_result_subtype(sqlite3_context* ctx, unsigned int subtype) {
+  if (ctx == nullptr) {
+    return;
+  }
+  ctx->result.set_subtype(static_cast<std::uint8_t>(subtype & 0xFFU));
 }
 
 void sqlite3_result_error(sqlite3_context* ctx, const char* msg, int nByte) {

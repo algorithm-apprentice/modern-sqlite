@@ -21,6 +21,7 @@
 #include "datetime_internal.hpp"
 #include "fts5_vtab.hpp"
 #include "json1_internal.hpp"
+#include "jsonb_codec.hpp"
 #include "like_match.hpp"
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
@@ -1259,6 +1260,27 @@ constexpr std::array kCoreFunctions{
                    FunctionCollationUse::None, json1::JsonRemoveFunction},
     ScalarFunction{"json_patch", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
                    FunctionCollationUse::None, json1::JsonPatchFunction},
+    ScalarFunction{"jsonb", FunctionArity::Exact(1), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbFunction},
+    ScalarFunction{"jsonb_array", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbArrayFunction},
+    ScalarFunction{"jsonb_object", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbObjectFunction},
+    ScalarFunction{"jsonb_extract", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbExtractFunction},
+    ScalarFunction{"jsonb_insert", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbInsertFunction},
+    ScalarFunction{"jsonb_replace", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbReplaceFunction},
+    ScalarFunction{"jsonb_set", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbSetFunction},
+    ScalarFunction{"jsonb_array_insert", FunctionArity::AtLeast(0),
+                   FunctionDeterminism::Deterministic, FunctionCollationUse::None,
+                   json1::JsonbArrayInsertFunction},
+    ScalarFunction{"jsonb_remove", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbRemoveFunction},
+    ScalarFunction{"jsonb_patch", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                   FunctionCollationUse::None, json1::JsonbPatchFunction},
     ScalarFunction{"printf", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
                    FunctionCollationUse::None, printf_fn::PrintfFunction},
     ScalarFunction{"format", FunctionArity::AtLeast(0), FunctionDeterminism::Deterministic,
@@ -1442,6 +1464,20 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
         }
         return AggregateStepEffect::NoRepresentativePreference;
       }
+      case Kind::JsonbGroupArray:
+      case Kind::JsonbGroupObject: {
+        auto payload = ensure_state.template operator()<json1::JsonGroupAggregateState>();
+        if (!payload.has_value()) {
+          return std::unexpected(std::move(payload.error()));
+        }
+        const Status st = kind_ == Kind::JsonbGroupObject
+                              ? json1::StepJsonbGroupObject(**payload, context, arguments)
+                              : json1::StepJsonbGroupArray(**payload, context, arguments);
+        if (!st.has_value()) {
+          return std::unexpected(st.error());
+        }
+        return AggregateStepEffect::NoRepresentativePreference;
+      }
       case Kind::Custom: {
         if (custom_hooks_.step == nullptr) {
           return std::unexpected(
@@ -1521,6 +1557,11 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
         SqlValue empty = SqlValue::Text(kind_ == Kind::JsonGroupObject ? "{}" : "[]");
         empty.set_subtype(kJsonSqlValueSubtype);
         result = std::move(empty);
+      } else if (kind_ == Kind::JsonbGroupArray || kind_ == Kind::JsonbGroupObject) {
+        ByteBuffer empty_buf{ByteCount{1U}};
+        empty_buf.mutable_view()[0] =
+            std::byte{kind_ == Kind::JsonbGroupObject ? json1::kJsonbObject : json1::kJsonbArray};
+        result = SqlValue::Blob(std::move(empty_buf));
       } else if (kind_ == Kind::Custom && custom_hooks_.finalize != nullptr) {
         std::optional<ByteBuffer> empty_storage;
         result = custom_hooks_.finalize(empty_storage, custom_hooks_.user_data);
@@ -1592,6 +1633,17 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
                 Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
           } else {
             result = json1::ValueJsonGroupAggregate(*payload, kind_ == Kind::JsonGroupObject);
+          }
+          break;
+        }
+        case Kind::JsonbGroupArray:
+        case Kind::JsonbGroupObject: {
+          const auto* payload = std::get_if<json1::JsonGroupAggregateState>(&state.impl_->payload);
+          if (payload == nullptr) {
+            result = std::unexpected(
+                Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
+          } else {
+            result = json1::ValueJsonbGroupAggregate(*payload, kind_ == Kind::JsonbGroupObject);
           }
           break;
         }
@@ -1704,6 +1756,12 @@ Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
       if (kind_ == Kind::JsonGroupArray || kind_ == Kind::JsonGroupObject) {
         return json1::MakeJsonTextValue(kind_ == Kind::JsonGroupObject ? "{}" : "[]");
       }
+      if (kind_ == Kind::JsonbGroupArray || kind_ == Kind::JsonbGroupObject) {
+        ByteBuffer empty_buf{ByteCount{1U}};
+        empty_buf.mutable_view()[0] =
+            std::byte{kind_ == Kind::JsonbGroupObject ? json1::kJsonbObject : json1::kJsonbArray};
+        return SqlValue::Blob(std::move(empty_buf));
+      }
       if (kind_ == Kind::Custom && custom_hooks_.value != nullptr) {
         state.impl_ = std::make_unique<AggregateState::Impl>();
         auto& payload = state.impl_->payload.emplace<CustomAggregateState>();
@@ -1777,6 +1835,15 @@ Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
               Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
         }
         return json1::ValueJsonGroupAggregate(*payload, kind_ == Kind::JsonGroupObject);
+      }
+      case Kind::JsonbGroupArray:
+      case Kind::JsonbGroupObject: {
+        const auto* payload = std::get_if<json1::JsonGroupAggregateState>(&state.impl_->payload);
+        if (payload == nullptr) {
+          return std::unexpected(
+              Error::Create(ErrorCode::Internal, "aggregate state payload is invalid"));
+        }
+        return json1::ValueJsonbGroupAggregate(*payload, kind_ == Kind::JsonbGroupObject);
       }
       case Kind::Custom: {
         auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
@@ -1961,6 +2028,12 @@ const FunctionRegistry& CoreFunctionRegistry() noexcept {
       AggregateFunction{"json_group_object", FunctionArity::Exact(2),
                         FunctionDeterminism::Deterministic, FunctionCollationUse::None,
                         AggregateExtremumKind::None, AggregateFunction::Kind::JsonGroupObject},
+      AggregateFunction{"jsonb_group_array", FunctionArity::Exact(1),
+                        FunctionDeterminism::Deterministic, FunctionCollationUse::None,
+                        AggregateExtremumKind::None, AggregateFunction::Kind::JsonbGroupArray},
+      AggregateFunction{"jsonb_group_object", FunctionArity::Exact(2),
+                        FunctionDeterminism::Deterministic, FunctionCollationUse::None,
+                        AggregateExtremumKind::None, AggregateFunction::Kind::JsonbGroupObject},
   };
   static constexpr FunctionRegistry kCoreRegistry{
       std::span<const ScalarFunction>{kCoreFunctions},

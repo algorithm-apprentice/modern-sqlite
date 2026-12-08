@@ -82,11 +82,13 @@ void SqlValueAccess::CommitBytes(SqlValue& value, ByteCount size, SqlValueType t
     value.size_ = sv.size();
     value.type_ = SqlValueType::Text;
     value.flags_ = 0U;
+    value.subtype_ = 0U;
   } else if (type == SqlValueType::Blob) {
     value.data_.blob = bytes.data();
     value.size_ = bytes.size();
     value.type_ = SqlValueType::Blob;
     value.flags_ = 0U;
+    value.subtype_ = 0U;
   } else {
     std::terminate();
   }
@@ -128,26 +130,34 @@ Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexc
     BorrowStable(destination, source);
     return {};
   }
+  const std::uint8_t st = source.subtype();
   switch (source.type()) {
     case SqlValueType::Null:
       SetNull(destination);
+      destination.set_subtype(st);
       return {};
     case SqlValueType::Integer:
       SetInteger(destination, Integer(source));
+      destination.set_subtype(st);
       return {};
     case SqlValueType::Real:
       SetReal(destination, Real(source));
+      destination.set_subtype(st);
       return {};
     case SqlValueType::Text: {
-      const std::uint8_t st = source.subtype();
       Status status = CopyText(destination, Text(source));
       if (status.has_value() && st != 0U) {
         destination.set_subtype(st);
       }
       return status;
     }
-    case SqlValueType::Blob:
-      return CopyBlob(destination, Blob(source));
+    case SqlValueType::Blob: {
+      Status status = CopyBlob(destination, Blob(source));
+      if (status.has_value() && st != 0U) {
+        destination.set_subtype(st);
+      }
+      return status;
+    }
   }
   std::terminate();
 }
@@ -174,6 +184,7 @@ Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueT
       value.type_ = SqlValueType::Blob;
     }
     value.flags_ = 0U;
+    value.subtype_ = 0U;
     return {};
   }
   const bool is_retained = value.storage_kind_ == SqlValue::StorageKind::Retained;
@@ -202,6 +213,7 @@ Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueT
     value.type_ = SqlValueType::Blob;
   }
   value.flags_ = 0U;
+  value.subtype_ = 0U;
   return {};
 }
 
@@ -608,6 +620,7 @@ void SqlValue::MoveStorageFrom(SqlValue& other) noexcept {
   other.type_ = SqlValueType::Null;
   other.flags_ = 0U;
   other.storage_kind_ = StorageKind::None;
+  other.subtype_ = 0U;
 }
 
 SqlValue SqlValue::Text(std::string value) {
@@ -646,13 +659,13 @@ SqlValue SqlValue::Clone() const {
       break;
     case SqlValueType::Text:
       result = Text(std::string{SqlValueAccess::Text(*this).bytes()});
-      if (subtype() == kJsonSqlValueSubtype) {
-        result.set_subtype(kJsonSqlValueSubtype);
-      }
       break;
     case SqlValueType::Blob:
       result = Blob(ByteBuffer::CopyOf(SqlValueAccess::Blob(*this)));
       break;
+  }
+  if (subtype_ != 0U) {
+    result.set_subtype(subtype_);
   }
   return result;
 }

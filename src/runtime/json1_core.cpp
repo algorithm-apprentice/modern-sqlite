@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "json1_internal.hpp"
+#include "jsonb_codec.hpp"
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
@@ -1468,8 +1469,17 @@ Result<std::uint32_t> SqlValueToJsonNode(JsonDocument& doc, const SqlValue& valu
       }
       return doc.AddNode(JsonNode{.kind = JsonNodeKind::String, .text_value = std::string{text}});
     }
-    case SqlValueType::Blob:
-      return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
+    case SqlValueType::Blob: {
+      const ByteView blob = value.blob_value().value_or(ByteView{});
+      if (!IsSuperficialJsonb(blob)) {
+        return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
+      }
+      auto decoded = DecodeJsonb(blob);
+      if (!decoded.has_value()) {
+        return std::unexpected(JsonError(ErrorCode::Generic, std::move(decoded.error().message)));
+      }
+      return CloneSubtree(*decoded, decoded->root, doc, 0U);
+    }
   }
   return doc.AddNode(JsonNode{.kind = JsonNodeKind::Null});
 }
@@ -1550,8 +1560,17 @@ Result<std::string> SqlValueToJsonText(const SqlValue& value, ByteCount max_byte
       }
       return out;
     }
-    case SqlValueType::Blob:
-      return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
+    case SqlValueType::Blob: {
+      const ByteView blob = value.blob_value().value_or(ByteView{});
+      if (!IsSuperficialJsonb(blob)) {
+        return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
+      }
+      auto decoded = DecodeJsonb(blob);
+      if (!decoded.has_value()) {
+        return std::unexpected(JsonError(ErrorCode::Generic, std::move(decoded.error().message)));
+      }
+      return SerializeJson(*decoded, decoded->root, max_bytes);
+    }
   }
   return std::string{"null"};
 }
@@ -1584,7 +1603,8 @@ Result<std::string> SqlValueToInputJsonText(const SqlValue& value) {
 
 Status ApplyJsonMutation(JsonDocument& doc, const JsonPath& path, const SqlValue& value,
                          JsonMutationMode mode) {
-  if (value.type() == SqlValueType::Blob) {
+  if (value.type() == SqlValueType::Blob &&
+      !IsSuperficialJsonb(value.blob_value().value_or(ByteView{}))) {
     return std::unexpected(JsonError(ErrorCode::Generic, "JSON cannot hold BLOB values"));
   }
   if (path.steps.empty()) {

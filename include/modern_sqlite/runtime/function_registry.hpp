@@ -392,6 +392,8 @@ class AggregateFunction final {
     GroupConcat,
     JsonGroupArray,
     JsonGroupObject,
+    JsonbGroupArray,
+    JsonbGroupObject,
     Custom,
   };
 

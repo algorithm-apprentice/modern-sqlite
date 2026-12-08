@@ -1231,7 +1231,71 @@ struct Vm::Impl {
   std::optional<StatementTemporaryStorage> statement_temporary_storage_;
   std::vector<std::optional<RecordSorter>> sorters_;
   std::vector<std::optional<BoundedTopN>> top_ns_;
+  struct WindowRelationSubtypeState {
+    bool track = false;
+    std::uint32_t field_count = 0U;
+    std::size_t row_count = 0U;
+    std::vector<std::uint8_t> subtypes{};
+
+    void ClearData() noexcept {
+      field_count = 0U;
+      row_count = 0U;
+      subtypes.clear();
+    }
+  };
+
+  void InitWindowSubtypeTracking() noexcept;
+  void ClearRelationSubtypes(RelationId id) noexcept {
+    if (id.value() < relation_subtypes_.size()) {
+      relation_subtypes_[id.value()].ClearData();
+    }
+  }
+  [[nodiscard]] Status RecordRelationRowSubtypes(RelationId id,
+                                                 std::span<const SqlValue> values) noexcept {
+    if (id.value() >= relation_subtypes_.size()) {
+      return {};
+    }
+    WindowRelationSubtypeState& st = relation_subtypes_[id.value()];
+    if (!st.track) {
+      return {};
+    }
+    try {
+      if (st.subtypes.empty()) {
+        bool any_nonzero = false;
+        for (const SqlValue& v : values) {
+          if (v.subtype() != 0U) {
+            any_nonzero = true;
+            break;
+          }
+        }
+        if (!any_nonzero) {
+          ++st.row_count;
+          return {};
+        }
+        st.field_count = static_cast<std::uint32_t>(values.size());
+        if (st.field_count != 0U &&
+            st.row_count > (std::numeric_limits<std::size_t>::max() / st.field_count) - 1U) {
+          return std::unexpected(Error::OutOfMemory());
+        }
+        st.subtypes.assign(st.row_count * st.field_count, 0U);
+      } else if (st.field_count != 0U &&
+                 st.row_count >= std::numeric_limits<std::size_t>::max() / st.field_count) {
+        return std::unexpected(Error::OutOfMemory());
+      }
+      for (std::size_t i = 0U; i < st.field_count; ++i) {
+        st.subtypes.push_back(i < values.size() ? values[i].subtype() : 0U);
+      }
+      ++st.row_count;
+      return {};
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error::OutOfMemory());
+    } catch (const std::length_error&) {
+      return std::unexpected(Error::OutOfMemory());
+    }
+  }
+
   std::vector<std::optional<EphemeralRelation>> relations_;
+  std::vector<WindowRelationSubtypeState> relation_subtypes_;
   std::vector<vm_detail::RuntimeAggregate> aggregates_;
   std::vector<vm_detail::RuntimeWindow> windows_;
   std::vector<std::vector<RecordValueComparisonKey>> record_comparison_columns_;

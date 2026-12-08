@@ -166,8 +166,28 @@ void AppendJsonPathSegment(std::string& path, std::string_view key);
                                                   std::span<const SqlValue> arguments);
 [[nodiscard]] Result<SqlValue> JsonPatchFunction(const ScalarFunctionContext& context,
                                                  std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbFunction(const ScalarFunctionContext& context,
+                                             std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbArrayFunction(const ScalarFunctionContext& context,
+                                                  std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbObjectFunction(const ScalarFunctionContext& context,
+                                                   std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbExtractFunction(const ScalarFunctionContext& context,
+                                                    std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbInsertFunction(const ScalarFunctionContext& context,
+                                                   std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbReplaceFunction(const ScalarFunctionContext& context,
+                                                    std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbSetFunction(const ScalarFunctionContext& context,
+                                                std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbArrayInsertFunction(const ScalarFunctionContext& context,
+                                                        std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbRemoveFunction(const ScalarFunctionContext& context,
+                                                   std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> JsonbPatchFunction(const ScalarFunctionContext& context,
+                                                  std::span<const SqlValue> arguments);
 
-// Aggregate state helpers for json_group_array / json_group_object.
+// Aggregate state helpers for json_group_* / jsonb_group_*.
 struct JsonGroupAggregateState {
   std::string buffer{};
   bool has_entry = false;
@@ -182,6 +202,14 @@ struct JsonGroupAggregateState {
                                          std::span<const SqlValue> arguments);
 [[nodiscard]] Result<SqlValue> ValueJsonGroupAggregate(const JsonGroupAggregateState& state,
                                                        bool is_object);
+[[nodiscard]] Status StepJsonbGroupArray(JsonGroupAggregateState& state,
+                                         const AggregateFunctionContext& context,
+                                         std::span<const SqlValue> arguments);
+[[nodiscard]] Status StepJsonbGroupObject(JsonGroupAggregateState& state,
+                                          const AggregateFunctionContext& context,
+                                          std::span<const SqlValue> arguments);
+[[nodiscard]] Result<SqlValue> ValueJsonbGroupAggregate(const JsonGroupAggregateState& state,
+                                                        bool is_object);
 
 // Built-in eponymous virtual table modules.
 [[nodiscard]] std::shared_ptr<VirtualTableModule> CreateJsonEachModule();

@@ -10,6 +10,7 @@ static void c_double_val(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
     return;
   }
   sqlite3_result_int64(ctx, sqlite3_value_int64(argv[0]) * 2);
+  sqlite3_result_subtype(ctx, 77U);
 }
 
 static int c_rev_collation(void* arg, int len1, const void* s1, int len2, const void* s2) {
@@ -213,8 +214,21 @@ int main(void) {
     return 1;
   }
 
-  /* Verify generate_series TVF and C11 virtual table struct definitions compile & run. */
+  /* Verify generate_series TVF, value subtype exports, and C11 virtual table struct definitions. */
   {
+    sqlite3_stmt* sub_st = NULL;
+    rc = sqlite3_prepare_v2(db, "SELECT c_double(21)", -1, &sub_st, NULL);
+    if (check_rc(rc, SQLITE_OK, "prepare double_val subtype") ||
+        check_rc(sqlite3_step(sub_st), SQLITE_ROW, "step double_val subtype") ||
+        sqlite3_column_int(sub_st, 0) != 42 ||
+        sqlite3_value_subtype(sqlite3_column_value(sub_st, 0)) != 77U) {
+      fprintf(stderr, "C11 value subtype smoke mismatch\n");
+      sqlite3_finalize(sub_st);
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_finalize(sub_st);
+
     sqlite3_stmt* gs = NULL;
     sqlite3_module dummy_mod;
     memset(&dummy_mod, 0, sizeof(dummy_mod));
