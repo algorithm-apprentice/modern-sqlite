@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "project": {
     "name": "modern-sqlite",
-    "status": "v1.3.0",
+    "status": "v1.4.0",
     "implementationLanguage": "C++23",
     "artifactLanguage": "English"
   },

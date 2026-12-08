@@ -57,7 +57,7 @@ multi-core WAL concurrency, interactive CLI tooling, and a thread-safe
 - [x] **5.2 Optional extensions** (`implement-extensions`): virtual table contract & table-valued functions (`generate_series`, writable `xUpdate`, C API `sqlite3_create_module_v2`, ADR-0279) and JSON1/JSON5 extension (16 named scalar functions plus `->`/`->>`, 2 aggregate/window functions, `json_each`/`json_tree` TVFs, ADR-0280)
 - [x] **5.3 Performance sprint & V1.0 release hardening** (`harden-engine`): first-principles storage, WAL, B-tree, planner, VM, and C-API optimizations across Perf-PRs 1–8 (O(1) `PageCache` direct-array lookup & dirty-recency tracking, branchless Khuong-Morin & interpolation B-tree searches, per-page 15-pivot Eytzinger INT64 and prefix-aware TEXT hints, zero-pin table/index point lookups and composite index range aggregates, integer & TEXT BINARY hash `GROUP BY`, hash join & window fast kernels, prefix-accelerated `LIKE`, zero-alloc WAL/disk I/O and direct `ReadFile`/`pread` cold-disk paths, move-created `BytecodeProgram` + 64-entry read-plan cache + lazy pooled `sqlite3_stmt` metadata, and zero-alloc `sqlite3_bind_text`/`sqlite3_column_text` — outperforming native SQLite 3.54.1 at **`0.65x` geomean (14/14 wins) on MSVC** / **`0.64x` on GCC** across the 14 core `:memory:` benchmarks and **`0.64x` (17/17 wins) on GCC** / **`0.65x` (16/17 wins) on MSVC** across the 17 real-world workloads) plus Parse-don't-validate architecture convergence and comprehensive correctness verification (official 622-file `sqllogictest` corpus: **621/622 passed**, `210,786/210,786` statements `100%`, `5,729,089/5,729,093` queries, `0` unexpected failures; SQLite 3.54.1 differential fuzzing: `0` divergences; and **19 formal/property/model/refinement proofs** in `tests/formal/`, 31/31 passing)
 
-## Completed Post-V1.0 Roadmap (`v1.1.0`, `v1.2.0`, `v1.2.1`, `v1.3.0`)
+## Completed Post-V1.0 Roadmap (`v1.1.0`, `v1.2.0`, `v1.2.1`, `v1.3.0`, `v1.4.0`)
 
 ### Performance Sprint & Extended SQL (`v1.1.0`, #390–#399)
 - [x] **Perf-PRs 1–8 (#390–#397):** Engine-wide optimizations surpassing native SQLite 3.54.1 at **`0.65x` geomean (14/14 wins) on MSVC** / **`0.64x` on GCC** across the 14 core `:memory:` benchmarks and **`0.64x` (17/17 wins) on GCC** / **`0.65x` (16/17 wins) on MSVC** across the 17 real-world workloads.
@@ -86,9 +86,15 @@ multi-core WAL concurrency, interactive CLI tooling, and a thread-safe
 - [x] **Partial indexes (`CREATE INDEX ... WHERE <expr>`) (#420):** Full DDL/DML maintenance, catalog persistence, SQLite-aligned predicate implication with outer-join safety and `stat1` cardinality awareness, `PRAGMA integrity_check` membership verification, and bidirectional on-disk interoperability.
 - [x] **CPython `test_sqlite3` parity polish (#421):** `SQLITE_CANTOPEN_ISDIR (526)` (eliminating Win32 directory-open retry stall), clean missing-collation diagnostics, and connection-local UTF-16 C API / collation / function adapters (**189 exported `sqlite3_*` symbols**).
 
-## Planned Next (Post-`v1.3.0`)
+### Stage E: Native SQLite Parity Completion (`v1.4.0`, #424–#427)
+- [x] **E1 `WITHOUT ROWID` full read/write support (#424):** Complete `WITHOUT ROWID` DDL, DML (`INSERT`/`UPDATE`/`DELETE`/`UPSERT`/`RETURNING`/triggers/FKs), covering & non-covering PK/secondary index seeks, `VACUUM`, `PRAGMA integrity_check`, and bidirectional SQLite 3.54.1 interop.
+- [x] **E2 Binary JSONB & general 8-bit value subtype C API (#425):** Zero-overhead `SqlValue` 8-bit subtype storage, `sqlite3_value_subtype`/`sqlite3_result_subtype` (**191 exported `sqlite3_*` symbols**), lazy materialized window-frame subtype tracking, iterative/two-pass O(N) JSONB codec, all 12 `jsonb*` scalar/aggregate/window functions, and bidirectional SQLite 3.54.1 JSONB interop.
+- [x] **E3 Multi-arm `WITH RECURSIVE` CTEs (#426):** Generalized binder, planner, optimizer, and lowering (`std::vector<BoundQueryId> step_queries` with per-arm 1-row working relations) for SQLite 3.44+ multi-arm `UNION`/`UNION ALL` recursive CTEs.
+- [x] **E4 `WAL_SHM_RDONLY` heap fallback & `PRAGMA reverse_unordered_selects` (#427):** Per-connection heap-only read-only WAL-index recovery/refresh under main-DB `DatabaseLock::Shared` for read-only directories and read-only `-shm` files, plus `PRAGMA reverse_unordered_selects` across optimizer, lowering, automatic covering indexes, internal SQL runners, prepared-statement cache, and authorizer.
 
-Deferred long-tail enhancements tracked in [docs/known-divergences.md](docs/known-divergences.md):
-- `WITHOUT ROWID` write support and `PRAGMA reverse_unordered_selects`.
-- Multi-arm `WITH RECURSIVE` CTEs and JSON1 binary JSONB (`jsonb*`).
-- Read-only filesystem WAL-index fallback (`WAL_SHM_RDONLY`).
+## Planned Next (Post-`v1.4.0`)
+
+Remaining optional P1 polish items tracked in [docs/known-divergences.md](docs/known-divergences.md):
+- Dynamic C extension loading (`sqlite3_load_extension`) and FTS5 binary LSM shadow-table format (`*_data`/`*_idx`).
+- Unqualified `PRAGMA foreign_key_check` `main`-only scoping and legacy secondary `PRAGMA journal_mode` modes (`truncate`/`persist`/`memory`/`off`).
+- Optional future performance tuning (SIMD multi-column record comparison, threaded/JIT VM expression dispatch, cross-statement retained B-tree write cursors).
