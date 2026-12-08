@@ -657,6 +657,7 @@ LoweringResult<void> PlanLowerer::AddStreamingCursorDescriptor(StreamingCorePlan
   }
   core.cursor = read_registers_->cursor;
   core.index_cursor = read_registers_->index_cursor;
+  core.index_lookup_pk_count = read_registers_->index_lookup_pk_count;
   core.in_relation = read_registers_->in_relation;
   return {};
 }
@@ -741,6 +742,7 @@ LoweringResult<void> PlanLowerer::AddStreamingDescriptors() {
                 index_scan_ != nullptr ? read_registers_->index_cursor : read_registers_->cursor;
             if (index_scan_ != nullptr && !index_scan_->covering) {
               joined.table_cursor = read_registers_->cursor;
+              joined.table_lookup_pk_count = read_registers_->index_lookup_pk_count;
             }
             joined.in_relation = read_registers_->in_relation;
           }
@@ -822,6 +824,7 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
         }
         core.cursor = read_registers_->cursor;
         core.index_cursor = read_registers_->index_cursor;
+        core.index_lookup_pk_count = read_registers_->index_lookup_pk_count;
         core.in_relation = read_registers_->in_relation;
       }
       if (auto aggregates = AddGlobalAggregateDescriptors(); !aggregates.has_value()) {
@@ -1119,14 +1122,19 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     }
     const CatalogTable& table = catalog.table(index_scan_->table);
     const CatalogIndex& index = catalog.index(index_scan_->index);
-    if (table.without_rowid || index.table != index_scan_->table ||
+    const bool invalid_wr = table.without_rowid && (index.key_term_count == 0U ||
+                                                    index.key_term_count > index.terms.size());
+    const bool invalid_rowid =
+        !table.without_rowid && !std::holds_alternative<RowIdIndexTerm>(index.terms.back().target);
+    if (invalid_wr || invalid_rowid || index.table != index_scan_->table ||
         table.root_page != index_scan_->table_root_page ||
         index.root_page != index_scan_->index_root_page || index.terms.empty() ||
-        index.terms.size() > std::numeric_limits<std::uint32_t>::max() ||
-        !std::holds_alternative<RowIdIndexTerm>(index.terms.back().target)) {
+        index.terms.size() > std::numeric_limits<std::uint32_t>::max()) {
       return std::unexpected(InternalFailure("covering index access metadata is invalid"));
     }
 
+    read_registers_->index_lookup_pk_count = 0U;
+    const bool is_wr_pk = table.without_rowid && index.origin == IndexOrigin::PrimaryKey;
     ReadCursorDescriptor descriptor{
         .root_page = RootPageNumber(index.root_page.value),
         .storage = CursorStorageKind::Index,
@@ -1134,7 +1142,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         .fields = {},
         .index_columns = {},
         .index_key_field_count = static_cast<std::uint32_t>(
-            index.unique_not_null ? index.key_term_count : index.terms.size()),
+            (is_wr_pk || index.unique_not_null) ? index.key_term_count : index.terms.size()),
         .database_index = index.database_index,
     };
     if (index_scan_->covering) {
@@ -1146,10 +1154,26 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       const CatalogIndexTerm& term = index.terms[term_index];
       const auto field = static_cast<std::uint32_t>(term_index);
       if (index_scan_->covering) {
-        descriptor.fields.push_back(CursorFieldSource{
-            .kind = CursorFieldSourceKind::RecordField,
-            .record_field = field,
-        });
+        if (is_wr_pk) {
+          if (const auto* col = std::get_if<ColumnId>(&term.target);
+              col != nullptr && col->value < table.columns.size()) {
+            auto src = CatalogFieldSource(table.columns[col->value], field);
+            if (!src.has_value()) {
+              return std::unexpected(std::move(src.error()));
+            }
+            descriptor.fields.push_back(*src);
+          } else {
+            descriptor.fields.push_back(CursorFieldSource{
+                .kind = CursorFieldSourceKind::RecordField,
+                .record_field = field,
+            });
+          }
+        } else {
+          descriptor.fields.push_back(CursorFieldSource{
+              .kind = CursorFieldSourceKind::RecordField,
+              .record_field = field,
+          });
+        }
       }
       auto collation = SymbolForName(term.collation_name);
       if (!collation.has_value()) {
@@ -1171,10 +1195,46 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       }
     }
     if (!index_scan_->covering) {
-      descriptor.fields.push_back(CursorFieldSource{
-          .kind = CursorFieldSourceKind::RecordField,
-          .record_field = static_cast<std::uint32_t>(index.terms.size() - 1U),
-      });
+      if (table.without_rowid) {
+        const auto primary_id = catalog.primary_key_index(index_scan_->table);
+        if (!primary_id.has_value()) {
+          return std::unexpected(InternalFailure("WITHOUT ROWID table has no primary index"));
+        }
+        const CatalogIndex& primary = catalog.index(*primary_id);
+        descriptor.fields.reserve(primary.key_term_count);
+        for (std::size_t pk_pos = 0U; pk_pos < primary.key_term_count; ++pk_pos) {
+          const auto* pk_col = std::get_if<ColumnId>(&primary.terms[pk_pos].target);
+          if (pk_col == nullptr || pk_col->value >= table.columns.size()) {
+            return std::unexpected(
+                InternalFailure("WITHOUT ROWID primary key term is invalid for index lookup"));
+          }
+          std::optional<std::uint32_t> matched_slot;
+          for (std::size_t t = 0U; t < index.terms.size(); ++t) {
+            if (const auto* col = std::get_if<ColumnId>(&index.terms[t].target);
+                col != nullptr && *col == *pk_col) {
+              matched_slot = static_cast<std::uint32_t>(t);
+              if (CatalogNamesEqual(index.terms[t].collation_name,
+                                    primary.terms[pk_pos].collation_name)) {
+                break;
+              }
+            }
+          }
+          if (!matched_slot.has_value()) {
+            return std::unexpected(
+                InternalFailure("WITHOUT ROWID secondary index is missing primary key column"));
+          }
+          descriptor.fields.push_back(CursorFieldSource{
+              .kind = CursorFieldSourceKind::RecordField,
+              .record_field = *matched_slot,
+          });
+        }
+        read_registers_->index_lookup_pk_count = static_cast<std::uint32_t>(primary.key_term_count);
+      } else {
+        descriptor.fields.push_back(CursorFieldSource{
+            .kind = CursorFieldSourceKind::RecordField,
+            .record_field = static_cast<std::uint32_t>(index.terms.size() - 1U),
+        });
+      }
     }
     if (index_scan_->covering) {
       if (auto mapped = MapCoveringSourceFields(owner, table, field_by_column, rowid_field);
@@ -1383,12 +1443,13 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       for (std::size_t term_index = 0; term_index < primary.terms.size(); ++term_index) {
         const CatalogIndexTerm& term = primary.terms[term_index];
         const auto* column = std::get_if<ColumnId>(&term.target);
-        if (column == nullptr || column->value >= table.columns.size() ||
-            field_by_column[column->value].has_value()) {
-          return std::unexpected(InternalFailure(
-              "WITHOUT ROWID primary record contains a non-column or duplicate term"));
+        if (column == nullptr || column->value >= table.columns.size()) {
+          return std::unexpected(
+              InternalFailure("WITHOUT ROWID primary record contains a non-column term"));
         }
-        field_by_column[column->value] = static_cast<std::uint32_t>(term_index);
+        if (!field_by_column[column->value].has_value()) {
+          field_by_column[column->value] = static_cast<std::uint32_t>(term_index);
+        }
         auto collation = SymbolForName(term.collation_name);
         if (!collation.has_value()) {
           return std::unexpected(std::move(collation.error()));
@@ -1756,20 +1817,100 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
     return std::unexpected(InternalFailure("bound CREATE INDEX metadata is invalid"));
   }
   const CatalogTable& table = catalog->table(bound_create_index_->table());
-  if (table.without_rowid || table.root_page != bound_create_index_->table_root_page() ||
+  const std::span<const BoundCreateIndexTerm> suffix_terms = bound_create_index_->suffix_terms();
+  if (table.without_rowid != bound_create_index_->without_rowid() ||
+      table.root_page != bound_create_index_->table_root_page() ||
       table.columns.size() > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(InternalFailure("bound CREATE INDEX table metadata is invalid"));
+  }
+  const std::size_t total_fields = terms.size() + (table.without_rowid ? suffix_terms.size() : 1U);
+  if (total_fields > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(InternalFailure("CREATE INDEX physical field count is too large"));
   }
 
   ReadCursorDescriptor read_descriptor{
       .root_page = RootPageNumber(table.root_page.value),
-      .storage = CursorStorageKind::RowIdTable,
+      .storage = table.without_rowid ? CursorStorageKind::Index : CursorStorageKind::RowIdTable,
       .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
       .database_index = table.database_index,
   };
-  if (bound_create_index_->virtual_target() != nullptr) {
+  if (table.without_rowid) {
+    const std::optional<IndexId> primary_id =
+        catalog->primary_key_index(bound_create_index_->table());
+    if (!primary_id.has_value()) {
+      return std::unexpected(InternalFailure("WITHOUT ROWID table has no primary index"));
+    }
+    const CatalogIndex& primary = catalog->index(*primary_id);
+    if (primary.terms.empty() || primary.terms.size() > std::numeric_limits<std::uint32_t>::max()) {
+      return std::unexpected(InternalFailure("WITHOUT ROWID primary index shape is invalid"));
+    }
+    read_descriptor.record_field_count = static_cast<std::uint32_t>(primary.terms.size());
+    read_descriptor.index_key_field_count = static_cast<std::uint32_t>(primary.key_term_count);
+    read_descriptor.index_columns.reserve(primary.terms.size());
+    std::vector<std::optional<std::uint32_t>> field_by_column(table.columns.size());
+    for (std::size_t term_index = 0U; term_index < primary.terms.size(); ++term_index) {
+      const CatalogIndexTerm& term = primary.terms[term_index];
+      const auto* column = std::get_if<ColumnId>(&term.target);
+      if (column == nullptr || column->value >= table.columns.size()) {
+        return std::unexpected(
+            InternalFailure("WITHOUT ROWID primary record contains a non-column term"));
+      }
+      if (!field_by_column[column->value].has_value()) {
+        field_by_column[column->value] = static_cast<std::uint32_t>(term_index);
+      }
+      auto collation = SymbolForName(term.collation_name);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      read_descriptor.index_columns.push_back(IndexColumnMetadata{
+          .collation = *collation,
+          .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                       : BytecodeSortOrder::Ascending,
+      });
+    }
+    const auto field_for_wr_column = [&](ColumnId col_id) -> LoweringResult<CursorFieldSource> {
+      if (col_id.value >= table.columns.size()) {
+        return std::unexpected(InternalFailure("CREATE INDEX column is out of range"));
+      }
+      if (table.columns[col_id.value].is_virtual()) {
+        return CursorFieldSource{.kind = CursorFieldSourceKind::Null, .record_field = 0};
+      }
+      if (!field_by_column[col_id.value].has_value()) {
+        return std::unexpected(
+            InternalFailure("WITHOUT ROWID primary record omits a table column"));
+      }
+      return CatalogFieldSource(table.columns[col_id.value],
+                                AssumeValue(field_by_column[col_id.value]));
+    };
+    if (bound_create_index_->virtual_target() != nullptr) {
+      read_descriptor.fields.reserve(table.columns.size());
+      for (std::size_t col_idx = 0U; col_idx < table.columns.size(); ++col_idx) {
+        auto field = field_for_wr_column(ColumnId{col_idx});
+        if (!field.has_value()) {
+          return std::unexpected(std::move(field.error()));
+        }
+        read_descriptor.fields.push_back(*field);
+      }
+    } else {
+      read_descriptor.fields.reserve(total_fields);
+      for (const BoundCreateIndexTerm& term : terms) {
+        auto field = field_for_wr_column(term.column);
+        if (!field.has_value()) {
+          return std::unexpected(std::move(field.error()));
+        }
+        read_descriptor.fields.push_back(*field);
+      }
+      for (const BoundCreateIndexTerm& term : suffix_terms) {
+        auto field = field_for_wr_column(term.column);
+        if (!field.has_value()) {
+          return std::unexpected(std::move(field.error()));
+        }
+        read_descriptor.fields.push_back(*field);
+      }
+    }
+  } else if (bound_create_index_->virtual_target() != nullptr) {
     read_descriptor.fields.reserve(table.columns.size());
     for (std::size_t col_idx = 0; col_idx < table.columns.size(); ++col_idx) {
       auto field = CatalogFieldSource(table, ColumnId{col_idx});
@@ -1824,16 +1965,18 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       .unique = bound_create_index_->unique(),
       .unique_not_null = bound_create_index_->unique_not_null(),
       .pending_root = true,
+      .without_rowid_index = table.without_rowid,
       .storage = WriteCursorStorageKind::Index,
       .database_index = bound_create_index_->database_index(),
   };
   OrderingRecordDescriptor sorter_descriptor{
-      .field_count = static_cast<std::uint32_t>(terms.size() + 1U),
-      .key_field_count = static_cast<std::uint32_t>(terms.size()),
+      .field_count = static_cast<std::uint32_t>(total_fields),
+      .key_field_count =
+          static_cast<std::uint32_t>(table.without_rowid ? total_fields : terms.size()),
       .key_columns = {},
   };
-  index_descriptor.index_columns.reserve(terms.size() + 1U);
-  sorter_descriptor.key_columns.reserve(terms.size());
+  index_descriptor.index_columns.reserve(total_fields);
+  sorter_descriptor.key_columns.reserve(table.without_rowid ? total_fields : terms.size());
   for (const BoundCreateIndexTerm& term : terms) {
     auto collation = SymbolForName(term.collation_name);
     if (!collation.has_value()) {
@@ -1852,14 +1995,35 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
                                                               : BytecodeNullPlacement::First,
     });
   }
-  auto binary = SymbolForName("BINARY");
-  if (!binary.has_value()) {
-    return std::unexpected(std::move(binary.error()));
+  if (table.without_rowid) {
+    for (const BoundCreateIndexTerm& term : suffix_terms) {
+      auto collation = SymbolForName(term.collation_name);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      index_descriptor.index_columns.push_back(IndexColumnMetadata{
+          .collation = *collation,
+          .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                       : BytecodeSortOrder::Ascending,
+      });
+      sorter_descriptor.key_columns.push_back(OrderingColumnMetadata{
+          .collation = *collation,
+          .order = term.order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                       : BytecodeSortOrder::Ascending,
+          .null_placement = term.order == SortOrder::Descending ? BytecodeNullPlacement::Last
+                                                                : BytecodeNullPlacement::First,
+      });
+    }
+  } else {
+    auto binary = SymbolForName("BINARY");
+    if (!binary.has_value()) {
+      return std::unexpected(std::move(binary.error()));
+    }
+    index_descriptor.index_columns.push_back(IndexColumnMetadata{
+        .collation = *binary,
+        .order = BytecodeSortOrder::Ascending,
+    });
   }
-  index_descriptor.index_columns.push_back(IndexColumnMetadata{
-      .collation = *binary,
-      .order = BytecodeSortOrder::Ascending,
-  });
   auto index_cursor =
       ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(index_descriptor)),
                            "unable to add the created index cursor");

@@ -26,6 +26,7 @@
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "modern_sqlite/text/text.hpp"
+#include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail {
 namespace {
@@ -187,14 +188,11 @@ struct CapturedSourceSnapshot {
   return opts;
 }
 
-[[nodiscard]] Status CopyTableRows(BtreeDatabase& source_db, const CatalogTable& table,
-                                   const RecordCodecOptions& record_options,
+[[nodiscard]] Status CopyTableRows(BtreeDatabase& source_db, const CatalogSnapshot& catalog,
+                                   TableId table_id, const RecordCodecOptions& record_options,
                                    WriteSession& target_session,
                                    const std::atomic<bool>* interrupted) {
-  if (table.without_rowid) {
-    return std::unexpected(
-        VacuumError(ErrorCode::Generic, "VACUUM on WITHOUT ROWID table is unsupported"));
-  }
+  const CatalogTable& table = catalog.table(table_id);
   if (table.root_page.value < 2U) {
     return {};
   }
@@ -239,6 +237,70 @@ struct CapturedSourceSnapshot {
     return std::unexpected(VacuumError(ErrorCode::Internal, "VACUUM INSERT preparation failed"));
   }
   WriteStatement insert_stmt = std::move(*prepared->statement);
+
+  if (table.without_rowid) {
+    const auto pk_id = catalog.primary_key_index(table_id);
+    if (!pk_id.has_value()) {
+      [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+      return std::unexpected(
+          VacuumError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index"));
+    }
+    const CatalogIndex& pk_idx = catalog.index(*pk_id);
+    auto cmp = BuildWithoutRowIdPkComparisonInfo(pk_idx, nullptr);
+    if (!cmp.has_value()) {
+      [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+      return std::unexpected(std::move(cmp.error()));
+    }
+    auto cursor =
+        IndexBtreeCursor::Open(source_db, PageNumber{pk_idx.root_page.value}, std::move(*cmp));
+    if (!cursor.has_value()) {
+      [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+      return std::unexpected(std::move(cursor.error()));
+    }
+    auto positioned = cursor->First();
+    if (!positioned.has_value()) {
+      [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+      return std::unexpected(std::move(positioned.error()));
+    }
+    while (*positioned) {
+      if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
+        [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+        return ok;
+      }
+      auto payload = cursor->CopyPayload();
+      if (!payload.has_value()) {
+        [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+        return std::unexpected(std::move(payload.error()));
+      }
+      auto vals = DecodeWithoutRowIdPkRecord(table, pk_idx, payload->view(), record_options);
+      if (!vals.has_value()) {
+        [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+        return std::unexpected(std::move(vals.error()));
+      }
+      for (std::size_t p = 0U; p < copy_col_indices.size(); ++p) {
+        const std::size_t col_idx = copy_col_indices[p];
+        if (auto bound = insert_stmt.Bind(p + 1U, (*vals)[col_idx]); !bound.has_value()) {
+          [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+          return bound;
+        }
+      }
+      auto stepped = insert_stmt.Step();
+      if (!stepped.has_value()) {
+        [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+        return std::unexpected(std::move(stepped.error()));
+      }
+      if (auto rst = insert_stmt.Reset(); !rst.has_value()) {
+        [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+        return rst;
+      }
+      positioned = cursor->Next();
+      if (!positioned.has_value()) {
+        [[maybe_unused]] const Status fin = insert_stmt.Finalize();
+        return std::unexpected(std::move(positioned.error()));
+      }
+    }
+    return insert_stmt.Finalize();
+  }
 
   auto cursor = TableBtreeCursor::Open(source_db, PageNumber{table.root_page.value});
   if (!cursor.has_value()) {
@@ -511,7 +573,7 @@ class StatementRollbackGuard final {
       if (!tid.has_value()) {
         continue;
       }
-      if (auto st = CopyTableRows(*ctx.source_database, snap.catalog->table(*tid), *rec_opts,
+      if (auto st = CopyTableRows(*ctx.source_database, *snap.catalog, *tid, *rec_opts,
                                   target_session, ctx.interrupted);
           !st.has_value()) {
         return abort_target(std::move(st));
@@ -531,8 +593,8 @@ class StatementRollbackGuard final {
               !del.has_value()) {
             return abort_target(std::move(del));
           }
-          if (auto st = CopyTableRows(*ctx.source_database, snap.catalog->table(*seq_tid),
-                                      *rec_opts, target_session, ctx.interrupted);
+          if (auto st = CopyTableRows(*ctx.source_database, *snap.catalog, *seq_tid, *rec_opts,
+                                      target_session, ctx.interrupted);
               !st.has_value()) {
             return abort_target(std::move(st));
           }
@@ -577,7 +639,7 @@ class StatementRollbackGuard final {
       if (auto del = ExecTargetSql(target_session, "DELETE FROM sqlite_stat1"); !del.has_value()) {
         return abort_target(std::move(del));
       }
-      if (auto st = CopyTableRows(*ctx.source_database, snap.catalog->table(*tid), *rec_opts,
+      if (auto st = CopyTableRows(*ctx.source_database, *snap.catalog, *tid, *rec_opts,
                                   target_session, ctx.interrupted);
           !st.has_value()) {
         return abort_target(std::move(st));

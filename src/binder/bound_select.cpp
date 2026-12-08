@@ -967,6 +967,10 @@ bool BoundCreateTable::creates_sqlite_sequence() const noexcept {
   return impl_ != nullptr && impl_->creates_sqlite_sequence;
 }
 
+bool BoundCreateTable::without_rowid() const noexcept {
+  return impl_ != nullptr && impl_->without_rowid;
+}
+
 BoundCreateIndex::BoundCreateIndex(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 BoundCreateIndex::BoundCreateIndex(BoundCreateIndex&&) noexcept = default;
@@ -1034,6 +1038,16 @@ std::string_view BoundCreateIndex::canonical_sql() const noexcept {
 std::span<const BoundCreateIndexTerm> BoundCreateIndex::terms() const noexcept {
   return impl_ != nullptr ? std::span<const BoundCreateIndexTerm>{impl_->terms}
                           : std::span<const BoundCreateIndexTerm>{};
+}
+
+std::span<const BoundCreateIndexTerm> BoundCreateIndex::suffix_terms() const noexcept {
+  return impl_ != nullptr ? std::span<const BoundCreateIndexTerm>{impl_->suffix_terms.data(),
+                                                                  impl_->suffix_terms.size()}
+                          : std::span<const BoundCreateIndexTerm>{};
+}
+
+bool BoundCreateIndex::without_rowid() const noexcept {
+  return impl_ != nullptr && impl_->without_rowid;
 }
 
 const BoundSelect* BoundCreateIndex::query_owner() const noexcept {

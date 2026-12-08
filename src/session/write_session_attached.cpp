@@ -95,6 +95,21 @@ TransactionWriter* ExtraStatementGroup::WriterFor(std::uint16_t database_index) 
   return nullptr;
 }
 
+Status ExtraStatementGroup::ReleaseStatementSavepoints() {
+  Status first_error{};
+  for (auto& [idx, stmt] : statements) {
+    (void)idx;
+    if (!stmt.valid() || !stmt.has_statement_savepoint()) {
+      continue;
+    }
+    auto st = stmt.ReleaseStatementSavepoint();
+    if (!st.has_value() && first_error.has_value()) {
+      first_error = std::move(st);
+    }
+  }
+  return first_error;
+}
+
 Status ExtraStatementGroup::Succeed() {
   Status first_error{};
   for (auto& [idx, stmt] : statements) {
@@ -112,14 +127,15 @@ Status ExtraStatementGroup::Succeed() {
   return first_error;
 }
 
-Status ExtraStatementGroup::Rollback(ErrorCode reason) {
+Status ExtraStatementGroup::Rollback(ErrorCode reason,
+                                     std::optional<StatementRollbackMode> mode_override) {
   Status first_error{};
   for (auto& [idx, stmt] : statements) {
     (void)idx;
     if (!stmt.valid()) {
       continue;
     }
-    auto st = stmt.Rollback(reason);
+    auto st = stmt.Rollback(reason, mode_override);
     if (!st.has_value() && first_error.has_value()) {
       first_error = std::move(st);
     }
@@ -467,13 +483,15 @@ Status AttachedDatabaseManager::RollbackTo(Utf8View name) {
 Status AttachedDatabaseManager::BeginExtraStatements(std::optional<std::uint16_t> write_db_index,
                                                      bool uses_statement_journal,
                                                      StatementRollbackMode rollback_mode,
-                                                     ExtraStatementGroup& out) {
+                                                     ExtraStatementGroup& out,
+                                                     bool write_all_writable) {
   out.Discard();
   if (empty()) {
     return {};
   }
   const auto begin_slot = [&](AttachedDatabaseSlot& slot) -> Status {
-    const bool is_write = write_db_index.has_value() && *write_db_index == slot.database_index;
+    const bool is_write = (write_db_index.has_value() && *write_db_index == slot.database_index) ||
+                          (write_all_writable && !slot.read_only);
     const TransactionStatementOptions opts{
         .access = is_write ? StatementAccess::Write : StatementAccess::Read,
         .rollback = is_write ? rollback_mode : StatementRollbackMode::StatementScope,

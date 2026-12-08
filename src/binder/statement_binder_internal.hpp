@@ -833,6 +833,7 @@ struct BoundCreateTable::Impl final {
   std::vector<BoundCreateAutoIndex> auto_indexes;
   bool autoincrement = false;
   bool creates_sqlite_sequence = false;
+  bool without_rowid = false;
 };
 
 struct BoundCreateIndex::Impl final {
@@ -848,8 +849,10 @@ struct BoundCreateIndex::Impl final {
   bool unique_not_null = false;
   bool if_not_exists = false;
   bool no_op = false;
+  bool without_rowid = false;
   std::string canonical_sql;
   std::vector<BoundCreateIndexTerm> terms;
+  std::vector<BoundCreateIndexTerm> suffix_terms;
   std::optional<BoundSelect> query_owner;
   std::optional<BoundMutationTarget> virtual_target;
   std::optional<BoundExpressionId> partial_predicate;
@@ -1008,7 +1011,7 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<void> BindUpdateNotNullDefaults(BoundUpdate::Impl& update);
 
   [[nodiscard]] BindExpected<void> ValidateCreateCheckExpression(
-      ExpressionId root, std::span<const std::string> column_names) const;
+      ExpressionId root, std::span<const std::string> column_names, bool allow_rowid = true) const;
 
   [[nodiscard]] BindExpected<void> ValidateCreateGeneratedExpression(
       ExpressionId root, std::span<const std::string> column_names) const;

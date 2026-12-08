@@ -17,6 +17,7 @@
 #include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/text/text.hpp"
 #include "write_session_triggers_internal.hpp"
+#include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail::trigger_internal {
 namespace {
@@ -222,8 +223,8 @@ struct NormalizedToken {
                                                const SessionRegistrationSnapshot* registrations) {
   const CatalogTable& table = catalog->table(table_id);
   const std::string_view pred_sql = SliceSpan(tree, tree.expression(target_where).span);
-  const std::string probe_sql = "SELECT 1 FROM " + QualifiedTargetSql(*catalog, table.name) +
-                                " WHERE (" + std::string{pred_sql} + ")";
+  const std::string probe_sql = "SELECT 1 FROM " + QualifiedTableSql(*catalog, table) + " WHERE (" +
+                                std::string{pred_sql} + ")";
   auto parsed = ParseOne(Utf8View{probe_sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
@@ -281,6 +282,7 @@ struct NormalizedToken {
   if (table.rowid_alias.has_value()) {
     dummy_excl.rowid_alias = table.rowid_alias->value;
   }
+  dummy_excl.has_rowid = !table.without_rowid;
   const TriggerBindContext excl_ctx{
       .old_row = outer_trigger_ctx != nullptr ? outer_trigger_ctx->old_row : nullptr,
       .new_row = outer_trigger_ctx != nullptr ? outer_trigger_ctx->new_row : nullptr,
@@ -302,7 +304,7 @@ struct NormalizedToken {
             ErrorCode::Generic,
             "cannot UPDATE generated column \"" + table.columns[col_found->value].name + "\""));
       }
-    } else if (!IsRowIdAliasName(*cname)) {
+    } else if (table.without_rowid || !IsRowIdAliasName(*cname)) {
       return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *cname));
     }
     if (i > 0U) {
@@ -311,7 +313,7 @@ struct NormalizedToken {
     probe_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
                                                   tree.expression(a.expression).span));
   }
-  probe_sql.append(" FROM " + QualifiedTargetSql(*catalog, table.name) + alias_sql);
+  probe_sql.append(" FROM " + QualifiedTableSql(*catalog, table) + alias_sql);
   if (const auto where_id = clause.update_where; where_id.has_value()) {
     probe_sql.append(" WHERE (");
     probe_sql.append(
@@ -392,7 +394,7 @@ struct ResolvedUpsertTarget {
         info.column = *col_id;
         info.is_rowid = table.rowid_alias.has_value() && *table.rowid_alias == *col_id;
         info.collation = table.columns[col_id->value].collation_name;
-      } else if (IsRowIdAliasName(*col_name)) {
+      } else if (!table.without_rowid && IsRowIdAliasName(*col_name)) {
         info.is_rowid = true;
         info.column = table.rowid_alias;
         info.collation = "BINARY";
@@ -576,11 +578,6 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
         return std::unexpected(
             TriggerError(ErrorCode::Generic, "ON CONFLICT clause is not allowed on views"));
       }
-      const CatalogTable& table = catalog->table(*table_id);
-      if (table.without_rowid) {
-        return std::unexpected(
-            TriggerError(ErrorCode::Generic, "table shape is not supported for mutation"));
-      }
       for (const UpsertClause& clause : ins->upserts) {
         auto resolved =
             ResolveUpsertTarget(tree, catalog, *table_id, clause, schema_check, registrations);
@@ -616,11 +613,11 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     if (!valid_exprs.has_value()) {
       return std::unexpected(std::move(valid_exprs.error()));
     }
-    std::string target_name;
+    std::string target_sql;
     if (table_id.has_value()) {
-      target_name = catalog->table(*table_id).name;
+      target_sql = QualifiedTableSql(*catalog, catalog->table(*table_id));
     } else if (view_id.has_value()) {
-      target_name = catalog->view(*view_id).name;
+      target_sql = QualifiedViewSql(*catalog, catalog->view(*view_id));
     } else {
       return std::unexpected(TriggerError(ErrorCode::Generic, "no target for RETURNING clause"));
     }
@@ -632,7 +629,7 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     probe_sql.append("SELECT ");
     probe_sql.append(
         BuildReturningSelectListSql(full_sql, tree, returning, {}, param_occurrences, false));
-    probe_sql.append(" FROM " + QualifiedTargetSql(*catalog, target_name));
+    probe_sql.append(" FROM " + target_sql);
     auto parsed = ParseOne(Utf8View{probe_sql});
     if (!parsed.has_value() || !parsed->tree.has_value()) {
       return std::unexpected(TriggerError(ErrorCode::Generic, "invalid RETURNING clause"));
@@ -695,10 +692,14 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
     return out;
   }
   const CatalogTable& table = catalog->table(table_id);
-  const auto rowid_ref = RowIdReferenceForTable(table);
-  if (!rowid_ref.has_value()) {
-    return std::unexpected(TriggerError(
-        ErrorCode::Generic, "UPSERT on table shadowing rowid, _rowid_, and oid is not supported"));
+  std::optional<std::string> rowid_ref;
+  if (!table.without_rowid) {
+    rowid_ref = RowIdReferenceForTable(table);
+    if (!rowid_ref.has_value()) {
+      return std::unexpected(
+          TriggerError(ErrorCode::Generic,
+                       "UPSERT on table shadowing rowid, _rowid_, and oid is not supported"));
+    }
   }
   std::string with_sql;
   if (ins.with_clause.has_value()) {
@@ -753,7 +754,7 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
               .is_rowid = table.rowid_alias.has_value() && *table.rowid_alias == *found,
               .expr_span = tree.expression(a.expression).span,
           });
-        } else if (IsRowIdAliasName(*cname)) {
+        } else if (!table.without_rowid && IsRowIdAliasName(*cname)) {
           prepared.targets.push_back(TableUpdateTarget{
               .column = table.rowid_alias.has_value()
                             ? std::optional<std::size_t>{table.rowid_alias->value}
@@ -773,8 +774,12 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
         eval_prefix.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
                                                         tree.expression(a.expression).span));
       }
-      eval_prefix.append(" FROM " + QualifiedTargetSql(*catalog, table.name) + alias_sql +
-                         " WHERE " + *rowid_ref + " = ");
+      if (table.without_rowid) {
+        eval_prefix.append(" FROM " + QualifiedTableSql(*catalog, table) + alias_sql + " WHERE ");
+      } else {
+        eval_prefix.append(" FROM " + QualifiedTableSql(*catalog, table) + alias_sql + " WHERE " +
+                           *rowid_ref + " = ");
+      }
       prepared.eval_prefix = std::move(eval_prefix);
       if (const auto where_id = clause.update_where; where_id.has_value()) {
         prepared.update_where_sql = RewriteSpanWithIndexedParams(full_sql, param_occurrences,
@@ -810,17 +815,21 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
                                          std::span<const PreparedUpsertClause> upserts,
                                          std::vector<SqlValue>& candidate_values,
                                          std::optional<std::int64_t>& candidate_rowid) {
-  const auto rowid_ref = RowIdReferenceForTable(table);
-  if (!rowid_ref.has_value()) {
-    return std::unexpected(MakeFailure(TriggerError(
-        ErrorCode::Generic, "UPSERT on table shadowing rowid, _rowid_, and oid is not supported")));
+  std::optional<std::string> rowid_ref;
+  if (!table.without_rowid) {
+    rowid_ref = RowIdReferenceForTable(table);
+    if (!rowid_ref.has_value()) {
+      return std::unexpected(MakeFailure(
+          TriggerError(ErrorCode::Generic,
+                       "UPSERT on table shadowing rowid, _rowid_, and oid is not supported")));
+    }
   }
 
   // Step 0: Pre-allocate candidate new rowid when omitted/NULL (matching OP_NewRowid before
   // CHECK, partial-index predicates, and excluded.*).
-  const bool explicit_rowid_supplied = candidate_rowid.has_value();
-  std::int64_t effective_rowid = candidate_rowid.value_or(1);
-  if (!explicit_rowid_supplied) {
+  const bool explicit_rowid_supplied = !table.without_rowid && candidate_rowid.has_value();
+  std::int64_t effective_rowid = table.without_rowid ? -1 : candidate_rowid.value_or(1);
+  if (!table.without_rowid && !explicit_rowid_supplied) {
     const std::string max_sql = "SELECT COALESCE(MAX(" + *rowid_ref + "), 0) FROM " +
                                 QualifiedTargetSql(*ctx_.catalog, table.name);
     auto max_res = ExecuteSubSelect(max_sql, {}, nullptr);
@@ -911,19 +920,14 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     if (!val.has_value()) {
       return std::unexpected(std::move(val.error()));
     }
-    if (val->type() != SqlValueType::Null) {
-      const SqlValue num = ApplyAffinity(val->Clone(), TypeAffinity::Numeric);
-      const auto iv = num.integer_value();
-      const auto rv = num.real_value();
-      if ((iv.has_value() && *iv == 0) || (rv.has_value() && *rv == 0.0)) {
-        return std::optional<UpsertConflictHit>{};  // Let fast-path INSERT fail on CHECK.
-      }
+    if (EvaluateSqlTruth(*val) == SqlTruthValue::False) {
+      return std::optional<UpsertConflictHit>{};  // Let fast-path INSERT fail on CHECK.
     }
   }
 
   const auto probe_rowid =
       [&]() -> std::expected<std::optional<UpsertConflictHit>, TriggeredExecutionFailure> {
-    if (!explicit_rowid_supplied) {
+    if (table.without_rowid || !explicit_rowid_supplied) {
       return std::optional<UpsertConflictHit>{};
     }
     const std::string sql = "SELECT " + *rowid_ref + " FROM " +
@@ -935,7 +939,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     }
     if (!found->rows.empty()) {
       return UpsertConflictHit{
-          .conflict_rowid = effective_rowid,
+          .conflict_key = MakeRowIdKey(effective_rowid),
           .is_rowid_conflict = true,
           .index_id = std::nullopt,
       };
@@ -947,6 +951,39 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
       -> std::expected<std::optional<UpsertConflictHit>, TriggeredExecutionFailure> {
     const CatalogIndex& idx = ctx_.catalog->index(idx_id);
     if (!idx.unique) {
+      return std::optional<UpsertConflictHit>{};
+    }
+    if (table.without_rowid) {
+      BtreeDatabase* const db = DatabaseFor(table.database_index);
+      if (db == nullptr) {
+        return std::unexpected(MakeFailure(
+            TriggerError(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
+      }
+      std::optional<TriggeredExecutionFailure> eval_failure;
+      const auto eval_expr = [&](const SchemaExpression& expr_ref) -> Result<SqlValue> {
+        auto ev = EvaluateSchemaExprOnCandidate(table, expr_ref, candidate_values, -1);
+        if (!ev.has_value()) {
+          eval_failure.emplace(std::move(ev.error()));
+          return std::unexpected(eval_failure->error);
+        }
+        return std::move(*ev);
+      };
+      auto hit = FindWithoutRowIdSecondaryConflictPk(
+          *db, *ctx_.catalog, table_id, idx_id, candidate_values,
+          RecordOptionsFor(table.database_index), ctx_.registrations, eval_expr);
+      if (!hit.has_value()) {
+        if (eval_failure.has_value()) {
+          return std::unexpected(std::move(*eval_failure));
+        }
+        return std::unexpected(MakeFailure(std::move(hit.error())));
+      }
+      if (hit->has_value()) {
+        return UpsertConflictHit{
+            .conflict_key = MakePkRowKey(std::move(**hit)),
+            .is_rowid_conflict = false,
+            .index_id = idx_id,
+        };
+      }
       return std::optional<UpsertConflictHit>{};
     }
     std::string partial_sql;
@@ -1017,7 +1054,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     if (!found->rows.empty() && !found->rows[0].empty()) {
       if (const auto rid = found->rows[0][0].integer_value(); rid.has_value()) {
         return UpsertConflictHit{
-            .conflict_rowid = *rid,
+            .conflict_key = MakeRowIdKey(*rid),
             .is_rowid_conflict = false,
             .index_id = idx_id,
         };

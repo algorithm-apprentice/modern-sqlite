@@ -230,6 +230,7 @@ set(
   MODERN_SQLITE_PLANNER_SOURCES
     src/binder/bind_construction.cpp
     src/binder/bind_cte.cpp
+    src/binder/bind_create_ddl.cpp
     src/binder/bind_ddl_dml.cpp
     src/binder/bind_expressions.cpp
     src/binder/bind_names.cpp
@@ -263,6 +264,7 @@ set(
     src/lowering/lower_descriptors.cpp
     src/lowering/lower_expressions.cpp
     src/lowering/lower_inspect.cpp
+    src/lowering/lower_ddl.cpp
     src/lowering/lower_mutations.cpp
     src/lowering/lower_registers.cpp
     src/lowering/lower_streaming_joins.cpp
@@ -299,6 +301,7 @@ set(
     src/session/write_session_upsert_returning.cpp
     src/session/write_session_vacuum.cpp
     src/session/write_session_vtab.cpp
+    src/session/write_session_without_rowid.cpp
 )
 
 set(
@@ -1378,6 +1381,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/base/result.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_construction.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_cte.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_create_ddl.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ddl_dml.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_schema_constraints.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_expressions.cpp"
@@ -1417,6 +1421,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_descriptors.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_expressions.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_inspect.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_ddl.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_mutations.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_registers.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_streaming_joins.cpp"
@@ -1492,6 +1497,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_vacuum.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_vtab.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_without_rowid.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_without_rowid.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor_search.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor_state.hpp"

@@ -828,7 +828,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         const auto& op = std::get<SeekTableRowIdInstruction>(instruction);
         const SqlValue& key = regs[op.key.value()];
         RuntimeCursor& rt = cursors_[op.cursor.value()];
-        if (key.type() == SqlValueType::Integer) {
+        if (op.without_rowid_pk_count == 0U && key.type() == SqlValueType::Integer) {
           const std::int64_t rowid = SqlValueAccess::Integer(key);
           auto& tbl = rt.VerifiedStorage<TableBtreeCursor>();
           rt.ClearRecordCache();

@@ -654,11 +654,11 @@ class WhereLoopBuilder final {
   [[nodiscard]] bool TryShortcut() {
     const auto& declaration = core_.table_sources[0];
     const SourceInfo source = ResolveTableSource(bound_, declaration);
-    if (!source.rowid_eligible) {
+    if (!source.rowid_eligible && !source.table.has_value()) {
       return false;
     }
     const BoundTableSource& first_decl = core_.table_sources.front();
-    if (!first_decl.indexed_by.has_value()) {
+    if (source.rowid_eligible && !first_decl.indexed_by.has_value()) {
       ScanConstraints(
           LoopColumnReference{}, nullptr,
           [&](const Match& match) {
@@ -1513,7 +1513,7 @@ class WhereLoopBuilder final {
     }
     const BoundTableSource& decl = core_.table_sources[position];
     if (decl.indexed_by.has_value()) {
-      if (!source.rowid_eligible || !source.table.has_value()) {
+      if (!source.table.has_value()) {
         const auto& index = bound_.catalog()->index(*decl.indexed_by);
         error_ =
             OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + index.name);
@@ -1558,11 +1558,10 @@ class WhereLoopBuilder final {
     if (!InsertWhereLoop(plan_, scan, budget_)) {
       return false;
     }
-    if (!source.rowid_eligible) {
-      return true;
-    }
-    if (!AddRowIdTerms(position, source, prerequisites)) {
-      return false;
+    if (source.rowid_eligible) {
+      if (!AddRowIdTerms(position, source, prerequisites)) {
+        return false;
+      }
     }
     if (!source.table.has_value() || decl.not_indexed) {
       return true;
@@ -1586,11 +1585,13 @@ class WhereLoopBuilder final {
       auto& candidate = std::get<IndexCandidatePlan>(loop.payload);
       candidate.node.equalities.reserve(index.key_term_count);
       SetCovering(candidate, source);
+      const bool is_wr_pk = table.without_rowid && index.origin == IndexOrigin::PrimaryKey;
       const LogEst index_width = ToLogEst(index.statistics.average_row_size.value_or(
           DerivedIndexRowSize(*bound_.catalog(), index)));
       if (!index.statistics.unordered &&
           (order_candidates_ || index.partial_predicate.has_value() ||
-           (candidate.node.covering && index_width < ToLogEst(source.estimated_row_size)))) {
+           (!is_wr_pk && candidate.node.covering &&
+            index_width < ToLogEst(source.estimated_row_size)))) {
         loop.published = PublishIndexCandidate(bound_, source, candidate);
         AdjustOutput(loop, ToLogEst(source.estimated_rows));
         if (!InsertWhereLoop(plan_, loop, budget_)) {

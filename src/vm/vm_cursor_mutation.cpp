@@ -961,7 +961,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
   const WriteCursorDescriptor& descriptor = program_->write_cursor(*ordering.index_refill_cursor);
 
   // Zero-Parse fast path for 1-key integer index refills when the sorter holds an in-memory record.
-  if (descriptor.key_term_count == 1U && descriptor.index_columns.size() == 2U &&
+  if (!descriptor.without_rowid_index && descriptor.key_term_count == 1U &&
+      descriptor.index_columns.size() == 2U &&
       (refill.has_previous_int_key || refill.previous_size == 0U)) {
     ByteView raw{};
     std::int64_t key_val = 0;
@@ -1005,6 +1006,70 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
   auto current = sorter->current_record();
   if (!current.has_value()) {
     return std::unexpected(std::move(current.error()));
+  }
+
+  if (descriptor.without_rowid_index) {
+    if (refill.previous_size != 0U) {
+      auto previous = RecordView::Parse(refill.previous_record.view().first(refill.previous_size),
+                                        record_options_);
+      if (!previous.has_value()) {
+        return std::unexpected(std::move(previous.error()));
+      }
+      auto compared = sorter->CompareCurrent(*previous);
+      if (!compared.has_value()) {
+        return std::unexpected(std::move(compared.error()));
+      }
+      if (*compared == std::weak_ordering::less) {
+        return std::unexpected(
+            VmError(ErrorCode::Misuse, "index refill physical keys are not increasing"));
+      }
+      if (descriptor.unique) {
+        bool all_equal = true;
+        bool contains_null = false;
+        RecordCursor prev_fields = previous->cursor();
+        RecordCursor cur_fields = current->cursor();
+        for (std::uint32_t term = 0U; term < descriptor.key_term_count; ++term) {
+          const std::optional<RecordFieldView> prev_f = prev_fields.Next();
+          const std::optional<RecordFieldView> cur_f = cur_fields.Next();
+          if (!prev_f.has_value() || !cur_f.has_value()) {
+            return std::unexpected(
+                VmError(ErrorCode::Corruption, "index refill key field is missing"));
+          }
+          if (cur_f->type() == SqlValueType::Null || prev_f->type() == SqlValueType::Null) {
+            contains_null = true;
+            all_equal = false;
+            break;
+          }
+          const Collation& coll = CollationFor(descriptor.index_columns[term].collation);
+          if (CompareRecordFields(*prev_f, *cur_f, coll) != std::weak_ordering::equivalent) {
+            all_equal = false;
+            break;
+          }
+        }
+        if (all_equal && !contains_null) {
+          return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
+        }
+      }
+      if (*compared == std::weak_ordering::equivalent) {
+        return std::unexpected(
+            VmError(ErrorCode::Misuse, "index refill physical keys are not increasing"));
+      }
+    }
+    const ByteView encoded = current->encoded();
+    if (encoded.size() > limits_.maximum_value_bytes) {
+      return std::unexpected(
+          VmError(ErrorCode::TooLarge, "index refill record exceeds the VM value limit"));
+    }
+    auto retained = SqlValueAccess::RetainBytes(refill.previous_record, encoded);
+    if (!retained.has_value()) {
+      return std::unexpected(std::move(retained.error()));
+    }
+    refill.previous_size = encoded.size();
+    auto appended = refill.cursor.AppendSorted(*current);
+    if (!appended.has_value()) {
+      return std::unexpected(std::move(appended.error()));
+    }
+    return std::nullopt;
   }
 
   // Fast path for single-integer-key index refills (e.g. CREATE INDEX ON t(int_col)).
@@ -1872,6 +1937,26 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekRowIdInstruction& oper
 DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
   runtime.ClearRecordCache();
+  if (operation.without_rowid_pk_count > 0U) {
+    auto& cursor = runtime.VerifiedStorage<IndexBtreeCursor>();
+    const std::span<const SqlValue> key = std::span<const SqlValue>{registers_}.subspan(
+        operation.key.value(), operation.without_rowid_pk_count);
+    for (const SqlValue& part : key) {
+      if (part.type() == SqlValueType::Null) {
+        runtime.row_state = RuntimeCursor::RowState::VirtualNull;
+        return std::nullopt;
+      }
+    }
+    auto found = cursor.Seek(key, BtreeSeekMode::Equal);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    if (!*found) {
+      return std::unexpected(
+          VmError(ErrorCode::Corruption, "index primary key does not resolve to a table record"));
+    }
+    return std::nullopt;
+  }
   auto& cursor = runtime.VerifiedStorage<TableBtreeCursor>();
   const SqlValue& key_reg = Register(operation.key);
   if (key_reg.type() == SqlValueType::Null) {

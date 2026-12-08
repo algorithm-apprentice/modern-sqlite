@@ -1140,6 +1140,12 @@ class LogicalStatementPlanBuilder final {
       return LogicalStatementPlan{std::in_place_type<LogicalPlan>, std::move(*select)};
     }
     if (const auto* update = std::get_if<BoundUpdate>(&bound_statement); update != nullptr) {
+      if (update->target().without_rowid) {
+        return std::unexpected(LogicalPlanError{
+            .code = LogicalPlanErrorCode::UnsupportedFeature,
+            .detail = "WITHOUT ROWID UPDATE requires session execution",
+        });
+      }
       const LogicalUpdateMutation mutation{
           .predicate = update->where_expression(),
           .changes_rowid = update->changes_rowid(),
@@ -1148,6 +1154,12 @@ class LogicalStatementPlanBuilder final {
     }
     if (const auto* delete_statement = std::get_if<BoundDelete>(&bound_statement);
         delete_statement != nullptr) {
+      if (delete_statement->target().without_rowid) {
+        return std::unexpected(LogicalPlanError{
+            .code = LogicalPlanErrorCode::UnsupportedFeature,
+            .detail = "WITHOUT ROWID DELETE requires session execution",
+        });
+      }
       const LogicalDeleteMutation mutation{
           .predicate = delete_statement->where_expression(),
       };
@@ -1233,7 +1245,13 @@ class LogicalStatementPlanBuilder final {
       };
       return Mutation(std::move(bound_statement), mutation);
     }
-    if (std::holds_alternative<BoundInsert>(bound_statement)) {
+    if (const auto* insert = std::get_if<BoundInsert>(&bound_statement); insert != nullptr) {
+      if (insert->target().without_rowid) {
+        return std::unexpected(LogicalPlanError{
+            .code = LogicalPlanErrorCode::UnsupportedFeature,
+            .detail = "WITHOUT ROWID INSERT requires session execution",
+        });
+      }
       return Mutation(std::move(bound_statement), LogicalInsertMutation{});
     }
     if (std::holds_alternative<BoundBeginTransaction>(bound_statement)) {

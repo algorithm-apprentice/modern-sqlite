@@ -3895,12 +3895,15 @@ TEST(PhysicalPlan, RejectsAffinityBarriersAndSourceDependentKeys) {
       "SELECT Name FROM Items WHERE +rowid=?",
       "SELECT Name FROM Items WHERE likely(rowid)='1'",
       "SELECT Name FROM Items WHERE rowid=Name",
-      "SELECT key FROM wr WHERE key=?",
+      "SELECT key FROM wr WHERE +key=?",
   };
   for (const std::string_view sql : queries) {
     const PhysicalPlan plan = OptimizeOrThrow(sql, catalog);
     EXPECT_TRUE(std::holds_alternative<PhysicalTableScanNode>(plan.nodes()[0].payload)) << sql;
   }
+  const PhysicalPlan wr_pk = OptimizeOrThrow("SELECT key FROM wr WHERE key=?", catalog);
+  ASSERT_TRUE(std::holds_alternative<PhysicalIndexScanNode>(wr_pk.nodes()[0].payload));
+  EXPECT_TRUE(std::get<PhysicalIndexScanNode>(wr_pk.nodes()[0].payload).covering);
 }
 
 TEST(PhysicalPlan, OrdersGuardLookupResidualLimitAndProjection) {

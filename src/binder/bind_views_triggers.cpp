@@ -625,11 +625,16 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
   SchemaScope resolved_target_scope = SchemaScope::Main;
   if (target_parts->size() == 2U) {
     if (IsTempSchemaName(target_parts->front())) {
-      target_view = catalog_->FindView(target_req, SchemaScope::Temp);
+      target_table = catalog_->FindTable(target_req, kTempDatabaseIndex);
+      if (!target_table.has_value()) {
+        target_view = catalog_->FindView(target_req, SchemaScope::Temp);
+      }
       resolved_target_scope = SchemaScope::Temp;
     } else if (NamesEqual(target_parts->front(), catalog_->schema_name())) {
-      target_table = catalog_->FindTable(target_req);
-      target_view = catalog_->FindView(target_req, SchemaScope::Main);
+      target_table = catalog_->FindTable(target_req, kMainDatabaseIndex);
+      if (!target_table.has_value()) {
+        target_view = catalog_->FindView(target_req, SchemaScope::Main);
+      }
       resolved_target_scope = SchemaScope::Main;
     } else {
       return std::unexpected(SchemaLookupError(
@@ -637,17 +642,24 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
           "no such table: " + std::string{target_parts->front()} + "." + std::string{target_req}));
     }
   } else if (trigger_scope == SchemaScope::Temp) {
-    if (const auto tv = catalog_->FindView(target_req, SchemaScope::Temp); tv.has_value()) {
+    if (const auto tt = catalog_->FindTable(target_req, kTempDatabaseIndex); tt.has_value()) {
+      target_table = tt;
+      resolved_target_scope = SchemaScope::Temp;
+    } else if (const auto tv = catalog_->FindView(target_req, SchemaScope::Temp); tv.has_value()) {
       target_view = tv;
       resolved_target_scope = SchemaScope::Temp;
     } else {
-      target_table = catalog_->FindTable(target_req);
-      target_view = catalog_->FindView(target_req, SchemaScope::Main);
+      target_table = catalog_->FindTable(target_req, kMainDatabaseIndex);
+      if (!target_table.has_value()) {
+        target_view = catalog_->FindView(target_req, SchemaScope::Main);
+      }
       resolved_target_scope = SchemaScope::Main;
     }
   } else {
-    target_table = catalog_->FindTable(target_req);
-    target_view = catalog_->FindView(target_req, SchemaScope::Main);
+    target_table = catalog_->FindTable(target_req, kMainDatabaseIndex);
+    if (!target_table.has_value()) {
+      target_view = catalog_->FindView(target_req, SchemaScope::Main);
+    }
     resolved_target_scope = SchemaScope::Main;
   }
   if (!target_table.has_value() && !target_view.has_value()) {
@@ -1361,7 +1373,8 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
         default_expr = def->expression;
       } else if (const auto* check = std::get_if<CheckColumnConstraint>(&constraint.payload);
                  check != nullptr) {
-        if (auto ok = ValidateCreateCheckExpression(check->expression, all_column_names);
+        if (auto ok = ValidateCreateCheckExpression(check->expression, all_column_names,
+                                                    !table.without_rowid);
             !ok.has_value()) {
           return std::unexpected(std::move(ok.error()));
         }

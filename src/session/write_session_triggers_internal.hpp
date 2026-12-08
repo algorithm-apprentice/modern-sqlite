@@ -23,6 +23,8 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 [[nodiscard]] Error TriggerError(ErrorCode code, std::string message);
 [[nodiscard]] std::string QuoteIdent(std::string_view name);
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog, std::string_view name);
+[[nodiscard]] std::string QualifiedTableSql(const CatalogSnapshot& catalog,
+                                            const CatalogTable& table);
 [[nodiscard]] inline std::string QualifiedViewSql(const CatalogSnapshot& catalog,
                                                   const CatalogView& view) {
   return QuoteIdent(view.scope == SchemaScope::Temp ? std::string_view{"temp"}
@@ -52,8 +54,21 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 
 struct ResolvedDmlTarget {
   std::optional<SchemaScope> schema{};
+  std::optional<std::uint16_t> database_index{};
   std::string name{};
 };
+struct RowKey {
+  std::int64_t rowid = 0;
+  std::vector<SqlValue> pk_values{};
+  bool is_without_rowid = false;
+};
+[[nodiscard]] RowKey CloneRowKey(const RowKey& src);
+[[nodiscard]] inline RowKey MakeRowIdKey(std::int64_t rowid) {
+  return RowKey{.rowid = rowid, .is_without_rowid = false};
+}
+[[nodiscard]] inline RowKey MakePkRowKey(std::vector<SqlValue> pk_values) {
+  return RowKey{.rowid = -1, .pk_values = std::move(pk_values), .is_without_rowid = true};
+}
 [[nodiscard]] std::string RewriteSpanWithIndexedParams(
     std::string_view full_sql, std::span<const TriggeredParameterOccurrence> occurrences,
     SourceSpan slice);
@@ -98,7 +113,7 @@ struct PreparedReturning {
 };
 
 struct UpsertConflictHit {
-  std::int64_t conflict_rowid = 0;
+  RowKey conflict_key{};
   bool is_rowid_conflict = false;
   std::optional<IndexId> index_id{};
 };
@@ -161,7 +176,7 @@ struct FireTriggersFrame {
 struct DeleteRowIdFrame {
   enum class Phase : std::uint8_t { Start, AfterBefore, AfterFkActions, AfterAfter };
   TableId table_id{};
-  std::int64_t rowid = 0;
+  RowKey key{};
   ConflictAction outer_conflict = ConflictAction::Default;
   bool is_top_level = false;
   bool fire_delete_triggers = true;
@@ -206,7 +221,7 @@ struct TableInsertFrame {
   std::vector<SqlValue> new_vals{};
   std::optional<SqlValue> explicit_rowid_val{};
   std::optional<std::int64_t> explicit_rowid_int{};
-  std::vector<std::int64_t> conflict_rowids{};
+  std::vector<RowKey> conflict_keys{};
   std::size_t conflict_index = 0;
 };
 
@@ -223,8 +238,9 @@ struct TableUpdateFrame {
   bool is_top_level = false;
   std::vector<std::string> updated_cols{};
   std::vector<TableUpdateTarget> targets{};
-  std::vector<std::int64_t> matched_rowids{};
-  std::string eval_prefix{};  // "WITH ... SELECT <exprs> FROM main.<table> [AS a] WHERE <rid> = "
+  std::vector<RowKey> matched_keys{};
+  std::string eval_prefix{};  // "WITH ... SELECT <exprs> FROM <tbl> [AS a] WHERE [<rid> = | ]"
+  std::string alias_name{};
   std::vector<SqlValue> bound_parameters{};
   std::optional<PreparedReturning> returning{};
   std::optional<TriggerRowValues> outer_old_row{};
@@ -236,13 +252,13 @@ struct TableUpdateFrame {
   std::size_t row_index = 0;
   Phase phase = Phase::NextRow;
   // Per-row state:
-  std::int64_t old_rowid = 0;
-  std::int64_t new_rowid = 0;
+  RowKey old_key{};
+  RowKey new_key{};
   std::optional<TriggerRowValues> old_row{};
   std::optional<TriggerRowValues> after_new_row{};
   std::vector<SqlValue> new_vals{};
   std::optional<SqlValue> explicit_new_rowid_val{};
-  std::vector<std::int64_t> conflict_rowids{};
+  std::vector<RowKey> conflict_keys{};
   std::size_t conflict_index = 0;
 };
 
@@ -250,7 +266,7 @@ struct TableDeleteFrame {
   TableId table_id{};
   bool is_top_level = false;
   std::optional<PreparedReturning> returning{};
-  std::vector<std::int64_t> matched_rowids{};
+  std::vector<RowKey> matched_keys{};
   std::size_t row_index = 0;
 };
 
@@ -320,12 +336,32 @@ class TriggerExecutor final {
   [[nodiscard]] std::expected<std::vector<SqlValue>, TriggeredExecutionFailure> DecodeTablePayload(
       const CatalogTable& table, std::int64_t rowid, ByteView payload);
 
+  [[nodiscard]] BtreeDatabase* DatabaseFor(std::uint16_t database_index) const noexcept;
+  [[nodiscard]] TransactionWriter* WriterFor(std::uint16_t database_index) const noexcept;
+  [[nodiscard]] RecordCodecOptions RecordOptionsFor(std::uint16_t database_index) const noexcept;
+
   [[nodiscard]] std::expected<std::optional<std::vector<SqlValue>>, TriggeredExecutionFailure>
   ReadTableRowByRowId(const CatalogTable& table, std::int64_t rowid);
+
+  [[nodiscard]] std::expected<std::optional<std::vector<SqlValue>>, TriggeredExecutionFailure>
+  ReadTableRowByKey(TableId table_id, const CatalogTable& table, const RowKey& key);
 
   [[nodiscard]] std::expected<std::uint64_t, TriggeredExecutionFailure> DeleteRowByRowIdDirect(
       TableId table_id, const CatalogTable& table, std::int64_t rowid,
       bool suppress_update_hook = false);
+
+  [[nodiscard]] std::expected<std::uint64_t, TriggeredExecutionFailure> DeleteRowByKeyDirect(
+      TableId table_id, const CatalogTable& table, const RowKey& key,
+      bool suppress_update_hook = false);
+
+  [[nodiscard]] std::expected<std::uint64_t, TriggeredExecutionFailure> InsertWithoutRowIdRow(
+      TableId table_id, const CatalogTable& table, ConflictAction effective_conflict,
+      std::vector<SqlValue>& vals, bool is_top_level);
+
+  [[nodiscard]] std::expected<std::uint64_t, TriggeredExecutionFailure> UpdateWithoutRowIdRow(
+      TableId table_id, const CatalogTable& table, ConflictAction effective_conflict,
+      const RowKey& old_key, const std::vector<SqlValue>& old_vals, std::vector<SqlValue>& new_vals,
+      RowKey& out_new_key, bool is_top_level);
 
   [[nodiscard]] std::expected<SqlValue, TriggeredExecutionFailure> EvaluateColumnDefault(
       const CatalogColumn& col);
@@ -337,12 +373,12 @@ class TriggerExecutor final {
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> ComputeGeneratedColumnsForRow(
       const CatalogTable& table, std::vector<SqlValue>& vals, std::int64_t rowid);
 
-  [[nodiscard]] std::expected<std::vector<std::int64_t>, TriggeredExecutionFailure>
-  ComputeReplaceConflictRowIds(TableId table_id, const CatalogTable& table,
-                               ConflictAction effective_conflict,
-                               std::span<const SqlValue> raw_candidate_values,
-                               std::optional<std::int64_t> candidate_rowid,
-                               std::optional<std::int64_t> excluded_rowid);
+  [[nodiscard]] std::expected<std::vector<RowKey>, TriggeredExecutionFailure>
+  ComputeReplaceConflictKeys(TableId table_id, const CatalogTable& table,
+                             ConflictAction effective_conflict,
+                             std::span<const SqlValue> raw_candidate_values,
+                             std::optional<std::int64_t> candidate_rowid,
+                             const RowKey* excluded_key);
 
   [[nodiscard]] std::expected<MaterializedInsertSource, TriggeredExecutionFailure>
   MaterializeInsertSourceRows(std::string_view full_sql, const SyntaxTree& tree,
@@ -361,7 +397,8 @@ class TriggerExecutor final {
       std::string_view sql, SyntaxTree tree,
       std::span<const TriggeredParameterOccurrence> param_occurrences,
       std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
-      bool is_top_level, const char* trigger_or_view = nullptr);
+      bool is_top_level, const char* trigger_or_view = nullptr,
+      bool allow_qualified_target = false);
 
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareTableInsertFrame(
       std::string_view full_sql, const SyntaxTree& tree, const InsertStatement& ins,
@@ -424,7 +461,7 @@ class TriggerExecutor final {
       bool is_single_row_top_level_insert);
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> CheckForeignKeysForRow(
       TableId table_id, const CatalogTable& table, const std::vector<SqlValue>* old_vals,
-      std::int64_t old_rowid, const std::vector<SqlValue>* new_vals, std::int64_t new_rowid,
+      const RowKey* old_key, const std::vector<SqlValue>* new_vals, const RowKey* new_key,
       std::span<const std::string> updated_cols, bool skip_immediate_parent_check = false);
   void PushFkActions(TableId parent_table_id, TriggerEvent event, TriggerRowValues old_row,
                      std::optional<TriggerRowValues> new_row,

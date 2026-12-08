@@ -26,6 +26,7 @@
 #include "session_sql_runner.hpp"
 #include "write_session_ext.hpp"
 #include "write_session_triggers_internal.hpp"
+#include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail {
 namespace trigger_internal {
@@ -51,6 +52,22 @@ namespace trigger_internal {
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog,
                                              std::string_view name) {
   return QuoteIdent(catalog.schema_name()) + "." + QuoteIdent(name);
+}
+
+[[nodiscard]] std::string QualifiedTableSql(const CatalogSnapshot& catalog,
+                                            const CatalogTable& table) {
+  if (table.database_index != kMainDatabaseIndex && !table.schema_name.empty()) {
+    return QuoteIdent(table.schema_name) + "." + QuoteIdent(table.name);
+  }
+  return QualifiedTargetSql(catalog, table.name);
+}
+
+[[nodiscard]] RowKey CloneRowKey(const RowKey& src) {
+  return RowKey{
+      .rowid = src.rowid,
+      .pk_values = CloneValues(src.pk_values),
+      .is_without_rowid = src.is_without_rowid,
+  };
 }
 
 [[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept {
@@ -404,6 +421,7 @@ std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::Execut
       .temporary_storage = ctx_.temporary_storage,
       .interrupted = ctx_.interrupted,
       .registrations = ctx_.registrations,
+      .extra_databases = ctx_.extra_databases,
       .trigger_bind_context = trigger_bind_ctx,
       .limits = ctx_.limits,
       .authorizer = ctx_.authorizer,
@@ -434,6 +452,7 @@ std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteF
       .temporary_storage = ctx_.temporary_storage,
       .interrupted = ctx_.interrupted,
       .registrations = ctx_.registrations,
+      .extra_databases = ctx_.extra_databases,
       .trigger_bind_context = trigger_bind_ctx,
       .limits = ctx_.limits,
       .authorizer = ctx_.authorizer,
@@ -504,6 +523,48 @@ std::expected<std::vector<SqlValue>, TriggeredExecutionFailure> TriggerExecutor:
     }
   }
   return vals;
+}
+
+BtreeDatabase* TriggerExecutor::DatabaseFor(std::uint16_t database_index) const noexcept {
+  if (database_index == kMainDatabaseIndex) {
+    return ctx_.database;
+  }
+  for (const VmAttachedDatabase& extra : ctx_.extra_databases) {
+    if (extra.database_index == database_index) {
+      return extra.database;
+    }
+  }
+  return nullptr;
+}
+
+TransactionWriter* TriggerExecutor::WriterFor(std::uint16_t database_index) const noexcept {
+  if (database_index == kMainDatabaseIndex) {
+    return ctx_.writer;
+  }
+  for (const VmAttachedDatabase& extra : ctx_.extra_databases) {
+    if (extra.database_index == database_index) {
+      return extra.writer;
+    }
+  }
+  return nullptr;
+}
+
+RecordCodecOptions TriggerExecutor::RecordOptionsFor(std::uint16_t database_index) const noexcept {
+  std::uint32_t fmt = ctx_.schema_format;
+  if (database_index != kMainDatabaseIndex) {
+    for (const VmAttachedDatabase& extra : ctx_.extra_databases) {
+      if (extra.database_index == database_index && extra.pager != nullptr &&
+          extra.pager->header() != nullptr) {
+        fmt = extra.pager->header()->schema_format();
+        break;
+      }
+    }
+  }
+  RecordCodecOptions opts{};
+  if (fmt >= 1U && fmt <= 4U) {
+    opts.schema_format = static_cast<RecordSchemaFormat>(fmt);
+  }
+  return opts;
 }
 
 std::expected<std::optional<std::vector<SqlValue>>, TriggeredExecutionFailure>
@@ -578,7 +639,12 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteR
         ErrorCode::Generic,
         "indexed table shadowing rowid, _rowid_, and oid is not supported in triggers")));
   }
-  auto writer = ctx_.writer->OpenTableBtree(PageNumber{table.root_page.value});
+  TransactionWriter* const target_writer = WriterFor(table.database_index);
+  if (target_writer == nullptr) {
+    return std::unexpected(
+        MakeFailure(TriggerError(ErrorCode::ReadOnly, "attempt to write a readonly database")));
+  }
+  auto writer = target_writer->OpenTableBtree(PageNumber{table.root_page.value});
   if (!writer.has_value()) {
     return std::unexpected(MakeFailure(std::move(writer.error())));
   }
@@ -598,6 +664,451 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteR
                                rowid);
   }
   return *removed ? 1U : 0U;
+}
+
+std::expected<std::optional<std::vector<SqlValue>>, TriggeredExecutionFailure>
+TriggerExecutor::ReadTableRowByKey(TableId table_id, const CatalogTable& table, const RowKey& key) {
+  if (!table.without_rowid) {
+    return ReadTableRowByRowId(table, key.rowid);
+  }
+  BtreeDatabase* const db = DatabaseFor(table.database_index);
+  if (db == nullptr) {
+    return std::unexpected(
+        MakeFailure(TriggerError(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
+  }
+  auto row = ReadWithoutRowIdRowByPk(*db, *ctx_.catalog, table_id, key.pk_values,
+                                     RecordOptionsFor(table.database_index), ctx_.registrations);
+  if (!row.has_value()) {
+    return std::unexpected(MakeFailure(std::move(row.error())));
+  }
+  if (!row->has_value()) {
+    return std::optional<std::vector<SqlValue>>{};
+  }
+  if (table.has_virtual_columns) {
+    if (auto gen = ComputeGeneratedColumnsForRow(table, **row, -1); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
+  }
+  return std::move(*row);
+}
+
+std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteRowByKeyDirect(
+    TableId table_id, const CatalogTable& table, const RowKey& key, bool suppress_update_hook) {
+  if (!table.without_rowid) {
+    return DeleteRowByRowIdDirect(table_id, table, key.rowid, suppress_update_hook);
+  }
+  BtreeDatabase* const db = DatabaseFor(table.database_index);
+  TransactionWriter* const writer = WriterFor(table.database_index);
+  if (db == nullptr || writer == nullptr) {
+    return std::unexpected(MakeFailure(
+        TriggerError(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
+  }
+  const RecordCodecOptions rec_opts = RecordOptionsFor(table.database_index);
+  auto existing = ReadWithoutRowIdRowByPk(*db, *ctx_.catalog, table_id, key.pk_values, rec_opts,
+                                          ctx_.registrations);
+  if (!existing.has_value()) {
+    return std::unexpected(MakeFailure(std::move(existing.error())));
+  }
+  if (!existing->has_value()) {
+    return 0U;
+  }
+  std::vector<SqlValue> old_row = std::move(**existing);
+  if (table.has_virtual_columns) {
+    if (auto gen = ComputeGeneratedColumnsForRow(table, old_row, -1); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
+  }
+  std::optional<TriggeredExecutionFailure> eval_failure;
+  const auto eval_old = [&](const SchemaExpression& expr_ref) -> Result<SqlValue> {
+    auto ev = EvaluateSchemaExprOnCandidate(table, expr_ref, old_row, -1);
+    if (!ev.has_value()) {
+      eval_failure.emplace(std::move(ev.error()));
+      return std::unexpected(eval_failure->error);
+    }
+    return std::move(*ev);
+  };
+  const WithoutRowIdRowDelete row_delete{
+      .pk_values = key.pk_values,
+      .old_row_vals = old_row,
+  };
+  auto deleted = DeleteWithoutRowIdRowFromBtrees(*writer, *ctx_.catalog, table_id, row_delete,
+                                                 rec_opts, ctx_.registrations, eval_old);
+  if (!deleted.has_value()) {
+    if (eval_failure.has_value()) {
+      return std::unexpected(std::move(*eval_failure));
+    }
+    return std::unexpected(MakeFailure(std::move(deleted.error())));
+  }
+  return *deleted;
+}
+
+namespace {
+
+[[nodiscard]] VmFailureAction FailureActionForConflict(ConflictAction action) noexcept {
+  switch (action) {
+    case ConflictAction::Rollback:
+      return VmFailureAction::Rollback;
+    case ConflictAction::Fail:
+      return VmFailureAction::Fail;
+    default:
+      return VmFailureAction::Abort;
+  }
+}
+
+[[nodiscard]] std::string FormatUniqueConstraintError(const CatalogTable& table,
+                                                      const CatalogIndex& idx) {
+  std::string msg = "UNIQUE constraint failed: ";
+  bool first = true;
+  for (std::size_t t = 0U; t < idx.key_term_count; ++t) {
+    if (const auto* col_id = std::get_if<ColumnId>(&idx.terms[t].target);
+        col_id != nullptr && col_id->value < table.columns.size()) {
+      if (!first) {
+        msg.append(", ");
+      }
+      first = false;
+      msg.append(table.name);
+      msg.push_back('.');
+      msg.append(table.columns[col_id->value].name);
+    }
+  }
+  if (first) {
+    msg = "UNIQUE constraint failed: index '" + idx.name + "'";
+  }
+  return msg;
+}
+
+}  // namespace
+
+std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::InsertWithoutRowIdRow(
+    TableId table_id, const CatalogTable& table, ConflictAction effective_conflict,
+    std::vector<SqlValue>& vals, bool is_top_level) {
+  BtreeDatabase* const db = DatabaseFor(table.database_index);
+  TransactionWriter* const writer = WriterFor(table.database_index);
+  if (db == nullptr || writer == nullptr) {
+    return std::unexpected(MakeFailure(
+        TriggerError(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
+  }
+  const auto pk_id = ctx_.catalog->primary_key_index(table_id);
+  if (!pk_id.has_value()) {
+    return std::unexpected(MakeFailure(
+        TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+  }
+  const RecordCodecOptions rec_opts = RecordOptionsFor(table.database_index);
+
+  // 1. Ordinary NOT NULL constraints (including implicit NOT NULL on WITHOUT ROWID PK columns).
+  for (std::size_t c = 0U; c < table.columns.size(); ++c) {
+    const CatalogColumn& col = table.columns[c];
+    if (col.is_generated() || !col.effective_not_null_conflict.has_value() ||
+        vals[c].type() != SqlValueType::Null) {
+      continue;
+    }
+    const ConflictAction nn_action = (effective_conflict != ConflictAction::Default)
+                                         ? effective_conflict
+                                         : *col.effective_not_null_conflict;
+    if (nn_action == ConflictAction::Replace) {
+      auto def = EvaluateColumnDefault(col);
+      if (!def.has_value()) {
+        return std::unexpected(std::move(def.error()));
+      }
+      if (def->type() != SqlValueType::Null) {
+        vals[c] = ApplyAffinity(std::move(*def), col.affinity);
+        continue;
+      }
+    } else if (nn_action == ConflictAction::Ignore) {
+      return 0U;
+    }
+    return std::unexpected(
+        MakeFailure(TriggerError(ErrorCode::Constraint,
+                                 "NOT NULL constraint failed: " + table.name + "." + col.name),
+                    FailureActionForConflict(nn_action),
+                    is_top_level ? std::optional{top_level_changes_} : std::nullopt));
+  }
+
+  // 2. STRICT types on ordinary columns, generated columns, generated NOT NULL & STRICT.
+  if (table.strict) {
+    if (const auto st = CheckStrictRowTypes(table, vals, true); !st.has_value()) {
+      return std::unexpected(MakeFailure(st.error(), VmFailureAction::Abort));
+    }
+  }
+  if (table.has_generated_columns) {
+    if (auto gen = ComputeGeneratedColumnsForRow(table, vals, -1); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
+    for (std::size_t c = 0U; c < table.columns.size(); ++c) {
+      const CatalogColumn& col = table.columns[c];
+      if (!col.is_generated() || !col.effective_not_null_conflict.has_value() ||
+          vals[c].type() != SqlValueType::Null) {
+        continue;
+      }
+      const ConflictAction nn_action = (effective_conflict != ConflictAction::Default)
+                                           ? effective_conflict
+                                           : *col.effective_not_null_conflict;
+      if (nn_action == ConflictAction::Ignore) {
+        return 0U;
+      }
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::Constraint,
+                                   "NOT NULL constraint failed: " + table.name + "." + col.name),
+                      FailureActionForConflict(nn_action),
+                      is_top_level ? std::optional{top_level_changes_} : std::nullopt));
+    }
+  }
+  if (table.strict) {
+    if (const auto st = CheckStrictRowTypes(table, vals); !st.has_value()) {
+      return std::unexpected(MakeFailure(st.error(), VmFailureAction::Abort));
+    }
+  }
+
+  // 3. CHECK constraints.
+  for (const SchemaExpression& check : table.check_constraints) {
+    auto val = EvaluateSchemaExprOnCandidate(table, check, vals, -1);
+    if (!val.has_value()) {
+      return std::unexpected(std::move(val.error()));
+    }
+    if (EvaluateSqlTruth(*val) == SqlTruthValue::False) {
+      if (effective_conflict == ConflictAction::Ignore) {
+        return 0U;
+      }
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::Constraint, "CHECK constraint failed"),
+                      FailureActionForConflict(effective_conflict),
+                      is_top_level ? std::optional{top_level_changes_} : std::nullopt));
+    }
+  }
+
+  // 4. Uniqueness checks: Phase A (non-REPLACE) strictly before Phase B (REPLACE).
+  std::optional<TriggeredExecutionFailure> eval_failure;
+  const auto eval_expr = [&](const SchemaExpression& expr_ref) -> Result<SqlValue> {
+    auto ev = EvaluateSchemaExprOnCandidate(table, expr_ref, vals, -1);
+    if (!ev.has_value()) {
+      eval_failure.emplace(std::move(ev.error()));
+      return std::unexpected(eval_failure->error);
+    }
+    return std::move(*ev);
+  };
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool check_replace = (pass == 1);
+    for (const IndexId idx_id : ctx_.catalog->table_indexes(table_id)) {
+      const CatalogIndex& idx = ctx_.catalog->index(idx_id);
+      if (!idx.unique) {
+        continue;
+      }
+      const ConflictAction idx_action = (effective_conflict != ConflictAction::Default)
+                                            ? effective_conflict
+                                            : idx.conflict_action.value_or(ConflictAction::Abort);
+      if ((idx_action == ConflictAction::Replace) != check_replace) {
+        continue;
+      }
+      auto hit = FindWithoutRowIdSecondaryConflictPk(*db, *ctx_.catalog, table_id, idx_id, vals,
+                                                     rec_opts, ctx_.registrations, eval_expr);
+      if (!hit.has_value()) {
+        if (eval_failure.has_value()) {
+          return std::unexpected(std::move(*eval_failure));
+        }
+        return std::unexpected(MakeFailure(std::move(hit.error())));
+      }
+      if (hit->has_value()) {
+        if (idx_action == ConflictAction::Ignore) {
+          return 0U;
+        }
+        return std::unexpected(MakeFailure(
+            TriggerError(ErrorCode::Constraint, FormatUniqueConstraintError(table, idx)),
+            FailureActionForConflict(idx_action),
+            is_top_level ? std::optional{top_level_changes_} : std::nullopt));
+      }
+    }
+  }
+
+  // 5. Write PK and secondary index B-trees.
+  auto inserted = InsertWithoutRowIdRowToBtrees(*writer, *ctx_.catalog, table_id, vals, rec_opts,
+                                                ctx_.registrations, eval_expr);
+  if (!inserted.has_value()) {
+    if (eval_failure.has_value()) {
+      return std::unexpected(std::move(*eval_failure));
+    }
+    return std::unexpected(MakeFailure(std::move(inserted.error())));
+  }
+  return 1U;
+}
+
+std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::UpdateWithoutRowIdRow(
+    TableId table_id, const CatalogTable& table, ConflictAction effective_conflict,
+    const RowKey& old_key, const std::vector<SqlValue>& old_vals, std::vector<SqlValue>& new_vals,
+    RowKey& out_new_key, bool is_top_level) {
+  BtreeDatabase* const db = DatabaseFor(table.database_index);
+  TransactionWriter* const writer = WriterFor(table.database_index);
+  if (db == nullptr || writer == nullptr) {
+    return std::unexpected(MakeFailure(
+        TriggerError(ErrorCode::Internal, "WITHOUT ROWID transaction writer is unavailable")));
+  }
+  const auto pk_id = ctx_.catalog->primary_key_index(table_id);
+  if (!pk_id.has_value()) {
+    return std::unexpected(MakeFailure(
+        TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+  }
+  const CatalogIndex& pk_idx = ctx_.catalog->index(*pk_id);
+  const RecordCodecOptions rec_opts = RecordOptionsFor(table.database_index);
+
+  // 1. Ordinary NOT NULL constraints.
+  for (std::size_t c = 0U; c < table.columns.size(); ++c) {
+    const CatalogColumn& col = table.columns[c];
+    if (col.is_generated() || !col.effective_not_null_conflict.has_value() ||
+        new_vals[c].type() != SqlValueType::Null) {
+      continue;
+    }
+    const ConflictAction nn_action = (effective_conflict != ConflictAction::Default)
+                                         ? effective_conflict
+                                         : *col.effective_not_null_conflict;
+    if (nn_action == ConflictAction::Replace) {
+      auto def = EvaluateColumnDefault(col);
+      if (!def.has_value()) {
+        return std::unexpected(std::move(def.error()));
+      }
+      if (def->type() != SqlValueType::Null) {
+        new_vals[c] = ApplyAffinity(std::move(*def), col.affinity);
+        continue;
+      }
+    } else if (nn_action == ConflictAction::Ignore) {
+      return 0U;
+    }
+    return std::unexpected(
+        MakeFailure(TriggerError(ErrorCode::Constraint,
+                                 "NOT NULL constraint failed: " + table.name + "." + col.name),
+                    FailureActionForConflict(nn_action),
+                    is_top_level ? std::optional{top_level_changes_} : std::nullopt));
+  }
+
+  // 2. STRICT types & generated columns.
+  if (table.strict) {
+    if (const auto st = CheckStrictRowTypes(table, new_vals, true); !st.has_value()) {
+      return std::unexpected(MakeFailure(st.error(), VmFailureAction::Abort));
+    }
+  }
+  if (table.has_generated_columns) {
+    if (auto gen = ComputeGeneratedColumnsForRow(table, new_vals, -1); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
+    for (std::size_t c = 0U; c < table.columns.size(); ++c) {
+      const CatalogColumn& col = table.columns[c];
+      if (!col.is_generated() || !col.effective_not_null_conflict.has_value() ||
+          new_vals[c].type() != SqlValueType::Null) {
+        continue;
+      }
+      const ConflictAction nn_action = (effective_conflict != ConflictAction::Default)
+                                           ? effective_conflict
+                                           : *col.effective_not_null_conflict;
+      if (nn_action == ConflictAction::Ignore) {
+        return 0U;
+      }
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::Constraint,
+                                   "NOT NULL constraint failed: " + table.name + "." + col.name),
+                      FailureActionForConflict(nn_action),
+                      is_top_level ? std::optional{top_level_changes_} : std::nullopt));
+    }
+  }
+  if (table.strict) {
+    if (const auto st = CheckStrictRowTypes(table, new_vals); !st.has_value()) {
+      return std::unexpected(MakeFailure(st.error(), VmFailureAction::Abort));
+    }
+  }
+
+  // 3. CHECK constraints.
+  for (const SchemaExpression& check : table.check_constraints) {
+    auto val = EvaluateSchemaExprOnCandidate(table, check, new_vals, -1);
+    if (!val.has_value()) {
+      return std::unexpected(std::move(val.error()));
+    }
+    if (EvaluateSqlTruth(*val) == SqlTruthValue::False) {
+      if (effective_conflict == ConflictAction::Ignore) {
+        return 0U;
+      }
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::Constraint, "CHECK constraint failed"),
+                      FailureActionForConflict(effective_conflict),
+                      is_top_level ? std::optional{top_level_changes_} : std::nullopt));
+    }
+  }
+
+  // 4. Uniqueness checks: Phase A (non-REPLACE) strictly before Phase B (REPLACE).
+  std::optional<TriggeredExecutionFailure> eval_failure;
+  const auto eval_old = [&](const SchemaExpression& expr_ref) -> Result<SqlValue> {
+    auto ev = EvaluateSchemaExprOnCandidate(table, expr_ref, old_vals, -1);
+    if (!ev.has_value()) {
+      eval_failure.emplace(std::move(ev.error()));
+      return std::unexpected(eval_failure->error);
+    }
+    return std::move(*ev);
+  };
+  const auto eval_new = [&](const SchemaExpression& expr_ref) -> Result<SqlValue> {
+    auto ev = EvaluateSchemaExprOnCandidate(table, expr_ref, new_vals, -1);
+    if (!ev.has_value()) {
+      eval_failure.emplace(std::move(ev.error()));
+      return std::unexpected(eval_failure->error);
+    }
+    return std::move(*ev);
+  };
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool check_replace = (pass == 1);
+    for (const IndexId idx_id : ctx_.catalog->table_indexes(table_id)) {
+      const CatalogIndex& idx = ctx_.catalog->index(idx_id);
+      if (!idx.unique) {
+        continue;
+      }
+      const ConflictAction idx_action = (effective_conflict != ConflictAction::Default)
+                                            ? effective_conflict
+                                            : idx.conflict_action.value_or(ConflictAction::Abort);
+      if ((idx_action == ConflictAction::Replace) != check_replace) {
+        continue;
+      }
+      auto hit = FindWithoutRowIdSecondaryConflictPk(*db, *ctx_.catalog, table_id, idx_id, new_vals,
+                                                     rec_opts, ctx_.registrations, eval_new);
+      if (!hit.has_value()) {
+        if (eval_failure.has_value()) {
+          return std::unexpected(std::move(*eval_failure));
+        }
+        return std::unexpected(MakeFailure(std::move(hit.error())));
+      }
+      if (!hit->has_value()) {
+        continue;
+      }
+      auto same_as_old =
+          WithoutRowIdPkKeysEqual(pk_idx, **hit, old_key.pk_values, ctx_.registrations);
+      if (!same_as_old.has_value()) {
+        return std::unexpected(MakeFailure(std::move(same_as_old.error())));
+      }
+      if (!*same_as_old) {
+        if (idx_action == ConflictAction::Ignore) {
+          return 0U;
+        }
+        return std::unexpected(MakeFailure(
+            TriggerError(ErrorCode::Constraint, FormatUniqueConstraintError(table, idx)),
+            FailureActionForConflict(idx_action),
+            is_top_level ? std::optional{top_level_changes_} : std::nullopt));
+      }
+    }
+  }
+
+  auto new_pk = ExtractWithoutRowIdPkValues(pk_idx, new_vals);
+  if (!new_pk.has_value()) {
+    return std::unexpected(MakeFailure(std::move(new_pk.error())));
+  }
+  const WithoutRowIdRowUpdate row_update{
+      .old_pk_values = old_key.pk_values,
+      .old_row_vals = old_vals,
+      .new_pk_values = *new_pk,
+      .new_row_vals = new_vals,
+  };
+  auto updated = UpdateWithoutRowIdRowInBtrees(*writer, *ctx_.catalog, table_id, row_update,
+                                               rec_opts, ctx_.registrations, eval_old, eval_new);
+  if (!updated.has_value()) {
+    if (eval_failure.has_value()) {
+      return std::unexpected(std::move(*eval_failure));
+    }
+    return std::unexpected(MakeFailure(std::move(updated.error())));
+  }
+  out_new_key = MakePkRowKey(std::move(*new_pk));
+  return 1U;
 }
 
 std::expected<SqlValue, TriggeredExecutionFailure> TriggerExecutor::EvaluateColumnDefault(
@@ -849,16 +1360,188 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ComputeGenerated
   return {};
 }
 
-// Computes conflicting rowids that ON CONFLICT REPLACE will delete (when recursive_triggers=ON
-// and table has DELETE triggers), ONLY after verifying NOT NULL, CHECK, and Phase A
-// non-REPLACE uniqueness constraints will pass.
-std::expected<std::vector<std::int64_t>, TriggeredExecutionFailure>
-TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTable& table,
-                                              ConflictAction effective_conflict,
-                                              std::span<const SqlValue> raw_candidate_values,
-                                              std::optional<std::int64_t> candidate_rowid,
-                                              std::optional<std::int64_t> excluded_rowid) {
-  std::vector<std::int64_t> conflict_rowids;
+// Computes conflicting row keys that ON CONFLICT REPLACE will delete, ONLY after verifying
+// NOT NULL, CHECK, and Phase A non-REPLACE uniqueness constraints will pass.
+std::expected<std::vector<RowKey>, TriggeredExecutionFailure>
+TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable& table,
+                                            ConflictAction effective_conflict,
+                                            std::span<const SqlValue> raw_candidate_values,
+                                            std::optional<std::int64_t> candidate_rowid,
+                                            const RowKey* excluded_key) {
+  std::vector<RowKey> conflict_keys;
+  if (table.without_rowid) {
+    if (effective_conflict != ConflictAction::Replace &&
+        !TableHasReplaceConstraint(*ctx_.catalog, table_id, table)) {
+      return conflict_keys;
+    }
+    BtreeDatabase* const db = DatabaseFor(table.database_index);
+    if (db == nullptr) {
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::Internal, "WITHOUT ROWID database is unavailable")));
+    }
+    const auto pk_id = ctx_.catalog->primary_key_index(table_id);
+    if (!pk_id.has_value()) {
+      return std::unexpected(MakeFailure(
+          TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+    }
+    const CatalogIndex& pk_idx = ctx_.catalog->index(*pk_id);
+    const RecordCodecOptions rec_opts = RecordOptionsFor(table.database_index);
+
+    std::vector<SqlValue> candidate_values = CloneValues(raw_candidate_values);
+    // Step 1: Verify NOT NULL on ordinary columns (with ON CONFLICT REPLACE defaults).
+    for (std::size_t c = 0U; c < table.columns.size(); ++c) {
+      const CatalogColumn& col = table.columns[c];
+      if (col.is_generated() || !col.effective_not_null_conflict.has_value() ||
+          candidate_values[c].type() != SqlValueType::Null) {
+        continue;
+      }
+      const ConflictAction nn_action = effective_conflict != ConflictAction::Default
+                                           ? effective_conflict
+                                           : *col.effective_not_null_conflict;
+      if (nn_action == ConflictAction::Replace &&
+          (col.missing_record_value != nullptr || col.default_expression.has_value())) {
+        auto def = EvaluateColumnDefault(col);
+        if (!def.has_value()) {
+          return std::unexpected(std::move(def.error()));
+        }
+        candidate_values[c] = ApplyAffinity(std::move(*def), col.affinity);
+      }
+      if (candidate_values[c].type() == SqlValueType::Null) {
+        return conflict_keys;
+      }
+    }
+    if (table.has_generated_columns) {
+      if (const auto strict_ord = CheckStrictRowTypes(table, candidate_values, true);
+          !strict_ord.has_value()) {
+        return conflict_keys;
+      }
+      if (auto gen = ComputeGeneratedColumnsForRow(table, candidate_values, -1); !gen.has_value()) {
+        return std::unexpected(std::move(gen.error()));
+      }
+      for (std::size_t c = 0U; c < table.columns.size(); ++c) {
+        if (table.columns[c].is_generated() &&
+            table.columns[c].effective_not_null_conflict.has_value() &&
+            candidate_values[c].type() == SqlValueType::Null) {
+          return conflict_keys;
+        }
+      }
+    }
+    if (const auto strict_ok = CheckStrictRowTypes(table, candidate_values);
+        !strict_ok.has_value()) {
+      return conflict_keys;
+    }
+    for (const SchemaExpression& check : table.check_constraints) {
+      auto val = EvaluateSchemaExprOnCandidate(table, check, candidate_values, -1);
+      if (!val.has_value()) {
+        return std::unexpected(std::move(val.error()));
+      }
+      if (EvaluateSqlTruth(*val) == SqlTruthValue::False) {
+        return conflict_keys;
+      }
+    }
+
+    std::optional<TriggeredExecutionFailure> eval_failure;
+    const auto eval_expr = [&](const SchemaExpression& expr_ref) -> Result<SqlValue> {
+      auto ev = EvaluateSchemaExprOnCandidate(table, expr_ref, candidate_values, -1);
+      if (!ev.has_value()) {
+        eval_failure.emplace(std::move(ev.error()));
+        return std::unexpected(eval_failure->error);
+      }
+      return std::move(*ev);
+    };
+
+    // Phase A: Check all non-REPLACE unique indexes first.
+    for (const IndexId idx_id : ctx_.catalog->table_indexes(table_id)) {
+      const CatalogIndex& idx = ctx_.catalog->index(idx_id);
+      if (!idx.unique) {
+        continue;
+      }
+      const ConflictAction idx_action = effective_conflict != ConflictAction::Default
+                                            ? effective_conflict
+                                            : idx.conflict_action.value_or(ConflictAction::Abort);
+      if (idx_action == ConflictAction::Replace) {
+        continue;
+      }
+      auto hit = FindWithoutRowIdSecondaryConflictPk(*db, *ctx_.catalog, table_id, idx_id,
+                                                     candidate_values, rec_opts, ctx_.registrations,
+                                                     eval_expr);
+      if (!hit.has_value()) {
+        if (eval_failure.has_value()) {
+          return std::unexpected(std::move(*eval_failure));
+        }
+        return std::unexpected(MakeFailure(std::move(hit.error())));
+      }
+      if (hit->has_value()) {
+        bool same_as_excl = false;
+        if (excluded_key != nullptr) {
+          auto eq =
+              WithoutRowIdPkKeysEqual(pk_idx, **hit, excluded_key->pk_values, ctx_.registrations);
+          if (!eq.has_value()) {
+            return std::unexpected(MakeFailure(std::move(eq.error())));
+          }
+          same_as_excl = *eq;
+        }
+        if (!same_as_excl) {
+          return conflict_keys;
+        }
+      }
+    }
+
+    // Phase B: Collect conflicting PKs for REPLACE unique indexes.
+    for (const IndexId idx_id : ctx_.catalog->table_indexes(table_id)) {
+      const CatalogIndex& idx = ctx_.catalog->index(idx_id);
+      if (!idx.unique) {
+        continue;
+      }
+      const ConflictAction idx_action = effective_conflict != ConflictAction::Default
+                                            ? effective_conflict
+                                            : idx.conflict_action.value_or(ConflictAction::Abort);
+      if (idx_action != ConflictAction::Replace) {
+        continue;
+      }
+      auto hit = FindWithoutRowIdSecondaryConflictPk(*db, *ctx_.catalog, table_id, idx_id,
+                                                     candidate_values, rec_opts, ctx_.registrations,
+                                                     eval_expr);
+      if (!hit.has_value()) {
+        if (eval_failure.has_value()) {
+          return std::unexpected(std::move(*eval_failure));
+        }
+        return std::unexpected(MakeFailure(std::move(hit.error())));
+      }
+      if (!hit->has_value()) {
+        continue;
+      }
+      auto& hit_pk = **hit;
+      if (excluded_key != nullptr) {
+        auto eq =
+            WithoutRowIdPkKeysEqual(pk_idx, hit_pk, excluded_key->pk_values, ctx_.registrations);
+        if (!eq.has_value()) {
+          return std::unexpected(MakeFailure(std::move(eq.error())));
+        }
+        if (*eq) {
+          continue;
+        }
+      }
+      bool dup = false;
+      for (const RowKey& existing : conflict_keys) {
+        auto eq = WithoutRowIdPkKeysEqual(pk_idx, existing.pk_values, hit_pk, ctx_.registrations);
+        if (!eq.has_value()) {
+          return std::unexpected(MakeFailure(std::move(eq.error())));
+        }
+        if (*eq) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        conflict_keys.push_back(MakePkRowKey(std::move(hit_pk)));
+      }
+    }
+    return conflict_keys;
+  }
+
+  const std::optional<std::int64_t> excluded_rowid =
+      excluded_key != nullptr ? std::optional<std::int64_t>{excluded_key->rowid} : std::nullopt;
   const bool need_replace_delete_triggers =
       ctx_.recursive_triggers &&
       TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::Delete, false);
@@ -867,7 +1550,7 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
   const bool need_replace_virtual_index =
       TableHasVirtualColumnIndex(*ctx_.catalog, table_id, table);
   if (!need_replace_delete_triggers && !need_replace_fks && !need_replace_virtual_index) {
-    return conflict_rowids;
+    return conflict_keys;
   }
 
   // Step 0: Pre-allocate candidate rowid if omitted/NULL so generated columns referencing IPK
@@ -931,7 +1614,7 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
     }
     if (candidate_values[c].type() == SqlValueType::Null) {
       // NOT NULL will fail or IGNORE; do NOT delete any conflicting rows prematurely.
-      return conflict_rowids;
+      return conflict_keys;
     }
   }
 
@@ -939,7 +1622,7 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
   if (table.has_generated_columns) {
     if (const auto strict_ord = CheckStrictRowTypes(table, candidate_values, true);
         !strict_ord.has_value()) {
-      return conflict_rowids;
+      return conflict_keys;
     }
     if (auto gen = ComputeGeneratedColumnsForRow(table, candidate_values, effective_rowid);
         !gen.has_value()) {
@@ -949,12 +1632,12 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
       if (table.columns[c].is_generated() &&
           table.columns[c].effective_not_null_conflict.has_value() &&
           candidate_values[c].type() == SqlValueType::Null) {
-        return conflict_rowids;
+        return conflict_keys;
       }
     }
   }
   if (const auto strict_ok = CheckStrictRowTypes(table, candidate_values); !strict_ok.has_value()) {
-    return conflict_rowids;
+    return conflict_keys;
   }
 
   // Step 2: Check CHECK constraints; if any fails, let fast-path handle without premature delete.
@@ -963,13 +1646,8 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
     if (!val.has_value()) {
       return std::unexpected(std::move(val.error()));
     }
-    if (val->type() != SqlValueType::Null) {
-      const SqlValue num = ApplyAffinity(val->Clone(), TypeAffinity::Numeric);
-      const auto iv = num.integer_value();
-      const auto rv = num.real_value();
-      if ((iv.has_value() && *iv == 0) || (rv.has_value() && *rv == 0.0)) {
-        return conflict_rowids;
-      }
+    if (EvaluateSqlTruth(*val) == SqlTruthValue::False) {
+      return conflict_keys;
     }
   }
 
@@ -982,7 +1660,7 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
                        "ON CONFLICT REPLACE on table shadowing rowid, _rowid_, and oid is not "
                        "supported with triggers or foreign keys")));
     }
-    return conflict_rowids;
+    return conflict_keys;
   }
   const std::string& rowid_ref = *rowid_ref_opt;
 
@@ -1079,8 +1757,8 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
       return std::unexpected(std::move(exists.error()));
     }
     if (exists->has_value()) {
-      return conflict_rowids;  // Phase A rowid conflict -> abort/ignore before any REPLACE
-                               // delete.
+      return conflict_keys;  // Phase A rowid conflict -> abort/ignore before any REPLACE
+                             // delete.
     }
   }
   for (const IndexId idx_id : ctx_.catalog->table_indexes(table_id)) {
@@ -1099,8 +1777,8 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
       return std::unexpected(std::move(hits.error()));
     }
     if (!hits->empty()) {
-      return conflict_rowids;  // Phase A unique conflict -> abort/ignore before any REPLACE
-                               // delete.
+      return conflict_keys;  // Phase A unique conflict -> abort/ignore before any REPLACE
+                             // delete.
     }
   }
 
@@ -1109,8 +1787,10 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
     if (excluded_rowid.has_value() && rid == *excluded_rowid) {
       return;
     }
-    if (std::ranges::find(conflict_rowids, rid) == conflict_rowids.end()) {
-      conflict_rowids.push_back(rid);
+    const bool already = std::ranges::any_of(
+        conflict_keys, [rid](const RowKey& existing) { return existing.rowid == rid; });
+    if (!already) {
+      conflict_keys.push_back(MakeRowIdKey(rid));
     }
   };
   if (rowid_action == ConflictAction::Replace && candidate_rowid.has_value()) {
@@ -1141,7 +1821,7 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
       add_conflict(rid);
     }
   }
-  return conflict_rowids;
+  return conflict_keys;
 }
 
 std::expected<MaterializedInsertSource, TriggeredExecutionFailure>
@@ -1202,6 +1882,7 @@ std::expected<ResolvedDmlTarget, TriggeredExecutionFailure> TriggerExecutor::Res
         MakeFailure(TriggerError(ErrorCode::Generic, "invalid target table name")));
   }
   std::optional<SchemaScope> schema_scope;
+  std::optional<std::uint16_t> db_index;
   if (qname.parts.size() == 2U) {
     if (inside_trigger) {
       return std::unexpected(MakeFailure(TriggerError(
@@ -1215,8 +1896,13 @@ std::expected<ResolvedDmlTarget, TriggeredExecutionFailure> TriggerExecutor::Res
     }
     if (CatalogNamesEqual(*schema, "temp")) {
       schema_scope = SchemaScope::Temp;
+      db_index = kTempDatabaseIndex;
     } else if (CatalogNamesEqual(*schema, ctx_.catalog->schema_name())) {
       schema_scope = SchemaScope::Main;
+      db_index = kMainDatabaseIndex;
+    } else if (const auto resolved_db = ctx_.catalog->FindSchemaDatabaseIndex(*schema);
+               resolved_db.has_value()) {
+      db_index = resolved_db;
     } else {
       return std::unexpected(
           MakeFailure(TriggerError(ErrorCode::Generic, "no such table: " + *schema)));
@@ -1226,7 +1912,11 @@ std::expected<ResolvedDmlTarget, TriggeredExecutionFailure> TriggerExecutor::Res
   if (!name.has_value()) {
     return std::unexpected(MakeFailure(std::move(name.error())));
   }
-  return ResolvedDmlTarget{.schema = schema_scope, .name = std::move(*name)};
+  return ResolvedDmlTarget{
+      .schema = schema_scope,
+      .database_index = db_index,
+      .name = std::move(*name),
+  };
 }
 
 }  // namespace trigger_internal
@@ -1483,8 +2173,10 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
   }
   const bool any_virtual_table = std::ranges::any_of(
       catalog->tables(), [](const CatalogTable& tbl) { return tbl.has_virtual_columns; });
+  const bool any_without_rowid_table = std::ranges::any_of(
+      catalog->tables(), [](const CatalogTable& tbl) { return tbl.without_rowid; });
   if (catalog->triggers().empty() && !foreign_keys && !has_upsert_or_returning &&
-      !any_virtual_table) {
+      !any_virtual_table && !any_without_rowid_table) {
     return std::unique_ptr<TriggeredMutation>{};
   }
   std::optional<ViewId> matched_view;
@@ -1495,16 +2187,19 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     if (qname.parts.empty() || qname.parts.size() > 2U) {
       return false;
     }
-    std::optional<SchemaScope> target_schema;
+    std::optional<std::uint16_t> explicit_db;
     if (qname.parts.size() == 2U) {
       auto schema = DequoteIdent(tree, qname.parts.front());
       if (!schema.has_value()) {
         return false;
       }
       if (CatalogNamesEqual(*schema, "temp")) {
-        target_schema = SchemaScope::Temp;
+        explicit_db = kTempDatabaseIndex;
       } else if (CatalogNamesEqual(*schema, catalog->schema_name())) {
-        target_schema = SchemaScope::Main;
+        explicit_db = kMainDatabaseIndex;
+      } else if (const auto resolved_db = catalog->FindSchemaDatabaseIndex(*schema);
+                 resolved_db.has_value()) {
+        explicit_db = resolved_db;
       } else {
         return false;
       }
@@ -1513,7 +2208,7 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     if (!target_name.has_value()) {
       return std::unexpected(std::move(target_name.error()));
     }
-    if (!target_schema.has_value() || *target_schema == SchemaScope::Temp) {
+    if (!explicit_db.has_value() || *explicit_db == kTempDatabaseIndex) {
       if (const auto temp_view_id = catalog->FindView(*target_name, SchemaScope::Temp);
           temp_view_id.has_value()) {
         if (TableHasAnyTriggerFor(*catalog, catalog->view(*temp_view_id).name, event, true,
@@ -1523,22 +2218,27 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
         }
         return false;
       }
-      if (target_schema == SchemaScope::Temp) {
+    }
+    if (!explicit_db.has_value() || *explicit_db == kMainDatabaseIndex) {
+      if (const auto view_id = catalog->FindView(*target_name, SchemaScope::Main);
+          view_id.has_value()) {
+        if (TableHasAnyTriggerFor(*catalog, catalog->view(*view_id).name, event, true, updated_cols,
+                                  SchemaScope::Main)) {
+          matched_view = *view_id;
+          return true;
+        }
         return false;
       }
     }
-    if (const auto view_id = catalog->FindView(*target_name, SchemaScope::Main);
-        view_id.has_value()) {
-      if (TableHasAnyTriggerFor(*catalog, catalog->view(*view_id).name, event, true, updated_cols,
-                                SchemaScope::Main)) {
-        matched_view = *view_id;
-        return true;
-      }
-      return false;
-    }
-    if (const auto table_id = catalog->FindTable(*target_name); table_id.has_value()) {
+    const std::optional<TableId> table_id = explicit_db.has_value()
+                                                ? catalog->FindTable(*target_name, *explicit_db)
+                                                : catalog->FindTable(*target_name);
+    if (table_id.has_value()) {
       matched_table = *table_id;
       const CatalogTable& table = catalog->table(*table_id);
+      if (table.without_rowid) {
+        return true;
+      }
       if (table.database_index != kMainDatabaseIndex) {
         return false;
       }
@@ -1570,7 +2270,9 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
       return std::unexpected(std::move(res.error()));
     }
     matched = *res;
-    publishes_last_insert_rowid = matched && !matched_view.has_value();
+    publishes_last_insert_rowid =
+        matched && !matched_view.has_value() &&
+        !(matched_table.has_value() && catalog->table(*matched_table).without_rowid);
   } else if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
     std::vector<std::string> cols;
     cols.reserve(upd->assignments.size());
@@ -1674,6 +2376,9 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
   auto result = std::make_unique<TriggeredMutation>();
   result->catalog = catalog;
   result->required_catalog_version = catalog->version();
+  if (matched_table.has_value()) {
+    result->target_database_index = catalog->table(*matched_table).database_index;
+  }
   result->sql = std::string{tree.source().bytes()};
   result->parameter_names = std::move(params->first);
   result->parameter_occurrences = std::move(params->second);

@@ -33,6 +33,7 @@ struct TriggeredParameterOccurrence {
 struct TriggeredMutation {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
+  std::uint16_t target_database_index = kMainDatabaseIndex;
   std::string sql{};
   std::vector<std::optional<std::string>> parameter_names{};
   std::vector<TriggeredParameterOccurrence> parameter_occurrences{};
@@ -47,6 +48,8 @@ struct TriggeredExecutionContext {
   std::uint64_t catalog_generation = 0;
   BtreeDatabase* database = nullptr;
   TransactionWriter* writer = nullptr;
+  std::span<const VmAttachedDatabase> extra_databases{};
+  std::uint32_t schema_format = 4U;
   TemporaryStorageFactory* temporary_storage = nullptr;
   std::atomic<bool>* interrupted = nullptr;
   bool recursive_triggers = false;
@@ -110,7 +113,8 @@ ExecuteTriggeredMutation(const TriggeredExecutionContext& context,
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
     const std::optional<std::string>& target_table,
-    const SessionRegistrationSnapshot* registrations = nullptr);
+    const SessionRegistrationSnapshot* registrations = nullptr,
+    std::span<const VmAttachedDatabase> extra_databases = {});
 
 }  // namespace modern_sqlite::session_detail
 

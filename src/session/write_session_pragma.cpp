@@ -871,12 +871,12 @@ class LiveIntegrityRunner final {
                                                      const CatalogIndex& idx,
                                                      IndexComparisonInfo full_cmp) {
     if (idx.partial_predicate.has_value()) {
-      if (tbl.without_rowid) {
-        return {};
-      }
-      const auto rowid_ref = trigger_internal::RowIdReferenceForTable(tbl);
-      if (!rowid_ref.has_value()) {
-        return {};
+      std::optional<std::string> rowid_ref;
+      if (!tbl.without_rowid) {
+        rowid_ref = trigger_internal::RowIdReferenceForTable(tbl);
+        if (!rowid_ref.has_value()) {
+          return {};
+        }
       }
       auto idx_cursor =
           IndexBtreeCursor::Open(database_, PageNumber{idx.root_page.value}, std::move(full_cmp));
@@ -896,6 +896,9 @@ class LiveIntegrityRunner final {
         if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
           sql.append(QuoteIdent(tbl.columns[col_id->value].name));
         } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
+          if (!rowid_ref.has_value()) {
+            return {};
+          }
           sql.append(*rowid_ref);
         } else {
           const auto& expr = std::get<SchemaExpression>(term.target);
@@ -2007,6 +2010,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
   }
 
   // Helper to run a read-snapshot callback with refreshed catalog.
+  std::span<const VmAttachedDatabase> active_extra_reads{};
   const auto with_read_snapshot = [&](auto&& fn) -> Result<std::vector<std::vector<SqlValue>>> {
     auto read_stmt = ctx.coordinator->BeginStatement(
         TransactionStatementOptions{.access = StatementAccess::Read});
@@ -2046,7 +2050,9 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
     if (ctx.attached_dbs != nullptr) {
       ctx.attached_dbs->RecordLoadedCatalogCookies();
     }
+    active_extra_reads = extra_reads.vm_views;
     auto result = fn();
+    active_extra_reads = {};
     if (!result.has_value()) {
       [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(result.error().code());
       auto rolled = read_stmt->Rollback(result.error().code());
@@ -2100,9 +2106,9 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
 
     case BoundPragmaKind::ForeignKeyCheck:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
-        auto checked = ExecuteForeignKeyCheck(*ctx.catalog, *ctx.catalog_generation, *ctx.database,
-                                              ctx.temporary_storage, ctx.interrupted,
-                                              pragma.target_name, ctx.registrations);
+        auto checked = ExecuteForeignKeyCheck(
+            *ctx.catalog, *ctx.catalog_generation, *ctx.database, ctx.temporary_storage,
+            ctx.interrupted, pragma.target_name, ctx.registrations, active_extra_reads);
         if (!checked.has_value()) {
           return std::unexpected(std::move(checked.error()));
         }

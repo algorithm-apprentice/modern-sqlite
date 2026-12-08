@@ -396,6 +396,7 @@ struct WriteCursorDescriptor {
   bool unique_not_null = false;
   bool pending_root = false;
   bool emits_update_hook = false;
+  bool without_rowid_index = false;
   WriteCursorStorageKind storage = WriteCursorStorageKind::RowIdTable;
   std::uint16_t database_index = 0;
 };
@@ -597,6 +598,7 @@ struct SeekRowIdInstruction {
 struct SeekTableRowIdInstruction {
   CursorId cursor;
   RegisterId key;
+  std::uint32_t without_rowid_pk_count = 0;
 };
 
 enum class IndexSeekMode : std::uint8_t {

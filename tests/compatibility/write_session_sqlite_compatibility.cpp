@@ -1094,10 +1094,15 @@ void VerifyUnsupportedMutationBoundaries(const std::filesystem::path& path) {
     ExecuteModern(session, "INSERT INTO Indexed VALUES(2,'two')");
     ExecuteModern(session, "UPDATE Indexed SET id=3,value='changed' WHERE id=1");
     ExecuteModern(session, "DELETE FROM Indexed WHERE id=2");
-    const auto prepared =
-        session.Prepare(modern_sqlite::Utf8View{"DELETE FROM Wr WHERE key='key'"});
-    if (prepared.has_value() || prepared.error().code() != modern_sqlite::ErrorCode::Generic) {
-      throw std::runtime_error{"Modern accepted an unsupported WITHOUT ROWID mutation"};
+    const auto bad_rowid =
+        session.Prepare(modern_sqlite::Utf8View{"UPDATE Wr SET rowid=1 WHERE key='key'"});
+    if (bad_rowid.has_value() || bad_rowid.error().code() != modern_sqlite::ErrorCode::Generic) {
+      throw std::runtime_error{"Modern accepted an invalid rowid mutation on WITHOUT ROWID"};
+    }
+    const auto bad_schema =
+        session.Prepare(modern_sqlite::Utf8View{"DELETE FROM sqlite_schema WHERE name='Wr'"});
+    if (bad_schema.has_value() || bad_schema.error().code() != modern_sqlite::ErrorCode::Generic) {
+      throw std::runtime_error{"Modern accepted an unsupported sqlite_schema mutation"};
     }
   }
   const Database sqlite{path, kReadOnlyFlags};
@@ -5227,6 +5232,104 @@ void VerifyPartialIndexesInterop(const std::filesystem::path& modern_path,
   }
 }
 
+void VerifyWithoutRowIdWritesInterop(const std::filesystem::path& modern_path,
+                                     const std::filesystem::path& sqlite_path) {
+  // Phase 1: Modern SQLite creates WITHOUT ROWID tables (composite DESC/NOCASE PK, UNIQUE
+  // autoindex, explicit secondary + partial indexes, generated columns, FK cascade), mutates via
+  // INSERT/UPDATE/DELETE/UPSERT/VACUUM, and pinned SQLite verifies integrity_check and queries.
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+    ExecuteModern(modern, "PRAGMA foreign_keys = ON");
+    ExecuteModern(modern,
+                  "CREATE TABLE wr("
+                  "  k1 INT,"
+                  "  k2 TEXT COLLATE NOCASE,"
+                  "  u TEXT UNIQUE,"
+                  "  v REAL,"
+                  "  s INT GENERATED ALWAYS AS (k1 * 10) STORED,"
+                  "  PRIMARY KEY(k1 DESC, k2)"
+                  ") WITHOUT ROWID");
+    ExecuteModern(modern, "CREATE INDEX idx_wr_v ON wr(v)");
+    ExecuteModern(modern, "CREATE UNIQUE INDEX idx_wr_u_pos ON wr(u) WHERE v > 0");
+    ExecuteModern(modern,
+                  "CREATE TABLE wr_child("
+                  "  cid TEXT PRIMARY KEY,"
+                  "  p1 INT,"
+                  "  p2 TEXT COLLATE NOCASE,"
+                  "  FOREIGN KEY(p1, p2) REFERENCES wr(k1, k2) ON UPDATE CASCADE ON DELETE CASCADE"
+                  ") WITHOUT ROWID");
+    ExecuteModern(modern,
+                  "INSERT INTO wr(k1, k2, u, v) VALUES "
+                  "(1, 'beta', 'u1', 2.0), (3, 'Alpha', 'u2', 5.0), (2, 'gamma', 'u3', -1.0)");
+    ExecuteModern(modern, "INSERT INTO wr_child VALUES ('c1', 1, 'beta'), ('c2', 3, 'ALPHA')");
+    ExecuteModern(modern,
+                  "INSERT INTO wr(k1, k2, u, v) VALUES (3, 'alpha', 'u2', 9.0) "
+                  "ON CONFLICT(k1, k2) DO UPDATE SET v = excluded.v");
+    ExecuteModern(modern, "UPDATE wr SET k1 = 4, k2 = 'BETA' WHERE k1 = 1 AND k2 = 'beta'");
+    ExecuteModern(modern, "DELETE FROM wr WHERE k1 = 2");
+    ExecuteModern(modern, "ANALYZE");
+    ExecuteModern(modern, "VACUUM");
+  }
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(k1||':'||k2||':'||u||':'||CAST(v AS INT)||':'||s, ',') "
+                  "FROM (SELECT k1, k2, u, v, s FROM wr ORDER BY k1 DESC, k2)") !=
+        "4:BETA:u1:2:40,3:Alpha:u2:9:30") {
+      throw std::runtime_error{"SQLite read mismatch on Modern-created WITHOUT ROWID table"};
+    }
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(k1||':'||k2, ',') "
+                  "FROM (SELECT k1, k2 FROM wr INDEXED BY idx_wr_v ORDER BY v)") !=
+        "4:BETA,3:Alpha") {
+      throw std::runtime_error{"SQLite secondary index mismatch on Modern WITHOUT ROWID table"};
+    }
+    if (QueryText(sqlite.get(), "SELECT group_concat(cid||':'||p1||':'||p2, ',') FROM wr_child") !=
+        "c1:4:BETA,c2:3:ALPHA") {
+      throw std::runtime_error{"SQLite FK cascade mismatch on Modern WITHOUT ROWID tables"};
+    }
+  }
+
+  // Phase 2: Pinned SQLite creates WITHOUT ROWID table + secondary/partial indexes; Modern mutates
+  // (INSERT, OR REPLACE, PK UPDATE, DELETE, CREATE INDEX backfill); SQLite verifies
+  // integrity_check.
+  {
+    const Database sqlite{sqlite_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "CREATE TABLE rev(a INT, b TEXT, c INT, PRIMARY KEY(a DESC, b)) WITHOUT ROWID;"
+                  "CREATE INDEX idx_rev_c ON rev(c);"
+                  "CREATE UNIQUE INDEX idx_rev_b_pos ON rev(b) WHERE c > 0;"
+                  "INSERT INTO rev VALUES (1, 'x', 10), (2, 'y', 20), (3, 'x', -5);");
+    VerifyIntegrity(sqlite.get());
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_path.string()));
+    ExecuteModern(modern, "INSERT INTO rev VALUES (4, 'z', 30)");
+    ExecuteModern(modern, "INSERT OR REPLACE INTO rev VALUES (5, 'x', 15)");
+    ExecuteModern(modern, "UPDATE rev SET a = 6, c = 25 WHERE a = 2 AND b = 'y'");
+    ExecuteModern(modern, "DELETE FROM rev WHERE a = 3");
+    ExecuteModern(modern, "CREATE INDEX idx_rev_a_only ON rev(a)");
+  }
+  {
+    const Database sqlite{sqlite_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(a||':'||b||':'||c, ',') "
+                  "FROM (SELECT a, b, c FROM rev ORDER BY a DESC, b)") != "6:y:25,5:x:15,4:z:30") {
+      throw std::runtime_error{"SQLite read mismatch after Modern DML on SQLite WITHOUT ROWID"};
+    }
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(a||':'||b, ',') "
+                  "FROM (SELECT a, b FROM rev INDEXED BY idx_rev_a_only)") != "4:z,5:x,6:y") {
+      throw std::runtime_error{
+          "SQLite read mismatch on Modern-created index over SQLite WITHOUT ROWID"};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -5250,7 +5353,7 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 19> kNonPageCaseIds{
+constexpr std::array<std::string_view, 20> kNonPageCaseIds{
     "alter-table",
     "analyze-stored-indexes",
     "concurrent-locking",
@@ -5270,9 +5373,10 @@ constexpr std::array<std::string_view, 19> kNonPageCaseIds{
     "views-and-triggers",
     "wal-interop",
     "window-functions",
+    "without-rowid-writes",
 };
 
-constexpr std::array<std::string_view, 43> kAllCaseIds{
+constexpr std::array<std::string_view, 44> kAllCaseIds{
     "alter-table",
     "alternating-ownership",
     "analyze-existing-stat1",
@@ -5316,6 +5420,7 @@ constexpr std::array<std::string_view, 43> kAllCaseIds{
     "views-and-triggers",
     "wal-interop",
     "window-functions",
+    "without-rowid-writes",
 };
 
 struct CommandLineOptions {
@@ -5486,6 +5591,9 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
   } else if (case_id == "partial-indexes") {
     VerifyPartialIndexesInterop(directory.DatabasePath("partial-modern"),
                                 directory.DatabasePath("partial-sqlite"));
+  } else if (case_id == "without-rowid-writes") {
+    VerifyWithoutRowIdWritesInterop(directory.DatabasePath("wr-modern"),
+                                    directory.DatabasePath("wr-sqlite"));
   } else if (case_id == "real-affinity-rounding") {
     VerifyRealAffinityRounding(directory.DatabasePath("real-affinity-rounding"));
   } else {

@@ -202,9 +202,9 @@ LoweringResult<void> PlanLowerer::AllocateGlobalLimitRegisters() {
   return {};
 }
 
-LoweringResult<void> PlanLowerer::AllocateIndexAccessRegisters(std::size_t key_count,
-                                                               bool table_lookup,
-                                                               bool two_pass_null_order) {
+LoweringResult<void> PlanLowerer::AllocateIndexAccessRegisters(
+    std::size_t key_count, bool table_lookup, bool two_pass_null_order,
+    std::uint32_t minimum_lookup_registers) {
   if (key_count != 0U) {
     auto key = AllocateRegisters(key_count);
     if (!key.has_value()) {
@@ -220,12 +220,29 @@ LoweringResult<void> PlanLowerer::AllocateIndexAccessRegisters(std::size_t key_c
     }
     read_registers_->index_null_pass = *pass;
   }
-  if (table_lookup && !read_registers_->index_rowid_register.has_value()) {
-    auto rowid = AllocateRegisters(1);
-    if (!rowid.has_value()) {
-      return std::unexpected(std::move(rowid.error()));
+  if (table_lookup) {
+    std::uint32_t needed_regs = std::max<std::uint32_t>(1U, minimum_lookup_registers);
+    if (index_scan_ != nullptr && bound_select_ != nullptr && bound_select_->catalog() != nullptr &&
+        index_scan_->table.value < bound_select_->catalog()->tables().size()) {
+      const CatalogTable& tbl = bound_select_->catalog()->table(index_scan_->table);
+      if (tbl.without_rowid) {
+        if (const auto pk_id = bound_select_->catalog()->primary_key_index(index_scan_->table);
+            pk_id.has_value()) {
+          needed_regs = std::max(
+              needed_regs,
+              static_cast<std::uint32_t>(bound_select_->catalog()->index(*pk_id).key_term_count));
+        }
+      }
     }
-    read_registers_->index_rowid_register = *rowid;
+    if (!read_registers_->index_rowid_register.has_value() ||
+        needed_regs > read_registers_->index_lookup_register_capacity) {
+      auto rowid = AllocateRegisters(needed_regs);
+      if (!rowid.has_value()) {
+        return std::unexpected(std::move(rowid.error()));
+      }
+      read_registers_->index_rowid_register = *rowid;
+      read_registers_->index_lookup_register_capacity = needed_regs;
+    }
   }
   return {};
 }
@@ -268,6 +285,7 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
     std::span<const StreamingCorePlan> cores) {
   std::size_t maximum_keys = 0;
   bool table_lookup = false;
+  std::uint32_t max_lookup_regs = 1U;
   bool two_pass_null_order = false;
   bool needs_in_key = false;
   for (const StreamingCorePlan& core : cores) {
@@ -294,7 +312,22 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
       key_count = std::max(key_count, core.index_scan->equalities.size() + 1U);
     }
     maximum_keys = std::max(maximum_keys, key_count);
-    table_lookup = table_lookup || !core.index_scan->covering;
+    if (!core.index_scan->covering) {
+      table_lookup = true;
+      if (bound_select_ != nullptr && bound_select_->catalog() != nullptr &&
+          core.index_scan->table.value < bound_select_->catalog()->tables().size()) {
+        const CatalogTable& tbl = bound_select_->catalog()->table(core.index_scan->table);
+        if (tbl.without_rowid) {
+          if (const auto pk_id =
+                  bound_select_->catalog()->primary_key_index(core.index_scan->table);
+              pk_id.has_value()) {
+            max_lookup_regs = std::max(
+                max_lookup_regs,
+                static_cast<std::uint32_t>(bound_select_->catalog()->index(*pk_id).key_term_count));
+          }
+        }
+      }
+    }
     two_pass_null_order = two_pass_null_order || core.index_scan->two_pass_null_order ||
                           core.index_scan->like_blob_fallback;
   }
@@ -305,7 +338,8 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
     }
     read_registers_->in_key_register = *in_key;
   }
-  return AllocateIndexAccessRegisters(maximum_keys, table_lookup, two_pass_null_order);
+  return AllocateIndexAccessRegisters(maximum_keys, table_lookup, two_pass_null_order,
+                                      max_lookup_regs);
 }
 
 bool PlanLowerer::RowIdRangeHasEnd(const PhysicalRowIdRangeNode& range) noexcept {
@@ -1125,12 +1159,28 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
           }
           source.in_key_register = *in_key;
         }
-        if (!scan->covering && !read_registers_->index_rowid_register.has_value()) {
-          auto rowid = AllocateRegisters(1);
-          if (!rowid.has_value()) {
-            return std::unexpected(std::move(rowid.error()));
+        if (!scan->covering) {
+          std::uint32_t needed_regs = 1U;
+          if (bound_select_ != nullptr && bound_select_->catalog() != nullptr &&
+              scan->table.value < bound_select_->catalog()->tables().size()) {
+            const CatalogTable& tbl = bound_select_->catalog()->table(scan->table);
+            if (tbl.without_rowid) {
+              if (const auto pk_id = bound_select_->catalog()->primary_key_index(scan->table);
+                  pk_id.has_value()) {
+                needed_regs = static_cast<std::uint32_t>(
+                    bound_select_->catalog()->index(*pk_id).key_term_count);
+              }
+            }
           }
-          read_registers_->index_rowid_register = *rowid;
+          if (!read_registers_->index_rowid_register.has_value() ||
+              needed_regs > read_registers_->index_lookup_register_capacity) {
+            auto rowid = AllocateRegisters(needed_regs);
+            if (!rowid.has_value()) {
+              return std::unexpected(std::move(rowid.error()));
+            }
+            read_registers_->index_rowid_register = *rowid;
+            read_registers_->index_lookup_register_capacity = needed_regs;
+          }
         }
       } else if (const auto* range = std::get_if<PhysicalRowIdRangeNode>(&source.access->payload);
                  range != nullptr && RowIdRangeHasEnd(*range)) {

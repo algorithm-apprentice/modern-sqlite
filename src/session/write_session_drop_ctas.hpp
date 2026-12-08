@@ -21,6 +21,8 @@ namespace modern_sqlite::session_detail {
 struct DropExecutionContext {
   BtreeDatabase* database = nullptr;
   TransactionWriter* writer = nullptr;
+  BtreeDatabase* main_database = nullptr;
+  TransactionWriter* main_writer = nullptr;
   CatalogSnapshotPtr current_catalog{};
   std::uint64_t catalog_generation = 0U;
   std::uint32_t schema_format = 4U;
@@ -33,6 +35,7 @@ struct DropExecutionContext {
   std::int64_t deferred_imm_fk_violations = 0;
   const SessionRegistrationSnapshot* registrations = nullptr;
   const VmUpdateHook* update_hook = nullptr;
+  std::span<const VmAttachedDatabase> extra_databases{};
 };
 
 struct DropExecutionOutcome {

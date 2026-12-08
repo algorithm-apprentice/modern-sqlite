@@ -253,8 +253,9 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
       cp0 == nullptr || af0 == nullptr || cp1 == nullptr || af1 == nullptr || open_idx == nullptr ||
       seek_idx == nullptr || lc_hi == nullptr || jnn_hi == nullptr || cp_hi == nullptr ||
       af_hi == nullptr || chk1 == nullptr || rf_rid1 == nullptr || open_tbl == nullptr ||
-      seek_tbl1 == nullptr || jmp_body == nullptr || chk2 == nullptr || rf_rid2 == nullptr ||
-      seek_tbl2 == nullptr) {
+      seek_tbl1 == nullptr || seek_tbl1->without_rowid_pk_count != 0U || jmp_body == nullptr ||
+      chk2 == nullptr || rf_rid2 == nullptr || seek_tbl2 == nullptr ||
+      seek_tbl2->without_rowid_pk_count != 0U) {
     return false;
   }
   const auto lo_val = program_->constant(lc_lo->constant).integer_value();

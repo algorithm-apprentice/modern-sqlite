@@ -1104,9 +1104,9 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
         return std::unexpected(std::move(checked.error()));
       }
     }
-    if (auto sought =
-            EmitIndexTableLookup(AssumeValue(builder_), index_cursor, table_cursor,
-                                 AssumeValue(read_registers_->index_rowid_register), true);
+    if (auto sought = EmitIndexTableLookup(AssumeValue(builder_), index_cursor, table_cursor,
+                                           AssumeValue(read_registers_->index_rowid_register), true,
+                                           read_registers_->index_lookup_pk_count);
         !sought.has_value()) {
       return sought;
     }
@@ -1137,7 +1137,8 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     }
   }
   if (auto sought = EmitIndexTableLookup(AssumeValue(builder_), index_cursor, table_cursor,
-                                         AssumeValue(read_registers_->index_rowid_register));
+                                         AssumeValue(read_registers_->index_rowid_register), false,
+                                         read_registers_->index_lookup_pk_count);
       !sought.has_value()) {
     return sought;
   }
