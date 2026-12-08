@@ -1522,14 +1522,16 @@ TEST(WriteSession, EnforcesStatementLifecycleResetAndBusyRules) {
   ExecuteDone(session, "INSERT INTO Items VALUES(1,'one')");
   ExecuteDone(session, "INSERT INTO Items VALUES(2,'two')");
 
-  WriteStatement select = PrepareOne(session, "SELECT id FROM Items");
+  WriteStatement select = PrepareOne(session, "SELECT id FROM Items ORDER BY id");
   EXPECT_EQ(WriteStep::Row, TakeValue(select.Step()));
-  WriteStatement blocked = PrepareOne(session, "DELETE FROM Items WHERE id=2");
-  const auto busy = blocked.Step();
-  ASSERT_FALSE(busy.has_value());
-  EXPECT_EQ(ErrorCode::Busy, busy.error().code());
+  EXPECT_EQ(1, select.row()[0].integer_value());
+  // Interleaved DELETE on the same table succeeds while SELECT is mid-row;
+  // row 2 is deleted so the next step finishes cleanly.
+  WriteStatement interleaved = PrepareOne(session, "DELETE FROM Items WHERE id=2");
+  EXPECT_EQ(WriteStep::Done, TakeValue(interleaved.Step()));
+  EXPECT_EQ(WriteStep::Done, TakeValue(select.Step()));
   RequireStatus(select.Reset());
-  EXPECT_EQ(WriteStep::Done, TakeValue(blocked.Step()));
+  RequireStatus(interleaved.Reset());
 
   WriteStatement reusable = PrepareOne(session, "INSERT INTO Items VALUES(?1,?2)");
   RequireStatus(reusable.Bind(1, SqlValue::Integer(3)));
@@ -3221,6 +3223,218 @@ TEST(WriteSession, PreparedReadCacheReusesProgramsRecyclesVmsAndInvalidatesClean
     ASSERT_EQ(WriteStep::Row, TakeValue(st.Step()));
     EXPECT_EQ(100 + i, st.row()[0].integer_value());
     RequireStatus(st.Finalize());
+  }
+}
+
+TEST(WriteSession, InterleavedReadWriteTransactionsSavepointsAndSchemaInRollbackAndWal) {
+  for (const bool use_wal : {false, true}) {
+    SCOPED_TRACE(use_wal ? "wal" : "rollback");
+    TemporaryDirectory dir;
+    WriteSession session = TakeValue(WriteSession::Open(dir.DatabasePath().string()));
+    if (use_wal) {
+      const auto mode = QueryRows(session, "PRAGMA journal_mode = wal");
+      ASSERT_EQ(1U, mode.size());
+      EXPECT_EQ("wal", mode[0][0].text_value()->bytes());
+    }
+    ExecuteDone(session, "PRAGMA cache_size = 8");
+    ExecuteDone(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v TEXT)");
+    ExecuteDone(session, "CREATE INDEX idx_t_k ON t(k)");
+    ExecuteDone(session, "CREATE TABLE other(x INT)");
+    for (int i = 1; i <= 10; ++i) {
+      ExecuteDone(session, "INSERT INTO t VALUES (" + std::to_string(i) + ", " +
+                               std::to_string(i * 10) + ", 'v" + std::to_string(i) + "')");
+    }
+
+    // 1. Interleaved SELECT + SELECT + UPDATE/DELETE/INSERT on same table (full scan + index
+    // range).
+    {
+      WriteStatement s_tbl = PrepareOne(session, "SELECT id, v FROM t ORDER BY id");
+      WriteStatement s_idx =
+          PrepareOne(session, "SELECT k, id FROM t WHERE k >= 20 AND k <= 80 ORDER BY k");
+      ASSERT_EQ(WriteStep::Row, TakeValue(s_tbl.Step()));
+      EXPECT_EQ(1, s_tbl.row()[0].integer_value());
+      ASSERT_EQ(WriteStep::Row, TakeValue(s_idx.Step()));
+      EXPECT_EQ(20, s_idx.row()[0].integer_value());
+
+      // Delete current index row (k=20) and next table row (id=2), update id=3, insert id=11.
+      ExecuteDone(session, "DELETE FROM t WHERE id = 2");
+      ExecuteDone(session, "UPDATE t SET v = 'updated3' WHERE id = 3");
+      ExecuteDone(session, "INSERT INTO t VALUES (11, 55, 'v11')");
+
+      // Resume both cursors cleanly after mutations and verify no skipped/corrupted rows.
+      ASSERT_EQ(WriteStep::Row, TakeValue(s_tbl.Step()));
+      EXPECT_EQ(3, s_tbl.row()[0].integer_value());
+      EXPECT_EQ("updated3", s_tbl.row()[1].text_value()->bytes());
+      std::vector<std::int64_t> idx_keys{20};
+      while (TakeValue(s_idx.Step()) == WriteStep::Row) {
+        idx_keys.push_back(*s_idx.row()[0].integer_value());
+      }
+      EXPECT_EQ((std::vector<std::int64_t>{20, 30, 40, 50, 55, 60, 70, 80}), idx_keys);
+      RequireStatus(s_tbl.Finalize());
+      RequireStatus(s_idx.Finalize());
+    }
+
+    // 2. SELECT FROM sqlite_schema interleaved with CREATE TABLE & multi-page INSERT (Page 1 pins).
+    {
+      WriteStatement schema_q =
+          PrepareOne(session, "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name");
+      ASSERT_EQ(WriteStep::Row, TakeValue(schema_q.Step()));
+      ExecuteDone(session, "CREATE TABLE z_new(id INTEGER PRIMARY KEY, pad TEXT)");
+      for (int i = 1; i <= 20; ++i) {
+        ExecuteDone(session,
+                    "INSERT INTO z_new VALUES (" + std::to_string(i) + ", hex(zeroblob(400)))");
+      }
+      int seen = 1;
+      while (TakeValue(schema_q.Step()) == WriteStep::Row) {
+        ++seen;
+      }
+      EXPECT_GE(seen, 2);
+      RequireStatus(schema_q.Finalize());
+    }
+
+    // 3. Explicit BEGIN while autocommit SELECT is open; COMMIT while SELECT is open;
+    //    SAVEPOINT/ROLLBACK TO/RELEASE while SELECT pins dirty pages (especially WAL mode!).
+    {
+      WriteStatement rd = PrepareOne(session, "SELECT id FROM t ORDER BY id");
+      ASSERT_EQ(WriteStep::Row, TakeValue(rd.Step()));
+      ExecuteDone(session, "BEGIN");
+      ExecuteDone(session, "INSERT INTO other VALUES (100)");
+      ExecuteDone(session, "SAVEPOINT sp1");
+      ExecuteDone(session, "INSERT INTO other VALUES (200)");
+      ExecuteDone(session, "ROLLBACK TO sp1");
+      ExecuteDone(session, "RELEASE sp1");
+      ExecuteDone(session, "COMMIT");
+      // Reader survives COMMIT seamlessly!
+      int count = 1;
+      while (TakeValue(rd.Step()) == WriteStep::Row) {
+        ++count;
+      }
+      EXPECT_EQ(10, count);
+      RequireStatus(rd.Finalize());
+      const auto other_rows = QueryRows(session, "SELECT x FROM other");
+      ASSERT_EQ(1U, other_rows.size());
+      EXPECT_EQ(100, other_rows[0][0].integer_value());
+    }
+
+    // 4. Data-only ROLLBACK preserves active reader; schema-changing ROLLBACK trips active reader.
+    {
+      ExecuteDone(session, "BEGIN");
+      ExecuteDone(session, "INSERT INTO other VALUES (999)");
+      WriteStatement rd = PrepareOne(session, "SELECT id FROM t ORDER BY id");
+      ASSERT_EQ(WriteStep::Row, TakeValue(rd.Step()));
+      ExecuteDone(session, "ROLLBACK");
+      EXPECT_EQ(WriteStep::Row, TakeValue(rd.Step()));
+      RequireStatus(rd.Finalize());
+      EXPECT_EQ(1U, QueryRows(session, "SELECT x FROM other").size());
+    }
+    {
+      ExecuteDone(session, "BEGIN");
+      ExecuteDone(session, "CREATE TABLE doomed(a INT)");
+      WriteStatement rd = PrepareOne(session, "SELECT id FROM t ORDER BY id");
+      ASSERT_EQ(WriteStep::Row, TakeValue(rd.Step()));
+      ExecuteDone(session, "ROLLBACK");
+      const auto aborted = rd.Step();
+      ASSERT_FALSE(aborted.has_value());
+      EXPECT_EQ(ErrorCode::Aborted, aborted.error().code());
+      EXPECT_EQ(516, aborted.error().sqlite_code());
+      const auto fin = rd.Finalize();
+      ASSERT_FALSE(fin.has_value());
+      EXPECT_EQ(ErrorCode::Aborted, fin.error().code());
+    }
+
+    // 5. Active INSERT ... RETURNING: blocks COMMIT/SAVEPOINT/RELEASE with Busy, allows nested
+    //    succeeding & failing INSERT (preserving RETURNING work), and cleans up cleanly on
+    //    ROLLBACK.
+    {
+      ExecuteDone(session, "CREATE TABLE uq(id INTEGER PRIMARY KEY, code INT UNIQUE)");
+      WriteStatement ret =
+          PrepareOne(session, "INSERT INTO uq VALUES (1, 10), (2, 20) RETURNING id, code");
+      ASSERT_EQ(WriteStep::Row, TakeValue(ret.Step()));
+      EXPECT_EQ(1, ret.row()[0].integer_value());
+
+      // Failing multi-row INSERT rolls back ONLY itself; RETURNING rows stay intact.
+      WriteStatement bad = PrepareOne(session, "INSERT INTO uq VALUES (3, 30), (4, 10)");
+      const auto bad_res = bad.Step();
+      ASSERT_FALSE(bad_res.has_value());
+      EXPECT_EQ(ErrorCode::Constraint, bad_res.error().code());
+      const auto bad_fin = bad.Finalize();
+      ASSERT_FALSE(bad_fin.has_value());
+      EXPECT_EQ(ErrorCode::Constraint, bad_fin.error().code());
+
+      // Succeeding interleaved INSERT commits with outer autocommit when RETURNING finishes.
+      ExecuteDone(session, "INSERT INTO uq VALUES (5, 50)");
+
+      // COMMIT/SAVEPOINT/RELEASE fail with Busy while write statement is in progress.
+      ExecuteDone(session, "BEGIN");
+      EXPECT_EQ(ErrorCode::Busy, PrepareOne(session, "COMMIT").Step().error().code());
+      EXPECT_EQ(ErrorCode::Busy, PrepareOne(session, "SAVEPOINT blocked").Step().error().code());
+
+      ASSERT_EQ(WriteStep::Row, TakeValue(ret.Step()));
+      EXPECT_EQ(2, ret.row()[0].integer_value());
+      ASSERT_EQ(WriteStep::Done, TakeValue(ret.Step()));
+      RequireStatus(ret.Finalize());
+      ExecuteDone(session, "COMMIT");
+
+      const auto uq_rows = QueryRows(session, "SELECT id FROM uq ORDER BY id");
+      ASSERT_EQ(3U, uq_rows.size());
+      EXPECT_EQ(1, uq_rows[0][0].integer_value());
+      EXPECT_EQ(2, uq_rows[1][0].integer_value());
+      EXPECT_EQ(5, uq_rows[2][0].integer_value());
+
+      // ROLLBACK while RETURNING is mid-row: Reset/Finalize succeeds cleanly without SchemaChanged.
+      ExecuteDone(session, "BEGIN");
+      WriteStatement ret2 =
+          PrepareOne(session, "INSERT INTO uq VALUES (6, 60), (7, 70) RETURNING id");
+      ASSERT_EQ(WriteStep::Row, TakeValue(ret2.Step()));
+      ExecuteDone(session, "ROLLBACK");
+      RequireStatus(ret2.Reset());
+      RequireStatus(ret2.Finalize());
+      EXPECT_EQ(3U, QueryRows(session, "SELECT id FROM uq").size());
+    }
+
+    // 6. Interleaved autocommit deferred FK violations must NEVER commit silently.
+    {
+      ExecuteDone(session, "PRAGMA foreign_keys = ON");
+      ExecuteDone(session, "CREATE TABLE fk_p(id INTEGER PRIMARY KEY)");
+      ExecuteDone(session,
+                  "CREATE TABLE fk_c(id INTEGER PRIMARY KEY, "
+                  "pid INT REFERENCES fk_p(id) DEFERRABLE INITIALLY DEFERRED)");
+      WriteStatement p_ret = PrepareOne(session, "INSERT INTO fk_p VALUES (1) RETURNING id");
+      ASSERT_EQ(WriteStep::Row, TakeValue(p_ret.Step()));
+      EXPECT_EQ(1, p_ret.row()[0].integer_value());
+      // Interleaved child insert violates deferred FK while autocommit tx is kept open by p_ret.
+      ExecuteDone(session, "INSERT INTO fk_c VALUES (1, 999)");
+      // Finalizing the autocommit transaction when p_ret finishes MUST reject with Constraint
+      // and roll back the invalid FK rows!
+      const auto fk_commit = p_ret.Step();
+      ASSERT_FALSE(fk_commit.has_value());
+      EXPECT_EQ(ErrorCode::Constraint, fk_commit.error().code());
+      const auto fk_fin = p_ret.Finalize();
+      ASSERT_FALSE(fk_fin.has_value());
+      EXPECT_EQ(ErrorCode::Constraint, fk_fin.error().code());
+      EXPECT_TRUE(QueryRows(session, "SELECT id FROM fk_c").empty());
+      EXPECT_TRUE(QueryRows(session, "SELECT id FROM fk_p").empty());
+      ExecuteDone(session, "PRAGMA foreign_keys = OFF");
+    }
+
+    // 7. Lock enforcement while SELECT is active: DROP TABLE/INDEX -> Locked, VACUUM -> Generic,
+    //    ATTACH -> succeeds.
+    {
+      WriteStatement rd = PrepareOne(session, "SELECT id FROM t ORDER BY id");
+      ASSERT_EQ(WriteStep::Row, TakeValue(rd.Step()));
+      EXPECT_EQ(ErrorCode::Locked, PrepareOne(session, "DROP TABLE other").Step().error().code());
+      EXPECT_EQ(ErrorCode::Locked, PrepareOne(session, "DROP INDEX idx_t_k").Step().error().code());
+      EXPECT_EQ(ErrorCode::Generic, PrepareOne(session, "VACUUM").Step().error().code());
+      ExecuteDone(session, "ATTACH DATABASE ':memory:' AS extra_a");
+      EXPECT_EQ(ErrorCode::Locked,
+                PrepareOne(session, "DETACH DATABASE extra_a").Step().error().code());
+      RequireStatus(rd.Finalize());
+      ExecuteDone(session, "DETACH DATABASE extra_a");
+    }
+
+    const auto check = QueryRows(session, "PRAGMA integrity_check");
+    ASSERT_EQ(1U, check.size());
+    EXPECT_EQ("ok", check[0][0].text_value()->bytes());
   }
 }
 

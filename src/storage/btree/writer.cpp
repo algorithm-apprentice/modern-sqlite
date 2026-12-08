@@ -71,7 +71,7 @@ class BtreeWriterCore final {
         geometry_(geometry),
         record_options_(record_options),
         managed_(managed),
-        statement_active_(!managed) {}
+        primary_statement_active_(!managed) {}
 
   [[nodiscard]] Status CheckTransaction() const {
     const Pager* const pager = LivePager();
@@ -86,11 +86,30 @@ class BtreeWriterCore final {
     return {};
   }
 
+  [[nodiscard]] bool HasActiveStatement() const noexcept {
+    return !managed_ || primary_statement_active_ || !extra_statement_epochs_.empty();
+  }
+
+  [[nodiscard]] bool IsEpochActive(std::uint64_t epoch) const noexcept {
+    if (!managed_) {
+      return true;
+    }
+    if (primary_statement_active_ && primary_statement_epoch_ == epoch) {
+      return true;
+    }
+    for (const std::uint64_t active : extra_statement_epochs_) {
+      if (active == epoch) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   [[nodiscard]] bool IsActiveFast() const noexcept {
     return pager_lifetime_ != nullptr && pager_lifetime_->pager == pager_ &&
            pager_->in_write_transaction() &&
            pager_->write_transaction_generation() == generation_ &&
-           !pager_->write_failure_code().has_value() && (!managed_ || statement_active_);
+           !pager_->write_failure_code().has_value() && HasActiveStatement();
   }
 
   [[nodiscard]] bool ValidateRootFast(PageNumber root_page,
@@ -98,7 +117,7 @@ class BtreeWriterCore final {
     if (!IsActiveFast()) {
       return false;
     }
-    if (managed_ && validation.statement_epoch != statement_epoch_) {
+    if (!IsEpochActive(validation.statement_epoch)) {
       return false;
     }
     const RootEntry* const found = FindRootEntry(root_page);
@@ -110,53 +129,115 @@ class BtreeWriterCore final {
     if (!transaction.has_value()) {
       return transaction;
     }
-    if (managed_ && !statement_active_) {
+    if (!HasActiveStatement()) {
       return std::unexpected(SchemaChanged("B-tree writer statement scope has ended"));
     }
     return {};
   }
 
-  [[nodiscard]] bool TryBeginManagedStatementFast() noexcept {
+  [[nodiscard]] bool TryBeginManagedStatementFast(std::uint64_t& epoch_out) noexcept {
     if (pager_lifetime_ != nullptr && pager_lifetime_->pager == pager_ &&
         pager_->in_write_transaction() && pager_->write_transaction_generation() == generation_ &&
-        !pager_->write_failure_code().has_value() && managed_ && !statement_active_ &&
-        statement_epoch_ != std::numeric_limits<std::uint64_t>::max()) {
-      ++statement_epoch_;
-      statement_active_ = true;
+        !pager_->write_failure_code().has_value() && managed_ && !primary_statement_active_ &&
+        extra_statement_epochs_.empty() &&
+        next_statement_epoch_ != std::numeric_limits<std::uint64_t>::max()) {
+      ++next_statement_epoch_;
+      primary_statement_epoch_ = next_statement_epoch_;
+      primary_statement_active_ = true;
+      epoch_out = primary_statement_epoch_;
       return true;
     }
     return false;
   }
 
-  [[nodiscard]] Status BeginManagedStatement() {
-    if (TryBeginManagedStatementFast()) {
-      return {};
+  [[nodiscard]] Result<std::uint64_t> BeginManagedStatement() {
+    std::uint64_t fast_epoch = 0U;
+    if (TryBeginManagedStatementFast(fast_epoch)) {
+      return fast_epoch;
     }
     auto transaction = CheckTransaction();
     if (!transaction.has_value()) {
-      return transaction;
+      return std::unexpected(std::move(transaction.error()));
     }
     if (!managed_) {
       return std::unexpected(Misuse("B-tree writer session is not transaction-managed"));
     }
-    if (statement_active_) {
-      return std::unexpected(Misuse("B-tree writer statement scope is already active"));
-    }
-    if (statement_epoch_ == std::numeric_limits<std::uint64_t>::max()) {
+    if (next_statement_epoch_ == std::numeric_limits<std::uint64_t>::max()) {
       return std::unexpected(TooLarge("B-tree writer statement generation is exhausted"));
     }
-    ++statement_epoch_;
-    statement_active_ = true;
+    const std::uint64_t assigned = next_statement_epoch_ + 1U;
+    if (!primary_statement_active_) {
+      next_statement_epoch_ = assigned;
+      primary_statement_epoch_ = assigned;
+      primary_statement_active_ = true;
+      return assigned;
+    }
+    try {
+      extra_statement_epochs_.push_back(assigned);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error::OutOfMemory());
+    } catch (const std::length_error&) {
+      return std::unexpected(Error::OutOfMemory());
+    }
+    next_statement_epoch_ = assigned;
+    return assigned;
+  }
+
+  void EndManagedStatement(std::uint64_t epoch) noexcept {
+    if (!managed_) {
+      return;
+    }
+    if (primary_statement_active_ && primary_statement_epoch_ == epoch) {
+      if (!extra_statement_epochs_.empty()) {
+        primary_statement_epoch_ = extra_statement_epochs_.back();
+        extra_statement_epochs_.pop_back();
+      } else {
+        primary_statement_active_ = false;
+      }
+      return;
+    }
+    for (std::size_t i = 0U; i < extra_statement_epochs_.size(); ++i) {
+      if (extra_statement_epochs_[i] == epoch) {
+        extra_statement_epochs_[i] = extra_statement_epochs_.back();
+        extra_statement_epochs_.pop_back();
+        return;
+      }
+    }
+  }
+
+  [[nodiscard]] Status OnSavepointRollback() {
+    const Pager* const pager = LivePager();
+    if (pager == nullptr || !pager->in_write_transaction()) {
+      return std::unexpected(
+          SchemaChanged("B-tree writer savepoint rollback lost write transaction"));
+    }
+    auto claimed = pager_->ClaimWriteCoordinator();
+    if (!claimed.has_value()) {
+      return claimed;
+    }
+    generation_ = pager_->write_transaction_generation();
+    for (auto& [page, entry] : root_incarnations_) {
+      entry.verified = false;
+      entry.rightmost_leaf_valid = false;
+    }
+    if (const DatabaseHeader* const header = pager_->header(); header != nullptr) {
+      auto next_geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());
+      if (!next_geometry.has_value()) {
+        return std::unexpected(std::move(next_geometry.error()));
+      }
+      auto schema = NormalizeSchemaFormat(header->schema_format());
+      if (!schema.has_value()) {
+        return std::unexpected(std::move(schema.error()));
+      }
+      geometry_ = *next_geometry;
+      record_options_.schema_format = static_cast<RecordSchemaFormat>(*schema);
+    } else {
+      geometry_.reset();
+    }
     return {};
   }
 
-  void EndManagedStatement() noexcept {
-    if (managed_) {
-      statement_active_ = false;
-    }
-  }
-
-  [[nodiscard]] std::uint64_t statement_epoch() const noexcept { return statement_epoch_; }
+  [[nodiscard]] std::uint64_t statement_epoch() const noexcept { return primary_statement_epoch_; }
 
   [[nodiscard]] bool requires_rollback() const noexcept {
     const Pager* const pager = LivePager();
@@ -267,7 +348,7 @@ class BtreeWriterCore final {
     if (!page_geometry.has_value()) {
       return std::unexpected(std::move(page_geometry.error()));
     }
-    MutationPageOwner owner{*pager_};
+    MutationPageOwner owner{*pager_, database_};
     auto root = CreateBtreeRoot(owner, *page_geometry, table);
     if (!root.has_value()) {
       return std::unexpected(std::move(root.error()));
@@ -346,7 +427,7 @@ class BtreeWriterCore final {
     if (!saved.has_value()) {
       return std::unexpected(std::move(saved.error()));
     }
-    MutationPageOwner owner{*pager_};
+    MutationPageOwner owner{*pager_, database_};
     return ClearBtree(owner, geometry, root_page);
   }
 
@@ -383,7 +464,7 @@ class BtreeWriterCore final {
     if (root_page.value() >= 2U && database_->HasCursors(root_page)) {
       return std::unexpected(Error::Make(ErrorCode::Busy, "B-tree root has open cursors"));
     }
-    MutationPageOwner owner{*pager_};
+    MutationPageOwner owner{*pager_, database_};
     auto dropped = DropBtree(owner, geometry, root_page);
     if (!dropped.has_value()) {
       return dropped;
@@ -397,7 +478,7 @@ class BtreeWriterCore final {
     if (!active.has_value()) {
       return active;
     }
-    if (managed_ && validation.statement_epoch != statement_epoch_) {
+    if (!IsEpochActive(validation.statement_epoch)) {
       return std::unexpected(SchemaChanged("B-tree writer handle belongs to an ended statement"));
     }
     const RootEntry* found = FindRootEntry(root_page);
@@ -449,6 +530,12 @@ class BtreeWriterCore final {
     if (!geometry_.has_value() || database_->HasCursors(root_page) ||
         record_options_.schema_format != RecordSchemaFormat::Four) {
       return false;
+    }
+    if (database_->HasCursors(PageNumber{1})) {
+      auto saved = database_->SaveCursors(PageNumber{1}, nullptr);
+      if (!saved.has_value()) {
+        return std::unexpected(std::move(saved.error()));
+      }
     }
     const DatabaseHeader* const hdr = pager_->header();
     if (hdr == nullptr || hdr->largest_root_page().value() != 0U) {
@@ -1272,8 +1359,10 @@ class BtreeWriterCore final {
   PageNumber last_root_page_{};
   RootEntry* last_root_entry_ = nullptr;
   bool managed_ = false;
-  bool statement_active_ = true;
-  std::uint64_t statement_epoch_ = 0;
+  bool primary_statement_active_ = true;
+  std::uint64_t next_statement_epoch_ = 0;
+  std::uint64_t primary_statement_epoch_ = 0;
+  std::vector<std::uint64_t> extra_statement_epochs_;
 };
 
 class RetainedMutationCursorState {
@@ -1308,7 +1397,7 @@ class RetainedMutationCursorState {
       : core_(std::move(core)),
         root_page_(root_page),
         validation_(validation),
-        owner_(core_->pager()) {}
+        owner_(core_->pager(), &core_->database()) {}
 
   [[nodiscard]] Status Validate() const {
     if (cursor_.has_value()) {
@@ -1317,7 +1406,12 @@ class RetainedMutationCursorState {
         return tripped;
       }
     }
-    return core_->ValidateRoot(root_page_, validation_);
+    auto valid = core_->ValidateRoot(root_page_, validation_);
+    if (!valid.has_value()) {
+      return valid;
+    }
+    owner_.SyncTransactionGeneration();
+    return {};
   }
 
   [[nodiscard]] Status RequireOriginalTableRow() {
@@ -1450,19 +1544,25 @@ Result<BtreeWriteSession> BtreeWriteSession::OpenManaged(BtreeDatabase& database
   return BtreeWriteSession{std::move(*core)};
 }
 
-Status BtreeWriteSession::BeginManagedStatement() {
-  return core_ != nullptr ? core_->BeginManagedStatement()
-                          : Status{std::unexpected(Misuse("B-tree write session is moved from"))};
+Result<std::uint64_t> BtreeWriteSession::BeginManagedStatement() {
+  return core_ != nullptr
+             ? core_->BeginManagedStatement()
+             : Result<std::uint64_t>{std::unexpected(Misuse("B-tree write session is moved from"))};
 }
 
-bool BtreeWriteSession::TryBeginManagedStatementFast() noexcept {
-  return core_ != nullptr && core_->TryBeginManagedStatementFast();
+bool BtreeWriteSession::TryBeginManagedStatementFast(std::uint64_t& epoch_out) noexcept {
+  return core_ != nullptr && core_->TryBeginManagedStatementFast(epoch_out);
 }
 
-void BtreeWriteSession::EndManagedStatement() noexcept {
+void BtreeWriteSession::EndManagedStatement(std::uint64_t epoch) noexcept {
   if (core_ != nullptr) {
-    core_->EndManagedStatement();
+    core_->EndManagedStatement(epoch);
   }
+}
+
+Status BtreeWriteSession::OnSavepointRollback() {
+  return core_ != nullptr ? core_->OnSavepointRollback()
+                          : Status{std::unexpected(Misuse("B-tree write session is moved from"))};
 }
 
 bool BtreeWriteSession::requires_rollback() const noexcept {
@@ -1474,7 +1574,8 @@ Status BtreeWriteSession::InitializeDatabase(BtreeDatabaseOptions options) {
                           : Status{std::unexpected(Misuse("B-tree write session is moved from"))};
 }
 
-Result<TableBtreeWriter> BtreeWriteSession::CreateTableBtree() {
+Result<TableBtreeWriter> BtreeWriteSession::CreateTableBtreeForEpoch(
+    std::uint64_t statement_epoch) {
   if (core_ == nullptr) {
     return std::unexpected(Misuse("B-tree write session is moved from"));
   }
@@ -1482,10 +1583,17 @@ Result<TableBtreeWriter> BtreeWriteSession::CreateTableBtree() {
   if (!created.has_value()) {
     return std::unexpected(std::move(created.error()));
   }
-  return TableBtreeWriter{core_, created->first, created->second, core_->statement_epoch()};
+  return TableBtreeWriter{core_, created->first, created->second, statement_epoch};
 }
 
-Result<IndexBtreeWriter> BtreeWriteSession::CreateIndexBtree(IndexComparisonInfo comparison_info) {
+Result<TableBtreeWriter> BtreeWriteSession::CreateTableBtree() {
+  return core_ != nullptr ? CreateTableBtreeForEpoch(core_->statement_epoch())
+                          : Result<TableBtreeWriter>{
+                                std::unexpected(Misuse("B-tree write session is moved from"))};
+}
+
+Result<IndexBtreeWriter> BtreeWriteSession::CreateIndexBtreeForEpoch(
+    IndexComparisonInfo comparison_info, std::uint64_t statement_epoch) {
   if (core_ == nullptr) {
     return std::unexpected(Misuse("B-tree write session is moved from"));
   }
@@ -1496,11 +1604,19 @@ Result<IndexBtreeWriter> BtreeWriteSession::CreateIndexBtree(IndexComparisonInfo
   if (!created.has_value()) {
     return std::unexpected(std::move(created.error()));
   }
-  return IndexBtreeWriter{core_, created->first, created->second, core_->statement_epoch(),
+  return IndexBtreeWriter{core_, created->first, created->second, statement_epoch,
                           std::move(comparison_info)};
 }
 
-Result<TableBtreeWriter> BtreeWriteSession::OpenTableBtree(PageNumber root_page) {
+Result<IndexBtreeWriter> BtreeWriteSession::CreateIndexBtree(IndexComparisonInfo comparison_info) {
+  return core_ != nullptr
+             ? CreateIndexBtreeForEpoch(std::move(comparison_info), core_->statement_epoch())
+             : Result<IndexBtreeWriter>{
+                   std::unexpected(Misuse("B-tree write session is moved from"))};
+}
+
+Result<TableBtreeWriter> BtreeWriteSession::OpenTableBtreeForEpoch(PageNumber root_page,
+                                                                   std::uint64_t statement_epoch) {
   if (core_ == nullptr) {
     return std::unexpected(Misuse("B-tree write session is moved from"));
   }
@@ -1508,11 +1624,18 @@ Result<TableBtreeWriter> BtreeWriteSession::OpenTableBtree(PageNumber root_page)
   if (!incarnation.has_value()) {
     return std::unexpected(std::move(incarnation.error()));
   }
-  return TableBtreeWriter{core_, root_page, *incarnation, core_->statement_epoch()};
+  return TableBtreeWriter{core_, root_page, *incarnation, statement_epoch};
 }
 
-bool BtreeWriteSession::TryOpenTableBtreeFast(PageNumber root_page,
-                                              std::optional<TableBtreeWriter>& out) noexcept {
+Result<TableBtreeWriter> BtreeWriteSession::OpenTableBtree(PageNumber root_page) {
+  return core_ != nullptr ? OpenTableBtreeForEpoch(root_page, core_->statement_epoch())
+                          : Result<TableBtreeWriter>{
+                                std::unexpected(Misuse("B-tree write session is moved from"))};
+}
+
+bool BtreeWriteSession::TryOpenTableBtreeFastForEpoch(
+    PageNumber root_page, std::uint64_t statement_epoch,
+    std::optional<TableBtreeWriter>& out) noexcept {
   if (core_ == nullptr) {
     return false;
   }
@@ -1520,8 +1643,14 @@ bool BtreeWriteSession::TryOpenTableBtreeFast(PageNumber root_page,
   if (!core_->TryOpenRootFast(root_page, true, incarnation)) {
     return false;
   }
-  out.emplace(TableBtreeWriter{core_, root_page, incarnation, core_->statement_epoch()});
+  out.emplace(TableBtreeWriter{core_, root_page, incarnation, statement_epoch});
   return true;
+}
+
+bool BtreeWriteSession::TryOpenTableBtreeFast(PageNumber root_page,
+                                              std::optional<TableBtreeWriter>& out) noexcept {
+  return core_ != nullptr &&
+         TryOpenTableBtreeFastForEpoch(root_page, core_->statement_epoch(), out);
 }
 
 bool BtreeWriteSession::TryInsertTableRightmostFast(PageNumber root_page, std::int64_t rowid,
@@ -1551,8 +1680,8 @@ Result<bool> BtreeWriteSession::TryBulkBuildInt64Index(
   return core_->TryBulkBuildInt64Index(root_page, sorted_pairs);
 }
 
-Result<IndexBtreeWriter> BtreeWriteSession::OpenIndexBtree(PageNumber root_page,
-                                                           IndexComparisonInfo comparison_info) {
+Result<IndexBtreeWriter> BtreeWriteSession::OpenIndexBtreeForEpoch(
+    PageNumber root_page, IndexComparisonInfo comparison_info, std::uint64_t statement_epoch) {
   if (core_ == nullptr) {
     return std::unexpected(Misuse("B-tree write session is moved from"));
   }
@@ -1563,8 +1692,16 @@ Result<IndexBtreeWriter> BtreeWriteSession::OpenIndexBtree(PageNumber root_page,
   if (!incarnation.has_value()) {
     return std::unexpected(std::move(incarnation.error()));
   }
-  return IndexBtreeWriter{core_, root_page, *incarnation, core_->statement_epoch(),
+  return IndexBtreeWriter{core_, root_page, *incarnation, statement_epoch,
                           std::move(comparison_info)};
+}
+
+Result<IndexBtreeWriter> BtreeWriteSession::OpenIndexBtree(PageNumber root_page,
+                                                           IndexComparisonInfo comparison_info) {
+  return core_ != nullptr ? OpenIndexBtreeForEpoch(root_page, std::move(comparison_info),
+                                                   core_->statement_epoch())
+                          : Result<IndexBtreeWriter>{
+                                std::unexpected(Misuse("B-tree write session is moved from"))};
 }
 
 Status BtreeWriteSession::DropBtree(PageNumber root_page) {
@@ -1574,29 +1711,49 @@ Status BtreeWriteSession::DropBtree(PageNumber root_page) {
   return core_->DropAnyRoot(root_page);
 }
 
+namespace {
+
+[[nodiscard]] Status ValidateWriterHandle(
+    const std::shared_ptr<btree_internal::BtreeWriterCore>& core, PageNumber root_page,
+    std::uint64_t incarnation, std::uint64_t statement_epoch, std::string_view moved_message) {
+  if (core == nullptr) {
+    return std::unexpected(Misuse(moved_message));
+  }
+  return core->ValidateRoot(root_page,
+                            {.incarnation = incarnation, .statement_epoch = statement_epoch});
+}
+
+[[nodiscard]] Status ValidateTableWriterHandle(
+    const std::shared_ptr<btree_internal::BtreeWriterCore>& core, PageNumber root_page,
+    std::uint64_t incarnation, std::uint64_t statement_epoch) {
+  return ValidateWriterHandle(core, root_page, incarnation, statement_epoch,
+                              "table B-tree writer is moved from");
+}
+
+[[nodiscard]] Status ValidateIndexWriterHandle(
+    const std::shared_ptr<btree_internal::BtreeWriterCore>& core, PageNumber root_page,
+    std::uint64_t incarnation, std::uint64_t statement_epoch) {
+  return ValidateWriterHandle(core, root_page, incarnation, statement_epoch,
+                              "index B-tree writer is moved from");
+}
+
+}  // namespace
+
 bool TableBtreeWriter::requires_rollback() const noexcept {
   return core_ != nullptr && core_->requires_rollback();
 }
 
 Result<bool> TableBtreeWriter::ContainsRowId(std::int64_t rowid) const {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("table B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateTableWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   return core_->ContainsTableRowId(root_page_, rowid);
 }
 
 Result<std::optional<std::int64_t>> TableBtreeWriter::MaxRowId() const {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("table B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateTableWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   return core_->FindTableMaxRowId(root_page_);
@@ -1622,7 +1779,7 @@ Status TableBtreeWriter::Insert(std::int64_t rowid, ByteView payload, BtreeInser
     return {};
   }
   core_->InvalidateRightmostHint(root_page_);
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenTableCursor(owner, root_page_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -1682,7 +1839,7 @@ Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView paylo
     return false;
   }
   core_->InvalidateRightmostHint(root_page_);
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenTableCursor(owner, root_page_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -1703,26 +1860,21 @@ Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView paylo
 }
 
 Result<bool> TableBtreeWriter::Delete(std::int64_t rowid) {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("table B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateTableWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   core_->InvalidateRightmostHint(root_page_);
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenTableCursor(owner, root_page_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
   auto deleted = cursor->DeleteTable(rowid, core_->workspace());
-  if (!deleted.has_value() && deleted.error().code() == ErrorCode::NotFound) {
-    return false;
-  }
   if (!deleted.has_value()) {
-    return std::unexpected(std::move(deleted.error()));
+    return deleted.error().code() == ErrorCode::NotFound
+               ? Result<bool>{false}
+               : Result<bool>{std::unexpected(std::move(deleted.error()))};
   }
   return true;
 }
@@ -1743,22 +1895,13 @@ class TableBtreeMutationCursor::Impl final : public btree_internal::RetainedMuta
 };
 
 Result<TableBtreeMutationCursor> TableBtreeWriter::OpenMutationCursor() {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("table B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(root_page_, {
-                                                   .incarnation = incarnation_,
-                                                   .statement_epoch = statement_epoch_,
-                                               });
-  if (!valid.has_value()) {
+  if (auto valid = ValidateTableWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   core_->InvalidateRightmostHint(root_page_);
-  auto impl = TableBtreeMutationCursor::Impl::Create(core_, root_page_,
-                                                     {
-                                                         .incarnation = incarnation_,
-                                                         .statement_epoch = statement_epoch_,
-                                                     });
+  auto impl = TableBtreeMutationCursor::Impl::Create(
+      core_, root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
   if (!impl.has_value()) {
     return std::unexpected(std::move(impl.error()));
   }
@@ -1951,12 +2094,8 @@ Result<bool> TableBtreeMutationCursor::DeleteAndNext() {
 }
 
 Result<std::uint64_t> TableBtreeWriter::Clear() {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("table B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateTableWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   auto geometry = core_->geometry();
@@ -1967,12 +2106,8 @@ Result<std::uint64_t> TableBtreeWriter::Clear() {
 }
 
 Status TableBtreeWriter::Drop() {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("table B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateTableWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return valid;
   }
   auto geometry = core_->geometry();
@@ -1988,12 +2123,8 @@ bool IndexBtreeWriter::requires_rollback() const noexcept {
 
 Result<std::optional<std::int64_t>> IndexBtreeWriter::FindPrefixRowId(
     std::span<const SqlValue> key) {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   if (key.empty() || key.size() >= comparison_info_.columns().size()) {
@@ -2040,12 +2171,8 @@ Result<std::optional<std::int64_t>> IndexBtreeWriter::FindPrefixRowId(
 }
 
 Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return valid;
   }
   if (values.size() != comparison_info_.columns().size()) {
@@ -2055,54 +2182,17 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
       values[1].type() == SqlValueType::Integer) {
     const bool allow_const = core_->record_options().schema_format >= DatabaseSchemaFormat::Four;
     std::array<std::byte, 24> stack_rec{};
-    const auto encode_int = [allow_const](std::int64_t v, std::byte* dst,
-                                          std::uint8_t& st_out) noexcept -> std::size_t {
-      if (v == 0 && allow_const) {
-        st_out = 8U;
-        return 0U;
-      }
-      if (v == 1 && allow_const) {
-        st_out = 9U;
-        return 0U;
-      }
-      std::size_t sz = 8U;
-      if (v >= -128 && v <= 127) {
-        st_out = 1U;
-        sz = 1U;
-      } else if (v >= -32768 && v <= 32767) {
-        st_out = 2U;
-        sz = 2U;
-      } else if (v >= -8388608 && v <= 8388607) {
-        st_out = 3U;
-        sz = 3U;
-      } else if (v >= std::numeric_limits<std::int32_t>::min() &&
-                 v <= std::numeric_limits<std::int32_t>::max()) {
-        st_out = 4U;
-        sz = 4U;
-      } else if (v >= std::int64_t{-140737488355328} && v <= std::int64_t{140737488355327}) {
-        st_out = 5U;
-        sz = 6U;
-      } else {
-        st_out = 6U;
-        sz = 8U;
-      }
-      const auto bits = std::bit_cast<std::uint64_t>(v);
-      for (std::size_t b = 0U; b < sz; ++b) {
-        dst[b] = static_cast<std::byte>((bits >> ((sz - 1U - b) * 8U)) & 0xFFU);
-      }
-      return sz;
-    };
-    std::uint8_t st0 = 0U;
-    std::uint8_t st1 = 0U;
-    const std::size_t sz0 =
-        encode_int(values[0].integer_value().value_or(0), stack_rec.data() + 3U, st0);
-    const std::size_t sz1 =
-        encode_int(values[1].integer_value().value_or(0), stack_rec.data() + 3U + sz0, st1);
+    const std::int64_t v0 = values[0].integer_value().value_or(0);
+    const std::int64_t v1 = values[1].integer_value().value_or(0);
+    const RecordIntSpec s0 = SelectRecordIntSpec(v0, allow_const);
+    const RecordIntSpec s1 = SelectRecordIntSpec(v1, allow_const);
+    EncodeRecordSignedInt(stack_rec.data() + 3U, v0, s0.byte_len);
+    EncodeRecordSignedInt(stack_rec.data() + 3U + s0.byte_len, v1, s1.byte_len);
     stack_rec[0] = std::byte{3};
-    stack_rec[1] = static_cast<std::byte>(st0);
-    stack_rec[2] = static_cast<std::byte>(st1);
-    const ByteView rec_view{stack_rec.data(), 3U + sz0 + sz1};
-    btree_internal::MutationPageOwner owner{core_->pager()};
+    stack_rec[1] = static_cast<std::byte>(s0.serial_type);
+    stack_rec[2] = static_cast<std::byte>(s1.serial_type);
+    const ByteView rec_view{stack_rec.data(), std::size_t{3U} + s0.byte_len + s1.byte_len};
+    btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
     auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
@@ -2115,7 +2205,7 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
   if (!record.has_value()) {
     return std::unexpected(std::move(record.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2127,10 +2217,7 @@ Status IndexBtreeWriter::Insert(std::span<const SqlValue> values) {
 
 Status IndexBtreeWriter::InsertEncoded(ByteView record) {
   auto inserted = InsertEncodedRecord(record, btree_internal::BtreeInsertMode::InsertOnly);
-  if (!inserted.has_value()) {
-    return std::unexpected(std::move(inserted.error()));
-  }
-  return {};
+  return inserted.has_value() ? Status{} : Status{std::unexpected(std::move(inserted.error()))};
 }
 
 Result<bool> IndexBtreeWriter::InsertOrReplaceEncoded(ByteView record) {
@@ -2143,15 +2230,11 @@ Result<bool> IndexBtreeWriter::InsertIfAbsentEncoded(ByteView record) {
 
 Result<bool> IndexBtreeWriter::InsertEncodedRecord(ByteView record,
                                                    btree_internal::BtreeInsertMode mode) {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2186,18 +2269,13 @@ class IndexBtreeAppendCursor::Impl final : public btree_internal::RetainedMutati
 };
 
 Result<IndexBtreeAppendCursor> IndexBtreeWriter::OpenAppendCursor() {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  const btree_internal::BtreeWriterCore::RootValidation validation{
-      .incarnation = incarnation_,
-      .statement_epoch = statement_epoch_,
-  };
-  auto valid = core_->ValidateRoot(root_page_, validation);
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  auto impl = IndexBtreeAppendCursor::Impl::Create(core_, root_page_, validation, comparison_info_);
+  auto impl = IndexBtreeAppendCursor::Impl::Create(
+      core_, root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_},
+      comparison_info_);
   if (!impl.has_value()) {
     return std::unexpected(std::move(impl.error()));
   }
@@ -2280,12 +2358,8 @@ Status IndexBtreeAppendCursor::AppendSortedEncoded(ByteView encoded,
 }
 
 Result<bool> IndexBtreeWriter::ContainsEncoded(ByteView key) {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   auto key_view = RecordView::Parse(key, core_->record_options());
@@ -2296,7 +2370,7 @@ Result<bool> IndexBtreeWriter::ContainsEncoded(ByteView key) {
     return std::unexpected(
         Misuse("encoded index key has fewer fields than its comparison metadata"));
   }
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2310,12 +2384,8 @@ Result<bool> IndexBtreeWriter::ContainsEncoded(ByteView key) {
 }
 
 Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return valid;
   }
   auto record_view = RecordView::Parse(record, core_->record_options());
@@ -2325,7 +2395,7 @@ Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
   if (record_view->field_count() < comparison_info_.columns().size()) {
     return std::unexpected(Misuse("encoded index record has fewer fields than its comparison key"));
   }
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2340,75 +2410,58 @@ Status IndexBtreeWriter::ReplaceEncoded(ByteView record) {
   }
   auto replaced = cursor->InsertIndexRecord(record, btree_internal::BtreeInsertMode::Replace,
                                             scratch, core_->workspace());
-  if (!replaced.has_value()) {
-    return std::unexpected(std::move(replaced.error()));
-  }
-  return {};
+  return replaced.has_value() ? Status{} : Status{std::unexpected(std::move(replaced.error()))};
 }
 
 Result<bool> IndexBtreeWriter::Delete(std::span<const SqlValue> values) {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   if (values.size() != comparison_info_.columns().size()) {
     return std::unexpected(Misuse("index values do not match comparison metadata"));
   }
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
   std::vector<std::byte> scratch;
   auto deleted = cursor->DeleteIndex(values, scratch, core_->workspace());
-  if (!deleted.has_value() && deleted.error().code() == ErrorCode::NotFound) {
-    return false;
-  }
   if (!deleted.has_value()) {
-    return std::unexpected(std::move(deleted.error()));
+    return deleted.error().code() == ErrorCode::NotFound
+               ? Result<bool>{false}
+               : Result<bool>{std::unexpected(std::move(deleted.error()))};
   }
   return true;
 }
 
 Result<bool> IndexBtreeWriter::DeleteEncoded(ByteView record) {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
   std::vector<std::byte> scratch;
   auto deleted = cursor->DeleteIndexRecord(record, scratch, core_->workspace());
-  if (!deleted.has_value() && deleted.error().code() == ErrorCode::NotFound) {
-    return false;
-  }
   if (!deleted.has_value()) {
-    return std::unexpected(std::move(deleted.error()));
+    return deleted.error().code() == ErrorCode::NotFound
+               ? Result<bool>{false}
+               : Result<bool>{std::unexpected(std::move(deleted.error()))};
   }
   return true;
 }
 
 Result<bool> IndexBtreeWriter::DeleteLast() {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  btree_internal::MutationPageOwner owner{core_->pager()};
+  btree_internal::MutationPageOwner owner{core_->pager(), &core_->database()};
   auto cursor = core_->OpenIndexCursor(owner, root_page_, comparison_info_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -2417,12 +2470,8 @@ Result<bool> IndexBtreeWriter::DeleteLast() {
 }
 
 Result<std::uint64_t> IndexBtreeWriter::Clear() {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   auto geometry = core_->geometry();
@@ -2433,12 +2482,8 @@ Result<std::uint64_t> IndexBtreeWriter::Clear() {
 }
 
 Status IndexBtreeWriter::Drop() {
-  if (core_ == nullptr) {
-    return std::unexpected(Misuse("index B-tree writer is moved from"));
-  }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
+  if (auto valid = ValidateIndexWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
+      !valid.has_value()) {
     return valid;
   }
   auto geometry = core_->geometry();

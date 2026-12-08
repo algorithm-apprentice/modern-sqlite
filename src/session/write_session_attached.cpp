@@ -64,7 +64,7 @@ inline constexpr std::size_t kMaximumAttachedDatabases = 62U;
 AttachedDatabaseSlot::~AttachedDatabaseSlot() {
   if (coordinator.valid()) {
     coordinator.SetInterruptFlag(nullptr);
-    if (!coordinator.autocommit() || coordinator.statement_active()) {
+    if (!coordinator.autocommit() || coordinator.active_write_statement_count() > 0U) {
       try {
         [[maybe_unused]] const Status rb = coordinator.Rollback();
       } catch (const std::bad_alloc&) {
@@ -74,6 +74,16 @@ AttachedDatabaseSlot::~AttachedDatabaseSlot() {
       }
     }
   }
+}
+
+bool ExtraStatementGroup::AllValid() const noexcept {
+  for (const auto& [idx, stmt] : statements) {
+    (void)idx;
+    if (!stmt.valid()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 TransactionWriter* ExtraStatementGroup::WriterFor(std::uint16_t database_index) noexcept {
@@ -316,20 +326,74 @@ Status AttachedDatabaseManager::CommitTransaction() {
   return first_error;
 }
 
+bool AttachedDatabaseManager::HasAnyActiveStatement() const noexcept {
+  if (temp_db_ != nullptr && temp_db_->coordinator.statement_active()) {
+    return true;
+  }
+  for (const auto& slot : attached_) {
+    if (slot->coordinator.statement_active()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool AttachedDatabaseManager::HasAnyActiveWriteStatement() const noexcept {
+  if (temp_db_ != nullptr && temp_db_->coordinator.active_write_statement_count() > 0U) {
+    return true;
+  }
+  for (const auto& slot : attached_) {
+    if (slot->coordinator.active_write_statement_count() > 0U) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool AttachedDatabaseManager::HasAnyTransactionOrActiveWrite() const noexcept {
+  if (temp_db_ != nullptr && (!temp_db_->coordinator.autocommit() ||
+                              temp_db_->coordinator.active_write_statement_count() > 0U)) {
+    return true;
+  }
+  for (const auto& slot : attached_) {
+    if (!slot->coordinator.autocommit() || slot->coordinator.active_write_statement_count() > 0U) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::size_t AttachedDatabaseManager::TotalActiveStatementCount() const noexcept {
+  std::size_t total = temp_db_ != nullptr ? temp_db_->coordinator.active_statement_count() : 0U;
+  for (const auto& slot : attached_) {
+    total += slot->coordinator.active_statement_count();
+  }
+  return total;
+}
+
+std::size_t AttachedDatabaseManager::TotalActiveWriteStatementCount() const noexcept {
+  std::size_t total =
+      temp_db_ != nullptr ? temp_db_->coordinator.active_write_statement_count() : 0U;
+  for (const auto& slot : attached_) {
+    total += slot->coordinator.active_write_statement_count();
+  }
+  return total;
+}
+
 Status AttachedDatabaseManager::RollbackTransaction() {
   if (empty()) {
     return {};
   }
   Status first_error{};
-  if (temp_db_ != nullptr &&
-      (!temp_db_->coordinator.autocommit() || temp_db_->coordinator.statement_active())) {
+  if (temp_db_ != nullptr && (!temp_db_->coordinator.autocommit() ||
+                              temp_db_->coordinator.active_write_statement_count() > 0U)) {
     auto st = temp_db_->coordinator.Rollback();
     if (!st.has_value() && first_error.has_value()) {
       first_error = std::move(st);
     }
   }
   for (auto& slot : attached_) {
-    if (!slot->coordinator.autocommit() || slot->coordinator.statement_active()) {
+    if (!slot->coordinator.autocommit() || slot->coordinator.active_write_statement_count() > 0U) {
       auto st = slot->coordinator.Rollback();
       if (!st.has_value() && first_error.has_value()) {
         first_error = std::move(st);
@@ -545,7 +609,8 @@ void AttachedDatabaseManager::SetInterruptFlag(const std::atomic<bool>* interrup
 
 void AttachedDatabaseManager::RollbackAllOnClose() noexcept {
   if (temp_db_ != nullptr && temp_db_->coordinator.valid() &&
-      (!temp_db_->coordinator.autocommit() || temp_db_->coordinator.statement_active())) {
+      (!temp_db_->coordinator.autocommit() ||
+       temp_db_->coordinator.active_write_statement_count() > 0U)) {
     try {
       [[maybe_unused]] const Status rb = temp_db_->coordinator.Rollback();
     } catch (const std::bad_alloc&) {
@@ -555,8 +620,8 @@ void AttachedDatabaseManager::RollbackAllOnClose() noexcept {
     }
   }
   for (auto& slot : attached_) {
-    if (slot->coordinator.valid() &&
-        (!slot->coordinator.autocommit() || slot->coordinator.statement_active())) {
+    if (slot->coordinator.valid() && (!slot->coordinator.autocommit() ||
+                                      slot->coordinator.active_write_statement_count() > 0U)) {
       try {
         [[maybe_unused]] const Status rb = slot->coordinator.Rollback();
       } catch (const std::bad_alloc&) {

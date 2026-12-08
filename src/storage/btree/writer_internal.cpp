@@ -61,8 +61,8 @@ namespace {
 
 }  // namespace
 
-MutationPageOwner::MutationPageOwner(Pager& pager) noexcept
-    : pager_(&pager), generation_(pager.write_transaction_generation()) {}
+MutationPageOwner::MutationPageOwner(Pager& pager, BtreeDatabase* database) noexcept
+    : pager_(&pager), database_(database), generation_(pager.write_transaction_generation()) {}
 
 Status MutationPageOwner::CheckActive() const {
   if (pager_ == nullptr || !pager_->in_write_transaction() ||
@@ -117,6 +117,12 @@ Result<std::size_t> MutationPageOwner::AcquireWrite(PageNumber page_number) {
   auto slot = EmptySlot();
   if (!slot.has_value()) {
     return std::unexpected(std::move(slot.error()));
+  }
+  if (page_number == PageNumber{1} && database_ != nullptr) {
+    auto saved = database_->SaveCursorsOnRoot(PageNumber{1});
+    if (!saved.has_value()) {
+      return std::unexpected(std::move(saved.error()));
+    }
   }
   auto pin = pager_->WritePage(page_number);
   if (!pin.has_value()) {

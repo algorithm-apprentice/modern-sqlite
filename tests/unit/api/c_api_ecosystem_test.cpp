@@ -922,4 +922,171 @@ TEST(Sqlite3CApiEcosystemTest, UpdateHookExtraDbsReplaceFkBlobRollbackAndExterna
   }
 }
 
+TEST(CApiEcosystemTest, SingleConnectionInterleavedStatementsAndReentrantUdfWrites) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT);"
+                         "INSERT INTO t VALUES (1, 'one', 'tail1'), (2, 'two', 'tail2'),"
+                         "(3, 'three', 'tail3');"
+                         "CREATE TABLE audit(id INTEGER PRIMARY KEY, v INT UNIQUE);",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  // 1. Re-entrant UDF mutates the SAME table mid-row (before ReadField reads column `b`),
+  //    verifying zero UAF on RuntimeCursor::row_bytes when SaveCursors releases PageFrame pins.
+  struct UdfCtx {
+    sqlite3* db = nullptr;
+    int calls = 0;
+  } udf_ctx{db, 0};
+
+  auto mutate_on_read = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    auto* state = static_cast<UdfCtx*>(sqlite3_user_data(ctx));
+    ++state->calls;
+    const sqlite3_int64 id = argc > 0 ? sqlite3_value_int64(argv[0]) : 0;
+    const std::string sql =
+        "INSERT INTO t VALUES (" + std::to_string(100 + id) + ", 'gen', hex(zeroblob(2000)));";
+    const int rc = sqlite3_exec(state->db, sql.c_str(), nullptr, nullptr, nullptr);
+    sqlite3_result_int(ctx, rc == SQLITE_OK ? static_cast<int>(id * 10) : -rc);
+  };
+  ASSERT_EQ(sqlite3_create_function_v2(db, "mutate_on_read", 1, SQLITE_UTF8, &udf_ctx,
+                                       mutate_on_read, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  {
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(
+                  db, "SELECT id, mutate_on_read(id), a, b FROM t WHERE id <= 3 ORDER BY id;", -1,
+                  &st, nullptr),
+              SQLITE_OK);
+    std::vector<std::string> seen;
+    while (true) {
+      const int rc = sqlite3_step(st);
+      if (rc == SQLITE_DONE) {
+        break;
+      }
+      ASSERT_EQ(rc, SQLITE_ROW);
+      const sqlite3_int64 id = sqlite3_column_int64(st, 0);
+      const sqlite3_int64 tag = sqlite3_column_int64(st, 1);
+      const char* a = reinterpret_cast<const char*>(sqlite3_column_text(st, 2));
+      const char* b = reinterpret_cast<const char*>(sqlite3_column_text(st, 3));
+      ASSERT_NE(a, nullptr);
+      ASSERT_NE(b, nullptr);
+      seen.push_back(std::to_string(id) + ":" + std::to_string(tag) + ":" + a + ":" + b);
+    }
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+    EXPECT_EQ(udf_ctx.calls, 3);
+    EXPECT_EQ(seen,
+              (std::vector<std::string>{"1:10:one:tail1", "2:20:two:tail2", "3:30:three:tail3"}));
+    EXPECT_EQ(QueryInt64(db, "SELECT count(*) FROM t;"), 6);
+  }
+
+  // 2. Re-entrant failing multi-row INSERT inside an outer INSERT UDF rolls back only nested work,
+  //    while outer failing INSERT rolls back both outer and committed nested writes.
+  auto nested_audit_insert = [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    auto* conn = static_cast<sqlite3*>(sqlite3_user_data(ctx));
+    const sqlite3_int64 v = argc > 0 ? sqlite3_value_int64(argv[0]) : 0;
+    const std::string ok_sql = "INSERT INTO audit(v) VALUES (" + std::to_string(v) + ");";
+    const int rc1 = sqlite3_exec(conn, ok_sql.c_str(), nullptr, nullptr, nullptr);
+    const std::string fail_sql = "INSERT INTO audit(v) VALUES (" + std::to_string(v + 1000) +
+                                 "), (" + std::to_string(v) + ");";
+    const int rc2 = sqlite3_exec(conn, fail_sql.c_str(), nullptr, nullptr, nullptr);
+    sqlite3_result_int(ctx, (rc1 == SQLITE_OK && rc2 == SQLITE_CONSTRAINT) ? 1 : 0);
+  };
+  ASSERT_EQ(sqlite3_create_function_v2(db, "nested_audit", 1, SQLITE_UTF8, db, nested_audit_insert,
+                                       nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE dst(id INTEGER PRIMARY KEY, ok INT, uq INT UNIQUE);",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "INSERT INTO dst VALUES (1, nested_audit(7), 1);", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(QueryInt64(db, "SELECT ok FROM dst WHERE id = 1;"), 1);
+  EXPECT_EQ(QueryInt64(db, "SELECT count(*) FROM audit;"), 1);
+  EXPECT_EQ(QueryInt64(db, "SELECT v FROM audit;"), 7);
+
+  // Outer multi-row INSERT fails on row 2 -> rolls back both row 1 and nested audit(9).
+  EXPECT_EQ(sqlite3_exec(db, "INSERT INTO dst VALUES (2, nested_audit(9), 2), (3, 1, 1);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_CONSTRAINT);
+  EXPECT_EQ(QueryInt64(db, "SELECT count(*) FROM dst;"), 1);
+  EXPECT_EQ(QueryInt64(db, "SELECT count(*) FROM audit;"), 1);
+
+  // 3. sqlite3_exec callback running interleaved SQL on the same connection.
+  auto exec_cb = [](void* data, int argc, char** argv, char**) -> int {
+    auto* conn = static_cast<sqlite3*>(data);
+    if (argc > 0 && argv[0] != nullptr) {
+      const std::string sql = "INSERT INTO audit(v) VALUES (" + std::string{argv[0]} + "00);";
+      return sqlite3_exec(conn, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK ? 0 : 1;
+    }
+    return 0;
+  };
+  ASSERT_EQ(sqlite3_exec(db, "SELECT id FROM t WHERE id <= 3 ORDER BY id;", exec_cb, db, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(QueryInt64(db, "SELECT count(*) FROM audit;"), 4);
+
+  // 4. UPDATE with retained mutation cursor + nested failing multi-row INSERT savepoint rollback.
+  ASSERT_EQ(sqlite3_exec(db, "UPDATE dst SET ok = nested_audit(88) WHERE id = 1;", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(QueryInt64(db, "SELECT ok FROM dst WHERE id = 1;"), 1);
+
+  // 5. Covering and non-covering index range scans where upper-bound UDF deletes the first
+  //    matched index row (must match live SQLite 3.54.1 without Corruption or skipping rows).
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TABLE rng(id INTEGER PRIMARY KEY, k INT, v TEXT);"
+                         "CREATE INDEX idx_rng_k ON rng(k);"
+                         "INSERT INTO rng VALUES (1,10,'a'), (2,20,'b'), (3,30,'c'), (4,40,'d');",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  struct DelCtx {
+    sqlite3* db = nullptr;
+    bool fired = false;
+  } del_ctx{db, false};
+  auto del10 = [](sqlite3_context* ctx, int, sqlite3_value**) {
+    auto* s = static_cast<DelCtx*>(sqlite3_user_data(ctx));
+    if (!s->fired) {
+      s->fired = true;
+      (void)sqlite3_exec(s->db, "DELETE FROM rng WHERE k = 10;", nullptr, nullptr, nullptr);
+    }
+    sqlite3_result_int(ctx, 30);
+  };
+  ASSERT_EQ(sqlite3_create_function_v2(db, "del10", 0, SQLITE_UTF8, &del_ctx, del10, nullptr,
+                                       nullptr, nullptr),
+            SQLITE_OK);
+  auto run_range = [&](const char* sql) {
+    sqlite3_stmt* st = nullptr;
+    EXPECT_EQ(sqlite3_prepare_v2(db, sql, -1, &st, nullptr), SQLITE_OK);
+    std::vector<std::string> out;
+    while (st != nullptr) {
+      const int rc = sqlite3_step(st);
+      if (rc == SQLITE_DONE) {
+        break;
+      }
+      EXPECT_EQ(rc, SQLITE_ROW);
+      if (rc != SQLITE_ROW) {
+        break;
+      }
+      const char* c0 = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+      const char* c1 = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+      out.push_back(std::string{c0 ? c0 : "NULL"} + ":" + std::string{c1 ? c1 : "NULL"});
+    }
+    EXPECT_EQ(sqlite3_finalize(st), SQLITE_OK);
+    return out;
+  };
+  EXPECT_EQ(run_range("SELECT k, id FROM rng WHERE k >= 10 AND k <= del10();"),
+            (std::vector<std::string>{"NULL:NULL", "20:2", "30:3"}));
+  ASSERT_EQ(sqlite3_exec(db, "INSERT INTO rng VALUES (1,10,'a');", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  del_ctx.fired = false;
+  EXPECT_EQ(run_range("SELECT k, v FROM rng WHERE k >= 10 AND k <= del10();"),
+            (std::vector<std::string>{"NULL:NULL", "20:b", "30:c"}));
+
+  EXPECT_EQ(QueryText(db, "PRAGMA integrity_check;"), "ok");
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
 }  // namespace

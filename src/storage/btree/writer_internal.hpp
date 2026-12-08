@@ -41,7 +41,7 @@ struct MutationPageRekey {
 
 class MutationPageOwner final {
  public:
-  explicit MutationPageOwner(Pager& pager) noexcept;
+  explicit MutationPageOwner(Pager& pager, BtreeDatabase* database = nullptr) noexcept;
 
   MutationPageOwner(const MutationPageOwner&) = delete;
   MutationPageOwner& operator=(const MutationPageOwner&) = delete;
@@ -78,6 +78,9 @@ class MutationPageOwner final {
     return operation_checkpoint_;
   }
   void NoteMutation() noexcept { ++mutation_sequence_; }
+  void SyncTransactionGeneration() const noexcept {
+    generation_ = pager_->write_transaction_generation();
+  }
   void MarkRollbackRequiredAfter(ErrorCode code, std::uint64_t checkpoint) noexcept;
 
  private:
@@ -93,7 +96,8 @@ class MutationPageOwner final {
   [[nodiscard]] Result<std::size_t> EmptySlot() const;
 
   Pager* pager_;
-  std::uint64_t generation_;
+  BtreeDatabase* database_ = nullptr;
+  mutable std::uint64_t generation_;
   std::uint64_t operation_checkpoint_ = 0;
   std::array<OwnedPage, kMaximumMutationPages> pages_{};
   std::uint32_t occupied_mask_ = 0;

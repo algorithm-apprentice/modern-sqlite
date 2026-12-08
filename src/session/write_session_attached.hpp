@@ -66,6 +66,7 @@ struct ExtraStatementGroup {
   std::vector<VmAttachedDatabase> vm_views{};
 
   [[nodiscard]] bool empty() const noexcept { return statements.empty(); }
+  [[nodiscard]] bool AllValid() const noexcept;
   [[nodiscard]] TransactionWriter* WriterFor(std::uint16_t database_index) noexcept;
   [[nodiscard]] Status Succeed();
   [[nodiscard]] Status Rollback(ErrorCode reason);
@@ -114,6 +115,12 @@ class AttachedDatabaseManager final {
                                             bool uses_statement_journal,
                                             StatementRollbackMode rollback_mode,
                                             ExtraStatementGroup& out);
+
+  [[nodiscard]] bool HasAnyActiveStatement() const noexcept;
+  [[nodiscard]] bool HasAnyActiveWriteStatement() const noexcept;
+  [[nodiscard]] bool HasAnyTransactionOrActiveWrite() const noexcept;
+  [[nodiscard]] std::size_t TotalActiveStatementCount() const noexcept;
+  [[nodiscard]] std::size_t TotalActiveWriteStatementCount() const noexcept;
 
   [[nodiscard]] Status BeginPrepareReads();
   [[nodiscard]] Status FinishPrepareReads();

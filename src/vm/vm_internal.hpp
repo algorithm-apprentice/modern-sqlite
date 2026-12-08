@@ -1254,9 +1254,40 @@ struct Vm::Impl {
   std::optional<std::uint64_t> attached_data_version_;
   std::vector<SqlValue> record_build_scratch_{};
   ByteBuffer record_build_buffer_{};
+  [[nodiscard]] std::uint64_t CurrentCursorInvalidationEpoch() const noexcept {
+    std::uint64_t epoch = database_ != nullptr ? database_->cursor_invalidation_epoch() : 0U;
+    for (const VmAttachedDatabase& extra : extra_databases_) {
+      if (extra.database != nullptr) {
+        epoch += extra.database->cursor_invalidation_epoch();
+      }
+    }
+    return epoch;
+  }
+
+  void SyncExternalCursorInvalidation() noexcept {
+    const std::uint64_t epoch = CurrentCursorInvalidationEpoch();
+    if (epoch == cursor_invalidation_epoch_) {
+      return;
+    }
+    cursor_invalidation_epoch_ = epoch;
+    column_cache_counter_ = (column_cache_counter_ + 2U) | 1U;
+    fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    ++column_write_counter_;
+    has_last_table_leaf_hint_ = false;
+    for (auto& rt : cursors_) {
+      rt.has_fast_local_row = false;
+      rt.has_fast_rowid = false;
+      rt.fast_columns_ready = false;
+      rt.column_cache_status = 0U;
+      rt.row_bytes = {};
+      rt.columns.Invalidate();
+    }
+  }
+
   std::uint32_t column_cache_counter_ = 1U;
   std::uint32_t fast_row_epoch_ = 1U;
   std::uint32_t column_write_counter_ = 0;
+  std::uint64_t cursor_invalidation_epoch_ = 0U;
   std::vector<std::int64_t> rowid_list_;
   std::vector<SubroutineContinuation> subroutine_continuations_;
   std::size_t rowid_list_index_ = 0;

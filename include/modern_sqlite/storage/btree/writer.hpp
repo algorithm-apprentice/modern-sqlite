@@ -85,9 +85,21 @@ class BtreeWriteSession final {
   friend class transaction_detail::CoordinatorState;
 
   [[nodiscard]] static Result<BtreeWriteSession> OpenManaged(BtreeDatabase& database);
-  [[nodiscard]] Status BeginManagedStatement();
-  [[nodiscard]] bool TryBeginManagedStatementFast() noexcept;
-  void EndManagedStatement() noexcept;
+  [[nodiscard]] Result<std::uint64_t> BeginManagedStatement();
+  [[nodiscard]] bool TryBeginManagedStatementFast(std::uint64_t& epoch_out) noexcept;
+  void EndManagedStatement(std::uint64_t epoch) noexcept;
+  [[nodiscard]] Status OnSavepointRollback();
+  [[nodiscard]] Result<TableBtreeWriter> CreateTableBtreeForEpoch(std::uint64_t statement_epoch);
+  [[nodiscard]] Result<IndexBtreeWriter> CreateIndexBtreeForEpoch(
+      IndexComparisonInfo comparison_info, std::uint64_t statement_epoch);
+  [[nodiscard]] Result<TableBtreeWriter> OpenTableBtreeForEpoch(PageNumber root_page,
+                                                                std::uint64_t statement_epoch);
+  [[nodiscard]] bool TryOpenTableBtreeFastForEpoch(PageNumber root_page,
+                                                   std::uint64_t statement_epoch,
+                                                   std::optional<TableBtreeWriter>& out) noexcept;
+  [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtreeForEpoch(PageNumber root_page,
+                                                                IndexComparisonInfo comparison_info,
+                                                                std::uint64_t statement_epoch);
 
   explicit BtreeWriteSession(std::shared_ptr<btree_internal::BtreeWriterCore> core) noexcept
       : core_(std::move(core)) {}
