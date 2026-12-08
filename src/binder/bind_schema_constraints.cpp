@@ -470,11 +470,172 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
   return {};
 }
 
+BindExpected<void> StatementBinder::ValidateCreatePartialIndexWhere(
+    ExpressionId root, std::string_view table_name, std::span<const std::string> column_names,
+    bool has_rowid) const {
+  std::vector<ExpressionId> pending{root};
+  while (!pending.empty()) {
+    const ExpressionId id = pending.back();
+    pending.pop_back();
+    const Expression& expr = tree_.expression(id);
+    const SourceSpan span = expr.span;
+    if (const auto* paren = std::get_if<ParenthesizedExpression>(&expr.payload); paren != nullptr) {
+      pending.push_back(paren->inner);
+      continue;
+    }
+    if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload); lit != nullptr) {
+      if (lit->kind == LiteralKind::CurrentDate || lit->kind == LiteralKind::CurrentTime ||
+          lit->kind == LiteralKind::CurrentTimestamp) {
+        return std::unexpected(
+            BinderError(BindErrorCode::InvalidInput, span,
+                        "non-deterministic functions prohibited in partial index WHERE clauses"));
+      }
+      if (auto valid_lit = ValidateLiteralToken(*lit, false); !valid_lit.has_value()) {
+        return std::unexpected(std::move(valid_lit.error()));
+      }
+      continue;
+    }
+    if (std::holds_alternative<VariableExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                         "parameters prohibited in partial index WHERE clauses"));
+    }
+    if (std::holds_alternative<SubqueryExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                         "subqueries prohibited in partial index WHERE clauses"));
+    }
+    if (std::holds_alternative<RaiseExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                         "RAISE() may only be used within a trigger-program"));
+    }
+    if (std::holds_alternative<WildcardExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                         "wildcard prohibited in partial index WHERE clauses"));
+    }
+    if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
+      SourceSpan col_span{};
+      if (ident->name.parts.size() == 1U) {
+        col_span = ident->name.parts.front();
+      } else if (ident->name.parts.size() == 2U) {
+        auto qual = Dequote(ident->name.parts[0]);
+        if (!qual.has_value()) {
+          return std::unexpected(std::move(qual.error()));
+        }
+        if (!NamesEqual(*qual, table_name)) {
+          return std::unexpected(BinderError(
+              BindErrorCode::NoSuchColumn, span,
+              "no such column: " + *qual + "." + std::string{SpanText(ident->name.parts[1])}));
+        }
+        col_span = ident->name.parts[1];
+      } else {
+        return std::unexpected(BinderError(BindErrorCode::NoSuchColumn, span,
+                                           "qualified column prohibited in partial index WHERE"));
+      }
+      auto col_name = Dequote(col_span);
+      if (!col_name.has_value()) {
+        return std::unexpected(std::move(col_name.error()));
+      }
+      const bool exists = std::ranges::any_of(
+          column_names, [&](const std::string& col) { return NamesEqual(col, *col_name); });
+      const bool is_rowid =
+          has_rowid && (NamesEqual(*col_name, "rowid") || NamesEqual(*col_name, "_rowid_") ||
+                        NamesEqual(*col_name, "oid"));
+      const std::string_view raw_tok = SpanText(col_span);
+      const bool dqs_literal = ident->name.parts.size() == 1U &&
+                               options_.enable_double_quoted_strings && !raw_tok.empty() &&
+                               raw_tok.front() == '"';
+      const bool bool_lit = ident->name.parts.size() == 1U &&
+                            internal::DefaultBooleanValue(tree_, *ident).has_value();
+      if (!exists && !is_rowid && !dqs_literal && !bool_lit) {
+        return std::unexpected(
+            BinderError(BindErrorCode::NoSuchColumn, span, "no such column: " + *col_name));
+      }
+      continue;
+    }
+    if (const auto* unary = std::get_if<UnaryExpression>(&expr.payload); unary != nullptr) {
+      pending.push_back(unary->operand);
+    } else if (const auto* binary = std::get_if<BinaryExpression>(&expr.payload);
+               binary != nullptr) {
+      if (IsUnsupportedSchemaBinaryOp(binary->op)) {
+        const std::string_view fn_name =
+            (binary->op == BinaryOperator::Regexp || binary->op == BinaryOperator::NotRegexp)
+                ? "regexp"
+                : "match";
+        return std::unexpected(NoSuchFunctionError(span, fn_name));
+      }
+      pending.push_back(binary->left);
+      pending.push_back(binary->right);
+    } else if (const auto* collate = std::get_if<CollateExpression>(&expr.payload);
+               collate != nullptr) {
+      auto name = Dequote(collate->collation);
+      if (!name.has_value()) {
+        return std::unexpected(std::move(name.error()));
+      }
+      if (FindRegisteredCollation(*name) == nullptr) {
+        return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, collate->collation,
+                                           "no such collation sequence: " + *name));
+      }
+      pending.push_back(collate->operand);
+    } else if (std::holds_alternative<CastExpression>(expr.payload) ||
+               std::holds_alternative<NullTestExpression>(expr.payload) ||
+               std::holds_alternative<BetweenExpression>(expr.payload) ||
+               std::holds_alternative<CaseExpression>(expr.payload) ||
+               std::holds_alternative<InExpression>(expr.payload)) {
+      ForEachDirectExpressionChild(expr, [&](ExpressionId child) { pending.push_back(child); });
+    } else if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
+      if (fn->distinct || !fn->order_by.empty() || fn->filter.has_value() || fn->over.has_value() ||
+          fn->name.parts.size() != 1U) {
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                           "invalid function call in partial index WHERE clause"));
+      }
+      auto fn_name = Dequote(fn->name.parts.front());
+      if (!fn_name.has_value()) {
+        return std::unexpected(std::move(fn_name.error()));
+      }
+      const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
+                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "likely") ||
+                              NamesEqual(*fn_name, "unlikely") ||
+                              NamesEqual(*fn_name, "likelihood");
+      if (is_special) {
+        if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
+            !ok.has_value()) {
+          return ok;
+        }
+      } else {
+        const bool is_agg = AggregateFunctionNameExists(*fn_name);
+        const bool is_scalar = FunctionNameExists(*fn_name);
+        if (is_agg && !is_scalar) {
+          return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,
+                                             "misuse of aggregate function " + *fn_name + "()"));
+        }
+        if (!is_scalar) {
+          return std::unexpected(NoSuchFunctionError(span, *fn_name));
+        }
+        const auto resolved = environment_.functions().Resolve(*fn_name, fn->arguments.size());
+        if (!resolved.has_value()) {
+          return std::unexpected(
+              BinderError(BindErrorCode::WrongFunctionArity, span,
+                          "wrong number of arguments to function " + *fn_name + "()"));
+        }
+        if (!(**resolved).is_deterministic()) {
+          return std::unexpected(
+              BinderError(BindErrorCode::InvalidInput, span,
+                          "non-deterministic functions prohibited in partial index WHERE clauses"));
+        }
+      }
+      for (const ExpressionId arg : fn->arguments) {
+        pending.push_back(arg);
+      }
+    }
+  }
+  return {};
+}
+
 BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
     const SyntaxTree& schema_tree, ExpressionId root, SourceSpan owner_span,
     const BoundMutationTarget* target, bool allow_columns, std::vector<bool>* references_column,
     bool* references_rowid, bool allow_rowid, bool require_deterministic,
-    bool expand_virtual_columns, ExpressionFlagSource virtual_flag_source) {
+    bool expand_virtual_columns, ExpressionFlagSource virtual_flag_source,
+    bool allow_table_qualified) {
   enum class WorkKind : std::uint8_t {
     Enter,
     Finish,
@@ -779,11 +940,26 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           return std::unexpected(BinderError(BindErrorCode::InvalidDefault, owner_span,
                                              "default value is not constant"));
         }
-        if (ident->name.parts.size() != 1U) {
+        SourceSpan col_span{};
+        if (ident->name.parts.size() == 1U) {
+          col_span = ident->name.parts.front();
+        } else if (allow_table_qualified && target != nullptr && ident->name.parts.size() == 2U) {
+          auto qualifier = dequote_schema(cur_tree, ident->name.parts[0]);
+          if (!qualifier.has_value()) {
+            return std::unexpected(std::move(qualifier.error()));
+          }
+          if (!NamesEqual(*qualifier, target->table_name)) {
+            return std::unexpected(
+                BinderError(BindErrorCode::NoSuchColumn, owner_span,
+                            "no such column: " + *qualifier + "." +
+                                std::string{SpanText(cur_tree, ident->name.parts[1])}));
+          }
+          col_span = ident->name.parts[1];
+        } else {
           return std::unexpected(BinderError(BindErrorCode::NoSuchColumn, owner_span,
                                              "qualified column prohibited in CHECK"));
         }
-        auto col_name = dequote_schema(cur_tree, ident->name.parts.front());
+        auto col_name = dequote_schema(cur_tree, col_span);
         if (!col_name.has_value()) {
           return std::unexpected(std::move(col_name.error()));
         }
@@ -794,8 +970,9 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         if (*resolved != ResolvedSchemaColumn::NotFound) {
           continue;
         }
-        const std::string_view raw_tok = SpanText(cur_tree, ident->name.parts.front());
-        if (options_.enable_double_quoted_strings && !raw_tok.empty() && raw_tok.front() == '"') {
+        const std::string_view raw_tok = SpanText(cur_tree, col_span);
+        if (ident->name.parts.size() == 1U && options_.enable_double_quoted_strings &&
+            !raw_tok.empty() && raw_tok.front() == '"') {
           auto out = AppendExpression(
               owner_span, BoundLiteralExpression{.value = SqlValue::Text(std::move(*col_name))}, {},
               ExpressionFlagSource::ExplicitProperties);
@@ -805,14 +982,16 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           values.push_back(*out);
           continue;
         }
-        if (const auto boolean = internal::DefaultBooleanValue(cur_tree, *ident);
-            boolean.has_value()) {
-          auto out = AppendBooleanConstant(*boolean, owner_span, std::nullopt);
-          if (!out.has_value()) {
-            return std::unexpected(std::move(out.error()));
+        if (ident->name.parts.size() == 1U) {
+          if (const auto boolean = internal::DefaultBooleanValue(cur_tree, *ident);
+              boolean.has_value()) {
+            auto out = AppendBooleanConstant(*boolean, owner_span, std::nullopt);
+            if (!out.has_value()) {
+              return std::unexpected(std::move(out.error()));
+            }
+            values.push_back(*out);
+            continue;
           }
-          values.push_back(*out);
-          continue;
         }
         return std::unexpected(
             BinderError(BindErrorCode::NoSuchColumn, owner_span, "no such column: " + *col_name));
@@ -1847,6 +2026,135 @@ BindExpected<void> StatementBinder::BindTargetCheckConstraints(BoundMutationTarg
         .references_rowid = refs_rowid,
     });
   }
+  return {};
+}
+
+BindExpected<void> StatementBinder::BindTargetPartialIndexPredicates(BoundMutationTarget& target,
+                                                                     bool publish_source) {
+  const CatalogTable& catalog_table = catalog_->table(target.table);
+  const bool has_partial = std::ranges::any_of(target.indexes, [&](const BoundIndexMaintenance& m) {
+    return catalog_->index(m.index).partial_predicate.has_value();
+  });
+  if (!has_partial) {
+    return {};
+  }
+  if (publish_source && !target.check_source_id.has_value()) {
+    auto id = AllocateSourceId(target.span);
+    if (!id.has_value()) {
+      return std::unexpected(std::move(id.error()));
+    }
+    target.check_source_id = *id;
+    target.check_source_column_begin = impl_->source_columns.size();
+    impl_->source_columns.reserve(impl_->source_columns.size() + target.columns.size());
+    for (const BoundMutationColumn& col : target.columns) {
+      impl_->source_columns.push_back(BoundSourceColumn{
+          .source = *id,
+          .rowid_alias = target.rowid_alias == col.column,
+          .name = col.name,
+          .declared_type = col.declared_type,
+          .affinity = col.affinity,
+          .collation_name = catalog_->column(target.table, col.column).collation_name,
+          .catalog_column = col.column,
+      });
+    }
+  }
+  for (BoundIndexMaintenance& maintenance : target.indexes) {
+    const CatalogIndex& catalog_index = catalog_->index(maintenance.index);
+    if (!catalog_index.partial_predicate.has_value()) {
+      continue;
+    }
+    std::vector<bool> refs_col(target.columns.size(), false);
+    bool refs_rowid = false;
+    auto bound = BindSchemaExpression(
+        catalog_->definition(catalog_index.partial_predicate->definition),
+        catalog_index.partial_predicate->expression, target.span, &target, true, &refs_col,
+        &refs_rowid, /*allow_rowid=*/!catalog_table.without_rowid, /*require_deterministic=*/true,
+        /*expand_virtual_columns=*/false, ExpressionFlagSource::ExplicitProperties,
+        /*allow_table_qualified=*/true);
+    if (!bound.has_value()) {
+      return std::unexpected(std::move(bound.error()));
+    }
+    maintenance.partial_predicate = *bound;
+    maintenance.partial_references_column = std::move(refs_col);
+    maintenance.partial_references_rowid = refs_rowid;
+  }
+  return {};
+}
+
+BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
+    const CreateIndexStatement& index, TableId table_id, BoundCreateIndex::Impl& output) {
+  if (auto init = InitializeCommon(); !init.has_value()) {
+    return std::unexpected(std::move(init.error()));
+  }
+  const CatalogTable& table = catalog_->table(table_id);
+  BoundMutationTarget target{
+      .table = table_id,
+      .root_page = table.root_page,
+      .database_index = table.database_index,
+      .table_name = table.name,
+      .span = index.table.span,
+      .rowid_alias = table.rowid_alias,
+      .rowid_primary_key_conflict = table.rowid_primary_key_conflict,
+      .autoincrement = table.autoincrement,
+      .strict = table.strict,
+      .has_virtual_columns = table.has_virtual_columns,
+      .stored_column_count = table.stored_column_count,
+  };
+  target.columns.reserve(table.columns.size());
+  for (std::size_t col_idx = 0; col_idx < table.columns.size(); ++col_idx) {
+    const CatalogColumn& column = table.columns[col_idx];
+    target.columns.push_back(BoundMutationColumn{
+        .column = ColumnId{col_idx},
+        .name = column.name,
+        .declared_type = column.declared_type.has_value()
+                             ? std::optional<std::string_view>{*column.declared_type}
+                             : std::nullopt,
+        .affinity = column.affinity,
+        .not_null = column.effective_not_null_conflict.has_value(),
+        .not_null_conflict = column.effective_not_null_conflict.value_or(ConflictAction::Default),
+        .has_default = column.default_expression.has_value(),
+        .missing_record_value = column.missing_record_value,
+        .rowid_alias = table.rowid_alias == ColumnId{col_idx},
+        .generated_kind = column.generated_kind,
+        .storage_index = column.storage_index,
+    });
+  }
+  if (auto gen = BindTargetGeneratedColumns(target, true); !gen.has_value()) {
+    return std::unexpected(std::move(gen.error()));
+  }
+  if (index.where.has_value()) {
+    if (!target.check_source_id.has_value()) {
+      auto id = AllocateSourceId(target.span);
+      if (!id.has_value()) {
+        return std::unexpected(std::move(id.error()));
+      }
+      target.check_source_id = *id;
+      target.check_source_column_begin = impl_->source_columns.size();
+      impl_->source_columns.reserve(impl_->source_columns.size() + target.columns.size());
+      for (const BoundMutationColumn& col : target.columns) {
+        impl_->source_columns.push_back(BoundSourceColumn{
+            .source = *id,
+            .rowid_alias = target.rowid_alias == col.column,
+            .name = col.name,
+            .declared_type = col.declared_type,
+            .affinity = col.affinity,
+            .collation_name = catalog_->column(target.table, col.column).collation_name,
+            .catalog_column = col.column,
+        });
+      }
+    }
+    auto bound_where = BindSchemaExpression(
+        tree_, *index.where, index.span, &target, true, nullptr, nullptr,
+        /*allow_rowid=*/!table.without_rowid, /*require_deterministic=*/true,
+        /*expand_virtual_columns=*/false, ExpressionFlagSource::ExplicitProperties,
+        /*allow_table_qualified=*/true);
+    if (!bound_where.has_value()) {
+      return std::unexpected(std::move(bound_where.error()));
+    }
+    output.partial_predicate = *bound_where;
+  }
+  output.virtual_target.emplace(std::move(target));
+  MoveCommon(output);
   return {};
 }
 

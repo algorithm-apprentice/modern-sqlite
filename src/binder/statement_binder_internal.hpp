@@ -852,6 +852,7 @@ struct BoundCreateIndex::Impl final {
   std::vector<BoundCreateIndexTerm> terms;
   std::optional<BoundSelect> query_owner;
   std::optional<BoundMutationTarget> virtual_target;
+  std::optional<BoundExpressionId> partial_predicate;
 };
 
 struct BoundAnalyze::Impl final {
@@ -989,13 +990,20 @@ class StatementBinder final {
       std::vector<bool>* references_column = nullptr, bool* references_rowid = nullptr,
       bool allow_rowid = true, bool require_deterministic = false,
       bool expand_virtual_columns = false,
-      ExpressionFlagSource virtual_flag_source = ExpressionFlagSource::ExplicitProperties);
+      ExpressionFlagSource virtual_flag_source = ExpressionFlagSource::ExplicitProperties,
+      bool allow_table_qualified = false);
 
   [[nodiscard]] BindExpected<void> BindTargetGeneratedColumns(BoundMutationTarget& target,
                                                               bool publish_source);
 
   [[nodiscard]] BindExpected<void> BindTargetCheckConstraints(BoundMutationTarget& target,
                                                               bool publish_source);
+
+  [[nodiscard]] BindExpected<void> BindTargetPartialIndexPredicates(BoundMutationTarget& target,
+                                                                    bool publish_source);
+
+  [[nodiscard]] BindExpected<void> BindCreateIndexTargetAndPartial(
+      const CreateIndexStatement& index, TableId table_id, BoundCreateIndex::Impl& output);
 
   [[nodiscard]] BindExpected<void> BindUpdateNotNullDefaults(BoundUpdate::Impl& update);
 
@@ -1004,6 +1012,10 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<void> ValidateCreateGeneratedExpression(
       ExpressionId root, std::span<const std::string> column_names) const;
+
+  [[nodiscard]] BindExpected<void> ValidateCreatePartialIndexWhere(
+      ExpressionId root, std::string_view table_name, std::span<const std::string> column_names,
+      bool has_rowid) const;
 
   [[nodiscard]] static bool HasSqlitePrefix(std::string_view name) noexcept;
 

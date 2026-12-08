@@ -788,6 +788,10 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
 
     std::vector<std::vector<SqlValue>> entries;
     if (needs_sql_eval) {
+      std::optional<std::string> rowid_ref;
+      if (!tbl.without_rowid) {
+        rowid_ref = trigger_internal::RowIdReferenceForTable(tbl);
+      }
       std::string sql = "SELECT ";
       for (std::size_t t = 0U; t < idx.terms.size(); ++t) {
         if (t > 0U) {
@@ -797,7 +801,11 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
         if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
           sql.append(trigger_internal::QuoteIdent(tbl.columns[col_id->value].name));
         } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
-          sql.append("_rowid_");
+          if (!rowid_ref.has_value()) {
+            return std::unexpected(
+                DdlError(ErrorCode::Generic, "REINDEX cannot reference shadowed rowid"));
+          }
+          sql.append(*rowid_ref);
         } else {
           const auto& expr = std::get<SchemaExpression>(term.target);
           const SyntaxTree& def_tree = catalog.definition(expr.definition);
@@ -808,7 +816,13 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
         }
       }
       sql.append(" FROM ");
-      sql.append(QualifiedTargetSql(catalog, tbl.name));
+      if (tbl.database_index == kMainDatabaseIndex) {
+        sql.append(QualifiedTargetSql(catalog, tbl.name));
+      } else {
+        sql.append(trigger_internal::QuoteIdent(tbl.schema_name));
+        sql.push_back('.');
+        sql.append(trigger_internal::QuoteIdent(tbl.name));
+      }
       sql.append(" NOT INDEXED");
       if (idx.partial_predicate.has_value()) {
         const auto& pred = *idx.partial_predicate;

@@ -451,6 +451,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
     return std::nullopt;
   }
   for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
+    if (entry.has_virtual_column) {
+      return std::unexpected(VmError(
+          ErrorCode::Generic,
+          "REPLACE on a table with a virtual-column index is not supported on this schema"));
+    }
+  }
+  for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
     IndexBtreeWriter& index_writer = VerifiedOpen(WriteCursor(entry.index_cursor).index);
     std::vector<SqlValue> key;
     key.reserve(entry.term_columns.size());
@@ -480,7 +487,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
     if (!deleted.has_value()) {
       return std::unexpected(std::move(deleted.error()));
     }
-    if (!*deleted) {
+    if (!*deleted && !entry.partial) {
       return std::unexpected(
           VmError(ErrorCode::Corruption, "conflicting index key does not exist"));
     }

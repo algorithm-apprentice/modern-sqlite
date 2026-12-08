@@ -1548,6 +1548,12 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                                                           RegisterId rowid_register, bool is_update,
                                                           std::optional<Label>& skip_row);
 
+  [[nodiscard]] LoweringResult<void> EmitPartialIndexGuard(const BoundMutationTarget& target,
+                                                           BoundExpressionId predicate,
+                                                           std::optional<RegisterId> values_first,
+                                                           RegisterId rowid_register,
+                                                           Label skip_label);
+
   [[nodiscard]] LoweringResult<void> EmitUniquenessChecks(
       const BoundMutationTarget& target, ConflictAction statement_conflict, RegisterId values_first,
       RegisterId new_rowid_register, std::optional<RegisterId> ignored_rowid_register,
@@ -1608,6 +1614,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<std::uint32_t> EmitMutationIndexKey(
       const BoundMutationTarget& target, const BoundIndexMaintenance& index,
       MutationIndexValueRegisters registers);
+
+  [[nodiscard]] LoweringResult<void> EmitGuardedIndexMutation(
+      const BoundMutationTarget& target, const BoundIndexMaintenance& maintenance,
+      WriteCursorId cursor, MutationIndexValueRegisters registers, bool is_insert);
 
   [[nodiscard]] LoweringResult<void> EmitInsert();
 

@@ -791,6 +791,26 @@ template <typename Bound>
                                          const CatalogTable& table,
                                          const CatalogIndex& index) noexcept;
 
+struct PartialIndexImplicationContext {
+  std::span<const BoundExpression> expressions{};
+  std::span<const BoundSourceColumn> source_columns{};
+  std::span<const BoundCollation> collations{};
+  std::span<const BoundScalarFunction> scalar_functions{};
+  const CatalogSnapshot* catalog = nullptr;
+  BoundSourceId source_id{0};
+  TableId table_id{};
+};
+
+[[nodiscard]] bool PartialIndexImpliedByTerms(const BoundQueryView& bound,
+                                              const BoundSelectCore& core, std::size_t position,
+                                              std::span<const SourceJoinKind> joins,
+                                              std::span<const ReadPredicateTerm> terms,
+                                              const CatalogIndex& index);
+
+[[nodiscard]] bool PartialIndexImpliedByExpression(const PartialIndexImplicationContext& ctx,
+                                                   std::optional<BoundExpressionId> where,
+                                                   const CatalogIndex& index);
+
 [[nodiscard]] SqlComparison ReverseComparison(SqlComparison comparison) noexcept;
 
 enum class IndexConstraintKind : std::uint8_t {

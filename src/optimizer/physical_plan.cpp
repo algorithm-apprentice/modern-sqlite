@@ -1074,8 +1074,19 @@ class PhysicalStatementPlanBuilder final {
       if (update->target().indexed_by.has_value()) {
         const auto& idx = update->catalog()->index(*update->target().indexed_by);
         if (idx.partial_predicate.has_value()) {
-          return std::unexpected(
-              OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + idx.name));
+          const PartialIndexImplicationContext ctx{
+              .expressions = update->expressions(),
+              .source_columns = update->source_columns(),
+              .collations = update->collations(),
+              .scalar_functions = update->functions(),
+              .catalog = update->catalog(),
+              .source_id = update->target().check_source_id.value_or(BoundSourceId{0}),
+              .table_id = update->target().table,
+          };
+          if (!PartialIndexImpliedByExpression(ctx, update->where_expression(), idx)) {
+            return std::unexpected(OptimizerFailure(OptimizerErrorCode::InvalidInput,
+                                                    "cannot use index: " + idx.name));
+          }
         }
       }
       PhysicalMutationAccess access =
@@ -1096,8 +1107,19 @@ class PhysicalStatementPlanBuilder final {
         const auto& idx =
             delete_statement->catalog()->index(*delete_statement->target().indexed_by);
         if (idx.partial_predicate.has_value()) {
-          return std::unexpected(
-              OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + idx.name));
+          const PartialIndexImplicationContext ctx{
+              .expressions = delete_statement->expressions(),
+              .source_columns = delete_statement->source_columns(),
+              .collations = delete_statement->collations(),
+              .scalar_functions = delete_statement->functions(),
+              .catalog = delete_statement->catalog(),
+              .source_id = delete_statement->target().check_source_id.value_or(BoundSourceId{0}),
+              .table_id = delete_statement->target().table,
+          };
+          if (!PartialIndexImpliedByExpression(ctx, delete_statement->where_expression(), idx)) {
+            return std::unexpected(OptimizerFailure(OptimizerErrorCode::InvalidInput,
+                                                    "cannot use index: " + idx.name));
+          }
         }
       }
       PhysicalMutationAccess access = ChooseAccess(*delete_statement, delete_statement->target(),

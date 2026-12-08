@@ -5136,6 +5136,97 @@ void VerifyCorePragmasDifferential(const std::filesystem::path& modern_path,
   }
 }
 
+void VerifyPartialIndexesInterop(const std::filesystem::path& modern_path,
+                                 const std::filesystem::path& sqlite_path) {
+  // Phase 1: Modern creates partial indexes, executes full DML + ANALYZE + REINDEX + ALTER TABLE;
+  // pinned SQLite 3.54.0 verifies PRAGMA integrity_check, PRAGMA index_list, stat1, and INDEXED BY.
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+    ExecuteModern(modern,
+                  "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT, active INT, val INT)");
+    ExecuteModern(modern,
+                  "INSERT INTO items VALUES "
+                  "(1, 'dup', 0, 10), (2, 'dup', NULL, 20), (3, 'dup', 1, 30), "
+                  "(4, 'ok', 1, 40), (5, 'low', 1, 5)");
+    ExecuteModern(modern, "CREATE UNIQUE INDEX idx_active_code ON items(code) WHERE active = 1");
+    ExecuteModern(modern, "CREATE INDEX idx_val_hi ON items(val) WHERE val > 15");
+    ExecuteModern(modern, "INSERT INTO items VALUES (6, 'dup', 0, 60)");
+    ExecuteModern(modern, "UPDATE items SET active = 0 WHERE id = 3");
+    ExecuteModern(modern, "UPDATE items SET active = 1 WHERE id = 1");
+    ExecuteModern(modern, "INSERT OR REPLACE INTO items VALUES (7, 'dup', 1, 70)");
+    ExecuteModern(modern, "DELETE FROM items WHERE id = 2");
+    ExecuteModern(modern, "ANALYZE");
+    ExecuteModern(modern, "REINDEX");
+    ExecuteModern(modern, "ALTER TABLE items RENAME COLUMN active TO is_active");
+  }
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||code||':'||val, ',') "
+                  "FROM (SELECT id, code, val FROM items INDEXED BY idx_active_code "
+                  "WHERE is_active = 1 ORDER BY code, id)") != "7:dup:70,5:low:5,4:ok:40") {
+      throw std::runtime_error{"SQLite read mismatch on Modern-created partial unique index"};
+    }
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||val, ',') "
+                  "FROM (SELECT id, val FROM items INDEXED BY idx_val_hi "
+                  "WHERE val > 15 ORDER BY val, id)") != "3:30,4:40,6:60,7:70") {
+      throw std::runtime_error{"SQLite read mismatch on Modern-created partial range index"};
+    }
+    if (QueryText(sqlite.get(), "SELECT stat FROM sqlite_stat1 WHERE idx='idx_active_code'") !=
+        "3 1") {
+      throw std::runtime_error{"SQLite stat1 mismatch on Modern-created partial index"};
+    }
+  }
+
+  // Phase 2: Pinned SQLite creates partial indexes (including table-qualified, rowid, TRUE,
+  // IS NOT NULL); Modern runs integrity_check + DML + queries; SQLite re-verifies integrity_check.
+  {
+    const Database sqlite{sqlite_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "CREATE TABLE rev(id INTEGER PRIMARY KEY, a INT, b TEXT, flag INT);"
+                  "CREATE UNIQUE INDEX idx_rev_a ON rev(a) WHERE rev.flag = TRUE;"
+                  "CREATE INDEX idx_rev_b ON rev(b) WHERE b IS NOT NULL AND rowid > 1;"
+                  "INSERT INTO rev VALUES (1, 10, 'one', 1), (2, 10, 'two', 0), "
+                  "(3, 20, NULL, 1), (4, 30, 'four', 1);"
+                  "ANALYZE;");
+    VerifyIntegrity(sqlite.get());
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_path.string()));
+    auto check_ok = TakeValue(modern.Prepare(modern_sqlite::Utf8View{"PRAGMA integrity_check"}));
+    if (TakeValue(check_ok.statement->Step()) != modern_sqlite::WriteStep::Row ||
+        check_ok.statement->row()[0].text_value()->bytes() != "ok") {
+      throw std::runtime_error{"Modern integrity_check failed on SQLite-created partial indexes"};
+    }
+    static_cast<void>(check_ok.statement->Finalize());
+    ExecuteModern(modern, "INSERT INTO rev VALUES (5, 10, 'five', 0)");
+    ExecuteModern(modern, "UPDATE rev SET flag = 0 WHERE id = 1");
+    ExecuteModern(modern, "UPDATE rev SET flag = 1 WHERE id = 2");
+    ExecuteModern(modern, "INSERT OR REPLACE INTO rev VALUES (6, 20, 'six', 1)");
+    ExecuteModern(modern, "DELETE FROM rev WHERE id = 4");
+  }
+  {
+    const Database sqlite{sqlite_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||a, ',') "
+                  "FROM (SELECT id, a FROM rev INDEXED BY idx_rev_a "
+                  "WHERE rev.flag = TRUE ORDER BY a, id)") != "2:10,6:20") {
+      throw std::runtime_error{"SQLite read mismatch after Modern DML on SQLite partial index"};
+    }
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||b, ',') "
+                  "FROM (SELECT id, b FROM rev INDEXED BY idx_rev_b "
+                  "WHERE b IS NOT NULL AND rowid > 1 ORDER BY b, id)") != "5:five,6:six,2:two") {
+      throw std::runtime_error{"SQLite read mismatch on rowid/IS NOT NULL partial index"};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -5159,7 +5250,7 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 18> kNonPageCaseIds{
+constexpr std::array<std::string_view, 19> kNonPageCaseIds{
     "alter-table",
     "analyze-stored-indexes",
     "concurrent-locking",
@@ -5170,6 +5261,7 @@ constexpr std::array<std::string_view, 18> kNonPageCaseIds{
     "foreign-keys",
     "generated-columns",
     "modern-created",
+    "partial-indexes",
     "real-affinity-rounding",
     "sqlite-created",
     "alternating-ownership",
@@ -5180,7 +5272,7 @@ constexpr std::array<std::string_view, 18> kNonPageCaseIds{
     "window-functions",
 };
 
-constexpr std::array<std::string_view, 42> kAllCaseIds{
+constexpr std::array<std::string_view, 43> kAllCaseIds{
     "alter-table",
     "alternating-ownership",
     "analyze-existing-stat1",
@@ -5213,6 +5305,7 @@ constexpr std::array<std::string_view, 42> kAllCaseIds{
     "page-size-512",
     "page-size-65536",
     "page-size-8192",
+    "partial-indexes",
     "real-affinity-rounding",
     "scan-delete",
     "scan-rowid-move",
@@ -5390,6 +5483,9 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {
     VerifyAnalyzeStoredIndexes(directory.DatabasePath("analyze-stored-indexes"));
+  } else if (case_id == "partial-indexes") {
+    VerifyPartialIndexesInterop(directory.DatabasePath("partial-modern"),
+                                directory.DatabasePath("partial-sqlite"));
   } else if (case_id == "real-affinity-rounding") {
     VerifyRealAffinityRounding(directory.DatabasePath("real-affinity-rounding"));
   } else {

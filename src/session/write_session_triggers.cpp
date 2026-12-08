@@ -998,14 +998,7 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
       if (!matches.has_value()) {
         return std::unexpected(std::move(matches.error()));
       }
-      bool truthy = false;
-      if (matches->type() != SqlValueType::Null) {
-        const SqlValue num = ApplyAffinity(matches->Clone(), TypeAffinity::Numeric);
-        const auto iv = num.integer_value();
-        const auto rv = num.real_value();
-        truthy = (iv.has_value() && *iv != 0) || (rv.has_value() && *rv != 0.0);
-      }
-      if (!truthy) {
+      if (EvaluateSqlTruth(*matches) != SqlTruthValue::True) {
         return hits;  // Candidate row does not satisfy partial index predicate.
       }
       const SyntaxTree& pred_tree = ctx_.catalog->definition(idx.partial_predicate->definition);

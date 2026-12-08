@@ -1044,6 +1044,10 @@ const BoundMutationTarget* BoundCreateIndex::virtual_target() const noexcept {
   return impl_ != nullptr && impl_->virtual_target.has_value() ? &*impl_->virtual_target : nullptr;
 }
 
+std::optional<BoundExpressionId> BoundCreateIndex::partial_predicate() const noexcept {
+  return impl_ != nullptr ? impl_->partial_predicate : std::nullopt;
+}
+
 BoundAnalyze::BoundAnalyze(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 BoundAnalyze::BoundAnalyze(BoundAnalyze&&) noexcept = default;

@@ -689,7 +689,10 @@ class WhereLoopBuilder final {
       const auto& index = bound_.catalog()->index(id);
       const auto& table = bound_.catalog()->table(*source.table);
       if (!index.unique || index.key_term_count > kShortcutIndexTermLimit ||
-          !IsSupportedIndexShape(bound_, table, index)) {
+          !IsSupportedIndexShape(bound_, table, index) ||
+          (index.partial_predicate.has_value() &&
+           !PartialIndexImpliedByTerms(
+               bound_, core_, 0U, plan_.JoinKinds(core_.table_sources.size()), terms_, index))) {
         return true;
       }
       IndexCandidatePlan candidate = IndexTemplate(0U, id);
@@ -1319,6 +1322,9 @@ class WhereLoopBuilder final {
   [[nodiscard]] bool GoodAutomaticColumn(const SourceInfo& source, ColumnId column) const {
     for (const IndexId id : bound_.catalog()->table_indexes(AssumePresent(source.table))) {
       const auto& index = bound_.catalog()->index(id);
+      if (index.partial_predicate.has_value()) {
+        continue;
+      }
       for (std::size_t position = 0; position < index.key_term_count; ++position) {
         if (std::get_if<ColumnId>(&index.terms[position].target) != nullptr &&
             std::get<ColumnId>(index.terms[position].target) == column) {
@@ -1516,7 +1522,11 @@ class WhereLoopBuilder final {
       const auto& table = bound_.catalog()->table(*source.table);
       const IndexId id = *decl.indexed_by;
       const auto& index = bound_.catalog()->index(id);
-      if (!IsSupportedIndexShape(bound_, table, index)) {
+      if (!IsSupportedIndexShape(bound_, table, index) ||
+          (index.partial_predicate.has_value() &&
+           !PartialIndexImpliedByTerms(bound_, core_, position,
+                                       plan_.JoinKinds(core_.table_sources.size()), terms_,
+                                       index))) {
         error_ =
             OptimizerFailure(OptimizerErrorCode::InvalidInput, "cannot use index: " + index.name);
         return false;
@@ -1560,7 +1570,11 @@ class WhereLoopBuilder final {
     const auto& table = bound_.catalog()->table(AssumePresent(source.table));
     return VisitIndexes(*source.table, [&](IndexId id) {
       const auto& index = bound_.catalog()->index(id);
-      if (!IsSupportedIndexShape(bound_, table, index)) {
+      if (!IsSupportedIndexShape(bound_, table, index) ||
+          (index.partial_predicate.has_value() &&
+           !PartialIndexImpliedByTerms(bound_, core_, position,
+                                       plan_.JoinKinds(core_.table_sources.size()), terms_,
+                                       index))) {
         return true;
       }
       ReadAccessCandidate loop{
@@ -1575,7 +1589,7 @@ class WhereLoopBuilder final {
       const LogEst index_width = ToLogEst(index.statistics.average_row_size.value_or(
           DerivedIndexRowSize(*bound_.catalog(), index)));
       if (!index.statistics.unordered &&
-          (order_candidates_ ||
+          (order_candidates_ || index.partial_predicate.has_value() ||
            (candidate.node.covering && index_width < ToLogEst(source.estimated_row_size)))) {
         loop.published = PublishIndexCandidate(bound_, source, candidate);
         AdjustOutput(loop, ToLogEst(source.estimated_rows));

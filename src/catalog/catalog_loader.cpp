@@ -1339,7 +1339,7 @@ class CatalogLoader final {
   [[nodiscard]] Status ValidateExpression(const SyntaxTree& tree, ExpressionId root,
                                           SchemaExpressionContext context,
                                           const std::unordered_map<std::string, ColumnId>& columns,
-                                          bool has_rowid) const {
+                                          bool has_rowid, std::string_view table_name = {}) const {
     std::vector<ExpressionId> pending{root};
     while (!pending.empty()) {
       const ExpressionId id = pending.back();
@@ -1361,6 +1361,12 @@ class CatalogLoader final {
       if (std::holds_alternative<VariableExpression>(expression.payload)) {
         return std::unexpected(Corruption("schema expression contains a variable"));
       }
+      if (std::holds_alternative<SubqueryExpression>(expression.payload)) {
+        return std::unexpected(Corruption("schema expression contains a subquery"));
+      }
+      if (std::holds_alternative<RaiseExpression>(expression.payload)) {
+        return std::unexpected(Corruption("schema expression contains RAISE()"));
+      }
       if (const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
           identifier != nullptr) {
         if (context == SchemaExpressionContext::Default) {
@@ -1369,21 +1375,42 @@ class CatalogLoader final {
           }
           return std::unexpected(Corruption("DEFAULT expression contains a column reference"));
         }
-        if (identifier->name.parts.size() != 1U) {
+        SourceSpan column_span{};
+        if (identifier->name.parts.size() == 1U) {
+          column_span = identifier->name.parts.front();
+        } else if (context == SchemaExpressionContext::PartialIndex &&
+                   identifier->name.parts.size() == 2U && !table_name.empty()) {
+          auto qualifier = DequoteSpan(tree, identifier->name.parts[0]);
+          if (!qualifier.has_value()) {
+            return std::unexpected(std::move(qualifier.error()));
+          }
+          if (!CatalogNamesEqual(*qualifier, table_name)) {
+            return std::unexpected(
+                Corruption("schema expression contains a qualified column reference"));
+          }
+          column_span = identifier->name.parts[1];
+        } else {
           return std::unexpected(
               Corruption("schema expression contains a qualified column reference"));
         }
-        auto name = DequoteSpan(tree, identifier->name.parts.front());
+        auto name = DequoteSpan(tree, column_span);
         if (!name.has_value()) {
           return std::unexpected(std::move(name.error()));
         }
         if (columns.contains(FoldName(*name))) {
           continue;
         }
-        if (context == SchemaExpressionContext::Generated) {
+        if (identifier->name.parts.size() == 1U &&
+            (context == SchemaExpressionContext::Generated ||
+             context == SchemaExpressionContext::PartialIndex ||
+             context == SchemaExpressionContext::Check)) {
           if (internal::DefaultBooleanValue(tree, *identifier).has_value()) {
             continue;
           }
+        }
+        if (identifier->name.parts.size() == 1U &&
+            (context == SchemaExpressionContext::Generated ||
+             context == SchemaExpressionContext::PartialIndex)) {
           const std::string_view raw_tok = SpanText(tree, identifier->name.parts.front());
           if (!raw_tok.empty() && raw_tok.front() == '"') {
             continue;
@@ -1407,9 +1434,10 @@ class CatalogLoader final {
         if (function->distinct) {
           return std::unexpected(Corruption("schema expression contains a DISTINCT function call"));
         }
-        if (!function->order_by.empty() || function->filter.has_value()) {
+        if (!function->order_by.empty() || function->filter.has_value() ||
+            function->over.has_value()) {
           return std::unexpected(
-              Corruption("schema expression contains aggregate function modifiers"));
+              Corruption("schema expression contains aggregate or window function modifiers"));
         }
         auto nonaggregate = RejectAggregateFunction(tree, *function);
         if (!nonaggregate.has_value()) {
@@ -2132,7 +2160,7 @@ class CatalogLoader final {
     index.key_term_count = index.terms.size();
     if (statement.where.has_value()) {
       auto valid = ValidateExpression(tree, *statement.where, SchemaExpressionContext::PartialIndex,
-                                      columns, !table.without_rowid);
+                                      columns, !table.without_rowid, table.name);
       if (!valid.has_value()) {
         return valid;
       }

@@ -536,8 +536,21 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
         return std::unexpected(std::move(labels.error()));
       }
     }
+    std::optional<EntryConstantLabels> initialization;
+    if (virtual_target != nullptr) {
+      auto init = BeginInvocationValueInitialization();
+      if (!init.has_value()) {
+        return std::unexpected(std::move(init.error()));
+      }
+      initialization = *init;
+    }
     if (auto emitted = EmitCreateIndex(); !emitted.has_value()) {
       return std::unexpected(std::move(emitted.error()));
+    }
+    if (virtual_target != nullptr) {
+      if (auto caches = EmitInvocationValueInitialization(initialization); !caches.has_value()) {
+        return std::unexpected(std::move(caches.error()));
+      }
     }
   }
 
@@ -977,21 +990,15 @@ LoweringResult<void> PlanLowerer::EmitDeletePoint() {
     if (index_cursor.target_index >= target.indexes.size()) {
       return std::unexpected(InternalFailure("DELETE index cursor metadata is incomplete"));
     }
-    auto key = EmitMutationIndexKey(target, target.indexes[index_cursor.target_index],
-                                    MutationIndexValueRegisters{
-                                        .first_values = std::nullopt,
-                                        .rowid = AssumeValue(source_rowid_register_),
-                                    });
-    if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
-    }
-    if (auto deleted = Append(DeleteIndexInstruction{
-            .cursor = index_cursor.cursor,
-            .first_value = AssumeValue(mutation_index_key_first_),
-            .value_count = *key,
-        });
-        !deleted.has_value()) {
-      return deleted;
+    const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
+    if (auto mutated = EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
+                                                MutationIndexValueRegisters{
+                                                    .first_values = std::nullopt,
+                                                    .rowid = AssumeValue(source_rowid_register_),
+                                                },
+                                                false);
+        !mutated.has_value()) {
+      return mutated;
     }
   }
   return Append(DeleteTableInstruction{
@@ -1161,21 +1168,14 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
       continue;
     }
     const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
-    auto key = EmitMutationIndexKey(target, maintenance,
-                                    MutationIndexValueRegisters{
-                                        .first_values = std::nullopt,
-                                        .rowid = AssumeValue(source_rowid_register_),
-                                    });
-    if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
-    }
-    if (auto deleted = Append(DeleteIndexInstruction{
-            .cursor = index_cursor.cursor,
-            .first_value = AssumeValue(mutation_index_key_first_),
-            .value_count = *key,
-        });
-        !deleted.has_value()) {
-      return deleted;
+    if (auto mutated = EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
+                                                MutationIndexValueRegisters{
+                                                    .first_values = std::nullopt,
+                                                    .rowid = AssumeValue(source_rowid_register_),
+                                                },
+                                                false);
+        !mutated.has_value()) {
+      return mutated;
     }
   }
   for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
@@ -1183,21 +1183,15 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
       continue;
     }
     const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
-    auto key = EmitMutationIndexKey(target, maintenance,
-                                    MutationIndexValueRegisters{
-                                        .first_values = AssumeValue(update_values_first_),
-                                        .rowid = AssumeValue(update_new_rowid_register_),
-                                    });
-    if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
-    }
-    if (auto inserted = Append(InsertIndexInstruction{
-            .cursor = index_cursor.cursor,
-            .first_value = AssumeValue(mutation_index_key_first_),
-            .value_count = *key,
-        });
-        !inserted.has_value()) {
-      return inserted;
+    if (auto mutated =
+            EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
+                                     MutationIndexValueRegisters{
+                                         .first_values = AssumeValue(update_values_first_),
+                                         .rowid = AssumeValue(update_new_rowid_register_),
+                                     },
+                                     true);
+        !mutated.has_value()) {
+      return mutated;
     }
   }
   return Append(UpdateTableInstruction{
@@ -1963,6 +1957,20 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
         !gen.has_value()) {
       return gen;
     }
+    std::optional<Label> skip_row;
+    if (const auto partial_pred = bound_create_index_->partial_predicate();
+        partial_pred.has_value()) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      skip_row = *label;
+      if (auto guard =
+              EmitPartialIndexGuard(*virtual_target, *partial_pred, row_first, rowid, *skip_row);
+          !guard.has_value()) {
+        return guard;
+      }
+    }
     for (std::size_t index = 0; index < terms.size(); ++index) {
       const RegisterId output{kFirstKey.value() + static_cast<std::uint32_t>(index)};
       const RegisterId src =
@@ -1972,6 +1980,19 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
       if (auto copied = Append(CopyInstruction{.input = src, .output = output});
           !copied.has_value()) {
         return copied;
+      }
+    }
+    if (auto inserted = Append(InsertSorterInstruction{
+            .sorter = sorter,
+            .first_value = kFirstKey,
+            .value_count = key_count + 1U,
+        });
+        !inserted.has_value()) {
+      return inserted;
+    }
+    if (skip_row.has_value()) {
+      if (auto bound = BindLabel(*skip_row); !bound.has_value()) {
+        return bound;
       }
     }
   } else {
@@ -1987,14 +2008,14 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
         return field;
       }
     }
-  }
-  if (auto inserted = Append(InsertSorterInstruction{
-          .sorter = sorter,
-          .first_value = kFirstKey,
-          .value_count = key_count + 1U,
-      });
-      !inserted.has_value()) {
-    return inserted;
+    if (auto inserted = Append(InsertSorterInstruction{
+            .sorter = sorter,
+            .first_value = kFirstKey,
+            .value_count = key_count + 1U,
+        });
+        !inserted.has_value()) {
+      return inserted;
+    }
   }
   auto next = ConvertProgramResult(AssumeValue(builder_).EmitNext(table_cursor, *loop),
                                    "unable to emit CREATE INDEX table advance");
