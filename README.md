@@ -1,15 +1,15 @@
 # Modern SQLite
 
 Modern SQLite is a clean-room, **strict standard C++23** reimplementation of
-SQLite (`v1.2.1`). It delivers bidirectional
+SQLite (`v1.3.0`). It delivers bidirectional
 **SQLite 3.54.x** on-disk file, rollback-journal, and WAL compatibility on top
 of a build-time-enforced **12-layer acyclic CMake architecture** with explicit
 ownership, typed `Result`/`Status` error handling, and *Parse, don't validate*
 invariants enforced across compiler and VM boundaries.
 
-All **52/52** V1.0 roadmap DAG nodes, all post-V1.0 **Stage A / B / C**
-milestones (`v1.1.0` and `v1.2.0`), and the complete post-`v1.2.0` hardening
-and architecture remediation (`v1.2.1`) are complete.
+All **52/52** V1.0 roadmap DAG nodes, all post-V1.0 **Stage A / B / C / D**
+milestones (`v1.1.0`, `v1.2.0`, `v1.3.0`), and the complete post-`v1.2.0`
+hardening and architecture remediation (`v1.2.1`) are complete.
 
 ## Capabilities
 
@@ -18,8 +18,10 @@ and architecture remediation (`v1.2.1`) are complete.
     overflow chains, freelist reclamation, bottom-up bulk index construction,
     `VACUUM` / `VACUUM INTO`, `PRAGMA integrity_check` / `quick_check`,
     bidirectional interop with upstream SQLite).
-  - Rollback journal with nested `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` and
-    hot-journal crash recovery.
+  - Rollback journal with nested `SAVEPOINT` / `ROLLBACK TO` / `RELEASE`,
+    single-connection **interleaved concurrent active read/write statements**
+    (including non-LIFO savepoints and re-entrant UDF writes), and hot-journal
+    crash recovery.
   - Multi-connection **WAL mode** (`-wal` frames/checksums, `-shm` wal-index,
     snapshot read-marks, `PASSIVE`/`FULL`/`RESTART`/`TRUNCATE`/`NOOP`
     checkpoints, crash recovery, bidirectional WAL interop) with **lock-free
@@ -34,9 +36,11 @@ and architecture remediation (`v1.2.1`) are complete.
     `INTERSECT`/`EXCEPT`, `ORDER BY` + `LIMIT`/`OFFSET` + bounded top-N,
     correlated & uncorrelated subqueries, `WITH` & `WITH RECURSIVE` CTEs.
   - Cost-based join & access-path optimizer (`SolveWherePath`, `sqlite_stat1`
-    statistics, `IN (...)` / `OR`-to-`IN` / semi-join `IN (SELECT ...)` indexed
-    and rowid seeks with `ORDER BY` elimination, `LIKE`/`GLOB` prefix index
-    range scans, derived-table/CTE cardinality propagation).
+    statistics, **partial indexes** `CREATE [UNIQUE] INDEX ... WHERE` with
+    sound predicate implication and outer-join safety, `IN (...)` / `OR`-to-`IN`
+    / semi-join `IN (SELECT ...)` indexed and rowid seeks with `ORDER BY`
+    elimination, `LIKE`/`GLOB` prefix index range scans, derived-table/CTE
+    cardinality propagation).
   - Window functions (`OVER`, `WINDOW`, `PARTITION BY`, `ORDER BY`,
     `ROWS`/`RANGE`/`GROUPS`, `EXCLUDE`, `FILTER`, all 11 built-in window
     functions plus aggregate window functions).
@@ -71,8 +75,9 @@ and architecture remediation (`v1.2.1`) are complete.
     factories, and clean modern `PascalCase` scoped `enum class` types across
     all 327 enums.
   - Thread-safe, pure C11-compatible `sqlite3.h` C API (`modern_sqlite::c_api`)
-    exporting **169 `sqlite3_*` symbols** (covering **87/87** CPython 3.14
-    `_sqlite3` imports), including `FULLMUTEX`/`NOMUTEX` serialization,
+    exporting **189 `sqlite3_*` symbols** (covering **87/87** CPython 3.14
+    `_sqlite3` imports plus full connection-local **UTF-16 adapters** and
+    `SQLITE_CANTOPEN_ISDIR`), including `FULLMUTEX`/`NOMUTEX` serialization,
     `sqlite3_config`, `sqlite3_mutex_*`, Online Backup (`sqlite3_backup_*`),
     Incremental BLOB I/O (`sqlite3_blob_*`), `sqlite3_serialize`/`deserialize`,
     `sqlite3_trace_v2`, `sqlite3_progress_handler`, `sqlite3_set_authorizer`,
@@ -85,7 +90,7 @@ and architecture remediation (`v1.2.1`) are complete.
 
 See [docs/known-divergences.md](docs/known-divergences.md) for the explicit,
 tracked list of deferred long-tail features (such as `WITHOUT ROWID` writes,
-binary JSONB, and UTF-16).
+binary JSONB, and dynamic C extension loading).
 
 ## Verification & Performance
 
@@ -95,7 +100,7 @@ binary JSONB, and UTF-16).
 | Live CPython 3.14 `test_sqlite3` ecosystem suite | **484 / 496 tests passed** (**87 / 87** `_sqlite3` symbols exported; 100% pass on backup, incremental BLOB, serialize/deserialize, window functions, progress, trace, authorizer, factory, types, and dump) |
 | Live SQLite 3.54.1 differential fuzzing & optimizer parity | **0 divergences** across randomized windows, mixed-type expressions, stateful DML/savepoint/trigger suites, and 24/24 Stage C2 optimizer queries |
 | Formal & model proofs (`tests/formal/`) | **19 formal proofs** (`31 / 31` tests) covering B-tree balancing, WAL/rollback crash recovery, VM static proofs, algebraic lowering, and temp/main schema transactions |
-| Core unit, VFS, C API & sanitizer suites | **2,439+ unit tests**, C++ & C11 C API tests, handle/OOM conservation harnesses, ASan/UBSan sanitizer runs, libFuzzer harnesses, and 12/12 cross-platform CI (Linux, macOS, Native Windows MSVC) |
+| Core unit, VFS, C API & sanitizer suites | **2,448+ unit tests**, 28 C++ C API tests + C11 static/shared smoke & 189-symbol export checks, 43 bidirectional pinned-SQLite compatibility cases, handle/OOM conservation harnesses, ASan/UBSan sanitizer runs, libFuzzer harnesses, and 12/12 cross-platform CI (Linux, macOS, Native Windows MSVC) |
 | Core `:memory:` benchmarks vs native SQLite 3.54.1 (14 workloads) | **MSVC `/O2`: 14 / 14 wins (`0.65x` geomean)** · **GCC 16 `-O3`: `0.64x` geomean** across point lookups, scans, indexes, joins, `DISTINCT`, `UNION`, top-N, `GROUP BY`, batch `INSERT`, `CREATE INDEX`, and `UPDATE` |
 | Real-world benchmarks vs native SQLite 3.54.1 (17 workloads) | **GCC 16 `-O3`: 17 / 17 wins (`0.64x` geomean)** · **MSVC `/O2`: 16 / 17 wins (`0.65x` geomean)** across `sqlite3_prepare_v2`, ad-hoc queries, TEXT point/index/`GROUP BY`, `LIKE`, filtered scans, unindexed hash joins, composite indexes, window functions, WAL commits/checkpoints, and cold disk reads |
 | Multi-core WAL concurrent read scaling (Windows MSVC Release) | Active WAL: **1.24M–1.61M QPS** at 4T (vs `178k` baseline, **7x–9x** throughput gain) and **2.55M–3.61M QPS** at 8T (vs `65k` baseline, **39x–55x** throughput gain; `3.92x–6.80x` at 4T / `8.04x–15.22x` at 8T vs 1T depending on 1T baseline/turbo variance) |
@@ -147,7 +152,7 @@ cmake --install build/release --prefix /usr/local
 modern-sqlite -box :memory: "SELECT 'hello' AS greeting, 40 + 2 AS answer;"
 ```
 
-### Minimal C++23 Example (`v1.2.1`)
+### Minimal C++23 Example (`v1.3.0`)
 
 ```cpp
 #include "modern_sqlite/session/write_session.hpp"
