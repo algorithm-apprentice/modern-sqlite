@@ -4,6 +4,81 @@ All notable changes to Modern SQLite are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-08
+
+Stage D ecosystem parity and high-value SQL feature release delivering
+single-connection interleaved active statements, full partial index support
+(`CREATE [UNIQUE] INDEX ... WHERE`), and CPython `test_sqlite3` / UTF-16
+C API parity (#419–#421).
+
+### Single-Connection Concurrency & Re-Entrant Execution
+- **Single-connection interleaved active statements (#419):** Lifted the
+  single-active-statement serialization restriction per connection across
+  `BtreeDatabase`, `BtreeWriterCore`, `Pager`, `Vm`, `TransactionCoordinator`,
+  and `WriteSession`:
+  - Multi-statement active read/write reference counting, zero-allocation
+    `RemoveNewerWriteStatements`, non-LIFO savepoint release and rollback,
+    `CommitCleanup` retry recovery, and WAL savepoint cursor saving.
+  - External cursor invalidation tracking (`SyncExternalCursorInvalidation`)
+    and SQLite 3.54.1 deleted-cursor semantics in `CheckIndexRange` and
+    `SeekTableRowId` so concurrent reads and re-entrant UDF writes on the same
+    table execute safely without use-after-free on pinned pages.
+  - Commutative delta deferred foreign-key counters, `RETURNING` savepoint
+    release, multi-DB hook propagation, and schema-lock enforcement for
+    `DROP` / `VACUUM` / `ATTACH` / `DETACH` while statements are active.
+
+### Partial Indexes (`CREATE INDEX ... WHERE`)
+- **Full DDL, DML, optimizer & on-disk interop for partial indexes (#420):**
+  - Completed `PartialIndex` validation in `catalog_loader` and binder
+    (`TRUE`/`FALSE`, `table.col`, DQS, rejecting parameters, subqueries,
+    aggregates, windows, `RAISE`, and non-deterministic functions), preserving
+    exact target `TableId` across `main`, `temp`, and `ATTACH`ed schemas.
+  - Lowered partial-predicate guards across `CREATE [UNIQUE] INDEX` backfill
+    (including constant deterministic functions via invocation-value
+    initialization), uniqueness checks, `INSERT`, `UPDATE`, `DELETE`, and
+    `OR REPLACE` (`ConflictDeleteIndexEntry::{partial,has_virtual_column}`),
+    with column/`rowid` dependency tracking in `UpdateAffectsIndex` and
+    unconstrained non-covering index scans in global aggregates.
+  - Added sound SQLite-aligned partial-index predicate implication
+    (`src/optimizer/partial_index_implication.cpp`) covering `AND`/`OR`/`NOT`,
+    `IS [NOT] NULL`, exact numeric-affinity range/equality strengthening,
+    `BETWEEN`/`IN`, structural equivalence with strict collation and
+    `likely()`/`unlikely()`/`likelihood()` operand safety, `IS [NOT] TRUE/FALSE`
+    truth-test safety, outer-join `ON` vs `WHERE` safety, `sqlite_stat1`
+    cardinality estimation, and `SELECT`/`UPDATE`/`DELETE` `INDEXED BY` hints.
+  - Added `NOT INDEXED` partial-index count and exact key/rowid membership
+    verification in `PRAGMA integrity_check`, fixed `REINDEX` with shadowed
+    `_rowid_` columns and attached schemas, aligned trigger/UPSERT partial
+    predicate truthiness with `EvaluateSqlTruth`, and verified full
+    bidirectional on-disk compatibility against pinned SQLite 3.54.0.
+
+### CPython `test_sqlite3` Parity & UTF-16 C API Adapters
+- **`SQLITE_CANTOPEN_ISDIR`, collation errors & UTF-16 adapters (#421):**
+  - Exported `SQLITE_CANTOPEN_ISDIR (526)` and `SQLITE_CONSTRAINT_*` extended
+    result codes in `sqlite3.h`; updated POSIX (`EISDIR`) and Win32
+    (`FILE_ATTRIBUTE_DIRECTORY` checked prior to `RetryIo`, eliminating the
+    1.375s Win32 directory-open retry stall) VFS backends plus
+    `sqlite3_open_v2` (honoring `SQLITE_OPEN_EXRESCODE`) and
+    `sqlite3_extended_errcode` (covering `ATTACH DATABASE '<dir>'`).
+  - Cleaned `BindFailure` missing-collation diagnostics to return SQLite's
+    exact `"no such collation sequence: <name>"` message.
+  - Implemented UB-free UTF-8 ↔ UTF-16LE/BE/Native converters
+    (`Utf8ToUtf16`, `Utf16ToUtf8`, `Utf16BytesForUtf8Prefix`) in
+    `text.hpp`/`text.cpp`, exported **20 new UTF-16 C API symbols**
+    (**189 `sqlite3_*` symbols** total): `sqlite3_open16`, `sqlite3_errmsg16`,
+    `sqlite3_prepare16`, `sqlite3_prepare16_v2`, `sqlite3_prepare16_v3` (with
+    exact `pzTail`), `sqlite3_bind_text16`, `sqlite3_column_name16`,
+    `sqlite3_column_decltype16`, `sqlite3_column_bytes16`,
+    `sqlite3_column_text16`, `sqlite3_value_bytes16`, `sqlite3_value_text16`,
+    `sqlite3_value_text16le`, `sqlite3_value_text16be`,
+    `sqlite3_result_text16`, `sqlite3_result_text16le`,
+    `sqlite3_result_text16be`, `sqlite3_result_error16`,
+    `sqlite3_create_function16`, and `sqlite3_create_collation16`, and extended
+    **5 existing C APIs** (`sqlite3_bind_text64`, `sqlite3_result_text64`,
+    `sqlite3_create_function_v2`, `sqlite3_create_window_function`, and
+    `sqlite3_create_collation_v2` with UTF-16 `CCollationAdapter` and exact
+    SQLite 3.54.1 `eTextRep` validation) for full UTF-16 support.
+
 ## [1.2.1] - 2026-12-08
 
 Hardening, correctness, security, and architecture maintenance release
