@@ -221,7 +221,11 @@ class Error final {
       const Error& cleanup, std::string_view context,
       std::source_location location = std::source_location::current()) const noexcept;
 
-  [[nodiscard]] Error WithErrorOffset(int offset) const noexcept {
+  [[nodiscard]] Error WithErrorOffset(int offset) && noexcept {
+    error_offset_ = offset;
+    return std::move(*this);
+  }
+  [[nodiscard]] Error WithErrorOffset(int offset) const& {
     Error copy = *this;
     copy.error_offset_ = offset;
     return copy;

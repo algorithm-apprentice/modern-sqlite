@@ -72,7 +72,7 @@ enum class CatalogGenerationError {
   Error result = Error::Create(code, std::move(message));
   if (!error.span.empty() &&
       error.span.begin().value() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    return result.WithErrorOffset(static_cast<int>(error.span.begin().value()));
+    return std::move(result).WithErrorOffset(static_cast<int>(error.span.begin().value()));
   }
   return result;
 }
@@ -81,7 +81,7 @@ enum class CatalogGenerationError {
   auto attach_offset = [&](Error err) noexcept -> Error {
     if (!error.span.empty() &&
         error.span.begin().value() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-      return err.WithErrorOffset(static_cast<int>(error.span.begin().value()));
+      return std::move(err).WithErrorOffset(static_cast<int>(error.span.begin().value()));
     }
     return err;
   };
