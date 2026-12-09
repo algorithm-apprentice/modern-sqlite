@@ -892,9 +892,11 @@ Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql) try 
 VirtualTableRegistry::VirtualTableRegistry(
     std::vector<std::shared_ptr<VirtualTableModule>> modules,
     std::vector<ConnectedVirtualTableEntry> connected_tables,
-    std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables)
+    std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables,
+    std::shared_ptr<const EponymousTableResolver> fallback_eponymous_resolver)
     : modules_(std::move(modules)),
       connected_tables_(std::move(connected_tables)),
+      fallback_eponymous_resolver_(std::move(fallback_eponymous_resolver)),
       eponymous_tables_(std::move(eponymous_tables)) {}
 
 std::shared_ptr<VirtualTableModule> VirtualTableRegistry::FindModule(std::string_view name) const {
@@ -927,21 +929,34 @@ std::shared_ptr<VirtualTable> VirtualTableRegistry::FindEponymousTable(
     }
   }
   const auto mod = FindModule(module_name);
-  if (mod == nullptr || !mod->is_eponymous()) {
-    return nullptr;
+  if (mod != nullptr && mod->is_eponymous()) {
+    auto connected = mod->Connect("main", mod->name(), {});
+    if (!connected.has_value()) {
+      return nullptr;
+    }
+    const std::scoped_lock lock(eponymous_mutex_);
+    for (const auto& [name, inst] : eponymous_tables_) {
+      if (AsciiEqualNoCase(name, module_name)) {
+        return inst;
+      }
+    }
+    eponymous_tables_.emplace_back(std::string{mod->name()}, *connected);
+    return *connected;
   }
-  auto connected = mod->Connect("main", mod->name(), {});
-  if (!connected.has_value()) {
-    return nullptr;
-  }
-  const std::scoped_lock lock(eponymous_mutex_);
-  for (const auto& [name, inst] : eponymous_tables_) {
-    if (AsciiEqualNoCase(name, module_name)) {
-      return inst;
+  if (fallback_eponymous_resolver_ != nullptr) {
+    auto resolved = fallback_eponymous_resolver_->ResolveEponymous(module_name);
+    if (resolved != nullptr) {
+      const std::scoped_lock lock(eponymous_mutex_);
+      for (const auto& [name, inst] : eponymous_tables_) {
+        if (AsciiEqualNoCase(name, module_name)) {
+          return inst;
+        }
+      }
+      eponymous_tables_.emplace_back(std::string{module_name}, resolved);
+      return resolved;
     }
   }
-  eponymous_tables_.emplace_back(std::string{mod->name()}, *connected);
-  return *connected;
+  return nullptr;
 }
 
 std::shared_ptr<VirtualTableModule> CreateGenerateSeriesModule() {

@@ -1,6 +1,11 @@
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -311,6 +316,276 @@ void WriteSession::ReleaseMemory() noexcept {
     return;
   }
   state_->prepared_cache.Clear();
+}
+
+std::uint64_t WriteSession::changes() const noexcept { return valid() ? state_->changes : 0U; }
+
+std::uint64_t WriteSession::total_changes() const noexcept {
+  return valid() ? state_->total_changes : 0U;
+}
+
+std::int64_t WriteSession::last_insert_rowid() const noexcept {
+  return valid() ? state_->last_insert_rowid : 0;
+}
+
+void WriteSession::SetLastInsertRowId(std::int64_t rowid) noexcept {
+  if (valid()) {
+    state_->last_insert_rowid = rowid;
+  }
+}
+
+bool WriteSession::autocommit() const noexcept {
+  return valid() && state_->coordinator.autocommit();
+}
+
+WriteSession::TransactionState WriteSession::transaction_state() const noexcept {
+  if (!valid()) {
+    return TransactionState::None;
+  }
+  switch (state_->pager->state()) {
+    case PagerState::Reader:
+      return TransactionState::Read;
+    case PagerState::WriterLocked:
+    case PagerState::WriterCacheModified:
+    case PagerState::WriterDatabaseModified:
+    case PagerState::WriterFinished:
+      return TransactionState::Write;
+    case PagerState::Open:
+    case PagerState::Error:
+      return TransactionState::None;
+  }
+  return TransactionState::None;
+}
+
+bool WriteSession::foreign_keys() const noexcept { return valid() && state_->foreign_keys; }
+
+bool WriteSession::SetForeignKeys(bool enabled) noexcept {
+  if (!valid()) {
+    return false;
+  }
+  if (state_->coordinator.autocommit() && state_->foreign_keys != enabled) {
+    state_->foreign_keys = enabled;
+    ++state_->fk_config_generation;
+  }
+  return state_->foreign_keys;
+}
+
+void WriteSession::SetBusyHandler(BusyHandler handler) {
+  if (valid()) {
+    state_->busy_timeout_ms = 0;
+    state_->custom_busy_handler = handler;
+    state_->coordinator.SetBusyHandler(std::move(handler));
+  }
+}
+
+void WriteSession::SetBusyTimeout(std::chrono::milliseconds timeout) {
+  if (valid()) {
+    const std::int64_t ms = timeout.count() < 0 ? 0 : timeout.count();
+    state_->busy_timeout_ms = ms;
+    state_->custom_busy_handler = {};
+    state_->coordinator.SetBusyTimeout(std::chrono::milliseconds{ms});
+  }
+}
+
+void WriteSession::Interrupt() noexcept {
+  if (state_ != nullptr) {
+    state_->interrupted.store(true, std::memory_order_release);
+  }
+}
+
+bool WriteSession::is_interrupted() const noexcept {
+  return state_ != nullptr && state_->interrupted.load(std::memory_order_acquire);
+}
+
+DatabaseLock WriteSession::database_lock() const noexcept {
+  return valid() ? state_->coordinator.database_lock() : DatabaseLock::None;
+}
+
+bool WriteSession::wal_mode() const noexcept {
+  return valid() && state_->coordinator.journal_mode() == JournalMode::Wal;
+}
+
+Result<bool> WriteSession::SetWalMode(bool enabled) {
+  try {
+    if (!valid()) {
+      return std::unexpected(Error::Misuse("cannot change WAL mode on a moved-from write session"));
+    }
+    if (state_->in_memory) {
+      return false;
+    }
+    auto cleaned = state_->CleanupPreparation();
+    if (!cleaned.has_value()) {
+      return std::unexpected(std::move(cleaned.error()));
+    }
+    auto switched =
+        state_->coordinator.SetJournalMode(enabled ? JournalMode::Wal : JournalMode::Delete);
+    if (!switched.has_value()) {
+      if (switched.error().code() == ErrorCode::Interrupted &&
+          !state_->coordinator.statement_active()) {
+        state_->interrupted.store(false, std::memory_order_release);
+      }
+      return std::unexpected(std::move(switched.error()));
+    }
+    return *switched == JournalMode::Wal;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<WriteSession::CheckpointResult> WriteSession::CheckpointWal(CheckpointMode mode) {
+  try {
+    if (!valid()) {
+      return std::unexpected(Error::Misuse("cannot checkpoint WAL on a moved-from write session"));
+    }
+    if (state_->in_memory) {
+      return CheckpointResult{};
+    }
+    auto cleaned = state_->CleanupPreparation();
+    if (!cleaned.has_value()) {
+      return std::unexpected(std::move(cleaned.error()));
+    }
+    WalCheckpointMode internal_mode = WalCheckpointMode::Passive;
+    switch (mode) {
+      case CheckpointMode::Passive:
+        internal_mode = WalCheckpointMode::Passive;
+        break;
+      case CheckpointMode::Full:
+        internal_mode = WalCheckpointMode::Full;
+        break;
+      case CheckpointMode::Restart:
+        internal_mode = WalCheckpointMode::Restart;
+        break;
+      case CheckpointMode::Truncate:
+        internal_mode = WalCheckpointMode::Truncate;
+        break;
+      case CheckpointMode::NoOp:
+        internal_mode = WalCheckpointMode::NoOp;
+        break;
+    }
+    auto result = state_->coordinator.CheckpointWal(internal_mode);
+    if (!result.has_value()) {
+      if (result.error().code() == ErrorCode::Interrupted &&
+          !state_->coordinator.statement_active()) {
+        state_->interrupted.store(false, std::memory_order_release);
+      }
+      return std::unexpected(std::move(result.error()));
+    }
+    return CheckpointResult{
+        .busy = result->busy,
+        .log_frames = result->log_frames,
+        .checkpointed_frames = result->checkpointed_frames,
+    };
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+void WriteSession::SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept {
+  if (valid()) {
+    state_->coordinator.SetWalAutoCheckpoint(frame_threshold);
+  }
+}
+
+std::uint32_t WriteSession::wal_auto_checkpoint() const noexcept {
+  return valid() ? state_->coordinator.wal_auto_checkpoint() : 0U;
+}
+
+void WriteSession::SetRecursiveTriggers(bool enabled) noexcept {
+  if (valid()) {
+    state_->recursive_triggers = enabled;
+  }
+}
+
+bool WriteSession::recursive_triggers() const noexcept {
+  return valid() && state_->recursive_triggers;
+}
+
+void WriteSession::SetReverseUnorderedSelects(bool enabled) noexcept {
+  if (valid() && state_->reverse_unordered_selects != enabled) {
+    state_->reverse_unordered_selects = enabled;
+    ++state_->fk_config_generation;
+  }
+}
+
+bool WriteSession::reverse_unordered_selects() const noexcept {
+  return valid() && state_->reverse_unordered_selects;
+}
+
+Status WriteSession::RegisterScalarFunction(std::string name, FunctionArity arity,
+                                            FunctionDeterminism determinism,
+                                            CustomScalarFunctionCallback callback,
+                                            std::shared_ptr<void> user_data) {
+  if (!valid()) {
+    return std::unexpected(Error::Misuse("cannot register function on a moved-from write session"));
+  }
+  state_->prepared_cache.Clear();
+  return state_->registrations.RegisterScalar(std::move(name), arity, determinism, callback,
+                                              std::move(user_data));
+}
+
+Status WriteSession::RegisterAggregateFunction(std::string name, FunctionArity arity,
+                                               FunctionDeterminism determinism,
+                                               CustomAggregateHooks hooks,
+                                               std::shared_ptr<void> user_data) {
+  if (!valid()) {
+    return std::unexpected(
+        Error::Misuse("cannot register aggregate on a moved-from write session"));
+  }
+  state_->prepared_cache.Clear();
+  return state_->registrations.RegisterAggregate(std::move(name), arity, determinism, hooks,
+                                                 std::move(user_data));
+}
+
+Status WriteSession::RemoveFunction(std::string_view name, std::optional<FunctionArity> arity) {
+  if (!valid()) {
+    return std::unexpected(Error::Misuse("cannot remove function on a moved-from write session"));
+  }
+  state_->prepared_cache.Clear();
+  return state_->registrations.RemoveFunction(name, arity);
+}
+
+Status WriteSession::RegisterCollation(std::shared_ptr<Collation> collation) {
+  if (!valid()) {
+    return std::unexpected(
+        Error::Misuse("cannot register collation on a moved-from write session"));
+  }
+  state_->prepared_cache.Clear();
+  return state_->registrations.RegisterCollation(std::move(collation));
+}
+
+Status WriteSession::RemoveCollation(std::string_view name) {
+  if (!valid()) {
+    return std::unexpected(Error::Misuse("cannot remove collation on a moved-from write session"));
+  }
+  state_->prepared_cache.Clear();
+  return state_->registrations.RemoveCollation(name);
+}
+
+Status WriteSession::RegisterVirtualTableModule(std::shared_ptr<VirtualTableModule> module) {
+  if (!valid()) {
+    return std::unexpected(
+        Error::Misuse("cannot register virtual table module on a moved-from write session"));
+  }
+  state_->prepared_cache.Clear();
+  return state_->registrations.RegisterModule(std::move(module));
+}
+
+Status WriteSession::RemoveVirtualTableModule(std::string_view name) {
+  if (!valid()) {
+    return std::unexpected(
+        Error::Misuse("cannot remove virtual table module on a moved-from write session"));
+  }
+  state_->prepared_cache.Clear();
+  return state_->registrations.RemoveModule(name);
+}
+
+Status WriteSession::DropVirtualTableModules(std::span<const std::string_view> keep_names) {
+  if (!valid()) {
+    return std::unexpected(
+        Error::Misuse("cannot drop virtual table modules on a moved-from write session"));
+  }
+  state_->prepared_cache.Clear();
+  return state_->registrations.DropModules(keep_names);
 }
 
 }  // namespace modern_sqlite

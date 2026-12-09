@@ -2,8 +2,13 @@
 
 namespace modern_sqlite::syntax_detail {
 
-Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options) noexcept
-    : source_(source), base_offset_(base_offset), lexer_(source), options_(options) {}
+Parser::Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
+               ExplainMode explain_mode) noexcept
+    : source_(source),
+      base_offset_(base_offset),
+      lexer_(source),
+      options_(options),
+      explain_mode_(explain_mode) {}
 ParseResult Parser::Parse() {
   StatementResult statement = ParseStatement();
   if (!statement.has_value()) {
@@ -31,8 +36,9 @@ ParseResult Parser::Parse() {
   std::string owned_source{
       source_.bytes().substr(0, source_end),
   };
-  auto tree = SyntaxTree::Create(std::move(owned_source), std::move(expressions_),
-                                 std::move(*statement), std::move(select_queries_));
+  auto tree =
+      SyntaxTree::Create(std::move(owned_source), std::move(expressions_), std::move(*statement),
+                         std::move(select_queries_), explain_mode_, base_offset_);
   if (!tree.has_value()) {
     return std::unexpected(ParseError{
         .code = ParseErrorCode::InternalInvariant,
@@ -1703,11 +1709,56 @@ ParseResult ParseOne(Utf8View source, ParseOptions options) {
       continue;
     }
 
-    const std::size_t statement_begin = token.span.begin().value();
+    ExplainMode explain_mode = ExplainMode::None;
+    Token first_stmt_token = token;
+    if (token.kind == TokenKind::Explain) {
+      explain_mode = ExplainMode::Bytecode;
+      const Token after_explain = syntax_detail::ReadRawSignificant(lexer);
+      if (after_explain.kind == TokenKind::Illegal) {
+        return std::unexpected(PrefixIllegal(after_explain));
+      }
+      if (after_explain.kind == TokenKind::Query) {
+        const Token after_query = syntax_detail::ReadRawSignificant(lexer);
+        if (after_query.kind == TokenKind::Illegal) {
+          return std::unexpected(PrefixIllegal(after_query));
+        }
+        if (after_query.kind != TokenKind::Plan) {
+          return std::unexpected(ParseError{
+              .code = ParseErrorCode::UnexpectedToken,
+              .span = after_query.span,
+              .actual = after_query.kind,
+              .expected = ParseExpectation::SqlStatement,
+              .next_offset = after_query.span.begin(),
+          });
+        }
+        explain_mode = ExplainMode::QueryPlan;
+        first_stmt_token = syntax_detail::ReadRawSignificant(lexer);
+      } else {
+        first_stmt_token = after_explain;
+      }
+      if (first_stmt_token.kind == TokenKind::Illegal) {
+        return std::unexpected(PrefixIllegal(first_stmt_token));
+      }
+      if (first_stmt_token.kind == TokenKind::EndOfInput ||
+          first_stmt_token.kind == TokenKind::Semicolon ||
+          first_stmt_token.kind == TokenKind::Explain) {
+        return std::unexpected(ParseError{
+            .code = ParseErrorCode::UnexpectedToken,
+            .span = first_stmt_token.span,
+            .actual = first_stmt_token.kind,
+            .expected = ParseExpectation::SqlStatement,
+            .next_offset = first_stmt_token.span.begin(),
+        });
+      }
+    }
+
+    const std::size_t statement_begin = first_stmt_token.span.begin().value();
     const Utf8View statement_source{
         source.bytes().substr(statement_begin),
     };
-    return syntax_detail::Parser{statement_source, token.span.begin(), options}.Parse();
+    return syntax_detail::Parser{statement_source, first_stmt_token.span.begin(), options,
+                                 explain_mode}
+        .Parse();
   }
 }
 

@@ -437,6 +437,11 @@ enum class BoundPragmaKind : std::uint8_t {
   ApplicationId,
   Encoding,
   BusyTimeout,
+  CompileOptions,
+  CollationList,
+  FunctionList,
+  ModuleList,
+  PragmaList,
 };
 
 struct BoundPragma {

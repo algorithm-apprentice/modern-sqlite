@@ -969,7 +969,8 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
     const std::optional<std::string>& target_table,
     const SessionRegistrationSnapshot* registrations,
-    std::span<const VmAttachedDatabase> extra_databases) {
+    std::span<const VmAttachedDatabase> extra_databases,
+    std::optional<std::uint16_t> target_database_index) {
   using namespace trigger_internal;
   std::vector<ForeignKeyCheckViolation> violations;
   if (catalog == nullptr) {
@@ -990,19 +991,34 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
 
   std::vector<TableId> tables_to_check;
   if (target_table.has_value()) {
-    const auto found = catalog->FindTable(*target_table);
+    const auto found = target_database_index.has_value()
+                           ? catalog->FindTable(*target_table, *target_database_index)
+                           : catalog->FindTable(*target_table);
     if (!found.has_value()) {
-      if (catalog->FindView(*target_table).has_value()) {
+      const bool view_found =
+          target_database_index.has_value()
+              ? ((*target_database_index == kMainDatabaseIndex ||
+                  *target_database_index == kTempDatabaseIndex) &&
+                 catalog
+                     ->FindView(*target_table, *target_database_index == kTempDatabaseIndex
+                                                   ? SchemaScope::Temp
+                                                   : SchemaScope::Main)
+                     .has_value())
+              : catalog->FindView(*target_table).has_value();
+      if (view_found) {
         return violations;
       }
       return std::unexpected(TriggerError(ErrorCode::Generic, "no such table: " + *target_table));
     }
     tables_to_check.push_back(*found);
   } else {
+    const std::uint16_t check_db = target_database_index.value_or(kMainDatabaseIndex);
     const auto all = catalog->tables();
     tables_to_check.reserve(all.size());
     for (std::size_t i = 0; i < all.size(); ++i) {
-      tables_to_check.push_back(TableId{i});
+      if (all[i].database_index == check_db) {
+        tables_to_check.push_back(TableId{i});
+      }
     }
   }
 

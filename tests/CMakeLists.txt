@@ -60,6 +60,7 @@ add_executable(
   unit/session/temp_table_and_attach_test.cpp
   unit/session/vacuum_test.cpp
   unit/session/core_pragmas_test.cpp
+  unit/session/explain_and_pragma_tvf_test.cpp
   unit/session/in_memory_and_extensions_test.cpp
   unit/session/json1_test.cpp
   unit/session/fts5_test.cpp

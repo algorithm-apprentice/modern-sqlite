@@ -204,7 +204,8 @@ using CompoundOperatorResult = std::expected<ParsedCompoundOperator, ParseError>
 
 class Parser final {
  public:
-  Parser(Utf8View source, ByteOffset base_offset, ParseOptions options) noexcept;
+  Parser(Utf8View source, ByteOffset base_offset, ParseOptions options,
+         ExplainMode explain_mode = ExplainMode::None) noexcept;
   [[nodiscard]] ParseResult Parse();
 
  private:
@@ -406,6 +407,7 @@ class Parser final {
   std::vector<SelectStatement> select_queries_;
   std::size_t query_recursion_depth_ = 0;
   ParseOptions options_;
+  ExplainMode explain_mode_ = ExplainMode::None;
 };
 
 }  // namespace modern_sqlite::syntax_detail

@@ -263,13 +263,27 @@ struct ConnectedVirtualTableEntry {
   std::shared_ptr<VirtualTable> instance{};
 };
 
+class EponymousTableResolver {
+ public:
+  EponymousTableResolver() = default;
+  EponymousTableResolver(const EponymousTableResolver&) = delete;
+  EponymousTableResolver& operator=(const EponymousTableResolver&) = delete;
+  EponymousTableResolver(EponymousTableResolver&&) = delete;
+  EponymousTableResolver& operator=(EponymousTableResolver&&) = delete;
+  virtual ~EponymousTableResolver() = default;
+
+  [[nodiscard]] virtual std::shared_ptr<VirtualTable> ResolveEponymous(
+      std::string_view name) const = 0;
+};
+
 class VirtualTableRegistry final {
  public:
   VirtualTableRegistry() = default;
   VirtualTableRegistry(
       std::vector<std::shared_ptr<VirtualTableModule>> modules,
       std::vector<ConnectedVirtualTableEntry> connected_tables,
-      std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables = {});
+      std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables = {},
+      std::shared_ptr<const EponymousTableResolver> fallback_eponymous_resolver = {});
 
   [[nodiscard]] std::shared_ptr<VirtualTableModule> FindModule(std::string_view name) const;
   [[nodiscard]] std::shared_ptr<VirtualTable> FindConnectedTable(std::string_view table_name) const;
@@ -286,6 +300,7 @@ class VirtualTableRegistry final {
  private:
   std::vector<std::shared_ptr<VirtualTableModule>> modules_{};
   std::vector<ConnectedVirtualTableEntry> connected_tables_{};
+  std::shared_ptr<const EponymousTableResolver> fallback_eponymous_resolver_{};
   mutable std::mutex eponymous_mutex_{};
   mutable std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables_{};
 };

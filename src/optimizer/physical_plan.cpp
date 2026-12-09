@@ -1882,4 +1882,191 @@ std::string ExplainPhysicalPlan(const PhysicalPlan& plan) {
   return explain;
 }
 
+[[nodiscard]] bool IsSimpleSqlIdent(std::string_view text) noexcept {
+  if (text.empty()) {
+    return false;
+  }
+  for (const char ch : text) {
+    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] std::string FormatQueryPlanDetailLine(std::string_view line) {
+  std::string out;
+  out.reserve(line.size());
+  std::size_t i = 0U;
+  while (i < line.size()) {
+    if (line[i] == '"') {
+      const std::size_t close = line.find('"', i + 1U);
+      if (close != std::string_view::npos) {
+        const std::string_view inner = line.substr(i + 1U, close - i - 1U);
+        if (IsSimpleSqlIdent(inner)) {
+          out.append(inner);
+          i = close + 1U;
+          continue;
+        }
+      }
+    }
+    out.push_back(line[i]);
+    ++i;
+  }
+  return out;
+}
+
+std::vector<ExplainQueryPlanRow> ExplainQueryPlanRows(const PhysicalPlan& plan) {
+  std::vector<ExplainQueryPlanRow> rows;
+  std::int64_t next_id = 1;
+  const auto emit_lines = [&](std::string_view text, std::int64_t parent_id) {
+    std::size_t pos = 0U;
+    while (pos <= text.size()) {
+      const std::size_t nl = text.find('\n', pos);
+      const std::string_view line =
+          nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos);
+      if (!line.empty()) {
+        rows.push_back(ExplainQueryPlanRow{
+            .id = next_id++,
+            .parent = parent_id,
+            .notused = 0,
+            .detail = FormatQueryPlanDetailLine(line),
+        });
+      }
+      if (nl == std::string_view::npos) {
+        break;
+      }
+      pos = nl + 1U;
+    }
+  };
+
+  emit_lines(ExplainPhysicalQueryNodes(PhysicalQueryView{plan}), 0);
+  const BoundSelect& bound = plan.logical_plan().bound_select();
+  for (std::size_t index = 1U; index < bound.query_count(); ++index) {
+    const BoundQueryId qid{static_cast<std::uint32_t>(index)};
+    const BoundQueryDestination dest = bound.query(qid).destination;
+    std::string header = dest == BoundQueryDestination::Exists         ? "EXISTS SUBQUERY "
+                         : dest == BoundQueryDestination::Membership   ? "IN SUBQUERY "
+                         : dest == BoundQueryDestination::Materialized ? "MATERIALIZE "
+                                                                       : "SCALAR SUBQUERY ";
+    header.append(std::to_string(index));
+    const std::int64_t sub_parent = next_id++;
+    rows.push_back(ExplainQueryPlanRow{
+        .id = sub_parent,
+        .parent = 0,
+        .notused = 0,
+        .detail = std::move(header),
+    });
+    emit_lines(ExplainPhysicalQueryNodes(PhysicalQueryView{plan, qid}), sub_parent);
+  }
+  return rows;
+}
+
+std::vector<ExplainQueryPlanRow> ExplainMutationQueryPlanRows(
+    const PhysicalMutationPlan& mutation) {
+  std::vector<ExplainQueryPlanRow> rows;
+  if (!mutation.valid()) {
+    return rows;
+  }
+  std::int64_t next_id = 1;
+  const auto emit_lines = [&](std::string_view text, std::int64_t parent_id) {
+    std::size_t pos = 0U;
+    while (pos <= text.size()) {
+      const std::size_t nl = text.find('\n', pos);
+      const std::string_view line =
+          nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos);
+      if (!line.empty()) {
+        rows.push_back(ExplainQueryPlanRow{
+            .id = next_id++,
+            .parent = parent_id,
+            .notused = 0,
+            .detail = FormatQueryPlanDetailLine(line),
+        });
+      }
+      if (nl == std::string_view::npos) {
+        break;
+      }
+      pos = nl + 1U;
+    }
+  };
+  const BoundStatement& bound_stmt = mutation.logical_plan().bound_statement();
+  const auto emit_access = [&](std::string_view table_name, const PhysicalMutationAccess& access) {
+    if (access.kind == MutationAccessKind::Empty) {
+      return;
+    }
+    std::string detail;
+    if (access.kind == MutationAccessKind::RowIdLookup) {
+      detail = "SEARCH ";
+      if (IsSimpleSqlIdent(table_name)) {
+        detail.append(table_name);
+      } else {
+        AppendExplainIdentifier(table_name, &detail);
+      }
+      detail.append(" USING INTEGER PRIMARY KEY (rowid=?)");
+    } else {
+      detail = "SCAN ";
+      if (IsSimpleSqlIdent(table_name)) {
+        detail.append(table_name);
+      } else {
+        AppendExplainIdentifier(table_name, &detail);
+      }
+    }
+    rows.push_back(ExplainQueryPlanRow{
+        .id = next_id++,
+        .parent = 0,
+        .notused = 0,
+        .detail = std::move(detail),
+    });
+  };
+  std::optional<BoundQueryId> insert_source_qid;
+  if (const auto* upd = std::get_if<PhysicalUpdateMutation>(&mutation.payload()); upd != nullptr) {
+    if (const auto* bound_upd = std::get_if<BoundUpdate>(&bound_stmt); bound_upd != nullptr) {
+      emit_access(bound_upd->target().table_name, upd->access);
+    }
+  } else if (const auto* del = std::get_if<PhysicalDeleteMutation>(&mutation.payload());
+             del != nullptr) {
+    if (const auto* bound_del = std::get_if<BoundDelete>(&bound_stmt); bound_del != nullptr) {
+      emit_access(bound_del->target().table_name, del->access);
+    }
+  } else if (std::holds_alternative<PhysicalInsertMutation>(mutation.payload())) {
+    if (const auto* bound_ins = std::get_if<BoundInsert>(&bound_stmt); bound_ins != nullptr) {
+      insert_source_qid = bound_ins->source_query();
+    }
+  }
+
+  if (const BoundSelect* owner = mutation.logical_plan().query_owner();
+      owner != nullptr && owner->query_count() > 1U) {
+    for (std::size_t idx = 1U; idx < owner->query_count(); ++idx) {
+      const BoundQueryId qid{static_cast<std::uint32_t>(idx)};
+      const PhysicalQueryView view{
+          LogicalQueryView{*owner, mutation.logical_plan().query_plan(qid)},
+          mutation.query_plan(qid), mutation.options()};
+      if (!view.valid() || view.nodes().empty()) {
+        continue;
+      }
+      if (insert_source_qid.has_value() && *insert_source_qid == qid) {
+        emit_lines(ExplainPhysicalQueryNodes(view), 0);
+      } else {
+        const BoundQueryDestination dest = owner->query(qid).destination;
+        std::string header = dest == BoundQueryDestination::Exists         ? "EXISTS SUBQUERY "
+                             : dest == BoundQueryDestination::Membership   ? "IN SUBQUERY "
+                             : dest == BoundQueryDestination::Materialized ? "MATERIALIZE "
+                                                                           : "SCALAR SUBQUERY ";
+        header.append(std::to_string(idx));
+        const std::int64_t sub_parent = next_id++;
+        rows.push_back(ExplainQueryPlanRow{
+            .id = sub_parent,
+            .parent = 0,
+            .notused = 0,
+            .detail = std::move(header),
+        });
+        emit_lines(ExplainPhysicalQueryNodes(view), sub_parent);
+      }
+    }
+  }
+  return rows;
+}
+
 }  // namespace modern_sqlite

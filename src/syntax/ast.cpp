@@ -1248,15 +1248,16 @@ bool ExpressionHasLocalFunction(std::span<const Expression> expressions, Express
 
 Result<SyntaxTree> SyntaxTree::Create(std::string source, std::vector<Expression> expressions,
                                       Statement statement,
-                                      std::vector<SelectStatement> select_queries) {
+                                      std::vector<SelectStatement> select_queries,
+                                      ExplainMode explain_mode, ByteOffset source_offset) {
   syntax_detail::AstValidator validator{source.size(), std::span<const Expression>{expressions},
                                         select_queries};
   Status status = validator.Validate(statement);
   if (!status.has_value()) {
     return std::unexpected(std::move(status.error()));
   }
-  return SyntaxTree{std::move(source), std::move(expressions), std::move(statement),
-                    std::move(select_queries)};
+  return SyntaxTree{std::move(source),         std::move(expressions), std::move(statement),
+                    std::move(select_queries), explain_mode,           source_offset};
 }
 
 const Expression& SyntaxTree::expression(ExpressionId id) const noexcept {

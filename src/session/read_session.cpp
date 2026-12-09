@@ -146,12 +146,13 @@ struct ReadSession::State final {
       return std::unexpected(Internal("statement compilation requires a catalog"));
     }
 
+    const ByteOffset source_offset = tree.source_offset();
     auto bound = BindSelectStatement(std::move(tree), catalog);
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
       }
-      return std::unexpected(BindFailure(bound.error()));
+      return std::unexpected(BindFailure(bound.error(), source_offset));
     }
 
     std::vector<std::optional<std::string>> parameter_names;
@@ -701,7 +702,8 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
           .next_offset = parsed->next_offset,
       };
     }
-    if (!std::holds_alternative<SelectStatement>(parsed->tree->statement())) {
+    if (parsed->tree->explain_mode() != ExplainMode::None ||
+        !std::holds_alternative<SelectStatement>(parsed->tree->statement())) {
       return std::unexpected(
           Error::Create(ErrorCode::Generic, "read session only supports SELECT statements"));
     }

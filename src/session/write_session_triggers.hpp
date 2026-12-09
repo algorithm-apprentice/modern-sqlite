@@ -115,7 +115,8 @@ ExecuteTriggeredMutation(const TriggeredExecutionContext& context,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
     const std::optional<std::string>& target_table,
     const SessionRegistrationSnapshot* registrations = nullptr,
-    std::span<const VmAttachedDatabase> extra_databases = {});
+    std::span<const VmAttachedDatabase> extra_databases = {},
+    std::optional<std::uint16_t> target_database_index = std::nullopt);
 
 }  // namespace modern_sqlite::session_detail
 

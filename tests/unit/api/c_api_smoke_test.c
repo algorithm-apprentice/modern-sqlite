@@ -418,6 +418,38 @@ int main(void) {
       return 1;
     }
     sqlite3_free(vfs_name);
+
+    /* Verify EXPLAIN, EXPLAIN QUERY PLAN, and pragma_* TVFs in pure C11. */
+    {
+      sqlite3_stmt* est = NULL;
+      if (check_rc(sqlite3_prepare_v2(db, "EXPLAIN QUERY PLAN SELECT * FROM items", -1, &est, NULL),
+                   SQLITE_OK, "prepare EXPLAIN QUERY PLAN") ||
+          sqlite3_stmt_isexplain(est) != 2 || sqlite3_stmt_readonly(est) != 1 ||
+          sqlite3_column_count(est) != 4 || sqlite3_column_name(est, 3) == NULL ||
+          strcmp(sqlite3_column_name(est, 3), "detail") != 0 ||
+          sqlite3_column_origin_name(est, 0) != NULL ||
+          check_rc(sqlite3_step(est), SQLITE_ROW, "step EXPLAIN QUERY PLAN")) {
+        fprintf(stderr, "C11 EXPLAIN QUERY PLAN smoke failure\n");
+        sqlite3_finalize(est);
+        sqlite3_close(db);
+        return 1;
+      }
+      sqlite3_finalize(est);
+
+      est = NULL;
+      if (check_rc(sqlite3_prepare_v2(db, "SELECT name FROM pragma_table_info('items') WHERE pk=1",
+                                      -1, &est, NULL),
+                   SQLITE_OK, "prepare pragma_table_info TVF") ||
+          check_rc(sqlite3_step(est), SQLITE_ROW, "step pragma_table_info TVF") ||
+          sqlite3_column_text(est, 0) == NULL ||
+          strcmp((const char*)sqlite3_column_text(est, 0), "id") != 0) {
+        fprintf(stderr, "C11 pragma_* TVF smoke failure\n");
+        sqlite3_finalize(est);
+        sqlite3_close(db);
+        return 1;
+      }
+      sqlite3_finalize(est);
+    }
   }
 
   rc = sqlite3_close_v2(db);

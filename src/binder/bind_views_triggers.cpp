@@ -961,11 +961,33 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
 
   const bool has_arg = pragma.has_value && pragma.value.has_value();
 
+  const auto table_or_view_exists = [&](std::string_view tbl) -> bool {
+    if (schema_qualified) {
+      const std::optional<std::uint16_t> db_idx =
+          attached_schema_name.has_value()
+              ? catalog_->FindSchemaDatabaseIndex(*attached_schema_name)
+              : std::optional<std::uint16_t>{
+                    pragma_scope == SchemaScope::Temp ? kTempDatabaseIndex : kMainDatabaseIndex};
+      if (!db_idx.has_value()) {
+        return false;
+      }
+      if (catalog_->FindTable(tbl, *db_idx).has_value()) {
+        return true;
+      }
+      return (*db_idx == kMainDatabaseIndex || *db_idx == kTempDatabaseIndex) &&
+             catalog_
+                 ->FindView(tbl,
+                            *db_idx == kTempDatabaseIndex ? SchemaScope::Temp : SchemaScope::Main)
+                 .has_value();
+    }
+    return catalog_->FindTable(tbl).has_value() || catalog_->FindView(tbl).has_value();
+  };
+
   if (NamesEqual(name, "foreign_key_check")) {
     std::optional<std::string> target_name;
     if (pragma.has_value && pragma.value.has_value()) {
       if (auto arg = read_arg_text(); arg.has_value()) {
-        if (!catalog_->FindTable(*arg).has_value() && !catalog_->FindView(*arg).has_value()) {
+        if (!table_or_view_exists(*arg)) {
           return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchTable, *pragma.value,
                                                    "no such table: " + *arg));
         }
@@ -975,6 +997,8 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
     return BoundPragma{
         .kind = BoundPragmaKind::ForeignKeyCheck,
         .target_name = std::move(target_name),
+        .schema_scope = pragma_scope,
+        .attached_schema_name = std::move(attached_schema_name),
         .has_argument = has_arg,
         .schema_qualified = schema_qualified,
     };
@@ -997,8 +1021,7 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
         max_errors = parse_int_prefix(*arg, true);
       }
       if (!max_errors.has_value() && arg.has_value()) {
-        if (!catalog_->FindTable(*arg).has_value() && !catalog_->FindView(*arg).has_value() &&
-            !IsSchemaTableName(*arg)) {
+        if (!table_or_view_exists(*arg) && !IsSchemaTableName(*arg)) {
           return std::unexpected(
               SchemaLookupError(BindErrorCode::NoSuchTable, value_span, "no such table: " + *arg));
         }
@@ -1037,43 +1060,43 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
   }
 
   // Schema introspection PRAGMAs taking an optional target name (unknown target -> 0 rows).
-  const auto target_pragma = [&](BoundPragmaKind kind) -> BoundPragma {
-    return BoundPragma{
-        .kind = kind,
-        .target_name = read_arg_text(),
-        .schema_scope = pragma_scope,
-        .attached_schema_name = attached_schema_name,
-        .has_argument = has_arg,
-        .schema_qualified = schema_qualified,
-    };
-  };
-  if (NamesEqual(name, "table_info")) {
-    return target_pragma(BoundPragmaKind::TableInfo);
+  constexpr std::array<std::pair<std::string_view, BoundPragmaKind>, 7U> kTargetPragmas = {{
+      {"table_info", BoundPragmaKind::TableInfo},
+      {"table_xinfo", BoundPragmaKind::TableXInfo},
+      {"index_list", BoundPragmaKind::IndexList},
+      {"index_info", BoundPragmaKind::IndexInfo},
+      {"index_xinfo", BoundPragmaKind::IndexXInfo},
+      {"foreign_key_list", BoundPragmaKind::ForeignKeyList},
+      {"table_list", BoundPragmaKind::TableList},
+  }};
+  for (const auto& [pragma_name, kind] : kTargetPragmas) {
+    if (NamesEqual(name, pragma_name)) {
+      return BoundPragma{
+          .kind = kind,
+          .target_name = read_arg_text(),
+          .schema_scope = pragma_scope,
+          .attached_schema_name = std::move(attached_schema_name),
+          .has_argument = has_arg,
+          .schema_qualified = schema_qualified,
+      };
+    }
   }
-  if (NamesEqual(name, "table_xinfo")) {
-    return target_pragma(BoundPragmaKind::TableXInfo);
-  }
-  if (NamesEqual(name, "index_list")) {
-    return target_pragma(BoundPragmaKind::IndexList);
-  }
-  if (NamesEqual(name, "index_info")) {
-    return target_pragma(BoundPragmaKind::IndexInfo);
-  }
-  if (NamesEqual(name, "index_xinfo")) {
-    return target_pragma(BoundPragmaKind::IndexXInfo);
-  }
-  if (NamesEqual(name, "foreign_key_list")) {
-    return target_pragma(BoundPragmaKind::ForeignKeyList);
-  }
-  if (NamesEqual(name, "table_list")) {
-    return target_pragma(BoundPragmaKind::TableList);
-  }
-  if (NamesEqual(name, "database_list")) {
-    return BoundPragma{
-        .kind = BoundPragmaKind::DatabaseList,
-        .has_argument = has_arg,
-        .schema_qualified = schema_qualified,
-    };
+  constexpr std::array<std::pair<std::string_view, BoundPragmaKind>, 6U> kNoArgListPragmas = {{
+      {"database_list", BoundPragmaKind::DatabaseList},
+      {"compile_options", BoundPragmaKind::CompileOptions},
+      {"collation_list", BoundPragmaKind::CollationList},
+      {"function_list", BoundPragmaKind::FunctionList},
+      {"module_list", BoundPragmaKind::ModuleList},
+      {"pragma_list", BoundPragmaKind::PragmaList},
+  }};
+  for (const auto& [pragma_name, kind] : kNoArgListPragmas) {
+    if (NamesEqual(name, pragma_name)) {
+      return BoundPragma{
+          .kind = kind,
+          .has_argument = has_arg,
+          .schema_qualified = schema_qualified,
+      };
+    }
   }
 
   // Text-argument PRAGMAs.
@@ -1081,6 +1104,8 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
     return BoundPragma{
         .kind = kind,
         .text_value = read_arg_text(),
+        .schema_scope = pragma_scope,
+        .attached_schema_name = std::move(attached_schema_name),
         .has_argument = has_arg,
         .schema_qualified = schema_qualified,
     };
@@ -1101,6 +1126,8 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
         .kind = BoundPragmaKind::Synchronous,
         .int_value = ival,
         .text_value = std::move(text),
+        .schema_scope = pragma_scope,
+        .attached_schema_name = std::move(attached_schema_name),
         .has_argument = has_arg,
         .schema_qualified = schema_qualified,
     };
@@ -1110,44 +1137,32 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
   }
 
   // Integer-argument / read-only storage & header PRAGMAs.
-  const auto int_pragma = [&](BoundPragmaKind kind, bool clamp_int32) -> BoundPragma {
-    std::optional<std::int64_t> ival;
-    if (const auto arg = read_arg_text(); arg.has_value()) {
-      ival = parse_int_prefix(*arg, clamp_int32);
+  constexpr std::array<std::pair<std::string_view, BoundPragmaKind>, 9U> kIntPragmas = {{
+      {"wal_autocheckpoint", BoundPragmaKind::WalAutoCheckpoint},
+      {"page_size", BoundPragmaKind::PageSize},
+      {"cache_size", BoundPragmaKind::CacheSize},
+      {"page_count", BoundPragmaKind::PageCount},
+      {"freelist_count", BoundPragmaKind::FreelistCount},
+      {"user_version", BoundPragmaKind::UserVersion},
+      {"schema_version", BoundPragmaKind::SchemaVersion},
+      {"application_id", BoundPragmaKind::ApplicationId},
+      {"busy_timeout", BoundPragmaKind::BusyTimeout},
+  }};
+  for (const auto& [pragma_name, kind] : kIntPragmas) {
+    if (NamesEqual(name, pragma_name)) {
+      std::optional<std::int64_t> ival;
+      if (const auto arg = read_arg_text(); arg.has_value()) {
+        ival = parse_int_prefix(*arg, true);
+      }
+      return BoundPragma{
+          .kind = kind,
+          .int_value = ival,
+          .schema_scope = pragma_scope,
+          .attached_schema_name = std::move(attached_schema_name),
+          .has_argument = has_arg,
+          .schema_qualified = schema_qualified,
+      };
     }
-    return BoundPragma{
-        .kind = kind,
-        .int_value = ival,
-        .has_argument = has_arg,
-        .schema_qualified = schema_qualified,
-    };
-  };
-  if (NamesEqual(name, "wal_autocheckpoint")) {
-    return int_pragma(BoundPragmaKind::WalAutoCheckpoint, true);
-  }
-  if (NamesEqual(name, "page_size")) {
-    return int_pragma(BoundPragmaKind::PageSize, true);
-  }
-  if (NamesEqual(name, "cache_size")) {
-    return int_pragma(BoundPragmaKind::CacheSize, true);
-  }
-  if (NamesEqual(name, "page_count")) {
-    return int_pragma(BoundPragmaKind::PageCount, true);
-  }
-  if (NamesEqual(name, "freelist_count")) {
-    return int_pragma(BoundPragmaKind::FreelistCount, true);
-  }
-  if (NamesEqual(name, "user_version")) {
-    return int_pragma(BoundPragmaKind::UserVersion, true);
-  }
-  if (NamesEqual(name, "schema_version")) {
-    return int_pragma(BoundPragmaKind::SchemaVersion, true);
-  }
-  if (NamesEqual(name, "application_id")) {
-    return int_pragma(BoundPragmaKind::ApplicationId, true);
-  }
-  if (NamesEqual(name, "busy_timeout")) {
-    return int_pragma(BoundPragmaKind::BusyTimeout, true);
   }
 
   // Unrecognized PRAGMA names are silent no-ops in SQLite.

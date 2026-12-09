@@ -38,6 +38,7 @@ struct AttachedDatabaseSlot {
   BtreeDatabase* database = nullptr;
   Pager* pager = nullptr;
   TransactionCoordinator coordinator;
+  std::int64_t configured_cache_size = -2000;
   bool read_only = false;
   bool in_memory = false;
 
@@ -123,6 +124,29 @@ class AttachedDatabaseManager final {
                                             StatementRollbackMode rollback_mode,
                                             ExtraStatementGroup& out,
                                             bool write_all_writable = false);
+
+  [[nodiscard]] Status BeginMissingReadStatements(ExtraStatementGroup& out);
+
+  void FillActiveVmViews(std::vector<VmAttachedDatabase>& out) const {
+    if (temp_db_ != nullptr && temp_db_->database != nullptr) {
+      out.push_back(VmAttachedDatabase{
+          .database_index = temp_db_->database_index,
+          .database = temp_db_->database,
+          .pager = temp_db_->pager,
+          .writer = nullptr,
+      });
+    }
+    for (const auto& slot : attached_) {
+      if (slot != nullptr && slot->database != nullptr) {
+        out.push_back(VmAttachedDatabase{
+            .database_index = slot->database_index,
+            .database = slot->database,
+            .pager = slot->pager,
+            .writer = nullptr,
+        });
+      }
+    }
+  }
 
   [[nodiscard]] bool HasAnyActiveStatement() const noexcept;
   [[nodiscard]] bool HasAnyActiveWriteStatement() const noexcept;
