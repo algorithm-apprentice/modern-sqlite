@@ -342,6 +342,8 @@ class Parser final {
   [[nodiscard]] ExpressionResult ParseSubquery(SubqueryKind kind, std::size_t recursion_depth);
   [[nodiscard]] std::size_t RemainingParserDepth() const noexcept;
   [[nodiscard]] std::expected<ConflictAction, ParseError> ParseOrConflict();
+  [[nodiscard]] std::expected<std::vector<UpdateAssignment>, ParseError>
+  ParseUpdateAssignmentList();
   [[nodiscard]] std::expected<std::vector<UpsertClause>, ParseError> ParseUpsertClauses();
   [[nodiscard]] std::expected<std::vector<ResultColumn>, ParseError> ParseReturningClause();
   [[nodiscard]] StatementResult ParseInsert(std::optional<WithClause> with_clause = std::nullopt);

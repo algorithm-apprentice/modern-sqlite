@@ -223,6 +223,7 @@ struct SourceState {
   std::string name;
   std::optional<std::string> alias;
   std::optional<TableId> table;
+  std::optional<ViewId> view{};
   bool schema_table = false;
   bool subquery = false;
   bool virtual_table = false;
@@ -971,7 +972,8 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundMutationTarget> ResolveMutationTarget(
       const QualifiedName& name, const IndexHint& index_hint = {});
 
-  [[nodiscard]] BindExpected<void> PublishMutationSource(const BoundMutationTarget& target);
+  [[nodiscard]] BindExpected<void> PublishMutationSource(
+      const BoundMutationTarget& target, std::optional<SourceSpan> alias = std::nullopt);
 
   [[nodiscard]] BindExpected<std::optional<BoundMutationField>> LookupMutationField(
       const BoundMutationTarget& target, SourceSpan name_span);

@@ -557,10 +557,19 @@ struct TriggerRowValues {
   std::vector<std::string> column_names{};
   std::vector<TypeAffinity> column_affinities{};
   std::vector<std::string> column_collations{};
+  std::vector<bool> merged_using_hidden{};
+  std::vector<std::optional<SqlValue>> unqualified_values{};
   std::optional<std::size_t> rowid_alias{};
   bool has_rowid = true;
+  bool duplicate_columns_ambiguous = false;
   std::vector<SqlValue> values{};
   std::int64_t rowid = -1;
+};
+
+struct TriggerNamedRow {
+  std::string_view schema_name{};
+  std::string_view qualifier{};
+  const TriggerRowValues* row = nullptr;
 };
 
 struct TriggerBindContext {
@@ -568,7 +577,9 @@ struct TriggerBindContext {
   const TriggerRowValues* new_row = nullptr;
   const TriggerRowValues* excluded_row = nullptr;
   const TriggerRowValues* returning_row = nullptr;
+  std::string_view returning_schema_name{};
   std::string_view returning_table_name{};
+  std::span<const TriggerNamedRow> extra_outer_rows{};
   ConflictAction conflict_override = ConflictAction::Default;
 };
 

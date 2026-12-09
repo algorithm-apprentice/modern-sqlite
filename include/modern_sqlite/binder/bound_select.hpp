@@ -211,6 +211,7 @@ struct BoundExpressionProperties {
   bool has_subquery_flag : 1 = false;
   bool has_function_flag : 1 = false;
   bool contains_window : 1 = false;
+  bool outer_trigger_row_ref : 1 = false;
   // Native ON owner and whether join reduction visits this syntax position.
   std::optional<BoundOnOrigin> on_origin{};
   std::optional<BoundCollationId> collation{};
@@ -898,6 +899,7 @@ struct BoundQuery {
   std::optional<BoundLimit> limit{};
   std::unique_ptr<BoundRecursiveQuery> recursive{};
   std::unique_ptr<BoundWindowQuery> window{};
+  bool references_outer_trigger_row = false;
 };
 
 [[nodiscard]] bool BoundExpressionContainsQuery(

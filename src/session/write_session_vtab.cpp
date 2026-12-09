@@ -31,6 +31,7 @@
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_sql_runner.hpp"
 #include "write_session_ext.hpp"
+#include "write_session_triggers_internal.hpp"
 #include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -100,9 +101,13 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
   return VirtualTableConflictAction::Abort;
 }
 
-[[nodiscard]] Result<std::vector<std::optional<std::string>>> CollectParameters(
-    const SyntaxTree& tree) {
-  std::vector<std::optional<std::string>> names;
+struct CollectedVtabParameters {
+  std::vector<std::optional<std::string>> names{};
+  std::vector<TriggeredParameterOccurrence> occurrences{};
+};
+
+[[nodiscard]] Result<CollectedVtabParameters> CollectParameters(const SyntaxTree& tree) {
+  CollectedVtabParameters out;
   std::vector<const Expression*> var_exprs;
   for (const Expression& expr : tree.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
@@ -121,8 +126,8 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
         return std::unexpected(VtabError(ErrorCode::Generic, "too many SQL variables"));
       }
       assigned = next_index++;
-      if (assigned > names.size()) {
-        names.resize(assigned);
+      if (assigned > out.names.size()) {
+        out.names.resize(assigned);
       }
     } else if (!token.empty() && token.front() == '?') {
       std::size_t parsed = 0U;
@@ -133,17 +138,17 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
         return std::unexpected(VtabError(ErrorCode::Generic, "invalid parameter number"));
       }
       assigned = parsed;
-      if (assigned > names.size()) {
-        names.resize(assigned);
+      if (assigned > out.names.size()) {
+        out.names.resize(assigned);
       }
-      if (!names[assigned - 1U].has_value()) {
-        names[assigned - 1U] = std::string{token};
+      if (!out.names[assigned - 1U].has_value()) {
+        out.names[assigned - 1U] = std::string{token};
       }
       next_index = std::max(next_index, assigned + 1U);
     } else {
       bool found = false;
-      for (std::size_t i = 0U; i < names.size(); ++i) {
-        if (const auto& existing = names[i]; existing.has_value() && *existing == token) {
+      for (std::size_t i = 0U; i < out.names.size(); ++i) {
+        if (const auto& existing = out.names[i]; existing.has_value() && *existing == token) {
           assigned = i + 1U;
           found = true;
           break;
@@ -154,15 +159,18 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
           return std::unexpected(VtabError(ErrorCode::Generic, "too many SQL variables"));
         }
         assigned = next_index++;
-        if (assigned > names.size()) {
-          names.resize(assigned);
+        if (assigned > out.names.size()) {
+          out.names.resize(assigned);
         }
-        names[assigned - 1U] = std::string{token};
+        out.names[assigned - 1U] = std::string{token};
       }
     }
-    (void)assigned;
+    out.occurrences.push_back(TriggeredParameterOccurrence{
+        .span = expr->span,
+        .index = assigned,
+    });
   }
-  return names;
+  return out;
 }
 
 [[nodiscard]] std::string_view PickUnshadowedRowIdAlias(const VirtualTableSchema& schema) noexcept {
@@ -205,10 +213,11 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
   return std::unexpected(Error::OutOfMemory());
 }
 
-[[nodiscard]] Result<std::vector<std::vector<SqlValue>>> RunInternalSelect(
+[[nodiscard]] Result<InternalQueryResult> RunInternalSelectFull(
     std::string_view sql, std::span<const SqlValue> parameters,
     const VirtualTableMutationContext& ctx, const AuthorizeSelectOptions& auth_opts = {},
-    bool check_authorizer = true, bool allow_reverse = false) {
+    bool check_authorizer = true, bool allow_reverse = false,
+    const TriggerBindContext* trigger_bind_ctx = nullptr) {
   const InternalSqlContext sql_ctx{
       .catalog = ctx.catalog,
       .catalog_generation = ctx.catalog_generation,
@@ -216,6 +225,8 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
       .temporary_storage = ctx.temporary_storage,
       .interrupted = ctx.interrupted,
       .registrations = ctx.registrations,
+      .extra_databases = ctx.extra_databases,
+      .trigger_bind_context = trigger_bind_ctx,
       .limits = ctx.limits,
       .authorizer = ctx.authorizer,
       .auth_options = auth_opts,
@@ -225,7 +236,15 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
       .allow_empty_sql = true,
       .reverse_unordered_selects = allow_reverse && ctx.reverse_unordered_selects,
   };
-  auto res = RunInternalReadOnlyQuery(sql_ctx, sql, parameters);
+  return RunInternalReadOnlyQuery(sql_ctx, sql, parameters);
+}
+
+[[nodiscard]] Result<std::vector<std::vector<SqlValue>>> RunInternalSelect(
+    std::string_view sql, std::span<const SqlValue> parameters,
+    const VirtualTableMutationContext& ctx, const AuthorizeSelectOptions& auth_opts = {},
+    bool check_authorizer = true, bool allow_reverse = false) {
+  auto res = RunInternalSelectFull(sql, parameters, ctx, auth_opts, check_authorizer, allow_reverse,
+                                   nullptr);
   if (!res.has_value()) {
     return std::unexpected(std::move(res.error()));
   }
@@ -766,6 +785,11 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
   if (!table_name.has_value()) {
     return std::unexpected(std::move(table_name.error()));
   }
+  if (target->parts.size() == 1U &&
+      (catalog->FindTable(*table_name, kTempDatabaseIndex).has_value() ||
+       catalog->FindView(*table_name, SchemaScope::Temp).has_value())) {
+    return std::unique_ptr<PreparedVirtualTableMutation>{};
+  }
   const auto vtab_id = catalog->FindVirtualTable(*table_name);
   if (!vtab_id.has_value()) {
     return std::unique_ptr<PreparedVirtualTableMutation>{};
@@ -837,12 +861,20 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
           VtabError(ErrorCode::Generic, "UPDATE is not supported on WITHOUT ROWID virtual tables"));
     }
     for (const UpdateAssignment& assign : upd->assignments) {
-      auto cname = DequoteIdent(tree, assign.column);
-      if (!cname.has_value()) {
-        return std::unexpected(std::move(cname.error()));
+      for (std::size_t ci = 0U; ci < assign.column_count(); ++ci) {
+        auto cname = DequoteIdent(tree, assign.column_span(ci));
+        if (!cname.has_value()) {
+          return std::unexpected(std::move(cname.error()));
+        }
+        if (!find_col_index(*cname).has_value() && !IsRowIdName(*cname)) {
+          return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
+        }
       }
-      if (!find_col_index(*cname).has_value() && !IsRowIdName(*cname)) {
-        return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
+      if (assign.is_column_list() && !assign.tuple_expressions.empty() &&
+          assign.tuple_expressions.size() != assign.columns.size()) {
+        return std::unexpected(VtabError(
+            ErrorCode::Generic, std::to_string(assign.columns.size()) + " columns assigned " +
+                                    std::to_string(assign.tuple_expressions.size()) + " values"));
       }
     }
   }
@@ -851,12 +883,122 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
   if (!params.has_value()) {
     return std::unexpected(std::move(params.error()));
   }
+  if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
+    const std::string_view full_sql = tree.source().bytes();
+    std::string with_sql;
+    if (upd->with_clause.has_value()) {
+      with_sql = trigger_internal::RewriteSpanWithIndexedParams(full_sql, params->occurrences,
+                                                                upd->with_clause->span);
+      with_sql.push_back(' ');
+    }
+    std::vector<SourceSpan> scalar_spans;
+    std::vector<trigger_internal::SubqueryTupleGroup> subq_groups;
+    for (const UpdateAssignment& assign : upd->assignments) {
+      if (!assign.is_column_list() ||
+          (assign.columns.size() == 1U && assign.tuple_expressions.empty())) {
+        scalar_spans.push_back(tree.expression(assign.expression).span);
+      } else if (!assign.tuple_expressions.empty()) {
+        for (const ExpressionId eid : assign.tuple_expressions) {
+          scalar_spans.push_back(tree.expression(eid).span);
+        }
+      } else {
+        const auto subq_span = trigger_internal::UnwrappedSubquerySpan(tree, assign.expression);
+        if (!subq_span.has_value()) {
+          return std::unexpected(
+              VtabError(ErrorCode::Generic,
+                        std::to_string(assign.columns.size()) + " columns assigned 1 values"));
+        }
+        subq_groups.push_back(trigger_internal::SubqueryTupleGroup{
+            .target_begin = 0U,
+            .target_count = assign.columns.size(),
+            .subquery_sql = trigger_internal::FormatSubqueryWithPrefix(
+                with_sql, tree, assign.expression, full_sql, params->occurrences),
+            .raw_subquery_sql = trigger_internal::RewriteSpanWithIndexedParams(
+                full_sql, params->occurrences, *subq_span),
+        });
+      }
+    }
+    std::string alias_sql;
+    std::string target_qual = cvtab.name;
+    if (upd->alias.has_value()) {
+      auto decoded = DequoteIdent(tree, *upd->alias);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      target_qual = *decoded;
+      alias_sql = " AS " + QuoteIdent(*decoded);
+    }
+    const trigger_internal::FormattedUpdateFrom join_from =
+        trigger_internal::FormatUpdateJoinFromClause(
+            full_sql, tree, *upd, "\"main\"." + QuoteIdent(cvtab.name) + alias_sql,
+            params->occurrences);
+    std::string scalar_probe = with_sql + "SELECT ";
+    if (scalar_spans.empty()) {
+      scalar_probe.append("1");
+    } else {
+      for (std::size_t i = 0U; i < scalar_spans.size(); ++i) {
+        if (i > 0U) {
+          scalar_probe.append(", ");
+        }
+        scalar_probe.append(trigger_internal::RewriteSpanWithIndexedParams(
+            full_sql, params->occurrences, scalar_spans[i]));
+      }
+    }
+    scalar_probe.append(" FROM " + join_from.from_sql);
+    if (upd->where.has_value()) {
+      scalar_probe.append(" WHERE ");
+      scalar_probe.append(trigger_internal::RewriteSpanWithIndexedParams(
+          full_sql, params->occurrences, tree.expression(*upd->where).span));
+    }
+    if (auto sp = ParseOne(Utf8View{scalar_probe}); sp.has_value() && sp->tree.has_value()) {
+      auto sb = BindStatement(std::move(*sp->tree), catalog, BindEnvOrCore(registrations));
+      if (!sb.has_value()) {
+        return std::unexpected(VtabError(sb.error().base_error_code(), sb.error().detail));
+      }
+      if (const auto* bsel = std::get_if<BoundSelect>(&*sb); bsel != nullptr) {
+        if (auto ok = trigger_internal::ValidateBoundSelectHasNoAggOrWindow(
+                *bsel, "UPDATE", /*allow_from_subquery_window=*/!upd->from.empty());
+            !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+      }
+    }
+    if (!subq_groups.empty()) {
+      std::vector<trigger_internal::FromSourceColumnSchema> from_schemas;
+      if (!upd->from.empty()) {
+        const std::string from_probe = with_sql + "SELECT 1 FROM " + join_from.from_sql;
+        auto probed = trigger_internal::ProbeUpdateFromColumnSchema(
+            from_probe, join_from.target_is_last, catalog, 0U, registrations, nullptr);
+        if (!probed.has_value()) {
+          return std::unexpected(std::move(probed.error()));
+        }
+        from_schemas = std::move(probed->schemas);
+      }
+      TriggerRowValues dummy_vtab;
+      dummy_vtab.has_rowid = !schema.without_rowid;
+      dummy_vtab.column_names.reserve(schema.columns.size());
+      dummy_vtab.column_affinities.reserve(schema.columns.size());
+      dummy_vtab.column_collations.reserve(schema.columns.size());
+      dummy_vtab.values.resize(schema.columns.size());
+      for (const VirtualTableColumnSpec& col : schema.columns) {
+        dummy_vtab.column_names.push_back(col.name);
+        dummy_vtab.column_affinities.push_back(TypeAffinity::None);
+        dummy_vtab.column_collations.emplace_back("BINARY");
+      }
+      if (auto ok = trigger_internal::ValidateSubqueryTupleGroupsForRow(
+              catalog, dummy_vtab, "main", target_qual, subq_groups, from_schemas, nullptr,
+              registrations, nullptr);
+          !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+    }
+  }
   auto prepared = std::make_unique<PreparedVirtualTableMutation>();
   prepared->kind = kind;
   prepared->table_name = cvtab.name;
   prepared->sql_text = std::string{tree.source().bytes()};
   prepared->required_catalog_version = catalog->version();
-  prepared->parameter_names = std::move(*params);
+  prepared->parameter_names = std::move(params->names);
   if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
     prepared->conflict_action = ins->conflict;
   } else if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
@@ -1056,10 +1198,22 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       select_sql.append(SliceSpan(tree, del->with_clause->span));
       select_sql.push_back(' ');
     }
+    std::string alias_sql;
+    std::string qual_dot = "\"main\"." + QuoteIdent(mutation.table_name) + ".";
+    if (del->alias.has_value()) {
+      auto decoded = DequoteIdent(tree, *del->alias);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      qual_dot = "\"main\"." + QuoteIdent(*decoded) + ".";
+      alias_sql = " AS " + QuoteIdent(*decoded);
+    }
     select_sql.append("SELECT ");
+    select_sql.append(qual_dot);
     select_sql.append(PickUnshadowedRowIdAlias(schema));
-    select_sql.append(" FROM ");
+    select_sql.append(" FROM \"main\".");
     select_sql.append(QuoteIdent(mutation.table_name));
+    select_sql.append(alias_sql);
     if (del->where.has_value()) {
       select_sql.append(" WHERE ");
       select_sql.append(SliceSpan(tree, tree.expression(*del->where).span));
@@ -1105,24 +1259,43 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
   }
 
   if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
-    std::vector<int> assign_targets;
-    std::vector<std::string> assign_exprs;
-    for (const UpdateAssignment& assign : upd->assignments) {
-      auto cname = DequoteIdent(tree, assign.column);
+    auto collected_params = CollectParameters(tree);
+    if (!collected_params.has_value()) {
+      return std::unexpected(std::move(collected_params.error()));
+    }
+    const auto& param_occ = collected_params->occurrences;
+    const std::string_view full_sql = tree.source().bytes();
+    std::string with_sql;
+    if (upd->with_clause.has_value()) {
+      with_sql = trigger_internal::RewriteSpanWithIndexedParams(full_sql, param_occ,
+                                                                upd->with_clause->span);
+      with_sql.push_back(' ');
+    }
+
+    struct VtabAssignTarget {
+      int target_idx = -2;
+      bool ignored = false;
+      bool from_subquery = false;
+      std::size_t scalar_slot = 0U;
+    };
+    std::vector<VtabAssignTarget> assign_targets;
+    std::vector<std::string> scalar_exprs;
+    std::vector<trigger_internal::SubqueryTupleGroup> subq_groups;
+    bool any_effective = false;
+    const auto resolve_vtab_col = [&](SourceSpan col_span) -> Result<std::pair<int, std::string>> {
+      auto cname = DequoteIdent(tree, col_span);
       if (!cname.has_value()) {
         return std::unexpected(std::move(cname.error()));
       }
-      int target_idx = -2;
-      std::string canonical_col;
       if (const auto idx = find_col_index(*cname); idx.has_value()) {
-        target_idx = static_cast<int>(*idx);
-        canonical_col = schema.columns[*idx].name;
-      } else if (!schema.without_rowid && IsRowIdName(*cname)) {
-        target_idx = -1;
-        canonical_col = "rowid";
-      } else {
-        return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
+        return std::make_pair(static_cast<int>(*idx), schema.columns[*idx].name);
       }
+      if (!schema.without_rowid && IsRowIdName(*cname)) {
+        return std::make_pair(-1, std::string{"rowid"});
+      }
+      return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
+    };
+    const auto check_vtab_col_auth = [&](const std::string& canonical_col) -> Result<bool> {
       if (ctx.authorizer != nullptr && ctx.authorizer->callback != nullptr) {
         constexpr int kAuthUpdate = 23;
         constexpr int kAuthIgnore = 2;
@@ -1131,59 +1304,219 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
                                                 mutation.table_name.c_str(), canonical_col.c_str(),
                                                 "main", nullptr);
         if (rc == kAuthIgnore) {
-          continue;
+          return false;
         }
         if (rc != kAuthOk) {
           return std::unexpected(VtabError(ErrorCode::Authorization, "not authorized"));
         }
       }
-      assign_targets.push_back(target_idx);
-      assign_exprs.emplace_back(SliceSpan(tree, tree.expression(assign.expression).span));
+      return true;
+    };
+
+    for (const UpdateAssignment& assign : upd->assignments) {
+      if (!assign.is_column_list() ||
+          (assign.columns.size() == 1U && assign.tuple_expressions.empty())) {
+        auto resolved = resolve_vtab_col(assign.column);
+        if (!resolved.has_value()) {
+          return std::unexpected(std::move(resolved.error()));
+        }
+        auto allowed = check_vtab_col_auth(resolved->second);
+        if (!allowed.has_value()) {
+          return std::unexpected(std::move(allowed.error()));
+        }
+        if (!*allowed) {
+          continue;
+        }
+        any_effective = true;
+        assign_targets.push_back(VtabAssignTarget{
+            .target_idx = resolved->first,
+            .ignored = false,
+            .from_subquery = false,
+            .scalar_slot = scalar_exprs.size(),
+        });
+        scalar_exprs.push_back(trigger_internal::RewriteSpanWithIndexedParams(
+            full_sql, param_occ, tree.expression(assign.expression).span));
+      } else if (!assign.tuple_expressions.empty()) {
+        if (assign.tuple_expressions.size() != assign.columns.size()) {
+          return std::unexpected(VtabError(
+              ErrorCode::Generic, std::to_string(assign.columns.size()) + " columns assigned " +
+                                      std::to_string(assign.tuple_expressions.size()) + " values"));
+        }
+        for (std::size_t ci = 0U; ci < assign.columns.size(); ++ci) {
+          auto resolved = resolve_vtab_col(assign.columns[ci]);
+          if (!resolved.has_value()) {
+            return std::unexpected(std::move(resolved.error()));
+          }
+          auto allowed = check_vtab_col_auth(resolved->second);
+          if (!allowed.has_value()) {
+            return std::unexpected(std::move(allowed.error()));
+          }
+          if (!*allowed) {
+            continue;
+          }
+          any_effective = true;
+          assign_targets.push_back(VtabAssignTarget{
+              .target_idx = resolved->first,
+              .ignored = false,
+              .from_subquery = false,
+              .scalar_slot = scalar_exprs.size(),
+          });
+          scalar_exprs.push_back(trigger_internal::RewriteSpanWithIndexedParams(
+              full_sql, param_occ, tree.expression(assign.tuple_expressions[ci]).span));
+        }
+      } else {
+        const auto subq_span = trigger_internal::UnwrappedSubquerySpan(tree, assign.expression);
+        if (!subq_span.has_value()) {
+          return std::unexpected(
+              VtabError(ErrorCode::Generic,
+                        std::to_string(assign.columns.size()) + " columns assigned 1 values"));
+        }
+        const std::size_t group_begin = assign_targets.size();
+        bool group_has_effective = false;
+        for (const SourceSpan cspan : assign.columns) {
+          auto resolved = resolve_vtab_col(cspan);
+          if (!resolved.has_value()) {
+            return std::unexpected(std::move(resolved.error()));
+          }
+          auto allowed = check_vtab_col_auth(resolved->second);
+          if (!allowed.has_value()) {
+            return std::unexpected(std::move(allowed.error()));
+          }
+          if (*allowed) {
+            any_effective = true;
+            group_has_effective = true;
+          }
+          assign_targets.push_back(VtabAssignTarget{
+              .target_idx = resolved->first,
+              .ignored = !*allowed,
+              .from_subquery = true,
+          });
+        }
+        if (group_has_effective) {
+          subq_groups.push_back(trigger_internal::SubqueryTupleGroup{
+              .target_begin = group_begin,
+              .target_count = assign.columns.size(),
+              .subquery_sql = trigger_internal::FormatSubqueryWithPrefix(
+                  with_sql, tree, assign.expression, full_sql, param_occ),
+              .raw_subquery_sql =
+                  trigger_internal::RewriteSpanWithIndexedParams(full_sql, param_occ, *subq_span),
+          });
+        }
+      }
     }
-    if (assign_targets.empty()) {
+    if (!any_effective) {
       stmt_sp_guard.armed = false;
       [[maybe_unused]] const Status rel = vtab->Release(kStatementSavepointId);
       return out;
     }
 
-    std::string select_sql;
-    if (upd->with_clause.has_value()) {
-      select_sql.append(SliceSpan(tree, upd->with_clause->span));
-      select_sql.push_back(' ');
+    std::string alias_sql;
+    std::string target_qual = mutation.table_name;
+    if (upd->alias.has_value()) {
+      auto decoded = DequoteIdent(tree, *upd->alias);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      target_qual = *decoded;
+      alias_sql = " AS " + QuoteIdent(*decoded);
     }
-    select_sql.append("SELECT ");
+    const std::string qual_dot = "\"main\"." + QuoteIdent(target_qual) + ".";
+    const trigger_internal::FormattedUpdateFrom join_from =
+        trigger_internal::FormatUpdateJoinFromClause(
+            full_sql, tree, *upd, "\"main\"." + QuoteIdent(mutation.table_name) + alias_sql,
+            param_occ);
+
+    const bool need_from_rows = !upd->from.empty() && !subq_groups.empty();
+    trigger_internal::ProbedUpdateFromCapture probed_from;
+    if (need_from_rows) {
+      const std::string from_probe = with_sql + "SELECT 1 FROM " + join_from.from_sql;
+      auto probed = trigger_internal::ProbeUpdateFromColumnSchema(
+          from_probe, join_from.target_is_last, ctx.catalog, 1U + col_count + scalar_exprs.size(),
+          ctx.registrations, nullptr);
+      if (!probed.has_value()) {
+        return std::unexpected(std::move(probed.error()));
+      }
+      probed_from = std::move(*probed);
+    }
+    if (!subq_groups.empty()) {
+      TriggerRowValues dummy_vtab;
+      dummy_vtab.has_rowid = !schema.without_rowid;
+      dummy_vtab.column_names.reserve(col_count);
+      dummy_vtab.column_affinities.reserve(col_count);
+      dummy_vtab.column_collations.reserve(col_count);
+      dummy_vtab.values.resize(col_count);
+      for (const VirtualTableColumnSpec& col : schema.columns) {
+        dummy_vtab.column_names.push_back(col.name);
+        dummy_vtab.column_affinities.push_back(TypeAffinity::None);
+        dummy_vtab.column_collations.emplace_back("BINARY");
+      }
+      if (auto ok = trigger_internal::ValidateSubqueryTupleGroupsForRow(
+              ctx.catalog, dummy_vtab, "main", target_qual, subq_groups, probed_from.schemas,
+              nullptr, ctx.registrations, nullptr);
+          !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+    }
+
+    std::string select_sql = with_sql + "SELECT ";
+    select_sql.append(qual_dot);
     select_sql.append(PickUnshadowedRowIdAlias(schema));
     for (std::size_t i = 0U; i < col_count; ++i) {
       select_sql.append(", ");
+      select_sql.append(qual_dot);
       select_sql.append(QuoteIdent(schema.columns[i].name));
     }
-    for (const std::string& expr_sql : assign_exprs) {
+    for (const std::string& expr_sql : scalar_exprs) {
       select_sql.append(", (");
       select_sql.append(expr_sql);
       select_sql.push_back(')');
     }
+    if (need_from_rows) {
+      if (probed_from.use_wildcard) {
+        select_sql.append(", *");
+      }
+      select_sql.append(probed_from.extra_capture_sql);
+    }
     select_sql.append(" FROM ");
-    select_sql.append(QuoteIdent(mutation.table_name));
+    select_sql.append(join_from.from_sql);
     if (upd->where.has_value()) {
       select_sql.append(" WHERE ");
-      select_sql.append(SliceSpan(tree, tree.expression(*upd->where).span));
+      select_sql.append(trigger_internal::RewriteSpanWithIndexedParams(
+          full_sql, param_occ, tree.expression(*upd->where).span));
     }
-    auto rows = RunInternalSelect(select_sql, parameters, ctx,
-                                  AuthorizeSelectOptions{
-                                      .emit_select_action = false,
-                                      .skip_leading_projection_exprs = 1U + col_count,
-                                      .skip_table_only_read_check = true,
-                                  },
-                                  true);
+    auto rows = RunInternalSelect(
+        select_sql, parameters, ctx,
+        AuthorizeSelectOptions{
+            .emit_select_action = false,
+            .skip_leading_projection_exprs = 1U + col_count,
+            .skip_projection_exprs_from = need_from_rows ? (1U + col_count + scalar_exprs.size())
+                                                         : std::numeric_limits<std::size_t>::max(),
+            .skip_table_only_read_check = true,
+            .skip_last_root_source_table_only_read = join_from.target_is_last,
+        },
+        true);
     if (!rows.has_value()) {
       return std::unexpected(std::move(rows.error()));
     }
+    std::vector<trigger_internal::IgnoredOuterColumn> ignored_subq_cols;
+    if (!subq_groups.empty() && !rows->empty()) {
+      auto ignored = trigger_internal::CollectIgnoredOuterSubqueryColumns(
+          ctx.authorizer, ctx.catalog, with_sql, join_from, subq_groups, nullptr, ctx.registrations,
+          nullptr);
+      if (!ignored.has_value()) {
+        return std::unexpected(std::move(ignored.error()));
+      }
+      ignored_subq_cols = std::move(*ignored);
+    }
+
     const VirtualTableConflictAction conflict = MapConflictAction(upd->conflict);
+    std::vector<VirtualTableUpdateRequest> prepared_requests;
+    prepared_requests.reserve(rows->size());
     for (const auto& row : *rows) {
       if (auto ok = CheckInterrupt(ctx.interrupted); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
-      if (row.size() != 1U + col_count + assign_targets.size()) {
+      if (row.size() < 1U + col_count + scalar_exprs.size()) {
         return std::unexpected(
             VtabError(ErrorCode::Internal, "unexpected UPDATE column projection width"));
       }
@@ -1191,6 +1524,84 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       if (!old_rid.has_value() || !old_rid->has_value()) {
         return std::unexpected(
             VtabError(ErrorCode::Generic, "UPDATE on virtual table requires integer rowid"));
+      }
+      std::vector<SqlValue> rhs_all(assign_targets.size());
+      for (std::size_t a = 0U; a < assign_targets.size(); ++a) {
+        if (!assign_targets[a].from_subquery && !assign_targets[a].ignored) {
+          rhs_all[a] = row[1U + col_count + assign_targets[a].scalar_slot].Clone();
+        }
+      }
+      if (!subq_groups.empty()) {
+        TriggerRowValues vtab_row;
+        vtab_row.has_rowid = !schema.without_rowid;
+        vtab_row.rowid = **old_rid;
+        vtab_row.column_names.reserve(col_count);
+        vtab_row.column_affinities.reserve(col_count);
+        vtab_row.column_collations.reserve(col_count);
+        vtab_row.values.reserve(col_count);
+        for (std::size_t c = 0U; c < col_count; ++c) {
+          vtab_row.column_names.push_back(schema.columns[c].name);
+          vtab_row.column_affinities.push_back(TypeAffinity::None);
+          vtab_row.column_collations.emplace_back("BINARY");
+          vtab_row.values.push_back(row[1U + c].Clone());
+        }
+        trigger_internal::ApplyIgnoredColumnsMask(vtab_row, "main", mutation.table_name,
+                                                  ignored_subq_cols);
+        std::vector<trigger_internal::CapturedFromRow> from_rows =
+            need_from_rows ? trigger_internal::BuildFromTriggerRows(probed_from.schemas, row)
+                           : std::vector<trigger_internal::CapturedFromRow>{};
+        std::vector<TriggerNamedRow> extra_outer;
+        extra_outer.reserve(from_rows.size());
+        for (trigger_internal::CapturedFromRow& fr : from_rows) {
+          trigger_internal::ApplyIgnoredColumnsMask(fr.row, fr.schema_name, fr.base_table_name,
+                                                    ignored_subq_cols);
+          extra_outer.push_back(TriggerNamedRow{
+              .schema_name = fr.schema_name,
+              .qualifier = fr.qualifier,
+              .row = &fr.row,
+          });
+        }
+        const TriggerBindContext sub_ctx{
+            .returning_row = &vtab_row,
+            .returning_schema_name = "main",
+            .returning_table_name = target_qual,
+            .extra_outer_rows = extra_outer,
+            .conflict_override = ConflictAction::Abort,
+        };
+        for (trigger_internal::SubqueryTupleGroup& grp : subq_groups) {
+          if (grp.cached_values.has_value()) {
+            for (std::size_t k = 0U; k < grp.target_count && k < grp.cached_values->size(); ++k) {
+              rhs_all[grp.target_begin + k] = (*grp.cached_values)[k].Clone();
+            }
+            continue;
+          }
+          auto sub = RunInternalSelectFull(grp.subquery_sql, parameters, ctx,
+                                           AuthorizeSelectOptions{.emit_select_action = false},
+                                           true, false, &sub_ctx);
+          if (!sub.has_value()) {
+            return std::unexpected(std::move(sub.error()));
+          }
+          if (sub->column_names.size() != grp.target_count) {
+            return std::unexpected(VtabError(
+                ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
+                                        std::to_string(sub->column_names.size()) + " values"));
+          }
+          std::vector<SqlValue> grp_vals;
+          if (grp.is_uncorrelated) {
+            grp_vals.reserve(grp.target_count);
+          }
+          for (std::size_t k = 0U; k < grp.target_count; ++k) {
+            SqlValue v = (!sub->rows.empty() && k < sub->rows[0].size()) ? sub->rows[0][k].Clone()
+                                                                         : SqlValue{};
+            if (grp.is_uncorrelated) {
+              grp_vals.push_back(v.Clone());
+            }
+            rhs_all[grp.target_begin + k] = std::move(v);
+          }
+          if (grp.is_uncorrelated) {
+            grp.cached_values = std::move(grp_vals);
+          }
+        }
       }
       VirtualTableUpdateRequest req;
       req.kind = VirtualTableUpdateRequest::Kind::Update;
@@ -1202,16 +1613,26 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
         req.column_values.push_back(row[1U + c].Clone());
       }
       for (std::size_t a = 0U; a < assign_targets.size(); ++a) {
-        const SqlValue& new_val = row[1U + col_count + a];
-        if (assign_targets[a] < 0) {
+        if (assign_targets[a].ignored) {
+          continue;
+        }
+        const SqlValue& new_val = rhs_all[a];
+        if (assign_targets[a].target_idx < 0) {
           auto new_rid = ExtractRowIdArg(new_val, false);
           if (!new_rid.has_value()) {
             return std::unexpected(std::move(new_rid.error()));
           }
           req.new_rowid = *new_rid;
         } else {
-          req.column_values[static_cast<std::size_t>(assign_targets[a])] = new_val.Clone();
+          req.column_values[static_cast<std::size_t>(assign_targets[a].target_idx)] =
+              new_val.Clone();
         }
+      }
+      prepared_requests.push_back(std::move(req));
+    }
+    for (const VirtualTableUpdateRequest& req : prepared_requests) {
+      if (auto ok = CheckInterrupt(ctx.interrupted); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
       }
       auto res = vtab->Update(req);
       if (!res.has_value()) {

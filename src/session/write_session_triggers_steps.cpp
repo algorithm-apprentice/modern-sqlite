@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -20,9 +21,7 @@
 
 namespace modern_sqlite::session_detail::trigger_internal {
 
-namespace {
-
-[[nodiscard]] std::string FormatIndexHintSql(const SyntaxTree& tree, const IndexHint& hint) {
+std::string FormatIndexHintSql(const SyntaxTree& tree, const IndexHint& hint) {
   if (hint.kind == IndexHintKind::NotIndexed) {
     return " NOT INDEXED";
   }
@@ -31,6 +30,8 @@ namespace {
   }
   return {};
 }
+
+namespace {
 
 [[nodiscard]] std::optional<SchemaScope> TableTriggerScope(const CatalogTable& table) noexcept {
   if (table.database_index == kMainDatabaseIndex) {
@@ -103,10 +104,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     if (const auto table_id = find_target_table(*target); table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
-      if (table.without_rowid || table.database_index == kMainDatabaseIndex) {
+      const bool has_upsert_or_ret =
+          !ins->upserts.empty() || !ins->returning.empty() || ins->alias.has_value();
+      if (table.without_rowid || has_upsert_or_ret || table.database_index == kMainDatabaseIndex) {
         const std::optional<SchemaScope> scope = TableTriggerScope(table);
-        const bool has_upsert_or_ret =
-            !ins->upserts.empty() || !ins->returning.empty() || ins->alias.has_value();
         const bool has_fk =
             ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
         const bool has_ins =
@@ -158,11 +159,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     std::vector<std::string> updated_cols;
     updated_cols.reserve(upd->assignments.size());
     for (const UpdateAssignment& a : upd->assignments) {
-      auto col = DequoteIdent(tree, a.column);
-      if (!col.has_value()) {
-        return std::unexpected(MakeFailure(std::move(col.error())));
+      for (std::size_t ci = 0U; ci < a.column_count(); ++ci) {
+        auto col = DequoteIdent(tree, a.column_span(ci));
+        if (!col.has_value()) {
+          return std::unexpected(MakeFailure(std::move(col.error())));
+        }
+        updated_cols.push_back(std::move(*col));
       }
-      updated_cols.push_back(std::move(*col));
     }
     if (const auto view_id = find_target_view(*target); view_id.has_value()) {
       const CatalogView& view = ctx_.catalog->view(*view_id);
@@ -183,7 +186,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     if (const auto table_id = find_target_table(*target); table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
-      if (table.without_rowid || table.database_index == kMainDatabaseIndex) {
+      const bool has_complex_upd = !upd->from.empty() || UpdateHasMultiColumnSubquery(tree, *upd);
+      const bool has_ret = !upd->returning.empty();
+      if (table.without_rowid || has_complex_upd || has_ret ||
+          table.database_index == kMainDatabaseIndex) {
         const std::optional<SchemaScope> scope = TableTriggerScope(table);
         if (table.rowid_alias.has_value()) {
           const std::size_t orig_n = updated_cols.size();
@@ -195,7 +201,6 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
             }
           }
         }
-        const bool has_ret = !upd->returning.empty();
         const bool has_fk =
             ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
         const bool has_upd = scope.has_value() &&
@@ -208,7 +213,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
               TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::Delete, false, {},
                                     *scope)) ||
              TableHasVirtualColumnIndex(*ctx_.catalog, *table_id, table));
-        if (table.without_rowid || has_ret || has_fk || has_upd || has_rep_del) {
+        if (table.without_rowid || has_complex_upd || has_ret || has_fk || has_upd || has_rep_del) {
           auto allowed = auth_non_fast_path();
           if (!allowed.has_value()) {
             return std::unexpected(std::move(allowed.error()));
@@ -256,9 +261,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     if (const auto table_id = find_target_table(*target); table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
-      if (table.without_rowid || table.database_index == kMainDatabaseIndex) {
+      const bool has_ret = !del->returning.empty();
+      if (table.without_rowid || has_ret || table.database_index == kMainDatabaseIndex) {
         const std::optional<SchemaScope> scope = TableTriggerScope(table);
-        const bool has_ret = !del->returning.empty();
         const bool has_fk =
             ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
         if (table.without_rowid || has_ret || has_fk ||
@@ -465,123 +470,368 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
     }
   }
 
-  std::vector<TableUpdateTarget> targets;
-  targets.reserve(upd.assignments.size());
-  for (const UpdateAssignment& assign : upd.assignments) {
-    auto col_name = DequoteIdent(tree, assign.column);
-    if (!col_name.has_value()) {
-      return std::unexpected(MakeFailure(std::move(col_name.error())));
-    }
-    if (const auto found = ctx_.catalog->FindColumn(table_id, *col_name); found.has_value()) {
-      if (table.columns[found->value].is_generated()) {
-        return std::unexpected(MakeFailure(TriggerError(
-            ErrorCode::Generic,
-            "cannot UPDATE generated column \"" + table.columns[found->value].name + "\"")));
-      }
-      targets.push_back(TableUpdateTarget{
-          .column = found->value,
-          .is_rowid = table.rowid_alias.has_value() && *table.rowid_alias == *found,
-          .expr_span = tree.expression(assign.expression).span,
-      });
-    } else if (!table.without_rowid && IsRowIdAliasName(*col_name)) {
-      targets.push_back(TableUpdateTarget{
-          .column = table.rowid_alias.has_value()
-                        ? std::optional<std::size_t>{table.rowid_alias->value}
-                        : std::nullopt,
-          .is_rowid = true,
-          .expr_span = tree.expression(assign.expression).span,
-      });
-    } else {
-      return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Generic, "no such column: " + *col_name)));
-    }
-  }
-
-  const std::string qualified_target = QualifiedTableSql(*ctx_.catalog, table);
-  std::string find_sql;
+  std::string with_sql;
   if (upd.with_clause.has_value()) {
-    find_sql.append(
-        RewriteSpanWithIndexedParams(full_sql, param_occurrences, upd.with_clause->span));
-    find_sql.push_back(' ');
+    with_sql = RewriteSpanWithIndexedParams(full_sql, param_occurrences, upd.with_clause->span);
+    with_sql.push_back(' ');
   }
+  auto expanded = ExpandTableUpdateAssignments(full_sql, tree, *ctx_.catalog, table_id,
+                                               upd.assignments, with_sql, param_occurrences);
+  if (!expanded.has_value()) {
+    return std::unexpected(MakeFailure(std::move(expanded.error())));
+  }
+  std::vector<TableUpdateTarget> targets = std::move(expanded->targets);
+  std::vector<SubqueryTupleGroup> subquery_tuples = std::move(expanded->subquery_tuples);
+  const std::size_t scalar_count = expanded->scalar_eval_count;
+
+  std::string alias_name;
+  std::string alias_sql;
+  if (upd.alias.has_value()) {
+    auto decoded = DequoteIdent(tree, *upd.alias);
+    if (!decoded.has_value()) {
+      return std::unexpected(MakeFailure(std::move(decoded.error())));
+    }
+    alias_name = std::move(*decoded);
+    alias_sql = " AS " + QuoteIdent(alias_name);
+  }
+  const auto db_sname = ctx_.catalog->SchemaNameForDatabase(table.database_index);
+  const std::string_view target_schema =
+      db_sname.has_value() ? *db_sname : std::string_view{"main"};
+  const std::string target_qual = alias_name.empty() ? table.name : alias_name;
+  const std::string qual_dot = QuoteIdent(target_schema) + "." + QuoteIdent(target_qual) + ".";
+  const std::string qualified_target = QualifiedTableSql(*ctx_.catalog, table);
+  const std::string target_from =
+      qualified_target + alias_sql + FormatIndexHintSql(tree, upd.index_hint);
+  const FormattedUpdateFrom join_from =
+      FormatUpdateJoinFromClause(full_sql, tree, upd, target_from, param_occurrences);
+  const bool has_from = !upd.from.empty();
+
   std::size_t pk_col_count = 1U;
+  const CatalogIndex* wr_pk_idx = nullptr;
+  std::string pk_select_sql;
   if (table.without_rowid) {
     const auto pk_id = ctx_.catalog->primary_key_index(table_id);
     if (!pk_id.has_value()) {
       return std::unexpected(MakeFailure(
           TriggerError(ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
     }
-    const CatalogIndex& pk_idx = ctx_.catalog->index(*pk_id);
-    pk_col_count = pk_idx.key_term_count;
-    find_sql.append("SELECT ");
-    for (std::size_t t = 0U; t < pk_idx.key_term_count; ++t) {
+    wr_pk_idx = &ctx_.catalog->index(*pk_id);
+    pk_col_count = wr_pk_idx->key_term_count;
+    for (std::size_t t = 0U; t < wr_pk_idx->key_term_count; ++t) {
       if (t > 0U) {
-        find_sql.append(", ");
+        pk_select_sql.append(", ");
       }
-      const auto* col_id = std::get_if<ColumnId>(&pk_idx.terms[t].target);
+      const auto* col_id = std::get_if<ColumnId>(&wr_pk_idx->terms[t].target);
       if (col_id == nullptr || col_id->value >= table.columns.size()) {
         return std::unexpected(MakeFailure(
             TriggerError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
       }
-      find_sql.append(QuoteIdent(table.columns[col_id->value].name));
-    }
-    find_sql.append(" FROM " + qualified_target + FormatIndexHintSql(tree, upd.index_hint));
-  } else {
-    find_sql.append("SELECT " + *rowid_ref_opt + " FROM " + qualified_target +
-                    FormatIndexHintSql(tree, upd.index_hint));
-  }
-  if (upd.where.has_value()) {
-    find_sql.append(" WHERE ");
-    find_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
-                                                 tree.expression(*upd.where).span));
-  }
-  auto matched_rows = ExecuteSubSelect(find_sql, bound_parameters, trigger_bind_ctx,
-                                       upd.where.has_value() || upd.with_clause.has_value(),
-                                       AuthorizeSelectOptions{
-                                           .emit_select_action = false,
-                                           .skip_leading_projection_exprs = pk_col_count,
-                                           .skip_table_only_read_check = true,
-                                       },
-                                       /*allow_reverse=*/false);
-  if (!matched_rows.has_value()) {
-    return std::unexpected(std::move(matched_rows.error()));
-  }
-  std::vector<RowKey> matched_keys;
-  matched_keys.reserve(matched_rows->rows.size());
-  if (table.without_rowid) {
-    for (auto& r : matched_rows->rows) {
-      if (r.size() == pk_col_count) {
-        matched_keys.push_back(MakePkRowKey(std::move(r)));
-      }
+      pk_select_sql.append(qual_dot + QuoteIdent(table.columns[col_id->value].name));
     }
   } else {
-    for (const auto& r : matched_rows->rows) {
-      if (!r.empty()) {
-        if (const auto rid = r[0].integer_value(); rid.has_value()) {
-          matched_keys.push_back(MakeRowIdKey(*rid));
-        }
+    pk_select_sql = qual_dot + *rowid_ref_opt;
+  }
+
+  std::string scalar_select_sql;
+  if (scalar_count > 0U) {
+    bool first = true;
+    for (const TableUpdateTarget& t : targets) {
+      if (t.from_subquery_tuple) {
+        continue;
       }
+      if (!first) {
+        scalar_select_sql.append(", ");
+      }
+      first = false;
+      scalar_select_sql.append(
+          RewriteSpanWithIndexedParams(full_sql, param_occurrences, t.expr_span));
     }
   }
 
+  std::vector<RowKey> matched_keys;
+  std::vector<std::vector<SqlValue>> precomputed_rhs_rows;
+  std::vector<IgnoredOuterColumn> non_from_ignored_cols;
   std::string eval_prefix;
-  if (upd.with_clause.has_value()) {
-    eval_prefix.append(
-        RewriteSpanWithIndexedParams(full_sql, param_occurrences, upd.with_clause->span));
-    eval_prefix.push_back(' ');
-  }
-  eval_prefix.append("SELECT ");
-  for (std::size_t i = 0; i < targets.size(); ++i) {
-    if (i > 0U) {
-      eval_prefix.append(", ");
+
+  if (has_from) {
+    const bool need_from_rows = !subquery_tuples.empty();
+    ProbedUpdateFromCapture probed_from;
+    if (need_from_rows) {
+      const std::string schema_probe = with_sql + "SELECT 1 FROM " + join_from.from_sql;
+      auto probed = ProbeUpdateFromColumnSchema(schema_probe, join_from.target_is_last,
+                                                ctx_.catalog, pk_col_count + scalar_count,
+                                                ctx_.registrations, trigger_bind_ctx);
+      if (!probed.has_value()) {
+        return std::unexpected(MakeFailure(std::move(probed.error())));
+      }
+      probed_from = std::move(*probed);
+      if (auto ok = ValidateSubqueryTupleGroups(ctx_.catalog, table, target_qual, subquery_tuples,
+                                                probed_from.schemas, nullptr, ctx_.registrations,
+                                                trigger_bind_ctx);
+          !ok.has_value()) {
+        return std::unexpected(MakeFailure(std::move(ok.error())));
+      }
     }
-    eval_prefix.append(
-        RewriteSpanWithIndexedParams(full_sql, param_occurrences, targets[i].expr_span));
-  }
-  if (table.without_rowid) {
-    eval_prefix.append(" FROM " + qualified_target + " WHERE ");
+    std::string find_sql = with_sql + "SELECT " + pk_select_sql;
+    if (scalar_count > 0U) {
+      find_sql.append(", " + scalar_select_sql);
+    }
+    if (need_from_rows) {
+      if (probed_from.use_wildcard) {
+        find_sql.append(", *");
+      }
+      find_sql.append(probed_from.extra_capture_sql);
+    }
+    find_sql.append(" FROM " + join_from.from_sql);
+    if (upd.where.has_value()) {
+      find_sql.append(" WHERE ");
+      find_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
+                                                   tree.expression(*upd.where).span));
+    }
+    auto matched_rows = ExecuteSubSelect(
+        find_sql, bound_parameters, trigger_bind_ctx, true,
+        AuthorizeSelectOptions{
+            .emit_select_action = false,
+            .skip_leading_projection_exprs = pk_col_count,
+            .skip_projection_exprs_from = need_from_rows ? (pk_col_count + scalar_count)
+                                                         : std::numeric_limits<std::size_t>::max(),
+            .skip_table_only_read_check = true,
+            .skip_last_root_source_table_only_read = join_from.target_is_last,
+            .trigger_or_view = trigger_or_view,
+        },
+        /*allow_reverse=*/false);
+    if (!matched_rows.has_value()) {
+      return std::unexpected(std::move(matched_rows.error()));
+    }
+    std::vector<std::vector<SqlValue>> scalar_rhs_rows;
+    std::vector<std::vector<CapturedFromRow>> from_rows_per_slot;
+    std::unordered_map<std::int64_t, std::size_t> rowid_slots;
+    for (auto& r : matched_rows->rows) {
+      if (r.size() < pk_col_count + scalar_count) {
+        continue;
+      }
+      RowKey key;
+      std::optional<std::size_t> existing_slot;
+      if (table.without_rowid) {
+        std::vector<SqlValue> pk_vals;
+        pk_vals.reserve(pk_col_count);
+        for (std::size_t p = 0U; p < pk_col_count; ++p) {
+          pk_vals.push_back(r[p].Clone());
+        }
+        key = MakePkRowKey(std::move(pk_vals));
+        for (std::size_t slot = 0U; slot < matched_keys.size(); ++slot) {
+          auto eq = WithoutRowIdPkKeysEqual(*wr_pk_idx, matched_keys[slot].pk_values, key.pk_values,
+                                            ctx_.registrations);
+          if (!eq.has_value()) {
+            return std::unexpected(MakeFailure(std::move(eq.error())));
+          }
+          if (*eq) {
+            existing_slot = slot;
+            break;
+          }
+        }
+      } else {
+        const auto rid = r[0].integer_value();
+        if (!rid.has_value()) {
+          continue;
+        }
+        key = MakeRowIdKey(*rid);
+        if (const auto it = rowid_slots.find(*rid); it != rowid_slots.end()) {
+          existing_slot = it->second;
+        }
+      }
+      std::vector<SqlValue> rhs_row;
+      rhs_row.reserve(scalar_count);
+      for (std::size_t s = 0U; s < scalar_count; ++s) {
+        rhs_row.push_back(r[pk_col_count + s].Clone());
+      }
+      std::vector<CapturedFromRow> from_entry;
+      if (need_from_rows) {
+        from_entry = BuildFromTriggerRows(probed_from.schemas, r);
+      }
+      if (existing_slot.has_value()) {
+        scalar_rhs_rows[*existing_slot] = std::move(rhs_row);
+        if (need_from_rows) {
+          from_rows_per_slot[*existing_slot] = std::move(from_entry);
+        }
+      } else {
+        const std::size_t new_slot = matched_keys.size();
+        if (!table.without_rowid) {
+          rowid_slots.emplace(key.rowid, new_slot);
+        }
+        matched_keys.push_back(std::move(key));
+        scalar_rhs_rows.push_back(std::move(rhs_row));
+        if (need_from_rows) {
+          from_rows_per_slot.push_back(std::move(from_entry));
+        }
+      }
+    }
+    std::vector<IgnoredOuterColumn> ignored_subq_cols;
+    if (need_from_rows && !matched_keys.empty()) {
+      auto ignored = CollectIgnoredOuterSubqueryColumns(ctx_.authorizer, ctx_.catalog, with_sql,
+                                                        join_from, subquery_tuples, trigger_or_view,
+                                                        ctx_.registrations, trigger_bind_ctx);
+      if (!ignored.has_value()) {
+        return std::unexpected(MakeFailure(std::move(ignored.error())));
+      }
+      ignored_subq_cols = std::move(*ignored);
+    }
+    precomputed_rhs_rows.reserve(matched_keys.size());
+    for (std::size_t slot = 0U; slot < matched_keys.size(); ++slot) {
+      std::vector<SqlValue> rhs_all(targets.size());
+      for (std::size_t i = 0U; i < targets.size(); ++i) {
+        if (!targets[i].from_subquery_tuple &&
+            targets[i].eval_slot < scalar_rhs_rows[slot].size()) {
+          rhs_all[i] = scalar_rhs_rows[slot][targets[i].eval_slot].Clone();
+        }
+      }
+      if (need_from_rows) {
+        auto pre_row = ReadTableRowByKey(table_id, table, matched_keys[slot]);
+        if (!pre_row.has_value()) {
+          return std::unexpected(std::move(pre_row.error()));
+        }
+        std::vector<SqlValue> target_vals = pre_row->has_value()
+                                                ? std::move(**pre_row)
+                                                : std::vector<SqlValue>(table.columns.size());
+        TriggerRowValues target_row =
+            MakeTableTriggerRow(table, std::move(target_vals), matched_keys[slot].rowid);
+        ApplyIgnoredColumnsMask(target_row, target_schema, table.name, ignored_subq_cols);
+        auto& from_entries = from_rows_per_slot[slot];
+        std::vector<TriggerNamedRow> extra_outer;
+        extra_outer.reserve(from_entries.size());
+        for (CapturedFromRow& fr : from_entries) {
+          ApplyIgnoredColumnsMask(fr.row, fr.schema_name, fr.base_table_name, ignored_subq_cols);
+          extra_outer.push_back(TriggerNamedRow{
+              .schema_name = fr.schema_name,
+              .qualifier = fr.qualifier,
+              .row = &fr.row,
+          });
+        }
+        const TriggerBindContext sub_ctx{
+            .old_row = trigger_bind_ctx != nullptr ? trigger_bind_ctx->old_row : nullptr,
+            .new_row = trigger_bind_ctx != nullptr ? trigger_bind_ctx->new_row : nullptr,
+            .excluded_row = trigger_bind_ctx != nullptr ? trigger_bind_ctx->excluded_row : nullptr,
+            .returning_row = &target_row,
+            .returning_schema_name = target_schema,
+            .returning_table_name = target_qual,
+            .extra_outer_rows = extra_outer,
+            .conflict_override = trigger_bind_ctx != nullptr ? trigger_bind_ctx->conflict_override
+                                                             : ConflictAction::Abort,
+        };
+        for (const SubqueryTupleGroup& grp : subquery_tuples) {
+          auto sub = ExecuteSubSelect(grp.subquery_sql, bound_parameters, &sub_ctx, true,
+                                      AuthorizeSelectOptions{
+                                          .emit_select_action = false,
+                                          .trigger_or_view = trigger_or_view,
+                                      });
+          if (!sub.has_value()) {
+            return std::unexpected(std::move(sub.error()));
+          }
+          if (sub->column_names.size() != grp.target_count) {
+            return std::unexpected(MakeFailure(TriggerError(
+                ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
+                                        std::to_string(sub->column_names.size()) + " values")));
+          }
+          for (std::size_t k = 0U; k < grp.target_count; ++k) {
+            if (!sub->rows.empty() && k < sub->rows[0].size()) {
+              rhs_all[grp.target_begin + k] = sub->rows[0][k].Clone();
+            } else {
+              rhs_all[grp.target_begin + k] = SqlValue{};
+            }
+          }
+        }
+      }
+      precomputed_rhs_rows.push_back(std::move(rhs_all));
+    }
+    subquery_tuples.clear();
   } else {
-    eval_prefix.append(" FROM " + qualified_target + " WHERE " + *rowid_ref_opt + " = ");
+    if (!subquery_tuples.empty()) {
+      if (auto ok = ValidateSubqueryTupleGroups(ctx_.catalog, table, target_qual, subquery_tuples,
+                                                {}, nullptr, ctx_.registrations, trigger_bind_ctx);
+          !ok.has_value()) {
+        return std::unexpected(MakeFailure(std::move(ok.error())));
+      }
+    }
+    std::string find_sql = with_sql + "SELECT " + pk_select_sql + " FROM " + qualified_target +
+                           alias_sql + FormatIndexHintSql(tree, upd.index_hint);
+    if (upd.where.has_value()) {
+      find_sql.append(" WHERE ");
+      find_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
+                                                   tree.expression(*upd.where).span));
+    }
+    auto matched_rows = ExecuteSubSelect(find_sql, bound_parameters, trigger_bind_ctx,
+                                         upd.where.has_value() || upd.with_clause.has_value(),
+                                         AuthorizeSelectOptions{
+                                             .emit_select_action = false,
+                                             .skip_leading_projection_exprs = pk_col_count,
+                                             .skip_table_only_read_check = true,
+                                         },
+                                         /*allow_reverse=*/false);
+    if (!matched_rows.has_value()) {
+      return std::unexpected(std::move(matched_rows.error()));
+    }
+    matched_keys.reserve(matched_rows->rows.size());
+    if (table.without_rowid) {
+      for (auto& r : matched_rows->rows) {
+        if (r.size() == pk_col_count) {
+          matched_keys.push_back(MakePkRowKey(std::move(r)));
+        }
+      }
+    } else {
+      for (const auto& r : matched_rows->rows) {
+        if (!r.empty()) {
+          if (const auto rid = r[0].integer_value(); rid.has_value()) {
+            matched_keys.push_back(MakeRowIdKey(*rid));
+          }
+        }
+      }
+    }
+    if (!matched_keys.empty() && !subquery_tuples.empty()) {
+      auto ignored = CollectIgnoredOuterSubqueryColumns(ctx_.authorizer, ctx_.catalog, with_sql,
+                                                        join_from, subquery_tuples, trigger_or_view,
+                                                        ctx_.registrations, trigger_bind_ctx);
+      if (!ignored.has_value()) {
+        return std::unexpected(MakeFailure(std::move(ignored.error())));
+      }
+      non_from_ignored_cols = std::move(*ignored);
+    }
+    if (!matched_keys.empty()) {
+      for (SubqueryTupleGroup& grp : subquery_tuples) {
+        if (!grp.is_uncorrelated) {
+          continue;
+        }
+        auto sub = ExecuteSubSelect(grp.subquery_sql, bound_parameters, trigger_bind_ctx, true,
+                                    AuthorizeSelectOptions{
+                                        .emit_select_action = false,
+                                        .trigger_or_view = trigger_or_view,
+                                    });
+        if (!sub.has_value()) {
+          return std::unexpected(std::move(sub.error()));
+        }
+        if (sub->column_names.size() != grp.target_count) {
+          return std::unexpected(MakeFailure(TriggerError(
+              ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
+                                      std::to_string(sub->column_names.size()) + " values")));
+        }
+        std::vector<SqlValue> vals;
+        vals.reserve(grp.target_count);
+        for (std::size_t k = 0U; k < grp.target_count; ++k) {
+          if (!sub->rows.empty() && k < sub->rows[0].size()) {
+            vals.push_back(sub->rows[0][k].Clone());
+          } else {
+            vals.emplace_back();
+          }
+        }
+        grp.cached_values = std::move(vals);
+      }
+    }
+    if (scalar_count > 0U) {
+      eval_prefix = with_sql + "SELECT " + scalar_select_sql + " FROM " + qualified_target +
+                    alias_sql + " WHERE ";
+      if (!table.without_rowid) {
+        eval_prefix.append(qual_dot + *rowid_ref_opt + " = ");
+      }
+    }
   }
 
   TableUpdateFrame frame{
@@ -590,8 +840,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
       .is_top_level = is_top_level,
       .updated_cols = std::vector<std::string>{updated_cols.begin(), updated_cols.end()},
       .targets = std::move(targets),
+      .subquery_tuples = std::move(subquery_tuples),
       .matched_keys = std::move(matched_keys),
+      .has_precomputed_rhs = has_from,
+      .precomputed_rhs_rows = std::move(precomputed_rhs_rows),
       .eval_prefix = std::move(eval_prefix),
+      .alias_name = std::move(alias_name),
+      .ignored_outer_cols = std::move(non_from_ignored_cols),
       .bound_parameters = CloneValues(bound_parameters),
       .trigger_or_view =
           trigger_or_view != nullptr ? std::optional<std::string>{trigger_or_view} : std::nullopt,
@@ -643,6 +898,16 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
       return std::unexpected(std::move(fk_valid.error()));
     }
   }
+  std::string alias_sql;
+  std::string qual_dot = QuoteIdent(table.name) + ".";
+  if (del.alias.has_value()) {
+    auto decoded = DequoteIdent(tree, *del.alias);
+    if (!decoded.has_value()) {
+      return std::unexpected(MakeFailure(std::move(decoded.error())));
+    }
+    qual_dot = QuoteIdent(*decoded) + ".";
+    alias_sql = " AS " + QuoteIdent(*decoded);
+  }
   std::vector<RowKey> matched_keys;
   if (table.without_rowid) {
     const auto pk_id = ctx_.catalog->primary_key_index(table_id);
@@ -667,9 +932,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
         return std::unexpected(MakeFailure(
             TriggerError(ErrorCode::Corruption, "WITHOUT ROWID primary key term out of range")));
       }
-      find_sql.append(QuoteIdent(table.columns[col_id->value].name));
+      find_sql.append(qual_dot + QuoteIdent(table.columns[col_id->value].name));
     }
-    find_sql.append(" FROM " + QualifiedTableSql(*ctx_.catalog, table) +
+    find_sql.append(" FROM " + QualifiedTableSql(*ctx_.catalog, table) + alias_sql +
                     FormatIndexHintSql(tree, del.index_hint));
     if (del.where.has_value()) {
       find_sql.append(" WHERE ");
@@ -700,7 +965,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
           RewriteSpanWithIndexedParams(full_sql, param_occurrences, del.with_clause->span));
       find_sql.push_back(' ');
     }
-    find_sql.append("SELECT " + *rowid_ref + " FROM " + QualifiedTableSql(*ctx_.catalog, table) +
+    find_sql.append("SELECT " + qual_dot + *rowid_ref + " FROM " +
+                    QualifiedTableSql(*ctx_.catalog, table) + alias_sql +
                     FormatIndexHintSql(tree, del.index_hint));
     if (del.where.has_value()) {
       find_sql.append(" WHERE ");
@@ -898,164 +1164,6 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewInser
     }
     frame.old_rows.emplace_back(std::nullopt);
     frame.new_rows.emplace_back(MakeViewTriggerRow(*view_cols, std::move(new_vals)));
-  }
-  frames_.push_back(std::make_unique<ExecFrame>(std::move(frame)));
-  return {};
-}
-
-std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdateFrame(
-    std::string_view full_sql, const SyntaxTree& tree, const UpdateStatement& upd, ViewId view_id,
-    ConflictAction effective_conflict, std::span<const std::string> updated_cols,
-    std::span<const TriggeredParameterOccurrence> param_occurrences,
-    std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx) {
-  const CatalogView& view = ctx_.catalog->view(view_id);
-  auto view_cols = ProbeViewColumns(view);
-  if (!view_cols.has_value()) {
-    return std::unexpected(std::move(view_cols.error()));
-  }
-  std::vector<std::size_t> assign_slots;
-  assign_slots.reserve(upd.assignments.size());
-  for (const UpdateAssignment& a : upd.assignments) {
-    auto name = DequoteIdent(tree, a.column);
-    if (!name.has_value()) {
-      return std::unexpected(MakeFailure(std::move(name.error())));
-    }
-    std::optional<std::size_t> matched;
-    for (std::size_t i = 0; i < view_cols->size(); ++i) {
-      if (CatalogNamesEqual((*view_cols)[i], *name)) {
-        matched = i;
-        break;
-      }
-    }
-    if (!matched.has_value()) {
-      return std::unexpected(
-          MakeFailure(TriggerError(ErrorCode::Generic, "no such column: " + *name)));
-    }
-    assign_slots.push_back(*matched);
-  }
-
-  std::string sql;
-  if (upd.with_clause.has_value()) {
-    sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences, upd.with_clause->span));
-    sql.push_back(' ');
-  }
-  sql.append("SELECT ");
-  for (std::size_t i = 0; i < view_cols->size(); ++i) {
-    if (i > 0U) {
-      sql.append(", ");
-    }
-    sql.append(QuoteIdent((*view_cols)[i]));
-  }
-  for (const UpdateAssignment& a : upd.assignments) {
-    sql.append(", ");
-    sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
-                                            tree.expression(a.expression).span));
-  }
-  sql.append(" FROM " + QualifiedViewSql(*ctx_.catalog, view));
-  if (upd.where.has_value()) {
-    sql.append(" WHERE ");
-    sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
-                                            tree.expression(*upd.where).span));
-  }
-  auto rows = ExecuteSubSelect(sql, bound_parameters, trigger_bind_ctx, true,
-                               AuthorizeSelectOptions{.emit_select_action = false});
-  if (!rows.has_value()) {
-    return std::unexpected(std::move(rows.error()));
-  }
-  std::optional<PreparedReturning> prepared_ret;
-  if (trigger_bind_ctx == nullptr && !upd.returning.empty()) {
-    auto ret = BuildPreparedReturning(full_sql, tree, upd.with_clause, upd.returning, *view_cols,
-                                      param_occurrences, bound_parameters);
-    if (!ret.has_value()) {
-      return std::unexpected(MakeFailure(std::move(ret.error())));
-    }
-    prepared_ret = std::move(*ret);
-  }
-  ViewDmlFrame frame{
-      .view_name = view.name,
-      .view_scope = view.scope,
-      .event = TriggerEvent::Update,
-      .effective_conflict = effective_conflict,
-      .updated_cols = std::vector<std::string>{updated_cols.begin(), updated_cols.end()},
-      .view_columns = *view_cols,
-      .returning = std::move(prepared_ret),
-  };
-  const std::size_t ncols = view_cols->size();
-  frame.old_rows.reserve(rows->rows.size());
-  frame.new_rows.reserve(rows->rows.size());
-  for (const auto& r : rows->rows) {
-    std::vector<SqlValue> old_vals;
-    std::vector<SqlValue> new_vals;
-    old_vals.reserve(ncols);
-    new_vals.reserve(ncols);
-    for (std::size_t i = 0; i < ncols; ++i) {
-      old_vals.push_back(r[i].Clone());
-      new_vals.push_back(r[i].Clone());
-    }
-    for (std::size_t a = 0; a < assign_slots.size(); ++a) {
-      new_vals[assign_slots[a]] = r[ncols + a].Clone();
-    }
-    frame.old_rows.emplace_back(MakeViewTriggerRow(*view_cols, std::move(old_vals)));
-    frame.new_rows.emplace_back(MakeViewTriggerRow(*view_cols, std::move(new_vals)));
-  }
-  frames_.push_back(std::make_unique<ExecFrame>(std::move(frame)));
-  return {};
-}
-
-std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewDeleteFrame(
-    std::string_view full_sql, const SyntaxTree& tree, const DeleteStatement& del, ViewId view_id,
-    std::span<const TriggeredParameterOccurrence> param_occurrences,
-    std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx) {
-  const CatalogView& view = ctx_.catalog->view(view_id);
-  auto view_cols = ProbeViewColumns(view);
-  if (!view_cols.has_value()) {
-    return std::unexpected(std::move(view_cols.error()));
-  }
-  std::string sql;
-  if (del.with_clause.has_value()) {
-    sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences, del.with_clause->span));
-    sql.push_back(' ');
-  }
-  sql.append("SELECT ");
-  for (std::size_t i = 0; i < view_cols->size(); ++i) {
-    if (i > 0U) {
-      sql.append(", ");
-    }
-    sql.append(QuoteIdent((*view_cols)[i]));
-  }
-  sql.append(" FROM " + QualifiedViewSql(*ctx_.catalog, view));
-  if (del.where.has_value()) {
-    sql.append(" WHERE ");
-    sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
-                                            tree.expression(*del.where).span));
-  }
-  auto rows = ExecuteSubSelect(sql, bound_parameters, trigger_bind_ctx, true,
-                               AuthorizeSelectOptions{.emit_select_action = false});
-  if (!rows.has_value()) {
-    return std::unexpected(std::move(rows.error()));
-  }
-  std::optional<PreparedReturning> prepared_ret;
-  if (trigger_bind_ctx == nullptr && !del.returning.empty()) {
-    auto ret = BuildPreparedReturning(full_sql, tree, del.with_clause, del.returning, *view_cols,
-                                      param_occurrences, bound_parameters);
-    if (!ret.has_value()) {
-      return std::unexpected(MakeFailure(std::move(ret.error())));
-    }
-    prepared_ret = std::move(*ret);
-  }
-  ViewDmlFrame frame{
-      .view_name = view.name,
-      .view_scope = view.scope,
-      .event = TriggerEvent::Delete,
-      .effective_conflict = ConflictAction::Default,
-      .view_columns = *view_cols,
-      .returning = std::move(prepared_ret),
-  };
-  frame.old_rows.reserve(rows->rows.size());
-  frame.new_rows.reserve(rows->rows.size());
-  for (const auto& r : rows->rows) {
-    frame.old_rows.emplace_back(MakeViewTriggerRow(*view_cols, CloneValues(r)));
-    frame.new_rows.emplace_back(std::nullopt);
   }
   frames_.push_back(std::make_unique<ExecFrame>(std::move(frame)));
   return {};
@@ -1552,15 +1660,51 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
           }
           std::vector<RowKey> matched_update_keys;
           matched_update_keys.push_back(CloneRowKey(hit.conflict_key));
+          std::vector<SubqueryTupleGroup> cloned_subq;
+          cloned_subq.reserve(matched_clause->subquery_tuples.size());
+          for (const SubqueryTupleGroup& grp : matched_clause->subquery_tuples) {
+            cloned_subq.push_back(SubqueryTupleGroup{
+                .target_begin = grp.target_begin,
+                .target_count = grp.target_count,
+                .subquery_sql = grp.subquery_sql,
+                .raw_subquery_sql = grp.raw_subquery_sql,
+                .is_uncorrelated = grp.is_uncorrelated,
+            });
+          }
+          std::vector<IgnoredOuterColumn> upsert_ignored_cols;
+          if (!cloned_subq.empty()) {
+            const std::string upsert_alias =
+                f.table_alias.has_value() ? (" AS " + QuoteIdent(*f.table_alias)) : std::string{};
+            const FormattedUpdateFrom upsert_from{
+                .from_sql = QualifiedTableSql(*ctx_.catalog, table) + upsert_alias,
+                .target_is_last = false,
+            };
+            const TriggerBindContext excl_ctx{
+                .old_row = f.outer_old_row.has_value() ? &*f.outer_old_row : nullptr,
+                .new_row = f.outer_new_row.has_value() ? &*f.outer_new_row : nullptr,
+                .excluded_row = &excluded_row,
+                .conflict_override = ConflictAction::Abort,
+            };
+            auto ignored = CollectIgnoredOuterSubqueryColumns(
+                ctx_.authorizer, ctx_.catalog, f.with_sql, upsert_from, cloned_subq,
+                f.trigger_or_view.has_value() ? f.trigger_or_view->c_str() : nullptr,
+                ctx_.registrations, &excl_ctx);
+            if (!ignored.has_value()) {
+              return std::unexpected(MakeFailure(std::move(ignored.error())));
+            }
+            upsert_ignored_cols = std::move(*ignored);
+          }
           TableUpdateFrame upd_frame{
               .table_id = f.table_id,
               .effective_conflict = ConflictAction::Abort,
               .is_top_level = f.is_top_level,
               .updated_cols = matched_clause->updated_cols,
               .targets = matched_clause->targets,
+              .subquery_tuples = std::move(cloned_subq),
               .matched_keys = std::move(matched_update_keys),
               .eval_prefix = matched_clause->eval_prefix,
               .alias_name = f.table_alias.value_or(std::string{}),
+              .ignored_outer_cols = std::move(upsert_ignored_cols),
               .bound_parameters = CloneValues(f.bound_parameters),
               .returning =
                   f.returning.has_value()
@@ -1688,7 +1832,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
     // Execute the single-row INSERT via fast-path bytecode.
     std::string ins_sql = "INSERT ";
     ins_sql.append(ConflictPrefix(f.effective_conflict));
-    ins_sql.append("INTO " + QuoteIdent(table.name) + " (");
+    ins_sql.append("INTO " + QualifiedTableSql(*ctx_.catalog, table) + " (");
     std::vector<SqlValue> ins_params;
     ins_params.reserve(table.columns.size() + 1U);
     bool first_ins_col = true;
@@ -1794,48 +1938,116 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
         continue;
       }
       std::vector<SqlValue> old_row_vals = std::move(**old_vals);
-      std::vector<SqlValue> eval_params = CloneValues(f.bound_parameters);
-      std::string eval_sql = f.eval_prefix;
-      if (table.without_rowid) {
-        const auto pk_id = ctx_.catalog->primary_key_index(f.table_id);
-        if (!pk_id.has_value()) {
-          return std::unexpected(MakeFailure(TriggerError(
-              ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
-        }
-        const std::string qual = f.alias_name.empty() ? std::string{} : QuoteIdent(f.alias_name);
-        auto pk_where = BuildWithoutRowIdPkWhereClause(table, ctx_.catalog->index(*pk_id), qual,
-                                                       eval_params, f.old_key.pk_values);
-        if (!pk_where.has_value()) {
-          return std::unexpected(MakeFailure(std::move(pk_where.error())));
-        }
-        eval_sql.append(*pk_where);
-      } else {
-        eval_sql.append(std::to_string(f.old_key.rowid));
-      }
-      std::optional<TriggerBindContext> outer_ctx;
-      if (f.has_outer_trigger_ctx) {
-        outer_ctx.emplace(TriggerBindContext{
-            .old_row = f.outer_old_row.has_value() ? &*f.outer_old_row : nullptr,
-            .new_row = f.outer_new_row.has_value() ? &*f.outer_new_row : nullptr,
-            .excluded_row = f.outer_excluded_row.has_value() ? &*f.outer_excluded_row : nullptr,
-            .conflict_override = f.outer_conflict_override,
-        });
-      }
       const char* trig_name = f.trigger_or_view.has_value() ? f.trigger_or_view->c_str() : nullptr;
-      auto evaluated = ExecuteSubSelect(eval_sql, eval_params,
-                                        outer_ctx.has_value() ? &*outer_ctx : nullptr, true,
+      std::vector<SqlValue> rhs_values(f.targets.size());
+      if (f.has_precomputed_rhs) {
+        if (f.row_index < f.precomputed_rhs_rows.size()) {
+          rhs_values = CloneValues(f.precomputed_rhs_rows[f.row_index]);
+        }
+      } else {
+        std::vector<SqlValue> scalar_rhs;
+        if (!f.eval_prefix.empty()) {
+          std::vector<SqlValue> eval_params = CloneValues(f.bound_parameters);
+          std::string eval_sql = f.eval_prefix;
+          if (table.without_rowid) {
+            const auto pk_id = ctx_.catalog->primary_key_index(f.table_id);
+            if (!pk_id.has_value()) {
+              return std::unexpected(MakeFailure(TriggerError(
+                  ErrorCode::Corruption, "WITHOUT ROWID table missing primary key index")));
+            }
+            const std::string qual =
+                f.alias_name.empty() ? std::string{} : QuoteIdent(f.alias_name);
+            auto pk_where = BuildWithoutRowIdPkWhereClause(table, ctx_.catalog->index(*pk_id), qual,
+                                                           eval_params, f.old_key.pk_values);
+            if (!pk_where.has_value()) {
+              return std::unexpected(MakeFailure(std::move(pk_where.error())));
+            }
+            eval_sql.append(*pk_where);
+          } else {
+            eval_sql.append(std::to_string(f.old_key.rowid));
+          }
+          std::optional<TriggerBindContext> outer_ctx;
+          if (f.has_outer_trigger_ctx) {
+            outer_ctx.emplace(TriggerBindContext{
+                .old_row = f.outer_old_row.has_value() ? &*f.outer_old_row : nullptr,
+                .new_row = f.outer_new_row.has_value() ? &*f.outer_new_row : nullptr,
+                .excluded_row = f.outer_excluded_row.has_value() ? &*f.outer_excluded_row : nullptr,
+                .conflict_override = f.outer_conflict_override,
+            });
+          }
+          auto evaluated = ExecuteSubSelect(eval_sql, eval_params,
+                                            outer_ctx.has_value() ? &*outer_ctx : nullptr, true,
+                                            AuthorizeSelectOptions{
+                                                .emit_select_action = false,
+                                                .skip_table_only_read_check = true,
+                                                .skip_root_where_expr = true,
+                                                .trigger_or_view = trig_name,
+                                            });
+          if (!evaluated.has_value()) {
+            return std::unexpected(std::move(evaluated.error()));
+          }
+          if (evaluated->rows.empty()) {
+            ++f.row_index;
+            continue;
+          }
+          scalar_rhs = std::move(evaluated->rows[0]);
+        }
+        for (std::size_t i = 0U; i < f.targets.size(); ++i) {
+          if (!f.targets[i].from_subquery_tuple && f.targets[i].eval_slot < scalar_rhs.size()) {
+            rhs_values[i] = scalar_rhs[f.targets[i].eval_slot].Clone();
+          }
+        }
+        if (!f.subquery_tuples.empty()) {
+          const auto target_db_sname = ctx_.catalog->SchemaNameForDatabase(table.database_index);
+          const std::string_view target_schema =
+              target_db_sname.has_value() ? *target_db_sname : std::string_view{"main"};
+          TriggerRowValues target_row =
+              MakeTableTriggerRow(table, CloneValues(old_row_vals), f.old_key.rowid);
+          ApplyIgnoredColumnsMask(target_row, target_schema, table.name, f.ignored_outer_cols);
+          const TriggerBindContext sub_ctx{
+              .old_row = f.has_outer_trigger_ctx && f.outer_old_row.has_value() ? &*f.outer_old_row
+                                                                                : nullptr,
+              .new_row = f.has_outer_trigger_ctx && f.outer_new_row.has_value() ? &*f.outer_new_row
+                                                                                : nullptr,
+              .excluded_row = f.has_outer_trigger_ctx && f.outer_excluded_row.has_value()
+                                  ? &*f.outer_excluded_row
+                                  : nullptr,
+              .returning_row = &target_row,
+              .returning_schema_name = target_schema,
+              .returning_table_name = f.alias_name.empty() ? std::string_view{table.name}
+                                                           : std::string_view{f.alias_name},
+              .conflict_override =
+                  f.has_outer_trigger_ctx ? f.outer_conflict_override : ConflictAction::Abort,
+          };
+          for (const SubqueryTupleGroup& grp : f.subquery_tuples) {
+            if (grp.cached_values.has_value()) {
+              for (std::size_t k = 0U; k < grp.target_count && k < grp.cached_values->size(); ++k) {
+                rhs_values[grp.target_begin + k] = (*grp.cached_values)[k].Clone();
+              }
+              continue;
+            }
+            auto sub = ExecuteSubSelect(grp.subquery_sql, f.bound_parameters, &sub_ctx, true,
                                         AuthorizeSelectOptions{
                                             .emit_select_action = false,
-                                            .skip_table_only_read_check = true,
-                                            .skip_root_where_expr = true,
                                             .trigger_or_view = trig_name,
                                         });
-      if (!evaluated.has_value()) {
-        return std::unexpected(std::move(evaluated.error()));
-      }
-      if (evaluated->rows.empty()) {
-        ++f.row_index;
-        continue;
+            if (!sub.has_value()) {
+              return std::unexpected(std::move(sub.error()));
+            }
+            if (sub->column_names.size() != grp.target_count) {
+              return std::unexpected(MakeFailure(TriggerError(
+                  ErrorCode::Generic, std::to_string(grp.target_count) + " columns assigned " +
+                                          std::to_string(sub->column_names.size()) + " values")));
+            }
+            for (std::size_t k = 0U; k < grp.target_count; ++k) {
+              if (!sub->rows.empty() && k < sub->rows[0].size()) {
+                rhs_values[grp.target_begin + k] = sub->rows[0][k].Clone();
+              } else {
+                rhs_values[grp.target_begin + k] = SqlValue{};
+              }
+            }
+          }
+        }
       }
 
       f.new_vals = CloneValues(old_row_vals);
@@ -1869,7 +2081,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
           continue;
         }
         any_effective_target = true;
-        const SqlValue& rhs = evaluated->rows[0][i];
+        const SqlValue& rhs = rhs_values[i];
         if (f.targets[i].is_rowid) {
           f.explicit_new_rowid_val = rhs.Clone();
           if (rhs.type() == SqlValueType::Null) {
@@ -2046,7 +2258,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
       const std::string& rowid_ref = *rowid_ref_opt;
       std::string upd_sql = "UPDATE ";
       upd_sql.append(ConflictPrefix(f.effective_conflict));
-      upd_sql.append(QuoteIdent(table.name) + " SET ");
+      upd_sql.append(QualifiedTableSql(*ctx_.catalog, table) + " SET ");
       std::vector<SqlValue> upd_params;
       upd_params.reserve(table.columns.size() + 1U);
       bool first_assign = true;

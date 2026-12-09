@@ -877,6 +877,7 @@ template <typename Statement>
                                                        VersionedDdlAcquireOptions{
                                                            .label = "virtual table mutation",
                                                            .check_interrupted_before_tx = true,
+                                                           .begin_extra_when_any_attached = true,
                                                            .sync_shadow_tables = true,
                                                        },
                                                        [&]() {
@@ -908,6 +909,7 @@ template <typename Statement>
                 .temporary_storage = &stmt.state->temporary_storage,
                 .interrupted = &stmt.state->interrupted,
                 .registrations = reg_snap.get(),
+                .extra_databases = stmt.extra_statements.vm_views,
                 .tx_state = &stmt.state->vtab_tx,
                 .authorizer = &stmt.state->authorizer,
                 .limits = &stmt.state->limits,

@@ -165,7 +165,7 @@ constexpr int kAuthSavepoint = 32;
   // never bypass authorization.
   struct IndexedTableSource {
     const BoundTableSource* source = nullptr;
-    bool is_root_core = false;
+    bool is_skipped_root_source = false;
   };
   const BoundQuery& rq = select.root_query();
   std::size_t max_source_id = 0U;
@@ -175,11 +175,15 @@ constexpr int kAuthSavepoint = 32;
     if (sc == nullptr) {
       continue;
     }
-    const bool is_root =
-        rq.core_count > 0U && core_idx >= rq.core_begin && core_idx < rq.core_begin + rq.core_count;
-    for (const BoundTableSource& src : sc->table_sources) {
+    const bool is_root_first = rq.core_count > 0U && core_idx == rq.core_begin;
+    for (std::size_t si = 0U; si < sc->table_sources.size(); ++si) {
+      const BoundTableSource& src = sc->table_sources[si];
       max_source_id = std::max(max_source_id, static_cast<std::size_t>(src.id.value()) + 1U);
-      all_sources.push_back(IndexedTableSource{.source = &src, .is_root_core = is_root});
+      const bool skip_root = is_root_first && (opts.skip_last_root_source_table_only_read
+                                                   ? (si + 1U == sc->table_sources.size())
+                                                   : (si == 0U));
+      all_sources.push_back(
+          IndexedTableSource{.source = &src, .is_skipped_root_source = skip_root});
     }
   }
   std::vector<const BoundTableSource*> source_by_id(max_source_id, nullptr);
@@ -214,10 +218,14 @@ constexpr int kAuthSavepoint = 32;
   // copies for virtual table UPDATE/DELETE) and optionally synthesized root WHERE predicates
   // (e.g. internal WHERE <rowid_ref> = <rid> probes) so they are neither authorized nor masked.
   std::vector<bool> skip_expr(exprs.size(), false);
-  if (opts.skip_leading_projection_exprs > 0U) {
+  if (opts.skip_leading_projection_exprs > 0U ||
+      opts.skip_projection_exprs_from < select.result_columns().size()) {
     const auto res_cols = select.result_columns();
     const std::size_t skip_n = std::min(opts.skip_leading_projection_exprs, res_cols.size());
-    for (std::size_t i = 0U; i < skip_n; ++i) {
+    for (std::size_t i = 0U; i < res_cols.size(); ++i) {
+      if (i >= skip_n && i < opts.skip_projection_exprs_from) {
+        continue;
+      }
       const std::size_t eid = res_cols[i].expression.value();
       if (eid < skip_expr.size()) {
         skip_expr[eid] = true;
@@ -324,7 +332,7 @@ constexpr int kAuthSavepoint = 32;
   // Authorize table-level reads when any core (root, subquery, EXISTS, CTE, UNION) references a
   // table without reading a specific column or rowid (e.g. SELECT count(*) FROM secret;).
   for (const IndexedTableSource& entry : all_sources) {
-    if (opts.skip_table_only_read_check && entry.is_root_core) {
+    if (opts.skip_table_only_read_check && entry.is_skipped_root_source) {
       continue;
     }
     const std::size_t sid = entry.source->id.value();
@@ -982,6 +990,39 @@ Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
                                                         .trigger_or_view = trigger_or_view});
   };
 
+  const auto append_update_assign_exprs = [&](std::string& sql,
+                                              std::span<const UpdateAssignment> assigns) {
+    bool first = true;
+    const auto push_e = [&](std::string_view text) {
+      if (!first) {
+        sql.append(", ");
+      }
+      first = false;
+      sql.push_back('(');
+      sql.append(text);
+      sql.push_back(')');
+    };
+    for (const UpdateAssignment& a : assigns) {
+      if (!a.tuple_expressions.empty()) {
+        for (const ExpressionId eid : a.tuple_expressions) {
+          push_e(slice_span(tree.expression(eid).span));
+        }
+      } else if (a.is_column_list() && a.columns.size() > 1U) {
+        ExpressionId cur = a.expression;
+        while (const auto* p =
+                   std::get_if<ParenthesizedExpression>(&tree.expression(cur).payload)) {
+          cur = p->inner;
+        }
+        if (const auto* sq = std::get_if<SubqueryExpression>(&tree.expression(cur).payload)) {
+          push_e("EXISTS (" + std::string{slice_span(tree.select_query(sq->query).span)} + ")");
+        } else {
+          push_e(slice_span(tree.expression(a.expression).span));
+        }
+      } else {
+        push_e(slice_span(tree.expression(a.expression).span));
+      }
+    }
+  };
   if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
     const ResolvedDmlTarget target = resolve_target(ins->table);
     auto top =
@@ -994,11 +1035,14 @@ Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
         continue;
       }
       for (const UpdateAssignment& assign : upsert.update_assignments) {
-        const std::string col_name = canonical_column_name(target, unquote(assign.column));
-        auto rc = check_action(kAuthUpdate, target.table_name.c_str(), col_name.c_str(),
-                               target.db_name.c_str());
-        if (!rc.has_value()) {
-          return rc;
+        for (std::size_t ci = 0U; ci < assign.column_count(); ++ci) {
+          const std::string col_name =
+              canonical_column_name(target, unquote(assign.column_span(ci)));
+          auto rc = check_action(kAuthUpdate, target.table_name.c_str(), col_name.c_str(),
+                                 target.db_name.c_str());
+          if (!rc.has_value()) {
+            return rc;
+          }
         }
       }
     }
@@ -1048,27 +1092,16 @@ Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
         };
         std::string sql;
         if (ins->with_clause.has_value()) {
-          sql.append(slice_span(ins->with_clause->span));
-          sql.push_back(' ');
+          sql.append(slice_span(ins->with_clause->span)).push_back(' ');
         }
         sql.append("SELECT ");
-        for (std::size_t i = 0U; i < upsert.update_assignments.size(); ++i) {
-          if (i > 0U) {
-            sql.append(", ");
-          }
-          sql.push_back('(');
-          sql.append(slice_span(tree.expression(upsert.update_assignments[i].expression).span));
-          sql.push_back(')');
-        }
-        sql.append(" FROM ");
-        sql.append(qualified_from(target));
+        append_update_assign_exprs(sql, upsert.update_assignments);
+        sql.append(" FROM ").append(qualified_from(target));
         if (ins->alias.has_value()) {
-          sql.append(" AS ");
-          sql.append(quote_ident(unquote(*ins->alias)));
+          sql.append(" AS ").append(quote_ident(unquote(*ins->alias)));
         }
         if (const auto update_where = upsert.update_where; update_where.has_value()) {
-          sql.append(" WHERE ");
-          sql.append(slice_span(tree.expression(*update_where).span));
+          sql.append(" WHERE ").append(slice_span(tree.expression(*update_where).span));
         }
         auto sub = probe_select_sql(sql,
                                     AuthorizeSelectOptions{.emit_select_action = false,
@@ -1096,14 +1129,14 @@ Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
       if (del->where.has_value() || del->with_clause.has_value()) {
         std::string sql;
         if (del->with_clause.has_value()) {
-          sql.append(slice_span(del->with_clause->span));
-          sql.push_back(' ');
+          sql.append(slice_span(del->with_clause->span)).push_back(' ');
         }
-        sql.append("SELECT 1 FROM ");
-        sql.append(qualified_from(target));
+        sql.append("SELECT 1 FROM ").append(qualified_from(target));
+        if (del->alias.has_value()) {
+          sql.append(" AS ").append(quote_ident(unquote(*del->alias)));
+        }
         if (del->where.has_value()) {
-          sql.append(" WHERE ");
-          sql.append(slice_span(tree.expression(*del->where).span));
+          sql.append(" WHERE ").append(slice_span(tree.expression(*del->where).span));
         }
         auto sub =
             probe_select_sql(sql, AuthorizeSelectOptions{.emit_select_action = false,
@@ -1123,14 +1156,16 @@ Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
     const ResolvedDmlTarget target = resolve_target(upd->table);
     bool all_ignored = !upd->assignments.empty();
     for (const UpdateAssignment& assign : upd->assignments) {
-      const std::string col_name = canonical_column_name(target, unquote(assign.column));
-      auto rc = check_action(kAuthUpdate, target.table_name.c_str(), col_name.c_str(),
-                             target.db_name.c_str());
-      if (!rc.has_value()) {
-        return rc;
-      }
-      if (*rc != AuthorizationOutcome::IgnoreStatement) {
-        all_ignored = false;
+      for (std::size_t ci = 0U; ci < assign.column_count(); ++ci) {
+        const std::string col_name = canonical_column_name(target, unquote(assign.column_span(ci)));
+        auto rc = check_action(kAuthUpdate, target.table_name.c_str(), col_name.c_str(),
+                               target.db_name.c_str());
+        if (!rc.has_value()) {
+          return rc;
+        }
+        if (*rc != AuthorizationOutcome::IgnoreStatement) {
+          all_ignored = false;
+        }
       }
     }
     if (all_ignored) {
@@ -1143,23 +1178,29 @@ Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
         sql.push_back(' ');
       }
       sql.append("SELECT ");
-      for (std::size_t i = 0U; i < upd->assignments.size(); ++i) {
-        if (i > 0U) {
-          sql.append(", ");
-        }
-        sql.push_back('(');
-        sql.append(slice_span(tree.expression(upd->assignments[i].expression).span));
-        sql.push_back(')');
+      append_update_assign_exprs(sql, upd->assignments);
+      std::string target_from = qualified_from(target);
+      if (upd->alias.has_value()) {
+        target_from.append(" AS ").append(quote_ident(unquote(*upd->alias)));
       }
       sql.append(" FROM ");
-      sql.append(qualified_from(target));
-      if (upd->where.has_value()) {
-        sql.append(" WHERE ");
-        sql.append(slice_span(tree.expression(*upd->where).span));
+      const bool target_last = upd->from.size() > 1U && upd->from_span.has_value();
+      if (target_last) {
+        sql.append(slice_span(*upd->from_span)).append(", ").append(target_from);
+      } else {
+        sql.append(target_from);
+        if (!upd->from.empty() && upd->from_span.has_value()) {
+          sql.append(", ").append(slice_span(*upd->from_span));
+        }
       }
-      auto sub = probe_select_sql(sql, AuthorizeSelectOptions{.emit_select_action = false,
-                                                              .skip_table_only_read_check = true,
-                                                              .trigger_or_view = trigger_or_view});
+      if (upd->where.has_value()) {
+        sql.append(" WHERE ").append(slice_span(tree.expression(*upd->where).span));
+      }
+      auto sub = probe_select_sql(
+          sql, AuthorizeSelectOptions{.emit_select_action = false,
+                                      .skip_table_only_read_check = true,
+                                      .skip_last_root_source_table_only_read = target_last,
+                                      .trigger_or_view = trigger_or_view});
       if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
         return sub;
       }

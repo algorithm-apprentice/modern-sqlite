@@ -1568,9 +1568,21 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     }
     return true;
   };
+  bool references_outer_trigger_row = false;
+  const auto check_outer_trigger = [&](BoundExpressionId, const BoundExpression& expr) {
+    const auto* sub = std::get_if<BoundSubqueryExpression>(&expr.payload);
+    const auto* in_expr = std::get_if<BoundInExpression>(&expr.payload);
+    const bool sub_has_outer = sub != nullptr && Query(sub->query).references_outer_trigger_row;
+    const bool in_has_outer = in_expr != nullptr && in_expr->query.has_value() &&
+                              Query(*in_expr->query).references_outer_trigger_row;
+    if (expr.properties.outer_trigger_row_ref || sub_has_outer || in_has_outer) {
+      references_outer_trigger_row = true;
+    }
+    return ExpressionWalkControl::Continue;
+  };
   const auto inspect = [&](BoundExpressionId id) {
     return VisitQueryDependencies(impl_->expressions, impl_->source_columns, id, CaptureLookup(),
-                                  BoundSourceDependency::Binding, dependency);
+                                  BoundSourceDependency::Binding, dependency, check_outer_trigger);
   };
   bool valid_ownership = std::ranges::all_of(arguments, inspect);
   for (const BoundOrderingTerm& term : order_by) {
@@ -1599,6 +1611,9 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
                                          "aggregate context has no invocation"));
     }
     source_anchored = source_anchored || invocation->source_anchored;
+  }
+  if (!source_anchored && references_outer_trigger_row) {
+    return RejectAggregateMisuse(function, span);
   }
   if (source_anchored) {
     const NameScopeView* selected = nullptr;

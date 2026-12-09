@@ -350,7 +350,8 @@ using trigger_internal::SliceSpan;
     if (!target_info.has_value()) {
       return std::unexpected(std::move(target_info.error()));
     }
-    if (!special_target) {
+    if (!special_target && upd->from.empty() &&
+        !trigger_internal::UpdateHasMultiColumnSubquery(trig_tree, *upd)) {
       return BindProbeSql(SliceSpan(trig_tree, upd->span), reloaded, bind_opts, &trig_ctx,
                           err_prefix, registrations);
     }
@@ -359,17 +360,58 @@ using trigger_internal::SliceSpan;
       with_prefix = std::string{SliceSpan(trig_tree, upd->with_clause->span)} + " ";
     }
     std::string probe = with_prefix + "SELECT ";
-    for (std::size_t i = 0U; i < upd->assignments.size(); ++i) {
-      if (auto ok = check_col_exists(target_info->second, upd->assignments[i].column);
-          !ok.has_value()) {
-        return ok;
+    bool first_expr = true;
+    for (const UpdateAssignment& assign : upd->assignments) {
+      for (std::size_t ci = 0U; ci < assign.column_count(); ++ci) {
+        if (auto ok = check_col_exists(target_info->second, assign.column_span(ci));
+            !ok.has_value()) {
+          return ok;
+        }
       }
-      if (i > 0U) {
-        probe.append(", ");
+      const auto append_e = [&](std::string_view text) {
+        if (!first_expr) {
+          probe.append(", ");
+        }
+        first_expr = false;
+        probe.append(text);
+      };
+      if (!assign.tuple_expressions.empty()) {
+        for (const ExpressionId eid : assign.tuple_expressions) {
+          append_e(SliceSpan(trig_tree, trig_tree.expression(eid).span));
+        }
+      } else if (assign.is_column_list() && assign.columns.size() > 1U) {
+        ExpressionId cur = assign.expression;
+        while (const auto* p =
+                   std::get_if<ParenthesizedExpression>(&trig_tree.expression(cur).payload)) {
+          cur = p->inner;
+        }
+        if (const auto* sq = std::get_if<SubqueryExpression>(&trig_tree.expression(cur).payload)) {
+          append_e("EXISTS (" +
+                   std::string{SliceSpan(trig_tree, trig_tree.select_query(sq->query).span)} + ")");
+        } else {
+          append_e(SliceSpan(trig_tree, trig_tree.expression(assign.expression).span));
+        }
+      } else {
+        append_e(SliceSpan(trig_tree, trig_tree.expression(assign.expression).span));
       }
-      probe.append(SliceSpan(trig_tree, trig_tree.expression(upd->assignments[i].expression).span));
     }
-    probe.append(" FROM " + QualifiedTargetSql(*reloaded, target_info->first));
+    std::string target_from = QualifiedTargetSql(*reloaded, target_info->first);
+    if (upd->alias.has_value()) {
+      target_from.append(" AS ");
+      target_from.append(SliceSpan(trig_tree, *upd->alias));
+    }
+    probe.append(" FROM ");
+    if (upd->from.size() > 1U && upd->from_span.has_value()) {
+      probe.append(SliceSpan(trig_tree, *upd->from_span));
+      probe.append(", ");
+      probe.append(target_from);
+    } else {
+      probe.append(target_from);
+      if (!upd->from.empty() && upd->from_span.has_value()) {
+        probe.append(", ");
+        probe.append(SliceSpan(trig_tree, *upd->from_span));
+      }
+    }
     if (upd->where.has_value()) {
       probe.append(" WHERE ");
       probe.append(SliceSpan(trig_tree, trig_tree.expression(*upd->where).span));
@@ -393,6 +435,10 @@ using trigger_internal::SliceSpan;
     }
     std::string probe =
         with_prefix + "SELECT 1 FROM " + QualifiedTargetSql(*reloaded, target_info->first);
+    if (del->alias.has_value()) {
+      probe.append(" AS ");
+      probe.append(SliceSpan(trig_tree, *del->alias));
+    }
     if (del->where.has_value()) {
       probe.append(" WHERE ");
       probe.append(SliceSpan(trig_tree, trig_tree.expression(*del->where).span));

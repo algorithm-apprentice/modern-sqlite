@@ -1346,6 +1346,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .name = std::string{definition.name},
       .alias = definition.alias,
       .table = definition.table,
+      .view = definition.view,
       .schema_table = schema_table,
       .subquery = virtual_source,
       .virtual_table = vtab_source,
@@ -1650,8 +1651,26 @@ BindExpected<void> StatementBinder::BindWildcardColumn(std::size_t owner_index,
     source_name = *alias;
   }
   BindExpected<std::optional<BoundExpressionId>> resolved = std::optional<BoundExpressionId>{};
+  const auto unique_subquery_alias = [&]() {
+    if (source_name.empty()) {
+      return true;
+    }
+    std::size_t hits = 0U;
+    for (const SourceState& s : source_scope_.states) {
+      const std::string_view sname =
+          s.alias.has_value()
+              ? std::string_view{*s.alias}
+              : (s.schema_table ? std::string_view{"sqlite_master"} : std::string_view{s.name});
+      if (NamesEqual(sname, source_name)) {
+        ++hits;
+      }
+    }
+    return hits == 1U;
+  };
   if (synthetic_value ||
-      (value_owner->subquery && source_name.empty() &&
+      (value_owner->subquery &&
+       (source_name.empty() ||
+        (value_owner->column_qualifiers.empty() && unique_subquery_alias())) &&
        !(qualified && WildcardUsesJoinedScope(from, owner_index, column.name)))) {
     auto value = !qualified
                      ? BindJoinedValue(column_id, span, ExpressionFlagSource::ExplicitProperties)
@@ -1665,7 +1684,18 @@ BindExpected<void> StatementBinder::BindWildcardColumn(std::size_t owner_index,
         qualified && WildcardUsesJoinedScope(from, owner_index, column.name)
             ? std::nullopt
             : (value_owner->subquery
-                   ? std::optional{SourceQualification{.name = source_name, .subquery_only = true}}
+                   ? std::optional{SourceQualification{
+                         .schema =
+                             value_owner->view.has_value()
+                                 ? std::optional<std::string_view>{catalog_->view(
+                                                                               *value_owner->view)
+                                                                               .scope ==
+                                                                           SchemaScope::Temp
+                                                                       ? std::string_view{"temp"}
+                                                                       : catalog_->schema_name()}
+                                 : std::optional<std::string_view>{std::string_view{"*"}},
+                         .name = source_name,
+                         .subquery_only = true}}
                    : std::optional{SourceQualification{
                          .schema = value_owner->table.has_value()
                                        ? std::string_view{catalog_->table(*value_owner->table)
@@ -1684,6 +1714,11 @@ BindExpected<void> StatementBinder::BindWildcardColumn(std::size_t owner_index,
   }
   const BoundExpressionId expression = **resolved;
   if (!JoinedValueMatches(column_id, expression)) {
+    if (value_owner->subquery && !value_owner->column_qualifiers.empty()) {
+      return std::unexpected(
+          SchemaLookupError(BindErrorCode::AmbiguousColumn, span,
+                            "ambiguous column name: " + std::string{column.name}));
+    }
     return std::unexpected(BinderError(BindErrorCode::InternalInvariant, span,
                                        "expanded wildcard column has a different owner"));
   }

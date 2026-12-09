@@ -984,34 +984,11 @@ std::expected<std::vector<UpsertClause>, ParseError> Parser::ParseUpsertClauses(
       if (!set_kw.has_value()) {
         return std::unexpected(set_kw.error());
       }
-      while (true) {
-        if (assignments.size() >= options_.maximum_columns) {
-          return std::unexpected(ResourceLimit(Peek()));
-        }
-        if (Peek().kind == TokenKind::LeftParenthesis) {
-          return std::unexpected(Unsupported(Peek()));
-        }
-        TokenResult column = ParseNameToken(NameClass::Nm);
-        if (!column.has_value()) {
-          return std::unexpected(column.error());
-        }
-        TokenResult eq = Expect(TokenKind::Equality, ParseExpectation::Expression);
-        if (!eq.has_value()) {
-          return std::unexpected(eq.error());
-        }
-        ExpressionResult expr = ParseGeneralExpression();
-        if (!expr.has_value()) {
-          return std::unexpected(expr.error());
-        }
-        assignments.push_back(UpdateAssignment{
-            .span = MakeSpan(column->span.begin(), expressions_[expr->value].span.end()),
-            .column = column->span,
-            .expression = *expr,
-        });
-        if (!ConsumeIf(TokenKind::Comma)) {
-          break;
-        }
+      auto parsed_assignments = ParseUpdateAssignmentList();
+      if (!parsed_assignments.has_value()) {
+        return std::unexpected(parsed_assignments.error());
       }
+      assignments = std::move(*parsed_assignments);
       if (ConsumeIf(TokenKind::Where)) {
         ExpressionResult pred = ParseGeneralExpression();
         if (!pred.has_value()) {
@@ -1216,6 +1193,137 @@ StatementResult Parser::ParseInsert(std::optional<WithClause> with_clause) {
       .returning = std::move(*returning),
   }};
 }
+std::expected<std::vector<UpdateAssignment>, ParseError> Parser::ParseUpdateAssignmentList() {
+  std::vector<UpdateAssignment> assignments;
+  std::size_t total_columns = 0U;
+  while (true) {
+    if (total_columns >= options_.maximum_columns) {
+      return std::unexpected(ResourceLimit(Peek()));
+    }
+    const ByteOffset assign_begin = Peek().span.begin();
+    SourceSpan first_column{};
+    std::vector<SourceSpan> column_list;
+    if (ConsumeIf(TokenKind::LeftParenthesis)) {
+      while (true) {
+        if (total_columns >= options_.maximum_columns) {
+          return std::unexpected(ResourceLimit(Peek()));
+        }
+        TokenResult col = ParseNameToken(NameClass::Nm);
+        if (!col.has_value()) {
+          return std::unexpected(col.error());
+        }
+        column_list.push_back(col->span);
+        ++total_columns;
+        if (!ConsumeIf(TokenKind::Comma)) {
+          break;
+        }
+      }
+      TokenResult right =
+          Expect(TokenKind::RightParenthesis, ParseExpectation::CommaOrRightParenthesis);
+      if (!right.has_value()) {
+        return std::unexpected(right.error());
+      }
+      first_column = column_list.front();
+    } else {
+      TokenResult column = ParseNameToken(NameClass::Nm);
+      if (!column.has_value()) {
+        return std::unexpected(column.error());
+      }
+      first_column = column->span;
+      ++total_columns;
+    }
+
+    TokenResult equal = Expect(TokenKind::Equality, ParseExpectation::Expression);
+    if (!equal.has_value()) {
+      return std::unexpected(equal.error());
+    }
+
+    ExpressionId expression{};
+    std::vector<ExpressionId> tuple_expressions;
+    ByteOffset assign_end{};
+    if (!column_list.empty() && Peek().kind == TokenKind::LeftParenthesis &&
+        !IsQueryStart(Peek(1).kind)) {
+      std::vector<Token> left_parens;
+      while (Peek().kind == TokenKind::LeftParenthesis && !IsQueryStart(Peek(1).kind)) {
+        if (left_parens.size() + 1U >= RemainingParserDepth()) {
+          return std::unexpected(ParserDepth(Peek()));
+        }
+        left_parens.push_back(Consume());
+      }
+      ExpressionResult cur = ParseExpression(0, ExpressionOptions{}, left_parens.size());
+      if (!cur.has_value()) {
+        return std::unexpected(cur.error());
+      }
+      bool parsed_tuple = false;
+      for (std::size_t level = left_parens.size(); level > 0U; --level) {
+        if (ConsumeIf(TokenKind::Comma)) {
+          tuple_expressions.push_back(*cur);
+          while (true) {
+            if (tuple_expressions.size() >= options_.maximum_columns) {
+              return std::unexpected(ResourceLimit(Peek()));
+            }
+            ExpressionResult next_expr = ParseExpression(0, ExpressionOptions{}, level);
+            if (!next_expr.has_value()) {
+              return std::unexpected(next_expr.error());
+            }
+            tuple_expressions.push_back(*next_expr);
+            if (!ConsumeIf(TokenKind::Comma)) {
+              break;
+            }
+          }
+          for (std::size_t close_i = 0U; close_i < level; ++close_i) {
+            TokenResult right_paren =
+                Expect(TokenKind::RightParenthesis, ParseExpectation::RightParenthesis);
+            if (!right_paren.has_value()) {
+              return std::unexpected(right_paren.error());
+            }
+            assign_end = right_paren->span.end();
+          }
+          expression = tuple_expressions.front();
+          parsed_tuple = true;
+          break;
+        }
+        TokenResult right_paren =
+            Expect(TokenKind::RightParenthesis, ParseExpectation::RightParenthesis);
+        if (!right_paren.has_value()) {
+          return std::unexpected(right_paren.error());
+        }
+        const Token& lp = left_parens[level - 1U];
+        const ExpressionResult paren =
+            AppendExpression(MakeSpan(lp.span.begin(), right_paren->span.end()),
+                             ParenthesizedExpression{.inner = *cur}, Depth(*cur), lp);
+        cur = ParseExpressionTail(0, paren, level - 1U);
+        if (!cur.has_value()) {
+          return std::unexpected(cur.error());
+        }
+      }
+      if (!parsed_tuple) {
+        expression = *cur;
+        assign_end = expressions_[expression.value].span.end();
+      }
+    } else {
+      ExpressionResult rhs = ParseGeneralExpression();
+      if (!rhs.has_value()) {
+        return std::unexpected(rhs.error());
+      }
+      expression = *rhs;
+      assign_end = expressions_[expression.value].span.end();
+    }
+
+    assignments.push_back(UpdateAssignment{
+        .span = MakeSpan(assign_begin, assign_end),
+        .column = first_column,
+        .columns = std::move(column_list),
+        .expression = expression,
+        .tuple_expressions = std::move(tuple_expressions),
+    });
+    if (!ConsumeIf(TokenKind::Comma)) {
+      break;
+    }
+  }
+  return assignments;
+}
+
 StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
   const Token update_keyword = Consume();
   const ByteOffset statement_begin =
@@ -1228,8 +1336,13 @@ StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
   if (!table.has_value()) {
     return std::unexpected(table.error());
   }
-  if (Peek().kind == TokenKind::As) {
-    return std::unexpected(Unsupported(Peek()));
+  std::optional<SourceSpan> alias;
+  if (ConsumeIf(TokenKind::As)) {
+    TokenResult parsed_alias = ParseNameToken(NameClass::Nm);
+    if (!parsed_alias.has_value()) {
+      return std::unexpected(parsed_alias.error());
+    }
+    alias = parsed_alias->span;
   }
   auto index_hint = ParseOptionalIndexHint();
   if (!index_hint.has_value()) {
@@ -1240,34 +1353,19 @@ StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
     return std::unexpected(set_keyword.error());
   }
 
-  std::vector<UpdateAssignment> assignments;
-  while (true) {
-    if (assignments.size() >= options_.maximum_columns) {
-      return std::unexpected(ResourceLimit(Peek()));
+  auto assignments = ParseUpdateAssignmentList();
+  if (!assignments.has_value()) {
+    return std::unexpected(assignments.error());
+  }
+
+  std::vector<TableSource> from;
+  std::optional<SourceSpan> from_span;
+  if (ConsumeIf(TokenKind::From)) {
+    const ByteOffset from_begin = Peek().span.begin();
+    if (auto parsed_from = ParseFromJoinList(from); !parsed_from.has_value()) {
+      return std::unexpected(parsed_from.error());
     }
-    if (Peek().kind == TokenKind::LeftParenthesis) {
-      return std::unexpected(Unsupported(Peek()));
-    }
-    TokenResult column = ParseNameToken(NameClass::Nm);
-    if (!column.has_value()) {
-      return std::unexpected(column.error());
-    }
-    TokenResult equal = Expect(TokenKind::Equality, ParseExpectation::Expression);
-    if (!equal.has_value()) {
-      return std::unexpected(equal.error());
-    }
-    ExpressionResult expression = ParseGeneralExpression();
-    if (!expression.has_value()) {
-      return std::unexpected(expression.error());
-    }
-    assignments.push_back(UpdateAssignment{
-        .span = MakeSpan(column->span.begin(), expressions_[expression->value].span.end()),
-        .column = column->span,
-        .expression = *expression,
-    });
-    if (!ConsumeIf(TokenKind::Comma)) {
-      break;
-    }
+    from_span = MakeSpan(from_begin, last_consumed_end_);
   }
 
   std::optional<ExpressionId> where;
@@ -1278,8 +1376,7 @@ StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
     }
     where = *expression;
   }
-  if (Peek().kind == TokenKind::From || Peek().kind == TokenKind::Order ||
-      Peek().kind == TokenKind::Limit) {
+  if (Peek().kind == TokenKind::Order || Peek().kind == TokenKind::Limit) {
     return std::unexpected(Unsupported(Peek()));
   }
   auto returning = ParseReturningClause();
@@ -1290,8 +1387,11 @@ StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
       .span = MakeSpan(statement_begin, last_consumed_end_),
       .conflict = *conflict,
       .table = std::move(*table),
+      .alias = alias,
       .index_hint = *index_hint,
-      .assignments = std::move(assignments),
+      .assignments = std::move(*assignments),
+      .from = std::move(from),
+      .from_span = from_span,
       .where = where,
       .with_clause = std::move(with_clause),
       .returning = std::move(*returning),
@@ -1309,8 +1409,13 @@ StatementResult Parser::ParseDelete(std::optional<WithClause> with_clause) {
   if (!table.has_value()) {
     return std::unexpected(table.error());
   }
-  if (Peek().kind == TokenKind::As) {
-    return std::unexpected(Unsupported(Peek()));
+  std::optional<SourceSpan> alias;
+  if (ConsumeIf(TokenKind::As)) {
+    TokenResult parsed_alias = ParseNameToken(NameClass::Nm);
+    if (!parsed_alias.has_value()) {
+      return std::unexpected(parsed_alias.error());
+    }
+    alias = parsed_alias->span;
   }
   auto index_hint = ParseOptionalIndexHint();
   if (!index_hint.has_value()) {
@@ -1334,6 +1439,7 @@ StatementResult Parser::ParseDelete(std::optional<WithClause> with_clause) {
   return Statement{DeleteStatement{
       .span = MakeSpan(statement_begin, last_consumed_end_),
       .table = std::move(*table),
+      .alias = alias,
       .index_hint = *index_hint,
       .where = where,
       .with_clause = std::move(with_clause),

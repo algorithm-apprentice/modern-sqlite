@@ -302,6 +302,7 @@ set(
     src/session/write_session_pragma.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_steps.cpp
+    src/session/write_session_update_from.cpp
     src/session/write_session_upsert_returning.cpp
     src/session/write_session_vacuum.cpp
     src/session/write_session_vtab.cpp
@@ -1498,6 +1499,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_steps.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_update_from.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_upsert_returning.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_vacuum.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_vacuum.hpp"

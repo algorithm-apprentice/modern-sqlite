@@ -338,6 +338,8 @@ class AstValidator final {
   [[nodiscard]] Status ValidateAnalyze(const AnalyzeStatement& analyze);
   [[nodiscard]] Status ValidateReturningClause(std::span<const ResultColumn> returning,
                                                SourceSpan statement_span, ByteOffset& previous_end);
+  [[nodiscard]] Status ValidateUpdateAssignment(const UpdateAssignment& assignment,
+                                                SourceSpan owner_span, ByteOffset& previous_end);
   [[nodiscard]] Status ValidateUpsertClause(const UpsertClause& upsert, SourceSpan statement_span,
                                             ByteOffset& previous_end);
   [[nodiscard]] Status ValidateInsert(const InsertStatement& insert, bool is_root = true);
