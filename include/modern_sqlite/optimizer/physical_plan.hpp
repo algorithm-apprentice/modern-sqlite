@@ -185,6 +185,7 @@ struct PhysicalRowIdRangeNode {
 
 struct PhysicalIndexEquality {
   ColumnId column{};
+  bool is_expression = false;
   BoundExpressionId key{0};
   BoundExpressionId predicate{0};
   std::size_t conjunct_position = 0;
@@ -201,6 +202,7 @@ struct PhysicalIndexEquality {
 
 struct PhysicalIndexRange {
   ColumnId column{};
+  bool is_expression = false;
   TypeAffinity affinity = TypeAffinity::None;
   std::string_view collation_name = "BINARY";
   SortOrder order = SortOrder::Ascending;
@@ -208,6 +210,13 @@ struct PhysicalIndexRange {
   std::optional<PhysicalRangeBound> upper{};
 
   auto operator<=>(const PhysicalIndexRange&) const noexcept = default;
+};
+
+struct PhysicalCoveringIndexExpression {
+  BoundExpressionId expression{0};
+  std::uint32_t field_index = 0;
+
+  constexpr auto operator<=>(const PhysicalCoveringIndexExpression&) const noexcept = default;
 };
 
 struct PhysicalIndexScanNode {
@@ -220,6 +229,7 @@ struct PhysicalIndexScanNode {
   std::vector<PhysicalIndexEquality> equalities{};
   std::optional<PhysicalIndexRange> range{};
   bool covering = false;
+  std::vector<PhysicalCoveringIndexExpression> covering_expressions{};
   PhysicalScanDirection direction = PhysicalScanDirection::Forward;
   bool two_pass_null_order = false;
   bool like_blob_fallback = false;
@@ -357,6 +367,7 @@ struct PhysicalMinMaxPlan {
   BoundAggregateInvocationId invocation;
   PhysicalMinMaxNullStrategy null_strategy = PhysicalMinMaxNullStrategy::None;
   bool argument_fixed_by_equality = false;
+  std::optional<std::uint32_t> fixed_equality_index{};
 
   constexpr auto operator<=>(const PhysicalMinMaxPlan&) const noexcept = default;
 };

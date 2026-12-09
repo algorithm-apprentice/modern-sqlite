@@ -1267,6 +1267,22 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     }
     read_registers_->index_cursor = *cursor;
     if (index_scan_->covering) {
+      if (!index_scan_->covering_expressions.empty()) {
+        if (covering_index_expressions_.size() < expressions_.size()) {
+          covering_index_expressions_.resize(expressions_.size());
+        }
+        for (const PhysicalCoveringIndexExpression& entry : index_scan_->covering_expressions) {
+          if (entry.expression.value() >= expressions_.size() ||
+              entry.field_index >= index.terms.size()) {
+            return std::unexpected(
+                InternalFailure("covering index expression binding is out of range"));
+          }
+          covering_index_expressions_[entry.expression.value()] = CoveringIndexExpressionBinding{
+              .cursor = *cursor,
+              .field = CursorFieldId{entry.field_index},
+          };
+        }
+      }
       read_registers_->cursor = *cursor;
       return PublishSourceCursor(owner, *cursor, rowid_field);
     }
@@ -2178,12 +2194,38 @@ std::optional<std::uint32_t> PlanLowerer::TargetColumnIndex(const BoundMutationT
 LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
                                                      const BoundIndexMaintenance& index) {
   const BoundMutationTarget& target = update.target();
+  const bool rowid_assigned =
+      std::ranges::any_of(update.assignments(), [](const BoundUpdateAssignment& assignment) {
+        return assignment.effective && assignment.target.rowid;
+      });
   for (const BoundIndexTerm& term : index.terms) {
     if (term.rowid) {
-      if (std::ranges::any_of(update.assignments(), [](const BoundUpdateAssignment& assignment) {
-            return assignment.effective && assignment.target.rowid;
-          })) {
+      if (rowid_assigned) {
         return true;
+      }
+      continue;
+    }
+    if (term.expression.has_value()) {
+      if (term.references_rowid && rowid_assigned) {
+        return true;
+      }
+      for (std::size_t col_idx = 0U;
+           col_idx < term.references_column.size() && col_idx < target.columns.size(); ++col_idx) {
+        if (!term.references_column[col_idx]) {
+          continue;
+        }
+        if (target.columns[col_idx].generated_kind != GeneratedColumnKind::None) {
+          return true;
+        }
+        if (target.columns[col_idx].rowid_alias && rowid_assigned) {
+          return true;
+        }
+        const ColumnId ref_col = target.columns[col_idx].column;
+        for (const BoundUpdateAssignment& assignment : update.assignments()) {
+          if (assignment.effective && assignment.target.column == ref_col) {
+            return true;
+          }
+        }
       }
       continue;
     }
@@ -2215,10 +2257,7 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
     }
   }
   if (index.partial_predicate.has_value()) {
-    if (index.partial_references_rowid &&
-        std::ranges::any_of(update.assignments(), [](const BoundUpdateAssignment& assignment) {
-          return assignment.effective && assignment.target.rowid;
-        })) {
+    if (index.partial_references_rowid && rowid_assigned) {
       return true;
     }
     for (std::size_t col_idx = 0U;
@@ -2228,6 +2267,9 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
         continue;
       }
       if (target.columns[col_idx].generated_kind != GeneratedColumnKind::None) {
+        return true;
+      }
+      if (target.columns[col_idx].rowid_alias && rowid_assigned) {
         return true;
       }
       const ColumnId ref_col = target.columns[col_idx].column;

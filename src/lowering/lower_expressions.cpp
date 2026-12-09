@@ -567,7 +567,8 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginBranchEmission(EmissionFrame& 
           std::unexpected(InternalFailure("conditional expression ID is out of range")));
     }
     const ExpressionEmitter emitter = SelectExpressionEmitter(id);
-    if (emitter == &PlanLowerer::EmitRepresentativeExpression) {
+    if (emitter == &PlanLowerer::EmitRepresentativeExpression ||
+        emitter == &PlanLowerer::EmitCoveringIndexExpression) {
       return EmitLeafBranch(frame, emitter);
     }
     const auto& payload = Expression(id).payload;
@@ -1433,6 +1434,13 @@ PlanLowerer::ExpressionEmitter PlanLowerer::SelectExpressionEmitter(BoundExpress
       grouped_key_expression_registers_[id.value()].has_value()) {
     return &PlanLowerer::EmitRepresentativeExpression;
   }
+  if (id.value() < covering_index_expressions_.size() &&
+      covering_index_expressions_[id.value()].has_value() &&
+      (!(grouped_aggregate_query_ || global_representative_query_) ||
+       read_registers_->aggregate_expression_source ==
+           lowering_internal::AggregateExpressionSource::AccessRow)) {
+    return &PlanLowerer::EmitCoveringIndexExpression;
+  }
   const BoundExpression& expression = Expression(id);
   if (expression.payload.valueless_by_exception()) {
     return &PlanLowerer::EmitUnsupportedExpression;
@@ -1475,6 +1483,17 @@ LoweringResult<void> PlanLowerer::EmitRepresentativeExpression(BoundExpressionId
                                                                RegisterId destination) {
   return Append(CopyInstruction{
       .input = AssumeValue(grouped_key_expression_registers_[id.value()]),
+      .output = destination,
+  });
+}
+
+LoweringResult<void> PlanLowerer::EmitCoveringIndexExpression(BoundExpressionId id,
+                                                              RegisterId destination) {
+  const CoveringIndexExpressionBinding& binding =
+      AssumeValue(covering_index_expressions_[id.value()]);
+  return Append(ReadFieldInstruction{
+      .cursor = binding.cursor,
+      .field = binding.field,
       .output = destination,
   });
 }

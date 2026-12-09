@@ -9,8 +9,7 @@ namespace {
                                                                     SourceSpan error_span) {
   const Expression& expr = UnparenthesizedExpression(tree, id);
   const auto* literal = std::get_if<LiteralExpression>(&expr.payload);
-  if (literal == nullptr ||
-      (literal->kind != LiteralKind::Integer && literal->kind != LiteralKind::Real)) {
+  if (literal == nullptr || literal->kind != LiteralKind::Real) {
     return std::unexpected(
         BinderError(BindErrorCode::InvalidLiteral, error_span,
                     "second argument to likelihood() must be a constant between 0.0 and 1.0"));
@@ -44,10 +43,11 @@ namespace {
     }
     return {};
   }
-  if (NamesEqual(fn_name, "iif")) {
-    if (argc < 2U || (argc % 2U == 0U && argc > 2U)) {
-      return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
-                                         "wrong number of arguments to function iif()"));
+  if (NamesEqual(fn_name, "iif") || NamesEqual(fn_name, "if")) {
+    if (argc < 2U) {
+      return std::unexpected(
+          BinderError(BindErrorCode::WrongFunctionArity, span,
+                      "wrong number of arguments to function " + std::string{fn_name} + "()"));
     }
     return {};
   }
@@ -164,8 +164,8 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
         return std::unexpected(std::move(fn_name.error()));
       }
       const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
-                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "likely") ||
-                              NamesEqual(*fn_name, "unlikely") ||
+                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
+                              NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
                               NamesEqual(*fn_name, "likelihood");
       if (is_special) {
         if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
@@ -285,8 +285,8 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
         return std::unexpected(std::move(fn_name.error()));
       }
       const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
-                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "likely") ||
-                              NamesEqual(*fn_name, "unlikely") ||
+                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
+                              NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
                               NamesEqual(*fn_name, "likelihood");
       if (is_special) {
         if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
@@ -432,8 +432,8 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
         return std::unexpected(std::move(fn_name.error()));
       }
       const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
-                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "likely") ||
-                              NamesEqual(*fn_name, "unlikely") ||
+                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
+                              NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
                               NamesEqual(*fn_name, "likelihood");
       if (is_special) {
         if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
@@ -592,8 +592,8 @@ BindExpected<void> StatementBinder::ValidateCreatePartialIndexWhere(
         return std::unexpected(std::move(fn_name.error()));
       }
       const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
-                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "likely") ||
-                              NamesEqual(*fn_name, "unlikely") ||
+                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
+                              NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
                               NamesEqual(*fn_name, "likelihood");
       if (is_special) {
         if (auto ok = ValidateSpecialSchemaFunctionCall(tree_, *fn, *fn_name, span);
@@ -1289,6 +1289,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
           return std::unexpected(BinderError(BindErrorCode::NoSuchFunction, owner_span,
                                              std::string{resolved.error().message()}));
         }
+        if (require_deterministic && !(**resolved).is_deterministic()) {
+          return std::unexpected(
+              BinderError(BindErrorCode::InvalidInput, owner_span,
+                          "non-deterministic functions prohibited in schema expression"));
+        }
         auto fn_id = InternFunction(**resolved, owner_span);
         if (!fn_id.has_value()) {
           return std::unexpected(std::move(fn_id.error()));
@@ -1321,6 +1326,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         if (!resolved.has_value()) {
           return std::unexpected(BinderError(BindErrorCode::NoSuchFunction, owner_span,
                                              std::string{resolved.error().message()}));
+        }
+        if (require_deterministic && !(**resolved).is_deterministic()) {
+          return std::unexpected(
+              BinderError(BindErrorCode::InvalidInput, owner_span,
+                          "non-deterministic functions prohibited in schema expression"));
         }
         auto fn_id = InternFunction(**resolved, owner_span);
         if (!fn_id.has_value()) {
@@ -1643,8 +1653,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         values.push_back(*out);
         continue;
       }
-      if (NamesEqual(*fn_name, "iif")) {
-        if (args.size() < 2U || (args.size() % 2U == 0U && args.size() > 2U)) {
+      if (NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if")) {
+        if (args.size() < 2U) {
           return WrongArity(owner_span, *fn_name);
         }
         auto out =
@@ -2032,10 +2042,20 @@ BindExpected<void> StatementBinder::BindTargetCheckConstraints(BoundMutationTarg
 BindExpected<void> StatementBinder::BindTargetPartialIndexPredicates(BoundMutationTarget& target,
                                                                      bool publish_source) {
   const CatalogTable& catalog_table = catalog_->table(target.table);
-  const bool has_partial = std::ranges::any_of(target.indexes, [&](const BoundIndexMaintenance& m) {
-    return catalog_->index(m.index).partial_predicate.has_value();
-  });
-  if (!has_partial) {
+  const bool needs_schema_binding =
+      std::ranges::any_of(target.indexes, [&](const BoundIndexMaintenance& m) {
+        const CatalogIndex& idx = catalog_->index(m.index);
+        if (idx.partial_predicate.has_value()) {
+          return true;
+        }
+        for (std::size_t t = 0U; t < idx.key_term_count && t < idx.terms.size(); ++t) {
+          if (std::holds_alternative<SchemaExpression>(idx.terms[t].target)) {
+            return true;
+          }
+        }
+        return false;
+      });
+  if (!needs_schema_binding) {
     return {};
   }
   if (publish_source && !target.check_source_id.has_value()) {
@@ -2060,6 +2080,26 @@ BindExpected<void> StatementBinder::BindTargetPartialIndexPredicates(BoundMutati
   }
   for (BoundIndexMaintenance& maintenance : target.indexes) {
     const CatalogIndex& catalog_index = catalog_->index(maintenance.index);
+    for (std::size_t t = 0U; t < catalog_index.key_term_count && t < maintenance.terms.size();
+         ++t) {
+      const auto* expr_ref = std::get_if<SchemaExpression>(&catalog_index.terms[t].target);
+      if (expr_ref == nullptr) {
+        continue;
+      }
+      std::vector<bool> refs_col(target.columns.size(), false);
+      bool refs_rowid = false;
+      auto bound = BindSchemaExpression(
+          catalog_->definition(expr_ref->definition), expr_ref->expression, target.span, &target,
+          true, &refs_col, &refs_rowid, /*allow_rowid=*/false, /*require_deterministic=*/true,
+          /*expand_virtual_columns=*/false, ExpressionFlagSource::ExplicitProperties,
+          /*allow_table_qualified=*/false);
+      if (!bound.has_value()) {
+        return std::unexpected(std::move(bound.error()));
+      }
+      maintenance.terms[t].expression = *bound;
+      maintenance.terms[t].references_column = std::move(refs_col);
+      maintenance.terms[t].references_rowid = refs_rowid;
+    }
     if (!catalog_index.partial_predicate.has_value()) {
       continue;
     }
@@ -2082,7 +2122,8 @@ BindExpected<void> StatementBinder::BindTargetPartialIndexPredicates(BoundMutati
 }
 
 BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
-    const CreateIndexStatement& index, TableId table_id, BoundCreateIndex::Impl& output) {
+    const CreateIndexStatement& index, TableId table_id,
+    std::span<const std::uint8_t> expression_terms, BoundCreateIndex::Impl& output) {
   if (auto init = InitializeCommon(); !init.has_value()) {
     return std::unexpected(std::move(init.error()));
   }
@@ -2123,27 +2164,43 @@ BindExpected<void> StatementBinder::BindCreateIndexTargetAndPartial(
   if (auto gen = BindTargetGeneratedColumns(target, true); !gen.has_value()) {
     return std::unexpected(std::move(gen.error()));
   }
-  if (index.where.has_value()) {
-    if (!target.check_source_id.has_value()) {
-      auto id = AllocateSourceId(target.span);
-      if (!id.has_value()) {
-        return std::unexpected(std::move(id.error()));
-      }
-      target.check_source_id = *id;
-      target.check_source_column_begin = impl_->source_columns.size();
-      impl_->source_columns.reserve(impl_->source_columns.size() + target.columns.size());
-      for (const BoundMutationColumn& col : target.columns) {
-        impl_->source_columns.push_back(BoundSourceColumn{
-            .source = *id,
-            .rowid_alias = target.rowid_alias == col.column,
-            .name = col.name,
-            .declared_type = col.declared_type,
-            .affinity = col.affinity,
-            .collation_name = catalog_->column(target.table, col.column).collation_name,
-            .catalog_column = col.column,
-        });
-      }
+  const bool has_expr_term =
+      std::ranges::any_of(expression_terms, [](std::uint8_t v) { return v != 0U; });
+  if ((index.where.has_value() || has_expr_term) && !target.check_source_id.has_value()) {
+    auto id = AllocateSourceId(target.span);
+    if (!id.has_value()) {
+      return std::unexpected(std::move(id.error()));
     }
+    target.check_source_id = *id;
+    target.check_source_column_begin = impl_->source_columns.size();
+    impl_->source_columns.reserve(impl_->source_columns.size() + target.columns.size());
+    for (const BoundMutationColumn& col : target.columns) {
+      impl_->source_columns.push_back(BoundSourceColumn{
+          .source = *id,
+          .rowid_alias = target.rowid_alias == col.column,
+          .name = col.name,
+          .declared_type = col.declared_type,
+          .affinity = col.affinity,
+          .collation_name = catalog_->column(target.table, col.column).collation_name,
+          .catalog_column = col.column,
+      });
+    }
+  }
+  for (std::size_t t = 0U; t < expression_terms.size() && t < output.terms.size(); ++t) {
+    if (!expression_terms[t]) {
+      continue;
+    }
+    auto bound_term = BindSchemaExpression(
+        tree_, index.terms[t].expression, index.terms[t].span, &target, true, nullptr, nullptr,
+        /*allow_rowid=*/false, /*require_deterministic=*/true,
+        /*expand_virtual_columns=*/false, ExpressionFlagSource::ExplicitProperties,
+        /*allow_table_qualified=*/false);
+    if (!bound_term.has_value()) {
+      return std::unexpected(std::move(bound_term.error()));
+    }
+    output.terms[t].expression = *bound_term;
+  }
+  if (index.where.has_value()) {
     auto bound_where = BindSchemaExpression(
         tree_, *index.where, index.span, &target, true, nullptr, nullptr,
         /*allow_rowid=*/!table.without_rowid, /*require_deterministic=*/true,

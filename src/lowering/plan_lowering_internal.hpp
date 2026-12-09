@@ -277,15 +277,17 @@ struct RowIdTraversal {
       return std::unexpected(InternalFailure("index range table ID is out of range"));
     }
     const CatalogTable& table = catalog.table(index.table);
-    if (index.range->column.value >= table.columns.size()) {
+    if (!index.range->is_expression && index.range->column.value >= table.columns.size()) {
       return std::unexpected(InternalFailure("index range column ID is out of range"));
     }
+    const bool range_nullable =
+        index.range->is_expression ||
+        (table.rowid_alias != index.range->column &&
+         !table.columns[index.range->column.value].effective_not_null_conflict.has_value());
     const IndexTraversalBound lower{
         .expression = index.range->lower.has_value() ? &*index.range->lower : nullptr,
         .implicit_null =
-            !index.range->lower.has_value() && index.range->upper.has_value() &&
-            table.rowid_alias != index.range->column &&
-            !table.columns[index.range->column.value].effective_not_null_conflict.has_value(),
+            !index.range->lower.has_value() && index.range->upper.has_value() && range_nullable,
     };
     const IndexTraversalBound upper{
         .expression = index.range->upper.has_value() ? &*index.range->upper : nullptr,

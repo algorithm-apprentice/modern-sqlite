@@ -609,10 +609,22 @@ LoweringResult<void> PlanLowerer::OpenMutationWriteCursors() {
       return opened;
     }
   }
+  if (conflict_read_cursor_.has_value()) {
+    if (auto opened = Append(OpenReadCursorInstruction{.cursor = *conflict_read_cursor_});
+        !opened.has_value()) {
+      return opened;
+    }
+  }
   return {};
 }
 
 LoweringResult<void> PlanLowerer::CloseMutationWriteCursors() {
+  if (conflict_read_cursor_.has_value()) {
+    if (auto closed = Append(CloseCursorInstruction{.cursor = *conflict_read_cursor_});
+        !closed.has_value()) {
+      return closed;
+    }
+  }
   for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
     if (auto closed = Append(CloseWriteCursorInstruction{.cursor = index_cursor.cursor});
         !closed.has_value()) {
@@ -1150,6 +1162,25 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitMutationIndexKey(
     const BoundIndexTerm& term = index.terms[term_index];
     const RegisterId destination{AssumeValue(mutation_index_key_first_).value() +
                                  static_cast<std::uint32_t>(term_index)};
+    if (term.expression.has_value()) {
+      const auto saved_binding =
+          std::exchange(check_register_binding_,
+                        registers.first_values.has_value()
+                            ? std::optional<CheckRegisterBinding>{CheckRegisterBinding{
+                                  .values_first = *registers.first_values,
+                                  .rowid_register = registers.rowid,
+                                  .source_column_begin = target.check_source_column_begin,
+                                  .column_count = target.columns.size(),
+                                  .rowid_alias = target.rowid_alias,
+                              }}
+                            : check_register_binding_);
+      auto emitted = EmitExpression(*term.expression, destination);
+      check_register_binding_ = saved_binding;
+      if (!emitted.has_value()) {
+        return std::unexpected(std::move(emitted.error()));
+      }
+      continue;
+    }
     RegisterId source = registers.rowid;
     if (term.column.has_value()) {
       const std::optional<std::uint32_t> column_index = TargetColumnIndex(target, *term.column);

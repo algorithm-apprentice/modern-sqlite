@@ -1837,6 +1837,14 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
     }
     mutation_conflict_rowid_register_ = *conflict_reg;
   }
+  if (HasAnyReplaceConflict(target, bound_insert_->conflict_action(), true) &&
+      TargetNeedsDynamicConflictDelete(target)) {
+    auto conflict_row = AllocateRegisters(target.columns.size());
+    if (!conflict_row.has_value()) {
+      return std::unexpected(std::move(conflict_row.error()));
+    }
+    conflict_row_first_ = *conflict_row;
+  }
   if (target.autoincrement) {
     auto autoinc_regs = AllocateRegisters(3);
     if (!autoinc_regs.has_value()) {
@@ -1992,6 +2000,19 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
       return std::unexpected(std::move(conflict_reg.error()));
     }
     mutation_conflict_rowid_register_ = *conflict_reg;
+  }
+  if (TargetNeedsDynamicConflictDelete(target)) {
+    auto has_replace = HasUpdateReplaceConflict(target, *bound_update_);
+    if (!has_replace.has_value()) {
+      return std::unexpected(std::move(has_replace.error()));
+    }
+    if (*has_replace) {
+      auto conflict_row = AllocateRegisters(target.columns.size());
+      if (!conflict_row.has_value()) {
+        return std::unexpected(std::move(conflict_row.error()));
+      }
+      conflict_row_first_ = *conflict_row;
+    }
   }
   return FinishRegisterLayout();
 }

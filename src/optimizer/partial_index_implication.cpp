@@ -388,6 +388,10 @@ struct ColumnRef {
         if (const auto b = internal::DefaultBooleanValue(tree, *ident); b.has_value()) {
           return SqlValue::Integer(*b ? 1 : 0);
         }
+        const std::string_view raw = SpanText(tree, ident->name.parts.front());
+        if (!raw.empty() && raw.front() == '"') {
+          return SqlValue::Text(*name);
+        }
       }
     }
     return std::nullopt;
@@ -1235,6 +1239,18 @@ struct InferredAstCollation {
              AstEqualsBound(tree, a_bin->right, ctx, table, b_call->arguments[0], depth + 1U) &&
              AstEqualsBound(tree, a_bin->left, ctx, table, b_call->arguments[1], depth + 1U);
     }
+    if (a_bin->op == BinaryOperator::JsonExtract || a_bin->op == BinaryOperator::JsonExtractText) {
+      const auto* b_call = std::get_if<BoundScalarCallExpression>(&bound_payload);
+      if (b_call == nullptr || b_call->function.value() >= ctx.scalar_functions.size() ||
+          b_call->arguments.size() != 2U) {
+        return false;
+      }
+      const std::string_view fn_name = a_bin->op == BinaryOperator::JsonExtractText ? "->>" : "->";
+      const BoundScalarFunction& fn = ctx.scalar_functions[b_call->function.value()];
+      return fn.deterministic && CatalogNamesEqual(fn.name, fn_name) &&
+             AstEqualsBound(tree, a_bin->left, ctx, table, b_call->arguments[0], depth + 1U) &&
+             AstEqualsBound(tree, a_bin->right, ctx, table, b_call->arguments[1], depth + 1U);
+    }
     if (const auto b_op = ToBoundBinaryOp(a_bin->op); b_op.has_value()) {
       const auto* b_bin = std::get_if<BoundBinaryExpression>(&bound_payload);
       if (b_bin == nullptr || b_bin->operation != *b_op) {
@@ -1267,7 +1283,7 @@ struct InferredAstCollation {
       }
       return true;
     }
-    if (CatalogNamesEqual(*fn_name, "iif")) {
+    if (CatalogNamesEqual(*fn_name, "iif") || CatalogNamesEqual(*fn_name, "if")) {
       const auto* b_cond = std::get_if<BoundConditionalExpression>(&bound_payload);
       if (b_cond == nullptr || b_cond->arguments.size() != a_fn->arguments.size()) {
         return false;
@@ -1279,6 +1295,18 @@ struct InferredAstCollation {
         }
       }
       return true;
+    }
+    if (CatalogNamesEqual(*fn_name, "likely") || CatalogNamesEqual(*fn_name, "unlikely") ||
+        CatalogNamesEqual(*fn_name, "likelihood")) {
+      const auto* b_like = std::get_if<BoundLikelihoodExpression>(&bound_payload);
+      if (b_like == nullptr || a_fn->arguments.empty()) {
+        return false;
+      }
+      const bool is_likelihood = CatalogNamesEqual(*fn_name, "likelihood");
+      if (is_likelihood ? (a_fn->arguments.size() != 2U) : (a_fn->arguments.size() != 1U)) {
+        return false;
+      }
+      return AstEqualsBound(tree, a_fn->arguments[0], ctx, table, b_like->operand, depth + 1U);
     }
     const auto* b_call = std::get_if<BoundScalarCallExpression>(&bound_payload);
     if (b_call == nullptr || b_call->function.value() >= ctx.scalar_functions.size() ||
@@ -1318,6 +1346,53 @@ struct InferredAstCollation {
       if (!AstEqualsBound(tree, a_in->values[i], ctx, table, b_in->values[i], depth + 1U)) {
         return false;
       }
+    }
+    return true;
+  }
+  if (const auto* a_case = std::get_if<CaseExpression>(&ast_payload); a_case != nullptr) {
+    if (a_case->base.has_value()) {
+      const auto* b_case = std::get_if<BoundCaseExpression>(&bound_payload);
+      if (b_case == nullptr ||
+          a_case->else_expression.has_value() != b_case->else_expression.has_value() ||
+          a_case->branches.size() != b_case->branches.size()) {
+        return false;
+      }
+      if (!AstEqualsBound(tree, *a_case->base, ctx, table, b_case->base, depth + 1U)) {
+        return false;
+      }
+      for (std::size_t i = 0; i < a_case->branches.size(); ++i) {
+        if (!AstEqualsBound(tree, a_case->branches[i].when, ctx, table, b_case->branches[i].when,
+                            depth + 1U) ||
+            !AstEqualsBound(tree, a_case->branches[i].then, ctx, table, b_case->branches[i].then,
+                            depth + 1U)) {
+          return false;
+        }
+      }
+      if (a_case->else_expression.has_value() &&
+          !AstEqualsBound(tree, *a_case->else_expression, ctx, table, *b_case->else_expression,
+                          depth + 1U)) {
+        return false;
+      }
+      return true;
+    }
+    const auto* b_cond = std::get_if<BoundConditionalExpression>(&bound_payload);
+    const std::size_t expected_args =
+        a_case->branches.size() * 2U + (a_case->else_expression.has_value() ? 1U : 0U);
+    if (b_cond == nullptr || b_cond->arguments.size() != expected_args) {
+      return false;
+    }
+    for (std::size_t i = 0; i < a_case->branches.size(); ++i) {
+      if (!AstEqualsBound(tree, a_case->branches[i].when, ctx, table, b_cond->arguments[i * 2U],
+                          depth + 1U) ||
+          !AstEqualsBound(tree, a_case->branches[i].then, ctx, table,
+                          b_cond->arguments[i * 2U + 1U], depth + 1U)) {
+        return false;
+      }
+    }
+    if (a_case->else_expression.has_value() &&
+        !AstEqualsBound(tree, *a_case->else_expression, ctx, table, b_cond->arguments.back(),
+                        depth + 1U)) {
+      return false;
     }
     return true;
   }
@@ -1830,6 +1905,77 @@ bool PartialIndexImpliedByTerms(const BoundQueryView& bound, const BoundSelectCo
   };
   return PartialIndexImplicationChecker{ctx, table, idx_tree, eligible}.Check(
       index.partial_predicate->expression);
+}
+
+bool BoundExpressionMatchesIndexExpression(const BoundQueryView& bound, BoundSourceId source_id,
+                                           TableId table_id, const SchemaExpression& schema_expr,
+                                           BoundExpressionId bound_id, bool strip_outer_collate) {
+  if (bound.catalog() == nullptr || table_id.value >= bound.catalog()->tables().size()) {
+    return false;
+  }
+  const CatalogTable& table = bound.catalog()->table(table_id);
+  const SyntaxTree& idx_tree = bound.catalog()->definition(schema_expr.definition);
+  const PartialIndexImplicationContext ctx{
+      .expressions = bound.expressions(),
+      .source_columns = bound.source_columns(),
+      .collations = bound.collations(),
+      .scalar_functions = bound.functions(),
+      .catalog = bound.catalog(),
+      .source_id = source_id,
+      .table_id = table_id,
+  };
+  const ExpressionId stripped_ast = StripAstCollate(idx_tree, schema_expr.expression, nullptr);
+  BoundExpressionId candidate = bound_id;
+  if (strip_outer_collate) {
+    for (std::size_t steps = 0; steps < kMaxImplicationDepth && IsValidBoundId(ctx, candidate);
+         ++steps) {
+      candidate = UnwrapBoundAliasOnly(ctx, candidate);
+      if (!IsValidBoundId(ctx, candidate)) {
+        break;
+      }
+      const auto* collate =
+          std::get_if<BoundCollateExpression>(&ctx.expressions[candidate.value()].payload);
+      if (collate == nullptr) {
+        break;
+      }
+      candidate = collate->operand;
+    }
+  }
+  return AstEqualsBound(idx_tree, stripped_ast, ctx, table, candidate, 0U);
+}
+
+TypeAffinity IndexTermAffinity(const CatalogSnapshot& catalog, const CatalogTable& table,
+                               const CatalogIndexTerm& term) noexcept {
+  if (const auto* col = std::get_if<ColumnId>(&term.target); col != nullptr) {
+    return col->value < table.columns.size() ? table.columns[col->value].affinity
+                                             : TypeAffinity::None;
+  }
+  if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
+    return TypeAffinity::Integer;
+  }
+  const auto* expr_ref = std::get_if<SchemaExpression>(&term.target);
+  if (expr_ref == nullptr) {
+    return TypeAffinity::None;
+  }
+  const SyntaxTree& tree = catalog.definition(expr_ref->definition);
+  ExpressionId id = expr_ref->expression;
+  for (std::size_t steps = 0; steps < kMaxImplicationDepth; ++steps) {
+    const auto& payload = tree.expression(id).payload;
+    if (const auto* paren = std::get_if<ParenthesizedExpression>(&payload); paren != nullptr) {
+      id = paren->inner;
+      continue;
+    }
+    if (const auto* coll = std::get_if<CollateExpression>(&payload); coll != nullptr) {
+      id = coll->operand;
+      continue;
+    }
+    break;
+  }
+  if (const auto* cast = std::get_if<CastExpression>(&tree.expression(id).payload);
+      cast != nullptr) {
+    return DetermineTypeAffinity(SpanText(tree, cast->type_name));
+  }
+  return TypeAffinity::None;
 }
 
 }  // namespace modern_sqlite::optimizer_detail

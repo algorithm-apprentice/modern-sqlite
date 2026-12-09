@@ -1122,15 +1122,19 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
           bound_term.column = *column;
         }
       } else if (term_index < index.key_term_count) {
-        const auto* column = std::get_if<ColumnId>(&term.target);
-        if (column == nullptr || column->value >= table.columns.size()) {
+        if (const auto* column = std::get_if<ColumnId>(&term.target); column != nullptr) {
+          if (column->value >= table.columns.size()) {
+            return std::unexpected(BinderError(BindErrorCode::IndexedTableUnsupported, name.span,
+                                               "index column is out of range for mutation"));
+          }
+          if (target.rowid_alias == *column) {
+            bound_term.rowid = true;
+          } else {
+            bound_term.column = *column;
+          }
+        } else if (!std::holds_alternative<SchemaExpression>(term.target)) {
           return std::unexpected(BinderError(BindErrorCode::IndexedTableUnsupported, name.span,
-                                             "index expression is not supported for mutation"));
-        }
-        if (target.rowid_alias == *column) {
-          bound_term.rowid = true;
-        } else {
-          bound_term.column = *column;
+                                             "index term shape is not supported for mutation"));
         }
       } else {
         bound_term.rowid = true;

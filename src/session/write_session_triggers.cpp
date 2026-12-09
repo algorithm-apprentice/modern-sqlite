@@ -1674,7 +1674,7 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
     std::string partial_sql;
     if (idx.partial_predicate.has_value()) {
       auto matches = EvaluateSchemaExprOnCandidate(table, *idx.partial_predicate, candidate_values,
-                                                   candidate_rowid.value_or(-1));
+                                                   effective_rowid);
       if (!matches.has_value()) {
         return std::unexpected(std::move(matches.error()));
       }
@@ -1699,8 +1699,8 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
         lhs_sql = QuoteIdent(table.columns[col_id->value].name);
       } else if (const auto* expr_ref = std::get_if<SchemaExpression>(&idx.terms[t].target);
                  expr_ref != nullptr) {
-        auto evaluated = EvaluateSchemaExprOnCandidate(table, *expr_ref, candidate_values,
-                                                       candidate_rowid.value_or(-1));
+        auto evaluated =
+            EvaluateSchemaExprOnCandidate(table, *expr_ref, candidate_values, effective_rowid);
         if (!evaluated.has_value()) {
           return std::unexpected(std::move(evaluated.error()));
         }

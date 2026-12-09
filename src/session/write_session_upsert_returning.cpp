@@ -449,7 +449,8 @@ struct ResolvedUpsertTarget {
         if (used[jj]) {
           continue;
         }
-        if (!CatalogNamesEqual(idx_term.collation_name, terms[jj].collation)) {
+        if (terms[jj].has_explicit_collation &&
+            !CatalogNamesEqual(idx_term.collation_name, terms[jj].collation)) {
           continue;
         }
         if (const auto* col = std::get_if<ColumnId>(&idx_term.target); col != nullptr) {
@@ -461,8 +462,19 @@ struct ResolvedUpsertTarget {
         } else if (const auto* expr_ref = std::get_if<SchemaExpression>(&idx_term.target);
                    expr_ref != nullptr) {
           const SyntaxTree& def_tree = catalog->definition(expr_ref->definition);
+          ExpressionId idx_unwrapped = expr_ref->expression;
+          while (true) {
+            const Expression& e = def_tree.expression(idx_unwrapped);
+            if (const auto* p = std::get_if<ParenthesizedExpression>(&e.payload); p != nullptr) {
+              idx_unwrapped = p->inner;
+            } else if (const auto* c = std::get_if<CollateExpression>(&e.payload); c != nullptr) {
+              idx_unwrapped = c->operand;
+            } else {
+              break;
+            }
+          }
           const std::string_view idx_expr =
-              SliceSpan(def_tree, def_tree.expression(expr_ref->expression).span);
+              SliceSpan(def_tree, def_tree.expression(idx_unwrapped).span);
           if (!terms[jj].expr_sql.empty() &&
               LexNormalized(idx_expr) == LexNormalized(terms[jj].expr_sql)) {
             used[jj] = true;

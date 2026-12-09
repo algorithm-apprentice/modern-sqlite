@@ -45,6 +45,9 @@ struct BoundGeneratedColumn {
 
 struct BoundIndexTerm {
   std::optional<ColumnId> column{};
+  std::optional<BoundExpressionId> expression{};
+  std::vector<bool> references_column{};
+  bool references_rowid = false;
   bool rowid = false;
   std::string_view collation_name = "BINARY";
   SortOrder order = SortOrder::Ascending;
@@ -238,6 +241,7 @@ struct BoundCreateColumn {
 
 struct BoundCreateIndexTerm {
   ColumnId column{};
+  std::optional<BoundExpressionId> expression{};
   TypeAffinity affinity = TypeAffinity::None;
   std::string collation_name{};
   SortOrder order = SortOrder::Ascending;

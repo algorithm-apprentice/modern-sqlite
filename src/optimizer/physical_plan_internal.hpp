@@ -857,11 +857,34 @@ struct RequiredSourceValues {
     std::span<const ReadPredicateTerm> predicates, const std::vector<bool>& selected_terms,
     const BoundSelectCore* select_core);
 
-[[nodiscard]] bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id,
-                                   const CatalogTable& table, const CatalogIndex& index,
-                                   std::span<const ReadPredicateTerm> predicates,
-                                   const std::vector<bool>& selected_terms,
-                                   const BoundSelectCore* select_core = nullptr);
+[[nodiscard]] bool IsCoveringIndex(
+    const BoundQueryView& bound_select, BoundSourceId source_id, const CatalogTable& table,
+    const CatalogIndex& index, std::span<const ReadPredicateTerm> predicates,
+    const std::vector<bool>& selected_terms, const BoundSelectCore* select_core = nullptr,
+    std::vector<PhysicalCoveringIndexExpression>* covering_expressions = nullptr,
+    bool allow_expr_substitution = true);
+
+[[nodiscard]] bool BoundExpressionMatchesIndexExpression(const BoundQueryView& bound,
+                                                         BoundSourceId source_id, TableId table_id,
+                                                         const SchemaExpression& schema_expr,
+                                                         BoundExpressionId bound_id,
+                                                         bool strip_outer_collate = true);
+
+[[nodiscard]] TypeAffinity IndexTermAffinity(const CatalogSnapshot& catalog,
+                                             const CatalogTable& table,
+                                             const CatalogIndexTerm& term) noexcept;
+
+struct LoopConstraintMatch {
+  IndexConstraintMatch constraint{};
+  std::size_t term = 0;
+  SourceMask prerequisites = 0;
+  bool transitive = false;
+};
+
+[[nodiscard]] std::vector<LoopConstraintMatch> CollectExpressionIndexMatches(
+    const BoundQueryView& bound, const BoundSelectCore& core, std::span<const SourceJoinKind> joins,
+    std::span<const ReadPredicateTerm> terms, std::size_t source_position,
+    const CatalogIndexTerm& index_term, SourceMask available);
 
 [[nodiscard]] LogEst DefaultPrefixLogEst(std::size_t equality_count) noexcept;
 
@@ -970,6 +993,7 @@ struct NonjoinedCoreAccessAnalysis {
   std::span<const BoundExpressionId> published_guards{};
   std::span<const BoundExpressionId> published_residuals{};
   std::span<const PhysicalIndexEquality> published_equalities{};
+  std::span<const PhysicalCoveringIndexExpression> published_covering_expressions{};
 };
 
 [[nodiscard]] std::expected<NonjoinedCoreAccessAnalysis, OptimizerError> AnalyzeNonjoinedCoreAccess(
@@ -1010,10 +1034,11 @@ struct JoinedCoreAccessAnalysis {
 [[nodiscard]] bool MatchesNonjoinedAccess(const PhysicalNode& actual,
                                           const PhysicalNodePayload& expected);
 
-[[nodiscard]] bool MatchesIndexScan(const PhysicalIndexScanNode& actual,
-                                    const PhysicalIndexScanNode& expected, std::size_t core_index,
-                                    PhysicalScanDirection direction,
-                                    std::span<const PhysicalIndexEquality> equalities) noexcept;
+[[nodiscard]] bool MatchesIndexScan(
+    const PhysicalIndexScanNode& actual, const PhysicalIndexScanNode& expected,
+    std::size_t core_index, PhysicalScanDirection direction,
+    std::span<const PhysicalIndexEquality> equalities,
+    std::span<const PhysicalCoveringIndexExpression> covering_expressions) noexcept;
 
 struct AggregateCorePlan {
   bool joined = false;
