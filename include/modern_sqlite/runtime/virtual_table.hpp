@@ -103,15 +103,57 @@ struct VirtualTableUpdateRequest {
   VirtualTableConflictAction on_conflict = VirtualTableConflictAction::Abort;
 };
 
-struct VirtualTableContentRow {
+struct VirtualTableShadowRow {
   std::int64_t rowid = 0;
   std::vector<SqlValue> columns{};
+
+  VirtualTableShadowRow() = default;
+  VirtualTableShadowRow(const VirtualTableShadowRow&) = delete;
+  VirtualTableShadowRow& operator=(const VirtualTableShadowRow&) = delete;
+  VirtualTableShadowRow(VirtualTableShadowRow&&) noexcept = default;
+  VirtualTableShadowRow& operator=(VirtualTableShadowRow&&) noexcept = default;
+  ~VirtualTableShadowRow() = default;
+
+  [[nodiscard]] VirtualTableShadowRow Clone() const {
+    VirtualTableShadowRow copy{};
+    copy.rowid = rowid;
+    copy.columns.reserve(columns.size());
+    for (const SqlValue& v : columns) {
+      copy.columns.push_back(v.Clone());
+    }
+    return copy;
+  }
+};
+
+struct VirtualTableShadowTableSpec {
+  std::string name{};
+  std::string create_sql{};
+  bool without_rowid = false;
+  std::size_t pk_column_count = 1U;
+  std::size_t column_count = 0U;
+  std::vector<VirtualTableShadowRow> initial_rows{};
 };
 
 struct VirtualTableShadowPersistence {
-  bool uses_content_shadow_table = false;
-  std::string_view content_table_name{};
-  std::size_t content_column_count = 0U;
+  bool uses_shadow_tables = false;
+  std::string primary_shadow_table{};
+  std::vector<VirtualTableShadowTableSpec> tables{};
+  std::string external_content_table{};
+  std::string external_content_rowid{};
+  std::vector<std::string> external_content_columns{};
+};
+
+struct VirtualTableShadowTableSnapshot {
+  std::string table_name{};
+  bool exists = false;
+  std::vector<VirtualTableShadowRow> rows{};
+};
+
+struct VirtualTableShadowSnapshot {
+  std::vector<VirtualTableShadowTableSnapshot> tables{};
+  bool external_content_exists = false;
+  std::vector<VirtualTableShadowRow> external_content_rows{};
+  std::optional<Error> external_content_error{};
 };
 
 struct VirtualTableShadowWriteOp {
@@ -119,10 +161,13 @@ struct VirtualTableShadowWriteOp {
     Upsert,
     Delete,
     DeleteAll,
+    DeleteKeyRange,
   };
 
+  std::string target_table{};
   Kind kind = Kind::Upsert;
   std::int64_t rowid = 0;
+  std::int64_t end_rowid = 0;
   std::vector<SqlValue> columns{};
 };
 
@@ -174,10 +219,14 @@ class VirtualTable {
   }
   [[nodiscard]] virtual Status Destroy() { return {}; }
 
-  [[nodiscard]] virtual VirtualTableShadowPersistence shadow_persistence() const noexcept {
+  [[nodiscard]] virtual bool uses_shadow_tables() const noexcept { return false; }
+  [[nodiscard]] virtual VirtualTableShadowPersistence shadow_persistence() const { return {}; }
+  [[nodiscard]] virtual Status LoadPersistedShadowState(const VirtualTableShadowSnapshot&) {
     return {};
   }
-  [[nodiscard]] virtual Status LoadPersistedRows(std::span<const VirtualTableContentRow>) {
+  [[nodiscard]] virtual Status RefreshExternalContent(
+      bool /*exists*/, std::span<const VirtualTableShadowRow>,
+      std::optional<Error> /*error*/ = std::nullopt) {
     return {};
   }
   [[nodiscard]] virtual std::vector<VirtualTableShadowWriteOp> TakeShadowWriteOps() { return {}; }

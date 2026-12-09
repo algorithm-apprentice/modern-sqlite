@@ -19,6 +19,7 @@
 
 namespace modern_sqlite {
 class BtreeDatabase;
+class TemporaryStorageFactory;
 }  // namespace modern_sqlite
 
 namespace modern_sqlite::session_detail {
@@ -85,7 +86,15 @@ class SessionRegistrationTable final {
                                                 std::vector<std::string> module_arguments,
                                                 std::shared_ptr<VirtualTable> instance,
                                                 std::uint64_t data_version = 0U,
-                                                RootPageId shadow_root_page = {});
+                                                RootPageId shadow_root_page = {},
+                                                std::uint64_t mutation_generation = 0U);
+  struct ShadowSyncStamp {
+    std::uint64_t data_version = 0U;
+    std::uint64_t mutation_generation = 0U;
+  };
+  void StampShadowVirtualTableSynced(
+      ShadowSyncStamp stamp,
+      std::span<const std::shared_ptr<VirtualTable>> committed_instances) noexcept;
   [[nodiscard]] Status RemoveConnectedVirtualTable(std::string_view table_name);
   [[nodiscard]] Status RemoveConnectedVirtualTableIfMatches(std::string_view table_name,
                                                             const VirtualTable* instance);
@@ -96,16 +105,21 @@ class SessionRegistrationTable final {
   struct ConnectedVirtualTableSnapshot {
     ConnectedVirtualTableEntry entry{};
     std::uint64_t synced_data_version = 0U;
+    std::uint64_t synced_mutation_generation = 0U;
     RootPageId shadow_root_page{};
   };
   [[nodiscard]] std::optional<ConnectedVirtualTableSnapshot> FindConnectedVirtualTableSnapshot(
       std::string_view table_name) const;
   [[nodiscard]] bool has_shadow_tables() const noexcept { return has_shadow_tables_; }
-  [[nodiscard]] bool NeedsShadowVirtualTableSync(std::uint64_t live_data_version) const noexcept;
+  [[nodiscard]] bool NeedsShadowVirtualTableSync(
+      std::uint64_t live_data_version,
+      std::optional<std::uint64_t> live_mutation_generation = std::nullopt) const noexcept;
   [[nodiscard]] Status SyncConnectedVirtualTables(
-      const CatalogSnapshot& catalog, BtreeDatabase* database = nullptr,
+      const CatalogSnapshotPtr& catalog, BtreeDatabase* database = nullptr,
       std::uint32_t schema_format = 4U, std::optional<std::uint64_t> data_version = std::nullopt,
-      std::span<const std::shared_ptr<VirtualTable>> skip_reload_instances = {});
+      std::span<const std::shared_ptr<VirtualTable>> skip_reload_instances = {},
+      std::optional<std::uint64_t> mutation_generation = std::nullopt,
+      const TemporaryStorageFactory* temporary_storage = nullptr);
 
  private:
   struct CustomScalarEntry {
@@ -132,8 +146,10 @@ class SessionRegistrationTable final {
   struct ConnectedVirtualTableRecord {
     ConnectedVirtualTableEntry entry{};
     bool is_shadow = false;
+    bool has_external_content = false;
     bool needs_load = false;
     std::uint64_t synced_data_version = 0U;
+    std::uint64_t synced_mutation_generation = 0U;
     RootPageId shadow_root_page{};
   };
 

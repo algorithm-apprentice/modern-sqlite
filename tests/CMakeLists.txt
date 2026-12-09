@@ -39,6 +39,7 @@ add_executable(
   unit/planner/logical_plan_test.cpp
   unit/platform/vfs_test.cpp
   unit/runtime/collation_test.cpp
+  unit/runtime/fts5_format_test.cpp
   unit/runtime/function_registry_test.cpp
   unit/runtime/sql_value_test.cpp
   unit/session/concurrency_locking_test.cpp

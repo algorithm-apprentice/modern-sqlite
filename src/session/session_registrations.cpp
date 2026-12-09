@@ -19,6 +19,8 @@
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/btree/database.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
+#include "session_sql_runner.hpp"
+#include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail {
 namespace {
@@ -344,18 +346,17 @@ Status SessionRegistrationTable::DropModules(std::span<const std::string_view> k
   return std::unexpected(Error::OutOfMemory());
 }
 
-Status SessionRegistrationTable::SetConnectedVirtualTable(std::string table_name,
-                                                          std::string module_name,
-                                                          std::vector<std::string> module_arguments,
-                                                          std::shared_ptr<VirtualTable> instance,
-                                                          std::uint64_t data_version,
-                                                          RootPageId shadow_root_page) try {
+Status SessionRegistrationTable::SetConnectedVirtualTable(
+    std::string table_name, std::string module_name, std::vector<std::string> module_arguments,
+    std::shared_ptr<VirtualTable> instance, std::uint64_t data_version, RootPageId shadow_root_page,
+    std::uint64_t mutation_generation) try {
   auto next_connected = connected_tables_;
   std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
     return CatalogNamesEqual(rec.entry.table_name, table_name);
   });
-  const bool is_shadow =
-      instance != nullptr && instance->shadow_persistence().uses_content_shadow_table;
+  const bool is_shadow = instance != nullptr && instance->uses_shadow_tables();
+  const bool has_ext_content =
+      is_shadow && !instance->shadow_persistence().external_content_table.empty();
   next_connected.push_back(ConnectedVirtualTableRecord{
       .entry =
           ConnectedVirtualTableEntry{
@@ -365,8 +366,10 @@ Status SessionRegistrationTable::SetConnectedVirtualTable(std::string table_name
               .instance = std::move(instance),
           },
       .is_shadow = is_shadow,
+      .has_external_content = has_ext_content,
       .needs_load = false,
       .synced_data_version = data_version,
+      .synced_mutation_generation = mutation_generation,
       .shadow_root_page = shadow_root_page,
   });
   connected_tables_.swap(next_connected);
@@ -380,6 +383,25 @@ Status SessionRegistrationTable::SetConnectedVirtualTable(std::string table_name
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
+}
+
+void SessionRegistrationTable::StampShadowVirtualTableSynced(
+    ShadowSyncStamp stamp,
+    std::span<const std::shared_ptr<VirtualTable>> committed_instances) noexcept {
+  for (ConnectedVirtualTableRecord& rec : connected_tables_) {
+    if (!rec.is_shadow || rec.needs_load || rec.entry.instance == nullptr ||
+        rec.entry.instance->has_open_cursors()) {
+      continue;
+    }
+    const bool is_committed = std::ranges::any_of(
+        committed_instances, [&](const std::shared_ptr<VirtualTable>& p) noexcept {
+          return p.get() == rec.entry.instance.get();
+        });
+    if (is_committed) {
+      rec.synced_data_version = stamp.data_version;
+      rec.synced_mutation_generation = stamp.mutation_generation;
+    }
+  }
 }
 
 Status SessionRegistrationTable::RemoveConnectedVirtualTable(std::string_view table_name) try {
@@ -461,6 +483,7 @@ SessionRegistrationTable::FindConnectedVirtualTableSnapshot(std::string_view tab
       return ConnectedVirtualTableSnapshot{
           .entry = rec.entry,
           .synced_data_version = rec.synced_data_version,
+          .synced_mutation_generation = rec.synced_mutation_generation,
           .shadow_root_page = rec.shadow_root_page,
       };
     }
@@ -469,46 +492,171 @@ SessionRegistrationTable::FindConnectedVirtualTableSnapshot(std::string_view tab
 }
 
 bool SessionRegistrationTable::NeedsShadowVirtualTableSync(
-    std::uint64_t live_data_version) const noexcept {
+    std::uint64_t live_data_version,
+    std::optional<std::uint64_t> live_mutation_generation) const noexcept {
   if (!has_shadow_tables_) {
     return false;
   }
-  return std::ranges::any_of(
-      connected_tables_, [&](const ConnectedVirtualTableRecord& rec) noexcept {
-        return rec.is_shadow && (rec.needs_load || rec.synced_data_version != live_data_version);
-      });
+  return std::ranges::any_of(connected_tables_,
+                             [&](const ConnectedVirtualTableRecord& rec) noexcept {
+                               if (!rec.is_shadow) {
+                                 return false;
+                               }
+                               if (rec.needs_load || rec.synced_data_version != live_data_version) {
+                                 return true;
+                               }
+                               return live_mutation_generation.has_value() &&
+                                      rec.synced_mutation_generation != *live_mutation_generation;
+                             });
 }
 
 namespace {
 
+[[nodiscard]] std::string QuoteDoubleSqlIdent(std::string_view name) {
+  std::string out;
+  out.reserve(name.size() + 2U);
+  out.push_back('"');
+  for (const char ch : name) {
+    if (ch == '"') {
+      out.push_back('"');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('"');
+  return out;
+}
+
+struct ExternalContentLoadResult {
+  bool exists = false;
+  std::vector<VirtualTableShadowRow> rows{};
+  std::optional<Error> error{};
+};
+
+[[nodiscard]] ExternalContentLoadResult LoadExternalContentViaSql(
+    const CatalogSnapshotPtr& catalog, BtreeDatabase& database,
+    const SessionRegistrationSnapshot* registrations,
+    const TemporaryStorageFactory* temporary_storage, const VirtualTableShadowPersistence& shadow) {
+  ExternalContentLoadResult out{};
+  if (catalog == nullptr || shadow.external_content_table.empty()) {
+    return out;
+  }
+
+  thread_local bool in_external_content_query = false;
+  if (in_external_content_query) {
+    return out;
+  }
+  struct ReentrancyGuard final {
+    bool& flag;
+    ~ReentrancyGuard() noexcept { flag = false; }
+  };
+  in_external_content_query = true;
+  const ReentrancyGuard guard{.flag = in_external_content_query};
+
+  const auto ext_tbl_id = catalog->FindTable(shadow.external_content_table, kMainDatabaseIndex);
+  const auto ext_view_id = catalog->FindView(shadow.external_content_table, SchemaScope::Main);
+  const auto ext_vtab_id = catalog->FindVirtualTable(shadow.external_content_table);
+  if (!ext_tbl_id.has_value() && !ext_view_id.has_value() && !ext_vtab_id.has_value()) {
+    return out;
+  }
+  out.exists = true;
+
+  std::string rid_expr;
+  if (!shadow.external_content_rowid.empty()) {
+    rid_expr = QuoteDoubleSqlIdent(shadow.external_content_rowid);
+  } else if (ext_tbl_id.has_value() && !catalog->table(*ext_tbl_id).without_rowid) {
+    const CatalogTable& ext_tbl = catalog->table(*ext_tbl_id);
+    const auto is_shadowed = [&](std::string_view alias) noexcept {
+      for (std::size_t i = 0U; i < ext_tbl.columns.size(); ++i) {
+        if (CatalogNamesEqual(ext_tbl.columns[i].name, alias) &&
+            !(ext_tbl.rowid_alias.has_value() && ext_tbl.rowid_alias->value == i)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!is_shadowed("rowid")) {
+      rid_expr = "rowid";
+    } else if (!is_shadowed("_rowid_")) {
+      rid_expr = "_rowid_";
+    } else {
+      rid_expr = "oid";
+    }
+  } else {
+    rid_expr = "rowid";
+  }
+
+  std::string sql = "SELECT ";
+  sql.append(rid_expr);
+  for (const std::string& col : shadow.external_content_columns) {
+    sql.append(", ");
+    sql.append(QuoteDoubleSqlIdent(col));
+  }
+  sql.append(" FROM main.");
+  sql.append(QuoteDoubleSqlIdent(shadow.external_content_table));
+
+  const InternalSqlContext sql_ctx{
+      .catalog = catalog,
+      .catalog_generation = catalog->version().generation,
+      .database = &database,
+      .temporary_storage = temporary_storage,
+      .registrations = registrations,
+      .check_limits = false,
+      .check_authorizer = false,
+      .allow_empty_sql = true,
+  };
+  auto query_res = RunInternalReadOnlyQuery(sql_ctx, sql);
+  if (!query_res.has_value()) {
+    out.error = std::move(query_res.error());
+    return out;
+  }
+  out.rows.reserve(query_res->rows.size());
+  for (std::vector<SqlValue>& qrow : query_res->rows) {
+    if (qrow.empty()) {
+      continue;
+    }
+    const auto rid_opt = qrow[0].integer_value();
+    if (!rid_opt.has_value()) {
+      continue;
+    }
+    VirtualTableShadowRow srow{};
+    srow.rowid = *rid_opt;
+    srow.columns.reserve(qrow.size() - 1U);
+    for (std::size_t c = 1U; c < qrow.size(); ++c) {
+      srow.columns.push_back(std::move(qrow[c]));
+    }
+    out.rows.push_back(std::move(srow));
+  }
+  return out;
+}
+
 [[nodiscard]] std::optional<RootPageId> LookupShadowRootPage(const CatalogSnapshot& catalog,
-                                                             const VirtualTable& inst) noexcept {
-  const VirtualTableShadowPersistence shadow = inst.shadow_persistence();
-  if (!shadow.uses_content_shadow_table || shadow.content_table_name.empty()) {
+                                                             const VirtualTable& inst) {
+  if (!inst.uses_shadow_tables()) {
     return std::nullopt;
   }
-  const auto shadow_id = catalog.FindTable(shadow.content_table_name, kMainDatabaseIndex);
+  const VirtualTableShadowPersistence shadow = inst.shadow_persistence();
+  if (!shadow.uses_shadow_tables || shadow.primary_shadow_table.empty()) {
+    return std::nullopt;
+  }
+  const auto shadow_id = catalog.FindTable(shadow.primary_shadow_table, kMainDatabaseIndex);
   if (!shadow_id.has_value()) {
     return std::nullopt;
   }
   return catalog.table(*shadow_id).root_page;
 }
 
-[[nodiscard]] Status LoadShadowContentRows(const CatalogSnapshot& catalog, BtreeDatabase& database,
-                                           std::uint32_t schema_format, VirtualTable& inst) {
-  const VirtualTableShadowPersistence shadow = inst.shadow_persistence();
-  if (!shadow.uses_content_shadow_table || shadow.content_table_name.empty()) {
+[[nodiscard]] Status LoadShadowTables(const CatalogSnapshotPtr& catalog_ptr,
+                                      BtreeDatabase& database, std::uint32_t schema_format,
+                                      const SessionRegistrationSnapshot* registrations,
+                                      const TemporaryStorageFactory* temporary_storage,
+                                      VirtualTable& inst) {
+  if (catalog_ptr == nullptr || !inst.uses_shadow_tables()) {
     return {};
   }
-  const auto shadow_id = catalog.FindTable(shadow.content_table_name, kMainDatabaseIndex);
-  if (!shadow_id.has_value()) {
-    return std::unexpected(Error::Create(
-        ErrorCode::Corruption,
-        "virtual table shadow table is missing: " + std::string{shadow.content_table_name}));
-  }
-  const CatalogTable& shadow_tbl = catalog.table(*shadow_id);
-  if (shadow_tbl.root_page.value < 2U) {
-    return inst.LoadPersistedRows({});
+  const CatalogSnapshot& catalog = *catalog_ptr;
+  const VirtualTableShadowPersistence shadow = inst.shadow_persistence();
+  if (!shadow.uses_shadow_tables) {
+    return {};
   }
   auto norm_fmt = NormalizeSchemaFormat(schema_format);
   if (!norm_fmt.has_value()) {
@@ -517,50 +665,128 @@ namespace {
   const RecordCodecOptions rec_opts{
       .schema_format = static_cast<RecordSchemaFormat>(*norm_fmt),
   };
-  std::vector<VirtualTableContentRow> loaded_rows;
-  auto cursor = TableBtreeCursor::Open(database, PageNumber{shadow_tbl.root_page.value});
-  if (!cursor.has_value()) {
-    return std::unexpected(std::move(cursor.error()));
-  }
-  auto pos = cursor->First();
-  if (!pos.has_value()) {
-    return std::unexpected(std::move(pos.error()));
-  }
-  while (*pos) {
-    auto rid = cursor->rowid();
-    if (!rid.has_value()) {
-      return std::unexpected(std::move(rid.error()));
+
+  VirtualTableShadowSnapshot snap{};
+  snap.tables.reserve(shadow.tables.size());
+
+  for (const VirtualTableShadowTableSpec& tspec : shadow.tables) {
+    VirtualTableShadowTableSnapshot tsnap{};
+    tsnap.table_name = tspec.name;
+    const auto shadow_id = catalog.FindTable(tspec.name, kMainDatabaseIndex);
+    if (!shadow_id.has_value()) {
+      tsnap.exists = false;
+      snap.tables.push_back(std::move(tsnap));
+      continue;
     }
-    auto payload = cursor->CopyPayload();
-    if (!payload.has_value()) {
-      return std::unexpected(std::move(payload.error()));
+    tsnap.exists = true;
+    const CatalogTable& shadow_tbl = catalog.table(*shadow_id);
+    if (shadow_tbl.root_page.value < 2U) {
+      snap.tables.push_back(std::move(tsnap));
+      continue;
     }
-    auto decoded = DecodeRecord(payload->view(), rec_opts);
-    if (!decoded.has_value()) {
-      return std::unexpected(std::move(decoded.error()));
-    }
-    VirtualTableContentRow row{.rowid = *rid, .columns = {}};
-    if (decoded->size() > 1U) {
-      row.columns.reserve(decoded->size() - 1U);
-      for (std::size_t c = 1U; c < decoded->size(); ++c) {
-        row.columns.push_back(std::move((*decoded)[c]));
+
+    if (shadow_tbl.without_rowid) {
+      const auto pk_id = catalog.primary_key_index(*shadow_id);
+      if (!pk_id.has_value()) {
+        return std::unexpected(Error::Create(
+            ErrorCode::Corruption, "WITHOUT ROWID shadow table is missing primary key index"));
+      }
+      const CatalogIndex& pk_idx = catalog.index(*pk_id);
+      auto cmp = BuildWithoutRowIdPkComparisonInfo(pk_idx, registrations);
+      if (!cmp.has_value()) {
+        return std::unexpected(std::move(cmp.error()));
+      }
+      auto cursor =
+          IndexBtreeCursor::Open(database, PageNumber{shadow_tbl.root_page.value}, std::move(*cmp));
+      if (!cursor.has_value()) {
+        return std::unexpected(std::move(cursor.error()));
+      }
+      auto pos = cursor->First();
+      if (!pos.has_value()) {
+        return std::unexpected(std::move(pos.error()));
+      }
+      while (*pos) {
+        auto payload = cursor->CopyPayload();
+        if (!payload.has_value()) {
+          return std::unexpected(std::move(payload.error()));
+        }
+        auto decoded = DecodeWithoutRowIdPkRecord(shadow_tbl, pk_idx, payload->view(), rec_opts);
+        if (!decoded.has_value()) {
+          return std::unexpected(std::move(decoded.error()));
+        }
+        VirtualTableShadowRow row{};
+        row.columns = std::move(*decoded);
+        tsnap.rows.push_back(std::move(row));
+        pos = cursor->Next();
+        if (!pos.has_value()) {
+          return std::unexpected(std::move(pos.error()));
+        }
+      }
+    } else {
+      auto cursor = TableBtreeCursor::Open(database, PageNumber{shadow_tbl.root_page.value});
+      if (!cursor.has_value()) {
+        return std::unexpected(std::move(cursor.error()));
+      }
+      auto pos = cursor->First();
+      if (!pos.has_value()) {
+        return std::unexpected(std::move(pos.error()));
+      }
+      while (*pos) {
+        auto rid = cursor->rowid();
+        if (!rid.has_value()) {
+          return std::unexpected(std::move(rid.error()));
+        }
+        auto payload = cursor->CopyPayload();
+        if (!payload.has_value()) {
+          return std::unexpected(std::move(payload.error()));
+        }
+        auto decoded = DecodeRecord(payload->view(), rec_opts);
+        if (!decoded.has_value()) {
+          return std::unexpected(std::move(decoded.error()));
+        }
+        VirtualTableShadowRow row{};
+        row.rowid = *rid;
+        if (decoded->size() > 1U) {
+          row.columns.reserve(decoded->size() - 1U);
+          for (std::size_t c = 1U; c < decoded->size(); ++c) {
+            row.columns.push_back(std::move((*decoded)[c]));
+          }
+        }
+        tsnap.rows.push_back(std::move(row));
+        pos = cursor->Next();
+        if (!pos.has_value()) {
+          return std::unexpected(std::move(pos.error()));
+        }
       }
     }
-    loaded_rows.push_back(std::move(row));
-    pos = cursor->Next();
-    if (!pos.has_value()) {
-      return std::unexpected(std::move(pos.error()));
-    }
+    snap.tables.push_back(std::move(tsnap));
   }
-  return inst.LoadPersistedRows(loaded_rows);
+
+  // Load external content rows via internal SQL so ALTER TABLE ADD COLUMN DEFAULT, generated
+  // columns, WITHOUT ROWID tables, and VIEWs all work identically to SQLite 3.54.1.
+  if (!shadow.external_content_table.empty()) {
+    ExternalContentLoadResult ext =
+        LoadExternalContentViaSql(catalog_ptr, database, registrations, temporary_storage, shadow);
+    snap.external_content_exists = ext.exists;
+    snap.external_content_rows = std::move(ext.rows);
+    snap.external_content_error = std::move(ext.error);
+  }
+
+  return inst.LoadPersistedShadowState(snap);
 }
 
 }  // namespace
 
 Status SessionRegistrationTable::SyncConnectedVirtualTables(
-    const CatalogSnapshot& catalog, BtreeDatabase* database, std::uint32_t schema_format,
+    const CatalogSnapshotPtr& catalog_ptr, BtreeDatabase* database, std::uint32_t schema_format,
     std::optional<std::uint64_t> data_version,
-    std::span<const std::shared_ptr<VirtualTable>> skip_reload_instances) try {
+    std::span<const std::shared_ptr<VirtualTable>> skip_reload_instances,
+    std::optional<std::uint64_t> mutation_generation,
+    const TemporaryStorageFactory* temporary_storage) try {
+  if (catalog_ptr == nullptr) {
+    return {};
+  }
+  const CatalogSnapshot& catalog = *catalog_ptr;
   if (connected_tables_.empty() && catalog.virtual_tables().empty()) {
     has_shadow_tables_ = false;
     return {};
@@ -589,14 +815,11 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
         [&](const std::shared_ptr<VirtualTable>& p) noexcept { return p.get() == ptr; });
   };
 
-  // Reload already-connected shadow-backed virtual tables individually when their persisted
-  // shadow table may have changed (external data_version bump, shadow root page relocation, or
-  // deferred initial load when earlier connected without a live BtreeDatabase). Never reload an
-  // instance enlisted in an active transaction, which owns uncommitted snapshots/savepoints.
   bool metadata_changed = false;
   if (database != nullptr) {
     for (ConnectedVirtualTableRecord& rec : next_connected) {
-      if (!rec.is_shadow || rec.entry.instance == nullptr || is_skipped(rec.entry.instance.get())) {
+      if (!rec.is_shadow || rec.entry.instance == nullptr ||
+          rec.entry.instance->has_open_cursors()) {
         continue;
       }
       const std::optional<RootPageId> live_root =
@@ -604,15 +827,43 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
       const bool root_changed = live_root.has_value() && *live_root != rec.shadow_root_page;
       const bool version_changed =
           data_version.has_value() && rec.synced_data_version != *data_version;
-      if (rec.needs_load || root_changed || version_changed) {
-        if (auto loaded =
-                LoadShadowContentRows(catalog, *database, schema_format, *rec.entry.instance);
+      const bool mutation_changed =
+          mutation_generation.has_value() && rec.synced_mutation_generation != *mutation_generation;
+      if (is_skipped(rec.entry.instance.get())) {
+        // Enlisted instances own uncommitted shadow/LSM state so never discard them; however, if
+        // an external-content FTS5 table's underlying table/view changed inside the same
+        // transaction, refresh its external content rows in-place.
+        if (rec.has_external_content && (version_changed || mutation_changed)) {
+          const VirtualTableShadowPersistence shadow = rec.entry.instance->shadow_persistence();
+          ExternalContentLoadResult ext = LoadExternalContentViaSql(
+              catalog_ptr, *database, snapshot_.get(), temporary_storage, shadow);
+          if (auto refreshed = rec.entry.instance->RefreshExternalContent(ext.exists, ext.rows,
+                                                                          std::move(ext.error));
+              !refreshed.has_value()) {
+            return refreshed;
+          }
+          if (data_version.has_value()) {
+            rec.synced_data_version = *data_version;
+          }
+          if (mutation_generation.has_value()) {
+            rec.synced_mutation_generation = *mutation_generation;
+          }
+          metadata_changed = true;
+        }
+        continue;
+      }
+      if (rec.needs_load || root_changed || version_changed || mutation_changed) {
+        if (auto loaded = LoadShadowTables(catalog_ptr, *database, schema_format, snapshot_.get(),
+                                           temporary_storage, *rec.entry.instance);
             !loaded.has_value()) {
           return loaded;
         }
         rec.needs_load = false;
         if (data_version.has_value()) {
           rec.synced_data_version = *data_version;
+        }
+        if (mutation_generation.has_value()) {
+          rec.synced_mutation_generation = *mutation_generation;
         }
         if (live_root.has_value()) {
           rec.shadow_root_page = *live_root;
@@ -622,8 +873,6 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
     }
   }
 
-  // Best-effort connect catalog virtual tables whose module is registered; if an individual
-  // table's Connect fails, skip caching it so unrelated tables and DROP TABLE still function.
   for (const CatalogVirtualTable& cvtab : catalog.virtual_tables()) {
     const bool already =
         std::ranges::any_of(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
@@ -645,8 +894,9 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
     if (!inst.has_value()) {
       continue;
     }
-    const VirtualTableShadowPersistence shadow = (*inst)->shadow_persistence();
-    const bool is_shadow = shadow.uses_content_shadow_table && !shadow.content_table_name.empty();
+    const bool is_shadow = (*inst)->uses_shadow_tables();
+    const bool has_ext_content =
+        is_shadow && !(*inst)->shadow_persistence().external_content_table.empty();
     bool needs_load = false;
     RootPageId root_page{};
     if (is_shadow) {
@@ -654,7 +904,8 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
         root_page = *live_root;
       }
       if (database != nullptr) {
-        if (auto loaded = LoadShadowContentRows(catalog, *database, schema_format, **inst);
+        if (auto loaded = LoadShadowTables(catalog_ptr, *database, schema_format, snapshot_.get(),
+                                           temporary_storage, **inst);
             !loaded.has_value()) {
           return loaded;
         }
@@ -671,9 +922,12 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
                 .instance = std::move(*inst),
             },
         .is_shadow = is_shadow,
+        .has_external_content = has_ext_content,
         .needs_load = needs_load,
         .synced_data_version =
             (database != nullptr && data_version.has_value()) ? *data_version : 0U,
+        .synced_mutation_generation =
+            (database != nullptr && mutation_generation.has_value()) ? *mutation_generation : 0U,
         .shadow_root_page = root_page,
     });
     snapshot_changed = true;
