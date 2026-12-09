@@ -832,7 +832,13 @@ class RenameTableRewriter {
         WalkExpression(*target_where, target_scope);
       }
       for (const UpdateAssignment& a : u.update_assignments) {
-        WalkExpression(a.expression, upsert_scope);
+        if (!a.tuple_expressions.empty()) {
+          for (const ExpressionId eid : a.tuple_expressions) {
+            WalkExpression(eid, upsert_scope);
+          }
+        } else {
+          WalkExpression(a.expression, upsert_scope);
+        }
       }
       if (const std::optional<ExpressionId> update_where = u.update_where;
           update_where.has_value()) {
@@ -857,11 +863,33 @@ class RenameTableRewriter {
     }
     RenameTableScope target_scope;
     target_scope.parent = &scope;
-    if (is_target) {
+    if (is_target && !upd.alias.has_value()) {
       target_scope.unaliased_target_visible = true;
+    } else if (upd.alias.has_value()) {
+      if (const auto a = TryDequote(tree_, *upd.alias);
+          a.has_value() && CatalogNamesEqual(*a, old_table_)) {
+        target_scope.shadowed_by_other_alias = true;
+      }
+    }
+    if (!upd.from.empty()) {
+      RenameTableScope from_scope;
+      from_scope.parent = &scope;
+      CollectFromScope(upd.from, scope, from_scope, true);
+      CollectFromScope(upd.from, scope, target_scope, false);
+      for (const TableSource& src : upd.from) {
+        if (src.on.has_value()) {
+          WalkExpression(*src.on, from_scope);
+        }
+      }
     }
     for (const UpdateAssignment& a : upd.assignments) {
-      WalkExpression(a.expression, target_scope);
+      if (!a.tuple_expressions.empty()) {
+        for (const ExpressionId eid : a.tuple_expressions) {
+          WalkExpression(eid, target_scope);
+        }
+      } else {
+        WalkExpression(a.expression, target_scope);
+      }
     }
     if (upd.where.has_value()) {
       WalkExpression(*upd.where, target_scope);
@@ -884,8 +912,13 @@ class RenameTableRewriter {
     }
     RenameTableScope target_scope;
     target_scope.parent = &scope;
-    if (is_target) {
+    if (is_target && !del.alias.has_value()) {
       target_scope.unaliased_target_visible = true;
+    } else if (del.alias.has_value()) {
+      if (const auto a = TryDequote(tree_, *del.alias);
+          a.has_value() && CatalogNamesEqual(*a, old_table_)) {
+        target_scope.shadowed_by_other_alias = true;
+      }
     }
     if (del.where.has_value()) {
       WalkExpression(*del.where, target_scope);
@@ -1480,9 +1513,17 @@ class RenameColumnRewriter {
       }
       for (const UpdateAssignment& a : u.update_assignments) {
         if (is_target) {
-          MaybeReplaceColSpan(a.column);
+          for (std::size_t ci = 0U; ci < a.column_count(); ++ci) {
+            MaybeReplaceColSpan(a.column_span(ci));
+          }
         }
-        WalkExpression(a.expression, target_scope);
+        if (!a.tuple_expressions.empty()) {
+          for (const ExpressionId eid : a.tuple_expressions) {
+            WalkExpression(eid, target_scope);
+          }
+        } else {
+          WalkExpression(a.expression, target_scope);
+        }
       }
       if (const std::optional<ExpressionId> update_where = u.update_where;
           update_where.has_value()) {
@@ -1508,13 +1549,39 @@ class RenameColumnRewriter {
     target_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
     if (is_target) {
       target_scope.target_in_scope = true;
-      target_scope.target_qualifiers.emplace_back(target_table_);
+      if (upd.alias.has_value()) {
+        if (const auto a = TryDequote(tree_, *upd.alias); a.has_value()) {
+          target_scope.target_qualifiers.push_back(*a);
+        }
+      } else {
+        target_scope.target_qualifiers.emplace_back(target_table_);
+      }
+    }
+    if (!upd.from.empty()) {
+      RenameColScope from_scope;
+      from_scope.parent = &scope;
+      from_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
+      CollectFromScope(upd.from, scope, from_scope, true);
+      CollectFromScope(upd.from, scope, target_scope, false);
+      for (const TableSource& src : upd.from) {
+        if (src.on.has_value()) {
+          WalkExpression(*src.on, from_scope);
+        }
+      }
     }
     for (const UpdateAssignment& a : upd.assignments) {
       if (is_target) {
-        MaybeReplaceColSpan(a.column);
+        for (std::size_t ci = 0U; ci < a.column_count(); ++ci) {
+          MaybeReplaceColSpan(a.column_span(ci));
+        }
       }
-      WalkExpression(a.expression, target_scope);
+      if (!a.tuple_expressions.empty()) {
+        for (const ExpressionId eid : a.tuple_expressions) {
+          WalkExpression(eid, target_scope);
+        }
+      } else {
+        WalkExpression(a.expression, target_scope);
+      }
     }
     if (upd.where.has_value()) {
       WalkExpression(*upd.where, target_scope);
@@ -1538,7 +1605,13 @@ class RenameColumnRewriter {
     target_scope.allow_new_old_trigger_rows = parent_scope.allow_new_old_trigger_rows;
     if (is_target) {
       target_scope.target_in_scope = true;
-      target_scope.target_qualifiers.emplace_back(target_table_);
+      if (del.alias.has_value()) {
+        if (const auto a = TryDequote(tree_, *del.alias); a.has_value()) {
+          target_scope.target_qualifiers.push_back(*a);
+        }
+      } else {
+        target_scope.target_qualifiers.emplace_back(target_table_);
+      }
     }
     if (del.where.has_value()) {
       WalkExpression(*del.where, target_scope);

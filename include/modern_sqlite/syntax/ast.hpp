@@ -792,7 +792,17 @@ using InsertSource =
 struct UpdateAssignment {
   SourceSpan span;
   SourceSpan column;
+  std::vector<SourceSpan> columns{};
   ExpressionId expression;
+  std::vector<ExpressionId> tuple_expressions{};
+
+  [[nodiscard]] bool is_column_list() const noexcept { return !columns.empty(); }
+  [[nodiscard]] std::size_t column_count() const noexcept {
+    return columns.empty() ? 1U : columns.size();
+  }
+  [[nodiscard]] SourceSpan column_span(std::size_t index) const noexcept {
+    return columns.empty() ? column : columns[index];
+  }
 };
 
 struct UpsertClause {
@@ -820,8 +830,11 @@ struct UpdateStatement {
   SourceSpan span;
   ConflictAction conflict = ConflictAction::Default;
   QualifiedName table;
+  std::optional<SourceSpan> alias{};
   IndexHint index_hint{};
   std::vector<UpdateAssignment> assignments;
+  std::vector<TableSource> from{};
+  std::optional<SourceSpan> from_span{};
   std::optional<ExpressionId> where{};
   std::optional<WithClause> with_clause{};
   std::vector<ResultColumn> returning{};
@@ -830,6 +843,7 @@ struct UpdateStatement {
 struct DeleteStatement {
   SourceSpan span;
   QualifiedName table;
+  std::optional<SourceSpan> alias{};
   IndexHint index_hint{};
   std::optional<ExpressionId> where{};
   std::optional<WithClause> with_clause{};

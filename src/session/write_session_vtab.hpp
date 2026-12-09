@@ -89,6 +89,7 @@ struct VirtualTableMutationContext {
   TemporaryStorageFactory* temporary_storage = nullptr;
   const std::atomic<bool>* interrupted = nullptr;
   const SessionRegistrationSnapshot* registrations = nullptr;
+  std::span<const VmAttachedDatabase> extra_databases{};
   VirtualTableTransactionState* tx_state = nullptr;
   const SessionAuthorizerState* authorizer = nullptr;
   const SessionLimitsState* limits = nullptr;

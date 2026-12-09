@@ -466,11 +466,9 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
 
 TEST(ParserDml, RejectsDeferredWritableSqlExtensions) {
   for (const std::string_view sql : {
-           "UPDATE t AS target SET a=1",
-           "UPDATE t SET a=1 FROM other",
-           "UPDATE t SET (a, b)=(1, 2)",
-           "DELETE FROM t AS target",
            "DELETE FROM t LIMIT 1",
+           "UPDATE t SET a=1 ORDER BY a",
+           "UPDATE t SET a=1 LIMIT 1",
            "BEGIN TRANSACTION tx",
            "BEGIN IMMEDIATE TRANSACTION tx",
            "COMMIT TRANSACTION tx",
@@ -486,6 +484,11 @@ TEST(ParserDml, RejectsDeferredWritableSqlExtensions) {
     EXPECT_EQ(ParseErrorCode::UnsupportedSyntax, parsed.error().code) << sql;
   }
   for (const std::string_view sql : {
+           "UPDATE t AS target SET a=1",
+           "UPDATE t SET a=1 FROM other",
+           "UPDATE t AS dst SET (a, b)=(1, 2) FROM other WHERE dst.id=other.id",
+           "UPDATE t SET (a, b)=(SELECT 1, 2)",
+           "DELETE FROM t AS target WHERE target.a=1",
            "UPDATE t INDEXED BY i SET a=1",
            "UPDATE t NOT INDEXED SET a=1",
            "DELETE FROM t INDEXED BY i",

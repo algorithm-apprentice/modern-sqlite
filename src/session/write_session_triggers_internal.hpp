@@ -91,7 +91,18 @@ struct TableUpdateTarget {
   bool is_rowid = false;
   bool ignored = false;
   bool auth_checked = false;
+  bool from_subquery_tuple = false;
+  std::size_t eval_slot = 0;
   SourceSpan expr_span{};
+};
+
+struct SubqueryTupleGroup {
+  std::size_t target_begin = 0;
+  std::size_t target_count = 0;
+  std::string subquery_sql{};
+  std::string raw_subquery_sql{};
+  bool is_uncorrelated = false;
+  std::optional<std::vector<SqlValue>> cached_values{};
 };
 
 struct PreparedUpsertClause {
@@ -100,6 +111,7 @@ struct PreparedUpsertClause {
   bool is_do_update = false;
   std::vector<std::string> updated_cols{};
   std::vector<TableUpdateTarget> targets{};
+  std::vector<SubqueryTupleGroup> subquery_tuples{};
   std::string eval_prefix{};
   std::string update_where_sql{};
 };
@@ -122,6 +134,122 @@ struct UpsertConflictHit {
     const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, std::optional<TableId> table_id,
     std::optional<ViewId> view_id, std::span<const TriggeredParameterOccurrence> param_occurrences,
     bool* schema_check, const SessionRegistrationSnapshot* registrations = nullptr);
+
+[[nodiscard]] bool UpdateHasMultiColumnSubquery(const SyntaxTree& tree,
+                                                const UpdateStatement& upd) noexcept;
+
+[[nodiscard]] std::optional<SourceSpan> UnwrappedSubquerySpan(const SyntaxTree& tree,
+                                                              ExpressionId expr_id) noexcept;
+
+[[nodiscard]] std::string FormatIndexHintSql(const SyntaxTree& tree, const IndexHint& hint);
+
+struct FormattedUpdateFrom {
+  std::string from_sql{};
+  bool target_is_last = false;
+};
+
+[[nodiscard]] FormattedUpdateFrom FormatUpdateJoinFromClause(
+    std::string_view full_sql, const SyntaxTree& tree, const UpdateStatement& upd,
+    std::string_view target_from_sql,
+    std::span<const TriggeredParameterOccurrence> param_occurrences);
+
+[[nodiscard]] std::string FormatSubqueryWithPrefix(
+    std::string_view with_prefix_sql, const SyntaxTree& tree, ExpressionId expr_id,
+    std::string_view full_sql, std::span<const TriggeredParameterOccurrence> param_occurrences);
+
+struct ExpandedUpdateAssignments {
+  std::vector<TableUpdateTarget> targets{};
+  std::vector<SubqueryTupleGroup> subquery_tuples{};
+  std::vector<std::string> updated_cols{};
+  std::size_t scalar_eval_count = 0;
+};
+
+[[nodiscard]] Result<ExpandedUpdateAssignments> ExpandTableUpdateAssignments(
+    std::string_view full_sql, const SyntaxTree& tree, const CatalogSnapshot& catalog,
+    TableId table_id, std::span<const UpdateAssignment> assignments,
+    std::string_view with_prefix_sql,
+    std::span<const TriggeredParameterOccurrence> param_occurrences);
+
+[[nodiscard]] Status ValidateComplexUpdateAtPrepare(
+    const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, TableId table_id,
+    std::span<const TriggeredParameterOccurrence> param_occurrences, bool* schema_check,
+    const SessionRegistrationSnapshot* registrations = nullptr);
+
+[[nodiscard]] Status ValidateViewDmlAtPrepare(
+    const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, ViewId view_id,
+    std::span<const TriggeredParameterOccurrence> param_occurrences, bool* schema_check,
+    const SessionRegistrationSnapshot* registrations = nullptr);
+
+struct FromSourceColumnSchema {
+  std::string schema_name{};
+  std::string qualifier{};
+  std::string base_table_name{};
+  bool has_rowid = false;
+  bool duplicate_columns_ambiguous = false;
+  std::optional<std::size_t> rowid_alias{};
+  std::optional<std::size_t> rowid_result_index{};
+  std::vector<std::string> column_names{};
+  std::vector<TypeAffinity> column_affinities{};
+  std::vector<std::string> column_collations{};
+  std::vector<bool> merged_using_hidden{};
+  std::vector<std::optional<std::size_t>> value_result_indices{};
+  std::vector<std::optional<std::size_t>> unqualified_result_indices{};
+};
+
+struct IgnoredOuterColumn {
+  std::string schema_name{};
+  std::string table_name{};
+  std::string column_name{};
+};
+
+[[nodiscard]] Status ValidateBoundSelectHasNoAggOrWindow(const BoundSelect& bound_select,
+                                                         std::string_view context_label,
+                                                         bool allow_from_subquery_window = false);
+
+struct ProbedUpdateFromCapture {
+  std::vector<FromSourceColumnSchema> schemas{};
+  bool use_wildcard = true;
+  std::string extra_capture_sql{};
+};
+
+struct CapturedFromRow {
+  std::string schema_name{};
+  std::string qualifier{};
+  std::string base_table_name{};
+  TriggerRowValues row{};
+};
+
+[[nodiscard]] Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
+    std::string_view find_sql, bool target_is_last, const CatalogSnapshotPtr& catalog,
+    std::size_t star_result_offset, const SessionRegistrationSnapshot* registrations = nullptr,
+    const TriggerBindContext* outer_ctx = nullptr);
+
+[[nodiscard]] std::vector<CapturedFromRow> BuildFromTriggerRows(
+    std::span<const FromSourceColumnSchema> schemas, std::span<const SqlValue> result_row);
+
+[[nodiscard]] Status ValidateSubqueryTupleGroupsForRow(
+    const CatalogSnapshotPtr& catalog, const TriggerRowValues& dummy_target,
+    std::string_view target_schema, std::string_view target_qualifier,
+    std::span<SubqueryTupleGroup> groups, std::span<const FromSourceColumnSchema> from_schemas,
+    bool* schema_check, const SessionRegistrationSnapshot* registrations = nullptr,
+    const TriggerBindContext* outer_ctx = nullptr);
+
+[[nodiscard]] Status ValidateSubqueryTupleGroups(
+    const CatalogSnapshotPtr& catalog, const CatalogTable& table, std::string_view target_qualifier,
+    std::span<SubqueryTupleGroup> groups, std::span<const FromSourceColumnSchema> from_schemas,
+    bool* schema_check, const SessionRegistrationSnapshot* registrations = nullptr,
+    const TriggerBindContext* outer_ctx = nullptr);
+
+[[nodiscard]] Result<std::vector<IgnoredOuterColumn>> CollectIgnoredOuterSubqueryColumns(
+    const SessionAuthorizerState* authorizer, const CatalogSnapshotPtr& catalog,
+    std::string_view with_sql, const FormattedUpdateFrom& join_from,
+    std::span<const SubqueryTupleGroup> groups, const char* trigger_or_view,
+    const SessionRegistrationSnapshot* registrations = nullptr,
+    const TriggerBindContext* outer_ctx = nullptr);
+
+void ApplyIgnoredColumnsMask(TriggerRowValues& row, std::string_view schema_name,
+                             std::string_view table_name,
+                             std::span<const IgnoredOuterColumn> ignored_cols);
 
 [[nodiscard]] Result<PreparedReturning> BuildPreparedReturning(
     std::string_view full_sql, const SyntaxTree& tree, const std::optional<WithClause>& with_clause,
@@ -238,9 +366,13 @@ struct TableUpdateFrame {
   bool is_top_level = false;
   std::vector<std::string> updated_cols{};
   std::vector<TableUpdateTarget> targets{};
+  std::vector<SubqueryTupleGroup> subquery_tuples{};
   std::vector<RowKey> matched_keys{};
+  bool has_precomputed_rhs = false;
+  std::vector<std::vector<SqlValue>> precomputed_rhs_rows{};
   std::string eval_prefix{};  // "WITH ... SELECT <exprs> FROM <tbl> [AS a] WHERE [<rid> = | ]"
   std::string alias_name{};
+  std::vector<IgnoredOuterColumn> ignored_outer_cols{};
   std::vector<SqlValue> bound_parameters{};
   std::optional<PreparedReturning> returning{};
   std::optional<TriggerRowValues> outer_old_row{};

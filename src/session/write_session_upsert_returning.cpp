@@ -192,31 +192,6 @@ struct NormalizedToken {
   return has_subquery;
 }
 
-[[nodiscard]] Status ValidateBoundSelectHasNoAggOrWindow(const BoundSelect& bound_select,
-                                                         std::string_view context_label) {
-  const BoundQuery& root = bound_select.root_query();
-  if (root.window != nullptr) {
-    return std::unexpected(TriggerError(
-        ErrorCode::Generic, "misuse of window function in " + std::string{context_label}));
-  }
-  if (root.core_count > 0U && root.core_begin < bound_select.query_cores().size()) {
-    const auto* core = std::get_if<BoundSelectCore>(&bound_select.query_cores()[root.core_begin]);
-    if (core != nullptr) {
-      if (core->aggregate.has_value()) {
-        return std::unexpected(TriggerError(
-            ErrorCode::Generic, "misuse of aggregate in " + std::string{context_label}));
-      }
-      for (const BoundTableSource& src : core->table_sources) {
-        if (src.subquery.has_value() && bound_select.query(*src.subquery).window != nullptr) {
-          return std::unexpected(TriggerError(
-              ErrorCode::Generic, "misuse of window function in " + std::string{context_label}));
-        }
-      }
-    }
-  }
-  return {};
-}
-
 [[nodiscard]] Status ValidateUpsertTargetWhere(const SyntaxTree& tree,
                                                const CatalogSnapshotPtr& catalog, TableId table_id,
                                                ExpressionId target_where, bool* schema_check,
@@ -290,28 +265,26 @@ struct NormalizedToken {
       .conflict_override = ConflictAction::Abort,
   };
 
+  auto expanded = ExpandTableUpdateAssignments(
+      full_sql, tree, *catalog, table_id, clause.update_assignments, with_sql, param_occurrences);
+  if (!expanded.has_value()) {
+    return std::unexpected(std::move(expanded.error()));
+  }
   std::string probe_sql = with_sql + "SELECT ";
-  for (std::size_t i = 0; i < clause.update_assignments.size(); ++i) {
-    const UpdateAssignment& a = clause.update_assignments[i];
-    auto cname = DequoteIdent(tree, a.column);
-    if (!cname.has_value()) {
-      return std::unexpected(std::move(cname.error()));
-    }
-    const auto col_found = catalog->FindColumn(table_id, *cname);
-    if (col_found.has_value()) {
-      if (table.columns[col_found->value].is_generated()) {
-        return std::unexpected(TriggerError(
-            ErrorCode::Generic,
-            "cannot UPDATE generated column \"" + table.columns[col_found->value].name + "\""));
+  if (expanded->scalar_eval_count == 0U) {
+    probe_sql.append("1");
+  } else {
+    bool first = true;
+    for (const TableUpdateTarget& t : expanded->targets) {
+      if (t.from_subquery_tuple) {
+        continue;
       }
-    } else if (table.without_rowid || !IsRowIdAliasName(*cname)) {
-      return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *cname));
+      if (!first) {
+        probe_sql.append(", ");
+      }
+      first = false;
+      probe_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences, t.expr_span));
     }
-    if (i > 0U) {
-      probe_sql.append(", ");
-    }
-    probe_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
-                                                  tree.expression(a.expression).span));
   }
   probe_sql.append(" FROM " + QualifiedTableSql(*catalog, table) + alias_sql);
   if (const auto where_id = clause.update_where; where_id.has_value()) {
@@ -332,7 +305,26 @@ struct NormalizedToken {
     }
     return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
   }
-  return ValidateBoundSelectHasNoAggOrWindow(std::get<BoundSelect>(*bound), "DO UPDATE");
+  if (auto ok = ValidateBoundSelectHasNoAggOrWindow(std::get<BoundSelect>(*bound), "DO UPDATE");
+      !ok.has_value()) {
+    return ok;
+  }
+  if (!expanded->subquery_tuples.empty()) {
+    std::string target_qual = table.name;
+    if (ins.alias.has_value()) {
+      auto decoded = DequoteIdent(tree, *ins.alias);
+      if (decoded.has_value()) {
+        target_qual = std::move(*decoded);
+      }
+    }
+    if (auto ok =
+            ValidateSubqueryTupleGroups(catalog, table, target_qual, expanded->subquery_tuples, {},
+                                        schema_check, registrations, &excl_ctx);
+        !ok.has_value()) {
+      return ok;
+    }
+  }
+  return {};
 }
 
 struct ResolvedUpsertTarget {
@@ -745,54 +737,37 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
         .is_do_update = clause.is_do_update,
     };
     if (clause.is_do_update) {
-      prepared.updated_cols.reserve(clause.update_assignments.size());
-      prepared.targets.reserve(clause.update_assignments.size());
-      std::string eval_prefix = with_sql + "SELECT ";
-      for (std::size_t i = 0; i < clause.update_assignments.size(); ++i) {
-        const UpdateAssignment& a = clause.update_assignments[i];
-        auto cname = DequoteIdent(tree, a.column);
-        if (!cname.has_value()) {
-          return std::unexpected(std::move(cname.error()));
+      auto expanded =
+          ExpandTableUpdateAssignments(full_sql, tree, *catalog, table_id,
+                                       clause.update_assignments, with_sql, param_occurrences);
+      if (!expanded.has_value()) {
+        return std::unexpected(std::move(expanded.error()));
+      }
+      prepared.updated_cols = std::move(expanded->updated_cols);
+      prepared.targets = std::move(expanded->targets);
+      prepared.subquery_tuples = std::move(expanded->subquery_tuples);
+      if (expanded->scalar_eval_count > 0U) {
+        std::string eval_prefix = with_sql + "SELECT ";
+        bool first = true;
+        for (const TableUpdateTarget& t : prepared.targets) {
+          if (t.from_subquery_tuple) {
+            continue;
+          }
+          if (!first) {
+            eval_prefix.append(", ");
+          }
+          first = false;
+          eval_prefix.append(
+              RewriteSpanWithIndexedParams(full_sql, param_occurrences, t.expr_span));
         }
-        prepared.updated_cols.push_back(*cname);
-        if (const auto found = catalog->FindColumn(table_id, *cname); found.has_value()) {
-          if (table.columns[found->value].is_generated()) {
-            return std::unexpected(TriggerError(
-                ErrorCode::Generic,
-                "cannot UPDATE generated column \"" + table.columns[found->value].name + "\""));
-          }
-          prepared.targets.push_back(TableUpdateTarget{
-              .column = found->value,
-              .is_rowid = table.rowid_alias.has_value() && *table.rowid_alias == *found,
-              .expr_span = tree.expression(a.expression).span,
-          });
-        } else if (!table.without_rowid && IsRowIdAliasName(*cname)) {
-          prepared.targets.push_back(TableUpdateTarget{
-              .column = table.rowid_alias.has_value()
-                            ? std::optional<std::size_t>{table.rowid_alias->value}
-                            : std::nullopt,
-              .is_rowid = true,
-              .expr_span = tree.expression(a.expression).span,
-          });
-          if (table.rowid_alias.has_value()) {
-            prepared.updated_cols.push_back(table.columns[table.rowid_alias->value].name);
-          }
+        if (table.without_rowid) {
+          eval_prefix.append(" FROM " + QualifiedTableSql(*catalog, table) + alias_sql + " WHERE ");
         } else {
-          return std::unexpected(TriggerError(ErrorCode::Generic, "no such column: " + *cname));
+          eval_prefix.append(" FROM " + QualifiedTableSql(*catalog, table) + alias_sql + " WHERE " +
+                             *rowid_ref + " = ");
         }
-        if (i > 0U) {
-          eval_prefix.append(", ");
-        }
-        eval_prefix.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
-                                                        tree.expression(a.expression).span));
+        prepared.eval_prefix = std::move(eval_prefix);
       }
-      if (table.without_rowid) {
-        eval_prefix.append(" FROM " + QualifiedTableSql(*catalog, table) + alias_sql + " WHERE ");
-      } else {
-        eval_prefix.append(" FROM " + QualifiedTableSql(*catalog, table) + alias_sql + " WHERE " +
-                           *rowid_ref + " = ");
-      }
-      prepared.eval_prefix = std::move(eval_prefix);
       if (const auto where_id = clause.update_where; where_id.has_value()) {
         prepared.update_where_sql = RewriteSpanWithIndexedParams(full_sql, param_occurrences,
                                                                  tree.expression(*where_id).span);
@@ -843,7 +818,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
   std::int64_t effective_rowid = table.without_rowid ? -1 : candidate_rowid.value_or(1);
   if (!table.without_rowid && !explicit_rowid_supplied) {
     const std::string max_sql = "SELECT COALESCE(MAX(" + *rowid_ref + "), 0) FROM " +
-                                QualifiedTargetSql(*ctx_.catalog, table.name);
+                                QualifiedTableSql(*ctx_.catalog, table);
     auto max_res = ExecuteSubSelect(max_sql, {}, nullptr);
     if (!max_res.has_value()) {
       return std::unexpected(std::move(max_res.error()));
@@ -943,7 +918,7 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
       return std::optional<UpsertConflictHit>{};
     }
     const std::string sql = "SELECT " + *rowid_ref + " FROM " +
-                            QualifiedTargetSql(*ctx_.catalog, table.name) + " WHERE " + *rowid_ref +
+                            QualifiedTableSql(*ctx_.catalog, table) + " WHERE " + *rowid_ref +
                             " = " + std::to_string(effective_rowid) + " LIMIT 1";
     auto found = ExecuteSubSelect(sql, {}, nullptr);
     if (!found.has_value()) {
@@ -1013,8 +988,8 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
           SliceSpan(def_tree, def_tree.expression(idx.partial_predicate->expression).span)};
     }
     bool any_null = false;
-    std::string sql = "SELECT " + *rowid_ref + " FROM " +
-                      QualifiedTargetSql(*ctx_.catalog, table.name) + " WHERE ";
+    std::string sql =
+        "SELECT " + *rowid_ref + " FROM " + QualifiedTableSql(*ctx_.catalog, table) + " WHERE ";
     std::vector<SqlValue> params;
     params.reserve(idx.key_term_count);
     for (std::size_t t = 0; t < idx.key_term_count; ++t) {

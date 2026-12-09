@@ -650,6 +650,75 @@ Status AstValidator::ValidateReturningClause(std::span<const ResultColumn> retur
   return {};
 }
 
+Status AstValidator::ValidateUpdateAssignment(const UpdateAssignment& assignment,
+                                              SourceSpan owner_span, ByteOffset& previous_end) {
+  const Status span_status = ValidateContainedSpan(assignment.span, owner_span);
+  if (!span_status.has_value()) {
+    return span_status;
+  }
+  if (assignment.span.begin() < previous_end) {
+    return Misuse("update assignments must be in source order");
+  }
+  const Status column_status = ValidateContainedSpan(assignment.column, assignment.span);
+  if (!column_status.has_value()) {
+    return column_status;
+  }
+  ByteOffset lhs_end = assignment.column.end();
+  if (assignment.columns.empty()) {
+    if (assignment.column.begin() != assignment.span.begin()) {
+      return Misuse("update assignment must begin with its column");
+    }
+    if (!assignment.tuple_expressions.empty()) {
+      return Misuse("single-column update assignment must not have tuple expressions");
+    }
+  } else {
+    if (assignment.column != assignment.columns.front()) {
+      return Misuse("column-list assignment column must match its first entry");
+    }
+    ByteOffset col_prev = assignment.span.begin();
+    for (const SourceSpan col : assignment.columns) {
+      const Status cs = ValidateContainedSpan(col, assignment.span);
+      if (!cs.has_value()) {
+        return cs;
+      }
+      if (col.empty() || col.begin() < col_prev) {
+        return Misuse("update assignment column list must be in source order");
+      }
+      col_prev = col.end();
+    }
+    lhs_end = col_prev;
+  }
+  if (!assignment.tuple_expressions.empty()) {
+    if (assignment.expression != assignment.tuple_expressions.front()) {
+      return Misuse("tuple assignment expression must match its first entry");
+    }
+    ByteOffset expr_prev = lhs_end;
+    for (const ExpressionId expr_id : assignment.tuple_expressions) {
+      const Status expr_status = ReferenceExpression(expr_id, assignment.span, std::nullopt);
+      if (!expr_status.has_value()) {
+        return expr_status;
+      }
+      const SourceSpan expr_span = expressions_[expr_id.value].span;
+      if (expr_span.begin() < expr_prev) {
+        return Misuse("tuple assignment expressions must be in source order");
+      }
+      expr_prev = expr_span.end();
+    }
+  } else {
+    const Status expression_status =
+        ReferenceExpression(assignment.expression, assignment.span, std::nullopt);
+    if (!expression_status.has_value()) {
+      return expression_status;
+    }
+    const SourceSpan expression_span = expressions_[assignment.expression.value].span;
+    if (lhs_end > expression_span.begin() || expression_span.end() != assignment.span.end()) {
+      return Misuse("update assignment spans are not ordered");
+    }
+  }
+  previous_end = assignment.span.end();
+  return {};
+}
+
 Status AstValidator::ValidateUpsertClause(const UpsertClause& upsert, SourceSpan statement_span,
                                           ByteOffset& previous_end) {
   const Status span_status = ValidateContainedSpan(upsert.span, statement_span);
@@ -681,26 +750,10 @@ Status AstValidator::ValidateUpsertClause(const UpsertClause& upsert, SourceSpan
     }
     ByteOffset assign_end = upsert.span.begin();
     for (const UpdateAssignment& assignment : upsert.update_assignments) {
-      const Status a_span = ValidateContainedSpan(assignment.span, upsert.span);
-      if (!a_span.has_value()) {
-        return a_span;
+      const Status a_status = ValidateUpdateAssignment(assignment, upsert.span, assign_end);
+      if (!a_status.has_value()) {
+        return a_status;
       }
-      const Status c_span = ValidateContainedSpan(assignment.column, assignment.span);
-      if (!c_span.has_value()) {
-        return c_span;
-      }
-      if (assignment.span.begin() < assign_end) {
-        return Misuse("UPSERT update assignments must be in source order");
-      }
-      if (assignment.column.begin() != assignment.span.begin()) {
-        return Misuse("UPSERT assignment must begin with its column");
-      }
-      const Status expr_status =
-          ReferenceExpression(assignment.expression, assignment.span, std::nullopt);
-      if (!expr_status.has_value()) {
-        return expr_status;
-      }
-      assign_end = assignment.span.end();
     }
     if (upsert.update_where.has_value()) {
       const Status uw_status = ReferenceExpression(*upsert.update_where, upsert.span, std::nullopt);
@@ -876,36 +929,117 @@ Status AstValidator::ValidateUpdate(const UpdateStatement& update, bool is_root)
     return Misuse("update statement requires at least one assignment");
   }
   ByteOffset previous_end = update.table.span.end();
+  if (update.alias.has_value()) {
+    const Status alias_status = ValidateContainedSpan(*update.alias, update.span);
+    if (!alias_status.has_value()) {
+      return alias_status;
+    }
+    if (update.alias->begin() < previous_end) {
+      return Misuse("update alias must follow its table name");
+    }
+    previous_end = update.alias->end();
+  }
   const Status hint_status = ValidateIndexHint(update.index_hint, update.span, previous_end);
   if (!hint_status.has_value()) {
     return hint_status;
   }
   for (const UpdateAssignment& assignment : update.assignments) {
-    const Status span_status = ValidateContainedSpan(assignment.span, update.span);
-    if (!span_status.has_value()) {
-      return span_status;
+    const Status assign_status = ValidateUpdateAssignment(assignment, update.span, previous_end);
+    if (!assign_status.has_value()) {
+      return assign_status;
     }
-    const Status column_status = ValidateContainedSpan(assignment.column, assignment.span);
-    if (!column_status.has_value()) {
-      return column_status;
+  }
+  if (!update.from.empty()) {
+    if (update.from.size() > kMaximumSelectSources) {
+      return Misuse("update FROM source count exceeds the join limit");
     }
-    if (assignment.span.begin() < previous_end) {
-      return Misuse("update assignments must be in source order");
+    if (!update.from_span.has_value()) {
+      return Misuse("update FROM clause is missing its span");
     }
-    if (assignment.column.begin() != assignment.span.begin()) {
-      return Misuse("update assignment must begin with its column");
+    const Status from_span_status = ValidateContainedSpan(*update.from_span, update.span);
+    if (!from_span_status.has_value()) {
+      return from_span_status;
     }
-    const Status expression_status =
-        ReferenceExpression(assignment.expression, assignment.span, std::nullopt);
-    if (!expression_status.has_value()) {
-      return expression_status;
+    if (update.from_span->begin() < previous_end) {
+      return Misuse("update FROM clause must follow assignments");
     }
-    const SourceSpan expression_span = expressions_[assignment.expression.value].span;
-    if (assignment.column.end() > expression_span.begin() ||
-        expression_span.end() != assignment.span.end()) {
-      return Misuse("update assignment spans are not ordered");
+    ByteOffset from_end = update.from_span->begin();
+    for (std::size_t index = 0U; index < update.from.size(); ++index) {
+      const TableSource& source = update.from[index];
+      const Status source_status = ValidateTableSource(source, *update.from_span);
+      if (!source_status.has_value()) {
+        return source_status;
+      }
+      if (source.span.begin() < from_end) {
+        return Misuse("update FROM clause is out of order");
+      }
+      if (index == 0U) {
+        if (source.join != SourceJoinKind::First || source.join_span.has_value() ||
+            source.natural) {
+          return Misuse("first update FROM source has a join operator");
+        }
+      } else {
+        if ((source.join != SourceJoinKind::Comma && source.join != SourceJoinKind::Cross &&
+             source.join != SourceJoinKind::Inner && source.join != SourceJoinKind::Left &&
+             source.join != SourceJoinKind::Right && source.join != SourceJoinKind::Full) ||
+            !source.join_span.has_value()) {
+          return Misuse("joined update FROM source has an invalid operator");
+        }
+        const Status joined_span = ValidateContainedSpan(*source.join_span, *update.from_span);
+        if (!joined_span.has_value()) {
+          return joined_span;
+        }
+        if (source.join_span->empty() || source.join_span->begin() < from_end ||
+            source.join_span->end() > source.span.begin()) {
+          return Misuse("update FROM join operator is out of order");
+        }
+      }
+      from_end = source.span.end();
+      if (source.using_clause.has_value()) {
+        if (source.on.has_value()) {
+          return Misuse("source cannot have both ON and USING clauses");
+        }
+        const JoinUsingClause& using_clause = *source.using_clause;
+        const Status using_status = ValidateContainedSpan(using_clause.span, source.span);
+        if (!using_status.has_value()) {
+          return using_status;
+        }
+        const ByteOffset source_target_end =
+            source.subquery_span.has_value() ? source.subquery_span->end() : source.name.span.end();
+        const ByteOffset source_name_end =
+            source.alias.has_value() ? source.alias->end() : source_target_end;
+        if (using_clause.columns.empty() || using_clause.span.begin() < source_name_end) {
+          return Misuse("source USING clause is empty or out of order");
+        }
+        ByteOffset column_end = using_clause.span.begin();
+        for (const SourceSpan column : using_clause.columns) {
+          const Status col_status = ValidateContainedSpan(column, using_clause.span);
+          if (!col_status.has_value()) {
+            return col_status;
+          }
+          if (column.empty() || column.begin() < column_end) {
+            return Misuse("source USING columns are empty or out of order");
+          }
+          column_end = column.end();
+        }
+      }
+      if (source.on.has_value()) {
+        const Status on_status = ReferenceExpression(*source.on, source.span, std::nullopt);
+        if (!on_status.has_value()) {
+          return on_status;
+        }
+        const ByteOffset source_target_end =
+            source.subquery_span.has_value() ? source.subquery_span->end() : source.name.span.end();
+        const ByteOffset source_name_end =
+            source.alias.has_value() ? source.alias->end() : source_target_end;
+        if (expressions_[source.on->value].span.begin() < source_name_end) {
+          return Misuse("source ON condition is out of order");
+        }
+      }
     }
-    previous_end = assignment.span.end();
+    previous_end = update.from_span->end();
+  } else if (update.from_span.has_value()) {
+    return Misuse("empty update FROM clause must not carry a span");
   }
   if (update.where.has_value()) {
     const Status where_status = ReferenceExpression(*update.where, update.span, std::nullopt);
@@ -952,6 +1086,17 @@ Status AstValidator::ValidateDelete(const DeleteStatement& delete_statement, boo
     return table_status;
   }
   ByteOffset previous_end = delete_statement.table.span.end();
+  if (delete_statement.alias.has_value()) {
+    const Status alias_status =
+        ValidateContainedSpan(*delete_statement.alias, delete_statement.span);
+    if (!alias_status.has_value()) {
+      return alias_status;
+    }
+    if (delete_statement.alias->begin() < previous_end) {
+      return Misuse("delete alias must follow its table name");
+    }
+    previous_end = delete_statement.alias->end();
+  }
   const Status hint_status =
       ValidateIndexHint(delete_statement.index_hint, delete_statement.span, previous_end);
   if (!hint_status.has_value()) {

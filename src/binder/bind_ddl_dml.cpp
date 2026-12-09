@@ -533,8 +533,59 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, update.span,
                                        "RETURNING requires session execution"));
   }
-  if (auto source = PublishMutationSource(*target); !source.has_value()) {
+  if (!update.from.empty()) {
+    return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, update.span,
+                                       "UPDATE FROM requires session execution"));
+  }
+  if (auto source = PublishMutationSource(*target, update.alias); !source.has_value()) {
     return std::unexpected(std::move(source.error()));
+  }
+
+  struct FlatAssignment {
+    SourceSpan column;
+    ExpressionId expression;
+  };
+  std::vector<FlatAssignment> flat_assignments;
+  flat_assignments.reserve(update.assignments.size());
+  for (const UpdateAssignment& assignment : update.assignments) {
+    if (!assignment.is_column_list()) {
+      flat_assignments.push_back(FlatAssignment{
+          .column = assignment.column,
+          .expression = assignment.expression,
+      });
+      continue;
+    }
+    if (!assignment.tuple_expressions.empty()) {
+      if (assignment.tuple_expressions.size() != assignment.columns.size()) {
+        return std::unexpected(
+            BinderError(BindErrorCode::InvalidInput, assignment.span,
+                        std::to_string(assignment.columns.size()) + " columns assigned " +
+                            std::to_string(assignment.tuple_expressions.size()) + " values"));
+      }
+      for (std::size_t ci = 0U; ci < assignment.columns.size(); ++ci) {
+        flat_assignments.push_back(FlatAssignment{
+            .column = assignment.columns[ci],
+            .expression = assignment.tuple_expressions[ci],
+        });
+      }
+      continue;
+    }
+    if (assignment.columns.size() == 1U) {
+      flat_assignments.push_back(FlatAssignment{
+          .column = assignment.columns.front(),
+          .expression = assignment.expression,
+      });
+      continue;
+    }
+    const Expression& unwrapped = UnparenthesizedExpression(tree_, assignment.expression);
+    if (std::holds_alternative<SubqueryExpression>(unwrapped.payload)) {
+      return std::unexpected(
+          BinderError(BindErrorCode::UnsupportedFeature, assignment.span,
+                      "multi-column subquery assignment requires session execution"));
+    }
+    return std::unexpected(
+        BinderError(BindErrorCode::InvalidInput, assignment.span,
+                    std::to_string(assignment.columns.size()) + " columns assigned 1 values"));
   }
 
   auto output = std::make_unique<BoundUpdate::Impl>();
@@ -544,9 +595,9 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
                          : update.conflict;
   output->target.check_source_column_begin = 0U;
   output->target.check_source_id = source_scope_.table_sources.front().id;
-  output->assignments.reserve(update.assignments.size());
+  output->assignments.reserve(flat_assignments.size());
   std::optional<std::size_t> missing_target;
-  for (const UpdateAssignment& assignment : update.assignments) {
+  for (const FlatAssignment& assignment : flat_assignments) {
     auto field = LookupMutationField(output->target, assignment.column);
     if (!field.has_value()) {
       return std::unexpected(std::move(field.error()));
@@ -581,8 +632,8 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
     return field.column->value + 1U;
   };
   std::optional<std::pair<std::size_t, BindError>> value_error;
-  for (std::size_t index = 0; index < update.assignments.size(); ++index) {
-    const UpdateAssignment& assignment = update.assignments[index];
+  for (std::size_t index = 0; index < flat_assignments.size(); ++index) {
+    const FlatAssignment& assignment = flat_assignments[index];
     BoundUpdateAssignment& bound = output->assignments[index];
     BindScope scope{
         .source_columns = true,
@@ -666,7 +717,7 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
     return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, delete_statement.span,
                                        "RETURNING requires session execution"));
   }
-  if (auto source = PublishMutationSource(*target); !source.has_value()) {
+  if (auto source = PublishMutationSource(*target, delete_statement.alias); !source.has_value()) {
     return std::unexpected(std::move(source.error()));
   }
 
@@ -1146,16 +1197,25 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
   return target;
 }
 
-BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTarget& target) {
+BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTarget& target,
+                                                          std::optional<SourceSpan> alias) {
   auto id = AllocateSourceId(target.span);
   if (!id.has_value()) {
     return std::unexpected(std::move(id.error()));
+  }
+  std::optional<std::string> decoded_alias;
+  if (alias.has_value()) {
+    auto decoded = Dequote(*alias);
+    if (!decoded.has_value()) {
+      return std::unexpected(std::move(decoded.error()));
+    }
+    decoded_alias = std::move(*decoded);
   }
   const CatalogTable& table = catalog_->table(target.table);
   source_scope_.states.push_back(SourceState{
       .id = *id,
       .name = table.name,
-      .alias = std::nullopt,
+      .alias = std::move(decoded_alias),
       .table = target.table,
       .schema_table = false,
       .source_column_count = target.columns.size(),

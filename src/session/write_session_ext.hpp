@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_EXT_HPP_
 #define MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_EXT_HPP_
 
+#include <limits>
 #include <string_view>
 
 #include "modern_sqlite/base/result.hpp"
@@ -19,7 +20,9 @@ enum class AuthorizationOutcome : std::uint8_t {
 struct AuthorizeSelectOptions {
   bool emit_select_action = true;
   std::size_t skip_leading_projection_exprs = 0U;
+  std::size_t skip_projection_exprs_from = std::numeric_limits<std::size_t>::max();
   bool skip_table_only_read_check = false;
+  bool skip_last_root_source_table_only_read = false;
   bool skip_root_where_expr = false;
   const char* trigger_or_view = nullptr;
 };
