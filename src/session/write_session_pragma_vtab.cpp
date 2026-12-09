@@ -27,10 +27,6 @@ namespace {
 constexpr std::uint32_t kPragmaArgBound = 1U << 0U;
 constexpr std::uint32_t kPragmaSchemaBound = 1U << 1U;
 
-constexpr std::array<const char*, 5U> kCompileOptions = {
-    "ENABLE_COLUMN_METADATA", "ENABLE_FTS5", "ENABLE_JSON1", "ENABLE_RTREE", "THREADSAFE=1",
-};
-
 constexpr std::array<const char*, 33U> kSupportedPragmaNames = {
     "application_id",
     "busy_timeout",
@@ -847,14 +843,16 @@ Result<std::vector<std::vector<SqlValue>>> ExecuteIntrospectionPragma(
   try {
     std::vector<std::vector<SqlValue>> rows;
     switch (pragma.kind) {
-      case BoundPragmaKind::CompileOptions:
-        rows.reserve(kCompileOptions.size());
-        for (const char* opt : kCompileOptions) {
+      case BoundPragmaKind::CompileOptions: {
+        const auto opts = CompiledOptions();
+        rows.reserve(opts.size());
+        for (const char* opt : opts) {
           std::vector<SqlValue> row;
           row.push_back(SqlValue::Text(opt));
           rows.push_back(std::move(row));
         }
         return rows;
+      }
 
       case BoundPragmaKind::CollationList: {
         std::vector<std::string_view> names;

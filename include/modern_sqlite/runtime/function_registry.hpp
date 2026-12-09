@@ -72,12 +72,16 @@ static_assert(ColumnArgumentUse{} == ColumnArgumentUse::FullValue);
 
 class ScalarFunctionContext final {
  public:
-  explicit ScalarFunctionContext(const Collation& collation) noexcept : collation_(collation) {}
+  explicit ScalarFunctionContext(const Collation& collation,
+                                 ByteCount maximum_value_bytes = ByteCount{1'000'000'000U}) noexcept
+      : collation_(collation), maximum_value_bytes_(maximum_value_bytes) {}
 
   [[nodiscard]] const Collation& collation() const noexcept { return collation_; }
+  [[nodiscard]] ByteCount maximum_value_bytes() const noexcept { return maximum_value_bytes_; }
 
  private:
   const Collation& collation_;
+  ByteCount maximum_value_bytes_;
 };
 
 using ScalarFunctionCallback = Result<SqlValue> (*)(const ScalarFunctionContext&,
@@ -459,6 +463,10 @@ class FunctionRegistry final {
 };
 
 [[nodiscard]] const FunctionRegistry& CoreFunctionRegistry() noexcept;
+
+[[nodiscard]] std::span<const char* const> CompiledOptions() noexcept;
+[[nodiscard]] const char* CompileOptionGet(int index) noexcept;
+[[nodiscard]] bool CompileOptionUsed(std::string_view option_name) noexcept;
 
 }  // namespace modern_sqlite
 

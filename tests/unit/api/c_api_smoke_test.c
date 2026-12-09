@@ -449,6 +449,29 @@ int main(void) {
         return 1;
       }
       sqlite3_finalize(est);
+
+      /* Verify math, concat_ws, unhex, sqlite_version, and ENABLE_MATH_FUNCTIONS in C11. */
+      est = NULL;
+      if (!sqlite3_compileoption_used("ENABLE_MATH_FUNCTIONS") ||
+          check_rc(sqlite3_prepare_v2(
+                       db,
+                       "SELECT sqrt(16), concat_ws('-', 'a', NULL, 'b'), hex(unhex('4849')), "
+                       "sqlite_version()",
+                       -1, &est, NULL),
+                   SQLITE_OK, "prepare math/string scalars") ||
+          check_rc(sqlite3_step(est), SQLITE_ROW, "step math/string scalars") ||
+          sqlite3_column_double(est, 0) != 4.0 || sqlite3_column_text(est, 1) == NULL ||
+          strcmp((const char*)sqlite3_column_text(est, 1), "a-b") != 0 ||
+          sqlite3_column_text(est, 2) == NULL ||
+          strcmp((const char*)sqlite3_column_text(est, 2), "4849") != 0 ||
+          sqlite3_column_text(est, 3) == NULL ||
+          strcmp((const char*)sqlite3_column_text(est, 3), "3.54.0") != 0) {
+        fprintf(stderr, "C11 math/string scalar smoke failure\n");
+        sqlite3_finalize(est);
+        sqlite3_close(db);
+        return 1;
+      }
+      sqlite3_finalize(est);
     }
   }
 

@@ -41,6 +41,7 @@ add_executable(
   unit/runtime/collation_test.cpp
   unit/runtime/fts5_format_test.cpp
   unit/runtime/function_registry_test.cpp
+  unit/runtime/math_string_functions_test.cpp
   unit/runtime/sql_value_test.cpp
   unit/session/concurrency_locking_test.cpp
   unit/session/core_expressions_test.cpp
