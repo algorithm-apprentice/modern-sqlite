@@ -1393,6 +1393,9 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .collation_name = coll_name,
           .catalog_column = std::nullopt,
           .hidden = col.hidden,
+          .origin_database = std::string_view{"main"},
+          .origin_table = InternSourceString(std::string{definition.name}),
+          .origin_column = col_name,
       });
     }
   } else if (recursive_source) {
@@ -1450,6 +1453,30 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           collation_name = InternSourceString(impl_->collations[collation->value()].name);
         }
       }
+      std::optional<std::string_view> origin_db;
+      std::optional<std::string_view> origin_tbl;
+      std::optional<std::string_view> origin_col;
+      if (definition.schema_table_db_index.has_value()) {
+        const std::string_view schema_db =
+            catalog_->SchemaNameForDatabase(*definition.schema_table_db_index)
+                .value_or(catalog_->schema_name());
+        origin_db = InternSourceString(std::string{schema_db});
+        origin_tbl = (*definition.schema_table_db_index == kTempDatabaseIndex)
+                         ? std::string_view{"sqlite_temp_master"}
+                         : std::string_view{"sqlite_master"};
+        origin_col = column_name;
+      } else if (subquery.recursive == nullptr) {
+        if (const auto& db = subquery.output_columns[index].database_name; db.has_value()) {
+          origin_db = InternSourceString(*db);
+        }
+        if (const auto& tbl = subquery.output_columns[index].table_name; tbl.has_value()) {
+          origin_tbl = InternSourceString(*tbl);
+        }
+        if (const auto& col_origin = subquery.output_columns[index].origin_name;
+            col_origin.has_value()) {
+          origin_col = InternSourceString(*col_origin);
+        }
+      }
       impl_->source_columns.push_back(BoundSourceColumn{
           .source = *source_id,
           .rowid_alias = false,
@@ -1458,9 +1485,18 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .affinity = DerivedColumnAffinity(subquery, index),
           .collation_name = collation_name,
           .catalog_column = std::nullopt,
+          .origin_database = origin_db,
+          .origin_table = origin_tbl,
+          .origin_column = origin_col,
       });
     }
   } else if (table == nullptr) {
+    const std::string_view schema_db =
+        definition.schema_table_db_index.has_value()
+            ? catalog_->SchemaNameForDatabase(*definition.schema_table_db_index)
+                  .value_or(catalog_->schema_name())
+            : catalog_->schema_name();
+    const std::string_view interned_schema_db = InternSourceString(std::string{schema_db});
     for (const SchemaColumnDefinition& column : kSchemaColumns) {
       impl_->source_columns.push_back(BoundSourceColumn{
           .source = *source_id,
@@ -1469,9 +1505,15 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .affinity = column.affinity,
           .collation_name = "BINARY",
           .catalog_column = std::nullopt,
+          .origin_database = interned_schema_db,
+          .origin_table = std::string_view{"sqlite_master"},
+          .origin_column = column.name,
       });
     }
   } else {
+    const std::string_view table_db =
+        catalog_->SchemaNameForDatabase(table->database_index).value_or(table->schema_name);
+    const std::string_view interned_table_db = InternSourceString(std::string{table_db});
     for (std::size_t index = 0; index < table->columns.size(); ++index) {
       const CatalogColumn& column = table->columns[index];
       impl_->source_columns.push_back(BoundSourceColumn{
@@ -1486,6 +1528,9 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .catalog_column = ColumnId{index},
           .catalog_table = definition.table,
           .source_column_begin = column_begin,
+          .origin_database = interned_table_db,
+          .origin_table = table->name,
+          .origin_column = column.name,
       });
     }
   }
@@ -1577,24 +1622,73 @@ void StatementBinder::PopulateImplicitResultMetadata(
   if (const auto* column = std::get_if<BoundColumnExpression>(&bound.payload); column != nullptr) {
     const BoundSourceColumn& source = impl_->source_columns[column->column.value()];
     result.name = std::string{synthetic_name.value_or(source.name)};
+    if (source.origin_database.has_value()) {
+      result.database_name = std::string{*source.origin_database};
+    }
+    if (source.origin_table.has_value()) {
+      result.table_name = std::string{*source.origin_table};
+    }
+    if (source.origin_column.has_value()) {
+      result.origin_name = std::string{*source.origin_column};
+    }
     return;
   }
   if (const auto* rowid = std::get_if<BoundRowIdExpression>(&bound.payload); rowid != nullptr) {
     const auto owner = std::ranges::find(source_scope_.states, rowid->source, &SourceState::id);
     if (owner != source_scope_.states.end()) {
-      const std::optional<TableId>& table_id = owner->table;
-      if (table_id.has_value()) {
+      if (const std::optional<TableId>& table_id = owner->table; table_id.has_value()) {
         const CatalogTable& table = catalog_->table(*table_id);
+        const std::string_view db_name =
+            catalog_->SchemaNameForDatabase(table.database_index).value_or(table.schema_name);
+        result.database_name = std::string{db_name};
+        result.table_name = table.name;
         if (table.rowid_alias.has_value() &&
             table.rowid_alias->value < owner->source_column_count) {
           const BoundSourceColumn& source =
               impl_->source_columns[owner->source_column_begin + table.rowid_alias->value];
           result.name = std::string{synthetic_name.value_or(source.name)};
+          result.origin_name = std::string{source.name};
           return;
         }
+        result.origin_name = "rowid";
+      } else if (owner->virtual_table) {
+        result.database_name = "main";
+        result.table_name = owner->name;
+        result.origin_name = "rowid";
+      } else if (owner->schema_table) {
+        result.database_name = std::string{catalog_->schema_name()};
+        result.table_name = "sqlite_master";
+        result.origin_name = "rowid";
       }
     }
     result.name = std::string{synthetic_name.value_or("rowid")};
+    return;
+  }
+  if (const auto* aff = std::get_if<BoundAffinityExpression>(&bound.payload); aff != nullptr) {
+    if (catalog_ != nullptr && aff->catalog_table.value < catalog_->tables().size()) {
+      const CatalogTable& table = catalog_->table(aff->catalog_table);
+      if (aff->catalog_column.value < table.columns.size()) {
+        const CatalogColumn& col = table.columns[aff->catalog_column.value];
+        const std::string_view db_name =
+            catalog_->SchemaNameForDatabase(table.database_index).value_or(table.schema_name);
+        result.database_name = std::string{db_name};
+        result.table_name = table.name;
+        result.origin_name = col.name;
+        result.name = std::string{synthetic_name.value_or(col.name)};
+        return;
+      }
+    }
+  }
+  if (const auto* subquery = std::get_if<BoundSubqueryExpression>(&bound.payload);
+      subquery != nullptr && Query(subquery->query).destination == BoundQueryDestination::Scalar) {
+    const BoundQuery& scalar_query = Query(subquery->query);
+    if (!scalar_query.output_columns.empty()) {
+      const BoundResultColumn& scalar_col = scalar_query.output_columns.front();
+      result.database_name = scalar_col.database_name;
+      result.table_name = scalar_col.table_name;
+      result.origin_name = scalar_col.origin_name;
+    }
+    result.name = std::string{synthetic_name.value_or(SpanText(span))};
     return;
   }
   result.name = std::string{synthetic_name.value_or(SpanText(span))};

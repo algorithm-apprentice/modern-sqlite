@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -29,11 +30,8 @@
 namespace modern_sqlite::c_api_detail {
 namespace {
 
-constexpr std::array<const char*, 4U> kCompileOptions = {
-    "ENABLE_FTS5",
-    "ENABLE_JSON1",
-    "ENABLE_RTREE",
-    "THREADSAFE=1",
+constexpr std::array<const char*, 5U> kCompileOptions = {
+    "ENABLE_COLUMN_METADATA", "ENABLE_FTS5", "ENABLE_JSON1", "ENABLE_RTREE", "THREADSAFE=1",
 };
 
 struct alignas(std::max_align_t) AllocHeader {
@@ -45,6 +43,12 @@ constexpr std::uint64_t kAllocMagic = 0x4D53514C414C4C4FULL;
 
 std::atomic<std::int64_t> g_memory_used{0};
 std::atomic<std::int64_t> g_memory_highwater{0};
+std::atomic<std::int64_t> g_malloc_count{0};
+std::atomic<std::int64_t> g_malloc_count_highwater{0};
+std::atomic<std::int64_t> g_max_malloc_size{0};
+std::mutex g_heap_limit_mutex;
+std::atomic<std::int64_t> g_soft_heap_limit{0};
+std::atomic<std::int64_t> g_hard_heap_limit{0};
 std::atomic<int> g_threading_mode{SQLITE_CONFIG_SERIALIZED};
 std::atomic<bool> g_library_initialized{false};
 
@@ -67,6 +71,48 @@ void RecordMemoryDelta(std::int64_t delta) noexcept {
   std::int64_t high = g_memory_highwater.load(std::memory_order_acquire);
   while (current > high &&
          !g_memory_highwater.compare_exchange_weak(high, current, std::memory_order_acq_rel)) {
+  }
+}
+
+void RecordMallocCountDelta(std::int64_t delta) noexcept {
+  const std::int64_t current = g_malloc_count.fetch_add(delta, std::memory_order_acq_rel) + delta;
+  std::int64_t high = g_malloc_count_highwater.load(std::memory_order_acquire);
+  while (current > high && !g_malloc_count_highwater.compare_exchange_weak(
+                               high, current, std::memory_order_acq_rel)) {
+  }
+}
+
+void RecordMaxAllocSize(std::int64_t size) noexcept {
+  std::int64_t high = g_max_malloc_size.load(std::memory_order_acquire);
+  while (size > high &&
+         !g_max_malloc_size.compare_exchange_weak(high, size, std::memory_order_acq_rel)) {
+  }
+}
+
+[[nodiscard]] bool TryReserveMemoryDelta(std::int64_t delta) noexcept {
+  if (delta <= 0) {
+    RecordMemoryDelta(delta);
+    return true;
+  }
+  const std::int64_t hard = g_hard_heap_limit.load(std::memory_order_acquire);
+  if (hard <= 0) {
+    RecordMemoryDelta(delta);
+    return true;
+  }
+  std::int64_t cur = g_memory_used.load(std::memory_order_acquire);
+  while (true) {
+    if (delta > hard || cur > hard - delta) {
+      return false;
+    }
+    const std::int64_t next = cur + delta;
+    if (g_memory_used.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+      std::int64_t high = g_memory_highwater.load(std::memory_order_acquire);
+      while (next > high &&
+             !g_memory_highwater.compare_exchange_weak(high, next, std::memory_order_acq_rel)) {
+      }
+      return true;
+    }
   }
 }
 
@@ -389,6 +435,47 @@ void MarkLibraryInitialized() noexcept {
   g_library_initialized.store(true, std::memory_order_release);
 }
 
+MemoryAllocationStats QueryMemoryStats(int op, bool reset_highwater) noexcept {
+  MemoryAllocationStats stats;
+  stats.used = g_memory_used.load(std::memory_order_acquire);
+  stats.count = g_malloc_count.load(std::memory_order_acquire);
+  stats.highwater = (reset_highwater && op == SQLITE_STATUS_MEMORY_USED)
+                        ? g_memory_highwater.exchange(stats.used, std::memory_order_acq_rel)
+                        : g_memory_highwater.load(std::memory_order_acquire);
+  stats.count_highwater =
+      (reset_highwater && op == SQLITE_STATUS_MALLOC_COUNT)
+          ? g_malloc_count_highwater.exchange(stats.count, std::memory_order_acq_rel)
+          : g_malloc_count_highwater.load(std::memory_order_acquire);
+  stats.max_alloc = (reset_highwater && op == SQLITE_STATUS_MALLOC_SIZE)
+                        ? g_max_malloc_size.exchange(0, std::memory_order_acq_rel)
+                        : g_max_malloc_size.load(std::memory_order_acquire);
+  return stats;
+}
+
+sqlite3_int64 ConfigureSoftHeapLimit64(sqlite3_int64 limit) noexcept {
+  const std::scoped_lock lock{g_heap_limit_mutex};
+  const std::int64_t prev = g_soft_heap_limit.load(std::memory_order_acquire);
+  if (limit >= 0) {
+    const std::int64_t hard = g_hard_heap_limit.load(std::memory_order_acquire);
+    const std::int64_t effective = (hard > 0 && (limit == 0 || limit > hard)) ? hard : limit;
+    g_soft_heap_limit.store(effective, std::memory_order_release);
+  }
+  return prev;
+}
+
+sqlite3_int64 ConfigureHardHeapLimit64(sqlite3_int64 limit) noexcept {
+  const std::scoped_lock lock{g_heap_limit_mutex};
+  const std::int64_t prev = g_hard_heap_limit.load(std::memory_order_acquire);
+  if (limit >= 0) {
+    g_hard_heap_limit.store(limit, std::memory_order_release);
+    const std::int64_t soft = g_soft_heap_limit.load(std::memory_order_acquire);
+    if (limit < soft || soft == 0) {
+      g_soft_heap_limit.store(limit, std::memory_order_release);
+    }
+  }
+  return prev;
+}
+
 }  // namespace modern_sqlite::c_api_detail
 
 using namespace modern_sqlite;
@@ -552,15 +639,21 @@ void* sqlite3_malloc64(sqlite3_uint64 n) {
   if (n == 0U || n > kMaxAlloc) {
     return nullptr;
   }
+  const auto signed_n = static_cast<std::int64_t>(n);
+  if (!TryReserveMemoryDelta(signed_n)) {
+    return nullptr;
+  }
   const auto total = static_cast<std::size_t>(n) + sizeof(AllocHeader);
   void* const raw = std::malloc(total);
   if (raw == nullptr) {
+    RecordMemoryDelta(-signed_n);
     return nullptr;
   }
   auto* const hdr = static_cast<AllocHeader*>(raw);
   hdr->size = n;
   hdr->magic = kAllocMagic;
-  RecordMemoryDelta(static_cast<std::int64_t>(n));
+  RecordMallocCountDelta(1);
+  RecordMaxAllocSize(signed_n);
   return static_cast<void*>(hdr + 1);
 }
 
@@ -591,15 +684,25 @@ void* sqlite3_realloc64(void* ptr, sqlite3_uint64 n) {
     return nullptr;
   }
   const std::uint64_t old_size = old_hdr->size;
+  const std::int64_t delta = static_cast<std::int64_t>(n) - static_cast<std::int64_t>(old_size);
+  if (delta > 0 && !TryReserveMemoryDelta(delta)) {
+    return nullptr;
+  }
   const auto total = static_cast<std::size_t>(n) + sizeof(AllocHeader);
   void* const raw = std::realloc(old_hdr, total);
   if (raw == nullptr) {
+    if (delta > 0) {
+      RecordMemoryDelta(-delta);
+    }
     return nullptr;
   }
   auto* const new_hdr = static_cast<AllocHeader*>(raw);
   new_hdr->size = n;
   new_hdr->magic = kAllocMagic;
-  RecordMemoryDelta(static_cast<std::int64_t>(n) - static_cast<std::int64_t>(old_size));
+  if (delta < 0) {
+    RecordMemoryDelta(delta);
+  }
+  RecordMaxAllocSize(static_cast<std::int64_t>(n));
   return static_cast<void*>(new_hdr + 1);
 }
 
@@ -612,6 +715,7 @@ void sqlite3_free(void* ptr) {
     const std::uint64_t old_size = hdr->size;
     hdr->magic = 0U;
     RecordMemoryDelta(-static_cast<std::int64_t>(old_size));
+    RecordMallocCountDelta(-1);
     std::free(hdr);
   }
 }

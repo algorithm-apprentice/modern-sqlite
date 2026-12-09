@@ -221,10 +221,17 @@ class Error final {
       const Error& cleanup, std::string_view context,
       std::source_location location = std::source_location::current()) const noexcept;
 
+  [[nodiscard]] Error WithErrorOffset(int offset) const noexcept {
+    Error copy = *this;
+    copy.error_offset_ = offset;
+    return copy;
+  }
+
   [[nodiscard]] ErrorCode code() const noexcept { return code_; }
   [[nodiscard]] int primary_sqlite_code() const noexcept { return ToSqlitePrimaryCode(code_); }
   [[nodiscard]] int sqlite_code() const noexcept { return sqlite_code_; }
   [[nodiscard]] bool is_extended() const noexcept { return sqlite_code_ != primary_sqlite_code(); }
+  [[nodiscard]] int error_offset() const noexcept { return error_offset_; }
   [[nodiscard]] std::string_view message() const noexcept { return message_; }
   [[nodiscard]] const std::source_location& location() const noexcept { return location_; }
   [[nodiscard]] std::string ToString() const;
@@ -236,6 +243,7 @@ class Error final {
 
   ErrorCode code_;
   int sqlite_code_;
+  int error_offset_ = -1;
   std::string message_;
   std::source_location location_;
 };

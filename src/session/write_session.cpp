@@ -703,6 +703,7 @@ struct WriteStatement::Impl final {
     refreshes_catalog = compiled->refreshes_catalog;
     RefreshFastStepEligible();
     ++metadata_version;
+    ++reprepare_count;
     return {};
   }
 
@@ -1619,6 +1620,7 @@ struct WriteStatement::Impl final {
   std::uint64_t compiled_fk_config_generation = 0;
   std::uint64_t compiled_registration_generation = 0;
   std::uint64_t metadata_version = 1U;
+  std::uint64_t reprepare_count = 0U;
   std::size_t cache_slot = session_detail::PreparedReadCache::kNoSlot;
   StatementState lifecycle = StatementState::Ready;
   bool allow_virtual_tables = true;
@@ -1739,6 +1741,21 @@ std::span<const ResultColumnMetadata> WriteStatement::result_columns() const noe
 
 std::uint64_t WriteStatement::metadata_version() const noexcept {
   return valid() ? impl_->metadata_version : 0U;
+}
+
+std::uint64_t WriteStatement::reprepare_count() const noexcept {
+  return valid() ? impl_->reprepare_count : 0U;
+}
+
+std::size_t WriteStatement::memory_used_bytes() const noexcept {
+  if (!valid()) {
+    return 0U;
+  }
+  std::size_t bytes = sizeof(Impl) + impl_->sql.capacity();
+  if (impl_->execution != nullptr && impl_->execution->program != nullptr) {
+    bytes += impl_->execution->program->verification_metrics().owned_bytes;
+  }
+  return bytes;
 }
 
 std::span<const SqlValue> WriteStatement::row() const noexcept {

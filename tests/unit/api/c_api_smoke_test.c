@@ -356,6 +356,70 @@ int main(void) {
     sqlite3_free(ext_err);
   }
 
+  /* Verify Stage F driver metadata, status, URI, error offset, file_control, and VFS C APIs in
+   * pure C11 (both static and shared library boundaries). */
+  {
+    sqlite3_stmt* mst = NULL;
+    const char* dt = NULL;
+    const char* cs = NULL;
+    int nn = 0;
+    int pk = 0;
+    int ai = 0;
+    sqlite3_int64 s_cur = 0;
+    sqlite3_int64 s_hi = 0;
+    int db_cur = 0;
+    int db_hi = 0;
+    sqlite3_vfs* dflt_vfs = NULL;
+    char* vfs_name = NULL;
+    unsigned char rnd[8] = {0};
+
+    if (!sqlite3_compileoption_used("ENABLE_COLUMN_METADATA") || sqlite3_db_name(db, 0) == NULL ||
+        strcmp(sqlite3_db_name(db, 0), "main") != 0 || sqlite3_db_name(db, 1) == NULL ||
+        strcmp(sqlite3_db_name(db, 1), "temp") != 0 ||
+        check_rc(
+            sqlite3_table_column_metadata(db, "main", "items", "name", &dt, &cs, &nn, &pk, &ai),
+            SQLITE_OK, "sqlite3_table_column_metadata") ||
+        dt == NULL || strcmp(dt, "TEXT") != 0 || cs == NULL || strcmp(cs, "C_REV") != 0 ||
+        check_rc(sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &s_cur, &s_hi, 0), SQLITE_OK,
+                 "sqlite3_status64") ||
+        check_rc(sqlite3_db_status(db, SQLITE_DBSTATUS_SCHEMA_USED, &db_cur, &db_hi, 0), SQLITE_OK,
+                 "sqlite3_db_status") ||
+        check_rc(sqlite3_prepare_v2(db, "SELECT id, name FROM items", -1, &mst, NULL), SQLITE_OK,
+                 "prepare metadata smoke") ||
+        sqlite3_column_database_name(mst, 0) == NULL ||
+        strcmp(sqlite3_column_database_name(mst, 0), "main") != 0 ||
+        sqlite3_column_table_name(mst, 0) == NULL ||
+        strcmp(sqlite3_column_table_name(mst, 0), "items") != 0 ||
+        sqlite3_column_origin_name(mst, 0) == NULL ||
+        strcmp(sqlite3_column_origin_name(mst, 0), "id") != 0 ||
+        sqlite3_normalized_sql(mst) == NULL ||
+        sqlite3_stmt_status(mst, SQLITE_STMTSTATUS_MEMUSED, 0) <= 0 ||
+        sqlite3_error_offset(db) != -1 || sqlite3_system_errno(db) != 0) {
+      fprintf(stderr, "C11 driver metadata/status smoke failure\n");
+      sqlite3_finalize(mst);
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_finalize(mst);
+
+    dflt_vfs = sqlite3_vfs_find(NULL);
+    sqlite3_randomness((int)sizeof(rnd), rnd);
+    if (dflt_vfs == NULL ||
+        check_rc(sqlite3_file_control(db, "main", SQLITE_FCNTL_VFSNAME, &vfs_name), SQLITE_OK,
+                 "sqlite3_file_control VFSNAME") ||
+        vfs_name == NULL ||
+        check_rc(sqlite3_db_cacheflush(db), SQLITE_OK, "sqlite3_db_cacheflush") ||
+        check_rc(sqlite3_db_release_memory(db), SQLITE_OK, "sqlite3_db_release_memory") ||
+        sqlite3_soft_heap_limit64(-1) < 0 || sqlite3_hard_heap_limit64(-1) < 0 ||
+        sqlite3_filename_database(sqlite3_db_filename(db, "main")) == NULL) {
+      fprintf(stderr, "C11 VFS/file_control/heap_limit smoke failure\n");
+      sqlite3_free(vfs_name);
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_free(vfs_name);
+  }
+
   rc = sqlite3_close_v2(db);
   if (check_rc(rc, SQLITE_OK, "sqlite3_close_v2")) {
     return 1;

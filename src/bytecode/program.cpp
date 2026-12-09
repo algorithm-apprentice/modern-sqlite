@@ -73,10 +73,14 @@ using bytecode_detail::ReserveBuilderAppend;
 
 [[nodiscard]] std::size_t ColumnOwnedBytes(const ResultColumnMetadata& column) {
   std::size_t result = sizeof(ResultColumnMetadata);
-  const std::size_t declared_type_size =
-      column.declared_type.transform([](const std::string& value) { return value.size(); })
-          .value_or(0);
-  if (!CheckedAdd(column.name.size(), &result) || !CheckedAdd(declared_type_size, &result)) {
+  const auto opt_size = [](const std::optional<std::string>& opt) noexcept -> std::size_t {
+    return opt.has_value() ? opt->size() : 0U;
+  };
+  if (!CheckedAdd(column.name.size(), &result) ||
+      !CheckedAdd(opt_size(column.declared_type), &result) ||
+      !CheckedAdd(opt_size(column.database_name), &result) ||
+      !CheckedAdd(opt_size(column.table_name), &result) ||
+      !CheckedAdd(opt_size(column.origin_name), &result)) {
     return std::numeric_limits<std::size_t>::max();
   }
   return result;

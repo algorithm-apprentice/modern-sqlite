@@ -1221,6 +1221,9 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     std::optional<std::string_view> declared_type{};
     TypeAffinity affinity = sample.properties.affinity;
     std::string_view collation_name = "BINARY";
+    std::optional<std::string_view> origin_db{};
+    std::optional<std::string_view> origin_tbl{};
+    std::optional<std::string_view> origin_col{};
     if (slot.leaf.has_value() && slot.leaf->column.has_value()) {
       const BoundSourceColumn& orig = impl_->source_columns[slot.leaf->column->value()];
       col_name = orig.name;
@@ -1228,6 +1231,9 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
       affinity = orig.affinity;
       collation_name =
           orig.collation_name.empty() ? std::string_view{"BINARY"} : orig.collation_name;
+      origin_db = orig.origin_database;
+      origin_tbl = orig.origin_table;
+      origin_col = orig.origin_column;
     } else if (sample.properties.collation.has_value()) {
       collation_name =
           InternSourceString(impl_->collations[sample.properties.collation->value()].name);
@@ -1239,6 +1245,9 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
         .declared_type = declared_type,
         .affinity = affinity,
         .collation_name = collation_name,
+        .origin_database = origin_db,
+        .origin_table = origin_tbl,
+        .origin_column = origin_col,
     });
     window_output_columns.push_back(BoundResultColumn{
         .expression = slot.expression,
@@ -1247,6 +1256,12 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
                              ? std::optional<std::string>{std::string{*declared_type}}
                              : std::nullopt,
         .affinity = affinity,
+        .database_name = origin_db.has_value() ? std::optional<std::string>{std::string{*origin_db}}
+                                               : std::nullopt,
+        .table_name = origin_tbl.has_value() ? std::optional<std::string>{std::string{*origin_tbl}}
+                                             : std::nullopt,
+        .origin_name = origin_col.has_value() ? std::optional<std::string>{std::string{*origin_col}}
+                                              : std::nullopt,
     });
   }
   for (std::size_t w = 0; w < window_count; ++w) {

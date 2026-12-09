@@ -302,7 +302,10 @@ void RefreshColumnMetadataImpl(sqlite3_stmt& stmt) {
   if (identical) {
     for (std::size_t i = 0U; i < cols.size(); ++i) {
       if (cols[i].name != stmt.column_names[i] ||
-          cols[i].declared_type != stmt.column_decltypes[i]) {
+          cols[i].declared_type != stmt.column_decltypes[i] ||
+          cols[i].database_name != stmt.column_databases[i] ||
+          cols[i].table_name != stmt.column_tables[i] ||
+          cols[i].origin_name != stmt.column_origins[i]) {
         identical = false;
         break;
       }
@@ -315,16 +318,31 @@ void RefreshColumnMetadataImpl(sqlite3_stmt& stmt) {
   // Build replacement vectors before mutating stmt for strong OOM exception safety.
   std::vector<std::string> new_names;
   std::vector<std::optional<std::string>> new_decltypes;
+  std::vector<std::optional<std::string>> new_databases;
+  std::vector<std::optional<std::string>> new_tables;
+  std::vector<std::optional<std::string>> new_origins;
   new_names.reserve(cols.size());
   new_decltypes.reserve(cols.size());
+  new_databases.reserve(cols.size());
+  new_tables.reserve(cols.size());
+  new_origins.reserve(cols.size());
   for (const ResultColumnMetadata& col : cols) {
     new_names.push_back(col.name);
     new_decltypes.push_back(col.declared_type);
+    new_databases.push_back(col.database_name);
+    new_tables.push_back(col.table_name);
+    new_origins.push_back(col.origin_name);
   }
   stmt.column_names = std::move(new_names);
   stmt.column_decltypes = std::move(new_decltypes);
+  stmt.column_databases = std::move(new_databases);
+  stmt.column_tables = std::move(new_tables);
+  stmt.column_origins = std::move(new_origins);
   stmt.column_names_utf16.clear();
   stmt.column_decltypes_utf16.clear();
+  stmt.column_databases_utf16.clear();
+  stmt.column_tables_utf16.clear();
+  stmt.column_origins_utf16.clear();
   stmt.cached_metadata_version = version;
   stmt.column_metadata_populated = true;
 }
@@ -419,30 +437,29 @@ void EnsureRowValuesImpl(sqlite3_stmt& stmt) {
 
 struct ParsedOpenTarget {
   std::string path{};
+  std::string uri_vfs{};
+  std::vector<std::pair<std::string, std::string>> uri_params{};
   bool read_only = false;
   bool create_if_missing = false;
   bool in_memory = false;
 };
 
 [[nodiscard]] int ParseUriFilename(std::string_view uri, ParsedOpenTarget& out) try {
-  // Expects prefix "file:" (already checked). Supports file:path?mode=ro|rw|rwc|memory.
+  // Expects prefix "file:" (already checked). Supports file:path?mode=...&vfs=...&custom=val.
   std::string_view body = uri.substr(5U);
+  if (const std::size_t hpos = body.find('#'); hpos != std::string_view::npos) {
+    body = body.substr(0U, hpos);
+  }
   std::string_view query;
   if (const std::size_t qpos = body.find('?'); qpos != std::string_view::npos) {
     query = body.substr(qpos + 1U);
     body = body.substr(0U, qpos);
-  }
-  if (const std::size_t hpos = body.find('#'); hpos != std::string_view::npos) {
-    body = body.substr(0U, hpos);
   }
   if (body.starts_with("//localhost/")) {
     body.remove_prefix(11U);
   } else if (body.starts_with("///")) {
     body.remove_prefix(2U);
   }
-  // Percent-decode basic %XX escapes in the path.
-  std::string decoded;
-  decoded.reserve(body.size());
   const auto hex_digit = [](char c) -> int {
     if (c >= '0' && c <= '9') {
       return c - '0';
@@ -455,21 +472,29 @@ struct ParsedOpenTarget {
     }
     return -1;
   };
-  for (std::size_t i = 0U; i < body.size(); ++i) {
-    if (body[i] == '%' && i + 2U < body.size()) {
-      const int hi = hex_digit(body[i + 1U]);
-      const int lo = hex_digit(body[i + 2U]);
-      if (hi >= 0 && lo >= 0) {
-        const unsigned int byte_val =
-            (static_cast<unsigned int>(hi) << 4U) | static_cast<unsigned int>(lo);
-        decoded.push_back(static_cast<char>(byte_val));
-        i += 2U;
-        continue;
+  const auto percent_decode = [&](std::string_view in) -> std::string {
+    std::string decoded;
+    decoded.reserve(in.size());
+    for (std::size_t i = 0U; i < in.size(); ++i) {
+      if (in[i] == '%' && i + 2U < in.size()) {
+        const int hi = hex_digit(in[i + 1U]);
+        const int lo = hex_digit(in[i + 2U]);
+        if (hi >= 0 && lo >= 0) {
+          const unsigned int byte_val =
+              (static_cast<unsigned int>(hi) << 4U) | static_cast<unsigned int>(lo);
+          if (byte_val == 0U) {
+            break;
+          }
+          decoded.push_back(static_cast<char>(byte_val));
+          i += 2U;
+          continue;
+        }
       }
+      decoded.push_back(in[i]);
     }
-    decoded.push_back(body[i]);
-  }
-  out.path = std::move(decoded);
+    return decoded;
+  };
+  out.path = percent_decode(body);
   if (out.path == ":memory:" || out.path.empty()) {
     out.in_memory = true;
   }
@@ -480,12 +505,19 @@ struct ParsedOpenTarget {
     const std::string_view pair =
         amp == std::string_view::npos ? query.substr(pos) : query.substr(pos, amp - pos);
     pos = amp == std::string_view::npos ? query.size() : amp + 1U;
-    const std::size_t eq = pair.find('=');
-    if (eq == std::string_view::npos) {
+    if (pair.empty()) {
       continue;
     }
-    const std::string_view key = pair.substr(0U, eq);
-    const std::string_view val = pair.substr(eq + 1U);
+    const std::size_t eq = pair.find('=');
+    if (eq == 0U) {
+      continue;
+    }
+    std::string key = percent_decode(eq == std::string_view::npos ? pair : pair.substr(0U, eq));
+    std::string val =
+        eq == std::string_view::npos ? std::string{} : percent_decode(pair.substr(eq + 1U));
+    if (key.empty()) {
+      continue;
+    }
     if (key == "mode") {
       if (val == "ro") {
         out.read_only = true;
@@ -505,7 +537,10 @@ struct ParsedOpenTarget {
       } else {
         return SQLITE_ERROR;
       }
+    } else if (key == "vfs") {
+      out.uri_vfs = val;
     }
+    out.uri_params.emplace_back(std::move(key), std::move(val));
   }
   return SQLITE_OK;
 } catch (const std::bad_alloc&) {
@@ -661,12 +696,6 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
     return SQLITE_NOMEM;
   }
 
-  if (zVfs != nullptr && zVfs[0] != '\0' && !AsciiCaseInsensitiveEqual(zVfs, "default")) {
-    db->SetError(SQLITE_ERROR, "no such vfs");
-    *ppDb = db.release();
-    return SQLITE_ERROR;
-  }
-
   const auto uflags = static_cast<unsigned int>(flags);
   const bool req_readonly = (uflags & static_cast<unsigned int>(SQLITE_OPEN_READONLY)) != 0U;
   const bool req_readwrite = (uflags & static_cast<unsigned int>(SQLITE_OPEN_READWRITE)) != 0U;
@@ -707,6 +736,20 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
     }
   }
 
+  const char* requested_vfs_name = !target.uri_vfs.empty()
+                                       ? target.uri_vfs.c_str()
+                                       : ((zVfs != nullptr && zVfs[0] != '\0') ? zVfs : nullptr);
+  sqlite3_vfs* selected_vfs = sqlite3_vfs_find(requested_vfs_name);
+  if (selected_vfs == nullptr && requested_vfs_name != nullptr &&
+      AsciiCaseInsensitiveEqual(requested_vfs_name, "default")) {
+    selected_vfs = sqlite3_vfs_find(nullptr);
+  }
+  if (selected_vfs == nullptr) {
+    db->SetError(SQLITE_ERROR, "no such vfs");
+    *ppDb = db.release();
+    return SQLITE_ERROR;
+  }
+
   const std::string_view effective_path =
       target.in_memory ? std::string_view{":memory:"} : std::string_view{target.path};
 
@@ -714,7 +757,24 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
   options.read_only = target.read_only;
   options.create_if_missing = target.create_if_missing;
 
-  auto opened = WriteSession::Open(effective_path, options);
+  Result<WriteSession> opened = std::unexpected(Error::Internal("uninitialized"));
+  std::shared_ptr<CAbiMainFileSlot> main_file_slot;
+  if (!target.in_memory && !IsBuiltinDefaultVfs(selected_vfs)) {
+    std::string uri_for_vfs;
+    try {
+      uri_for_vfs = EncodeSqliteUriFilename(effective_path, target.uri_params);
+      main_file_slot = std::make_shared<CAbiMainFileSlot>();
+    } catch (const std::bad_alloc&) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+      *ppDb = db.release();
+      return SQLITE_NOMEM;
+    }
+    opened = WriteSession::Open(
+        CreateCAbiVfsAdapter(selected_vfs, std::move(uri_for_vfs), flags, main_file_slot),
+        effective_path, options);
+  } else {
+    opened = WriteSession::Open(effective_path, options);
+  }
   const bool ext_res = (uflags & static_cast<unsigned int>(SQLITE_OPEN_EXRESCODE)) != 0U;
   db->extended_result_codes = ext_res;
   if (!opened.has_value()) {
@@ -734,6 +794,15 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
 
   try {
     db->filename.assign(opened->path());
+    db->active_vfs = selected_vfs;
+    db->custom_main_file = std::move(main_file_slot);
+    if (selected_vfs->zName != nullptr) {
+      db->vfs_name.assign(selected_vfs->zName);
+    }
+    if (!target.in_memory && !db->filename.empty()) {
+      db->uri_filename_buf = EncodeSqliteUriFilename(db->filename, target.uri_params);
+      RegisterUriFilename(db->uri_filename_buf.c_str(), db->uri_filename_buf.size());
+    }
   } catch (const std::bad_alloc&) {
     db->SetError(SQLITE_NOMEM, "out of memory");
     *ppDb = db.release();
@@ -927,13 +996,34 @@ const char* sqlite3_db_filename(sqlite3* db,  // NOLINT(misc-const-correctness)
     return nullptr;
   }
   if (zDbName == nullptr || AsciiCaseInsensitiveEqual(zDbName, "main")) {
-    return db->filename.c_str();
+    return !db->uri_filename_buf.empty() ? db->uri_filename_buf.c_str() : db->filename.c_str();
   }
   if (zDbName[0] == '\0') {
     return nullptr;
   }
   const auto path = session->SchemaFilePath(zDbName);
-  return path.has_value() ? *path : nullptr;
+  if (!path.has_value()) {
+    return nullptr;
+  }
+  if ((*path)[0] == '\0') {
+    return *path;
+  }
+  try {
+    const std::string_view sv{*path};
+    for (const auto& existing : db->attached_uri_buffers) {
+      if (existing != nullptr && std::string_view{existing->c_str()} == sv) {
+        return existing->c_str();
+      }
+    }
+    auto encoded = std::make_unique<std::string>(EncodeSqliteUriFilename(sv, {}));
+    db->attached_uri_buffers.reserve(db->attached_uri_buffers.size() + 1U);
+    const char* const ptr = encoded->c_str();
+    RegisterUriFilename(ptr, encoded->size());
+    db->attached_uri_buffers.push_back(std::move(encoded));
+    return ptr;
+  } catch (...) {
+    return *path;
+  }
 }
 
 int sqlite3_db_config(sqlite3* db, int op, ...) {
@@ -1056,7 +1146,7 @@ int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int pr
   auto prepared = session->Prepare(Utf8View{sql_slice}, prep_options);
   if (!prepared.has_value()) {
     const int rc = MapErrorCode(prepared.error().code());
-    db->SetError(rc, prepared.error().message());
+    db->SetError(rc, prepared.error().message(), prepared.error().error_offset());
     return rc;
   }
   if (pzTail != nullptr) {
@@ -1094,6 +1184,11 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   }
   const DbLockGuard lock{pStmt->db};
   const bool was_busy = pStmt->has_row;
+  ++pStmt->stat_vm_steps;
+  if (!pStmt->stepped_since_reset) {
+    pStmt->stepped_since_reset = true;
+    ++pStmt->stat_run_count;
+  }
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
   if (!pStmt->column_values.empty()) {
@@ -1108,6 +1203,7 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
         pStmt->has_row = true;
         return SQLITE_ROW;
       }
+      pStmt->stepped_since_reset = false;
       return SQLITE_DONE;
     }
   }
@@ -1158,6 +1254,7 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   if (pStmt->trace_active) {
     EmitTraceProfileEnd(*pStmt);
   }
+  pStmt->stepped_since_reset = false;
   return SQLITE_DONE;
 }
 
@@ -1170,6 +1267,7 @@ int sqlite3_reset(sqlite3_stmt* pStmt) {
     EmitTraceProfileEnd(*pStmt);
   }
   pStmt->has_row = false;
+  pStmt->stepped_since_reset = false;
   pStmt->column_values_populated = false;
   if (!pStmt->column_values.empty()) {
     pStmt->column_values.clear();

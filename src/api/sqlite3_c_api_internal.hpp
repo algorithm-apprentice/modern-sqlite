@@ -22,6 +22,15 @@
 #include "modern_sqlite/session/write_session.hpp"
 #include "modern_sqlite/text/text.hpp"
 
+namespace modern_sqlite::c_api_detail {
+void UnregisterUriFilename(const char* ptr) noexcept;
+
+struct CAbiMainFileSlot {
+  std::mutex mutex{};
+  sqlite3_file* file = nullptr;
+};
+}  // namespace modern_sqlite::c_api_detail
+
 struct sqlite3_mutex final {
   std::recursive_mutex native{};
   std::atomic<std::uint64_t> owner_tag{0U};
@@ -137,13 +146,24 @@ struct sqlite3_stmt final {
   std::string sql_text{};
   std::vector<std::string> column_names{};
   std::vector<std::optional<std::string>> column_decltypes{};
+  std::vector<std::optional<std::string>> column_databases{};
+  std::vector<std::optional<std::string>> column_tables{};
+  std::vector<std::optional<std::string>> column_origins{};
   std::vector<std::optional<std::u16string>> column_names_utf16{};
   std::vector<std::optional<std::u16string>> column_decltypes_utf16{};
+  std::vector<std::optional<std::u16string>> column_databases_utf16{};
+  std::vector<std::optional<std::u16string>> column_tables_utf16{};
+  std::vector<std::optional<std::u16string>> column_origins_utf16{};
+  std::string normalized_sql_cache{};
   std::vector<std::optional<std::string>> param_names{};
   std::vector<sqlite3_value> column_values{};
   std::uint64_t cached_metadata_version = 0U;
+  std::uint64_t stat_run_count = 0U;
+  std::uint64_t stat_vm_steps = 0U;
+  std::uint64_t stat_reprepare_baseline = 0U;
   int last_rc = SQLITE_OK;
   bool has_row = false;
+  bool stepped_since_reset = false;
   bool column_values_populated = false;
   bool pending_clear_bindings = false;
   bool sql_text_populated = false;
@@ -159,6 +179,10 @@ struct sqlite3_stmt final {
     if (sql_text.capacity() > 4096U) {
       std::string{}.swap(sql_text);
     }
+    normalized_sql_cache.clear();
+    if (normalized_sql_cache.capacity() > 4096U) {
+      std::string{}.swap(normalized_sql_cache);
+    }
     column_names.clear();
     if (column_names.capacity() > 64U) {
       std::vector<std::string>{}.swap(column_names);
@@ -167,6 +191,18 @@ struct sqlite3_stmt final {
     if (column_decltypes.capacity() > 64U) {
       std::vector<std::optional<std::string>>{}.swap(column_decltypes);
     }
+    column_databases.clear();
+    if (column_databases.capacity() > 64U) {
+      std::vector<std::optional<std::string>>{}.swap(column_databases);
+    }
+    column_tables.clear();
+    if (column_tables.capacity() > 64U) {
+      std::vector<std::optional<std::string>>{}.swap(column_tables);
+    }
+    column_origins.clear();
+    if (column_origins.capacity() > 64U) {
+      std::vector<std::optional<std::string>>{}.swap(column_origins);
+    }
     column_names_utf16.clear();
     if (column_names_utf16.capacity() > 64U) {
       std::vector<std::optional<std::u16string>>{}.swap(column_names_utf16);
@@ -174,6 +210,18 @@ struct sqlite3_stmt final {
     column_decltypes_utf16.clear();
     if (column_decltypes_utf16.capacity() > 64U) {
       std::vector<std::optional<std::u16string>>{}.swap(column_decltypes_utf16);
+    }
+    column_databases_utf16.clear();
+    if (column_databases_utf16.capacity() > 64U) {
+      std::vector<std::optional<std::u16string>>{}.swap(column_databases_utf16);
+    }
+    column_tables_utf16.clear();
+    if (column_tables_utf16.capacity() > 64U) {
+      std::vector<std::optional<std::u16string>>{}.swap(column_tables_utf16);
+    }
+    column_origins_utf16.clear();
+    if (column_origins_utf16.capacity() > 64U) {
+      std::vector<std::optional<std::u16string>>{}.swap(column_origins_utf16);
     }
     param_names.clear();
     if (param_names.capacity() > 64U) {
@@ -184,8 +232,12 @@ struct sqlite3_stmt final {
       std::vector<sqlite3_value>{}.swap(column_values);
     }
     cached_metadata_version = 0U;
+    stat_run_count = 0U;
+    stat_vm_steps = 0U;
+    stat_reprepare_baseline = 0U;
     last_rc = SQLITE_OK;
     has_row = false;
+    stepped_since_reset = false;
     column_values_populated = false;
     pending_clear_bindings = false;
     sql_text_populated = false;
@@ -205,12 +257,20 @@ struct sqlite3 final {
   std::vector<std::unique_ptr<sqlite3_stmt>> stmt_pool{};
   void* deserialized_owned_buf = nullptr;
   int last_error_code = SQLITE_OK;
+  int last_error_offset = -1;
+  int last_system_errno = 0;
   std::string last_error_message{};
   mutable std::optional<std::u16string> last_error_message_utf16{};
   bool extended_result_codes = false;
   std::atomic<bool> zombie{false};
   std::size_t active_exec_depth = 0U;
   std::string filename{};
+  std::string uri_filename_buf{};
+  std::vector<std::unique_ptr<std::string>> attached_uri_buffers{};
+  std::string vfs_name{};
+  sqlite3_vfs* active_vfs = nullptr;
+  std::shared_ptr<modern_sqlite::c_api_detail::CAbiMainFileSlot> custom_main_file{};
+  std::vector<std::unique_ptr<std::string>> table_meta_strings{};
   bool in_vtab_connect = false;
   std::optional<modern_sqlite::VirtualTableSchema> pending_vtab_schema{};
   int vtab_on_conflict = SQLITE_ABORT;
@@ -257,6 +317,14 @@ struct sqlite3 final {
     stmt_pool.clear();
     // Destroy session first so module xDisconnect/xDestroy callbacks see intact db members.
     session.reset();
+    if (!uri_filename_buf.empty()) {
+      modern_sqlite::c_api_detail::UnregisterUriFilename(uri_filename_buf.c_str());
+    }
+    for (const auto& buf : attached_uri_buffers) {
+      if (buf != nullptr && !buf->empty()) {
+        modern_sqlite::c_api_detail::UnregisterUriFilename(buf->c_str());
+      }
+    }
     if (deserialized_owned_buf != nullptr) {
       sqlite3_free(deserialized_owned_buf);
       deserialized_owned_buf = nullptr;
@@ -264,6 +332,7 @@ struct sqlite3 final {
   }
 
   void SetOk() noexcept {
+    last_error_offset = -1;
     if (last_error_code != SQLITE_OK || !last_error_message.empty() ||
         last_error_message_utf16.has_value()) {
       last_error_code = SQLITE_OK;
@@ -272,8 +341,9 @@ struct sqlite3 final {
     }
   }
 
-  void SetError(int code, std::string_view message) noexcept {
+  void SetError(int code, std::string_view message, int offset = -1) noexcept {
     last_error_code = code;
+    last_error_offset = offset;
     last_error_message_utf16.reset();
     try {
       if (message.empty()) {
@@ -329,6 +399,30 @@ void EmitTraceRow(sqlite3_stmt& stmt) noexcept;
 void EmitTraceProfileEnd(sqlite3_stmt& stmt) noexcept;
 [[nodiscard]] int HandleDbConfigOption(sqlite3& db, modern_sqlite::WriteSession& session, int op,
                                        int arg, int* out) noexcept;
+
+struct MemoryAllocationStats {
+  sqlite3_int64 used = 0;
+  sqlite3_int64 highwater = 0;
+  sqlite3_int64 count = 0;
+  sqlite3_int64 count_highwater = 0;
+  sqlite3_int64 max_alloc = 0;
+};
+
+[[nodiscard]] MemoryAllocationStats QueryMemoryStats(int op, bool reset_highwater) noexcept;
+[[nodiscard]] sqlite3_int64 ConfigureSoftHeapLimit64(sqlite3_int64 limit) noexcept;
+[[nodiscard]] sqlite3_int64 ConfigureHardHeapLimit64(sqlite3_int64 limit) noexcept;
+
+[[nodiscard]] sqlite3_vfs* BuiltinDefaultVfs() noexcept;
+[[nodiscard]] bool IsBuiltinDefaultVfs(const sqlite3_vfs* vfs) noexcept;
+[[nodiscard]] std::unique_ptr<modern_sqlite::Vfs> CreateCAbiVfsAdapter(
+    sqlite3_vfs* vfs, std::string main_uri_filename_encoded, int main_open_flags,
+    std::shared_ptr<CAbiMainFileSlot> main_file_slot);
+[[nodiscard]] std::string EncodeSqliteUriFilename(
+    std::string_view path, std::span<const std::pair<std::string, std::string>> params);
+void RegisterUriFilename(const char* ptr, std::size_t encoded_size,
+                         std::string_view database_path = {});
+void UnregisterUriFilename(const char* ptr) noexcept;
+void FillRandomBytes(int n, void* out) noexcept;
 
 [[nodiscard]] inline unsigned char AsciiToLower(unsigned char ch) noexcept {
   return SqliteToLower(ch);
