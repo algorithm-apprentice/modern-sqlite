@@ -299,8 +299,10 @@ set(
     src/session/write_session_drop_ctas.cpp
     src/session/write_session_ext.cpp
     src/session/write_session_fk.cpp
+    src/session/write_session_explain.cpp
     src/session/write_session_metadata.cpp
     src/session/write_session_pragma.cpp
+    src/session/write_session_pragma_vtab.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_steps.cpp
     src/session/write_session_update_from.cpp
@@ -1499,8 +1501,12 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_ext.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_ext.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_state.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_explain.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_explain.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma_vtab.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma_vtab.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_fk.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_metadata.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.cpp"
@@ -1680,6 +1686,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_smoke_test.c"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/explain_and_pragma_tvf_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/temp_table_and_attach_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/vacuum_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_main.cpp"

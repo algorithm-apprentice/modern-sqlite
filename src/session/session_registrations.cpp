@@ -346,6 +346,12 @@ Status SessionRegistrationTable::DropModules(std::span<const std::string_view> k
   return std::unexpected(Error::OutOfMemory());
 }
 
+Status SessionRegistrationTable::SetFallbackEponymousResolver(
+    std::shared_ptr<const EponymousTableResolver> resolver) {
+  fallback_eponymous_resolver_ = std::move(resolver);
+  return RebuildSnapshot();
+}
+
 Status SessionRegistrationTable::SetConnectedVirtualTable(
     std::string table_name, std::string module_name, std::vector<std::string> module_arguments,
     std::shared_ptr<VirtualTable> instance, std::uint64_t data_version, RootPageId shadow_root_page,
@@ -1077,8 +1083,9 @@ Status SessionRegistrationTable::RebuildSnapshot() try {
   for (const ConnectedVirtualTableRecord& rec : connected_tables_) {
     connected_entries.push_back(rec.entry);
   }
-  next->virtual_tables = std::make_shared<VirtualTableRegistry>(
-      std::move(all_mods), std::move(connected_entries), std::move(all_epon));
+  next->virtual_tables =
+      std::make_shared<VirtualTableRegistry>(std::move(all_mods), std::move(connected_entries),
+                                             std::move(all_epon), fallback_eponymous_resolver_);
 
   snapshot_ = std::move(next);
   return {};

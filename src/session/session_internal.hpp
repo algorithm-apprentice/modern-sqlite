@@ -77,11 +77,13 @@ enum class CatalogGenerationError {
   return result;
 }
 
-[[nodiscard]] inline Error BindFailure(const BindError& error) {
+[[nodiscard]] inline Error BindFailure(const BindError& error,
+                                       ByteOffset source_offset = ByteOffset{0}) {
   auto attach_offset = [&](Error err) noexcept -> Error {
-    if (!error.span.empty() &&
-        error.span.begin().value() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-      return std::move(err).WithErrorOffset(static_cast<int>(error.span.begin().value()));
+    const std::size_t abs_offset = error.span.begin().value() + source_offset.value();
+    if (!error.span.empty() && abs_offset >= error.span.begin().value() &&
+        abs_offset <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+      return std::move(err).WithErrorOffset(static_cast<int>(abs_offset));
     }
     return err;
   };
@@ -260,10 +262,21 @@ template <typename State>
     -> decltype(state.Compile(std::move(tree), nullptr)) {
   using CompilationResult = decltype(state.Compile(std::move(tree), nullptr));
   constexpr std::size_t kMaximumSchemaRetries = 1U;
+  const auto finish_prepare_reads = [&]() -> Status {
+    Status main_done = state.prepare_read.Finish(*state.pager);
+    if constexpr (requires { state.attached_dbs.FinishPrepareReads(); }) {
+      Status ex_done = state.attached_dbs.FinishPrepareReads();
+      if (!main_done.has_value()) {
+        return main_done;
+      }
+      return ex_done;
+    }
+    return main_done;
+  };
   for (std::size_t attempt = 0U;; ++attempt) {
     auto initialized = state.InitializePrepareCatalog();
     if (!initialized.has_value()) {
-      auto ended = state.prepare_read.Finish(*state.pager);
+      auto ended = finish_prepare_reads();
       return !ended.has_value()
                  ? CompilationResult{std::unexpected(CombineErrors(
                        initialized.error(), ended.error(), "read transaction cleanup"))}
@@ -271,7 +284,7 @@ template <typename State>
     }
     bool schema_check = false;
     auto compiled = state.Compile(std::move(tree), &schema_check);
-    auto ended = state.prepare_read.Finish(*state.pager);
+    auto ended = finish_prepare_reads();
     if (!ended.has_value()) {
       return !compiled.has_value()
                  ? CompilationResult{std::unexpected(

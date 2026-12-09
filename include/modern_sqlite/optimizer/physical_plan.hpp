@@ -627,7 +627,18 @@ using OptimizeLogicalPlanResult = std::expected<PhysicalPlan, OptimizerError>;
 
 [[nodiscard]] OptimizeLogicalPlanResult OptimizeLogicalPlan(LogicalPlan logical_plan,
                                                             OptimizerOptions options = {});
+struct ExplainQueryPlanRow {
+  std::int64_t id = 0;
+  std::int64_t parent = 0;
+  std::int64_t notused = 0;
+  std::string detail{};
+};
+
 [[nodiscard]] std::string ExplainPhysicalPlan(const PhysicalPlan& plan);
+[[nodiscard]] std::vector<ExplainQueryPlanRow> ExplainQueryPlanRows(const PhysicalPlan& plan);
+class PhysicalMutationPlan;
+[[nodiscard]] std::vector<ExplainQueryPlanRow> ExplainMutationQueryPlanRows(
+    const PhysicalMutationPlan& mutation);
 
 enum class MutationAccessKind : std::uint8_t {
   Empty,

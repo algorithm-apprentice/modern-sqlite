@@ -82,6 +82,8 @@ class SessionRegistrationTable final {
   [[nodiscard]] Status RegisterModule(std::shared_ptr<VirtualTableModule> module);
   [[nodiscard]] Status RemoveModule(std::string_view name);
   [[nodiscard]] Status DropModules(std::span<const std::string_view> keep_names);
+  [[nodiscard]] Status SetFallbackEponymousResolver(
+      std::shared_ptr<const EponymousTableResolver> resolver);
   [[nodiscard]] Status SetConnectedVirtualTable(std::string table_name, std::string module_name,
                                                 std::vector<std::string> module_arguments,
                                                 std::shared_ptr<VirtualTable> instance,
@@ -164,6 +166,7 @@ class SessionRegistrationTable final {
   std::vector<std::string> removed_core_modules_;
   std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables_;
   std::vector<ConnectedVirtualTableRecord> connected_tables_;
+  std::shared_ptr<const EponymousTableResolver> fallback_eponymous_resolver_;
   bool has_shadow_tables_ = false;
   std::shared_ptr<const SessionRegistrationSnapshot> snapshot_;
 };

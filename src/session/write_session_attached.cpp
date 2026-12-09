@@ -211,6 +211,8 @@ Status AttachedDatabaseManager::EnsureTempDatabase(bool in_explicit_tx,
   if (!opened.has_value()) {
     return std::unexpected(std::move(opened.error()));
   }
+  (*opened)->coordinator.SetSynchronousLevel(0U);
+  (*opened)->configured_cache_size = 0;
   if (in_explicit_tx) {
     if (auto bg = (*opened)->coordinator.Begin(TransactionMode::Deferred); !bg.has_value()) {
       return bg;
@@ -520,6 +522,61 @@ Status AttachedDatabaseManager::BeginExtraStatements(std::optional<std::uint16_t
   }
   for (auto& slot : attached_) {
     if (auto st = begin_slot(*slot); !st.has_value()) {
+      [[maybe_unused]] const Status rb = out.Rollback(st.error().code());
+      return st;
+    }
+  }
+  return {};
+}
+
+Status AttachedDatabaseManager::BeginMissingReadStatements(ExtraStatementGroup& out) {
+  out.Discard();
+  if (empty()) {
+    return {};
+  }
+  try {
+    const std::size_t max_slots = (temp_db_ != nullptr ? 1U : 0U) + attached_.size();
+    out.statements.reserve(max_slots);
+    out.vm_views.reserve(max_slots);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+  const auto handle_slot = [&](AttachedDatabaseSlot& slot) -> Status {
+    if (slot.coordinator.statement_active()) {
+      out.vm_views.push_back(VmAttachedDatabase{
+          .database_index = slot.database_index,
+          .database = slot.database,
+          .pager = slot.pager,
+          .writer = nullptr,
+      });
+      return {};
+    }
+    auto tx = slot.coordinator.BeginStatement(TransactionStatementOptions{
+        .access = StatementAccess::Read,
+        .rollback = StatementRollbackMode::StatementScope,
+        .uses_statement_journal = false,
+        .read_only = true,
+    });
+    if (!tx.has_value()) {
+      return std::unexpected(std::move(tx.error()));
+    }
+    out.statements.emplace_back(slot.database_index, std::move(*tx));
+    out.vm_views.push_back(VmAttachedDatabase{
+        .database_index = slot.database_index,
+        .database = slot.database,
+        .pager = slot.pager,
+        .writer = nullptr,
+    });
+    return {};
+  };
+  if (temp_db_ != nullptr) {
+    if (auto st = handle_slot(*temp_db_); !st.has_value()) {
+      [[maybe_unused]] const Status rb = out.Rollback(st.error().code());
+      return st;
+    }
+  }
+  for (auto& slot : attached_) {
+    if (auto st = handle_slot(*slot); !st.has_value()) {
       [[maybe_unused]] const Status rb = out.Rollback(st.error().code());
       return st;
     }

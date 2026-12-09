@@ -37,8 +37,10 @@
 #include "write_session_attached.hpp"
 #include "write_session_ddl_steps.hpp"
 #include "write_session_drop_ctas.hpp"
+#include "write_session_explain.hpp"
 #include "write_session_ext.hpp"
 #include "write_session_pragma.hpp"
+#include "write_session_pragma_vtab.hpp"
 #include "write_session_state.hpp"
 #include "write_session_triggers.hpp"
 #include "write_session_vtab.hpp"
@@ -228,110 +230,205 @@ Status WriteSession::State::RefreshCatalog() {
 }
 
 Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* schema_check) {
-  if (schema_check != nullptr) {
-    *schema_check = false;
-  }
-  if (catalog == nullptr) {
-    return std::unexpected(Internal("statement compilation requires a catalog"));
-  }
-  if (!compile_allow_virtual_tables &&
-      std::holds_alternative<CreateVirtualTableStatement>(tree.statement())) {
-    return std::unexpected(Error::Create(ErrorCode::Generic, "unsafe use of virtual table"));
-  }
-  if (auto synced = registrations.SyncConnectedVirtualTables(catalog, nullptr, 4U, std::nullopt,
-                                                             vtab_tx.touched);
-      !synced.has_value()) {
-    return std::unexpected(std::move(synced.error()));
-  }
-  auto reg_snap = registrations.snapshot();
-  auto maybe_vtab_mut =
-      session_detail::MaybePrepareVirtualTableMutation(tree, catalog, reg_snap.get());
-  if (!maybe_vtab_mut.has_value()) {
-    return std::unexpected(std::move(maybe_vtab_mut.error()));
-  }
-  if (*maybe_vtab_mut != nullptr) {
-    if (!compile_allow_virtual_tables) {
+  const ExplainMode explain_mode = tree.explain_mode();
+  const ByteOffset source_offset = tree.source_offset();
+  std::vector<ExplainQueryPlanRow> explain_qplan_rows;
+  const auto compile_inner = [&]() -> Result<CompiledStatement> {
+    if (schema_check != nullptr) {
+      *schema_check = false;
+    }
+    if (catalog == nullptr) {
+      return std::unexpected(Internal("statement compilation requires a catalog"));
+    }
+    if (!compile_allow_virtual_tables &&
+        std::holds_alternative<CreateVirtualTableStatement>(tree.statement())) {
       return std::unexpected(Error::Create(ErrorCode::Generic, "unsafe use of virtual table"));
     }
-    if (auto lim = session_detail::ValidateParameterCountLimit(
-            limits, (*maybe_vtab_mut)->parameter_names.size());
-        !lim.has_value()) {
+    if (auto synced = registrations.SyncConnectedVirtualTables(catalog, nullptr, 4U, std::nullopt,
+                                                               vtab_tx.touched);
+        !synced.has_value()) {
+      return std::unexpected(std::move(synced.error()));
+    }
+    auto reg_snap = registrations.snapshot();
+    auto maybe_vtab_mut =
+        session_detail::MaybePrepareVirtualTableMutation(tree, catalog, reg_snap.get());
+    if (!maybe_vtab_mut.has_value()) {
+      return std::unexpected(std::move(maybe_vtab_mut.error()));
+    }
+    if (*maybe_vtab_mut != nullptr) {
+      if (!compile_allow_virtual_tables) {
+        return std::unexpected(Error::Create(ErrorCode::Generic, "unsafe use of virtual table"));
+      }
+      if (auto lim = session_detail::ValidateParameterCountLimit(
+              limits, (*maybe_vtab_mut)->parameter_names.size());
+          !lim.has_value()) {
+        return std::unexpected(std::move(lim.error()));
+      }
+      auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
+                                                              reg_snap.get(), &limits, true);
+      if (!auth.has_value()) {
+        return std::unexpected(std::move(auth.error()));
+      }
+      if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
+        return CompiledStatement{.authorized_noop = true};
+      }
+      std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
+      std::vector<SqlValue> vvals(vparams.size());
+      return CompiledStatement{
+          .vtab_mutation = std::move(*maybe_vtab_mut),
+          .vtab_parameters = std::move(vvals),
+          .parameter_names = std::move(vparams),
+      };
+    }
+    auto maybe_triggered =
+        session_detail::MaybePrepareTriggeredMutation(tree, catalog,
+                                                      session_detail::TriggerPrepareOptions{
+                                                          .recursive_triggers = recursive_triggers,
+                                                          .foreign_keys = foreign_keys,
+                                                          .registrations = reg_snap.get(),
+                                                      },
+                                                      schema_check);
+    if (!maybe_triggered.has_value()) {
+      return std::unexpected(std::move(maybe_triggered.error()));
+    }
+    if (*maybe_triggered != nullptr) {
+      if (auto lim = session_detail::ValidateParameterCountLimit(
+              limits, (*maybe_triggered)->parameter_names.size());
+          !lim.has_value()) {
+        return std::unexpected(std::move(lim.error()));
+      }
+      auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
+                                                              reg_snap.get(), &limits, true);
+      if (!auth.has_value()) {
+        return std::unexpected(std::move(auth.error()));
+      }
+      if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
+        return CompiledStatement{.authorized_noop = true};
+      }
+      std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
+      std::vector<SqlValue> trig_values(trig_params.size());
+      return CompiledStatement{
+          .triggered = std::move(*maybe_triggered),
+          .triggered_parameters = std::move(trig_values),
+          .parameter_names = std::move(trig_params),
+      };
+    }
+    auto bound = BindStatement(
+        std::move(tree), catalog,
+        reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
+    if (!bound.has_value()) {
+      if (schema_check != nullptr) {
+        *schema_check = bound.error().requires_schema_check;
+      }
+      return std::unexpected(BindFailure(bound.error(), source_offset));
+    }
+    if (auto lim = session_detail::ValidateStatementLimits(limits, *bound); !lim.has_value()) {
       return std::unexpected(std::move(lim.error()));
     }
-    auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
-                                                            reg_snap.get(), &limits, true);
-    if (!auth.has_value()) {
-      return std::unexpected(std::move(auth.error()));
+    if (authorizer.callback != nullptr) {
+      auto auth = session_detail::AuthorizeBoundStatement(authorizer, *bound, *catalog);
+      if (!auth.has_value()) {
+        return std::unexpected(std::move(auth.error()));
+      }
+      if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
+        return CompiledStatement{.authorized_noop = true};
+      }
     }
-    if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
-      return CompiledStatement{.authorized_noop = true};
-    }
-    std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
-    std::vector<SqlValue> vvals(vparams.size());
-    return CompiledStatement{
-        .vtab_mutation = std::move(*maybe_vtab_mut),
-        .vtab_parameters = std::move(vvals),
-        .parameter_names = std::move(vparams),
+    const VmLimits vm_limits = limits.vm_limits();
+    const auto compile_scalar_select =
+        [&](BoundSelect query) -> Result<std::unique_ptr<StatementExecution>> {
+      auto logical = BuildLogicalStatementPlan(BoundStatement{std::move(query)});
+      if (!logical.has_value()) {
+        return std::unexpected(LogicalFailure(logical.error()));
+      }
+      auto physical = OptimizeLogicalStatementPlan(
+          std::move(*logical), OptimizerOptions{
+                                   .allow_file_backed_automatic_indexes =
+                                       temporary_storage.file_spill_enabled() || in_memory,
+                                   .reverse_unordered_selects = reverse_unordered_selects,
+                                   .virtual_tables = reg_snap->virtual_table_registry(),
+                               });
+      if (!physical.has_value()) {
+        return std::unexpected(OptimizerFailure(physical.error()));
+      }
+      auto lowered = LowerPlan(std::get<PhysicalPlan>(*physical));
+      if (!lowered.has_value()) {
+        return std::unexpected(LoweringFailure(lowered.error()));
+      }
+      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
+      if (!vm.has_value()) {
+        return std::unexpected(std::move(vm.error()));
+      }
+      return std::make_unique<StatementExecution>(std::move(reg_snap), std::move(program),
+                                                  std::move(*vm));
     };
-  }
-  auto maybe_triggered =
-      session_detail::MaybePrepareTriggeredMutation(tree, catalog,
-                                                    session_detail::TriggerPrepareOptions{
-                                                        .recursive_triggers = recursive_triggers,
-                                                        .foreign_keys = foreign_keys,
-                                                        .registrations = reg_snap.get(),
-                                                    },
-                                                    schema_check);
-  if (!maybe_triggered.has_value()) {
-    return std::unexpected(std::move(maybe_triggered.error()));
-  }
-  if (*maybe_triggered != nullptr) {
-    if (auto lim = session_detail::ValidateParameterCountLimit(
-            limits, (*maybe_triggered)->parameter_names.size());
-        !lim.has_value()) {
-      return std::unexpected(std::move(lim.error()));
+    if (auto* attach_stmt = std::get_if<BoundAttachDatabase>(&*bound); attach_stmt != nullptr) {
+      CompiledStatement output{
+          .attach_detach =
+              session_detail::AttachDetachCommand{
+                  .is_attach = true,
+                  .literal_path = std::move(attach_stmt->literal_path),
+                  .schema_name = std::move(attach_stmt->schema_name),
+              },
+          .parameter_names = std::move(attach_stmt->parameter_names),
+          .refreshes_catalog = true,
+      };
+      if (attach_stmt->path_query.has_value()) {
+        auto exec = compile_scalar_select(std::move(*attach_stmt->path_query));
+        if (!exec.has_value()) {
+          return std::unexpected(std::move(exec.error()));
+        }
+        output.execution = std::move(*exec);
+      }
+      return output;
     }
-    auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
-                                                            reg_snap.get(), &limits, true);
-    if (!auth.has_value()) {
-      return std::unexpected(std::move(auth.error()));
+    if (auto* detach_stmt = std::get_if<BoundDetachDatabase>(&*bound); detach_stmt != nullptr) {
+      return CompiledStatement{
+          .attach_detach =
+              session_detail::AttachDetachCommand{
+                  .is_attach = false,
+                  .schema_name = std::move(detach_stmt->schema_name),
+              },
+          .refreshes_catalog = true,
+      };
     }
-    if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
-      return CompiledStatement{.authorized_noop = true};
+    if (auto* vacuum_stmt = std::get_if<BoundVacuum>(&*bound); vacuum_stmt != nullptr) {
+      CompiledStatement output{
+          .vacuum =
+              session_detail::VacuumCommand{
+                  .database_index = vacuum_stmt->database_index,
+                  .schema_name = std::move(vacuum_stmt->schema_name),
+                  .has_into = vacuum_stmt->has_into,
+                  .into_literal_path = std::move(vacuum_stmt->into_literal_path),
+              },
+          .parameter_names = std::move(vacuum_stmt->parameter_names),
+          .refreshes_catalog = !vacuum_stmt->has_into,
+      };
+      if (vacuum_stmt->into_path_query.has_value()) {
+        auto exec = compile_scalar_select(std::move(*vacuum_stmt->into_path_query));
+        if (!exec.has_value()) {
+          return std::unexpected(std::move(exec.error()));
+        }
+        output.execution = std::move(*exec);
+      }
+      return output;
     }
-    std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
-    std::vector<SqlValue> trig_values(trig_params.size());
-    return CompiledStatement{
-        .triggered = std::move(*maybe_triggered),
-        .triggered_parameters = std::move(trig_values),
-        .parameter_names = std::move(trig_params),
-    };
-  }
-  auto bound = BindStatement(
-      std::move(tree), catalog,
-      reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
-  if (!bound.has_value()) {
-    if (schema_check != nullptr) {
-      *schema_check = bound.error().requires_schema_check;
+    if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
+        schema_ddl != nullptr && schema_ddl->scope == SchemaScope::Temp) {
+      return CompiledStatement{
+          .temp_ddl = *schema_ddl,
+          .refreshes_catalog = !schema_ddl->no_op,
+      };
     }
-    return std::unexpected(BindFailure(bound.error()));
-  }
-  if (auto lim = session_detail::ValidateStatementLimits(limits, *bound); !lim.has_value()) {
-    return std::unexpected(std::move(lim.error()));
-  }
-  if (authorizer.callback != nullptr) {
-    auto auth = session_detail::AuthorizeBoundStatement(authorizer, *bound, *catalog);
-    if (!auth.has_value()) {
-      return std::unexpected(std::move(auth.error()));
+    std::optional<std::string> dropped_main_view_name;
+    if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
+        schema_ddl != nullptr && schema_ddl->scope == SchemaScope::Main &&
+        schema_ddl->kind == BoundSchemaDdlKind::DropView && !schema_ddl->no_op) {
+      dropped_main_view_name = schema_ddl->object_name;
     }
-    if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
-      return CompiledStatement{.authorized_noop = true};
-    }
-  }
-  const VmLimits vm_limits = limits.vm_limits();
-  const auto compile_scalar_select =
-      [&](BoundSelect query) -> Result<std::unique_ptr<StatementExecution>> {
-    auto logical = BuildLogicalStatementPlan(BoundStatement{std::move(query)});
+    std::vector<std::optional<std::string>> parameter_names = ParameterNames(*bound);
+    auto logical = BuildLogicalStatementPlan(std::move(*bound));
     if (!logical.has_value()) {
       return std::unexpected(LogicalFailure(logical.error()));
     }
@@ -345,215 +442,145 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
     if (!physical.has_value()) {
       return std::unexpected(OptimizerFailure(physical.error()));
     }
-    auto lowered = LowerPlan(std::get<PhysicalPlan>(*physical));
-    if (!lowered.has_value()) {
-      return std::unexpected(LoweringFailure(lowered.error()));
-    }
-    auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
-    auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
-    if (!vm.has_value()) {
-      return std::unexpected(std::move(vm.error()));
-    }
-    return std::make_unique<StatementExecution>(std::move(reg_snap), std::move(program),
-                                                std::move(*vm));
-  };
-  if (auto* attach_stmt = std::get_if<BoundAttachDatabase>(&*bound); attach_stmt != nullptr) {
-    CompiledStatement output{
-        .attach_detach =
-            session_detail::AttachDetachCommand{
-                .is_attach = true,
-                .literal_path = std::move(attach_stmt->literal_path),
-                .schema_name = std::move(attach_stmt->schema_name),
-            },
-        .parameter_names = std::move(attach_stmt->parameter_names),
-        .refreshes_catalog = true,
-    };
-    if (attach_stmt->path_query.has_value()) {
-      auto exec = compile_scalar_select(std::move(*attach_stmt->path_query));
-      if (!exec.has_value()) {
-        return std::unexpected(std::move(exec.error()));
-      }
-      output.execution = std::move(*exec);
-    }
-    return output;
-  }
-  if (auto* detach_stmt = std::get_if<BoundDetachDatabase>(&*bound); detach_stmt != nullptr) {
-    return CompiledStatement{
-        .attach_detach =
-            session_detail::AttachDetachCommand{
-                .is_attach = false,
-                .schema_name = std::move(detach_stmt->schema_name),
-            },
-        .refreshes_catalog = true,
-    };
-  }
-  if (auto* vacuum_stmt = std::get_if<BoundVacuum>(&*bound); vacuum_stmt != nullptr) {
-    CompiledStatement output{
-        .vacuum =
-            session_detail::VacuumCommand{
-                .database_index = vacuum_stmt->database_index,
-                .schema_name = std::move(vacuum_stmt->schema_name),
-                .has_into = vacuum_stmt->has_into,
-                .into_literal_path = std::move(vacuum_stmt->into_literal_path),
-            },
-        .parameter_names = std::move(vacuum_stmt->parameter_names),
-        .refreshes_catalog = !vacuum_stmt->has_into,
-    };
-    if (vacuum_stmt->into_path_query.has_value()) {
-      auto exec = compile_scalar_select(std::move(*vacuum_stmt->into_path_query));
-      if (!exec.has_value()) {
-        return std::unexpected(std::move(exec.error()));
-      }
-      output.execution = std::move(*exec);
-    }
-    return output;
-  }
-  if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
-      schema_ddl != nullptr && schema_ddl->scope == SchemaScope::Temp) {
-    return CompiledStatement{
-        .temp_ddl = *schema_ddl,
-        .refreshes_catalog = !schema_ddl->no_op,
-    };
-  }
-  std::optional<std::string> dropped_main_view_name;
-  if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
-      schema_ddl != nullptr && schema_ddl->scope == SchemaScope::Main &&
-      schema_ddl->kind == BoundSchemaDdlKind::DropView && !schema_ddl->no_op) {
-    dropped_main_view_name = schema_ddl->object_name;
-  }
-  std::vector<std::optional<std::string>> parameter_names = ParameterNames(*bound);
-  auto logical = BuildLogicalStatementPlan(std::move(*bound));
-  if (!logical.has_value()) {
-    return std::unexpected(LogicalFailure(logical.error()));
-  }
-  auto physical = OptimizeLogicalStatementPlan(
-      std::move(*logical), OptimizerOptions{
-                               .allow_file_backed_automatic_indexes =
-                                   temporary_storage.file_spill_enabled() || in_memory,
-                               .reverse_unordered_selects = reverse_unordered_selects,
-                               .virtual_tables = reg_snap->virtual_table_registry(),
-                           });
-  if (!physical.has_value()) {
-    return std::unexpected(OptimizerFailure(physical.error()));
-  }
 
-  CompiledStatement output{
-      .dropped_main_view_name = std::move(dropped_main_view_name),
-      .parameter_names = std::move(parameter_names),
-  };
-  if (const auto* read = std::get_if<PhysicalPlan>(&*physical); read != nullptr) {
-    auto lowered = LowerPlan(*read);
-    if (!lowered.has_value()) {
-      return std::unexpected(LoweringFailure(lowered.error()));
-    }
-    auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
-    auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
-    if (!vm.has_value()) {
-      return std::unexpected(std::move(vm.error()));
-    }
-    output.execution = std::make_unique<StatementExecution>(std::move(reg_snap), std::move(program),
-                                                            std::move(*vm));
-    return output;
-  }
-  if (const auto* mutation = std::get_if<PhysicalMutationPlan>(&*physical); mutation != nullptr) {
-    if (const auto* create = std::get_if<PhysicalCreateTableMutation>(&mutation->payload());
-        create != nullptr) {
-      output.refreshes_catalog = !create->no_op;
-    } else if (const auto* create_index =
-                   std::get_if<PhysicalCreateIndexMutation>(&mutation->payload());
-               create_index != nullptr) {
-      output.refreshes_catalog = !create_index->no_op;
-    } else if (const auto* schema_ddl =
-                   std::get_if<PhysicalSchemaDdlMutation>(&mutation->payload());
-               schema_ddl != nullptr) {
-      output.refreshes_catalog = !schema_ddl->no_op;
-    } else if (std::holds_alternative<PhysicalAnalyzeMutation>(mutation->payload())) {
-      output.refreshes_catalog = true;
-    }
-    auto lowered = LowerPlan(*mutation);
-    if (!lowered.has_value()) {
-      return std::unexpected(LoweringFailure(lowered.error()));
-    }
-    auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
-    auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
-    if (!vm.has_value()) {
-      return std::unexpected(std::move(vm.error()));
-    }
-    output.execution = std::make_unique<StatementExecution>(std::move(reg_snap), std::move(program),
-                                                            std::move(*vm));
-    return output;
-  }
-  if (const auto* pragma = std::get_if<BoundPragma>(&*physical); pragma != nullptr) {
-    output.pragma = *pragma;
-    output.pragma_columns = session_detail::PragmaResultColumns(*pragma);
-    return output;
-  }
-  if (const auto* alter_stmt = std::get_if<BoundAlterTable>(&*physical); alter_stmt != nullptr) {
-    output.alter = *alter_stmt;
-    output.refreshes_catalog = true;
-    return output;
-  }
-  if (const auto* create_vtab_stmt = std::get_if<BoundCreateVirtualTable>(&*physical);
-      create_vtab_stmt != nullptr) {
-    output.create_vtab = *create_vtab_stmt;
-    output.refreshes_catalog = !create_vtab_stmt->no_op;
-    return output;
-  }
-  if (const auto* drop_stmt = std::get_if<BoundDropObject>(&*physical); drop_stmt != nullptr) {
-    output.drop_object = *drop_stmt;
-    output.refreshes_catalog = !drop_stmt->no_op;
-    return output;
-  }
-  if (const auto* reindex_stmt = std::get_if<BoundReindex>(&*physical); reindex_stmt != nullptr) {
-    output.reindex = *reindex_stmt;
-    return output;
-  }
-  if (auto* ctas_plan = std::get_if<PhysicalCreateTableAsSelectPlan>(&*physical);
-      ctas_plan != nullptr) {
-    if (ctas_plan->query_plan.has_value()) {
-      auto lowered = LowerPlan(*ctas_plan->query_plan);
+    CompiledStatement output{
+        .dropped_main_view_name = std::move(dropped_main_view_name),
+        .parameter_names = std::move(parameter_names),
+    };
+    if (const auto* read = std::get_if<PhysicalPlan>(&*physical); read != nullptr) {
+      if (explain_mode == ExplainMode::QueryPlan) {
+        explain_qplan_rows = ExplainQueryPlanRows(*read);
+      }
+      auto lowered = LowerPlan(*read);
       if (!lowered.has_value()) {
         return std::unexpected(LoweringFailure(lowered.error()));
       }
-      auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
+      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
       auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
       }
       output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
                                                               std::move(program), std::move(*vm));
+      return output;
     }
-    output.ctas_parameters.resize(output.parameter_names.size());
-    output.ctas = session_detail::CtasExecutionSpec{
-        .required_catalog_version = ctas_plan->required_catalog_version,
-        .database_index = ctas_plan->database_index,
-        .table_name = std::move(ctas_plan->table_name),
-        .canonical_sql = std::move(ctas_plan->canonical_sql),
-        .columns = std::move(ctas_plan->columns),
-        .no_op = ctas_plan->no_op,
-    };
-    output.refreshes_catalog = !output.ctas->no_op;
-    return output;
-  }
-  std::visit(
-      [&](auto&& command) {
-        using T = std::decay_t<decltype(command)>;
-        if constexpr (!std::is_same_v<T, PhysicalPlan> &&
-                      !std::is_same_v<T, PhysicalMutationPlan> &&
-                      !std::is_same_v<T, PhysicalCreateTableAsSelectPlan> &&
-                      !std::is_same_v<T, BoundCreateVirtualTable> &&
-                      !std::is_same_v<T, BoundDropObject> && !std::is_same_v<T, BoundReindex> &&
-                      !std::is_same_v<T, BoundPragma> && !std::is_same_v<T, BoundAlterTable> &&
-                      !std::is_same_v<T, BoundAttachDatabase> &&
-                      !std::is_same_v<T, BoundDetachDatabase> && !std::is_same_v<T, BoundVacuum>) {
-          output.transaction.emplace(std::forward<decltype(command)>(command));
+    if (const auto* mutation = std::get_if<PhysicalMutationPlan>(&*physical); mutation != nullptr) {
+      if (explain_mode == ExplainMode::QueryPlan) {
+        explain_qplan_rows = ExplainMutationQueryPlanRows(*mutation);
+      }
+      if (const auto* create = std::get_if<PhysicalCreateTableMutation>(&mutation->payload());
+          create != nullptr) {
+        output.refreshes_catalog = !create->no_op;
+      } else if (const auto* create_index =
+                     std::get_if<PhysicalCreateIndexMutation>(&mutation->payload());
+                 create_index != nullptr) {
+        output.refreshes_catalog = !create_index->no_op;
+      } else if (const auto* schema_ddl =
+                     std::get_if<PhysicalSchemaDdlMutation>(&mutation->payload());
+                 schema_ddl != nullptr) {
+        output.refreshes_catalog = !schema_ddl->no_op;
+      } else if (std::holds_alternative<PhysicalAnalyzeMutation>(mutation->payload())) {
+        output.refreshes_catalog = true;
+      }
+      auto lowered = LowerPlan(*mutation);
+      if (!lowered.has_value()) {
+        return std::unexpected(LoweringFailure(lowered.error()));
+      }
+      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
+      if (!vm.has_value()) {
+        return std::unexpected(std::move(vm.error()));
+      }
+      output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
+                                                              std::move(program), std::move(*vm));
+      return output;
+    }
+    if (const auto* pragma = std::get_if<BoundPragma>(&*physical); pragma != nullptr) {
+      output.pragma = *pragma;
+      output.pragma_columns = session_detail::PragmaResultColumns(*pragma);
+      return output;
+    }
+    if (const auto* alter_stmt = std::get_if<BoundAlterTable>(&*physical); alter_stmt != nullptr) {
+      output.alter = *alter_stmt;
+      output.refreshes_catalog = true;
+      return output;
+    }
+    if (const auto* create_vtab_stmt = std::get_if<BoundCreateVirtualTable>(&*physical);
+        create_vtab_stmt != nullptr) {
+      output.create_vtab = *create_vtab_stmt;
+      output.refreshes_catalog = !create_vtab_stmt->no_op;
+      return output;
+    }
+    if (const auto* drop_stmt = std::get_if<BoundDropObject>(&*physical); drop_stmt != nullptr) {
+      output.drop_object = *drop_stmt;
+      output.refreshes_catalog = !drop_stmt->no_op;
+      return output;
+    }
+    if (const auto* reindex_stmt = std::get_if<BoundReindex>(&*physical); reindex_stmt != nullptr) {
+      output.reindex = *reindex_stmt;
+      return output;
+    }
+    if (auto* ctas_plan = std::get_if<PhysicalCreateTableAsSelectPlan>(&*physical);
+        ctas_plan != nullptr) {
+      if (ctas_plan->query_plan.has_value()) {
+        if (explain_mode == ExplainMode::QueryPlan) {
+          explain_qplan_rows = ExplainQueryPlanRows(*ctas_plan->query_plan);
         }
-      },
-      std::move(*physical));
-  if (!output.transaction.has_value()) {
-    return std::unexpected(Internal("physical statement plan has no executable payload"));
+        auto lowered = LowerPlan(*ctas_plan->query_plan);
+        if (!lowered.has_value()) {
+          return std::unexpected(LoweringFailure(lowered.error()));
+        }
+        auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
+        auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
+        if (!vm.has_value()) {
+          return std::unexpected(std::move(vm.error()));
+        }
+        output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
+                                                                std::move(program), std::move(*vm));
+      }
+      output.ctas_parameters.resize(output.parameter_names.size());
+      output.ctas = session_detail::CtasExecutionSpec{
+          .required_catalog_version = ctas_plan->required_catalog_version,
+          .database_index = ctas_plan->database_index,
+          .table_name = std::move(ctas_plan->table_name),
+          .canonical_sql = std::move(ctas_plan->canonical_sql),
+          .columns = std::move(ctas_plan->columns),
+          .no_op = ctas_plan->no_op,
+      };
+      output.refreshes_catalog = !output.ctas->no_op;
+      return output;
+    }
+    std::visit(
+        [&](auto&& command) {
+          using T = std::decay_t<decltype(command)>;
+          if constexpr (!std::is_same_v<T, PhysicalPlan> &&
+                        !std::is_same_v<T, PhysicalMutationPlan> &&
+                        !std::is_same_v<T, PhysicalCreateTableAsSelectPlan> &&
+                        !std::is_same_v<T, BoundCreateVirtualTable> &&
+                        !std::is_same_v<T, BoundDropObject> && !std::is_same_v<T, BoundReindex> &&
+                        !std::is_same_v<T, BoundPragma> && !std::is_same_v<T, BoundAlterTable> &&
+                        !std::is_same_v<T, BoundAttachDatabase> &&
+                        !std::is_same_v<T, BoundDetachDatabase> &&
+                        !std::is_same_v<T, BoundVacuum>) {
+            output.transaction.emplace(std::forward<decltype(command)>(command));
+          }
+        },
+        std::move(*physical));
+    if (!output.transaction.has_value()) {
+      return std::unexpected(Internal("physical statement plan has no executable payload"));
+    }
+    return output;
+  };
+  auto result = compile_inner();
+  if (!result.has_value() || explain_mode == ExplainMode::None) {
+    return result;
   }
-  return output;
+  auto explain_compiled = session_detail::ConvertCompiledToExplain(explain_mode, std::move(*result),
+                                                                   explain_qplan_rows);
+  if (explain_compiled.explain.has_value() && catalog != nullptr) {
+    explain_compiled.explain->required_catalog_version = catalog->version();
+  }
+  return explain_compiled;
 }
 
 struct WriteStatement::Impl final {
@@ -580,6 +607,7 @@ struct WriteStatement::Impl final {
         attach_detach(std::move(compiled.attach_detach)),
         vacuum(std::move(compiled.vacuum)),
         transaction(std::move(compiled.transaction)),
+        explain(std::move(compiled.explain)),
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
         compiled_registration_generation(state != nullptr ? state->registrations.generation() : 0U),
         cache_slot(compiled.cache_slot),
@@ -607,7 +635,7 @@ struct WriteStatement::Impl final {
             pragma.has_value() || alter.has_value() || create_vtab.has_value() ||
             drop_object.has_value() || temp_ddl.has_value() || reindex.has_value() ||
             ctas.has_value() || attach_detach.has_value() || vacuum.has_value() ||
-            transaction.has_value() || authorized_noop);
+            transaction.has_value() || explain.has_value() || authorized_noop);
   }
 
   [[nodiscard]] Result<void> Recompile() {
@@ -645,7 +673,9 @@ struct WriteStatement::Impl final {
         attach_detach.has_value() != compiled->attach_detach.has_value() ||
         vacuum.has_value() != compiled->vacuum.has_value() ||
         (vtab_mutation != nullptr) != (compiled->vtab_mutation != nullptr) ||
-        transaction.has_value() != compiled->transaction.has_value()) {
+        transaction.has_value() != compiled->transaction.has_value() ||
+        explain.has_value() != compiled->explain.has_value() ||
+        (explain.has_value() && explain->mode != compiled->explain->mode)) {
       return std::unexpected(Internal("automatic reprepare changed statement metadata"));
     }
     if (ctas.has_value()) {
@@ -698,6 +728,12 @@ struct WriteStatement::Impl final {
     attach_detach = std::move(compiled->attach_detach);
     vacuum = std::move(compiled->vacuum);
     transaction = std::move(compiled->transaction);
+    if (explain.has_value() && compiled->explain.has_value() &&
+        explain->parameters.size() == compiled->explain->parameters.size()) {
+      compiled->explain->parameters = std::move(explain->parameters);
+    }
+    explain = std::move(compiled->explain);
+    explain_row_index = 0U;
     compiled_fk_config_generation = state->fk_config_generation;
     compiled_registration_generation = state->registrations.generation();
     refreshes_catalog = compiled->refreshes_catalog;
@@ -1116,13 +1152,37 @@ struct WriteStatement::Impl final {
             if (ctas.has_value()) {
               return ctas->required_catalog_version;
             }
+            if (explain.has_value()) {
+              return explain->required_catalog_version;
+            }
             return std::nullopt;
           }();
+          if (explain.has_value() && !state->coordinator.pending_completion().has_value() &&
+              state->catalog_initialized && state->catalog != nullptr) {
+            auto changed = session_detail::CheckPrepareSchema(
+                *state->pager, state->catalog, state->catalog_initialized, state->prepare_read);
+            if (!changed.has_value()) {
+              return Fail(std::move(changed.error()));
+            }
+            if (!state->attached_dbs.empty() && state->catalog_initialized) {
+              if (auto ex_begun = state->attached_dbs.BeginPrepareReads(); !ex_begun.has_value()) {
+                return Fail(std::move(ex_begun.error()));
+              }
+              const bool ex_changed = state->attached_dbs.NeedsCatalogReload();
+              if (auto ex_done = state->attached_dbs.FinishPrepareReads(); !ex_done.has_value()) {
+                return Fail(std::move(ex_done.error()));
+              }
+              if (ex_changed) {
+                state->catalog_initialized = false;
+              }
+            }
+          }
           if (required_version.has_value() &&
               !state->coordinator.pending_completion().has_value() &&
               (!state->catalog_initialized || state->catalog == nullptr ||
                *required_version != state->catalog->version() ||
-               ((triggered != nullptr || ctas.has_value() || vtab_mutation != nullptr) &&
+               ((triggered != nullptr || ctas.has_value() || vtab_mutation != nullptr ||
+                 explain.has_value()) &&
                 compiled_fk_config_generation != state->fk_config_generation) ||
                compiled_registration_generation != state->registrations.generation())) {
             auto recompiled = Recompile();
@@ -1151,6 +1211,15 @@ struct WriteStatement::Impl final {
         lifecycle = StatementState::Done;
         return WriteStep::Done;
       }
+      if (explain.has_value()) {
+        explain_row_index = 0U;
+        if (explain->rows.empty()) {
+          lifecycle = StatementState::Done;
+          return WriteStep::Done;
+        }
+        lifecycle = StatementState::Row;
+        return WriteStep::Row;
+      }
       if (execution == nullptr) {
         if (auto prog = session_detail::CheckNonVmProgressHook(state->progress_handler);
             !prog.has_value()) {
@@ -1166,33 +1235,8 @@ struct WriteStatement::Impl final {
           return StepPragmaHeaderWrite();
         }
         const auto reg_snap = state->registrations.snapshot();
-        const session_detail::PragmaExecutionContext pragma_ctx{
-            .database = state->database,
-            .pager = state->pager,
-            .coordinator = &state->coordinator,
-            .temporary_storage = &state->temporary_storage,
-            .catalog = &state->catalog,
-            .catalog_initialized = &state->catalog_initialized,
-            .catalog_generation = &state->catalog_generation,
-            .expired_catalog_generation = &state->expired_catalog_generation,
-            .fk_config_generation = &state->fk_config_generation,
-            .recursive_triggers = &state->recursive_triggers,
-            .foreign_keys = &state->foreign_keys,
-            .defer_foreign_keys = &state->defer_foreign_keys,
-            .reverse_unordered_selects = &state->reverse_unordered_selects,
-            .deferred_fk_violations = &state->deferred_fk_violations,
-            .deferred_imm_fk_violations = &state->deferred_imm_fk_violations,
-            .configured_cache_size = &state->configured_cache_size,
-            .busy_timeout_ms = &state->busy_timeout_ms,
-            .custom_busy_handler = &state->custom_busy_handler,
-            .interrupted = &state->interrupted,
-            .in_memory = state->in_memory,
-            .temp_schema_active = state->temp_schema_ever_opened,
-            .temp_schema_entries = state->temp_schema_entries,
-            .display_path = state->display_path,
-            .registrations = reg_snap.get(),
-            .attached_dbs = &state->attached_dbs,
-        };
+        const session_detail::PragmaExecutionContext pragma_ctx =
+            state->MakePragmaContext(reg_snap.get());
         auto executed = session_detail::ExecutePragma(*pragma, pragma_ctx);
         if (!executed.has_value()) {
           return Fail(std::move(executed.error()));
@@ -1223,6 +1267,14 @@ struct WriteStatement::Impl final {
       }
     }
 
+    if (explain.has_value() && lifecycle == StatementState::Row) {
+      ++explain_row_index;
+      if (explain_row_index < explain->rows.size()) {
+        return WriteStep::Row;
+      }
+      lifecycle = StatementState::Done;
+      return WriteStep::Done;
+    }
     if (pragma.has_value() && lifecycle == StatementState::Row) {
       ++pragma_row_index;
       if (pragma_row_index < pragma_rows.size()) {
@@ -1386,6 +1438,7 @@ struct WriteStatement::Impl final {
     candidate_generation.reset();
     pragma_rows.clear();
     pragma_row_index = 0U;
+    explain_row_index = 0U;
     returning_rows.clear();
     returning_row_index = 0U;
     if (report_previous_error && previous.has_value()) {
@@ -1464,6 +1517,8 @@ struct WriteStatement::Impl final {
     returning_rows.clear();
     returning_row_index = 0U;
     transaction.reset();
+    explain.reset();
+    explain_row_index = 0U;
     parameter_names.clear();
     triggered_parameters.clear();
     vtab_parameters.clear();
@@ -1573,6 +1628,8 @@ struct WriteStatement::Impl final {
     returning_rows.clear();
     returning_row_index = 0U;
     transaction.reset();
+    explain.reset();
+    explain_row_index = 0U;
     parameter_names.clear();
     triggered_parameters.clear();
     vtab_parameters.clear();
@@ -1609,6 +1666,8 @@ struct WriteStatement::Impl final {
   std::vector<std::vector<SqlValue>> returning_rows{};
   std::size_t returning_row_index = 0U;
   std::optional<TransactionCommand> transaction;
+  std::optional<session_detail::ExplainPlanData> explain;
+  std::size_t explain_row_index = 0U;
   std::optional<TransactionStatement> active_statement;
   std::optional<TransactionCoordinator::FastStatementToken> active_fast_statement;
   session_detail::ExtraStatementGroup extra_statements{};
@@ -1656,18 +1715,29 @@ Result<std::string> WriteStatement::ExpandedSql(bool treat_bindings_as_null) con
       bindings = impl_->vtab_parameters;
     } else if (impl_->ctas.has_value()) {
       bindings = impl_->ctas_parameters;
+    } else if (impl_->explain.has_value()) {
+      bindings = impl_->explain->parameters;
     }
   }
   return session_detail::ExpandStatementSql(impl_->sql, impl_->parameter_names, bindings);
 }
 
 int WriteStatement::explain_mode() const noexcept {
-  return valid() ? session_detail::DetectExplainMode(impl_->sql) : 0;
+  if (!valid()) {
+    return 0;
+  }
+  if (impl_->explain.has_value()) {
+    return static_cast<int>(impl_->explain->mode);
+  }
+  return session_detail::DetectExplainMode(impl_->sql);
 }
 
 bool WriteStatement::read_only() const noexcept {
   if (!valid()) {
     return true;
+  }
+  if (impl_->explain.has_value()) {
+    return impl_->explain->inner_read_only;
   }
   if (impl_->triggered != nullptr || impl_->vtab_mutation != nullptr || impl_->alter.has_value() ||
       impl_->create_vtab.has_value() || impl_->drop_object.has_value() ||
@@ -1736,6 +1806,9 @@ std::span<const ResultColumnMetadata> WriteStatement::result_columns() const noe
   if (impl_->pragma.has_value() && !impl_->pragma_columns.empty()) {
     return impl_->pragma_columns;
   }
+  if (impl_->explain.has_value()) {
+    return impl_->explain->columns;
+  }
   return {};
 }
 
@@ -1773,6 +1846,10 @@ std::span<const SqlValue> WriteStatement::row() const noexcept {
   if (impl_->pragma.has_value() && impl_->lifecycle == StatementState::Row &&
       impl_->pragma_row_index < impl_->pragma_rows.size()) {
     return impl_->pragma_rows[impl_->pragma_row_index];
+  }
+  if (impl_->explain.has_value() && impl_->lifecycle == StatementState::Row &&
+      impl_->explain_row_index < impl_->explain->rows.size()) {
+    return impl_->explain->rows[impl_->explain_row_index];
   }
   return {};
 }
@@ -1837,8 +1914,15 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
           Error::Create(ErrorCode::OutOfRange, "parameter index is out of range"));
     }
     if (impl_->execution == nullptr && impl_->triggered == nullptr &&
-        impl_->vtab_mutation == nullptr && !impl_->ctas.has_value()) {
+        impl_->vtab_mutation == nullptr && !impl_->ctas.has_value() &&
+        !impl_->explain.has_value()) {
       return std::unexpected(Misuse("statement does not accept parameter bindings"));
+    }
+    if (impl_->explain.has_value()) {
+      if (parameter_index_value - 1U < impl_->explain->parameters.size()) {
+        impl_->explain->parameters[parameter_index_value - 1U] = value.Clone();
+      }
+      return {};
     }
     if (impl_->vtab_mutation != nullptr) {
       if (parameter_index_value - 1U < impl_->vtab_parameters.size()) {
@@ -1879,6 +1963,12 @@ Status WriteStatement::ClearBindings() {
     }
     if (impl_->vtab_mutation != nullptr) {
       for (SqlValue& val : impl_->vtab_parameters) {
+        val = SqlValue{};
+      }
+      return {};
+    }
+    if (impl_->explain.has_value()) {
+      for (SqlValue& val : impl_->explain->parameters) {
         val = SqlValue{};
       }
       return {};
@@ -2074,6 +2164,12 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
     state->read_only = options.read_only;
     state->display_path =
         is_memory ? std::string{} : std::string{database_identity->pager().path()};
+    if (const Status reg_st = state->registrations.SetFallbackEponymousResolver(
+            session_detail::CreatePragmaEponymousResolver(
+                std::weak_ptr<session_detail::PragmaVtabSessionHost>{state}));
+        !reg_st.has_value()) {
+      return std::unexpected(reg_st.error());
+    }
     return WriteSession(std::move(state));
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
@@ -2225,274 +2321,6 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     }
     return std::unexpected(Error::OutOfMemory());
   }
-}
-
-std::uint64_t WriteSession::changes() const noexcept { return valid() ? state_->changes : 0U; }
-
-std::uint64_t WriteSession::total_changes() const noexcept {
-  return valid() ? state_->total_changes : 0U;
-}
-
-std::int64_t WriteSession::last_insert_rowid() const noexcept {
-  return valid() ? state_->last_insert_rowid : 0;
-}
-
-void WriteSession::SetLastInsertRowId(std::int64_t rowid) noexcept {
-  if (valid()) {
-    state_->last_insert_rowid = rowid;
-  }
-}
-
-bool WriteSession::autocommit() const noexcept {
-  return valid() && state_->coordinator.autocommit();
-}
-
-WriteSession::TransactionState WriteSession::transaction_state() const noexcept {
-  if (!valid()) {
-    return TransactionState::None;
-  }
-  switch (state_->pager->state()) {
-    case PagerState::Reader:
-      return TransactionState::Read;
-    case PagerState::WriterLocked:
-    case PagerState::WriterCacheModified:
-    case PagerState::WriterDatabaseModified:
-    case PagerState::WriterFinished:
-      return TransactionState::Write;
-    case PagerState::Open:
-    case PagerState::Error:
-      return TransactionState::None;
-  }
-  return TransactionState::None;
-}
-
-bool WriteSession::foreign_keys() const noexcept { return valid() && state_->foreign_keys; }
-
-bool WriteSession::SetForeignKeys(bool enabled) noexcept {
-  if (!valid()) {
-    return false;
-  }
-  if (state_->coordinator.autocommit() && state_->foreign_keys != enabled) {
-    state_->foreign_keys = enabled;
-    ++state_->fk_config_generation;
-  }
-  return state_->foreign_keys;
-}
-
-void WriteSession::SetBusyHandler(BusyHandler handler) {
-  if (valid()) {
-    state_->busy_timeout_ms = 0;
-    state_->custom_busy_handler = handler;
-    state_->coordinator.SetBusyHandler(std::move(handler));
-  }
-}
-
-void WriteSession::SetBusyTimeout(std::chrono::milliseconds timeout) {
-  if (valid()) {
-    const std::int64_t ms = timeout.count() < 0 ? 0 : timeout.count();
-    state_->busy_timeout_ms = ms;
-    state_->custom_busy_handler = {};
-    state_->coordinator.SetBusyTimeout(std::chrono::milliseconds{ms});
-  }
-}
-
-void WriteSession::Interrupt() noexcept {
-  if (state_ != nullptr) {
-    state_->interrupted.store(true, std::memory_order_release);
-  }
-}
-
-bool WriteSession::is_interrupted() const noexcept {
-  return state_ != nullptr && state_->interrupted.load(std::memory_order_acquire);
-}
-
-DatabaseLock WriteSession::database_lock() const noexcept {
-  return valid() ? state_->coordinator.database_lock() : DatabaseLock::None;
-}
-
-bool WriteSession::wal_mode() const noexcept {
-  return valid() && state_->coordinator.journal_mode() == JournalMode::Wal;
-}
-
-Result<bool> WriteSession::SetWalMode(bool enabled) {
-  try {
-    if (!valid()) {
-      return std::unexpected(Misuse("cannot change WAL mode on a moved-from write session"));
-    }
-    if (state_->in_memory) {
-      return false;
-    }
-    auto cleaned = state_->CleanupPreparation();
-    if (!cleaned.has_value()) {
-      return std::unexpected(std::move(cleaned.error()));
-    }
-    auto switched =
-        state_->coordinator.SetJournalMode(enabled ? JournalMode::Wal : JournalMode::Delete);
-    if (!switched.has_value()) {
-      if (switched.error().code() == ErrorCode::Interrupted &&
-          !state_->coordinator.statement_active()) {
-        state_->interrupted.store(false, std::memory_order_release);
-      }
-      return std::unexpected(std::move(switched.error()));
-    }
-    return *switched == JournalMode::Wal;
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory());
-  }
-}
-
-Result<WriteSession::CheckpointResult> WriteSession::CheckpointWal(CheckpointMode mode) {
-  try {
-    if (!valid()) {
-      return std::unexpected(Misuse("cannot checkpoint WAL on a moved-from write session"));
-    }
-    if (state_->in_memory) {
-      return CheckpointResult{};
-    }
-    auto cleaned = state_->CleanupPreparation();
-    if (!cleaned.has_value()) {
-      return std::unexpected(std::move(cleaned.error()));
-    }
-    WalCheckpointMode internal_mode = WalCheckpointMode::Passive;
-    switch (mode) {
-      case CheckpointMode::Passive:
-        internal_mode = WalCheckpointMode::Passive;
-        break;
-      case CheckpointMode::Full:
-        internal_mode = WalCheckpointMode::Full;
-        break;
-      case CheckpointMode::Restart:
-        internal_mode = WalCheckpointMode::Restart;
-        break;
-      case CheckpointMode::Truncate:
-        internal_mode = WalCheckpointMode::Truncate;
-        break;
-      case CheckpointMode::NoOp:
-        internal_mode = WalCheckpointMode::NoOp;
-        break;
-    }
-    auto result = state_->coordinator.CheckpointWal(internal_mode);
-    if (!result.has_value()) {
-      if (result.error().code() == ErrorCode::Interrupted &&
-          !state_->coordinator.statement_active()) {
-        state_->interrupted.store(false, std::memory_order_release);
-      }
-      return std::unexpected(std::move(result.error()));
-    }
-    return CheckpointResult{
-        .busy = result->busy,
-        .log_frames = result->log_frames,
-        .checkpointed_frames = result->checkpointed_frames,
-    };
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory());
-  }
-}
-
-void WriteSession::SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept {
-  if (valid()) {
-    state_->coordinator.SetWalAutoCheckpoint(frame_threshold);
-  }
-}
-
-std::uint32_t WriteSession::wal_auto_checkpoint() const noexcept {
-  return valid() ? state_->coordinator.wal_auto_checkpoint() : 0U;
-}
-
-void WriteSession::SetRecursiveTriggers(bool enabled) noexcept {
-  if (valid()) {
-    state_->recursive_triggers = enabled;
-  }
-}
-
-bool WriteSession::recursive_triggers() const noexcept {
-  return valid() && state_->recursive_triggers;
-}
-
-void WriteSession::SetReverseUnorderedSelects(bool enabled) noexcept {
-  if (valid() && state_->reverse_unordered_selects != enabled) {
-    state_->reverse_unordered_selects = enabled;
-    ++state_->fk_config_generation;
-  }
-}
-
-bool WriteSession::reverse_unordered_selects() const noexcept {
-  return valid() && state_->reverse_unordered_selects;
-}
-
-Status WriteSession::RegisterScalarFunction(std::string name, FunctionArity arity,
-                                            FunctionDeterminism determinism,
-                                            CustomScalarFunctionCallback callback,
-                                            std::shared_ptr<void> user_data) {
-  if (!valid()) {
-    return std::unexpected(Misuse("cannot register function on a moved-from write session"));
-  }
-  state_->prepared_cache.Clear();
-  return state_->registrations.RegisterScalar(std::move(name), arity, determinism, callback,
-                                              std::move(user_data));
-}
-
-Status WriteSession::RegisterAggregateFunction(std::string name, FunctionArity arity,
-                                               FunctionDeterminism determinism,
-                                               CustomAggregateHooks hooks,
-                                               std::shared_ptr<void> user_data) {
-  if (!valid()) {
-    return std::unexpected(Misuse("cannot register aggregate on a moved-from write session"));
-  }
-  state_->prepared_cache.Clear();
-  return state_->registrations.RegisterAggregate(std::move(name), arity, determinism, hooks,
-                                                 std::move(user_data));
-}
-
-Status WriteSession::RemoveFunction(std::string_view name, std::optional<FunctionArity> arity) {
-  if (!valid()) {
-    return std::unexpected(Misuse("cannot remove function on a moved-from write session"));
-  }
-  state_->prepared_cache.Clear();
-  return state_->registrations.RemoveFunction(name, arity);
-}
-
-Status WriteSession::RegisterCollation(std::shared_ptr<Collation> collation) {
-  if (!valid()) {
-    return std::unexpected(Misuse("cannot register collation on a moved-from write session"));
-  }
-  state_->prepared_cache.Clear();
-  return state_->registrations.RegisterCollation(std::move(collation));
-}
-
-Status WriteSession::RemoveCollation(std::string_view name) {
-  if (!valid()) {
-    return std::unexpected(Misuse("cannot remove collation on a moved-from write session"));
-  }
-  state_->prepared_cache.Clear();
-  return state_->registrations.RemoveCollation(name);
-}
-
-Status WriteSession::RegisterVirtualTableModule(std::shared_ptr<VirtualTableModule> module) {
-  if (!valid()) {
-    return std::unexpected(
-        Misuse("cannot register virtual table module on a moved-from write session"));
-  }
-  state_->prepared_cache.Clear();
-  return state_->registrations.RegisterModule(std::move(module));
-}
-
-Status WriteSession::RemoveVirtualTableModule(std::string_view name) {
-  if (!valid()) {
-    return std::unexpected(
-        Misuse("cannot remove virtual table module on a moved-from write session"));
-  }
-  state_->prepared_cache.Clear();
-  return state_->registrations.RemoveModule(name);
-}
-
-Status WriteSession::DropVirtualTableModules(std::span<const std::string_view> keep_names) {
-  if (!valid()) {
-    return std::unexpected(
-        Misuse("cannot drop virtual table modules on a moved-from write session"));
-  }
-  state_->prepared_cache.Clear();
-  return state_->registrations.DropModules(keep_names);
 }
 
 }  // namespace modern_sqlite

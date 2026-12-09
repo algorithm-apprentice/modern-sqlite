@@ -1021,12 +1021,20 @@ using Statement =
                  ReleaseSavepointStatement, RollbackToSavepointStatement, AttachDatabaseStatement,
                  DetachDatabaseStatement, VacuumStatement>;
 
+enum class ExplainMode : std::uint8_t {
+  None = 0,
+  Bytecode = 1,
+  QueryPlan = 2,
+};
+
 class SyntaxTree final {
  public:
   [[nodiscard]] static Result<SyntaxTree> Create(std::string source,
                                                  std::vector<Expression> expressions,
                                                  Statement statement,
-                                                 std::vector<SelectStatement> select_queries = {});
+                                                 std::vector<SelectStatement> select_queries = {},
+                                                 ExplainMode explain_mode = ExplainMode::None,
+                                                 ByteOffset source_offset = ByteOffset{0});
 
   SyntaxTree(const SyntaxTree&) = delete;
   SyntaxTree& operator=(const SyntaxTree&) = delete;
@@ -1035,6 +1043,8 @@ class SyntaxTree final {
   ~SyntaxTree() = default;
 
   [[nodiscard]] Utf8View source() const noexcept { return Utf8View{source_}; }
+  [[nodiscard]] ExplainMode explain_mode() const noexcept { return explain_mode_; }
+  [[nodiscard]] ByteOffset source_offset() const noexcept { return source_offset_; }
   [[nodiscard]] const Statement& statement() const noexcept { return statement_; }
   [[nodiscard]] std::span<const Expression> expressions() const noexcept {
     return std::span<const Expression>{expressions_};
@@ -1047,16 +1057,21 @@ class SyntaxTree final {
 
  private:
   SyntaxTree(std::string source, std::vector<Expression> expressions, Statement statement,
-             std::vector<SelectStatement> select_queries) noexcept
+             std::vector<SelectStatement> select_queries, ExplainMode explain_mode,
+             ByteOffset source_offset) noexcept
       : source_(std::move(source)),
         expressions_(std::move(expressions)),
         statement_(std::move(statement)),
-        select_queries_(std::move(select_queries)) {}
+        select_queries_(std::move(select_queries)),
+        explain_mode_(explain_mode),
+        source_offset_(source_offset) {}
 
   std::string source_;
   std::vector<Expression> expressions_;
   Statement statement_;
   std::vector<SelectStatement> select_queries_;
+  ExplainMode explain_mode_ = ExplainMode::None;
+  ByteOffset source_offset_{0};
 };
 
 }  // namespace modern_sqlite

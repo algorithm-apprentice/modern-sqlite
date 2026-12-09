@@ -28,6 +28,8 @@
 #include "session_registrations.hpp"
 #include "write_session_attached.hpp"
 #include "write_session_drop_ctas.hpp"
+#include "write_session_explain.hpp"
+#include "write_session_pragma_vtab.hpp"
 #include "write_session_triggers.hpp"
 #include "write_session_vacuum.hpp"
 #include "write_session_vtab.hpp"
@@ -59,6 +61,7 @@ struct CompiledStatement {
   std::optional<AttachDetachCommand> attach_detach{};
   std::optional<VacuumCommand> vacuum{};
   std::optional<TransactionCommand> transaction{};
+  std::optional<ExplainPlanData> explain{};
   std::vector<std::optional<std::string>> parameter_names{};
   std::size_t cache_slot = PreparedReadCache::kNoSlot;
   bool refreshes_catalog = false;
@@ -136,7 +139,7 @@ struct SessionTransactionHooks {
 
 }  // namespace session_detail
 
-struct WriteSession::State final {
+struct WriteSession::State final : public session_detail::PragmaVtabSessionHost {
   State(std::unique_ptr<Vfs> owned_vfs, BtreeDatabase& owned_database,
         TransactionCoordinator owned_coordinator,
         TemporaryStorageFactory owned_temporary_storage) noexcept
@@ -148,7 +151,13 @@ struct WriteSession::State final {
     coordinator.SetInterruptFlag(&interrupted);
   }
 
-  ~State();
+  ~State() override;
+
+  [[nodiscard]] session_detail::PragmaExecutionContext MakePragmaContext(
+      const session_detail::SessionRegistrationSnapshot* reg_snap) noexcept;
+  [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> ExecutePragmaForVtab(
+      BoundPragma pragma, std::optional<std::string_view> schema_name,
+      bool null_arg_empty) override;
 
   [[nodiscard]] Status EnsureTempDatabase();
   [[nodiscard]] Status CleanupPreparation();
