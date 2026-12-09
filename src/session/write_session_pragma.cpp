@@ -870,7 +870,17 @@ class LiveIntegrityRunner final {
   [[nodiscard]] Status CheckSecondaryIndexMembership(TableId tid, const CatalogTable& tbl,
                                                      const CatalogIndex& idx,
                                                      IndexComparisonInfo full_cmp) {
-    if (idx.partial_predicate.has_value()) {
+    const bool needs_sql_check =
+        idx.partial_predicate.has_value() ||
+        std::ranges::any_of(idx.terms, [&](const CatalogIndexTerm& term) {
+          if (std::holds_alternative<SchemaExpression>(term.target)) {
+            return true;
+          }
+          const auto* col_id = std::get_if<ColumnId>(&term.target);
+          return col_id != nullptr &&
+                 (col_id->value >= tbl.columns.size() || tbl.columns[col_id->value].is_virtual());
+        });
+    if (needs_sql_check) {
       std::optional<std::string> rowid_ref;
       if (!tbl.without_rowid) {
         rowid_ref = trigger_internal::RowIdReferenceForTable(tbl);
@@ -908,13 +918,16 @@ class LiveIntegrityRunner final {
           sql.push_back(')');
         }
       }
-      const SyntaxTree& pred_tree = catalog_->definition(idx.partial_predicate->definition);
-      const std::string_view where_sql =
-          SliceSpan(pred_tree, pred_tree.expression(idx.partial_predicate->expression).span);
       const std::string tbl_sql = tbl.database_index == kMainDatabaseIndex
                                       ? QualifiedTargetSql(*catalog_, tbl.name)
                                       : QuoteIdent(tbl.schema_name) + "." + QuoteIdent(tbl.name);
-      sql.append(" FROM " + tbl_sql + " NOT INDEXED WHERE (" + std::string{where_sql} + ")");
+      sql.append(" FROM " + tbl_sql + " NOT INDEXED");
+      if (idx.partial_predicate.has_value()) {
+        const SyntaxTree& pred_tree = catalog_->definition(idx.partial_predicate->definition);
+        const std::string_view where_sql =
+            SliceSpan(pred_tree, pred_tree.expression(idx.partial_predicate->expression).span);
+        sql.append(" WHERE (" + std::string{where_sql} + ")");
+      }
       const VmAttachedDatabase extra_db_entry{
           .database_index = database_index_,
           .database = &database_,
@@ -932,7 +945,7 @@ class LiveIntegrityRunner final {
         if (IsFatalRuntimeError(rows.error().code())) {
           return std::unexpected(std::move(rows.error()));
         }
-        AddIssue("partial index membership check failed for index " + idx.name);
+        AddIssue("index membership check failed for index " + idx.name);
         return {};
       }
       for (const std::vector<SqlValue>& key_vals : rows->rows) {
@@ -964,16 +977,6 @@ class LiveIntegrityRunner final {
         }
       }
       return {};
-    }
-    for (const CatalogIndexTerm& term : idx.terms) {
-      if (std::holds_alternative<SchemaExpression>(term.target)) {
-        return {};
-      }
-      if (const auto* col_id = std::get_if<ColumnId>(&term.target);
-          col_id != nullptr &&
-          (col_id->value >= tbl.columns.size() || tbl.columns[col_id->value].is_virtual())) {
-        return {};
-      }
     }
     auto idx_cursor =
         IndexBtreeCursor::Open(database_, PageNumber{idx.root_page.value}, std::move(full_cmp));

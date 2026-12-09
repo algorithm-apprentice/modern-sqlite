@@ -725,14 +725,18 @@ TEST(PartialIndexTest, AdversarialSoundnessAndSchemaIsolationRegressions) {
   EXPECT_EQ((std::vector<std::string>{"1|10"}),
             QueryRows(session, "SELECT id, b FROM main.sh_u INDEXED BY idx_main_u WHERE a = 1"));
 
-  // Blocker 9: TEMP table REPLACE with virtual-column partial index fails cleanly (no corruption).
+  // Blocker 9: TEMP table REPLACE with virtual-column partial index replaces cleanly and maintains
+  // the partial virtual-column index without corruption.
   Exec(session,
        "CREATE TEMP TABLE tv(id INTEGER PRIMARY KEY, u TEXT UNIQUE, v INT, "
        "g INT GENERATED ALWAYS AS (v * 2) VIRTUAL)");
   Exec(session, "CREATE INDEX temp.idx_tv_g ON tv(g) WHERE g > 10");
   Exec(session, "INSERT INTO temp.tv(id, u, v) VALUES (1, 'k1', 10)");
-  EXPECT_FALSE(
-      TryExec(session, "INSERT OR REPLACE INTO temp.tv(id, u, v) VALUES (2, 'k1', 3)").has_value());
+  Exec(session, "INSERT OR REPLACE INTO temp.tv(id, u, v) VALUES (2, 'k1', 3)");
+  EXPECT_EQ((std::vector<std::string>{"2|k1|3|6"}),
+            QueryRows(session, "SELECT id, u, v, g FROM temp.tv ORDER BY id"));
+  EXPECT_EQ((std::vector<std::string>{}),
+            QueryRows(session, "SELECT id FROM temp.tv WHERE g > 10"));
   EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(session, "PRAGMA temp.integrity_check"));
 
   // Blocker 10: Custom like() override returning 1 on NULL must not be skipped by IS NOT NULL idx.

@@ -130,9 +130,71 @@ bool PlanLowerer::IsUpdateColumnEffective(ColumnId column) const noexcept {
                              });
 }
 
+bool PlanLowerer::TargetNeedsDynamicConflictDelete(const BoundMutationTarget& target) noexcept {
+  for (const BoundIndexMaintenance& index : target.indexes) {
+    for (const BoundIndexTerm& term : index.terms) {
+      if (term.expression.has_value()) {
+        return true;
+      }
+      if (term.column.has_value()) {
+        const std::optional<std::uint32_t> col_index = TargetColumnIndex(target, *term.column);
+        if (col_index.has_value() &&
+            target.columns[*col_index].generated_kind == GeneratedColumnKind::Virtual) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 LoweringResult<void> PlanLowerer::AddConflictDeleteDescriptor(const BoundMutationTarget& target) {
   if (!write_cursor_.has_value()) {
     return std::unexpected(InternalFailure("conflict delete requires table write cursor"));
+  }
+  if (TargetNeedsDynamicConflictDelete(target)) {
+    const CatalogSnapshot* catalog =
+        bound_insert_ != nullptr ? bound_insert_->catalog()
+                                 : (bound_update_ != nullptr ? bound_update_->catalog() : nullptr);
+    if (catalog == nullptr || target.table.value >= catalog->tables().size()) {
+      return std::unexpected(
+          InternalFailure("dynamic conflict delete requires catalog table metadata"));
+    }
+    const CatalogTable& table = catalog->table(target.table);
+    ReadCursorDescriptor read_desc{
+        .root_page = RootPageNumber(target.root_page.value),
+        .storage = CursorStorageKind::RowIdTable,
+        .record_field_count = table.stored_column_count,
+        .fields = {},
+        .index_columns = {},
+        .database_index = table.database_index,
+    };
+    read_desc.fields.reserve(target.columns.size());
+    for (const BoundMutationColumn& col : target.columns) {
+      auto field = CatalogFieldSource(table, col.column);
+      if (!field.has_value()) {
+        return std::unexpected(std::move(field.error()));
+      }
+      read_desc.fields.push_back(*field);
+    }
+    auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(read_desc)),
+                                       "unable to add conflict read cursor descriptor");
+    if (!cursor.has_value()) {
+      return std::unexpected(std::move(cursor.error()));
+    }
+    conflict_read_cursor_ = *cursor;
+    ConflictDeleteDescriptor table_only{
+        .table_cursor = AssumeValue(write_cursor_),
+    };
+    table_only.missing_column_constants.assign(target.columns.size(), std::nullopt);
+    auto added =
+        ConvertProgramResult(AssumeValue(builder_).AddConflictDelete(std::move(table_only)),
+                             "unable to add table-only conflict delete descriptor");
+    if (!added.has_value()) {
+      return std::unexpected(std::move(added.error()));
+    }
+    conflict_delete_id_ = *added;
+    return {};
   }
   ConflictDeleteDescriptor desc{
       .table_cursor = AssumeValue(write_cursor_),
@@ -679,6 +741,91 @@ LoweringResult<void> PlanLowerer::EmitGuardedIndexMutation(const BoundMutationTa
   return {};
 }
 
+LoweringResult<void> PlanLowerer::EmitConflictRowDelete(const BoundMutationTarget& target,
+                                                        RegisterId rowid_register) {
+  if (!conflict_read_cursor_.has_value()) {
+    if (!conflict_delete_id_.has_value()) {
+      return std::unexpected(InternalFailure("REPLACE conflict delete has no descriptor"));
+    }
+    return Append(DeleteConflictingRowInstruction{
+        .descriptor = *conflict_delete_id_,
+        .rowid = rowid_register,
+    });
+  }
+  if (!conflict_row_first_.has_value() || !conflict_delete_id_.has_value()) {
+    return std::unexpected(InternalFailure("REPLACE conflict delete resources are incomplete"));
+  }
+  const CursorId read_cursor = *conflict_read_cursor_;
+  const RegisterId row_first = *conflict_row_first_;
+  const ConflictDeleteId delete_id = *conflict_delete_id_;
+  auto done = CreateLabel();
+  if (!done.has_value()) {
+    return std::unexpected(std::move(done.error()));
+  }
+  auto sought =
+      ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(read_cursor, rowid_register, *done),
+                           "unable to emit conflict row seek");
+  if (!sought.has_value()) {
+    return std::unexpected(std::move(sought.error()));
+  }
+  for (std::size_t col_idx = 0U; col_idx < target.columns.size(); ++col_idx) {
+    const RegisterId col_reg{row_first.value() + static_cast<std::uint32_t>(col_idx)};
+    if (auto read = Append(ReadFieldInstruction{
+            .cursor = read_cursor,
+            .field = CursorFieldId{static_cast<std::uint32_t>(col_idx)},
+            .output = col_reg,
+            .missing_value_affinity = target.columns[col_idx].affinity,
+        });
+        !read.has_value()) {
+      return read;
+    }
+    if (target.columns[col_idx].generated_kind != GeneratedColumnKind::Virtual &&
+        target.columns[col_idx].affinity == TypeAffinity::Real) {
+      if (auto real = Append(RealAffinityInstruction{.input = col_reg, .output = col_reg});
+          !real.has_value()) {
+        return real;
+      }
+    }
+  }
+  if (target.has_virtual_columns && !target.generated_columns.empty()) {
+    if (auto gen = EmitGeneratedColumns(target, row_first, rowid_register, true);
+        !gen.has_value()) {
+      return gen;
+    }
+  }
+  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+    if (index_cursor.target_index >= target.indexes.size()) {
+      return std::unexpected(
+          InternalFailure("conflict delete index cursor metadata is incomplete"));
+    }
+    const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
+    if (auto mutated = EmitGuardedIndexMutation(target, maintenance, index_cursor.cursor,
+                                                MutationIndexValueRegisters{
+                                                    .first_values = row_first,
+                                                    .rowid = rowid_register,
+                                                },
+                                                false);
+        !mutated.has_value()) {
+      return mutated;
+    }
+  }
+  if (auto deleted = Append(DeleteConflictingRowInstruction{
+          .descriptor = delete_id,
+          .rowid = rowid_register,
+      });
+      !deleted.has_value()) {
+    return deleted;
+  }
+  if (auto cleared = Append(NullRowInstruction{
+          .cursor = read_cursor,
+          .enabled = false,
+      });
+      !cleared.has_value()) {
+    return cleared;
+  }
+  return BindLabel(*done);
+}
+
 LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
     const BoundMutationTarget& target, ConflictAction statement_conflict, RegisterId values_first,
     RegisterId new_rowid_register, std::optional<RegisterId> ignored_rowid_register, bool is_update,
@@ -727,14 +874,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
       return std::unexpected(std::move(checked.error()));
     }
     if (replace_phase) {
-      if (!conflict_delete_id_.has_value()) {
-        return std::unexpected(InternalFailure("REPLACE rowid check has no conflict delete desc"));
-      }
-      if (auto deleted = Append(DeleteConflictingRowInstruction{
-              .descriptor = *conflict_delete_id_,
-              .rowid = new_rowid_register,
-          });
-          !deleted.has_value()) {
+      if (auto deleted = EmitConflictRowDelete(target, new_rowid_register); !deleted.has_value()) {
         return deleted;
       }
     } else {
@@ -817,14 +957,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
           return std::unexpected(std::move(found.error()));
         }
         if (replace_phase) {
-          if (!conflict_delete_id_.has_value()) {
-            return std::unexpected(
-                InternalFailure("REPLACE unique check has no conflict delete descriptor"));
-          }
-          if (auto deleted = Append(DeleteConflictingRowInstruction{
-                  .descriptor = *conflict_delete_id_,
-                  .rowid = *mutation_conflict_rowid_register_,
-              });
+          if (auto deleted = EmitConflictRowDelete(target, *mutation_conflict_rowid_register_);
               !deleted.has_value()) {
             return deleted;
           }

@@ -52,6 +52,7 @@ add_executable(
   unit/session/upsert_returning_strict_test.cpp
   unit/session/generated_columns_test.cpp
   unit/session/partial_index_test.cpp
+  unit/session/expression_index_test.cpp
   unit/session/without_rowid_write_test.cpp
   unit/session/alter_table_test.cpp
   unit/session/drop_table_ctas_test.cpp

@@ -1205,22 +1205,35 @@ class GlobalAggregateAccessEmitter final {
                                           : IndexedMinMaxNullPolicyKind::Unconstrained,
       };
     }
-    const std::optional<ColumnId> argument_column =
-        ResolveIndexedMinMaxArgumentColumn(runtime.argument);
-    if (!argument_column.has_value()) {
-      return std::unexpected(InternalFailure("indexed MIN/MAX equality has no argument column"));
+    const PhysicalIndexEquality* matched_equality = nullptr;
+    if (aggregate_.min_max->fixed_equality_index.has_value()) {
+      const std::uint32_t eq_idx = *aggregate_.min_max->fixed_equality_index;
+      if (eq_idx >= index.equalities.size()) {
+        return std::unexpected(InternalFailure("indexed MIN/MAX equality index is out of range"));
+      }
+      matched_equality = &index.equalities[eq_idx];
+    } else {
+      const std::optional<ColumnId> argument_column =
+          ResolveIndexedMinMaxArgumentColumn(runtime.argument);
+      if (!argument_column.has_value()) {
+        return std::unexpected(InternalFailure("indexed MIN/MAX equality has no argument column"));
+      }
+      const auto equality =
+          std::ranges::find_if(index.equalities, [&](const PhysicalIndexEquality& candidate_eq) {
+            return !candidate_eq.is_expression && candidate_eq.column == *argument_column;
+          });
+      if (equality == index.equalities.end()) {
+        return std::unexpected(
+            InternalFailure("indexed MIN/MAX equality metadata is inconsistent"));
+      }
+      matched_equality = &*equality;
     }
-    const auto equality =
-        std::ranges::find(index.equalities, *argument_column, &PhysicalIndexEquality::column);
-    if (equality == index.equalities.end()) {
-      return std::unexpected(InternalFailure("indexed MIN/MAX equality metadata is inconsistent"));
-    }
-    if (equality->reject_null) {
+    if (matched_equality->reject_null) {
       return IndexedMinMaxNullPolicy{};
     }
     return IndexedMinMaxNullPolicy{
         .kind = IndexedMinMaxNullPolicyKind::RuntimeIs,
-        .runtime_key = equality->key,
+        .runtime_key = matched_equality->key,
     };
   }
 

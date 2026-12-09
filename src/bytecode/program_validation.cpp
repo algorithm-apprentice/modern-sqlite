@@ -903,7 +903,8 @@ class InstructionChecker final {
            input.statement_kind != ProgramStatementKind::Update &&
            input.statement_kind != ProgramStatementKind::CreateIndex) ||
           (!insert && input.statement_kind != ProgramStatementKind::Delete &&
-           input.statement_kind != ProgramStatementKind::Update)) {
+           input.statement_kind != ProgramStatementKind::Update &&
+           input.statement_kind != ProgramStatementKind::Insert)) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {

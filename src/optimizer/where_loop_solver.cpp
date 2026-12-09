@@ -304,12 +304,7 @@ class WhereLoopBuilder final {
   }
 
  private:
-  struct Match {
-    IndexConstraintMatch constraint{};
-    std::size_t term = 0;
-    SourceMask prerequisites = 0;
-    bool transitive = false;
-  };
+  using Match = LoopConstraintMatch;
 
   template <typename Visitor>
   bool VisitIndexes(TableId table, Visitor&& visitor) {
@@ -397,6 +392,17 @@ class WhereLoopBuilder final {
   template <typename Visitor>
   bool ScanConstraints(LoopColumnReference target, const CatalogIndexTerm* index_term,
                        Visitor&& visitor, SourceMask available) {
+    if (index_term != nullptr && std::holds_alternative<SchemaExpression>(index_term->target)) {
+      const auto matches =
+          CollectExpressionIndexMatches(bound_, core_, plan_.JoinKinds(core_.table_sources.size()),
+                                        terms_, target.source_position, *index_term, available);
+      for (const Match& match : matches) {
+        if (!visitor(match)) {
+          return false;
+        }
+      }
+      return true;
+    }
     std::array<LoopColumnReference, kMaximumEquivalentColumns> equivalent{};
     equivalent[0] = target;
     std::size_t equivalent_count = 1U;
@@ -608,20 +614,21 @@ class WhereLoopBuilder final {
 
   [[nodiscard]] PhysicalIndexEquality Equality(const CatalogIndexTerm& column,
                                                const SourceInfo& source, const Match& match) const {
-    const auto id = std::get<ColumnId>(column.target);
+    const auto* id = std::get_if<ColumnId>(&column.target);
+    const CatalogTable& table = bound_.catalog()->table(AssumePresent(source.table));
+    const TypeAffinity affinity = IndexTermAffinity(*bound_.catalog(), table, column);
     return PhysicalIndexEquality{
-        .column = id,
+        .column = id != nullptr ? *id : ColumnId{},
+        .is_expression = id == nullptr,
         .key = match.constraint.key,
         .predicate = match.constraint.predicate,
         .conjunct_position = match.constraint.conjunct_position,
         .origin = terms_[match.term].origin,
-        .affinity = bound_.catalog()->table(AssumePresent(source.table)).columns[id.value].affinity,
+        .affinity = affinity,
         .collation_name = column.collation_name,
         .order = column.order,
         .reject_null = match.constraint.reject_null,
-        .probe_affinity = IndexProbeAffinity(
-            bound_, match.constraint.key,
-            bound_.catalog()->table(AssumePresent(source.table)).columns[id.value].affinity),
+        .probe_affinity = IndexProbeAffinity(bound_, match.constraint.key, affinity),
     };
   }
 
@@ -656,9 +663,15 @@ class WhereLoopBuilder final {
   }
 
   void SetCovering(IndexCandidatePlan& candidate, const SourceInfo& source) const {
+    const auto joins = plan_.JoinKinds(core_.table_sources.size());
+    const auto pos = SourcePosition(core_.table_sources, source.id);
+    const bool allow_expr_sub = !pos.has_value() || !(SourceJoinPreservesLeft(joins[*pos]) ||
+                                                      SourceJoinPreservesRight(joins[*pos]) ||
+                                                      SourceIsLeftOfRightJoin(joins, *pos));
     candidate.node.covering = IsCoveringIndex(
         bound_, source.id, bound_.catalog()->table(AssumePresent(source.table)),
-        bound_.catalog()->index(candidate.node.index), terms_, candidate.selected_terms, &core_);
+        bound_.catalog()->index(candidate.node.index), terms_, candidate.selected_terms, &core_,
+        &candidate.node.covering_expressions, allow_expr_sub);
   }
 
   [[nodiscard]] bool TryShortcut() {
@@ -836,7 +849,37 @@ class WhereLoopBuilder final {
                                     SourceMask ready) {
     const BoundExpressionId expression = OrderExpression(order);
     const auto column = LoopColumnOf(bound_, core_, expression);
-    if (!column.has_value() || column->source_position != loop.source_position) {
+    if (!column.has_value()) {
+      const auto* index_plan = std::get_if<IndexCandidatePlan>(&loop.payload);
+      if (index_plan == nullptr) {
+        return false;
+      }
+      const CatalogIndex& index = bound_.catalog()->index(index_plan->node.index);
+      const BoundTableSource& decl = core_.table_sources[loop.source_position];
+      const std::string_view order_coll = bound_.collations()[order.collation.value()].name;
+      for (std::size_t i = 0U; i < index_plan->node.equalities.size() && i < index.terms.size();
+           ++i) {
+        const PhysicalIndexEquality& eq = index_plan->node.equalities[i];
+        if (!eq.is_expression || eq.in_source.has_value()) {
+          continue;
+        }
+        const auto* schema_expr = std::get_if<SchemaExpression>(&index.terms[i].target);
+        if (schema_expr == nullptr || !BoundExpressionMatchesIndexExpression(
+                                          bound_, decl.id, index.table, *schema_expr, expression)) {
+          continue;
+        }
+        const bool null_test = !eq.reject_null && IsNullLiteral(bound_, eq.key);
+        const TypeAffinity operand = bound_.expression(eq.key).properties.affinity;
+        const TypeAffinity indexed = bound_.expression(expression).properties.affinity;
+        if (!null_test && (!CatalogNamesEqual(eq.collation_name, order_coll) ||
+                           (operand != TypeAffinity::None && operand != indexed))) {
+          continue;
+        }
+        return true;
+      }
+      return false;
+    }
+    if (column->source_position != loop.source_position) {
       return false;
     }
     bool fixed = false;
@@ -923,14 +966,17 @@ class WhereLoopBuilder final {
             }
             continue;
           }
+          const bool is_expr_term = index != nullptr && std::holds_alternative<SchemaExpression>(
+                                                            index->terms[position].target);
           const LoopColumnReference available =
               index != nullptr ? IndexColumn(loop.source_position, index->terms[position])
                                : LoopColumnReference{.source_position = loop.source_position};
           const CatalogColumn* column =
-              available.column.has_value()
+              !is_expr_term && available.column.has_value()
                   ? &bound_.catalog()->table(*source.table).columns[available.column->value]
                   : nullptr;
-          if (column != nullptr && !column->effective_not_null_conflict.has_value()) {
+          if (is_expr_term ||
+              (column != nullptr && !column->effective_not_null_conflict.has_value())) {
             order_distinct = false;
           }
           std::size_t requested = 0;
@@ -941,11 +987,19 @@ class WhereLoopBuilder final {
           bool match = requested < order_terms_.size();
           if (match) {
             const auto& order = order_terms_[requested];
-            const auto needed = LoopColumnOf(bound_, core_, OrderExpression(order));
-            match = needed.has_value() && *needed == available;
-            if (match && column != nullptr) {
-              match = CatalogNamesEqual(bound_.collations()[order.collation.value()].name,
+            if (is_expr_term) {
+              const auto& schema_expr = std::get<SchemaExpression>(index->terms[position].target);
+              match = BoundExpressionMatchesIndexExpression(bound_, source.id, *source.table,
+                                                            schema_expr, OrderExpression(order)) &&
+                      CatalogNamesEqual(bound_.collations()[order.collation.value()].name,
                                         index->terms[position].collation_name);
+            } else {
+              const auto needed = LoopColumnOf(bound_, core_, OrderExpression(order));
+              match = needed.has_value() && *needed == available;
+              if (match && column != nullptr) {
+                match = CatalogNamesEqual(bound_.collations()[order.collation.value()].name,
+                                          index->terms[position].collation_name);
+              }
             }
             if (match) {
               const bool backwards =
@@ -980,7 +1034,7 @@ class WhereLoopBuilder final {
             }
             break;
           }
-          matched_rowid = matched_rowid || !available.column.has_value();
+          matched_rowid = matched_rowid || (!is_expr_term && !available.column.has_value());
           satisfied |= SourceMask{1} << requested;
         }
         order_distinct = order_distinct || matched_rowid;
@@ -1095,12 +1149,13 @@ class WhereLoopBuilder final {
               (like_prefix && IndexHasInSource(candidate.node))) {
             return true;
           }
-          const auto column_id = std::get<ColumnId>(index.terms[column].target);
-          if (equality && !match.constraint.reject_null &&
+          const auto* column_ptr = std::get_if<ColumnId>(&index.terms[column].target);
+          const bool is_expr_term = column_ptr == nullptr;
+          if (!is_expr_term && equality && !match.constraint.reject_null &&
               IsNullLiteral(bound_, match.constraint.key) &&
               bound_.catalog()
                   ->table(*source.table)
-                  .columns[column_id.value]
+                  .columns[column_ptr->value]
                   .effective_not_null_conflict.has_value()) {
             return true;
           }
@@ -1136,9 +1191,11 @@ class WhereLoopBuilder final {
           } else {
             if (!candidate.node.range.has_value()) {
               candidate.node.range = PhysicalIndexRange{
-                  .column = column_id,
+                  .column = column_ptr != nullptr ? *column_ptr : ColumnId{},
+                  .is_expression = is_expr_term,
                   .affinity =
-                      bound_.catalog()->table(*source.table).columns[column_id.value].affinity,
+                      IndexTermAffinity(*bound_.catalog(), bound_.catalog()->table(*source.table),
+                                        index.terms[column]),
                   .collation_name = index.terms[column].collation_name,
                   .order = index.terms[column].order,
               };
@@ -1921,7 +1978,7 @@ class WhereLoopBuilder final {
     }
     auto required = DiscoverRequiredSourceValues(bound_, source.id, table, terms_, {}, &core_);
     for (const auto& equality : automatic.node.equalities) {
-      if (equality.column.value < kTopColumn) {
+      if (!equality.is_expression && equality.column.value < kTopColumn) {
         required.columns[equality.column.value] = false;
       }
     }
@@ -2335,14 +2392,18 @@ bool MatchesNonjoinedAccess(const PhysicalNode& actual, const PhysicalNodePayloa
       expected);
 }
 
-bool MatchesIndexScan(const PhysicalIndexScanNode& actual, const PhysicalIndexScanNode& expected,
-                      std::size_t core_index, PhysicalScanDirection direction,
-                      std::span<const PhysicalIndexEquality> equalities) noexcept {
+bool MatchesIndexScan(
+    const PhysicalIndexScanNode& actual, const PhysicalIndexScanNode& expected,
+    std::size_t core_index, PhysicalScanDirection direction,
+    std::span<const PhysicalIndexEquality> equalities,
+    std::span<const PhysicalCoveringIndexExpression> covering_expressions) noexcept {
   return actual.core_index == core_index && actual.source == expected.source &&
          actual.table == expected.table && actual.table_root_page == expected.table_root_page &&
          actual.index == expected.index && actual.index_root_page == expected.index_root_page &&
          std::ranges::equal(actual.equalities, equalities) && actual.range == expected.range &&
-         actual.covering == expected.covering && actual.direction == direction &&
+         actual.covering == expected.covering &&
+         std::ranges::equal(actual.covering_expressions, covering_expressions) &&
+         actual.direction == direction &&
          actual.two_pass_null_order == expected.two_pass_null_order &&
          actual.like_blob_fallback == expected.like_blob_fallback;
 }

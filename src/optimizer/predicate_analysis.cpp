@@ -281,8 +281,104 @@ class NativeNonNullRowProof final {
       [name](const std::string& registered) { return CatalogNamesEqual(registered, name); });
 }
 
-void MarkRequiredSourceValues(const BoundQueryView& bound_select, BoundSourceId source_id,
-                              BoundExpressionId id, std::vector<bool>* columns, bool* rowid) {
+[[nodiscard]] bool IsSubtypeProducingBuiltin(std::string_view name) noexcept {
+  return CatalogNamesEqual(name, "->") || CatalogNamesEqual(name, "json") ||
+         CatalogNamesEqual(name, "json_array") || CatalogNamesEqual(name, "json_object") ||
+         CatalogNamesEqual(name, "json_quote") || CatalogNamesEqual(name, "json_extract") ||
+         CatalogNamesEqual(name, "json_insert") || CatalogNamesEqual(name, "json_replace") ||
+         CatalogNamesEqual(name, "json_set") || CatalogNamesEqual(name, "json_array_insert") ||
+         CatalogNamesEqual(name, "json_remove") || CatalogNamesEqual(name, "json_patch");
+}
+
+[[nodiscard]] bool ExpressionMightProduceSubtype(const BoundQueryView& bound_select,
+                                                 BoundExpressionId root) {
+  std::vector<BoundExpressionId> stack{root};
+  std::size_t visited = 0U;
+  constexpr std::size_t kMaxSubtypeWalk = 128U;
+  while (!stack.empty()) {
+    if (++visited > kMaxSubtypeWalk) {
+      return true;
+    }
+    const BoundExpressionId id = stack.back();
+    stack.pop_back();
+    if (!IsValidExpressionId(bound_select, id)) {
+      continue;
+    }
+    const auto& payload = bound_select.expression(id).payload;
+    if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
+        alias != nullptr) {
+      stack.push_back(alias->target);
+    } else if (const auto* collate = std::get_if<BoundCollateExpression>(&payload);
+               collate != nullptr) {
+      stack.push_back(collate->operand);
+    } else if (const auto* like = std::get_if<BoundLikelihoodExpression>(&payload);
+               like != nullptr) {
+      stack.push_back(like->operand);
+    } else if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload);
+               unary != nullptr && unary->operation == BoundUnaryOperation::Positive) {
+      stack.push_back(unary->operand);
+    } else if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
+      stack.push_back(cast->operand);
+    } else if (const auto* aff = std::get_if<BoundAffinityExpression>(&payload); aff != nullptr) {
+      stack.push_back(aff->operand);
+    } else if (const auto* coal = std::get_if<BoundCoalesceExpression>(&payload); coal != nullptr) {
+      for (const BoundExpressionId arg : coal->arguments) {
+        stack.push_back(arg);
+      }
+    } else if (const auto* cond = std::get_if<BoundConditionalExpression>(&payload);
+               cond != nullptr) {
+      for (std::size_t i = 1U; i < cond->arguments.size(); i += 2U) {
+        stack.push_back(cond->arguments[i]);
+      }
+      if (cond->arguments.size() % 2U == 1U) {
+        stack.push_back(cond->arguments.back());
+      }
+    } else if (const auto* cs = std::get_if<BoundCaseExpression>(&payload); cs != nullptr) {
+      for (const BoundCaseBranch& branch : cs->branches) {
+        stack.push_back(branch.then);
+      }
+      if (cs->else_expression.has_value()) {
+        stack.push_back(*cs->else_expression);
+      }
+    } else if (const auto* call = std::get_if<BoundScalarCallExpression>(&payload);
+               call != nullptr && call->function.value() < bound_select.functions().size()) {
+      const BoundScalarFunction& fn = bound_select.functions()[call->function.value()];
+      if (!fn.is_builtin || IsSubtypeProducingBuiltin(fn.name)) {
+        return true;
+      }
+      if (CatalogNamesEqual(fn.name, "nullif")) {
+        if (!call->arguments.empty()) {
+          stack.push_back(call->arguments.front());
+        }
+      } else if (CatalogNamesEqual(fn.name, "min") || CatalogNamesEqual(fn.name, "max")) {
+        for (const BoundExpressionId arg : call->arguments) {
+          stack.push_back(arg);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool ExpressionReferencesSource(const BoundQueryView& bound_select,
+                                              BoundSourceId source_id, BoundExpressionId id) {
+  bool depends = false;
+  auto visitor = [&](BoundSourceId owner) {
+    if (owner == source_id) {
+      depends = true;
+    }
+  };
+  if (!binder_detail::VisitSourceOwners(bound_select.expressions(), bound_select.source_columns(),
+                                        id, CaptureLookup(bound_select), visitor)) {
+    return false;
+  }
+  return depends;
+}
+
+void MarkRequiredSourceValues(
+    const BoundQueryView& bound_select, BoundSourceId source_id, BoundExpressionId id,
+    std::vector<bool>* columns, bool* rowid, const CatalogIndex* covering_index = nullptr,
+    std::vector<PhysicalCoveringIndexExpression>* covering_expressions = nullptr) {
   auto visitor = [&](const BoundSourceLeafIdentity& identity, std::optional<BoundExpressionId>) {
     if (identity.source != source_id) {
       return true;
@@ -297,9 +393,65 @@ void MarkRequiredSourceValues(const BoundQueryView& bound_select, BoundSourceId 
     }
     return true;
   };
-  if (!binder_detail::VisitSourceLeaves(bound_select.expressions(), bound_select.source_columns(),
-                                        id, CaptureLookup(bound_select),
-                                        BoundSourceDependency::Value, visitor)) {
+  if (covering_index == nullptr) {
+    if (!binder_detail::VisitSourceLeaves(bound_select.expressions(), bound_select.source_columns(),
+                                          id, CaptureLookup(bound_select),
+                                          BoundSourceDependency::Value, visitor)) {
+      std::terminate();
+    }
+    return;
+  }
+  auto capture_visitor = [&](const BoundQueryCapture& capture) {
+    const auto* leaf = std::get_if<BoundSourceCapture>(&capture);
+    return leaf == nullptr || visitor(leaf->identity, leaf->value);
+  };
+  const auto node_visitor =
+      [&](BoundExpressionId node_id,
+          const BoundExpression& expr) -> binder_detail::ExpressionWalkControl {
+    const bool candidate_kind = std::visit(
+        [](const auto& payload) {
+          using P = std::decay_t<decltype(payload)>;
+          return !std::is_same_v<P, BoundLiteralExpression> &&
+                 !std::is_same_v<P, BoundLiteralTokenExpression> &&
+                 !std::is_same_v<P, BoundParameterExpression> &&
+                 !std::is_same_v<P, BoundCurrentTimeExpression> &&
+                 !std::is_same_v<P, BoundColumnExpression> &&
+                 !std::is_same_v<P, BoundRowIdExpression> &&
+                 !std::is_same_v<P, BoundAliasReferenceExpression> &&
+                 !std::is_same_v<P, BoundCollateExpression> &&
+                 !std::is_same_v<P, BoundSubqueryExpression> &&
+                 !std::is_same_v<P, BoundAggregateCallExpression> &&
+                 !std::is_same_v<P, BoundWindowCallExpression>;
+        },
+        expr.payload);
+    if (!candidate_kind || ExpressionMightProduceSubtype(bound_select, node_id) ||
+        !ExpressionReferencesSource(bound_select, source_id, node_id)) {
+      return binder_detail::ExpressionWalkControl::Continue;
+    }
+    for (std::size_t t = 0U; t < covering_index->key_term_count && t < covering_index->terms.size();
+         ++t) {
+      const auto* schema_expr = std::get_if<SchemaExpression>(&covering_index->terms[t].target);
+      if (schema_expr == nullptr) {
+        continue;
+      }
+      if (BoundExpressionMatchesIndexExpression(bound_select, source_id, covering_index->table,
+                                                *schema_expr, node_id,
+                                                /*strip_outer_collate=*/false)) {
+        if (covering_expressions != nullptr) {
+          covering_expressions->push_back(PhysicalCoveringIndexExpression{
+              .expression = node_id,
+              .field_index = static_cast<std::uint32_t>(t),
+          });
+        }
+        return binder_detail::ExpressionWalkControl::Prune;
+      }
+    }
+    return binder_detail::ExpressionWalkControl::Continue;
+  };
+  if (!binder_detail::VisitQueryDependencies(
+          bound_select.expressions(), bound_select.source_columns(), id,
+          CaptureLookup(bound_select), BoundSourceDependency::Value, capture_visitor,
+          node_visitor)) {
     std::terminate();
   }
 }
@@ -1357,7 +1509,15 @@ bool IsSupportedIndexShape(const BoundQueryView& bound_select, const CatalogTabl
     if (!IsRegisteredCollation(bound_select, term.collation_name)) {
       return false;
     }
-    if (table.without_rowid || term_index < index.key_term_count) {
+    if (term_index < index.key_term_count) {
+      if (const auto* column = std::get_if<ColumnId>(&term.target); column != nullptr) {
+        if (column->value >= table.columns.size() || table.columns[column->value].is_virtual()) {
+          return false;
+        }
+      } else if (!std::holds_alternative<SchemaExpression>(term.target)) {
+        return false;
+      }
+    } else if (table.without_rowid) {
       const auto* column = std::get_if<ColumnId>(&term.target);
       if (column == nullptr || column->value >= table.columns.size() ||
           table.columns[column->value].is_virtual()) {
@@ -1387,36 +1547,37 @@ SqlComparison ReverseComparison(SqlComparison comparison) noexcept {
   return comparison;
 }
 
-RequiredSourceValues DiscoverRequiredSourceValues(const BoundQueryView& bound_select,
-                                                  BoundSourceId source_id,
-                                                  const CatalogTable& table,
-                                                  std::span<const ReadPredicateTerm> predicates,
-                                                  const std::vector<bool>& selected_terms,
-                                                  const BoundSelectCore* select_core) {
+namespace {
+
+[[nodiscard]] RequiredSourceValues DiscoverRequiredSourceValuesImpl(
+    const BoundQueryView& bound_select, BoundSourceId source_id, const CatalogTable& table,
+    std::span<const ReadPredicateTerm> predicates, const std::vector<bool>& selected_terms,
+    const BoundSelectCore* select_core, const CatalogIndex* covering_index,
+    std::vector<PhysicalCoveringIndexExpression>* covering_expressions) {
   RequiredSourceValues required{.columns = std::vector<bool>(table.columns.size(), false)};
   std::vector<bool>& required_columns = required.columns;
   bool& required_rowid = required.rowid;
+  const auto mark = [&](BoundExpressionId expr) {
+    MarkRequiredSourceValues(bound_select, source_id, expr, &required_columns, &required_rowid,
+                             covering_index, covering_expressions);
+  };
   const bool joined = select_core != nullptr && select_core->table_sources.size() > 1U;
   for (std::size_t index_value = 0; index_value < predicates.size(); ++index_value) {
     if (index_value >= selected_terms.size() || !selected_terms[index_value]) {
-      MarkRequiredSourceValues(bound_select, source_id, predicates[index_value].predicate,
-                               &required_columns, &required_rowid);
+      mark(predicates[index_value].predicate);
     }
   }
   if (joined) {
     for (const BoundTableSource& source : select_core->table_sources) {
       for (const BoundVirtualArgument& arg : source.virtual_arguments) {
-        MarkRequiredSourceValues(bound_select, source_id, arg.expression, &required_columns,
-                                 &required_rowid);
+        mark(arg.expression);
       }
       if (const std::optional<BoundExpressionId> on_expr = source.on; on_expr.has_value()) {
-        MarkRequiredSourceValues(bound_select, source_id, *on_expr, &required_columns,
-                                 &required_rowid);
+        mark(*on_expr);
       }
     }
     if (select_core->where.has_value()) {
-      MarkRequiredSourceValues(bound_select, source_id, *select_core->where, &required_columns,
-                               &required_rowid);
+      mark(*select_core->where);
     }
   }
   if (select_core != nullptr && select_core->aggregate.has_value()) {
@@ -1426,55 +1587,71 @@ RequiredSourceValues DiscoverRequiredSourceValues(const BoundQueryView& bound_se
         const BoundAggregateInvocation& invocation =
             bound_select.aggregate_invocations()[id.value()];
         for (const BoundExpressionId argument : invocation.arguments) {
-          MarkRequiredSourceValues(bound_select, source_id, argument, &required_columns,
-                                   &required_rowid);
+          mark(argument);
         }
         if (invocation.filter.has_value()) {
-          MarkRequiredSourceValues(bound_select, source_id, *invocation.filter, &required_columns,
-                                   &required_rowid);
+          mark(*invocation.filter);
         }
         if (bound_select.aggregate_functions()[invocation.function.value()].extremum ==
             BoundAggregateExtremumKind::None) {
           for (const BoundOrderingTerm& term : invocation.order_by) {
-            MarkRequiredSourceValues(bound_select, source_id, term.expression, &required_columns,
-                                     &required_rowid);
+            mark(term.expression);
           }
         }
       }
     } else {
       for (const BoundExpressionId expression : aggregate.source_leaves) {
-        MarkRequiredSourceValues(bound_select, source_id, expression, &required_columns,
-                                 &required_rowid);
+        mark(expression);
       }
     }
     for (const BoundExpressionId expression : aggregate.representative_leaves) {
-      MarkRequiredSourceValues(bound_select, source_id, expression, &required_columns,
-                               &required_rowid);
+      mark(expression);
     }
   } else if (BoundQueryRequiresResultValues(bound_select.query(), bound_select.expressions())) {
     const std::span<const BoundResultColumn> results =
         select_core != nullptr ? std::span<const BoundResultColumn>{select_core->result_columns}
                                : bound_select.result_columns();
     for (const BoundResultColumn& result : results) {
-      MarkRequiredSourceValues(bound_select, source_id, result.expression, &required_columns,
-                               &required_rowid);
+      mark(result.expression);
     }
   }
   if (select_core == nullptr || !select_core->aggregate.has_value() || joined) {
     for (const BoundOrderingTerm& ordering : bound_select.order_by()) {
-      MarkRequiredSourceValues(bound_select, source_id, ordering.expression, &required_columns,
-                               &required_rowid);
+      mark(ordering.expression);
     }
   }
   return required;
 }
 
+}  // namespace
+
+RequiredSourceValues DiscoverRequiredSourceValues(const BoundQueryView& bound_select,
+                                                  BoundSourceId source_id,
+                                                  const CatalogTable& table,
+                                                  std::span<const ReadPredicateTerm> predicates,
+                                                  const std::vector<bool>& selected_terms,
+                                                  const BoundSelectCore* select_core) {
+  return DiscoverRequiredSourceValuesImpl(bound_select, source_id, table, predicates,
+                                          selected_terms, select_core, nullptr, nullptr);
+}
+
 bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id,
                      const CatalogTable& table, const CatalogIndex& index,
                      std::span<const ReadPredicateTerm> predicates,
-                     const std::vector<bool>& selected_terms, const BoundSelectCore* select_core) {
-  const RequiredSourceValues required = DiscoverRequiredSourceValues(
-      bound_select, source_id, table, predicates, selected_terms, select_core);
+                     const std::vector<bool>& selected_terms, const BoundSelectCore* select_core,
+                     std::vector<PhysicalCoveringIndexExpression>* covering_expressions,
+                     bool allow_expr_substitution) {
+  if (covering_expressions != nullptr) {
+    covering_expressions->clear();
+  }
+  const bool has_expr_term =
+      allow_expr_substitution && std::ranges::any_of(index.terms, [](const CatalogIndexTerm& term) {
+        return std::holds_alternative<SchemaExpression>(term.target);
+      });
+  std::vector<PhysicalCoveringIndexExpression> matched_exprs;
+  const RequiredSourceValues required = DiscoverRequiredSourceValuesImpl(
+      bound_select, source_id, table, predicates, selected_terms, select_core,
+      has_expr_term ? &index : nullptr, has_expr_term ? &matched_exprs : nullptr);
   std::vector<bool> covered_columns(table.columns.size(), false);
   bool covered_rowid = false;
   for (const CatalogIndexTerm& term : index.terms) {
@@ -1493,7 +1670,16 @@ bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id
       return false;
     }
   }
-  return !required.rowid || covered_rowid;
+  if (required.rowid && !covered_rowid) {
+    return false;
+  }
+  if (covering_expressions != nullptr && !matched_exprs.empty()) {
+    std::ranges::sort(matched_exprs);
+    const auto dup = std::ranges::unique(matched_exprs);
+    matched_exprs.erase(dup.begin(), dup.end());
+    *covering_expressions = std::move(matched_exprs);
+  }
+  return true;
 }
 
 bool IsNullLiteral(const BoundQueryView& bound_select, BoundExpressionId id) noexcept {
@@ -1849,6 +2035,233 @@ bool RequestsInputDistinct(const BoundQueryView& bound, const BoundSelectCore& c
   }
   return core.quantifier == SelectQuantifier::Distinct && ordered_terms <= kMaximumOrderedTerms &&
          BoundQueryRequiresResultValues(bound.query(), bound.expressions());
+}
+
+namespace {
+
+[[nodiscard]] std::optional<InListConstraint> ExtractExpressionInListConstraint(
+    const BoundQueryView& bound, const BoundSelectCore& core, std::size_t source_position,
+    TableId table_id, const SchemaExpression& schema_expr, BoundExpressionId predicate) {
+  const BoundExpressionId transparent = TransparentPredicateId(bound, predicate);
+  if (!IsValidExpressionId(bound, transparent)) {
+    return std::nullopt;
+  }
+  const auto* in = std::get_if<BoundInExpression>(&bound.expression(transparent).payload);
+  if (in == nullptr || in->negated) {
+    return std::nullopt;
+  }
+  const BoundSourceId source_id = core.table_sources[source_position].id;
+  if (!BoundExpressionMatchesIndexExpression(bound, source_id, table_id, schema_expr,
+                                             in->operand)) {
+    return std::nullopt;
+  }
+  const SourceMask self_bit = SourceBit(source_position);
+  if (in->query.has_value()) {
+    const BoundQueryId sq_id = *in->query;
+    if (sq_id.value() == 0U || sq_id.value() >= bound.owner().query_count()) {
+      return std::nullopt;
+    }
+    const BoundQuery& sq = bound.owner().query(sq_id);
+    if (sq.destination != BoundQueryDestination::Membership || sq.output_columns.size() != 1U ||
+        sq.recursive != nullptr || sq.window != nullptr) {
+      return std::nullopt;
+    }
+    SourceMask rhs_mask = 0;
+    for (const BoundQueryCapture& capture : sq.captures) {
+      const auto* src_cap = std::get_if<BoundSourceCapture>(&capture);
+      if (src_cap == nullptr) {
+        return std::nullopt;
+      }
+      if (const auto pos = SourcePosition(core.table_sources, src_cap->identity.source);
+          pos.has_value()) {
+        const SourceMask bit = SourceBit(*pos);
+        if (bit == self_bit) {
+          return std::nullopt;
+        }
+        rhs_mask |= bit;
+      }
+    }
+    return InListConstraint{
+        .column = LoopColumnReference{.source_position = source_position},
+        .values = {},
+        .subquery = sq_id,
+        .affinity = in->affinity,
+        .collation = in->collation,
+        .rhs_prerequisites = rhs_mask,
+        .from_or = false,
+    };
+  }
+  constexpr std::size_t kMaxInListKeys = 1024U;
+  if (in->values.empty() || in->values.size() > kMaxInListKeys) {
+    return std::nullopt;
+  }
+  SourceMask rhs_mask = 0;
+  for (const BoundExpressionId val_id : in->values) {
+    if (!ExpressionIsDeterministic(bound, val_id) ||
+        BoundExpressionContainsQuery(bound.expressions(), val_id)) {
+      return std::nullopt;
+    }
+    auto mask = ExpressionSourceMask(bound, core.table_sources, val_id);
+    if (!mask.has_value() || (*mask & self_bit) != 0U) {
+      return std::nullopt;
+    }
+    rhs_mask |= *mask;
+  }
+  return InListConstraint{
+      .column = LoopColumnReference{.source_position = source_position},
+      .values = in->values,
+      .subquery = std::nullopt,
+      .affinity = in->affinity,
+      .collation = in->collation,
+      .rhs_prerequisites = rhs_mask,
+      .from_or = false,
+  };
+}
+
+}  // namespace
+
+std::vector<LoopConstraintMatch> CollectExpressionIndexMatches(
+    const BoundQueryView& bound, const BoundSelectCore& core, std::span<const SourceJoinKind> joins,
+    std::span<const ReadPredicateTerm> terms, std::size_t source_position,
+    const CatalogIndexTerm& index_term, SourceMask available) {
+  std::vector<LoopConstraintMatch> matches;
+  const auto& decl = core.table_sources[source_position];
+  const TableId table_id = AssumePresent(decl.table);
+  const CatalogTable& table = bound.catalog()->table(table_id);
+  const auto& schema_expr = std::get<SchemaExpression>(index_term.target);
+  const TypeAffinity term_affinity = IndexTermAffinity(*bound.catalog(), table, index_term);
+  const SourceMask self_bit = SourceBit(source_position);
+  const auto try_cmp = [&](std::size_t term_index, bool commuted) {
+    const auto& term = terms[term_index];
+    const auto& comparison = *term.comparison;
+    const BoundExpressionId lhs = commuted ? comparison.right : comparison.left;
+    if (!BoundExpressionMatchesIndexExpression(bound, decl.id, table_id, schema_expr, lhs)) {
+      return;
+    }
+    const auto operation =
+        commuted ? ReverseComparison(comparison.comparison) : comparison.comparison;
+    IndexConstraintMatch constraint{
+        .key = commuted ? comparison.left : comparison.right,
+        .predicate = term.predicate,
+        .conjunct_position = term.conjunct_position,
+    };
+    switch (operation) {
+      case SqlComparison::Equal:
+        break;
+      case SqlComparison::Is:
+        constraint.reject_null = false;
+        break;
+      case SqlComparison::Greater:
+      case SqlComparison::GreaterEqual:
+        constraint.kind = IndexConstraintKind::Lower;
+        constraint.inclusive = operation == SqlComparison::GreaterEqual;
+        break;
+      case SqlComparison::Less:
+      case SqlComparison::LessEqual:
+        constraint.kind = IndexConstraintKind::Upper;
+        constraint.inclusive = operation == SqlComparison::LessEqual;
+        break;
+      case SqlComparison::NotEqual:
+      case SqlComparison::IsNot:
+        return;
+    }
+    const SourceMask prereqs =
+        (commuted ? term.left_prerequisites : term.right_prerequisites) | term.key_floor;
+    if ((prereqs & ~available) != 0U || (prereqs & self_bit) != 0U ||
+        !ConstraintCompatibleWithSource(core, source_position, joins, term)) {
+      return;
+    }
+    const bool null_test = !constraint.reject_null && IsNullLiteral(bound, constraint.key);
+    if (!null_test && (!IndexAffinityMatches(comparison.affinity, term_affinity) ||
+                       !CatalogNamesEqual(bound.collations()[comparison.collation.value()].name,
+                                          index_term.collation_name))) {
+      return;
+    }
+    matches.push_back(LoopConstraintMatch{
+        .constraint = std::move(constraint),
+        .term = term_index,
+        .prerequisites = prereqs,
+    });
+  };
+  const bool outer_in_barrier = SourceJoinPreservesLeft(joins[source_position]) ||
+                                SourceJoinPreservesRight(joins[source_position]) ||
+                                SourceIsLeftOfRightJoin(joins, source_position);
+  for (std::size_t term_index = 0U; term_index < terms.size(); ++term_index) {
+    const auto& term = terms[term_index];
+    if (term.comparison != nullptr) {
+      try_cmp(term_index, false);
+      try_cmp(term_index, true);
+      continue;
+    }
+    if (term.between != nullptr) {
+      const BoundBetweenExpression& between = *term.between;
+      const SourceMask prereqs =
+          term.left_prerequisites | term.right_prerequisites | term.key_floor;
+      if ((prereqs & ~available) != 0U || (prereqs & self_bit) != 0U ||
+          !ConstraintCompatibleWithSource(core, source_position, joins, term) ||
+          !BoundExpressionMatchesIndexExpression(bound, decl.id, table_id, schema_expr,
+                                                 between.operand) ||
+          !IndexAffinityMatches(between.low_affinity, term_affinity) ||
+          !IndexAffinityMatches(between.high_affinity, term_affinity) ||
+          !CatalogNamesEqual(bound.collations()[between.low_collation.value()].name,
+                             index_term.collation_name) ||
+          !CatalogNamesEqual(bound.collations()[between.high_collation.value()].name,
+                             index_term.collation_name)) {
+        continue;
+      }
+      matches.push_back(LoopConstraintMatch{
+          .constraint =
+              IndexConstraintMatch{
+                  .kind = IndexConstraintKind::Between,
+                  .key = between.low,
+                  .upper_key = between.high,
+                  .predicate = term.predicate,
+                  .conjunct_position = term.conjunct_position,
+                  .inclusive = true,
+              },
+          .term = term_index,
+          .prerequisites = prereqs,
+      });
+      continue;
+    }
+    if (outer_in_barrier || !ConstraintCompatibleWithSource(core, source_position, joins, term)) {
+      continue;
+    }
+    auto in = ExtractExpressionInListConstraint(bound, core, source_position, table_id, schema_expr,
+                                                term.predicate);
+    if (!in.has_value()) {
+      continue;
+    }
+    const SourceMask prereqs = in->rhs_prerequisites | term.key_floor;
+    const std::string_view coll_name =
+        in->collation.value() < bound.collations().size()
+            ? std::string_view{bound.collations()[in->collation.value()].name}
+            : std::string_view{"BINARY"};
+    if ((prereqs & ~available) != 0U || (prereqs & self_bit) != 0U ||
+        !IndexAffinityMatches(in->affinity, term_affinity) ||
+        !CatalogNamesEqual(coll_name, index_term.collation_name)) {
+      continue;
+    }
+    matches.push_back(LoopConstraintMatch{
+        .constraint =
+            IndexConstraintMatch{
+                .kind = IndexConstraintKind::InList,
+                .predicate = term.predicate,
+                .conjunct_position = term.conjunct_position,
+                .reject_null = true,
+                .in_source =
+                    PhysicalInKeySource{
+                        .values = std::move(in->values),
+                        .subquery = in->subquery,
+                        .affinity = in->affinity,
+                        .collation_name = coll_name,
+                    },
+            },
+        .term = term_index,
+        .prerequisites = prereqs,
+    });
+  }
+  return matches;
 }
 
 }  // namespace modern_sqlite::optimizer_detail

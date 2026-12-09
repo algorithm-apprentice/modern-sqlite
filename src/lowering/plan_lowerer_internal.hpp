@@ -1229,6 +1229,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitRepresentativeExpression(BoundExpressionId id,
                                                                   RegisterId destination);
 
+  [[nodiscard]] LoweringResult<void> EmitCoveringIndexExpression(BoundExpressionId id,
+                                                                 RegisterId destination);
+
   template <typename Payload>
   [[nodiscard]] LoweringResult<void> EmitExpressionPayload(BoundExpressionId id,
                                                            RegisterId destination) {
@@ -1517,7 +1520,13 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] bool IsUpdateColumnEffective(ColumnId column) const noexcept;
 
+  [[nodiscard]] static bool TargetNeedsDynamicConflictDelete(
+      const BoundMutationTarget& target) noexcept;
+
   [[nodiscard]] LoweringResult<void> AddConflictDeleteDescriptor(const BoundMutationTarget& target);
+
+  [[nodiscard]] LoweringResult<void> EmitConflictRowDelete(const BoundMutationTarget& target,
+                                                           RegisterId rowid_register);
 
   [[nodiscard]] LoweringResult<void> AddAutoIncrementDescriptor(const BoundMutationTarget& target);
 
@@ -2710,6 +2719,12 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<ColumnId> rowid_alias{};
   };
 
+  struct CoveringIndexExpressionBinding {
+    CursorId cursor;
+    CursorFieldId field;
+  };
+
+  std::vector<std::optional<CoveringIndexExpressionBinding>> covering_index_expressions_;
   std::optional<CheckRegisterBinding> check_register_binding_;
   std::optional<RegisterId> insert_values_first_;
   std::optional<RegisterId> insert_rowid_register_;
@@ -2719,6 +2734,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::uint32_t mutation_index_key_capacity_ = 0;
   std::optional<RegisterId> mutation_conflict_rowid_register_;
   std::optional<ConflictDeleteId> conflict_delete_id_;
+  std::optional<CursorId> conflict_read_cursor_;
+  std::optional<RegisterId> conflict_row_first_;
   std::optional<WriteCursorId> sequence_write_cursor_;
   std::optional<ConstantId> autoinc_table_name_constant_;
   std::optional<RegisterId> autoinc_state_first_;

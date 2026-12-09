@@ -803,21 +803,29 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
     return BoundCreateIndex(std::move(output));
   }
 
-  if (index.where.has_value()) {
-    std::vector<std::string> column_names;
-    column_names.reserve(table.columns.size());
-    for (const CatalogColumn& col : table.columns) {
-      column_names.push_back(col.name);
+  std::vector<std::string> column_names;
+  const auto ensure_column_names = [&]() -> std::span<const std::string> {
+    if (column_names.empty() && !table.columns.empty()) {
+      column_names.reserve(table.columns.size());
+      for (const CatalogColumn& col : table.columns) {
+        column_names.push_back(col.name);
+      }
     }
-    if (auto valid_where = ValidateCreatePartialIndexWhere(*index.where, table.name, column_names,
-                                                           !table.without_rowid);
+    return column_names;
+  };
+  if (index.where.has_value()) {
+    if (auto valid_where = ValidateCreatePartialIndexWhere(
+            *index.where, table.name, ensure_column_names(), !table.without_rowid);
         !valid_where.has_value()) {
       return std::unexpected(std::move(valid_where.error()));
     }
   }
 
   output->terms.reserve(index.terms.size());
-  for (const IndexedTerm& term : index.terms) {
+  std::vector<std::uint8_t> expression_terms;
+  bool has_expression_term = false;
+  for (std::size_t term_idx = 0U; term_idx < index.terms.size(); ++term_idx) {
+    const IndexedTerm& term = index.terms[term_idx];
     ExpressionId expression_id = term.expression;
     std::optional<SourceSpan> collation_span = term.collation;
     while (true) {
@@ -839,49 +847,99 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
     }
 
     const Expression& expression = tree_.expression(expression_id);
-    const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
-    if (identifier == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, term.span,
-                                         "index expressions are not supported"));
-    }
-    BindExpected<DecodedNameParts> column_parts = NameParts(identifier->name);
-    if (!column_parts.has_value()) {
-      return std::unexpected(std::move(column_parts.error()));
-    }
-    if (column_parts->size() != 1U) {
-      return std::unexpected(BinderError(BindErrorCode::UnsupportedFeature, term.span,
-                                         "qualified index terms are not supported"));
-    }
-    const std::optional<ColumnId> column_id =
-        catalog_->FindColumn(*table_id, column_parts->front());
-    if (!column_id.has_value()) {
-      return std::unexpected(
-          SchemaLookupError(BindErrorCode::NoSuchColumn, term.span,
-                            "no such column: " + std::string{column_parts->front()}));
-    }
-    const CatalogColumn& column = table.columns[column_id->value];
-    std::string collation_name = column.collation_name;
-    if (collation_span.has_value()) {
-      BindExpected<std::string> decoded = Dequote(*collation_span);
+    std::optional<ColumnId> column_id;
+    if (const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
+        identifier != nullptr) {
+      BindExpected<DecodedNameParts> column_parts = NameParts(identifier->name);
+      if (!column_parts.has_value()) {
+        return std::unexpected(std::move(column_parts.error()));
+      }
+      if (column_parts->size() != 1U) {
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, term.span,
+                                           "the \".\" operator prohibited in index expressions"));
+      }
+      column_id = catalog_->FindColumn(*table_id, column_parts->front());
+      if (!column_id.has_value()) {
+        const std::string_view raw_tok = SpanText(identifier->name.parts.front());
+        const bool bool_lit = internal::DefaultBooleanValue(tree_, *identifier).has_value();
+        const bool dqs_lit =
+            options_.enable_double_quoted_strings && !raw_tok.empty() && raw_tok.front() == '"';
+        if (!bool_lit && !dqs_lit) {
+          return std::unexpected(
+              SchemaLookupError(BindErrorCode::NoSuchColumn, term.span,
+                                "no such column: " + std::string{column_parts->front()}));
+        }
+      }
+    } else if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
+               literal != nullptr && literal->kind == LiteralKind::String) {
+      BindExpected<std::string> decoded = Dequote(literal->token);
       if (!decoded.has_value()) {
         return std::unexpected(std::move(decoded.error()));
       }
-      collation_name = std::move(*decoded);
+      column_id = catalog_->FindColumn(*table_id, *decoded);
+      if (!column_id.has_value()) {
+        return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchColumn, term.span,
+                                                 "no such column: " + *decoded));
+      }
     }
-    if (FindRegisteredCollation(collation_name) == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, term.span,
-                                         "no such collation sequence: " + collation_name));
+
+    if (column_id.has_value()) {
+      const CatalogColumn& column = table.columns[column_id->value];
+      std::string collation_name = column.collation_name;
+      if (collation_span.has_value()) {
+        BindExpected<std::string> decoded = Dequote(*collation_span);
+        if (!decoded.has_value()) {
+          return std::unexpected(std::move(decoded.error()));
+        }
+        collation_name = std::move(*decoded);
+      }
+      if (FindRegisteredCollation(collation_name) == nullptr) {
+        return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, term.span,
+                                           "no such collation sequence: " + collation_name));
+      }
+      const bool rowid = table.rowid_alias == *column_id;
+      const bool not_null = rowid || column.effective_not_null_conflict.has_value();
+      output->unique_not_null = output->unique_not_null && not_null;
+      output->terms.push_back(BoundCreateIndexTerm{
+          .column = *column_id,
+          .affinity = column.affinity,
+          .collation_name = std::move(collation_name),
+          .order =
+              term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending,
+          .rowid = rowid,
+      });
+    } else {
+      if (auto valid_expr = ValidateCreateIndexExpression(term.expression, ensure_column_names());
+          !valid_expr.has_value()) {
+        return std::unexpected(std::move(valid_expr.error()));
+      }
+      std::string collation_name{"BINARY"};
+      if (collation_span.has_value()) {
+        BindExpected<std::string> decoded = Dequote(*collation_span);
+        if (!decoded.has_value()) {
+          return std::unexpected(std::move(decoded.error()));
+        }
+        collation_name = std::move(*decoded);
+      }
+      if (FindRegisteredCollation(collation_name) == nullptr) {
+        return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, term.span,
+                                           "no such collation sequence: " + collation_name));
+      }
+      output->unique_not_null = false;
+      if (expression_terms.empty()) {
+        expression_terms.assign(index.terms.size(), 0U);
+      }
+      expression_terms[term_idx] = 1U;
+      has_expression_term = true;
+      output->terms.push_back(BoundCreateIndexTerm{
+          .column = ColumnId{},
+          .affinity = TypeAffinity::None,
+          .collation_name = std::move(collation_name),
+          .order =
+              term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending,
+          .rowid = false,
+      });
     }
-    const bool rowid = table.rowid_alias == *column_id;
-    const bool not_null = rowid || column.effective_not_null_conflict.has_value();
-    output->unique_not_null = output->unique_not_null && not_null;
-    output->terms.push_back(BoundCreateIndexTerm{
-        .column = *column_id,
-        .affinity = column.affinity,
-        .collation_name = std::move(collation_name),
-        .order = term.order == SortOrder::Descending ? SortOrder::Descending : SortOrder::Ascending,
-        .rowid = rowid,
-    });
   }
 
   if (table.without_rowid) {
@@ -903,11 +961,15 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
             BinderError(BindErrorCode::NoSuchCollation, index.table.span,
                         "no such collation sequence: " + pk_term.collation_name));
       }
-      const bool already_key =
-          std::ranges::any_of(output->terms, [&](const BoundCreateIndexTerm& existing) {
-            return existing.column == *pk_col &&
-                   NamesEqual(existing.collation_name, pk_term.collation_name);
-          });
+      bool already_key = false;
+      for (std::size_t idx = 0U; idx < output->terms.size(); ++idx) {
+        const bool is_expr = idx < expression_terms.size() && expression_terms[idx] != 0U;
+        if (!is_expr && output->terms[idx].column == *pk_col &&
+            NamesEqual(output->terms[idx].collation_name, pk_term.collation_name)) {
+          already_key = true;
+          break;
+        }
+      }
       if (!already_key) {
         output->suffix_terms.push_back(BoundCreateIndexTerm{
             .column = *pk_col,
@@ -920,12 +982,17 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
     }
   }
 
-  const bool indexes_virtual =
-      std::ranges::any_of(output->terms, [&](const BoundCreateIndexTerm& t) {
-        return t.column.value < table.columns.size() && table.columns[t.column.value].is_virtual();
-      });
-  if (indexes_virtual || index.where.has_value()) {
-    if (auto bound = BindCreateIndexTargetAndPartial(index, *table_id, *output);
+  bool indexes_virtual = false;
+  for (std::size_t idx = 0U; idx < output->terms.size(); ++idx) {
+    const bool is_expr = idx < expression_terms.size() && expression_terms[idx] != 0U;
+    if (!is_expr && output->terms[idx].column.value < table.columns.size() &&
+        table.columns[output->terms[idx].column.value].is_virtual()) {
+      indexes_virtual = true;
+      break;
+    }
+  }
+  if (indexes_virtual || has_expression_term || index.where.has_value()) {
+    if (auto bound = BindCreateIndexTargetAndPartial(index, *table_id, expression_terms, *output);
         !bound.has_value()) {
       return std::unexpected(std::move(bound.error()));
     }
@@ -937,6 +1004,211 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   output->canonical_sql.append(
       tree_.source().bytes().substr(retained_begin, retained_end - retained_begin));
   return BoundCreateIndex(std::move(output));
+}
+
+BindExpected<void> StatementBinder::ValidateCreateIndexExpression(
+    ExpressionId root, std::span<const std::string> column_names) const {
+  std::vector<ExpressionId> pending{root};
+  while (!pending.empty()) {
+    const ExpressionId id = pending.back();
+    pending.pop_back();
+    const Expression& expr = tree_.expression(id);
+    const SourceSpan span = expr.span;
+    if (const auto* paren = std::get_if<ParenthesizedExpression>(&expr.payload); paren != nullptr) {
+      pending.push_back(paren->inner);
+      continue;
+    }
+    if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload); lit != nullptr) {
+      if (lit->kind == LiteralKind::CurrentDate || lit->kind == LiteralKind::CurrentTime ||
+          lit->kind == LiteralKind::CurrentTimestamp) {
+        return std::unexpected(
+            BinderError(BindErrorCode::InvalidInput, span,
+                        "non-deterministic functions prohibited in index expressions"));
+      }
+      if (auto valid_lit = ValidateLiteralToken(*lit, false); !valid_lit.has_value()) {
+        return std::unexpected(std::move(valid_lit.error()));
+      }
+      continue;
+    }
+    if (std::holds_alternative<VariableExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                         "parameters prohibited in index expressions"));
+    }
+    if (std::holds_alternative<SubqueryExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                         "subqueries prohibited in index expressions"));
+    }
+    if (std::holds_alternative<RaiseExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                         "RAISE() may only be used within a trigger-program"));
+    }
+    if (std::holds_alternative<WildcardExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                         "wildcard prohibited in index expressions"));
+    }
+    if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
+      if (ident->name.parts.size() != 1U) {
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                           "the \".\" operator prohibited in index expressions"));
+      }
+      const SourceSpan col_span = ident->name.parts.front();
+      auto col_name = Dequote(col_span);
+      if (!col_name.has_value()) {
+        return std::unexpected(std::move(col_name.error()));
+      }
+      const bool exists = std::ranges::any_of(
+          column_names, [&](const std::string& col) { return NamesEqual(col, *col_name); });
+      const std::string_view raw_tok = SpanText(col_span);
+      const bool dqs_literal =
+          options_.enable_double_quoted_strings && !raw_tok.empty() && raw_tok.front() == '"';
+      const bool bool_lit = internal::DefaultBooleanValue(tree_, *ident).has_value();
+      if (!exists && !dqs_literal && !bool_lit) {
+        return std::unexpected(
+            BinderError(BindErrorCode::NoSuchColumn, span, "no such column: " + *col_name));
+      }
+      continue;
+    }
+    if (const auto* unary = std::get_if<UnaryExpression>(&expr.payload); unary != nullptr) {
+      pending.push_back(unary->operand);
+    } else if (const auto* binary = std::get_if<BinaryExpression>(&expr.payload);
+               binary != nullptr) {
+      if (binary->op == BinaryOperator::Regexp || binary->op == BinaryOperator::NotRegexp ||
+          binary->op == BinaryOperator::Match || binary->op == BinaryOperator::NotMatch) {
+        const std::string_view fn_name =
+            (binary->op == BinaryOperator::Regexp || binary->op == BinaryOperator::NotRegexp)
+                ? "regexp"
+                : "match";
+        return std::unexpected(NoSuchFunctionError(span, fn_name));
+      }
+      if (binary->op == BinaryOperator::Like || binary->op == BinaryOperator::NotLike ||
+          binary->op == BinaryOperator::Glob || binary->op == BinaryOperator::NotGlob ||
+          binary->op == BinaryOperator::JsonExtract ||
+          binary->op == BinaryOperator::JsonExtractText) {
+        const std::string_view fn_name =
+            (binary->op == BinaryOperator::Like || binary->op == BinaryOperator::NotLike)
+                ? "like"
+                : ((binary->op == BinaryOperator::Glob || binary->op == BinaryOperator::NotGlob)
+                       ? "glob"
+                       : (binary->op == BinaryOperator::JsonExtractText ? "->>" : "->"));
+        const auto resolved = environment_.functions().Resolve(fn_name, 2U);
+        if (!resolved.has_value()) {
+          return std::unexpected(NoSuchFunctionError(span, fn_name));
+        }
+        if (!(**resolved).is_deterministic()) {
+          return std::unexpected(
+              BinderError(BindErrorCode::InvalidInput, span,
+                          "non-deterministic functions prohibited in index expressions"));
+        }
+      }
+      pending.push_back(binary->left);
+      pending.push_back(binary->right);
+    } else if (const auto* collate = std::get_if<CollateExpression>(&expr.payload);
+               collate != nullptr) {
+      auto name = Dequote(collate->collation);
+      if (!name.has_value()) {
+        return std::unexpected(std::move(name.error()));
+      }
+      if (FindRegisteredCollation(*name) == nullptr) {
+        return std::unexpected(BinderError(BindErrorCode::NoSuchCollation, collate->collation,
+                                           "no such collation sequence: " + *name));
+      }
+      pending.push_back(collate->operand);
+    } else if (std::holds_alternative<CastExpression>(expr.payload) ||
+               std::holds_alternative<NullTestExpression>(expr.payload) ||
+               std::holds_alternative<BetweenExpression>(expr.payload) ||
+               std::holds_alternative<CaseExpression>(expr.payload) ||
+               std::holds_alternative<InExpression>(expr.payload)) {
+      ForEachDirectExpressionChild(expr, [&](ExpressionId child) { pending.push_back(child); });
+    } else if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
+      if (fn->name.parts.size() != 1U) {
+        return std::unexpected(BinderError(BindErrorCode::InvalidInput, span,
+                                           "invalid function call in index expression"));
+      }
+      auto fn_name = Dequote(fn->name.parts.front());
+      if (!fn_name.has_value()) {
+        return std::unexpected(std::move(fn_name.error()));
+      }
+      if (fn->over.has_value()) {
+        return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,
+                                           "misuse of window function " + *fn_name + "()"));
+      }
+      if (fn->distinct || !fn->order_by.empty() || fn->filter.has_value()) {
+        return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,
+                                           "misuse of aggregate function " + *fn_name + "()"));
+      }
+      const bool is_special = NamesEqual(*fn_name, "coalesce") || NamesEqual(*fn_name, "ifnull") ||
+                              NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if") ||
+                              NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely") ||
+                              NamesEqual(*fn_name, "likelihood");
+      if (is_special) {
+        const std::size_t argc = fn->arguments.size();
+        if (NamesEqual(*fn_name, "coalesce") && argc < 2U) {
+          return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
+                                             "wrong number of arguments to function coalesce()"));
+        }
+        if (NamesEqual(*fn_name, "ifnull") && argc != 2U) {
+          return std::unexpected(BinderError(BindErrorCode::WrongFunctionArity, span,
+                                             "wrong number of arguments to function ifnull()"));
+        }
+        if ((NamesEqual(*fn_name, "iif") || NamesEqual(*fn_name, "if")) && argc < 2U) {
+          return std::unexpected(
+              BinderError(BindErrorCode::WrongFunctionArity, span,
+                          "wrong number of arguments to function " + *fn_name + "()"));
+        }
+        if ((NamesEqual(*fn_name, "likely") || NamesEqual(*fn_name, "unlikely")) && argc != 1U) {
+          return std::unexpected(
+              BinderError(BindErrorCode::WrongFunctionArity, span,
+                          "wrong number of arguments to function " + *fn_name + "()"));
+        }
+        if (NamesEqual(*fn_name, "likelihood")) {
+          if (argc != 2U) {
+            return std::unexpected(
+                BinderError(BindErrorCode::WrongFunctionArity, span,
+                            "wrong number of arguments to function likelihood()"));
+          }
+          const Expression& prob_expr = UnparenthesizedExpression(tree_, fn->arguments[1]);
+          const auto* prob_lit = std::get_if<LiteralExpression>(&prob_expr.payload);
+          if (prob_lit == nullptr || prob_lit->kind != LiteralKind::Real) {
+            return std::unexpected(BinderError(
+                BindErrorCode::InvalidLiteral, span,
+                "second argument to likelihood() must be a constant between 0.0 and 1.0"));
+          }
+          const std::string_view token = SpanText(prob_lit->token);
+          const double parsed = internal::ParseSqliteReal(StripNumericUnderscores(token));
+          if (parsed < 0.0 || parsed > 1.0) {
+            return std::unexpected(BinderError(
+                BindErrorCode::InvalidLiteral, span,
+                "second argument to likelihood() must be a constant between 0.0 and 1.0"));
+          }
+        }
+      } else {
+        const bool is_agg = AggregateFunctionNameExists(*fn_name);
+        const bool is_scalar = FunctionNameExists(*fn_name);
+        if (is_agg && !is_scalar) {
+          return std::unexpected(BinderError(BindErrorCode::AggregateMisuse, span,
+                                             "misuse of aggregate function " + *fn_name + "()"));
+        }
+        if (!is_scalar) {
+          return std::unexpected(NoSuchFunctionError(span, *fn_name));
+        }
+        const auto resolved = environment_.functions().Resolve(*fn_name, fn->arguments.size());
+        if (!resolved.has_value()) {
+          return std::unexpected(
+              BinderError(BindErrorCode::WrongFunctionArity, span,
+                          "wrong number of arguments to function " + *fn_name + "()"));
+        }
+        if (!(**resolved).is_deterministic()) {
+          return std::unexpected(
+              BinderError(BindErrorCode::InvalidInput, span,
+                          "non-deterministic functions prohibited in index expressions"));
+        }
+      }
+      for (const ExpressionId arg : fn->arguments) {
+        pending.push_back(arg);
+      }
+    }
+  }
+  return {};
 }
 
 }  // namespace modern_sqlite::binder_detail

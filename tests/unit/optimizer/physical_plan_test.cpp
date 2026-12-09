@@ -2986,7 +2986,11 @@ TEST(PhysicalPlan, SelectsOrderedGroupingAndPreservesDeliveredTermOrder) {
 
   const PhysicalPlan expression = OptimizeOrThrow(
       "SELECT lower(Category),count() FROM Items GROUP BY lower(Category)", catalog);
-  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(expression).strategy);
+  EXPECT_EQ(PhysicalAggregateStrategy::OrderedGroup, AggregateNode(expression).strategy);
+
+  const PhysicalPlan unmatched_expression = OptimizeOrThrow(
+      "SELECT upper(Category),count() FROM Items GROUP BY upper(Category)", catalog);
+  EXPECT_EQ(PhysicalAggregateStrategy::SortedGroup, AggregateNode(unmatched_expression).strategy);
 
   const PhysicalPlan volatile_group =
       OptimizeOrThrow("SELECT volatile_key(),count() FROM Items GROUP BY volatile_key()", catalog,
@@ -4078,7 +4082,7 @@ TEST(PhysicalPlan, IncludesOrderingExpressionsInCoveringIndexRequirements) {
   const PhysicalPlan plan =
       OptimizeOrThrow("SELECT id,Score FROM Items ORDER BY Category,id", catalog);
 
-  ASSERT_EQ(4U, plan.candidates().size());
+  ASSERT_EQ(5U, plan.candidates().size());
   EXPECT_EQ(PhysicalAccessKind::IndexScan, plan.selected_candidate()->kind);
   EXPECT_EQ(IndexId{0}, plan.selected_candidate()->index);
   EXPECT_TRUE(plan.selected_candidate()->covering);
@@ -4548,6 +4552,85 @@ TEST(PhysicalPlan, PartialIndexImplicationAndOuterJoinSafety) {
       catalog);
   EXPECT_NE(std::string::npos, ExplainPhysicalPlan(left_join_on_right).find("items_partial"))
       << ExplainPhysicalPlan(left_join_on_right);
+}
+
+TEST(PhysicalPlan, ExpressionIndexMatchingCoveringOrderingAndMinMax) {
+  const CatalogSnapshotPtr catalog = IndexedCatalog();
+
+  // Equality search + covering expression substitution on items_expression (lower(Category)).
+  const PhysicalPlan eq_covering = OptimizeOrThrow(
+      "SELECT id, lower(Category) FROM Items WHERE lower(Category) = 'books'", catalog);
+  const std::string eq_explain = ExplainPhysicalPlan(eq_covering);
+  EXPECT_NE(std::string::npos, eq_explain.find("USING COVERING INDEX \"items_expression\""))
+      << eq_explain;
+  EXPECT_NE(std::string::npos, eq_explain.find("<expr>=?")) << eq_explain;
+
+  // Non-covering when unindexed table column is requested.
+  const PhysicalPlan eq_noncovering =
+      OptimizeOrThrow("SELECT Category, Score FROM Items WHERE lower(Category) = 'books'", catalog);
+  const std::string nc_explain = ExplainPhysicalPlan(eq_noncovering);
+  EXPECT_NE(std::string::npos, nc_explain.find("USING INDEX \"items_expression\"")) << nc_explain;
+  EXPECT_EQ(std::string::npos, nc_explain.find("COVERING INDEX")) << nc_explain;
+
+  // Range & BETWEEN & IN & IS NULL on expression index.
+  const PhysicalPlan range_plan = OptimizeOrThrow(
+      "SELECT lower(Category) FROM Items WHERE lower(Category) > 'a' AND "
+      "lower(Category) < 'z'",
+      catalog);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(range_plan).find("<expr>>? AND <expr><?"))
+      << ExplainPhysicalPlan(range_plan);
+
+  const PhysicalPlan between_plan = OptimizeOrThrow(
+      "SELECT lower(Category) FROM Items WHERE lower(Category) BETWEEN 'a' AND 'm'", catalog);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(between_plan).find("items_expression"))
+      << ExplainPhysicalPlan(between_plan);
+
+  const PhysicalPlan in_plan =
+      OptimizeOrThrow("SELECT id FROM Items WHERE lower(Category) IN ('a', 'b', 'c')", catalog);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(in_plan).find("items_expression"))
+      << ExplainPhysicalPlan(in_plan);
+
+  const PhysicalPlan is_null_plan =
+      OptimizeOrThrow("SELECT id FROM Items WHERE lower(Category) IS NULL", catalog);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(is_null_plan).find("<expr> IS ?"))
+      << ExplainPhysicalPlan(is_null_plan);
+
+  // Collation mismatch: NOCASE comparison must NOT seek BINARY expression index.
+  const PhysicalPlan coll_mismatch = OptimizeOrThrow(
+      "SELECT id FROM Items WHERE lower(Category) COLLATE NOCASE = 'BOOKS'", catalog);
+  EXPECT_EQ(std::string::npos, ExplainPhysicalPlan(coll_mismatch).find("<expr>=?"))
+      << ExplainPhysicalPlan(coll_mismatch);
+
+  // ORDER BY satisfaction (forward & reverse) on expression index.
+  const PhysicalPlan order_asc =
+      OptimizeOrThrow("SELECT lower(Category) FROM Items ORDER BY lower(Category)", catalog);
+  EXPECT_TRUE(SortNode(order_asc).input_order_satisfied()) << ExplainPhysicalPlan(order_asc);
+  EXPECT_NE(std::string::npos, ExplainPhysicalPlan(order_asc).find("items_expression"))
+      << ExplainPhysicalPlan(order_asc);
+
+  const PhysicalPlan order_desc =
+      OptimizeOrThrow("SELECT lower(Category) FROM Items ORDER BY lower(Category) DESC", catalog);
+  EXPECT_TRUE(SortNode(order_desc).input_order_satisfied()) << ExplainPhysicalPlan(order_desc);
+
+  // MIN / MAX on expression index uses covering index + MinMax strategy.
+  const PhysicalPlan min_plan = OptimizeOrThrow("SELECT min(lower(Category)) FROM Items", catalog);
+  EXPECT_TRUE(AggregateNode(min_plan).min_max.has_value()) << ExplainPhysicalPlan(min_plan);
+  EXPECT_NE(std::string::npos,
+            ExplainPhysicalPlan(min_plan).find("USING COVERING INDEX \"items_expression\""))
+      << ExplainPhysicalPlan(min_plan);
+
+  // LEFT JOIN nullable side MUST NOT use covering expression substitution (NullRow safety).
+  const PhysicalPlan left_join = OptimizeOrThrow(
+      "SELECT a.id, lower(b.Category) FROM Items AS a LEFT JOIN Items AS b "
+      "ON lower(b.Category) = a.Category",
+      catalog);
+  const auto& join_nodes = left_join.nodes();
+  for (const PhysicalNode& node : join_nodes) {
+    if (const auto* scan = std::get_if<PhysicalIndexScanNode>(&node.payload);
+        scan != nullptr && scan->source == BoundSourceId{1}) {
+      EXPECT_TRUE(scan->covering_expressions.empty());
+    }
+  }
 }
 
 }  // namespace

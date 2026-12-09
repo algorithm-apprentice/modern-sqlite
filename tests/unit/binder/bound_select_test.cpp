@@ -3906,8 +3906,25 @@ TEST(StatementBinder, RejectsUnsupportedCreateIndexShapes) {
                            BindErrorCode::NoSuchTable, ErrorCode::Generic, "no such table");
   ExpectStatementBindError("CREATE INDEX missing_column ON Items(nope)", catalog,
                            BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
-  ExpectStatementBindError("CREATE INDEX expression_index ON Items(Name||'x')", catalog,
-                           BindErrorCode::UnsupportedFeature, ErrorCode::Generic, "expressions");
+  const BoundCreateIndex expr_idx = std::get<BoundCreateIndex>(
+      BindStatementOrThrow("CREATE INDEX expression_index ON Items(Name||'x')", catalog));
+  ASSERT_EQ(1U, expr_idx.terms().size());
+  EXPECT_TRUE(expr_idx.terms()[0].expression.has_value());
+  EXPECT_FALSE(expr_idx.unique_not_null());
+  ExpectStatementBindError("CREATE INDEX expr_param ON Items(Score+?1)", catalog,
+                           BindErrorCode::InvalidInput, ErrorCode::Misuse, "parameters");
+  ExpectStatementBindError("CREATE INDEX expr_subq ON Items((SELECT 1))", catalog,
+                           BindErrorCode::InvalidInput, ErrorCode::Misuse, "subqueries");
+  ExpectStatementBindError("CREATE INDEX expr_time ON Items(CURRENT_TIMESTAMP)", catalog,
+                           BindErrorCode::InvalidInput, ErrorCode::Misuse, "non-deterministic");
+  ExpectStatementBindError("CREATE INDEX expr_agg ON Items(count(Score))", catalog,
+                           BindErrorCode::AggregateMisuse, ErrorCode::Generic, "aggregate");
+  ExpectStatementBindError("CREATE INDEX expr_win ON Items(sum(Score) OVER ())", catalog,
+                           BindErrorCode::AggregateMisuse, ErrorCode::Generic, "window");
+  ExpectStatementBindError("CREATE INDEX expr_qual ON Items(Items.Score+1)", catalog,
+                           BindErrorCode::InvalidInput, ErrorCode::Misuse, "\".\"");
+  ExpectStatementBindError("CREATE INDEX expr_rowid ON Items(rowid+1)", catalog,
+                           BindErrorCode::NoSuchColumn, ErrorCode::Generic, "no such column");
   ExpectStatementBindError("CREATE INDEX partial_param ON Items(Name) WHERE Score>?1", catalog,
                            BindErrorCode::InvalidInput, ErrorCode::Misuse, "parameters");
   ExpectStatementBindError("CREATE INDEX partial_subq ON Items(Name) WHERE Score IN (SELECT 1)",

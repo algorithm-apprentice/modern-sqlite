@@ -1402,6 +1402,7 @@ class CatalogLoader final {
         }
         if (identifier->name.parts.size() == 1U &&
             (context == SchemaExpressionContext::Generated ||
+             context == SchemaExpressionContext::Index ||
              context == SchemaExpressionContext::PartialIndex ||
              context == SchemaExpressionContext::Check)) {
           if (internal::DefaultBooleanValue(tree, *identifier).has_value()) {
@@ -1410,6 +1411,7 @@ class CatalogLoader final {
         }
         if (identifier->name.parts.size() == 1U &&
             (context == SchemaExpressionContext::Generated ||
+             context == SchemaExpressionContext::Index ||
              context == SchemaExpressionContext::PartialIndex)) {
           const std::string_view raw_tok = SpanText(tree, identifier->name.parts.front());
           if (!raw_tok.empty() && raw_tok.front() == '"') {
@@ -1466,10 +1468,18 @@ class CatalogLoader final {
     if (const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
         identifier != nullptr) {
       auto resolved = ResolveColumn(tree, identifier->name, columns);
-      if (!resolved.has_value()) {
-        return std::unexpected(std::move(resolved.error()));
+      if (resolved.has_value()) {
+        column = *resolved;
+      } else {
+        const bool literal_fallback =
+            !require_column && identifier->name.parts.size() == 1U &&
+            (internal::DefaultBooleanValue(tree, *identifier).has_value() ||
+             (!SpanText(tree, identifier->name.parts.front()).empty() &&
+              SpanText(tree, identifier->name.parts.front()).front() == '"'));
+        if (!literal_fallback) {
+          return std::unexpected(std::move(resolved.error()));
+        }
       }
-      column = *resolved;
     } else if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
                literal != nullptr && literal->kind == LiteralKind::String) {
       auto legacy_name = DequoteSpan(tree, literal->token);

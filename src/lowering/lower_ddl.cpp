@@ -932,6 +932,23 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
     }
     for (std::size_t index = 0; index < terms.size(); ++index) {
       const RegisterId output{kFirstKey.value() + static_cast<std::uint32_t>(index)};
+      if (terms[index].expression.has_value()) {
+        const auto saved_binding =
+            std::exchange(check_register_binding_,
+                          CheckRegisterBinding{
+                              .values_first = row_first,
+                              .rowid_register = rowid,
+                              .source_column_begin = virtual_target->check_source_column_begin,
+                              .column_count = virtual_target->columns.size(),
+                              .rowid_alias = virtual_target->rowid_alias,
+                          });
+        auto emitted = EmitExpression(*terms[index].expression, output);
+        check_register_binding_ = saved_binding;
+        if (!emitted.has_value()) {
+          return emitted;
+        }
+        continue;
+      }
       const RegisterId src =
           terms[index].rowid ? rowid
                              : RegisterId{row_first.value() +

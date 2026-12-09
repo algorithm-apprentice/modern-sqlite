@@ -1007,7 +1007,8 @@ class StatementBinder final {
                                                                     bool publish_source);
 
   [[nodiscard]] BindExpected<void> BindCreateIndexTargetAndPartial(
-      const CreateIndexStatement& index, TableId table_id, BoundCreateIndex::Impl& output);
+      const CreateIndexStatement& index, TableId table_id,
+      std::span<const std::uint8_t> expression_terms, BoundCreateIndex::Impl& output);
 
   [[nodiscard]] BindExpected<void> BindUpdateNotNullDefaults(BoundUpdate::Impl& update);
 
@@ -1020,6 +1021,9 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<void> ValidateCreatePartialIndexWhere(
       ExpressionId root, std::string_view table_name, std::span<const std::string> column_names,
       bool has_rowid) const;
+
+  [[nodiscard]] BindExpected<void> ValidateCreateIndexExpression(
+      ExpressionId root, std::span<const std::string> column_names) const;
 
   [[nodiscard]] static bool HasSqlitePrefix(std::string_view name) noexcept;
 

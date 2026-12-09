@@ -347,7 +347,6 @@ class PhysicalPlanBuilder final {
     auto* index =
         std::get_if<IndexCandidatePlan>(&access.access_candidates[access.selected_access].payload);
     if (index != nullptr) {
-      access.published_equalities = index->node.equalities;
       index->node.direction = access.direction;
       const bool preserve_synthetic_range =
           index->node.range.has_value() &&
@@ -360,6 +359,9 @@ class PhysicalPlanBuilder final {
         saved_range = index->node.range;
       }
       impl->nodes.push_back(PhysicalNode{.payload = std::move(index->node)});
+      const auto& moved_scan = std::get<PhysicalIndexScanNode>(impl->nodes.back().payload);
+      access.published_equalities = moved_scan.equalities;
+      access.published_covering_expressions = moved_scan.covering_expressions;
       if (preserve_synthetic_range) {
         index->node.range = std::move(saved_range);
       }
@@ -1756,23 +1758,29 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
     if (constrained) {
       explain.append(" (");
       bool first = true;
-      const auto append_constraint = [&](ColumnId column, std::string_view operation) {
+      const auto append_constraint = [&](ColumnId column, bool is_expression,
+                                         std::string_view operation) {
         if (!first) {
           explain.append(" AND ");
         }
         first = false;
-        AppendExplainIdentifier(table.columns[column.value].name, &explain);
+        if (is_expression) {
+          explain.append("<expr>");
+        } else {
+          AppendExplainIdentifier(table.columns[column.value].name, &explain);
+        }
         explain.append(operation);
       };
       for (const PhysicalIndexEquality& equality : index_scan->equalities) {
-        append_constraint(equality.column, equality.reject_null ? "=?" : " IS ?");
+        append_constraint(equality.column, equality.is_expression,
+                          equality.reject_null ? "=?" : " IS ?");
       }
       if (index_scan->range.has_value() && index_scan->range->lower.has_value()) {
-        append_constraint(index_scan->range->column,
+        append_constraint(index_scan->range->column, index_scan->range->is_expression,
                           index_scan->range->lower->inclusive ? ">=?" : ">?");
       }
       if (index_scan->range.has_value() && index_scan->range->upper.has_value()) {
-        append_constraint(index_scan->range->column,
+        append_constraint(index_scan->range->column, index_scan->range->is_expression,
                           index_scan->range->upper->inclusive ? "<=?" : "<?");
       }
       explain.push_back(')');
