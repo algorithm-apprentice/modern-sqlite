@@ -84,6 +84,11 @@ class AttachedDatabaseManager final {
 
   [[nodiscard]] bool empty() const noexcept { return temp_db_ == nullptr && attached_.empty(); }
   [[nodiscard]] std::size_t attached_count() const noexcept { return attached_.size(); }
+  [[nodiscard]] std::optional<std::string_view> AttachedSchemaNameAt(
+      std::size_t index) const noexcept {
+    return index < attached_.size() ? std::optional<std::string_view>{attached_[index]->schema_name}
+                                    : std::nullopt;
+  }
   [[nodiscard]] bool has_temp_database() const noexcept { return temp_db_ != nullptr; }
   [[nodiscard]] BtreeDatabase* temp_database() const noexcept {
     return temp_db_ != nullptr ? temp_db_->database : nullptr;

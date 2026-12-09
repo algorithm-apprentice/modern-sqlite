@@ -297,6 +297,12 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
         .declared_type = column.declared_type.transform(
             [](const std::string& value) { return std::string(value.data(), value.size()); }),
         .affinity = column.affinity,
+        .database_name = column.database_name.transform(
+            [](const std::string& value) { return std::string(value.data(), value.size()); }),
+        .table_name = column.table_name.transform(
+            [](const std::string& value) { return std::string(value.data(), value.size()); }),
+        .origin_name = column.origin_name.transform(
+            [](const std::string& value) { return std::string(value.data(), value.size()); }),
     });
   }
 

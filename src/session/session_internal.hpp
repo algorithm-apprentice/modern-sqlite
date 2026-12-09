@@ -69,12 +69,24 @@ enum class CatalogGenerationError {
   message.append(std::to_string(error.span.begin().value()));
   message.append(": ");
   message.append(ParseErrorMessage(error));
-  return Error::Create(code, std::move(message));
+  Error result = Error::Create(code, std::move(message));
+  if (!error.span.empty() &&
+      error.span.begin().value() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    return std::move(result).WithErrorOffset(static_cast<int>(error.span.begin().value()));
+  }
+  return result;
 }
 
 [[nodiscard]] inline Error BindFailure(const BindError& error) {
+  auto attach_offset = [&](Error err) noexcept -> Error {
+    if (!error.span.empty() &&
+        error.span.begin().value() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+      return std::move(err).WithErrorOffset(static_cast<int>(error.span.begin().value()));
+    }
+    return err;
+  };
   if (error.code == BindErrorCode::NoSuchCollation && !error.detail.empty()) {
-    return Error::Create(error.base_error_code(), error.detail);
+    return attach_offset(Error::Create(error.base_error_code(), error.detail));
   }
   std::string message{"bind failed with "};
   message.append(BindErrorCodeName(error.code));
@@ -84,7 +96,7 @@ enum class CatalogGenerationError {
     message.append(": ");
     message.append(error.detail);
   }
-  return Error::Create(error.base_error_code(), std::move(message));
+  return attach_offset(Error::Create(error.base_error_code(), std::move(message)));
 }
 
 [[nodiscard]] inline Error LogicalFailure(const LogicalPlanError& error) {

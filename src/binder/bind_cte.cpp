@@ -1311,6 +1311,11 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
         std::exchange(ActiveQuery().limit, std::nullopt);
 
     ActiveQuery().output_columns = Query(base_id).output_columns;
+    for (BoundResultColumn& out_col : ActiveQuery().output_columns) {
+      out_col.database_name.reset();
+      out_col.table_name.reset();
+      out_col.origin_name.reset();
+    }
     ActiveQuery().recursive = std::make_unique<BoundRecursiveQuery>(BoundRecursiveQuery{
         .base_query = base_id,
         .step_queries = step_ids,

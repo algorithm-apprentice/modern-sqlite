@@ -386,6 +386,9 @@ LowerPlanResult PlanLowerer::RunRead() {
         .name = column.name,
         .declared_type = column.declared_type,
         .affinity = column.affinity,
+        .database_name = column.database_name,
+        .table_name = column.table_name,
+        .origin_name = column.origin_name,
     });
   }
 

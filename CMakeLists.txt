@@ -299,6 +299,7 @@ set(
     src/session/write_session_drop_ctas.cpp
     src/session/write_session_ext.cpp
     src/session/write_session_fk.cpp
+    src/session/write_session_metadata.cpp
     src/session/write_session_pragma.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_steps.cpp
@@ -1111,7 +1112,9 @@ add_library(
   STATIC
     src/api/sqlite3_c_api.cpp
     src/api/sqlite3_c_api_ext.cpp
+    src/api/sqlite3_c_api_metadata.cpp
     src/api/sqlite3_c_api_util.cpp
+    src/api/sqlite3_c_api_vfs.cpp
     src/api/sqlite3_c_api_vtab.cpp
 )
 add_library(modern_sqlite::c_api ALIAS modern_sqlite_c_api)
@@ -1147,7 +1150,9 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
     SHARED
       src/api/sqlite3_c_api.cpp
       src/api/sqlite3_c_api_ext.cpp
+      src/api/sqlite3_c_api_metadata.cpp
       src/api/sqlite3_c_api_util.cpp
+      src/api/sqlite3_c_api_vfs.cpp
       src/api/sqlite3_c_api_vtab.cpp
   )
   add_library(modern_sqlite::c_api_shared ALIAS modern_sqlite_c_api_shared)
@@ -1379,7 +1384,9 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_ext.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_metadata.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_util.cpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/bytes.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/coding.cpp"
@@ -1495,6 +1502,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_fk.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_metadata.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_internal.hpp"
@@ -1668,6 +1676,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/vm/vm_allocation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/vm/vm_oom_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_ecosystem_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_metadata_vfs_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_smoke_test.c"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"

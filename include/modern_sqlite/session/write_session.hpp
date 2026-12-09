@@ -53,6 +53,8 @@ class WriteStatement final {
 
   [[nodiscard]] std::span<const ResultColumnMetadata> result_columns() const noexcept;
   [[nodiscard]] std::uint64_t metadata_version() const noexcept;
+  [[nodiscard]] std::uint64_t reprepare_count() const noexcept;
+  [[nodiscard]] std::size_t memory_used_bytes() const noexcept;
   [[nodiscard]] std::span<const SqlValue> row() const noexcept;
 
   [[nodiscard]] Status Bind(std::size_t parameter_index, const SqlValue& value);
@@ -240,10 +242,35 @@ class WriteSession final {
     [[nodiscard]] constexpr bool operator==(const DatabaseVersionStamp&) const noexcept = default;
   };
 
+  struct TableColumnMetadataInfo {
+    std::optional<std::string> declared_type{};
+    std::string collation = "BINARY";
+    bool not_null = false;
+    bool primary_key = false;
+    bool autoincrement = false;
+  };
+
+  struct DatabaseStatusSnapshot {
+    std::size_t cache_used_bytes = 0U;
+    std::size_t cache_peak_bytes = 0U;
+    std::size_t schema_used_bytes = 0U;
+    std::int64_t deferred_fks = 0;
+    std::uint64_t data_version = 0U;
+    DatabaseLock lock_state = DatabaseLock::None;
+  };
+
   [[nodiscard]] bool HasSchema(std::string_view schema) const noexcept;
+  [[nodiscard]] std::optional<std::string_view> SchemaNameAt(std::size_t index) const noexcept;
   [[nodiscard]] std::optional<const char*> SchemaFilePath(std::string_view schema) const noexcept;
   [[nodiscard]] int SchemaReadOnly(std::string_view schema) const noexcept;
   [[nodiscard]] DatabaseVersionStamp DatabaseChangeStamp(std::string_view schema) const noexcept;
+  [[nodiscard]] Result<TableColumnMetadataInfo> TableColumnMetadata(
+      std::optional<std::string_view> schema, std::string_view table,
+      std::optional<std::string_view> column);
+  [[nodiscard]] DatabaseStatusSnapshot DatabaseStatus(
+      std::string_view schema = "main") const noexcept;
+  [[nodiscard]] Status FlushCache(std::string_view schema = "main");
+  void ReleaseMemory() noexcept;
 
   [[nodiscard]] Result<CapturedDatabaseImage> SerializeDatabase(std::string_view schema = "main");
   [[nodiscard]] Status DeserializeDatabase(std::string_view schema, ByteView image,

@@ -62,6 +62,26 @@ extern "C" {
 #define SQLITE_DONE 101
 
 /* Extended result codes. */
+#define SQLITE_IOERR_READ 266
+#define SQLITE_IOERR_SHORT_READ 522
+#define SQLITE_IOERR_WRITE 778
+#define SQLITE_IOERR_FSYNC 1034
+#define SQLITE_IOERR_DIR_FSYNC 1290
+#define SQLITE_IOERR_TRUNCATE 1546
+#define SQLITE_IOERR_FSTAT 1802
+#define SQLITE_IOERR_UNLOCK 2058
+#define SQLITE_IOERR_RDLOCK 2314
+#define SQLITE_IOERR_DELETE 2570
+#define SQLITE_IOERR_NOMEM 3082
+#define SQLITE_IOERR_ACCESS 3338
+#define SQLITE_IOERR_CHECKRESERVEDLOCK 3594
+#define SQLITE_IOERR_LOCK 3850
+#define SQLITE_IOERR_CLOSE 4106
+#define SQLITE_IOERR_SHMOPEN 4618
+#define SQLITE_IOERR_SHMSIZE 4874
+#define SQLITE_IOERR_SHMLOCK 5130
+#define SQLITE_IOERR_SHMMAP 5386
+#define SQLITE_IOERR_DELETE_NOENT 5898
 #define SQLITE_CANTOPEN_ISDIR 526
 #define SQLITE_CONSTRAINT_CHECK 275
 #define SQLITE_CONSTRAINT_FOREIGNKEY 787
@@ -77,18 +97,158 @@ extern "C" {
 #define SQLITE_NULL 5
 #define SQLITE3_TEXT 3
 
-/* Flags for sqlite3_open_v2(). */
+/* Flags for sqlite3_open_v2() and sqlite3_vfs::xOpen(). */
 #define SQLITE_OPEN_READONLY 0x00000001
 #define SQLITE_OPEN_READWRITE 0x00000002
 #define SQLITE_OPEN_CREATE 0x00000004
+#define SQLITE_OPEN_DELETEONCLOSE 0x00000008
+#define SQLITE_OPEN_EXCLUSIVE 0x00000010
+#define SQLITE_OPEN_AUTOPROXY 0x00000020
 #define SQLITE_OPEN_URI 0x00000040
 #define SQLITE_OPEN_MEMORY 0x00000080
+#define SQLITE_OPEN_MAIN_DB 0x00000100
+#define SQLITE_OPEN_TEMP_DB 0x00000200
+#define SQLITE_OPEN_TRANSIENT_DB 0x00000400
+#define SQLITE_OPEN_MAIN_JOURNAL 0x00000800
+#define SQLITE_OPEN_TEMP_JOURNAL 0x00001000
+#define SQLITE_OPEN_SUBJOURNAL 0x00002000
+#define SQLITE_OPEN_SUPER_JOURNAL 0x00004000
+#define SQLITE_OPEN_MASTER_JOURNAL 0x00004000
 #define SQLITE_OPEN_NOMUTEX 0x00008000
 #define SQLITE_OPEN_FULLMUTEX 0x00010000
 #define SQLITE_OPEN_SHAREDCACHE 0x00020000
 #define SQLITE_OPEN_PRIVATECACHE 0x00040000
+#define SQLITE_OPEN_WAL 0x00080000
 #define SQLITE_OPEN_NOFOLLOW 0x01000000
 #define SQLITE_OPEN_EXRESCODE 0x02000000
+
+/* Device characteristics flags for sqlite3_io_methods::xDeviceCharacteristics(). */
+#define SQLITE_IOCAP_ATOMIC 0x00000001
+#define SQLITE_IOCAP_ATOMIC512 0x00000002
+#define SQLITE_IOCAP_ATOMIC1K 0x00000004
+#define SQLITE_IOCAP_ATOMIC2K 0x00000008
+#define SQLITE_IOCAP_ATOMIC4K 0x00000010
+#define SQLITE_IOCAP_ATOMIC8K 0x00000020
+#define SQLITE_IOCAP_ATOMIC16K 0x00000040
+#define SQLITE_IOCAP_ATOMIC32K 0x00000080
+#define SQLITE_IOCAP_ATOMIC64K 0x00000100
+#define SQLITE_IOCAP_SAFE_APPEND 0x00000200
+#define SQLITE_IOCAP_SEQUENTIAL 0x00000400
+#define SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN 0x00000800
+#define SQLITE_IOCAP_POWERSAFE_OVERWRITE 0x00001000
+#define SQLITE_IOCAP_IMMUTABLE 0x00002000
+#define SQLITE_IOCAP_BATCH_ATOMIC 0x00004000
+#define SQLITE_IOCAP_SUBPAGE_READ 0x00008000
+
+/* File locking levels for sqlite3_io_methods::xLock() / xUnlock(). */
+#define SQLITE_LOCK_NONE 0
+#define SQLITE_LOCK_SHARED 1
+#define SQLITE_LOCK_RESERVED 2
+#define SQLITE_LOCK_PENDING 3
+#define SQLITE_LOCK_EXCLUSIVE 4
+
+/* Synchronization flags for sqlite3_io_methods::xSync(). */
+#define SQLITE_SYNC_NORMAL 0x00002
+#define SQLITE_SYNC_FULL 0x00003
+#define SQLITE_SYNC_DATAONLY 0x00010
+
+/* Access flags for sqlite3_vfs::xAccess(). */
+#define SQLITE_ACCESS_EXISTS 0
+#define SQLITE_ACCESS_READWRITE 1
+#define SQLITE_ACCESS_READ 2
+
+/* Shared memory lock flags for sqlite3_io_methods::xShmLock(). */
+#define SQLITE_SHM_UNLOCK 1
+#define SQLITE_SHM_LOCK 2
+#define SQLITE_SHM_SHARED 4
+#define SQLITE_SHM_EXCLUSIVE 8
+#define SQLITE_SHM_NLOCK 8
+
+/* Standard file control opcodes for sqlite3_file_control(). */
+#define SQLITE_FCNTL_LOCKSTATE 1
+#define SQLITE_FCNTL_GET_LOCKPROXYFILE 2
+#define SQLITE_FCNTL_SET_LOCKPROXYFILE 3
+#define SQLITE_FCNTL_LAST_ERRNO 4
+#define SQLITE_FCNTL_SIZE_HINT 5
+#define SQLITE_FCNTL_CHUNK_SIZE 6
+#define SQLITE_FCNTL_FILE_POINTER 7
+#define SQLITE_FCNTL_SYNC_OMITTED 8
+#define SQLITE_FCNTL_WIN32_AV_RETRY 9
+#define SQLITE_FCNTL_PERSIST_WAL 10
+#define SQLITE_FCNTL_OVERWRITE 11
+#define SQLITE_FCNTL_VFSNAME 12
+#define SQLITE_FCNTL_POWERSAFE_OVERWRITE 13
+#define SQLITE_FCNTL_PRAGMA 14
+#define SQLITE_FCNTL_BUSYHANDLER 15
+#define SQLITE_FCNTL_TEMPFILENAME 16
+#define SQLITE_FCNTL_MMAP_SIZE 18
+#define SQLITE_FCNTL_TRACE 19
+#define SQLITE_FCNTL_HAS_MOVED 20
+#define SQLITE_FCNTL_SYNC 21
+#define SQLITE_FCNTL_COMMIT_PHASETWO 22
+#define SQLITE_FCNTL_WIN32_SET_HANDLE 23
+#define SQLITE_FCNTL_WAL_BLOCK 24
+#define SQLITE_FCNTL_ZIPVFS 25
+#define SQLITE_FCNTL_RBU 26
+#define SQLITE_FCNTL_VFS_POINTER 27
+#define SQLITE_FCNTL_JOURNAL_POINTER 28
+#define SQLITE_FCNTL_WIN32_GET_HANDLE 29
+#define SQLITE_FCNTL_PDB 30
+#define SQLITE_FCNTL_BEGIN_ATOMIC_WRITE 31
+#define SQLITE_FCNTL_COMMIT_ATOMIC_WRITE 32
+#define SQLITE_FCNTL_ROLLBACK_ATOMIC_WRITE 33
+#define SQLITE_FCNTL_LOCK_TIMEOUT 34
+#define SQLITE_FCNTL_DATA_VERSION 35
+#define SQLITE_FCNTL_SIZE_LIMIT 36
+#define SQLITE_FCNTL_CKPT_DONE 37
+#define SQLITE_FCNTL_RESERVE_BYTES 38
+#define SQLITE_FCNTL_CKPT_START 39
+#define SQLITE_FCNTL_EXTERNAL_READER 40
+#define SQLITE_FCNTL_CKSM_FILE 41
+#define SQLITE_FCNTL_RESET_CACHE 42
+#define SQLITE_FCNTL_NULL_IO 43
+#define SQLITE_FCNTL_BLOCK_ON_CONNECT 44
+#define SQLITE_FCNTL_FILESTAT 45
+
+/* Status parameters for sqlite3_status() / sqlite3_status64(). */
+#define SQLITE_STATUS_MEMORY_USED 0
+#define SQLITE_STATUS_PAGECACHE_USED 1
+#define SQLITE_STATUS_PAGECACHE_OVERFLOW 2
+#define SQLITE_STATUS_SCRATCH_USED 3
+#define SQLITE_STATUS_SCRATCH_OVERFLOW 4
+#define SQLITE_STATUS_MALLOC_SIZE 5
+#define SQLITE_STATUS_PARSER_STACK 6
+#define SQLITE_STATUS_PAGECACHE_SIZE 7
+#define SQLITE_STATUS_SCRATCH_SIZE 8
+#define SQLITE_STATUS_MALLOC_COUNT 9
+
+/* Database status parameters for sqlite3_db_status(). */
+#define SQLITE_DBSTATUS_LOOKASIDE_USED 0
+#define SQLITE_DBSTATUS_CACHE_USED 1
+#define SQLITE_DBSTATUS_SCHEMA_USED 2
+#define SQLITE_DBSTATUS_STMT_USED 3
+#define SQLITE_DBSTATUS_LOOKASIDE_HIT 4
+#define SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE 5
+#define SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL 6
+#define SQLITE_DBSTATUS_CACHE_HIT 7
+#define SQLITE_DBSTATUS_CACHE_MISS 8
+#define SQLITE_DBSTATUS_CACHE_WRITE 9
+#define SQLITE_DBSTATUS_DEFERRED_FKS 10
+#define SQLITE_DBSTATUS_CACHE_USED_SHARED 11
+#define SQLITE_DBSTATUS_CACHE_SPILL 12
+#define SQLITE_DBSTATUS_TEMPBUF_SPILL 13
+#define SQLITE_DBSTATUS_MAX 13
+
+/* Prepared statement status parameters for sqlite3_stmt_status(). */
+#define SQLITE_STMTSTATUS_FULLSCAN_STEP 1
+#define SQLITE_STMTSTATUS_SORT 2
+#define SQLITE_STMTSTATUS_AUTOINDEX 3
+#define SQLITE_STMTSTATUS_VM_STEP 4
+#define SQLITE_STMTSTATUS_REPREPARE 5
+#define SQLITE_STMTSTATUS_RUN 6
+#define SQLITE_STMTSTATUS_FILTER_MISS 7
+#define SQLITE_STMTSTATUS_FILTER_HIT 8
+#define SQLITE_STMTSTATUS_MEMUSED 99
 
 /* Text encoding and function flags. */
 #define SQLITE_UTF8 1
@@ -249,6 +409,66 @@ typedef struct sqlite3_context sqlite3_context;
 typedef struct sqlite3_mutex sqlite3_mutex;
 typedef struct sqlite3_backup sqlite3_backup;
 typedef struct sqlite3_blob sqlite3_blob;
+typedef struct sqlite3_file sqlite3_file;
+typedef struct sqlite3_io_methods sqlite3_io_methods;
+typedef struct sqlite3_vfs sqlite3_vfs;
+typedef const char* sqlite3_filename;
+typedef void (*sqlite3_syscall_ptr)(void);
+
+struct sqlite3_file {
+  const struct sqlite3_io_methods* pMethods;
+};
+
+struct sqlite3_io_methods {
+  int iVersion;
+  int (*xClose)(sqlite3_file*);
+  int (*xRead)(sqlite3_file*, void*, int iAmt, sqlite3_int64 iOfst);
+  int (*xWrite)(sqlite3_file*, const void*, int iAmt, sqlite3_int64 iOfst);
+  int (*xTruncate)(sqlite3_file*, sqlite3_int64 size);
+  int (*xSync)(sqlite3_file*, int flags);
+  int (*xFileSize)(sqlite3_file*, sqlite3_int64* pSize);
+  int (*xLock)(sqlite3_file*, int);
+  int (*xUnlock)(sqlite3_file*, int);
+  int (*xCheckReservedLock)(sqlite3_file*, int* pResOut);
+  int (*xFileControl)(sqlite3_file*, int op, void* pArg);
+  int (*xSectorSize)(sqlite3_file*);
+  int (*xDeviceCharacteristics)(sqlite3_file*);
+  /* Version 2 methods */
+  int (*xShmMap)(sqlite3_file*, int iPg, int pgsz, int, void volatile**);
+  int (*xShmLock)(sqlite3_file*, int offset, int n, int flags);
+  void (*xShmBarrier)(sqlite3_file*);
+  int (*xShmUnmap)(sqlite3_file*, int deleteFlag);
+  /* Version 3 methods */
+  int (*xFetch)(sqlite3_file*, sqlite3_int64 iOfst, int iAmt, void** pp);
+  int (*xUnfetch)(sqlite3_file*, sqlite3_int64 iOfst, void* p);
+};
+
+struct sqlite3_vfs {
+  int iVersion;
+  int szOsFile;
+  int mxPathname;
+  sqlite3_vfs* pNext;
+  const char* zName;
+  void* pAppData;
+  int (*xOpen)(sqlite3_vfs*, sqlite3_filename zName, sqlite3_file*, int flags, int* pOutFlags);
+  int (*xDelete)(sqlite3_vfs*, const char* zName, int syncDir);
+  int (*xAccess)(sqlite3_vfs*, const char* zName, int flags, int* pResOut);
+  int (*xFullPathname)(sqlite3_vfs*, const char* zName, int nOut, char* zOut);
+  void* (*xDlOpen)(sqlite3_vfs*, const char* zFilename);
+  void (*xDlError)(sqlite3_vfs*, int nByte, char* zErrMsg);
+  void (*(*xDlSym)(sqlite3_vfs*, void*, const char* zSymbol))(void);
+  void (*xDlClose)(sqlite3_vfs*, void*);
+  int (*xRandomness)(sqlite3_vfs*, int nByte, char* zOut);
+  int (*xSleep)(sqlite3_vfs*, int microseconds);
+  int (*xCurrentTime)(sqlite3_vfs*, double*);
+  int (*xGetLastError)(sqlite3_vfs*, int, char*);
+  /* Version 2 methods */
+  int (*xCurrentTimeInt64)(sqlite3_vfs*, sqlite3_int64*);
+  /* Version 3 methods */
+  int (*xSetSystemCall)(sqlite3_vfs*, const char* zName, sqlite3_syscall_ptr);
+  sqlite3_syscall_ptr (*xGetSystemCall)(sqlite3_vfs*, const char* zName);
+  const char* (*xNextSystemCall)(sqlite3_vfs*, const char* zName);
+};
 
 typedef int (*sqlite3_callback)(void*, int, char**, char**);
 typedef void (*sqlite3_destructor_type)(void*);
@@ -668,6 +888,54 @@ SQLITE_API int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sq
 SQLITE_API int sqlite3_drop_modules(sqlite3* db, const char** azKeep);
 SQLITE_API int sqlite3_declare_vtab(sqlite3* db, const char* zSQL);
 SQLITE_API int sqlite3_vtab_on_conflict(sqlite3* db);
+
+/* Column origin metadata (SQLITE_ENABLE_COLUMN_METADATA). */
+SQLITE_API const char* sqlite3_column_database_name(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API const void* sqlite3_column_database_name16(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API const char* sqlite3_column_table_name(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API const void* sqlite3_column_table_name16(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API const char* sqlite3_column_origin_name(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API const void* sqlite3_column_origin_name16(sqlite3_stmt* pStmt, int iCol);
+SQLITE_API int sqlite3_table_column_metadata(sqlite3* db, const char* zDbName,
+                                             const char* zTableName, const char* zColumnName,
+                                             const char** pzDataType, const char** pzCollSeq,
+                                             int* pNotNull, int* pPrimaryKey, int* pAutoinc);
+
+/* Driver status, diagnostics, memory limits, and file control. */
+SQLITE_API int sqlite3_status(int op, int* pCurrent, int* pHighwater, int resetFlag);
+SQLITE_API int sqlite3_status64(int op, sqlite3_int64* pCurrent, sqlite3_int64* pHighwater,
+                                int resetFlag);
+SQLITE_API int sqlite3_db_status(sqlite3* db, int op, int* pCur, int* pHiwtr, int resetFlg);
+SQLITE_API int sqlite3_stmt_status(sqlite3_stmt* pStmt, int op, int resetFlg);
+SQLITE_API const char* sqlite3_db_name(sqlite3* db, int N);
+SQLITE_API int sqlite3_db_cacheflush(sqlite3* db);
+SQLITE_API int sqlite3_db_release_memory(sqlite3* db);
+SQLITE_API int sqlite3_release_memory(int N);
+SQLITE_API sqlite3_int64 sqlite3_soft_heap_limit64(sqlite3_int64 N);
+SQLITE_API sqlite3_int64 sqlite3_hard_heap_limit64(sqlite3_int64 N);
+SQLITE_API int sqlite3_error_offset(sqlite3* db);
+SQLITE_API int sqlite3_system_errno(sqlite3* db);
+SQLITE_API void sqlite3_randomness(int N, void* P);
+SQLITE_API int sqlite3_file_control(sqlite3* db, const char* zDbName, int op, void* pArg);
+SQLITE_API const char* sqlite3_normalized_sql(sqlite3_stmt* pStmt);
+SQLITE_API int sqlite3_value_frombind(sqlite3_value* value);
+SQLITE_API int sqlite3_value_nochange(sqlite3_value* value);
+SQLITE_API int sqlite3_value_encoding(sqlite3_value* value);
+
+/* URI filename parameter helpers. */
+SQLITE_API const char* sqlite3_uri_parameter(sqlite3_filename zFilename, const char* zParam);
+SQLITE_API int sqlite3_uri_boolean(sqlite3_filename zFilename, const char* zParam, int bDefault);
+SQLITE_API sqlite3_int64 sqlite3_uri_int64(sqlite3_filename zFilename, const char* zParam,
+                                           sqlite3_int64 bDefault);
+SQLITE_API const char* sqlite3_uri_key(sqlite3_filename zFilename, int N);
+SQLITE_API const char* sqlite3_filename_database(sqlite3_filename zFilename);
+SQLITE_API const char* sqlite3_filename_journal(sqlite3_filename zFilename);
+SQLITE_API const char* sqlite3_filename_wal(sqlite3_filename zFilename);
+
+/* Virtual File System (VFS) registration. */
+SQLITE_API sqlite3_vfs* sqlite3_vfs_find(const char* zVfsName);
+SQLITE_API int sqlite3_vfs_register(sqlite3_vfs* pVfs, int makeDflt);
+SQLITE_API int sqlite3_vfs_unregister(sqlite3_vfs* pVfs);
 
 #ifdef __cplusplus
 } /* extern "C" */

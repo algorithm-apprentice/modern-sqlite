@@ -1775,6 +1775,9 @@ void StatementBinder::PublishResultColumns() {
   for (std::size_t index = 0; index < ActiveQuery().output_columns.size(); ++index) {
     ActiveQuery().output_columns[index].declared_type = rightmost[index].declared_type;
     ActiveQuery().output_columns[index].affinity = rightmost[index].affinity;
+    ActiveQuery().output_columns[index].database_name = rightmost[index].database_name;
+    ActiveQuery().output_columns[index].table_name = rightmost[index].table_name;
+    ActiveQuery().output_columns[index].origin_name = rightmost[index].origin_name;
   }
 }
 

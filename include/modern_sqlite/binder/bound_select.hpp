@@ -149,6 +149,9 @@ struct BoundSourceColumn {
   // A direct link to the visible USING/NATURAL representative in this core.
   std::optional<BoundSourceColumnId> merged_into{};
   std::optional<BoundExpressionId> joined_value{};
+  std::optional<std::string_view> origin_database{};
+  std::optional<std::string_view> origin_table{};
+  std::optional<std::string_view> origin_column{};
 };
 
 struct BoundCollation {
@@ -717,6 +720,9 @@ struct BoundResultColumn {
   std::string name{};
   std::optional<std::string> declared_type{};
   TypeAffinity affinity = TypeAffinity::None;
+  std::optional<std::string> database_name{};
+  std::optional<std::string> table_name{};
+  std::optional<std::string> origin_name{};
 };
 
 enum class BoundValuesGenerationPhase : std::uint8_t {

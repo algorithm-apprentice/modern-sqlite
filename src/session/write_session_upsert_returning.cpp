@@ -655,6 +655,9 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
           .name = col.name,
           .declared_type = col.declared_type,
           .affinity = col.affinity,
+          .database_name = col.database_name,
+          .table_name = col.table_name,
+          .origin_name = col.origin_name,
       });
     }
   }
