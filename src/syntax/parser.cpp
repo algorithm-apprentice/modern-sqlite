@@ -1164,14 +1164,6 @@ std::optional<InfixOperator> Parser::FindInfix() noexcept {
       return std::nullopt;
   }
 }
-bool Parser::IsUnsupportedInfix(TokenKind kind) const noexcept {
-  switch (kind) {
-    case TokenKind::Escape:
-      return true;
-    default:
-      return false;
-  }
-}
 ExpressionResult Parser::ParseBetweenExpression(ExpressionId operand, bool negated,
                                                 std::size_t recursion_depth) {
   const Token first = Consume();
@@ -1496,9 +1488,6 @@ ExpressionResult Parser::ParseExpressionTail(int minimum_binding, ExpressionResu
       }
       continue;
     }
-    if (IsUnsupportedInfix(token.kind)) {
-      return std::unexpected(Unsupported(token));
-    }
 
     const std::optional<InfixOperator> operation = FindInfix();
     if (!operation.has_value() || operation->binding < minimum_binding) {
@@ -1518,20 +1507,34 @@ ExpressionResult Parser::ParseExpressionTail(int minimum_binding, ExpressionResu
     if (!right.has_value()) {
       return std::unexpected(right.error());
     }
-    const SourceSpan expression_span =
-        MakeSpan(expressions_[left->value].span.begin(), expressions_[right->value].span.end());
+    std::optional<ExpressionId> escape;
+    ByteOffset end_offset = expressions_[right->value].span.end();
+    std::size_t operand_depth = std::max(Depth(*left), Depth(*right));
+    if ((operation->op == BinaryOperator::Like || operation->op == BinaryOperator::NotLike) &&
+        Peek().kind == TokenKind::Escape) {
+      static_cast<void>(Consume());
+      ExpressionResult parsed_escape =
+          ParseExpression(operation->binding + 1, ExpressionOptions{}, recursion_depth + 1U);
+      if (!parsed_escape.has_value()) {
+        return std::unexpected(parsed_escape.error());
+      }
+      escape = *parsed_escape;
+      end_offset = expressions_[escape->value].span.end();
+      operand_depth = std::max(operand_depth, Depth(*escape));
+    }
+    const SourceSpan expression_span = MakeSpan(expressions_[left->value].span.begin(), end_offset);
     const SourceSpan operator_span =
         MakeSpan(first_operator.span.begin(), last_operator.span.end());
     const std::size_t added_depth = operation->adds_negation_level ? 2U : 1U;
-    ExpressionResult combined =
-        AppendExpression(expression_span,
-                         BinaryExpression{
-                             .op = operation->op,
-                             .operator_span = operator_span,
-                             .left = *left,
-                             .right = *right,
-                         },
-                         std::max(Depth(*left), Depth(*right)) + added_depth, first_operator);
+    ExpressionResult combined = AppendExpression(expression_span,
+                                                 BinaryExpression{
+                                                     .op = operation->op,
+                                                     .operator_span = operator_span,
+                                                     .left = *left,
+                                                     .right = *right,
+                                                     .escape = escape,
+                                                 },
+                                                 operand_depth + added_depth, first_operator);
     if (!combined.has_value()) {
       return std::unexpected(combined.error());
     }

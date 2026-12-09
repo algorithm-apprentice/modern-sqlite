@@ -4,6 +4,87 @@ All notable changes to Modern SQLite are documented in this file.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-10
+
+Stage F full ecosystem and native SQLite 3.54.0 parity release completing FTS5
+binary LSM inverted shadow tables, expression indexes, `UPDATE ... FROM` with
+target aliases and multi-column row-value `SET`, 226 exported `sqlite3_*` C API
+symbols (including column/table metadata and `sqlite3_vfs_register`),
+`EXPLAIN [QUERY PLAN]`, 31 `pragma_*` table-valued functions, all 29 SQLite math
+functions plus `concat`/`concat_ws`/`unhex`/`sqlite_version`/`random`,
+`LIKE ... ESCAPE`, **514/514 OK** on live CPython 3.14 `test_sqlite3`, **100%**
+on live SQLAlchemy 2.1.9 ORM/Core/Reflection, and automated cross-platform
+release CI (#429–#435).
+
+### FTS5 Binary Inverted LSM Shadow Tables (#429)
+- Implemented SQLite 3.54.0-compatible binary FTS5 shadow tables (`*_data`,
+  `*_idx`, `*_content`, `*_docsize`, `*_config`) with varint delta posting
+  lists, multi-page leaf splitting, minimal `%_idx` keys, multi-level doclist
+  indexes, multi-level LSM segment merging with tombstones, `detail=full|column|none`,
+  `columnsize=0|1`, `prefix='...'`, contentless (`content=''`) and external-content
+  modes, and `optimize`/`merge`/`automerge`/`crisismerge`/`pgsz`/`rebuild`/`integrity-check`
+  commands with bidirectional SQLite 3.54.1 on-disk interoperability.
+
+### Expression Indexes (#430)
+- Implemented full `CREATE [UNIQUE] INDEX ON t(<expr>, ...)` support across DDL,
+  catalog persistence, `INSERT`/`UPDATE`/`DELETE`/`UPSERT`/`ALTER TABLE`/`REINDEX`/`VACUUM`
+  maintenance, optimizer expression-matching seeks and `ORDER BY` elimination,
+  `PRAGMA index_info`/`index_xinfo`/`integrity_check`, and bidirectional SQLite 3.54.1
+  on-disk interoperability.
+
+### `UPDATE ... FROM`, Target Aliases & Multi-Column `SET` (#431)
+- Implemented SQLite 3.33+ `UPDATE ... FROM` with target table aliases (`UPDATE t AS dst`),
+  joined/derived/CTE `FROM` sources, multi-column row-value `SET (a, b) = (...)`,
+  triggers, foreign keys, `RETURNING`, and `ON CONFLICT` clauses.
+
+### Driver Metadata, Status, URI, `file_control` & Custom VFS C APIs (#432)
+- Expanded the pure C11-compatible shared C API to **226 exported `sqlite3_*`
+  symbols** with 0 leaked non-public symbols, adding:
+  - Column & schema metadata: `sqlite3_column_{database,table,origin}_name[16]`,
+    `sqlite3_table_column_metadata` (`SQLITE_ENABLE_COLUMN_METADATA`).
+  - Custom VFS & file control: `sqlite3_vfs_{find,register,unregister}`,
+    `sqlite3_file_control`, `sqlite3_uri_{parameter,boolean,int64,key}`,
+    `sqlite3_filename_{database,journal,wal}`.
+  - Diagnostics & memory control: `sqlite3_{status,status64,db_status,stmt_status}`,
+    `sqlite3_{soft,hard}_heap_limit64`, `sqlite3_db_{name,cacheflush,release_memory}`,
+    `sqlite3_error_offset`.
+
+### `EXPLAIN [QUERY PLAN]`, Introspection PRAGMAs & 31 `pragma_*` TVFs (#433)
+- Added top-level `EXPLAIN` (8-column bytecode disassembly) and
+  `EXPLAIN QUERY PLAN` (4-column access-path plans including `INSERT ... SELECT`
+  and mutation subqueries) with strictly zero side effects, exact
+  `sqlite3_stmt_isexplain` / `sqlite3_stmt_readonly` / `sqlite3_error_offset`
+  semantics, and automatic recompilation on `fk_config_generation` or external
+  main/attached database schema changes.
+- Added 5 introspection PRAGMAs (`compile_options`, `collation_list`,
+  `function_list`, `module_list`, `pragma_list`), schema-qualified `PRAGMA`
+  routing (including `main`-only unqualified `foreign_key_check`), and all 31
+  SQLite `pragma_*` eponymous table-valued functions backed by lock-free
+  `weak_ptr` session resolution and per-slot re-entrant snapshot reuse.
+
+### Math, Modern String/Hex & Core Metadata/RNG Scalar Functions (#434)
+- Added all 29 SQLite 3.54.0 `SQLITE_ENABLE_MATH_FUNCTIONS` scalar functions
+  (30 overloads) with integer-preserving `ceil`/`ceiling`/`floor`/`trunc`,
+  `ln`/`log`/`log10`/`log2`, `exp`/`pow`/`power`/`mod`/`sqrt`/`pi`/`radians`/`degrees`,
+  and full trig/hyperbolic families.
+- Added `concat`, `concat_ws`, two-pass `READ_UTF8`-exact `unhex`,
+  `sqlite_version`, `sqlite_source_id`, `sqlite_compileoption_{used,get}`,
+  `random`, and `randomblob`, plus unified `CompiledOptions()` advertising
+  `ENABLE_MATH_FUNCTIONS`.
+
+### Ecosystem Parity (`LIKE ... ESCAPE`, CPython 3.14, SQLAlchemy 2.1.9) & Release CI (#435)
+- Implemented `LIKE ... ESCAPE` / `NOT LIKE ... ESCAPE` across queries, `CHECK`
+  constraints, generated columns, partial indexes, expression indexes, and
+  triggers.
+- Aligned C API `sqlite3_prepare_v3` SQL compilation failures on `SQLITE_ERROR`
+  and cross-connection `SQLITE_BUSY` diagnostics on `"database is locked"`,
+  achieving **514/514 OK (0 failures, 0 errors; 507 passed, 7 skipped)** on live
+  CPython 3.14 `test_sqlite3` and **100% pass** on live SQLAlchemy 2.1.9
+  ORM/Core/Inspector/Reflection.
+- Added cross-platform Release CI (`.github/workflows/release.yml`) packaging
+  verified Linux x64, macOS arm64, and Windows x64 MSVC release archives with
+  `SHA256SUMS.txt`.
+
 ## [1.4.0] - 2026-12-09
 
 Stage E native SQLite parity release completing all remaining post-`v1.3.0`

@@ -1563,4 +1563,99 @@ TEST(CApiEcosystemTest, WalShmRdonlyAndReverseUnorderedSelects) {
   }
 }
 
+TEST(CApiEcosystemTest, LikeEscapeAndCpythonSqlAlchemyParity) {
+  // 1. LIKE ... ESCAPE / NOT LIKE ... ESCAPE in queries, CHECK constraints, partial indexes,
+  //    expression indexes, generated columns, and triggers (unlocks SQLAlchemy reflection).
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(
+        sqlite3_exec(db,
+                     "CREATE TABLE items("
+                     "  id INTEGER PRIMARY KEY,"
+                     "  name TEXT CHECK(name NOT LIKE 'bad~_%' ESCAPE '~'),"
+                     "  is_sys INT GENERATED ALWAYS AS (name LIKE 'sqlite~_%' ESCAPE '~') VIRTUAL"
+                     ");"
+                     "CREATE INDEX idx_user_items ON items(name) "
+                     "  WHERE name NOT LIKE 'sqlite~_%' ESCAPE '~';"
+                     "CREATE INDEX idx_esc_expr ON items(name LIKE 'app~_%' ESCAPE '~');"
+                     "INSERT INTO items(id, name) VALUES "
+                     "  (1, 'sqlite_seq'), (2, 'sqliteXseq'), (3, 'app_one'), (4, 'appXtwo');",
+                     nullptr, nullptr, nullptr),
+        SQLITE_OK);
+
+    EXPECT_EQ(QueryInt64(db, "SELECT 'sqlite_master' LIKE 'sqlite~_%' ESCAPE '~';"), 1);
+    EXPECT_EQ(QueryInt64(db, "SELECT 'sqlite_master' NOT LIKE 'sqlite~_%' ESCAPE '~';"), 0);
+    EXPECT_EQ(QueryInt64(db, "SELECT 'sqliteXmaster' LIKE 'sqlite~_%' ESCAPE '~';"), 0);
+    EXPECT_EQ(QueryInt64(db, "SELECT 'a_b' LIKE 'a' || '~_b' ESCAPE '~';"), 1);
+    EXPECT_EQ(QueryText(db,
+                        "SELECT group_concat(name, ',') FROM ("
+                        "SELECT name FROM items WHERE name NOT LIKE 'sqlite~_%' ESCAPE '~' "
+                        "ORDER BY id);"),
+              "sqliteXseq,app_one,appXtwo");
+    EXPECT_EQ(QueryInt64(db, "SELECT is_sys FROM items WHERE id = 1;"), 1);
+    EXPECT_EQ(QueryInt64(db, "SELECT is_sys FROM items WHERE id = 2;"), 0);
+
+    // CHECK constraint with NOT LIKE ... ESCAPE rejects matching rows.
+    EXPECT_EQ(sqlite3_exec(db, "INSERT INTO items(id, name) VALUES (5, 'bad_val');", nullptr,
+                           nullptr, nullptr),
+              SQLITE_CONSTRAINT);
+
+    // Invalid ESCAPE placements and multi-char / empty escape expressions fail cleanly.
+    sqlite3_stmt* st = nullptr;
+    EXPECT_EQ(sqlite3_prepare_v2(db, "SELECT 'a' GLOB 'a' ESCAPE '~';", -1, &st, nullptr),
+              SQLITE_ERROR);
+    EXPECT_EQ(
+        sqlite3_prepare_v2(db, "SELECT 'a' LIKE 'a' ESCAPE '~' ESCAPE '!';", -1, &st, nullptr),
+        SQLITE_ERROR);
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT 'a' LIKE 'a' ESCAPE 'ab';", -1, &st, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(st), SQLITE_ERROR);
+    (void)sqlite3_finalize(st);
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT 'a' LIKE 'a' ESCAPE '';", -1, &st, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(st), SQLITE_ERROR);
+    (void)sqlite3_finalize(st);
+    EXPECT_EQ(QueryInt64(db, "SELECT ('a' LIKE 'a' ESCAPE NULL) IS NULL;"), 1);
+
+    // 2. Non-deterministic function in partial index WHERE returns SQLITE_ERROR (not MISUSE).
+    const auto nondet_fn = [](sqlite3_context* ctx, int, sqlite3_value**) {
+      sqlite3_result_null(ctx);
+    };
+    ASSERT_EQ(sqlite3_create_function_v2(db, "nondet_udf", 0, SQLITE_UTF8, nullptr, nondet_fn,
+                                         nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(
+        sqlite3_prepare_v2(db, "CREATE INDEX bad_p ON items(name) WHERE nondet_udf() IS NULL;", -1,
+                           &st, nullptr),
+        SQLITE_ERROR);
+    EXPECT_EQ(st, nullptr);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // 3. Cross-connection SQLITE_BUSY reports standard SQLite "database is locked" message.
+  {
+    const ScopedTempFile lock_file{"busy_msg"};
+    sqlite3* c1 = nullptr;
+    sqlite3* c2 = nullptr;
+    ASSERT_EQ(sqlite3_open(lock_file.path_str().c_str(), &c1), SQLITE_OK);
+    ASSERT_EQ(sqlite3_open(lock_file.path_str().c_str(), &c2), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(c1, "CREATE TABLE lk(x INT); BEGIN; SELECT * FROM lk;", nullptr, nullptr,
+                           nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_exec(c2, "INSERT INTO lk VALUES (1);", nullptr, nullptr, nullptr),
+              SQLITE_BUSY);
+    EXPECT_EQ(std::string_view{sqlite3_errmsg(c2)}, "database is locked");
+    // Non-lock SQLITE_BUSY messages (unfinalized statement on close) remain intact.
+    sqlite3_stmt* active = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(c2, "SELECT 1;", -1, &active, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_close(c2), SQLITE_BUSY);
+    EXPECT_NE(std::string_view{sqlite3_errmsg(c2)}.find("unfinalized"), std::string_view::npos);
+    ASSERT_EQ(sqlite3_finalize(active), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(c1, "ROLLBACK;", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(c2), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(c1), SQLITE_OK);
+  }
+}
+
 }  // namespace

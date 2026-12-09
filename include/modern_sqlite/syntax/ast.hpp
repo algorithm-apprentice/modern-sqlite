@@ -138,6 +138,7 @@ struct BinaryExpression {
   SourceSpan operator_span;
   ExpressionId left;
   ExpressionId right;
+  std::optional<ExpressionId> escape{};
 };
 
 enum class WindowFrameUnits : std::uint8_t {
@@ -299,6 +300,9 @@ void ForEachDirectExpressionChild(const Expression& expr, Fn&& fn) {
         } else if constexpr (std::is_same_v<P, BinaryExpression>) {
           fn(payload.left);
           fn(payload.right);
+          if (payload.escape.has_value()) {
+            fn(*payload.escape);
+          }
         } else if constexpr (std::is_same_v<P, BetweenExpression>) {
           fn(payload.operand);
           fn(payload.low);

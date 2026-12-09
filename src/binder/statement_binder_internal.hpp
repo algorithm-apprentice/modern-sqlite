@@ -1722,6 +1722,9 @@ class StatementBinder final {
               }
             } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
               height = std::max(expression_height(payload.left), expression_height(payload.right));
+              if (payload.escape.has_value()) {
+                height = std::max(height, expression_height(*payload.escape));
+              }
             } else if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
               height = SelectExpressionHeight(tree_.select_query(payload.query), expression_height);
             } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
@@ -1916,6 +1919,7 @@ class StatementBinder final {
     UnaryOperand,
     BinaryLeft,
     BinaryRight,
+    BinaryEscape,
     NameNullOperand,
     NameIsRight,
     NameIsLeft,
@@ -2224,10 +2228,9 @@ class StatementBinder final {
       BoundBinaryOperation operation, BoundExpressionId left, BoundExpressionId right,
       SourceSpan span, ConstructionProperties construction);
 
-  [[nodiscard]] BindExpected<BoundExpressionId> FinishBinaryBinding(const BinaryExpression& binary,
-                                                                    SourceSpan span,
-                                                                    BoundExpressionId left,
-                                                                    BoundExpressionId right);
+  [[nodiscard]] BindExpected<BoundExpressionId> FinishBinaryBinding(
+      const BinaryExpression& binary, SourceSpan span, BoundExpressionId left,
+      BoundExpressionId right, std::optional<BoundExpressionId> escape = std::nullopt);
 
   [[nodiscard]] BindExpected<BoundExpressionId> AppendBooleanConstant(
       bool value, SourceSpan span, std::optional<BoundOnOrigin> on_origin);

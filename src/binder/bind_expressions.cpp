@@ -787,13 +787,29 @@ StatementBinder::BindingStepResult StatementBinder::ResumeBinding(
       }
       frame.phase = BindingPhase::BinaryRight;
       return DescendBinding(std::get<BinaryExpression>(expression.payload).right, frame.scope);
-    case BindingPhase::BinaryRight:
+    case BindingPhase::BinaryRight: {
+      const auto& bin = std::get<BinaryExpression>(expression.payload);
+      if (bin.escape.has_value()) {
+        if (child != nullptr) {
+          frame.arguments.push_back(*child);
+        }
+        frame.phase = BindingPhase::BinaryEscape;
+        return DescendBinding(*bin.escape, frame.scope);
+      }
       if (!CanProduceBindingValue(frame)) {
         return CompleteNameBindingWithoutValue();
       }
       assert(child != nullptr);
+      return CompleteBinding(FinishBinaryBinding(bin, expression.span, frame.left, *child));
+    }
+    case BindingPhase::BinaryEscape:
+      if (!CanProduceBindingValue(frame)) {
+        return CompleteNameBindingWithoutValue();
+      }
+      assert(child != nullptr && !frame.arguments.empty());
       return CompleteBinding(FinishBinaryBinding(std::get<BinaryExpression>(expression.payload),
-                                                 expression.span, frame.left, *child));
+                                                 expression.span, frame.left,
+                                                 frame.arguments.front(), *child));
     case BindingPhase::NameNullOperand:
       if (!CanProduceBindingValue(frame)) {
         return CompleteNameBindingWithoutValue();
@@ -1180,10 +1196,9 @@ BindExpected<BoundExpressionId> StatementBinder::AppendBoundBinary(
                           properties, ExpressionFlagSource::ExplicitProperties);
 }
 
-BindExpected<BoundExpressionId> StatementBinder::FinishBinaryBinding(const BinaryExpression& binary,
-                                                                     SourceSpan span,
-                                                                     BoundExpressionId left,
-                                                                     BoundExpressionId right) {
+BindExpected<BoundExpressionId> StatementBinder::FinishBinaryBinding(
+    const BinaryExpression& binary, SourceSpan span, BoundExpressionId left,
+    BoundExpressionId right, std::optional<BoundExpressionId> escape) {
   if (binary.op == BinaryOperator::JsonExtract || binary.op == BinaryOperator::JsonExtractText) {
     const std::string_view fn_name = binary.op == BinaryOperator::JsonExtractText ? "->>" : "->";
     auto resolved = environment_.functions().Resolve(fn_name, 2U);
@@ -1218,7 +1233,8 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBinaryBinding(const Binar
                          binary.op == BinaryOperator::NotGlob ||
                          binary.op == BinaryOperator::NotMatch;
     const std::string_view fn_name = is_match ? "match" : (is_glob ? "glob" : "like");
-    auto resolved = environment_.functions().Resolve(fn_name, 2U);
+    const std::size_t arity = (!is_glob && !is_match && escape.has_value()) ? 3U : 2U;
+    auto resolved = environment_.functions().Resolve(fn_name, arity);
     if (!resolved.has_value()) {
       return std::unexpected(SchemaLookupError(BindErrorCode::NoSuchFunction, span,
                                                std::string{resolved.error().message()}));
@@ -1231,12 +1247,17 @@ BindExpected<BoundExpressionId> StatementBinder::FinishBinaryBinding(const Binar
     if (!collation.has_value()) {
       return std::unexpected(std::move(collation.error()));
     }
-    const ExpressionProperties properties = PropagatedExplicitProperties(std::array{left, right});
+    std::vector<BoundExpressionId> call_args = {right, left};
+    ExpressionProperties properties = PropagatedExplicitProperties(std::array{left, right});
+    if (arity == 3U && escape.has_value()) {
+      call_args.push_back(*escape);
+      properties = PropagatedExplicitProperties(std::array{left, right, *escape});
+    }
     auto call = AppendExpression(span,
                                  BoundScalarCallExpression{
                                      .function = *bound_function,
                                      .collation = *collation,
-                                     .arguments = {right, left},
+                                     .arguments = std::move(call_args),
                                  },
                                  properties, ExpressionFlagSource::Syntax);
     if (!call.has_value() || !negated) {

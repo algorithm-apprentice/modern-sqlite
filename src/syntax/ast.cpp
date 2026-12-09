@@ -378,7 +378,21 @@ Status AstValidator::ValidateExpression(std::size_t index) {
                 binary.operator_span.end() > right_span.begin()) {
               return Misuse("binary operands and operator must be in source order");
             }
-            if (right_span.end() != expression.span.end()) {
+            if (binary.escape.has_value()) {
+              if (binary.op != BinaryOperator::Like && binary.op != BinaryOperator::NotLike) {
+                return Misuse("ESCAPE clause is only valid for LIKE and NOT LIKE");
+              }
+              const Status escape_status =
+                  ReferenceExpression(*binary.escape, expression.span, index);
+              if (!escape_status.has_value()) {
+                return escape_status;
+              }
+              const SourceSpan escape_span = expressions_[binary.escape->value].span;
+              if (right_span.end() > escape_span.begin() ||
+                  escape_span.end() != expression.span.end()) {
+                return Misuse("LIKE ESCAPE operand must follow pattern and end the expression");
+              }
+            } else if (right_span.end() != expression.span.end()) {
               return Misuse("binary expression span must exactly cover both operands");
             }
             return Status{};

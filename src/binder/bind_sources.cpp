@@ -401,7 +401,10 @@ std::optional<ExpressionId> StatementBinder::SyntaxHeightChild(ExpressionId id,
           if (index == 0U) {
             return payload.left;
           }
-          return index == 1U ? std::optional{payload.right} : std::nullopt;
+          if (index == 1U) {
+            return payload.right;
+          }
+          return index == 2U ? payload.escape : std::nullopt;
         } else if constexpr (std::is_same_v<Payload, InExpression>) {
           if (index == 0U) {
             return payload.operand;

@@ -139,6 +139,9 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
       }
       pending.push_back(binary->left);
       pending.push_back(binary->right);
+      if (binary->escape.has_value()) {
+        pending.push_back(*binary->escape);
+      }
     } else if (const auto* collate = std::get_if<CollateExpression>(&expr.payload);
                collate != nullptr) {
       auto name = Dequote(collate->collation);
@@ -261,6 +264,9 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
       }
       pending.push_back(binary->left);
       pending.push_back(binary->right);
+      if (binary->escape.has_value()) {
+        pending.push_back(*binary->escape);
+      }
     } else if (const auto* collate = std::get_if<CollateExpression>(&expr.payload);
                collate != nullptr) {
       auto name = Dequote(collate->collation);
@@ -404,6 +410,9 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
       }
       pending.push_back(binary->left);
       pending.push_back(binary->right);
+      if (binary->escape.has_value()) {
+        pending.push_back(*binary->escape);
+      }
     } else if (const auto* collate = std::get_if<CollateExpression>(&expr.payload);
                collate != nullptr) {
       auto name = Dequote(collate->collation);
@@ -564,6 +573,9 @@ BindExpected<void> StatementBinder::ValidateCreatePartialIndexWhere(
       }
       pending.push_back(binary->left);
       pending.push_back(binary->right);
+      if (binary->escape.has_value()) {
+        pending.push_back(*binary->escape);
+      }
     } else if (const auto* collate = std::get_if<CollateExpression>(&expr.payload);
                collate != nullptr) {
       auto name = Dequote(collate->collation);
@@ -1045,6 +1057,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
             .expr_id = frame.expr_id,
             .depth = frame.depth,
         });
+        if (binary->escape.has_value()) {
+          work.push_back(WorkFrame{
+              .kind = WorkKind::Enter,
+              .tree = &cur_tree,
+              .expr_id = *binary->escape,
+              .depth = frame.depth + 1U,
+          });
+        }
         work.push_back(WorkFrame{
             .kind = WorkKind::Enter,
             .tree = &cur_tree,
@@ -1276,6 +1296,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       continue;
     }
     if (const auto* binary = std::get_if<BinaryExpression>(&expr.payload); binary != nullptr) {
+      std::optional<BoundExpressionId> escape;
+      if (binary->escape.has_value()) {
+        escape = values.back();
+        values.pop_back();
+      }
       const BoundExpressionId right = values.back();
       values.pop_back();
       const BoundExpressionId left = values.back();
@@ -1322,7 +1347,8 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
             binary->op == BinaryOperator::Glob || binary->op == BinaryOperator::NotGlob;
         const bool negated =
             binary->op == BinaryOperator::NotLike || binary->op == BinaryOperator::NotGlob;
-        auto resolved = environment_.functions().Resolve(is_glob ? "glob" : "like", 2U);
+        const std::size_t arity = (!is_glob && escape.has_value()) ? 3U : 2U;
+        auto resolved = environment_.functions().Resolve(is_glob ? "glob" : "like", arity);
         if (!resolved.has_value()) {
           return std::unexpected(BinderError(BindErrorCode::NoSuchFunction, owner_span,
                                              std::string{resolved.error().message()}));
@@ -1340,14 +1366,19 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
         if (!coll.has_value()) {
           return std::unexpected(std::move(coll.error()));
         }
+        std::vector<BoundExpressionId> call_args = {right, left};
+        ExpressionProperties props = PropagatedExplicitProperties(std::array{left, right});
+        if (arity == 3U && escape.has_value()) {
+          call_args.push_back(*escape);
+          props = PropagatedExplicitProperties(std::array{left, right, *escape});
+        }
         auto call = AppendExpression(owner_span,
                                      BoundScalarCallExpression{
                                          .function = *fn_id,
                                          .collation = *coll,
-                                         .arguments = {right, left},
+                                         .arguments = std::move(call_args),
                                      },
-                                     PropagatedExplicitProperties(std::array{left, right}),
-                                     ExpressionFlagSource::ExplicitProperties);
+                                     props, ExpressionFlagSource::ExplicitProperties);
         if (!call.has_value()) {
           return std::unexpected(std::move(call.error()));
         }

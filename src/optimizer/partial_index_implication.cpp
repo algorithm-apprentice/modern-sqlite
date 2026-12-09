@@ -1230,14 +1230,17 @@ struct InferredAstCollation {
       }
       const auto* b_call =
           std::get_if<BoundScalarCallExpression>(&ctx.expressions[target_call.value()].payload);
+      const std::size_t expected_args = a_bin->escape.has_value() ? 3U : 2U;
       if (b_call == nullptr || b_call->function.value() >= ctx.scalar_functions.size() ||
-          b_call->arguments.size() != 2U) {
+          b_call->arguments.size() != expected_args) {
         return false;
       }
       const BoundScalarFunction& fn = ctx.scalar_functions[b_call->function.value()];
       return fn.deterministic && CatalogNamesEqual(fn.name, fn_name) &&
              AstEqualsBound(tree, a_bin->right, ctx, table, b_call->arguments[0], depth + 1U) &&
-             AstEqualsBound(tree, a_bin->left, ctx, table, b_call->arguments[1], depth + 1U);
+             AstEqualsBound(tree, a_bin->left, ctx, table, b_call->arguments[1], depth + 1U) &&
+             (!a_bin->escape.has_value() ||
+              AstEqualsBound(tree, *a_bin->escape, ctx, table, b_call->arguments[2], depth + 1U));
     }
     if (a_bin->op == BinaryOperator::JsonExtract || a_bin->op == BinaryOperator::JsonExtractText) {
       const auto* b_call = std::get_if<BoundScalarCallExpression>(&bound_payload);

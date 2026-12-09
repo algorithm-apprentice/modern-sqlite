@@ -1616,7 +1616,7 @@ bool StatementBinder::ValidateExpression(const Expression& expression) const noe
   }
   if (const auto* binary = std::get_if<BinaryExpression>(&expression.payload); binary != nullptr) {
     return SpanIsValid(binary->operator_span) && IdIsValid(binary->left) &&
-           IdIsValid(binary->right);
+           IdIsValid(binary->right) && (!binary->escape.has_value() || IdIsValid(*binary->escape));
   }
   if (const auto* call = std::get_if<FunctionCallExpression>(&expression.payload);
       call != nullptr) {
