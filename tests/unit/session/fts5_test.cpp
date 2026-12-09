@@ -313,11 +313,20 @@ TEST(Fts5Test, TokenizerOptionsAsciiDiacriticsTransactionsPersistenceAndDrop) {
               (std::vector<std::int64_t>{1}));
     EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
 
-    // Special delete-all command clears both index and shadow table.
-    ExecSql(db, "INSERT INTO notes(notes) VALUES('delete-all');");
+    // Per SQLite 3.54.0, 'delete-all' is restricted to contentless/external-content tables;
+    // regular contentful tables use DELETE FROM.
+    {
+      auto del_all = db.Prepare(Utf8View{"INSERT INTO notes(notes) VALUES('delete-all');"});
+      ASSERT_TRUE(del_all.has_value());
+      ASSERT_TRUE(del_all->statement.has_value());
+      EXPECT_FALSE(del_all->statement->Step().has_value());
+      [[maybe_unused]] const Status fin = del_all->statement->Finalize();
+    }
+    ExecSql(db, "DELETE FROM notes;");
     EXPECT_TRUE(QueryIntCol(db, "SELECT rowid FROM notes;").empty());
+    ExecSql(db, "INSERT INTO notes(notes) VALUES('integrity-check');");
 
-    // DROP TABLE removes both virtual table and its shadow table cleanly.
+    // DROP TABLE removes the virtual table and ALL 5 shadow tables cleanly.
     ExecSql(db, "DROP TABLE notes; DROP TABLE t_ascii;");
     const auto remaining =
         QueryRows(db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;");
@@ -993,6 +1002,519 @@ TEST(Fts5Test, TriggerSubqueryCanQueryConnectedFts5VirtualTable) {
           "END;"
           "INSERT INTO events VALUES ('needle');");
   EXPECT_EQ(QueryIntCol(db, "SELECT cnt FROM hits;"), (std::vector<std::int64_t>{1}));
+}
+
+TEST(Fts5Test, BinaryShadowTablesMultiSegmentLsmMergeOptimizeAndIntegrityCheck) {
+  ScopedTempDb tmp{"binary-lsm"};
+  {
+    auto opened = WriteSession::Open(tmp.path_str());
+    ASSERT_TRUE(opened.has_value());
+    WriteSession& db = *opened;
+
+    ExecSql(db, "CREATE VIRTUAL TABLE docs USING fts5(title, body);");
+
+    // All 5 standard SQLite FTS5 shadow tables must exist.
+    const auto tables =
+        QueryRows(db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;");
+    ASSERT_EQ(tables.size(), 6U);
+    EXPECT_EQ(tables[0][0].text_value()->bytes(), "docs");
+    EXPECT_EQ(tables[1][0].text_value()->bytes(), "docs_config");
+    EXPECT_EQ(tables[2][0].text_value()->bytes(), "docs_content");
+    EXPECT_EQ(tables[3][0].text_value()->bytes(), "docs_data");
+    EXPECT_EQ(tables[4][0].text_value()->bytes(), "docs_docsize");
+    EXPECT_EQ(tables[5][0].text_value()->bytes(), "docs_idx");
+
+    // Initial config version=4, initial _data rows id=1 & id=10.
+    EXPECT_EQ(QueryIntCol(db, "SELECT v FROM docs_config WHERE k = 'version';"),
+              (std::vector<std::int64_t>{4}));
+    EXPECT_EQ(QueryIntCol(db, "SELECT id FROM docs_data ORDER BY id;"),
+              (std::vector<std::int64_t>{1, 10}));
+
+    // Disable automerge and use small pgsz=48 to exercise multi-page segments & DLIDX.
+    ExecSql(db,
+            "INSERT INTO docs(docs, rank) VALUES ('pgsz', 48);"
+            "INSERT INTO docs(docs, rank) VALUES ('automerge', 0);"
+            "INSERT INTO docs(docs, rank) VALUES ('usermerge', 4);");
+
+    // Commit 3 separate segments including negative rowids, deletes, and updates.
+    ExecSql(db,
+            "BEGIN;"
+            "INSERT INTO docs(rowid, title, body) VALUES (-10, 'alpha', 'shared common term');"
+            "INSERT INTO docs(rowid, title, body) VALUES (1, 'beta', 'shared engine modern');"
+            "COMMIT;");
+    ExecSql(db,
+            "BEGIN;"
+            "INSERT INTO docs(rowid, title, body) VALUES (2, 'gamma', 'shared sqlite binary');"
+            "DELETE FROM docs WHERE rowid = -10;"
+            "UPDATE docs SET body = 'shared engine updated' WHERE rowid = 1;"
+            "COMMIT;");
+    ExecSql(db,
+            "BEGIN;"
+            "INSERT INTO docs(rowid, title, body) VALUES (3, 'delta', 'shared extra segment');"
+            "COMMIT;");
+
+    // 3 distinct segids exist in docs_idx (below usermerge=4).
+    EXPECT_EQ(QueryIntCol(db, "SELECT count(DISTINCT segid) FROM docs_idx;"),
+              (std::vector<std::int64_t>{3}));
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM docs WHERE docs MATCH 'shared' ORDER BY rowid;"),
+              (std::vector<std::int64_t>{1, 2, 3}));
+    EXPECT_TRUE(QueryIntCol(db, "SELECT rowid FROM docs WHERE docs MATCH 'modern';").empty());
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM docs WHERE docs MATCH 'updated';"),
+              (std::vector<std::int64_t>{1}));
+    ExecSql(db, "INSERT INTO docs(docs) VALUES ('integrity-check');");
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1);");
+
+    // Positive merge(+100) with 3 < usermerge(4) does not merge; negative merge(-100) forces merge.
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES ('merge', 100);");
+    EXPECT_EQ(QueryIntCol(db, "SELECT count(DISTINCT segid) FROM docs_idx;"),
+              (std::vector<std::int64_t>{3}));
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES ('merge', -100);");
+    EXPECT_EQ(QueryIntCol(db, "SELECT count(DISTINCT segid) FROM docs_idx;"),
+              (std::vector<std::int64_t>{1}));
+    ExecSql(db, "INSERT INTO docs(docs) VALUES ('integrity-check');");
+
+    // Re-enable automerge=3 and trigger automatic level-0 -> level-1 merge across 3 commits.
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES ('automerge', 3);");
+    for (int i = 10; i < 65; ++i) {
+      ExecSql(db, "INSERT INTO docs(rowid, title, body) VALUES (" + std::to_string(i) +
+                      ", 'common common common', 'payload" + std::to_string(i) + "');");
+    }
+    ExecSql(db, "INSERT INTO docs(docs) VALUES ('optimize');");
+    EXPECT_EQ(QueryIntCol(db, "SELECT count(DISTINCT segid) FROM docs_idx;"),
+              (std::vector<std::int64_t>{1}));
+    // DLIDX pages (bit 36 set) must be present for the multi-page 'common' doclist at pgsz=48.
+    EXPECT_GT(QueryIntCol(
+                  db, "SELECT count(*) FROM docs_data WHERE id > 10 AND ((id >> 36) & 1) = 1;")[0],
+              0);
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1);");
+    EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+  }
+
+  // Reopen from disk and verify binary decoding, corruption detection, and rebuild recovery!
+  {
+    auto reopened = WriteSession::Open(tmp.path_str());
+    ASSERT_TRUE(reopened.has_value());
+    WriteSession& db = *reopened;
+
+    EXPECT_EQ(QueryIntCol(db, "SELECT count(*) FROM docs WHERE docs MATCH 'common';"),
+              (std::vector<std::int64_t>{55}));
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1);");
+
+    // Tampering with docs_docsize must be detected by integrity-check.
+    ExecSql(db, "UPDATE docs_docsize SET sz = X'0909' WHERE id = 1;");
+    {
+      auto bad_ic = db.Prepare(Utf8View{"INSERT INTO docs(docs) VALUES ('integrity-check');"});
+      ASSERT_TRUE(bad_ic.has_value());
+      ASSERT_TRUE(bad_ic->statement.has_value());
+      auto st = bad_ic->statement->Step();
+      ASSERT_FALSE(st.has_value());
+      EXPECT_EQ(st.error().code(), ErrorCode::Corruption);
+      [[maybe_unused]] const Status fin = bad_ic->statement->Finalize();
+    }
+
+    // Tampering with docs_data structure record (id=10) must fail MATCH and integrity-check,
+    // yet 'rebuild' recovers the entire index cleanly!
+    ExecSql(db, "UPDATE docs_data SET block = X'dead' WHERE id = 10;");
+    {
+      auto bad_q = db.Prepare(Utf8View{"SELECT rowid FROM docs WHERE docs MATCH 'common';"});
+      ASSERT_TRUE(bad_q.has_value());
+      ASSERT_TRUE(bad_q->statement.has_value());
+      auto st = bad_q->statement->Step();
+      ASSERT_FALSE(st.has_value());
+      EXPECT_EQ(st.error().code(), ErrorCode::Corruption);
+      [[maybe_unused]] const Status fin = bad_q->statement->Finalize();
+    }
+    ExecSql(db, "INSERT INTO docs(docs) VALUES ('rebuild');");
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1);");
+    EXPECT_EQ(QueryIntCol(db, "SELECT count(*) FROM docs WHERE docs MATCH 'common';"),
+              (std::vector<std::int64_t>{55}));
+    EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+  }
+}
+
+TEST(Fts5Test, ContentlessExternalContentDetailModesColumnsizeAndPrefix) {
+  ScopedTempDb tmp{"modes"};
+  {
+    auto opened = WriteSession::Open(tmp.path_str());
+    ASSERT_TRUE(opened.has_value());
+    WriteSession& db = *opened;
+
+    // 1. Contentless table (content=''): NO _content shadow table; search works purely from _data!
+    ExecSql(db,
+            "CREATE VIRTUAL TABLE cl USING fts5(title, body, content='');"
+            "INSERT INTO cl(rowid, title, body) VALUES"
+            "  (1, 'hello world', 'binary segment test'),"
+            "  (2, 'hello engine', 'contentless bm25');");
+    EXPECT_TRUE(QueryRows(db, "SELECT name FROM sqlite_master WHERE name = 'cl_content';").empty());
+    const auto cl_match = QueryRows(
+        db, "SELECT rowid, title, bm25(cl) FROM cl WHERE cl MATCH 'hello' ORDER BY rowid;");
+    ASSERT_EQ(cl_match.size(), 2U);
+    EXPECT_EQ(*cl_match[0][0].integer_value(), 1);
+    EXPECT_EQ(cl_match[0][1].type(), SqlValueType::Null);
+    EXPECT_LT(*cl_match[0][2].real_value(), 0.0);
+
+    // Regular DELETE / UPDATE / rebuild rejected on contentless; 'delete' & 'delete-all' succeed.
+    for (const std::string_view bad_sql : {
+             std::string_view{"DELETE FROM cl WHERE rowid = 1;"},
+             std::string_view{"UPDATE cl SET title = 'x' WHERE rowid = 1;"},
+             std::string_view{"INSERT INTO cl(cl) VALUES ('rebuild');"},
+         }) {
+      auto p = db.Prepare(Utf8View{bad_sql});
+      if (p.has_value() && p->statement.has_value()) {
+        EXPECT_FALSE(p->statement->Step().has_value()) << bad_sql;
+        [[maybe_unused]] const Status fin = p->statement->Finalize();
+      }
+    }
+    ExecSql(db,
+            "INSERT INTO cl(cl, rowid, title, body) VALUES('delete', 1, 'hello world', 'binary "
+            "segment test');"
+            "INSERT INTO cl(cl) VALUES('integrity-check');");
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM cl WHERE cl MATCH 'hello';"),
+              (std::vector<std::int64_t>{2}));
+
+    // 2. External content table (content='base', content_rowid='doc_id').
+    ExecSql(db,
+            "CREATE TABLE base(doc_id INTEGER PRIMARY KEY, title TEXT, body TEXT);"
+            "INSERT INTO base VALUES (10, 'Ext Title', 'external content search');"
+            "INSERT INTO base VALUES (20, 'Second', 'external rebuild test');"
+            "CREATE VIRTUAL TABLE ext USING fts5(title, body, content='base', "
+            "content_rowid='doc_id');"
+            "INSERT INTO ext(ext) VALUES ('rebuild');"
+            "INSERT INTO ext(ext) VALUES ('integrity-check');");
+    EXPECT_TRUE(
+        QueryRows(db, "SELECT name FROM sqlite_master WHERE name = 'ext_content';").empty());
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM ext WHERE ext MATCH 'external' ORDER BY rowid;"),
+              (std::vector<std::int64_t>{10, 20}));
+    const auto ext_hl =
+        QueryRows(db, "SELECT highlight(ext, 1, '[', ']') FROM ext WHERE ext MATCH 'search';");
+    ASSERT_EQ(ext_hl.size(), 1U);
+    EXPECT_EQ(ext_hl[0][0].text_value()->bytes(), "external content [search]");
+
+    // 3. detail=column, detail=none, columnsize=0, prefix='2 3'.
+    ExecSql(db,
+            "CREATE VIRTUAL TABLE dcol USING fts5(a, b, detail=column);"
+            "INSERT INTO dcol(rowid, a, b) VALUES (1, 'hello world', 'foo'), (2, 'foo', 'hello');"
+            "CREATE VIRTUAL TABLE dnone USING fts5(a, b, detail=none, columnsize=0);"
+            "INSERT INTO dnone(rowid, a, b) VALUES (1, 'hello world', 'foo');"
+            "CREATE VIRTUAL TABLE pref USING fts5(a, prefix='2 3');"
+            "INSERT INTO pref(rowid, a) VALUES (1, 'caf\xC3\xA9 "
+            "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9Etest');");
+    EXPECT_TRUE(
+        QueryRows(db, "SELECT name FROM sqlite_master WHERE name = 'dnone_docsize';").empty());
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM dcol WHERE dcol MATCH 'a:hello';"),
+              (std::vector<std::int64_t>{1}));
+    // Phrase queries rejected on detail=column; column filters rejected on detail=none.
+    for (const std::string_view bad_q : {
+             std::string_view{"SELECT rowid FROM dcol WHERE dcol MATCH '\"hello world\"';"},
+             std::string_view{"SELECT rowid FROM dnone WHERE dnone MATCH 'a:hello';"},
+         }) {
+      auto p = db.Prepare(Utf8View{bad_q});
+      ASSERT_TRUE(p.has_value());
+      ASSERT_TRUE(p->statement.has_value());
+      EXPECT_FALSE(p->statement->Step().has_value()) << bad_q;
+      [[maybe_unused]] const Status fin = p->statement->Finalize();
+    }
+    ExecSql(db,
+            "INSERT INTO dcol(dcol) VALUES('integrity-check');"
+            "INSERT INTO dnone(dnone) VALUES('integrity-check');"
+            "INSERT INTO pref(pref) VALUES('integrity-check');");
+
+    // contentless_delete=1 is cleanly rejected rather than writing incompatible bytes.
+    {
+      auto p = db.Prepare(
+          Utf8View{"CREATE VIRTUAL TABLE cd USING fts5(a, content='', contentless_delete=1);"});
+      if (p.has_value() && p->statement.has_value()) {
+        EXPECT_FALSE(p->statement->Step().has_value());
+        [[maybe_unused]] const Status fin = p->statement->Finalize();
+      }
+    }
+  }
+
+  // Reopen from disk and verify contentless, external, detail=column, detail=none, prefix!
+  {
+    auto reopened = WriteSession::Open(tmp.path_str());
+    ASSERT_TRUE(reopened.has_value());
+    WriteSession& db = *reopened;
+
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM cl WHERE cl MATCH 'contentless';"),
+              (std::vector<std::int64_t>{2}));
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM cl;"), (std::vector<std::int64_t>{2}));
+    ExecSql(db, "INSERT INTO cl(cl) VALUES('delete-all');");
+    EXPECT_TRUE(QueryIntCol(db, "SELECT rowid FROM cl WHERE cl MATCH 'contentless';").empty());
+    ExecSql(db, "INSERT INTO cl(cl) VALUES('integrity-check');");
+
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM ext WHERE ext MATCH 'rebuild';"),
+              (std::vector<std::int64_t>{20}));
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM dcol WHERE dcol MATCH 'b:hello';"),
+              (std::vector<std::int64_t>{2}));
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM dnone WHERE dnone MATCH 'hello';"),
+              (std::vector<std::int64_t>{1}));
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM pref WHERE pref MATCH 'caf*';"),
+              (std::vector<std::int64_t>{1}));
+    EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+  }
+}
+
+TEST(Fts5Test, WalModeVacuumAndSavepointsPreserveBinaryFts5Segments) {
+  ScopedTempDb tmp{"wal-vac"};
+  {
+    auto opened = WriteSession::Open(tmp.path_str());
+    ASSERT_TRUE(opened.has_value());
+    WriteSession& db = *opened;
+
+    ExecSql(db,
+            "PRAGMA journal_mode = WAL;"
+            "CREATE VIRTUAL TABLE docs USING fts5(title, body, prefix='2');"
+            "BEGIN;"
+            "INSERT INTO docs(rowid, title, body) VALUES (1, 'keep', 'alpha beta');"
+            "SAVEPOINT sp1;"
+            "INSERT INTO docs(rowid, title, body) VALUES (2, 'discard', 'gamma delta');"
+            "ROLLBACK TO sp1;"
+            "RELEASE sp1;"
+            "INSERT INTO docs(rowid, title, body) VALUES (3, 'also_keep', 'alpha omega');"
+            "COMMIT;");
+    // Single explicit transaction must have flushed exactly ONE Level-0 segment.
+    EXPECT_EQ(QueryIntCol(db, "SELECT count(DISTINCT segid) FROM docs_idx;"),
+              (std::vector<std::int64_t>{1}));
+    ExecSql(db,
+            "INSERT INTO docs(rowid, title, body) VALUES (4, 'seg2', 'beta second');"
+            "VACUUM;"
+            "INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1);");
+    EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+  }
+
+  {
+    auto reopened = WriteSession::Open(tmp.path_str());
+    ASSERT_TRUE(reopened.has_value());
+    WriteSession& db = *reopened;
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM docs WHERE docs MATCH 'alpha' ORDER BY rowid;"),
+              (std::vector<std::int64_t>{1, 3}));
+    EXPECT_TRUE(QueryIntCol(db, "SELECT rowid FROM docs WHERE docs MATCH 'gamma';").empty());
+    EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM docs WHERE docs MATCH 'beta' ORDER BY rowid;"),
+              (std::vector<std::int64_t>{1, 4}));
+    ExecSql(db, "INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1);");
+    EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+
+    // Collision with ANY of the 5 FTS5 shadow table suffixes fails cleanly.
+    for (const std::string_view suffix : {"_data", "_idx", "_docsize", "_config"}) {
+      const std::string tbl = "col" + std::string{suffix};
+      ExecSql(db, "CREATE TABLE " + tbl + "(x INT);");
+      auto p = db.Prepare(Utf8View{"CREATE VIRTUAL TABLE col USING fts5(a);"});
+      ASSERT_TRUE(p.has_value());
+      ASSERT_TRUE(p->statement.has_value());
+      EXPECT_FALSE(p->statement->Step().has_value()) << suffix;
+      [[maybe_unused]] const Status fin = p->statement->Finalize();
+      ExecSql(db, "DROP TABLE " + tbl + ";");
+    }
+
+    // Empty-token document updates averages without emitting an empty segment or %_idx row.
+    ExecSql(db,
+            "CREATE VIRTUAL TABLE emp USING fts5(a, b);"
+            "INSERT INTO emp(rowid, a, b) VALUES (1, '', '');"
+            "INSERT INTO emp(emp, rank) VALUES ('integrity-check', 1);");
+    EXPECT_TRUE(QueryIntCol(db, "SELECT segid FROM emp_idx;").empty());
+
+    // Interleaved FTS5 + regular external-table write inside BEGIN...COMMIT stays synced after
+    // COMMIT.
+    ExecSql(db,
+            "CREATE TABLE ext_base(id INTEGER PRIMARY KEY, body TEXT);"
+            "CREATE VIRTUAL TABLE ext_fts USING fts5(body, content='ext_base', content_rowid='id');"
+            "BEGIN;"
+            "INSERT INTO ext_fts(rowid, body) VALUES (5, 'interleaved token');"
+            "INSERT INTO ext_base(id, body) VALUES (5, 'interleaved token');"
+            "COMMIT;");
+    const auto ext_rows =
+        QueryRows(db, "SELECT rowid, body FROM ext_fts WHERE ext_fts MATCH 'interleaved';");
+    ASSERT_EQ(ext_rows.size(), 1U);
+    EXPECT_EQ(*ext_rows[0][0].integer_value(), 5);
+    EXPECT_EQ(ext_rows[0][1].text_value()->bytes(), "interleaved token");
+    EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
+  }
+}
+
+TEST(Fts5Test, ReviewerP0RegressionsPrefixHighlightNullScanAndExternalContent) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  // P0-3: Multiple prefix= directives append rather than overwrite.
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE mp USING fts5(a, prefix=2, prefix=3);"
+          "INSERT INTO mp(rowid, a) VALUES (1, 'hello world');"
+          "INSERT INTO mp(mp, rank) VALUES ('integrity-check', 1);");
+  EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM mp WHERE mp MATCH 'he*';"),
+            (std::vector<std::int64_t>{1}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM mp WHERE mp MATCH 'hel*';"),
+            (std::vector<std::int64_t>{1}));
+
+  // P0-6: highlight() / snippet() return NULL on content='' & NULL columns, and highlight properly
+  // on detail=column and detail=none!
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE cl USING fts5(a, b, content='');"
+          "INSERT INTO cl(rowid, a, b) VALUES (1, 'hello', 'world');"
+          "CREATE VIRTUAL TABLE nt USING fts5(a, b);"
+          "INSERT INTO nt(rowid, a, b) VALUES (1, NULL, 'hello world');"
+          "CREATE VIRTUAL TABLE dc USING fts5(a, b, detail=column);"
+          "INSERT INTO dc(rowid, a, b) VALUES (1, 'hello world', 'foo');"
+          "CREATE VIRTUAL TABLE dn USING fts5(a, b, detail=none);"
+          "INSERT INTO dn(rowid, a, b) VALUES (1, 'hello world', 'foo');");
+  const auto cl_hl =
+      QueryRows(db,
+                "SELECT highlight(cl, 0, '[', ']'), snippet(cl, 0, '[', ']', '...', 5), "
+                "snippet(cl, -1, '[', ']', '...', 5) FROM cl WHERE cl MATCH 'hello';");
+  ASSERT_EQ(cl_hl.size(), 1U);
+  EXPECT_EQ(cl_hl[0][0].type(), SqlValueType::Null);
+  EXPECT_EQ(cl_hl[0][1].type(), SqlValueType::Null);
+  EXPECT_EQ(cl_hl[0][2].type(), SqlValueType::Null);
+
+  const auto nt_hl =
+      QueryRows(db,
+                "SELECT highlight(nt, 0, '[', ']'), highlight(nt, 1, '[', ']'), "
+                "snippet(nt, 0, '[', ']', '...', 5), snippet(nt, -1, '[', ']', '...', 5) "
+                "FROM nt WHERE nt MATCH 'hello';");
+  ASSERT_EQ(nt_hl.size(), 1U);
+  EXPECT_EQ(nt_hl[0][0].type(), SqlValueType::Null);
+  EXPECT_EQ(nt_hl[0][1].text_value()->bytes(), "[hello] world");
+  EXPECT_EQ(nt_hl[0][2].type(), SqlValueType::Null);
+  EXPECT_EQ(nt_hl[0][3].text_value()->bytes(), "[hello] world");
+
+  EXPECT_EQ(QueryRows(db, "SELECT highlight(dc, 0, '[', ']') FROM dc WHERE dc MATCH 'hello';")[0][0]
+                .text_value()
+                ->bytes(),
+            "[hello] world");
+  EXPECT_EQ(QueryRows(db, "SELECT highlight(dn, 0, '[', ']') FROM dn WHERE dn MATCH 'hello';")[0][0]
+                .text_value()
+                ->bytes(),
+            "[hello] world");
+
+  // P0-7: Non-MATCH scan on content='', columnsize=0 returns error; MATCH succeeds.
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE cl0 USING fts5(a, content='', columnsize=0);"
+          "INSERT INTO cl0(rowid, a) VALUES (1, 'hello');");
+  for (const std::string_view bad_scan : {
+           std::string_view{"SELECT rowid FROM cl0;"},
+           std::string_view{"SELECT rowid FROM cl0 WHERE rowid = 1;"},
+       }) {
+    auto p = db.Prepare(Utf8View{bad_scan});
+    ASSERT_TRUE(p.has_value());
+    ASSERT_TRUE(p->statement.has_value());
+    EXPECT_FALSE(p->statement->Step().has_value()) << bad_scan;
+    [[maybe_unused]] const Status fin = p->statement->Finalize();
+  }
+  EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM cl0 WHERE cl0 MATCH 'hello';"),
+            (std::vector<std::int64_t>{1}));
+
+  // P0-8: Both touched external-content refresh AND untouched FTS5 reload work inside BEGIN!
+  ExecSql(db,
+          "CREATE TABLE base_tx(id INTEGER PRIMARY KEY, body TEXT);"
+          "CREATE VIRTUAL TABLE ext_tx USING fts5(body, content='base_tx', content_rowid='id');"
+          "BEGIN;"
+          "INSERT INTO ext_tx(rowid, body) VALUES (1, 'hello');"
+          "INSERT INTO base_tx VALUES (1, 'hello');");
+  const auto in_tx = QueryRows(db, "SELECT rowid, body FROM ext_tx WHERE ext_tx MATCH 'hello';");
+  ASSERT_EQ(in_tx.size(), 1U);
+  EXPECT_EQ(*in_tx[0][0].integer_value(), 1);
+  EXPECT_EQ(in_tx[0][1].text_value()->bytes(), "hello");
+  ExecSql(db,
+          "INSERT INTO ext_tx(ext_tx) VALUES ('rebuild');"
+          "COMMIT;"
+          "INSERT INTO ext_tx(ext_tx) VALUES ('integrity-check');");
+  EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM ext_tx WHERE ext_tx MATCH 'hello';"),
+            (std::vector<std::int64_t>{1}));
+
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE t1 USING fts5(a);"
+          "CREATE VIRTUAL TABLE t2 USING fts5(a);"
+          "INSERT INTO t2(rowid, a) VALUES (1, 'two');"
+          "BEGIN;"
+          "INSERT INTO t1 VALUES ('touch_t1');"
+          "UPDATE t2_data SET block = X'dead' WHERE id = 10;");
+  {
+    auto bad_t2 = db.Prepare(Utf8View{"SELECT rowid FROM t2 WHERE t2 MATCH 'two';"});
+    ASSERT_TRUE(bad_t2.has_value());
+    ASSERT_TRUE(bad_t2->statement.has_value());
+    auto st = bad_t2->statement->Step();
+    ASSERT_FALSE(st.has_value());
+    EXPECT_EQ(st.error().code(), ErrorCode::Corruption);
+    [[maybe_unused]] const Status fin = bad_t2->statement->Finalize();
+  }
+  ExecSql(db, "ROLLBACK;");
+
+  // P0-9: External content supports ALTER TABLE ADD COLUMN DEFAULT, WITHOUT ROWID, and VIEWs!
+  ExecSql(db,
+          "CREATE TABLE ext_def(id INTEGER PRIMARY KEY, a TEXT);"
+          "INSERT INTO ext_def VALUES (1, 'hello');"
+          "ALTER TABLE ext_def ADD COLUMN b TEXT DEFAULT 'defaultword';"
+          "CREATE VIRTUAL TABLE f_def USING fts5(a, b, content='ext_def', content_rowid='id');"
+          "INSERT INTO f_def(f_def) VALUES ('rebuild');"
+          "INSERT INTO f_def(f_def) VALUES ('integrity-check');");
+  EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM f_def WHERE f_def MATCH 'defaultword';"),
+            (std::vector<std::int64_t>{1}));
+
+  ExecSql(db,
+          "CREATE TABLE ext_wr(id INTEGER PRIMARY KEY, a TEXT) WITHOUT ROWID;"
+          "INSERT INTO ext_wr VALUES (7, 'withoutrowidword');"
+          "CREATE VIRTUAL TABLE f_wr USING fts5(a, content='ext_wr', content_rowid='id');"
+          "INSERT INTO f_wr(f_wr) VALUES ('rebuild');"
+          "INSERT INTO f_wr(f_wr) VALUES ('integrity-check');");
+  EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM f_wr WHERE f_wr MATCH 'withoutrowidword';"),
+            (std::vector<std::int64_t>{7}));
+
+  ExecSql(db,
+          "CREATE VIEW ext_v AS SELECT id, a FROM ext_def;"
+          "CREATE VIRTUAL TABLE f_view USING fts5(a, content='ext_v', content_rowid='id');"
+          "INSERT INTO f_view(f_view) VALUES ('rebuild');"
+          "INSERT INTO f_view(f_view) VALUES ('integrity-check');");
+  EXPECT_EQ(QueryIntCol(db, "SELECT rowid FROM f_view WHERE f_view MATCH 'hello';"),
+            (std::vector<std::int64_t>{1}));
+
+  // View without content_rowid errors cleanly on rebuild yet DROP TABLE succeeds.
+  ExecSql(db, "CREATE VIRTUAL TABLE f_view_bad USING fts5(a, content='ext_v');");
+  {
+    auto p = db.Prepare(Utf8View{"INSERT INTO f_view_bad(f_view_bad) VALUES ('rebuild');"});
+    ASSERT_TRUE(p.has_value());
+    ASSERT_TRUE(p->statement.has_value());
+    EXPECT_FALSE(p->statement->Step().has_value());
+    [[maybe_unused]] const Status fin = p->statement->Finalize();
+  }
+  ExecSql(db, "DROP TABLE f_view_bad;");
+
+  // P0-R2-1: Unrelated autocommit FTS5 write while another FTS5 table has an open cursor must NOT
+  // falsely stamp the open-cursor table as synced, so it reloads cleanly once its cursor closes.
+  {
+    ExecSql(db,
+            "CREATE TABLE base_oc(id INTEGER PRIMARY KEY, body TEXT);"
+            "INSERT INTO base_oc VALUES (1, 'one'), (2, 'two');"
+            "CREATE VIRTUAL TABLE t1_oc USING fts5(a);"
+            "CREATE VIRTUAL TABLE ext_oc USING fts5(body, content='base_oc', content_rowid='id');"
+            "INSERT INTO ext_oc(ext_oc) VALUES ('rebuild');");
+    auto scan = db.Prepare(Utf8View{"SELECT rowid, body FROM ext_oc ORDER BY rowid;"});
+    ASSERT_TRUE(scan.has_value());
+    ASSERT_TRUE(scan->statement.has_value());
+    auto first = scan->statement->Step();
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(*first, WriteStep::Row);
+    // While ext_oc's cursor is open, mutate base_oc AND do an unrelated autocommit write on t1_oc.
+    ExecSql(db,
+            "UPDATE base_oc SET body = 'UPDATED' WHERE id = 2;"
+            "INSERT INTO t1_oc VALUES ('unrelated');");
+    // Finish & finalize ext_oc's open cursor.
+    while (true) {
+      auto st = scan->statement->Step();
+      ASSERT_TRUE(st.has_value());
+      if (*st == WriteStep::Done) {
+        break;
+      }
+    }
+    EXPECT_TRUE(scan->statement->Finalize().has_value());
+    // Now ext_oc must reload and reflect the UPDATED row from base_oc!
+    const auto after = QueryRows(db, "SELECT rowid, body FROM ext_oc WHERE rowid = 2;");
+    ASSERT_EQ(after.size(), 1U);
+    EXPECT_EQ(*after[0][0].integer_value(), 2);
+    EXPECT_EQ(after[0][1].text_value()->bytes(), "UPDATED");
+  }
+
+  EXPECT_EQ(QueryRows(db, "PRAGMA integrity_check;")[0][0].text_value()->bytes(), "ok");
 }
 
 }  // namespace

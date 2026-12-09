@@ -45,11 +45,12 @@ inline void InvalidateCatalog(SessionState& state) noexcept {
 
 template <typename SessionState>
 [[nodiscard]] Status SyncShadowTablesIfCurrentSchema(SessionState& state) {
-  if (state.catalog == nullptr || !state.vtab_tx.touched.empty()) {
+  if (state.catalog == nullptr) {
     return {};
   }
   const std::uint64_t live_data_version = state.pager->data_version();
-  if (!state.registrations.NeedsShadowVirtualTableSync(live_data_version)) {
+  if (!state.registrations.NeedsShadowVirtualTableSync(live_data_version,
+                                                       state.mutation_generation)) {
     return {};
   }
   const std::uint32_t live_cookie =
@@ -61,8 +62,54 @@ template <typename SessionState>
   }
   const std::uint32_t fmt =
       state.pager->header() != nullptr ? state.pager->header()->schema_format() : 4U;
-  return state.registrations.SyncConnectedVirtualTables(*state.catalog, state.database, fmt,
-                                                        live_data_version, state.vtab_tx.touched);
+  return state.registrations.SyncConnectedVirtualTables(
+      state.catalog, state.database, fmt, live_data_version, state.vtab_tx.touched,
+      state.mutation_generation, &state.temporary_storage);
+}
+
+template <typename SessionState>
+[[nodiscard]] Status SyncVirtualTablesBeforeCommit(SessionState& state) {
+  if (state.vtab_tx.touched.empty()) {
+    return {};
+  }
+  auto sync_stmt = state.coordinator.BeginStatement(TransactionStatementOptions{
+      .access = StatementAccess::Write,
+      .rollback = StatementRollbackMode::StatementScope,
+      .uses_statement_journal = true,
+      .read_only = false,
+  });
+  if (!sync_stmt.has_value()) {
+    return std::unexpected(std::move(sync_stmt.error()));
+  }
+  if (!state.catalog_initialized || state.catalog == nullptr) {
+    std::vector<AttachedCatalogDatabase> attached_sources;
+    if (!state.attached_dbs.empty()) {
+      state.attached_dbs.FillCatalogSources(attached_sources);
+    }
+    if (auto ref = RefreshCatalogSnapshot(*state.database, state.catalog, state.catalog_initialized,
+                                          state.catalog_generation, state.temp_schema_entries,
+                                          state.attached_dbs.temp_database(), attached_sources);
+        !ref.has_value()) {
+      [[maybe_unused]] const Status rb = sync_stmt->Rollback(ref.error().code());
+      return ref;
+    }
+  }
+  const std::uint32_t fmt =
+      state.pager->header() != nullptr ? state.pager->header()->schema_format() : 4U;
+  const auto reg_snap = state.registrations.snapshot();
+  if (auto synced = SyncVirtualTableTransaction(state.vtab_tx,
+                                                VirtualTableShadowFlushContext{
+                                                    .database = state.database,
+                                                    .writer = sync_stmt->writer(),
+                                                    .schema_format = fmt,
+                                                    .catalog = state.catalog,
+                                                    .registrations = reg_snap.get(),
+                                                });
+      !synced.has_value()) {
+    [[maybe_unused]] const Status rb = sync_stmt->Rollback(synced.error().code());
+    return synced;
+  }
+  return sync_stmt->Succeed();
 }
 
 template <typename Statement, typename Fn, typename OnOom>
@@ -689,6 +736,7 @@ template <typename Statement>
           stmt.state->vtab_tx.pending_dropped.push_back(PendingVirtualTableEntry{
               .entry = dropped_vtab_snap->entry,
               .synced_data_version = dropped_vtab_snap->synced_data_version,
+              .synced_mutation_generation = dropped_vtab_snap->synced_mutation_generation,
               .shadow_root_page = dropped_vtab_snap->shadow_root_page,
           });
         }
@@ -766,15 +814,16 @@ template <typename Statement>
     }
     const std::uint32_t fmt =
         stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
-    auto created = ExecuteCreateVirtualTable(*stmt.create_vtab,
-                                             CreateVirtualTableContext{
-                                                 .pager = stmt.state->pager,
-                                                 .database = stmt.state->database,
-                                                 .writer = acquired->writer,
-                                                 .schema_format = fmt,
-                                                 .catalog = stmt.state->catalog,
-                                                 .registrations = &stmt.state->registrations,
-                                             });
+    auto created = ExecuteCreateVirtualTable(
+        *stmt.create_vtab, CreateVirtualTableContext{
+                               .pager = stmt.state->pager,
+                               .database = stmt.state->database,
+                               .writer = acquired->writer,
+                               .schema_format = fmt,
+                               .mutation_generation = stmt.state->mutation_generation,
+                               .catalog = stmt.state->catalog,
+                               .registrations = &stmt.state->registrations,
+                           });
     if (!created.has_value()) {
       return FailRollbackCombined(stmt, std::move(created.error()),
                                   "CREATE VIRTUAL TABLE rollback");
@@ -806,6 +855,7 @@ template <typename Statement>
                   .instance = created->instance,
               },
           .synced_data_version = created->synced_data_version,
+          .synced_mutation_generation = created->synced_mutation_generation,
           .shadow_root_page = created->shadow_root_page,
       });
     }
@@ -869,7 +919,15 @@ template <typename Statement>
           if (stmt.vtab_mutation->conflict_action == ConflictAction::Fail &&
               executed.error().code() == ErrorCode::Constraint && partial_on_fail.changes > 0U) {
             if (is_autocommit) {
-              if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx);
+              if (auto synced =
+                      SyncVirtualTableTransaction(stmt.state->vtab_tx,
+                                                  VirtualTableShadowFlushContext{
+                                                      .database = stmt.state->database,
+                                                      .writer = acquired->writer,
+                                                      .schema_format = current_schema_format,
+                                                      .catalog = stmt.state->catalog,
+                                                      .registrations = reg_snap.get(),
+                                                  });
                   !synced.has_value()) {
                 RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
                 return FailRollbackCombined(stmt, std::move(synced.error()), "vtab sync rollback");
@@ -888,6 +946,12 @@ template <typename Statement>
               stmt.state->last_insert_rowid = *partial_on_fail.last_insert_rowid;
             }
             if (is_autocommit) {
+              stmt.state->registrations.StampShadowVirtualTableSynced(
+                  SessionRegistrationTable::ShadowSyncStamp{
+                      .data_version = stmt.state->pager->data_version(),
+                      .mutation_generation = stmt.state->mutation_generation,
+                  },
+                  stmt.state->vtab_tx.touched);
               CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
             }
             return stmt.Fail(std::move(executed.error()));
@@ -910,7 +974,15 @@ template <typename Statement>
                                                               "virtual table mutation rollback"));
         }
         if (is_autocommit) {
-          if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx); !synced.has_value()) {
+          if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx,
+                                                        VirtualTableShadowFlushContext{
+                                                            .database = stmt.state->database,
+                                                            .writer = acquired->writer,
+                                                            .schema_format = current_schema_format,
+                                                            .catalog = stmt.state->catalog,
+                                                            .registrations = reg_snap.get(),
+                                                        });
+              !synced.has_value()) {
             RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
             return FailRollbackCombined(stmt, std::move(synced.error()), "vtab sync rollback");
           }
@@ -928,6 +1000,12 @@ template <typename Statement>
           stmt.state->last_insert_rowid = *executed->last_insert_rowid;
         }
         if (is_autocommit) {
+          stmt.state->registrations.StampShadowVirtualTableSynced(
+              SessionRegistrationTable::ShadowSyncStamp{
+                  .data_version = stmt.state->pager->data_version(),
+                  .mutation_generation = stmt.state->mutation_generation,
+              },
+              stmt.state->vtab_tx.touched);
           CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
         }
         stmt.lifecycle = decltype(stmt.lifecycle)::Done;
@@ -1343,7 +1421,7 @@ template <typename Statement>
             return std::unexpected(
                 DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
           }
-          if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx); !synced.has_value()) {
+          if (auto synced = SyncVirtualTablesBeforeCommit(*stmt.state); !synced.has_value()) {
             return synced;
           }
           if (!stmt.state->coordinator.autocommit()) {
@@ -1480,8 +1558,7 @@ template <typename Statement>
                 DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
           }
           if (commits_outer) {
-            if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx);
-                !synced.has_value()) {
+            if (auto synced = SyncVirtualTablesBeforeCommit(*stmt.state); !synced.has_value()) {
               return synced;
             }
           }
@@ -1898,8 +1975,7 @@ template <typename Statement>
             : ToStatementAccess(program.transaction_access());
     const bool needs_extra_snapshot =
         uses_extra || (stmt.refreshes_catalog && !stmt.state->attached_dbs.empty());
-    const bool needs_shadow_sync =
-        stmt.state->registrations.has_shadow_tables() && stmt.state->vtab_tx.touched.empty();
+    const bool needs_shadow_sync = stmt.state->registrations.has_shadow_tables();
     if (program.requires_database_snapshot() || access == StatementAccess::Write ||
         needs_extra_snapshot || needs_shadow_sync ||
         stmt.state->coordinator.pending_completion().has_value()) {

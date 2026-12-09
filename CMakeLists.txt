@@ -162,6 +162,9 @@ set(
   MODERN_SQLITE_RUNTIME_SOURCES
     src/runtime/collation.cpp
     src/runtime/datetime_functions.cpp
+    src/runtime/fts5_format.cpp
+    src/runtime/fts5_functions.cpp
+    src/runtime/fts5_lsm.cpp
     src/runtime/fts5_query.cpp
     src/runtime/fts5_tokenizer.cpp
     src/runtime/fts5_vtab.cpp

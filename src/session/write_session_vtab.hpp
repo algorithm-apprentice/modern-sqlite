@@ -30,6 +30,7 @@ struct SessionLimitsState;
 struct PendingVirtualTableEntry {
   ConnectedVirtualTableEntry entry{};
   std::uint64_t synced_data_version = 0U;
+  std::uint64_t synced_mutation_generation = 0U;
   RootPageId shadow_root_page{};
 };
 
@@ -45,6 +46,7 @@ struct CreateVirtualTableContext {
   BtreeDatabase* database = nullptr;
   TransactionWriter* writer = nullptr;
   std::uint32_t schema_format = 4U;
+  std::uint64_t mutation_generation = 0U;
   CatalogSnapshotPtr catalog{};
   SessionRegistrationTable* registrations = nullptr;
 };
@@ -52,6 +54,7 @@ struct CreateVirtualTableContext {
 struct CreatedVirtualTableResult {
   std::shared_ptr<VirtualTable> instance{};
   std::uint64_t synced_data_version = 0U;
+  std::uint64_t synced_mutation_generation = 0U;
   RootPageId shadow_root_page{};
 };
 
@@ -116,7 +119,16 @@ struct VirtualTableSavepointRestore {
                                                        VirtualTableSavepointRestore restore,
                                                        SessionRegistrationTable& registrations);
 
-[[nodiscard]] Status SyncVirtualTableTransaction(const VirtualTableTransactionState& tx);
+struct VirtualTableShadowFlushContext {
+  BtreeDatabase* database = nullptr;
+  TransactionWriter* writer = nullptr;
+  std::uint32_t schema_format = 4U;
+  CatalogSnapshotPtr catalog{};
+  const SessionRegistrationSnapshot* registrations = nullptr;
+};
+
+[[nodiscard]] Status SyncVirtualTableTransaction(const VirtualTableTransactionState& tx,
+                                                 const VirtualTableShadowFlushContext& flush_ctx);
 void CommitVirtualTableTransaction(VirtualTableTransactionState& tx,
                                    SessionRegistrationTable& registrations) noexcept;
 void RollbackVirtualTableTransaction(VirtualTableTransactionState& tx,

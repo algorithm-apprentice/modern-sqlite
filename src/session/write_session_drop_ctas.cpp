@@ -247,7 +247,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
   }
 
   DropExecutionOutcome outcome{};
-  std::optional<std::string> shadow_table_to_drop;
+  std::vector<std::string> shadow_tables_to_drop;
   std::vector<RootPageId> shadow_roots_to_drop;
   if (drop.kind == BoundDropObjectKind::Table && drop.is_virtual_table) {
     const VirtualTableRegistry* reg = ctx.registrations != nullptr
@@ -268,27 +268,31 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
       return std::unexpected(
           DdlError(ErrorCode::Locked, "database table is locked: " + drop.object_name));
     }
-    const VirtualTableShadowPersistence shadow = vtab->shadow_persistence();
-    if (shadow.uses_content_shadow_table && !shadow.content_table_name.empty()) {
-      const auto shadow_id =
-          ctx.current_catalog->FindTable(shadow.content_table_name, drop.database_index);
-      if (shadow_id.has_value()) {
-        shadow_table_to_drop = std::string{shadow.content_table_name};
+    if (vtab->uses_shadow_tables()) {
+      const VirtualTableShadowPersistence shadow = vtab->shadow_persistence();
+      for (const VirtualTableShadowTableSpec& tspec : shadow.tables) {
+        const auto shadow_id = ctx.current_catalog->FindTable(tspec.name, drop.database_index);
+        if (!shadow_id.has_value()) {
+          continue;
+        }
+        shadow_tables_to_drop.push_back(tspec.name);
         const CatalogTable& shadow_tbl = ctx.current_catalog->table(*shadow_id);
         if (shadow_tbl.root_page.value >= 2U) {
           shadow_roots_to_drop.push_back(shadow_tbl.root_page);
         }
-        // Also collect secondary index roots on the shadow table so their B-tree pages are
-        // reclaimed onto the freelist when their sqlite_schema entries are deleted below.
+        // Also collect secondary index roots on the shadow table (deduplicating WITHOUT ROWID PK
+        // root which equals shadow_tbl.root_page).
         for (const IndexId idx_id : ctx.current_catalog->table_indexes(*shadow_id)) {
           const RootPageId idx_root = ctx.current_catalog->index(idx_id).root_page;
-          if (idx_root.value >= 2U) {
+          if (idx_root.value >= 2U && idx_root != shadow_tbl.root_page) {
             shadow_roots_to_drop.push_back(idx_root);
           }
         }
-        std::ranges::sort(shadow_roots_to_drop,
-                          [](RootPageId a, RootPageId b) noexcept { return a.value > b.value; });
       }
+      std::ranges::sort(shadow_roots_to_drop,
+                        [](RootPageId a, RootPageId b) noexcept { return a.value > b.value; });
+      const auto dup = std::ranges::unique(shadow_roots_to_drop);
+      shadow_roots_to_drop.erase(dup.begin(), dup.end());
     }
   } else if (drop.kind == BoundDropObjectKind::Table) {
     {
@@ -365,10 +369,14 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
         const auto row_tbl = (*decoded)[2].text_value();
         bool matches = false;
         if (drop.kind == BoundDropObjectKind::Table) {
+          const bool shadow_match =
+              row_tbl.has_value() &&
+              std::ranges::any_of(shadow_tables_to_drop, [&](const std::string& sname) {
+                return CatalogNamesEqual(row_tbl->bytes(), sname);
+              });
           const bool tbl_match =
-              row_tbl.has_value() && (CatalogNamesEqual(row_tbl->bytes(), drop.object_name) ||
-                                      (shadow_table_to_drop.has_value() &&
-                                       CatalogNamesEqual(row_tbl->bytes(), *shadow_table_to_drop)));
+              row_tbl.has_value() &&
+              (CatalogNamesEqual(row_tbl->bytes(), drop.object_name) || shadow_match);
           matches = row_type.has_value() && tbl_match &&
                     (CatalogNamesEqual(row_type->bytes(), "table") ||
                      CatalogNamesEqual(row_type->bytes(), "index") ||

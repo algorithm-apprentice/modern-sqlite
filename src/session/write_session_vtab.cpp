@@ -31,6 +31,7 @@
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_sql_runner.hpp"
 #include "write_session_ext.hpp"
+#include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail {
 namespace {
@@ -282,37 +283,181 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
   });
 }
 
+[[nodiscard]] Result<IndexComparisonInfo> BuildBinaryWithoutRowIdCmp(std::size_t pk_col_count,
+                                                                     std::size_t total_col_count) {
+  std::vector<IndexColumnOrder> orders;
+  orders.reserve(pk_col_count);
+  for (std::size_t i = 0U; i < pk_col_count; ++i) {
+    orders.emplace_back(BinaryCollation(), IndexSortDirection::Ascending,
+                        IndexNullPlacement::First);
+  }
+  return IndexComparisonInfo::CopyOf(
+      orders, IndexKeyShape{
+                  .key_field_count = pk_col_count,
+                  .all_field_count = std::max(total_col_count, pk_col_count + 1U),
+              });
+}
+
 [[nodiscard]] Status FlushShadowWriteOps(VirtualTable& vtab,
-                                         const VirtualTableMutationContext& ctx) {
-  const VirtualTableShadowPersistence shadow = vtab.shadow_persistence();
+                                         const VirtualTableShadowFlushContext& flush_ctx) {
   const auto ops = vtab.TakeShadowWriteOps();
-  if (!shadow.uses_content_shadow_table || ops.empty() || ctx.writer == nullptr ||
-      ctx.catalog == nullptr || ctx.database == nullptr) {
+  if (!vtab.uses_shadow_tables() || ops.empty() || flush_ctx.writer == nullptr ||
+      flush_ctx.catalog == nullptr || flush_ctx.database == nullptr) {
     return {};
   }
-  const auto shadow_id = ctx.catalog->FindTable(shadow.content_table_name, kMainDatabaseIndex);
-  if (!shadow_id.has_value()) {
-    return std::unexpected(VtabError(
-        ErrorCode::Corruption,
-        "virtual table shadow table is missing: " + std::string{shadow.content_table_name}));
-  }
-  const CatalogTable& shadow_tbl = ctx.catalog->table(*shadow_id);
-  auto normalized_fmt = NormalizeSchemaFormat(ctx.schema_format);
+  auto normalized_fmt = NormalizeSchemaFormat(flush_ctx.schema_format);
   if (!normalized_fmt.has_value()) {
     return std::unexpected(std::move(normalized_fmt.error()));
   }
   const RecordCodecOptions rec_opts{
       .schema_format = static_cast<RecordSchemaFormat>(*normalized_fmt),
   };
+
   for (const VirtualTableShadowWriteOp& op : ops) {
+    const auto shadow_id = flush_ctx.catalog->FindTable(op.target_table, kMainDatabaseIndex);
+    if (!shadow_id.has_value()) {
+      return std::unexpected(VtabError(
+          ErrorCode::Corruption, "virtual table shadow table is missing: " + op.target_table));
+    }
+    const CatalogTable& shadow_tbl = flush_ctx.catalog->table(*shadow_id);
+
+    if (shadow_tbl.without_rowid) {
+      const auto pk_id = flush_ctx.catalog->primary_key_index(*shadow_id);
+      if (!pk_id.has_value()) {
+        return std::unexpected(
+            VtabError(ErrorCode::Corruption,
+                      "WITHOUT ROWID shadow table missing primary key: " + op.target_table));
+      }
+      const CatalogIndex& pk_idx = flush_ctx.catalog->index(*pk_id);
+      auto pk_cmp = BuildWithoutRowIdPkComparisonInfo(pk_idx, flush_ctx.registrations);
+      if (!pk_cmp.has_value()) {
+        return std::unexpected(std::move(pk_cmp.error()));
+      }
+      if (op.kind == VirtualTableShadowWriteOp::Kind::DeleteAll) {
+        auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{shadow_tbl.root_page.value},
+                                                   std::move(*pk_cmp));
+        if (!iw.has_value()) {
+          return std::unexpected(std::move(iw.error()));
+        }
+        if (auto cleared = iw->Clear(); !cleared.has_value()) {
+          return std::unexpected(std::move(cleared.error()));
+        }
+      } else if (op.kind == VirtualTableShadowWriteOp::Kind::Delete) {
+        std::optional<ByteBuffer> victim;
+        {
+          auto cursor = IndexBtreeCursor::Open(*flush_ctx.database,
+                                               PageNumber{shadow_tbl.root_page.value}, *pk_cmp);
+          if (!cursor.has_value()) {
+            return std::unexpected(std::move(cursor.error()));
+          }
+          auto found = cursor->Seek(op.columns, BtreeSeekMode::Equal);
+          if (!found.has_value()) {
+            return std::unexpected(std::move(found.error()));
+          }
+          if (*found) {
+            auto payload = cursor->CopyPayload();
+            if (!payload.has_value()) {
+              return std::unexpected(std::move(payload.error()));
+            }
+            victim = std::move(*payload);
+          }
+        }
+        if (victim.has_value()) {
+          auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{shadow_tbl.root_page.value},
+                                                     std::move(*pk_cmp));
+          if (!iw.has_value()) {
+            return std::unexpected(std::move(iw.error()));
+          }
+          if (auto del = iw->DeleteEncoded(victim->view()); !del.has_value()) {
+            return std::unexpected(std::move(del.error()));
+          }
+        }
+      } else if (op.kind == VirtualTableShadowWriteOp::Kind::DeleteKeyRange) {
+        std::vector<ByteBuffer> victims;
+        if (!op.columns.empty()) {
+          auto cursor = IndexBtreeCursor::Open(*flush_ctx.database,
+                                               PageNumber{shadow_tbl.root_page.value}, *pk_cmp);
+          if (!cursor.has_value()) {
+            return std::unexpected(std::move(cursor.error()));
+          }
+          auto pos = cursor->Seek(op.columns, BtreeSeekMode::GreaterOrEqual);
+          if (!pos.has_value()) {
+            return std::unexpected(std::move(pos.error()));
+          }
+          while (*pos) {
+            auto cmp_res = cursor->CompareCurrent(op.columns);
+            if (!cmp_res.has_value()) {
+              return std::unexpected(std::move(cmp_res.error()));
+            }
+            if (*cmp_res != std::weak_ordering::equivalent) {
+              break;
+            }
+            auto payload = cursor->CopyPayload();
+            if (!payload.has_value()) {
+              return std::unexpected(std::move(payload.error()));
+            }
+            victims.push_back(std::move(*payload));
+            pos = cursor->Next();
+            if (!pos.has_value()) {
+              return std::unexpected(std::move(pos.error()));
+            }
+          }
+        }
+        if (!victims.empty()) {
+          auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{shadow_tbl.root_page.value},
+                                                     std::move(*pk_cmp));
+          if (!iw.has_value()) {
+            return std::unexpected(std::move(iw.error()));
+          }
+          for (const ByteBuffer& v : victims) {
+            if (auto del = iw->DeleteEncoded(v.view()); !del.has_value()) {
+              return std::unexpected(std::move(del.error()));
+            }
+          }
+        }
+      } else {
+        auto encoded = EncodeWithoutRowIdPkRecord(shadow_tbl, pk_idx, op.columns, rec_opts);
+        if (!encoded.has_value()) {
+          return std::unexpected(std::move(encoded.error()));
+        }
+        auto iw = flush_ctx.writer->OpenIndexBtree(PageNumber{shadow_tbl.root_page.value},
+                                                   std::move(*pk_cmp));
+        if (!iw.has_value()) {
+          return std::unexpected(std::move(iw.error()));
+        }
+        if (auto ins = iw->InsertOrReplaceEncoded(encoded->view()); !ins.has_value()) {
+          return std::unexpected(std::move(ins.error()));
+        }
+      }
+      continue;
+    }
+
+    // Rowid shadow table (_data, _content, _docsize).
     if (op.kind == VirtualTableShadowWriteOp::Kind::DeleteAll) {
-      std::vector<std::int64_t> all_rids;
+      auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
+      if (!tw.has_value()) {
+        return std::unexpected(std::move(tw.error()));
+      }
+      if (auto cleared = tw->Clear(); !cleared.has_value()) {
+        return std::unexpected(std::move(cleared.error()));
+      }
+    } else if (op.kind == VirtualTableShadowWriteOp::Kind::Delete) {
+      auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
+      if (!tw.has_value()) {
+        return std::unexpected(std::move(tw.error()));
+      }
+      if (auto del = tw->Delete(op.rowid); !del.has_value()) {
+        return std::unexpected(std::move(del.error()));
+      }
+    } else if (op.kind == VirtualTableShadowWriteOp::Kind::DeleteKeyRange) {
+      std::vector<std::int64_t> rids;
       {
-        auto cursor = TableBtreeCursor::Open(*ctx.database, PageNumber{shadow_tbl.root_page.value});
+        auto cursor =
+            TableBtreeCursor::Open(*flush_ctx.database, PageNumber{shadow_tbl.root_page.value});
         if (!cursor.has_value()) {
           return std::unexpected(std::move(cursor.error()));
         }
-        auto pos = cursor->First();
+        auto pos = cursor->Seek(op.rowid, BtreeSeekMode::GreaterOrEqual);
         if (!pos.has_value()) {
           return std::unexpected(std::move(pos.error()));
         }
@@ -321,31 +466,26 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
           if (!rid.has_value()) {
             return std::unexpected(std::move(rid.error()));
           }
-          all_rids.push_back(*rid);
+          if (*rid > op.end_rowid) {
+            break;
+          }
+          rids.push_back(*rid);
           pos = cursor->Next();
           if (!pos.has_value()) {
             return std::unexpected(std::move(pos.error()));
           }
         }
       }
-      if (!all_rids.empty()) {
-        auto tw = ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
+      if (!rids.empty()) {
+        auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
         if (!tw.has_value()) {
           return std::unexpected(std::move(tw.error()));
         }
-        for (const std::int64_t rid : all_rids) {
+        for (const std::int64_t rid : rids) {
           if (auto del = tw->Delete(rid); !del.has_value()) {
             return std::unexpected(std::move(del.error()));
           }
         }
-      }
-    } else if (op.kind == VirtualTableShadowWriteOp::Kind::Delete) {
-      auto tw = ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
-      if (!tw.has_value()) {
-        return std::unexpected(std::move(tw.error()));
-      }
-      if (auto del = tw->Delete(op.rowid); !del.has_value()) {
-        return std::unexpected(std::move(del.error()));
       }
     } else {
       std::vector<SqlValue> fields;
@@ -358,7 +498,7 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
       if (!encoded.has_value()) {
         return std::unexpected(std::move(encoded.error()));
       }
-      auto tw = ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
+      auto tw = flush_ctx.writer->OpenTableBtree(PageNumber{shadow_tbl.root_page.value});
       if (!tw.has_value()) {
         return std::unexpected(std::move(tw.error()));
       }
@@ -369,6 +509,17 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
     }
   }
   return {};
+}
+
+[[nodiscard]] Status FlushShadowWriteOps(VirtualTable& vtab,
+                                         const VirtualTableMutationContext& ctx) {
+  return FlushShadowWriteOps(vtab, VirtualTableShadowFlushContext{
+                                       .database = ctx.database,
+                                       .writer = ctx.writer,
+                                       .schema_format = ctx.schema_format,
+                                       .catalog = ctx.catalog,
+                                       .registrations = ctx.registrations,
+                                   });
 }
 
 }  // namespace
@@ -416,18 +567,22 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
   };
   DestroyGuard guard{.vtab = instance, .armed = true};
 
-  const VirtualTableShadowPersistence shadow = instance->shadow_persistence();
-  const bool needs_shadow = shadow.uses_content_shadow_table && !shadow.content_table_name.empty();
+  const VirtualTableShadowPersistence shadow = instance->uses_shadow_tables()
+                                                   ? instance->shadow_persistence()
+                                                   : VirtualTableShadowPersistence{};
+  const bool needs_shadow = shadow.uses_shadow_tables && !shadow.tables.empty();
   if (needs_shadow && ctx.catalog != nullptr) {
-    const std::string_view shadow_name = shadow.content_table_name;
-    const bool collision = ctx.catalog->FindTable(shadow_name, kMainDatabaseIndex).has_value() ||
-                           ctx.catalog->FindView(shadow_name, SchemaScope::Main).has_value() ||
-                           ctx.catalog->FindIndex(shadow_name, kMainDatabaseIndex).has_value() ||
-                           ctx.catalog->FindVirtualTable(shadow_name).has_value();
-    if (collision) {
-      return std::unexpected(VtabError(
-          ErrorCode::Generic,
-          "error creating shadow table " + std::string{shadow_name} + ": table already exists"));
+    for (const VirtualTableShadowTableSpec& tspec : shadow.tables) {
+      const std::string_view shadow_name = tspec.name;
+      const bool collision = ctx.catalog->FindTable(shadow_name, kMainDatabaseIndex).has_value() ||
+                             ctx.catalog->FindView(shadow_name, SchemaScope::Main).has_value() ||
+                             ctx.catalog->FindIndex(shadow_name, kMainDatabaseIndex).has_value() ||
+                             ctx.catalog->FindVirtualTable(shadow_name).has_value();
+      if (collision) {
+        return std::unexpected(VtabError(
+            ErrorCode::Generic,
+            "error creating shadow table " + std::string{shadow_name} + ": table already exists"));
+      }
     }
   }
 
@@ -444,6 +599,7 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
       .schema_format = static_cast<RecordSchemaFormat>(*normalized_fmt),
   };
 
+  const std::size_t extra_schema_rows = needs_shadow ? shadow.tables.size() : 0U;
   std::int64_t schema_rowid = 1;
   {
     auto cursor = TableBtreeCursor::Open(*ctx.database, PageNumber{1U});
@@ -459,9 +615,8 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
       if (!max_rid.has_value()) {
         return std::unexpected(std::move(max_rid.error()));
       }
-      const std::int64_t max_allowed = needs_shadow
-                                           ? ((std::numeric_limits<std::int64_t>::max)() - 1)
-                                           : (std::numeric_limits<std::int64_t>::max)();
+      const std::int64_t max_allowed =
+          (std::numeric_limits<std::int64_t>::max)() - static_cast<std::int64_t>(extra_schema_rows);
       if (*max_rid >= max_allowed) {
         return std::unexpected(VtabError(ErrorCode::Full, "database or disk is full"));
       }
@@ -485,36 +640,75 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
       !ins.has_value()) {
     return std::unexpected(std::move(ins.error()));
   }
+
   RootPageId shadow_root_page{};
   if (needs_shadow) {
-    auto shadow_tree = ctx.writer->CreateTableBtree();
-    if (!shadow_tree.has_value()) {
-      return std::unexpected(std::move(shadow_tree.error()));
-    }
-    const PageNumber shadow_root = shadow_tree->root_page();
-    shadow_root_page = RootPageId{shadow_root.value()};
-    std::string shadow_sql =
-        "CREATE TABLE " + QuoteIdent(shadow.content_table_name) + "(id INTEGER PRIMARY KEY";
-    for (std::size_t c = 0U; c < shadow.content_column_count; ++c) {
-      shadow_sql.append(", c");
-      shadow_sql.append(std::to_string(c));
-    }
-    shadow_sql.push_back(')');
-    const std::array<SqlValue, 5> shadow_schema_vals = {
-        SqlValue::Text("table"),
-        SqlValue::Text(std::string{shadow.content_table_name}),
-        SqlValue::Text(std::string{shadow.content_table_name}),
-        SqlValue::Integer(static_cast<std::int64_t>(shadow_root.value())),
-        SqlValue::Text(std::move(shadow_sql)),
-    };
-    auto shadow_encoded = EncodeRecord(shadow_schema_vals, record_options);
-    if (!shadow_encoded.has_value()) {
-      return std::unexpected(std::move(shadow_encoded.error()));
-    }
-    if (auto ins_shadow = schema_writer->Insert(schema_rowid + 1, shadow_encoded->view(),
-                                                BtreeInsertMode::InsertOnly);
-        !ins_shadow.has_value()) {
-      return std::unexpected(std::move(ins_shadow.error()));
+    std::int64_t next_schema_rid = schema_rowid + 1;
+    for (const VirtualTableShadowTableSpec& tspec : shadow.tables) {
+      PageNumber created_root{};
+      if (tspec.without_rowid) {
+        auto cmp = BuildBinaryWithoutRowIdCmp(tspec.pk_column_count, tspec.column_count);
+        if (!cmp.has_value()) {
+          return std::unexpected(std::move(cmp.error()));
+        }
+        auto idx_tree = ctx.writer->CreateIndexBtree(std::move(*cmp));
+        if (!idx_tree.has_value()) {
+          return std::unexpected(std::move(idx_tree.error()));
+        }
+        created_root = idx_tree->root_page();
+        for (const VirtualTableShadowRow& init_row : tspec.initial_rows) {
+          auto row_enc = EncodeRecord(init_row.columns, record_options);
+          if (!row_enc.has_value()) {
+            return std::unexpected(std::move(row_enc.error()));
+          }
+          if (auto ins = idx_tree->InsertOrReplaceEncoded(row_enc->view()); !ins.has_value()) {
+            return std::unexpected(std::move(ins.error()));
+          }
+        }
+      } else {
+        auto tbl_tree = ctx.writer->CreateTableBtree();
+        if (!tbl_tree.has_value()) {
+          return std::unexpected(std::move(tbl_tree.error()));
+        }
+        created_root = tbl_tree->root_page();
+        for (const VirtualTableShadowRow& init_row : tspec.initial_rows) {
+          std::vector<SqlValue> fields;
+          fields.reserve(1U + init_row.columns.size());
+          fields.emplace_back();  // id INTEGER PRIMARY KEY stored in B-tree rowid
+          for (const SqlValue& col : init_row.columns) {
+            fields.push_back(col.Clone());
+          }
+          auto row_enc = EncodeRecord(fields, record_options);
+          if (!row_enc.has_value()) {
+            return std::unexpected(std::move(row_enc.error()));
+          }
+          if (auto ins =
+                  tbl_tree->Insert(init_row.rowid, row_enc->view(), BtreeInsertMode::Replace);
+              !ins.has_value()) {
+            return std::unexpected(std::move(ins.error()));
+          }
+        }
+      }
+      if (CatalogNamesEqual(tspec.name, shadow.primary_shadow_table)) {
+        shadow_root_page = RootPageId{created_root.value()};
+      }
+
+      const std::array<SqlValue, 5U> shadow_schema_vals = {
+          SqlValue::Text("table"),
+          SqlValue::Text(tspec.name),
+          SqlValue::Text(tspec.name),
+          SqlValue::Integer(static_cast<std::int64_t>(created_root.value())),
+          SqlValue::Text(tspec.create_sql),
+      };
+      auto shadow_encoded = EncodeRecord(shadow_schema_vals, record_options);
+      if (!shadow_encoded.has_value()) {
+        return std::unexpected(std::move(shadow_encoded.error()));
+      }
+      if (auto ins_shadow = schema_writer->Insert(next_schema_rid++, shadow_encoded->view(),
+                                                  BtreeInsertMode::InsertOnly);
+          !ins_shadow.has_value()) {
+        return std::unexpected(std::move(ins_shadow.error()));
+      }
     }
   }
   if (auto cookie = ctx.writer->IncrementSchemaCookie(); !cookie.has_value()) {
@@ -523,7 +717,7 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
   const std::uint64_t live_data_version = ctx.pager->data_version();
   if (auto reg_st = ctx.registrations->SetConnectedVirtualTable(
           vtab.table_name, vtab.module_name, vtab.module_arguments, instance, live_data_version,
-          shadow_root_page);
+          shadow_root_page, ctx.mutation_generation);
       !reg_st.has_value()) {
     return std::unexpected(std::move(reg_st.error()));
   }
@@ -531,6 +725,7 @@ Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
   return CreatedVirtualTableResult{
       .instance = std::move(instance),
       .synced_data_version = live_data_version,
+      .synced_mutation_generation = ctx.mutation_generation,
       .shadow_root_page = shadow_root_page,
   };
 } catch (const std::bad_alloc&) {
@@ -1108,7 +1303,8 @@ Status RollbackToVirtualTableTransaction(VirtualTableTransactionState& tx,
     if (pending.entry.instance != nullptr) {
       [[maybe_unused]] const Status restored = registrations.SetConnectedVirtualTable(
           pending.entry.table_name, pending.entry.module_name, pending.entry.module_arguments,
-          pending.entry.instance, pending.synced_data_version, pending.shadow_root_page);
+          pending.entry.instance, pending.synced_data_version, pending.shadow_root_page,
+          pending.synced_mutation_generation);
     }
   }
   if (restore.dropped_watermark < tx.pending_dropped.size()) {
@@ -1125,13 +1321,42 @@ Status RollbackToVirtualTableTransaction(VirtualTableTransactionState& tx,
   return {};
 }
 
-Status SyncVirtualTableTransaction(const VirtualTableTransactionState& tx) {
-  for (const auto& vtab : tx.touched) {
-    if (vtab != nullptr && !IsPendingDropped(tx, vtab.get())) {
-      if (auto st = vtab->Sync(); !st.has_value()) {
-        return st;
+Status SyncVirtualTableTransaction(const VirtualTableTransactionState& tx,
+                                   const VirtualTableShadowFlushContext& flush_ctx) {
+  constexpr int kSyncSavepointId = -2;
+  std::vector<VirtualTable*> synced_vtabs;
+  synced_vtabs.reserve(tx.touched.size());
+
+  const auto rollback_synced = [&]() noexcept {
+    for (VirtualTable* vt : synced_vtabs) {
+      try {
+        [[maybe_unused]] const Status rb = vt->RollbackTo(kSyncSavepointId);
+        [[maybe_unused]] const Status rel = vt->Release(kSyncSavepointId);
+      } catch (...) {
+        continue;
       }
     }
+  };
+
+  for (const auto& vtab : tx.touched) {
+    if (vtab != nullptr && !IsPendingDropped(tx, vtab.get())) {
+      if (auto sp = vtab->Savepoint(kSyncSavepointId); !sp.has_value()) {
+        rollback_synced();
+        return sp;
+      }
+      synced_vtabs.push_back(vtab.get());
+      if (auto st = vtab->Sync(); !st.has_value()) {
+        rollback_synced();
+        return st;
+      }
+      if (auto flushed = FlushShadowWriteOps(*vtab, flush_ctx); !flushed.has_value()) {
+        rollback_synced();
+        return flushed;
+      }
+    }
+  }
+  for (VirtualTable* vt : synced_vtabs) {
+    [[maybe_unused]] const Status rel = vt->Release(kSyncSavepointId);
   }
   return {};
 }
@@ -1185,7 +1410,8 @@ void RollbackVirtualTableTransaction(VirtualTableTransactionState& tx,
       [[maybe_unused]] const Status restored = registrations.SetConnectedVirtualTable(
           std::move(pending.entry.table_name), std::move(pending.entry.module_name),
           std::move(pending.entry.module_arguments), std::move(pending.entry.instance),
-          pending.synced_data_version, pending.shadow_root_page);
+          pending.synced_data_version, pending.shadow_root_page,
+          pending.synced_mutation_generation);
     }
   }
   tx.touched.clear();

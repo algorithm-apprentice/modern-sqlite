@@ -544,6 +544,7 @@ class StatementRollbackGuard final {
   }
 
   // 1b. Create all user tables (skipping shadow tables already created by virtual tables in 1a).
+  std::vector<std::string> precreated_shadow_tables;
   for (const CapturedSchemaEntry& entry : snap.table_ddls) {
     if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
       return abort_target(std::move(ok));
@@ -554,6 +555,7 @@ class StatementRollbackGuard final {
         return abort_target(std::unexpected(std::move(exists.error())));
       }
       if (*exists) {
+        precreated_shadow_tables.push_back(entry.name);
         continue;
       }
     }
@@ -572,6 +574,15 @@ class StatementRollbackGuard final {
       const auto tid = snap.catalog->FindTable(entry.name, kMainDatabaseIndex);
       if (!tid.has_value()) {
         continue;
+      }
+      const bool was_precreated = std::ranges::any_of(
+          precreated_shadow_tables,
+          [&](const std::string& pre) { return CatalogNamesEqual(pre, entry.name); });
+      if (was_precreated) {
+        if (auto del = ExecTargetSql(target_session, "DELETE FROM " + QuoteSqlIdent(entry.name));
+            !del.has_value()) {
+          return abort_target(std::move(del));
+        }
       }
       if (auto st = CopyTableRows(*ctx.source_database, *snap.catalog, *tid, *rec_opts,
                                   target_session, ctx.interrupted);
