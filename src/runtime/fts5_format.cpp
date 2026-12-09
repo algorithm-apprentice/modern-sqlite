@@ -91,7 +91,7 @@ void AppendU32Be(std::vector<std::uint8_t>& out, std::uint32_t value) {
     ++i;
   }
   if (i < cur_term.size()) {
-    return cur_term.substr(0U, i + 1U);
+    cur_term.remove_suffix(cur_term.size() - (i + 1U));
   }
   return cur_term;
 }
@@ -457,7 +457,8 @@ std::optional<std::string_view> TruncateUtf8Codepoints(std::string_view utf8,
   if (seen < codepoint_count) {
     return std::nullopt;
   }
-  return utf8.substr(0U, i);
+  utf8.remove_suffix(utf8.size() - i);
+  return utf8;
 }
 
 Result<ByteBuffer> EncodeFts5AveragesRecord(std::uint64_t total_rows,
