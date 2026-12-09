@@ -2276,7 +2276,7 @@ Result<const ResolvedCall*> Vm::Impl::ResolvedScalarCall(std::uint32_t address) 
 }
 DispatchResult Vm::Impl::InvokeScalar(const ResolvedCall& call, std::span<const SqlValue> arguments,
                                       RegisterId output) {
-  const ScalarFunctionContext context(*call.collation);
+  const ScalarFunctionContext context(*call.collation, ByteCount{limits_.maximum_value_bytes});
   auto value = call.function->Invoke(context, arguments);
   if (!value.has_value()) {
     return std::unexpected(std::move(value.error()));

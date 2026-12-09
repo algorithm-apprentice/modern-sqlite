@@ -173,6 +173,7 @@ set(
     src/runtime/json1_functions.cpp
     src/runtime/json1_vtab.cpp
     src/runtime/jsonb_codec.cpp
+    src/runtime/math_string_functions.cpp
     src/runtime/printf_core.cpp
     src/runtime/printf_functions.cpp
     src/runtime/sql_value.cpp
@@ -1476,6 +1477,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/jsonb_codec.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/jsonb_codec.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/like_match.hpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/math_string_functions.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/math_string_functions.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sql_value.cpp"
@@ -1628,6 +1631,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/platform/vfs_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/collation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/function_registry_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/runtime/math_string_functions_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/sql_value_allocation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/sql_value_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/concurrency_locking_test.cpp"

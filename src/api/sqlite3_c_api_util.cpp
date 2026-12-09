@@ -21,6 +21,7 @@
 
 #include "modern_sqlite/api/sqlite3.h"
 #include "modern_sqlite/base/bytes.hpp"
+#include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/printf_core.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/write_session.hpp"
@@ -29,10 +30,6 @@
 
 namespace modern_sqlite::c_api_detail {
 namespace {
-
-constexpr std::array<const char*, 5U> kCompileOptions = {
-    "ENABLE_COLUMN_METADATA", "ENABLE_FTS5", "ENABLE_JSON1", "ENABLE_RTREE", "THREADSAFE=1",
-};
 
 struct alignas(std::max_align_t) AllocHeader {
   std::uint64_t size = 0U;
@@ -1357,35 +1354,13 @@ int sqlite3_complete(const char* sql) {
   return state == State::Start ? 1 : 0;
 }
 
-const char* sqlite3_compileoption_get(int n) {
-  if (n < 0 || static_cast<std::size_t>(n) >= kCompileOptions.size()) {
-    return nullptr;
-  }
-  return kCompileOptions[static_cast<std::size_t>(n)];
-}
+const char* sqlite3_compileoption_get(int n) { return modern_sqlite::CompileOptionGet(n); }
 
 int sqlite3_compileoption_used(const char* zOptName) {
   if (zOptName == nullptr) {
     return 0;
   }
-  std::string_view opt{zOptName};
-  if (opt.size() >= 7U && AsciiCaseInsensitiveEqual(opt.substr(0U, 7U), "SQLITE_")) {
-    opt.remove_prefix(7U);
-  }
-  if (opt.empty()) {
-    return 0;
-  }
-  for (const char* const entry_cstr : kCompileOptions) {
-    const std::string_view entry{entry_cstr};
-    if (AsciiCaseInsensitiveEqual(entry, opt)) {
-      return 1;
-    }
-    const std::size_t eq = entry.find('=');
-    if (eq != std::string_view::npos && AsciiCaseInsensitiveEqual(entry.substr(0U, eq), opt)) {
-      return 1;
-    }
-  }
-  return 0;
+  return modern_sqlite::CompileOptionUsed(std::string_view{zOptName}) ? 1 : 0;
 }
 
 int sqlite3_keyword_count(void) { return static_cast<int>(WriteSession::SqlKeywordCount()); }
