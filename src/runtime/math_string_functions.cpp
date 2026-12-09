@@ -292,8 +292,12 @@ const char* CompileOptionGet(int index) noexcept {
 
 bool CompileOptionUsed(std::string_view option_name) noexcept {
   constexpr std::string_view kPrefix = "SQLITE_";
+  const auto prefix_view = [](std::string_view text, std::size_t len) noexcept {
+    text.remove_suffix(text.size() - len);
+    return text;
+  };
   if (option_name.size() >= kPrefix.size() &&
-      EqualAsciiCaseInsensitive(option_name.substr(0U, kPrefix.size()), kPrefix)) {
+      EqualAsciiCaseInsensitive(prefix_view(option_name, kPrefix.size()), kPrefix)) {
     option_name.remove_prefix(kPrefix.size());
   }
   if (option_name.empty()) {
@@ -306,7 +310,7 @@ bool CompileOptionUsed(std::string_view option_name) noexcept {
     }
     const std::size_t eq = entry.find('=');
     if (eq != std::string_view::npos &&
-        EqualAsciiCaseInsensitive(entry.substr(0U, eq), option_name)) {
+        EqualAsciiCaseInsensitive(prefix_view(entry, eq), option_name)) {
       return true;
     }
   }
