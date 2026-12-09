@@ -270,8 +270,9 @@ template <typename State>
         return main_done;
       }
       return ex_done;
+    } else {
+      return main_done;
     }
-    return main_done;
   };
   for (std::size_t attempt = 0U;; ++attempt) {
     auto initialized = state.InitializePrepareCatalog();
