@@ -42,7 +42,8 @@ namespace {
 
 }  // namespace
 
-SessionRegistrationTable::SessionRegistrationTable() : snapshot_(DefaultSnapshot()) {}
+SessionRegistrationTable::SessionRegistrationTable()
+    : fallback_snapshot_(DefaultSnapshot()), snapshot_(fallback_snapshot_) {}
 
 Status SessionRegistrationTable::RegisterScalar(std::string name, FunctionArity arity,
                                                 FunctionDeterminism determinism,
@@ -478,8 +479,12 @@ void SessionRegistrationTable::DisconnectAllVirtualTables() noexcept {
   decltype(eponymous_tables_) previous_epon;
   eponymous_tables_.swap(previous_epon);
   has_shadow_tables_ = false;
-  if (!RebuildSnapshot().has_value()) {
-    snapshot_ = DefaultSnapshot();
+  try {
+    if (!RebuildSnapshot().has_value()) {
+      snapshot_ = fallback_snapshot_;
+    }
+  } catch (...) {
+    snapshot_ = fallback_snapshot_;
   }
   // previous_connected and previous_epon destroy here, invoking xDisconnect while snapshot_ is
   // guaranteed non-null and no longer retains any virtual table references.

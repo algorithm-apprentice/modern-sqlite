@@ -170,6 +170,7 @@ class SessionRegistrationTable final {
   std::vector<std::string> connecting_vtabs_;
   std::shared_ptr<const EponymousTableResolver> fallback_eponymous_resolver_;
   bool has_shadow_tables_ = false;
+  std::shared_ptr<const SessionRegistrationSnapshot> fallback_snapshot_;
   std::shared_ptr<const SessionRegistrationSnapshot> snapshot_;
 };
 

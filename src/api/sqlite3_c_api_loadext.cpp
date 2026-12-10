@@ -60,8 +60,8 @@ std::vector<void (*)()> g_auto_extensions;
   if (text.size() < suffix.size()) {
     return false;
   }
-  const std::string_view tail = text.substr(text.size() - suffix.size());
-  return AsciiCaseInsensitiveEqual(tail, suffix);
+  text.remove_prefix(text.size() - suffix.size());
+  return AsciiCaseInsensitiveEqual(text, suffix);
 }
 
 [[nodiscard]] std::string DeriveEntryPointName(std::string_view path, bool include_digits) {
@@ -487,7 +487,7 @@ int InvokeAutoExtensions(sqlite3* db) noexcept {
   try {
     const std::scoped_lock lock{g_auto_ext_mutex};
     entries = g_auto_extensions;
-  } catch (const std::bad_alloc&) {
+  } catch (...) {
     db->SetError(SQLITE_NOMEM, "out of memory");
     return SQLITE_NOMEM;
   }
@@ -960,6 +960,7 @@ void* sqlite3_value_pointer(sqlite3_value* val, const char* zPType) {
   return val->value.pointer_value(zPType);
 }
 
+// NOLINTNEXTLINE(misc-const-correctness)
 int SQLITE_CDECL sqlite3_vtab_config(sqlite3* db, int op, ...) {
   const DbLockGuard lock{db};
   if (!IsUsableDb(db) || !db->in_vtab_connect) {
