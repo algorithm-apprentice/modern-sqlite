@@ -586,6 +586,11 @@ DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlValue value) {
   const std::uint8_t st = value.subtype();
   switch (value.type()) {
     case SqlValueType::Null:
+      if (value.has_pointer()) {
+        registers_[destination.value()] = std::move(value);
+        registers_[destination.value()].set_subtype(st);
+        return std::nullopt;
+      }
       SqlValueAccess::SetNull(registers_[destination.value()]);
       registers_[destination.value()].set_subtype(st);
       return std::nullopt;
@@ -1038,7 +1043,7 @@ void Vm::Impl::ClearExecution() noexcept {
     statement_temporary_storage_.reset();
   }
   for (SqlValue& value : registers_) {
-    if (value.type() != SqlValueType::Null || value.subtype() != 0U) {
+    if (value.type() != SqlValueType::Null || value.subtype() != 0U || value.has_pointer()) {
       SqlValueAccess::ClearForReuse(value);
     }
   }

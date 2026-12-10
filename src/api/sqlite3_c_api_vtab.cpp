@@ -48,6 +48,50 @@ struct CVtabModuleOwner final {
   return std::string{sqlite3_errstr(rc)};
 }
 
+struct ActiveBestIndexFrame final {
+  const sqlite3_index_info* c_info = nullptr;
+  const std::vector<VirtualTableConstraint>* constraints = nullptr;
+  const ActiveBestIndexFrame* prev = nullptr;
+};
+
+thread_local const ActiveBestIndexFrame* g_active_best_index_frame = nullptr;
+
+class ScopedBestIndexFrame final {
+ public:
+  ScopedBestIndexFrame(const sqlite3_index_info* c_info,
+                       const std::vector<VirtualTableConstraint>* constraints) noexcept
+      : frame_{.c_info = c_info, .constraints = constraints, .prev = g_active_best_index_frame} {
+    g_active_best_index_frame = &frame_;
+  }
+  ~ScopedBestIndexFrame() noexcept { g_active_best_index_frame = frame_.prev; }
+  ScopedBestIndexFrame(const ScopedBestIndexFrame&) = delete;
+  ScopedBestIndexFrame& operator=(const ScopedBestIndexFrame&) = delete;
+
+ private:
+  ActiveBestIndexFrame frame_;
+};
+
+}  // namespace
+
+const char* ActiveBestIndexConstraintCollation(const sqlite3_index_info* info,
+                                               int constraint_index) noexcept {
+  for (const ActiveBestIndexFrame* cur = g_active_best_index_frame; cur != nullptr;
+       cur = cur->prev) {
+    if (cur->c_info == info && cur->constraints != nullptr) {
+      if (constraint_index < 0 ||
+          static_cast<std::size_t>(constraint_index) >= cur->constraints->size()) {
+        return nullptr;
+      }
+      const std::string& coll =
+          (*cur->constraints)[static_cast<std::size_t>(constraint_index)].collation_name;
+      return coll.empty() ? "BINARY" : coll.c_str();
+    }
+  }
+  return nullptr;
+}
+
+namespace {
+
 class CVtabInstance;
 
 class CVtabCursor final : public VirtualTableCursor {
@@ -70,6 +114,7 @@ class CVtabCursor final : public VirtualTableCursor {
     }
     const std::string idx_cstr{idx_str};
     WrappedSqlValueArgs wrapped{args};
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc =
         owner_->callbacks.xFilter(cursor_, idx_num, idx_cstr.empty() ? nullptr : idx_cstr.c_str(),
                                   wrapped.argc(), wrapped.argv());
@@ -87,6 +132,7 @@ class CVtabCursor final : public VirtualTableCursor {
       return std::unexpected(
           Error::Create(ErrorCode::Internal, "virtual table cursor missing xNext"));
     }
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xNext(cursor_);
     if (rc != SQLITE_OK) {
       return std::unexpected(
@@ -111,6 +157,7 @@ class CVtabCursor final : public VirtualTableCursor {
     }
     sqlite3_context ctx;
     ctx.db = owner_->db;
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xColumn(cursor_, &ctx, static_cast<int>(column_index));
     if (rc != SQLITE_OK) {
       return std::unexpected(
@@ -129,6 +176,7 @@ class CVtabCursor final : public VirtualTableCursor {
       return std::int64_t{0};
     }
     sqlite3_int64 rid = 0;
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xRowid(cursor_, &rid);
     if (rc != SQLITE_OK) {
       return std::unexpected(
@@ -157,12 +205,15 @@ class CVtabInstance final : public VirtualTable,
   CVtabInstance(CVtabInstance&&) = delete;
   CVtabInstance& operator=(CVtabInstance&&) = delete;
 
-  ~CVtabInstance() override {
+  ~CVtabInstance() override { Disconnect(); }
+
+  void Disconnect() noexcept override {
     if (vtab_ != nullptr && owner_ != nullptr) {
+      sqlite3_vtab* const raw = std::exchange(vtab_, nullptr);
       if (owner_->callbacks.xDisconnect != nullptr) {
-        [[maybe_unused]] const int rc = owner_->callbacks.xDisconnect(vtab_);
+        const ScopedVtabCallbackDepth cb_guard{owner_->db};
+        [[maybe_unused]] const int rc = owner_->callbacks.xDisconnect(raw);
       }
-      vtab_ = nullptr;
     }
   }
 
@@ -222,7 +273,12 @@ class CVtabInstance final : public VirtualTable,
     c_info.estimatedRows = static_cast<sqlite3_int64>(info.estimated_rows);
     c_info.colUsed = static_cast<sqlite3_uint64>(info.col_used);
 
-    const int rc = owner_->callbacks.xBestIndex(vtab_, &c_info);
+    int rc = SQLITE_OK;
+    {
+      const ScopedVtabCallbackDepth cb_guard{owner_->db};
+      const ScopedBestIndexFrame bi_frame{&c_info, &info.constraints};
+      rc = owner_->callbacks.xBestIndex(vtab_, &c_info);
+    }
     // Guard idxStr before any C++ allocation so OOM never leaks c_info.idxStr.
     const SqliteFreeGuard idx_str_guard{c_info.needToFreeIdxStr != 0 ? c_info.idxStr : nullptr};
     if (rc != SQLITE_OK) {
@@ -255,6 +311,7 @@ class CVtabInstance final : public VirtualTable,
       return std::unexpected(Error::Create(ErrorCode::Internal, "virtual table missing xOpen"));
     }
     sqlite3_vtab_cursor* raw_cursor = nullptr;
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xOpen(vtab_, &raw_cursor);
     if (rc != SQLITE_OK || raw_cursor == nullptr) {
       const int err_rc = (rc == SQLITE_OK) ? SQLITE_ERROR : rc;
@@ -314,8 +371,11 @@ class CVtabInstance final : public VirtualTable,
       owner_->db->vtab_on_conflict = static_cast<int>(req.on_conflict);
     }
     auto out_rowid = static_cast<sqlite3_int64>(req.new_rowid.value_or(0));
-    const int rc =
-        owner_->callbacks.xUpdate(vtab_, static_cast<int>(ptrs.size()), ptrs.data(), &out_rowid);
+    int rc = SQLITE_OK;
+    {
+      const ScopedVtabCallbackDepth cb_guard{owner_->db};
+      rc = owner_->callbacks.xUpdate(vtab_, static_cast<int>(ptrs.size()), ptrs.data(), &out_rowid);
+    }
     if (owner_->db != nullptr) {
       owner_->db->vtab_on_conflict = prev_conflict;
     }
@@ -331,6 +391,7 @@ class CVtabInstance final : public VirtualTable,
     if (vtab_ == nullptr || owner_->callbacks.xBegin == nullptr) {
       return {};
     }
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xBegin(vtab_);
     if (rc != SQLITE_OK) {
       return std::unexpected(Error::Create(ReverseErrorCode(rc), ConsumeVtabErrMsg(vtab_, rc)));
@@ -344,6 +405,7 @@ class CVtabInstance final : public VirtualTable,
     if (vtab_ == nullptr || owner_->callbacks.xSync == nullptr) {
       return {};
     }
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xSync(vtab_);
     if (rc != SQLITE_OK) {
       return std::unexpected(Error::Create(ReverseErrorCode(rc), ConsumeVtabErrMsg(vtab_, rc)));
@@ -357,6 +419,7 @@ class CVtabInstance final : public VirtualTable,
     if (vtab_ == nullptr || owner_->callbacks.xCommit == nullptr) {
       return {};
     }
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xCommit(vtab_);
     if (rc != SQLITE_OK) {
       return std::unexpected(Error::Create(ReverseErrorCode(rc), ConsumeVtabErrMsg(vtab_, rc)));
@@ -370,6 +433,7 @@ class CVtabInstance final : public VirtualTable,
     if (vtab_ == nullptr || owner_->callbacks.xRollback == nullptr) {
       return {};
     }
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xRollback(vtab_);
     if (rc != SQLITE_OK) {
       return std::unexpected(Error::Create(ReverseErrorCode(rc), ConsumeVtabErrMsg(vtab_, rc)));
@@ -385,6 +449,7 @@ class CVtabInstance final : public VirtualTable,
           Error::Create(ErrorCode::Generic, "virtual table does not support RENAME"));
     }
     const std::string name_cstr{new_name};
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = owner_->callbacks.xRename(vtab_, name_cstr.c_str());
     if (rc != SQLITE_OK) {
       return std::unexpected(Error::Create(ReverseErrorCode(rc), ConsumeVtabErrMsg(vtab_, rc)));
@@ -408,6 +473,7 @@ class CVtabInstance final : public VirtualTable,
       vtab_ = nullptr;
       return {};
     }
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     const int rc = fn(vtab_);
     if (rc != SQLITE_OK) {
       return std::unexpected(Error::Create(ReverseErrorCode(rc), ConsumeVtabErrMsg(vtab_, rc)));
@@ -436,6 +502,7 @@ CVtabCursor::CVtabCursor(std::shared_ptr<CVtabModuleOwner> owner,
 
 CVtabCursor::~CVtabCursor() {
   if (cursor_ != nullptr && owner_ != nullptr && owner_->callbacks.xClose != nullptr) {
+    const ScopedVtabCallbackDepth cb_guard{owner_->db};
     [[maybe_unused]] const int rc = owner_->callbacks.xClose(cursor_);
     cursor_ = nullptr;
   }
@@ -504,12 +571,16 @@ class CVtabModuleAdapter final : public VirtualTableModule {
             prev_flag(target->in_vtab_connect),
             prev_schema(std::move(target->pending_vtab_schema)) {
         db->in_vtab_connect = true;
+        ++db->vtab_callback_depth;
         db->pending_vtab_schema.reset();
       }
       ConnectScope(const ConnectScope&) = delete;
       ConnectScope& operator=(const ConnectScope&) = delete;
       ~ConnectScope() {
         db->in_vtab_connect = prev_flag;
+        if (db->vtab_callback_depth > 0U) {
+          --db->vtab_callback_depth;
+        }
         db->pending_vtab_schema = std::move(prev_schema);
       }
     };

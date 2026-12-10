@@ -796,6 +796,7 @@ template <typename Statement>
       if (drop_is_vtab && dropped_vtab_snap.has_value() &&
           dropped_vtab_snap->entry.instance != nullptr) {
         if (acquired->was_autocommit) {
+          InvalidateCatalog(*stmt.state);
           [[maybe_unused]] const Status d = dropped_vtab_snap->entry.instance->Destroy();
           [[maybe_unused]] const Status r =
               stmt.state->registrations.RemoveConnectedVirtualTableIfMatches(

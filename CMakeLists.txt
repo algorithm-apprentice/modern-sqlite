@@ -1115,6 +1115,7 @@ add_library(
   STATIC
     src/api/sqlite3_c_api.cpp
     src/api/sqlite3_c_api_ext.cpp
+    src/api/sqlite3_c_api_loadext.cpp
     src/api/sqlite3_c_api_metadata.cpp
     src/api/sqlite3_c_api_util.cpp
     src/api/sqlite3_c_api_vfs.cpp
@@ -1135,6 +1136,7 @@ target_link_libraries(
     modern_sqlite_project_options
   PRIVATE
     modern_sqlite::modern_sqlite
+    ${CMAKE_DL_LIBS}
     "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
 )
 set_target_properties(
@@ -1153,6 +1155,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
     SHARED
       src/api/sqlite3_c_api.cpp
       src/api/sqlite3_c_api_ext.cpp
+      src/api/sqlite3_c_api_loadext.cpp
       src/api/sqlite3_c_api_metadata.cpp
       src/api/sqlite3_c_api_util.cpp
       src/api/sqlite3_c_api_vfs.cpp
@@ -1178,6 +1181,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
     modern_sqlite_c_api_shared
     PRIVATE
       modern_sqlite::modern_sqlite
+      ${CMAKE_DL_LIBS}
       "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
   )
   if(MODERN_SQLITE_DROPIN_SQLITE3_NAME)
@@ -1336,6 +1340,7 @@ endif()
 
 modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/api/sqlite3.h"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/api/sqlite3ext.h"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/base/bytes.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/base/coding.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/base/result.hpp"
@@ -1386,6 +1391,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/vm/vm.hpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_ext.cpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_loadext.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_metadata.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_util.cpp"

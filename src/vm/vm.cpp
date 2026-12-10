@@ -159,6 +159,10 @@ Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
     return {};
   }
   if (value.type() == SqlValueType::Null) {
+    if (value.has_pointer()) {
+      parameters_[parameter.value()] = value.Clone();
+      return {};
+    }
     SqlValueAccess::SetNull(parameters_[parameter.value()]);
     return {};
   }
@@ -562,7 +566,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           regs[op.output.value()].set_subtype(st);
           continue;
         }
-        if (type == SqlValueType::Null) {
+        if (type == SqlValueType::Null && !src.has_pointer()) {
           SqlValueAccess::SetNull(regs[op.output.value()]);
           regs[op.output.value()].set_subtype(st);
           continue;

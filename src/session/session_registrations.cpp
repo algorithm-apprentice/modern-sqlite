@@ -42,7 +42,8 @@ namespace {
 
 }  // namespace
 
-SessionRegistrationTable::SessionRegistrationTable() : snapshot_(DefaultSnapshot()) {}
+SessionRegistrationTable::SessionRegistrationTable()
+    : fallback_snapshot_(DefaultSnapshot()), snapshot_(fallback_snapshot_) {}
 
 Status SessionRegistrationTable::RegisterScalar(std::string name, FunctionArity arity,
                                                 FunctionDeterminism determinism,
@@ -472,6 +473,34 @@ Status SessionRegistrationTable::ClearConnectedVirtualTables() try {
   return std::unexpected(Error::OutOfMemory());
 }
 
+void SessionRegistrationTable::DisconnectAllVirtualTables() noexcept {
+  std::vector<ConnectedVirtualTableRecord> previous_connected;
+  connected_tables_.swap(previous_connected);
+  decltype(eponymous_tables_) previous_epon;
+  eponymous_tables_.swap(previous_epon);
+  has_shadow_tables_ = false;
+  try {
+    if (!RebuildSnapshot().has_value()) {
+      snapshot_ = fallback_snapshot_;
+    }
+  } catch (...) {
+    snapshot_ = fallback_snapshot_;
+  }
+  // Explicitly disconnect every virtual table so xDisconnect finalizes cached prepared statement
+  // handles (which may hold an older SessionRegistrationSnapshot referencing this virtual table),
+  // breaking any shared_ptr cycle before previous_connected/previous_epon destroy.
+  for (const ConnectedVirtualTableRecord& rec : previous_connected) {
+    if (rec.entry.instance != nullptr) {
+      rec.entry.instance->Disconnect();
+    }
+  }
+  for (const auto& [name, inst] : previous_epon) {
+    if (inst != nullptr) {
+      inst->Disconnect();
+    }
+  }
+}
+
 std::shared_ptr<VirtualTableModule> SessionRegistrationTable::FindModule(
     std::string_view name) const {
   return snapshot_->virtual_table_registry()->FindModule(name);
@@ -881,8 +910,12 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
 
   for (const CatalogVirtualTable& cvtab : catalog.virtual_tables()) {
     const bool already =
-        std::ranges::any_of(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
-          return CatalogNamesEqual(rec.entry.table_name, cvtab.name);
+        std::ranges::any_of(next_connected,
+                            [&](const ConnectedVirtualTableRecord& rec) {
+                              return CatalogNamesEqual(rec.entry.table_name, cvtab.name);
+                            }) ||
+        std::ranges::any_of(connecting_vtabs_, [&](const std::string& active_name) {
+          return CatalogNamesEqual(active_name, cvtab.name);
         });
     if (already) {
       continue;
@@ -896,6 +929,16 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(
     for (const std::string& arg : cvtab.module_arguments) {
       arg_views.emplace_back(arg);
     }
+    connecting_vtabs_.push_back(cvtab.name);
+    struct ConnectingVtabGuard final {
+      std::vector<std::string>& active;
+      ~ConnectingVtabGuard() noexcept {
+        if (!active.empty()) {
+          active.pop_back();
+        }
+      }
+    };
+    const ConnectingVtabGuard connecting_guard{connecting_vtabs_};
     auto inst = mod->Connect("main", cvtab.name, arg_views);
     if (!inst.has_value()) {
       continue;

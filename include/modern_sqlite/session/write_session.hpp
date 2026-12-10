@@ -220,11 +220,13 @@ class WriteSession final {
                                                  std::shared_ptr<void> user_data = {});
   [[nodiscard]] Status RemoveFunction(std::string_view name,
                                       std::optional<FunctionArity> arity = std::nullopt);
+  [[nodiscard]] bool HasFunction(std::string_view name, int arity) const noexcept;
   [[nodiscard]] Status RegisterCollation(std::shared_ptr<Collation> collation);
   [[nodiscard]] Status RemoveCollation(std::string_view name);
   [[nodiscard]] Status RegisterVirtualTableModule(std::shared_ptr<VirtualTableModule> module);
   [[nodiscard]] Status RemoveVirtualTableModule(std::string_view name);
   [[nodiscard]] Status DropVirtualTableModules(std::span<const std::string_view> keep_names);
+  void DisconnectAllVirtualTables() noexcept;
 
   [[nodiscard]] int Limit(LimitId id, int new_value) noexcept;
   void SetProgressHandler(std::uint32_t interval, ProgressCallback callback,

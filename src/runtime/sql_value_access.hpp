@@ -155,6 +155,13 @@ class SqlValueAccess {
     switch (source.type_) {
       case SqlValueType::Null:
         SetNull(destination);
+        if (source.storage_kind_ == SqlValue::StorageKind::Pointer &&
+            source.storage_.pointer != nullptr) {
+          destination.ReleaseNonRetainedStorage();
+          std::construct_at(&destination.storage_.pointer, source.storage_.pointer);
+          destination.storage_kind_ = SqlValue::StorageKind::Pointer;
+          destination.flags_ = SqlValue::kFlagNeedsRelease;
+        }
         destination.subtype_ = st;
         return;
       case SqlValueType::Integer:

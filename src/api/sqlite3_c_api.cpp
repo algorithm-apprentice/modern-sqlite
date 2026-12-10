@@ -810,7 +810,11 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
   }
   db->session.emplace(std::move(*opened));
   db->SetOk();
+  const int auto_rc = InvokeAutoExtensions(db.get());
   *ppDb = db.release();
+  if (auto_rc != SQLITE_OK) {
+    return ext_res ? auto_rc : static_cast<int>(static_cast<unsigned int>(auto_rc) & 0xFFU);
+  }
   return SQLITE_OK;
 }
 
@@ -820,7 +824,7 @@ int sqlite3_close(sqlite3* db) {
   }
   {
     const DbLockGuard lock{db};
-    if (!db->statements.empty() || !db->blobs.empty() || !db->backups.empty() ||
+    if (HasOpenUserStatements(db) || !db->blobs.empty() || !db->backups.empty() ||
         db->active_exec_depth > 0U) {
       db->SetError(SQLITE_BUSY,
                    "unable to close due to unfinalized statements or unfinished backups");
@@ -838,7 +842,7 @@ int sqlite3_close_v2(sqlite3* db) {
   bool should_delete = false;
   {
     const DbLockGuard lock{db};
-    if (db->statements.empty() && db->blobs.empty() && db->backups.empty() &&
+    if (!HasOpenUserStatements(db) && db->blobs.empty() && db->backups.empty() &&
         db->active_exec_depth == 0U) {
       should_delete = true;
     } else {
@@ -1168,6 +1172,7 @@ int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int pr
       stmt = std::make_unique<sqlite3_stmt>();
     }
     stmt->db = db;
+    stmt->created_by_vtab = (db->vtab_callback_depth > 0U);
     stmt->statement.emplace(std::move(*prepared->statement));
     db->statements.push_back(stmt.get());
     *ppStmt = stmt.release();
@@ -1335,7 +1340,7 @@ int sqlite3_finalize(sqlite3_stmt* pStmt) {
       if (rc == SQLITE_OK && !is_zombie) {
         db->SetOk();
       }
-      if (!is_zombie && db->stmt_pool.size() < 4U) {
+      if (!is_zombie && !db->destroying && db->stmt_pool.size() < 4U) {
         owned_stmt->ResetForPool();
         try {
           db->stmt_pool.push_back(std::move(owned_stmt));

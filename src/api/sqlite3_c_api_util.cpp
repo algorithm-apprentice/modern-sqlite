@@ -804,7 +804,9 @@ sqlite3_value* sqlite3_value_dup(const sqlite3_value* value) {
   }
   try {
     auto dup = std::make_unique<sqlite3_value>();
-    dup->value = value->value.Clone();
+    // Per SQLite 3.54.0 vdbeapi.c: sqlite3_value_dup() strips pointer payloads to prevent
+    // dangling xDestroy pointers outliving sqlite3_close() / xDlClose().
+    dup->value = value->value.has_pointer() ? SqlValue{} : value->value.Clone();
     dup->protected_value = true;
     return dup.release();
   } catch (const std::bad_alloc&) {

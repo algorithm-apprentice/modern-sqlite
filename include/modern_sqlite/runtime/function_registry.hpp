@@ -468,6 +468,11 @@ class FunctionRegistry final {
 [[nodiscard]] const char* CompileOptionGet(int index) noexcept;
 [[nodiscard]] bool CompileOptionUsed(std::string_view option_name) noexcept;
 
+[[nodiscard]] bool MatchGlobUtf8Pattern(std::string_view pattern, std::string_view text) noexcept;
+[[nodiscard]] bool MatchLikeUtf8Pattern(
+    std::string_view pattern, std::string_view text,
+    std::optional<std::uint32_t> escape = std::nullopt) noexcept;
+
 }  // namespace modern_sqlite
 
 #endif  // MODERN_SQLITE_RUNTIME_FUNCTION_REGISTRY_HPP_

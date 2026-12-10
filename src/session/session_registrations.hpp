@@ -101,6 +101,7 @@ class SessionRegistrationTable final {
   [[nodiscard]] Status RemoveConnectedVirtualTableIfMatches(std::string_view table_name,
                                                             const VirtualTable* instance);
   [[nodiscard]] Status ClearConnectedVirtualTables();
+  void DisconnectAllVirtualTables() noexcept;
   [[nodiscard]] std::shared_ptr<VirtualTableModule> FindModule(std::string_view name) const;
   [[nodiscard]] std::shared_ptr<VirtualTable> FindConnectedVirtualTable(
       std::string_view table_name) const;
@@ -166,8 +167,10 @@ class SessionRegistrationTable final {
   std::vector<std::string> removed_core_modules_;
   std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables_;
   std::vector<ConnectedVirtualTableRecord> connected_tables_;
+  std::vector<std::string> connecting_vtabs_;
   std::shared_ptr<const EponymousTableResolver> fallback_eponymous_resolver_;
   bool has_shadow_tables_ = false;
+  std::shared_ptr<const SessionRegistrationSnapshot> fallback_snapshot_;
   std::shared_ptr<const SessionRegistrationSnapshot> snapshot_;
 };
 

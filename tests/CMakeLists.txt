@@ -1415,11 +1415,45 @@ gtest_discover_tests(
     TIMEOUT 10
 )
 
+enable_language(C)
+
+add_library(
+  modern_sqlite_sample_loadable_ext
+  SHARED
+    unit/api/sample_loadable_ext.c
+)
+target_include_directories(
+  modern_sqlite_sample_loadable_ext
+  PRIVATE
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/include/modern_sqlite/api"
+)
+set_target_properties(
+  modern_sqlite_sample_loadable_ext
+  PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+    PREFIX ""
+    OUTPUT_NAME "sample_loadable_ext"
+    POSITION_INDEPENDENT_CODE ON
+)
+
 add_executable(
   modern_sqlite_c_api_tests
   unit/api/c_api_ecosystem_test.cpp
+  unit/api/c_api_loadext_test.cpp
   unit/api/c_api_metadata_vfs_test.cpp
   unit/api/c_api_test.cpp
+)
+add_dependencies(
+  modern_sqlite_c_api_tests
+  modern_sqlite_sample_loadable_ext
+)
+target_compile_definitions(
+  modern_sqlite_c_api_tests
+  PRIVATE
+    "MODERN_SQLITE_SAMPLE_EXT_PATH=\"$<TARGET_FILE:modern_sqlite_sample_loadable_ext>\""
 )
 target_link_libraries(
   modern_sqlite_c_api_tests

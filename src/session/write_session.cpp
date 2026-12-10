@@ -2242,6 +2242,63 @@ WriteSession::WriteSession(WriteSession&&) noexcept = default;
 WriteSession& WriteSession::operator=(WriteSession&&) noexcept = default;
 WriteSession::~WriteSession() = default;
 
+void WriteSession::DisconnectAllVirtualTables() noexcept {
+  if (state_ == nullptr) {
+    return;
+  }
+  state_->prepared_cache.Clear();
+  session_detail::RollbackVirtualTableTransaction(state_->vtab_tx, state_->registrations);
+  state_->registrations.DisconnectAllVirtualTables();
+}
+
+bool WriteSession::HasFunction(std::string_view name, int arity) const noexcept {
+  if (!valid() || name.empty()) {
+    return false;
+  }
+  const auto snap = state_->registrations.snapshot();
+  if (snap == nullptr) {
+    return false;
+  }
+  const FunctionRegistry& reg = snap->function_registry();
+  const auto matches_arity = [&](const FunctionArity& fn_arity) noexcept {
+    if (arity < 0) {
+      return !fn_arity.is_exact();
+    }
+    return fn_arity.Accepts(static_cast<std::size_t>(arity));
+  };
+  static constexpr std::array<std::pair<std::string_view, FunctionArity>, 7U> kBinderBuiltins{{
+      {"coalesce", FunctionArity::AtLeast(2)},
+      {"ifnull", FunctionArity::Exact(2)},
+      {"iif", FunctionArity::AtLeast(2)},
+      {"if", FunctionArity::AtLeast(2)},
+      {"likely", FunctionArity::Exact(1)},
+      {"unlikely", FunctionArity::Exact(1)},
+      {"likelihood", FunctionArity::Exact(2)},
+  }};
+  for (const auto& [bname, barity] : kBinderBuiltins) {
+    if (EqualAsciiCaseInsensitive(bname, name) && matches_arity(barity)) {
+      return true;
+    }
+  }
+  for (const ScalarFunction& fn : reg.functions()) {
+    if (EqualAsciiCaseInsensitive(fn.name(), name) && matches_arity(fn.arity())) {
+      return true;
+    }
+  }
+  for (const AggregateFunction& fn : reg.aggregate_functions()) {
+    if (EqualAsciiCaseInsensitive(fn.name(), name) && matches_arity(fn.arity())) {
+      return true;
+    }
+  }
+  for (const AggregateFunction* fn : reg.aggregate_pointers()) {
+    if (fn != nullptr && EqualAsciiCaseInsensitive(fn->name(), name) &&
+        matches_arity(fn->arity())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::size_t WriteSession::SqlKeywordCount() noexcept { return SqliteKeywordCount(); }
 
 std::optional<std::string_view> WriteSession::SqlKeywordName(std::size_t index) noexcept {

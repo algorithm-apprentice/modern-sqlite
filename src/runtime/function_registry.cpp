@@ -2126,4 +2126,13 @@ const FunctionRegistry& CoreFunctionRegistry() noexcept {
   return kCoreRegistry;
 }
 
+bool MatchGlobUtf8Pattern(std::string_view pattern, std::string_view text) noexcept {
+  return runtime_detail::MatchGlobUtf8(pattern, text);
+}
+
+bool MatchLikeUtf8Pattern(std::string_view pattern, std::string_view text,
+                          std::optional<std::uint32_t> escape) noexcept {
+  return runtime_detail::MatchLikeUtf8(pattern, text, escape);
+}
+
 }  // namespace modern_sqlite
