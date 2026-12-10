@@ -1035,15 +1035,17 @@ int sqlite3_get_table(sqlite3* db, const char* zSql, char*** pazResult,
           acc->ncols = ncols;
           acc->cells.reserve(static_cast<std::size_t>(ncols) * 2U);
           for (int i = 0; i < ncols; ++i) {
-            acc->cells.emplace_back(cols[i] != nullptr ? std::string{cols[i]} : std::string{});
+            const char* const col_name = cols != nullptr ? cols[i] : nullptr;
+            acc->cells.emplace_back(col_name != nullptr ? std::string{col_name} : std::string{});
           }
         } else if (ncols != acc->ncols) {
           acc->col_mismatch = true;
           return 1;
         }
         for (int i = 0; i < ncols; ++i) {
-          if (vals[i] != nullptr) {
-            acc->cells.emplace_back(std::string{vals[i]});
+          const char* const val = vals != nullptr ? vals[i] : nullptr;
+          if (val != nullptr) {
+            acc->cells.emplace_back(std::string{val});
           } else {
             acc->cells.emplace_back(std::nullopt);
           }
