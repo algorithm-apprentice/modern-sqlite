@@ -2094,11 +2094,12 @@ template <typename Statement>
           return std::unexpected(std::move(begun.error()));
         }
       }
-      // Reload shadow-backed virtual tables (e.g. FTS5) if an external connection modified the DB
-      // since our last sync (only when schema cookie matches and this connection has no
-      // uncommitted virtual-table writes).
-      if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
-        return stmt.FailAndRollback(std::move(synced.error()));
+      // Reload shadow-backed virtual tables (e.g. FTS5) only when this statement accesses a
+      // virtual table, avoiding O(shadow-table-size) reload overhead on unrelated table writes.
+      if (stmt.execution->uses_virtual_tables) {
+        if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
+          return stmt.FailAndRollback(std::move(synced.error()));
+        }
       }
     }
     if (needs_extra_snapshot) {

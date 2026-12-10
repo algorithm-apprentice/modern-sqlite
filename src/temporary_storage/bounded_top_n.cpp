@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <compare>
 #include <cstddef>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
@@ -42,11 +45,81 @@ Result<std::int64_t> temporary_storage_detail::CheckedTopNSequence(std::uint64_t
 }
 
 struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
+  enum class FastKeyKind : std::uint8_t {
+    None = 0,
+    Integer = 1,
+    Real = 2,
+  };
+
+  struct FastPrimaryKey {
+    FastKeyKind kind = FastKeyKind::None;
+    std::int64_t int_val = 0;
+    double real_val = 0.0;
+  };
+
+  [[nodiscard]] static FastPrimaryKey ExtractFastKey(const SqlValue& value) noexcept {
+    if (value.type() == SqlValueType::Integer) {
+      return FastPrimaryKey{
+          .kind = FastKeyKind::Integer,
+          .int_val = SqlValueAccess::Integer(value),
+      };
+    }
+    if (value.type() == SqlValueType::Real) {
+      const double real = SqlValueAccess::Real(value);
+      if (!std::isnan(real)) {
+        return FastPrimaryKey{
+            .kind = FastKeyKind::Real,
+            .real_val = real,
+        };
+      }
+    }
+    return FastPrimaryKey{};
+  }
+
+  [[nodiscard]] static FastPrimaryKey ExtractFastKeyFromField(
+      const RecordFieldView& field) noexcept {
+    if (field.type() == SqlValueType::Integer) {
+      return FastPrimaryKey{
+          .kind = FastKeyKind::Integer,
+          .int_val = field.integer_value().value_or(0),
+      };
+    }
+    if (field.type() == SqlValueType::Real) {
+      const double real = field.real_value().value_or(0.0);
+      if (!std::isnan(real)) {
+        return FastPrimaryKey{
+            .kind = FastKeyKind::Real,
+            .real_val = real,
+        };
+      }
+    }
+    return FastPrimaryKey{};
+  }
+
+  [[nodiscard]] static std::weak_ordering CompareFastNumeric(const FastPrimaryKey& a,
+                                                             const FastPrimaryKey& b) noexcept {
+    if (a.kind == FastKeyKind::Integer) {
+      if (b.kind == FastKeyKind::Integer) {
+        return CompareSqlIntegers(a.int_val, b.int_val);
+      }
+      return CompareSqlIntegerAndReal(a.int_val, b.real_val);
+    }
+    if (b.kind == FastKeyKind::Integer) {
+      return CompareSqlRealAndInteger(a.real_val, b.int_val);
+    }
+    if (a.real_val < b.real_val) {
+      return std::weak_ordering::less;
+    }
+    if (a.real_val > b.real_val) {
+      return std::weak_ordering::greater;
+    }
+    return std::weak_ordering::equivalent;
+  }
+
   struct HeapEntry {
     ByteBuffer record;
     std::int64_t sequence = 0;
-    std::int64_t fast_int_key = 0;
-    bool has_fast_int_key = false;
+    FastPrimaryKey fast_key{};
   };
 
   struct HeapBackend {
@@ -123,12 +196,15 @@ struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] bool HeapEntryBetter(const HeapBackend& hb, const HeapEntry& a,
                                      const HeapEntry& b) const noexcept {
-    if (hb.single_key && a.has_fast_int_key && b.has_fast_int_key) {
-      if (a.fast_int_key != b.fast_int_key) {
-        return hb.single_int_desc ? (a.fast_int_key > b.fast_int_key)
-                                  : (a.fast_int_key < b.fast_int_key);
+    if (a.fast_key.kind != FastKeyKind::None && b.fast_key.kind != FastKeyKind::None) {
+      const std::weak_ordering ord = CompareFastNumeric(a.fast_key, b.fast_key);
+      if (ord != std::weak_ordering::equivalent) {
+        return hb.single_int_desc ? (ord == std::weak_ordering::greater)
+                                  : (ord == std::weak_ordering::less);
       }
-      return a.sequence < b.sequence;
+      if (hb.single_key) {
+        return a.sequence < b.sequence;
+      }
     }
     const auto va = RecordView::Parse(a.record.view(), descriptor.record_options);
     const auto vb = RecordView::Parse(b.record.view(), descriptor.record_options);
@@ -585,12 +661,12 @@ std::optional<TopNInt64Threshold> BoundedTopN::TryGetInt64RejectThreshold() cons
   }
   const Impl::HeapBackend& hb = *impl_->heap;
   if (!hb.single_key || hb.entries.size() != impl_->maximum_records ||
-      !hb.entries[0].has_fast_int_key) {
+      hb.entries[0].fast_key.kind != Impl::FastKeyKind::Integer) {
     return std::nullopt;
   }
   return TopNInt64Threshold{
       .descending = hb.single_int_desc,
-      .worst_key = hb.entries[0].fast_int_key,
+      .worst_key = hb.entries[0].fast_key.int_val,
   };
 }
 
@@ -725,14 +801,23 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
   if (impl_->heap.has_value()) {
     Impl::HeapBackend& hb = *impl_->heap;
     if (hb.entries.size() == impl_->maximum_records) {
-      if (const auto cand = key[0].integer_value();
-          hb.single_key && hb.entries[0].has_fast_int_key && cand.has_value()) {
-        const bool better = hb.single_int_desc ? (*cand > hb.entries[0].fast_int_key)
-                                               : (*cand < hb.entries[0].fast_int_key);
-        if (!better) {
+      const Impl::FastPrimaryKey cand_key = Impl::ExtractFastKey(key[0]);
+      const Impl::FastPrimaryKey& worst_key = hb.entries[0].fast_key;
+      bool decided = false;
+      if (cand_key.kind != Impl::FastKeyKind::None && worst_key.kind != Impl::FastKeyKind::None) {
+        const std::weak_ordering ord = Impl::CompareFastNumeric(cand_key, worst_key);
+        if (ord != std::weak_ordering::equivalent) {
+          const bool better = hb.single_int_desc ? (ord == std::weak_ordering::greater)
+                                                 : (ord == std::weak_ordering::less);
+          if (!better) {
+            return TopNCheckResult::Rejected;
+          }
+          decided = true;
+        } else if (hb.single_key) {
           return TopNCheckResult::Rejected;
         }
-      } else {
+      }
+      if (!decided) {
         auto worst_view =
             RecordView::Parse(hb.entries[0].record.view(), impl_->descriptor.record_options);
         if (!worst_view.has_value()) {
@@ -976,48 +1061,79 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
     }
     if (!spilled) {
       try {
-        ByteBuffer copied = ByteBuffer::CopyOf(record);
-        const std::size_t actual_cap = copied.capacity().value();
-        std::int64_t fast_int = 0;
-        bool has_fast_int = false;
-        if (hb.single_key) {
+        Impl::FastPrimaryKey fast_key{};
+        {
           RecordCursor rc = view->cursor();
-          if (const auto f0 = rc.Next(); f0.has_value() && f0->type() == SqlValueType::Integer) {
-            fast_int = f0->integer_value().value_or(0);
-            has_fast_int = true;
+          if (const auto f0 = rc.Next(); f0.has_value()) {
+            fast_key = Impl::ExtractFastKeyFromField(*f0);
           }
         }
         const auto cmp = [&](const Impl::HeapEntry& a, const Impl::HeapEntry& b) {
           return impl_->HeapEntryBetter(hb, a, b);
         };
         if (full) {
-          std::ranges::pop_heap(hb.entries, cmp);
-          const std::size_t old_cap = hb.entries.back().record.capacity().value();
-          hb.entries.back() = Impl::HeapEntry{
-              .record = std::move(copied),
-              .sequence = seq,
-              .fast_int_key = fast_int,
-              .has_fast_int_key = has_fast_int,
-          };
-          std::ranges::push_heap(hb.entries, cmp);
-          // Reconcile exact capacity delta with memory account.
-          if (actual_cap > old_cap) {
-            const std::size_t extra = actual_cap - old_cap;
-            if (extra > net_add) {
-              [[maybe_unused]] const auto r =
-                  impl_->Account().ReserveWorkingSet(ByteCount{extra - net_add});
-            } else if (net_add > extra) {
-              [[maybe_unused]] const auto r = impl_->Account().Release(ByteCount{net_add - extra});
+          Impl::HeapEntry& root = hb.entries[0];
+          if (root.record.size().value() == record.size()) {
+            // In-place overwrite reuses the exact ByteBuffer allocation with zero heap churn.
+            if (!record.empty()) {
+              std::memcpy(root.record.mutable_view().data(), record.data(), record.size());
             }
-            hb.retained_bytes += extra;
+            root.sequence = seq;
+            root.fast_key = fast_key;
+            if (net_add != 0U) {
+              [[maybe_unused]] const auto r = impl_->Account().Release(ByteCount{net_add});
+            }
           } else {
-            const std::size_t release_total = net_add + (old_cap - actual_cap);
-            if (release_total != 0U) {
-              [[maybe_unused]] const auto r = impl_->Account().Release(ByteCount{release_total});
+            ByteBuffer copied = ByteBuffer::CopyOf(record);
+            const std::size_t actual_cap = copied.capacity().value();
+            const std::size_t old_cap = root.record.capacity().value();
+            root = Impl::HeapEntry{
+                .record = std::move(copied),
+                .sequence = seq,
+                .fast_key = fast_key,
+            };
+            // Reconcile exact capacity delta with memory account.
+            if (actual_cap > old_cap) {
+              const std::size_t extra = actual_cap - old_cap;
+              if (extra > net_add) {
+                [[maybe_unused]] const auto r =
+                    impl_->Account().ReserveWorkingSet(ByteCount{extra - net_add});
+              } else if (net_add > extra) {
+                [[maybe_unused]] const auto r =
+                    impl_->Account().Release(ByteCount{net_add - extra});
+              }
+              hb.retained_bytes += extra;
+            } else {
+              const std::size_t release_total = net_add + (old_cap - actual_cap);
+              if (release_total != 0U) {
+                [[maybe_unused]] const auto r = impl_->Account().Release(ByteCount{release_total});
+              }
+              hb.retained_bytes -= (old_cap - actual_cap);
             }
-            hb.retained_bytes -= (old_cap - actual_cap);
+          }
+          // Restore max-heap invariant directly via sift-down from root (half the comparisons of
+          // pop_heap + push_heap).
+          std::size_t idx = 0U;
+          const std::size_t heap_size = hb.entries.size();
+          while (true) {
+            const std::size_t left = (idx * 2U) + 1U;
+            if (left >= heap_size) {
+              break;
+            }
+            std::size_t worst = left;
+            const std::size_t right = left + 1U;
+            if (right < heap_size && cmp(hb.entries[left], hb.entries[right])) {
+              worst = right;
+            }
+            if (!cmp(hb.entries[idx], hb.entries[worst])) {
+              break;
+            }
+            std::swap(hb.entries[idx], hb.entries[worst]);
+            idx = worst;
           }
         } else {
+          ByteBuffer copied = ByteBuffer::CopyOf(record);
+          const std::size_t actual_cap = copied.capacity().value();
           if (actual_cap > net_add) {
             [[maybe_unused]] const auto r =
                 impl_->Account().ReserveWorkingSet(ByteCount{actual_cap - net_add});
@@ -1029,8 +1145,7 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
           hb.entries.push_back(Impl::HeapEntry{
               .record = std::move(copied),
               .sequence = seq,
-              .fast_int_key = fast_int,
-              .has_fast_int_key = has_fast_int,
+              .fast_key = fast_key,
           });
           std::ranges::push_heap(hb.entries, cmp);
         }

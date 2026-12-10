@@ -33,6 +33,7 @@ using vm_detail::FastReadColumn;
 using vm_detail::FastReadSourceKind;
 using vm_detail::FastTablePointInsertPlan;
 using vm_detail::FastTablePointUpdatePlan;
+using vm_detail::FastUnfilteredTableDeletePlan;
 using vm_detail::IsSupportedIntBinaryOp;
 using vm_detail::kMaxFastInsertCols;
 using vm_detail::RefreshCachedPagerGeometry;
@@ -559,6 +560,81 @@ enum class UpdatePeekStatus : std::uint8_t {
   }
 }
 
+[[nodiscard]] bool TryAnalyzeFastUnfilteredTableDelete(const BytecodeProgram& program,
+                                                       VmFastKernelPlan& out) noexcept {
+  if (program.statement_kind() != ProgramStatementKind::Delete ||
+      !program.write_cursors().empty() || program.cursors().size() != 1U ||
+      !program.sorters().empty() || !program.relations().empty() || !program.windows().empty() ||
+      !program.top_ns().empty()) {
+    return false;
+  }
+  const ReadCursorDescriptor& cdesc = program.cursor(CursorId{0});
+  if (cdesc.storage != CursorStorageKind::RowIdTable) {
+    return false;
+  }
+  const auto instrs = program.instructions();
+  const std::size_t n = instrs.size();
+  std::size_t pc = 0U;
+  if (pc + 6U > n) {
+    return false;
+  }
+  const auto* open_mut = std::get_if<OpenMutationCursorInstruction>(&instrs[pc]);
+  if (open_mut == nullptr || open_mut->cursor != CursorId{0}) {
+    return false;
+  }
+  const auto entry_pc = static_cast<std::uint32_t>(pc);
+  ++pc;
+  const auto* rewind = std::get_if<RewindInstruction>(&instrs[pc]);
+  if (rewind == nullptr || rewind->cursor != CursorId{0}) {
+    return false;
+  }
+  const std::uint32_t close_pc = rewind->empty_target.value();
+  if (close_pc + 1U >= n || close_pc <= pc + 2U) {
+    return false;
+  }
+  ++pc;
+  const auto loop_pc = static_cast<std::uint32_t>(pc);
+  while (pc < close_pc) {
+    if (const auto* rr = std::get_if<ReadRowIdInstruction>(&instrs[pc]);
+        rr != nullptr && rr->cursor == CursorId{0}) {
+      ++pc;
+      continue;
+    }
+    if (const auto* rf = std::get_if<ReadFieldInstruction>(&instrs[pc]);
+        rf != nullptr && rf->cursor == CursorId{0}) {
+      ++pc;
+      continue;
+    }
+    break;
+  }
+  if (pc + 2U != close_pc) {
+    return false;
+  }
+  const auto* del_cur = std::get_if<DeleteCurrentTableInstruction>(&instrs[pc]);
+  if (del_cur == nullptr || del_cur->cursor != CursorId{0} ||
+      del_cur->exhausted_target.value() != close_pc) {
+    return false;
+  }
+  const auto* jmp = std::get_if<JumpInstruction>(&instrs[pc + 1U]);
+  if (jmp == nullptr || jmp->target.value() != loop_pc) {
+    return false;
+  }
+  const auto* close_cur = std::get_if<CloseCursorInstruction>(&instrs[close_pc]);
+  if (close_cur == nullptr || close_cur->cursor != CursorId{0}) {
+    return false;
+  }
+  if (!std::holds_alternative<HaltInstruction>(instrs[close_pc + 1U])) {
+    return false;
+  }
+  out.kind = FastKernelKind::FastUnfilteredTableDelete;
+  out.entry_pc = entry_pc;
+  out.unfiltered_delete = FastUnfilteredTableDeletePlan{
+      .cursor = CursorId{0},
+      .halt_pc = close_pc + 1U,
+  };
+  return true;
+}
+
 }  // namespace
 
 bool Vm::Impl::TryAnalyzeWriteKernels() noexcept {
@@ -566,6 +642,9 @@ bool Vm::Impl::TryAnalyzeWriteKernels() noexcept {
     return true;
   }
   if (TryAnalyzeFastTablePointUpdate(*program_, fast_kernels_)) {
+    return true;
+  }
+  if (TryAnalyzeFastUnfilteredTableDelete(*program_, fast_kernels_)) {
     return true;
   }
   return TryAnalyzeFastBulkIntIndexBuild(*program_, fast_kernels_);
@@ -898,6 +977,67 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
   } catch (const std::length_error&) {
     return std::unexpected(Error::OutOfMemory());
   }
+}
+
+Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunUnfilteredTableDelete(
+    std::uint64_t& step_instruction_count) {
+  const FastUnfilteredTableDeletePlan& plan = fast_kernels_.unfiltered_delete;
+  if (pager_ == nullptr || (update_hook_ != nullptr && update_hook_->callback != nullptr)) {
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
+  }
+  const ReadCursorDescriptor& cdesc = program_->cursor(plan.cursor);
+  BtreeDatabase* const target_db = DatabaseFor(cdesc.database_index);
+  TransactionWriter* const target_writer = WriterFor(cdesc.database_index);
+  if (target_db == nullptr || target_writer == nullptr) {
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
+  }
+  const PageNumber root_page{cdesc.root_page.value()};
+  Pager& target_pager = target_db->pager();
+  if (target_pager.page_count() == 0U || target_pager.header() == nullptr) {
+    return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback, .disable_fast_entry = true};
+  }
+  if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
+    return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
+  }
+  auto table = target_writer->OpenTableBtree(root_page);
+  if (!table.has_value()) {
+    return std::unexpected(std::move(table.error()));
+  }
+  // Avoid promoting or dirtying the root page when the validated table is already an empty leaf.
+  {
+    auto geom = BtreePageGeometry::Create(target_pager.header()->page_size(),
+                                          target_pager.header()->usable_size());
+    if (!geom.has_value()) {
+      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback,
+                               .disable_fast_entry = true};
+    }
+    auto root_pin = target_pager.ReadPage(root_page);
+    if (!root_pin.has_value()) {
+      return std::unexpected(std::move(root_pin.error()));
+    }
+    auto root_view = BtreePageView::Parse(root_pin->frame().bytes(), root_page, *geom);
+    if (!root_view.has_value()) {
+      return std::unexpected(std::move(root_view.error()));
+    }
+    if (root_view->is_table() && root_view->is_leaf() && root_view->cell_count() == 0U) {
+      step_instruction_count += 4U;
+      return FastKernelOutcome{
+          .kind = FastKernelOutcome::Kind::JumpToPc,
+          .next_pc = plan.halt_pc,
+      };
+    }
+  }
+  auto cleared = table->Clear();
+  if (!cleared.has_value()) {
+    return std::unexpected(std::move(cleared.error()));
+  }
+  change_count_ += *cleared;
+  ++column_write_counter_;
+  step_instruction_count += 4U;
+  return FastKernelOutcome{
+      .kind = FastKernelOutcome::Kind::JumpToPc,
+      .next_pc = plan.halt_pc,
+  };
 }
 
 }  // namespace modern_sqlite

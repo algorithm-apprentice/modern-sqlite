@@ -1,27 +1,34 @@
 # Modern SQLite
 
 Modern SQLite is a clean-room, **strict standard C++23** reimplementation of
-SQLite (`v1.5.0`). It delivers bidirectional
+SQLite (`v1.6.0`). It delivers bidirectional
 **SQLite 3.54.x** on-disk file, rollback-journal, and WAL compatibility on top
 of a build-time-enforced **12-layer acyclic CMake architecture** with explicit
 ownership, typed `Result`/`Status` error handling, and *Parse, don't validate*
 invariants enforced across compiler and VM boundaries.
 
 All **52/52** V1.0 roadmap DAG nodes, all post-V1.0 **Stage A / B / C / D / E / F**
-milestones (`v1.1.0`, `v1.2.0`, `v1.3.0`, `v1.4.0`, `v1.5.0`), and the complete
-post-`v1.2.0` hardening and architecture remediation (`v1.2.1`) are complete.
+milestones (`v1.1.0`, `v1.2.0`, `v1.3.0`, `v1.4.0`, `v1.5.0`), the `v1.2.1`
+hardening pass, and the `v1.6.0` production hardening and ecosystem expansion
+milestone are complete.
 
 ## Capabilities
 
 - **On-disk, durability & multi-core concurrency (SQLite 3.54.x):**
   - Full read/write SQLite 3 B-tree storage engine (interior/leaf balancing,
-    overflow chains, freelist reclamation, bottom-up bulk index construction,
-    `VACUUM` / `VACUUM INTO`, `PRAGMA integrity_check` / `quick_check`,
-    bidirectional interop with upstream SQLite).
-  - Rollback journal with nested `SAVEPOINT` / `ROLLBACK TO` / `RELEASE`,
-    single-connection **interleaved concurrent active read/write statements**
-    (including non-LIFO savepoints and re-entrant UDF writes), and hot-journal
-    crash recovery.
+    overflow chains, freelist reclamation, pointer-map pages with SQLite 3.54.0
+    on-disk **`PRAGMA auto_vacuum`** (`NONE`/`FULL`/`INCREMENTAL`) and
+    **`PRAGMA incremental_vacuum[(N)]`**, **`PRAGMA optimize[(mask)]`**,
+    bottom-up bulk index construction, `VACUUM` / `VACUUM INTO`,
+    `PRAGMA integrity_check` / `quick_check`, bidirectional interop with
+    upstream SQLite).
+  - Real `PRAGMA synchronous` (`OFF`/`NORMAL`/`FULL`/`EXTRA`) durability
+    barriers, all 6 `PRAGMA journal_mode` modes (`DELETE`/`TRUNCATE`/`PERSIST`/
+    `MEMORY`/`WAL`/`OFF`), rollback journal with nested `SAVEPOINT` /
+    `ROLLBACK TO` / `RELEASE`, single-connection **interleaved concurrent active
+    read/write statements** (including non-LIFO savepoints and re-entrant UDF
+    writes), hot-journal crash recovery, and deterministic VFS fault-injection
+    verification.
   - Multi-connection **WAL mode** (`-wal` frames/checksums, `-shm` wal-index,
     snapshot read-marks, `PASSIVE`/`FULL`/`RESTART`/`TRUNCATE`/`NOOP`
     checkpoints, crash recovery, read-only directory / read-only `-shm`
@@ -93,21 +100,24 @@ post-`v1.2.0` hardening and architecture remediation (`v1.2.1`) are complete.
     `std::expected`-based `Result<T>` / `Status`, `noexcept` named error
     factories, and clean modern `PascalCase` scoped `enum class` types across
     all 327 enums.
-  - Thread-safe, pure C11-compatible `sqlite3.h` C API (`modern_sqlite::c_api`)
-    exporting **226 `sqlite3_*` symbols** (covering **87/87** CPython 3.14
-    `_sqlite3` imports, driver column/table metadata APIs
+  - Thread-safe, pure C11-compatible `sqlite3.h` + `sqlite3ext.h` C API
+    (`modern_sqlite::c_api`) exporting **265 `sqlite3_*` symbols** (covering
+    **89/89** CPython 3.13/3.14 `_sqlite3` imports, **dynamic C extension
+    loading** via `sqlite3_load_extension` / 279-slot `sqlite3_api_routines` /
+    `sqlite3_auto_extension` / `sqlite3_str_*` / pointer passing verified with
+    prebuilt `sqlite-vec v0.1.9`, driver column/table metadata APIs
     `sqlite3_column_{database,table,origin}_name` & `sqlite3_table_column_metadata`,
     custom VFS registration `sqlite3_vfs_{find,register,unregister}`,
     `sqlite3_file_control`, `sqlite3_uri_*` / `sqlite3_filename_*`,
-    `sqlite3_{status,status64,db_status,stmt_status}`,
+    `SQLITE_CONFIG_URI`, `sqlite3_{status,status64,db_status,stmt_status}`,
     `sqlite3_{soft,hard}_heap_limit64`, `sqlite3_db_{name,cacheflush,release_memory}`,
     `sqlite3_error_offset`, full connection-local **UTF-16 adapters**,
     `sqlite3_value_subtype` / `sqlite3_result_subtype`, `FULLMUTEX`/`NOMUTEX`
     serialization, `sqlite3_config`, `sqlite3_mutex_*`, Online Backup,
-    Incremental BLOB I/O, `serialize`/`deserialize`, `trace_v2`,
-    `progress_handler`, `set_authorizer`, commit/rollback/update/WAL hooks,
-    `sqlite3_limit`, custom window/scalar/aggregate functions, collations, and
-    virtual tables).
+    Incremental BLOB I/O, `serialize`/`deserialize`, `trace` / `profile` /
+    `trace_v2`, `collation_needed[16]`, `progress_handler`, `set_authorizer`,
+    commit/rollback/update/WAL hooks, `sqlite3_limit`, custom
+    window/scalar/aggregate functions, collations, and virtual tables).
   - Conflict-free shared library (`modern_sqlite3.dll` / `libmodern_sqlite3.so`
     / `libmodern_sqlite3.dylib`, opt-in `-DMODERN_SQLITE_DROPIN_SQLITE3_NAME=ON`),
     CMake `install()` / `find_package(modern_sqlite CONFIG)`, `pkg-config`
@@ -115,8 +125,7 @@ post-`v1.2.0` hardening and architecture remediation (`v1.2.1`) are complete.
     (`.github/workflows/release.yml`), and the interactive `modern-sqlite` CLI shell.
 
 See [docs/known-divergences.md](docs/known-divergences.md) for the explicit,
-tracked list of remaining P1 deferred items (such as dynamic C extension
-loading and legacy secondary journal modes).
+tracked list of remaining P1/P2 deferred items.
 
 ## Verification & Performance
 
@@ -124,10 +133,10 @@ loading and legacy secondary journal modes).
 |---|---|
 | Official 622-file SQLite `sqllogictest` corpus | **621 / 622 files passed** (`210,786 / 210,786` statements `100%`, `5,729,089 / 5,729,093` queries, 0 unexpected failures; only 1 documented 2008 harness quirk) |
 | Live CPython 3.14 `test_sqlite3` ecosystem suite | **514 / 514 OK — 0 failures, 0 errors** (**507 passed, 7 skipped** in `0.65s`; **87 / 87** `_sqlite3` symbols exported; 100% pass across DB-API, backup, incremental BLOB, serialize/deserialize, window functions, progress, trace, authorizer, factory, types, hooks, multiprocess locking, and dump) |
-| Live SQLAlchemy 2.1.9 ORM + Core + Reflection suite | **100% passed** across ORM CRUD, relationships, savepoints, `Inspector` / `MetaData.reflect(views=True)` (`LIKE ... ESCAPE`), partial & expression indexes, `UPSERT RETURNING`, `UPDATE ... FROM`, FTS5 binary shadow tables, `EXPLAIN QUERY PLAN`, `pragma_*` TVFs, and `PRAGMA integrity_check` |
-| Live SQLite 3.54.1 differential fuzzing & feature parity | **0 divergences** across randomized windows, mixed-type expressions, stateful DML/savepoint/trigger suites, Stage C2 optimizer queries, `WITHOUT ROWID`, JSONB, multi-arm `WITH RECURSIVE`, `WAL_SHM_RDONLY`, `PRAGMA reverse_unordered_selects`, FTS5 binary LSM interop, expression indexes, `UPDATE ... FROM`, `EXPLAIN [QUERY PLAN]`, `pragma_*` TVFs, and 101 math/string/hex scalar expressions |
+| Live multi-driver ecosystem verification (`tools/verify_ecosystem_drivers.py`) | **100% passed** across unmodified **Django 6.1.4** (built-in `auth`/`contenttypes`/`sessions` migrations + ORM + atomic savepoints), **SQLAlchemy 2.1.9 + Alembic 1.20.1** (`batch_alter_table`, ORM, reflection), full-feature **rusqlite 0.34.0** (`trace`/`profile`/`collation_needed`/UDF/FTS5/Backup), natively compiled **better-sqlite3 13.2.0** (WAL, BigInt, JS UDF/aggregate/virtual table, async backup, serialize/deserialize), and prebuilt **sqlite-vec v0.1.9** (`vec0.dll`, 23/23), with every generated database passing upstream SQLite 3.54.1 `PRAGMA integrity_check` |
+| Live SQLite 3.54.1 differential fuzzing & feature parity | **0 divergences** across Stage C–F randomized windows, mixed-type expressions, stateful DML/savepoint/trigger suites, Stage C2 optimizer queries, `WITHOUT ROWID`, JSONB, multi-arm `WITH RECURSIVE`, `WAL_SHM_RDONLY`, `PRAGMA reverse_unordered_selects`, FTS5 binary LSM interop, expression indexes, `UPDATE ... FROM`, `EXPLAIN [QUERY PLAN]`, `pragma_*` TVFs, `auto_vacuum`/`incremental_vacuum`, and 101 math/string/hex scalar expressions |
 | Formal & model proofs (`tests/formal/`) | **19 formal proofs** (`31 / 31` tests) covering B-tree balancing, WAL/rollback crash recovery, VM static proofs, algebraic lowering, and temp/main schema transactions |
-| Core unit, VFS, C API & sanitizer suites | **2,492+ unit tests**, 37 C++ C API tests + C11 static/shared smoke & **226-symbol** export checks, 44 bidirectional pinned-SQLite compatibility cases, handle/OOM conservation harnesses, ASan/UBSan sanitizer runs, libFuzzer harnesses, and 12/12 cross-platform CI (Linux, macOS, Native Windows MSVC) |
+| Core unit, VFS, C API & sanitizer suites | **2,511+ unit tests**, 40 C++ C API tests + C11 static/shared smoke & **265-symbol** export checks, deterministic VFS fault-injection suite, 44 bidirectional pinned-SQLite compatibility cases, handle/OOM conservation harnesses, ASan/UBSan/LSan sanitizer runs, libFuzzer harnesses, and 12/12 cross-platform CI (Linux, macOS ARM64, Native Windows MSVC) |
 | Core `:memory:` benchmarks vs native SQLite 3.54.1 (14 workloads) | **MSVC `/O2`: 14 / 14 wins (`0.65x` geomean)** · **GCC 16 `-O3`: `0.64x` geomean** across point lookups, scans, indexes, joins, `DISTINCT`, `UNION`, top-N, `GROUP BY`, batch `INSERT`, `CREATE INDEX`, and `UPDATE` |
 | Real-world benchmarks vs native SQLite 3.54.1 (17 workloads) | **GCC 16 `-O3`: 17 / 17 wins (`0.64x` geomean)** · **MSVC `/O2`: 16 / 17 wins (`0.65x` geomean)** across `sqlite3_prepare_v2`, ad-hoc queries, TEXT point/index/`GROUP BY`, `LIKE`, filtered scans, unindexed hash joins, composite indexes, window functions, WAL commits/checkpoints, and cold disk reads |
 | Multi-core WAL concurrent read scaling (Windows MSVC Release) | Active WAL: **1.24M–1.61M QPS** at 4T (vs `178k` baseline, **7x–9x** throughput gain) and **2.55M–3.61M QPS** at 8T (vs `65k` baseline, **39x–55x** throughput gain; `3.92x–6.80x` at 4T / `8.04x–15.22x` at 8T vs 1T depending on 1T baseline/turbo variance) |
@@ -179,7 +188,7 @@ cmake --install build/release --prefix /usr/local
 modern-sqlite -box :memory: "SELECT 'hello' AS greeting, 40 + 2 AS answer;"
 ```
 
-### Minimal C++23 Example (`v1.5.0`)
+### Minimal C++23 Example (`v1.6.0`)
 
 ```cpp
 #include "modern_sqlite/session/write_session.hpp"

@@ -882,5 +882,64 @@ TEST(BoundedTopN, PostEvictionInsertFailurePoisonsTheSharedArena) {
   EXPECT_FALSE(sibling.valid());
 }
 
+TEST(BoundedTopN, MultiColumnNumericFastPathRealIntTiesNullsAndInPlaceReuse) {
+  TopNEnvironment environment;
+  RecordSorterDescriptor desc;
+  desc.field_count = 3;
+  desc.key_field_count = 2;
+  desc.key_columns = {
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  };
+  desc.prefer_in_memory_heap = true;
+
+  BoundedTopN top_n = TakeValue(environment.storage().CreateTopN(desc, 4));
+  const auto push = [&](const SqlValue& k0, std::int64_t k1, std::string_view tag) {
+    const std::array<SqlValue, 2> key_vals = {k0.Clone(), SqlValue::Integer(k1)};
+    const TopNCheckResult check = TakeValue(top_n.CheckCandidateValues(key_vals));
+    if (check == TopNCheckResult::Accepted) {
+      const std::array<SqlValue, 3> row_vals = {k0.Clone(), SqlValue::Integer(k1),
+                                                SqlValue::Text(std::string{tag})};
+      RequireStatus(top_n.Insert(TakeValue(EncodeRecord(row_vals))));
+    }
+  };
+
+  // Mix integers, reals (including exact int==real ties like 5 and 5.0), NULLs, and varying sizes
+  // so both in-place overwrite and resized root replacement execute cleanly.
+  push(SqlValue{}, 1, "null_a");
+  push(SqlValue::Integer(2), 10, "i2");
+  push(SqlValue::Real(3.5), 20, "r35_small");
+  push(SqlValue::Real(5.0), 30, "r50_tie30");
+  push(SqlValue::Integer(5), 10, "i5_tie10_longer_payload_text");
+  push(SqlValue::Real(5.5), 5, "r55");
+  push(SqlValue::Integer(1), 1, "i1_rejected");
+  push(SqlValue::Real(4.25), 9, "r425_rejected");
+  push(SqlValue::Integer(7), 2, "i7");
+  push(SqlValue::Real(5.0), 20, "r50_tie20");
+  // (5, 10) beats (5.0, 20) on k1 ASC and evicts it; then a third (5, 10) ties worst and is
+  // rejected so earlier sequence numbers win.
+  push(SqlValue::Integer(5), 10, "i5_tie10_second");
+  push(SqlValue::Integer(5), 10, "i5_tie10_third_rejected");
+
+  ASSERT_EQ(4U, top_n.record_count());
+  RequireStatus(top_n.Rewind());
+
+  const std::array<std::string_view, 4> expected_tags = {
+      "i7",
+      "r55",
+      "i5_tie10_longer_payload_text",
+      "i5_tie10_second",
+  };
+  for (std::size_t idx = 0U; idx < expected_tags.size(); ++idx) {
+    const RecordView rec = TakeValue(top_n.current_record());
+    const auto field = rec.field(2);
+    ASSERT_TRUE(field.has_value());
+    ASSERT_TRUE(field->text_value().has_value());
+    EXPECT_EQ(expected_tags[idx], field->text_value()->bytes()) << "idx=" << idx;
+    const bool has_next = TakeValue(top_n.Next());
+    EXPECT_EQ(idx + 1U < expected_tags.size(), has_next);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

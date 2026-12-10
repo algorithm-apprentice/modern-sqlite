@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_SRC_SESSION_PREPARED_STATEMENT_CACHE_HPP_
 #define MODERN_SQLITE_SRC_SESSION_PREPARED_STATEMENT_CACHE_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -64,12 +65,18 @@ struct PreparedStatementExecution {
                              Vm owned_vm) noexcept
       : registrations(std::move(owned_registrations)),
         program(std::move(owned_program)),
-        vm(std::move(owned_vm)) {}
+        vm(std::move(owned_vm)),
+        uses_virtual_tables(
+            program != nullptr &&
+            std::ranges::any_of(program->cursors(), [](const ReadCursorDescriptor& c) noexcept {
+              return c.storage == CursorStorageKind::VirtualTable;
+            })) {}
 
   // registrations and program are declared before vm so VM states release before either drops.
   std::shared_ptr<const SessionRegistrationSnapshot> registrations;
   std::shared_ptr<const BytecodeProgram> program;
   Vm vm;
+  bool uses_virtual_tables = false;
 };
 
 class PreparedReadCache final {
