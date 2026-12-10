@@ -48,6 +48,7 @@ add_executable(
   unit/session/wal_mode_test.cpp
   unit/session/wal_concurrent_scaling_test.cpp
   unit/session/wal_begin_concurrent_test.cpp
+  unit/session/corrupt_image_fuzz_test.cpp
   unit/session/durability_and_fault_injection_test.cpp
   unit/session/optimize_and_auto_vacuum_test.cpp
   unit/session/stage_cf_fuzz_test.cpp
@@ -205,6 +206,46 @@ else()
       TIMEOUT ${_modern_sqlite_unit_timeout}
   )
 endif()
+
+add_executable(
+  modern_sqlite_crash_worker
+  unit/session/crash_recovery_worker.cpp
+)
+target_link_libraries(
+  modern_sqlite_crash_worker
+  PRIVATE modern_sqlite::modern_sqlite
+)
+modern_sqlite_set_project_warnings(modern_sqlite_crash_worker PRIVATE)
+modern_sqlite_enable_clang_tidy(modern_sqlite_crash_worker)
+
+add_executable(
+  modern_sqlite_crash_recovery_test
+  unit/session/multiprocess_crash_recovery_test.cpp
+)
+target_link_libraries(
+  modern_sqlite_crash_recovery_test
+  PRIVATE
+    modern_sqlite::modern_sqlite
+    GTest::gtest
+)
+add_dependencies(modern_sqlite_crash_recovery_test modern_sqlite_crash_worker)
+modern_sqlite_set_project_warnings(modern_sqlite_crash_recovery_test PRIVATE)
+modern_sqlite_enable_clang_tidy(modern_sqlite_crash_recovery_test)
+add_test(
+  NAME session.multiprocess_crash_recovery
+  COMMAND
+    modern_sqlite_crash_recovery_test
+    "--worker=$<TARGET_FILE:modern_sqlite_crash_worker>"
+    --gtest_brief=1
+)
+set_tests_properties(
+  session.multiprocess_crash_recovery
+  PROPERTIES
+    LABELS unit
+    PROCESSORS 4
+    TIMEOUT 120
+    ${_modern_sqlite_sanitizer_serial_properties}
+)
 
 add_executable(
   modern_sqlite_record_codec_allocation_test

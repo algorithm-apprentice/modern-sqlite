@@ -47,7 +47,10 @@ void RunWriteDatabaseImageInput(std::span<const std::uint8_t> input) {
   }
   WriteSession session = std::move(*opened);
 
+  ExecuteBounded(session, "PRAGMA quick_check");
+  ExecuteBounded(session, "PRAGMA integrity_check");
   ExecuteBounded(session, "SELECT name FROM sqlite_schema");
+  ExecuteBounded(session, "PRAGMA incremental_vacuum(2)");
   ExecuteBounded(session,
                  "CREATE TABLE IF NOT EXISTS fuzz_target("
                  "id INTEGER PRIMARY KEY,"
@@ -67,6 +70,7 @@ void RunWriteDatabaseImageInput(std::span<const std::uint8_t> input) {
   ExecuteBounded(session, "RELEASE fuzz_scope");
   ExecuteBounded(session, "ANALYZE fuzz_target");
   ExecuteBounded(session, "SELECT id,value,score,payload FROM fuzz_target");
+  ExecuteBounded(session, "VACUUM");
   if (!session.autocommit()) {
     ExecuteBounded(session, "ROLLBACK");
   }
