@@ -208,6 +208,21 @@ else()
 endif()
 
 add_executable(
+  modern_sqlite_record_codec_allocation_test
+  unit/format/record_codec_allocation_test.cpp
+)
+target_link_libraries(
+  modern_sqlite_record_codec_allocation_test
+  PRIVATE modern_sqlite::storage
+)
+modern_sqlite_set_project_warnings(modern_sqlite_record_codec_allocation_test PRIVATE)
+modern_sqlite_enable_clang_tidy(modern_sqlite_record_codec_allocation_test)
+add_test(
+  NAME format.record_codec_allocation
+  COMMAND modern_sqlite_record_codec_allocation_test
+)
+
+add_executable(
   modern_sqlite_crash_worker
   unit/session/crash_recovery_worker.cpp
 )
@@ -245,21 +260,6 @@ set_tests_properties(
     PROCESSORS 4
     TIMEOUT 120
     ${_modern_sqlite_sanitizer_serial_properties}
-)
-
-add_executable(
-  modern_sqlite_record_codec_allocation_test
-  unit/format/record_codec_allocation_test.cpp
-)
-target_link_libraries(
-  modern_sqlite_record_codec_allocation_test
-  PRIVATE modern_sqlite::storage
-)
-modern_sqlite_set_project_warnings(modern_sqlite_record_codec_allocation_test PRIVATE)
-modern_sqlite_enable_clang_tidy(modern_sqlite_record_codec_allocation_test)
-add_test(
-  NAME format.record_codec_allocation
-  COMMAND modern_sqlite_record_codec_allocation_test
 )
 add_executable(
   modern_sqlite_compiler_continuation_allocation_test
