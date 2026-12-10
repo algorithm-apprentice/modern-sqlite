@@ -24,6 +24,7 @@ namespace modern_sqlite::session_detail {
 
 struct SessionAuthorizerState;
 struct SessionLimitsState;
+struct VirtualTableTransactionState;
 
 struct TriggeredParameterOccurrence {
   SourceSpan span{};
@@ -64,6 +65,7 @@ struct TriggeredExecutionContext {
   const SessionLimitsState* limits = nullptr;
   const VmUpdateHook* update_hook = nullptr;
   VmLimits vm_limits{};
+  VirtualTableTransactionState* vtab_tx_state = nullptr;
 };
 
 struct TriggeredExecutionOutcome {

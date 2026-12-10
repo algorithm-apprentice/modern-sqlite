@@ -1,0 +1,11 @@
+CREATE TABLE articles(id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+CREATE VIRTUAL TABLE articles_fts USING fts5(title, body, content='articles', content_rowid='id', prefix='2');
+CREATE TRIGGER art_ai AFTER INSERT ON articles BEGIN INSERT INTO articles_fts(rowid, title, body) VALUES (NEW.id, NEW.title, NEW.body); END;
+CREATE TRIGGER art_ad AFTER DELETE ON articles BEGIN INSERT INTO articles_fts(articles_fts, rowid, title, body) VALUES ('delete', OLD.id, OLD.title, OLD.body); END;
+CREATE TRIGGER art_au AFTER UPDATE ON articles BEGIN INSERT INTO articles_fts(articles_fts, rowid, title, body) VALUES ('delete', OLD.id, OLD.title, OLD.body); INSERT INTO articles_fts(rowid, title, body) VALUES (NEW.id, NEW.title, NEW.body); END;
+INSERT INTO articles VALUES (1, 'Modern SQLite', 'C++23 database search engine with FTS5'), (2, 'Search Guide', 'Full text search and ranking');
+UPDATE articles SET body = 'Modern C++23 embedded SQLite search engine' WHERE id = 1;
+SELECT rowid, bm25(articles_fts), highlight(articles_fts, 1, '[', ']'), snippet(articles_fts, 1, '<', '>', '...', 4) FROM articles_fts WHERE articles_fts MATCH 'se* AND engine' ORDER BY rowid;
+INSERT INTO articles_fts(articles_fts) VALUES ('optimize');
+INSERT INTO articles_fts(articles_fts) VALUES ('integrity-check');
+DELETE FROM articles WHERE id = 2;

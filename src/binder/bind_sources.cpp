@@ -1227,16 +1227,19 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           ? catalog_->FindTable(requested_name, kMainDatabaseIndex)
           : (restrict_to_main_schema_ ? catalog_->FindTable(requested_name, kMainDatabaseIndex)
                                       : catalog_->FindTable(requested_name));
-  if (table_id.has_value()) {
+  const auto make_catalog_table_def = [&](TableId tid) -> BindExpected<TableSourceDefinition> {
     if (auto ok = reject_unexpected_args(); !ok.has_value()) {
       return std::unexpected(std::move(ok.error()));
     }
     return TableSourceDefinition{
         .kind = BoundSourceKind::CatalogTable,
-        .table = table_id,
-        .name = catalog_->table(*table_id).name,
+        .table = tid,
+        .name = catalog_->table(tid).name,
         .alias = std::move(alias),
     };
+  };
+  if (table_id.has_value() && catalog_->table(*table_id).database_index <= kTempDatabaseIndex) {
+    return make_catalog_table_def(*table_id);
   }
   const std::optional<ViewId> view_id = catalog_->FindView(requested_name, SchemaScope::Main);
   if (view_id.has_value()) {
@@ -1244,6 +1247,9 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   }
 
   const auto vtab_id = catalog_->FindVirtualTable(requested_name);
+  if (!vtab_id.has_value() && table_id.has_value()) {
+    return make_catalog_table_def(*table_id);
+  }
   if (environment_.virtual_tables() == nullptr && !vtab_id.has_value() &&
       !IsCoreVirtualTableModuleName(requested_name)) {
     return NoSuchTable(source.name.span);

@@ -48,6 +48,7 @@ add_executable(
   unit/session/wal_mode_test.cpp
   unit/session/wal_concurrent_scaling_test.cpp
   unit/session/durability_and_fault_injection_test.cpp
+  unit/session/stage_cf_fuzz_test.cpp
   unit/session/constraints_and_insert_select_test.cpp
   unit/session/views_and_triggers_test.cpp
   unit/session/foreign_keys_test.cpp

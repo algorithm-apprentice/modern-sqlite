@@ -1,0 +1,10 @@
+CREATE TABLE items(id INTEGER PRIMARY KEY, grp TEXT, name TEXT, val INT, tag TEXT);
+CREATE INDEX idx_lower_name ON items(lower(name));
+CREATE INDEX idx_val_expr ON items(abs(val) + 1) WHERE val IS NOT NULL AND val > -50;
+CREATE UNIQUE INDEX idx_grp_tag ON items(grp, lower(tag)) WHERE tag IS NOT NULL;
+INSERT INTO items VALUES (1, 'g1', 'Alice', 10, 'T1'), (2, 'g1', 'ALICE', -5, 't2'), (3, 'g2', 'charlie_%', NULL, NULL);
+SELECT id FROM items WHERE lower(name) = 'alice' ORDER BY id;
+SELECT id FROM items WHERE name LIKE '%!%%' ESCAPE '!' ORDER BY id;
+ALTER TABLE items RENAME COLUMN name TO label;
+REINDEX;
+PRAGMA integrity_check;

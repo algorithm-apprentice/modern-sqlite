@@ -220,6 +220,7 @@ struct StatTableClearFilter {
       .suppress_top_level_triggers = true,
       .registrations = ctx.registrations,
       .update_hook = ctx.update_hook,
+      .vtab_tx_state = ctx.vtab_tx_state,
   };
   auto deleted = ExecuteTriggeredMutation(trig_ctx, synthetic_mutation, {});
   if (!deleted.has_value()) {
