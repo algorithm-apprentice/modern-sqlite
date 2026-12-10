@@ -1646,6 +1646,9 @@ class LiveIntegrityRunner final {
   }
   if (!schema_scope.has_value()) {
     for (const CatalogAttachedSchema& attached : catalog->attached_schemas()) {
+      if (attached.database_index == kTempDatabaseIndex) {
+        continue;
+      }
       if (filter_attached && !CatalogNamesEqual(attached.schema_name, *attached_schema_name)) {
         continue;
       }

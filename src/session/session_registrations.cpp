@@ -395,8 +395,8 @@ void SessionRegistrationTable::StampShadowVirtualTableSynced(
     ShadowSyncStamp stamp,
     std::span<const std::shared_ptr<VirtualTable>> committed_instances) noexcept {
   for (ConnectedVirtualTableRecord& rec : connected_tables_) {
-    if (!rec.is_shadow || rec.needs_load || rec.entry.instance == nullptr ||
-        rec.entry.instance->has_open_cursors()) {
+    if (!rec.is_shadow || rec.has_external_content || rec.needs_load ||
+        rec.entry.instance == nullptr || rec.entry.instance->has_open_cursors()) {
       continue;
     }
     const bool is_committed = std::ranges::any_of(

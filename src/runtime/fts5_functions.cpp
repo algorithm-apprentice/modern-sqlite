@@ -214,7 +214,8 @@ struct DecodedMatchDescriptor {
       return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
     if (hit.col_index >= desc.num_cols || hit.pos_start > hit.pos_end ||
-        static_cast<std::size_t>(hit.pos_end) > desc.col_tokens[hit.col_index].size()) {
+        static_cast<std::size_t>(hit.pos_end) > desc.col_tokens[hit.col_index].size() ||
+        static_cast<std::size_t>(hit.phrase_id) >= desc.phrase_dfs.size()) {
       return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
   }
@@ -653,26 +654,91 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
   std::uint32_t best_end = std::min(total_toks, max_toks);
   if (total_toks > max_toks) {
     const std::uint32_t max_start = total_toks - max_toks;
-    std::vector<std::int64_t> diff(static_cast<std::size_t>(max_start) + 2U, 0);
+    std::vector<DecodedMatchDescriptor::Hit> col_hits;
     for (const auto& h : desc->hits) {
-      if (h.col_index != chosen_col || h.pos_start >= h.pos_end) {
-        continue;
-      }
-      const std::uint32_t lo = (h.pos_start + 1U > max_toks) ? (h.pos_start + 1U - max_toks) : 0U;
-      const std::uint32_t hi = std::min<std::uint32_t>(h.pos_end, max_start + 1U);
-      if (lo < hi) {
-        ++diff[lo];
-        --diff[hi];
+      if (h.col_index == chosen_col && h.pos_start < h.pos_end && h.pos_start < total_toks) {
+        col_hits.push_back(h);
       }
     }
-    std::int64_t running = 0;
-    std::int64_t best_score = 0;
-    for (std::uint32_t start = 0U; start <= max_start; ++start) {
-      running += diff[start];
-      if (running > best_score) {
-        best_score = running;
-        best_start = start;
-        best_end = start + max_toks;
+    if (!col_hits.empty()) {
+      std::ranges::sort(col_hits, [](const DecodedMatchDescriptor::Hit& a,
+                                     const DecodedMatchDescriptor::Hit& b) noexcept {
+        return a.pos_start < b.pos_start || (a.pos_start == b.pos_start && a.pos_end < b.pos_end);
+      });
+
+      // Collect candidate snippet start positions: start-of-column (0) plus a centered window
+      // around every hit-anchored span, matching SQLite's fts5SnippetShift behavior in O(H log H).
+      std::vector<std::uint32_t> candidates;
+      candidates.reserve(col_hits.size() + 1U);
+      candidates.push_back(0U);
+      std::size_t raw_r = 0U;
+      for (std::size_t i = 0U; i < col_hits.size(); ++i) {
+        if (i > 0U && col_hits[i].pos_start == col_hits[i - 1U].pos_start) {
+          continue;
+        }
+        const std::uint32_t raw_start = std::min(col_hits[i].pos_start, max_start);
+        const std::uint32_t raw_end = raw_start + max_toks;
+        if (raw_r < i) {
+          raw_r = i;
+        }
+        while (raw_r < col_hits.size() && col_hits[raw_r].pos_start < raw_end) {
+          ++raw_r;
+        }
+        const std::uint32_t first_hit_start = col_hits[i].pos_start;
+        std::uint32_t last_hit_end = std::min(col_hits[i].pos_end, raw_end);
+        for (std::size_t k = i + 1U; k < raw_r && last_hit_end < raw_end; ++k) {
+          const std::uint32_t clipped_end = std::min(col_hits[k].pos_end, raw_end);
+          if (clipped_end > last_hit_end) {
+            last_hit_end = clipped_end;
+          }
+        }
+        const std::uint32_t span =
+            (last_hit_end > first_hit_start) ? (last_hit_end - first_hit_start) : 1U;
+        const std::uint32_t shift = (max_toks > span) ? ((max_toks - span) / 2U) : 0U;
+        const std::uint32_t centered = std::min<std::uint32_t>(
+            (first_hit_start > shift) ? (first_hit_start - shift) : 0U, max_start);
+        candidates.push_back(centered);
+      }
+      std::ranges::sort(candidates);
+      candidates.erase(std::ranges::unique(candidates).begin(), candidates.end());
+
+      // Linear sliding-window sweep over sorted candidates: +1000 per distinct phrase in window,
+      // +1 per extra hit, and +120 start-of-column bonus (matching SQLite 3.54.1 fts5SnippetScore).
+      std::vector<std::uint32_t> phrase_counts(desc->phrase_dfs.size(), 0U);
+      std::size_t win_l = 0U;
+      std::size_t win_r = 0U;
+      std::int64_t distinct_phrases = 0;
+      std::int64_t total_hits_in_win = 0;
+      std::int64_t best_score = -1;
+      for (const std::uint32_t start : candidates) {
+        const std::uint32_t end = start + max_toks;
+        while (win_r < col_hits.size() && col_hits[win_r].pos_start < end) {
+          const std::uint32_t pid = col_hits[win_r].phrase_id;
+          if (phrase_counts[pid] == 0U) {
+            ++distinct_phrases;
+          }
+          ++phrase_counts[pid];
+          ++total_hits_in_win;
+          ++win_r;
+        }
+        while (win_l < win_r && col_hits[win_l].pos_start < start) {
+          const std::uint32_t pid = col_hits[win_l].phrase_id;
+          --phrase_counts[pid];
+          if (phrase_counts[pid] == 0U) {
+            --distinct_phrases;
+          }
+          --total_hits_in_win;
+          ++win_l;
+        }
+        const std::int64_t score = total_hits_in_win > 0 ? (distinct_phrases * 1000 +
+                                                            (total_hits_in_win - distinct_phrases) +
+                                                            (start == 0U ? 120 : 0))
+                                                         : 0;
+        if (score > best_score) {
+          best_score = score;
+          best_start = start;
+          best_end = end;
+        }
       }
     }
   }

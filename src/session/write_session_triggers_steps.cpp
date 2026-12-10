@@ -17,6 +17,7 @@
 #include "modern_sqlite/syntax/parser.hpp"
 #include "write_session_ext.hpp"
 #include "write_session_triggers_internal.hpp"
+#include "write_session_vtab.hpp"
 #include "write_session_without_rowid.hpp"
 
 namespace modern_sqlite::session_detail::trigger_internal {
@@ -76,6 +77,53 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     return ctx_.catalog->FindTable(target.name);
   };
+  const auto try_execute_vtab_dml =
+      [&](ConflictAction effective_conflict) -> std::expected<bool, TriggeredExecutionFailure> {
+    const VirtualTableMutationContext vtab_ctx{
+        .database = ctx_.database,
+        .writer = ctx_.writer,
+        .schema_format = ctx_.schema_format,
+        .catalog = ctx_.catalog,
+        .catalog_generation = ctx_.catalog_generation,
+        .temporary_storage = ctx_.temporary_storage,
+        .interrupted = ctx_.interrupted,
+        .registrations = ctx_.registrations,
+        .extra_databases = ctx_.extra_databases,
+        .tx_state = ctx_.vtab_tx_state,
+        .authorizer = ctx_.authorizer,
+        .limits = ctx_.limits,
+        .vm_limits = ctx_.vm_limits,
+        .reverse_unordered_selects = ctx_.reverse_unordered_selects,
+        .trigger_bind_context = trigger_bind_ctx,
+        .trigger_or_view = trigger_or_view,
+        .conflict_override = effective_conflict,
+    };
+    auto res = TryExecuteTriggeredVirtualTableDml(tree, bound_parameters, vtab_ctx, !is_top_level);
+    if (!res.has_value()) {
+      return std::unexpected(MakeFailure(std::move(res.error().error), res.error().action));
+    }
+    if (!res->has_value()) {
+      return false;
+    }
+    if (is_top_level) {
+      top_level_changes_ += (*res)->changes;
+      if ((*res)->last_insert_rowid.has_value()) {
+        top_level_last_insert_rowid_ = (*res)->last_insert_rowid;
+      }
+    }
+    return true;
+  };
+  const auto prefer_main_vtab_over_table = [&](const ResolvedDmlTarget& target,
+                                               std::optional<TableId> table_id) noexcept {
+    if (table_id.has_value() &&
+        ctx_.catalog->table(*table_id).database_index <= kTempDatabaseIndex) {
+      return false;
+    }
+    if (target.database_index.has_value() && *target.database_index != kMainDatabaseIndex) {
+      return false;
+    }
+    return ctx_.catalog->FindVirtualTable(target.name).has_value();
+  };
   if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
     auto target = ResolveTargetName(tree, ins->table, inside_trigger);
     if (!target.has_value()) {
@@ -102,7 +150,17 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       return PrepareViewInsertFrame(sql, tree, *ins, *view_id, effective_conflict,
                                     param_occurrences, bound_parameters, trigger_bind_ctx);
     }
-    if (const auto table_id = find_target_table(*target); table_id.has_value()) {
+    const auto table_id = find_target_table(*target);
+    if (prefer_main_vtab_over_table(*target, table_id)) {
+      auto vtab_ran = try_execute_vtab_dml(effective_conflict);
+      if (!vtab_ran.has_value()) {
+        return std::unexpected(std::move(vtab_ran.error()));
+      }
+      if (*vtab_ran) {
+        return {};
+      }
+    }
+    if (table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
       const bool has_upsert_or_ret =
           !ins->upserts.empty() || !ins->returning.empty() || ins->alias.has_value();
@@ -184,7 +242,17 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       return PrepareViewUpdateFrame(sql, tree, *upd, *view_id, effective_conflict, updated_cols,
                                     param_occurrences, bound_parameters, trigger_bind_ctx);
     }
-    if (const auto table_id = find_target_table(*target); table_id.has_value()) {
+    const auto table_id = find_target_table(*target);
+    if (prefer_main_vtab_over_table(*target, table_id)) {
+      auto vtab_ran = try_execute_vtab_dml(effective_conflict);
+      if (!vtab_ran.has_value()) {
+        return std::unexpected(std::move(vtab_ran.error()));
+      }
+      if (*vtab_ran) {
+        return {};
+      }
+    }
+    if (table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
       const bool has_complex_upd = !upd->from.empty() || UpdateHasMultiColumnSubquery(tree, *upd);
       const bool has_ret = !upd->returning.empty();
@@ -259,7 +327,20 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       return PrepareViewDeleteFrame(sql, tree, *del, *view_id, param_occurrences, bound_parameters,
                                     trigger_bind_ctx);
     }
-    if (const auto table_id = find_target_table(*target); table_id.has_value()) {
+    const auto table_id = find_target_table(*target);
+    if (prefer_main_vtab_over_table(*target, table_id)) {
+      const ConflictAction effective_conflict = trigger_bind_ctx != nullptr
+                                                    ? trigger_bind_ctx->conflict_override
+                                                    : ConflictAction::Default;
+      auto vtab_ran = try_execute_vtab_dml(effective_conflict);
+      if (!vtab_ran.has_value()) {
+        return std::unexpected(std::move(vtab_ran.error()));
+      }
+      if (*vtab_ran) {
+        return {};
+      }
+    }
+    if (table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
       const bool has_ret = !del->returning.empty();
       if (table.without_rowid || has_ret || table.database_index == kMainDatabaseIndex) {

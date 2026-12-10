@@ -78,7 +78,8 @@ struct PreparedVirtualTableMutation {
 
 [[nodiscard]] Result<std::unique_ptr<PreparedVirtualTableMutation>>
 MaybePrepareVirtualTableMutation(const SyntaxTree& tree, const CatalogSnapshotPtr& catalog,
-                                 const SessionRegistrationSnapshot* registrations);
+                                 const SessionRegistrationSnapshot* registrations,
+                                 const TriggerBindContext* trigger_bind_ctx = nullptr);
 
 struct VirtualTableMutationContext {
   BtreeDatabase* database = nullptr;
@@ -95,6 +96,9 @@ struct VirtualTableMutationContext {
   const SessionLimitsState* limits = nullptr;
   VmLimits vm_limits{};
   bool reverse_unordered_selects = false;
+  const TriggerBindContext* trigger_bind_context = nullptr;
+  const char* trigger_or_view = nullptr;
+  std::optional<ConflictAction> conflict_override{};
 };
 
 struct VirtualTableMutationResult {
@@ -104,7 +108,18 @@ struct VirtualTableMutationResult {
 
 [[nodiscard]] Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     const PreparedVirtualTableMutation& mutation, std::span<const SqlValue> parameters,
-    const VirtualTableMutationContext& ctx, VirtualTableMutationResult* partial_on_fail = nullptr);
+    const VirtualTableMutationContext& ctx, VirtualTableMutationResult* partial_on_fail = nullptr,
+    VmFailureAction* failure_action_out = nullptr);
+
+struct TriggeredVirtualTableDmlFailure {
+  Error error;
+  VmFailureAction action = VmFailureAction::Abort;
+};
+
+[[nodiscard]] std::expected<std::optional<VirtualTableMutationResult>,
+                            TriggeredVirtualTableDmlFailure>
+TryExecuteTriggeredVirtualTableDml(const SyntaxTree& tree, std::span<const SqlValue> parameters,
+                                   const VirtualTableMutationContext& ctx, bool check_authorizer);
 
 struct VirtualTableSavepointRestore {
   int savepoint_id = 0;

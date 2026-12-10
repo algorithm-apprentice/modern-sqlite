@@ -757,6 +757,25 @@ struct WriteStatement::Impl final {
            !extra_statements.empty();
   }
 
+  [[nodiscard]] std::size_t OwnMainWriteStatementCount() const noexcept {
+    if (active_fast_statement.has_value() &&
+        state->coordinator.FastStatementValid(active_fast_statement->token) &&
+        active_fast_statement->access == StatementAccess::Write) {
+      return 1U;
+    }
+    if (active_statement.has_value() && active_statement->valid() &&
+        active_statement->access() == StatementAccess::Write) {
+      return 1U;
+    }
+    return 0U;
+  }
+
+  [[nodiscard]] bool HasOtherActiveWriteStatements() const noexcept {
+    return state->coordinator.active_write_statement_count() > OwnMainWriteStatementCount() ||
+           state->attached_dbs.TotalActiveWriteStatementCount() >
+               extra_statements.ActiveWriteStatementCount();
+  }
+
   void DiscardPendingCompletion() noexcept {
     active_statement.reset();
     active_fast_statement.reset();
@@ -950,13 +969,12 @@ struct WriteStatement::Impl final {
                                  triggered != nullptr ||
                                  (pragma.has_value() && pragma->has_argument) ||
                                  (execution != nullptr && !execution->program->read_only());
-    const std::size_t total_writers = state->coordinator.active_write_statement_count() +
-                                      state->attached_dbs.TotalActiveWriteStatementCount();
+    const bool has_other_writers = HasOtherActiveWriteStatements();
     const std::int64_t final_deferred_fk =
         state->deferred_fk_violations + pending_deferred_fk.value_or(0);
     const std::int64_t final_deferred_imm_fk =
         state->deferred_imm_fk_violations + pending_deferred_imm_fk.value_or(0);
-    if (is_write_commit && state->coordinator.autocommit() && total_writers <= 1U) {
+    if (is_write_commit && state->coordinator.autocommit() && !has_other_writers) {
       if ((final_deferred_fk + final_deferred_imm_fk) != 0) {
         [[maybe_unused]] const Status rb =
             RollbackActiveStatement(ErrorCode::Constraint, StatementRollbackMode::TransactionScope);
@@ -970,6 +988,36 @@ struct WriteStatement::Impl final {
             RollbackActiveStatement(ErrorCode::Constraint, StatementRollbackMode::TransactionScope);
         session_detail::InvokeRollbackHookIfSet(state->tx_hooks);
         return commit_ok;
+      }
+    }
+    const bool sync_commit_vtab = is_write_commit && state->coordinator.autocommit() &&
+                                  !has_other_writers && vtab_mutation == nullptr &&
+                                  !state->vtab_tx.touched.empty();
+    if (sync_commit_vtab) {
+      TransactionWriter* const main_writer =
+          active_fast_statement.has_value()
+              ? active_fast_statement->writer
+              : (active_statement.has_value() ? active_statement->writer() : nullptr);
+      if (main_writer != nullptr) {
+        const std::uint32_t current_schema_format =
+            state->pager != nullptr && state->pager->header() != nullptr
+                ? state->pager->header()->schema_format()
+                : 4U;
+        const auto reg_snap = state->registrations.snapshot();
+        if (auto synced = session_detail::SyncVirtualTableTransaction(
+                state->vtab_tx,
+                session_detail::VirtualTableShadowFlushContext{
+                    .database = state->database,
+                    .writer = main_writer,
+                    .schema_format = current_schema_format,
+                    .catalog = state->catalog,
+                    .registrations = reg_snap.get(),
+                });
+            !synced.has_value()) {
+          [[maybe_unused]] const Status rb = RollbackActiveStatement(
+              synced.error().code(), StatementRollbackMode::TransactionScope);
+          return synced;
+        }
       }
     }
     if (!extra_statements.empty()) {
@@ -993,6 +1041,10 @@ struct WriteStatement::Impl final {
       }
     }
     if (!succeeded.has_value()) {
+      if (sync_commit_vtab && !still_valid && state->coordinator.autocommit() &&
+          state->coordinator.pending_completion() != TransactionCompletionKind::Commit) {
+        session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
+      }
       if (!still_valid) {
         if (pending_changes.has_value()) {
           state->changes = 0;
@@ -1021,6 +1073,15 @@ struct WriteStatement::Impl final {
     if (is_write_commit && state->coordinator.autocommit() &&
         state->coordinator.active_write_statement_count() == 0U &&
         !state->attached_dbs.HasAnyActiveWriteStatement()) {
+      if (sync_commit_vtab) {
+        state->registrations.StampShadowVirtualTableSynced(
+            session_detail::SessionRegistrationTable::ShadowSyncStamp{
+                .data_version = state->pager->data_version(),
+                .mutation_generation = state->mutation_generation,
+            },
+            state->vtab_tx.touched);
+        session_detail::CommitVirtualTableTransaction(state->vtab_tx, state->registrations);
+      }
       state->ResetTransactionForeignKeyState();
       if (state->pager->journal_mode() == JournalMode::Wal) {
         session_detail::InvokeWalHookIfSet(state->tx_hooks, "main",

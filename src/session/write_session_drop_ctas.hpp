@@ -18,6 +18,8 @@
 
 namespace modern_sqlite::session_detail {
 
+struct VirtualTableTransactionState;
+
 struct DropExecutionContext {
   BtreeDatabase* database = nullptr;
   TransactionWriter* writer = nullptr;
@@ -37,6 +39,7 @@ struct DropExecutionContext {
   const SessionRegistrationSnapshot* registrations = nullptr;
   const VmUpdateHook* update_hook = nullptr;
   std::span<const VmAttachedDatabase> extra_databases{};
+  VirtualTableTransactionState* vtab_tx_state = nullptr;
 };
 
 struct DropExecutionOutcome {

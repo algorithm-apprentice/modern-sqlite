@@ -187,8 +187,53 @@ template <typename SessionState>
       .update_hook =
           state.tx_hooks.update_hook.callback != nullptr ? &state.tx_hooks.update_hook : nullptr,
       .extra_databases = extra_databases,
+      .vtab_tx_state = &state.vtab_tx,
   };
 }
+
+constexpr int kStatementTriggerVtabSavepointId = -3;
+
+template <typename SessionState>
+struct StatementVtabSavepointGuard final {
+  SessionState* state = nullptr;
+  int savepoint_id = kStatementTriggerVtabSavepointId;
+  std::size_t created_watermark = 0U;
+  std::size_t dropped_watermark = 0U;
+  bool armed = false;
+
+  void Release() noexcept {
+    if (armed && state != nullptr) {
+      [[maybe_unused]] const Status rel =
+          ReleaseVirtualTableTransaction(state->vtab_tx, savepoint_id);
+      armed = false;
+    }
+  }
+
+  void RollbackAndRelease() noexcept {
+    if (armed && state != nullptr) {
+      const bool tx_still_open = !state->coordinator.autocommit() ||
+                                 state->coordinator.active_write_statement_count() > 0U ||
+                                 state->attached_dbs.HasAnyActiveWriteStatement();
+      if (tx_still_open) {
+        [[maybe_unused]] const Status rb =
+            RollbackToVirtualTableTransaction(state->vtab_tx,
+                                              VirtualTableSavepointRestore{
+                                                  .savepoint_id = savepoint_id,
+                                                  .created_watermark = created_watermark,
+                                                  .dropped_watermark = dropped_watermark,
+                                              },
+                                              state->registrations);
+        [[maybe_unused]] const Status rel =
+            ReleaseVirtualTableTransaction(state->vtab_tx, savepoint_id);
+      }
+      armed = false;
+    }
+  }
+
+  void Disarm() noexcept { armed = false; }
+
+  ~StatementVtabSavepointGuard() noexcept { RollbackAndRelease(); }
+};
 
 struct VersionedDdlDescriptor {
   bool present = false;
@@ -637,6 +682,7 @@ template <typename Statement>
             .label = "DROP",
             .begin_extra_when_any_attached = stmt.state->foreign_keys,
             .write_all_extra_writable = stmt.state->foreign_keys,
+            .sync_shadow_tables = stmt.state->foreign_keys,
         },
         [&]() {
           return stmt.drop_object.has_value()
@@ -672,12 +718,31 @@ template <typename Statement>
         *stmt.state, acquired->target_database, acquired->writer, current_schema_format,
         reg_snap.get(), stmt.extra_statements.vm_views,
         stmt.active_statement.has_value() ? stmt.active_statement->writer() : nullptr);
+    using SessionStateT = std::remove_reference_t<decltype(*stmt.state)>;
+    StatementVtabSavepointGuard<SessionStateT> drop_vtab_sp{
+        .state = stmt.state.get(),
+        .savepoint_id = kStatementTriggerVtabSavepointId,
+        .created_watermark = stmt.state->vtab_tx.pending_created.size(),
+        .dropped_watermark = stmt.state->vtab_tx.pending_dropped.size(),
+        .armed = false,
+    };
+    if (stmt.state->foreign_keys &&
+        (!acquired->was_autocommit || stmt.HasOtherActiveWriteStatements())) {
+      if (auto vsp =
+              SavepointVirtualTableTransaction(stmt.state->vtab_tx, drop_vtab_sp.savepoint_id);
+          !vsp.has_value()) {
+        return FailRollbackCombined(stmt, std::move(vsp.error()),
+                                    "DROP virtual table savepoint rollback");
+      }
+      drop_vtab_sp.armed = true;
+    }
     auto executed = ExecuteDropObject(*stmt.drop_object, drop_ctx);
     if (!executed.has_value()) {
       const bool was_drop_table =
           stmt.drop_object.has_value() && stmt.drop_object->kind == BoundDropObjectKind::Table;
       const ErrorCode err_code = executed.error().code();
       const Status rolled = stmt.RollbackActiveStatement(err_code);
+      drop_vtab_sp.RollbackAndRelease();
       if (was_drop_table && stmt.state->foreign_keys &&
           (err_code == ErrorCode::Constraint || err_code == ErrorCode::Interrupted ||
            err_code == ErrorCode::OutOfMemory)) {
@@ -693,6 +758,7 @@ template <typename Statement>
     const std::int64_t next_deferred_imm =
         stmt.state->deferred_imm_fk_violations + executed->delta_deferred_imm_fk;
     if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+      drop_vtab_sp.Disarm();
       auto rolled = stmt.FailAndRollback(
           DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
       stmt.state->ResetTransactionForeignKeyState(true);
@@ -713,11 +779,13 @@ template <typename Statement>
     stmt.success_pending = true;
     auto completed = stmt.CompletePendingSuccess();
     if (!completed.has_value()) {
+      drop_vtab_sp.RollbackAndRelease();
       if (!acquired->no_op) {
         InvalidateCatalog(*stmt.state);
       }
       return stmt.Fail(std::move(completed.error()));
     }
+    drop_vtab_sp.Release();
     if (!acquired->no_op) {
       if (drop_is_table) {
         std::erase_if(stmt.state->temp_schema_entries, [&](const TempSchemaEntry& entry) {
@@ -1130,7 +1198,25 @@ template <typename Statement>
         .limits = &stmt.state->limits,
         .update_hook = &stmt.state->tx_hooks.update_hook,
         .vm_limits = stmt.state->limits.vm_limits(),
+        .vtab_tx_state = &stmt.state->vtab_tx,
     };
+    using SessionStateT = std::remove_reference_t<decltype(*stmt.state)>;
+    StatementVtabSavepointGuard<SessionStateT> stmt_vtab_sp{
+        .state = stmt.state.get(),
+        .savepoint_id = kStatementTriggerVtabSavepointId,
+        .created_watermark = stmt.state->vtab_tx.pending_created.size(),
+        .dropped_watermark = stmt.state->vtab_tx.pending_dropped.size(),
+        .armed = false,
+    };
+    if (!stmt.state->coordinator.autocommit() || stmt.HasOtherActiveWriteStatements()) {
+      if (auto vsp =
+              SavepointVirtualTableTransaction(stmt.state->vtab_tx, stmt_vtab_sp.savepoint_id);
+          !vsp.has_value()) {
+        return FailRollbackCombined(stmt, std::move(vsp.error()),
+                                    "triggered virtual table savepoint rollback");
+      }
+      stmt_vtab_sp.armed = true;
+    }
     auto outcome = ExecuteTriggeredMutation(exec_ctx, *stmt.triggered, stmt.triggered_parameters);
     if (!outcome.has_value()) {
       const auto& fail = outcome.error();
@@ -1139,15 +1225,13 @@ template <typename Statement>
       }
       if (fail.error.code() == ErrorCode::Constraint) {
         if (fail.action == VmFailureAction::Fail) {
-          const std::size_t total_writers =
-              stmt.state->coordinator.active_write_statement_count() +
-              stmt.state->attached_dbs.TotalActiveWriteStatementCount();
           const std::int64_t next_deferred =
               stmt.state->deferred_fk_violations + fail.delta_deferred_fk;
           const std::int64_t next_deferred_imm =
               stmt.state->deferred_imm_fk_violations + fail.delta_deferred_imm_fk;
-          if (stmt.state->coordinator.autocommit() && total_writers <= 1U &&
+          if (stmt.state->coordinator.autocommit() && !stmt.HasOtherActiveWriteStatements() &&
               (next_deferred + next_deferred_imm) != 0) {
+            stmt_vtab_sp.Disarm();
             auto rolled = stmt.FailAndRollback(
                 DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
             stmt.state->ResetTransactionForeignKeyState(true);
@@ -1160,12 +1244,15 @@ template <typename Statement>
           stmt.success_pending = true;
           auto completed = stmt.CompletePendingSuccess();
           if (!completed.has_value()) {
+            stmt_vtab_sp.RollbackAndRelease();
             return stmt.Fail(
                 CombineErrors(fail.error, completed.error(), "OR FAIL statement completion"));
           }
+          stmt_vtab_sp.Release();
           return stmt.Fail(fail.error);
         }
         if (fail.action == VmFailureAction::Rollback) {
+          stmt_vtab_sp.Disarm();
           auto rolled = stmt.FailAndRollback(fail.error, StatementRollbackMode::TransactionScope);
           stmt.state->ResetTransactionForeignKeyState(true);
           stmt.state->changes = 0;
@@ -1173,17 +1260,17 @@ template <typename Statement>
         }
       }
       auto rolled = stmt.FailAndRollback(fail.error);
+      stmt_vtab_sp.RollbackAndRelease();
       stmt.state->changes = 0;
       return rolled;
     }
-    const std::size_t total_writers = stmt.state->coordinator.active_write_statement_count() +
-                                      stmt.state->attached_dbs.TotalActiveWriteStatementCount();
     const std::int64_t next_deferred =
         stmt.state->deferred_fk_violations + outcome->delta_deferred_fk;
     const std::int64_t next_deferred_imm =
         stmt.state->deferred_imm_fk_violations + outcome->delta_deferred_imm_fk;
-    if (stmt.state->coordinator.autocommit() && total_writers <= 1U &&
+    if (stmt.state->coordinator.autocommit() && !stmt.HasOtherActiveWriteStatements() &&
         (next_deferred + next_deferred_imm) != 0) {
+      stmt_vtab_sp.Disarm();
       auto rolled = stmt.FailAndRollback(
           DdlStepError(ErrorCode::Constraint, "FOREIGN KEY constraint failed"));
       stmt.state->ResetTransactionForeignKeyState(true);
@@ -1205,14 +1292,20 @@ template <typename Statement>
         sp_released = stmt.active_statement->ReleaseStatementSavepoint();
       }
       if (!sp_released.has_value()) {
-        return stmt.FailAndRollback(std::move(sp_released.error()));
+        auto rolled = stmt.FailAndRollback(std::move(sp_released.error()));
+        stmt_vtab_sp.RollbackAndRelease();
+        return rolled;
       }
       if (!stmt.extra_statements.empty()) {
         auto ex_sp = stmt.extra_statements.ReleaseStatementSavepoints();
         if (!ex_sp.has_value()) {
-          return stmt.FailAndRollback(std::move(ex_sp.error()));
+          auto rolled = stmt.FailAndRollback(std::move(ex_sp.error()));
+          stmt_vtab_sp.RollbackAndRelease();
+          return rolled;
         }
       }
+      stmt_vtab_sp.Release();
+      ++stmt.state->mutation_generation;
       stmt.success_pending = true;
       stmt.returning_rows = std::move(outcome->returning_rows);
       stmt.returning_row_index = 0U;
@@ -1222,8 +1315,10 @@ template <typename Statement>
     stmt.success_pending = true;
     auto completed = stmt.CompletePendingSuccess();
     if (!completed.has_value()) {
+      stmt_vtab_sp.RollbackAndRelease();
       return stmt.Fail(std::move(completed.error()));
     }
+    stmt_vtab_sp.Release();
     stmt.lifecycle = decltype(stmt.lifecycle)::Done;
     return WriteStep::Done;
   });

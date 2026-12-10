@@ -67,6 +67,15 @@ struct ExtraStatementGroup {
   std::vector<VmAttachedDatabase> vm_views{};
 
   [[nodiscard]] bool empty() const noexcept { return statements.empty(); }
+  [[nodiscard]] std::size_t ActiveWriteStatementCount() const noexcept {
+    std::size_t count = 0U;
+    for (const auto& [db_idx, stmt] : statements) {
+      if (stmt.valid() && stmt.access() == StatementAccess::Write) {
+        ++count;
+      }
+    }
+    return count;
+  }
   [[nodiscard]] bool AllValid() const noexcept;
   [[nodiscard]] TransactionWriter* WriterFor(std::uint16_t database_index) noexcept;
   [[nodiscard]] Status ReleaseStatementSavepoints();

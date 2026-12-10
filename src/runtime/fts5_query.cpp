@@ -719,16 +719,13 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
       };
       const std::size_t k_phrases = slots.size();
       std::vector<std::size_t> cursors(k_phrases, 0U);
+      std::vector<std::size_t> marked_up_to(k_phrases, 0U);
       std::vector<std::vector<std::uint8_t>> matched(k_phrases);
-      std::vector<std::size_t> unmarked_slots;
-      unmarked_slots.reserve(k_phrases);
-      std::vector<std::uint8_t> in_unmarked(k_phrases, 1U);
       std::priority_queue<NearHeapEntry, std::vector<NearHeapEntry>, decltype(heap_greater)> heap(
           heap_greater);
       std::uint32_t max_start = 0U;
       for (std::size_t k = 0U; k < k_phrases; ++k) {
         matched[k].assign(slots[k].size(), 0U);
-        unmarked_slots.push_back(k);
         const Fts5MatchHit& h = slots[k][0];
         max_start = std::max(max_start, h.pos_start);
         heap.push(NearHeapEntry{
@@ -741,11 +738,20 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
         const NearHeapEntry top = heap.top();
         const std::uint32_t gap = max_start > top.pos_end ? (max_start - top.pos_end) : 0U;
         if (gap <= node.near_distance) {
-          for (const std::size_t k : unmarked_slots) {
+          const std::uint64_t max_allowed_start = static_cast<std::uint64_t>(top.pos_end) +
+                                                  static_cast<std::uint64_t>(node.near_distance);
+          for (std::size_t k = 0U; k < k_phrases; ++k) {
             matched[k][cursors[k]] = 1U;
-            in_unmarked[k] = 0U;
+            std::size_t scan = std::max(marked_up_to[k], cursors[k] + 1U);
+            while (scan < slots[k].size() &&
+                   static_cast<std::uint64_t>(slots[k][scan].pos_start) <= max_allowed_start) {
+              if (slots[k][scan].pos_end >= top.pos_end) {
+                matched[k][scan] = 1U;
+              }
+              ++scan;
+            }
+            marked_up_to[k] = scan;
           }
-          unmarked_slots.clear();
         }
         if (top.exhausted) {
           break;
@@ -755,10 +761,6 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
         ++cursors[k];
         const Fts5MatchHit& next_h = slots[k][cursors[k]];
         max_start = std::max(max_start, next_h.pos_start);
-        if (in_unmarked[k] == 0U) {
-          in_unmarked[k] = 1U;
-          unmarked_slots.push_back(k);
-        }
         heap.push(NearHeapEntry{
             .pos_end = next_h.pos_end,
             .exhausted = (cursors[k] + 1U >= slots[k].size()),

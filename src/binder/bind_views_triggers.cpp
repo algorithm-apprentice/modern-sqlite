@@ -2237,12 +2237,12 @@ BindExpected<BoundCreateVirtualTable> StatementBinder::RunCreateVirtualTable() {
   if (!module_name.has_value()) {
     return std::unexpected(std::move(module_name.error()));
   }
-  if (catalog_->FindIndex(table_name).has_value()) {
+  if (catalog_->FindIndex(table_name, kMainDatabaseIndex).has_value()) {
     return std::unexpected(
         BinderError(BindErrorCode::TableAlreadyExists, vtab.name.span,
                     "there is already an index named " + std::string{table_name}));
   }
-  const bool exists = catalog_->FindTable(table_name).has_value() ||
+  const bool exists = catalog_->FindTable(table_name, kMainDatabaseIndex).has_value() ||
                       catalog_->FindView(table_name, SchemaScope::Main).has_value() ||
                       catalog_->FindVirtualTable(table_name).has_value();
   if (exists) {
