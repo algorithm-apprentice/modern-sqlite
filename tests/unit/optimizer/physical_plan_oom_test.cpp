@@ -611,9 +611,9 @@ int main(int argc, char* argv[]) try {
   };
   [[maybe_unused]] const BindEnvironment core_environment = BindEnvironment::Core();
   {
-    std::array<std::jthread, 2> workers;
+    std::array<std::thread, 2> workers;
     for (std::size_t catalog_index = 0; catalog_index < workers.size(); ++catalog_index) {
-      workers[catalog_index] = std::jthread([&, catalog_index] {
+      workers[catalog_index] = std::thread([&, catalog_index] {
         registered_allocation_thread = true;
         try {
           advanced_results[catalog_index].passed = verify_advanced(catalog_index);

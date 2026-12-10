@@ -1011,7 +1011,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         source = (
             REPOSITORY_ROOT / "tests/unit/lowering/plan_lowering_oom_test.cpp"
         ).read_text(encoding="utf-8")
-        self.assertIn("std::array<std::jthread, 2> workers", source)
+        self.assertIn("std::array<std::thread, 2> workers", source)
         self.assertIn("static_assert(case_count == 186U)", source)
         self.assertIn("failure < allocation_count", source)
         self.assertIn("item.prefixes != item.allocations", source)

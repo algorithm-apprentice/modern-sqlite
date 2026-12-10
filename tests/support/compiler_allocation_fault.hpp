@@ -60,7 +60,7 @@ template <typename AdditionalIsolationCheck>
   const auto* main_failure = &failing_allocation;
   const auto* main_injection = &inject_failure;
   bool verified = false;
-  std::jthread worker([&] {
+  std::thread worker([&] {
     if (&allocation_index == main_index || &failing_allocation == main_failure ||
         &inject_failure == main_injection || !additional_isolation()) {
       std::fprintf(stderr, "%s OOM worker shares the main allocation domain\n", owner_name);
