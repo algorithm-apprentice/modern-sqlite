@@ -273,7 +273,10 @@ TEST(CApiLoadExtensionTest, LoadableC11ExtensionFunctionsVtabAndCloseLifecycle) 
       << (errmsg != nullptr ? errmsg : "");
   EXPECT_EQ(QueryScalarText(db, "SELECT ext_perm_tag()"), "loaded-permanently");
 
-  // Verify sqlite3_close_v2 zombie cleanup with user statement + vtab cached statements.
+  // Verify sqlite3_close_v2 zombie cleanup with user statement + active vtab cached statements.
+  ExecSql(db, "CREATE VIRTUAL TABLE kv2 USING ext_kv");
+  ExecSql(db, "INSERT INTO kv2(rowid, k, v) VALUES (1, 'z', 99)");
+  ExecSql(db, "DELETE FROM kv2 WHERE rowid = 1");
   ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT ext_perm_tag()", -1, &user_stmt, nullptr), SQLITE_OK);
   ASSERT_EQ(sqlite3_close_v2(db), SQLITE_OK);
   ASSERT_EQ(sqlite3_finalize(user_stmt), SQLITE_OK);

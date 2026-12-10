@@ -486,8 +486,19 @@ void SessionRegistrationTable::DisconnectAllVirtualTables() noexcept {
   } catch (...) {
     snapshot_ = fallback_snapshot_;
   }
-  // previous_connected and previous_epon destroy here, invoking xDisconnect while snapshot_ is
-  // guaranteed non-null and no longer retains any virtual table references.
+  // Explicitly disconnect every virtual table so xDisconnect finalizes cached sqlite3_stmt
+  // handles (which may hold an older SessionRegistrationSnapshot referencing this virtual table),
+  // breaking any shared_ptr cycle before previous_connected/previous_epon destroy.
+  for (const ConnectedVirtualTableRecord& rec : previous_connected) {
+    if (rec.entry.instance != nullptr) {
+      rec.entry.instance->Disconnect();
+    }
+  }
+  for (const auto& [name, inst] : previous_epon) {
+    if (inst != nullptr) {
+      inst->Disconnect();
+    }
+  }
 }
 
 std::shared_ptr<VirtualTableModule> SessionRegistrationTable::FindModule(

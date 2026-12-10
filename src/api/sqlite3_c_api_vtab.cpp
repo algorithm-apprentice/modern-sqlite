@@ -205,13 +205,15 @@ class CVtabInstance final : public VirtualTable,
   CVtabInstance(CVtabInstance&&) = delete;
   CVtabInstance& operator=(CVtabInstance&&) = delete;
 
-  ~CVtabInstance() override {
+  ~CVtabInstance() override { Disconnect(); }
+
+  void Disconnect() noexcept override {
     if (vtab_ != nullptr && owner_ != nullptr) {
+      sqlite3_vtab* const raw = std::exchange(vtab_, nullptr);
       if (owner_->callbacks.xDisconnect != nullptr) {
         const ScopedVtabCallbackDepth cb_guard{owner_->db};
-        [[maybe_unused]] const int rc = owner_->callbacks.xDisconnect(vtab_);
+        [[maybe_unused]] const int rc = owner_->callbacks.xDisconnect(raw);
       }
-      vtab_ = nullptr;
     }
   }
 

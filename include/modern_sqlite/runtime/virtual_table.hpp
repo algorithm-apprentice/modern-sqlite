@@ -218,6 +218,7 @@ class VirtualTable {
         Error::Create(ErrorCode::Generic, "virtual table does not support RENAME"));
   }
   [[nodiscard]] virtual Status Destroy() { return {}; }
+  virtual void Disconnect() noexcept {}
 
   [[nodiscard]] virtual bool uses_shadow_tables() const noexcept { return false; }
   [[nodiscard]] virtual VirtualTableShadowPersistence shadow_persistence() const { return {}; }

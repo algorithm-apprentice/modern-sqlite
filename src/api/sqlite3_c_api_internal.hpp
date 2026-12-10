@@ -339,6 +339,10 @@ struct sqlite3 final {
     if (session.has_value()) {
       session->DisconnectAllVirtualTables();
     }
+    while (!statements.empty()) {
+      const std::unique_ptr<sqlite3_stmt> lingering{statements.back()};
+      statements.pop_back();
+    }
     session.reset();
     for (ClientDataEntry& entry : client_data) {
       if (entry.destructor != nullptr && entry.data != nullptr) {
