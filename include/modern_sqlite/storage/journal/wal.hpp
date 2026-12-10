@@ -16,6 +16,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/platform/vfs.hpp"
 #include "modern_sqlite/storage/journal/wal_format.hpp"
+#include "modern_sqlite/storage/page_bitvec.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
 
 namespace modern_sqlite {
@@ -23,6 +24,15 @@ namespace modern_sqlite {
 struct WalFrameWrite {
   PageNumber page_number{1};
   ByteView bytes;
+};
+
+struct WalConcurrentCommitValidation {
+  bool other_committed = false;
+  bool other_wrote_page1 = false;
+  bool other_written_pages_overflow = false;
+  std::uint32_t live_page_count = 0;
+  std::uint32_t live_page1_frame = 0;
+  std::vector<PageNumber> other_written_pages{};
 };
 
 struct WalSavepoint {
@@ -51,7 +61,8 @@ class Wal final {
   ~Wal();
 
   [[nodiscard]] Status BeginReadTransaction(bool& snapshot_changed, bool use_wal = false,
-                                            const std::atomic<bool>* interrupt_flag = nullptr);
+                                            const std::atomic<bool>* interrupt_flag = nullptr,
+                                            bool for_concurrent = false);
   // Zero-Result steady-state fast path when the WAL-index header is unchanged and uncontended.
   [[nodiscard]] bool TryBeginReadTransactionUnchangedFast() noexcept;
   [[nodiscard]] Status EndReadTransaction();
@@ -61,6 +72,11 @@ class Wal final {
   [[nodiscard]] Status ReadFrame(std::uint32_t frame_number, MutableByteView output);
 
   [[nodiscard]] Status BeginWriteTransaction();
+  [[nodiscard]] Result<WalConcurrentCommitValidation> BeginConcurrentCommit(
+      const PageBitvec* touched_pages, bool read_page1, bool dirty_page1, bool image_size_changed,
+      std::uint32_t snapshot_page_count);
+  [[nodiscard]] Status AbortConcurrentCommit();
+  [[nodiscard]] Status UndoConcurrentCommit();
   [[nodiscard]] Status EndWriteTransaction();
 
   [[nodiscard]] WalSavepoint Savepoint() const noexcept;
@@ -81,6 +97,7 @@ class Wal final {
   void SetPageSizeIfEmpty(ByteCount page_size) noexcept;
 
   [[nodiscard]] bool in_read_transaction() const noexcept { return read_lock_ >= 0; }
+  [[nodiscard]] bool holds_wal_read_mark_slot() const noexcept { return read_lock_ > 0; }
   [[nodiscard]] bool in_write_transaction() const noexcept { return write_lock_; }
   [[nodiscard]] bool heap_shm_mode() const noexcept { return heap_shm_mode_; }
   [[nodiscard]] bool has_readable_frames() const noexcept {
@@ -192,6 +209,7 @@ class Wal final {
   std::uint32_t checkpoint_sequence_ = 0;
   WalIndexHeader hdr_{};
   WalIndexHeader write_start_hdr_{};
+  WalIndexHeader concurrent_commit_snapshot_hdr_{};
   std::array<std::uint32_t, kWalIndexHdrSize / sizeof(std::uint32_t)> cached_hdr_words_{};
   std::optional<HeapWalFingerprint> heap_wal_fingerprint_{};
   std::vector<ByteBuffer> heap_shm_regions_;

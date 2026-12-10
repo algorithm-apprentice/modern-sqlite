@@ -32,6 +32,7 @@ enum class TransactionMode : std::uint8_t {
   Deferred,
   Immediate,
   Exclusive,
+  Concurrent,
 };
 
 enum class TransactionState : std::uint8_t {

@@ -309,12 +309,13 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   auto stepped = pStmt->statement->Step();
   if (!stepped.has_value()) {
     const int rc = MapErrorCode(stepped.error().code());
-    pStmt->last_rc = rc;
     pStmt->db->SetError(rc, stepped.error().message());
+    const int reported_rc = pStmt->db->extended_result_codes ? pStmt->db->last_error_code : rc;
+    pStmt->last_rc = reported_rc;
     if (pStmt->trace_active) {
       EmitTraceProfileEnd(*pStmt);
     }
-    return rc;
+    return reported_rc;
   }
   pStmt->last_rc = SQLITE_OK;
   pStmt->db->SetOk();

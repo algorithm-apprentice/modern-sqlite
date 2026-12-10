@@ -1490,6 +1490,8 @@ template <typename Statement>
             mode = TransactionMode::Immediate;
           } else if (command.mode == BeginTransactionMode::Exclusive) {
             mode = TransactionMode::Exclusive;
+          } else if (command.mode == BeginTransactionMode::Concurrent) {
+            mode = TransactionMode::Concurrent;
           }
           Status begun = stmt.state->coordinator.Begin(mode);
           if (begun.has_value()) {

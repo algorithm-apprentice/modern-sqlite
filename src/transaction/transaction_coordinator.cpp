@@ -432,7 +432,7 @@ class CoordinatorState final {
     return error;
   }
 
-  [[nodiscard]] Status BeginFreshWriteTransaction(bool acquire_exclusive) {
+  [[nodiscard]] Status BeginFreshWriteTransaction(bool acquire_exclusive, bool concurrent = false) {
     std::uint32_t busy_attempts = 0;
     while (true) {
       auto begun_read = pager_->BeginRead(busy_attempts);
@@ -440,7 +440,7 @@ class CoordinatorState final {
         return begun_read;
       }
       ++counters_.pager_read_begins;
-      auto begun_write = pager_->BeginWrite();
+      auto begun_write = concurrent ? pager_->BeginConcurrentWrite() : pager_->BeginWrite();
       if (begun_write.has_value()) {
         ++counters_.pager_write_begins;
         if (!acquire_exclusive) {
@@ -494,6 +494,14 @@ class CoordinatorState final {
     }
     switch (mode) {
       case TransactionMode::Deferred:
+        transaction_state_ = TransactionState::Explicit;
+        return {};
+      case TransactionMode::Concurrent:
+        if (pager_->journal_mode() == JournalMode::Wal && pager_->state() == PagerState::Open &&
+            !HasAnyActiveStatement()) {
+          concurrent_transaction_ = true;
+          pager_->ArmConcurrentTransaction();
+        }
         transaction_state_ = TransactionState::Explicit;
         return {};
       case TransactionMode::Immediate:
@@ -711,14 +719,14 @@ class CoordinatorState final {
     const bool had_active_writers = active_write_count_ > 0U;
     const bool started_new_write_from_reader = !began_read && !pager_->in_write_transaction();
     if (began_read) {
-      auto begun = BeginFreshWriteTransaction(false);
+      auto begun = BeginFreshWriteTransaction(false, concurrent_transaction_);
       if (!begun.has_value()) {
         return begun;
       }
     } else if (started_new_write_from_reader) {
-      // Explicit DEFERRED transaction or active autocommit read statement holding SHARED:
-      // do not drop SHARED or wait on busy handler to avoid an upgrade deadlock.
-      auto write = pager_->BeginWrite();
+      // Explicit DEFERRED/CONCURRENT transaction or active autocommit read statement holding
+      // SHARED: do not drop SHARED or wait on busy handler to avoid an upgrade deadlock.
+      auto write = concurrent_transaction_ ? pager_->BeginConcurrentWrite() : pager_->BeginWrite();
       if (!write.has_value()) {
         return write;
       }
@@ -1669,6 +1677,10 @@ class CoordinatorState final {
     savepoints_.clear();
     transaction_state_ = TransactionState::Autocommit;
     terminal_phase_ = TerminalPhase::None;
+    concurrent_transaction_ = false;
+    if (pager_->concurrent_tracking() && !pager_->in_write_transaction()) {
+      pager_->DisarmConcurrentTransaction();
+    }
     schema_changed_ = false;
     rollback_attempt_ = {};
   }
@@ -1685,6 +1697,7 @@ class CoordinatorState final {
   std::uint64_t next_statement_token_ = 0;
   TransactionState transaction_state_ = TransactionState::Autocommit;
   TerminalPhase terminal_phase_ = TerminalPhase::None;
+  bool concurrent_transaction_ = false;
   bool schema_changed_ = false;
   bool schema_reset_pending_ = false;
   RollbackAttempt rollback_attempt_;

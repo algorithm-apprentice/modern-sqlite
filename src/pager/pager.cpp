@@ -644,8 +644,13 @@ Status Pager::ValidatePageNumber(PageNumber page_number) const {
 }
 
 std::optional<ReadPagePin> Pager::TryReadCachedPage(PageNumber page_number) noexcept {
-  if (page_number.value() != 0U && page_number.value() <= current_page_count_ &&
-      page_number.value() != cached_locking_page_ && cached_locking_page_ != 0U &&
+  const std::uint32_t pg = page_number.value();
+  const bool concurrent_ok =
+      !concurrent_tracking_ ||
+      (pg != 1U && pg <= concurrent_snapshot_page_count_ && concurrent_touched_pages_.has_value() &&
+       concurrent_touched_pages_->Test(page_number));
+  if (concurrent_ok && pg != 0U && pg <= current_page_count_ && pg != cached_locking_page_ &&
+      cached_locking_page_ != 0U &&
       (state_ == PagerState::Reader ||
        (state_ == PagerState::WriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
         !write_failure_code().has_value() && cache_ != nullptr &&
@@ -664,6 +669,12 @@ Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
        (state_ == PagerState::WriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
         !write_failure_code().has_value() && cache_ != nullptr &&
         (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
+    if (concurrent_tracking_) {
+      auto recorded = RecordConcurrentTouch(page_number, false);
+      if (!recorded.has_value()) {
+        return std::unexpected(std::move(recorded.error()));
+      }
+    }
     if (auto hit = cache_->TryLookupFast(page_number); hit.has_value()) {
       return ReadPagePin{std::move(*hit)};
     }
@@ -678,6 +689,12 @@ Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
   if (!valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
+  if (concurrent_tracking_) {
+    auto recorded = RecordConcurrentTouch(page_number, false);
+    if (!recorded.has_value()) {
+      return std::unexpected(std::move(recorded.error()));
+    }
+  }
   if (in_write_transaction()) {
     auto pressure = MaintainCachePressure();
     if (!pressure.has_value()) {
@@ -685,6 +702,24 @@ Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
     }
   }
   auto pin = AcquirePage(page_number, false);
+  if (!pin.has_value()) {
+    return std::unexpected(std::move(pin.error()));
+  }
+  return ReadPagePin{std::move(*pin)};
+}
+
+Result<ReadPagePin> Pager::ReadPage1WithoutConcurrentSchemaMark() {
+  auto valid = ValidatePageNumber(PageNumber{1});
+  if (!valid.has_value()) {
+    return std::unexpected(std::move(valid.error()));
+  }
+  if (in_write_transaction()) {
+    auto pressure = MaintainCachePressure();
+    if (!pressure.has_value()) {
+      return std::unexpected(std::move(pressure.error()));
+    }
+  }
+  auto pin = AcquirePage(PageNumber{1}, false);
   if (!pin.has_value()) {
     return std::unexpected(std::move(pin.error()));
   }
