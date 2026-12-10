@@ -631,6 +631,17 @@ class TriggerExecutor final {
   std::vector<std::vector<SqlValue>> returning_rows_{};
 };
 
+[[nodiscard]] inline std::optional<SchemaScope> TableTriggerScope(
+    const CatalogTable& table) noexcept {
+  if (table.database_index == kMainDatabaseIndex) {
+    return SchemaScope::Main;
+  }
+  if (table.database_index == kTempDatabaseIndex) {
+    return SchemaScope::Temp;
+  }
+  return std::nullopt;
+}
+
 }  // namespace modern_sqlite::session_detail::trigger_internal
 
 #endif  // MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_TRIGGERS_INTERNAL_HPP_

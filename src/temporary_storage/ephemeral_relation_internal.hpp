@@ -20,7 +20,9 @@
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
+#include "temporary_storage_internal.hpp"
 
 namespace modern_sqlite::ephemeral_detail {
 
@@ -401,5 +403,181 @@ struct EphemeralMemoryBackend {
 }
 
 }  // namespace modern_sqlite::ephemeral_detail
+
+namespace modern_sqlite {
+
+struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
+  static constexpr std::uint32_t kEmptyBucket = std::numeric_limits<std::uint32_t>::max();
+  static constexpr std::uint32_t kTombstoneBucket = kEmptyBucket - 1U;
+
+  using Slab = ephemeral_detail::EphemeralSlab;
+  using MemoryEntry = ephemeral_detail::EphemeralMemoryEntry;
+  using MemoryBackend = ephemeral_detail::EphemeralMemoryBackend;
+
+  struct BtreeBackend {
+    explicit BtreeBackend(temporary_storage_detail::RelationRootLease owned_root) noexcept
+        : root(std::move(owned_root)) {}
+
+    temporary_storage_detail::RelationRootLease root;
+    std::optional<IndexBtreeCursor> cursor;
+    ByteBuffer current_record;
+    std::size_t current_bytes = 0;
+  };
+
+  struct ProbeResult {
+    std::optional<std::uint32_t> found_entry;
+    std::size_t insert_slot = 0;
+    bool reused_tombstone = false;
+  };
+
+  Impl(EphemeralRelationDescriptor owned_descriptor,
+       StatementTemporaryStorage& statement_storage) noexcept
+      : descriptor(std::move(owned_descriptor)),
+        statement_state(
+            &temporary_storage_detail::StatementStorageAccess::State(statement_storage)),
+        physical_file_mode(statement_storage.file_spill_enabled()) {}
+
+  ~Impl() override {
+    ClearPosition();
+    ReleaseMemoryBackend();
+    memory_account.reset();
+  }
+
+  [[nodiscard]] ByteCount reclaimable_bytes() const noexcept override {
+    if (!physical_file_mode || !memory.has_value() ||
+        (state != EphemeralRelationState::Writing &&
+         state != EphemeralRelationState::LookupReady)) {
+      return ByteCount{0};
+    }
+    return ByteCount{memory->accounted_bytes};
+  }
+
+  [[nodiscard]] Status SpillForPressure() override {
+    if (!physical_file_mode || !memory.has_value() ||
+        (state != EphemeralRelationState::Writing &&
+         state != EphemeralRelationState::LookupReady)) {
+      return std::unexpected(
+          ephemeral_detail::Misuse("ephemeral relation cannot spill in its current state"));
+    }
+    return SpillMemoryToBtree();
+  }
+
+  [[nodiscard]] bool has_btree() const noexcept { return btree.has_value(); }
+
+  [[nodiscard]] bool has_memory() const noexcept { return memory.has_value(); }
+
+  [[nodiscard]] MemoryBackend& Memory() noexcept {
+    if (!memory.has_value()) {
+      std::terminate();
+    }
+    return *memory;
+  }
+
+  [[nodiscard]] const MemoryBackend& Memory() const noexcept {
+    if (!memory.has_value()) {
+      std::terminate();
+    }
+    return *memory;
+  }
+
+  [[nodiscard]] bool file_backed() const noexcept { return physical_file_mode && has_btree(); }
+
+  [[nodiscard]] BtreeBackend& Btree() noexcept {
+    if (!btree.has_value()) {
+      std::terminate();
+    }
+    return *btree;
+  }
+
+  [[nodiscard]] const BtreeBackend& Btree() const noexcept {
+    if (!btree.has_value()) {
+      std::terminate();
+    }
+    return *btree;
+  }
+
+  [[nodiscard]] TemporaryMemoryAccount& Account() noexcept {
+    if (!memory_account.has_value()) {
+      std::terminate();
+    }
+    return *memory_account;
+  }
+
+  [[nodiscard]] const TemporaryMemoryAccount& Account() const noexcept {
+    if (!memory_account.has_value()) {
+      std::terminate();
+    }
+    return *memory_account;
+  }
+
+  [[nodiscard]] Result<void> CheckStorage() const {
+    if (temporary_storage_detail::StatementStorageAccess::Failed(*statement_state)) {
+      return std::unexpected(ephemeral_detail::Misuse("statement temporary storage is failed"));
+    }
+    return {};
+  }
+
+  void MarkStatementFailed() noexcept {
+    temporary_storage_detail::StatementStorageAccess::MarkFailed(*statement_state);
+  }
+
+  void MarkBtreeFailure() noexcept {
+    if (btree.has_value()) {
+      btree->root.MarkStatementFailed();
+    } else {
+      MarkStatementFailed();
+    }
+  }
+
+  void ReleaseMemoryBackend() noexcept;
+  [[nodiscard]] Status ReserveMemoryDelta(MemoryBackend& mem, std::size_t delta);
+  [[nodiscard]] Result<MutableByteView> AllocateInSlab(MemoryBackend& mem, std::size_t size);
+  [[nodiscard]] Status EnsureHashTableCapacity(MemoryBackend& mem);
+  [[nodiscard]] Result<ProbeResult> ProbeMemoryRecord(const MemoryBackend& mem,
+                                                      const RecordView& key_view,
+                                                      std::uint64_t hash) const;
+  [[nodiscard]] Result<bool> ContainsMemoryValues(const MemoryBackend& mem,
+                                                  std::span<const SqlValue> key) const;
+  [[nodiscard]] Status SpillMemoryToBtree();
+  [[nodiscard]] Result<ProbeResult> ProbeMemoryValues(const MemoryBackend& mem,
+                                                      std::span<const SqlValue> key,
+                                                      std::uint64_t hash) const;
+  [[nodiscard]] Result<EphemeralInsertResult> InsertMemoryValues(std::span<const SqlValue> values,
+                                                                 EphemeralInsertMode mode);
+  [[nodiscard]] Result<EphemeralInsertResult> InsertMemory(ByteView record, const RecordView& view,
+                                                           EphemeralInsertMode mode);
+  [[nodiscard]] Status LoadMemoryCurrent(ByteView bytes);
+  [[nodiscard]] Status EnsureBtree();
+  void ClearBtreeCurrent() noexcept;
+  void ClearPosition() noexcept;
+  [[nodiscard]] Result<bool> EnsureMemoryLookupIndex(MemoryBackend& mem, std::size_t prefix_width);
+  [[nodiscard]] Result<bool> MatchMemoryLookupPrefix(ByteView entry_bytes,
+                                                     std::span<const SqlValue> key) const;
+  [[nodiscard]] Result<void> LoadBtreeCurrent();
+  [[nodiscard]] Result<IndexBtreeCursor*> OpenBtreeCursor();
+  [[nodiscard]] Result<bool> AdvancePosition();
+  [[nodiscard]] Result<std::weak_ordering> CompareCurrentPrefix(std::span<const SqlValue> key);
+  [[nodiscard]] Result<bool> SeekBtreeKey(std::span<const SqlValue> key);
+  [[nodiscard]] Status LoadNullPresence();
+  [[nodiscard]] Result<EphemeralInsertResult> InsertBtree(ByteView record,
+                                                          EphemeralInsertMode mode);
+
+  EphemeralRelationDescriptor descriptor;
+  temporary_storage_detail::StatementState* statement_state;
+  bool physical_file_mode;
+  bool memory_eligible = false;
+  std::vector<ephemeral_detail::BuiltinHashCollation> hash_collations;
+  std::optional<MemoryBackend> memory;
+  std::optional<BtreeBackend> btree;
+  std::optional<RecordView> current_view;
+  std::vector<SqlValue> append_scratch;
+  std::size_t count = 0;
+  std::int64_t next_sequence = 0;
+  bool has_null_key = false;
+  EphemeralRelationState state = EphemeralRelationState::Writing;
+  std::optional<TemporaryMemoryAccount> memory_account;
+};
+
+}  // namespace modern_sqlite
 
 #endif  // MODERN_SQLITE_SRC_TEMPORARY_STORAGE_EPHEMERAL_RELATION_INTERNAL_HPP_
