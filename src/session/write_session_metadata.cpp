@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -9,11 +10,14 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/syntax/parser.hpp"
 #include "write_session_state.hpp"
 
 namespace modern_sqlite {
@@ -559,6 +563,70 @@ Status WriteSession::RemoveCollation(std::string_view name) {
   }
   state_->prepared_cache.Clear();
   return state_->registrations.RemoveCollation(name);
+}
+
+void WriteSession::SetCollationNeededCallback(CollationNeededCallback callback,
+                                              void* user_data) noexcept {
+  if (!valid()) {
+    return;
+  }
+  state_->collation_needed_callback = callback;
+  state_->collation_needed_user_data = callback != nullptr ? user_data : nullptr;
+}
+
+BindStatementResult WriteSession::State::BindWithCollationNeededRetry(
+    SyntaxTree tree, std::shared_ptr<const session_detail::SessionRegistrationSnapshot>& reg_snap) {
+  std::string retry_sql;
+  if (collation_needed_callback != nullptr) {
+    try {
+      retry_sql.assign(tree.source().bytes());
+    } catch (const std::bad_alloc&) {
+      retry_sql.clear();
+    }
+  }
+  auto bound = BindStatement(
+      std::move(tree), catalog,
+      reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
+  if (bound.has_value() || bound.error().code != BindErrorCode::NoSuchCollation ||
+      collation_needed_callback == nullptr || retry_sql.empty()) {
+    return bound;
+  }
+  constexpr std::string_view kPrefix = "no such collation sequence: ";
+  std::vector<std::string> requested_collations;
+  while (!bound.has_value() && bound.error().code == BindErrorCode::NoSuchCollation &&
+         requested_collations.size() < 64U) {
+    const std::string_view msg = bound.error().detail;
+    if (msg.size() <= kPrefix.size() || !msg.starts_with(kPrefix)) {
+      break;
+    }
+    const std::string_view missing = msg.substr(kPrefix.size());
+    const bool already_requested = std::ranges::any_of(
+        requested_collations,
+        [&](const std::string& prev) { return CatalogNamesEqual(prev, missing); });
+    if (already_requested) {
+      break;
+    }
+    try {
+      requested_collations.emplace_back(missing);
+    } catch (const std::bad_alloc&) {
+      break;
+    }
+    const auto cb = collation_needed_callback;
+    void* const arg = collation_needed_user_data;
+    if (cb == nullptr) {
+      break;
+    }
+    cb(arg, missing);
+    reg_snap = registrations.snapshot();
+    auto reparsed = ParseOne(Utf8View{retry_sql});
+    if (!reparsed.has_value() || !reparsed->tree.has_value()) {
+      break;
+    }
+    bound = BindStatement(
+        std::move(*reparsed->tree), catalog,
+        reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
+  }
+  return bound;
 }
 
 Status WriteSession::RegisterVirtualTableModule(std::shared_ptr<VirtualTableModule> module) {

@@ -245,18 +245,62 @@ void ToggleBoolConfig(bool& field, int arg, int* out) noexcept {
   }
 }
 
+void InvokeCollationNeededBridge(void* user_data, std::string_view collation_name) {
+  auto* const db = static_cast<sqlite3*>(user_data);
+  if (db == nullptr) {
+    return;
+  }
+  try {
+    if (db->collation_needed_utf8 != nullptr) {
+      const auto cb = db->collation_needed_utf8;
+      void* const arg = db->collation_needed_arg;
+      const std::string name_z{collation_name};
+      cb(arg, db, SQLITE_UTF8, name_z.c_str());
+    } else if (db->collation_needed_utf16 != nullptr) {
+      const auto cb = db->collation_needed_utf16;
+      void* const arg = db->collation_needed_arg;
+      const std::u16string name_u16 = Utf8ToUtf16(collation_name);
+      cb(arg, db, SQLITE_UTF8, name_u16.c_str());
+    }
+  } catch (const std::bad_alloc&) {
+    return;
+  }
+}
+
 }  // namespace
 
 void EmitTraceStmtStart(sqlite3_stmt& stmt) noexcept {
   const sqlite3* const db = stmt.db;
-  if (db == nullptr || db->trace_callback == nullptr || db->trace_mask == 0U) {
+  if (db == nullptr) {
+    return;
+  }
+  const bool has_v2 = db->trace_callback != nullptr && db->trace_mask != 0U;
+  const bool has_legacy_trace = db->legacy_trace_cb != nullptr;
+  const bool has_legacy_profile = db->legacy_profile_cb != nullptr;
+  if (!has_v2 && !has_legacy_trace && !has_legacy_profile) {
     return;
   }
   stmt.trace_active = true;
-  if ((db->trace_mask & static_cast<unsigned>(SQLITE_TRACE_PROFILE)) != 0U) {
+  if ((has_v2 && (db->trace_mask & static_cast<unsigned>(SQLITE_TRACE_PROFILE)) != 0U) ||
+      has_legacy_profile) {
+    stmt.profile_active = true;
     stmt.trace_start_ns = SteadyNowNs();
+  } else {
+    stmt.profile_active = false;
+    stmt.trace_start_ns = 0;
   }
-  if ((db->trace_mask & static_cast<unsigned>(SQLITE_TRACE_STMT)) != 0U) {
+  if (has_legacy_trace) {
+    const auto cb = db->legacy_trace_cb;
+    void* const arg = db->trace_ctx;
+    char* const expanded = sqlite3_expanded_sql(&stmt);
+    if (expanded != nullptr) {
+      cb(arg, expanded);
+      sqlite3_free(expanded);
+    } else {
+      const char* const sql = sqlite3_sql(&stmt);
+      cb(arg, sql != nullptr ? sql : "");
+    }
+  } else if (has_v2 && (db->trace_mask & static_cast<unsigned>(SQLITE_TRACE_STMT)) != 0U) {
     const auto cb = db->trace_callback;
     void* const ctx = db->trace_ctx;
     const char* const sql = sqlite3_sql(&stmt);
@@ -278,16 +322,34 @@ void EmitTraceRow(sqlite3_stmt& stmt) noexcept {
 
 void EmitTraceProfileEnd(sqlite3_stmt& stmt) noexcept {
   stmt.trace_active = false;
-  const sqlite3* const db = stmt.db;
-  if (db == nullptr || db->trace_callback == nullptr ||
-      (db->trace_mask & static_cast<unsigned>(SQLITE_TRACE_PROFILE)) == 0U) {
+  const bool was_profile_active = stmt.profile_active;
+  stmt.profile_active = false;
+  if (!was_profile_active) {
     return;
   }
-  const auto cb = db->trace_callback;
-  void* const ctx = db->trace_ctx;
+  const sqlite3* const db = stmt.db;
+  if (db == nullptr) {
+    return;
+  }
+  const bool has_v2_prof = db->trace_callback != nullptr &&
+                           (db->trace_mask & static_cast<unsigned>(SQLITE_TRACE_PROFILE)) != 0U;
+  const bool has_legacy_prof = db->legacy_profile_cb != nullptr;
+  if (!has_v2_prof && !has_legacy_prof) {
+    return;
+  }
   sqlite3_int64 elapsed_ns =
       std::max<sqlite3_int64>(0, static_cast<sqlite3_int64>(SteadyNowNs() - stmt.trace_start_ns));
-  cb(static_cast<unsigned>(SQLITE_TRACE_PROFILE), ctx, &stmt, &elapsed_ns);
+  if (has_legacy_prof) {
+    const auto cb = db->legacy_profile_cb;
+    void* const arg = db->legacy_profile_arg;
+    const char* const sql = sqlite3_sql(&stmt);
+    cb(arg, sql != nullptr ? sql : "", static_cast<sqlite3_uint64>(elapsed_ns));
+  }
+  if (has_v2_prof) {
+    const auto cb = db->trace_callback;
+    void* const ctx = db->trace_ctx;
+    cb(static_cast<unsigned>(SQLITE_TRACE_PROFILE), ctx, &stmt, &elapsed_ns);
+  }
 }
 
 int HandleDbConfigOption(sqlite3& db, WriteSession& session,
@@ -473,21 +535,81 @@ int sqlite3_create_window_function(sqlite3* db, const char* zFunctionName,
   }
 }
 
+void* sqlite3_trace(sqlite3* db, void (*xTrace)(void*, const char*), void* pArg) {
+  const DbLockGuard lock{db};
+  if (!IsUsableDb(db)) {
+    return nullptr;
+  }
+  void* const prev = db->trace_ctx;
+  db->trace_mask = 0U;
+  db->trace_callback = nullptr;
+  db->trace_ctx = pArg;
+  db->legacy_trace_cb = xTrace;
+  db->legacy_profile_cb = nullptr;
+  return prev;
+}
+
+void* sqlite3_profile(sqlite3* db, void (*xProfile)(void*, const char*, sqlite3_uint64),
+                      void* pArg) {
+  const DbLockGuard lock{db};
+  if (!IsUsableDb(db)) {
+    return nullptr;
+  }
+  void* const prev = db->legacy_profile_arg;
+  db->legacy_trace_cb = nullptr;
+  db->legacy_profile_cb = xProfile;
+  db->legacy_profile_arg = pArg;
+  return prev;
+}
+
 int sqlite3_trace_v2(sqlite3* db, unsigned uMask, int (*xCallback)(unsigned, void*, void*, void*),
                      void* pCtx) {
   const DbLockGuard lock{db};
   if (!IsUsableDb(db)) {
     return SQLITE_MISUSE;
   }
+  db->legacy_trace_cb = nullptr;
+  db->legacy_profile_cb = nullptr;
   if (uMask == 0U || xCallback == nullptr) {
     db->trace_mask = 0U;
     db->trace_callback = nullptr;
-    db->trace_ctx = nullptr;
   } else {
     db->trace_mask = uMask;
     db->trace_callback = xCallback;
-    db->trace_ctx = pCtx;
   }
+  db->trace_ctx = pCtx;
+  db->SetOk();
+  return SQLITE_OK;
+}
+
+int sqlite3_collation_needed(sqlite3* db, void* pArg,
+                             void (*xCallback)(void*, sqlite3*, int eTextRep, const char*)) {
+  const DbLockGuard lock{db};
+  WriteSession* const session = GetUsableSession(db);
+  if (session == nullptr) {
+    return SQLITE_MISUSE;
+  }
+  db->collation_needed_utf8 = xCallback;
+  db->collation_needed_utf16 = nullptr;
+  db->collation_needed_arg = xCallback != nullptr ? pArg : nullptr;
+  session->SetCollationNeededCallback(xCallback != nullptr ? InvokeCollationNeededBridge : nullptr,
+                                      xCallback != nullptr ? db : nullptr);
+  db->SetOk();
+  return SQLITE_OK;
+}
+
+int sqlite3_collation_needed16(sqlite3* db, void* pArg,
+                               void (*xCallback)(void*, sqlite3*, int eTextRep, const void*)) {
+  const DbLockGuard lock{db};
+  WriteSession* const session = GetUsableSession(db);
+  if (session == nullptr) {
+    return SQLITE_MISUSE;
+  }
+  db->collation_needed_utf8 = nullptr;
+  db->collation_needed_utf16 = xCallback;
+  db->collation_needed_arg = xCallback != nullptr ? pArg : nullptr;
+  session->SetCollationNeededCallback(xCallback != nullptr ? InvokeCollationNeededBridge : nullptr,
+                                      xCallback != nullptr ? db : nullptr);
   db->SetOk();
   return SQLITE_OK;
 }

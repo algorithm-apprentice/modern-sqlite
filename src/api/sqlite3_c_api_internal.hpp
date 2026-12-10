@@ -170,6 +170,7 @@ struct sqlite3_stmt final {
   bool column_metadata_populated = false;
   bool param_names_populated = false;
   bool trace_active = false;
+  bool profile_active = false;
   bool created_by_vtab = false;
   std::int64_t trace_start_ns = 0;
 
@@ -245,6 +246,7 @@ struct sqlite3_stmt final {
     column_metadata_populated = false;
     param_names_populated = false;
     trace_active = false;
+    profile_active = false;
     created_by_vtab = false;
     trace_start_ns = 0;
   }
@@ -295,6 +297,19 @@ struct sqlite3 final {
   unsigned trace_mask = 0U;
   int (*trace_callback)(unsigned, void*, void*, void*) = nullptr;
   void* trace_ctx = nullptr;
+  void (*legacy_trace_cb)(void*, const char*) = nullptr;
+  void (*legacy_profile_cb)(void*, const char*, sqlite3_uint64) = nullptr;
+  void* legacy_profile_arg = nullptr;
+
+  [[nodiscard]] bool HasAnyTraceHook() const noexcept {
+    return (trace_callback != nullptr && trace_mask != 0U) || legacy_trace_cb != nullptr ||
+           legacy_profile_cb != nullptr;
+  }
+
+  void (*collation_needed_utf8)(void*, sqlite3*, int, const char*) = nullptr;
+  void (*collation_needed_utf16)(void*, sqlite3*, int, const void*) = nullptr;
+  void* collation_needed_arg = nullptr;
+  std::vector<std::string> custom_collations{};
 
   void* commit_hook_arg = nullptr;
   void* rollback_hook_arg = nullptr;
@@ -441,6 +456,7 @@ class DbLockGuard final {
 };
 
 [[nodiscard]] int GlobalThreadingMode() noexcept;
+[[nodiscard]] bool DefaultUriEnabled() noexcept;
 void MarkLibraryInitialized() noexcept;
 
 [[nodiscard]] int MapErrorCode(ErrorCode code) noexcept;

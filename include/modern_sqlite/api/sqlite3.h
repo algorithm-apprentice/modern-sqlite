@@ -81,22 +81,72 @@ extern "C" {
 #define SQLITE_IOERR_UNLOCK 2058
 #define SQLITE_IOERR_RDLOCK 2314
 #define SQLITE_IOERR_DELETE 2570
+#define SQLITE_IOERR_BLOCKED 2826
 #define SQLITE_IOERR_NOMEM 3082
 #define SQLITE_IOERR_ACCESS 3338
 #define SQLITE_IOERR_CHECKRESERVEDLOCK 3594
 #define SQLITE_IOERR_LOCK 3850
 #define SQLITE_IOERR_CLOSE 4106
+#define SQLITE_IOERR_DIR_CLOSE 4362
 #define SQLITE_IOERR_SHMOPEN 4618
 #define SQLITE_IOERR_SHMSIZE 4874
 #define SQLITE_IOERR_SHMLOCK 5130
 #define SQLITE_IOERR_SHMMAP 5386
+#define SQLITE_IOERR_SEEK 5642
 #define SQLITE_IOERR_DELETE_NOENT 5898
+#define SQLITE_IOERR_MMAP 6154
+#define SQLITE_IOERR_GETTEMPPATH 6410
+#define SQLITE_IOERR_CONVPATH 6666
+#define SQLITE_IOERR_VNODE 6922
+#define SQLITE_IOERR_AUTH 7178
+#define SQLITE_IOERR_BEGIN_ATOMIC 7434
+#define SQLITE_IOERR_COMMIT_ATOMIC 7690
+#define SQLITE_IOERR_ROLLBACK_ATOMIC 7946
+#define SQLITE_IOERR_DATA 8202
+#define SQLITE_IOERR_CORRUPTFS 8458
+#define SQLITE_IOERR_IN_PAGE 8714
+#define SQLITE_LOCKED_SHAREDCACHE 262
+#define SQLITE_LOCKED_VTAB 518
+#define SQLITE_BUSY_RECOVERY 261
+#define SQLITE_BUSY_SNAPSHOT 517
+#define SQLITE_BUSY_TIMEOUT 773
+#define SQLITE_CANTOPEN_NOTEMPDIR 270
 #define SQLITE_CANTOPEN_ISDIR 526
+#define SQLITE_CANTOPEN_FULLPATH 782
+#define SQLITE_CANTOPEN_CONVPATH 1038
+#define SQLITE_CANTOPEN_DIRTYWAL 1294
+#define SQLITE_CANTOPEN_SYMLINK 1550
+#define SQLITE_CORRUPT_VTAB 267
+#define SQLITE_CORRUPT_SEQUENCE 523
+#define SQLITE_CORRUPT_INDEX 779
+#define SQLITE_READONLY_RECOVERY 264
+#define SQLITE_READONLY_CANTLOCK 520
+#define SQLITE_READONLY_ROLLBACK 776
+#define SQLITE_READONLY_DBMOVED 1032
+#define SQLITE_READONLY_CANTINIT 1288
+#define SQLITE_READONLY_DIRECTORY 1544
+#define SQLITE_ABORT_ROLLBACK 516
 #define SQLITE_CONSTRAINT_CHECK 275
+#define SQLITE_CONSTRAINT_COMMITHOOK 531
 #define SQLITE_CONSTRAINT_FOREIGNKEY 787
+#define SQLITE_CONSTRAINT_FUNCTION 1043
 #define SQLITE_CONSTRAINT_NOTNULL 1299
 #define SQLITE_CONSTRAINT_PRIMARYKEY 1555
+#define SQLITE_CONSTRAINT_TRIGGER 1811
 #define SQLITE_CONSTRAINT_UNIQUE 2067
+#define SQLITE_CONSTRAINT_VTAB 2323
+#define SQLITE_CONSTRAINT_ROWID 2579
+#define SQLITE_CONSTRAINT_PINNED 2835
+#define SQLITE_CONSTRAINT_DATATYPE 3091
+#define SQLITE_NOTICE_RECOVER_WAL 283
+#define SQLITE_NOTICE_RECOVER_ROLLBACK 539
+#define SQLITE_NOTICE_RBU 795
+#define SQLITE_WARNING_AUTOINDEX 284
+#define SQLITE_AUTH_USER 279
+#define SQLITE_OK_SYMLINK 512
+#define SQLITE_ERROR_MISSING_COLLSEQ 257
+#define SQLITE_ERROR_RETRY 513
+#define SQLITE_ERROR_SNAPSHOT 769
 
 /* Fundamental datatypes. */
 #define SQLITE_INTEGER 1
@@ -384,6 +434,7 @@ extern "C" {
 #define SQLITE_CONFIG_SINGLETHREAD 1
 #define SQLITE_CONFIG_MULTITHREAD 2
 #define SQLITE_CONFIG_SERIALIZED 3
+#define SQLITE_CONFIG_URI 17
 
 /* Mutex types for sqlite3_mutex_alloc(). */
 #define SQLITE_MUTEX_FAST 0
@@ -722,8 +773,17 @@ SQLITE_API void* sqlite3_wal_hook(sqlite3* db, int (*callback)(void*, sqlite3*, 
                                   void* arg);
 
 /* Hooks, tracing, authorizer, progress handler, and limits. */
+SQLITE_API void* sqlite3_trace(sqlite3* db, void (*xTrace)(void*, const char*), void* pArg);
+SQLITE_API void* sqlite3_profile(sqlite3* db, void (*xProfile)(void*, const char*, sqlite3_uint64),
+                                 void* pArg);
 SQLITE_API int sqlite3_trace_v2(sqlite3* db, unsigned uMask,
                                 int (*xCallback)(unsigned, void*, void*, void*), void* pCtx);
+SQLITE_API int sqlite3_collation_needed(sqlite3* db, void* pArg,
+                                        void (*xCallback)(void*, sqlite3*, int eTextRep,
+                                                          const char*));
+SQLITE_API int sqlite3_collation_needed16(sqlite3* db, void* pArg,
+                                          void (*xCallback)(void*, sqlite3*, int eTextRep,
+                                                            const void*));
 SQLITE_API void sqlite3_progress_handler(sqlite3* db, int nOps, int (*xProgress)(void*),
                                          void* pArg);
 SQLITE_API int sqlite3_set_authorizer(sqlite3* db,

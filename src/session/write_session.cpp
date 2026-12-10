@@ -315,9 +315,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
           .parameter_names = std::move(trig_params),
       };
     }
-    auto bound = BindStatement(
-        std::move(tree), catalog,
-        reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
+    auto bound = BindWithCollationNeededRetry(std::move(tree), reg_snap);
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
