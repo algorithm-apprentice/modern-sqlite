@@ -2078,36 +2078,58 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       if (!target.has_value()) {
         return std::unexpected(std::move(target.error()));
       }
-      if (target->is_temp) {
+      const auto mode_name = [](JournalMode mode) -> std::string {
+        return std::string{JournalModeName(mode)};
+      };
+      const auto parse_journal_mode = [](std::string_view req) -> std::optional<JournalMode> {
+        if (CatalogNamesEqual(req, "delete")) {
+          return JournalMode::Delete;
+        }
+        if (CatalogNamesEqual(req, "truncate")) {
+          return JournalMode::Truncate;
+        }
+        if (CatalogNamesEqual(req, "persist")) {
+          return JournalMode::Persist;
+        }
+        if (CatalogNamesEqual(req, "memory")) {
+          return JournalMode::Memory;
+        }
+        if (CatalogNamesEqual(req, "off")) {
+          return JournalMode::Off;
+        }
+        if (CatalogNamesEqual(req, "wal")) {
+          return JournalMode::Wal;
+        }
+        return std::nullopt;
+      };
+      if (target->is_temp && target->temp_unopened) {
         return SingleScalarRow(SqlValue::Text("delete"));
       }
-      if (target->in_memory) {
-        return SingleScalarRow(SqlValue::Text("memory"));
-      }
-      const auto mode_name = [](JournalMode mode) -> std::string {
-        return mode == JournalMode::Wal ? "wal" : "delete";
-      };
       if (!pragma.has_argument || !pragma.text_value.has_value()) {
         return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
           return SingleScalarRow(SqlValue::Text(mode_name(target->coordinator->journal_mode())));
         });
       }
-      const std::string_view req = *pragma.text_value;
-      std::optional<JournalMode> requested;
-      if (CatalogNamesEqual(req, "wal")) {
-        requested = JournalMode::Wal;
-      } else if (CatalogNamesEqual(req, "delete")) {
-        requested = JournalMode::Delete;
-      }
-      // Once the pager has dirtied pages (>= kWriterCacheModified), SQLite silently returns the
-      // unchanged current mode. In kWriterLocked (BEGIN IMMEDIATE) or deferred BEGIN, switching
-      // into/out of WAL errors cleanly.
+      const std::optional<JournalMode> requested = parse_journal_mode(*pragma.text_value);
       const PagerState pstate = target->pager->state();
       if (!requested.has_value() || pstate == PagerState::WriterCacheModified ||
           pstate == PagerState::WriterDatabaseModified || pstate == PagerState::WriterFinished) {
         return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
           return SingleScalarRow(SqlValue::Text(mode_name(target->coordinator->journal_mode())));
         });
+      }
+      if (target->in_memory && !target->is_temp) {
+        if (*requested != JournalMode::Memory && *requested != JournalMode::Off) {
+          return SingleScalarRow(SqlValue::Text(mode_name(target->coordinator->journal_mode())));
+        }
+        auto switched = target->coordinator->SetJournalMode(*requested);
+        if (!switched.has_value()) {
+          return std::unexpected(std::move(switched.error()));
+        }
+        return SingleScalarRow(SqlValue::Text(mode_name(*switched)));
+      }
+      if (target->is_temp && *requested == JournalMode::Wal) {
+        return SingleScalarRow(SqlValue::Text(mode_name(target->coordinator->journal_mode())));
       }
       if (!target->coordinator->autocommit()) {
         // Probe live mode under the existing transaction before checking whether it differs.
@@ -2117,13 +2139,16 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
         if (!probe.has_value()) {
           return std::unexpected(std::move(probe.error()));
         }
-        if (target->coordinator->journal_mode() == *requested) {
+        const JournalMode current_mode = target->coordinator->journal_mode();
+        if (current_mode == *requested) {
           return probe;
         }
-        return std::unexpected(PragmaError(
-            ErrorCode::Generic, std::string{"cannot change "} +
-                                    (*requested == JournalMode::Wal ? "into" : "out of") +
-                                    " wal mode from within a transaction"));
+        if (*requested == JournalMode::Wal || current_mode == JournalMode::Wal) {
+          return std::unexpected(PragmaError(
+              ErrorCode::Generic, std::string{"cannot change "} +
+                                      (*requested == JournalMode::Wal ? "into" : "out of") +
+                                      " wal mode from within a transaction"));
+        }
       }
       auto switched = target->coordinator->SetJournalMode(*requested);
       if (!switched.has_value()) {

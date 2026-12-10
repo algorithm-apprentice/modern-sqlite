@@ -90,12 +90,19 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
       return std::unexpected(Internal("recovery target resize requires playback metadata"));
     }
     const JournalPlaybackInfo info = *info_;
+    if (info.kind == JournalPlaybackKind::SavepointRollback &&
+        pager_->rollback_mode_ == JournalMode::Off) {
+      return {};
+    }
     pager_->current_page_count_ = page_count;
     if (info.kind == JournalPlaybackKind::SavepointRollback) {
       pager_->change_counter_updated_ = false;
       return pager_->cache_->DiscardAfter(page_count);
     }
     if (!write_database_) {
+      return {};
+    }
+    if (pager_->rollback_mode_ == JournalMode::Off) {
       return {};
     }
 
@@ -159,8 +166,12 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
     if (!write_database_) {
       return {};
     }
+    const std::optional<SyncMode> sync_mode = pager_->DatabaseSyncMode();
+    if (!sync_mode.has_value()) {
+      return {};
+    }
     return pager_->file_->Sync(SyncOptions{
-        .mode = SyncMode::Normal,
+        .mode = *sync_mode,
         .data_only = false,
     });
   }
@@ -1275,13 +1286,15 @@ Status Pager::Commit() {
       return grown;
     }
   }
-  auto synced_database = file_->Sync(SyncOptions{
-      .mode = SyncMode::Normal,
-      .data_only = false,
-  });
-  if (!synced_database.has_value()) {
-    journal_transaction_->ReportDatabaseFailure(synced_database.error().code());
-    return synced_database;
+  if (const std::optional<SyncMode> db_sync = DatabaseSyncMode(); db_sync.has_value()) {
+    auto synced_database = file_->Sync(SyncOptions{
+        .mode = *db_sync,
+        .data_only = false,
+    });
+    if (!synced_database.has_value()) {
+      journal_transaction_->ReportDatabaseFailure(synced_database.error().code());
+      return synced_database;
+    }
   }
   auto marked = journal_transaction_->MarkDatabaseSynced();
   if (!marked.has_value()) {
@@ -1407,7 +1420,7 @@ Status Pager::RecoverHotJournalIfNeeded() {
       }
       return std::unexpected(std::move(read_error));
     }
-    journal_active = first.front() != std::byte{0};
+    journal_active = read->bytes_read().value() > 0U && first.front() != std::byte{0};
   }
   if (!journal_active) {
     auto downgraded = file_->Unlock(DatabaseLock::Shared);

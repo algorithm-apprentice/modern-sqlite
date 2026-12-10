@@ -221,6 +221,7 @@ struct MainPlaybackOptions {
   ByteCount initial_sector;
   ByteCount legacy_page_size;
   std::optional<std::uint64_t> live_header_offset;
+  std::optional<std::uint64_t> live_end_offset;
   std::uint64_t synchronized_end = 0;
 };
 
@@ -315,6 +316,7 @@ class RollbackMainPlayback final : public JournalPlayback {
         initial_sector_(options.initial_sector),
         legacy_page_size_(options.legacy_page_size),
         live_header_offset_(options.live_header_offset),
+        live_end_offset_(options.live_end_offset),
         synchronized_end_(options.synchronized_end) {}
 
   [[nodiscard]] Status Initialize() {
@@ -323,6 +325,9 @@ class RollbackMainPlayback final : public JournalPlayback {
       return std::unexpected(std::move(size.error()));
     }
     file_size_ = size->value();
+    if (kind_ == JournalPlaybackKind::TransactionRollback && live_end_offset_.has_value()) {
+      file_size_ = std::min(file_size_, *live_end_offset_);
+    }
 
     auto suppressed = SuppressForMissingSuperJournal(*file_, *vfs_, file_size_);
     if (!suppressed.has_value()) {
@@ -439,6 +444,7 @@ class RollbackMainPlayback final : public JournalPlayback {
   ByteCount initial_sector_;
   ByteCount legacy_page_size_;
   std::optional<std::uint64_t> live_header_offset_;
+  std::optional<std::uint64_t> live_end_offset_;
   std::uint64_t synchronized_end_;
   std::optional<JournalPlaybackInfo> info_;
   ByteCount page_size_{0};
@@ -960,11 +966,27 @@ class RollbackJournal::Impl final {
         effective_sector_(effective_sector),
         options_(options),
         statement_journal_(vfs, options.statement_journal_spill_threshold),
+        mode_(options.in_memory ? JournalMode::Memory : JournalMode::Delete),
         safe_append_(database_properties.device_characteristics.Has(DeviceCapability::SafeAppend)),
         sequential_(database_properties.device_characteristics.Has(DeviceCapability::Sequential)) {}
 
   [[nodiscard]] std::string_view database_path() const noexcept { return database_path_; }
   [[nodiscard]] std::string_view journal_path() const noexcept { return journal_path_; }
+  [[nodiscard]] JournalMode mode() const noexcept { return mode_; }
+  [[nodiscard]] SynchronousMode synchronous_mode() const noexcept { return sync_mode_; }
+
+  [[nodiscard]] Status SetMode(JournalMode mode) {
+    if (active_ || recovering_ || main_file_ != nullptr) {
+      return std::unexpected(Misuse("rollback journal mode cannot be changed while active"));
+    }
+    if (mode == JournalMode::Wal) {
+      return std::unexpected(Misuse("rollback journal backend does not accept WAL mode"));
+    }
+    mode_ = mode;
+    return {};
+  }
+
+  void SetSynchronousMode(SynchronousMode mode) noexcept { sync_mode_ = mode; }
 
   [[nodiscard]] Status Begin(JournalTransactionInfo info) {
     if (terminal_failure_) {
@@ -981,7 +1003,18 @@ class RollbackJournal::Impl final {
       return std::unexpected(Misuse("rollback-journal page size is invalid"));
     }
 
-    if (options_.in_memory) {
+    if (mode_ == JournalMode::Off) {
+      mem_main_count_ = 0U;
+      mem_main_synced_count_ = 0U;
+      mem_sub_count_ = 0U;
+      subjournal_record_count_ = 0U;
+      savepoints_.clear();
+      info_ = info;
+      active_ = true;
+      return {};
+    }
+
+    if (mode_ == JournalMode::Memory) {
       if (mem_page_size_ != info.page_size) {
         mem_main_records_.clear();
         mem_sub_records_.clear();
@@ -1021,10 +1054,12 @@ class RollbackJournal::Impl final {
       return std::unexpected(std::move(opened.error()));
     }
     main_file_ = std::move(opened->file);
-    auto truncated = main_file_->Truncate(FileSize{0});
-    if (!truncated.has_value()) {
-      main_file_.reset();
-      return std::unexpected(std::move(truncated.error()));
+    if (mode_ != JournalMode::Persist) {
+      auto truncated = main_file_->Truncate(FileSize{0});
+      if (!truncated.has_value()) {
+        main_file_.reset();
+        return std::unexpected(std::move(truncated.error()));
+      }
     }
 
     info_ = info;
@@ -1042,7 +1077,13 @@ class RollbackJournal::Impl final {
   }
 
   [[nodiscard]] Status AppendMainPage(JournalPageImage image) {
-    if (options_.in_memory) {
+    if (mode_ == JournalMode::Off) {
+      if (!active_) {
+        return std::unexpected(Misuse("rollback journal is not active"));
+      }
+      return {};
+    }
+    if (mode_ == JournalMode::Memory) {
       if (!active_) {
         return std::unexpected(Misuse("rollback journal is not active"));
       }
@@ -1067,7 +1108,7 @@ class RollbackJournal::Impl final {
       return std::unexpected(Internal("coordinator supplied an invalid main-journal page number"));
     }
 
-    if (cohorts_.back().published && !safe_append_) {
+    if (cohorts_.back().published && !UseSafeAppend()) {
       auto aligned = AlignUp(journal_offset_, effective_sector_);
       if (!aligned.has_value()) {
         return std::unexpected(std::move(aligned.error()));
@@ -1104,7 +1145,13 @@ class RollbackJournal::Impl final {
   }
 
   [[nodiscard]] Status Sync() {
-    if (options_.in_memory) {
+    if (mode_ == JournalMode::Off) {
+      if (!active_) {
+        return std::unexpected(Misuse("rollback journal is not active"));
+      }
+      return {};
+    }
+    if (mode_ == JournalMode::Memory) {
       if (!active_) {
         return std::unexpected(Misuse("rollback journal is not active"));
       }
@@ -1115,8 +1162,9 @@ class RollbackJournal::Impl final {
       return std::unexpected(Misuse("rollback journal is not active"));
     }
     JournalCohort& current = cohorts_.back();
+    const std::optional<SyncMode> file_sync = JournalFileSyncMode();
 
-    if (!safe_append_) {
+    if (!UseSafeAppend()) {
       auto next_header = AlignUp(journal_offset_, effective_sector_);
       if (!next_header.has_value()) {
         return std::unexpected(std::move(next_header.error()));
@@ -1134,8 +1182,9 @@ class RollbackJournal::Impl final {
         }
       }
 
-      if (!sequential_) {
-        auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::Normal, .data_only = false});
+      if (!sequential_ && file_sync.has_value() &&
+          (sync_mode_ == SynchronousMode::Full || sync_mode_ == SynchronousMode::Extra)) {
+        auto synced = main_file_->Sync(SyncOptions{.mode = *file_sync, .data_only = false});
         if (!synced.has_value()) {
           return synced;
         }
@@ -1150,8 +1199,8 @@ class RollbackJournal::Impl final {
       }
     }
 
-    if (!sequential_) {
-      auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::Normal, .data_only = false});
+    if (!sequential_ && file_sync.has_value()) {
+      auto synced = main_file_->Sync(SyncOptions{.mode = *file_sync, .data_only = false});
       if (!synced.has_value()) {
         return synced;
       }
@@ -1162,7 +1211,13 @@ class RollbackJournal::Impl final {
   }
 
   [[nodiscard]] Status AppendSavepointPage(JournalPageImage image) {
-    if (options_.in_memory) {
+    if (mode_ == JournalMode::Off) {
+      if (!active_) {
+        return std::unexpected(Misuse("rollback journal is not active"));
+      }
+      return {};
+    }
+    if (mode_ == JournalMode::Memory) {
       if (!active_) {
         return std::unexpected(Misuse("rollback journal is not active"));
       }
@@ -1218,8 +1273,9 @@ class RollbackJournal::Impl final {
     try {
       savepoints_.push_back(SavepointBoundary{
           .savepoint = savepoint,
-          .main_offset =
-              options_.in_memory ? static_cast<std::uint64_t>(mem_main_count_) : journal_offset_,
+          .main_offset = (mode_ == JournalMode::Memory || mode_ == JournalMode::Off)
+                             ? static_cast<std::uint64_t>(mem_main_count_)
+                             : journal_offset_,
           .subjournal_record_count = subjournal_record_count_,
       });
     } catch (const std::bad_alloc&) {
@@ -1235,7 +1291,7 @@ class RollbackJournal::Impl final {
     }
     if (rewind_subjournal) {
       const std::uint64_t record_count = savepoints_[*index].subjournal_record_count;
-      if (options_.in_memory) {
+      if (mode_ == JournalMode::Memory || mode_ == JournalMode::Off) {
         mem_sub_count_ = static_cast<std::size_t>(record_count);
         subjournal_record_count_ = record_count;
       } else {
@@ -1256,7 +1312,21 @@ class RollbackJournal::Impl final {
 
   [[nodiscard]] Result<std::unique_ptr<JournalPlayback>> OpenSavepointPlayback(
       JournalSavepoint savepoint) {
-    if (options_.in_memory) {
+    if (mode_ == JournalMode::Off) {
+      if (!active_) {
+        return std::unexpected(Misuse("rollback journal is not active"));
+      }
+      if (!FindSavepoint(savepoint.id).has_value()) {
+        return std::unexpected(Internal("rollback backend cannot find the savepoint"));
+      }
+      return MemoryJournalPlayback::Open(mem_main_records_, nullptr, MemoryPlaybackRange{},
+                                         JournalPlaybackInfo{
+                                             .kind = JournalPlaybackKind::SavepointRollback,
+                                             .page_size = info_.page_size,
+                                             .original_page_count = savepoint.original_page_count,
+                                         });
+    }
+    if (mode_ == JournalMode::Memory) {
       if (!active_) {
         return std::unexpected(Misuse("rollback journal is not active"));
       }
@@ -1315,7 +1385,18 @@ class RollbackJournal::Impl final {
   }
 
   [[nodiscard]] Result<std::unique_ptr<JournalPlayback>> OpenTransactionPlayback() {
-    if (options_.in_memory) {
+    if (mode_ == JournalMode::Off) {
+      if (!active_) {
+        return std::unexpected(Misuse("rollback journal is not active"));
+      }
+      return MemoryJournalPlayback::Open(mem_main_records_, nullptr, MemoryPlaybackRange{},
+                                         JournalPlaybackInfo{
+                                             .kind = JournalPlaybackKind::TransactionRollback,
+                                             .page_size = info_.page_size,
+                                             .original_page_count = info_.original_page_count,
+                                         });
+    }
+    if (mode_ == JournalMode::Memory) {
       if (!active_) {
         return std::unexpected(Misuse("rollback journal is not active"));
       }
@@ -1343,6 +1424,7 @@ class RollbackJournal::Impl final {
                                           .initial_sector = effective_sector_,
                                           .legacy_page_size = options_.legacy_page_size,
                                           .live_header_offset = live_header_offset,
+                                          .live_end_offset = journal_offset_,
                                           .synchronized_end = synchronized_end_offset_,
                                       });
   }
@@ -1367,10 +1449,12 @@ class RollbackJournal::Impl final {
       return std::unexpected(std::move(opened.error()));
     }
     main_file_ = std::move(opened->file);
-    auto synced = main_file_->Sync(SyncOptions{.mode = SyncMode::Normal, .data_only = false});
-    if (!synced.has_value()) {
-      main_file_.reset();
-      return synced;
+    if (const std::optional<SyncMode> file_sync = JournalFileSyncMode(); file_sync.has_value()) {
+      auto synced = main_file_->Sync(SyncOptions{.mode = *file_sync, .data_only = false});
+      if (!synced.has_value()) {
+        main_file_.reset();
+        return synced;
+      }
     }
     recovering_ = true;
     return {};
@@ -1385,11 +1469,12 @@ class RollbackJournal::Impl final {
                                           .initial_sector = effective_sector_,
                                           .legacy_page_size = options_.legacy_page_size,
                                           .live_header_offset = std::nullopt,
+                                          .live_end_offset = std::nullopt,
                                       });
   }
 
   [[nodiscard]] Status Finalize() {
-    if (options_.in_memory && active_ && !recovering_) {
+    if ((mode_ == JournalMode::Memory || mode_ == JournalMode::Off) && active_ && !recovering_) {
       active_ = false;
       mem_main_count_ = 0U;
       mem_main_synced_count_ = 0U;
@@ -1412,14 +1497,63 @@ class RollbackJournal::Impl final {
     if ((!active_ && !recovering_) || main_file_ == nullptr) {
       return std::unexpected(Misuse("rollback journal is not active"));
     }
-    main_file_.reset();
+    const bool was_recovering = recovering_;
     statement_journal_.Close();
     active_ = false;
     recovering_ = false;
 
+    if (!was_recovering && mode_ == JournalMode::Truncate) {
+      auto truncated = main_file_->Truncate(FileSize{0});
+      if (!truncated.has_value()) {
+        main_file_.reset();
+        terminal_failure_ = true;
+        return truncated;
+      }
+      if (const std::optional<SyncMode> file_sync = JournalFileSyncMode();
+          file_sync.has_value() &&
+          (sync_mode_ == SynchronousMode::Full || sync_mode_ == SynchronousMode::Extra)) {
+        auto synced = main_file_->Sync(SyncOptions{.mode = *file_sync, .data_only = false});
+        if (!synced.has_value()) {
+          main_file_.reset();
+          terminal_failure_ = true;
+          return synced;
+        }
+      }
+      main_file_.reset();
+      ResetTransactionState();
+      return {};
+    }
+
+    if (!was_recovering && mode_ == JournalMode::Persist) {
+      constexpr std::array<std::byte, 28> kZeroHeader{};
+      auto zeroed = main_file_->WriteAt(kZeroHeader, FileOffset{0});
+      if (!zeroed.has_value()) {
+        main_file_.reset();
+        terminal_failure_ = true;
+        return zeroed;
+      }
+      if (const std::optional<SyncMode> file_sync = JournalFileSyncMode(); file_sync.has_value()) {
+        auto synced = main_file_->Sync(SyncOptions{.mode = *file_sync, .data_only = false});
+        if (!synced.has_value()) {
+          main_file_.reset();
+          terminal_failure_ = true;
+          return synced;
+        }
+      }
+      main_file_.reset();
+      ResetTransactionState();
+      return {};
+    }
+
+    main_file_.reset();
+    const DirectorySync delete_dir_sync =
+        sync_mode_ == SynchronousMode::Extra
+            ? DirectorySync::Yes
+            : (sync_mode_ == SynchronousMode::Off ? DirectorySync::No
+                                                  : options_.delete_directory_sync);
     Status deleted;
     try {
-      deleted = vfs_->Delete(journal_path_, options_.delete_directory_sync);
+      deleted = vfs_->Delete(journal_path_, delete_dir_sync);
     } catch (const std::bad_alloc&) {
       terminal_failure_ = true;
       return std::unexpected(Error::OutOfMemory());
@@ -1439,6 +1573,23 @@ class RollbackJournal::Impl final {
     std::uint64_t subjournal_record_count = 0;
   };
 
+  [[nodiscard]] bool UseSafeAppend() const noexcept {
+    return safe_append_ && mode_ != JournalMode::Persist;
+  }
+
+  [[nodiscard]] std::optional<SyncMode> JournalFileSyncMode() const noexcept {
+    switch (sync_mode_) {
+      case SynchronousMode::Off:
+        return std::nullopt;
+      case SynchronousMode::Normal:
+      case SynchronousMode::Full:
+        return SyncMode::Normal;
+      case SynchronousMode::Extra:
+        return SyncMode::Full;
+    }
+    return SyncMode::Normal;
+  }
+
   [[nodiscard]] Status StartCohort(std::uint64_t header_offset) {
     if (main_file_ == nullptr) {
       return std::unexpected(Internal("rollback journal has no main file"));
@@ -1454,7 +1605,7 @@ class RollbackJournal::Impl final {
 
     std::ranges::fill(header_buffer_.mutable_view(), std::byte{0});
     const MutableByteView header = header_buffer_.mutable_view();
-    if (safe_append_) {
+    if (UseSafeAppend()) {
       std::ranges::copy(kJournalMagic, header.begin());
       StoreU32(header, 8, std::numeric_limits<std::uint32_t>::max());
     }
@@ -1547,6 +1698,8 @@ class RollbackJournal::Impl final {
   ByteCount effective_sector_;
   RollbackJournalOptions options_;
   StatementJournal statement_journal_;
+  JournalMode mode_ = JournalMode::Delete;
+  SynchronousMode sync_mode_ = SynchronousMode::Full;
   bool safe_append_ = false;
   bool sequential_ = false;
   bool active_ = false;
@@ -1610,6 +1763,18 @@ RollbackJournal::~RollbackJournal() = default;
 std::string_view RollbackJournal::database_path() const noexcept { return impl_->database_path(); }
 
 std::string_view RollbackJournal::journal_path() const noexcept { return impl_->journal_path(); }
+
+JournalMode RollbackJournal::mode() const noexcept { return impl_->mode(); }
+
+Status RollbackJournal::SetMode(JournalMode mode) { return impl_->SetMode(mode); }
+
+SynchronousMode RollbackJournal::synchronous_mode() const noexcept {
+  return impl_->synchronous_mode();
+}
+
+void RollbackJournal::SetSynchronousMode(SynchronousMode mode) noexcept {
+  impl_->SetSynchronousMode(mode);
+}
 
 Status RollbackJournal::DoBegin(JournalTransactionInfo info) { return impl_->Begin(info); }
 
