@@ -858,6 +858,7 @@ enum class BeginTransactionMode : std::uint8_t {
   Deferred,
   Immediate,
   Exclusive,
+  Concurrent,
 };
 
 enum class CommitTransactionSyntax : std::uint8_t {

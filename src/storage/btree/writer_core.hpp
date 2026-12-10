@@ -166,6 +166,7 @@ class BtreeWriterCore final {
   [[nodiscard]] Result<WritableCursor> OpenIndexCursor(MutationPageOwner& owner,
                                                        PageNumber root_page,
                                                        IndexComparisonInfo comparison_info) const;
+  [[nodiscard]] static Result<ReadPagePin> ReadPage1ForValidation(Pager& pager);
 
  private:
   struct RootEntry {

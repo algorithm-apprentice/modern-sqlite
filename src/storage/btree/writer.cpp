@@ -499,6 +499,13 @@ Result<std::uint64_t> BtreeWriterCore::TrackRoot(PageNumber root_page, bool recr
 
 Result<bool> BtreeWriterCore::RootOnFreelist(PageNumber root_page,
                                              BtreePageGeometry geometry) const {
+  // In WAL concurrent write mode pages never spill clean to disk/WAL mid-transaction, so a
+  // clean Page 1 guarantees pager_->header() still matches the snapshot freelist state.
+  if (const DatabaseHeader* const hdr = pager_->header();
+      hdr != nullptr && pager_->wal_concurrent_write() && !pager_->IsPageDirty(PageNumber{1}) &&
+      hdr->freelist_page_count() == 0U && hdr->first_freelist_trunk().value() == 0U) {
+    return false;
+  }
   auto page_one = pager_->ReadPage(PageNumber{1});
   if (!page_one.has_value()) {
     return std::unexpected(std::move(page_one.error()));
@@ -548,6 +555,10 @@ Result<bool> BtreeWriterCore::RootOnFreelist(PageNumber root_page,
   return false;
 }
 
+Result<ReadPagePin> BtreeWriterCore::ReadPage1ForValidation(Pager& pager) {
+  return pager.ReadPage1WithoutConcurrentSchemaMark();
+}
+
 }  // namespace btree_internal
 
 namespace {
@@ -587,7 +598,7 @@ namespace {
         !valid_hdr.has_value()) {
       return std::unexpected(std::move(valid_hdr.error()));
     }
-    auto page_one = pager.ReadPage(PageNumber{1});
+    auto page_one = btree_internal::BtreeWriterCore::ReadPage1ForValidation(pager);
     if (!page_one.has_value()) {
       return std::unexpected(std::move(page_one.error()));
     }

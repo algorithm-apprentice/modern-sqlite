@@ -305,7 +305,10 @@ Status AttachedDatabaseManager::BeginTransaction(TransactionMode mode) {
     return {};
   }
   const auto begin_one = [&](AttachedDatabaseSlot& slot) -> Status {
-    const TransactionMode effective = slot.read_only ? TransactionMode::Deferred : mode;
+    // Keep attached secondary databases serialized via Deferred locking so a main
+    // BEGIN CONCURRENT snapshot conflict never causes a partial multi-DB commit.
+    const TransactionMode effective =
+        (slot.read_only || mode == TransactionMode::Concurrent) ? TransactionMode::Deferred : mode;
     return slot.coordinator.Begin(effective);
   };
   if (temp_db_ != nullptr) {

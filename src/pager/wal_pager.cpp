@@ -5,6 +5,7 @@
 #include <limits>
 #include <new>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -15,8 +16,10 @@ namespace modern_sqlite {
 namespace {
 
 constexpr std::uint64_t kWalSavepointOwnerToken = 0x57414c5350543031ULL;
+constexpr std::uint64_t kConcurrentSavepointOwnerToken = 0x434f4e4353505431ULL;
 constexpr std::uint32_t kSqliteVersion = 3054000U;
 constexpr std::size_t kDatabaseHeaderBytes = 100U;
+constexpr std::size_t kConcurrentSavepointLinearThreshold = 16U;
 
 [[nodiscard]] Error Misuse(const char* message) {
   return Error::Create(ErrorCode::Misuse, message);
@@ -143,17 +146,38 @@ Result<Pager::Snapshot> Pager::ReadWalSnapshot() {
   };
 }
 
+void Pager::ArmConcurrentTransaction() noexcept {
+  concurrent_tracking_ = true;
+  wal_concurrent_write_ = false;
+  concurrent_read_page1_ = false;
+  concurrent_wrote_page1_ = false;
+  concurrent_snapshot_page_count_ = 0U;
+  concurrent_touched_pages_.reset();
+  concurrent_savepoints_.clear();
+}
+
+void Pager::DisarmConcurrentTransaction() noexcept {
+  concurrent_tracking_ = false;
+  wal_concurrent_write_ = false;
+  concurrent_read_page1_ = false;
+  concurrent_wrote_page1_ = false;
+  concurrent_snapshot_page_count_ = 0U;
+  concurrent_touched_pages_.reset();
+  concurrent_savepoints_.clear();
+}
+
 Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
   assert(wal_ != nullptr);
-  if (wal_snapshot_valid_ && wal_cached_header_.has_value() && cache_ != nullptr &&
-      wal_->TryBeginReadTransactionUnchangedFast()) {
+  if (!concurrent_tracking_ && wal_snapshot_valid_ && wal_cached_header_.has_value() &&
+      cache_ != nullptr && wal_->TryBeginReadTransactionUnchangedFast()) {
     current_page_count_ = wal_cached_page_count_;
     state_ = PagerState::Reader;
     return {};
   }
   bool snapshot_changed = false;
   while (true) {
-    auto begun = wal_->BeginReadTransaction(snapshot_changed, false, interrupt_flag_);
+    auto begun = wal_->BeginReadTransaction(snapshot_changed, false, interrupt_flag_,
+                                            /*for_concurrent=*/concurrent_tracking_);
     if (begun.has_value()) {
       break;
     }
@@ -172,9 +196,31 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
     return begun;
   }
 
+  const auto init_concurrent_snapshot = [&]() -> Status {
+    if (!concurrent_tracking_) {
+      return {};
+    }
+    concurrent_read_page1_ = false;
+    concurrent_wrote_page1_ = false;
+    concurrent_snapshot_page_count_ = current_page_count_;
+    concurrent_touched_pages_.reset();
+    if (current_page_count_ > 0U) {
+      auto bitvec = PageBitvec::Create(current_page_count_);
+      if (!bitvec.has_value()) {
+        [[maybe_unused]] const auto ended = wal_->EndReadTransaction();
+        return std::unexpected(std::move(bitvec.error()));
+      }
+      concurrent_touched_pages_.emplace(std::move(*bitvec));
+    }
+    return {};
+  };
+
   if (!snapshot_changed && wal_snapshot_valid_ && wal_cached_header_.has_value() &&
       cache_ != nullptr) {
     current_page_count_ = wal_cached_page_count_;
+    if (auto init = init_concurrent_snapshot(); !init.has_value()) {
+      return init;
+    }
     state_ = PagerState::Reader;
     return {};
   }
@@ -217,6 +263,9 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
   last_change_token_ = snapshot->change_token;
   current_header_ = snapshot->header;
   current_page_count_ = snapshot->page_count;
+  if (auto init = init_concurrent_snapshot(); !init.has_value()) {
+    return init;
+  }
   if (current_header_.has_value()) {
     wal_cached_header_ = current_header_;
     wal_cached_page_count_ = current_page_count_;
@@ -230,9 +279,9 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
 }
 
 bool Pager::TryBeginFastWalRead() noexcept {
-  if (state_ != PagerState::Open || wal_ == nullptr || wal_needs_auto_checkpoint_ ||
-      !wal_snapshot_valid_ || !wal_cached_header_.has_value() || cache_ == nullptr ||
-      IsInterrupted()) {
+  if (concurrent_tracking_ || state_ != PagerState::Open || wal_ == nullptr ||
+      wal_needs_auto_checkpoint_ || !wal_snapshot_valid_ || !wal_cached_header_.has_value() ||
+      cache_ == nullptr || IsInterrupted()) {
     return false;
   }
   if (!wal_->TryBeginReadTransactionUnchangedFast()) {
@@ -364,40 +413,215 @@ Status Pager::RollbackToWalSavepoint(JournalSavepointId savepoint) {
   return {};
 }
 
-Status Pager::CommitWal() try {
-  assert(wal_ != nullptr);
+Status Pager::RecordConcurrentTouch(PageNumber page_number, bool is_write) {
+  if (!concurrent_tracking_) {
+    return {};
+  }
+  if (page_number == PageNumber{1}) {
+    if (is_write) {
+      concurrent_wrote_page1_ = true;
+    } else {
+      concurrent_read_page1_ = true;
+    }
+    return {};
+  }
+  if (page_number.value() <= concurrent_snapshot_page_count_ &&
+      concurrent_touched_pages_.has_value()) {
+    return concurrent_touched_pages_->Set(page_number);
+  }
+  return {};
+}
+
+Status Pager::CaptureConcurrentSavepointPage(PageNumber page_number, const PageFrame& frame) try {
+  if (!wal_concurrent_write_ || concurrent_savepoints_.empty()) {
+    return {};
+  }
+  const std::uint32_t pg = page_number.value();
+  for (ConcurrentSavepointRecord& sp : concurrent_savepoints_) {
+    if (pg > sp.page_count) {
+      continue;
+    }
+    bool already_captured = false;
+    if (sp.captured_pages.has_value()) {
+      already_captured = sp.captured_pages->Test(page_number);
+    } else {
+      for (const ConcurrentSavedPage& saved : sp.saved_pages) {
+        if (saved.page_number == page_number) {
+          already_captured = true;
+          break;
+        }
+      }
+    }
+    if (already_captured) {
+      continue;
+    }
+    ConcurrentSavedPage entry{
+        .page_number = page_number,
+        .existed_dirty = frame.dirty(),
+        .bytes = std::nullopt,
+    };
+    if (entry.existed_dirty) {
+      entry.bytes = ByteBuffer::CopyOf(frame.bytes());
+    }
+    // Reserve before mutating captured_pages so OOM cannot leave the bitvec ahead of saved_pages.
+    sp.saved_pages.reserve(sp.saved_pages.size() + 1U);
+    if (std::optional<PageBitvec>& captured = sp.captured_pages; captured.has_value()) {
+      auto marked = captured->Set(page_number);
+      if (!marked.has_value()) {
+        return marked;
+      }
+    } else if (sp.saved_pages.size() >= kConcurrentSavepointLinearThreshold) {
+      auto bitvec = PageBitvec::Create(sp.page_count);
+      if (!bitvec.has_value()) {
+        return std::unexpected(std::move(bitvec.error()));
+      }
+      for (const ConcurrentSavedPage& existing : sp.saved_pages) {
+        auto marked = bitvec->Set(existing.page_number);
+        if (!marked.has_value()) {
+          return marked;
+        }
+      }
+      auto marked = bitvec->Set(page_number);
+      if (!marked.has_value()) {
+        return marked;
+      }
+      sp.captured_pages.emplace(std::move(*bitvec));
+    }
+    sp.saved_pages.push_back(std::move(entry));
+  }
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Result<JournalSavepointId> Pager::CreateConcurrentSavepoint() try {
+  assert(wal_concurrent_write_);
+  const JournalSavepointId id{kConcurrentSavepointOwnerToken, next_wal_savepoint_id_++};
+  concurrent_savepoints_.push_back(ConcurrentSavepointRecord{
+      .id = id,
+      .page_count = current_page_count_,
+      .transaction_modified = transaction_modified_,
+      .image_size_changed = image_size_changed_,
+      .header = current_header_,
+      .saved_pages = {},
+      .captured_pages = std::nullopt,
+  });
+  return id;
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Status Pager::ReleaseConcurrentSavepoint(JournalSavepointId savepoint) {
+  const auto it = std::ranges::find_if(
+      concurrent_savepoints_,
+      [&](const ConcurrentSavepointRecord& rec) { return rec.id == savepoint; });
+  if (it == concurrent_savepoints_.end()) {
+    return std::unexpected(Misuse("concurrent WAL savepoint identifier is invalid"));
+  }
+  concurrent_savepoints_.erase(it, concurrent_savepoints_.end());
+  return {};
+}
+
+Status Pager::RollbackToConcurrentSavepoint(JournalSavepointId savepoint) try {
+  assert(wal_concurrent_write_);
+  const auto it = std::ranges::find_if(
+      concurrent_savepoints_,
+      [&](const ConcurrentSavepointRecord& rec) { return rec.id == savepoint; });
+  if (it == concurrent_savepoints_.end()) {
+    return std::unexpected(Misuse("concurrent WAL savepoint identifier is invalid"));
+  }
+  const auto target_index = static_cast<std::size_t>(it - concurrent_savepoints_.begin());
+  const std::uint32_t target_page_count = it->page_count;
+  const bool target_modified = it->transaction_modified;
+  const bool target_size_changed = it->image_size_changed;
+  const std::optional<DatabaseHeader> target_header = it->header;
+
   write_attempt_sealed_ = true;
   AdvanceWriteTransactionGeneration();
 
-  if (!transaction_modified_) {
-    wal_savepoints_.clear();
-    auto ended = wal_->EndWriteTransaction();
-    if (!ended.has_value()) {
-      return EnterError(std::move(ended.error()));
+  for (std::size_t idx = concurrent_savepoints_.size(); idx-- > target_index;) {
+    const ConcurrentSavepointRecord& sp = concurrent_savepoints_[idx];
+    for (const ConcurrentSavedPage& saved : sp.saved_pages) {
+      if (saved.page_number.value() > target_page_count) {
+        continue;
+      }
+      if (saved.existed_dirty) {
+        if (!saved.bytes.has_value()) {
+          return EnterError(Internal("concurrent savepoint dirty page image is missing"));
+        }
+        const ByteView saved_view = saved.bytes->view();
+        auto found = cache_->LookupExclusive(saved.page_number);
+        if (!found.has_value()) {
+          return EnterError(std::move(found.error()));
+        }
+        if (found->has_value()) {
+          auto restored = cache_->RestoreBytesForPager(**found, saved_view);
+          if (!restored.has_value()) {
+            return EnterError(std::move(restored.error()));
+          }
+          if (!(**found)->dirty()) {
+            auto dirty = (**found).MarkDirty();
+            if (!dirty.has_value()) {
+              return EnterError(std::move(dirty.error()));
+            }
+          }
+        } else {
+          auto fill = cache_->PrepareFill(saved.page_number);
+          if (!fill.has_value()) {
+            return EnterError(std::move(fill.error()));
+          }
+          const auto copied = CopyBytes(fill->mutable_bytes(), saved_view);
+          if (!copied.has_value()) {
+            return EnterError(Internal("concurrent savepoint image does not fit cache fill"));
+          }
+          auto published = fill->Publish(true);
+          if (!published.has_value()) {
+            return EnterError(std::move(published.error()));
+          }
+          auto dirty = published->MarkDirty();
+          if (!dirty.has_value()) {
+            return EnterError(std::move(dirty.error()));
+          }
+        }
+      } else {
+        auto discarded = cache_->Discard(saved.page_number);
+        if (!discarded.has_value()) {
+          return EnterError(std::move(discarded.error()));
+        }
+      }
     }
-    if (current_header_.has_value()) {
-      wal_cached_header_ = current_header_;
-      wal_cached_page_count_ = current_page_count_;
-      wal_snapshot_valid_ = true;
-    }
-    ResetWriteState();
-    state_ = PagerState::Reader;
-    return {};
   }
 
-  const bool need_page1_update =
-      !current_header_.has_value() || current_header_->write_version() != 2U ||
-      current_header_->read_version() != 2U ||
-      current_header_->header_page_count() != current_page_count_ || image_size_changed_ ||
-      cache_->dirty_page_count() == 0U || cache_->IsPageDirtyForPager(PageNumber{1});
-  if (need_page1_update) {
-    auto counter = UpdateChangeCounter();
-    if (!counter.has_value()) {
-      return counter;
-    }
+  auto truncated = cache_->DiscardAfter(target_page_count);
+  if (!truncated.has_value()) {
+    return EnterError(std::move(truncated.error()));
   }
 
-  const std::optional<SyncMode> commit_sync = WalCommitSyncMode();
+  concurrent_savepoints_.erase(
+      concurrent_savepoints_.begin() + static_cast<std::ptrdiff_t>(target_index + 1U),
+      concurrent_savepoints_.end());
+  concurrent_savepoints_[target_index].saved_pages.clear();
+  concurrent_savepoints_[target_index].captured_pages.reset();
+
+  current_page_count_ = target_page_count;
+  transaction_modified_ = target_modified;
+  image_size_changed_ = target_size_changed;
+  current_header_ = target_header;
+  if (!cache_->IsPageDirtyForPager(PageNumber{1})) {
+    concurrent_wrote_page1_ = false;
+  }
+  write_coordinator_failure_.reset();
+  write_attempt_sealed_ = false;
+  write_coordinator_claimed_ = false;
+  state_ =
+      cache_->dirty_page_count() != 0U ? PagerState::WriterCacheModified : PagerState::WriterLocked;
+  return {};
+} catch (const std::bad_alloc&) {
+  return EnterError(Error::OutOfMemory());
+}
+
+Status Pager::FlushWalCommitFrames(std::uint32_t commit_page_count,
+                                   std::optional<SyncMode> commit_sync) {
   constexpr std::size_t kSmallCommitPages = 16U;
   std::array<std::optional<PageCache::Pin>, kSmallCommitPages> small_pins{};
   std::size_t small_count = 0U;
@@ -461,7 +685,7 @@ Status Pager::CommitWal() try {
     }
     auto appended =
         wal_->AppendFrames(std::span<const WalFrameWrite>{small_frames.data(), small_count},
-                           current_page_count_, commit_sync);
+                           commit_page_count, commit_sync);
     if (!appended.has_value()) {
       return appended;
     }
@@ -486,7 +710,7 @@ Status Pager::CommitWal() try {
           .bytes = pin->bytes(),
       });
     }
-    auto appended = wal_->AppendFrames(frames, current_page_count_, commit_sync);
+    auto appended = wal_->AppendFrames(frames, commit_page_count, commit_sync);
     if (!appended.has_value()) {
       return appended;
     }
@@ -499,6 +723,239 @@ Status Pager::CommitWal() try {
       }
     }
     large_pins.clear();
+  }
+  return {};
+}
+
+Status Pager::CommitWalConcurrent() try {
+  assert(wal_ != nullptr);
+  assert(wal_concurrent_write_);
+
+  if (!transaction_modified_ || cache_->dirty_page_count() == 0U) {
+    write_attempt_sealed_ = true;
+    AdvanceWriteTransactionGeneration();
+    wal_savepoints_.clear();
+    concurrent_savepoints_.clear();
+    ResetWriteState();
+    DisarmConcurrentTransaction();
+    state_ = PagerState::Reader;
+    return {};
+  }
+
+  const bool dirty_page1 = concurrent_wrote_page1_ || cache_->IsPageDirtyForPager(PageNumber{1});
+  const PageBitvec* const touched =
+      concurrent_touched_pages_.has_value() ? &*concurrent_touched_pages_ : nullptr;
+
+  std::uint32_t busy_attempts = 0U;
+  std::uint32_t spin_attempts = 0U;
+  constexpr std::uint32_t kMaxLockYieldSpins = 32U;
+  WalConcurrentCommitValidation validation{};
+  while (true) {
+    if (IsInterrupted()) {
+      return std::unexpected(
+          Error::Create(ErrorCode::Interrupted, "concurrent commit was interrupted"));
+    }
+    auto begun = wal_->BeginConcurrentCommit(touched, concurrent_read_page1_, dirty_page1,
+                                             image_size_changed_, transaction_start_page_count_);
+    if (begun.has_value()) {
+      validation = std::move(*begun);
+      break;
+    }
+    // Retry transient WAL_WRITE_LOCK contention via brief yields + busy_handler, but return
+    // immediately on permanent snapshot conflicts (SQLITE_BUSY_SNAPSHOT).
+    if (begun.error().code() == ErrorCode::Busy &&
+        begun.error().message().find("concurrent transaction conflict") == std::string_view::npos) {
+      if (busy_handler_ && spin_attempts < kMaxLockYieldSpins) {
+        ++spin_attempts;
+        std::this_thread::yield();
+        continue;
+      }
+      auto retry = WaitBusy(busy_attempts);
+      if (!retry.has_value()) {
+        return std::unexpected(std::move(retry.error()));
+      }
+      if (*retry) {
+        if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
+          ++busy_attempts;
+        }
+        continue;
+      }
+    }
+    return std::unexpected(std::move(begun.error()));
+  }
+
+  std::optional<DatabaseHeader> live_other_page1_header;
+  if (validation.other_wrote_page1) {
+    if (!transaction_start_header_.has_value() || validation.live_page1_frame == 0U) {
+      [[maybe_unused]] const auto aborted = wal_->AbortConcurrentCommit();
+      return std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+    }
+    ByteBuffer page1_buf{page_size()};
+    auto read = wal_->ReadFrame(validation.live_page1_frame, page1_buf.mutable_view());
+    if (!read.has_value()) {
+      [[maybe_unused]] const auto aborted = wal_->AbortConcurrentCommit();
+      return read;
+    }
+    auto live_hdr1 = ParseDatabaseHeader(page1_buf.view().first(kDatabaseHeaderBytes));
+    if (!live_hdr1.has_value()) {
+      [[maybe_unused]] const auto aborted = wal_->AbortConcurrentCommit();
+      return std::unexpected(std::move(live_hdr1.error()));
+    }
+    const DatabaseHeader& snap = *transaction_start_header_;
+    const bool compatible = live_hdr1->schema_cookie() == snap.schema_cookie() &&
+                            live_hdr1->schema_format() == snap.schema_format() &&
+                            live_hdr1->text_encoding() == snap.text_encoding() &&
+                            live_hdr1->write_version() == 2U && live_hdr1->read_version() == 2U &&
+                            live_hdr1->largest_root_page() == snap.largest_root_page() &&
+                            live_hdr1->incremental_vacuum() == snap.incremental_vacuum() &&
+                            live_hdr1->user_version() == snap.user_version() &&
+                            live_hdr1->application_id() == snap.application_id();
+    if (!compatible) {
+      [[maybe_unused]] const auto aborted = wal_->AbortConcurrentCommit();
+      return std::unexpected(Busy("concurrent transaction conflict (schema changed)"));
+    }
+    live_other_page1_header = *live_hdr1;
+  }
+
+  write_attempt_sealed_ = true;
+  AdvanceWriteTransactionGeneration();
+  concurrent_savepoints_.clear();
+
+  // If this transaction resized the database (growth or shrink), BeginConcurrentCommit already
+  // verified live.page_count == transaction_start_page_count_, so current_page_count_ is exact.
+  const std::uint32_t commit_page_count =
+      image_size_changed_
+          ? current_page_count_
+          : (validation.other_committed ? validation.live_page_count : current_page_count_);
+  if (!validation.other_wrote_page1) {
+    const bool need_page1_update =
+        !current_header_.has_value() || current_header_->write_version() != 2U ||
+        current_header_->read_version() != 2U ||
+        current_header_->header_page_count() != commit_page_count || image_size_changed_ ||
+        cache_->dirty_page_count() == 0U || cache_->IsPageDirtyForPager(PageNumber{1});
+    if (need_page1_update) {
+      auto counter = UpdateChangeCounter();
+      if (!counter.has_value()) {
+        [[maybe_unused]] const auto undone = wal_->UndoConcurrentCommit();
+        return counter;
+      }
+    }
+  }
+
+  auto flushed = FlushWalCommitFrames(commit_page_count, WalCommitSyncMode());
+  if (!flushed.has_value()) {
+    [[maybe_unused]] const auto undone = wal_->UndoConcurrentCommit();
+    return flushed;
+  }
+
+  wal_savepoints_.clear();
+  concurrent_savepoints_.clear();
+  if (wal_auto_checkpoint_frames_ > 0U && wal_->max_frame() >= wal_auto_checkpoint_frames_) {
+    wal_needs_auto_checkpoint_ = true;
+  } else if (!wal_main_db_nonempty_) {
+    const auto db_size = file_->Size();
+    if (db_size.has_value()) {
+      if (db_size->value() == 0U) {
+        wal_needs_auto_checkpoint_ = true;
+      } else {
+        wal_main_db_nonempty_ = true;
+      }
+    }
+  }
+
+  auto ended = wal_->EndWriteTransaction();
+  if (!ended.has_value()) {
+    return EnterError(std::move(ended.error()));
+  }
+  if (validation.other_committed) {
+    // Another writer committed pages into the WAL before us; surgically discard only the
+    // pages modified by intervening commits (or reclaim all clean pages if >256 frames
+    // intervened) so this connection's own hot pages stay warm while guaranteeing zero stale
+    // reads on subsequent transactions.
+    bool discard_fallback = validation.other_written_pages_overflow;
+    if (!discard_fallback) {
+      for (const PageNumber pg : validation.other_written_pages) {
+        if (const Status disc = cache_->Discard(pg); !disc.has_value()) {
+          discard_fallback = true;
+          break;
+        }
+      }
+    }
+    if (discard_fallback) {
+      static_cast<void>(cache_->ReclaimClean());
+    }
+    ++data_version_;
+    current_page_count_ = commit_page_count;
+    if (live_other_page1_header.has_value()) {
+      current_header_ = *live_other_page1_header;
+    }
+    if (current_header_.has_value()) {
+      last_change_token_ = current_header_->change_token_;
+      wal_cached_header_ = current_header_;
+      wal_cached_page_count_ = commit_page_count;
+      wal_snapshot_valid_ = true;
+    } else {
+      InvalidateWalSnapshotCache();
+      last_change_token_.reset();
+    }
+  } else if (current_header_.has_value()) {
+    last_change_token_ = current_header_->change_token_;
+    wal_cached_header_ = current_header_;
+    wal_cached_page_count_ = current_page_count_;
+    wal_snapshot_valid_ = true;
+  }
+  ResetWriteState();
+  DisarmConcurrentTransaction();
+  state_ = PagerState::Reader;
+  return {};
+} catch (const std::bad_alloc&) {
+  if (wal_->in_write_transaction() && !write_attempt_sealed_) {
+    [[maybe_unused]] const auto aborted = wal_->AbortConcurrentCommit();
+  } else if (wal_->in_write_transaction()) {
+    [[maybe_unused]] const auto undone = wal_->UndoConcurrentCommit();
+  }
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Status Pager::CommitWal() try {
+  assert(wal_ != nullptr);
+  if (wal_concurrent_write_) {
+    return CommitWalConcurrent();
+  }
+  write_attempt_sealed_ = true;
+  AdvanceWriteTransactionGeneration();
+
+  if (!transaction_modified_) {
+    wal_savepoints_.clear();
+    auto ended = wal_->EndWriteTransaction();
+    if (!ended.has_value()) {
+      return EnterError(std::move(ended.error()));
+    }
+    if (current_header_.has_value()) {
+      wal_cached_header_ = current_header_;
+      wal_cached_page_count_ = current_page_count_;
+      wal_snapshot_valid_ = true;
+    }
+    ResetWriteState();
+    state_ = PagerState::Reader;
+    return {};
+  }
+
+  const bool need_page1_update =
+      !current_header_.has_value() || current_header_->write_version() != 2U ||
+      current_header_->read_version() != 2U ||
+      current_header_->header_page_count() != current_page_count_ || image_size_changed_ ||
+      cache_->dirty_page_count() == 0U || cache_->IsPageDirtyForPager(PageNumber{1});
+  if (need_page1_update) {
+    auto counter = UpdateChangeCounter();
+    if (!counter.has_value()) {
+      return counter;
+    }
+  }
+
+  auto flushed = FlushWalCommitFrames(current_page_count_, WalCommitSyncMode());
+  if (!flushed.has_value()) {
+    return flushed;
   }
 
   wal_savepoints_.clear();
@@ -542,6 +999,7 @@ Status Pager::RollbackWal() {
   write_attempt_sealed_ = true;
   AdvanceWriteTransactionGeneration();
   wal_savepoints_.clear();
+  concurrent_savepoints_.clear();
 
   auto cleared = cache_->Clear();
   if (!cleared.has_value()) {
@@ -560,6 +1018,7 @@ Status Pager::RollbackWal() {
   last_change_token_ = transaction_start_change_token_;
   current_page_count_ = transaction_start_page_count_;
   ResetWriteState();
+  DisarmConcurrentTransaction();
   state_ = PagerState::Reader;
   return {};
 }

@@ -1680,6 +1680,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_mode_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_concurrent_scaling_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_begin_concurrent_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/constraints_and_insert_select_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/window_function_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/write_session_test.cpp"

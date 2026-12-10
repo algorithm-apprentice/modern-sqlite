@@ -893,7 +893,7 @@ Status Wal::RecoverIndex(const std::atomic<bool>* interrupt_flag) try {
 }
 
 Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
-                                 const std::atomic<bool>* interrupt_flag) try {
+                                 const std::atomic<bool>* interrupt_flag, bool for_concurrent) try {
   if (read_lock_ >= 0) {
     return std::unexpected(Misuse("WAL read transaction is already active"));
   }
@@ -960,7 +960,7 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
     }
 
     const std::uint32_t backfill = LoadBackfill();
-    if (!use_wal && backfill == hdr_.max_frame) {
+    if (!use_wal && !for_concurrent && backfill == hdr_.max_frame) {
       auto locked = LockSlots(WalReadLockSlot(0U), 1U, SharedMemoryLockMode::Shared);
       ShmBarrier();
       if (locked.has_value()) {
@@ -1294,6 +1294,176 @@ Status Wal::BeginWriteTransaction() {
   write_lock_ = true;
   write_start_hdr_ = hdr_;
   return {};
+}
+
+Result<WalConcurrentCommitValidation> Wal::BeginConcurrentCommit(
+    const PageBitvec* touched_pages, bool read_page1, bool dirty_page1, bool image_size_changed,
+    std::uint32_t snapshot_page_count) {
+  if (read_only_ || heap_shm_mode_) {
+    return std::unexpected(Error::Create(ErrorCode::ReadOnly, "cannot write on a read-only WAL"));
+  }
+  if (read_lock_ < 0) {
+    return std::unexpected(Misuse("WAL concurrent commit requires an active read transaction"));
+  }
+  if (write_lock_) {
+    return std::unexpected(Misuse("WAL write transaction is already active"));
+  }
+
+  auto locked = LockSlots(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
+  if (!locked.has_value()) {
+    return std::unexpected(std::move(locked.error()));
+  }
+
+  const auto fail_snapshot = [&]() -> Result<WalConcurrentCommitValidation> {
+    UnlockSlotsNoThrow(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
+    return std::unexpected(Busy("concurrent transaction conflict (snapshot out of date)"));
+  };
+
+  ShmBarrier();
+  const WalIndexHeader live = LoadLiveHeader(0U);
+  const WalIndexHeader live_copy = LoadLiveHeader(1U);
+  if (live != live_copy || !ValidateWalIndexHeader(live)) {
+    return fail_snapshot();
+  }
+
+  if (live == hdr_) {
+    concurrent_commit_snapshot_hdr_ = hdr_;
+    write_lock_ = true;
+    write_start_hdr_ = hdr_;
+    return WalConcurrentCommitValidation{
+        .other_committed = false,
+        .other_wrote_page1 = false,
+        .live_page_count = live.page_count,
+        .live_page1_frame = 0U,
+    };
+  }
+
+  // Verify WAL continuity since our snapshot (no restart/reset/shrinkage/wraparound).
+  if (live.max_frame <= hdr_.max_frame || live.encoded_page_size != hdr_.encoded_page_size ||
+      live.big_endian_checksum != hdr_.big_endian_checksum) {
+    return fail_snapshot();
+  }
+  if (hdr_.max_frame > 0U) {
+    if (live.salt != hdr_.salt) {
+      return fail_snapshot();
+    }
+  } else {
+    if ((!IsAllZeroSalt(hdr_.salt) && live.salt != hdr_.salt) || LoadBackfill() != 0U ||
+        live.max_frame == 0U) {
+      return fail_snapshot();
+    }
+  }
+  if (live.page_count == 0U || live.page_count < snapshot_page_count) {
+    return fail_snapshot();
+  }
+  if (image_size_changed && live.page_count != snapshot_page_count) {
+    return fail_snapshot();
+  }
+
+  bool other_wrote_page1 = false;
+  bool other_written_pages_overflow = false;
+  std::uint32_t live_page1_frame = 0U;
+  constexpr std::size_t kMaxTrackedOtherPages = 256U;
+  std::vector<PageNumber> other_written_pages;
+  std::uint32_t frame = hdr_.max_frame + 1U;
+  while (frame <= live.max_frame) {
+    const std::uint32_t region = WalFrameRegion(frame);
+    auto mapped = MapRegion(region, false);
+    if (!mapped.has_value()) {
+      UnlockSlotsNoThrow(kWalWriteLock, 1U, SharedMemoryLockMode::Exclusive);
+      return std::unexpected(std::move(mapped.error()));
+    }
+    if (mapped->empty()) {
+      return fail_snapshot();
+    }
+    const std::uint32_t i_zero = WalRegionZeroFrame(region);
+    const std::uint32_t cap = RegionCapacity(region);
+    const auto region_last_frame = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(live.max_frame, static_cast<std::uint64_t>(i_zero) + cap));
+    for (std::uint32_t f = frame;; ++f) {
+      const std::uint32_t slot = f - i_zero;
+      const std::size_t pgno_offset = RegionPgnoByteOffset(SharedMemoryRegionIndex{region}, slot);
+      const std::uint32_t pgno =
+          AtomicLoadU32(*mapped, ByteOffset{pgno_offset}, std::memory_order_acquire);
+      if (pgno == 0U) {
+        return fail_snapshot();
+      }
+      if (pgno == 1U) {
+        other_wrote_page1 = true;
+        live_page1_frame = f;
+        if (read_page1 || dirty_page1 || image_size_changed) {
+          return fail_snapshot();
+        }
+      } else if (touched_pages != nullptr && pgno <= touched_pages->size() &&
+                 touched_pages->Test(PageNumber{pgno})) {
+        return fail_snapshot();
+      }
+      if (!other_written_pages_overflow) {
+        if (other_written_pages.size() < kMaxTrackedOtherPages) {
+          try {
+            other_written_pages.emplace_back(pgno);
+          } catch (const std::bad_alloc&) {
+            other_written_pages_overflow = true;
+            other_written_pages.clear();
+          }
+        } else {
+          other_written_pages_overflow = true;
+          other_written_pages.clear();
+        }
+      }
+      if (f == region_last_frame) {
+        break;
+      }
+    }
+    if (region_last_frame == std::numeric_limits<std::uint32_t>::max()) {
+      break;
+    }
+    frame = region_last_frame + 1U;
+  }
+
+  concurrent_commit_snapshot_hdr_ = hdr_;
+  hdr_ = live;
+  write_lock_ = true;
+  write_start_hdr_ = live;
+  return WalConcurrentCommitValidation{
+      .other_committed = true,
+      .other_wrote_page1 = other_wrote_page1,
+      .other_written_pages_overflow = other_written_pages_overflow,
+      .live_page_count = live.page_count,
+      .live_page1_frame = live_page1_frame,
+      .other_written_pages = std::move(other_written_pages),
+  };
+}
+
+Status Wal::AbortConcurrentCommit() {
+  if (!write_lock_) {
+    return {};
+  }
+  hdr_ = concurrent_commit_snapshot_hdr_;
+  write_start_hdr_ = hdr_;
+  return EndWriteTransaction();
+}
+
+Status Wal::UndoConcurrentCommit() {
+  if (!write_lock_) {
+    return {};
+  }
+  const std::uint32_t previous_max = hdr_.max_frame;
+  hdr_ = write_start_hdr_;
+  Status cleanup_status{};
+  if (previous_max != hdr_.max_frame) {
+    cleanup_status = CleanupHash();
+  }
+  hdr_ = concurrent_commit_snapshot_hdr_;
+  write_start_hdr_ = hdr_;
+  if (has_valid_header_) {
+    CacheHeaderWords();
+  }
+  Status end_status = EndWriteTransaction();
+  if (!cleanup_status.has_value()) {
+    return cleanup_status;
+  }
+  return end_status;
 }
 
 Status Wal::EndWriteTransaction() {

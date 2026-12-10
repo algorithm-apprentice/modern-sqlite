@@ -219,6 +219,7 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
     case BeginTransactionMode::Deferred:
     case BeginTransactionMode::Immediate:
     case BeginTransactionMode::Exclusive:
+    case BeginTransactionMode::Concurrent:
       return true;
   }
   return false;

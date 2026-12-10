@@ -280,6 +280,63 @@ Status Pager::BeginWrite() {
   return {};
 }
 
+Status Pager::BeginConcurrentWrite() {
+  if (state_ == PagerState::Error) {
+    return StoredError();
+  }
+  if (!writable()) {
+    return std::unexpected(Error::Make(ErrorCode::ReadOnly, "pager was not opened for writing"));
+  }
+  if (state_ != PagerState::Reader) {
+    return std::unexpected(Misuse("concurrent write transaction requires reader state"));
+  }
+  if (IsInterrupted()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::Interrupted, "write transaction was interrupted"));
+  }
+  if (!current_header_.has_value() && exclusive_snapshot_valid_) {
+    current_header_ = exclusive_cached_header_;
+  }
+  if (!current_header_.has_value() && wal_snapshot_valid_) {
+    current_header_ = wal_cached_header_;
+  }
+  // Empty databases, non-WAL databases, read-only heap-shm WALs, or snapshots that were not
+  // armed with a WAL read-mark slot (1..4) serialize via BeginWrite().
+  if (wal_ == nullptr || current_page_count_ == 0U || wal_->heap_shm_mode() ||
+      !concurrent_tracking_ || !wal_->holds_wal_read_mark_slot() ||
+      !concurrent_touched_pages_.has_value()) {
+    DisarmConcurrentTransaction();
+    return BeginWrite();
+  }
+  if (current_header_.has_value() &&
+      (current_header_->write_version() != 2U || current_header_->read_version() != 2U)) {
+    return std::unexpected(Protocol("database format does not permit writes in current mode"));
+  }
+
+  exclusive_snapshot_valid_ = false;
+  wal_snapshot_valid_ = false;
+  wal_savepoints_.clear();
+  concurrent_savepoints_.clear();
+  wal_concurrent_write_ = true;
+  transaction_start_header_ = current_header_;
+  transaction_start_change_token_ = last_change_token_;
+  transaction_start_page_count_ = current_page_count_;
+  database_file_page_count_ = current_page_count_;
+  transaction_modified_ = false;
+  image_size_changed_ = false;
+  change_counter_updated_ = false;
+  final_image_ = false;
+  journal_finalized_ = false;
+  completion_ = WriteCompletion::None;
+  AdvanceWriteTransactionGeneration();
+  write_coordinator_claimed_ = false;
+  write_coordinator_failure_.reset();
+  write_attempt_sealed_ = false;
+  page_content_required_.reset();
+  state_ = PagerState::WriterLocked;
+  return {};
+}
+
 Status Pager::ClaimWriteCoordinator() {
   try {
     if (state_ == PagerState::Error) {
@@ -322,7 +379,7 @@ Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
         }
         pin.emplace(std::move(*acquired));
       }
-      if (pin->frame().dirty() &&
+      if (!wal_concurrent_write_ && pin->frame().dirty() &&
           (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr ||
            (journal_transaction_ != nullptr && !journal_transaction_->NeedsCapture(page_number) &&
             (pin->needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
@@ -415,8 +472,8 @@ Result<WritePagePin> Pager::WritePage(ReadPagePin&& read_pin) {
       return std::unexpected(Misuse("page promotion requires a pin from this pager"));
     }
     const PageNumber page_number = pin.frame().page_number();
-    if (state_ == PagerState::WriterCacheModified && pin.frame().dirty() &&
-        journal_sector_size_.value() <= page_size().value() &&
+    if (!wal_concurrent_write_ && state_ == PagerState::WriterCacheModified &&
+        pin.frame().dirty() && journal_sector_size_.value() <= page_size().value() &&
         (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr ||
          (journal_transaction_ != nullptr && !journal_transaction_->NeedsCapture(page_number) &&
           (pin.needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
@@ -488,8 +545,8 @@ Result<ReadPagePin> Pager::ReadPage(WritePagePin&& write_pin) {
 
 MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin,
                                                      bool preserve_header_hint) noexcept {
-  if (state_ != PagerState::WriterCacheModified || write_attempt_sealed_ || final_image_ ||
-      write_failure_code().has_value() || cache_ == nullptr ||
+  if (wal_concurrent_write_ || state_ != PagerState::WriterCacheModified || write_attempt_sealed_ ||
+      final_image_ || write_failure_code().has_value() || cache_ == nullptr ||
       journal_sector_size_.value() > page_size().value() ||
       !cache_->OwnsPinForPager(read_pin.pin_) || !read_pin.pin_.sole() ||
       !read_pin.frame().dirty() || read_pin.pin_.dont_write()) {
@@ -520,9 +577,10 @@ MutableByteView Pager::TryBorrowUnpinnedWritableBytes(PageNumber page_number,
   const bool wal_or_ephemeral = (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr);
   const bool valid_state = state_ == PagerState::WriterCacheModified ||
                            (wal_or_ephemeral && state_ == PagerState::WriterLocked);
-  if (!valid_state || write_attempt_sealed_ || final_image_ || write_failure_code().has_value() ||
-      cache_ == nullptr || pg == 0U || pg > current_page_count_ || pg == cached_locking_page_ ||
-      cached_locking_page_ == 0U || journal_sector_size_.value() > page_size().value()) {
+  if (wal_concurrent_write_ || !valid_state || write_attempt_sealed_ || final_image_ ||
+      write_failure_code().has_value() || cache_ == nullptr || pg == 0U ||
+      pg > current_page_count_ || pg == cached_locking_page_ || cached_locking_page_ == 0U ||
+      journal_sector_size_.value() > page_size().value()) {
     return {};
   }
   bool require_needs_sync = false;
@@ -1003,6 +1061,18 @@ Status Pager::TruncateImage(std::uint32_t page_count) {
     }
   }
 
+  if (wal_concurrent_write_) {
+    const std::uint32_t locking_page = LockingPage(page_size());
+    for (std::uint32_t p = page_count + 1U; p <= current_page_count_; ++p) {
+      if (p == locking_page) {
+        continue;
+      }
+      if (auto recorded = RecordConcurrentTouch(PageNumber{p}, true); !recorded.has_value()) {
+        return recorded;
+      }
+    }
+  }
+
   auto discarded = cache_->DiscardAfter(page_count);
   if (!discarded.has_value()) {
     return discarded;
@@ -1087,6 +1157,28 @@ Status Pager::ShrinkPageCount(std::uint32_t page_count) {
       auto prepared = PreparePageWrite(PageNumber{p}, *pin, current_page_count_);
       if (!prepared.has_value()) {
         return prepared;
+      }
+    }
+  } else if (wal_concurrent_write_) {
+    const std::uint32_t locking_page = LockingPage(page_size());
+    for (std::uint32_t p = page_count + 1U; p <= current_page_count_; ++p) {
+      if (p == locking_page) {
+        continue;
+      }
+      if (auto recorded = RecordConcurrentTouch(PageNumber{p}, true); !recorded.has_value()) {
+        return recorded;
+      }
+      if (!concurrent_savepoints_.empty()) {
+        auto found = cache_->LookupExclusive(PageNumber{p});
+        if (!found.has_value()) {
+          return std::unexpected(std::move(found.error()));
+        }
+        if (found->has_value() && (**found)->dirty()) {
+          auto cap = CaptureConcurrentSavepointPage(PageNumber{p}, (**found).frame());
+          if (!cap.has_value()) {
+            return cap;
+          }
+        }
       }
     }
   }
@@ -1235,7 +1327,7 @@ Result<JournalSavepointId> Pager::CreateSavepoint() {
     return std::unexpected(Busy("savepoint creation requires all write pins to be released"));
   }
   if (wal_ != nullptr) {
-    return CreateWalSavepoint();
+    return wal_concurrent_write_ ? CreateConcurrentSavepoint() : CreateWalSavepoint();
   }
   auto journal = EnsureJournalTransaction();
   if (!journal.has_value()) {
@@ -1263,7 +1355,8 @@ Status Pager::ReleaseSavepoint(JournalSavepointId savepoint) {
     return std::unexpected(Misuse("savepoint release requires commit or rollback cleanup"));
   }
   if (wal_ != nullptr) {
-    return ReleaseWalSavepoint(savepoint);
+    return wal_concurrent_write_ ? ReleaseConcurrentSavepoint(savepoint)
+                                 : ReleaseWalSavepoint(savepoint);
   }
   return journal_transaction_->ReleaseSavepoint(savepoint);
 }
@@ -1283,7 +1376,8 @@ Status Pager::RollbackToSavepoint(JournalSavepointId savepoint) {
     return std::unexpected(Busy("savepoint rollback requires all page pins to be released"));
   }
   if (wal_ != nullptr) {
-    return RollbackToWalSavepoint(savepoint);
+    return wal_concurrent_write_ ? RollbackToConcurrentSavepoint(savepoint)
+                                 : RollbackToWalSavepoint(savepoint);
   }
   write_attempt_sealed_ = true;
   AdvanceWriteTransactionGeneration();
@@ -1559,7 +1653,7 @@ Status Pager::MaintainCachePressure() {
       state_ == PagerState::WriterFinished || cache_ == nullptr) {
     return {};
   }
-  if (memory_ephemeral()) {
+  if (memory_ephemeral() || wal_concurrent_write_) {
     return {};
   }
   while (true) {
@@ -1600,7 +1694,17 @@ Status Pager::EnsureJournalTransaction() {
 
 Status Pager::PreparePageWrite(PageNumber page_number, PageCache::Pin& target,
                                std::uint32_t logical_page_count) {
-  if (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr) {
+  if (storage_mode_ == StorageMode::Ephemeral) {
+    return {};
+  }
+  if (wal_ != nullptr) {
+    if (wal_concurrent_write_) {
+      if (auto cap = CaptureConcurrentSavepointPage(page_number, target.frame());
+          !cap.has_value()) {
+        return cap;
+      }
+      return RecordConcurrentTouch(page_number, true);
+    }
     return {};
   }
   auto journal = EnsureJournalTransaction();
@@ -2056,6 +2160,8 @@ void Pager::ResetWriteState() noexcept {
   write_coordinator_failure_.reset();
   write_attempt_sealed_ = false;
   page_content_required_.reset();
+  wal_concurrent_write_ = false;
+  concurrent_savepoints_.clear();
 }
 
 void Pager::AdvanceWriteTransactionGeneration() noexcept { ++write_transaction_generation_; }

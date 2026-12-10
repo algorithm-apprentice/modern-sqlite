@@ -2095,4 +2095,59 @@ TEST(CApiEcosystemTest, MultiDriverApisTraceProfileCollationNeededAndUriConfig) 
   }
 }
 
+TEST(CApiEcosystemTest, BeginConcurrentBusySnapshotExtendedCode) {
+  const ScopedTempFile db_file{"capi-begin-concurrent"};
+  sqlite3* db1 = nullptr;
+  sqlite3* db2 = nullptr;
+  ASSERT_EQ(sqlite3_open(db_file.path_str().c_str(), &db1), SQLITE_OK);
+  ASSERT_EQ(sqlite3_open(db_file.path_str().c_str(), &db2), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db1,
+                         "PRAGMA journal_mode=WAL;"
+                         "CREATE TABLE a(id INTEGER PRIMARY KEY, v INT);"
+                         "CREATE TABLE b(id INTEGER PRIMARY KEY, v INT);"
+                         "INSERT INTO a VALUES (1, 10);"
+                         "INSERT INTO b VALUES (1, 20);",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(QueryInt64(db2, "SELECT v FROM b WHERE id = 1;"), 20);
+
+  // Disjoint tables commit concurrently via C API.
+  ASSERT_EQ(sqlite3_exec(db1, "BEGIN CONCURRENT; UPDATE a SET v = 11 WHERE id = 1;", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db2, "BEGIN CONCURRENT; UPDATE b SET v = 22 WHERE id = 1;", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db1, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db2, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_EQ(QueryInt64(db1, "SELECT v FROM b WHERE id = 1;"), 22);
+
+  // Conflicting page write returns SQLITE_BUSY (primary) and SQLITE_BUSY_SNAPSHOT (517, extended).
+  ASSERT_EQ(sqlite3_exec(db1, "BEGIN CONCURRENT; UPDATE a SET v = 100 WHERE id = 1;", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db2, "BEGIN CONCURRENT; UPDATE a SET v = 200 WHERE id = 1;", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db1, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+  // With extended_result_codes disabled: returns SQLITE_BUSY, extended_errcode ==
+  // SQLITE_BUSY_SNAPSHOT.
+  EXPECT_EQ(sqlite3_exec(db2, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_BUSY);
+  EXPECT_EQ(sqlite3_errcode(db2), SQLITE_BUSY);
+  EXPECT_EQ(sqlite3_extended_errcode(db2), SQLITE_BUSY_SNAPSHOT);
+  EXPECT_STREQ(sqlite3_errmsg(db2), "database is locked");
+
+  // With extended_result_codes enabled: sqlite3_step / sqlite3_exec returns SQLITE_BUSY_SNAPSHOT.
+  ASSERT_EQ(sqlite3_extended_result_codes(db2, 1), SQLITE_OK);
+  EXPECT_EQ(sqlite3_exec(db2, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_BUSY_SNAPSHOT);
+  EXPECT_EQ(sqlite3_errcode(db2), SQLITE_BUSY_SNAPSHOT);
+  ASSERT_EQ(sqlite3_exec(db2, "ROLLBACK;", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_EQ(QueryInt64(db2, "SELECT v FROM a WHERE id = 1;"), 100);
+  EXPECT_EQ(QueryText(db1, "PRAGMA integrity_check;"), "ok");
+
+  ASSERT_EQ(sqlite3_close(db2), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(db1), SQLITE_OK);
+}
+
 }  // namespace

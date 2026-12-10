@@ -401,6 +401,11 @@ struct sqlite3 final {
     last_error_offset = offset;
     last_error_message_utf16.reset();
     if ((code & 0xFF) == SQLITE_BUSY) {
+      if (code == SQLITE_BUSY &&
+          (message.find("concurrent transaction conflict") != std::string_view::npos ||
+           message.find("WAL snapshot is out of date") != std::string_view::npos)) {
+        last_error_code = SQLITE_BUSY_SNAPSHOT;
+      }
       const bool preserve = message.starts_with("database is locked") ||
                             message.starts_with("database is busy") ||
                             message.starts_with("unable to close due to unfinalized") ||

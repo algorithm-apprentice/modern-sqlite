@@ -1455,6 +1455,10 @@ StatementResult Parser::ParseBegin() {
     mode = BeginTransactionMode::Immediate;
   } else if (ConsumeIf(TokenKind::Exclusive)) {
     mode = BeginTransactionMode::Exclusive;
+  } else if (Peek().kind == TokenKind::Identifier &&
+             EqualsAsciiCaseInsensitive(Text(Peek()), "concurrent")) {
+    static_cast<void>(Consume());
+    mode = BeginTransactionMode::Concurrent;
   }
   const bool transaction_keyword = ConsumeIf(TokenKind::Transaction);
   if (transaction_keyword && IsNameToken(Peek().kind, NameClass::Nm)) {

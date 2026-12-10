@@ -47,6 +47,7 @@ add_executable(
   unit/session/core_expressions_test.cpp
   unit/session/wal_mode_test.cpp
   unit/session/wal_concurrent_scaling_test.cpp
+  unit/session/wal_begin_concurrent_test.cpp
   unit/session/durability_and_fault_injection_test.cpp
   unit/session/optimize_and_auto_vacuum_test.cpp
   unit/session/stage_cf_fuzz_test.cpp

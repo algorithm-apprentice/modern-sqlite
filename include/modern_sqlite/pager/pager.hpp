@@ -198,6 +198,22 @@ class Pager final {
     std::optional<DatabaseHeader> header;
   };
 
+  struct ConcurrentSavedPage {
+    PageNumber page_number;
+    bool existed_dirty = false;
+    std::optional<ByteBuffer> bytes;
+  };
+
+  struct ConcurrentSavepointRecord {
+    JournalSavepointId id;
+    std::uint32_t page_count = 0;
+    bool transaction_modified = false;
+    bool image_size_changed = false;
+    std::optional<DatabaseHeader> header;
+    std::vector<ConcurrentSavedPage> saved_pages;
+    std::optional<PageBitvec> captured_pages;
+  };
+
  public:
   [[nodiscard]] static Result<std::unique_ptr<Pager>> Open(Vfs& vfs, std::string_view path,
                                                            PagerOptions options = {});
@@ -248,7 +264,12 @@ class Pager final {
   [[nodiscard]] bool TryBeginFastWalRead() noexcept;
   [[nodiscard]] bool TryEndFastWalRead() noexcept;
   [[nodiscard]] Status CleanupReadState();
+  void ArmConcurrentTransaction() noexcept;
+  void DisarmConcurrentTransaction() noexcept;
   [[nodiscard]] Status BeginWrite();
+  [[nodiscard]] Status BeginConcurrentWrite();
+  [[nodiscard]] bool concurrent_tracking() const noexcept { return concurrent_tracking_; }
+  [[nodiscard]] bool wal_concurrent_write() const noexcept { return wal_concurrent_write_; }
   [[nodiscard]] Status AcquireExclusiveLock(std::uint32_t initial_busy_attempts = 0);
   [[nodiscard]] Status ClaimWriteCoordinator();
   void SetBusyHandler(BusyHandler handler);
@@ -298,7 +319,11 @@ class Pager final {
   // Zero-pin synchronous frame peek for read-only descent within an active read transaction.
   [[nodiscard]] const PageFrame* TryPeekCachedFrame(PageNumber page_number) const noexcept {
     const std::uint32_t pg = page_number.value();
-    if (pg != 0U && pg <= current_page_count_ && pg != cached_locking_page_ &&
+    const bool concurrent_ok =
+        !concurrent_tracking_ ||
+        (pg != 1U && pg <= concurrent_snapshot_page_count_ &&
+         concurrent_touched_pages_.has_value() && concurrent_touched_pages_->Test(page_number));
+    if (concurrent_ok && pg != 0U && pg <= current_page_count_ && pg != cached_locking_page_ &&
         cached_locking_page_ != 0U && cache_ != nullptr &&
         (state_ == PagerState::Reader ||
          ((state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified) &&
@@ -411,10 +436,17 @@ class Pager final {
   }
   [[nodiscard]] bool is_final_image() const noexcept { return final_image_; }
   [[nodiscard]] bool transaction_modified() const noexcept { return transaction_modified_; }
+  [[nodiscard]] bool IsPageDirty(PageNumber page_number) const noexcept {
+    return cache_ != nullptr && cache_->IsPageDirtyForPager(page_number);
+  }
 
  private:
   friend class BtreeWriteSession;
   friend class btree_internal::BtreeWriterCore;
+
+  // Reads Page 1 solely for structural header/root validation without marking
+  // sqlite_schema cells as read for concurrent commit conflict checks.
+  [[nodiscard]] Result<ReadPagePin> ReadPage1WithoutConcurrentSchemaMark();
 
   [[nodiscard]] std::shared_ptr<pager_internal::PagerLifetime> lifetime_token() const noexcept {
     return lifetime_token_;
@@ -429,11 +461,20 @@ class Pager final {
   [[nodiscard]] Status AttachWal(ByteCount page_size);
   [[nodiscard]] Status BeginWalRead(std::uint32_t& busy_attempts);
   [[nodiscard]] Status CommitWal();
+  [[nodiscard]] Status CommitWalConcurrent();
+  [[nodiscard]] Status FlushWalCommitFrames(std::uint32_t commit_page_count,
+                                            std::optional<SyncMode> commit_sync);
   [[nodiscard]] Status RollbackWal();
   [[nodiscard]] Status SpillWalPage(PageNumber page_number, PageCache::Pin& pin);
   [[nodiscard]] Result<JournalSavepointId> CreateWalSavepoint();
   [[nodiscard]] Status ReleaseWalSavepoint(JournalSavepointId savepoint);
   [[nodiscard]] Status RollbackToWalSavepoint(JournalSavepointId savepoint);
+  [[nodiscard]] Status RecordConcurrentTouch(PageNumber page_number, bool is_write);
+  [[nodiscard]] Status CaptureConcurrentSavepointPage(PageNumber page_number,
+                                                      const PageFrame& frame);
+  [[nodiscard]] Result<JournalSavepointId> CreateConcurrentSavepoint();
+  [[nodiscard]] Status ReleaseConcurrentSavepoint(JournalSavepointId savepoint);
+  [[nodiscard]] Status RollbackToConcurrentSavepoint(JournalSavepointId savepoint);
   [[nodiscard]] Status FlushAllDirtyPagesToWal();
   [[nodiscard]] Result<bool> CheckHotJournal(FileSize database_size);
   [[nodiscard]] Status CheckWal();
@@ -522,10 +563,17 @@ class Pager final {
   ByteCount journal_sector_size_;
   std::unique_ptr<Wal> wal_;
   std::vector<WalSavepointRecord> wal_savepoints_;
+  std::vector<ConcurrentSavepointRecord> concurrent_savepoints_;
+  std::optional<PageBitvec> concurrent_touched_pages_;
+  std::uint32_t concurrent_snapshot_page_count_ = 0;
   std::uint64_t next_wal_savepoint_id_ = 1U;
   std::uint32_t wal_auto_checkpoint_frames_ = 1000U;
   bool wal_needs_auto_checkpoint_ = false;
   bool switching_to_wal_ = false;
+  bool concurrent_tracking_ = false;
+  bool wal_concurrent_write_ = false;
+  bool concurrent_read_page1_ = false;
+  bool concurrent_wrote_page1_ = false;
   std::unique_ptr<PageCache> cache_;
   ByteBuffer page_scratch_;
   std::unique_ptr<JournalTransaction> journal_transaction_;
