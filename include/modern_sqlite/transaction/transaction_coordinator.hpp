@@ -87,6 +87,7 @@ class TransactionWriter final {
   [[nodiscard]] Result<std::uint32_t> IncrementSchemaCookie();
   [[nodiscard]] Status SetSchemaCookie(std::uint32_t cookie);
   [[nodiscard]] Status SetUserVersion(std::uint32_t user_version);
+  [[nodiscard]] Status SetIncrementalVacuumFlag(std::uint32_t value);
   [[nodiscard]] Status SetApplicationId(std::uint32_t application_id);
   [[nodiscard]] Status EnsureMinimumSchemaFormat(DatabaseSchemaFormat minimum_format);
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(PageNumber root_page);
@@ -100,6 +101,9 @@ class TransactionWriter final {
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
   [[nodiscard]] Status DropBtree(PageNumber root_page);
+  [[nodiscard]] Result<std::optional<BtreeRelocatedRoot>> DropBtreeAndCompactRoot(
+      PageNumber root_page);
+  [[nodiscard]] Result<std::uint32_t> RunIncrementalVacuum(std::uint32_t max_pages = 0U);
   [[nodiscard]] Status ReplaceDatabasePages(std::span<const ByteView> pages);
 
  private:
@@ -177,6 +181,9 @@ class TransactionCoordinator final {
   void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept;
   [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
   [[nodiscard]] Status SetEmptyDatabasePageSize(ByteCount page_size);
+  void SetPendingAutoVacuumMode(AutoVacuumMode mode) noexcept;
+  [[nodiscard]] std::optional<AutoVacuumMode> pending_auto_vacuum_mode() const noexcept;
+  [[nodiscard]] AutoVacuumMode effective_auto_vacuum_mode() const noexcept;
   void SetCacheCapacityPages(std::size_t capacity_pages) noexcept;
   void SetSynchronousMode(SynchronousMode mode) noexcept;
   void SetSynchronousLevel(std::uint8_t level) noexcept;

@@ -1,4 +1,5 @@
 #include "writer_internal_helpers.hpp"
+#include "writer_ptrmap.hpp"
 
 namespace modern_sqlite::btree_internal {
 
@@ -131,6 +132,17 @@ Status MutableBtreePage::BalanceQuick(MutableBtreePage& parent, MutableBtreePage
   }
   if (!rightmost.has_value()) {
     return fail(std::move(rightmost.error()));
+  }
+  if (IsAutoVacuumActive(owner)) {
+    auto new_bytes = new_page->Bytes();
+    if (!new_bytes.has_value()) {
+      return fail(std::move(new_bytes.error()));
+    }
+    if (auto pm =
+            UpdatePageOwnedPointerMaps(owner, page.geometry_, allocated->page_number, *new_bytes);
+        !pm.has_value()) {
+      return fail(std::move(pm.error()));
+    }
   }
   return {};
 }
@@ -897,9 +909,42 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     parent.cell_count_ = root_view->cell_count();
     parent.free_bytes_ = root_free->total().value();
     parent.ClearStagedCells();
+    if (IsAutoVacuumActive(owner)) {
+      if (auto pm = UpdatePageOwnedPointerMaps(owner, parent.geometry_, parent.page_number_,
+                                               *target_bytes);
+          !pm.has_value()) {
+        return fail(std::move(pm.error()));
+      }
+    }
     auto freed = FreeBtreePage(owner, parent.geometry_, new_pages[0]->page_number_);
     if (!freed.has_value()) {
       return fail(std::move(freed.error()));
+    }
+  } else if (IsAutoVacuumActive(owner)) {
+    for (std::size_t index = 0U; index < new_page_count; ++index) {
+      if (auto pm = PutPointerMapEntry(owner, parent.geometry_, new_pages[index]->page_number_,
+                                       PointerMapType::BtreeChild, parent.page_number_);
+          !pm.has_value()) {
+        return fail(std::move(pm.error()));
+      }
+      auto np_bytes = new_pages[index]->Bytes();
+      if (!np_bytes.has_value()) {
+        return fail(std::move(np_bytes.error()));
+      }
+      if (auto pm = UpdatePageOwnedPointerMaps(owner, parent.geometry_,
+                                               new_pages[index]->page_number_, *np_bytes);
+          !pm.has_value()) {
+        return fail(std::move(pm.error()));
+      }
+    }
+    auto p_bytes = parent.Bytes();
+    if (!p_bytes.has_value()) {
+      return fail(std::move(p_bytes.error()));
+    }
+    if (auto pm =
+            UpdatePageOwnedPointerMaps(owner, parent.geometry_, parent.page_number_, *p_bytes);
+        !pm.has_value()) {
+      return fail(std::move(pm.error()));
     }
   }
 
@@ -1047,6 +1092,13 @@ Result<MutableBtreePage> MutableBtreePage::BalanceDeeper(MutableBtreePage& root)
   auto rightmost = root.SetRightmostChild(allocated->page_number);
   if (!rightmost.has_value()) {
     return fail(std::move(rightmost.error()));
+  }
+  if (IsAutoVacuumActive(owner)) {
+    if (auto pm =
+            UpdatePageOwnedPointerMaps(owner, root.geometry_, allocated->page_number, *child_bytes);
+        !pm.has_value()) {
+      return fail(std::move(pm.error()));
+    }
   }
   child_lease.Keep();
   return child;

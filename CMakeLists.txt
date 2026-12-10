@@ -218,6 +218,7 @@ set(
     src/storage/btree/page.cpp
     src/storage/btree/writer.cpp
     src/storage/btree/writer_balance.cpp
+    src/storage/btree/writer_ptrmap.cpp
     src/storage/btree/writer_bulk_index.cpp
     src/storage/btree/writer_cursor.cpp
     src/storage/btree/writer_internal.cpp
@@ -304,6 +305,7 @@ set(
     src/session/write_session_metadata.cpp
     src/session/write_session_pragma.cpp
     src/session/write_session_pragma_vtab.cpp
+    src/session/write_session_optimize.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_steps.cpp
     src/session/write_session_update_from.cpp
@@ -1514,8 +1516,11 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_explain.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma_av.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma_vtab.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_optimize.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_optimize.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_fk.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_metadata.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.cpp"
@@ -1537,6 +1542,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/storage/btree/page.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_balance.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_ptrmap.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_ptrmap.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_cursor.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal.hpp"
@@ -1641,6 +1648,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/sql_value_allocation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/sql_value_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/concurrency_locking_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/optimize_and_auto_vacuum_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_mode_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_concurrent_scaling_test.cpp"
