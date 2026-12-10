@@ -38,6 +38,7 @@ enum class FastKernelKind : std::uint8_t {
   FastHashJoinAgg = 14,
   FastWindowQuery = 15,
   PeekCompositeIndexRangeAgg = 16,
+  FastUnfilteredTableDelete = 17,
 };
 
 enum class FastReadSourceKind : std::uint8_t {
@@ -250,6 +251,11 @@ struct FastBulkIntIndexBuildPlan {
   bool unique = false;
 };
 
+struct FastUnfilteredTableDeletePlan {
+  CursorId cursor{0};
+  std::uint32_t halt_pc = 0;
+};
+
 inline constexpr std::size_t kMaxFastFilterPreds = 4U;
 
 struct FastFilterPred {
@@ -360,6 +366,7 @@ struct VmFastKernelPlan {
   FastHashJoinAggPlan hash_join_agg{};
   FastWindowQueryPlan window_query{};
   PeekCompositeIndexRangeAggPlan composite_range_agg{};
+  FastUnfilteredTableDeletePlan unfiltered_delete{};
 };
 
 enum class FastStreamKind : std::uint8_t {

@@ -594,5 +594,57 @@ TEST(PragmaOptimizeTest, DebugMaskAnalyzeStalenessAndTouchedTableTracking) {
   }
 }
 
+TEST(AutoVacuumTest, UnfilteredDeleteFastTruncateSavepointAndIncrementalVacuum) {
+  const TempDbPath tmp{"fast-truncate"};
+  {
+    auto opened =
+        WriteSession::Open(tmp.path_str(), WriteSessionOptions{.create_if_missing = true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    WriteSession& db = *opened;
+
+    Exec(db, "PRAGMA auto_vacuum = INCREMENTAL");
+    Exec(db, "CREATE TABLE bulk(id INTEGER PRIMARY KEY, pad BLOB)");
+    Exec(db, "CREATE VIRTUAL TABLE notes USING fts5(title, body)");
+    Exec(db, "INSERT INTO notes VALUES ('doc1', 'modern sqlite storage')");
+
+    // Deleting from an empty table reports 0 changes cleanly.
+    Exec(db, "DELETE FROM bulk");
+    EXPECT_EQ(db.changes(), 0U);
+
+    // Populate multi-page table with overflow payloads while FTS5 coexists in the DB.
+    Exec(db, "BEGIN");
+    for (int i = 1; i <= 250; ++i) {
+      Exec(db, "INSERT INTO bulk VALUES (" + std::to_string(i) + ", zeroblob(1800))");
+    }
+    Exec(db, "COMMIT");
+    const std::int64_t pages_full = QueryInt(db, "PRAGMA page_count");
+    ASSERT_GT(pages_full, 40);
+
+    // Unfiltered DELETE inside SAVEPOINT followed by ROLLBACK TO restores all 250 rows.
+    Exec(db, "BEGIN");
+    Exec(db, "SAVEPOINT sp_del");
+    Exec(db, "DELETE FROM bulk");
+    EXPECT_EQ(db.changes(), 250U);
+    EXPECT_EQ(QueryInt(db, "SELECT count(*) FROM bulk"), 0);
+    Exec(db, "ROLLBACK TO sp_del");
+    Exec(db, "RELEASE sp_del");
+    Exec(db, "COMMIT");
+    EXPECT_EQ(QueryInt(db, "SELECT count(*) FROM bulk"), 250);
+
+    // Committed unfiltered DELETE reports exact changes(), frees pages for incremental_vacuum,
+    // and leaves coexisting FTS5 table intact and searchable.
+    Exec(db, "DELETE FROM bulk");
+    EXPECT_EQ(db.changes(), 250U);
+    EXPECT_EQ(QueryInt(db, "SELECT count(*) FROM bulk"), 0);
+    EXPECT_GT(QueryInt(db, "PRAGMA freelist_count"), 30);
+    Exec(db, "PRAGMA incremental_vacuum");
+    EXPECT_EQ(QueryInt(db, "PRAGMA freelist_count"), 0);
+    EXPECT_LT(QueryInt(db, "PRAGMA page_count"), pages_full / 2);
+    EXPECT_EQ(QueryInt(db, "SELECT count(*) FROM notes WHERE notes MATCH 'storage'"), 1);
+    EXPECT_EQ(QueryText(db, "PRAGMA integrity_check"), "ok");
+  }
+  ExpectCleanStorageInspection(tmp.path_str(), true, 1U);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

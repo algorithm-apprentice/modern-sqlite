@@ -4,6 +4,79 @@ All notable changes to Modern SQLite are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-10
+
+Production hardening, durability, dynamic extension loading, automated storage
+maintenance, multi-driver ecosystem verification, core translation-unit
+modularization, and benchmark hotspot optimization release (#437–#443).
+
+### Real Durability, All 6 Journal Modes & Fault Injection (#437)
+- Wired `PRAGMA synchronous` (`OFF`/`NORMAL`/`FULL`/`EXTRA`) into real
+  `Pager`/`WalPager` `fsync`/`FlushFileBuffers` barriers and directory syncs.
+- Implemented all 6 SQLite `PRAGMA journal_mode` modes (`DELETE`, `TRUNCATE`,
+  `PERSIST`, `MEMORY`, `WAL`, `OFF`) with rollback and crash-recovery parity.
+- Added deterministic VFS fault-injection tests covering torn writes, sync
+  failures, short writes, and mid-commit power-loss recovery.
+
+### Stage C–F Differential Fuzzing & P0 Parity Fixes (#438)
+- Expanded differential fuzzing against pinned SQLite 3.54.0 across Stage C–F
+  features (`WITHOUT ROWID`, JSONB, expression/partial indexes, `UPDATE ... FROM`,
+  `EXPLAIN`, FTS5, and window functions) and fixed 4 P0 discrepancies.
+
+### Dynamic C Extension Loading & `sqlite-vec` Interoperability (#439)
+- Implemented `sqlite3_enable_load_extension`, `sqlite3_load_extension`,
+  `sqlite3_auto_extension`, `sqlite3_cancel_auto_extension`,
+  `sqlite3_reset_auto_extension`, `sqlite3_str_*` builder APIs, and pointer
+  passing (`sqlite3_bind_pointer`/`sqlite3_result_pointer`/`sqlite3_value_pointer`).
+- Shipped the 279-slot SQLite 3.54.0 `sqlite3_api_routines` dispatch table and
+  `include/modern_sqlite/api/sqlite3ext.h`, plus `VirtualTable::Disconnect()`
+  lifecycle cleanup eliminating cached-statement snapshot cycles (0 LSan leaks).
+- Verified live prebuilt `sqlite-vec v0.1.9` (`vec0.dll`) loading and vector
+  search (23/23 tests) with bidirectional upstream SQLite 3.54.1 interoperability.
+
+### `PRAGMA optimize`, `PRAGMA auto_vacuum` & `PRAGMA incremental_vacuum` (#440)
+- Implemented `PRAGMA optimize[(mask)]` with touched-table tracking, 10× growth/
+  shrink staleness detection, and debug-mode (`0x0003` / `0x10003`) reporting.
+- Implemented SQLite 3.54.0 on-disk pointer-map pages (`writer_ptrmap.{hpp,cpp}`),
+  `PRAGMA auto_vacuum` (`NONE`/`FULL`/`INCREMENTAL`), `PRAGMA incremental_vacuum[(N)]`,
+  `Pager::ShrinkPageCount`, and `StorageInspector` pointer-map verification with
+  bidirectional upstream SQLite 3.54.1 on-disk interoperability.
+
+### Multi-Driver Ecosystem C APIs & Live Verification Suite (#441)
+- Added 51 standard SQLite 3.54.0 extended result code macros, `SQLITE_CONFIG_URI`
+  (honored across `open`/`open16`/`open_v2` and propagated to custom VFS `xOpen`),
+  `sqlite3_trace`, `sqlite3_profile`, `sqlite3_collation_needed`, and
+  `sqlite3_collation_needed16` (expanding public exports to **265 `sqlite3_*`
+  symbols**, 0 leaked symbols).
+- Allowed `sqlite3_create_collation_v2` to register brand-new collations on demand
+  while another statement is stepped to `SQLITE_ROW` while preserving `SQLITE_BUSY`
+  when modifying or deleting existing collations.
+- Added `tools/verify_ecosystem_drivers.py` and verified unmodified **Django 6.1.4**,
+  **SQLAlchemy 2.1.9 + Alembic 1.20.1**, full-feature **rusqlite 0.34.0**, and
+  natively compiled **better-sqlite3 13.2.0** directly against `modern_sqlite3`,
+  with every generated database passing upstream SQLite 3.54.1 `PRAGMA integrity_check`.
+
+### Core Translation Unit Modularization (#442)
+- Split the 10 core `.cpp` translation units near the 2,500-line ceiling across
+  `storage/btree`, `temporary_storage`, `binder`, `optimizer`, `vm`, `session`,
+  and `api` into 21 focused translation units (761–1,610 lines each) with zero
+  public header changes, zero C ABI changes, and hot paths co-located in the
+  same translation units.
+
+### Benchmark Audit, Hotspot Optimizations & `v1.6.0` Release (#443)
+- Eliminated unnecessary FTS5/shadow virtual-table reloads on statements that do
+  not access virtual tables (**>240×–5,000×** speedup for ordinary table writes
+  coexisting with FTS5 tables).
+- Extended `BoundedTopN` with primary numeric (`Integer` + `Real`) fast keys
+  across single- and multi-column `ORDER BY ... LIMIT` queries plus in-place root
+  buffer reuse and direct sift-down (**3.75×–5.5×** faster `order_topn_20k`).
+- Added `FastUnfilteredTableDelete` VM write kernel routing unfiltered
+  `DELETE FROM t` (without indexes/triggers/FKs/`RETURNING`/`update_hook`)
+  through `TableBtreeWriter::Clear()` (**~500×** faster bulk truncate;
+  `batch_insert_10k` improved **5.0×** to **0.87×** vs pinned SQLite 3.54.0).
+- Bumped project version to `1.6.0`, updated release documentation, and validated
+  install/packaging artifacts.
+
 ## [1.5.0] - 2026-12-10
 
 Stage F full ecosystem and native SQLite 3.54.0 parity release completing FTS5

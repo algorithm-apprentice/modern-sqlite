@@ -1196,6 +1196,8 @@ struct Vm::Impl {
       std::uint64_t& step_instruction_count);
   [[nodiscard]] Result<FastKernelOutcome> TryRunBulkIntIndexBuild(
       std::uint64_t& step_instruction_count);
+  [[nodiscard]] Result<FastKernelOutcome> TryRunUnfilteredTableDelete(
+      std::uint64_t& step_instruction_count);
   [[nodiscard]] Result<FastKernelOutcome> TryRunJoinFilterWindowKernel(
       std::uint64_t& step_instruction_count);
 
