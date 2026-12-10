@@ -701,7 +701,8 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
   const bool req_readwrite = (uflags & static_cast<unsigned int>(SQLITE_OPEN_READWRITE)) != 0U;
   const bool req_create = (uflags & static_cast<unsigned int>(SQLITE_OPEN_CREATE)) != 0U;
   const bool req_memory = (uflags & static_cast<unsigned int>(SQLITE_OPEN_MEMORY)) != 0U;
-  const bool req_uri = (uflags & static_cast<unsigned int>(SQLITE_OPEN_URI)) != 0U;
+  const bool req_uri =
+      (uflags & static_cast<unsigned int>(SQLITE_OPEN_URI)) != 0U || DefaultUriEnabled();
 
   if ((req_readonly && req_readwrite) || (!req_readonly && !req_readwrite) ||
       (req_readonly && req_create)) {
@@ -769,8 +770,12 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
       *ppDb = db.release();
       return SQLITE_NOMEM;
     }
+    const int vfs_open_flags =
+        (req_uri && raw_name.starts_with("file:"))
+            ? static_cast<int>(uflags | static_cast<unsigned int>(SQLITE_OPEN_URI))
+            : flags;
     opened = WriteSession::Open(
-        CreateCAbiVfsAdapter(selected_vfs, std::move(uri_for_vfs), flags, main_file_slot),
+        CreateCAbiVfsAdapter(selected_vfs, std::move(uri_for_vfs), vfs_open_flags, main_file_slot),
         effective_path, options);
   } else {
     opened = WriteSession::Open(effective_path, options);
@@ -1200,7 +1205,8 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   if (!pStmt->column_values.empty()) {
     pStmt->column_values.clear();
   }
-  if (!pStmt->pending_clear_bindings && pStmt->db->trace_mask == 0U) {
+  const bool trace_enabled = pStmt->db->HasAnyTraceHook();
+  if (!pStmt->pending_clear_bindings && !trace_enabled && !pStmt->trace_active) {
     WriteStep fast_step = WriteStep::Done;
     if (pStmt->statement->TryStepFast(fast_step)) {
       pStmt->last_rc = SQLITE_OK;
@@ -1213,7 +1219,7 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
       return SQLITE_DONE;
     }
   }
-  if (!was_busy && !pStmt->trace_active && pStmt->db->trace_mask != 0U) {
+  if (!was_busy && !pStmt->trace_active && trace_enabled) {
     EmitTraceStmtStart(*pStmt);
   }
   if (pStmt->pending_clear_bindings && !was_busy) {
@@ -2328,10 +2334,20 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
     default:
       return fail(SQLITE_MISUSE, "unsupported collation text encoding");
   }
-  for (const sqlite3_stmt* active_stmt : db->statements) {
-    if (active_stmt != nullptr && active_stmt->has_row) {
-      return fail(SQLITE_BUSY,
-                  "unable to delete/modify collation sequence due to active statements");
+  const std::string_view coll_name_sv{zName};
+  const bool is_existing_custom = std::ranges::any_of(
+      db->custom_collations,
+      [&](const std::string& prev) { return AsciiCaseInsensitiveEqual(prev, coll_name_sv); });
+  const bool collation_already_exists = is_existing_custom ||
+                                        AsciiCaseInsensitiveEqual(coll_name_sv, "BINARY") ||
+                                        AsciiCaseInsensitiveEqual(coll_name_sv, "NOCASE") ||
+                                        AsciiCaseInsensitiveEqual(coll_name_sv, "RTRIM");
+  if (collation_already_exists) {
+    for (const sqlite3_stmt* active_stmt : db->statements) {
+      if (active_stmt != nullptr && active_stmt->has_row) {
+        return fail(SQLITE_BUSY,
+                    "unable to delete/modify collation sequence due to active statements");
+      }
     }
   }
   if (xCompare == nullptr) {
@@ -2344,12 +2360,20 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
       db->SetError(rc, removed.error().message());
       return rc;
     }
+    std::erase_if(db->custom_collations, [&](const std::string& prev) {
+      return AsciiCaseInsensitiveEqual(prev, coll_name_sv);
+    });
     db->SetOk();
     return SQLITE_OK;
   }
 
   try {
     std::string coll_name{zName};
+    std::string tracked_name;
+    if (!is_existing_custom) {
+      tracked_name.assign(coll_name_sv);
+      db->custom_collations.reserve(db->custom_collations.size() + 1U);
+    }
     auto coll = std::make_shared<CCollationAdapter>(std::move(coll_name), pArg, xCompare, xDestroy,
                                                     coll_utf16_order);
     destroy_owned_by_holder = true;
@@ -2358,6 +2382,9 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
       const int rc = MapErrorCode(st.error().code());
       db->SetError(rc, st.error().message());
       return rc;
+    }
+    if (!is_existing_custom) {
+      db->custom_collations.push_back(std::move(tracked_name));
     }
     db->SetOk();
     return SQLITE_OK;

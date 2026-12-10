@@ -136,6 +136,7 @@ class WriteSession final {
                                      const char* arg2, const char* db_name,
                                      const char* trigger_or_view);
   using ProgressCallback = int (*)(void* user_data);
+  using CollationNeededCallback = void (*)(void* user_data, std::string_view collation_name);
   using CommitHookCallback = int (*)(void* user_data);
   using RollbackHookCallback = void (*)(void* user_data);
   using UpdateHookCallback = void (*)(void* user_data, int operation, const char* db_name,
@@ -223,6 +224,7 @@ class WriteSession final {
   [[nodiscard]] bool HasFunction(std::string_view name, int arity) const noexcept;
   [[nodiscard]] Status RegisterCollation(std::shared_ptr<Collation> collation);
   [[nodiscard]] Status RemoveCollation(std::string_view name);
+  void SetCollationNeededCallback(CollationNeededCallback callback, void* user_data) noexcept;
   [[nodiscard]] Status RegisterVirtualTableModule(std::shared_ptr<VirtualTableModule> module);
   [[nodiscard]] Status RemoveVirtualTableModule(std::string_view name);
   [[nodiscard]] Status DropVirtualTableModules(std::span<const std::string_view> keep_names);

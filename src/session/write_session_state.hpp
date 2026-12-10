@@ -203,6 +203,10 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
 
   [[nodiscard]] std::optional<TargetDatabaseHandle> ResolveTargetSchema(std::string_view schema);
 
+  [[nodiscard]] BindStatementResult BindWithCollationNeededRetry(
+      SyntaxTree tree,
+      std::shared_ptr<const session_detail::SessionRegistrationSnapshot>& reg_snap);
+
   std::unique_ptr<Vfs> vfs;
   BtreeDatabase* database;
   Pager* pager;
@@ -246,6 +250,8 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   VmProgressHandler progress_handler{};
   session_detail::SessionAuthorizerState authorizer{};
   session_detail::SessionTransactionHooks tx_hooks{};
+  WriteSession::CollationNeededCallback collation_needed_callback = nullptr;
+  void* collation_needed_user_data = nullptr;
   std::optional<Error> pending_deserialized_error{};
   std::vector<std::string> touched_tables{};
 

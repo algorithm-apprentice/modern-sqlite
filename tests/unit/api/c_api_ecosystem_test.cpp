@@ -1658,4 +1658,441 @@ TEST(CApiEcosystemTest, LikeEscapeAndCpythonSqlAlchemyParity) {
   }
 }
 
+TEST(CApiEcosystemTest, MultiDriverApisTraceProfileCollationNeededAndUriConfig) {
+  // 1. Extended result code constants required by rusqlite / better-sqlite3 / C drivers.
+  const auto ext_rc = [](int base, unsigned high) -> int {
+    return static_cast<int>(static_cast<unsigned>(base) | (high << 8U));
+  };
+  EXPECT_EQ(SQLITE_ERROR_MISSING_COLLSEQ, ext_rc(SQLITE_ERROR, 1U));
+  EXPECT_EQ(SQLITE_BUSY_RECOVERY, ext_rc(SQLITE_BUSY, 1U));
+  EXPECT_EQ(SQLITE_BUSY_SNAPSHOT, ext_rc(SQLITE_BUSY, 2U));
+  EXPECT_EQ(SQLITE_LOCKED_SHAREDCACHE, ext_rc(SQLITE_LOCKED, 1U));
+  EXPECT_EQ(SQLITE_READONLY_RECOVERY, ext_rc(SQLITE_READONLY, 1U));
+  EXPECT_EQ(SQLITE_READONLY_DBMOVED, ext_rc(SQLITE_READONLY, 4U));
+  EXPECT_EQ(SQLITE_IOERR_READ, ext_rc(SQLITE_IOERR, 1U));
+  EXPECT_EQ(SQLITE_CORRUPT_VTAB, ext_rc(SQLITE_CORRUPT, 1U));
+  EXPECT_EQ(SQLITE_CANTOPEN_ISDIR, ext_rc(SQLITE_CANTOPEN, 2U));
+  EXPECT_EQ(SQLITE_CANTOPEN_FULLPATH, ext_rc(SQLITE_CANTOPEN, 3U));
+  EXPECT_EQ(SQLITE_CONSTRAINT_CHECK, ext_rc(SQLITE_CONSTRAINT, 1U));
+  EXPECT_EQ(SQLITE_CONSTRAINT_FOREIGNKEY, ext_rc(SQLITE_CONSTRAINT, 3U));
+  EXPECT_EQ(SQLITE_CONSTRAINT_NOTNULL, ext_rc(SQLITE_CONSTRAINT, 5U));
+  EXPECT_EQ(SQLITE_CONSTRAINT_PRIMARYKEY, ext_rc(SQLITE_CONSTRAINT, 6U));
+  EXPECT_EQ(SQLITE_CONSTRAINT_UNIQUE, ext_rc(SQLITE_CONSTRAINT, 8U));
+  EXPECT_EQ(SQLITE_CONSTRAINT_DATATYPE, ext_rc(SQLITE_CONSTRAINT, 12U));
+  EXPECT_EQ(SQLITE_NOTICE_RECOVER_WAL, ext_rc(SQLITE_NOTICE, 1U));
+  EXPECT_EQ(SQLITE_WARNING_AUTOINDEX, ext_rc(SQLITE_WARNING, 1U));
+  EXPECT_EQ(SQLITE_OK_LOAD_PERMANENTLY, ext_rc(SQLITE_OK, 1U));
+
+  // 2. Legacy sqlite3_trace and sqlite3_profile parity with SQLite 3.54.0.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);", nullptr,
+                           nullptr, nullptr),
+              SQLITE_OK);
+
+    struct TraceLog {
+      std::vector<std::string> traced_sql;
+      std::vector<std::string> profiled_sql;
+      std::vector<sqlite3_uint64> profiled_ns;
+    } log;
+
+    const auto trace_cb = [](void* ud, const char* sql) {
+      static_cast<TraceLog*>(ud)->traced_sql.emplace_back(sql != nullptr ? sql : "");
+    };
+    const auto profile_cb = [](void* ud, const char* sql, sqlite3_uint64 ns) {
+      auto* out = static_cast<TraceLog*>(ud);
+      out->profiled_sql.emplace_back(sql != nullptr ? sql : "");
+      out->profiled_ns.push_back(ns);
+    };
+
+    EXPECT_EQ(sqlite3_trace(nullptr, trace_cb, &log), nullptr);
+    EXPECT_EQ(sqlite3_profile(nullptr, profile_cb, &log), nullptr);
+
+    // Registering sqlite3_trace fires expanded SQL; sqlite3_profile cancels sqlite3_trace.
+    EXPECT_EQ(sqlite3_trace(db, trace_cb, &log), nullptr);
+    {
+      sqlite3_stmt* st = nullptr;
+      ASSERT_EQ(sqlite3_prepare_v2(db, "INSERT INTO t VALUES (?1, ?2);", -1, &st, nullptr),
+                SQLITE_OK);
+      ASSERT_EQ(sqlite3_bind_int(st, 1, 42), SQLITE_OK);
+      // NOLINTNEXTLINE(performance-no-int-to-ptr)
+      ASSERT_EQ(sqlite3_bind_text(st, 2, "alice", -1, SQLITE_STATIC), SQLITE_OK);
+      ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+      ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+    }
+    ASSERT_EQ(log.traced_sql.size(), 1U);
+    EXPECT_NE(log.traced_sql[0].find("42"), std::string::npos);
+    EXPECT_NE(log.traced_sql[0].find("'alice'"), std::string::npos);
+    EXPECT_TRUE(log.profiled_sql.empty());
+
+    // Registering sqlite3_profile cancels legacy sqlite3_trace and fires profile on completion.
+    EXPECT_EQ(sqlite3_profile(db, profile_cb, &log), nullptr);
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO t VALUES (43, 'bob');", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(log.traced_sql.size(), 1U);
+    ASSERT_EQ(log.profiled_sql.size(), 1U);
+    EXPECT_NE(log.profiled_sql[0].find("INSERT INTO t"), std::string::npos);
+    ASSERT_EQ(log.profiled_ns.size(), 1U);
+
+    // Invoking sqlite3_trace cancels sqlite3_profile (even when xTrace == nullptr), and stores pArg
+    // unconditionally for subsequent return values (SQLite 3.54.0 contract).
+    int sentinel_a = 1;
+    int sentinel_b = 2;
+    EXPECT_EQ(sqlite3_trace(db, nullptr, &sentinel_a), &log);
+    EXPECT_EQ(sqlite3_trace(db, nullptr, &sentinel_b), &sentinel_a);
+    EXPECT_EQ(sqlite3_trace(db, nullptr, nullptr), &sentinel_b);
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO t VALUES (44, 'carol');", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(log.traced_sql.size(), 1U);
+    EXPECT_EQ(log.profiled_sql.size(), 1U);
+
+    EXPECT_EQ(sqlite3_profile(db, nullptr, &sentinel_a), &log);
+    EXPECT_EQ(sqlite3_profile(db, nullptr, nullptr), &sentinel_a);
+
+    // sqlite3_profile preserves sqlite3_trace_v2 flags (e.g., SQLITE_TRACE_STMT) while canceling
+    // legacy trace, and sqlite3_trace_v2 cancels both legacy hooks.
+    int v2_hits = 0;
+    const auto v2_cb = [](unsigned mask, void* ctx, void*, void*) -> int {
+      if ((mask & static_cast<unsigned>(SQLITE_TRACE_STMT)) != 0U) {
+        ++(*static_cast<int*>(ctx));
+      }
+      return 0;
+    };
+    ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, v2_cb, &v2_hits), SQLITE_OK);
+    EXPECT_EQ(sqlite3_profile(db, profile_cb, &log), nullptr);
+    ASSERT_EQ(sqlite3_exec(db, "SELECT count(*) FROM t;", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(v2_hits, 1);
+    EXPECT_EQ(log.profiled_sql.size(), 2U);
+
+    // Registering sqlite3_profile mid-step must NOT emit a bogus elapsed duration from start=0,
+    // and clearing trace mid-step must not leave stale trace_active across TryStepFast.
+    ASSERT_EQ(sqlite3_trace_v2(db, 0U, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_trace(db, trace_cb, &log), nullptr);
+    {
+      sqlite3_stmt* sel = nullptr;
+      ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT id FROM t ORDER BY id;", -1, &sel, nullptr),
+                SQLITE_OK);
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+      const std::size_t prof_before = log.profiled_sql.size();
+      EXPECT_EQ(sqlite3_profile(db, profile_cb, &log), &log);
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+      // Completing while profile_cb is enabled after mid-step registration must not emit a bogus
+      // duration because profile timing was inactive at statement start.
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_DONE);
+      EXPECT_EQ(log.profiled_sql.size(), prof_before);
+
+      // Re-run with trace enabled, clear mid-step (TryStepFast guard), then verify next run traces.
+      const std::size_t trace_before = log.traced_sql.size();
+      EXPECT_EQ(sqlite3_trace(db, trace_cb, &log), &log);
+      ASSERT_EQ(sqlite3_reset(sel), SQLITE_OK);
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+      EXPECT_EQ(log.traced_sql.size(), trace_before + 1U);
+      EXPECT_EQ(sqlite3_trace(db, nullptr, nullptr), &log);
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_DONE);
+      EXPECT_EQ(sqlite3_trace(db, trace_cb, &log), nullptr);
+      ASSERT_EQ(sqlite3_reset(sel), SQLITE_OK);
+      ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+      EXPECT_EQ(log.traced_sql.size(), trace_before + 2U);
+      ASSERT_EQ(sqlite3_finalize(sel), SQLITE_OK);
+    }
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // 3. sqlite3_collation_needed (UTF-8) & sqlite3_collation_needed16 (UTF-16) on-demand loading.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "CREATE TABLE words(w TEXT);"
+                           "INSERT INTO words VALUES ('alpha'), ('charlie'), ('bravo');",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+
+    EXPECT_EQ(sqlite3_collation_needed(nullptr, nullptr, nullptr), SQLITE_MISUSE);
+    EXPECT_EQ(sqlite3_collation_needed16(nullptr, nullptr, nullptr), SQLITE_MISUSE);
+
+    struct NeededCtx {
+      std::vector<std::string> requested;
+      std::vector<std::u16string> requested16;
+    } needed_ctx;
+
+    const auto rev_cmp = [](void*, int n1, const void* p1, int n2, const void* p2) -> int {
+      const std::string_view a{static_cast<const char*>(p1), static_cast<std::size_t>(n1)};
+      const std::string_view b{static_cast<const char*>(p2), static_cast<std::size_t>(n2)};
+      if (a == b) {
+        return 0;
+      }
+      return a > b ? -1 : 1;
+    };
+    const auto len_cmp = [](void*, int n1, const void* p1, int n2, const void* p2) -> int {
+      if (n1 != n2) {
+        return n1 < n2 ? -1 : 1;
+      }
+      const std::string_view a{static_cast<const char*>(p1), static_cast<std::size_t>(n1)};
+      const std::string_view b{static_cast<const char*>(p2), static_cast<std::size_t>(n2)};
+      return a == b ? 0 : (a < b ? -1 : 1);
+    };
+
+    struct Utf8Loader {
+      NeededCtx* ctx;
+      int (*rev)(void*, int, const void*, int, const void*);
+      int (*len)(void*, int, const void*, int, const void*);
+    };
+    Utf8Loader utf8_loader{.ctx = &needed_ctx, .rev = rev_cmp, .len = len_cmp};
+
+    const auto on_needed_utf8 = [](void* ud, sqlite3* conn, int eTextRep, const char* name) {
+      const auto* loader = static_cast<const Utf8Loader*>(ud);
+      EXPECT_EQ(eTextRep, SQLITE_UTF8);
+      if (name == nullptr) {
+        return;
+      }
+      const std::string_view sv{name};
+      loader->ctx->requested.emplace_back(sv);
+      if (sv == "LAZY_REV" || sv == "LAZY_WHILE_BUSY") {
+        EXPECT_EQ(sqlite3_create_collation(conn, name, SQLITE_UTF8, nullptr, loader->rev),
+                  SQLITE_OK);
+      } else if (sv == "LAZY_LEN") {
+        EXPECT_EQ(sqlite3_create_collation(conn, name, SQLITE_UTF8, nullptr, loader->len),
+                  SQLITE_OK);
+      }
+    };
+
+    ASSERT_EQ(sqlite3_collation_needed(db, &utf8_loader, on_needed_utf8), SQLITE_OK);
+
+    // Single query referencing TWO previously-unregistered collations triggers both on demand.
+    EXPECT_EQ(QueryText(db,
+                        "SELECT group_concat(w, ',') FROM ("
+                        "SELECT w FROM words WHERE w != 'zzz' COLLATE LAZY_LEN "
+                        "ORDER BY w COLLATE LAZY_REV);"),
+              "charlie,bravo,alpha");
+    EXPECT_EQ(needed_ctx.requested.size(), 2U);
+
+    // Registering a brand-new collation on demand succeeds while another statement is stepped to
+    // SQLITE_ROW, whereas replacing an existing collation still returns SQLITE_BUSY.
+    {
+      sqlite3_stmt* outer = nullptr;
+      ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT w FROM words ORDER BY w;", -1, &outer, nullptr),
+                SQLITE_OK);
+      ASSERT_EQ(sqlite3_step(outer), SQLITE_ROW);
+      // Both the 1st and 2nd registered collations must be tracked and return SQLITE_BUSY on
+      // replacement while another statement is active.
+      EXPECT_EQ(sqlite3_create_collation(db, "LAZY_LEN", SQLITE_UTF8, nullptr, rev_cmp),
+                SQLITE_BUSY);
+      EXPECT_EQ(sqlite3_create_collation(db, "LAZY_REV", SQLITE_UTF8, nullptr, len_cmp),
+                SQLITE_BUSY);
+      EXPECT_EQ(QueryText(db,
+                          "SELECT group_concat(w, ',') FROM ("
+                          "SELECT w FROM words ORDER BY w COLLATE LAZY_WHILE_BUSY);"),
+                "charlie,bravo,alpha");
+      ASSERT_EQ(sqlite3_finalize(outer), SQLITE_OK);
+    }
+
+    // Multi-statement SQL with pzTail advances accurately across collation_needed retry.
+    {
+      const char* multi = "SELECT count(*) FROM words WHERE w != 'x' COLLATE LAZY_REV; SELECT 99;";
+      const char* tail = nullptr;
+      sqlite3_stmt* s1 = nullptr;
+      ASSERT_EQ(sqlite3_prepare_v2(db, multi, -1, &s1, &tail), SQLITE_OK);
+      ASSERT_NE(s1, nullptr);
+      ASSERT_NE(tail, nullptr);
+      ASSERT_EQ(sqlite3_step(s1), SQLITE_ROW);
+      EXPECT_EQ(sqlite3_column_int(s1, 0), 3);
+      ASSERT_EQ(sqlite3_finalize(s1), SQLITE_OK);
+      sqlite3_stmt* s2 = nullptr;
+      ASSERT_EQ(sqlite3_prepare_v2(db, tail, -1, &s2, nullptr), SQLITE_OK);
+      ASSERT_NE(s2, nullptr);
+      ASSERT_EQ(sqlite3_step(s2), SQLITE_ROW);
+      EXPECT_EQ(sqlite3_column_int(s2, 0), 99);
+      ASSERT_EQ(sqlite3_finalize(s2), SQLITE_OK);
+    }
+
+    // Unsatisfied collation does not infinite-loop and reports the exact SQLite error message.
+    sqlite3_stmt* bad_stmt = nullptr;
+    EXPECT_EQ(sqlite3_prepare_v2(db, "SELECT w FROM words ORDER BY w COLLATE STILL_MISSING;", -1,
+                                 &bad_stmt, nullptr),
+              SQLITE_ERROR);
+    EXPECT_EQ(bad_stmt, nullptr);
+    EXPECT_EQ(std::string_view{sqlite3_errmsg(db)}, "no such collation sequence: STILL_MISSING");
+
+    // UTF-16 collation_needed16 callback receives the database text encoding (SQLITE_UTF8) and
+    // registers a collation on demand.
+    const auto on_needed_utf16 = [](void* ud, sqlite3* conn, int eTextRep, const void* name16) {
+      const auto* loader = static_cast<const Utf8Loader*>(ud);
+      EXPECT_EQ(eTextRep, SQLITE_UTF8);
+      if (name16 == nullptr) {
+        return;
+      }
+      const std::u16string_view sv{static_cast<const char16_t*>(name16)};
+      loader->ctx->requested16.emplace_back(sv);
+      if (sv == u"LAZY_U16") {
+        EXPECT_EQ(sqlite3_create_collation(conn, "LAZY_U16", SQLITE_UTF8, nullptr, loader->rev),
+                  SQLITE_OK);
+      }
+    };
+    ASSERT_EQ(sqlite3_collation_needed16(db, &utf8_loader, on_needed_utf16), SQLITE_OK);
+    EXPECT_EQ(QueryText(db,
+                        "SELECT group_concat(w, ',') FROM ("
+                        "SELECT w FROM words ORDER BY w COLLATE LAZY_U16);"),
+              "charlie,bravo,alpha");
+    ASSERT_EQ(needed_ctx.requested16.size(), 1U);
+    EXPECT_EQ(needed_ctx.requested16[0], u"LAZY_U16");
+
+    // Clearing the callback restores immediate failure without invoking the callback again.
+    ASSERT_EQ(sqlite3_collation_needed(db, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_prepare_v2(db, "SELECT w FROM words ORDER BY w COLLATE NEVER_LOADED;", -1,
+                                 &bad_stmt, nullptr),
+              SQLITE_ERROR);
+    EXPECT_EQ(needed_ctx.requested16.size(), 1U);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // 4. SQLITE_CONFIG_URI enables URI filename parsing globally across open / open16 / open_v2
+  //    and propagates SQLITE_OPEN_URI into custom VFS xOpen flags.
+  {
+    EXPECT_EQ(sqlite3_config(SQLITE_CONFIG_URI, 1), SQLITE_MISUSE);
+    ASSERT_EQ(sqlite3_shutdown(), SQLITE_OK);
+    ASSERT_EQ(sqlite3_config(SQLITE_CONFIG_URI, 1), SQLITE_OK);
+    struct RestoreUriConfig {
+      ~RestoreUriConfig() {
+        (void)sqlite3_shutdown();
+        (void)sqlite3_config(SQLITE_CONFIG_URI, 0);
+        (void)sqlite3_initialize();
+      }
+    };
+    const RestoreUriConfig restore_uri;
+
+    sqlite3* db = nullptr;
+    const int rw_create = static_cast<int>(static_cast<unsigned>(SQLITE_OPEN_READWRITE) |
+                                           static_cast<unsigned>(SQLITE_OPEN_CREATE));
+    ASSERT_EQ(sqlite3_open_v2("file:eco_cfg_uri?mode=memory&cache=shared", &db, rw_create, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE u(x INT); INSERT INTO u VALUES (7);", nullptr, nullptr,
+                           nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(QueryInt64(db, "SELECT x FROM u;"), 7);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+
+    // sqlite3_open and sqlite3_open16 honor global SQLITE_CONFIG_URI as well.
+    sqlite3* db_open = nullptr;
+    ASSERT_EQ(sqlite3_open("file:eco_cfg_open?mode=memory", &db_open), SQLITE_OK);
+    EXPECT_EQ(QueryInt64(db_open, "SELECT 11;"), 11);
+    ASSERT_EQ(sqlite3_close(db_open), SQLITE_OK);
+
+    sqlite3* db_open16 = nullptr;
+    ASSERT_EQ(sqlite3_open16(u"file:eco_cfg_open16?mode=memory", &db_open16), SQLITE_OK);
+    EXPECT_EQ(QueryInt64(db_open16, "SELECT 12;"), 12);
+    ASSERT_EQ(sqlite3_close(db_open16), SQLITE_OK);
+
+    // Custom wrapper VFS sees SQLITE_OPEN_URI in xOpen flags when SQLITE_CONFIG_URI is enabled.
+    sqlite3_vfs* const base_vfs = sqlite3_vfs_find(nullptr);
+    ASSERT_NE(base_vfs, nullptr);
+    struct UriProbeVfsCtx {
+      sqlite3_vfs* base = nullptr;
+      int observed_flags = 0;
+      std::string observed_tag{};
+    } probe_ctx{.base = base_vfs, .observed_flags = 0, .observed_tag = {}};
+    sqlite3_vfs probe_vfs = *base_vfs;
+    probe_vfs.zName = "eco_uri_probe_vfs";
+    probe_vfs.pAppData = &probe_ctx;
+    probe_vfs.xOpen = [](sqlite3_vfs* vfs, const char* zName, sqlite3_file* file, int flags,
+                         int* pOutFlags) -> int {
+      auto* ctx = static_cast<UriProbeVfsCtx*>(vfs->pAppData);
+      if ((static_cast<unsigned>(flags) & static_cast<unsigned>(SQLITE_OPEN_MAIN_DB)) != 0U) {
+        ctx->observed_flags = flags;
+        if (const char* tag = sqlite3_uri_parameter(zName, "tag"); tag != nullptr) {
+          ctx->observed_tag = tag;
+        }
+      }
+      return ctx->base->xOpen(ctx->base, zName, file, flags, pOutFlags);
+    };
+    ASSERT_EQ(sqlite3_vfs_register(&probe_vfs, 0), SQLITE_OK);
+    struct UnregisterProbeVfs {
+      sqlite3_vfs* vfs;
+      ~UnregisterProbeVfs() { (void)sqlite3_vfs_unregister(vfs); }
+    };
+    const UnregisterProbeVfs unregister_vfs{.vfs = &probe_vfs};
+
+    const ScopedTempFile uri_disk{"cfg-uri-vfs"};
+    std::string uri_path = uri_disk.path_str();
+    std::ranges::replace(uri_path, '\\', '/');
+    const std::string disk_uri = "file:" + uri_path + "?vfs=eco_uri_probe_vfs&tag=cfg_uri";
+    sqlite3* db_vfs = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(disk_uri.c_str(), &db_vfs, rw_create, nullptr), SQLITE_OK);
+    EXPECT_NE(
+        static_cast<unsigned>(probe_ctx.observed_flags) & static_cast<unsigned>(SQLITE_OPEN_URI),
+        0U);
+    EXPECT_EQ(probe_ctx.observed_tag, "cfg_uri");
+    ASSERT_EQ(sqlite3_close(db_vfs), SQLITE_OK);
+  }
+
+  // 5. Multi-driver workflow parity: Django/Alembic batch DDL + FK introspection,
+  //    better-sqlite3 persistent prepared stmt + txn_state + changes64.
+  {
+    const ScopedTempFile db_file{"multi-driver-flow"};
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(db_file.path_str().c_str(), &db), SQLITE_OK);
+    EXPECT_EQ(sqlite3_txn_state(db, "main"), SQLITE_TXN_NONE);
+
+    ASSERT_EQ(sqlite3_exec(db,
+                           "PRAGMA foreign_keys = ON;"
+                           "CREATE TABLE orgs(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT "
+                           "NULL UNIQUE);"
+                           "CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                           "org_id INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE, "
+                           "email TEXT NOT NULL UNIQUE);"
+                           "CREATE INDEX idx_users_org ON users(org_id);",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+
+    // Persistent prepared statement (better-sqlite3 / rusqlite cache pattern).
+    sqlite3_stmt* ins_org = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v3(db, "INSERT INTO orgs(name) VALUES (:name) RETURNING id;", -1,
+                                 SQLITE_PREPARE_PERSISTENT, &ins_org, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_stmt_readonly(ins_org), 0);
+    const int name_idx = sqlite3_bind_parameter_index(ins_org, ":name");
+    ASSERT_EQ(name_idx, 1);
+
+    ASSERT_EQ(sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_txn_state(db, "main"), SQLITE_TXN_WRITE);
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    ASSERT_EQ(sqlite3_bind_text(ins_org, name_idx, "Acme", -1, SQLITE_STATIC), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(ins_org), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_int64(ins_org, 0), 1);
+    EXPECT_EQ(sqlite3_step(ins_org), SQLITE_DONE);
+    EXPECT_EQ(sqlite3_changes64(db), 1);
+    ASSERT_EQ(sqlite3_reset(ins_org), SQLITE_OK);
+    ASSERT_EQ(sqlite3_finalize(ins_org), SQLITE_OK);
+
+    // Alembic batch_alter_table pattern: SAVEPOINT + copy + DROP + RENAME with FK checks off/on.
+    ASSERT_EQ(sqlite3_exec(db,
+                           "INSERT INTO users(org_id, email) VALUES (1, 'a@acme.test');"
+                           "COMMIT;"
+                           "PRAGMA foreign_keys = OFF;"
+                           "BEGIN;"
+                           "CREATE TABLE _alembic_tmp_users("
+                           "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                           "  org_id INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,"
+                           "  email TEXT NOT NULL UNIQUE,"
+                           "  role TEXT NOT NULL DEFAULT 'member');"
+                           "INSERT INTO _alembic_tmp_users(id, org_id, email) "
+                           "  SELECT id, org_id, email FROM users;"
+                           "DROP TABLE users;"
+                           "ALTER TABLE _alembic_tmp_users RENAME TO users;"
+                           "CREATE INDEX idx_users_org ON users(org_id);"
+                           "COMMIT;"
+                           "PRAGMA foreign_keys = ON;",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_txn_state(db, "main"), SQLITE_TXN_NONE);
+    EXPECT_EQ(QueryText(db, "SELECT role FROM users WHERE email = 'a@acme.test';"), "member");
+    EXPECT_EQ(QueryText(db, "PRAGMA integrity_check;"), "ok");
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+}
+
 }  // namespace

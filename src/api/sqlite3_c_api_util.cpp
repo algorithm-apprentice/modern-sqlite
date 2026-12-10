@@ -47,6 +47,7 @@ std::mutex g_heap_limit_mutex;
 std::atomic<std::int64_t> g_soft_heap_limit{0};
 std::atomic<std::int64_t> g_hard_heap_limit{0};
 std::atomic<int> g_threading_mode{SQLITE_CONFIG_SERIALIZED};
+std::atomic<bool> g_default_uri_enabled{false};
 std::atomic<bool> g_library_initialized{false};
 
 [[nodiscard]] sqlite3_mutex* StaticMutexSlot(int id) noexcept {
@@ -428,6 +429,8 @@ double ValueAsDouble(const sqlite3_value& val) noexcept {
 
 int GlobalThreadingMode() noexcept { return g_threading_mode.load(std::memory_order_acquire); }
 
+bool DefaultUriEnabled() noexcept { return g_default_uri_enabled.load(std::memory_order_acquire); }
+
 void MarkLibraryInitialized() noexcept {
   g_library_initialized.store(true, std::memory_order_release);
 }
@@ -495,6 +498,14 @@ int sqlite3_config(int op, ...) {
     case SQLITE_CONFIG_SERIALIZED:
       g_threading_mode.store(op, std::memory_order_release);
       return SQLITE_OK;
+    case SQLITE_CONFIG_URI: {
+      va_list ap{};
+      va_start(ap, op);
+      const int enabled = va_arg(ap, int);
+      va_end(ap);
+      g_default_uri_enabled.store(enabled != 0, std::memory_order_release);
+      return SQLITE_OK;
+    }
     default:
       return SQLITE_ERROR;
   }
