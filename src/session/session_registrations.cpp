@@ -486,7 +486,7 @@ void SessionRegistrationTable::DisconnectAllVirtualTables() noexcept {
   } catch (...) {
     snapshot_ = fallback_snapshot_;
   }
-  // Explicitly disconnect every virtual table so xDisconnect finalizes cached sqlite3_stmt
+  // Explicitly disconnect every virtual table so xDisconnect finalizes cached prepared statement
   // handles (which may hold an older SessionRegistrationSnapshot referencing this virtual table),
   // breaking any shared_ptr cycle before previous_connected/previous_epon destroy.
   for (const ConnectedVirtualTableRecord& rec : previous_connected) {
