@@ -335,7 +335,8 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
         } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
           return child_has_subquery(payload.inner);
         } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
-          return child_has_subquery(payload.left) || child_has_subquery(payload.right);
+          return child_has_subquery(payload.left) || child_has_subquery(payload.right) ||
+                 (payload.escape.has_value() && child_has_subquery(*payload.escape));
         } else if constexpr (std::is_same_v<Payload, FunctionCallExpression>) {
           if (std::ranges::any_of(payload.arguments, child_has_subquery)) {
             return true;
@@ -401,7 +402,9 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
   } else if (const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
              binary != nullptr) {
     normalized.explicit_collation =
-        FirstConstructionCollation(std::array{binary->left, binary->right});
+        binary->escape.has_value()
+            ? FirstConstructionCollation(std::array{binary->left, binary->right, *binary->escape})
+            : FirstConstructionCollation(std::array{binary->left, binary->right});
     const auto known_false = [this](ExpressionId child) {
       const auto constant = syntax_normalization_[child.value].constant;
       return constant == ParserConstant::FalseBoolean || constant == ParserConstant::FalseInteger;

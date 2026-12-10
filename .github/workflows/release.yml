@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach artifacts to (e.g. v1.5.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-artifacts:
+    name: Build (${{ matrix.artifact_id }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_id: linux-x64
+          - os: macos-15
+            artifact_id: macos-arm64
+          - os: windows-2025-vs2026
+            artifact_id: windows-x64-msvc
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Ninja on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Install Ninja on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: brew install ninja
+
+      - name: Select MSVC developer environment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installation = & $vswhere -latest -products '*' -version '[18.0,19.0)' `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $installation) {
+            throw "Visual Studio C++ toolchain is unavailable"
+          }
+          $vcvars = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+          $variables = & $env:ComSpec /d /c "call `"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to initialize MSVC environment" }
+          $selected = @(
+            'PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VCINSTALLDIR', 'VCToolsInstallDir',
+            'VSINSTALLDIR', 'WindowsSdkDir', 'WindowsSDKVersion', 'UCRTVersion',
+            'UniversalCRTSdkDir', 'VSCMD_ARG_HOST_ARCH', 'VSCMD_ARG_TGT_ARCH',
+            'VisualStudioVersion'
+          )
+          foreach ($variable in $variables) {
+            $separator = $variable.IndexOf('=')
+            if ($separator -gt 0 -and $selected -contains $variable.Substring(0, $separator)) {
+              $variable | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Configure, build, verify, and install (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          ARTIFACT_ID: ${{ matrix.artifact_id }}
+          RUNNER_OS: ${{ runner.os }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/modern-sqlite-${RELEASE_TAG}-${ARTIFACT_ID}"
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/${STAGE}" \
+            -DMODERN_SQLITE_BUILD_TESTS=ON \
+            -DMODERN_SQLITE_BUILD_SHARED_C_API=ON
+          cmake --build build-release --target \
+            modern_sqlite \
+            modern_sqlite_c_api \
+            modern_sqlite_c_api_shared \
+            modern_sqlite_cli \
+            modern_sqlite_inspect \
+            modern_sqlite_read_trace \
+            modern_sqlite_c_api_c11_smoke_test \
+            modern_sqlite_c_api_shared_test \
+            -j
+          ./build-release/tests/modern_sqlite_c_api_c11_smoke_test
+          ./build-release/tests/modern_sqlite_c_api_shared_test
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            SHARED_LIB="build-release/libmodern_sqlite3.dylib"
+          else
+            SHARED_LIB="build-release/libmodern_sqlite3.so"
+          fi
+          python3 tools/check_shared_exports.py "${SHARED_LIB}"
+          cmake --install build-release
+          cp README.md ROADMAP.md "${STAGE}/"
+          mkdir -p artifacts
+          tar -C dist -czf "artifacts/modern-sqlite-${RELEASE_TAG}-${ARTIFACT_ID}.tar.gz" \
+            "modern-sqlite-${RELEASE_TAG}-${ARTIFACT_ID}"
+
+      - name: Configure, build, verify, and install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          ARTIFACT_ID: ${{ matrix.artifact_id }}
+        run: |
+          $stage = Join-Path (Get-Location) "dist\modern-sqlite-$($env:RELEASE_TAG)-$($env:ARTIFACT_ID)"
+          cmake -S . -B build-release -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_INSTALL_PREFIX="$stage" `
+            -DMODERN_SQLITE_BUILD_TESTS=ON `
+            -DMODERN_SQLITE_BUILD_SHARED_C_API=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-release --target `
+            modern_sqlite `
+            modern_sqlite_c_api `
+            modern_sqlite_c_api_shared `
+            modern_sqlite_cli `
+            modern_sqlite_inspect `
+            modern_sqlite_read_trace `
+            modern_sqlite_c_api_c11_smoke_test `
+            modern_sqlite_c_api_shared_test `
+            -j
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\build-release\tests\modern_sqlite_c_api_c11_smoke_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\build-release\tests\modern_sqlite_c_api_shared_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/check_shared_exports.py build-release\modern_sqlite3.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install build-release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item README.md, ROADMAP.md -Destination $stage
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Compress-Archive -Path $stage -DestinationPath "artifacts\modern-sqlite-$($env:RELEASE_TAG)-$($env:ARTIFACT_ID).zip" -Force
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.artifact_id }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          sha256sum modern-sqlite-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "${RELEASE_TAG}" --repo "${TARGET_REPO}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" modern-sqlite-* SHA256SUMS.txt --clobber --repo "${TARGET_REPO}"
+          else
+            gh release create "${RELEASE_TAG}" modern-sqlite-* SHA256SUMS.txt \
+              --repo "${TARGET_REPO}" \
+              --title "Modern SQLite ${RELEASE_TAG}" \
+              --generate-notes
+          fi

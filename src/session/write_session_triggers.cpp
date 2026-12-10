@@ -1213,6 +1213,9 @@ namespace {
           } else if constexpr (std::is_same_v<T, BinaryExpression>) {
             stack.push_back(node.left);
             stack.push_back(node.right);
+            if (node.escape.has_value()) {
+              stack.push_back(*node.escape);
+            }
           } else if constexpr (std::is_same_v<T, BetweenExpression>) {
             stack.push_back(node.operand);
             stack.push_back(node.low);

@@ -8985,14 +8985,6 @@
       }
     },
     {
-      "boundary": {
-        "first_step": "row",
-        "prepare": "statement"
-      },
-      "expectation": "unsupported",
-      "id": "unsupported-pattern"
-    },
-    {
       "expectation": "compare",
       "id": "order-by-name",
       "outcome": {
@@ -143374,7 +143366,7 @@
     }
   ],
   "corpus_path": "tests/compatibility/read-corpus-v1.json",
-  "corpus_sha256": "81cc4486564e6365961299b7bbc6d2479d7b42053f8a8565ce704f86cc53df9a",
+  "corpus_sha256": "95f9580d8d53ec23c37502d439521da18b2c40c1b9c628234314c2826d05fd23",
   "databases": [
     {
       "id": "core",

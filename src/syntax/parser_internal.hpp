@@ -298,7 +298,6 @@ class Parser final {
   [[nodiscard]] ExpressionResult FinishUnaryPrefix(Token token, ExpressionResult operand);
   [[nodiscard]] ExpressionResult ParseAtomicPrefix(Token token, ExpressionOptions options);
   [[nodiscard]] std::optional<InfixOperator> FindInfix() noexcept;
-  [[nodiscard]] bool IsUnsupportedInfix(TokenKind kind) const noexcept;
   [[nodiscard]] ExpressionResult ParseBetweenExpression(ExpressionId operand, bool negated,
                                                         std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseInExpression(ExpressionId operand, bool negated,

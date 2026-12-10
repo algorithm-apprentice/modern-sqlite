@@ -130,6 +130,9 @@ struct NormalizedToken {
           } else if constexpr (std::is_same_v<T, BinaryExpression>) {
             stack.push_back(node.left);
             stack.push_back(node.right);
+            if (node.escape.has_value()) {
+              stack.push_back(*node.escape);
+            }
             return {};
           } else if constexpr (std::is_same_v<T, ParenthesizedExpression>) {
             stack.push_back(node.inner);

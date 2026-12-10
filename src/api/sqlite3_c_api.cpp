@@ -1145,7 +1145,8 @@ int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int pr
   };
   auto prepared = session->Prepare(Utf8View{sql_slice}, prep_options);
   if (!prepared.has_value()) {
-    const int rc = MapErrorCode(prepared.error().code());
+    const int mapped = MapErrorCode(prepared.error().code());
+    const int rc = mapped == SQLITE_MISUSE ? SQLITE_ERROR : mapped;
     db->SetError(rc, prepared.error().message(), prepared.error().error_offset());
     return rc;
   }

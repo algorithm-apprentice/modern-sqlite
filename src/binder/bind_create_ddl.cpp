@@ -586,6 +586,9 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         } else if (const auto* b = std::get_if<BinaryExpression>(&e.payload); b != nullptr) {
           stack.push_back(b->left);
           stack.push_back(b->right);
+          if (b->escape.has_value()) {
+            stack.push_back(*b->escape);
+          }
         } else if (const auto* c = std::get_if<CollateExpression>(&e.payload); c != nullptr) {
           stack.push_back(c->operand);
         } else if (const auto* ca = std::get_if<CastExpression>(&e.payload); ca != nullptr) {
@@ -1084,13 +1087,15 @@ BindExpected<void> StatementBinder::ValidateCreateIndexExpression(
           binary->op == BinaryOperator::Glob || binary->op == BinaryOperator::NotGlob ||
           binary->op == BinaryOperator::JsonExtract ||
           binary->op == BinaryOperator::JsonExtractText) {
+        const bool is_like =
+            binary->op == BinaryOperator::Like || binary->op == BinaryOperator::NotLike;
         const std::string_view fn_name =
-            (binary->op == BinaryOperator::Like || binary->op == BinaryOperator::NotLike)
-                ? "like"
-                : ((binary->op == BinaryOperator::Glob || binary->op == BinaryOperator::NotGlob)
-                       ? "glob"
-                       : (binary->op == BinaryOperator::JsonExtractText ? "->>" : "->"));
-        const auto resolved = environment_.functions().Resolve(fn_name, 2U);
+            is_like ? "like"
+                    : ((binary->op == BinaryOperator::Glob || binary->op == BinaryOperator::NotGlob)
+                           ? "glob"
+                           : (binary->op == BinaryOperator::JsonExtractText ? "->>" : "->"));
+        const std::size_t arity = (is_like && binary->escape.has_value()) ? 3U : 2U;
+        const auto resolved = environment_.functions().Resolve(fn_name, arity);
         if (!resolved.has_value()) {
           return std::unexpected(NoSuchFunctionError(span, fn_name));
         }
@@ -1102,6 +1107,9 @@ BindExpected<void> StatementBinder::ValidateCreateIndexExpression(
       }
       pending.push_back(binary->left);
       pending.push_back(binary->right);
+      if (binary->escape.has_value()) {
+        pending.push_back(*binary->escape);
+      }
     } else if (const auto* collate = std::get_if<CollateExpression>(&expr.payload);
                collate != nullptr) {
       auto name = Dequote(collate->collation);

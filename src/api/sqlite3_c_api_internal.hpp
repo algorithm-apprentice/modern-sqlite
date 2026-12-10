@@ -345,6 +345,18 @@ struct sqlite3 final {
     last_error_code = code;
     last_error_offset = offset;
     last_error_message_utf16.reset();
+    if ((code & 0xFF) == SQLITE_BUSY) {
+      const bool preserve = message.starts_with("database is locked") ||
+                            message.starts_with("database is busy") ||
+                            message.starts_with("unable to close due to unfinalized") ||
+                            message.starts_with("unable to delete/modify collation") ||
+                            message.starts_with("cannot deserialize") ||
+                            message.starts_with("source database modified") ||
+                            message.find("SQL statements in progress") != std::string_view::npos;
+      if (!preserve) {
+        message = "database is locked";
+      }
+    }
     try {
       if (message.empty()) {
         last_error_message.clear();
