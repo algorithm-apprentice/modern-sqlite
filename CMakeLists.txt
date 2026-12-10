@@ -214,6 +214,7 @@ set(
   MODERN_SQLITE_STORAGE_SOURCES
     src/format/record_codec.cpp
     src/storage/btree/cursor.cpp
+    src/storage/btree/cursor_seek.cpp
     src/storage/btree/database.cpp
     src/storage/btree/page.cpp
     src/storage/btree/writer.cpp
@@ -222,8 +223,10 @@ set(
     src/storage/btree/writer_bulk_index.cpp
     src/storage/btree/writer_cursor.cpp
     src/storage/btree/writer_internal.cpp
+    src/storage/btree/writer_table_ops.cpp
     src/temporary_storage/bounded_top_n.cpp
     src/temporary_storage/ephemeral_relation.cpp
+    src/temporary_storage/ephemeral_relation_scan.cpp
     src/temporary_storage/record_sorter.cpp
     src/temporary_storage/temporary_storage.cpp
     src/transaction/transaction_coordinator.cpp
@@ -238,11 +241,14 @@ set(
     src/binder/bind_cte.cpp
     src/binder/bind_create_ddl.cpp
     src/binder/bind_ddl_dml.cpp
+    src/binder/bind_drop_ctas_vtab.cpp
     src/binder/bind_expressions.cpp
     src/binder/bind_names.cpp
     src/binder/bind_ordering_aggregates.cpp
+    src/binder/bind_pragma_alter.cpp
     src/binder/bind_query.cpp
     src/binder/bind_schema_constraints.cpp
+    src/binder/bind_schema_expressions.cpp
     src/binder/bind_sources.cpp
     src/binder/bind_views_triggers.cpp
     src/binder/bind_window.cpp
@@ -254,6 +260,7 @@ set(
     src/optimizer/partial_index_implication.cpp
     src/optimizer/physical_plan.cpp
     src/optimizer/predicate_analysis.cpp
+    src/optimizer/where_loop_candidates.cpp
     src/optimizer/where_loop_solver.cpp
     src/planner/logical_plan.cpp
 )
@@ -286,6 +293,7 @@ set(
     src/vm/vm_join_filter_kernels.cpp
     src/vm/vm_point_kernels.cpp
     src/vm/vm_scan_kernels.cpp
+    src/vm/vm_step.cpp
     src/vm/vm_window.cpp
     src/vm/vm_write_kernels.cpp
 )
@@ -295,6 +303,7 @@ set(
     src/session/session_registrations.cpp
     src/session/session_sql_runner.cpp
     src/session/write_session.cpp
+    src/session/write_statement.cpp
     src/session/write_session_alter.cpp
     src/session/write_session_alter_rewrite.cpp
     src/session/write_session_attached.cpp
@@ -307,6 +316,7 @@ set(
     src/session/write_session_pragma_vtab.cpp
     src/session/write_session_optimize.cpp
     src/session/write_session_triggers.cpp
+    src/session/write_session_triggers_prepare.cpp
     src/session/write_session_triggers_steps.cpp
     src/session/write_session_update_from.cpp
     src/session/write_session_upsert_returning.cpp
@@ -1119,6 +1129,7 @@ add_library(
     src/api/sqlite3_c_api_ext.cpp
     src/api/sqlite3_c_api_loadext.cpp
     src/api/sqlite3_c_api_metadata.cpp
+    src/api/sqlite3_c_api_stmt.cpp
     src/api/sqlite3_c_api_util.cpp
     src/api/sqlite3_c_api_vfs.cpp
     src/api/sqlite3_c_api_vtab.cpp
@@ -1159,6 +1170,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
       src/api/sqlite3_c_api_ext.cpp
       src/api/sqlite3_c_api_loadext.cpp
       src/api/sqlite3_c_api_metadata.cpp
+      src/api/sqlite3_c_api_stmt.cpp
       src/api/sqlite3_c_api_util.cpp
       src/api/sqlite3_c_api_vfs.cpp
       src/api/sqlite3_c_api_vtab.cpp
@@ -1396,6 +1408,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_loadext.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_metadata.cpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_stmt.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_util.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_vtab.cpp"
@@ -1406,10 +1419,13 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/bind_cte.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_create_ddl.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ddl_dml.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_drop_ctas_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_schema_constraints.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_schema_expressions.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_expressions.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_names.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ordering_aggregates.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_pragma_alter.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_query.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_sources.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_views_triggers.cpp"
@@ -1458,6 +1474,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/predicate_analysis.cpp"
+  "${PROJECT_SOURCE_DIR}/src/optimizer/where_loop_builder.hpp"
+  "${PROJECT_SOURCE_DIR}/src/optimizer/where_loop_candidates.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/where_loop_solver.cpp"
   "${PROJECT_SOURCE_DIR}/src/pager/pager.cpp"
   "${PROJECT_SOURCE_DIR}/src/pager/wal_pager.cpp"
@@ -1500,6 +1518,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/session_sql_runner.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_sql_runner.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_statement.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_statement_impl.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_internal.hpp"
@@ -1526,6 +1546,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_prepare.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_steps.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_update_from.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_upsert_returning.cpp"
@@ -1536,18 +1557,22 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_without_rowid.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_without_rowid.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor_core.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor_search.hpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor_seek.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor_state.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/database.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/page.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_balance.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_core.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_ptrmap.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_ptrmap.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_cursor.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal_helpers.hpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_table_ops.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/cache/page_cache.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/database_format.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/journal/journal.cpp"
@@ -1566,6 +1591,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/syntax/parser_statements.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/bounded_top_n.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation.cpp"
+  "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation_scan.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/record_sorter.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/temporary_storage.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/temporary_storage_internal.hpp"
@@ -1578,6 +1605,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_composite_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_cursor_mutation.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_join_filter_kernels.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_step.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_kernel_helpers.hpp"

@@ -2498,6 +2498,15 @@ extern template BindExpected<StatementBinder::BindingOutput<BindingPurpose::Comp
 StatementBinder::BindExpression<BindingPurpose::ComparisonNames>(ExpressionId, BindScope,
                                                                  std::size_t);
 
+[[nodiscard]] BindExpected<double> ParseSchemaLikelihoodProbability(const SyntaxTree& tree,
+                                                                    ExpressionId id,
+                                                                    SourceSpan error_span);
+
+[[nodiscard]] inline bool IsUnsupportedSchemaBinaryOp(BinaryOperator op) noexcept {
+  return op == BinaryOperator::Regexp || op == BinaryOperator::NotRegexp ||
+         op == BinaryOperator::Match || op == BinaryOperator::NotMatch;
+}
+
 }  // namespace binder_detail
 }  // namespace modern_sqlite
 
