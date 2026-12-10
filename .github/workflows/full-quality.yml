@@ -123,14 +123,14 @@ jobs:
         github.event.action != 'labeled' &&
         contains(github.event.pull_request.labels.*.name, 'full-quality')
       )
-    runs-on: macos-26-intel
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Verify quality runner architecture
         shell: bash
         run: |
-          uname -m | grep -Fx x86_64
+          uname -m | grep -Fx arm64
       - name: Install verified quality CMake
         shell: bash
         run: |

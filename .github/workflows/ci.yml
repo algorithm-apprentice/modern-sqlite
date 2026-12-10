@@ -290,10 +290,10 @@ jobs:
           - os: ubuntu-latest
             preset: release
             run_on_pr: true
-          - os: macos-26-intel
+          - os: macos-15
             preset: dev-debug
             run_on_pr: true
-          - os: macos-26-intel
+          - os: macos-15
             preset: release
             run_on_pr: true
     runs-on: ${{ matrix.os }}
@@ -317,7 +317,7 @@ jobs:
           runner.os == 'macOS'
         shell: bash
         run: |
-          uname -m | grep -Fx x86_64
+          uname -m | grep -Fx arm64
           cmake_bin=$(python3 tools/install_ci_cmake.py)
           export PATH="$cmake_bin:$PATH"
           cmake --version
@@ -370,7 +370,7 @@ jobs:
 
   quality_shards:
     name: quality-shard (${{ matrix.shard }})
-    runs-on: macos-26-intel
+    runs-on: macos-15
     timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 10 }}
     strategy:
       fail-fast: false
@@ -384,7 +384,7 @@ jobs:
       - name: Verify quality runner architecture
         shell: bash
         run: |
-          uname -m | grep -Fx x86_64
+          uname -m | grep -Fx arm64
       - name: Install verified quality CMake
         shell: bash
         run: |
@@ -450,7 +450,7 @@ jobs:
         include:
           - os: ubuntu-latest
             run_on_pr: true
-          - os: macos-26-intel
+          - os: macos-15
             run_on_pr: false
     runs-on: ${{ matrix.os }}
     steps:
@@ -570,7 +570,7 @@ jobs:
           runner.os == 'macOS'
         shell: bash
         run: |
-          uname -m | grep -Fx x86_64
+          uname -m | grep -Fx arm64
           cmake_bin=$(python3 tools/install_ci_cmake.py)
           export PATH="$cmake_bin:$PATH"
           cmake --version
