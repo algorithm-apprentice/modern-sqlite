@@ -39,7 +39,9 @@
 #include "write_session_drop_ctas.hpp"
 #include "write_session_explain.hpp"
 #include "write_session_ext.hpp"
+#include "write_session_optimize.hpp"
 #include "write_session_pragma.hpp"
+#include "write_session_pragma_av.hpp"
 #include "write_session_pragma_vtab.hpp"
 #include "write_session_state.hpp"
 #include "write_session_triggers.hpp"
@@ -356,6 +358,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         return std::unexpected(LoweringFailure(lowered.error()));
       }
       auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      RecordProgramTouchedTables(*program);
       auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
@@ -456,6 +459,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         return std::unexpected(LoweringFailure(lowered.error()));
       }
       auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      RecordProgramTouchedTables(*program);
       auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
@@ -487,6 +491,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
         return std::unexpected(LoweringFailure(lowered.error()));
       }
       auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      RecordProgramTouchedTables(*program);
       auto vm = Vm::Create(*program, reg_snap->vm_environment(), vm_limits);
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
@@ -1295,6 +1300,40 @@ struct WriteStatement::Impl final {
                                      pragma->kind == BoundPragmaKind::ApplicationId)) {
           return StepPragmaHeaderWrite();
         }
+        if ((pragma->has_argument && pragma->kind == BoundPragmaKind::AutoVacuum) ||
+            pragma->kind == BoundPragmaKind::IncrementalVacuum) {
+          return session_detail::StepPragmaAutoVacuumWriteImpl(*this);
+        }
+        if (pragma->kind == BoundPragmaKind::Optimize) {
+          if (auto refreshed = state->RefreshCatalog(); !refreshed.has_value()) {
+            return Fail(std::move(refreshed.error()));
+          }
+          auto targets = session_detail::CollectOptimizeTargets(
+              *pragma, session_detail::OptimizeContext{
+                           .pager = state->pager,
+                           .database = state->database,
+                           .coordinator = &state->coordinator,
+                           .catalog = state->catalog,
+                           .touched_tables = state->touched_tables,
+                       });
+          if (!targets.has_value()) {
+            return Fail(std::move(targets.error()));
+          }
+          if (session_detail::IsPragmaOptimizeDebugOnly(*pragma)) {
+            pragma_rows = session_detail::FormatOptimizeDebugRows(*targets);
+            lifecycle = pragma_rows.empty() ? StatementState::Done : StatementState::Row;
+            return pragma_rows.empty() ? WriteStep::Done : WriteStep::Row;
+          }
+          if (!state->read_only) {
+            WriteSession self{state};
+            if (auto st = session_detail::RunOptimizeAnalyzeTargets(self, *targets);
+                !st.has_value()) {
+              return Fail(std::move(st.error()));
+            }
+          }
+          lifecycle = StatementState::Done;
+          return WriteStep::Done;
+        }
         const auto reg_snap = state->registrations.snapshot();
         const session_detail::PragmaExecutionContext pragma_ctx =
             state->MakePragmaContext(reg_snap.get());
@@ -1811,14 +1850,18 @@ bool WriteStatement::read_only() const noexcept {
   }
   if (impl_->pragma.has_value()) {
     const BoundPragmaKind kind = impl_->pragma->kind;
-    if (kind == BoundPragmaKind::WalCheckpoint) {
+    if (kind == BoundPragmaKind::WalCheckpoint || kind == BoundPragmaKind::IncrementalVacuum) {
       return false;
+    }
+    if (kind == BoundPragmaKind::Optimize) {
+      return session_detail::IsPragmaOptimizeDebugOnly(*impl_->pragma);
     }
     if (!impl_->pragma->has_argument) {
       return true;
     }
     return kind != BoundPragmaKind::UserVersion && kind != BoundPragmaKind::SchemaVersion &&
-           kind != BoundPragmaKind::ApplicationId && kind != BoundPragmaKind::JournalMode;
+           kind != BoundPragmaKind::ApplicationId && kind != BoundPragmaKind::JournalMode &&
+           kind != BoundPragmaKind::AutoVacuum;
   }
   return true;
 }

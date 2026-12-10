@@ -19,6 +19,7 @@
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/runtime/virtual_table.hpp"
+#include "write_session_optimize.hpp"
 #include "write_session_state.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -27,40 +28,16 @@ namespace {
 constexpr std::uint32_t kPragmaArgBound = 1U << 0U;
 constexpr std::uint32_t kPragmaSchemaBound = 1U << 1U;
 
-constexpr std::array<const char*, 33U> kSupportedPragmaNames = {
-    "application_id",
-    "busy_timeout",
-    "cache_size",
-    "collation_list",
-    "compile_options",
-    "database_list",
-    "defer_foreign_keys",
-    "encoding",
-    "foreign_key_check",
-    "foreign_key_list",
-    "foreign_keys",
-    "freelist_count",
-    "function_list",
-    "index_info",
-    "index_list",
-    "index_xinfo",
-    "integrity_check",
-    "journal_mode",
-    "module_list",
-    "page_count",
-    "page_size",
-    "pragma_list",
-    "quick_check",
-    "recursive_triggers",
-    "reverse_unordered_selects",
-    "schema_version",
-    "synchronous",
-    "table_info",
-    "table_list",
-    "table_xinfo",
-    "user_version",
-    "wal_autocheckpoint",
-    "wal_checkpoint",
+constexpr std::array<const char*, 36U> kSupportedPragmaNames = {
+    "application_id", "auto_vacuum",       "busy_timeout",       "cache_size",
+    "collation_list", "compile_options",   "database_list",      "defer_foreign_keys",
+    "encoding",       "foreign_key_check", "foreign_key_list",   "foreign_keys",
+    "freelist_count", "function_list",     "incremental_vacuum", "index_info",
+    "index_list",     "index_xinfo",       "integrity_check",    "journal_mode",
+    "module_list",    "optimize",          "page_count",         "page_size",
+    "pragma_list",    "quick_check",       "recursive_triggers", "reverse_unordered_selects",
+    "schema_version", "synchronous",       "table_info",         "table_list",
+    "table_xinfo",    "user_version",      "wal_autocheckpoint", "wal_checkpoint",
 };
 
 struct PragmaVtabSpec {
@@ -71,7 +48,7 @@ struct PragmaVtabSpec {
   bool null_arg_empty;
 };
 
-constexpr std::array<PragmaVtabSpec, 31U> kPragmaVtabSpecs = {{
+constexpr std::array<PragmaVtabSpec, 32U> kPragmaVtabSpecs = {{
     {.pragma_name = "table_info",
      .kind = BoundPragmaKind::TableInfo,
      .has_arg = true,
@@ -200,7 +177,12 @@ constexpr std::array<PragmaVtabSpec, 31U> kPragmaVtabSpecs = {{
     {.pragma_name = "freelist_count",
      .kind = BoundPragmaKind::FreelistCount,
      .has_arg = false,
-     .has_schema = false,
+     .has_schema = true,
+     .null_arg_empty = false},
+    {.pragma_name = "auto_vacuum",
+     .kind = BoundPragmaKind::AutoVacuum,
+     .has_arg = false,
+     .has_schema = true,
      .null_arg_empty = false},
     {.pragma_name = "user_version",
      .kind = BoundPragmaKind::UserVersion,
@@ -689,6 +671,12 @@ const char* PragmaNameForKind(BoundPragmaKind kind) noexcept {
       return "page_count";
     case BoundPragmaKind::FreelistCount:
       return "freelist_count";
+    case BoundPragmaKind::AutoVacuum:
+      return "auto_vacuum";
+    case BoundPragmaKind::IncrementalVacuum:
+      return "incremental_vacuum";
+    case BoundPragmaKind::Optimize:
+      return "optimize";
     case BoundPragmaKind::UserVersion:
       return "user_version";
     case BoundPragmaKind::SchemaVersion:
@@ -797,6 +785,18 @@ std::vector<ResultColumnMetadata> PragmaResultColumns(const BoundPragma& pragma)
       return cols;
     case BoundPragmaKind::FreelistCount:
       add({"freelist_count"});
+      return cols;
+    case BoundPragmaKind::AutoVacuum:
+      if (!pragma.has_argument) {
+        add({"auto_vacuum"});
+      }
+      return cols;
+    case BoundPragmaKind::IncrementalVacuum:
+      return cols;
+    case BoundPragmaKind::Optimize:
+      if (IsPragmaOptimizeDebugOnly(pragma)) {
+        add({"optimize"});
+      }
       return cols;
     case BoundPragmaKind::UserVersion:
       if (!pragma.has_argument) {

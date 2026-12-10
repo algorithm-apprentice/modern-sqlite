@@ -20,6 +20,12 @@ enum class DatabaseTextEncoding : std::uint8_t {
   Utf16BigEndian = 3,
 };
 
+enum class AutoVacuumMode : std::uint8_t {
+  None = 0,
+  Full = 1,
+  Incremental = 2,
+};
+
 [[nodiscard]] Result<DatabaseSchemaFormat> NormalizeSchemaFormat(std::uint32_t raw);
 [[nodiscard]] Result<DatabaseTextEncoding> NormalizeTextEncoding(std::uint32_t raw);
 

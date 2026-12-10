@@ -15,6 +15,7 @@
 #include "modern_sqlite/bytecode/program.hpp"
 #include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "write_session_optimize.hpp"
 #include "write_session_state.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -233,14 +234,18 @@ namespace {
   }
   if (compiled.pragma.has_value()) {
     const BoundPragmaKind kind = compiled.pragma->kind;
-    if (kind == BoundPragmaKind::WalCheckpoint) {
+    if (kind == BoundPragmaKind::WalCheckpoint || kind == BoundPragmaKind::IncrementalVacuum) {
       return false;
+    }
+    if (kind == BoundPragmaKind::Optimize) {
+      return IsPragmaOptimizeDebugOnly(*compiled.pragma);
     }
     if (!compiled.pragma->has_argument) {
       return true;
     }
     return kind != BoundPragmaKind::UserVersion && kind != BoundPragmaKind::SchemaVersion &&
-           kind != BoundPragmaKind::ApplicationId && kind != BoundPragmaKind::JournalMode;
+           kind != BoundPragmaKind::ApplicationId && kind != BoundPragmaKind::JournalMode &&
+           kind != BoundPragmaKind::AutoVacuum;
   }
   return true;
 }

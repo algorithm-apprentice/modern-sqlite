@@ -2759,7 +2759,7 @@ TEST(BtreeWriter, RejectsUnsupportedOrMalformedDatabaseFormatsBeforeClaiming) {
     RequireStatus(pager->BeginWrite());
     const auto session = BtreeWriteSession::Open(*pager_database);
     ASSERT_FALSE(session.has_value());
-    EXPECT_EQ(ErrorCode::Protocol, session.error().code());
+    EXPECT_EQ(ErrorCode::Corruption, session.error().code());
     RequireStatus(pager->ClaimWriteCoordinator());
     RequireStatus(pager->Rollback());
   }

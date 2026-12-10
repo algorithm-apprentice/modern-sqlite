@@ -289,6 +289,7 @@ class Pager final {
   [[nodiscard]] Status PermutePageNumbers(std::span<const PageNumberRekey> pages);
   [[nodiscard]] Result<WritePagePin> AllocatePage();
   [[nodiscard]] Status TruncateImage(std::uint32_t page_count);
+  [[nodiscard]] Status ShrinkPageCount(std::uint32_t page_count);
   [[nodiscard]] Status ReplaceDatabaseImage(std::span<const ByteView> pages);
   [[nodiscard]] Status ValidatePageNumber(PageNumber page_number) const;
   [[nodiscard]] Result<ReadPagePin> ReadPage(PageNumber page_number);
@@ -362,6 +363,7 @@ class Pager final {
   [[nodiscard]] Result<std::uint32_t> IncrementSchemaCookie();
   [[nodiscard]] Status SetSchemaCookie(std::uint32_t cookie);
   [[nodiscard]] Status SetUserVersion(std::uint32_t user_version);
+  [[nodiscard]] Status SetIncrementalVacuumFlag(std::uint32_t value);
   [[nodiscard]] Status SetApplicationId(std::uint32_t application_id);
   [[nodiscard]] Status EnsureMinimumSchemaFormat(std::uint32_t minimum_format);
   [[nodiscard]] Status SetEmptyDatabasePageSize(ByteCount page_size);
@@ -407,6 +409,8 @@ class Pager final {
     return state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified ||
            state_ == PagerState::WriterDatabaseModified || state_ == PagerState::WriterFinished;
   }
+  [[nodiscard]] bool is_final_image() const noexcept { return final_image_; }
+  [[nodiscard]] bool transaction_modified() const noexcept { return transaction_modified_; }
 
  private:
   friend class BtreeWriteSession;
@@ -436,6 +440,7 @@ class Pager final {
   enum class HeaderField32Offset : std::size_t {
     SchemaCookie = 40U,
     UserVersion = 60U,
+    IncrementalVacuum = 64U,
     ApplicationId = 68U,
   };
 

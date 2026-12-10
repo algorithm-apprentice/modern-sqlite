@@ -430,6 +430,12 @@ class StatementRollbackGuard final {
     return result;
   };
 
+  const AutoVacuumMode target_auto_vacuum =
+      ctx.source_coordinator != nullptr
+          ? ctx.source_coordinator->pending_auto_vacuum_mode().value_or(
+                ctx.source_coordinator->effective_auto_vacuum_mode())
+          : AutoVacuumMode::None;
+
   if (ctx.source_pager != nullptr && ctx.source_database != nullptr &&
       ctx.source_pager->page_count() > 0U) {
     if (const DatabaseHeader* const hdr = ctx.source_pager->header(); hdr != nullptr) {
@@ -514,9 +520,15 @@ class StatementRollbackGuard final {
     *out_page_size = snap.page_size;
   }
 
-  // Configure page size on empty target before creating any tables.
+  // Configure page size & auto_vacuum mode on empty target before creating any tables.
   if (auto st =
           ExecTargetSql(target_session, "PRAGMA page_size = " + std::to_string(snap.page_size));
+      !st.has_value()) {
+    return cleanup_read(std::move(st));
+  }
+  if (auto st =
+          ExecTargetSql(target_session, "PRAGMA auto_vacuum = " +
+                                            std::to_string(static_cast<int>(target_auto_vacuum)));
       !st.has_value()) {
     return cleanup_read(std::move(st));
   }

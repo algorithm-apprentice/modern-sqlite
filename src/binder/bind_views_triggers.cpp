@@ -1116,14 +1116,13 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
   if (NamesEqual(name, "wal_checkpoint")) {
     return text_pragma(BoundPragmaKind::WalCheckpoint);
   }
-  if (NamesEqual(name, "synchronous")) {
+  if (NamesEqual(name, "synchronous") || NamesEqual(name, "auto_vacuum")) {
     std::optional<std::string> text = read_arg_text();
-    std::optional<std::int64_t> ival;
-    if (text.has_value()) {
-      ival = parse_int_prefix(*text, true);
-    }
+    const std::optional<std::int64_t> ival =
+        text.has_value() ? parse_int_prefix(*text, true) : std::nullopt;
     return BoundPragma{
-        .kind = BoundPragmaKind::Synchronous,
+        .kind = NamesEqual(name, "synchronous") ? BoundPragmaKind::Synchronous
+                                                : BoundPragmaKind::AutoVacuum,
         .int_value = ival,
         .text_value = std::move(text),
         .schema_scope = pragma_scope,
@@ -1137,12 +1136,14 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
   }
 
   // Integer-argument / read-only storage & header PRAGMAs.
-  constexpr std::array<std::pair<std::string_view, BoundPragmaKind>, 9U> kIntPragmas = {{
+  constexpr std::array<std::pair<std::string_view, BoundPragmaKind>, 11U> kIntPragmas = {{
       {"wal_autocheckpoint", BoundPragmaKind::WalAutoCheckpoint},
       {"page_size", BoundPragmaKind::PageSize},
       {"cache_size", BoundPragmaKind::CacheSize},
       {"page_count", BoundPragmaKind::PageCount},
       {"freelist_count", BoundPragmaKind::FreelistCount},
+      {"incremental_vacuum", BoundPragmaKind::IncrementalVacuum},
+      {"optimize", BoundPragmaKind::Optimize},
       {"user_version", BoundPragmaKind::UserVersion},
       {"schema_version", BoundPragmaKind::SchemaVersion},
       {"application_id", BoundPragmaKind::ApplicationId},

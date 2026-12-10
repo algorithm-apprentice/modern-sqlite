@@ -42,6 +42,12 @@ struct BtreeDatabaseOptions {
   ByteCount reserved_bytes{0};
   DatabaseSchemaFormat schema_format = DatabaseSchemaFormat::Four;
   DatabaseTextEncoding text_encoding = DatabaseTextEncoding::Utf8;
+  AutoVacuumMode auto_vacuum = AutoVacuumMode::None;
+};
+
+struct BtreeRelocatedRoot {
+  PageNumber from;
+  PageNumber to;
 };
 
 struct TableBtreeMutationRow {
@@ -80,6 +86,10 @@ class BtreeWriteSession final {
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
   [[nodiscard]] Status DropBtree(PageNumber root_page);
+  [[nodiscard]] Result<std::optional<BtreeRelocatedRoot>> DropBtreeAndCompactRoot(
+      PageNumber root_page);
+  [[nodiscard]] Result<std::uint32_t> RunIncrementalVacuum(std::uint32_t max_pages = 0U);
+  [[nodiscard]] static Result<std::uint32_t> RunAutoVacuumOnCommit(BtreeDatabase& database);
 
  private:
   friend class transaction_detail::CoordinatorState;

@@ -2315,12 +2315,48 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       });
     }
 
-    case BoundPragmaKind::FreelistCount:
+    case BoundPragmaKind::FreelistCount: {
+      auto target = ResolvePragmaTargetDb(pragma, ctx);
+      if (!target.has_value()) {
+        return std::unexpected(std::move(target.error()));
+      }
+      if (target->temp_unopened) {
+        return SingleScalarRow(SqlValue::Integer(0));
+      }
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
+        if (target->pager->page_count() == 0U) {
+          return SingleScalarRow(SqlValue::Integer(0));
+        }
+        auto p1 = target->pager->ReadPage(PageNumber{1U});
+        if (!p1.has_value()) {
+          return std::unexpected(std::move(p1.error()));
+        }
+        const ByteView bytes = p1->frame().bytes();
         const std::uint32_t count =
-            ctx.pager->header() != nullptr ? ctx.pager->header()->freelist_page_count() : 0U;
+            bytes.size() >= 40U ? LoadBigEndian<std::uint32_t>(
+                                      std::span<const std::byte, 4U>{bytes.data() + 36U, 4U})
+                                : 0U;
         return SingleScalarRow(SqlValue::Integer(static_cast<std::int64_t>(count)));
       });
+    }
+
+    case BoundPragmaKind::AutoVacuum: {
+      auto target = ResolvePragmaTargetDb(pragma, ctx);
+      if (!target.has_value()) {
+        return std::unexpected(std::move(target.error()));
+      }
+      if (target->temp_unopened) {
+        return SingleScalarRow(SqlValue::Integer(0));
+      }
+      return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
+        return SingleScalarRow(SqlValue::Integer(
+            static_cast<std::int64_t>(target->coordinator->effective_auto_vacuum_mode())));
+      });
+    }
+
+    case BoundPragmaKind::IncrementalVacuum:
+    case BoundPragmaKind::Optimize:
+      return std::vector<std::vector<SqlValue>>{};
 
     case BoundPragmaKind::UserVersion:
     case BoundPragmaKind::SchemaVersion:

@@ -1042,6 +1042,9 @@ class CoordinatorState final {
     if (!writer.has_value()) {
       return std::unexpected(std::move(writer.error()));
     }
+    if (options.auto_vacuum == AutoVacuumMode::None && pending_auto_vacuum_mode_.has_value()) {
+      options.auto_vacuum = *pending_auto_vacuum_mode_;
+    }
     return writer->first->InitializeDatabase(options);
   }
 
@@ -1105,6 +1108,17 @@ class CoordinatorState final {
       return saved;
     }
     return pager_->SetUserVersion(field.value);
+  }
+
+  [[nodiscard]] Status SetIncrementalVacuumFlag(std::uint64_t token, HeaderFieldValue field) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    if (auto saved = database_->SaveCursorsOnRoot(PageNumber{1}); !saved.has_value()) {
+      return saved;
+    }
+    return pager_->SetIncrementalVacuumFlag(field.value);
   }
 
   [[nodiscard]] Status SetApplicationId(std::uint64_t token, HeaderFieldValue field) {
@@ -1207,6 +1221,41 @@ class CoordinatorState final {
       return std::unexpected(std::move(writer.error()));
     }
     return writer->first->DropBtree(root_page);
+  }
+
+  [[nodiscard]] Result<std::optional<BtreeRelocatedRoot>> DropBtreeAndCompactRoot(
+      std::uint64_t token, PageNumber root_page) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    return writer->first->DropBtreeAndCompactRoot(root_page);
+  }
+
+  [[nodiscard]] Result<std::uint32_t> RunIncrementalVacuum(std::uint64_t token,
+                                                           HeaderFieldValue max_pages) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    return writer->first->RunIncrementalVacuum(max_pages.value);
+  }
+
+  void SetPendingAutoVacuumMode(AutoVacuumMode mode) noexcept { pending_auto_vacuum_mode_ = mode; }
+
+  [[nodiscard]] std::optional<AutoVacuumMode> pending_auto_vacuum_mode() const noexcept {
+    return pending_auto_vacuum_mode_;
+  }
+
+  [[nodiscard]] AutoVacuumMode effective_auto_vacuum_mode() const noexcept {
+    if (const DatabaseHeader* const hdr = pager_->header();
+        hdr != nullptr && pager_->page_count() != 0U) {
+      if (hdr->largest_root_page().value() == 0U) {
+        return AutoVacuumMode::None;
+      }
+      return hdr->incremental_vacuum() != 0U ? AutoVacuumMode::Incremental : AutoVacuumMode::Full;
+    }
+    return pending_auto_vacuum_mode_.value_or(AutoVacuumMode::None);
   }
 
  private:
@@ -1507,6 +1556,18 @@ class CoordinatorState final {
       }
       return saved;
     }
+    if (pager_->header() != nullptr && pager_->header()->largest_root_page().value() != 0U &&
+        pager_->header()->incremental_vacuum() == 0U && pager_->transaction_modified() &&
+        !pager_->is_final_image() && pager_->state() != PagerState::WriterFinished) {
+      auto vac = writer_.has_value() ? writer_->RunIncrementalVacuum(0U)
+                                     : BtreeWriteSession::RunAutoVacuumOnCommit(*database_);
+      if (!vac.has_value()) {
+        if (!autocommit()) {
+          terminal_phase_ = TerminalPhase::None;
+        }
+        return std::unexpected(std::move(vac.error()));
+      }
+    }
     const std::uint64_t generation_before_commit = pager_->write_transaction_generation();
     auto committed = pager_->Commit();
     if (!committed.has_value()) {
@@ -1628,6 +1689,7 @@ class CoordinatorState final {
   bool schema_reset_pending_ = false;
   RollbackAttempt rollback_attempt_;
   TransactionWorkCounters counters_;
+  std::optional<AutoVacuumMode> pending_auto_vacuum_mode_;
   std::unique_ptr<TransactionStatement::Impl> reusable_statement_;
   std::unique_ptr<TransactionWriter> reusable_writer_;
   TransactionWriter fast_writer_;
@@ -1784,6 +1846,11 @@ Status TransactionWriter::SetUserVersion(std::uint32_t user_version) {
       token_, transaction_detail::CoordinatorState::HeaderFieldValue{user_version});
 }
 
+Status TransactionWriter::SetIncrementalVacuumFlag(std::uint32_t value) {
+  return state_->SetIncrementalVacuumFlag(
+      token_, transaction_detail::CoordinatorState::HeaderFieldValue{value});
+}
+
 Status TransactionWriter::SetApplicationId(std::uint32_t application_id) {
   return state_->SetApplicationId(
       token_, transaction_detail::CoordinatorState::HeaderFieldValue{application_id});
@@ -1827,6 +1894,16 @@ Result<IndexBtreeWriter> TransactionWriter::OpenIndexBtree(PageNumber root_page,
 
 Status TransactionWriter::DropBtree(PageNumber root_page) {
   return state_->DropBtree(token_, root_page);
+}
+
+Result<std::optional<BtreeRelocatedRoot>> TransactionWriter::DropBtreeAndCompactRoot(
+    PageNumber root_page) {
+  return state_->DropBtreeAndCompactRoot(token_, root_page);
+}
+
+Result<std::uint32_t> TransactionWriter::RunIncrementalVacuum(std::uint32_t max_pages) {
+  return state_->RunIncrementalVacuum(
+      token_, transaction_detail::CoordinatorState::HeaderFieldValue{max_pages});
 }
 
 BtreeDatabase& TransactionWriter::database() noexcept { return state_->WriterDatabase(token_); }
@@ -1956,6 +2033,20 @@ Status TransactionCoordinator::SetEmptyDatabasePageSize(ByteCount page_size) {
     return std::unexpected(Misuse("transaction coordinator is moved from"));
   }
   return state_->SetEmptyDatabasePageSize(page_size);
+}
+
+void TransactionCoordinator::SetPendingAutoVacuumMode(AutoVacuumMode mode) noexcept {
+  if (state_ != nullptr) {
+    state_->SetPendingAutoVacuumMode(mode);
+  }
+}
+
+std::optional<AutoVacuumMode> TransactionCoordinator::pending_auto_vacuum_mode() const noexcept {
+  return state_ == nullptr ? std::nullopt : state_->pending_auto_vacuum_mode();
+}
+
+AutoVacuumMode TransactionCoordinator::effective_auto_vacuum_mode() const noexcept {
+  return state_ == nullptr ? AutoVacuumMode::None : state_->effective_auto_vacuum_mode();
 }
 
 void TransactionCoordinator::SetCacheCapacityPages(std::size_t capacity_pages) noexcept {

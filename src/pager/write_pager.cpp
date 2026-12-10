@@ -718,6 +718,10 @@ Status Pager::SetUserVersion(std::uint32_t user_version) {
   return WriteHeaderField32(HeaderField32Offset::UserVersion, user_version);
 }
 
+Status Pager::SetIncrementalVacuumFlag(std::uint32_t value) {
+  return WriteHeaderField32(HeaderField32Offset::IncrementalVacuum, value);
+}
+
 Status Pager::SetApplicationId(std::uint32_t application_id) {
   return WriteHeaderField32(HeaderField32Offset::ApplicationId, application_id);
 }
@@ -887,17 +891,27 @@ Result<WritePagePin> Pager::AllocatePage() {
       if (!prepared.has_value()) {
         setup_error.emplace(std::move(prepared.error()));
       } else {
-        auto dirty = pin.MarkDirty();
-        if (!dirty.has_value()) {
-          setup_error.emplace(std::move(dirty.error()));
+        Status sync_mark;
+        if (storage_mode_ != StorageMode::Ephemeral && wal_ == nullptr &&
+            journal_transaction_ != nullptr && candidate <= transaction_start_page_count_ &&
+            journal_transaction_->main_journal_dirty() && !pin.needs_sync()) {
+          sync_mark = pin.MarkNeedsSync();
+        }
+        if (!sync_mark.has_value()) {
+          setup_error.emplace(std::move(sync_mark.error()));
         } else {
-          current_page_count_ = candidate;
-          transaction_modified_ = true;
-          image_size_changed_ = true;
-          if (state_ == PagerState::WriterLocked) {
-            state_ = PagerState::WriterCacheModified;
+          auto dirty = pin.MarkDirty();
+          if (!dirty.has_value()) {
+            setup_error.emplace(std::move(dirty.error()));
+          } else {
+            current_page_count_ = candidate;
+            transaction_modified_ = true;
+            image_size_changed_ = true;
+            if (state_ == PagerState::WriterLocked) {
+              state_ = PagerState::WriterCacheModified;
+            }
+            return WritePagePin{std::move(pin)};
           }
-          return WritePagePin{std::move(pin)};
         }
       }
     }
@@ -997,6 +1011,94 @@ Status Pager::TruncateImage(std::uint32_t page_count) {
   transaction_modified_ = true;
   image_size_changed_ = true;
   final_image_ = true;
+  if (state_ == PagerState::WriterLocked) {
+    state_ = PagerState::WriterCacheModified;
+  }
+  return {};
+}
+
+Status Pager::ShrinkPageCount(std::uint32_t page_count) {
+  if (state_ == PagerState::Error) {
+    return StoredError();
+  }
+  if (!in_write_transaction() || state_ == PagerState::WriterFinished) {
+    return std::unexpected(Misuse("page-count shrink requires an active write transaction"));
+  }
+  if (const auto failure = write_failure_code(); failure.has_value()) {
+    return std::unexpected(
+        Error::Make(*failure, "page-count shrink requires transaction rollback"));
+  }
+  if (write_attempt_sealed_ || final_image_) {
+    return std::unexpected(Misuse("page-count shrink requires a mutable write transaction"));
+  }
+  if (page_count > current_page_count_) {
+    return std::unexpected(Misuse("page-count shrink cannot extend the database image"));
+  }
+  if (page_count == current_page_count_) {
+    return {};
+  }
+  if (page_count == 0U || page_count == LockingPage(page_size())) {
+    return std::unexpected(Misuse("page-count shrink target is invalid"));
+  }
+  if (cache_ == nullptr || cache_->pin_count() != 0U) {
+    return std::unexpected(Busy("page-count shrink requires all page pins to be released"));
+  }
+
+  std::optional<DatabaseHeader> updated_header;
+  {
+    auto page_one = cache_->LookupExclusive(PageNumber{1});
+    if (!page_one.has_value()) {
+      return std::unexpected(std::move(page_one.error()));
+    }
+    if (!page_one->has_value() || !(**page_one)->dirty()) {
+      return std::unexpected(Misuse("page-count shrink requires a dirty cached page 1"));
+    }
+    const ByteView bytes = (***page_one).bytes();
+    const auto encoded_page_count =
+        LoadBigEndian<std::uint32_t>(std::span<const std::byte, sizeof(std::uint32_t)>{
+            bytes.data() + 28, sizeof(std::uint32_t)});
+    if (encoded_page_count != page_count) {
+      return std::unexpected(Misuse("page 1 does not contain the requested logical page count"));
+    }
+    auto parsed = ParseDatabaseHeader(bytes);
+    if (!parsed.has_value()) {
+      return std::unexpected(std::move(parsed.error()));
+    }
+    updated_header = *parsed;
+  }
+
+  if (storage_mode_ != StorageMode::Ephemeral && wal_ == nullptr) {
+    auto journal = EnsureJournalTransaction();
+    if (!journal.has_value()) {
+      return journal;
+    }
+    const std::uint32_t locking_page = LockingPage(page_size());
+    for (std::uint32_t p = page_count + 1U; p <= current_page_count_; ++p) {
+      if (p == locking_page) {
+        continue;
+      }
+      if (!journal_transaction_->NeedsCapture(PageNumber{p})) {
+        continue;
+      }
+      auto pin = AcquirePage(PageNumber{p}, true);
+      if (!pin.has_value()) {
+        return std::unexpected(std::move(pin.error()));
+      }
+      auto prepared = PreparePageWrite(PageNumber{p}, *pin, current_page_count_);
+      if (!prepared.has_value()) {
+        return prepared;
+      }
+    }
+  }
+
+  auto discarded = cache_->DiscardAfter(page_count);
+  if (!discarded.has_value()) {
+    return discarded;
+  }
+  current_page_count_ = page_count;
+  current_header_ = *updated_header;
+  transaction_modified_ = true;
+  image_size_changed_ = true;
   if (state_ == PagerState::WriterLocked) {
     state_ = PagerState::WriterCacheModified;
   }

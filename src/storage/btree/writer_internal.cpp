@@ -1,4 +1,5 @@
 #include "writer_internal_helpers.hpp"
+#include "writer_ptrmap.hpp"
 
 namespace modern_sqlite::btree_internal {
 namespace {
@@ -17,6 +18,7 @@ namespace {
   };
 
   std::optional<PageNumber> first_page;
+  std::optional<PageNumber> previous_page;
   std::optional<std::size_t> previous_slot;
   MutableByteView previous_pointer = first_pointer;
   ByteView remaining = payload;
@@ -43,12 +45,24 @@ namespace {
     std::ranges::copy(remaining.first(count),
                       bytes->begin() + static_cast<std::ptrdiff_t>(sizeof(std::uint32_t)));
     Store32(previous_pointer, 0U, allocated->page_number.value());
+    if (previous_page.has_value()) {
+      if (auto pm = PutPointerMapEntry(owner, geometry, allocated->page_number,
+                                       PointerMapType::LaterOverflow, *previous_page);
+          !pm.has_value()) {
+        owner.Release(allocated->owner_slot);
+        if (previous_slot.has_value()) {
+          owner.Release(*previous_slot);
+        }
+        return fail(std::move(pm.error()));
+      }
+    }
     if (!first_page.has_value()) {
       first_page = allocated->page_number;
     }
     if (previous_slot.has_value()) {
       owner.Release(*previous_slot);
     }
+    previous_page = allocated->page_number;
     previous_slot = allocated->owner_slot;
     previous_pointer = bytes->first(sizeof(std::uint32_t));
     remaining = remaining.subspan(count);
@@ -567,28 +581,48 @@ Result<AllocatedBtreePage> AllocateBtreePage(MutationPageOwner& owner, BtreePage
     };
   }
 
-  if (page_count >= kMaximumPageNumber) {
-    return std::unexpected(TooLarge("database page-number space is exhausted"));
+  while (true) {
+    if (owner.pager().page_count() >= kMaximumPageNumber) {
+      return fail(TooLarge("database page-number space is exhausted"));
+    }
+    auto allocated_slot = owner.AllocatePage();
+    if (!allocated_slot.has_value()) {
+      return fail(std::move(allocated_slot.error()));
+    }
+    owner.NoteMutation();
+    auto allocated_frame = owner.Frame(*allocated_slot);
+    if (!allocated_frame.has_value()) {
+      return fail(std::move(allocated_frame.error()));
+    }
+    const PageNumber allocated_page = allocated_frame->get().page_number();
+    page_one = owner.MutableBytes(*page_one_slot);
+    if (!page_one.has_value()) {
+      return fail(std::move(page_one.error()));
+    }
+    Store32(*page_one, 28U, owner.pager().page_count());
+    if (IsAutoVacuumActive(owner)) {
+      auto is_pm = IsPointerMapPage(allocated_page, geometry);
+      if (!is_pm.has_value()) {
+        owner.Release(*allocated_slot);
+        return fail(std::move(is_pm.error()));
+      }
+      if (*is_pm) {
+        auto pm_bytes = owner.MutableBytes(*allocated_slot);
+        if (!pm_bytes.has_value()) {
+          owner.Release(*allocated_slot);
+          return fail(std::move(pm_bytes.error()));
+        }
+        std::ranges::fill(*pm_bytes, std::byte{0});
+        owner.Release(*allocated_slot);
+        continue;
+      }
+    }
+    return AllocatedBtreePage{
+        .page_number = allocated_page,
+        .owner_slot = *allocated_slot,
+        .reused_freelist = false,
+    };
   }
-  auto allocated_slot = owner.AllocatePage();
-  if (!allocated_slot.has_value()) {
-    return std::unexpected(std::move(allocated_slot.error()));
-  }
-  owner.NoteMutation();
-  auto allocated_frame = owner.Frame(*allocated_slot);
-  if (!allocated_frame.has_value()) {
-    return fail(std::move(allocated_frame.error()));
-  }
-  page_one = owner.MutableBytes(*page_one_slot);
-  if (!page_one.has_value()) {
-    return fail(std::move(page_one.error()));
-  }
-  Store32(*page_one, 28U, owner.pager().page_count());
-  return AllocatedBtreePage{
-      .page_number = allocated_frame->get().page_number(),
-      .owner_slot = *allocated_slot,
-      .reused_freelist = false,
-  };
 }
 
 Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageNumber page_number) {
@@ -672,6 +706,11 @@ Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageN
       if (!skipped.has_value()) {
         return fail(std::move(skipped.error()));
       }
+      if (auto pm = PutPointerMapEntry(owner, geometry, page_number, PointerMapType::FreePage,
+                                       PageNumber{0U});
+          !pm.has_value()) {
+        return fail(std::move(pm.error()));
+      }
       return {};
     }
   }
@@ -691,11 +730,19 @@ Status FreeBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageN
     return fail(std::move(page_one.error()));
   }
   Store32(*page_one, 32U, page_number.value());
+  if (auto pm = PutPointerMapEntry(owner, geometry, page_number, PointerMapType::FreePage,
+                                   PageNumber{0U});
+      !pm.has_value()) {
+    return fail(std::move(pm.error()));
+  }
   return {};
 }
 
 Result<PageNumber> CreateBtreeRoot(MutationPageOwner& owner, BtreePageGeometry geometry,
                                    bool table) {
+  if (IsAutoVacuumActive(owner)) {
+    return CreateAutoVacuumBtreeRoot(owner, geometry, table);
+  }
   const std::uint64_t checkpoint = owner.operation_checkpoint();
   const auto fail = [&owner, checkpoint](Error error) -> Result<PageNumber> {
     owner.MarkRollbackRequiredAfter(error.code(), checkpoint);
@@ -1693,6 +1740,21 @@ Status MutableBtreePage::InsertCell(std::size_t index, ByteView cell,
   ++cell_count_;
   Store16(*bytes, BigEndian16{.offset = header_offset_ + 3U, .value = cell_count_});
   free_bytes_ -= cell.size() + 2U;
+  if (IsAutoVacuumActive(*owner_)) {
+    if (left_child.has_value()) {
+      if (auto pm = PutPointerMapEntry(*owner_, geometry_, *left_child, PointerMapType::BtreeChild,
+                                       page_number_);
+          !pm.has_value()) {
+        return pm;
+      }
+    }
+    if (type_ != BtreePageType::InteriorTable) {
+      if (auto pm = UpdateCellOverflowPointerMap(*owner_, geometry_, page_number_, type_, cell);
+          !pm.has_value()) {
+        return pm;
+      }
+    }
+  }
   return {};
 }
 
@@ -1709,6 +1771,13 @@ Status MutableBtreePage::SetRightmostChild(PageNumber child) {
   }
   owner_->NoteMutation();
   Store32(*bytes, header_offset_ + 8U, child.value());
+  if (IsAutoVacuumActive(*owner_)) {
+    if (auto pm =
+            PutPointerMapEntry(*owner_, geometry_, child, PointerMapType::BtreeChild, page_number_);
+        !pm.has_value()) {
+      return pm;
+    }
+  }
   return {};
 }
 

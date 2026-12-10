@@ -29,6 +29,7 @@
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "writer_internal.hpp"
+#include "writer_ptrmap.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -263,90 +264,32 @@ class BtreeWriterCore final {
     if (pager_->page_count() != 0U || pager_->header() != nullptr || geometry_.has_value()) {
       return std::unexpected(Misuse("database is already initialized"));
     }
-    if (options.reserved_bytes.value() > 255U) {
-      return std::unexpected(Misuse("database reserved-byte count exceeds SQLite's limit"));
+    auto initialized = btree_internal::InitializeBtreeDatabasePageOne(*pager_, options);
+    if (!initialized.has_value()) {
+      return std::unexpected(std::move(initialized.error()));
     }
-    const std::size_t page_size = pager_->page_size().value();
-    if (page_size < 512U || page_size > 65536U || !std::has_single_bit(page_size) ||
-        options.reserved_bytes.value() > page_size ||
-        page_size - options.reserved_bytes.value() < 480U) {
-      return std::unexpected(Misuse("database page geometry is invalid"));
-    }
-    switch (options.schema_format) {
-      case DatabaseSchemaFormat::One:
-      case DatabaseSchemaFormat::Two:
-      case DatabaseSchemaFormat::Three:
-      case DatabaseSchemaFormat::Four:
-        break;
-      default:
-        return std::unexpected(Misuse("database schema format is invalid"));
-    }
-    if (options.text_encoding != DatabaseTextEncoding::Utf8) {
-      return std::unexpected(Misuse("initial writable database requires UTF-8 encoding"));
-    }
-    auto next_geometry = BtreePageGeometry::Create(
-        pager_->page_size(), ByteCount{page_size - options.reserved_bytes.value()});
-    if (!next_geometry.has_value()) {
-      return std::unexpected(std::move(next_geometry.error()));
-    }
-
-    auto page = pager_->AllocatePage();
-    if (!page.has_value()) {
-      return std::unexpected(std::move(page.error()));
-    }
-    if (page->frame().page_number() != PageNumber{1}) {
-      pager_->ReportWriteCoordinatorFailure(ErrorCode::Corruption);
-      return std::unexpected(Corruption("database initialization did not allocate page one"));
-    }
-    auto mutable_bytes = page->mutable_bytes();
-    if (!mutable_bytes.has_value()) {
-      return std::unexpected(std::move(mutable_bytes.error()));
-    }
-    const MutableByteView bytes = *mutable_bytes;
-    std::ranges::fill(bytes, std::byte{0});
-    static constexpr std::array<std::byte, 16> kMagic{
-        std::byte{0x53}, std::byte{0x51}, std::byte{0x4c}, std::byte{0x69},
-        std::byte{0x74}, std::byte{0x65}, std::byte{0x20}, std::byte{0x66},
-        std::byte{0x6f}, std::byte{0x72}, std::byte{0x6d}, std::byte{0x61},
-        std::byte{0x74}, std::byte{0x20}, std::byte{0x33}, std::byte{0x00},
-    };
-    std::ranges::copy(kMagic, bytes.begin());
-    const auto encoded_page_size = static_cast<std::uint16_t>(page_size == 65536U ? 1U : page_size);
-    StoreBigEndian<std::uint16_t>(std::span<std::byte, 2>{bytes.data() + 16U, 2U},
-                                  encoded_page_size);
-    bytes[18] = std::byte{1};
-    bytes[19] = std::byte{1};
-    bytes[20] = static_cast<std::byte>(options.reserved_bytes.value());
-    bytes[21] = std::byte{64};
-    bytes[22] = std::byte{32};
-    bytes[23] = std::byte{32};
-    StoreBigEndian<std::uint32_t>(std::span<std::byte, 4>{bytes.data() + 28U, 4U}, 1U);
-    StoreBigEndian<std::uint32_t>(std::span<std::byte, 4>{bytes.data() + 44U, 4U},
-                                  static_cast<std::uint32_t>(options.schema_format));
-    StoreBigEndian<std::uint32_t>(std::span<std::byte, 4>{bytes.data() + 56U, 4U},
-                                  static_cast<std::uint32_t>(options.text_encoding));
-    StoreBigEndian<std::uint32_t>(std::span<std::byte, 4>{bytes.data() + 96U, 4U}, 3'054'000U);
-    bytes[100] = static_cast<std::byte>(BtreePageType::LeafTable);
-    StoreBigEndian<std::uint16_t>(
-        std::span<std::byte, 2>{bytes.data() + 105U, 2U},
-        static_cast<std::uint16_t>(next_geometry->usable_size().value() == 65536U
-                                       ? 0U
-                                       : next_geometry->usable_size().value()));
-    auto header = ParseDatabaseHeader(bytes);
-    if (!header.has_value()) {
-      return std::unexpected(std::move(header.error()));
-    }
-
-    pager_->current_header_ = *header;
-    geometry_ = *next_geometry;
-    record_options_.schema_format = static_cast<RecordSchemaFormat>(options.schema_format);
+    pager_->current_header_ = initialized->header;
+    geometry_ = initialized->geometry;
+    record_options_ = initialized->record_options;
     return {};
+  }
+
+  void InvalidateAllRightmostHints() noexcept {
+    for (auto& [page, entry] : root_incarnations_) {
+      entry.rightmost_leaf_valid = false;
+    }
   }
 
   [[nodiscard]] Result<std::pair<PageNumber, std::uint64_t>> CreateRoot(bool table) {
     auto page_geometry = geometry();
     if (!page_geometry.has_value()) {
       return std::unexpected(std::move(page_geometry.error()));
+    }
+    if (pager_->header() != nullptr && pager_->header()->largest_root_page().value() != 0U) {
+      InvalidateAllRightmostHints();
+      if (auto saved = database_->SaveAllCursors(); !saved.has_value()) {
+        return std::unexpected(std::move(saved.error()));
+      }
     }
     MutationPageOwner owner{*pager_, database_};
     auto root = CreateBtreeRoot(owner, *page_geometry, table);
@@ -431,7 +374,8 @@ class BtreeWriterCore final {
     return ClearBtree(owner, geometry, root_page);
   }
 
-  [[nodiscard]] Status DropAnyRoot(PageNumber root_page) {
+  [[nodiscard]] Result<std::optional<BtreeRelocatedRoot>> DropAnyRoot(
+      PageNumber root_page, bool allow_relocate_largest = false) {
     auto page_geometry = geometry();
     if (!page_geometry.has_value()) {
       return std::unexpected(std::move(page_geometry.error()));
@@ -457,20 +401,57 @@ class BtreeWriterCore final {
         return std::unexpected(std::move(page.error()));
       }
     }
-    return DropRoot(root_page, *page_geometry);
+    return DropRootCompact(root_page, *page_geometry, allow_relocate_largest);
   }
 
   [[nodiscard]] Status DropRoot(PageNumber root_page, BtreePageGeometry geometry) {
+    auto res = DropRootCompact(root_page, geometry, false);
+    if (!res.has_value()) {
+      return std::unexpected(std::move(res.error()));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Result<std::optional<BtreeRelocatedRoot>> DropRootCompact(
+      PageNumber root_page, BtreePageGeometry geometry, bool allow_relocate_largest) {
     if (root_page.value() >= 2U && database_->HasCursors(root_page)) {
       return std::unexpected(Error::Make(ErrorCode::Busy, "B-tree root has open cursors"));
     }
+    if (allow_relocate_largest && pager_->header() != nullptr &&
+        pager_->header()->largest_root_page().value() != 0U) {
+      InvalidateAllRightmostHints();
+      if (auto saved = database_->SaveAllCursors(); !saved.has_value()) {
+        return std::unexpected(std::move(saved.error()));
+      }
+    }
     MutationPageOwner owner{*pager_, database_};
-    auto dropped = DropBtree(owner, geometry, root_page);
+    auto dropped =
+        btree_internal::DropBtreeAndCompactRoot(owner, geometry, root_page, allow_relocate_largest);
     if (!dropped.has_value()) {
-      return dropped;
+      return std::unexpected(std::move(dropped.error()));
     }
     InvalidateRoot(root_page);
-    return {};
+    if (dropped->has_value()) {
+      InvalidateRoot((*dropped)->from);
+      InvalidateRoot((*dropped)->to);
+    }
+    return *dropped;
+  }
+
+  [[nodiscard]] Result<std::uint32_t> RunIncrementalVacuum(std::uint32_t max_pages) {
+    auto tx = CheckTransaction();
+    if (!tx.has_value()) {
+      return std::unexpected(std::move(tx.error()));
+    }
+    const std::optional<BtreePageGeometry> geom = geometry_;
+    if (!geom.has_value()) {
+      return std::uint32_t{0U};
+    }
+    InvalidateAllRightmostHints();
+    if (auto saved = database_->SaveAllCursors(); !saved.has_value()) {
+      return std::unexpected(std::move(saved.error()));
+    }
+    return btree_internal::RunIncrementalVacuumPages(*pager_, database_, *geom, max_pages);
   }
 
   [[nodiscard]] Status ValidateRoot(PageNumber root_page, RootValidation validation) const {
@@ -1486,10 +1467,13 @@ namespace {
     if (!encoding.has_value()) {
       return std::unexpected(std::move(encoding.error()));
     }
-    if (*encoding != DatabaseTextEncoding::Utf8 || header->largest_root_page().value() != 0U ||
-        header->incremental_vacuum() != 0U) {
+    if (*encoding != DatabaseTextEncoding::Utf8) {
       return std::unexpected(
           Protocol("writable B-tree session does not support this database format"));
+    }
+    if (auto valid_hdr = btree_internal::ValidateWritableDatabaseHeader(pager, *header, *geometry);
+        !valid_hdr.has_value()) {
+      return std::unexpected(std::move(valid_hdr.error()));
     }
     auto page_one = pager.ReadPage(PageNumber{1});
     if (!page_one.has_value()) {
@@ -1708,7 +1692,27 @@ Status BtreeWriteSession::DropBtree(PageNumber root_page) {
   if (core_ == nullptr) {
     return std::unexpected(Misuse("B-tree write session is moved from"));
   }
-  return core_->DropAnyRoot(root_page);
+  auto res = core_->DropAnyRoot(root_page, false);
+  return res.has_value() ? Status{} : Status{std::unexpected(std::move(res.error()))};
+}
+
+Result<std::optional<BtreeRelocatedRoot>> BtreeWriteSession::DropBtreeAndCompactRoot(
+    PageNumber root_page) {
+  if (core_ == nullptr) {
+    return std::unexpected(Misuse("B-tree write session is moved from"));
+  }
+  return core_->DropAnyRoot(root_page, true);
+}
+
+Result<std::uint32_t> BtreeWriteSession::RunIncrementalVacuum(std::uint32_t max_pages) {
+  if (core_ == nullptr) {
+    return std::unexpected(Misuse("B-tree write session is moved from"));
+  }
+  return core_->RunIncrementalVacuum(max_pages);
+}
+
+Result<std::uint32_t> BtreeWriteSession::RunAutoVacuumOnCommit(BtreeDatabase& database) {
+  return btree_internal::RunAutoVacuumOnCommitImpl(database);
 }
 
 namespace {

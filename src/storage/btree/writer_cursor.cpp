@@ -1,4 +1,5 @@
 #include "writer_internal_helpers.hpp"
+#include "writer_ptrmap.hpp"
 
 namespace modern_sqlite::btree_internal {
 
@@ -1678,6 +1679,13 @@ Status WritableCursor::InsertFormattedCell(MutableBtreePage page, std::size_t in
       owner_->NoteMutation();
       std::memmove(bytes->data() + static_cast<std::ptrdiff_t>(old_offset->value()), cell.data(),
                    cell.size());
+      if (IsAutoVacuumActive(*owner_)) {
+        if (auto pm = UpdateCellOverflowPointerMap(*owner_, geometry_, page.page_number(),
+                                                   page.type(), cell);
+            !pm.has_value()) {
+          return fail(std::move(pm.error()));
+        }
+      }
       SetCurrentIndex(0U);
       state_ = BtreeCursorPhase::Invalid;
       return {};

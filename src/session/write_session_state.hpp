@@ -247,6 +247,64 @@ struct WriteSession::State final : public session_detail::PragmaVtabSessionHost 
   session_detail::SessionAuthorizerState authorizer{};
   session_detail::SessionTransactionHooks tx_hooks{};
   std::optional<Error> pending_deserialized_error{};
+  std::vector<std::string> touched_tables{};
+
+  void NoteTouchedTable(std::string_view table_name) noexcept {
+    if (table_name.empty() || touched_tables.size() >= 512U) {
+      return;
+    }
+    for (const std::string& existing : touched_tables) {
+      if (CatalogNamesEqual(existing, table_name)) {
+        return;
+      }
+    }
+    try {
+      touched_tables.emplace_back(table_name);
+    } catch (...) {
+      // Best-effort tracking for PRAGMA optimize.
+    }
+  }
+
+  void RecordProgramTouchedTables(const BytecodeProgram& program) noexcept {
+    if (catalog == nullptr) {
+      return;
+    }
+    const auto note_root = [&](std::uint32_t root_val) noexcept {
+      if (root_val < 2U) {
+        return;
+      }
+      for (const CatalogTable& tbl : catalog->tables()) {
+        if (tbl.database_index == kMainDatabaseIndex && tbl.root_page.value == root_val) {
+          NoteTouchedTable(tbl.name);
+          return;
+        }
+      }
+      for (const CatalogIndex& idx : catalog->indexes()) {
+        if (idx.root_page.value == root_val && idx.table.value < catalog->tables().size()) {
+          const CatalogTable& owner = catalog->table(idx.table);
+          if (owner.database_index == kMainDatabaseIndex) {
+            NoteTouchedTable(owner.name);
+          }
+          return;
+        }
+      }
+    };
+    for (const ReadCursorDescriptor& c : program.cursors()) {
+      if (c.database_index == kMainDatabaseIndex) {
+        note_root(c.root_page.value());
+      }
+    }
+    for (const WriteCursorDescriptor& wc : program.write_cursors()) {
+      if (wc.database_index == kMainDatabaseIndex) {
+        note_root(wc.root_page.value());
+      }
+    }
+    if (!program.mutation_result().target_table_name.empty() &&
+        (program.mutation_result().target_schema_name.empty() ||
+         CatalogNamesEqual(program.mutation_result().target_schema_name, "main"))) {
+      NoteTouchedTable(program.mutation_result().target_table_name);
+    }
+  }
 };
 
 }  // namespace modern_sqlite

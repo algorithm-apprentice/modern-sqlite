@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -409,21 +410,86 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
     }
   }
 
-  // Reclaim all table and index B-tree pages onto the freelist in descending root-page order.
+  // Reclaim all table and index B-tree pages onto the freelist in strictly descending root-page
+  // order. In auto_vacuum mode, dropping a root below largest_root_page relocates the surviving
+  // largest root down into the freed slot, so we immediately update its rootpage in sqlite_schema.
+  std::vector<std::uint32_t> all_roots;
+  all_roots.reserve(drop.root_pages_to_drop.size() + shadow_roots_to_drop.size());
   for (const RootPageId root : drop.root_pages_to_drop) {
-    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
-    }
-    if (auto dropped = ctx.writer->DropBtree(PageNumber{root.value}); !dropped.has_value()) {
-      return std::unexpected(std::move(dropped.error()));
-    }
+    all_roots.push_back(root.value);
   }
   for (const RootPageId shadow_root : shadow_roots_to_drop) {
+    all_roots.push_back(shadow_root.value);
+  }
+  std::ranges::sort(all_roots, std::greater<>{});
+  const auto dup_range = std::ranges::unique(all_roots);
+  all_roots.erase(dup_range.begin(), dup_range.end());
+
+  const auto rewrite_schema_rootpage = [&](PageNumber from_root, PageNumber to_root) -> Status {
+    std::optional<std::int64_t> target_rid;
+    std::vector<SqlValue> updated_cols;
+    {
+      auto cursor = TableBtreeCursor::Open(*ctx.database, PageNumber{1U});
+      if (!cursor.has_value()) {
+        return std::unexpected(std::move(cursor.error()));
+      }
+      auto positioned = cursor->First();
+      if (!positioned.has_value()) {
+        return std::unexpected(std::move(positioned.error()));
+      }
+      while (*positioned) {
+        auto rid = cursor->rowid();
+        if (!rid.has_value()) {
+          return std::unexpected(std::move(rid.error()));
+        }
+        auto payload = cursor->CopyPayload();
+        if (!payload.has_value()) {
+          return std::unexpected(std::move(payload.error()));
+        }
+        auto decoded = DecodeRecord(payload->view(), *record_options);
+        if (!decoded.has_value()) {
+          return std::unexpected(std::move(decoded.error()));
+        }
+        if (decoded->size() >= 5U &&
+            (*decoded)[3].integer_value() == static_cast<std::int64_t>(from_root.value())) {
+          target_rid = *rid;
+          updated_cols = std::move(*decoded);
+          updated_cols[3] = SqlValue::Integer(static_cast<std::int64_t>(to_root.value()));
+          break;
+        }
+        positioned = cursor->Next();
+        if (!positioned.has_value()) {
+          return std::unexpected(std::move(positioned.error()));
+        }
+      }
+    }
+    if (!target_rid.has_value()) {
+      return {};
+    }
+    auto encoded = EncodeRecord(updated_cols, *record_options);
+    if (!encoded.has_value()) {
+      return std::unexpected(std::move(encoded.error()));
+    }
+    auto schema_writer = ctx.writer->OpenTableBtree(PageNumber{1U});
+    if (!schema_writer.has_value()) {
+      return std::unexpected(std::move(schema_writer.error()));
+    }
+    return schema_writer->Insert(*target_rid, encoded->view(), BtreeInsertMode::Replace);
+  };
+
+  for (const std::uint32_t root_val : all_roots) {
     if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
       return std::unexpected(std::move(ok.error()));
     }
-    if (auto dropped = ctx.writer->DropBtree(PageNumber{shadow_root.value}); !dropped.has_value()) {
+    auto dropped = ctx.writer->DropBtreeAndCompactRoot(PageNumber{root_val});
+    if (!dropped.has_value()) {
       return std::unexpected(std::move(dropped.error()));
+    }
+    if (dropped->has_value()) {
+      if (auto patched = rewrite_schema_rootpage((*dropped)->from, (*dropped)->to);
+          !patched.has_value()) {
+        return std::unexpected(std::move(patched.error()));
+      }
     }
   }
 
