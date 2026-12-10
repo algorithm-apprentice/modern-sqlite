@@ -170,6 +170,7 @@ struct sqlite3_stmt final {
   bool column_metadata_populated = false;
   bool param_names_populated = false;
   bool trace_active = false;
+  bool created_by_vtab = false;
   std::int64_t trace_start_ns = 0;
 
   void ResetForPool() noexcept {
@@ -244,6 +245,7 @@ struct sqlite3_stmt final {
     column_metadata_populated = false;
     param_names_populated = false;
     trace_active = false;
+    created_by_vtab = false;
     trace_start_ns = 0;
   }
 };
@@ -272,8 +274,23 @@ struct sqlite3 final {
   std::shared_ptr<modern_sqlite::c_api_detail::CAbiMainFileSlot> custom_main_file{};
   std::vector<std::unique_ptr<std::string>> table_meta_strings{};
   bool in_vtab_connect = false;
+  std::size_t vtab_callback_depth = 0U;
+  bool destroying = false;
   std::optional<modern_sqlite::VirtualTableSchema> pending_vtab_schema{};
   int vtab_on_conflict = SQLITE_ABORT;
+
+  struct LoadedExtensionHandle {
+    sqlite3_vfs* vfs = nullptr;
+    void* handle = nullptr;
+  };
+  std::vector<LoadedExtensionHandle> loaded_extensions{};
+
+  struct ClientDataEntry {
+    std::string name{};
+    void* data = nullptr;
+    void (*destructor)(void*) = nullptr;
+  };
+  std::vector<ClientDataEntry> client_data{};
 
   unsigned trace_mask = 0U;
   int (*trace_callback)(unsigned, void*, void*, void*) = nullptr;
@@ -308,6 +325,7 @@ struct sqlite3 final {
   bool cfg_enable_comments = true;
 
   ~sqlite3() {
+    destroying = true;
     if (trace_callback != nullptr &&
         (trace_mask & static_cast<unsigned>(SQLITE_TRACE_CLOSE)) != 0U) {
       const auto cb = trace_callback;
@@ -315,8 +333,19 @@ struct sqlite3 final {
       cb(static_cast<unsigned>(SQLITE_TRACE_CLOSE), ctx, this, nullptr);
     }
     stmt_pool.clear();
-    // Destroy session first so module xDisconnect/xDestroy callbacks see intact db members.
+    // Disconnect virtual tables while session is still live so module xDisconnect callbacks
+    // (e.g. sqlite-vec's vec0Disconnect) can finalize cached sqlite3_stmt handles cleanly
+    // without forming a shared_ptr cycle with WriteSession::State.
+    if (session.has_value()) {
+      session->DisconnectAllVirtualTables();
+    }
     session.reset();
+    for (ClientDataEntry& entry : client_data) {
+      if (entry.destructor != nullptr && entry.data != nullptr) {
+        entry.destructor(entry.data);
+      }
+    }
+    client_data.clear();
     if (!uri_filename_buf.empty()) {
       modern_sqlite::c_api_detail::UnregisterUriFilename(uri_filename_buf.c_str());
     }
@@ -329,6 +358,13 @@ struct sqlite3 final {
       sqlite3_free(deserialized_owned_buf);
       deserialized_owned_buf = nullptr;
     }
+    for (std::size_t i = loaded_extensions.size(); i > 0U; --i) {
+      const LoadedExtensionHandle& ext = loaded_extensions[i - 1U];
+      if (ext.handle != nullptr && ext.vfs != nullptr && ext.vfs->xDlClose != nullptr) {
+        ext.vfs->xDlClose(ext.vfs, ext.handle);
+      }
+    }
+    loaded_extensions.clear();
   }
 
   void SetOk() noexcept {
@@ -436,6 +472,14 @@ void RegisterUriFilename(const char* ptr, std::size_t encoded_size,
 void UnregisterUriFilename(const char* ptr) noexcept;
 void FillRandomBytes(int n, void* out) noexcept;
 
+void* BuiltinVfsDlOpen(sqlite3_vfs* vfs, const char* path) noexcept;
+void BuiltinVfsDlError(sqlite3_vfs* vfs, int nByte, char* zErrMsg) noexcept;
+void (*BuiltinVfsDlSym(sqlite3_vfs* vfs, void* handle, const char* symbol) noexcept)();
+void BuiltinVfsDlClose(sqlite3_vfs* vfs, void* handle) noexcept;
+[[nodiscard]] int InvokeAutoExtensions(sqlite3* db) noexcept;
+[[nodiscard]] const char* ActiveBestIndexConstraintCollation(const sqlite3_index_info* info,
+                                                             int constraint_index) noexcept;
+
 [[nodiscard]] inline unsigned char AsciiToLower(unsigned char ch) noexcept {
   return SqliteToLower(ch);
 }
@@ -460,10 +504,42 @@ inline constexpr sqlite3_uint64 kMaxValueBytes = 1'000'000'000ULL;
   return &*db->session;
 }
 
-[[nodiscard]] inline bool ShouldDestroyZombieDb(const sqlite3* db) noexcept {
-  return db != nullptr && db->zombie.load(std::memory_order_acquire) && db->statements.empty() &&
-         db->blobs.empty() && db->backups.empty() && db->active_exec_depth == 0U;
+[[nodiscard]] inline bool HasOpenUserStatements(const sqlite3* db) noexcept {
+  if (db == nullptr) {
+    return false;
+  }
+  for (const sqlite3_stmt* stmt : db->statements) {
+    if (stmt != nullptr && !stmt->created_by_vtab) {
+      return true;
+    }
+  }
+  return false;
 }
+
+[[nodiscard]] inline bool ShouldDestroyZombieDb(const sqlite3* db) noexcept {
+  return db != nullptr && !db->destroying && db->zombie.load(std::memory_order_acquire) &&
+         !HasOpenUserStatements(db) && db->blobs.empty() && db->backups.empty() &&
+         db->active_exec_depth == 0U;
+}
+
+class ScopedVtabCallbackDepth final {
+ public:
+  explicit ScopedVtabCallbackDepth(sqlite3* db) noexcept : db_(db) {
+    if (db_ != nullptr) {
+      ++db_->vtab_callback_depth;
+    }
+  }
+  ~ScopedVtabCallbackDepth() noexcept {
+    if (db_ != nullptr && db_->vtab_callback_depth > 0U) {
+      --db_->vtab_callback_depth;
+    }
+  }
+  ScopedVtabCallbackDepth(const ScopedVtabCallbackDepth&) = delete;
+  ScopedVtabCallbackDepth& operator=(const ScopedVtabCallbackDepth&) = delete;
+
+ private:
+  sqlite3* db_ = nullptr;
+};
 
 [[nodiscard]] inline sqlite3_uint64 MaxValueBytesForDb(const sqlite3* db) noexcept {
   if (db != nullptr && db->session.has_value() && db->session->valid()) {

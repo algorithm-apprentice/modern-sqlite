@@ -134,6 +134,13 @@ Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexc
   switch (source.type()) {
     case SqlValueType::Null:
       SetNull(destination);
+      if (source.storage_kind_ == SqlValue::StorageKind::Pointer &&
+          source.storage_.pointer != nullptr) {
+        destination.ReleaseNonRetainedStorage();
+        std::construct_at(&destination.storage_.pointer, source.storage_.pointer);
+        destination.storage_kind_ = SqlValue::StorageKind::Pointer;
+        destination.flags_ = SqlValue::kFlagNeedsRelease;
+      }
       destination.set_subtype(st);
       return {};
     case SqlValueType::Integer:
@@ -587,6 +594,9 @@ void SqlValue::DestroyStorage() noexcept {
     case StorageKind::Shared:
       std::destroy_at(&storage_.shared);
       break;
+    case StorageKind::Pointer:
+      std::destroy_at(&storage_.pointer);
+      break;
   }
 }
 
@@ -615,6 +625,10 @@ void SqlValue::MoveStorageFrom(SqlValue& other) noexcept {
     case StorageKind::Shared:
       std::construct_at(&storage_.shared, std::move(other.storage_.shared));
       std::destroy_at(&other.storage_.shared);
+      break;
+    case StorageKind::Pointer:
+      std::construct_at(&storage_.pointer, std::move(other.storage_.pointer));
+      std::destroy_at(&other.storage_.pointer);
       break;
   }
   other.type_ = SqlValueType::Null;
@@ -646,10 +660,40 @@ SqlValue SqlValue::Blob(ByteBuffer value) noexcept {
   return result;
 }
 
+SqlValue SqlValue::Pointer(void* ptr, const char* type_name, void (*destructor)(void*)) {
+  SqlValue result;
+  if (ptr == nullptr) {
+    return result;
+  }
+  auto payload = std::make_shared<PointerPayload>();
+  payload->ptr = ptr;
+  payload->type_name = type_name;
+  payload->destructor = destructor;
+  std::construct_at(&result.storage_.pointer, std::move(payload));
+  result.type_ = SqlValueType::Null;
+  result.flags_ = kFlagNeedsRelease;
+  result.storage_kind_ = StorageKind::Pointer;
+  return result;
+}
+
+void* SqlValue::pointer_value(const char* type_name) const noexcept {
+  if (type_ != SqlValueType::Null || storage_kind_ != StorageKind::Pointer ||
+      storage_.pointer == nullptr || type_name == nullptr ||
+      storage_.pointer->type_name == nullptr) {
+    return nullptr;
+  }
+  return std::strcmp(storage_.pointer->type_name, type_name) == 0 ? storage_.pointer->ptr : nullptr;
+}
+
 SqlValue SqlValue::Clone() const {
   SqlValue result;
   switch (type()) {
     case SqlValueType::Null:
+      if (storage_kind_ == StorageKind::Pointer && storage_.pointer != nullptr) {
+        std::construct_at(&result.storage_.pointer, storage_.pointer);
+        result.flags_ = kFlagNeedsRelease;
+        result.storage_kind_ = StorageKind::Pointer;
+      }
       break;
     case SqlValueType::Integer:
       result = Integer(SqlValueAccess::Integer(*this));
@@ -681,6 +725,8 @@ std::size_t SqlValue::owned_capacity_bytes() const noexcept {
       return storage_.bytes.capacity().value();
     case StorageKind::Shared:
       return storage_.shared->capacity().value();
+    case StorageKind::Pointer:
+      return sizeof(PointerPayload);
   }
   return 0U;
 }

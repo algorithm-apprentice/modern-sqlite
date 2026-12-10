@@ -1539,7 +1539,7 @@ class WhereLoopBuilder final {
       bool inserted_any = false;
       std::optional<OptimizerError> last_vtab_err;
       for (const SourceMask cand_prereqs : candidate_masks) {
-        auto probed = ProbeVirtualTable(cand_prereqs, false, position);
+        auto probed = ProbeVirtualTable(cand_prereqs, core_.table_sources.size() == 1U, position);
         if (!probed.has_value()) {
           if (probed.error().code == OptimizerErrorCode::InvalidInput) {
             last_vtab_err = probed.error();
@@ -1855,10 +1855,75 @@ class WhereLoopBuilder final {
       }
     }
 
+    const bool allow_limit_pushdown =
+        bound_.query_cores().size() == 1U && order_request_.block_producer &&
+        order_request_.syntax_limit != nullptr &&
+        !order_request_.syntax_limit->offset.has_value() && core_.table_sources.size() == 1U &&
+        !core_.aggregate.has_value() &&
+        (order_request_.terms.empty() || (allow_order_by && !info.order_by.empty()));
+    const std::size_t pre_limit_constraint_count = info.constraints.size();
+    if (allow_limit_pushdown) {
+      info.constraints.push_back(VirtualTableConstraint{
+          .column = -1,
+          .op = VirtualTableConstraintOp::Limit,
+          .usable = expr_usable(order_request_.syntax_limit->limit),
+          .collation_name = "BINARY",
+      });
+      bindings.push_back(ConstraintBinding{
+          .expr = order_request_.syntax_limit->limit,
+          .term_index = std::nullopt,
+      });
+    }
+
     info.constraint_usage.resize(info.constraints.size());
     if (auto st = vtab->BestIndex(info); !st.has_value()) {
       return std::unexpected(
           OptimizerFailure(OptimizerErrorCode::InvalidInput, st.error().message()));
+    }
+    // If a residual WHERE term was not omitted, never allow LIMIT/OFFSET pushdown to truncate
+    // unfiltered output prematurely (retry BestIndex once without LIMIT/OFFSET). Note: per SQLite
+    // vtab rules, a virtual table (e.g. sqlite-vec's vec0) may consume LIMIT while leaving
+    // orderByConsumed == 0 because it already honors aOrderBy internally.
+    if (allow_limit_pushdown) {
+      bool used_limit = false;
+      for (std::size_t i = pre_limit_constraint_count; i < info.constraint_usage.size(); ++i) {
+        if (info.constraint_usage[i].argv_index > 0) {
+          used_limit = true;
+          break;
+        }
+      }
+      if (used_limit && !terms_.empty()) {
+        bool has_unomitted_term = false;
+        std::vector<bool> omitted_terms(terms_.size(), false);
+        for (std::size_t i = 0U; i < pre_limit_constraint_count && i < info.constraint_usage.size();
+             ++i) {
+          if (info.constraint_usage[i].omit && info.constraints[i].usable &&
+              bindings[i].term_index.has_value()) {
+            omitted_terms[*bindings[i].term_index] = true;
+          }
+        }
+        for (std::size_t ti = 0U; ti < terms_.size(); ++ti) {
+          if (!omitted_terms[ti]) {
+            has_unomitted_term = true;
+            break;
+          }
+        }
+        if (has_unomitted_term) {
+          info.constraints.resize(pre_limit_constraint_count);
+          bindings.resize(pre_limit_constraint_count);
+          info.constraint_usage.assign(pre_limit_constraint_count, VirtualTableConstraintUsage{});
+          info.idx_num = 0;
+          info.idx_str.clear();
+          info.order_by_consumed = false;
+          info.estimated_cost = 1'000'000.0;
+          info.estimated_rows = 1'000'000;
+          info.idx_flags = 0U;
+          if (auto st = vtab->BestIndex(info); !st.has_value()) {
+            return std::unexpected(
+                OptimizerFailure(OptimizerErrorCode::InvalidInput, st.error().message()));
+          }
+        }
+      }
     }
 
     int max_argv = 0;

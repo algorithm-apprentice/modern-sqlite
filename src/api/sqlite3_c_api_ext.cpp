@@ -1095,32 +1095,6 @@ int sqlite3_enable_load_extension(sqlite3* db, int onoff) {
   return SQLITE_OK;
 }
 
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-int sqlite3_load_extension(sqlite3* db, const char* zFile, const char* zProc, char** pzErrMsg) {
-  if (pzErrMsg != nullptr) {
-    *pzErrMsg = nullptr;
-  }
-  const DbLockGuard lock{db};
-  if (!IsUsableDb(db)) {
-    return SQLITE_MISUSE;
-  }
-  static_cast<void>(zProc);
-  if (!db->cfg_enable_load_extension) {
-    db->SetError(SQLITE_ERROR, "not authorized");
-    if (pzErrMsg != nullptr) {
-      *pzErrMsg = sqlite3_mprintf("not authorized");
-    }
-    return SQLITE_ERROR;
-  }
-  const char* const target = (zFile != nullptr && zFile[0] != '\0') ? zFile : "<empty>";
-  db->SetError(SQLITE_ERROR, "loadable SQLite C extensions are not supported");
-  if (pzErrMsg != nullptr) {
-    *pzErrMsg =
-        sqlite3_mprintf("cannot load extension %s: dynamic extensions are not supported", target);
-  }
-  return SQLITE_ERROR;
-}
-
 int sqlite3_sleep(int ms) {
   if (ms <= 0) {
     return 0;

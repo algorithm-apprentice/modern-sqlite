@@ -23,6 +23,14 @@ extern "C" {
 #endif
 #endif
 
+#ifndef SQLITE_CDECL
+#if defined(_WIN32)
+#define SQLITE_CDECL __cdecl
+#else
+#define SQLITE_CDECL
+#endif
+#endif
+
 /* Version identity matching pinned SQLite 3.54.0 compatibility target. */
 #define SQLITE_VERSION "3.54.0"
 #define SQLITE_VERSION_NUMBER 3054000
@@ -62,6 +70,7 @@ extern "C" {
 #define SQLITE_DONE 101
 
 /* Extended result codes. */
+#define SQLITE_OK_LOAD_PERMANENTLY 256
 #define SQLITE_IOERR_READ 266
 #define SQLITE_IOERR_SHORT_READ 522
 #define SQLITE_IOERR_WRITE 778
@@ -931,6 +940,68 @@ SQLITE_API const char* sqlite3_uri_key(sqlite3_filename zFilename, int N);
 SQLITE_API const char* sqlite3_filename_database(sqlite3_filename zFilename);
 SQLITE_API const char* sqlite3_filename_journal(sqlite3_filename zFilename);
 SQLITE_API const char* sqlite3_filename_wal(sqlite3_filename zFilename);
+
+/* Virtual table configuration opcodes (sqlite3_vtab_config). */
+#define SQLITE_VTAB_CONSTRAINT_SUPPORT 1
+#define SQLITE_VTAB_INNOCUOUS 2
+#define SQLITE_VTAB_DIRECTONLY 3
+#define SQLITE_VTAB_USES_ALL_SCHEMAS 4
+
+/* Ownership flags for sqlite3_result_str(). */
+#define SQLITE_XFER 1
+#define SQLITE_FINISH 2
+
+typedef struct sqlite3_str sqlite3_str;
+typedef struct sqlite3_api_routines sqlite3_api_routines;
+
+/* Dynamic extension & auto-extension API. */
+SQLITE_API int sqlite3_auto_extension(void (*xEntryPoint)(void));
+SQLITE_API int sqlite3_cancel_auto_extension(void (*xEntryPoint)(void));
+SQLITE_API void sqlite3_reset_auto_extension(void);
+
+/* Dynamic string builder API (sqlite3_str_*). */
+SQLITE_API sqlite3_str* sqlite3_str_new(sqlite3* db);
+SQLITE_API char* sqlite3_str_finish(sqlite3_str* str);
+SQLITE_API void SQLITE_CDECL sqlite3_str_appendf(sqlite3_str* str, const char* zFormat, ...);
+SQLITE_API void sqlite3_str_vappendf(sqlite3_str* str, const char* zFormat, va_list ap);
+SQLITE_API void sqlite3_str_append(sqlite3_str* str, const char* zIn, int N);
+SQLITE_API void sqlite3_str_appendall(sqlite3_str* str, const char* zIn);
+SQLITE_API void sqlite3_str_appendchar(sqlite3_str* str, int N, char C);
+SQLITE_API void sqlite3_str_reset(sqlite3_str* str);
+SQLITE_API int sqlite3_str_errcode(sqlite3_str* str);
+SQLITE_API int sqlite3_str_length(sqlite3_str* str);
+SQLITE_API char* sqlite3_str_value(sqlite3_str* str);
+SQLITE_API void sqlite3_str_truncate(sqlite3_str* str, int N);
+SQLITE_API void sqlite3_str_free(sqlite3_str* str);
+SQLITE_API void sqlite3_result_str(sqlite3_context* ctx, sqlite3_str* str, int eOwn);
+
+/* Pointer passing interface. */
+SQLITE_API int sqlite3_bind_pointer(sqlite3_stmt* stmt, int idx, void* ptr, const char* zPType,
+                                    void (*xDestroy)(void*));
+SQLITE_API void sqlite3_result_pointer(sqlite3_context* ctx, void* ptr, const char* zPType,
+                                       void (*xDestroy)(void*));
+SQLITE_API void* sqlite3_value_pointer(sqlite3_value* val, const char* zPType);
+
+/* Virtual table extension helpers. */
+SQLITE_API int SQLITE_CDECL sqlite3_vtab_config(sqlite3* db, int op, ...);
+SQLITE_API int sqlite3_vtab_nochange(sqlite3_context* ctx);
+SQLITE_API const char* sqlite3_vtab_collation(sqlite3_index_info* pIdxInfo, int iCons);
+SQLITE_API int sqlite3_vtab_distinct(sqlite3_index_info* pIdxInfo);
+SQLITE_API int sqlite3_vtab_rhs_value(sqlite3_index_info* pIdxInfo, int iCons,
+                                      sqlite3_value** ppVal);
+SQLITE_API int sqlite3_vtab_in(sqlite3_index_info* pIdxInfo, int iCons, int bHandle);
+SQLITE_API int sqlite3_vtab_in_first(sqlite3_value* pVal, sqlite3_value** ppOut);
+SQLITE_API int sqlite3_vtab_in_next(sqlite3_value* pVal, sqlite3_value** ppOut);
+SQLITE_API int sqlite3_overload_function(sqlite3* db, const char* zFuncName, int nArg);
+
+/* Extension utility & connection client-data helpers. */
+SQLITE_API int sqlite3_strglob(const char* zGlob, const char* zStr);
+SQLITE_API int sqlite3_strlike(const char* zGlob, const char* zStr, unsigned int cEsc);
+SQLITE_API void SQLITE_CDECL sqlite3_log(int iErrCode, const char* zFormat, ...);
+SQLITE_API void* sqlite3_get_clientdata(sqlite3* db, const char* zName);
+SQLITE_API int sqlite3_set_clientdata(sqlite3* db, const char* zName, void* pData,
+                                      void (*xDestroy)(void*));
+SQLITE_API int sqlite3_set_errmsg(sqlite3* db, int errcode, const char* zErrMsg);
 
 /* Virtual File System (VFS) registration. */
 SQLITE_API sqlite3_vfs* sqlite3_vfs_find(const char* zVfsName);

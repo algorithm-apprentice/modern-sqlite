@@ -142,10 +142,14 @@ class SqlValue {
   }
   [[nodiscard]] static SqlValue Text(std::string value);
   [[nodiscard]] static SqlValue Blob(ByteBuffer value) noexcept;
+  [[nodiscard]] static SqlValue Pointer(void* ptr, const char* type_name,
+                                        void (*destructor)(void*));
 
   [[nodiscard]] SqlValue Clone() const;
 
   [[nodiscard]] SqlValueType type() const noexcept { return type_; }
+  [[nodiscard]] bool has_pointer() const noexcept { return storage_kind_ == StorageKind::Pointer; }
+  [[nodiscard]] void* pointer_value(const char* type_name) const noexcept;
   [[nodiscard]] std::optional<std::int64_t> integer_value() const noexcept {
     if (type_ == SqlValueType::Integer) {
       return data_.integer;
@@ -206,6 +210,19 @@ class SqlValue {
     ByteBuffer = 2,
     Retained = 3,
     Shared = 4,
+    Pointer = 5,
+  };
+
+  struct PointerPayload final {
+    void* ptr = nullptr;
+    const char* type_name = nullptr;
+    void (*destructor)(void*) = nullptr;
+
+    ~PointerPayload() {
+      if (destructor != nullptr && ptr != nullptr) {
+        destructor(ptr);
+      }
+    }
   };
 
   union Payload {
@@ -225,6 +242,7 @@ class SqlValue {
     std::string text;
     ByteBuffer bytes;
     std::shared_ptr<const ByteBuffer> shared;
+    std::shared_ptr<const PointerPayload> pointer;
   };
 
   void DestroyStorage() noexcept;
