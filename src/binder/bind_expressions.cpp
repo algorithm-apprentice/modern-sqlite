@@ -2084,5 +2084,11 @@ StatementBinder::BindExpression<BindingPurpose::Executable>(ExpressionId, BindSc
 template BindExpected<StatementBinder::BindingOutput<BindingPurpose::ComparisonNames>>
 StatementBinder::BindExpression<BindingPurpose::ComparisonNames>(ExpressionId, BindScope,
                                                                  std::size_t);
+template BindExpected<StatementBinder::BindingOutput<BindingPurpose::Executable>>
+    StatementBinder::BindExpressionLoop<BindingPurpose::Executable>(ExpressionId, BindScope);
+template BindExpected<StatementBinder::BindingOutput<BindingPurpose::ComparisonNames>>
+    StatementBinder::BindExpressionLoop<BindingPurpose::ComparisonNames>(ExpressionId, BindScope);
+template BindExpected<StatementBinder::BindingOutput<BindingPurpose::OrdinaryNames>>
+    StatementBinder::BindExpressionLoop<BindingPurpose::OrdinaryNames>(ExpressionId, BindScope);
 
 }  // namespace modern_sqlite::binder_detail
