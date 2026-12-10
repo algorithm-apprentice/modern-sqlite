@@ -242,9 +242,10 @@ Changed, failed, skipped, or incomplete evidence is not reusable.
 
 ## Hosted macOS
 
-ADR-0211 selects the standard `macos-26-intel` profile for Debug/Release,
-native contracts and both quality workflows. This is macOS 26 on x86_64,
-not fresh ARM64 qualification. The label fixes the OS major/architecture,
+The hosted macOS CI workflows pin `macos-15` (Apple Silicon `arm64`) for
+Debug/Release, native contracts, both quality workflows, and Release packaging,
+replacing the earlier Intel `macos-26-intel` profile after Homebrew dropped
+macOS x86_64 bottles in September 2026. The label fixes the OS major/architecture,
 not an immutable image or compiler patch. Record the actual hosted image,
 compiler and checkout, and require the architecture check before tool setup.
 The macOS installation steps explicitly select Bash with `pipefail`, so a
@@ -274,9 +275,9 @@ These explicit job-budget changes do not alter existing workloads, test
 deadlines, other job budgets or performance thresholds.
 Compiler-cache keys and restore prefixes include OS, architecture and build
 configuration; an architecture-free restore fallback is not permitted.
-Historical ARM64 reports retain their
-original identities and cannot serve as new Intel execution or comparable
-timings. Preserve the existing PR nonexecution policy and actual-main gates;
+Historical Intel `x86_64` and earlier ARM64 reports retain their
+original identities and cannot serve as interchangeable execution or comparable
+timings across architectures. Preserve the existing PR nonexecution policy and actual-main gates;
 an unavailable runner is not a successful test.
 
 ## Native Windows

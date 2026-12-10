@@ -163,7 +163,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
 
     def test_quality_bootstrap_exposes_owned_phases_without_changing_commands(self) -> None:
         phases = (
-            ("Verify quality runner architecture", ["uname -m | grep -Fx x86_64"]),
+            ("Verify quality runner architecture", ["uname -m | grep -Fx arm64"]),
             (
                 "Install verified quality CMake",
                 [
@@ -221,7 +221,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         workers = event_block(ci, "quality_shards")
         gate = event_block(ci, "quality")
         self.assertIn("name: quality-shard (${{ matrix.shard }})", workers)
-        self.assertIn("runs-on: macos-26-intel", workers)
+        self.assertIn("runs-on: macos-15", workers)
         self.assertIn(
             "timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 10 }}",
             workers,
@@ -281,9 +281,9 @@ class CiWorkflowPolicyTest(unittest.TestCase):
                 architecture = block.split("- name: " + guard_step, 1)[1].split("- name:", 1)[0]
                 select = "cmake_bin=$(python3 tools/install_ci_cmake.py)"
                 self.assertIn(select, installation)
-                self.assertIn("uname -m | grep -Fx x86_64", architecture)
+                self.assertIn("uname -m | grep -Fx arm64", architecture)
                 if step == guard_step:
-                    self.assertLess(installation.index("uname -m | grep -Fx x86_64"),
+                    self.assertLess(installation.index("uname -m | grep -Fx arm64"),
                                     installation.index(select))
                 else:
                     self.assertLess(block.index("- name: " + guard_step),
@@ -457,7 +457,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             self.assertIn("requires macOS", error.getvalue())
             self.assertEqual([path_file], list(root.iterdir()))
 
-    def test_macos_ci_pins_intel_and_separates_architecture_caches(self) -> None:
+    def test_macos_ci_pins_arm64_and_separates_architecture_caches(self) -> None:
         ci = STANDARD_CI_WORKFLOW.read_text(encoding="utf-8")
         full = FULL_QUALITY_WORKFLOW.read_text(encoding="utf-8")
         runtime = event_block(ci, "build-and-test")
@@ -468,8 +468,8 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             [
                 ("ubuntu-latest", "dev-debug", "false"),
                 ("ubuntu-latest", "release", "true"),
-                ("macos-26-intel", "dev-debug", "true"),
-                ("macos-26-intel", "release", "true"),
+                ("macos-15", "dev-debug", "true"),
+                ("macos-15", "release", "true"),
             ],
             re.findall(
                 r"^\s+- os: (\S+)\n\s+preset: (\S+)\n\s+run_on_pr: (true|false)$",
@@ -477,7 +477,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            [("ubuntu-latest", "true"), ("macos-26-intel", "false")],
+            [("ubuntu-latest", "true"), ("macos-15", "false")],
             re.findall(r"^\s+- os: (\S+)\n\s+run_on_pr: (true|false)$",
                        native, re.MULTILINE),
         )
@@ -488,7 +488,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             self.assertIn("runs-on: ${{ matrix.os }}", block)
             self.assertIn("github.event_name == 'push' || matrix.run_on_pr", block)
         for block in (quality, full_quality):
-            self.assertIn("runs-on: macos-26-intel", block)
+            self.assertIn("runs-on: macos-15", block)
             self.assertIn("clang-format==23.1.2", block)
             self.assertIn("cmake --build --preset clang-tidy", block)
         self.assertIn(
@@ -509,7 +509,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             installation = block.split("- name: " + step, 1)[1].split("- name:", 1)[0]
             self.assertRegex(installation, r"(?m)^\s+shell: bash$")
             checks = re.findall(r"^\s*(uname -m[^\n]+)$", installation, re.MULTILINE)
-            self.assertEqual(["uname -m | grep -Fx x86_64"], checks)
+            self.assertEqual(["uname -m | grep -Fx arm64"], checks)
             guards.extend(checks)
         self.assertEqual(1, len(set(guards)))
         for block in (runtime, event_block(ci, "sanitizer"), native):
@@ -529,8 +529,8 @@ class CiWorkflowPolicyTest(unittest.TestCase):
                 + guards[0]
             )
             for machine, status, expected in (
-                ("x86_64", 0, 0), ("arm64", 0, 1),
-                ("x86_64-extra", 0, 1), ("x86_64", 1, 1),
+                ("arm64", 0, 0), ("x86_64", 0, 1),
+                ("arm64-extra", 0, 1), ("arm64", 1, 1),
             ):
                 with self.subTest(machine=machine, status=status):
                     result = subprocess.run(
@@ -1011,7 +1011,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         source = (
             REPOSITORY_ROOT / "tests/unit/lowering/plan_lowering_oom_test.cpp"
         ).read_text(encoding="utf-8")
-        self.assertIn("std::array<std::jthread, 2> workers", source)
+        self.assertIn("std::array<std::thread, 2> workers", source)
         self.assertIn("static_assert(case_count == 186U)", source)
         self.assertIn("failure < allocation_count", source)
         self.assertIn("item.prefixes != item.allocations", source)

@@ -1122,11 +1122,11 @@ TEST(PosixVfs, SupportsConcurrentPositionedIoOnSeparateHandles) {
   std::atomic<bool> first_ok{false};
   std::atomic<bool> second_ok{false};
 
-  std::jthread first_writer([&] {
+  std::thread first_writer([&] {
     first_ok.store(first->file->WriteAt(View(first_payload), FileOffset{0}).has_value(),
                    std::memory_order_relaxed);
   });
-  std::jthread second_writer([&] {
+  std::thread second_writer([&] {
     second_ok.store(second->file->WriteAt(View(second_payload), FileOffset{4096}).has_value(),
                     std::memory_order_relaxed);
   });

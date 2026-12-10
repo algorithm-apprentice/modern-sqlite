@@ -1036,9 +1036,9 @@ int main(int argc, char* argv[]) try {
   };
   std::array<int, 2> results{1, 1};
   {
-    std::array<std::jthread, 2> workers;
+    std::array<std::thread, 2> workers;
     for (std::size_t lane = 0; lane < workers.size(); ++lane) {
-      workers[lane] = std::jthread([&, lane] {
+      workers[lane] = std::thread([&, lane] {
         registered_allocation_thread = true;
         try {
           results[lane] = run_lane(lane);

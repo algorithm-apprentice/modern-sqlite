@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <numeric>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -413,7 +412,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
     std::vector<SqlValue> flat_results(row_count * inv_count);
 
     std::vector<std::size_t> output_order(row_count);
-    std::ranges::iota(output_order, std::size_t{0});
+    for (std::size_t i = 0U; i < row_count; ++i) {
+      output_order[i] = i;
+    }
     bool output_order_set = false;
 
     const auto check_interrupt = [&](std::size_t& ticks) -> Status {
@@ -439,7 +440,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       const RuntimeWindowInvocation& leader_rt = runtime_win.invocations[group.leader];
 
       std::vector<std::size_t> order(row_count);
-      std::ranges::iota(order, std::size_t{0});
+      for (std::size_t i = 0U; i < row_count; ++i) {
+        order[i] = i;
+      }
 
       const auto compare_partition = [&](std::size_t a, std::size_t b) noexcept -> int {
         const SqlValue* const ra = row_ptr(a);

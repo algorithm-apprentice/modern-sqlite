@@ -26,32 +26,7 @@ class InstructionChecker final {
                      std::optional<InstructionOwnership> ownership_state) noexcept
       : input(input_program), ownership(ownership_state) {}
 
-  [[nodiscard]] ProgramResult<void> Run() {
-    const bool has_null_rows =
-        std::ranges::any_of(input.instructions, [](const Instruction& instruction) {
-          return std::holds_alternative<NullRowInstruction>(instruction);
-        });
-    mutation_cursor_ids.assign(has_null_rows ? input.cursors.size() : 0U, false);
-    if (has_null_rows) {
-      for (const Instruction& instruction : input.instructions) {
-        if (const auto* mutation = std::get_if<OpenMutationCursorInstruction>(&instruction);
-            mutation != nullptr && mutation->cursor.value() < mutation_cursor_ids.size()) {
-          mutation_cursor_ids[mutation->cursor.value()] = true;
-        }
-      }
-    }
-    for (std::size_t index = 0; index < input.instructions.size(); ++index) {
-      const auto checked = std::visit(
-          [&](const auto& operation) -> ProgramResult<void> {
-            return CheckOperation(operation, index);
-          },
-          input.instructions[index]);
-      if (!checked) {
-        return checked;
-      }
-    }
-    return {};
-  }
+  [[nodiscard]] ProgramResult<void> Run();
 
  private:
   template <typename Id>
@@ -179,23 +154,6 @@ class InstructionChecker final {
           ErrorAt(ProgramErrorCode::InvalidBranchTarget, instruction, address.value()));
     }
     return {};
-  }
-
-  template <typename Operation>
-  [[nodiscard]] ProgramResult<void> CheckOperation(const Operation& operation, std::size_t index) {
-    if constexpr (kIsControlAndValues<Operation>) {
-      return CheckControlAndValues(operation, index);
-    } else if constexpr (kIsCursorInstructions<Operation>) {
-      return CheckCursorInstructions(operation, index);
-    } else if constexpr (kIsMutationAndSchemaInstructions<Operation>) {
-      return CheckMutationAndSchemaInstructions(operation, index);
-    } else if constexpr (kIsSorterAndTopNInstructions<Operation>) {
-      return CheckSorterAndTopNInstructions(operation, index);
-    } else if constexpr (kIsRelationAndAggregateInstructions<Operation>) {
-      return CheckRelationAndAggregateInstructions(operation, index);
-    } else {
-      static_assert(std::is_same_v<Operation, void>);
-    }
   }
 
   template <typename Operation>
@@ -1463,10 +1421,54 @@ class InstructionChecker final {
     }
   }
 
+  template <typename Operation>
+  [[nodiscard]] ProgramResult<void> CheckOperation(const Operation& operation, std::size_t index) {
+    if constexpr (kIsControlAndValues<Operation>) {
+      return CheckControlAndValues(operation, index);
+    } else if constexpr (kIsCursorInstructions<Operation>) {
+      return CheckCursorInstructions(operation, index);
+    } else if constexpr (kIsMutationAndSchemaInstructions<Operation>) {
+      return CheckMutationAndSchemaInstructions(operation, index);
+    } else if constexpr (kIsSorterAndTopNInstructions<Operation>) {
+      return CheckSorterAndTopNInstructions(operation, index);
+    } else if constexpr (kIsRelationAndAggregateInstructions<Operation>) {
+      return CheckRelationAndAggregateInstructions(operation, index);
+    } else {
+      static_assert(std::is_same_v<Operation, void>);
+    }
+  }
+
   const ProgramInput& input;
   std::optional<InstructionOwnership> ownership;
   std::vector<bool> mutation_cursor_ids;
 };
+
+ProgramResult<void> InstructionChecker::Run() {
+  const bool has_null_rows =
+      std::ranges::any_of(input.instructions, [](const Instruction& instruction) {
+        return std::holds_alternative<NullRowInstruction>(instruction);
+      });
+  mutation_cursor_ids.assign(has_null_rows ? input.cursors.size() : 0U, false);
+  if (has_null_rows) {
+    for (const Instruction& instruction : input.instructions) {
+      if (const auto* mutation = std::get_if<OpenMutationCursorInstruction>(&instruction);
+          mutation != nullptr && mutation->cursor.value() < mutation_cursor_ids.size()) {
+        mutation_cursor_ids[mutation->cursor.value()] = true;
+      }
+    }
+  }
+  for (std::size_t index = 0; index < input.instructions.size(); ++index) {
+    const auto checked = std::visit(
+        [&](const auto& operation) -> ProgramResult<void> {
+          return CheckOperation(operation, index);
+        },
+        input.instructions[index]);
+    if (!checked) {
+      return checked;
+    }
+  }
+  return {};
+}
 
 }  // namespace
 
