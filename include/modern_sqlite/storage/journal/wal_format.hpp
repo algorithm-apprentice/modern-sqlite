@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/coding.hpp"
@@ -45,8 +46,30 @@ inline constexpr std::uint8_t kWalRecoverLock = 2U;
 
 enum class JournalMode : std::uint8_t {
   Delete = 0,
-  Wal = 1,
+  Truncate = 1,
+  Persist = 2,
+  Memory = 3,
+  Off = 4,
+  Wal = 5,
 };
+
+[[nodiscard]] constexpr std::string_view JournalModeName(JournalMode mode) noexcept {
+  switch (mode) {
+    case JournalMode::Delete:
+      return "delete";
+    case JournalMode::Truncate:
+      return "truncate";
+    case JournalMode::Persist:
+      return "persist";
+    case JournalMode::Memory:
+      return "memory";
+    case JournalMode::Off:
+      return "off";
+    case JournalMode::Wal:
+      return "wal";
+  }
+  return "delete";
+}
 
 enum class WalCheckpointMode : std::uint8_t {
   Passive = 0,

@@ -10,6 +10,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/platform/vfs.hpp"
 #include "modern_sqlite/storage/journal/journal.hpp"
+#include "modern_sqlite/storage/journal/wal_format.hpp"
 
 namespace modern_sqlite {
 
@@ -46,6 +47,10 @@ class RollbackJournal final : public JournalBackend {
 
   [[nodiscard]] std::string_view database_path() const noexcept;
   [[nodiscard]] std::string_view journal_path() const noexcept;
+  [[nodiscard]] JournalMode mode() const noexcept;
+  [[nodiscard]] Status SetMode(JournalMode mode);
+  [[nodiscard]] SynchronousMode synchronous_mode() const noexcept;
+  void SetSynchronousMode(SynchronousMode mode) noexcept;
 
  protected:
   [[nodiscard]] Status DoBegin(JournalTransactionInfo info) override;

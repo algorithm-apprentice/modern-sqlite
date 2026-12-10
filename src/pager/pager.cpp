@@ -274,6 +274,10 @@ Pager::Pager(ConstructionKey, Vfs& vfs, std::string path, std::unique_ptr<File> 
       file_properties_(file_properties),
       rollback_journal_(std::move(rollback_journal)),
       journal_sector_size_(journal_sector_size),
+      rollback_mode_(rollback_journal_ != nullptr
+                         ? rollback_journal_->mode()
+                         : (storage_mode_ == StorageMode::Ephemeral ? JournalMode::Memory
+                                                                    : JournalMode::Delete)),
       lifetime_token_(std::make_shared<pager_internal::PagerLifetime>(
           pager_internal::PagerLifetime{.pager = this})) {
   assert(file_ != nullptr || memory_ephemeral());
@@ -283,7 +287,9 @@ Pager::Pager(ConstructionKey, Vfs& vfs, std::string path, std::unique_ptr<File> 
 
 Pager::~Pager() {
   if (wal_ != nullptr) {
-    [[maybe_unused]] const auto closed = wal_->Close(synchronous_mode() != SynchronousMode::Off);
+    const std::optional<SyncMode> ckpt_sync = WalCheckpointSyncMode();
+    [[maybe_unused]] const auto closed =
+        wal_->Close(ckpt_sync.has_value(), ckpt_sync.value_or(SyncMode::Normal));
     wal_.reset();
   }
   lifetime_token_->pager = nullptr;
@@ -882,7 +888,7 @@ Result<bool> Pager::CheckHotJournal(FileSize database_size) {
   if (!read.has_value()) {
     return std::unexpected(std::move(read.error()));
   }
-  return first.front() != std::byte{0};
+  return read->bytes_read().value() > 0U && first.front() != std::byte{0};
 }
 
 Status Pager::CheckWal() {

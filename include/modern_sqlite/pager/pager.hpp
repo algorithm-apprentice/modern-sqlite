@@ -103,13 +103,6 @@ enum class PagerState : std::uint8_t {
   Error,
 };
 
-enum class SynchronousMode : std::uint8_t {
-  Off = 0,
-  Normal = 1,
-  Full = 2,
-  Extra = 3,
-};
-
 class Pager;
 
 namespace pager_internal {
@@ -265,7 +258,7 @@ class Pager final {
   [[nodiscard]] Result<bool> WaitBusy(std::uint32_t prior_invocations);
   [[nodiscard]] DatabaseLock database_lock() const noexcept { return database_lock_; }
   [[nodiscard]] JournalMode journal_mode() const noexcept {
-    return wal_ != nullptr ? JournalMode::Wal : JournalMode::Delete;
+    return wal_ != nullptr ? JournalMode::Wal : rollback_mode_;
   }
   [[nodiscard]] Result<JournalMode> SetJournalMode(JournalMode mode);
   [[nodiscard]] Result<WalCheckpointResult> CheckpointWal(
@@ -375,8 +368,16 @@ class Pager final {
   void SetCacheCapacityPages(std::size_t capacity_pages) noexcept;
   void SetSynchronousMode(SynchronousMode mode) noexcept {
     synchronous_level_ = static_cast<std::uint8_t>(mode);
+    if (rollback_journal_ != nullptr) {
+      rollback_journal_->SetSynchronousMode(synchronous_mode());
+    }
   }
-  void SetSynchronousLevel(std::uint8_t level) noexcept { synchronous_level_ = level; }
+  void SetSynchronousLevel(std::uint8_t level) noexcept {
+    synchronous_level_ = level;
+    if (rollback_journal_ != nullptr) {
+      rollback_journal_->SetSynchronousMode(synchronous_mode());
+    }
+  }
   [[nodiscard]] SynchronousMode synchronous_mode() const noexcept {
     return synchronous_level_ <= 3U ? static_cast<SynchronousMode>(synchronous_level_)
                                     : SynchronousMode::Extra;
@@ -449,16 +450,34 @@ class Pager final {
                                            std::uint32_t initial_busy_attempts = 0);
   [[nodiscard]] Result<PageCache::Pin> AcquirePage(PageNumber page_number, bool exclusive,
                                                    bool skip_cache_lookup = false);
+  [[nodiscard]] std::optional<SyncMode> DatabaseSyncMode() const noexcept {
+    switch (synchronous_mode()) {
+      case SynchronousMode::Off:
+        return std::nullopt;
+      case SynchronousMode::Normal:
+      case SynchronousMode::Full:
+        return SyncMode::Normal;
+      case SynchronousMode::Extra:
+        return SyncMode::Full;
+    }
+    return SyncMode::Normal;
+  }
   [[nodiscard]] std::optional<SyncMode> WalCommitSyncMode() const noexcept {
-    const SynchronousMode mode = synchronous_mode();
-    return (mode == SynchronousMode::Full || mode == SynchronousMode::Extra)
-               ? std::optional<SyncMode>{SyncMode::Normal}
-               : std::nullopt;
+    switch (synchronous_mode()) {
+      case SynchronousMode::Off:
+      case SynchronousMode::Normal:
+        return std::nullopt;
+      case SynchronousMode::Full:
+        return SyncMode::Normal;
+      case SynchronousMode::Extra:
+        return SyncMode::Full;
+    }
+    return std::nullopt;
   }
   [[nodiscard]] std::optional<SyncMode> WalCheckpointSyncMode() const noexcept {
-    return synchronous_mode() == SynchronousMode::Off ? std::nullopt
-                                                      : std::optional<SyncMode>{SyncMode::Normal};
+    return DatabaseSyncMode();
   }
+  void DeleteInactiveRollbackJournalIfPresent();
   void InvalidateWalSnapshotCache() noexcept {
     wal_snapshot_valid_ = false;
     wal_cached_header_.reset();
@@ -522,6 +541,7 @@ class Pager final {
   std::uint64_t data_version_ = 0;
   std::uint64_t write_transaction_generation_ = 0;
   PagerState state_ = PagerState::Open;
+  JournalMode rollback_mode_ = JournalMode::Delete;
   std::uint8_t synchronous_level_ = static_cast<std::uint8_t>(SynchronousMode::Full);
   DatabaseLock database_lock_ = DatabaseLock::None;
   WriteCompletion completion_ = WriteCompletion::None;

@@ -564,6 +564,49 @@ Status Pager::RollbackWal() {
   return {};
 }
 
+void Pager::DeleteInactiveRollbackJournalIfPresent() {
+  if (options_.exclusive_in_memory || storage_mode_ == StorageMode::Ephemeral ||
+      journal_path_.empty() || file_ == nullptr || journal_transaction_ != nullptr) {
+    return;
+  }
+  // Only unlink a leftover PERSIST/TRUNCATE journal while holding at least
+  // DatabaseLock::Reserved (after hot-journal recovery has already run), so an active
+  // concurrent writer's newly created zero-header journal can never be unlinked.
+  bool opened_read = false;
+  bool acquired_reserved = false;
+  if (state_ == PagerState::Open) {
+    if (!BeginRead().has_value()) {
+      return;
+    }
+    opened_read = true;
+    if (wal_ != nullptr) {
+      [[maybe_unused]] const auto ended = EndRead();
+      return;
+    }
+  }
+  if (database_lock_ < DatabaseLock::Reserved) {
+    if (!file_->Lock(DatabaseLock::Reserved).has_value()) {
+      SyncDatabaseLock();
+      if (opened_read) {
+        [[maybe_unused]] const auto ended = EndRead();
+      }
+      return;
+    }
+    database_lock_ = DatabaseLock::Reserved;
+    acquired_reserved = true;
+  }
+  // Directly delete without gating on Access(Exists) because POSIX/Win32 Access(Exists)
+  // intentionally reports false for 0-byte TRUNCATE journal files.
+  [[maybe_unused]] const auto deleted = vfs_->Delete(journal_path_, DirectorySync::No);
+  if (acquired_reserved) {
+    [[maybe_unused]] const auto unlocked = file_->Unlock(DatabaseLock::Shared);
+    SyncDatabaseLock();
+  }
+  if (opened_read) {
+    [[maybe_unused]] const auto ended = EndRead();
+  }
+}
+
 Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
   if (state_ == PagerState::Error) {
     return std::unexpected(StoredError().error());
@@ -572,13 +615,31 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     return std::unexpected(ReadOnly("journal mode cannot be changed on a read-only pager"));
   }
   if (storage_mode_ == StorageMode::Ephemeral) {
-    return std::unexpected(Misuse("ephemeral pager does not support WAL journal mode"));
+    return std::unexpected(Misuse("ephemeral pager does not support changing journal mode"));
   }
-  if (state_ != PagerState::Open) {
-    return std::unexpected(Misuse("journal mode cannot be changed inside an active transaction"));
+
+  if (options_.exclusive_in_memory) {
+    if (mode != JournalMode::Memory && mode != JournalMode::Off) {
+      return rollback_mode_;
+    }
+    if (journal_transaction_ != nullptr ||
+        (state_ != PagerState::Open && state_ != PagerState::Reader &&
+         state_ != PagerState::WriterLocked)) {
+      return rollback_mode_;
+    }
+    if (rollback_journal_ != nullptr) {
+      if (auto set = rollback_journal_->SetMode(mode); !set.has_value()) {
+        return std::unexpected(std::move(set.error()));
+      }
+    }
+    rollback_mode_ = mode;
+    return rollback_mode_;
   }
 
   if (mode == JournalMode::Wal) {
+    if (state_ != PagerState::Open) {
+      return std::unexpected(Misuse("journal mode cannot be changed inside an active transaction"));
+    }
     if (wal_ != nullptr) {
       return JournalMode::Wal;
     }
@@ -595,6 +656,7 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     }
 
     if (current_page_count_ == 0U) {
+      DeleteInactiveRollbackJournalIfPresent();
       auto attached = AttachWal(options_.empty_database_page_size);
       if (!attached.has_value()) {
         [[maybe_unused]] const auto ended = EndRead();
@@ -605,6 +667,33 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
       current_page_count_ = 0U;
       return JournalMode::Wal;
     }
+
+    const JournalMode previous_rollback_mode = rollback_mode_;
+    if (rollback_journal_ != nullptr && previous_rollback_mode != JournalMode::Delete) {
+      if (auto set = rollback_journal_->SetMode(JournalMode::Delete); !set.has_value()) {
+        [[maybe_unused]] const auto ended = EndRead();
+        return std::unexpected(std::move(set.error()));
+      }
+      rollback_mode_ = JournalMode::Delete;
+    }
+    struct RollbackModeRestoreGuard final {
+      Pager& pager;
+      JournalMode previous_mode;
+      bool armed = true;
+      ~RollbackModeRestoreGuard() {
+        if (armed) {
+          if (pager.rollback_journal_ != nullptr) {
+            [[maybe_unused]] const auto restored = pager.rollback_journal_->SetMode(previous_mode);
+          }
+          pager.rollback_mode_ = previous_mode;
+        }
+      }
+    };
+    RollbackModeRestoreGuard mode_guard{
+        .pager = *this,
+        .previous_mode = previous_rollback_mode,
+        .armed = true,
+    };
 
     auto write_begun = BeginWrite();
     if (!write_begun.has_value()) {
@@ -657,26 +746,50 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
       [[maybe_unused]] const auto ended = EndRead();
       return std::unexpected(std::move(attached.error()));
     }
+    mode_guard.armed = false;
     state_ = PagerState::Open;
     current_header_.reset();
     current_page_count_ = 0U;
     return JournalMode::Wal;
   }
 
-  // Switching kWal -> kDelete. Always probe disk when wal_ is null so a WAL switch performed by
-  // another connection is detected and switched cleanly back to rollback-journal mode.
+  // Non-WAL target mode (Delete / Truncate / Persist / Memory / Off).
+  // When idle and wal_ is null, probe disk so a WAL switch performed by another connection is
+  // detected and switched cleanly out of WAL mode.
   if (wal_ == nullptr) {
-    auto begun = BeginRead();
-    if (!begun.has_value()) {
-      return std::unexpected(std::move(begun.error()));
-    }
-    auto ended = EndRead();
-    if (!ended.has_value()) {
-      return std::unexpected(std::move(ended.error()));
+    if (state_ == PagerState::Open) {
+      auto begun = BeginRead();
+      if (!begun.has_value()) {
+        return std::unexpected(std::move(begun.error()));
+      }
+      auto ended = EndRead();
+      if (!ended.has_value()) {
+        return std::unexpected(std::move(ended.error()));
+      }
     }
     if (wal_ == nullptr) {
-      return JournalMode::Delete;
+      if (journal_transaction_ != nullptr ||
+          (state_ != PagerState::Open && state_ != PagerState::Reader &&
+           state_ != PagerState::WriterLocked)) {
+        return rollback_mode_;
+      }
+      const bool leaving_persistent_journal =
+          (rollback_mode_ == JournalMode::Truncate || rollback_mode_ == JournalMode::Persist) &&
+          (mode == JournalMode::Delete || mode == JournalMode::Memory || mode == JournalMode::Off);
+      if (rollback_journal_ != nullptr) {
+        if (auto set = rollback_journal_->SetMode(mode); !set.has_value()) {
+          return std::unexpected(std::move(set.error()));
+        }
+      }
+      rollback_mode_ = mode;
+      if (leaving_persistent_journal) {
+        DeleteInactiveRollbackJournalIfPresent();
+      }
+      return rollback_mode_;
     }
+  }
+  if (state_ != PagerState::Open) {
+    return std::unexpected(Misuse("journal mode cannot be changed inside an active transaction"));
   }
   auto exclusive = AcquireLockWithBusy(DatabaseLock::Exclusive);
   if (!exclusive.has_value()) {
@@ -747,7 +860,7 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     }
   }
 
-  auto closed = wal_->Close(ckpt_sync.has_value());
+  auto closed = wal_->Close(ckpt_sync.has_value(), ckpt_sync.value_or(SyncMode::Normal));
   wal_.reset();
   wal_savepoints_.clear();
   wal_needs_auto_checkpoint_ = false;
@@ -765,7 +878,13 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
   if (!closed.has_value()) {
     return std::unexpected(std::move(closed.error()));
   }
-  return JournalMode::Delete;
+  if (rollback_journal_ != nullptr) {
+    if (auto set = rollback_journal_->SetMode(mode); !set.has_value()) {
+      return std::unexpected(std::move(set.error()));
+    }
+  }
+  rollback_mode_ = mode;
+  return rollback_mode_;
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 }

@@ -133,10 +133,20 @@ class CoordinatorState final {
     if (HasAnyActiveStatement()) {
       return std::unexpected(Busy("cannot change journal mode with an active statement"));
     }
-    if (terminal_phase_ != TerminalPhase::None ||
-        transaction_state_ != TransactionState::Autocommit || pager_->state() != PagerState::Open) {
+    if (terminal_phase_ != TerminalPhase::None) {
       return std::unexpected(
           Misuse("cannot change journal mode inside an active or pending transaction"));
+    }
+    const bool involves_wal =
+        mode == JournalMode::Wal || pager_->journal_mode() == JournalMode::Wal;
+    if (involves_wal && (transaction_state_ != TransactionState::Autocommit ||
+                         pager_->state() != PagerState::Open)) {
+      return std::unexpected(
+          Misuse("cannot change journal mode inside an active or pending transaction"));
+    }
+    if (!involves_wal && pager_->state() != PagerState::Open &&
+        pager_->state() != PagerState::Reader && pager_->state() != PagerState::WriterLocked) {
+      return pager_->journal_mode();
     }
     return pager_->SetJournalMode(mode);
   }

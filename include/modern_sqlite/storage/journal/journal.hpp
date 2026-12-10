@@ -24,6 +24,13 @@ struct JournalTransactionInfo {
   constexpr bool operator==(const JournalTransactionInfo&) const noexcept = default;
 };
 
+enum class SynchronousMode : std::uint8_t {
+  Off = 0,
+  Normal = 1,
+  Full = 2,
+  Extra = 3,
+};
+
 enum class RollbackImageDurability : std::uint8_t {
   Unsynchronized,
   Durable,

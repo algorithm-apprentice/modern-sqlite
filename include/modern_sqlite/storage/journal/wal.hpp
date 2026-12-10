@@ -76,7 +76,7 @@ class Wal final {
                                                        const std::atomic<bool>* interrupt_flag,
                                                        std::optional<SyncMode> sync_mode);
 
-  [[nodiscard]] Status Close(bool sync_on_close);
+  [[nodiscard]] Status Close(bool sync_on_close, SyncMode sync_mode = SyncMode::Normal);
   void Detach() noexcept;
   void SetPageSizeIfEmpty(ByteCount page_size) noexcept;
 

@@ -2062,7 +2062,7 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
   return std::unexpected(Error::OutOfMemory());
 }
 
-Status Wal::Close(bool sync_on_close) {
+Status Wal::Close(bool sync_on_close, SyncMode sync_mode) {
   if (closed_) {
     return {};
   }
@@ -2091,9 +2091,9 @@ Status Wal::Close(bool sync_on_close) {
     if (has_shared) {
       const auto excl = db_file_.Lock(DatabaseLock::Exclusive);
       if (excl.has_value()) {
-        const std::optional<SyncMode> sync_mode =
-            sync_on_close ? std::optional<SyncMode>{SyncMode::Normal} : std::nullopt;
-        auto ckpt = Checkpoint(WalCheckpointMode::Passive, nullptr, nullptr, sync_mode);
+        const std::optional<SyncMode> ckpt_sync =
+            sync_on_close ? std::optional<SyncMode>{sync_mode} : std::nullopt;
+        auto ckpt = Checkpoint(WalCheckpointMode::Passive, nullptr, nullptr, ckpt_sync);
         if (ckpt.has_value() && !ckpt->busy && ckpt->checkpointed_frames == ckpt->log_frames &&
             (sync_on_close || ckpt->log_frames == 0U)) {
           delete_sidecars = true;
