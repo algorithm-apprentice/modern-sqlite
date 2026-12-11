@@ -675,11 +675,13 @@ class QueryRange final {
 
   QueryRange(QueryRange&& other) noexcept(std::is_nothrow_move_constructible_v<RowValue>)
       : statement_(std::move(other.statement_)),
-        current_(std::move(other.current_)),
         started_(std::exchange(other.started_, true)),
         done_(std::exchange(other.done_, true)),
         failed_(std::exchange(other.failed_, false)) {
-    other.current_.reset();
+    if (other.current_.has_value()) {
+      current_.emplace(std::move(*other.current_));
+      other.current_.reset();
+    }
   }
 
   QueryRange& operator=(QueryRange&& other) noexcept(
@@ -688,11 +690,13 @@ class QueryRange final {
     if (this != &other) {
       current_.reset();
       statement_ = std::move(other.statement_);
-      current_ = std::move(other.current_);
+      if (other.current_.has_value()) {
+        current_.emplace(std::move(*other.current_));
+        other.current_.reset();
+      }
       started_ = std::exchange(other.started_, true);
       done_ = std::exchange(other.done_, true);
       failed_ = std::exchange(other.failed_, false);
-      other.current_.reset();
     }
     return *this;
   }
@@ -1103,7 +1107,7 @@ class Database final {
         return std::unexpected(std::move(bound.error()));
       }
     }
-    return QueryRange<Cols...>{std::move(stmt->raw())};
+    return Result<QueryRange<Cols...>>{std::in_place, std::move(stmt->raw())};
   }
 
   template <SqlOwningReadable... Cols, SqlBindable... Args>
