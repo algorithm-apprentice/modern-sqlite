@@ -950,7 +950,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         workflow = event_block(
             STANDARD_CI_WORKFLOW.read_text(encoding="utf-8"), "sanitizer"
         )
-        self.assertIn("timeout-minutes: 25", workflow)
+        self.assertIn("timeout-minutes: 40", workflow)
         self.assertIn("cmake --preset asan-ubsan", workflow)
         self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", workflow)
         self.assertIn("-DMODERN_SQLITE_CTEST_UNIT_SHARDS=8", workflow)
