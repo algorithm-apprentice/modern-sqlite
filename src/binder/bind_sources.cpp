@@ -172,6 +172,11 @@ std::optional<std::size_t> StatementBinder::FindSourceColumn(const TableSourceDe
   if (source.kind == BoundSourceKind::Subquery ||
       source.kind == BoundSourceKind::RecursiveWorkingTable) {
     for (std::size_t index = 0; index < source.subquery_columns.size(); ++index) {
+      if (index < source.subquery_column_visibility.size() &&
+          source.subquery_column_visibility[index] ==
+              ParenthesizedColumnVisibility::QualifiedOnly) {
+        continue;
+      }
       if (NamesEqual(source.subquery_columns[index], name)) {
         return index;
       }
@@ -231,6 +236,141 @@ bool StatementBinder::PreparedColumnIsHidden(const PreparedTableSource& source,
   return source.definition.kind == BoundSourceKind::VirtualTable &&
          column < source.definition.virtual_columns.size() &&
          source.definition.virtual_columns[column].hidden;
+}
+
+ParenthesizedColumnVisibility StatementBinder::PreparedColumnVisibility(
+    const PreparedTableSource& source, std::size_t column) noexcept {
+  if (column < source.definition.subquery_column_visibility.size()) {
+    return source.definition.subquery_column_visibility[column];
+  }
+  return ParenthesizedColumnVisibility::Both;
+}
+
+void StatementBinder::PrepareParenthesizedJoinColumns(const SelectCore& core,
+                                                      PreparedSelectCore& prepared) const {
+  prepared.parenthesized_columns.clear();
+  const auto left_column_has_joined_value = [&](std::size_t owner, std::size_t column) noexcept {
+    for (std::size_t j = owner + 1U; j < core.from.size(); ++j) {
+      if (!SourceJoinPreservesRight(core.from[j].join)) {
+        continue;
+      }
+      for (const PreparedUsingColumn& using_col : prepared.sources[j].using_columns) {
+        if (using_col.left.source == owner && using_col.left.column == column) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  const auto source_schema_name = [&](const TableSourceDefinition& def) -> std::string {
+    if (def.table.has_value()) {
+      const CatalogTable& tbl = catalog_->table(*def.table);
+      return std::string{
+          catalog_->SchemaNameForDatabase(tbl.database_index).value_or(tbl.schema_name)};
+    }
+    if (def.view.has_value()) {
+      return std::string{catalog_->view(*def.view).scope == SchemaScope::Temp
+                             ? std::string_view{"temp"}
+                             : catalog_->schema_name()};
+    }
+    if (def.schema_table_db_index.has_value()) {
+      return std::string{catalog_->SchemaNameForDatabase(*def.schema_table_db_index)
+                             .value_or(catalog_->schema_name())};
+    }
+    if (def.kind == BoundSourceKind::SchemaTable) {
+      return std::string{catalog_->schema_name()};
+    }
+    if (def.kind == BoundSourceKind::VirtualTable) {
+      return "main";
+    }
+    return {};
+  };
+
+  for (std::size_t owner = 0; owner < prepared.sources.size(); ++owner) {
+    const PreparedTableSource& src = prepared.sources[owner];
+    const TableSourceDefinition& def = src.definition;
+    const bool owner_is_paren = !def.subquery_column_visibility.empty();
+    const std::string default_qual =
+        owner_is_paren
+            ? std::string{}
+            : (def.alias.has_value() ? *def.alias
+                                     : ((def.kind == BoundSourceKind::SchemaTable ||
+                                         def.schema_table_db_index.has_value())
+                                            ? (def.schema_table_db_index == kTempDatabaseIndex
+                                                   ? std::string{"sqlite_temp_master"}
+                                                   : std::string{"sqlite_master"})
+                                            : std::string{def.name}));
+    const std::string default_schema = owner_is_paren ? std::string{} : source_schema_name(def);
+    for (std::size_t col = 0; col < src.source_column_count; ++col) {
+      if (PreparedColumnIsHidden(src, col)) {
+        continue;
+      }
+      const ParenthesizedColumnVisibility inner_vis = PreparedColumnVisibility(src, col);
+      const std::string inner_qual = owner_is_paren ? (col < def.subquery_column_qualifiers.size()
+                                                           ? def.subquery_column_qualifiers[col]
+                                                           : std::string{})
+                                                    : default_qual;
+      const std::string inner_schema = owner_is_paren ? (col < def.subquery_column_schemas.size()
+                                                             ? def.subquery_column_schemas[col]
+                                                             : std::string{})
+                                                      : default_schema;
+      const std::string col_name{PreparedColumnName(src, col)};
+
+      if (inner_vis == ParenthesizedColumnVisibility::QualifiedOnly) {
+        prepared.parenthesized_columns.push_back(PreparedParenthesizedColumn{
+            .owner = owner,
+            .column = col,
+            .visibility = ParenthesizedColumnVisibility::QualifiedOnly,
+            .name = col_name,
+            .qualifier = inner_qual,
+            .schema = inner_schema,
+        });
+        continue;
+      }
+      if (PreparedColumnIsMerged(src, col)) {
+        if (!inner_qual.empty()) {
+          prepared.parenthesized_columns.push_back(PreparedParenthesizedColumn{
+              .owner = owner,
+              .column = col,
+              .visibility = ParenthesizedColumnVisibility::QualifiedOnly,
+              .name = col_name,
+              .qualifier = inner_qual,
+              .schema = inner_schema,
+          });
+        }
+        continue;
+      }
+      if (left_column_has_joined_value(owner, col)) {
+        prepared.parenthesized_columns.push_back(PreparedParenthesizedColumn{
+            .owner = owner,
+            .column = col,
+            .visibility = ParenthesizedColumnVisibility::UnqualifiedOnly,
+            .name = col_name,
+            .qualifier = {},
+            .schema = {},
+        });
+        if (inner_vis != ParenthesizedColumnVisibility::UnqualifiedOnly && !inner_qual.empty()) {
+          prepared.parenthesized_columns.push_back(PreparedParenthesizedColumn{
+              .owner = owner,
+              .column = col,
+              .visibility = ParenthesizedColumnVisibility::QualifiedOnly,
+              .name = col_name,
+              .qualifier = inner_qual,
+              .schema = inner_schema,
+          });
+        }
+        continue;
+      }
+      prepared.parenthesized_columns.push_back(PreparedParenthesizedColumn{
+          .owner = owner,
+          .column = col,
+          .visibility = inner_vis,
+          .name = col_name,
+          .qualifier = inner_qual,
+          .schema = inner_schema,
+      });
+    }
+  }
 }
 
 std::optional<PreparedColumnPosition> StatementBinder::FindVisibleLeftColumn(
@@ -311,6 +451,25 @@ BindExpected<std::size_t> StatementBinder::BindUsingColumn(std::size_t source_in
     condition = *equality;
   }
   impl_->source_columns[right.value()].merged_into = left;
+  const std::string_view merged_name = impl_->source_columns[right.value()].name;
+  const auto link_paren_qualified_only = [&](std::size_t src_idx) {
+    const SourceState& state = source_scope_.states[src_idx];
+    if (state.column_visibility.empty()) {
+      return;
+    }
+    for (std::size_t col_idx = 0; col_idx < state.source_column_count; ++col_idx) {
+      if (col_idx >= state.column_visibility.size() ||
+          state.column_visibility[col_idx] != ParenthesizedColumnVisibility::QualifiedOnly) {
+        continue;
+      }
+      const std::size_t abs_idx = state.source_column_begin + col_idx;
+      if (NamesEqual(impl_->source_columns[abs_idx].name, merged_name)) {
+        impl_->source_columns[abs_idx].merged_into = left;
+      }
+    }
+  };
+  link_paren_qualified_only(prepared.left.source);
+  link_paren_qualified_only(source_index);
   const SourceJoinKind kind = source_scope_.table_sources[source_index].join;
   if (kind == SourceJoinKind::Full) {
     auto current = BindJoinedValue(left, span, ExpressionFlagSource::ExplicitProperties);
@@ -537,7 +696,9 @@ BindExpected<void> StatementBinder::PrepareJoinedColumns(const SelectCore& core,
       }
     } else if (source.natural) {
       for (std::size_t column = 0; column < right.source_column_count; ++column) {
-        if (PreparedColumnIsHidden(right, column)) {
+        if (PreparedColumnIsHidden(right, column) ||
+            PreparedColumnVisibility(right, column) ==
+                ParenthesizedColumnVisibility::QualifiedOnly) {
           continue;
         }
         const auto left = FindVisibleLeftColumn(PreparedColumnName(right, column), sources, index);
@@ -594,6 +755,15 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
   }
   if (auto joined = PrepareJoinedColumns(core, prepared, pending_error); !joined.has_value()) {
     return joined;
+  }
+  if (prepared.is_parenthesized_join) {
+    PrepareParenthesizedJoinColumns(core, prepared);
+    prepared.column_count = prepared.parenthesized_columns.size();
+    if (prepared.column_count > options_.maximum_result_columns) {
+      return std::unexpected(BinderError(BindErrorCode::ResultColumnLimitExceeded, core.span,
+                                         "too many columns in result set"));
+    }
+    return {};
   }
   const std::span<const PreparedTableSource> sources{prepared.sources};
   for (std::size_t index = 0; index < core.result_columns.size(); ++index) {
@@ -978,31 +1148,20 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   if (const auto subquery = source.subquery; subquery.has_value()) {
     if (source.is_parenthesized_join) {
       const PreparedQuerySources& sub_prepared = query_source_preparations_[subquery->value];
-      const std::span<const PreparedTableSource> sub_sources{sub_prepared.first.sources};
+      const auto& paren_cols = sub_prepared.first.parenthesized_columns;
       std::vector<std::string> columns;
       std::vector<std::string> qualifiers;
-      columns.reserve(sub_prepared.first.column_count);
-      qualifiers.reserve(sub_prepared.first.column_count);
-      auto visited = VisitWildcardColumns(
-          std::nullopt, sub_sources,
-          [sub_sources](std::size_t owner, std::size_t column) {
-            return PreparedColumnIsMerged(sub_sources[owner], column) ||
-                   PreparedColumnIsHidden(sub_sources[owner], column);
-          },
-          [&](std::size_t owner, std::size_t column) -> BindExpected<void> {
-            columns.emplace_back(PreparedColumnName(sub_sources[owner], column));
-            const auto& def = sub_sources[owner].definition;
-            if (column < def.subquery_column_qualifiers.size()) {
-              qualifiers.push_back(def.subquery_column_qualifiers[column]);
-            } else if (def.alias.has_value()) {
-              qualifiers.push_back(*def.alias);
-            } else {
-              qualifiers.emplace_back(def.name);
-            }
-            return {};
-          });
-      if (!visited.has_value()) {
-        return std::unexpected(std::move(visited.error()));
+      std::vector<std::string> schemas;
+      std::vector<ParenthesizedColumnVisibility> visibility;
+      columns.reserve(paren_cols.size());
+      qualifiers.reserve(paren_cols.size());
+      schemas.reserve(paren_cols.size());
+      visibility.reserve(paren_cols.size());
+      for (const PreparedParenthesizedColumn& col : paren_cols) {
+        columns.push_back(col.name);
+        qualifiers.push_back(col.qualifier);
+        schemas.push_back(col.schema);
+        visibility.push_back(col.visibility);
       }
       return TableSourceDefinition{
           .kind = BoundSourceKind::Subquery,
@@ -1012,6 +1171,8 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .alias = std::move(alias),
           .subquery_columns = std::move(columns),
           .subquery_column_qualifiers = std::move(qualifiers),
+          .subquery_column_schemas = std::move(schemas),
+          .subquery_column_visibility = std::move(visibility),
       };
     }
     auto columns = PrepareDerivedTableColumns(*subquery);
@@ -1363,6 +1524,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .source_column_begin = column_begin,
       .source_column_count = column_count,
       .column_qualifiers = definition.subquery_column_qualifiers,
+      .column_schemas = definition.subquery_column_schemas,
+      .column_visibility = definition.subquery_column_visibility,
   });
   source_scope_.table_sources.push_back(BoundTableSource{
       .id = *source_id,
@@ -1486,6 +1649,9 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           origin_col = InternSourceString(*col_origin);
         }
       }
+      const bool hidden = index < definition.subquery_column_visibility.size() &&
+                          definition.subquery_column_visibility[index] ==
+                              ParenthesizedColumnVisibility::QualifiedOnly;
       impl_->source_columns.push_back(BoundSourceColumn{
           .source = *source_id,
           .rowid_alias = false,
@@ -1494,6 +1660,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .affinity = DerivedColumnAffinity(subquery, index),
           .collation_name = collation_name,
           .catalog_column = std::nullopt,
+          .hidden = hidden,
           .origin_database = origin_db,
           .origin_table = origin_tbl,
           .origin_column = origin_col,
@@ -1557,8 +1724,44 @@ BindExpected<TableSourceDefinition> StatementBinder::NoSuchTable(SourceSpan span
                                            "no such table: " + std::string{SpanText(span)}));
 }
 
+BindExpected<void> StatementBinder::BindParenthesizedJoinResults(
+    const SelectCore& select, const PreparedSelectCore& prepared) {
+  if (ordinary_names_ != nullptr && ordinary_names_->error.has_value()) {
+    ordinary_names_->aborted = true;
+    return std::unexpected(*ordinary_names_->error);
+  }
+  for (const PreparedParenthesizedColumn& entry : prepared.parenthesized_columns) {
+    const BoundSourceColumnId col_id =
+        BoundPreparedColumn(PreparedColumnPosition{.source = entry.owner, .column = entry.column});
+    if (entry.visibility == ParenthesizedColumnVisibility::QualifiedOnly) {
+      auto bound = BindColumn(col_id, select.span, ExpressionFlagSource::ExplicitProperties);
+      if (!bound.has_value()) {
+        return std::unexpected(std::move(bound.error()));
+      }
+      BoundResultColumn output{
+          .expression = *bound,
+          .affinity = Properties(*bound).affinity,
+      };
+      PopulateImplicitResultMetadata(*bound, select.span, output, entry.name);
+      impl_->result_columns.push_back(std::move(output));
+      impl_->result_definitions.push_back(
+          ResultDefinition{.value_checked = true, .has_native_name = true});
+      continue;
+    }
+    if (auto expanded =
+            BindWildcardColumn(entry.owner, col_id, select.span, std::nullopt, select.from);
+        !expanded.has_value()) {
+      return expanded;
+    }
+  }
+  return {};
+}
+
 BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
                                                 const PreparedSelectCore& prepared) {
+  if (prepared.is_parenthesized_join) {
+    return BindParenthesizedJoinResults(select, prepared);
+  }
   std::size_t wildcard_index = 0;
   for (std::size_t index = 0; index < select.result_columns.size(); ++index) {
     const ResultColumn& result = select.result_columns[index];
@@ -1722,10 +1925,10 @@ bool StatementBinder::WildcardUsesJoinedScope(std::span<const TableSource> from,
   return false;
 }
 
-BindExpected<void> StatementBinder::BindWildcardColumn(std::size_t owner_index,
-                                                       BoundSourceColumnId column_id,
-                                                       SourceSpan span, bool qualified,
-                                                       std::span<const TableSource> from) {
+BindExpected<void> StatementBinder::BindWildcardColumn(
+    std::size_t owner_index, BoundSourceColumnId column_id, SourceSpan span,
+    const std::optional<DecodedNameParts>& wildcard_qualifier, std::span<const TableSource> from) {
+  const bool qualified = wildcard_qualifier.has_value();
   const SourceState& owner = source_scope_.states[owner_index];
   const BoundSourceColumn& column = impl_->source_columns[column_id.value()];
   const SourceState* value_owner = &owner;
@@ -1747,6 +1950,9 @@ BindExpected<void> StatementBinder::BindWildcardColumn(std::size_t owner_index,
       value_owner = &*found;
     }
   }
+  const bool matched_inner_paren_qualifier =
+      qualified && value_owner->subquery && !value_owner->column_visibility.empty() &&
+      HasInnerParenWildcardMatch(*value_owner, *wildcard_qualifier);
   std::string_view source_name = value_owner->schema_table ? std::string_view{"sqlite_master"}
                                                            : std::string_view{value_owner->name};
   const std::optional<std::string>& alias = value_owner->alias;
@@ -1771,7 +1977,7 @@ BindExpected<void> StatementBinder::BindWildcardColumn(std::size_t owner_index,
     return hits == 1U;
   };
   if (synthetic_value ||
-      (value_owner->subquery &&
+      (value_owner->subquery && !matched_inner_paren_qualifier &&
        (source_name.empty() ||
         (value_owner->column_qualifiers.empty() && unique_subquery_alias())) &&
        !(qualified && WildcardUsesJoinedScope(from, owner_index, column.name)))) {
@@ -1784,27 +1990,35 @@ BindExpected<void> StatementBinder::BindWildcardColumn(std::size_t owner_index,
     resolved = std::optional{*value};
   } else {
     const std::optional<SourceQualification> qualification =
-        qualified && WildcardUsesJoinedScope(from, owner_index, column.name)
-            ? std::nullopt
-            : (value_owner->subquery
-                   ? std::optional{SourceQualification{
-                         .schema =
-                             value_owner->view.has_value()
-                                 ? std::optional<std::string_view>{catalog_->view(
-                                                                               *value_owner->view)
-                                                                               .scope ==
-                                                                           SchemaScope::Temp
-                                                                       ? std::string_view{"temp"}
-                                                                       : catalog_->schema_name()}
-                                 : std::optional<std::string_view>{std::string_view{"*"}},
-                         .name = source_name,
-                         .subquery_only = true}}
-                   : std::optional{SourceQualification{
-                         .schema = value_owner->table.has_value()
-                                       ? std::string_view{catalog_->table(*value_owner->table)
-                                                              .schema_name}
-                                       : catalog_->schema_name(),
-                         .name = source_name}});
+        matched_inner_paren_qualifier
+            ? std::optional{SourceQualification{
+                  .schema = wildcard_qualifier->size() == 2U
+                                ? std::optional<std::string_view>{wildcard_qualifier->front()}
+                                : std::nullopt,
+                  .name = wildcard_qualifier->back(),
+                  .subquery_only = false}}
+            : (qualified && WildcardUsesJoinedScope(from, owner_index, column.name)
+                   ? std::nullopt
+                   : (value_owner->subquery
+                          ? std::optional{SourceQualification{
+                                .schema =
+                                    value_owner->view.has_value()
+                                        ? std::optional<
+                                              std::string_view>{catalog_->view(*value_owner->view)
+                                                                            .scope ==
+                                                                        SchemaScope::Temp
+                                                                    ? std::string_view{"temp"}
+                                                                    : catalog_->schema_name()}
+                                        : std::optional<std::string_view>{std::string_view{"*"}},
+                                .name = source_name,
+                                .subquery_only = true}}
+                          : std::optional{SourceQualification{
+                                .schema =
+                                    value_owner->table.has_value()
+                                        ? std::string_view{catalog_->table(*value_owner->table)
+                                                               .schema_name}
+                                        : catalog_->schema_name(),
+                                .name = source_name}}));
     resolved = ResolveSourceName(value_column->name, span, qualification, source_scope_.states,
                                  source_scope_.table_sources);
   }
@@ -1855,7 +2069,7 @@ BindExpected<void> StatementBinder::ExpandWildcard(const std::optional<DecodedNa
         return BindWildcardColumn(owner_index,
                                   BoundPreparedColumn(PreparedColumnPosition{
                                       .source = owner_index, .column = column_index}),
-                                  span, qualifier.has_value(), from);
+                                  span, qualifier, from);
       });
 }
 

@@ -256,14 +256,17 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
     std::string schema_name{};
     bool has_rowid = false;
     bool duplicate_columns_ambiguous = false;
+    std::vector<bool> outer_merged_cols{};
+    std::vector<bool> outer_joined_cols{};
     const BoundTableSource* bound_src = nullptr;
   };
   std::vector<FlatSourceInfo> flat_sources;
   bool any_aliased_paren_dup_col = false;
-  const auto flatten_source = [&](auto&& self, const TableSource& ast_src,
-                                  const BoundTableSource& bound_src,
-                                  bool inside_paren_join) -> void {
-    if (ast_src.is_parenthesized_join && !ast_src.alias.has_value() &&
+  const auto flatten_source =
+      [&](auto&& self, const TableSource& ast_src, const BoundTableSource& bound_src,
+          bool inside_paren_join, const std::vector<bool>* parent_merged_flags,
+          const std::vector<bool>* parent_joined_flags, std::size_t* parent_vis_cursor) -> void {
+    if (ast_src.is_parenthesized_join && (!ast_src.alias.has_value() || inside_paren_join) &&
         ast_src.subquery.has_value() && bound_src.subquery.has_value()) {
       const auto* inner_ast_core =
           std::get_if<SelectCore>(&ast_copy_owner.select_query(*ast_src.subquery).first);
@@ -272,8 +275,32 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
           std::get_if<BoundSelectCore>(&bsel.query_cores()[inner_bq.core_begin]);
       if (inner_ast_core != nullptr && inner_bound_core != nullptr &&
           inner_ast_core->from.size() == inner_bound_core->table_sources.size()) {
+        std::vector<bool> local_merged_flags;
+        std::vector<bool> local_joined_flags;
+        for (std::size_t ci = 0U; ci < bound_src.source_column_count; ++ci) {
+          const BoundSourceColumn& sc = all_cols[bound_src.source_column_begin + ci];
+          if (sc.hidden) {
+            continue;
+          }
+          bool merged = sc.merged_into.has_value();
+          bool joined = sc.joined_value.has_value();
+          if (!merged && parent_merged_flags != nullptr && parent_vis_cursor != nullptr) {
+            if (*parent_vis_cursor < parent_merged_flags->size()) {
+              merged = (*parent_merged_flags)[*parent_vis_cursor];
+            }
+            if (parent_joined_flags != nullptr &&
+                *parent_vis_cursor < parent_joined_flags->size()) {
+              joined = joined || (*parent_joined_flags)[*parent_vis_cursor];
+            }
+            ++(*parent_vis_cursor);
+          }
+          local_merged_flags.push_back(merged);
+          local_joined_flags.push_back(!merged && joined);
+        }
+        std::size_t local_cursor = 0U;
         for (std::size_t j = 0U; j < inner_ast_core->from.size(); ++j) {
-          self(self, inner_ast_core->from[j], inner_bound_core->table_sources[j], true);
+          self(self, inner_ast_core->from[j], inner_bound_core->table_sources[j], true,
+               &local_merged_flags, &local_joined_flags, &local_cursor);
         }
         return;
       }
@@ -294,6 +321,25 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
         }
       }
     }
+    std::vector<bool> outer_merged_cols;
+    std::vector<bool> outer_joined_cols;
+    if (parent_merged_flags != nullptr && parent_vis_cursor != nullptr) {
+      outer_merged_cols.resize(bound_src.source_column_count, false);
+      outer_joined_cols.resize(bound_src.source_column_count, false);
+      for (std::size_t ci = 0U; ci < bound_src.source_column_count; ++ci) {
+        const BoundSourceColumn& sc = all_cols[bound_src.source_column_begin + ci];
+        if (sc.hidden || sc.merged_into.has_value()) {
+          continue;
+        }
+        if (*parent_vis_cursor < parent_merged_flags->size()) {
+          outer_merged_cols[ci] = (*parent_merged_flags)[*parent_vis_cursor];
+        }
+        if (parent_joined_flags != nullptr && *parent_vis_cursor < parent_joined_flags->size()) {
+          outer_joined_cols[ci] = (*parent_joined_flags)[*parent_vis_cursor];
+        }
+        ++(*parent_vis_cursor);
+      }
+    }
     bool has_rid = false;
     if (!inside_paren_join) {
       if (const auto tbl_id = bound_src.table;
@@ -308,11 +354,14 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
         .schema_name = schema_of_bound_source(ast_src, bound_src),
         .has_rowid = has_rid,
         .duplicate_columns_ambiguous = ast_src.is_parenthesized_join,
+        .outer_merged_cols = std::move(outer_merged_cols),
+        .outer_joined_cols = std::move(outer_joined_cols),
         .bound_src = &bound_src,
     });
   };
   for (std::size_t i = 0U; i < root_sources.size() && i < parsed_core.from.size(); ++i) {
-    flatten_source(flatten_source, parsed_core.from[i], root_sources[i], false);
+    flatten_source(flatten_source, parsed_core.from[i], root_sources[i], false, nullptr, nullptr,
+                   nullptr);
   }
 
   const auto qual_prefix_for = [&](std::size_t flat_idx,
@@ -368,7 +417,8 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
       const BoundTableSource& src = *fs.bound_src;
       for (std::size_t ci = 0U; ci < src.source_column_count; ++ci) {
         const BoundSourceColumn& sc = all_cols[src.source_column_begin + ci];
-        if (sc.hidden || sc.merged_into.has_value()) {
+        const bool outer_merged = ci < fs.outer_merged_cols.size() && fs.outer_merged_cols[ci];
+        if (sc.hidden || sc.merged_into.has_value() || outer_merged) {
           continue;
         }
         if (CatalogNamesEqual(sc.name, col_name)) {
@@ -420,7 +470,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
 
   const auto collect_pair = [&](auto&& self, const TableSource& ast_src,
                                 const BoundTableSource& bound_src, bool inside_paren_join) -> void {
-    if (ast_src.is_parenthesized_join && !ast_src.alias.has_value() &&
+    if (ast_src.is_parenthesized_join && (!ast_src.alias.has_value() || inside_paren_join) &&
         ast_src.subquery.has_value() && bound_src.subquery.has_value()) {
       const auto* inner_ast_core =
           std::get_if<SelectCore>(&ast_copy_owner.select_query(*ast_src.subquery).first);
@@ -449,20 +499,23 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
       schema.base_table_name = schema.qualifier;
     }
     const std::optional<std::string> col_prefix = qual_prefix_for(cur_flat_idx, false);
+    const auto& outer_merged_cols = flat_sources[cur_flat_idx].outer_merged_cols;
+    const auto& outer_joined_cols = flat_sources[cur_flat_idx].outer_joined_cols;
     for (std::size_t ci = 0U; ci < bound_src.source_column_count; ++ci) {
       const BoundSourceColumn& sc = all_cols[bound_src.source_column_begin + ci];
       if (sc.hidden) {
         continue;
       }
+      const bool merged_away =
+          sc.merged_into.has_value() || (ci < outer_merged_cols.size() && outer_merged_cols[ci]);
+      const bool has_joined_value =
+          sc.joined_value.has_value() || (ci < outer_joined_cols.size() && outer_joined_cols[ci]);
       if (!out.use_wildcard) {
-        if (sc.merged_into.has_value() && inside_paren_join) {
-          continue;
-        }
         schema.column_names.emplace_back(sc.name);
         schema.column_affinities.push_back(sc.affinity);
         schema.column_collations.emplace_back(sc.collation_name.empty() ? std::string_view{"BINARY"}
                                                                         : sc.collation_name);
-        schema.merged_using_hidden.push_back(sc.merged_into.has_value());
+        schema.merged_using_hidden.push_back(merged_away);
         if (col_prefix.has_value()) {
           out.extra_capture_sql.append(", " + *col_prefix + QuoteIdent(sc.name));
         } else if (!schema.qualifier.empty() && column_unique_for_qual(cur_flat_idx, sc.name)) {
@@ -475,9 +528,9 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
         }
         const std::size_t val_idx = extra_cursor++;
         schema.value_result_indices.emplace_back(val_idx);
-        if (sc.merged_into.has_value()) {
+        if (merged_away) {
           schema.unqualified_result_indices.emplace_back(std::nullopt);
-        } else if (sc.joined_value.has_value() && !inside_paren_join &&
+        } else if (has_joined_value && !schema.qualifier.empty() &&
                    column_globally_unique(sc.name)) {
           out.extra_capture_sql.append(", " + QuoteIdent(sc.name));
           schema.unqualified_result_indices.emplace_back(extra_cursor++);
@@ -486,8 +539,8 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
         }
         continue;
       }
-      if (sc.merged_into.has_value()) {
-        if (inside_paren_join || !col_prefix.has_value()) {
+      if (merged_away) {
+        if (!col_prefix.has_value()) {
           continue;
         }
         schema.column_names.emplace_back(sc.name);
@@ -506,7 +559,7 @@ Result<ProbedUpdateFromCapture> ProbeUpdateFromColumnSchema(
       schema.column_collations.emplace_back(sc.collation_name.empty() ? std::string_view{"BINARY"}
                                                                       : sc.collation_name);
       schema.merged_using_hidden.push_back(false);
-      if (sc.joined_value.has_value() && !inside_paren_join && col_prefix.has_value()) {
+      if (has_joined_value && col_prefix.has_value()) {
         out.extra_capture_sql.append(", " + *col_prefix + QuoteIdent(sc.name));
         schema.value_result_indices.emplace_back(extra_cursor++);
         schema.unqualified_result_indices.emplace_back(star_idx);

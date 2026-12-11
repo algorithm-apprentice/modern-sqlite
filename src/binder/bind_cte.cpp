@@ -419,9 +419,13 @@ StatementBinder::SourcePreparationStep StatementBinder::AdvanceSourcePreparation
       while (frame.next_from_subquery < select->from.size()) {
         const TableSource& source = select->from[frame.next_from_subquery++];
         if (source.subquery.has_value()) {
+          PreparedQuerySources& child_prepared = query_source_preparations_[source.subquery->value];
+          if (source.is_parenthesized_join) {
+            child_prepared.first.is_parenthesized_join = true;
+          }
           return std::optional<SourcePreparationFrame>{SourceQueryPreparation{
               .syntax = &tree_.select_query(*source.subquery),
-              .prepared = &query_source_preparations_[source.subquery->value],
+              .prepared = &child_prepared,
           }};
         }
         auto parts = NameParts(source.name);
