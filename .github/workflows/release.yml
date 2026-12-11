@@ -25,6 +25,8 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact_id: linux-x64
+          - os: ubuntu-24.04-arm
+            artifact_id: linux-arm64
           - os: macos-15
             artifact_id: macos-arm64
           - os: windows-2025-vs2026
@@ -37,7 +39,7 @@ jobs:
       - name: Install Ninja on Linux
         if: runner.os == 'Linux'
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+        run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config
 
       - name: Install Ninja on macOS
         if: runner.os == 'macOS'
@@ -104,7 +106,15 @@ jobs:
           fi
           python3 tools/check_shared_exports.py "${SHARED_LIB}"
           cmake --install build-release
-          cp README.md ROADMAP.md "${STAGE}/"
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            python3 tools/verify_install_consumer.py \
+              --install-prefix "$PWD/${STAGE}" \
+              --require-pkg-config
+          else
+            python3 tools/verify_install_consumer.py \
+              --install-prefix "$PWD/${STAGE}"
+          fi
+          cp README.md ROADMAP.md SECURITY.md "${STAGE}/"
           mkdir -p artifacts
           tar -C dist -czf "artifacts/modern-sqlite-${RELEASE_TAG}-${ARTIFACT_ID}.tar.gz" \
             "modern-sqlite-${RELEASE_TAG}-${ARTIFACT_ID}"
@@ -144,7 +154,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --install build-release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item README.md, ROADMAP.md -Destination $stage
+          python tools/verify_install_consumer.py --install-prefix "$stage" --c-compiler cl --cxx-compiler cl --skip-pkg-config
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item README.md, ROADMAP.md, SECURITY.md -Destination $stage
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           Compress-Archive -Path $stage -DestinationPath "artifacts\modern-sqlite-$($env:RELEASE_TAG)-$($env:ARTIFACT_ID).zip" -Force
 
@@ -161,13 +173,30 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS and upload release assets
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          sha256sum modern-sqlite-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-artifacts/modern-sqlite-*
+            release-artifacts/SHA256SUMS.txt
+
+      - name: Upload GitHub Release assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -176,8 +205,6 @@ jobs:
         run: |
           set -euo pipefail
           cd release-artifacts
-          sha256sum modern-sqlite-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
           if gh release view "${RELEASE_TAG}" --repo "${TARGET_REPO}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" modern-sqlite-* SHA256SUMS.txt --clobber --repo "${TARGET_REPO}"
           else

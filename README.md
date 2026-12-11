@@ -232,6 +232,8 @@ if (sqlite3_open(":memory:", &db) == SQLITE_OK) {
 
 ## Documentation
 
+- [Standalone Consumer Examples (`find_package` & `pkg-config`)](examples/README.md)
+- [Security Policy](SECURITY.md)
 - [Roadmap (V1.0 & Post-V1.0)](ROADMAP.md)
 - [Changelog](CHANGELOG.md)
 - [Architecture & Acyclic Layering](docs/architecture.md)
