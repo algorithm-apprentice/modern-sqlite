@@ -1,0 +1,377 @@
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/text/text.hpp"
+#include "tests/support/aligned_allocation.hpp"
+
+// NOLINTBEGIN(modernize-use-std-print)
+namespace {
+
+bool g_counting = false;
+std::size_t g_alloc_index = 0U;
+std::optional<std::size_t> g_fail_at;
+bool g_oom_triggered = false;
+
+void BeforeAllocation() {
+  if (!g_counting) {
+    return;
+  }
+  const std::size_t current = g_alloc_index++;
+  if (g_fail_at.has_value() && current == *g_fail_at) {
+    g_oom_triggered = true;
+    throw std::bad_alloc{};
+  }
+}
+
+[[nodiscard]] void* Allocate(std::size_t size) {
+  BeforeAllocation();
+  if (void* ptr = std::malloc(size == 0U ? 1U : size); ptr != nullptr) {
+    return ptr;
+  }
+  throw std::bad_alloc{};
+}
+
+[[nodiscard]] void* AllocateAligned(std::size_t size, std::size_t alignment) {
+  BeforeAllocation();
+  void* ptr = nullptr;
+  if (modern_sqlite::test_support::AllocateAligned(&ptr, alignment,
+                                                   size == 0U ? alignment : size) == 0) {
+    return ptr;
+  }
+  throw std::bad_alloc{};
+}
+
+struct ScopedOomBudget final {
+  explicit ScopedOomBudget(std::size_t fail_index) noexcept {
+    g_alloc_index = 0U;
+    g_fail_at = fail_index;
+    g_oom_triggered = false;
+    g_counting = true;
+  }
+  ~ScopedOomBudget() noexcept {
+    g_counting = false;
+    g_fail_at.reset();
+  }
+  ScopedOomBudget(const ScopedOomBudget&) = delete;
+  ScopedOomBudget& operator=(const ScopedOomBudget&) = delete;
+};
+
+struct SweepCase {
+  std::string_view label{};
+  std::string_view sql{};
+  std::size_t max_points = 0U;
+};
+
+[[nodiscard]] modern_sqlite::Status ExecuteScript(modern_sqlite::WriteSession& session,
+                                                  std::string_view sql) {
+  std::size_t offset = 0U;
+  while (offset < sql.size()) {
+    auto prep = session.Prepare(modern_sqlite::Utf8View{sql.substr(offset)});
+    if (!prep.has_value()) {
+      return std::unexpected(std::move(prep.error()));
+    }
+    if (auto& maybe_stmt = prep->statement; maybe_stmt.has_value()) {
+      modern_sqlite::WriteStatement& stmt = *maybe_stmt;
+      for (std::size_t i = 0U; i < 256U; ++i) {
+        auto step = stmt.Step();
+        if (!step.has_value()) {
+          [[maybe_unused]] const auto fin = stmt.Finalize();
+          return std::unexpected(std::move(step.error()));
+        }
+        if (*step == modern_sqlite::WriteStep::Done) {
+          break;
+        }
+      }
+      if (auto fin = stmt.Finalize(); !fin.has_value()) {
+        return std::unexpected(std::move(fin.error()));
+      }
+    }
+    if (prep->next_offset.value() == 0U) {
+      break;
+    }
+    offset += prep->next_offset.value();
+  }
+  return {};
+}
+
+[[nodiscard]] bool ExecNoOom(modern_sqlite::WriteSession& session, std::string_view sql) {
+  g_counting = false;
+  const auto st = ExecuteScript(session, sql);
+  if (!st.has_value()) {
+    std::fprintf(stderr, "setup SQL failed (%s): %s\n", std::string{sql}.c_str(),
+                 st.error().ToString().c_str());
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool CheckIntegrity(modern_sqlite::WriteSession& session, std::string_view label) {
+  g_counting = false;
+  if (!session.autocommit()) {
+    const auto rb = ExecuteScript(session, "ROLLBACK;");
+    if (!rb.has_value() && !session.autocommit()) {
+      std::fprintf(stderr, "[%s] failed to rollback after OOM: %s\n", std::string{label}.c_str(),
+                   rb.error().ToString().c_str());
+      return false;
+    }
+  }
+  auto prep = session.Prepare(modern_sqlite::Utf8View{"PRAGMA integrity_check;"});
+  if (!prep.has_value() || !prep->statement.has_value()) {
+    std::fprintf(stderr, "[%s] integrity_check prepare failed\n", std::string{label}.c_str());
+    return false;
+  }
+  modern_sqlite::WriteStatement& stmt = *prep->statement;
+  const auto step = stmt.Step();
+  if (!step.has_value() || *step != modern_sqlite::WriteStep::Row) {
+    std::fprintf(stderr, "[%s] integrity_check step failed\n", std::string{label}.c_str());
+    [[maybe_unused]] const auto fin = stmt.Finalize();
+    return false;
+  }
+  const auto text = stmt.row()[0].text_value();
+  const bool ok = text.has_value() && text->bytes() == "ok";
+  if (!ok) {
+    std::fprintf(stderr, "[%s] integrity_check returned non-ok\n", std::string{label}.c_str());
+  }
+  [[maybe_unused]] const auto fin = stmt.Finalize();
+  return ok;
+}
+
+// Sweeps OOM directly during Step() + Finalize() of a pre-prepared statement so every execution-
+// time allocation inside JSONB / FTS5 is systematically fault-injected (not just Prepare()).
+template <typename SetupFn>
+[[nodiscard]] bool SweepStepOom(const SweepCase& spec, SetupFn&& setup) {
+  std::size_t injected = 0U;
+  for (std::size_t fail_at = 0U; fail_at < spec.max_points; ++fail_at) {
+    g_counting = false;
+    auto opened = modern_sqlite::WriteSession::Open(":memory:");
+    if (!opened.has_value()) {
+      std::fprintf(stderr, "[%s] failed to open in-memory session\n",
+                   std::string{spec.label}.c_str());
+      return false;
+    }
+    modern_sqlite::WriteSession& session = *opened;
+    if (!setup(session)) {
+      return false;
+    }
+    auto prep = session.Prepare(modern_sqlite::Utf8View{spec.sql});
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      std::fprintf(stderr, "[%s] prepare failed: %s\n", std::string{spec.label}.c_str(),
+                   prep.has_value() ? "empty statement" : prep.error().ToString().c_str());
+      return false;
+    }
+    modern_sqlite::WriteStatement& stmt = *prep->statement;
+    try {
+      const ScopedOomBudget budget{fail_at};
+      for (std::size_t i = 0U; i < 64U; ++i) {
+        const auto step = stmt.Step();
+        if (!step.has_value() || *step == modern_sqlite::WriteStep::Done) {
+          break;
+        }
+      }
+      [[maybe_unused]] const auto fin = stmt.Finalize();
+    } catch (const std::bad_alloc&) {
+      g_counting = false;
+      std::fprintf(stderr, "[%s] UNCAUGHT std::bad_alloc during Step at allocation #%zu!\n",
+                   std::string{spec.label}.c_str(), fail_at);
+      return false;
+    } catch (...) {
+      g_counting = false;
+      std::fprintf(stderr, "[%s] UNCAUGHT unknown exception during Step at allocation #%zu!\n",
+                   std::string{spec.label}.c_str(), fail_at);
+      return false;
+    }
+    const bool triggered = g_oom_triggered;
+    if (!CheckIntegrity(session, spec.label)) {
+      return false;
+    }
+    if (!triggered) {
+      break;
+    }
+    ++injected;
+  }
+  if (injected == 0U) {
+    std::fprintf(stderr, "[%s] Step OOM sweep never triggered an allocation failure\n",
+                 std::string{spec.label}.c_str());
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool TestJsonbCodecAndMutationOom() {
+  const auto setup = [](modern_sqlite::WriteSession& db) {
+    return ExecNoOom(
+        db,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, j TEXT, b BLOB);"
+        "INSERT INTO docs VALUES "
+        "(1, '{\"user\":{\"name\":\"alice\",\"tags\":[\"db\",\"sql\",\"fts5\"],\"n\":42}}', "
+        "     "
+        "jsonb('{\"user\":{\"name\":\"alice\",\"tags\":[\"db\",\"sql\",\"fts5\"],\"n\":42}}')),"
+        "(2, '[1,2,3,{\"k\":\"v\\\\\\\"\\\\n\"},true,false,null]', "
+        "     jsonb('[1,2,3,{\"k\":\"v\\\\\\\"\\\\n\"},true,false,null]')),"
+        "(3, 'not-json', X'7F7F7F00FF');");
+  };
+
+  if (!SweepStepOom(SweepCase{.label = "jsonb_encode_decode_step",
+                              .sql = "SELECT id, json(b), jsonb(j), json_valid(b, 8), "
+                                     "json_extract(b, '$.user.tags[1]'), "
+                                     "json(jsonb_set(b, '$.user.score', 99.5)), "
+                                     "json(jsonb_patch(b, '{\"extra\":[1,2,3]}')), "
+                                     "json(jsonb_remove(b, '$.user.n')) FROM docs ORDER BY id;",
+                              .max_points = 96U},
+                    setup)) {
+    return false;
+  }
+
+  if (!SweepStepOom(SweepCase{.label = "jsonb_group_aggregates_step",
+                              .sql = "SELECT json(jsonb_group_array(b)), "
+                                     "json(jsonb_group_object(id, b)) FROM docs WHERE id <= 2;",
+                              .max_points = 80U},
+                    setup)) {
+    return false;
+  }
+
+  return SweepStepOom(SweepCase{.label = "jsonb_tvf_tree_step",
+                                .sql = "SELECT d.id, t.fullkey, t.type, t.atom "
+                                       "FROM docs d, json_tree(d.b) t WHERE d.id <= 2;",
+                                .max_points = 80U},
+                      setup);
+}
+
+[[nodiscard]] bool TestFts5BinaryLsmOom() {
+  const auto setup = [](modern_sqlite::WriteSession& db) {
+    return ExecNoOom(
+        db,
+        "CREATE VIRTUAL TABLE articles USING fts5(title, body, prefix='2 3');"
+        "INSERT INTO articles(rowid, title, body) VALUES "
+        "(1, 'Modern SQLite Engine', 'ACID B-tree WAL MVCC concurrency and full text search'),"
+        "(2, 'JSONB Binary Codec', 'Zero-DOM streaming RFC-8259 parser and JSONB storage'),"
+        "(3, 'Crash Recovery', 'Atomic rollback journal and WAL frame checksums');");
+  };
+
+  if (!SweepStepOom(SweepCase{.label = "fts5_insert_lsm_step",
+                              .sql = "INSERT INTO articles(rowid, title, body) VALUES "
+                                     "(4, 'Inverted Index', 'Multi-level LSM segment merging'),"
+                                     "(5, 'Query Planner', 'Cost-based join ordering');",
+                              .max_points = 96U},
+                    setup)) {
+    return false;
+  }
+
+  if (!SweepStepOom(SweepCase{.label = "fts5_match_bm25_snippet_step",
+                              .sql = "SELECT rowid, bm25(articles), "
+                                     "highlight(articles, 1, '[', ']'), "
+                                     "snippet(articles, 1, '<', '>', '...', 8) "
+                                     "FROM articles WHERE articles MATCH 'WAL OR JSONB OR search*' "
+                                     "ORDER BY rank;",
+                              .max_points = 96U},
+                    setup)) {
+    return false;
+  }
+
+  if (!SweepStepOom(SweepCase{.label = "fts5_delete_step",
+                              .sql = "DELETE FROM articles WHERE rowid = 2;",
+                              .max_points = 80U},
+                    setup)) {
+    return false;
+  }
+
+  if (!SweepStepOom(SweepCase{.label = "fts5_optimize_step",
+                              .sql = "INSERT INTO articles(articles) VALUES('optimize');",
+                              .max_points = 96U},
+                    setup)) {
+    return false;
+  }
+
+  return SweepStepOom(
+      SweepCase{.label = "fts5_create_table_step",
+                .sql = "CREATE VIRTUAL TABLE ft USING fts5(a, b, tokenize='porter unicode61');",
+                .max_points = 80U},
+      [](modern_sqlite::WriteSession&) { return true; });
+}
+
+}  // namespace
+// NOLINTEND(modernize-use-std-print)
+
+void* operator new(std::size_t size) { return Allocate(size); }
+void* operator new[](std::size_t size) { return Allocate(size); }
+void* operator new(std::size_t size, std::align_val_t alignment) {
+  return AllocateAligned(size, static_cast<std::size_t>(alignment));
+}
+void* operator new[](std::size_t size, std::align_val_t alignment) {
+  return AllocateAligned(size, static_cast<std::size_t>(alignment));
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  try {
+    return Allocate(size);
+  } catch (...) {
+    return nullptr;
+  }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+  try {
+    return Allocate(size);
+  } catch (...) {
+    return nullptr;
+  }
+}
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+  try {
+    return AllocateAligned(size, static_cast<std::size_t>(alignment));
+  } catch (...) {
+    return nullptr;
+  }
+}
+void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+  try {
+    return AllocateAligned(size, static_cast<std::size_t>(alignment));
+  } catch (...) {
+    return nullptr;
+  }
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete(void* memory, const std::nothrow_t&) noexcept { std::free(memory); }
+void operator delete[](void* memory, const std::nothrow_t&) noexcept { std::free(memory); }
+void operator delete(void* memory, std::align_val_t) noexcept {
+  modern_sqlite::test_support::FreeAligned(memory);
+}
+void operator delete[](void* memory, std::align_val_t) noexcept {
+  modern_sqlite::test_support::FreeAligned(memory);
+}
+void operator delete(void* memory, std::size_t, std::align_val_t) noexcept {
+  modern_sqlite::test_support::FreeAligned(memory);
+}
+void operator delete[](void* memory, std::size_t, std::align_val_t) noexcept {
+  modern_sqlite::test_support::FreeAligned(memory);
+}
+void operator delete(void* memory, std::align_val_t, const std::nothrow_t&) noexcept {
+  modern_sqlite::test_support::FreeAligned(memory);
+}
+void operator delete[](void* memory, std::align_val_t, const std::nothrow_t&) noexcept {
+  modern_sqlite::test_support::FreeAligned(memory);
+}
+
+int main() {
+  try {
+    if (!TestJsonbCodecAndMutationOom()) {
+      return 1;
+    }
+    if (!TestFts5BinaryLsmOom()) {
+      return 1;
+    }
+    return 0;
+  } catch (...) {
+    return 1;
+  }
+}
