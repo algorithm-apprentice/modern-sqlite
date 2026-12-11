@@ -206,44 +206,45 @@ int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int pr
   if (ppStmt != nullptr) {
     *ppStmt = nullptr;
   }
-  const DbLockGuard lock{db};
-  auto* const session = GetUsableSession(db);
-  if (session == nullptr || ppStmt == nullptr) {
-    if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
-      db->SetError(SQLITE_MISUSE, "invalid arguments to prepare");
+  const PinnedDbLockGuard lock{db};
+  return RunCAbiRc(db, [&]() -> int {
+    auto* const session = GetUsableSession(db);
+    if (session == nullptr || ppStmt == nullptr) {
+      if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+        db->SetError(SQLITE_MISUSE, "invalid arguments to prepare");
+      }
+      return SQLITE_MISUSE;
     }
-    return SQLITE_MISUSE;
-  }
-  if (zSql == nullptr) {
-    if (pzTail != nullptr) {
-      *pzTail = nullptr;
+    if (zSql == nullptr) {
+      if (pzTail != nullptr) {
+        *pzTail = nullptr;
+      }
+      db->SetOk();
+      return SQLITE_OK;
     }
-    db->SetOk();
-    return SQLITE_OK;
-  }
 
-  const std::size_t sql_len = ComputeSqlLength(zSql, nByte);
-  const std::string_view sql_slice{zSql, sql_len};
-  const WritePrepareOptions prep_options{
-      .allow_virtual_tables = (prepFlags & static_cast<unsigned int>(SQLITE_PREPARE_NO_VTAB)) == 0U,
-  };
-  auto prepared = session->Prepare(Utf8View{sql_slice}, prep_options);
-  if (!prepared.has_value()) {
-    const int mapped = MapErrorCode(prepared.error().code());
-    const int rc = mapped == SQLITE_MISUSE ? SQLITE_ERROR : mapped;
-    db->SetError(rc, prepared.error().message(), prepared.error().error_offset());
-    return rc;
-  }
-  if (pzTail != nullptr) {
+    const std::size_t sql_len = ComputeSqlLength(zSql, nByte);
+    const std::string_view sql_slice{zSql, sql_len};
+    const WritePrepareOptions prep_options{
+        .allow_virtual_tables =
+            (prepFlags & static_cast<unsigned int>(SQLITE_PREPARE_NO_VTAB)) == 0U,
+    };
+    auto prepared = session->Prepare(Utf8View{sql_slice}, prep_options);
+    if (!prepared.has_value()) {
+      const int mapped = MapErrorCode(prepared.error().code());
+      const int rc = mapped == SQLITE_MISUSE ? SQLITE_ERROR : mapped;
+      db->SetError(rc, prepared.error().message(), prepared.error().error_offset());
+      return rc;
+    }
     const std::size_t tail_offset = std::min(prepared->next_offset.value(), sql_len);
-    *pzTail = zSql + tail_offset;
-  }
-  if (!prepared->statement.has_value()) {
-    db->SetOk();
-    return SQLITE_OK;
-  }
+    if (!prepared->statement.has_value()) {
+      if (pzTail != nullptr) {
+        *pzTail = zSql + tail_offset;
+      }
+      db->SetOk();
+      return SQLITE_OK;
+    }
 
-  try {
     std::unique_ptr<sqlite3_stmt> stmt;
     if (!db->stmt_pool.empty()) {
       stmt = std::move(db->stmt_pool.back());
@@ -256,19 +257,23 @@ int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int pr
     stmt->statement.emplace(std::move(*prepared->statement));
     db->statements.push_back(stmt.get());
     *ppStmt = stmt.release();
+    if (pzTail != nullptr) {
+      *pzTail = zSql + tail_offset;
+    }
     db->SetOk();
     return SQLITE_OK;
-  } catch (const std::bad_alloc&) {
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    return SQLITE_NOMEM;
-  }
+  });
 }
 
 int sqlite3_step(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr || pStmt->db == nullptr || !pStmt->statement.has_value()) {
     return SQLITE_MISUSE;
   }
-  const DbLockGuard lock{pStmt->db};
+  sqlite3* const db = pStmt->db;
+  const PinnedDbLockGuard lock{db};
+  if (pStmt->stepping || pStmt->finalizing) {
+    return SQLITE_MISUSE;
+  }
   const bool was_busy = pStmt->has_row;
   ++pStmt->stat_vm_steps;
   if (!pStmt->stepped_since_reset) {
@@ -280,12 +285,12 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   if (!pStmt->column_values.empty()) {
     pStmt->column_values.clear();
   }
-  const bool trace_enabled = pStmt->db->HasAnyTraceHook();
+  const bool trace_enabled = db->HasAnyTraceHook();
   if (!pStmt->pending_clear_bindings && !trace_enabled && !pStmt->trace_active) {
     WriteStep fast_step = WriteStep::Done;
     if (pStmt->statement->TryStepFast(fast_step)) {
       pStmt->last_rc = SQLITE_OK;
-      pStmt->db->SetOk();
+      db->SetOk();
       if (fast_step == WriteStep::Row) {
         pStmt->has_row = true;
         return SQLITE_ROW;
@@ -294,103 +299,181 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
       return SQLITE_DONE;
     }
   }
-  if (!was_busy && !pStmt->trace_active && trace_enabled) {
-    EmitTraceStmtStart(*pStmt);
-  }
-  if (pStmt->pending_clear_bindings && !was_busy) {
-    if (pStmt->statement->ClearBindings().has_value()) {
-      pStmt->pending_clear_bindings = false;
-    } else {
-      [[maybe_unused]] const auto reset_res = pStmt->statement->Reset();
-      [[maybe_unused]] const auto clear_res = pStmt->statement->ClearBindings();
-      pStmt->pending_clear_bindings = false;
+
+  // Pin `pStmt` while callbacks (trace, UDF, vtab, hooks, busy handler) may run so a re-entrant
+  // sqlite3_finalize(pStmt) defers destruction until sqlite3_step exits cleanly.
+  struct StmtStepPinGuard final {
+    sqlite3_stmt* s = nullptr;
+    explicit StmtStepPinGuard(sqlite3_stmt* stmt) noexcept : s(stmt) {
+      if (s != nullptr) {
+        s->stepping = true;
+      }
     }
-  }
-  auto stepped = pStmt->statement->Step();
-  if (!stepped.has_value()) {
-    const int rc = MapErrorCode(stepped.error().code());
-    pStmt->db->SetError(rc, stepped.error().message());
-    const int reported_rc = pStmt->db->extended_result_codes ? pStmt->db->last_error_code : rc;
-    pStmt->last_rc = reported_rc;
-    if (pStmt->trace_active) {
-      EmitTraceProfileEnd(*pStmt);
+    ~StmtStepPinGuard() noexcept {
+      if (s != nullptr) {
+        s->stepping = false;
+        if (s->finalized_during_step) {
+          s->finalized_during_step = false;
+          [[maybe_unused]] const int fin_rc = sqlite3_finalize(s);
+        }
+      }
     }
-    return reported_rc;
-  }
-  pStmt->last_rc = SQLITE_OK;
-  pStmt->db->SetOk();
-  if (!was_busy && pStmt->column_metadata_populated) {
-    try {
-      // Transparent recompilation may change result column count/names (e.g., ALTER TABLE).
-      RefreshColumnMetadata(*pStmt);
-    } catch (const std::bad_alloc&) {
-      pStmt->last_rc = SQLITE_NOMEM;
-      pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+    StmtStepPinGuard(const StmtStepPinGuard&) = delete;
+    StmtStepPinGuard& operator=(const StmtStepPinGuard&) = delete;
+  };
+  const StmtStepPinGuard step_pin{pStmt};
+
+  return RunCAbiRc(db, [&]() -> int {
+    if (!was_busy && !pStmt->trace_active && trace_enabled) {
+      EmitTraceStmtStart(*pStmt);
+      if (pStmt->finalized_during_step) {
+        return SQLITE_MISUSE;
+      }
+    }
+    if (pStmt->pending_clear_bindings && !was_busy) {
+      if (pStmt->statement->ClearBindings().has_value()) {
+        pStmt->pending_clear_bindings = false;
+      } else {
+        [[maybe_unused]] const auto reset_res = pStmt->statement->Reset();
+        [[maybe_unused]] const auto clear_res = pStmt->statement->ClearBindings();
+        pStmt->pending_clear_bindings = false;
+      }
+    }
+    auto stepped = pStmt->statement->Step();
+    if (pStmt->finalized_during_step) {
+      return stepped.has_value() ? SQLITE_MISUSE : MapErrorCode(stepped.error().code());
+    }
+    if (!stepped.has_value()) {
+      const int rc = MapErrorCode(stepped.error().code());
+      db->SetError(rc, stepped.error().message());
+      const int reported_rc = db->extended_result_codes ? db->last_error_code : rc;
+      pStmt->last_rc = reported_rc;
       if (pStmt->trace_active) {
         EmitTraceProfileEnd(*pStmt);
       }
-      return SQLITE_NOMEM;
+      return reported_rc;
     }
-  }
-  if (*stepped == WriteStep::Row) {
-    pStmt->has_row = true;
-    if (pStmt->db->trace_mask != 0U) {
-      EmitTraceRow(*pStmt);
+    pStmt->last_rc = SQLITE_OK;
+    db->SetOk();
+    if (!was_busy && pStmt->column_metadata_populated) {
+      try {
+        // Transparent recompilation may change result column count/names (e.g., ALTER TABLE).
+        RefreshColumnMetadata(*pStmt);
+      } catch (const std::bad_alloc&) {
+        [[maybe_unused]] const auto reset_res = pStmt->statement->Reset();
+        pStmt->has_row = false;
+        pStmt->stepped_since_reset = false;
+        pStmt->last_rc = SQLITE_NOMEM;
+        db->SetError(SQLITE_NOMEM, "out of memory");
+        if (pStmt->trace_active) {
+          EmitTraceProfileEnd(*pStmt);
+        }
+        return SQLITE_NOMEM;
+      } catch (const std::length_error&) {
+        [[maybe_unused]] const auto reset_res = pStmt->statement->Reset();
+        pStmt->has_row = false;
+        pStmt->stepped_since_reset = false;
+        pStmt->last_rc = SQLITE_NOMEM;
+        db->SetError(SQLITE_NOMEM, "out of memory");
+        if (pStmt->trace_active) {
+          EmitTraceProfileEnd(*pStmt);
+        }
+        return SQLITE_NOMEM;
+      }
     }
-    return SQLITE_ROW;
-  }
-  if (pStmt->trace_active) {
-    EmitTraceProfileEnd(*pStmt);
-  }
-  pStmt->stepped_since_reset = false;
-  return SQLITE_DONE;
+    if (*stepped == WriteStep::Row) {
+      pStmt->has_row = true;
+      if (db->trace_mask != 0U) {
+        EmitTraceRow(*pStmt);
+        if (pStmt->finalized_during_step) {
+          return SQLITE_MISUSE;
+        }
+      }
+      return SQLITE_ROW;
+    }
+    if (pStmt->trace_active) {
+      EmitTraceProfileEnd(*pStmt);
+    }
+    pStmt->stepped_since_reset = false;
+    return SQLITE_DONE;
+  });
 }
 
 int sqlite3_reset(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr) {
     return SQLITE_OK;
   }
-  const DbLockGuard lock{pStmt};
-  if (pStmt->trace_active) {
-    EmitTraceProfileEnd(*pStmt);
+  sqlite3* const db = pStmt->db;
+  const PinnedDbLockGuard lock{db};
+  if (pStmt->stepping || pStmt->finalizing) {
+    return SQLITE_MISUSE;
   }
-  pStmt->has_row = false;
-  pStmt->stepped_since_reset = false;
-  pStmt->column_values_populated = false;
-  if (!pStmt->column_values.empty()) {
-    pStmt->column_values.clear();
-  }
-  const int prior_rc = pStmt->last_rc;
-  pStmt->last_rc = SQLITE_OK;
-  if (!pStmt->statement.has_value()) {
-    return prior_rc;
-  }
-  if (!pStmt->pending_clear_bindings && pStmt->statement->TryResetFast()) {
-    if (prior_rc == SQLITE_OK && pStmt->db != nullptr &&
-        !pStmt->db->zombie.load(std::memory_order_acquire)) {
-      pStmt->db->SetOk();
+  struct StmtResetPinGuard final {
+    sqlite3_stmt* s = nullptr;
+    explicit StmtResetPinGuard(sqlite3_stmt* stmt) noexcept : s(stmt) {
+      if (s != nullptr) {
+        s->stepping = true;
+      }
+    }
+    ~StmtResetPinGuard() noexcept {
+      if (s != nullptr) {
+        s->stepping = false;
+        if (s->finalized_during_step) {
+          s->finalized_during_step = false;
+          [[maybe_unused]] const int fin_rc = sqlite3_finalize(s);
+        }
+      }
+    }
+    StmtResetPinGuard(const StmtResetPinGuard&) = delete;
+    StmtResetPinGuard& operator=(const StmtResetPinGuard&) = delete;
+  };
+  const StmtResetPinGuard reset_pin{pStmt};
+  return RunCAbiRc(db, [&]() -> int {
+    const int prior_rc = pStmt->last_rc;
+    if (pStmt->trace_active) {
+      EmitTraceProfileEnd(*pStmt);
+      if (pStmt->finalized_during_step) {
+        return prior_rc;
+      }
+    }
+    pStmt->has_row = false;
+    pStmt->stepped_since_reset = false;
+    pStmt->column_values_populated = false;
+    if (!pStmt->column_values.empty()) {
+      pStmt->column_values.clear();
+    }
+    pStmt->last_rc = SQLITE_OK;
+    if (!pStmt->statement.has_value()) {
+      return prior_rc;
+    }
+    if (!pStmt->pending_clear_bindings && pStmt->statement->TryResetFast()) {
+      if (prior_rc == SQLITE_OK && db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
+        db->SetOk();
+      }
+      return prior_rc;
+    }
+    auto reset_st = pStmt->statement->Reset();
+    if (pStmt->finalized_during_step) {
+      return reset_st.has_value() ? prior_rc : MapErrorCode(reset_st.error().code());
+    }
+    // Reset() transitions WriteStatement back to kReady even when returning a prior step error.
+    if (pStmt->pending_clear_bindings) {
+      if (pStmt->statement->ClearBindings().has_value()) {
+        pStmt->pending_clear_bindings = false;
+      }
+    }
+    if (!reset_st.has_value()) {
+      const int rc = MapErrorCode(reset_st.error().code());
+      if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
+        db->SetError(rc, reset_st.error().message());
+      }
+      return rc;
+    }
+    if (prior_rc == SQLITE_OK && db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetOk();
     }
     return prior_rc;
-  }
-  auto reset_st = pStmt->statement->Reset();
-  // Reset() transitions WriteStatement back to kReady even when returning a prior step error.
-  if (pStmt->pending_clear_bindings) {
-    if (pStmt->statement->ClearBindings().has_value()) {
-      pStmt->pending_clear_bindings = false;
-    }
-  }
-  if (!reset_st.has_value()) {
-    const int rc = MapErrorCode(reset_st.error().code());
-    if (pStmt->db != nullptr && !pStmt->db->zombie.load(std::memory_order_acquire)) {
-      pStmt->db->SetError(rc, reset_st.error().message());
-    }
-    return rc;
-  }
-  if (prior_rc == SQLITE_OK && pStmt->db != nullptr &&
-      !pStmt->db->zombie.load(std::memory_order_acquire)) {
-    pStmt->db->SetOk();
-  }
-  return prior_rc;
+  });
 }
 
 int sqlite3_finalize(sqlite3_stmt* pStmt) {
@@ -398,14 +481,20 @@ int sqlite3_finalize(sqlite3_stmt* pStmt) {
     return SQLITE_OK;
   }
   sqlite3* const db = pStmt->db;
-  bool delete_db = false;
-  int rc = SQLITE_OK;
-  {
-    const DbLockGuard lock{db};
+  const PinnedDbLockGuard lock{db};
+  return RunCAbiRc(db, [&]() -> int {
+    if (pStmt->finalizing) {
+      return SQLITE_OK;
+    }
+    if (pStmt->stepping) {
+      pStmt->finalized_during_step = true;
+      return SQLITE_OK;
+    }
+    pStmt->finalizing = true;
     if (pStmt->trace_active) {
       EmitTraceProfileEnd(*pStmt);
     }
-    rc = pStmt->last_rc;
+    int rc = pStmt->last_rc;
     if (pStmt->statement.has_value()) {
       auto fin = pStmt->statement->Finalize();
       if (!fin.has_value() && rc == SQLITE_OK) {
@@ -432,12 +521,8 @@ int sqlite3_finalize(sqlite3_stmt* pStmt) {
       }
     }
     owned_stmt.reset();
-    delete_db = ShouldDestroyZombieDb(db);
-  }
-  if (delete_db) {
-    delete db;
-  }
-  return rc;
+    return rc;
+  });
 }
 
 int sqlite3_clear_bindings(sqlite3_stmt* pStmt) {
@@ -906,7 +991,14 @@ int sqlite3_column_bytes(sqlite3_stmt* pStmt, int iCol) {
   if (static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
     return 0;
   }
-  return ValueBytes(pStmt->column_values[static_cast<std::size_t>(iCol)]);
+  const sqlite3_value& val = pStmt->column_values[static_cast<std::size_t>(iCol)];
+  const int bytes = ValueBytes(val);
+  if (bytes == 0 &&
+      (val.value.type() == SqlValueType::Integer || val.value.type() == SqlValueType::Real) &&
+      !val.cached_text.has_value() && pStmt->db != nullptr) {
+    pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+  }
+  return bytes;
 }
 
 int sqlite3_column_int(sqlite3_stmt* pStmt, int iCol) {
@@ -1042,7 +1134,14 @@ const void* sqlite3_column_blob(sqlite3_stmt* pStmt, int iCol) {
   if (static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
     return nullptr;
   }
-  return ValueAsBlob(pStmt->column_values[static_cast<std::size_t>(iCol)]);
+  const sqlite3_value& val = pStmt->column_values[static_cast<std::size_t>(iCol)];
+  const void* const blob = ValueAsBlob(val);
+  if (blob == nullptr &&
+      (val.value.type() == SqlValueType::Integer || val.value.type() == SqlValueType::Real) &&
+      !val.cached_text.has_value() && pStmt->db != nullptr) {
+    pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+  }
+  return blob;
 }
 
 sqlite3_value* sqlite3_column_value(sqlite3_stmt* pStmt, int iCol) {

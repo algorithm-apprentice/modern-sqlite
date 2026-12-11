@@ -7,8 +7,10 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,7 +28,7 @@ namespace modern_sqlite::c_api_detail {
 void UnregisterUriFilename(const char* ptr) noexcept;
 
 struct CAbiMainFileSlot {
-  std::mutex mutex{};
+  std::recursive_mutex mutex{};
   sqlite3_file* file = nullptr;
 };
 }  // namespace modern_sqlite::c_api_detail
@@ -39,7 +41,7 @@ struct sqlite3_mutex final {
   bool is_static = false;
 
   sqlite3_mutex() = default;
-  sqlite3_mutex(bool is_recursive, bool static_owned) noexcept
+  sqlite3_mutex(bool is_recursive, bool static_owned)
       : recursive(is_recursive), is_static(static_owned) {}
   sqlite3_mutex(const sqlite3_mutex&) = delete;
   sqlite3_mutex& operator=(const sqlite3_mutex&) = delete;
@@ -52,11 +54,16 @@ struct sqlite3_mutex final {
     return kTag;
   }
 
-  void Enter() noexcept {
-    native.lock();
+  [[nodiscard]] bool Enter() noexcept {
+    try {
+      native.lock();
+    } catch (...) {
+      return false;
+    }
     if (depth.fetch_add(1U, std::memory_order_relaxed) == 0U) {
       owner_tag.store(CurrentThreadTag(), std::memory_order_release);
     }
+    return true;
   }
 
   [[nodiscard]] bool TryEnter() noexcept {
@@ -75,6 +82,9 @@ struct sqlite3_mutex final {
   }
 
   void Leave() noexcept {
+    if (!HeldByCurrentThread()) {
+      return;
+    }
     if (depth.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
       owner_tag.store(0U, std::memory_order_release);
     }
@@ -172,6 +182,9 @@ struct sqlite3_stmt final {
   bool trace_active = false;
   bool profile_active = false;
   bool created_by_vtab = false;
+  bool stepping = false;
+  bool finalized_during_step = false;
+  bool finalizing = false;
   std::int64_t trace_start_ns = 0;
 
   void ResetForPool() noexcept {
@@ -248,6 +261,9 @@ struct sqlite3_stmt final {
     trace_active = false;
     profile_active = false;
     created_by_vtab = false;
+    stepping = false;
+    finalized_during_step = false;
+    finalizing = false;
     trace_start_ns = 0;
   }
 };
@@ -436,13 +452,13 @@ class DbLockGuard final {
   explicit DbLockGuard(const sqlite3* db) noexcept
       : mutex_(db != nullptr ? db->mutex.get() : nullptr) {
     if (mutex_ != nullptr) {
-      mutex_->Enter();
+      locked_ = mutex_->Enter();
     }
   }
   explicit DbLockGuard(const sqlite3_stmt* stmt) noexcept
       : mutex_(stmt != nullptr && stmt->db != nullptr ? stmt->db->mutex.get() : nullptr) {
     if (mutex_ != nullptr) {
-      mutex_->Enter();
+      locked_ = mutex_->Enter();
     }
   }
   DbLockGuard(const DbLockGuard&) = delete;
@@ -451,13 +467,14 @@ class DbLockGuard final {
   DbLockGuard& operator=(DbLockGuard&&) = delete;
 
   ~DbLockGuard() {
-    if (mutex_ != nullptr) {
+    if (locked_ && mutex_ != nullptr) {
       mutex_->Leave();
     }
   }
 
  private:
   sqlite3_mutex* mutex_ = nullptr;
+  bool locked_ = false;
 };
 
 [[nodiscard]] int GlobalThreadingMode() noexcept;
@@ -485,7 +502,7 @@ struct MemoryAllocationStats {
 [[nodiscard]] sqlite3_int64 ConfigureSoftHeapLimit64(sqlite3_int64 limit) noexcept;
 [[nodiscard]] sqlite3_int64 ConfigureHardHeapLimit64(sqlite3_int64 limit) noexcept;
 
-[[nodiscard]] sqlite3_vfs* BuiltinDefaultVfs() noexcept;
+[[nodiscard]] sqlite3_vfs* BuiltinDefaultVfs();
 [[nodiscard]] bool IsBuiltinDefaultVfs(const sqlite3_vfs* vfs) noexcept;
 [[nodiscard]] std::unique_ptr<modern_sqlite::Vfs> CreateCAbiVfsAdapter(
     sqlite3_vfs* vfs, std::string main_uri_filename_encoded, int main_open_flags,
@@ -545,6 +562,116 @@ inline constexpr sqlite3_uint64 kMaxValueBytes = 1'000'000'000ULL;
   return db != nullptr && !db->destroying && db->zombie.load(std::memory_order_acquire) &&
          !HasOpenUserStatements(db) && db->blobs.empty() && db->backups.empty() &&
          db->active_exec_depth == 0U;
+}
+
+// Acquires db->mutex and pins db->active_exec_depth so re-entrant user callbacks (xAuth,
+// xCollationNeeded, xConnect/xDestroy, xFileControl, extension init, etc.) cannot free `db`
+// while an outer C API frame is still active; if a callback called sqlite3_close_v2(), the
+// deferred delete executes cleanly after the mutex is released.
+class PinnedDbLockGuard final {
+ public:
+  explicit PinnedDbLockGuard(sqlite3* db) noexcept
+      : db_(db), mutex_(db != nullptr ? db->mutex.get() : nullptr) {
+    if (mutex_ != nullptr) {
+      locked_ = mutex_->Enter();
+    }
+    if (db_ != nullptr && !db_->destroying) {
+      ++db_->active_exec_depth;
+      pinned_ = true;
+    }
+  }
+  PinnedDbLockGuard(const PinnedDbLockGuard&) = delete;
+  PinnedDbLockGuard& operator=(const PinnedDbLockGuard&) = delete;
+  PinnedDbLockGuard(PinnedDbLockGuard&&) = delete;
+  PinnedDbLockGuard& operator=(PinnedDbLockGuard&&) = delete;
+
+  ~PinnedDbLockGuard() noexcept {
+    bool should_delete = false;
+    if (pinned_ && db_ != nullptr) {
+      if (db_->active_exec_depth > 0U) {
+        --db_->active_exec_depth;
+      }
+      should_delete = ShouldDestroyZombieDb(db_);
+      if (should_delete) {
+        db_->destroying = true;
+      }
+    }
+    if (locked_ && mutex_ != nullptr) {
+      mutex_->Leave();
+    }
+    if (should_delete) {
+      delete db_;
+    }
+  }
+
+ private:
+  sqlite3* db_ = nullptr;
+  sqlite3_mutex* mutex_ = nullptr;
+  bool locked_ = false;
+  bool pinned_ = false;
+};
+
+template <typename Fn>
+[[nodiscard]] inline int RunCAbiRc(sqlite3* db, Fn&& fn) noexcept {
+  try {
+    return std::forward<Fn>(fn)();
+  } catch (const std::bad_alloc&) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return SQLITE_NOMEM;
+  } catch (const std::length_error&) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return SQLITE_NOMEM;
+  } catch (...) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_INTERNAL, "internal error");
+    }
+    return SQLITE_INTERNAL;
+  }
+}
+
+template <typename T, typename Fn>
+[[nodiscard]] inline T RunCAbiValue(sqlite3* db, T fallback, Fn&& fn) noexcept {
+  try {
+    return std::forward<Fn>(fn)();
+  } catch (const std::bad_alloc&) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return fallback;
+  } catch (const std::length_error&) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return fallback;
+  } catch (...) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_INTERNAL, "internal error");
+    }
+    return fallback;
+  }
+}
+
+template <typename Fn>
+inline void RunCAbiVoid(sqlite3* db, Fn&& fn) noexcept {
+  try {
+    std::forward<Fn>(fn)();
+  } catch (const std::bad_alloc&) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+  } catch (const std::length_error&) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+  } catch (...) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_INTERNAL, "internal error");
+    }
+  }
 }
 
 class ScopedVtabCallbackDepth final {

@@ -762,6 +762,34 @@ set_tests_properties(
 )
 
 add_executable(
+  modern_sqlite_c_api_oom_test
+  unit/api/c_api_oom_test.cpp
+)
+target_include_directories(
+  modern_sqlite_c_api_oom_test
+  PRIVATE
+    "${PROJECT_SOURCE_DIR}"
+)
+target_link_libraries(
+  modern_sqlite_c_api_oom_test
+  PRIVATE
+    modern_sqlite::c_api
+)
+modern_sqlite_set_project_warnings(modern_sqlite_c_api_oom_test PRIVATE)
+modern_sqlite_enable_clang_tidy(modern_sqlite_c_api_oom_test)
+add_test(
+  NAME api.c_api_oom
+  COMMAND modern_sqlite_c_api_oom_test
+)
+set_tests_properties(
+  api.c_api_oom
+  PROPERTIES
+    LABELS unit
+    TIMEOUT 60
+    ${_modern_sqlite_sanitizer_serial_properties}
+)
+
+add_executable(
   modern_sqlite_bytecode_allocation_test
   unit/bytecode/program_allocation_test.cpp
 )

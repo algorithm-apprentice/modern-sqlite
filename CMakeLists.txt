@@ -1899,6 +1899,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/fuzz/binary_formats_fuzz_smoke_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/jsonb_fts5_oom_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_mvcc_vacuum_oom_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_oom_test.cpp"
   "${PROJECT_SOURCE_DIR}/examples/cpp23_embedded_quickstart.cpp"
   "${PROJECT_SOURCE_DIR}/examples/c11_embedded_quickstart.c"
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_database_image_fuzz.cpp"

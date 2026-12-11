@@ -50,7 +50,7 @@ std::atomic<int> g_threading_mode{SQLITE_CONFIG_SERIALIZED};
 std::atomic<bool> g_default_uri_enabled{false};
 std::atomic<bool> g_library_initialized{false};
 
-[[nodiscard]] sqlite3_mutex* StaticMutexSlot(int id) noexcept {
+[[nodiscard]] sqlite3_mutex* StaticMutexSlot(int id) {
   constexpr int kFirstStatic = SQLITE_MUTEX_STATIC_MAIN;
   constexpr int kLastStatic = SQLITE_MUTEX_STATIC_VFS3;
   if (id < kFirstStatic || id > kLastStatic) {
@@ -525,13 +525,17 @@ sqlite3_mutex* sqlite3_mutex_alloc(int id) {
   if (g_threading_mode.load(std::memory_order_acquire) == SQLITE_CONFIG_SINGLETHREAD) {
     return nullptr;
   }
-  if (id == SQLITE_MUTEX_FAST) {
-    return new (std::nothrow) sqlite3_mutex(false, false);
+  try {
+    if (id == SQLITE_MUTEX_FAST) {
+      return new (std::nothrow) sqlite3_mutex(false, false);
+    }
+    if (id == SQLITE_MUTEX_RECURSIVE) {
+      return new (std::nothrow) sqlite3_mutex(true, false);
+    }
+    return StaticMutexSlot(id);
+  } catch (...) {
+    return nullptr;
   }
-  if (id == SQLITE_MUTEX_RECURSIVE) {
-    return new (std::nothrow) sqlite3_mutex(true, false);
-  }
-  return StaticMutexSlot(id);
 }
 
 void sqlite3_mutex_free(sqlite3_mutex* mutex) {  // NOLINT(misc-const-correctness)
@@ -542,7 +546,7 @@ void sqlite3_mutex_free(sqlite3_mutex* mutex) {  // NOLINT(misc-const-correctnes
 
 void sqlite3_mutex_enter(sqlite3_mutex* mutex) {
   if (mutex != nullptr) {
-    mutex->Enter();
+    [[maybe_unused]] const bool entered = mutex->Enter();
   }
 }
 
