@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <string>
 #include <string_view>
@@ -313,6 +314,345 @@ TEST(OptimizerC2ExecutionTest, VerifierEdgeCasesForRowidInOrderBlockGroupedEarly
   // Virtual table inside scalar subquery (FilterVirtualCursor in read subroutine).
   EXPECT_EQ(QueryIntCol(db, "SELECT (SELECT COUNT(*) FROM ft WHERE ft MATCH 'hello');"),
             (std::vector<std::int64_t>{1}));
+}
+
+TEST(OptimizerC2ExecutionTest, V170FastKernelsComprehensiveCorrectnessAndEdgeCases) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+  WriteSession& db = *opened;
+
+  const auto query_text = [&](std::string_view sql) -> std::vector<std::string> {
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value()) << (prep.has_value() ? "" : prep.error().ToString());
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return {};
+    }
+    std::vector<std::string> out;
+    while (true) {
+      auto step = prep->statement->Step();
+      EXPECT_TRUE(step.has_value()) << (step.has_value() ? "" : step.error().ToString());
+      if (!step.has_value() || *step == WriteStep::Done) {
+        break;
+      }
+      std::string line;
+      const auto row = prep->statement->row();
+      for (std::size_t c = 0U; c < row.size(); ++c) {
+        if (c > 0U) {
+          line.push_back('|');
+        }
+        const SqlValue& v = row[c];
+        switch (v.type()) {
+          case SqlValueType::Null:
+            line.append("NULL");
+            break;
+          case SqlValueType::Integer:
+            line.append(std::to_string(*v.integer_value()));
+            break;
+          case SqlValueType::Real: {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.6g", *v.real_value());
+            line.append(buf);
+            break;
+          }
+          case SqlValueType::Text:
+            line.append(v.text_value()->bytes());
+            break;
+          case SqlValueType::Blob:
+            line.append("<blob>");
+            break;
+        }
+      }
+      out.push_back(std::move(line));
+    }
+    EXPECT_TRUE(prep->statement->Finalize().has_value());
+    return out;
+  };
+
+  // 1. Setup multi-page schema with mixed integer/real values, NULLs, and non-unique text keys.
+  ExecSql(db,
+          "CREATE TABLE cats(cid INTEGER PRIMARY KEY, cname TEXT);"
+          "CREATE TABLE items("
+          "  id INTEGER PRIMARY KEY,"
+          "  cid INTEGER,"
+          "  k INTEGER,"
+          "  tag TEXT,"
+          "  val REAL"
+          ");"
+          "CREATE INDEX idx_items_tag ON items(tag);"
+          "CREATE INDEX idx_items_cid_k ON items(cid, k);"
+          "BEGIN;");
+  for (int c = 1; c <= 12; ++c) {
+    if (c == 11) {
+      ExecSql(db, "INSERT INTO cats VALUES (11, NULL);");
+    } else {
+      ExecSql(db, "INSERT INTO cats VALUES (" + std::to_string(c) + ", 'cat_" + std::to_string(c) +
+                      "');");
+    }
+  }
+  // Insert 1,200 rows: cid in 1..10 (11 & 12 intentionally unmatched in items for INNER vs LEFT),
+  // val = i * 0.25 (mixes exact integers 1.0, 2.0 stored as int serial types with 0.25, 0.5, 0.75).
+  for (int i = 1; i <= 1200; ++i) {
+    const int cid = ((i - 1) % 10) + 1;
+    const int k = (i * 37) % 1000;
+    const std::string tag = "tag_" + std::to_string(i % 200);
+    const std::string val_str =
+        (i % 4 == 0) ? std::to_string(i / 4) + ".0" : std::to_string(static_cast<double>(i) * 0.25);
+    ExecSql(db, "INSERT INTO items VALUES (" + std::to_string(i) + ", " + std::to_string(cid) +
+                    ", " + std::to_string(k) + ", '" + tag + "', " + val_str + ");");
+  }
+  ExecSql(db, "COMMIT;");
+
+  // 2. PeekTablePointLookup & PeekIndexPointLookup with REAL column affinity + multi-row + early
+  // reset.
+  {
+    auto prep = db.Prepare(Utf8View{"SELECT id, val FROM items WHERE id = ?1;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    // Row 4 has val = 1.0 (stored as int serial type 9; real_affinity MUST return
+    // SqlValueType::Real).
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Integer(4)).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Row);
+    EXPECT_EQ(st.row()[0].type(), SqlValueType::Integer);
+    EXPECT_EQ(*st.row()[0].integer_value(), 4);
+    EXPECT_EQ(st.row()[1].type(), SqlValueType::Real);
+    EXPECT_DOUBLE_EQ(*st.row()[1].real_value(), 1.0);
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    ASSERT_TRUE(st.Reset().has_value());
+    // Missing rowid & NULL parameter.
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Integer(999999)).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    ASSERT_TRUE(st.Reset().has_value());
+    ASSERT_TRUE(st.Bind(1U, SqlValue{}).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+  {
+    auto prep = db.Prepare(Utf8View{"SELECT id, val FROM items WHERE tag = ?1;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    // Each tag appears 6 times (FoundMulti path); verify all 6 rows and real_affinity on val.
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Text("tag_4")).has_value());
+    int rows = 0;
+    while (*st.Step() == WriteStep::Row) {
+      EXPECT_EQ(st.row()[1].type(), SqlValueType::Real);
+      ++rows;
+    }
+    EXPECT_EQ(rows, 6);
+    ASSERT_TRUE(st.Reset().has_value());
+    // Early reset after reading only 1 of 6 rows, then re-query another key cleanly.
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Text("tag_1")).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Row);
+    ASSERT_TRUE(st.Reset().has_value());
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Text("tag_missing")).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+
+  // 3. PeekCompositeIndexRangeAgg: covering multi-agg (const & param k0) + non-covering + empty.
+  EXPECT_EQ(query_text("SELECT count(*), sum(k), min(k), max(k) FROM items "
+                       "WHERE cid = 3 AND k BETWEEN 100 AND 700;"),
+            query_text("SELECT count(*), sum(k), min(k), max(k) FROM items "
+                       "WHERE +cid = 3 AND +k BETWEEN 100 AND 700;"));
+  EXPECT_EQ(query_text("SELECT count(*), sum(val) FROM items "
+                       "WHERE cid = 3 AND k BETWEEN 100 AND 700;"),
+            query_text("SELECT count(*), sum(val) FROM items "
+                       "WHERE +cid = 3 AND +k BETWEEN 100 AND 700;"));
+  EXPECT_EQ(
+      query_text("SELECT count(*), sum(k) FROM items WHERE cid = 999 AND k BETWEEN 1 AND 50;"),
+      (std::vector<std::string>{"0|NULL"}));
+  EXPECT_EQ(
+      query_text("SELECT count(*), sum(k) FROM items WHERE cid = 3 AND k BETWEEN 700 AND 100;"),
+      (std::vector<std::string>{"0|NULL"}));
+
+  // 4. PeekOrderedIndexGroupBy (covering TEXT + non-covering INT + NULL group + HAVING exclusion).
+  EXPECT_EQ(query_text("SELECT tag, count(*) FROM items GROUP BY tag;"),
+            query_text("SELECT tag, count(*) FROM items GROUP BY +tag ORDER BY tag;"));
+  EXPECT_EQ(query_text("SELECT cid, count(*), sum(val), min(val), max(val) "
+                       "FROM items GROUP BY cid ORDER BY cid;"),
+            query_text("SELECT cid, count(*), sum(val), min(val), max(val) "
+                       "FROM items GROUP BY +cid ORDER BY cid;"));
+  EXPECT_EQ(query_text("SELECT tag, count(*) FROM items GROUP BY tag HAVING count(*) > 6;"),
+            (std::vector<std::string>{}));
+
+  // 5. PeekIndexNestedLoopJoinGroupBy: INNER JOIN (excludes unmatched cats 11,12), DESC, LEFT JOIN.
+  const auto join_fast = query_text(
+      "SELECT c.cname, count(*), sum(i.val) FROM items i JOIN cats c ON i.cid = c.cid "
+      "GROUP BY c.cid;");
+  const auto join_ref = query_text(
+      "SELECT c.cname, count(*), sum(i.val) FROM items i JOIN cats c ON +i.cid = c.cid "
+      "GROUP BY c.cid ORDER BY c.cid;");
+  EXPECT_EQ(join_fast, join_ref);
+  EXPECT_EQ(join_fast.size(), 10U);
+  EXPECT_EQ(
+      query_text("SELECT c.cname, count(*), sum(i.val) FROM items i JOIN cats c ON i.cid = c.cid "
+                 "GROUP BY c.cid ORDER BY c.cid DESC;"),
+      query_text("SELECT c.cname, count(*), sum(i.val) FROM items i JOIN cats c ON +i.cid = c.cid "
+                 "GROUP BY c.cid ORDER BY c.cid DESC;"));
+  // LEFT JOIN must NOT be captured by the INNER JOIN kernel: cats 11 & 12 must appear!
+  const auto left_join = query_text(
+      "SELECT c.cid, c.cname, count(i.id), sum(i.val) FROM cats c LEFT JOIN items i "
+      "ON i.cid = c.cid GROUP BY c.cid ORDER BY c.cid;");
+  ASSERT_EQ(left_join.size(), 12U);
+  EXPECT_EQ(left_join[10], "11|NULL|0|NULL");
+  EXPECT_EQ(left_join[11], "12|cat_12|0|NULL");
+
+  // 6. ScanTopNReject with multi-key REAL ties & monotonic adaptive streak.
+  ExecSql(db,
+          "CREATE TABLE tied_real(id INTEGER PRIMARY KEY, val REAL);"
+          "BEGIN;");
+  for (int i = 1; i <= 200; ++i) {
+    // Deliberate exact ties: groups of 4 rows share the same val.
+    const double v = static_cast<double>((i - 1) / 4) * 0.5;
+    ExecSql(db,
+            "INSERT INTO tied_real VALUES (" + std::to_string(i) + ", " + std::to_string(v) + ");");
+  }
+  ExecSql(db, "COMMIT;");
+  EXPECT_EQ(query_text("SELECT id, val FROM tied_real ORDER BY val DESC, id ASC LIMIT 6;"),
+            (std::vector<std::string>{
+                "197|24.5",
+                "198|24.5",
+                "199|24.5",
+                "200|24.5",
+                "193|24",
+                "194|24",
+            }));
+  EXPECT_EQ(query_text("SELECT id, val FROM tied_real ORDER BY val ASC, id DESC LIMIT 6;"),
+            (std::vector<std::string>{
+                "4|0",
+                "3|0",
+                "2|0",
+                "1|0",
+                "8|0.5",
+                "7|0.5",
+            }));
+
+  // 7. Bulk mixed INT+REAL CREATE INDEX (ASC, DESC, UNIQUE, freelist reuse after DROP INDEX).
+  ExecSql(db, "CREATE INDEX idx_val_asc ON items(val);");
+  EXPECT_EQ(query_text("PRAGMA integrity_check;"), (std::vector<std::string>{"ok"}));
+  ExecSql(db, "DROP INDEX idx_val_asc;");
+  const std::int64_t free_after_drop = QueryIntCol(db, "PRAGMA freelist_count;").front();
+  EXPECT_GT(free_after_drop, 0);
+  // Re-creating a DESC index reuses freelist pages via BulkPageAllocator!
+  ExecSql(db, "CREATE INDEX idx_val_desc ON items(val DESC);");
+  EXPECT_EQ(query_text("PRAGMA integrity_check;"), (std::vector<std::string>{"ok"}));
+  EXPECT_LT(QueryIntCol(db, "PRAGMA freelist_count;").front(), free_after_drop);
+  EXPECT_EQ(query_text("SELECT id, val FROM items WHERE val = 1.0;"),
+            (std::vector<std::string>{"4|1"}));
+  EXPECT_EQ(query_text("SELECT id, val FROM items WHERE val = 1.25;"),
+            (std::vector<std::string>{"5|1.25"}));
+  // UNIQUE constraint across integer 1 and real 1.0 must reject cleanly.
+  ExecSql(db,
+          "CREATE TABLE u_mix(id INTEGER PRIMARY KEY, v ANY);"
+          "INSERT INTO u_mix VALUES (1, 1), (2, 1.0), (3, 2.5);");
+  {
+    auto prep = db.Prepare(Utf8View{"CREATE UNIQUE INDEX idx_u_mix ON u_mix(v);"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    auto step = prep->statement->Step();
+    EXPECT_FALSE(step.has_value());
+    EXPECT_EQ(step.error().code(), ErrorCode::Constraint);
+    [[maybe_unused]] const Status fin = prep->statement->Finalize();
+  }
+  EXPECT_EQ(query_text("PRAGMA integrity_check;"), (std::vector<std::string>{"ok"}));
+
+  // 8. FastTablePointUpdate with ?param, constant, width-change fallback, NULL, and rollback.
+  ExecSql(db,
+          "CREATE TABLE upd_t(id INTEGER PRIMARY KEY, a INT, b TEXT);"
+          "INSERT INTO upd_t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z');");
+  {
+    ExecSql(db, "BEGIN;");
+    auto prep = db.Prepare(Utf8View{"UPDATE upd_t SET a = ?1 WHERE id = ?2;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    // Same-width in-place update (10 -> 42).
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Integer(42)).has_value());
+    ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(1)).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    EXPECT_EQ(db.changes(), 1U);
+    ASSERT_TRUE(st.Reset().has_value());
+    // Width-changing integer (20 -> 1000000) falls back cleanly.
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Integer(1000000)).has_value());
+    ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(2)).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    EXPECT_EQ(db.changes(), 1U);
+    ASSERT_TRUE(st.Reset().has_value());
+    // NULL value falls back cleanly.
+    ASSERT_TRUE(st.Bind(1U, SqlValue{}).has_value());
+    ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(3)).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    EXPECT_EQ(db.changes(), 1U);
+    ASSERT_TRUE(st.Reset().has_value());
+    // Missing rowid -> 0 changes.
+    ASSERT_TRUE(st.Bind(1U, SqlValue::Integer(99)).has_value());
+    ASSERT_TRUE(st.Bind(2U, SqlValue::Integer(999)).has_value());
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    EXPECT_EQ(db.changes(), 0U);
+    ASSERT_TRUE(st.Finalize().has_value());
+    ExecSql(db, "COMMIT;");
+  }
+  EXPECT_EQ(query_text("SELECT id, a, b FROM upd_t ORDER BY id;"),
+            (std::vector<std::string>{"1|42|x", "2|1000000|y", "3|NULL|z"}));
+  // Constant assignment `SET a = 77 WHERE id = ?1` + transaction rollback.
+  ExecSql(db, "BEGIN;");
+  {
+    auto prep = db.Prepare(Utf8View{"UPDATE upd_t SET a = 77 WHERE id = ?1;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    ASSERT_TRUE(prep->statement->Bind(1U, SqlValue::Integer(1)).has_value());
+    ASSERT_EQ(*prep->statement->Step(), WriteStep::Done);
+    ASSERT_TRUE(prep->statement->Finalize().has_value());
+  }
+  EXPECT_EQ(query_text("SELECT a FROM upd_t WHERE id = 1;"), (std::vector<std::string>{"77"}));
+  ExecSql(db, "ROLLBACK;");
+  EXPECT_EQ(query_text("SELECT a FROM upd_t WHERE id = 1;"), (std::vector<std::string>{"42"}));
+  EXPECT_EQ(query_text("PRAGMA integrity_check;"), (std::vector<std::string>{"ok"}));
+
+  // 9. Kahan-Babushka-Neumaier compensated summation & >2^53 int64 precision across composite,
+  // ordered group-by, and join group-by kernels.
+  ExecSql(db,
+          "CREATE TABLE kbn_c(cid INTEGER PRIMARY KEY, cname TEXT);"
+          "INSERT INTO kbn_c VALUES (1, 'cancel'), (2, 'big_int');"
+          "CREATE TABLE kbn_i(id INTEGER PRIMARY KEY, cid INT, k INT, v REAL, bi INT);"
+          "CREATE INDEX idx_kbn_cid_k ON kbn_i(cid, k);"
+          "INSERT INTO kbn_i VALUES "
+          "  (1, 1, 10, 1.0, 9007199254740993),"
+          "  (2, 1, 20, 1e100, 1),"
+          "  (3, 1, 30, 1.0, 1),"
+          "  (4, 1, 40, -1e100, 1),"
+          "  (5, 2, 10, 1.0, 9007199254740993),"
+          "  (6, 2, 20, 1e100, 1),"
+          "  (7, 2, 30, 1.0, 1),"
+          "  (8, 2, 40, -1e100, 1);");
+  EXPECT_EQ(query_text("SELECT sum(v), total(v), avg(v), total(bi), avg(bi) "
+                       "FROM kbn_i WHERE cid = 1 AND k BETWEEN 10 AND 40;"),
+            query_text("SELECT sum(v), total(v), avg(v), total(bi), avg(bi) "
+                       "FROM kbn_i WHERE +cid = 1 AND +k BETWEEN 10 AND 40;"));
+  EXPECT_EQ(query_text("SELECT cid, sum(v), total(v), avg(v), total(bi), avg(bi) "
+                       "FROM kbn_i GROUP BY cid ORDER BY cid;"),
+            query_text("SELECT cid, sum(v), total(v), avg(v), total(bi), avg(bi) "
+                       "FROM kbn_i GROUP BY +cid ORDER BY cid;"));
+  EXPECT_EQ(
+      query_text("SELECT c.cname, sum(i.v), total(i.v), avg(i.v) "
+                 "FROM kbn_i i JOIN kbn_c c ON i.cid = c.cid GROUP BY c.cid;"),
+      query_text("SELECT c.cname, sum(i.v), total(i.v), avg(i.v) "
+                 "FROM kbn_i i JOIN kbn_c c ON +i.cid = c.cid GROUP BY c.cid ORDER BY c.cid;"));
+
+  // 10. Multi-row index lookup under tiny cache_size (regression: no PageCache eviction UAF).
+  ExecSql(db, "PRAGMA cache_size = 2;");
+  {
+    auto prep = db.Prepare(Utf8View{"SELECT id, val FROM items WHERE tag = ?1;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    for (int t = 0; t < 20; ++t) {
+      ASSERT_TRUE(st.Bind(1U, SqlValue::Text("tag_" + std::to_string(t))).has_value());
+      int count = 0;
+      while (*st.Step() == WriteStep::Row) {
+        EXPECT_EQ(st.row()[1].type(), SqlValueType::Real);
+        ++count;
+      }
+      EXPECT_EQ(count, 6);
+      ASSERT_TRUE(st.Reset().has_value());
+    }
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
 }
 
 }  // namespace

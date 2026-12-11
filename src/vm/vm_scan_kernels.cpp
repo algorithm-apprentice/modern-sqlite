@@ -182,23 +182,54 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
     }
     std::size_t chk_pos = loop_pc + 1U;
     RegisterId key_reg = read_reg;
+    bool has_real_affinity = false;
     bool has_copy = false;
-    if (const auto* cp = std::get_if<CopyInstruction>(&insns[chk_pos]); cp != nullptr) {
-      if (cp->input != read_reg) {
-        continue;
+    if (chk_pos < next_idx) {
+      if (const auto* ra = std::get_if<RealAffinityInstruction>(&insns[chk_pos]);
+          ra != nullptr && ra->input == read_reg && ra->output == read_reg) {
+        has_real_affinity = true;
+        ++chk_pos;
       }
-      key_reg = cp->output;
-      has_copy = true;
+    }
+    if (chk_pos < next_idx) {
+      if (const auto* cp = std::get_if<CopyInstruction>(&insns[chk_pos]);
+          cp != nullptr && cp->input == key_reg) {
+        key_reg = cp->output;
+        has_copy = true;
+        ++chk_pos;
+      }
+    }
+    // For multi-key top-N (`ORDER BY k0, k1 LIMIT N`), skip pure side-effect-free instructions
+    // that populate secondary key registers before `check_top_n`.
+    const ReadCursorDescriptor& cdesc = program.cursor(next->cursor);
+    while (chk_pos < next_idx && !std::holds_alternative<CheckTopNInstruction>(insns[chk_pos])) {
+      const auto* rf = std::get_if<ReadFieldInstruction>(&insns[chk_pos]);
+      const auto* rr = std::get_if<ReadRowIdInstruction>(&insns[chk_pos]);
+      const auto* ra = std::get_if<RealAffinityInstruction>(&insns[chk_pos]);
+      const auto* cp = std::get_if<CopyInstruction>(&insns[chk_pos]);
+      const auto* lc = std::get_if<LoadConstantInstruction>(&insns[chk_pos]);
+      const bool rf_safe =
+          rf != nullptr && rf->cursor == next->cursor && rf->output != key_reg &&
+          !rf->missing_value_affinity.has_value() && rf->field.value() < cdesc.fields.size() &&
+          cdesc.fields[rf->field.value()].missing_value_kind != MissingFieldValueKind::Unsupported;
+      const bool safe_skip =
+          rf_safe || (rr != nullptr && rr->cursor == next->cursor && rr->output != key_reg) ||
+          (ra != nullptr && ra->output != key_reg) || (cp != nullptr && cp->output != key_reg) ||
+          (lc != nullptr && lc->output != key_reg);
+      if (!safe_skip) {
+        break;
+      }
       ++chk_pos;
     }
     if (chk_pos >= next_idx) {
       continue;
     }
     const auto* chk = std::get_if<CheckTopNInstruction>(&insns[chk_pos]);
-    if (chk == nullptr || chk->key_count != 1U || chk->first_key != key_reg ||
+    if (chk == nullptr || chk->key_count == 0U || chk->first_key != key_reg ||
         chk->rejected_target.value() != next_idx) {
       continue;
     }
+    const std::size_t reject_len = (chk_pos - loop_pc) + 2U;
     out.kind = FastKernelKind::ScanTopNReject;
     out.entry_pc = loop_pc;
     out.top_n = ScanTopNRejectPlan{
@@ -210,6 +241,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
         .read_reg = read_reg,
         .key_reg = key_reg,
         .has_copy = has_copy,
+        .has_real_affinity = has_real_affinity,
+        .reject_insns = static_cast<std::uint8_t>(std::min<std::size_t>(reject_len, 255U)),
     };
     return true;
   }
@@ -1550,17 +1583,23 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
       if (rt.row_state != RuntimeCursor::RowState::Ordinary || !top_n_opt.has_value()) {
         return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
-      const auto threshold = top_n_opt->TryGetInt64RejectThreshold();
-      if (!threshold.has_value()) {
+      const auto int_threshold = top_n_opt->TryGetInt64RejectThreshold();
+      const auto real_threshold =
+          int_threshold.has_value() ? std::nullopt : top_n_opt->TryGetRealRejectThreshold();
+      if (!int_threshold.has_value() && !real_threshold.has_value()) {
         return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
       }
-      const bool is_desc = threshold->descending;
-      const std::int64_t worst_key = threshold->worst_key;
+      const bool use_real = real_threshold.has_value();
+      const bool is_desc = use_real ? real_threshold->descending : int_threshold->descending;
+      const bool multi_key = use_real ? real_threshold->multi_key : int_threshold->multi_key;
+      const std::int64_t worst_int = int_threshold.has_value() ? int_threshold->worst_key : 0;
+      const double worst_real = real_threshold.has_value() ? real_threshold->worst_key : 0.0;
 
       const auto run_cursor = [&]<typename CursorT>(CursorT& cursor) -> Result<FastKernelOutcome> {
         constexpr bool kIsTable = std::is_same_v<CursorT, TableBtreeCursor>;
         const bool need_rowid = kIsTable && plan.key_source.kind == FastReadSourceKind::RowId;
-        const std::uint64_t insns_per_reject = plan.has_copy ? 4U : 3U;
+        const std::uint64_t insns_per_reject = plan.reject_insns;
+        std::size_t rejected_this_entry = 0U;
         while (true) {
           if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
             return std::unexpected(VmError(ErrorCode::Interrupted, "VM execution was interrupted"));
@@ -1579,18 +1618,46 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
             }
             const FastRecordScalar col =
                 ReadFastColumn(payload, rid, kIsTable, plan.key_source, allow_format4);
-            if (col.kind != FastRecordScalarKind::Integer) {
-              cursor.CommitLeafIndex(idx);
-              rt.ClearRecordCache();
-              return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
+            bool admit = false;
+            if (!use_real) {
+              if (col.kind != FastRecordScalarKind::Integer || plan.has_real_affinity) {
+                cursor.CommitLeafIndex(idx);
+                rt.ClearRecordCache();
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
+              }
+              if (multi_key) {
+                admit =
+                    is_desc ? (col.integer_value >= worst_int) : (col.integer_value <= worst_int);
+              } else {
+                admit = is_desc ? (col.integer_value > worst_int) : (col.integer_value < worst_int);
+              }
+            } else {
+              double rv = 0.0;
+              constexpr auto kMaxExactDoubleInt =
+                  static_cast<std::int64_t>(std::uint64_t{1} << 53U);
+              if (col.kind == FastRecordScalarKind::Real && col.real_value == col.real_value) {
+                rv = col.real_value;
+              } else if (col.kind == FastRecordScalarKind::Integer &&
+                         (plan.has_real_affinity || (col.integer_value >= -kMaxExactDoubleInt &&
+                                                     col.integer_value <= kMaxExactDoubleInt))) {
+                rv = static_cast<double>(col.integer_value);
+              } else {
+                cursor.CommitLeafIndex(idx);
+                rt.ClearRecordCache();
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
+              }
+              if (multi_key) {
+                admit = is_desc ? (rv >= worst_real) : (rv <= worst_real);
+              } else {
+                admit = is_desc ? (rv > worst_real) : (rv < worst_real);
+              }
             }
-            const bool better =
-                is_desc ? (col.integer_value > worst_key) : (col.integer_value < worst_key);
-            if (!better) {
+            if (!admit) {
               step_instruction_count += insns_per_reject;
+              ++rejected_this_entry;
               continue;
             }
-            // Winner! Position cursor at this exact cell and let standard VM admit & insert.
+            // Winner (or tie in multi-key)! Position cursor at this cell for standard VM check.
             cursor.CommitLeafIndex(idx);
             rt.ClearRecordCache();
             rt.row_bytes = payload;
@@ -1599,6 +1666,16 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
             rt.has_fast_local_row = true;
             rt.has_fast_rowid = kIsTable && need_rowid;
             rt.fast_columns_ready = false;
+            if (rejected_this_entry == 0U) {
+              if (++fast_stream_.topn_zero_reject_streak >= 16U) {
+                return FastKernelOutcome{
+                    .kind = FastKernelOutcome::Kind::Fallback,
+                    .disable_fast_entry = true,
+                };
+              }
+            } else {
+              fast_stream_.topn_zero_reject_streak = 0U;
+            }
             return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
           }
           cursor.CommitLeafIndex(batch.cell_count - 1U);
@@ -2247,6 +2324,8 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
     case FastKernelKind::FastTablePointInsert:
     case FastKernelKind::FastTablePointUpdate:
     case FastKernelKind::PeekCompositeIndexRangeAgg:
+    case FastKernelKind::PeekOrderedIndexGroupBy:
+    case FastKernelKind::PeekIndexNestedLoopJoinGroupBy:
       return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};
   }
   return FastKernelOutcome{.kind = FastKernelOutcome::Kind::Fallback};

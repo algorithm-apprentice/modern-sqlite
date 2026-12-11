@@ -844,5 +844,88 @@ TEST(Json1, JsonbEncodingDecodingFunctionsAndInterop) {
             }}));
 }
 
+TEST(Json1, JsonExtractZeroDomFastPathAndValidation) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  // RFC-8259 scalar extraction covering int64 boundaries, real, bool, null, string, nested paths.
+  EXPECT_EQ(QueryRows(db,
+                      R"(SELECT
+                     json_extract('{"a":9223372036854775807,"b":-9223372036854775808,"c":1.25}', '$.a'),
+                     typeof(json_extract('{"a":9223372036854775807}', '$.a')),
+                     json_extract('{"a":9223372036854775807,"b":-9223372036854775808}', '$.b'),
+                     json_extract('{"x":{"y":[10,20,{"z":"hello"}]}}', '$.x.y[2].z'),
+                     json_extract('{"t":true,"f":false,"n":null,"e":""}', '$.t'),
+                     json_extract('{"t":true,"f":false,"n":null,"e":""}', '$.f'),
+                     json_extract('{"t":true,"f":false,"n":null,"e":""}', '$.n'),
+                     json_extract('{"t":true,"f":false,"n":null,"e":""}', '$.e'),
+                     json_extract('{"t":true}', '$.missing'),
+                     json_extract('{"dup":1,"dup":2}', '$.dup'))"),
+            (std::vector<std::vector<std::string>>{{
+                "9223372036854775807",
+                "integer",
+                "-9223372036854775808",
+                "hello",
+                "1",
+                "0",
+                "NULL",
+                "",
+                "NULL",
+                "1",
+            }}));
+
+  // Arrow ->> operator uses fast path for plain scalar extraction and preserves text types.
+  EXPECT_EQ(
+      QueryRows(db,
+                R"(SELECT '{"k":42}' ->> '$.k', typeof('{"k":42}' ->> '$.k'),
+                                '{"k":"abc"}' ->> '$.k', typeof('{"k":"abc"}' ->> '$.k'),
+                                '{"k":1.5}' ->> '$.k', typeof('{"k":1.5}' ->> '$.k'))"),
+      (std::vector<std::vector<std::string>>{{"42", "integer", "abc", "text", "1.5", "real"}}));
+
+  // Trailing syntax errors AFTER the matched key MUST still error (full-document validation!).
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT json_extract('{"a":1, BAD}', '$.a'))"));
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT json_extract('{"a":1} trailing', '$.a'))"));
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT json_extract('{"a":1,"b":"\u123"}', '$.a'))"));
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT json_extract('{"a":1,"b":"unclosed', '$.a'))"));
+  EXPECT_EQ(QueryOne(db, "SELECT json_extract('{\"a\":1,\"b\":\"\x01\"}', '$.a')"), "1");
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT '{"a":1, BAD}' ->> '$.a')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT '{bad}' ->> NULL"));
+
+  // JSON5, escapes, large integer overflow, and complex values fall back cleanly to full parser.
+  EXPECT_EQ(QueryRows(db,
+                      R"(SELECT
+                     json_extract('{a: 1, b: 0x10, /*comment*/ c: "hi",}', '$.b'),
+                     json_extract('{"a\u0062": 77}', '$.ab'),
+                     json_extract('{"s": "line1\n\"line2\""}', '$.s'),
+                     typeof(json_extract('{"big": 99999999999999999999}', '$.big')),
+                     json_extract('{"arr": [1, 2, 3]}', '$.arr'))"),
+            (std::vector<std::vector<std::string>>{{
+                "16",
+                "77",
+                "line1\n\"line2\"",
+                "real",
+                "[1,2,3]",
+            }}));
+
+  // Duplicate intermediate object keys must commit to the first key (no backtracking, SQLite 3.54).
+  EXPECT_EQ(QueryRows(db,
+                      R"(SELECT
+                           json_extract('{"a":{"x":1},"a":{"y":2}}', '$.a.y'),
+                           json_extract('{"a":1,"a":{"y":2}}', '$.a.y'),
+                           json_extract('{"a":{"y":2},"a":{"y":9}}', '$.a.y'))"),
+            (std::vector<std::vector<std::string>>{{"NULL", "NULL", "2"}}));
+
+  // Deep nesting (> 64 fast-scanner cap) safely falls back to the heap-iterative parser.
+  std::string deep_json;
+  for (int i = 0; i < 200; ++i) {
+    deep_json.append("[");
+  }
+  deep_json.append("42");
+  for (int i = 0; i < 200; ++i) {
+    deep_json.append("]");
+  }
+  EXPECT_EQ(QueryOne(db, "SELECT json_extract('{\"top\":7,\"deep\":" + deep_json + "}', '$.top')"),
+            "7");
+}
+
 }  // namespace
 }  // namespace modern_sqlite

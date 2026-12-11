@@ -522,6 +522,9 @@ class WritableCursor final : public CursorState {
 [[nodiscard]] Result<bool> TryBulkBuildSortedInt64Index(
     Pager& pager, PageNumber root_page, BtreePageGeometry geometry,
     std::span<const BulkIndexInt64Pair> sorted_pairs);
+[[nodiscard]] Result<bool> TryBulkBuildSortedRealIndex(
+    Pager& pager, PageNumber root_page, BtreePageGeometry geometry,
+    std::span<const BulkIndexRealPair> sorted_pairs);
 
 }  // namespace modern_sqlite::btree_internal
 

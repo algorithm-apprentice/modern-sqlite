@@ -1185,10 +1185,14 @@ struct Vm::Impl {
   void AnalyzeFastKernels() noexcept;
   [[nodiscard]] bool TryAnalyzePointAndJoinKernels() noexcept;
   [[nodiscard]] bool TryAnalyzePeekCompositeIndexRangeAgg() noexcept;
+  [[nodiscard]] bool TryAnalyzePeekOrderedIndexGroupBy() noexcept;
+  [[nodiscard]] bool TryAnalyzePeekIndexNestedLoopJoinGroupBy() noexcept;
   [[nodiscard]] bool TryAnalyzeWriteKernels() noexcept;
   [[nodiscard]] bool TryAnalyzeJoinFilterWindowKernels() noexcept;
   [[nodiscard]] bool TryRunZeroPinPointLookupFast(VmStep& step_out) noexcept;
   [[nodiscard]] bool TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept;
+  [[nodiscard]] bool TryRunZeroPinOrderedGroupByFast(VmStep& step_out) noexcept;
+  [[nodiscard]] bool TryRunZeroPinJoinGroupByFast(VmStep& step_out) noexcept;
   [[nodiscard]] bool TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept;
   [[nodiscard]] Result<std::optional<VmStep>> TryStepFastStream();
   [[nodiscard]] Result<FastKernelOutcome> TryRunFastKernel(std::uint64_t& step_instruction_count);

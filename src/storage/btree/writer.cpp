@@ -455,6 +455,34 @@ Result<bool> BtreeWriterCore::TryBulkBuildInt64Index(
   return *built;
 }
 
+Result<bool> BtreeWriterCore::TryBulkBuildRealIndex(
+    PageNumber root_page, std::span<const BulkIndexRealPair> sorted_pairs) {
+  auto active = CheckActive();
+  if (!active.has_value()) {
+    return std::unexpected(std::move(active.error()));
+  }
+  if (!geometry_.has_value() || database_->HasCursors(root_page) ||
+      record_options_.schema_format != RecordSchemaFormat::Four) {
+    return false;
+  }
+  if (database_->HasCursors(PageNumber{1})) {
+    auto saved = database_->SaveCursors(PageNumber{1}, nullptr);
+    if (!saved.has_value()) {
+      return std::unexpected(std::move(saved.error()));
+    }
+  }
+  const DatabaseHeader* const hdr = pager_->header();
+  if (hdr == nullptr || hdr->largest_root_page().value() != 0U) {
+    return false;
+  }
+  auto built =
+      btree_internal::TryBulkBuildSortedRealIndex(*pager_, root_page, *geometry_, sorted_pairs);
+  if (!built.has_value()) {
+    return std::unexpected(std::move(built.error()));
+  }
+  return *built;
+}
+
 Result<WritableCursor> BtreeWriterCore::OpenTableCursor(MutationPageOwner& owner,
                                                         PageNumber root_page) const {
   auto page_geometry = geometry();
@@ -785,6 +813,14 @@ Result<bool> BtreeWriteSession::TryBulkBuildInt64Index(
     return std::unexpected(Misuse("B-tree write session is moved from"));
   }
   return core_->TryBulkBuildInt64Index(root_page, sorted_pairs);
+}
+
+Result<bool> BtreeWriteSession::TryBulkBuildRealIndex(
+    PageNumber root_page, std::span<const BulkIndexRealPair> sorted_pairs) {
+  if (core_ == nullptr) {
+    return std::unexpected(Misuse("B-tree write session is moved from"));
+  }
+  return core_->TryBulkBuildRealIndex(root_page, sorted_pairs);
 }
 
 Result<IndexBtreeWriter> BtreeWriteSession::OpenIndexBtreeForEpoch(

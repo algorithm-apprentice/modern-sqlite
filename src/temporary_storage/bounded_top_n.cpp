@@ -660,13 +660,32 @@ std::optional<TopNInt64Threshold> BoundedTopN::TryGetInt64RejectThreshold() cons
     return std::nullopt;
   }
   const Impl::HeapBackend& hb = *impl_->heap;
-  if (!hb.single_key || hb.entries.size() != impl_->maximum_records ||
+  if (hb.entries.size() != impl_->maximum_records ||
       hb.entries[0].fast_key.kind != Impl::FastKeyKind::Integer) {
     return std::nullopt;
   }
   return TopNInt64Threshold{
       .descending = hb.single_int_desc,
+      .multi_key = !hb.single_key,
       .worst_key = hb.entries[0].fast_key.int_val,
+  };
+}
+
+std::optional<TopNRealThreshold> BoundedTopN::TryGetRealRejectThreshold() const noexcept {
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::Writing || !impl_->heap.has_value() ||
+      impl_->maximum_records == 0U ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
+    return std::nullopt;
+  }
+  const Impl::HeapBackend& hb = *impl_->heap;
+  if (hb.entries.size() != impl_->maximum_records ||
+      hb.entries[0].fast_key.kind != Impl::FastKeyKind::Real) {
+    return std::nullopt;
+  }
+  return TopNRealThreshold{
+      .descending = hb.single_int_desc,
+      .multi_key = !hb.single_key,
+      .worst_key = hb.entries[0].fast_key.real_val,
   };
 }
 

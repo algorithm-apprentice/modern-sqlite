@@ -60,6 +60,13 @@ struct BulkIndexInt64Pair {
   std::int64_t rowid = 0;
 };
 
+struct BulkIndexRealPair {
+  double key = 0.0;
+  std::int64_t int_key = 0;
+  std::int64_t rowid = 0;
+  bool is_integer = false;
+};
+
 class BtreeWriteSession final {
  public:
   [[nodiscard]] static Result<BtreeWriteSession> Open(BtreeDatabase& database);
@@ -83,6 +90,8 @@ class BtreeWriteSession final {
   [[nodiscard]] bool TryValidateTableWriteRootFast(PageNumber root_page) noexcept;
   [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
       PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs);
+  [[nodiscard]] Result<bool> TryBulkBuildRealIndex(PageNumber root_page,
+                                                   std::span<const BulkIndexRealPair> sorted_pairs);
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
   [[nodiscard]] Status DropBtree(PageNumber root_page);

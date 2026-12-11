@@ -646,5 +646,46 @@ TEST(AutoVacuumTest, UnfilteredDeleteFastTruncateSavepointAndIncrementalVacuum) 
   ExpectCleanStorageInspection(tmp.path_str(), true, 1U);
 }
 
+TEST(AutoVacuumTest, BatchedIncrementalVacuumLargeTreeAndSecondaryIndexIntegrity) {
+  const TempDbPath tmp{"batched_inc_vac"};
+  {
+    auto opened =
+        WriteSession::Open(tmp.path_str(), WriteSessionOptions{.create_if_missing = true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    WriteSession& db = *opened;
+
+    Exec(db, "PRAGMA auto_vacuum = INCREMENTAL");
+    Exec(db, "CREATE TABLE big(id INTEGER PRIMARY KEY, tag TEXT, pad BLOB)");
+    Exec(db, "CREATE INDEX idx_big_tag ON big(tag)");
+
+    for (int cycle = 0; cycle < 2; ++cycle) {
+      Exec(db, "DELETE FROM big");
+      Exec(db, "PRAGMA incremental_vacuum");
+      Exec(db, "BEGIN");
+      for (int i = 1; i <= 300; ++i) {
+        Exec(db, "INSERT INTO big VALUES (" + std::to_string(i) + ", 't_" + std::to_string(i % 40) +
+                     "', zeroblob(1500))");
+      }
+      Exec(db, "COMMIT");
+      const std::int64_t pages_peak = QueryInt(db, "PRAGMA page_count");
+      ASSERT_GT(pages_peak, 80);
+
+      Exec(db, "DELETE FROM big WHERE id > 60");
+      const std::int64_t free_after_del = QueryInt(db, "PRAGMA freelist_count");
+      EXPECT_GT(free_after_del, 50);
+
+      // Partial batched vacuum then full batched vacuum.
+      Exec(db, "PRAGMA incremental_vacuum(15)");
+      EXPECT_EQ(QueryInt(db, "PRAGMA freelist_count"), free_after_del - 15);
+      Exec(db, "PRAGMA incremental_vacuum");
+      EXPECT_EQ(QueryInt(db, "PRAGMA freelist_count"), 0);
+      EXPECT_LT(QueryInt(db, "PRAGMA page_count"), pages_peak / 2);
+      EXPECT_EQ(QueryInt(db, "SELECT count(*) FROM big"), 60);
+      EXPECT_EQ(QueryText(db, "PRAGMA integrity_check"), "ok");
+    }
+  }
+  ExpectCleanStorageInspection(tmp.path_str(), true, 1U);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

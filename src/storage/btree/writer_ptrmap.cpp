@@ -455,7 +455,8 @@ Status RemovePageFromFreelist(MutationPageOwner& owner, BtreePageGeometry geomet
         return {};
       }
 
-      for (std::size_t i = 0U; i < leaf_count; ++i) {
+      for (std::size_t rev = leaf_count; rev > 0U; --rev) {
+        const std::size_t i = rev - 1U;
         auto leaf = trunk->leaf_page(i);
         if (!leaf.has_value()) {
           return fail(std::move(leaf.error()));
@@ -497,8 +498,9 @@ Status RemovePageFromFreelist(MutationPageOwner& owner, BtreePageGeometry geomet
   }
 }
 
-Status RelocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageNumber from_page,
-                         PageNumber to_page) {
+Status RelocateBtreePageWithScratch(MutationPageOwner& owner, BtreePageGeometry geometry,
+                                    PageNumber from_page, PageNumber to_page,
+                                    MutableByteView page_copy) {
   if (from_page == to_page) {
     return {};
   }
@@ -518,8 +520,7 @@ Status RelocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, P
     }
     const PageNumber parent_page = *entry->parent;
 
-    // Copy full page image out of from_page into a scratch buffer, then into to_page.
-    ByteBuffer page_copy{geometry.page_size()};
+    // Copy full page image out of from_page into the reusable scratch buffer, then into to_page.
     {
       const bool from_owned = owner.Find(from_page).has_value();
       auto from_slot = OwnRead(owner, from_page);
@@ -531,8 +532,7 @@ Status RelocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, P
       if (!from_frame.has_value()) {
         return fail(std::move(from_frame.error()));
       }
-      std::memcpy(page_copy.mutable_view().data(), from_frame->get().bytes().data(),
-                  geometry.page_size().value());
+      std::memcpy(page_copy.data(), from_frame->get().bytes().data(), geometry.page_size().value());
     }
     {
       const bool to_owned = owner.Find(to_page).has_value();
@@ -546,7 +546,7 @@ Status RelocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, P
         return fail(std::move(to_bytes.error()));
       }
       owner.NoteMutation();
-      std::memcpy(to_bytes->data(), page_copy.view().data(), geometry.page_size().value());
+      std::memcpy(to_bytes->data(), page_copy.data(), geometry.page_size().value());
     }
 
     // Record to_page's pointer-map entry matching from_page's role & parent.
@@ -635,13 +635,14 @@ Status RelocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, P
     }
 
     // Update pointer-map entries of children or next overflow page owned by the moved page.
+    const ByteView copied_view{page_copy.data(), page_copy.size()};
     if (entry->type == PointerMapType::BtreeChild) {
-      if (auto st = UpdatePageOwnedPointerMaps(owner, geometry, to_page, page_copy.view());
+      if (auto st = UpdatePageOwnedPointerMaps(owner, geometry, to_page, copied_view);
           !st.has_value()) {
         return fail(std::move(st.error()));
       }
     } else {
-      const std::uint32_t next_ovfl = Load32(page_copy.view(), 0U);
+      const std::uint32_t next_ovfl = Load32(copied_view, 0U);
       if (next_ovfl != 0U) {
         if (auto st = PutPointerMapEntry(owner, geometry, PageNumber{next_ovfl},
                                          PointerMapType::LaterOverflow, to_page);
@@ -653,6 +654,17 @@ Status RelocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, P
     return {};
   } catch (const std::bad_alloc&) {
     return fail(Error::OutOfMemory());
+  }
+}
+
+Status RelocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry, PageNumber from_page,
+                         PageNumber to_page) {
+  try {
+    ByteBuffer page_copy{geometry.page_size()};
+    return RelocateBtreePageWithScratch(owner, geometry, from_page, to_page,
+                                        page_copy.mutable_view());
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
   }
 }
 
@@ -916,119 +928,136 @@ Result<std::uint32_t> RunIncrementalVacuumPages(Pager& pager, BtreeDatabase* dat
   }
 
   std::uint32_t freed_pages = 0U;
-  while (max_pages == 0U || freed_pages < max_pages) {
-    std::uint32_t new_page_count = 0U;
-    bool did_step = false;
-    {
-      MutationPageOwner owner{pager, database};
-      auto p1_read_slot = OwnRead(owner, PageNumber{1U});
-      if (!p1_read_slot.has_value()) {
-        return std::unexpected(std::move(p1_read_slot.error()));
-      }
-      auto p1_frame = owner.Frame(*p1_read_slot);
-      if (!p1_frame.has_value()) {
-        return std::unexpected(std::move(p1_frame.error()));
-      }
-      const std::uint32_t free_count = Load32(p1_frame->get().bytes(), kHeaderFreelistCountOffset);
-      if (free_count == 0U) {
-        break;
-      }
+  std::uint32_t logical_page_count = pager.page_count();
+  std::optional<ByteBuffer> page_copy;
+  try {
+    page_copy.emplace(geometry.page_size());
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+  {
+    MutationPageOwner owner{pager, database};
+    auto p1_slot = OwnRead(owner, PageNumber{1U});
+    if (!p1_slot.has_value()) {
+      return std::unexpected(std::move(p1_slot.error()));
+    }
+    bool p1_promoted = false;
+    const std::uint64_t checkpoint = owner.mutation_sequence();
+    const auto fail = [&owner, checkpoint](Error error) -> Result<std::uint32_t> {
+      owner.MarkRollbackRequiredAfter(error.code(), checkpoint);
+      return std::unexpected(std::move(error));
+    };
 
-      std::uint32_t last_pg = pager.page_count();
-      while (last_pg > 1U) {
-        auto special = IsPointerMapOrLocking(PageNumber{last_pg}, geometry);
-        if (!special.has_value()) {
-          return std::unexpected(std::move(special.error()));
+    try {
+      while (max_pages == 0U || freed_pages < max_pages) {
+        auto p1_frame = owner.Frame(*p1_slot);
+        if (!p1_frame.has_value()) {
+          return fail(std::move(p1_frame.error()));
         }
-        if (!*special) {
+        const std::uint32_t free_count =
+            Load32(p1_frame->get().bytes(), kHeaderFreelistCountOffset);
+        if (free_count == 0U) {
           break;
         }
-        --last_pg;
-      }
-      if (last_pg <= 1U) {
-        break;
-      }
 
-      auto entry = GetPointerMapEntry(owner, geometry, PageNumber{last_pg});
-      if (!entry.has_value()) {
-        return std::unexpected(std::move(entry.error()));
-      }
-      if (entry->type == PointerMapType::RootPage) {
-        break;
-      }
-
-      const std::uint64_t checkpoint = owner.mutation_sequence();
-      const auto fail = [&owner, checkpoint](Error error) -> Result<std::uint32_t> {
-        owner.MarkRollbackRequiredAfter(error.code(), checkpoint);
-        return std::unexpected(std::move(error));
-      };
-
-      if (entry->type == PointerMapType::FreePage) {
-        if (auto removed = RemovePageFromFreelist(owner, geometry, PageNumber{last_pg});
-            !removed.has_value()) {
-          return fail(std::move(removed.error()));
+        std::uint32_t last_pg = logical_page_count;
+        while (last_pg > 1U) {
+          auto special = IsPointerMapOrLocking(PageNumber{last_pg}, geometry);
+          if (!special.has_value()) {
+            return fail(std::move(special.error()));
+          }
+          if (!*special) {
+            break;
+          }
+          --last_pg;
         }
-      } else {
-        auto dest = AllocateBtreePage(owner, geometry);
-        if (!dest.has_value()) {
-          return fail(std::move(dest.error()));
-        }
-        const TemporaryOwnedPage dest_lease{owner, dest->page_number, true};
-        if (dest->page_number.value() >= last_pg) {
-          return fail(Corruption("incremental vacuum allocated destination beyond tail page"));
-        }
-        if (auto relocated =
-                RelocateBtreePage(owner, geometry, PageNumber{last_pg}, dest->page_number);
-            !relocated.has_value()) {
-          return fail(std::move(relocated.error()));
-        }
-      }
-
-      new_page_count = last_pg - 1U;
-      while (new_page_count > 1U) {
-        auto special = IsPointerMapOrLocking(PageNumber{new_page_count}, geometry);
-        if (!special.has_value()) {
-          return fail(std::move(special.error()));
-        }
-        if (!*special) {
+        if (last_pg <= 1U) {
           break;
         }
-        --new_page_count;
+
+        auto entry = GetPointerMapEntry(owner, geometry, PageNumber{last_pg});
+        if (!entry.has_value()) {
+          return fail(std::move(entry.error()));
+        }
+        if (entry->type == PointerMapType::RootPage) {
+          break;
+        }
+
+        if (entry->type == PointerMapType::FreePage) {
+          if (auto removed = RemovePageFromFreelist(owner, geometry, PageNumber{last_pg});
+              !removed.has_value()) {
+            return fail(std::move(removed.error()));
+          }
+        } else {
+          auto dest = AllocateBtreePage(owner, geometry);
+          if (!dest.has_value()) {
+            return fail(std::move(dest.error()));
+          }
+          const TemporaryOwnedPage dest_lease{owner, dest->page_number, true};
+          if (dest->page_number.value() >= last_pg) {
+            return fail(Corruption("incremental vacuum allocated destination beyond tail page"));
+          }
+          if (auto relocated =
+                  RelocateBtreePageWithScratch(owner, geometry, PageNumber{last_pg},
+                                               dest->page_number, page_copy->mutable_view());
+              !relocated.has_value()) {
+            return fail(std::move(relocated.error()));
+          }
+        }
+
+        std::uint32_t new_page_count = last_pg - 1U;
+        while (new_page_count > 1U) {
+          auto special = IsPointerMapOrLocking(PageNumber{new_page_count}, geometry);
+          if (!special.has_value()) {
+            return fail(std::move(special.error()));
+          }
+          if (!*special) {
+            break;
+          }
+          --new_page_count;
+        }
+
+        if (!p1_promoted) {
+          auto p1_write = owner.Promote(*p1_slot);
+          if (!p1_write.has_value()) {
+            return fail(std::move(p1_write.error()));
+          }
+          p1_promoted = true;
+        }
+        logical_page_count = new_page_count;
+        ++freed_pages;
       }
 
-      auto p1_write = owner.Promote(*p1_read_slot);
-      if (!p1_write.has_value()) {
-        return fail(std::move(p1_write.error()));
-      }
-      auto p1_bytes = owner.MutableBytes(*p1_read_slot);
-      if (!p1_bytes.has_value()) {
-        return fail(std::move(p1_bytes.error()));
-      }
-      owner.NoteMutation();
-      Store32(*p1_bytes, kHeaderPageCountOffset, new_page_count);
-      const std::uint32_t largest_root = Load32(*p1_bytes, kHeaderLargestRootOffset);
-      if (largest_root > new_page_count) {
-        auto resynced = FindLargestRootAtOrBelow(owner, geometry, new_page_count);
-        if (!resynced.has_value()) {
-          return fail(std::move(resynced.error()));
-        }
-        p1_bytes = owner.MutableBytes(*p1_read_slot);
+      if (freed_pages > 0U) {
+        auto p1_bytes = owner.MutableBytes(*p1_slot);
         if (!p1_bytes.has_value()) {
           return fail(std::move(p1_bytes.error()));
         }
-        Store32(*p1_bytes, kHeaderLargestRootOffset, resynced->value());
+        owner.NoteMutation();
+        Store32(*p1_bytes, kHeaderPageCountOffset, logical_page_count);
+        const std::uint32_t largest_root = Load32(*p1_bytes, kHeaderLargestRootOffset);
+        if (largest_root > logical_page_count) {
+          auto resynced = FindLargestRootAtOrBelow(owner, geometry, logical_page_count);
+          if (!resynced.has_value()) {
+            return fail(std::move(resynced.error()));
+          }
+          p1_bytes = owner.MutableBytes(*p1_slot);
+          if (!p1_bytes.has_value()) {
+            return fail(std::move(p1_bytes.error()));
+          }
+          Store32(*p1_bytes, kHeaderLargestRootOffset, resynced->value());
+        }
       }
-      did_step = true;
+    } catch (const std::bad_alloc&) {
+      return fail(Error::OutOfMemory());
     }
+  }
 
-    if (!did_step) {
-      break;
-    }
-    if (auto shrunk = pager.ShrinkPageCount(new_page_count); !shrunk.has_value()) {
+  if (freed_pages > 0U) {
+    if (auto shrunk = pager.ShrinkPageCount(logical_page_count); !shrunk.has_value()) {
       pager.ReportWriteCoordinatorFailure(shrunk.error().code());
       return std::unexpected(std::move(shrunk.error()));
     }
-    ++freed_pages;
   }
   return freed_pages;
 }

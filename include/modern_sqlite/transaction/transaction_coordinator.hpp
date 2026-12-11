@@ -99,6 +99,8 @@ class TransactionWriter final {
   [[nodiscard]] bool TryValidateTableWriteRootFast(PageNumber root_page) noexcept;
   [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
       PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs);
+  [[nodiscard]] Result<bool> TryBulkBuildRealIndex(PageNumber root_page,
+                                                   std::span<const BulkIndexRealPair> sorted_pairs);
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
   [[nodiscard]] Status DropBtree(PageNumber root_page);

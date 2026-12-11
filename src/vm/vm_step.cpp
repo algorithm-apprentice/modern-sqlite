@@ -122,6 +122,22 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         return false;
       }
     }
+    if (fast_kernels_.kind == vm_detail::FastKernelKind::PeekOrderedIndexGroupBy) {
+      if (TryRunZeroPinOrderedGroupByFast(step_out)) {
+        return true;
+      }
+      if (pending_fast_error_.has_value()) {
+        return false;
+      }
+    }
+    if (fast_kernels_.kind == vm_detail::FastKernelKind::PeekIndexNestedLoopJoinGroupBy) {
+      if (TryRunZeroPinJoinGroupByFast(step_out)) {
+        return true;
+      }
+      if (pending_fast_error_.has_value()) {
+        return false;
+      }
+    }
     if ((fast_kernels_.kind == vm_detail::FastKernelKind::FastTablePointInsert ||
          fast_kernels_.kind == vm_detail::FastKernelKind::FastTablePointUpdate) &&
         TryRunZeroPinPointMutationFast(step_out)) {
@@ -233,6 +249,8 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
        fast_kernels_.kind != vm_detail::FastKernelKind::PeekTablePointLookup &&
        fast_kernels_.kind != vm_detail::FastKernelKind::PeekIndexPointLookup &&
        fast_kernels_.kind != vm_detail::FastKernelKind::PeekCompositeIndexRangeAgg &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::PeekOrderedIndexGroupBy &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::PeekIndexNestedLoopJoinGroupBy &&
        fast_kernels_.kind != vm_detail::FastKernelKind::FastTablePointInsert &&
        fast_kernels_.kind != vm_detail::FastKernelKind::FastTablePointUpdate)
           ? (instructions + fast_kernels_.entry_pc)
