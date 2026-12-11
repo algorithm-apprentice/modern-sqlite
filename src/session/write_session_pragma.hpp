@@ -2,8 +2,11 @@
 #define MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_PRAGMA_HPP_
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -52,6 +55,13 @@ struct PragmaExecutionContext {
 };
 
 [[nodiscard]] std::vector<ResultColumnMetadata> PragmaResultColumns(const BoundPragma& pragma);
+
+[[nodiscard]] Result<std::vector<std::string>> RunLiveIntegrityCheck(
+    Pager& pager, BtreeDatabase& database, CatalogSnapshotPtr catalog,
+    std::uint64_t catalog_generation, TemporaryStorageFactory* temporary_storage,
+    const std::atomic<bool>* interrupted, std::size_t max_errors, bool full_check,
+    const std::optional<std::string>& target, const SessionRegistrationSnapshot* registrations,
+    std::uint16_t database_index = kMainDatabaseIndex, BtreeDatabase* main_database = nullptr);
 
 [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> ExecutePragma(
     const BoundPragma& pragma, const PragmaExecutionContext& ctx);

@@ -15,6 +15,7 @@ BTREE_WRITER_TESTS = (
 MARKER = "BYTE_VECTOR_RESIZABLE_SCRATCH"
 RAW_BYTE_VECTOR = "std::vector<std::byte>"
 MAX_PRODUCTION_CPP_LINES = 2500
+MAX_PRODUCTION_HPP_LINES = 2200
 
 # Acyclic CMake layer DAG matching docs/architecture.md and CMakeLists.txt.
 # Each layer maps to the exact set of direct+transitive lower layers its sources/headers may include.
@@ -328,6 +329,14 @@ def check_production_tu_line_limits() -> list[str]:
                 f"{path.relative_to(ROOT).as_posix()}: {line_count} lines exceeds "
                 f"the {MAX_PRODUCTION_CPP_LINES}-line translation unit limit"
             )
+    for root in (ROOT / "include/modern_sqlite", ROOT / "src"):
+        for path in sorted(root.rglob("*.hpp")):
+            line_count = len(path.read_text(encoding="utf-8").splitlines())
+            if line_count > MAX_PRODUCTION_HPP_LINES:
+                errors.append(
+                    f"{path.relative_to(ROOT).as_posix()}: {line_count} lines exceeds "
+                    f"the {MAX_PRODUCTION_HPP_LINES}-line header limit"
+                )
     return errors
 
 
