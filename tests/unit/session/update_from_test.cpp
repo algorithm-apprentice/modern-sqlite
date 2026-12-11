@@ -964,5 +964,259 @@ TEST(UpdateFromAndAliases, Round2EdgeCasesDqsIgnoreNestedAggAndDupQualTopologies
   EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(session, "PRAGMA integrity_check"));
 }
 
+TEST(UpdateFromAndAliases, StandardSqlParenthesizedUsingAndNaturalJoins) {
+  const TempDatabase db{"paren_using_std_sql"};
+  auto session = Must(WriteSession::Open(db.path().string()));
+
+  Exec(session, "CREATE TABLE s0(m INT, v0 TEXT)");
+  Exec(session, "CREATE TABLE s0k(m INT, k INT)");
+  Exec(session, "CREATE TABLE s1(k INT, a TEXT)");
+  Exec(session, "CREATE TABLE s2(k INT, b TEXT)");
+  Exec(session, "CREATE TABLE s3(k INT, c TEXT)");
+  Exec(session, "CREATE TABLE s4(k INT, d TEXT)");
+  Exec(session, "CREATE TEMP TABLE t2(k INT, tb TEXT)");
+  Exec(session, "INSERT INTO s0 VALUES (1, 'm1'), (2, 'm2'), (3, 'm3'), (4, 'm4')");
+  Exec(session, "INSERT INTO s0k VALUES (1, 1), (2, 2), (3, 3), (4, 4)");
+  Exec(session, "INSERT INTO s1 VALUES (1, 'a1'), (2, 'a2')");
+  Exec(session, "INSERT INTO s2 VALUES (2, 'b2'), (3, 'b3')");
+  Exec(session, "INSERT INTO s3 VALUES (1, 'c1'), (3, 'c3')");
+  Exec(session, "INSERT INTO s4 VALUES (2, 'd2'), (3, 'd3')");
+  Exec(session, "INSERT INTO temp.t2 VALUES (2, 'tb2'), (3, 'tb3')");
+  Exec(session, "CREATE VIEW v1 AS SELECT k, a FROM s1");
+
+  // 1. Parenthesized RIGHT / FULL / LEFT / INNER / NATURAL USING joins:
+  //    merged unqualified `k`, physical `s1.k`, physical `s2.k`, `*`, `s1.*`, `s2.*`.
+  EXPECT_EQ((std::vector<std::string>{"2|2|2|a2|b2", "3|NULL|3|NULL|b3"}),
+            QueryRows(session,
+                      "SELECT k, s1.k, s2.k, a, b FROM s0 "
+                      "JOIN (s1 RIGHT JOIN s2 USING(k)) ON s0.m = s2.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2|m2|2|a2|b2", "3|m3|3|NULL|b3"}),
+            QueryRows(session,
+                      "SELECT * FROM s0 "
+                      "JOIN (s1 RIGHT JOIN s2 USING(k)) ON s0.m = s2.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2|a2|2|b2", "NULL|NULL|3|b3"}),
+            QueryRows(session,
+                      "SELECT s1.*, s2.* FROM s0 "
+                      "JOIN (s1 RIGHT JOIN s2 USING(k)) ON s0.m = s2.k ORDER BY s0.m"));
+
+  EXPECT_EQ((std::vector<std::string>{"1|1|NULL|a1|NULL", "2|2|2|a2|b2", "3|NULL|3|NULL|b3"}),
+            QueryRows(session,
+                      "SELECT k, s1.k, s2.k, a, b FROM s0 "
+                      "JOIN (s1 FULL JOIN s2 USING(k)) ON s0.m = k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"1|1|NULL|a1|NULL", "2|2|2|a2|b2"}),
+            QueryRows(session,
+                      "SELECT k, s1.k, s2.k, a, b FROM s0 "
+                      "JOIN (s1 LEFT JOIN s2 USING(k)) ON s0.m = s1.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2|2|2|a2|b2"}),
+            QueryRows(session,
+                      "SELECT k, s1.k, s2.k, a, b FROM s0 "
+                      "JOIN (s1 LEFT JOIN s2 USING(k)) ON s0.m = s2.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2|2|2|a2|b2", "3|NULL|3|NULL|b3"}),
+            QueryRows(session,
+                      "SELECT k, s1.k, s2.k, a, b FROM s0 "
+                      "JOIN (s1 NATURAL RIGHT JOIN s2) ON s0.m = s2.k ORDER BY s0.m"));
+
+  // 2. Outer LEFT / FULL / USING / NATURAL referencing inner parenthesized USING join.
+  EXPECT_EQ((std::vector<std::string>{
+                "1|NULL|NULL|NULL|NULL|NULL",
+                "2|2|2|2|a2|b2",
+                "3|3|NULL|3|NULL|b3",
+                "4|NULL|NULL|NULL|NULL|NULL",
+            }),
+            QueryRows(session,
+                      "SELECT s0.m, k, s1.k, s2.k, a, b FROM s0 "
+                      "LEFT JOIN (s1 RIGHT JOIN s2 USING(k)) ON s0.m = s2.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{
+                "1|1|NULL|1|a1|NULL|c1",
+                "2|2|2|NULL|a2|b2|NULL",
+                "3|NULL|3|3|NULL|b3|c3",
+            }),
+            QueryRows(session,
+                      "SELECT k, s1.k, s2.k, s3.k, a, b, c FROM s3 "
+                      "RIGHT JOIN (s1 FULL JOIN s2 USING(k)) USING(k) ORDER BY k"));
+  EXPECT_EQ((std::vector<std::string>{"1|1|NULL|1", "2|2|2|NULL", "3|NULL|3|3"}),
+            QueryRows(session,
+                      "SELECT k, s1.k, s2.k, s3.k FROM s3 "
+                      "NATURAL FULL JOIN (s1 NATURAL FULL JOIN s2) ORDER BY k"));
+
+  // 3. Multi-level nested parenthesized USING joins, views, CTEs, derived subqueries.
+  EXPECT_EQ((std::vector<std::string>{"1|NULL|NULL|1|NULL", "2|2|2|NULL|2", "3|NULL|3|3|3"}),
+            QueryRows(session,
+                      "SELECT k, s1.k, s2.k, s3.k, s4.k FROM s0 "
+                      "JOIN (((s1 RIGHT JOIN s2 USING(k)) FULL JOIN s3 USING(k)) "
+                      "LEFT JOIN s4 USING(k)) ON s0.m = k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2|2|2|c2|b2", "3|NULL|3|NULL|b3"}),
+            QueryRows(session,
+                      "WITH c(k, cv) AS (VALUES (1, 'c1'), (2, 'c2')) "
+                      "SELECT k, c.k, s2.k, cv, b FROM s0 "
+                      "JOIN (c RIGHT JOIN s2 USING(k)) ON s0.m = s2.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2|2|2|a2|b2", "3|NULL|3|NULL|b3"}),
+            QueryRows(session,
+                      "SELECT k, v1.k, s2.k, a, b FROM s0 "
+                      "JOIN (v1 RIGHT JOIN s2 USING(k)) ON s0.m = s2.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2|2", "NULL|3"}),
+            QueryRows(session,
+                      "SELECT q.k, s2.k FROM s0 "
+                      "JOIN ((SELECT k, a FROM s1) q RIGHT JOIN s2 USING(k)) "
+                      "ON s0.m = s2.k ORDER BY s0.m"));
+
+  // 4. Schema-qualified inner tables (main vs temp) and aliased parenthesized joins
+  //    (including outer alias colliding with an inner table name).
+  EXPECT_EQ((std::vector<std::string>{"2|2", "NULL|3"}),
+            QueryRows(session,
+                      "SELECT main.s1.k, temp.t2.k FROM s0 "
+                      "JOIN (main.s1 RIGHT JOIN temp.t2 USING(k)) "
+                      "ON s0.m = temp.t2.k ORDER BY s0.m"));
+  EXPECT_FALSE(TryExec(session,
+                       "SELECT temp.s2.k FROM s0 "
+                       "JOIN (main.s1 RIGHT JOIN main.s2 USING(k)) ON s0.m = main.s2.k")
+                   .has_value());
+  EXPECT_EQ((std::vector<std::string>{"2|2|2", "NULL|3|3"}),
+            QueryRows(session,
+                      "SELECT s1.k, s2.k, p.k FROM s0 "
+                      "JOIN (s1 RIGHT JOIN s2 USING(k)) AS p ON s0.m = p.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2|2|b2", "NULL|3|b3"}),
+            QueryRows(session,
+                      "SELECT s1.k, s2.k, s1.b FROM (s1 RIGHT JOIN s2 USING(k)) AS s1 ORDER BY k"));
+  EXPECT_FALSE(TryExec(session, "SELECT s1.k FROM s0 JOIN (s1 RIGHT JOIN s1 USING(k)) ON s0.m = k")
+                   .has_value());
+
+  // 5. Correlated subquery, GROUP BY, and window functions referencing physical inner USING cols.
+  EXPECT_EQ((std::vector<std::string>{"1|1:-1", "2|2:2", "3|-1:3"}),
+            QueryRows(session,
+                      "SELECT s0.m, (SELECT coalesce(s1.k, -1) || ':' || coalesce(s2.k, -1)) "
+                      "FROM s0 JOIN (s1 FULL JOIN s2 USING(k)) ON s0.m = k ORDER BY s0.m"));
+
+  // 6. UPDATE ... FROM with parenthesized RIGHT / FULL / nested / outer-USING / duplicate-qual.
+  Exec(session, "CREATE TABLE dst(id INTEGER PRIMARY KEY, a INT, b INT, c INT)");
+  Exec(session, "INSERT INTO dst VALUES (1, 0, 0, 0), (2, 0, 0, 0), (3, 0, 0, 0), (4, 0, 0, 0)");
+  Exec(session,
+       "UPDATE dst SET a = coalesce(s1.k, -1), b = coalesce(s2.k, -1), c = coalesce(k, -1) "
+       "FROM s0 JOIN (s1 RIGHT JOIN s2 USING(k)) ON s0.m = s2.k WHERE dst.id = s0.m");
+  EXPECT_EQ((std::vector<std::string>{"1|0|0|0", "2|2|2|2", "3|-1|3|3", "4|0|0|0"}),
+            QueryRows(session, "SELECT id, a, b, c FROM dst ORDER BY id"));
+
+  Exec(session, "UPDATE dst SET a = 0, b = 0, c = 0");
+  Exec(session,
+       "UPDATE dst SET (a, b, c) = "
+       "(SELECT coalesce(s1.k, -1), coalesce(s2.k, -1), coalesce(k, -1)) "
+       "FROM s0k FULL JOIN (s1 FULL JOIN s2 USING(k)) USING(k) WHERE dst.id = k");
+  EXPECT_EQ((std::vector<std::string>{"1|1|-1|1", "2|2|2|2", "3|-1|3|3", "4|-1|-1|4"}),
+            QueryRows(session, "SELECT id, a, b, c FROM dst ORDER BY id"));
+
+  Exec(session, "UPDATE dst SET a = 0, b = 0, c = 0");
+  Exec(session,
+       "UPDATE dst SET (a, b, c) = "
+       "(SELECT coalesce(s1.k, -1), coalesce(s2.k, -1), coalesce(s3.k, -1)) "
+       "FROM s0 JOIN ((s1 RIGHT JOIN s2 USING(k)) FULL JOIN s3 USING(k)) ON s0.m = k "
+       "WHERE dst.id = s0.m");
+  EXPECT_EQ((std::vector<std::string>{"1|-1|-1|1", "2|2|2|-1", "3|-1|3|3", "4|0|0|0"}),
+            QueryRows(session, "SELECT id, a, b, c FROM dst ORDER BY id"));
+
+  Exec(session, "CREATE TABLE s_dup_u(d INT, x INT)");
+  Exec(session, "INSERT INTO s_dup_u VALUES (1, 99), (2, 88), (3, 77)");
+  Exec(session, "UPDATE dst SET a = 0, b = 0, c = 0");
+  Exec(session,
+       "UPDATE dst SET (a, b, c) = (SELECT coalesce(s1.k, -1), coalesce(s2.k, -1), dst.x) "
+       "FROM s0 JOIN (s1 RIGHT JOIN s2 USING(k)) ON s0.m = s2.k, s_dup_u AS dst "
+       "WHERE dst.id = s0.m AND dst.d = s0.m");
+  EXPECT_EQ((std::vector<std::string>{"1|0|0|0", "2|2|2|88", "3|-1|3|77", "4|0|0|0"}),
+            QueryRows(session, "SELECT id, a, b, c FROM dst ORDER BY id"));
+
+  // 7. Regression tests for outer-alias collision wildcards (`s1.*` on `AS s1`),
+  //    same-named outer+inner USING equivalence, multi-column USING, derived/view wrappers,
+  //    and UPDATE ... FROM outer FULL JOIN propagation (`outer_joined_cols`).
+  EXPECT_EQ((std::vector<std::string>{"2|a2", "NULL|NULL"}),
+            QueryRows(session,
+                      "SELECT s1.* FROM s0 JOIN (s1 RIGHT JOIN s2 USING(k)) AS s1 "
+                      "ON s0.m = s2.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"1|a1", "2|a2"}),
+            QueryRows(session,
+                      "SELECT s1.* FROM s0 JOIN (s1 LEFT JOIN s2 USING(k)) AS s1 "
+                      "ON s0.m = s1.k ORDER BY s0.m"));
+  EXPECT_EQ((std::vector<std::string>{"2"}),
+            QueryRows(session, "SELECT s1.k FROM s1 JOIN (s1 RIGHT JOIN s2 USING(k)) USING(k)"));
+  EXPECT_EQ((std::vector<std::string>{"2", "3"}),
+            QueryRows(session,
+                      "SELECT s2.k FROM s2 JOIN (s1 RIGHT JOIN s2 USING(k)) USING(k) ORDER BY 1"));
+  EXPECT_EQ((std::vector<std::string>{"2"}),
+            QueryRows(session, "SELECT s2.k FROM s2 JOIN (s1 LEFT JOIN s2 USING(k)) USING(k)"));
+  EXPECT_EQ((std::vector<std::string>{"2", "NULL"}),
+            QueryRows(session,
+                      "SELECT s1.k FROM s1 RIGHT JOIN (s1 RIGHT JOIN s2 USING(k)) USING(k) "
+                      "ORDER BY k"));
+  EXPECT_EQ((std::vector<std::string>{"1", "2", "NULL"}),
+            QueryRows(session,
+                      "SELECT s1.k FROM s1 FULL JOIN (s1 RIGHT JOIN s2 USING(k)) USING(k) "
+                      "ORDER BY k"));
+  EXPECT_EQ((std::vector<std::string>{"NULL", "2", "3"}),
+            QueryRows(session,
+                      "SELECT s2.k FROM s2 FULL JOIN (s1 LEFT JOIN s2 USING(k)) USING(k) "
+                      "ORDER BY k"));
+  EXPECT_EQ((std::vector<std::string>{"2"}),
+            QueryRows(session,
+                      "SELECT s1.k FROM s0 JOIN (s1 RIGHT JOIN s2 USING(k)) ON s0.m = k "
+                      "JOIN s1 USING(k)"));
+  EXPECT_EQ((std::vector<std::string>{"2", "3"}),
+            QueryRows(session,
+                      "SELECT s2.k FROM s0 JOIN (s1 RIGHT JOIN s2 USING(k)) ON s0.m = k "
+                      "JOIN s2 USING(k) ORDER BY 1"));
+
+  // Multi-column USING(k1, k2) and derived table / view wrapping parenthesized USING join.
+  Exec(session, "CREATE TABLE m1(x INT, k1 INT, a TEXT, k2 INT)");
+  Exec(session, "CREATE TABLE m2(k2 INT, b TEXT, k1 INT, y INT)");
+  Exec(session, "INSERT INTO m1 VALUES (10, 1, 'a1', 100), (20, 2, 'a2', 200)");
+  Exec(session, "INSERT INTO m2 VALUES (200, 'b2', 2, 2000), (300, 'b3', 3, 3000)");
+  EXPECT_EQ((std::vector<std::string>{
+                "1|100|1|NULL|100|NULL",
+                "2|200|2|2|200|200",
+                "3|300|NULL|3|NULL|300",
+            }),
+            QueryRows(session,
+                      "SELECT k1, k2, m1.k1, m2.k1, m1.k2, m2.k2 FROM s0 "
+                      "JOIN (m1 FULL JOIN m2 USING(k1, k2)) ON s0.m = k1 ORDER BY s0.m"));
+  EXPECT_EQ(
+      (std::vector<std::string>{"20|2|a2|200|200|b2|2|2000", "NULL|NULL|NULL|NULL|300|b3|3|3000"}),
+      QueryRows(session,
+                "SELECT * FROM (SELECT m1.*, m2.* FROM s0 "
+                "JOIN (m1 RIGHT JOIN m2 USING(k1, k2)) ON s0.m = m2.k1) sub ORDER BY 7"));
+  Exec(session,
+       "CREATE VIEW vp_using AS SELECT k, s1.k AS s1k, s2.k AS s2k FROM s0 "
+       "JOIN (s1 FULL JOIN s2 USING(k)) ON s0.m = k");
+  EXPECT_EQ((std::vector<std::string>{"1|1|NULL", "2|2|2", "3|NULL|3"}),
+            QueryRows(session, "SELECT * FROM vp_using ORDER BY k"));
+
+  // UPDATE ... FROM propagating outer FULL JOIN `joined_value` into left parenthesized LEFT JOIN
+  // (both wildcard path and duplicate-qualifier non-wildcard path, plus nested parens).
+  Exec(session, "UPDATE dst SET a = 0, b = 0, c = 0");
+  Exec(session,
+       "UPDATE dst SET (a, b, c) = "
+       "(SELECT coalesce(s1.k, -1), coalesce(s3.k, -1), coalesce(k, -1)) "
+       "FROM s0 JOIN (s1 LEFT JOIN s2 USING(k)) ON s0.m = s1.k FULL JOIN s3 USING(k) "
+       "WHERE dst.id = k");
+  EXPECT_EQ((std::vector<std::string>{"1|1|1|1", "2|2|-1|2", "3|-1|3|3", "4|0|0|0"}),
+            QueryRows(session, "SELECT id, a, b, c FROM dst ORDER BY id"));
+
+  Exec(session, "UPDATE dst SET a = 0, b = 0, c = 0");
+  Exec(session,
+       "UPDATE dst SET (a, b, c) = "
+       "(SELECT coalesce(s1.k, -1), coalesce(s3.k, -1), coalesce(k, -1)) "
+       "FROM s0 JOIN (s1 LEFT JOIN s2 USING(k)) ON s0.m = s1.k FULL JOIN s3 USING(k), "
+       "s_dup_u AS dst WHERE dst.id = k AND dst.d = k");
+  EXPECT_EQ((std::vector<std::string>{"1|1|1|1", "2|2|-1|2", "3|-1|3|3", "4|0|0|0"}),
+            QueryRows(session, "SELECT id, a, b, c FROM dst ORDER BY id"));
+
+  Exec(session, "UPDATE dst SET a = 0, b = 0, c = 0");
+  Exec(session,
+       "UPDATE dst SET (a, b, c) = "
+       "(SELECT coalesce(s1.k, -1), coalesce(s3.k, -1), coalesce(k, -1)) "
+       "FROM s0 JOIN ((s1 LEFT JOIN s2 USING(k)) FULL JOIN s3 USING(k)) ON s0.m = k "
+       "WHERE dst.id = s0.m");
+  EXPECT_EQ((std::vector<std::string>{"1|1|1|1", "2|2|-1|2", "3|-1|3|3", "4|0|0|0"}),
+            QueryRows(session, "SELECT id, a, b, c FROM dst ORDER BY id"));
+
+  EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(session, "PRAGMA integrity_check"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

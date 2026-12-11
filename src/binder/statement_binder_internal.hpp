@@ -200,6 +200,12 @@ struct RecursiveWorkingTableState {
   std::size_t bound_reference_count = 0;
 };
 
+enum class ParenthesizedColumnVisibility : std::uint8_t {
+  Both = 0,
+  UnqualifiedOnly = 1,
+  QualifiedOnly = 2,
+};
+
 struct TableSourceDefinition {
   BoundSourceKind kind;
   std::optional<TableId> table;
@@ -216,6 +222,8 @@ struct TableSourceDefinition {
   std::optional<std::string> alias;
   std::vector<std::string> subquery_columns{};
   std::vector<std::string> subquery_column_qualifiers{};
+  std::vector<std::string> subquery_column_schemas{};
+  std::vector<ParenthesizedColumnVisibility> subquery_column_visibility{};
 };
 
 struct SourceState {
@@ -231,6 +239,8 @@ struct SourceState {
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
   std::vector<std::string> column_qualifiers{};
+  std::vector<std::string> column_schemas{};
+  std::vector<ParenthesizedColumnVisibility> column_visibility{};
 };
 
 struct SourceBindingScope {
@@ -445,9 +455,20 @@ struct PreparedWildcard {
   std::optional<DecodedNameParts> qualifier{};
 };
 
+struct PreparedParenthesizedColumn {
+  std::size_t owner = 0;
+  std::size_t column = 0;
+  ParenthesizedColumnVisibility visibility = ParenthesizedColumnVisibility::Both;
+  std::string name{};
+  std::string qualifier{};
+  std::string schema{};
+};
+
 struct PreparedSelectCore {
   std::vector<PreparedTableSource> sources{};
   std::vector<PreparedWildcard> wildcards{};
+  std::vector<PreparedParenthesizedColumn> parenthesized_columns{};
+  bool is_parenthesized_join = false;
   std::size_t column_count = 0;
   std::size_t condition_height = 0;
 };
@@ -1623,6 +1644,9 @@ class StatementBinder final {
                                                    std::size_t column) noexcept;
   [[nodiscard]] static bool PreparedColumnIsHidden(const PreparedTableSource& source,
                                                    std::size_t column) noexcept;
+  [[nodiscard]] static ParenthesizedColumnVisibility PreparedColumnVisibility(
+      const PreparedTableSource& source, std::size_t column) noexcept;
+  void PrepareParenthesizedJoinColumns(const SelectCore& core, PreparedSelectCore& prepared) const;
 
   [[nodiscard]] std::optional<PreparedColumnPosition> FindVisibleLeftColumn(
       std::string_view name, std::span<const PreparedTableSource> sources,
@@ -1827,6 +1851,31 @@ class StatementBinder final {
   [[nodiscard]] bool WildcardUsesJoinedScope(std::span<const TableSource> from, std::size_t owner,
                                              std::string_view name) const noexcept;
 
+  template <typename Source>
+  [[nodiscard]] bool HasInnerParenWildcardMatch(const Source& owner,
+                                                const DecodedNameParts& qualifier) const noexcept {
+    const std::span<const std::string> col_qualifiers = SourceColumnQualifiers(owner);
+    if (col_qualifiers.empty()) {
+      return false;
+    }
+    const std::span<const std::string> col_schemas = SourceColumnSchemas(owner);
+    const std::span<const ParenthesizedColumnVisibility> col_vis = SourceColumnVisibility(owner);
+    for (std::size_t index = 0; index < owner.source_column_count; ++index) {
+      const ParenthesizedColumnVisibility vis =
+          index < col_vis.size() ? col_vis[index] : ParenthesizedColumnVisibility::Both;
+      if (vis == ParenthesizedColumnVisibility::UnqualifiedOnly || index >= col_qualifiers.size()) {
+        continue;
+      }
+      if (ColumnQualifierMatches(col_qualifiers[index],
+                                 index < col_schemas.size() ? std::string_view{col_schemas[index]}
+                                                            : std::string_view{},
+                                 qualifier)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   template <typename Source, typename IsMerged, typename Visitor>
   [[nodiscard]] BindExpected<void> VisitWildcardColumns(
       const std::optional<DecodedNameParts>& qualifier, std::span<const Source> sources,
@@ -1834,17 +1883,30 @@ class StatementBinder final {
     for (std::size_t owner_index = 0; owner_index < sources.size(); ++owner_index) {
       const Source& owner = sources[owner_index];
       const std::span<const std::string> col_qualifiers = SourceColumnQualifiers(owner);
+      const std::span<const std::string> col_schemas = SourceColumnSchemas(owner);
+      const std::span<const ParenthesizedColumnVisibility> col_vis = SourceColumnVisibility(owner);
+      const bool inner_match =
+          qualifier.has_value() && HasInnerParenWildcardMatch(owner, *qualifier);
       const bool whole_match =
-          !qualifier.has_value() || WildcardQualifierMatches(owner, *qualifier);
+          !qualifier.has_value() || (!inner_match && WildcardQualifierMatches(owner, *qualifier));
       if (!whole_match && col_qualifiers.empty()) {
         continue;
       }
       for (std::size_t index = 0; index < owner.source_column_count; ++index) {
+        const ParenthesizedColumnVisibility vis =
+            index < col_vis.size() ? col_vis[index] : ParenthesizedColumnVisibility::Both;
         if (!whole_match) {
-          if (index >= col_qualifiers.size() ||
-              !ColumnQualifierMatches(col_qualifiers[index], *qualifier)) {
+          if (vis == ParenthesizedColumnVisibility::UnqualifiedOnly ||
+              index >= col_qualifiers.size() ||
+              !ColumnQualifierMatches(col_qualifiers[index],
+                                      index < col_schemas.size()
+                                          ? std::string_view{col_schemas[index]}
+                                          : std::string_view{},
+                                      *qualifier)) {
             continue;
           }
+        } else if (vis == ParenthesizedColumnVisibility::QualifiedOnly) {
+          continue;
         }
         if (!qualifier.has_value() && is_merged(owner_index, index)) {
           continue;
@@ -1867,21 +1929,43 @@ class StatementBinder final {
     return source.definition.subquery_column_qualifiers;
   }
 
+  [[nodiscard]] static std::span<const std::string> SourceColumnSchemas(
+      const SourceState& source) noexcept {
+    return source.column_schemas;
+  }
+
+  [[nodiscard]] static std::span<const std::string> SourceColumnSchemas(
+      const PreparedTableSource& source) noexcept {
+    return source.definition.subquery_column_schemas;
+  }
+
+  [[nodiscard]] static std::span<const ParenthesizedColumnVisibility> SourceColumnVisibility(
+      const SourceState& source) noexcept {
+    return source.column_visibility;
+  }
+
+  [[nodiscard]] static std::span<const ParenthesizedColumnVisibility> SourceColumnVisibility(
+      const PreparedTableSource& source) noexcept {
+    return source.definition.subquery_column_visibility;
+  }
+
   [[nodiscard]] bool ColumnQualifierMatches(std::string_view column_qualifier,
+                                            std::string_view column_schema,
                                             const DecodedNameParts& parts) const noexcept {
     if (column_qualifier.empty() || parts.empty() || parts.size() > 2U) {
       return false;
     }
-    if (parts.size() == 2U && !NamesEqual(parts.front(), catalog_->schema_name())) {
-      return false;
+    if (parts.size() == 2U) {
+      if (column_schema.empty() || !NamesEqual(parts.front(), column_schema)) {
+        return false;
+      }
     }
     return NamesEqual(parts.back(), column_qualifier);
   }
 
-  [[nodiscard]] BindExpected<void> BindWildcardColumn(std::size_t owner_index,
-                                                      BoundSourceColumnId column_id,
-                                                      SourceSpan span, bool qualified,
-                                                      std::span<const TableSource> from);
+  [[nodiscard]] BindExpected<void> BindWildcardColumn(
+      std::size_t owner_index, BoundSourceColumnId column_id, SourceSpan span,
+      const std::optional<DecodedNameParts>& wildcard_qualifier, std::span<const TableSource> from);
 
   [[nodiscard]] BindExpected<void> ExpandWildcard(const std::optional<DecodedNameParts>& qualifier,
                                                   SourceSpan span,
