@@ -432,3 +432,45 @@ python3 tools/in_performance.py validate-historical-baseline \
 Use the same driver's `generate-baseline --help` for fresh isolated paired
 measurements after a clean native build. Archived timing/source identities
 remain historical evidence, not proof that a different head was executed.
+
+## Concurrency, Install-Tree Consumers, Coverage & Nightly Pipeline
+
+- **ThreadSanitizer (`tsan` preset):** Run concurrent WAL, C API, and POSIX VFS
+  suites under TSan (wired into PR CI as `ThreadSanitizer (concurrency)`):
+
+  ```sh
+  cmake --preset tsan
+  cmake --build --preset tsan --target modern_sqlite_unit_tests modern_sqlite_c_api_tests modern_sqlite_posix_tests
+  TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" setarch "$(uname -m)" -R \
+    ./build/tsan/tests/modern_sqlite_unit_tests \
+    --gtest_filter="WalConcurrentScalingTest.*:WalBeginConcurrentTest.*:WalModeTest.*:ConcurrencyLockingTest.*:Cpp23DatabaseApiTest.*"
+  ```
+
+- **Install-Tree Consumers & Standalone Headers:** Verify CMake `find_package`,
+  pure C-only consumers, relocatable `pkg-config`, and standalone compilation of
+  all installed public headers under `<prefix>/include/modern_sqlite/`:
+
+  ```sh
+  python3 tools/verify_install_consumer.py --build-dir build/release
+  ```
+
+- **Clang Source-Based Coverage (`coverage` preset & `llvm-cov`):** Collect
+  per-layer line/region/function/branch coverage across `base`..`api`:
+
+  ```sh
+  CC=clang CXX=clang++ cmake --preset coverage
+  cmake --build --preset coverage
+  python3 tools/report_coverage.py \
+    --binary ./build/coverage/tests/modern_sqlite_unit_tests \
+    --binary ./build/coverage/tests/modern_sqlite_c_api_tests \
+    --binary ./build/coverage/tests/modern_sqlite_c_api_c11_smoke_test \
+    --binary ./build/coverage/tests/modern_sqlite_binary_formats_fuzz_smoke_test
+  ```
+
+- **Continuous Nightly Verification (`.github/workflows/nightly-quality.yml`):**
+  Scheduled daily (and runnable via `workflow_dispatch`) to execute all 7 Clang
+  `libFuzzer` harnesses, real `SIGKILL` crash-recovery interop, live SQLite
+  differential fuzzing, the 622-file official `sqllogictest` corpus, real
+  ecosystem drivers (`SQLAlchemy`/`Alembic`/`Django`, `rusqlite`,
+  `better-sqlite3`), per-layer `llvm-cov` reporting, and pinned SQLite 3.54.0
+  read/write performance baselines.

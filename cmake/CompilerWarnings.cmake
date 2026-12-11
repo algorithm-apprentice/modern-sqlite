@@ -36,6 +36,7 @@ function(modern_sqlite_set_stack_frame_limit target release_bytes debug_bytes)
     OR MODERN_SQLITE_ENABLE_ASAN
     OR MODERN_SQLITE_ENABLE_UBSAN
     OR MODERN_SQLITE_ENABLE_TSAN
+    OR MODERN_SQLITE_ENABLE_COVERAGE
   )
     return()
   endif()

@@ -51,6 +51,11 @@ option(
 option(MODERN_SQLITE_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(MODERN_SQLITE_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(MODERN_SQLITE_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(
+  MODERN_SQLITE_ENABLE_COVERAGE
+  "Enable Clang source-based code coverage instrumentation (llvm-cov)"
+  OFF
+)
 option(MODERN_SQLITE_ENABLE_CLANG_TIDY "Run clang-tidy during compilation" OFF)
 option(MODERN_SQLITE_BUILD_FUZZERS "Build Clang libFuzzer targets" OFF)
 option(MODERN_SQLITE_BUILD_BENCHMARKS "Build pinned read benchmark targets" OFF)
@@ -80,6 +85,7 @@ set(
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/CompilerWarnings.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/ClangTidy.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/Coverage.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/Format.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/Sanitizers.cmake")
 
@@ -381,6 +387,7 @@ function(modern_sqlite_add_layer_library target_name)
       VISIBILITY_INLINES_HIDDEN ON
   )
   modern_sqlite_enable_sanitizers("${target_name}")
+  modern_sqlite_enable_coverage("${target_name}")
   modern_sqlite_enable_clang_tidy("${target_name}")
 endfunction()
 
@@ -691,10 +698,11 @@ if(MODERN_SQLITE_BUILD_BENCHMARKS)
   if(MODERN_SQLITE_ENABLE_ASAN OR
      MODERN_SQLITE_ENABLE_UBSAN OR
      MODERN_SQLITE_ENABLE_TSAN OR
+     MODERN_SQLITE_ENABLE_COVERAGE OR
      MODERN_SQLITE_ENABLE_INSTRUMENTATION)
     message(
       FATAL_ERROR
-      "Pinned timing benchmarks require sanitizers and ordinary instrumentation to be disabled"
+      "Pinned timing benchmarks require sanitizers, coverage and ordinary instrumentation to be disabled"
     )
   endif()
 endif()
@@ -1229,6 +1237,7 @@ set_target_properties(
     VISIBILITY_INLINES_HIDDEN ON
 )
 modern_sqlite_enable_sanitizers(modern_sqlite_c_api)
+modern_sqlite_enable_coverage(modern_sqlite_c_api)
 modern_sqlite_enable_clang_tidy(modern_sqlite_c_api)
 
 if(MODERN_SQLITE_BUILD_SHARED_C_API)
@@ -1311,6 +1320,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
     )
   endif()
   modern_sqlite_enable_sanitizers(modern_sqlite_c_api_shared)
+  modern_sqlite_enable_coverage(modern_sqlite_c_api_shared)
   modern_sqlite_enable_clang_tidy(modern_sqlite_c_api_shared)
 endif()
 

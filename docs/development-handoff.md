@@ -2,10 +2,15 @@
 
 All V1.0 milestones (52/52 DAG nodes), post-V1.0 Stages A, B, C, D, E, and F
 (`v1.1.0`–`v1.5.0`), the `v1.2.1` hardening pass, the `v1.6.0` production
-hardening and ecosystem release, and the `v1.7.0` WAL `BEGIN CONCURRENT` MVCC,
-adversarial reliability, performance dominance, and zero-copy C++23 API release
-are complete. Ongoing maintenance and future features follow
-[ROADMAP.md](../ROADMAP.md) and [AGENTS.md](../AGENTS.md).
+hardening and ecosystem release, the `v1.7.0` WAL `BEGIN CONCURRENT` MVCC,
+adversarial reliability, performance dominance, and zero-copy C++23 API release,
+the final standard-SQL parenthesized `USING`/`NATURAL` join completion (#448),
+and the 5-PR engineering quality hardening pass (#449–#453: TSan CI, execution-time
+OOM & binary-format libFuzzers, relocated install-tree & standalone header
+verification + `linux-arm64`/SLSA provenance, `-Wframe-larger-than=` guards +
+header/TU modularization, and `llvm-cov` + `nightly-quality.yml`) are complete.
+Ongoing maintenance and future features follow [ROADMAP.md](../ROADMAP.md) and
+[AGENTS.md](../AGENTS.md).
 
 ## Source of Truth
 

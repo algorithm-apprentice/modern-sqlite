@@ -1,0 +1,403 @@
+name: Nightly Quality
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Max seconds per libFuzzer target"
+        required: false
+        default: "60"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-quality-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzzers:
+    name: Fuzzers (7 libFuzzer targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
+      FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '60' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-nightly-fuzz-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-nightly-fuzz-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+      - name: Install Clang and Ninja
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install --yes clang ccache ninja-build
+      - name: Configure libFuzzer preset
+        shell: bash
+        run: |
+          set -euo pipefail
+          CC=clang CXX=clang++ cmake --preset fuzz \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build all 7 libFuzzer targets
+        shell: bash
+        run: cmake --build --preset fuzz --parallel 4
+      - name: Run all 7 libFuzzer targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "${FUZZ_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid fuzz_seconds input: ${FUZZ_SECONDS}" >&2
+            exit 1
+          fi
+          mkdir -p fuzz-artifacts
+          targets=(
+            modern_sqlite_read_sql_fuzz
+            modern_sqlite_read_database_fuzz
+            modern_sqlite_write_sql_fuzz
+            modern_sqlite_write_database_fuzz
+            modern_sqlite_wal_frame_fuzz
+            modern_sqlite_jsonb_fuzz
+            modern_sqlite_fts5_deserialize_fuzz
+          )
+          for target in "${targets[@]}"; do
+            echo "=== Fuzzing ${target} (${FUZZ_SECONDS}s) ==="
+            mkdir -p "fuzz-corpus/${target}"
+            "./build/fuzz/${target}" "fuzz-corpus/${target}" \
+              -max_total_time="${FUZZ_SECONDS}" \
+              -rss_limit_mb=4096 \
+              -artifact_prefix="fuzz-artifacts/${target}-" \
+              -print_final_stats=1
+          done
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-fuzz-crashes
+          path: fuzz-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Report compiler cache
+        if: always()
+        shell: bash
+        run: ccache --show-stats
+
+  crash-and-differential:
+    name: Crash Recovery, Differential Fuzz & Official sqllogictest
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sqllogictest-corpus
+          key: sqllogictest-official-corpus-v1
+      - name: Install Ninja and ccache
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build
+      - name: Configure and build release runners
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset release --parallel 4 --target \
+            modern_sqlite_crash_worker \
+            modern_sqlite_sqllogictest_runner
+      - name: Run SIGKILL crash-recovery interop suite
+        shell: bash
+        run: >-
+          python3 tools/verify_crash_recovery_interop.py
+          --worker ./build/release/tests/modern_sqlite_crash_worker
+      - name: Run live SQLite differential SQL fuzzer
+        shell: bash
+        run: >-
+          python3 tools/differential_sql_fuzz.py
+          --runner ./build/release/tests/modern_sqlite_sqllogictest_runner
+          --seeds 12
+          --queries-per-seed 80
+      - name: Run 622-file official SQLite sqllogictest corpus
+        shell: bash
+        run: >-
+          python3 tools/run_official_sqllogictest.py
+          --runner ./build/release/tests/modern_sqlite_sqllogictest_runner
+          --corpus-dir .sqllogictest-corpus
+          --clone
+          --workers 4
+      - name: Report compiler cache
+        if: always()
+        shell: bash
+        run: ccache --show-stats
+
+  ecosystem-drivers:
+    name: Ecosystem Drivers (Python ORM, rusqlite, better-sqlite3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+      - name: Install build tools and Python venv
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build python3-venv
+      - name: Build shared C API library
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DMODERN_SQLITE_BUILD_TESTS=OFF \
+            -DMODERN_SQLITE_BUILD_SHARED_C_API=ON
+          cmake --build --preset release --parallel 4 --target modern_sqlite_c_api_shared
+          python3 tools/check_shared_exports.py ./build/release/libmodern_sqlite3.so
+      - name: Prepare Python ORM and Node better-sqlite3 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv .ecosystem-venv
+          .ecosystem-venv/bin/pip install --quiet --upgrade pip
+          .ecosystem-venv/bin/pip install --quiet sqlalchemy alembic django
+          mkdir -p .ecosystem-workdir/eco_node
+          npm --prefix .ecosystem-workdir/eco_node install --no-audit --no-fund --ignore-scripts \
+            better-sqlite3 node-api-headers node-addon-api
+      - name: Verify Python ORM, rusqlite, and better-sqlite3 against Modern SQLite
+        shell: bash
+        run: >-
+          python3 tools/verify_ecosystem_drivers.py
+          --library ./build/release/libmodern_sqlite3.so
+          --include-dir include/modern_sqlite/api
+          --python .ecosystem-venv/bin/python
+          --workdir .ecosystem-workdir
+      - name: Report compiler cache
+        if: always()
+        shell: bash
+        run: ccache --show-stats
+
+  coverage:
+    name: Code Coverage (Clang llvm-cov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+      - name: Install Clang, LLVM coverage tools, and Ninja
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install --yes clang llvm ccache ninja-build
+      - name: Configure coverage preset
+        shell: bash
+        run: |
+          set -euo pipefail
+          CC=clang CXX=clang++ cmake --preset coverage \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build instrumented test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build --preset coverage --parallel 4 --target \
+            modern_sqlite_unit_tests \
+            modern_sqlite_c_api_tests \
+            modern_sqlite_posix_tests \
+            modern_sqlite_c_api_c11_smoke_test \
+            modern_sqlite_binary_formats_fuzz_smoke_test
+      - name: Collect and report per-layer coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/report_coverage.py \
+            --binary ./build/coverage/tests/modern_sqlite_unit_tests \
+            --binary ./build/coverage/tests/modern_sqlite_c_api_tests \
+            --binary ./build/coverage/tests/modern_sqlite_posix_tests \
+            --binary ./build/coverage/tests/modern_sqlite_c_api_c11_smoke_test \
+            --binary ./build/coverage/tests/modern_sqlite_binary_formats_fuzz_smoke_test \
+            --github-step-summary \
+            --json-out nightly-coverage/coverage-summary.json \
+            --markdown-out nightly-coverage/coverage-summary.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-coverage-report
+          path: nightly-coverage/
+          retention-days: 30
+      - name: Report compiler cache
+        if: always()
+        shell: bash
+        run: ccache --show-stats
+
+  performance-trend:
+    name: Performance Trend vs Pinned SQLite 3.54.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .cache/sqlite-build/sqlite3.c
+            .cache/sqlite-build/sqlite3.h
+          key: pinned-sqlite-${{ runner.os }}-${{ runner.arch }}-cb547ab3e931c7766e24834af5ef6c4578863e3d
+      - name: Check out pinned SQLite 3.54.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: sqlite/sqlite
+          ref: cb547ab3e931c7766e24834af5ef6c4578863e3d
+          path: .cache/sqlite-source
+      - name: Install benchmark tools
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build tcl
+      - name: Generate and verify pinned SQLite amalgamation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(cat .cache/sqlite-source/VERSION)" = "3.54.0"
+          test "$(cat .cache/sqlite-source/manifest.uuid)" = \
+            "65ec11f05a9ee5b23495427ece76c0550a8ffc28980a8a0c72d556ba0d2290e2"
+          mkdir -p .cache/sqlite-build
+          cd .cache/sqlite-build
+          if [ ! -f sqlite3.c ] || [ ! -f sqlite3.h ]; then
+            ../sqlite-source/configure
+            make sqlite3.c -j4
+          fi
+          printf '%s  %s\n' \
+            '4cee66a6b5eecaf9a016fd62bdc64be75a1f5ab1c34c5881a539fdca639fada6' \
+            'sqlite3.c' | shasum -a 256 -c -
+          printf '%s  %s\n' \
+            'ab12aaa090d3921ba8fd2c8c198ae1e8cafce79fd9897a5b89830fab1f6ecef5' \
+            'sqlite3.h' | shasum -a 256 -c -
+      - name: Configure and build write & read benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset benchmark \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DMODERN_SQLITE_PINNED_SQLITE_C="$GITHUB_WORKSPACE/.cache/sqlite-build/sqlite3.c" \
+            -DMODERN_SQLITE_PINNED_SQLITE_H="$GITHUB_WORKSPACE/.cache/sqlite-build/sqlite3.h"
+          cmake --build --preset benchmark --parallel 4 --target \
+            modern_sqlite_write_benchmark \
+            modern_sqlite_write_diagnostics \
+            modern_sqlite_read_benchmark \
+            modern_sqlite_read_diagnostics
+      - name: Run write and read performance baselines
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build/nightly-perf
+          mkdir -p build/nightly-perf
+          python3 tools/write_performance_v2.py generate-baseline \
+            --repository-root . \
+            --workloads tests/performance/write-workloads-v2.json \
+            --timing-binary ./build/benchmark/modern_sqlite_write_benchmark \
+            --diagnostic-binary ./build/benchmark/modern_sqlite_write_diagnostics \
+            --output build/nightly-perf/write
+          python3 tools/read_performance.py generate-baseline \
+            --repository-root . \
+            --workloads tests/performance/read-workloads-v1.json \
+            --timing-binary ./build/benchmark/modern_sqlite_read_benchmark \
+            --diagnostic-binary ./build/benchmark/modern_sqlite_read_diagnostics \
+            --sqlite-c "$GITHUB_WORKSPACE/.cache/sqlite-build/sqlite3.c" \
+            --sqlite-h "$GITHUB_WORKSPACE/.cache/sqlite-build/sqlite3.h" \
+            --output build/nightly-perf/read
+      - name: Publish performance trend summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          lines = ["## Nightly Performance Trend vs Pinned SQLite 3.54.0", ""]
+
+          write_agg = json.loads(Path("build/nightly-perf/write/aggregate.json").read_text(encoding="utf-8"))
+          lines.append("### Write Workloads (`matched-durable`)")
+          lines.append("")
+          lines.append("| Case | Modern CPU Median (ms) | SQLite CPU Median (ms) | Ratio (Modern/SQLite) |")
+          lines.append("|---|---:|---:|---:|")
+          for profile in write_agg.get("profiles", []):
+              if profile.get("id") != "matched-durable":
+                  continue
+              for case in profile.get("cases", []):
+                  cpu = case["cpu"]
+                  mod_ms = cpu["modern_median_ns"] / 1e6
+                  sql_ms = cpu["sqlite_median_ns"] / 1e6
+                  lines.append(f"| `{case['id']}` | {mod_ms:.2f} | {sql_ms:.2f} | {cpu['ratio']['decimal']}x |")
+          lines.append("")
+
+          read_agg = json.loads(Path("build/nightly-perf/read/aggregate.json").read_text(encoding="utf-8"))
+          lines.append("### Read Workloads")
+          lines.append("")
+          lines.append("| Case | Modern CPU Median (ms) | SQLite CPU Median (ms) | Ratio (Modern/SQLite) |")
+          lines.append("|---|---:|---:|---:|")
+          for case in read_agg.get("cases", []):
+              engines = case.get("engines", {})
+              mod_ns = engines.get("modern", {}).get("cpu_median_ns", 0)
+              sql_ns = engines.get("sqlite", {}).get("cpu_median_ns", 0)
+              ratio = (mod_ns / sql_ns) if sql_ns else 0.0
+              lines.append(f"| `{case['case']}` | {mod_ns / 1e6:.2f} | {sql_ns / 1e6:.2f} | {ratio:.3f}x |")
+          lines.append("")
+
+          md = "\n".join(lines)
+          print(md)
+          Path("build/nightly-perf/summary.md").write_text(md, encoding="utf-8")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with Path(summary).open("a", encoding="utf-8") as fh:
+                  fh.write(md)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-performance-trend
+          path: |
+            build/nightly-perf/summary.md
+            build/nightly-perf/read/aggregate.json
+            build/nightly-perf/write/aggregate.json
+          retention-days: 30
+      - name: Report compiler cache
+        if: always()
+        shell: bash
+        run: ccache --show-stats
