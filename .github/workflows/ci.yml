@@ -63,13 +63,13 @@ jobs:
             "TEMP=$($directory.FullName)"
             "TMP=$($directory.FullName)"
           ) | Out-File -LiteralPath $environmentFile -Encoding utf8 -Append
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-windows-debug-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
           restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-windows-debug-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             sqlite-build/sqlite3.c
@@ -99,7 +99,7 @@ jobs:
               $variable | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             }
           }
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: sqlite/sqlite
           ref: cb547ab3e931c7766e24834af5ef6c4578863e3d
@@ -298,9 +298,9 @@ jobs:
             run_on_pr: true
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'push' || matrix.run_on_pr
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' || matrix.run_on_pr
         with:
           path: .ccache
@@ -348,8 +348,8 @@ jobs:
       CCACHE_COMPRESS: "true"
       CCACHE_COMPILERCHECK: content
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-asan-ubsan-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
@@ -368,6 +368,51 @@ jobs:
       - name: Report compiler cache
         run: ccache --show-stats
 
+  tsan:
+    name: ThreadSanitizer (concurrency)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
+      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-tsan-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-tsan-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build
+      - name: Configure
+        run: >
+          cmake --preset tsan
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DMODERN_SQLITE_BUILD_SHARED_C_API=ON
+      - name: Build concurrent targets
+        run: >
+          cmake --build --preset tsan --parallel 4 --target
+          modern_sqlite_unit_tests
+          modern_sqlite_c_api_tests
+          modern_sqlite_c_api_shared_test
+          modern_sqlite_c_api_c11_smoke_test
+          modern_sqlite_posix_tests
+      - name: Run concurrent unit, C API, and POSIX VFS suites under TSan
+        run: |
+          set -euo pipefail
+          setarch "$(uname -m)" -R ./build/tsan/tests/modern_sqlite_unit_tests \
+            --gtest_filter="WalConcurrentScalingTest.*:WalBeginConcurrentTest.*:WalModeTest.*:ConcurrencyLockingTest.*:Cpp23DatabaseApiTest.*" \
+            --gtest_brief=1
+          setarch "$(uname -m)" -R ./build/tsan/tests/modern_sqlite_c_api_tests --gtest_brief=1
+          setarch "$(uname -m)" -R ./build/tsan/tests/modern_sqlite_c_api_shared_test
+          setarch "$(uname -m)" -R ./build/tsan/tests/modern_sqlite_c_api_c11_smoke_test
+          setarch "$(uname -m)" -R ./build/tsan/tests/modern_sqlite_posix_tests --gtest_brief=1
+      - name: Report compiler cache
+        run: ccache --show-stats
+
   quality_shards:
     name: quality-shard (${{ matrix.shard }})
     runs-on: macos-15
@@ -378,7 +423,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0, 1, 2]' || '[0]') }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Verify quality runner architecture
@@ -454,15 +499,15 @@ jobs:
             run_on_pr: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'push' || matrix.run_on_pr
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' || matrix.run_on_pr
         with:
           path: .ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
           restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' || matrix.run_on_pr
         with:
           path: |
@@ -554,7 +599,7 @@ jobs:
           fi
       - name: Check out pinned SQLite
         if: github.event_name == 'push' || matrix.run_on_pr
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: sqlite/sqlite
           ref: cb547ab3e931c7766e24834af5ef6c4578863e3d
