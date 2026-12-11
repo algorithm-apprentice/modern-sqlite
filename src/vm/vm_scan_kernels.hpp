@@ -39,6 +39,8 @@ enum class FastKernelKind : std::uint8_t {
   FastWindowQuery = 15,
   PeekCompositeIndexRangeAgg = 16,
   FastUnfilteredTableDelete = 17,
+  PeekOrderedIndexGroupBy = 18,
+  PeekIndexNestedLoopJoinGroupBy = 19,
 };
 
 enum class FastReadSourceKind : std::uint8_t {
@@ -82,6 +84,8 @@ struct ScanTopNRejectPlan {
   RegisterId read_reg{0};
   RegisterId key_reg{0};
   bool has_copy = false;
+  bool has_real_affinity = false;
+  std::uint8_t reject_insns = 3U;
 };
 
 enum class FastGroupOutputSource : std::uint8_t {
@@ -147,6 +151,7 @@ struct PeekTablePointLookupPlan {
   ParameterId param{0};
   RegisterId result_first{0};
   std::uint8_t output_count = 0;
+  std::uint8_t real_affinity_mask = 0;
   std::array<FastReadColumn, kMaxFastReadCols> output_cols{};
 };
 
@@ -161,6 +166,7 @@ struct PeekIndexPointLookupPlan {
   std::uint32_t index_rowid_field = 0;
   RegisterId result_first{0};
   std::uint8_t output_count = 0;
+  std::uint8_t real_affinity_mask = 0;
   std::array<FastReadColumn, kMaxFastReadCols> output_cols{};
   std::array<bool, kMaxFastReadCols> output_from_index{};
 };
@@ -232,10 +238,17 @@ struct FastTablePointInsertPlan {
 };
 
 struct FastTablePointUpdatePlan {
+  enum class ValueSource : std::uint8_t {
+    BinaryConst = 0,
+    Parameter = 1,
+    Constant = 2,
+  };
   WriteCursorId write_cursor{0};
   CursorId read_cursor{0};
   ParameterId param{0};
   std::uint32_t updated_record_field = 0;
+  ValueSource value_source = ValueSource::BinaryConst;
+  ParameterId value_param{0};
   BinaryOperation binary_op = BinaryOperation::Add;
   std::int64_t rhs_const = 0;
 };
@@ -330,10 +343,21 @@ struct FastWindowQueryPlan {
   RegisterId unlimited_reg{0};
 };
 
+struct CompositeAggTerm {
+  BuiltinAggregateKind kind = BuiltinAggregateKind::Other;
+  bool has_arg = false;
+  bool arg_from_index = false;
+  bool real_affinity = false;
+  FastReadColumn val_col{};
+};
+
 struct PeekCompositeIndexRangeAggPlan {
   CursorId index_cursor{0};
+  bool has_table_cursor = false;
   CursorId table_cursor{0};
+  bool k0_is_param = true;
   ParameterId param{0};
+  std::int64_t k0_const = 0;
   std::int64_t lo_const = 0;
   std::int64_t hi_const = 0;
   IndexSeekMode seek_mode = IndexSeekMode::GreaterOrEqual;
@@ -341,10 +365,51 @@ struct PeekCompositeIndexRangeAggPlan {
   bool desc0 = false;
   bool desc1 = false;
   std::uint32_t index_rowid_field = 0;
-  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::Other;
-  bool has_agg_arg = false;
-  FastReadColumn val_col{};
-  RegisterId result_reg{0};
+  std::uint8_t agg_count = 0;
+  std::array<CompositeAggTerm, kMaxFastAggregates> aggs{};
+  RegisterId result_first{0};
+};
+
+struct PeekOrderedGroupOutputTerm {
+  bool is_group_key = false;
+  std::uint8_t agg_index = 0;
+};
+
+struct PeekOrderedIndexGroupByPlan {
+  CursorId index_cursor{0};
+  bool has_table_cursor = false;
+  CursorId table_cursor{0};
+  std::uint32_t index_rowid_field = 0;
+  bool key_from_index = true;
+  FastReadColumn key_col{};
+  std::uint8_t agg_count = 0;
+  std::array<CompositeAggTerm, kMaxFastAggregates> aggs{};
+  RegisterId result_first{0};
+  std::uint8_t output_count = 0;
+  std::array<PeekOrderedGroupOutputTerm, kMaxFastGroupOutputs> outputs{};
+};
+
+struct PeekJoinGroupOutputTerm {
+  bool is_outer_col = false;
+  bool real_affinity = false;
+  FastReadColumn outer_col{};
+  std::uint8_t agg_index = 0;
+};
+
+struct PeekIndexNestedLoopJoinGroupByPlan {
+  CursorId outer_cursor{0};
+  CursorId index_cursor{0};
+  CursorId table_cursor{0};
+  bool index_descending = false;
+  bool group_key_descending = false;
+  std::uint32_t index_rowid_field = 0;
+  std::uint8_t agg_count = 0;
+  // For join group aggs: arg_from_index == true means read from outer_cursor,
+  // arg_from_index == false means read from inner table_cursor.
+  std::array<CompositeAggTerm, kMaxFastAggregates> aggs{};
+  RegisterId result_first{0};
+  std::uint8_t output_count = 0;
+  std::array<PeekJoinGroupOutputTerm, kMaxFastGroupOutputs> outputs{};
 };
 
 struct VmFastKernelPlan {
@@ -367,6 +432,8 @@ struct VmFastKernelPlan {
   FastWindowQueryPlan window_query{};
   PeekCompositeIndexRangeAggPlan composite_range_agg{};
   FastUnfilteredTableDeletePlan unfiltered_delete{};
+  PeekOrderedIndexGroupByPlan ordered_group_by{};
+  PeekIndexNestedLoopJoinGroupByPlan join_group_by{};
 };
 
 enum class FastStreamKind : std::uint8_t {
@@ -404,6 +471,7 @@ struct VmFastStreamState {
   std::uint8_t single_row_count = 0;
   std::uint32_t group_result_first = 0;
   std::uint8_t group_output_count = 0;
+  std::uint8_t topn_zero_reject_streak = 0;
   std::vector<std::int64_t> int_rows;
   std::vector<std::int64_t> radix_scratch;
   std::vector<FastGroupRow> group_rows;
@@ -418,6 +486,7 @@ struct VmFastStreamState {
     single_row_count = 0;
     group_result_first = 0;
     group_output_count = 0;
+    topn_zero_reject_streak = 0;
     int_rows.clear();
     group_rows.clear();
     group_text_arena.clear();

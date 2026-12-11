@@ -1,3 +1,6 @@
+#include <array>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -18,6 +21,462 @@ namespace modern_sqlite::json1 {
 namespace {
 
 constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
+constexpr std::size_t kMaxFastJsonPathSteps = 16U;
+constexpr std::size_t kMaxFastJsonDepth = 64U;
+
+struct FastJsonPathStep {
+  std::string_view key{};
+  std::size_t array_index = 0U;
+  bool is_object_key = true;
+};
+
+[[nodiscard]] inline bool IsSimpleFastPathKeyChar(unsigned char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+         c == '-';
+}
+
+[[nodiscard]] bool TryParseFastJsonPath(std::string_view path,
+                                        std::array<FastJsonPathStep, kMaxFastJsonPathSteps>& steps,
+                                        std::size_t& step_count) noexcept {
+  step_count = 0U;
+  if (path.size() < 2U || path[0] != '$') {
+    return false;
+  }
+  std::size_t pos = 1U;
+  while (pos < path.size()) {
+    if (step_count >= kMaxFastJsonPathSteps) {
+      return false;
+    }
+    const char ch = path[pos];
+    if (ch == '.') {
+      ++pos;
+      const std::size_t start = pos;
+      while (pos < path.size() && IsSimpleFastPathKeyChar(static_cast<unsigned char>(path[pos]))) {
+        ++pos;
+      }
+      if (pos == start) {
+        return false;
+      }
+      steps[step_count++] = FastJsonPathStep{
+          .key = path.substr(start, pos - start),
+          .array_index = 0U,
+          .is_object_key = true,
+      };
+    } else if (ch == '[') {
+      ++pos;
+      const std::size_t start = pos;
+      while (pos < path.size() && path[pos] >= '0' && path[pos] <= '9') {
+        ++pos;
+      }
+      if (pos == start || pos >= path.size() || path[pos] != ']') {
+        return false;
+      }
+      std::size_t idx = 0U;
+      const auto res = std::from_chars(path.data() + start, path.data() + pos, idx);
+      if (res.ec != std::errc{} || res.ptr != path.data() + pos) {
+        return false;
+      }
+      ++pos;
+      steps[step_count++] = FastJsonPathStep{
+          .key = {},
+          .array_index = idx,
+          .is_object_key = false,
+      };
+    } else {
+      return false;
+    }
+  }
+  return step_count > 0U;
+}
+
+class FastRfc8259ExtractScanner final {
+ public:
+  enum class ScalarKind : std::uint8_t {
+    None = 0,
+    Null = 1,
+    False = 2,
+    True = 3,
+    Integer = 4,
+    Real = 5,
+    String = 6,
+    Complex = 7,
+  };
+
+  FastRfc8259ExtractScanner(std::string_view json,
+                            const std::array<FastJsonPathStep, kMaxFastJsonPathSteps>& steps,
+                            std::size_t step_count) noexcept
+      : end_(json.data() + json.size()),
+        cur_(json.data()),
+        steps_(steps),
+        step_count_(step_count) {}
+
+  [[nodiscard]] bool Run() noexcept {
+    SkipWs();
+    if (!ScanValue(0U, 0U, true)) {
+      return false;
+    }
+    SkipWs();
+    return cur_ == end_;
+  }
+
+  [[nodiscard]] bool found() const noexcept { return found_; }
+  [[nodiscard]] ScalarKind found_kind() const noexcept { return found_kind_; }
+  [[nodiscard]] std::string_view found_slice() const noexcept { return found_slice_; }
+  [[nodiscard]] bool found_has_escape() const noexcept { return found_has_escape_; }
+
+ private:
+  void SkipWs() noexcept {
+    while (cur_ < end_) {
+      const char c = *cur_;
+      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+        ++cur_;
+      } else {
+        break;
+      }
+    }
+  }
+
+  [[nodiscard]] static bool IsHexDigit(char c) noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  }
+
+  [[nodiscard]] bool ScanString(std::string_view& out_inner, bool& out_has_escape) noexcept {
+    if (cur_ >= end_ || *cur_ != '"') {
+      return false;
+    }
+    ++cur_;
+    const char* const inner_start = cur_;
+    bool has_escape = false;
+    while (cur_ < end_) {
+      const auto uc = static_cast<unsigned char>(*cur_);
+      if (uc == '"') {
+        out_inner = std::string_view{inner_start, static_cast<std::size_t>(cur_ - inner_start)};
+        out_has_escape = has_escape;
+        ++cur_;
+        return true;
+      }
+      if (uc < 0x20U) {
+        return false;
+      }
+      if (uc == '\\') {
+        has_escape = true;
+        ++cur_;
+        if (cur_ >= end_) {
+          return false;
+        }
+        const char esc = *cur_++;
+        switch (esc) {
+          case '"':
+          case '\\':
+          case '/':
+          case 'b':
+          case 'f':
+          case 'n':
+          case 'r':
+          case 't':
+            break;
+          case 'u':
+            if (end_ - cur_ < 4 || !IsHexDigit(cur_[0]) || !IsHexDigit(cur_[1]) ||
+                !IsHexDigit(cur_[2]) || !IsHexDigit(cur_[3])) {
+              return false;
+            }
+            cur_ += 4;
+            break;
+          default:
+            return false;
+        }
+        continue;
+      }
+      ++cur_;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool ScanNumber(std::string_view& out_num, bool& out_is_real) noexcept {
+    const char* const start = cur_;
+    if (cur_ < end_ && *cur_ == '-') {
+      ++cur_;
+    }
+    if (cur_ >= end_) {
+      return false;
+    }
+    if (*cur_ == '0') {
+      ++cur_;
+      // Reject JSON5 hex (0x) or leading zeros (01) -> fall back to full parser.
+      if (cur_ < end_ && ((*cur_ >= '0' && *cur_ <= '9') || *cur_ == 'x' || *cur_ == 'X')) {
+        return false;
+      }
+    } else if (*cur_ >= '1' && *cur_ <= '9') {
+      ++cur_;
+      while (cur_ < end_ && *cur_ >= '0' && *cur_ <= '9') {
+        ++cur_;
+      }
+    } else {
+      return false;
+    }
+    bool is_real = false;
+    if (cur_ < end_ && *cur_ == '.') {
+      is_real = true;
+      ++cur_;
+      if (cur_ >= end_ || *cur_ < '0' || *cur_ > '9') {
+        return false;
+      }
+      while (cur_ < end_ && *cur_ >= '0' && *cur_ <= '9') {
+        ++cur_;
+      }
+    }
+    if (cur_ < end_ && (*cur_ == 'e' || *cur_ == 'E')) {
+      is_real = true;
+      ++cur_;
+      if (cur_ < end_ && (*cur_ == '+' || *cur_ == '-')) {
+        ++cur_;
+      }
+      if (cur_ >= end_ || *cur_ < '0' || *cur_ > '9') {
+        return false;
+      }
+      while (cur_ < end_ && *cur_ >= '0' && *cur_ <= '9') {
+        ++cur_;
+      }
+    }
+    out_num = std::string_view{start, static_cast<std::size_t>(cur_ - start)};
+    out_is_real = is_real;
+    return true;
+  }
+
+  [[nodiscard]] bool ScanValue(std::size_t depth, std::size_t step_idx, bool matching) noexcept {
+    if (cur_ >= end_) {
+      return false;
+    }
+    const bool capture = matching && step_idx == step_count_ && !found_;
+    const char ch = *cur_;
+    if (ch == '{') {
+      if (depth >= kMaxFastJsonDepth) {
+        return false;
+      }
+      if (capture) {
+        found_ = true;
+        found_kind_ = ScalarKind::Complex;
+      }
+      ++cur_;
+      SkipWs();
+      if (cur_ < end_ && *cur_ == '}') {
+        ++cur_;
+        return true;
+      }
+      const bool match_here =
+          matching && step_idx < step_count_ && steps_[step_idx].is_object_key && !found_;
+      bool key_matched_this_level = false;
+      while (true) {
+        std::string_view key{};
+        bool key_has_escape = false;
+        if (!ScanString(key, key_has_escape)) {
+          return false;
+        }
+        // If an object key contains escapes while we are actively matching at this level,
+        // bail out so the full parser can unescape and compare accurately.
+        if (match_here && !key_matched_this_level && key_has_escape) {
+          return false;
+        }
+        SkipWs();
+        if (cur_ >= end_ || *cur_ != ':') {
+          return false;
+        }
+        ++cur_;
+        SkipWs();
+        // SQLite commits to the FIRST matching key at each object level (no duplicate-key
+        // backtracking).
+        const bool child_matches =
+            match_here && !key_matched_this_level && !found_ && key == steps_[step_idx].key;
+        if (child_matches) {
+          key_matched_this_level = true;
+        }
+        if (!ScanValue(depth + 1U, child_matches ? (step_idx + 1U) : step_idx, child_matches)) {
+          return false;
+        }
+        SkipWs();
+        if (cur_ >= end_) {
+          return false;
+        }
+        if (*cur_ == '}') {
+          ++cur_;
+          return true;
+        }
+        if (*cur_ != ',') {
+          return false;
+        }
+        ++cur_;
+        SkipWs();
+      }
+    }
+    if (ch == '[') {
+      if (depth >= kMaxFastJsonDepth) {
+        return false;
+      }
+      if (capture) {
+        found_ = true;
+        found_kind_ = ScalarKind::Complex;
+      }
+      ++cur_;
+      SkipWs();
+      if (cur_ < end_ && *cur_ == ']') {
+        ++cur_;
+        return true;
+      }
+      const bool match_here =
+          matching && step_idx < step_count_ && !steps_[step_idx].is_object_key && !found_;
+      std::size_t elem_idx = 0U;
+      while (true) {
+        const bool child_matches =
+            match_here && !found_ && elem_idx == steps_[step_idx].array_index;
+        if (!ScanValue(depth + 1U, child_matches ? (step_idx + 1U) : step_idx, child_matches)) {
+          return false;
+        }
+        ++elem_idx;
+        SkipWs();
+        if (cur_ >= end_) {
+          return false;
+        }
+        if (*cur_ == ']') {
+          ++cur_;
+          return true;
+        }
+        if (*cur_ != ',') {
+          return false;
+        }
+        ++cur_;
+        SkipWs();
+      }
+    }
+    if (ch == '"') {
+      std::string_view inner{};
+      bool has_escape = false;
+      if (!ScanString(inner, has_escape)) {
+        return false;
+      }
+      if (capture) {
+        found_ = true;
+        found_kind_ = ScalarKind::String;
+        found_slice_ = inner;
+        found_has_escape_ = has_escape;
+      }
+      return true;
+    }
+    if (ch == 't') {
+      if (end_ - cur_ < 4 || cur_[1] != 'r' || cur_[2] != 'u' || cur_[3] != 'e') {
+        return false;
+      }
+      cur_ += 4;
+      if (capture) {
+        found_ = true;
+        found_kind_ = ScalarKind::True;
+      }
+      return true;
+    }
+    if (ch == 'f') {
+      if (end_ - cur_ < 5 || cur_[1] != 'a' || cur_[2] != 'l' || cur_[3] != 's' || cur_[4] != 'e') {
+        return false;
+      }
+      cur_ += 5;
+      if (capture) {
+        found_ = true;
+        found_kind_ = ScalarKind::False;
+      }
+      return true;
+    }
+    if (ch == 'n') {
+      if (end_ - cur_ < 4 || cur_[1] != 'u' || cur_[2] != 'l' || cur_[3] != 'l') {
+        return false;
+      }
+      cur_ += 4;
+      if (capture) {
+        found_ = true;
+        found_kind_ = ScalarKind::Null;
+      }
+      return true;
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+      std::string_view num{};
+      bool is_real = false;
+      if (!ScanNumber(num, is_real)) {
+        return false;
+      }
+      if (capture) {
+        found_ = true;
+        found_kind_ = is_real ? ScalarKind::Real : ScalarKind::Integer;
+        found_slice_ = num;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  const char* end_;
+  const char* cur_;
+  const std::array<FastJsonPathStep, kMaxFastJsonPathSteps>& steps_;
+  std::size_t step_count_;
+  bool found_ = false;
+  ScalarKind found_kind_ = ScalarKind::None;
+  std::string_view found_slice_{};
+  bool found_has_escape_ = false;
+};
+
+[[nodiscard]] std::optional<SqlValue> TryFastJsonExtractSinglePath(const SqlValue& doc_arg,
+                                                                   const SqlValue& path_arg) {
+  if (doc_arg.type() != SqlValueType::Text || path_arg.type() != SqlValueType::Text) {
+    return std::nullopt;
+  }
+  const auto doc_text = doc_arg.text_value();
+  const auto path_text = path_arg.text_value();
+  if (!doc_text.has_value() || !path_text.has_value()) {
+    return std::nullopt;
+  }
+  std::array<FastJsonPathStep, kMaxFastJsonPathSteps> steps{};
+  std::size_t step_count = 0U;
+  if (!TryParseFastJsonPath(path_text->bytes(), steps, step_count)) {
+    return std::nullopt;
+  }
+  FastRfc8259ExtractScanner scanner{doc_text->bytes(), steps, step_count};
+  if (!scanner.Run()) {
+    return std::nullopt;
+  }
+  if (!scanner.found()) {
+    return SqlValue{};
+  }
+  switch (scanner.found_kind()) {
+    case FastRfc8259ExtractScanner::ScalarKind::Null:
+      return SqlValue{};
+    case FastRfc8259ExtractScanner::ScalarKind::False:
+      return SqlValue::Integer(0);
+    case FastRfc8259ExtractScanner::ScalarKind::True:
+      return SqlValue::Integer(1);
+    case FastRfc8259ExtractScanner::ScalarKind::Integer: {
+      const std::string_view s = scanner.found_slice();
+      std::int64_t val = 0;
+      const auto res = std::from_chars(s.data(), s.data() + s.size(), val);
+      if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) {
+        return std::nullopt;
+      }
+      return SqlValue::Integer(val);
+    }
+    case FastRfc8259ExtractScanner::ScalarKind::Real: {
+      const double d = internal::ParseSqliteReal(scanner.found_slice());
+      if (!std::isfinite(d)) {
+        return std::nullopt;
+      }
+      return SqlValue::Real(d);
+    }
+    case FastRfc8259ExtractScanner::ScalarKind::String: {
+      if (scanner.found_has_escape()) {
+        return std::nullopt;
+      }
+      return SqlValue::Text(std::string{scanner.found_slice()});
+    }
+    case FastRfc8259ExtractScanner::ScalarKind::None:
+    case FastRfc8259ExtractScanner::ScalarKind::Complex:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
 
 [[nodiscard]] Error JsonFnError(ErrorCode code, std::string message) {
   return Error::Create(code, std::move(message));
@@ -178,6 +637,12 @@ constexpr ByteCount kJsonMaxOutputBytes{1'000'000'000U};
   }
   if (arguments[0].type() == SqlValueType::Null) {
     return SqlValue{};
+  }
+  if (extract_sql_value && arguments[0].type() == SqlValueType::Text &&
+      arguments[1].type() == SqlValueType::Text) {
+    if (auto fast = TryFastJsonExtractSinglePath(arguments[0], arguments[1]); fast.has_value()) {
+      return std::move(*fast);
+    }
   }
   // Parse LHS before short-circuiting NULL RHS so '{bad}' -> NULL reports malformed JSON.
   auto doc_opt = ParseInputDocument(arguments[0]);
@@ -472,6 +937,12 @@ Result<SqlValue> JsonExtractFunction(const ScalarFunctionContext& /*context*/,
                                      std::span<const SqlValue> arguments) {
   if (arguments.size() < 2U) {
     return SqlValue{};
+  }
+  if (arguments.size() == 2U && arguments[0].type() == SqlValueType::Text &&
+      arguments[1].type() == SqlValueType::Text) {
+    if (auto fast = TryFastJsonExtractSinglePath(arguments[0], arguments[1]); fast.has_value()) {
+      return std::move(*fast);
+    }
   }
   auto doc_opt = ParseInputDocument(arguments[0]);
   if (!doc_opt.has_value()) {

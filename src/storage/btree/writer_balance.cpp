@@ -937,14 +937,16 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
         return fail(std::move(pm.error()));
       }
     }
-    auto p_bytes = parent.Bytes();
-    if (!p_bytes.has_value()) {
-      return fail(std::move(p_bytes.error()));
-    }
-    if (auto pm =
-            UpdatePageOwnedPointerMaps(owner, parent.geometry_, parent.page_number_, *p_bytes);
-        !pm.has_value()) {
-      return fail(std::move(pm.error()));
+    if (parent.type_ != BtreePageType::InteriorTable) {
+      auto p_bytes = parent.Bytes();
+      if (!p_bytes.has_value()) {
+        return fail(std::move(p_bytes.error()));
+      }
+      if (auto pm =
+              UpdatePageOwnedPointerMaps(owner, parent.geometry_, parent.page_number_, *p_bytes);
+          !pm.has_value()) {
+        return fail(std::move(pm.error()));
+      }
     }
   }
 

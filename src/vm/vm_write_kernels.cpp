@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -234,7 +235,7 @@ struct LocatedIntField {
   }
 
   const std::size_t col_count = wdesc.columns.size();
-  if (5U + col_count + 8U > insns.size()) {
+  if (5U + col_count + 6U > insns.size()) {
     return false;
   }
   std::uint32_t first_val_reg = 0U;
@@ -269,10 +270,73 @@ struct LocatedIntField {
   }
   ++pos;
 
-  // Match simple integer binary update of a single non-rowid column:
-  //   copy r_col -> r_tmp (optional)
-  //   load_constant k_int -> r_const
-  //   binary op r_lhs, r_rhs -> r_col
+  // Match either direct assignment of a single non-rowid column (`SET col = ?param` or
+  // `SET col = const_int`) or simple integer binary update (`SET col = col <op> const_int`).
+  const auto match_tail = [&](std::size_t tail_pos, std::uint32_t updated_col) noexcept -> bool {
+    if (tail_pos + 4U > insns.size()) {
+      return false;
+    }
+    const WriteColumnDescriptor& ucol = wdesc.columns[updated_col];
+    if (ucol.rowid_alias ||
+        (ucol.affinity != TypeAffinity::None && ucol.affinity != TypeAffinity::Integer &&
+         ucol.affinity != TypeAffinity::Numeric)) {
+      return false;
+    }
+    const auto* build = std::get_if<BuildTableRecordInstruction>(&insns[tail_pos]);
+    const auto* upd = std::get_if<UpdateTableInstruction>(&insns[tail_pos + 1U]);
+    const auto* close_wc = std::get_if<CloseWriteCursorInstruction>(&insns[tail_pos + 2U]);
+    const auto* halt = std::get_if<HaltInstruction>(&insns[tail_pos + 3U]);
+    if (build == nullptr || upd == nullptr || close_wc == nullptr || halt == nullptr) {
+      return false;
+    }
+    return build->cursor == wc_id && build->first_value.value() == first_val_reg &&
+           build->value_count == col_count && upd->cursor == wc_id &&
+           upd->old_rowid == read_rid->output && upd->new_rowid == read_rid->output &&
+           upd->record == build->output && close_wc->cursor == wc_id;
+  };
+
+  if (pos < insns.size()) {
+    if (const auto* lp_val = std::get_if<LoadParameterInstruction>(&insns[pos]);
+        lp_val != nullptr) {
+      const std::uint32_t target_out = lp_val->output.value();
+      if (target_out >= first_val_reg && target_out < first_val_reg + col_count &&
+          match_tail(pos + 1U, target_out - first_val_reg)) {
+        out.kind = FastKernelKind::FastTablePointUpdate;
+        out.entry_pc = 0U;
+        out.fast_table_update = FastTablePointUpdatePlan{
+            .write_cursor = wc_id,
+            .read_cursor = rc_id,
+            .param = load_param->parameter,
+            .updated_record_field = target_out - first_val_reg,
+            .value_source = FastTablePointUpdatePlan::ValueSource::Parameter,
+            .value_param = lp_val->parameter,
+        };
+        return true;
+      }
+      return false;
+    }
+    if (const auto* lc_direct = std::get_if<LoadConstantInstruction>(&insns[pos]);
+        lc_direct != nullptr) {
+      const SqlValue& cv = program.constant(lc_direct->constant);
+      const std::uint32_t target_out = lc_direct->output.value();
+      if (cv.type() == SqlValueType::Integer && target_out >= first_val_reg &&
+          target_out < first_val_reg + col_count &&
+          match_tail(pos + 1U, target_out - first_val_reg)) {
+        out.kind = FastKernelKind::FastTablePointUpdate;
+        out.entry_pc = 0U;
+        out.fast_table_update = FastTablePointUpdatePlan{
+            .write_cursor = wc_id,
+            .read_cursor = rc_id,
+            .param = load_param->parameter,
+            .updated_record_field = target_out - first_val_reg,
+            .value_source = FastTablePointUpdatePlan::ValueSource::Constant,
+            .rhs_const = SqlValueAccess::Integer(cv),
+        };
+        return true;
+      }
+    }
+  }
+
   std::optional<std::uint32_t> copied_from_col;
   std::optional<RegisterId> copied_to_reg;
   std::optional<RegisterId> const_reg;
@@ -306,15 +370,7 @@ struct LocatedIntField {
     return false;
   }
   const auto* bin = std::get_if<BinaryInstruction>(&insns[pos]);
-  const auto* build = std::get_if<BuildTableRecordInstruction>(&insns[pos + 1U]);
-  const auto* upd = std::get_if<UpdateTableInstruction>(&insns[pos + 2U]);
-  const auto* close_wc = std::get_if<CloseWriteCursorInstruction>(&insns[pos + 3U]);
-  const auto* halt = std::get_if<HaltInstruction>(&insns[pos + 4U]);
-  if (bin == nullptr || build == nullptr || upd == nullptr || close_wc == nullptr ||
-      halt == nullptr) {
-    return false;
-  }
-  if (!IsSupportedIntBinaryOp(bin->operation) || bin->right != *const_reg) {
+  if (bin == nullptr || !IsSupportedIntBinaryOp(bin->operation) || bin->right != *const_reg) {
     return false;
   }
   const std::uint32_t target_out = bin->output.value();
@@ -325,19 +381,7 @@ struct LocatedIntField {
   const bool lhs_matches = (copied_to_reg.has_value() && bin->left == *copied_to_reg &&
                             copied_from_col.has_value() && *copied_from_col == updated_col) ||
                            (bin->left.value() == target_out);
-  if (!lhs_matches) {
-    return false;
-  }
-  const WriteColumnDescriptor& ucol = wdesc.columns[updated_col];
-  if (ucol.rowid_alias ||
-      (ucol.affinity != TypeAffinity::None && ucol.affinity != TypeAffinity::Integer &&
-       ucol.affinity != TypeAffinity::Numeric)) {
-    return false;
-  }
-  if (build->cursor != wc_id || build->first_value.value() != first_val_reg ||
-      build->value_count != col_count || upd->cursor != wc_id ||
-      upd->old_rowid != read_rid->output || upd->new_rowid != read_rid->output ||
-      upd->record != build->output || close_wc->cursor != wc_id) {
+  if (!lhs_matches || !match_tail(pos + 1U, updated_col)) {
     return false;
   }
 
@@ -348,6 +392,7 @@ struct LocatedIntField {
       .read_cursor = rc_id,
       .param = load_param->parameter,
       .updated_record_field = updated_col,
+      .value_source = FastTablePointUpdatePlan::ValueSource::BinaryConst,
       .binary_op = bin->operation,
       .rhs_const = const_val,
   };
@@ -406,7 +451,7 @@ struct LocatedIntField {
           rr != nullptr && rr->cursor == tbl_c && rr->output == rid_reg) {
         got_rowid = true;
       } else if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[k]);
-                 rf != nullptr && rf->cursor == tbl_c && !rf->missing_value_affinity.has_value() &&
+                 rf != nullptr && rf->cursor == tbl_c &&
                  rf->field.value() < tbl_desc.fields.size()) {
         const CursorFieldSource& src = tbl_desc.fields[rf->field.value()];
         if (rf->output == rid_reg && src.kind == CursorFieldSourceKind::RowId) {
@@ -495,6 +540,59 @@ void StableRadixSortBulkPairs(std::vector<BulkIndexInt64Pair>& pairs, std::uint6
     }
     for (std::size_t i = 0U; i < n; ++i) {
       const std::uint64_t k = SortableInt64Key(src[i].key, descending);
+      dst[counts[(k >> shift) & 0xFFU]++] = src[i];
+    }
+    std::swap(src, dst);
+    swapped = !swapped;
+  }
+  if (swapped) {
+    pairs.swap(scratch);
+  }
+}
+
+[[nodiscard]] inline std::uint64_t SortableRealKey(double v, bool descending) noexcept {
+  const double norm = (v == 0.0) ? 0.0 : v;
+  const auto bits = std::bit_cast<std::uint64_t>(norm);
+  const std::uint64_t mask = (bits >> 63U) != 0U ? ~std::uint64_t{0} : (std::uint64_t{1} << 63U);
+  const std::uint64_t asc = bits ^ mask;
+  return descending ? ~asc : asc;
+}
+
+void StableRadixSortBulkRealPairs(std::vector<BulkIndexRealPair>& pairs, std::uint64_t diff_mask,
+                                  bool descending) {
+  const std::size_t n = pairs.size();
+  if (n <= 1U || diff_mask == 0U) {
+    return;
+  }
+  if (n < 64U) {
+    std::ranges::stable_sort(
+        pairs, [descending](const BulkIndexRealPair& a, const BulkIndexRealPair& b) noexcept {
+          return descending ? (a.key > b.key) : (a.key < b.key);
+        });
+    return;
+  }
+  std::vector<BulkIndexRealPair> scratch(n);
+  BulkIndexRealPair* src = pairs.data();
+  BulkIndexRealPair* dst = scratch.data();
+  bool swapped = false;
+  for (unsigned byte = 0U; byte < 8U; ++byte) {
+    const unsigned shift = byte * 8U;
+    if (((diff_mask >> shift) & 0xFFU) == 0U) {
+      continue;
+    }
+    std::array<std::uint32_t, 256> counts{};
+    for (std::size_t i = 0U; i < n; ++i) {
+      const std::uint64_t k = SortableRealKey(src[i].key, descending);
+      ++counts[(k >> shift) & 0xFFU];
+    }
+    std::uint32_t sum = 0U;
+    for (std::uint32_t& c : counts) {
+      const std::uint32_t prev = c;
+      c = sum;
+      sum += prev;
+    }
+    for (std::size_t i = 0U; i < n; ++i) {
+      const std::uint64_t k = SortableRealKey(src[i].key, descending);
       dst[counts[(k >> shift) & 0xFFU]++] = src[i];
     }
     std::swap(src, dst);
@@ -823,7 +921,15 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
       return false;
     }
     std::int64_t new_val = 0;
-    if (!ApplyFastIntBinaryOp(plan.binary_op, field.value, plan.rhs_const, new_val)) {
+    if (plan.value_source == FastTablePointUpdatePlan::ValueSource::Parameter) {
+      const SqlValue& vp = parameters_[plan.value_param.value()];
+      if (vp.type() != SqlValueType::Integer) {
+        return false;
+      }
+      new_val = SqlValueAccess::Integer(vp);
+    } else if (plan.value_source == FastTablePointUpdatePlan::ValueSource::Constant) {
+      new_val = plan.rhs_const;
+    } else if (!ApplyFastIntBinaryOp(plan.binary_op, field.value, plan.rhs_const, new_val)) {
       return false;
     }
     const RecordIntSpec new_spec = SelectRecordIntSpec(new_val, allow_format4);
@@ -894,12 +1000,41 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
   };
 
   try {
-    std::vector<BulkIndexInt64Pair> pairs;
-    pairs.reserve(1024U);
-    bool have_first = false;
+    constexpr auto kMaxExactDoubleInt = static_cast<std::int64_t>(std::uint64_t{1} << 53U);
+    std::vector<BulkIndexInt64Pair> int_pairs;
+    std::vector<BulkIndexRealPair> real_pairs;
+    bool mode_decided = false;
+    bool real_mode = false;
     std::uint64_t first_key_u = 0U;
     std::uint64_t diff_mask = 0U;
     std::int64_t prev_rowid = 0;
+
+    const auto promote_ints_to_real = [&]() -> bool {
+      real_pairs.reserve(std::max<std::size_t>(int_pairs.size() * 2U, 1024U));
+      diff_mask = 0U;
+      for (std::size_t i = 0U; i < int_pairs.size(); ++i) {
+        const std::int64_t iv = int_pairs[i].key;
+        if (iv < -kMaxExactDoubleInt || iv > kMaxExactDoubleInt) {
+          return false;
+        }
+        const auto dv = static_cast<double>(iv);
+        const std::uint64_t ku = SortableRealKey(dv, plan.descending);
+        if (i == 0U) {
+          first_key_u = ku;
+        } else {
+          diff_mask |= (ku ^ first_key_u);
+        }
+        real_pairs.push_back(BulkIndexRealPair{
+            .key = dv,
+            .int_key = iv,
+            .rowid = int_pairs[i].rowid,
+            .is_integer = true,
+        });
+      }
+      int_pairs.clear();
+      real_mode = true;
+      return true;
+    };
 
     while (true) {
       if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
@@ -909,7 +1044,8 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
       if (!tbl_cursor->TryBorrowLeafBatch(batch)) {
         return rewind_and_fallback();
       }
-      if (pairs.size() + (batch.cell_count - batch.current_index) > kMaxBulkIndexPairs) {
+      const std::size_t current_count = real_mode ? real_pairs.size() : int_pairs.size();
+      if (current_count + (batch.cell_count - batch.current_index) > kMaxBulkIndexPairs) {
         return rewind_and_fallback();
       }
       for (std::size_t idx = batch.current_index; idx < batch.cell_count; ++idx) {
@@ -920,22 +1056,66 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
         }
         const FastRecordScalar k =
             TryReadInlineRecordField(payload, plan.key_col.record_field, true);
-        if (k.kind != FastRecordScalarKind::Integer) {
-          return rewind_and_fallback();
-        }
-        const std::uint64_t ku = SortableInt64Key(k.integer_value, plan.descending);
-        if (!have_first) {
-          have_first = true;
-          first_key_u = ku;
+        if (!mode_decided) {
+          if (k.kind == FastRecordScalarKind::Integer) {
+            real_mode = false;
+            int_pairs.reserve(1024U);
+          } else if (k.kind == FastRecordScalarKind::Real && !std::isnan(k.real_value)) {
+            real_mode = true;
+            real_pairs.reserve(1024U);
+          } else {
+            return rewind_and_fallback();
+          }
+          mode_decided = true;
+          first_key_u = real_mode ? SortableRealKey(k.real_value, plan.descending)
+                                  : SortableInt64Key(k.integer_value, plan.descending);
           prev_rowid = rowid;
         } else {
           if (rowid <= prev_rowid) {
             return rewind_and_fallback();
           }
           prev_rowid = rowid;
-          diff_mask |= (ku ^ first_key_u);
+          if (!real_mode) {
+            if (k.kind == FastRecordScalarKind::Real && !std::isnan(k.real_value)) {
+              if (!promote_ints_to_real()) {
+                return rewind_and_fallback();
+              }
+              diff_mask |= (SortableRealKey(k.real_value, plan.descending) ^ first_key_u);
+            } else if (k.kind == FastRecordScalarKind::Integer) {
+              diff_mask |= (SortableInt64Key(k.integer_value, plan.descending) ^ first_key_u);
+            } else {
+              return rewind_and_fallback();
+            }
+          } else {
+            if (k.kind == FastRecordScalarKind::Real && !std::isnan(k.real_value)) {
+              diff_mask |= (SortableRealKey(k.real_value, plan.descending) ^ first_key_u);
+            } else if (k.kind == FastRecordScalarKind::Integer &&
+                       k.integer_value >= -kMaxExactDoubleInt &&
+                       k.integer_value <= kMaxExactDoubleInt) {
+              diff_mask |= (SortableRealKey(static_cast<double>(k.integer_value), plan.descending) ^
+                            first_key_u);
+            } else {
+              return rewind_and_fallback();
+            }
+          }
         }
-        pairs.push_back(BulkIndexInt64Pair{.key = k.integer_value, .rowid = rowid});
+        if (!real_mode) {
+          int_pairs.push_back(BulkIndexInt64Pair{.key = k.integer_value, .rowid = rowid});
+        } else if (k.kind == FastRecordScalarKind::Integer) {
+          real_pairs.push_back(BulkIndexRealPair{
+              .key = static_cast<double>(k.integer_value),
+              .int_key = k.integer_value,
+              .rowid = rowid,
+              .is_integer = true,
+          });
+        } else {
+          real_pairs.push_back(BulkIndexRealPair{
+              .key = k.real_value,
+              .int_key = 0,
+              .rowid = rowid,
+              .is_integer = false,
+          });
+        }
       }
       tbl_cursor->CommitLeafIndex(batch.cell_count - 1U);
       auto next = tbl_cursor->Next();
@@ -947,27 +1127,47 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunBulkIntIndexBuild(
       }
     }
 
-    StableRadixSortBulkPairs(pairs, diff_mask, plan.descending);
-    if (plan.unique) {
-      for (std::size_t i = 1U; i < pairs.size(); ++i) {
-        if (pairs[i].key == pairs[i - 1U].key) {
-          return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
+    const PageNumber index_root = idx_w.index->root_page();
+    std::size_t built_count = 0U;
+    if (!real_mode) {
+      StableRadixSortBulkPairs(int_pairs, diff_mask, plan.descending);
+      if (plan.unique) {
+        for (std::size_t i = 1U; i < int_pairs.size(); ++i) {
+          if (int_pairs[i].key == int_pairs[i - 1U].key) {
+            return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
+          }
         }
       }
-    }
-
-    const PageNumber index_root = idx_w.index->root_page();
-    auto built = writer_->TryBulkBuildInt64Index(index_root, pairs);
-    if (!built.has_value()) {
-      return std::unexpected(std::move(built.error()));
-    }
-    if (!*built) {
-      return rewind_and_fallback();
+      auto built = writer_->TryBulkBuildInt64Index(index_root, int_pairs);
+      if (!built.has_value()) {
+        return std::unexpected(std::move(built.error()));
+      }
+      if (!*built) {
+        return rewind_and_fallback();
+      }
+      built_count = int_pairs.size();
+    } else {
+      StableRadixSortBulkRealPairs(real_pairs, diff_mask, plan.descending);
+      if (plan.unique) {
+        for (std::size_t i = 1U; i < real_pairs.size(); ++i) {
+          if (real_pairs[i].key == real_pairs[i - 1U].key) {
+            return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
+          }
+        }
+      }
+      auto built = writer_->TryBulkBuildRealIndex(index_root, real_pairs);
+      if (!built.has_value()) {
+        return std::unexpected(std::move(built.error()));
+      }
+      if (!*built) {
+        return rewind_and_fallback();
+      }
+      built_count = real_pairs.size();
     }
 
     tbl_rt.ClearRecordCache();
     ++column_write_counter_;
-    step_instruction_count += static_cast<std::uint64_t>(pairs.size()) * 6U + 4U;
+    step_instruction_count += static_cast<std::uint64_t>(built_count) * 6U + 4U;
     return FastKernelOutcome{
         .kind = FastKernelOutcome::Kind::JumpToPc,
         .next_pc = plan.exit_pc,

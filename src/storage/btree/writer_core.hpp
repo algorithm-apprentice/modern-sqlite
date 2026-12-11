@@ -131,6 +131,8 @@ class BtreeWriterCore final {
 
   [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
       PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs);
+  [[nodiscard]] Result<bool> TryBulkBuildRealIndex(PageNumber root_page,
+                                                   std::span<const BulkIndexRealPair> sorted_pairs);
 
   [[nodiscard]] bool TryFastRightmostTableInsertBorrowOnly(PageNumber root_page, std::int64_t rowid,
                                                            ByteView payload) noexcept;

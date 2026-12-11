@@ -1200,6 +1200,15 @@ class CoordinatorState final {
     return writer->first->TryBulkBuildInt64Index(root_page, sorted_pairs);
   }
 
+  [[nodiscard]] Result<bool> TryBulkBuildRealIndex(
+      std::uint64_t token, PageNumber root_page, std::span<const BulkIndexRealPair> sorted_pairs) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    return writer->first->TryBulkBuildRealIndex(root_page, sorted_pairs);
+  }
+
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(std::uint64_t token, PageNumber root_page) {
     if (const ActiveStatement* const active = FindStatement(token);
         active != nullptr && active->options.access == StatementAccess::Write &&
@@ -1898,6 +1907,11 @@ bool TransactionWriter::TryValidateTableWriteRootFast(PageNumber root_page) noex
 Result<bool> TransactionWriter::TryBulkBuildInt64Index(
     PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs) {
   return state_->TryBulkBuildInt64Index(token_, root_page, sorted_pairs);
+}
+
+Result<bool> TransactionWriter::TryBulkBuildRealIndex(
+    PageNumber root_page, std::span<const BulkIndexRealPair> sorted_pairs) {
+  return state_->TryBulkBuildRealIndex(token_, root_page, sorted_pairs);
 }
 
 Result<IndexBtreeWriter> TransactionWriter::OpenIndexBtree(PageNumber root_page,

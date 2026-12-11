@@ -20,24 +20,68 @@
 namespace modern_sqlite {
 namespace {
 
+using vm_detail::CompositeAggTerm;
+using vm_detail::FastFieldReadStatus;
 using vm_detail::FastKernelKind;
+using vm_detail::FastNumericAggAccum;
 using vm_detail::FastReadColumn;
 using vm_detail::FastReadSourceKind;
 using vm_detail::FastStreamKind;
+using vm_detail::FinalizeKbnReal;
 using vm_detail::IsFastBuiltinAggregate;
 using vm_detail::IsIntPreservingAffinity;
+using vm_detail::kMaxFastAggregates;
 using vm_detail::PeekCompositeIndexRangeAggPlan;
 using vm_detail::RefreshCachedPagerGeometry;
+using vm_detail::StepFastNumericAggTerm;
 using vm_detail::TryPeekPageView;
+using vm_detail::TryReadNumericFieldFast;
 
 inline constexpr std::uint32_t kMaxInlineFieldIndex = 128U;
 inline constexpr std::size_t kMaxPeekDepth = 8U;
+
+struct DecodedIndexTwoInts {
+  std::int64_t k0 = 0;
+  std::int64_t k1 = 0;
+};
 
 struct DecodedIndexThreeInts {
   std::int64_t k0 = 0;
   std::int64_t k1 = 0;
   std::int64_t rid = 0;
 };
+
+[[nodiscard]] inline bool TryDecodeIndexTwoIntKeys(ByteView encoded, bool allow_format4,
+                                                   DecodedIndexTwoInts& out) noexcept {
+  const std::byte* const base = encoded.data();
+  const std::size_t len = encoded.size();
+  if (len >= 4U) [[likely]] {
+    const auto hdr = std::to_integer<std::uint8_t>(base[0]);
+    if (hdr >= 3U && hdr < 0x80U && hdr <= len) [[likely]] {
+      const auto st0 = std::to_integer<std::uint8_t>(base[1]);
+      const auto st1 = std::to_integer<std::uint8_t>(base[2]);
+      if (IsRecordIntSerialType(st0, allow_format4) && IsRecordIntSerialType(st1, allow_format4))
+          [[likely]] {
+        const std::size_t sz0 = RecordSmallSerialTypeByteSize(st0);
+        const std::size_t sz1 = RecordSmallSerialTypeByteSize(st1);
+        if (static_cast<std::size_t>(hdr) + sz0 + sz1 <= len) [[likely]] {
+          out = DecodedIndexTwoInts{
+              .k0 = DecodeRecordSignedInt(base + hdr, st0),
+              .k1 = DecodeRecordSignedInt(base + hdr + sz0, st1),
+          };
+          return true;
+        }
+      }
+    }
+  }
+  const FastRecordScalar s0 = TryReadInlineRecordField(encoded, 0U, allow_format4);
+  const FastRecordScalar s1 = TryReadInlineRecordField(encoded, 1U, allow_format4);
+  if (s0.kind != FastRecordScalarKind::Integer || s1.kind != FastRecordScalarKind::Integer) {
+    return false;
+  }
+  out = DecodedIndexTwoInts{.k0 = s0.integer_value, .k1 = s1.integer_value};
+  return true;
+}
 
 [[nodiscard]] inline bool TryDecodeIndexThreeInts(ByteView encoded, std::uint32_t rid_field,
                                                   bool allow_format4,
@@ -78,30 +122,58 @@ struct DecodedIndexThreeInts {
   return true;
 }
 
-[[nodiscard]] inline bool EndsWithAggFinalizeResult(std::span<const Instruction> insns,
-                                                    std::size_t start, RegisterId& result_reg_out,
-                                                    bool expect_result_reg) noexcept {
+[[nodiscard]] inline bool EndsWithMultiAggFinalizeResult(std::span<const Instruction> insns,
+                                                         std::size_t start,
+                                                         RegisterId& result_first_out,
+                                                         std::uint8_t agg_count,
+                                                         bool expect_result_first) noexcept {
   std::size_t p = start;
   while (p < insns.size() && std::holds_alternative<CloseCursorInstruction>(insns[p])) {
     ++p;
   }
-  if (p + 4U >= insns.size()) {
+  const std::size_t need = static_cast<std::size_t>(agg_count) * 3U + 2U;
+  if (p + need > insns.size()) {
     return false;
   }
-  const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[p]);
-  const auto* cls = std::get_if<CloseAggregateInstruction>(&insns[p + 1U]);
-  const auto* cp = std::get_if<CopyInstruction>(&insns[p + 2U]);
-  const auto* rr = std::get_if<ResultRowInstruction>(&insns[p + 3U]);
-  const auto* hlt = std::get_if<HaltInstruction>(&insns[p + 4U]);
-  if (fin == nullptr || cls == nullptr || cp == nullptr || rr == nullptr || hlt == nullptr ||
-      fin->aggregate.value() != 0U || cls->aggregate.value() != 0U || cp->input != fin->output ||
-      rr->first != cp->output || rr->count != 1U) {
+  std::array<std::uint32_t, kMaxFastAggregates> fin_outs{};
+  for (std::uint8_t i = 0U; i < agg_count; ++i) {
+    const auto* fin = std::get_if<FinalizeAggregateInstruction>(&insns[p + i]);
+    if (fin == nullptr || fin->aggregate.value() != i) {
+      return false;
+    }
+    fin_outs[i] = fin->output.value();
+  }
+  p += agg_count;
+  for (std::uint8_t i = 0U; i < agg_count; ++i) {
+    const auto* cls = std::get_if<CloseAggregateInstruction>(&insns[p + i]);
+    if (cls == nullptr || cls->aggregate.value() != i) {
+      return false;
+    }
+  }
+  p += agg_count;
+  std::array<std::uint32_t, kMaxFastAggregates> copy_outs{};
+  for (std::uint8_t i = 0U; i < agg_count; ++i) {
+    const auto* cp = std::get_if<CopyInstruction>(&insns[p + i]);
+    if (cp == nullptr || cp->input.value() != fin_outs[i]) {
+      return false;
+    }
+    copy_outs[i] = cp->output.value();
+  }
+  p += agg_count;
+  const auto* rr = std::get_if<ResultRowInstruction>(&insns[p]);
+  const auto* hlt = std::get_if<HaltInstruction>(&insns[p + 1U]);
+  if (rr == nullptr || hlt == nullptr || rr->count != agg_count) {
     return false;
   }
-  if (expect_result_reg && rr->first != result_reg_out) {
+  for (std::uint8_t i = 0U; i < agg_count; ++i) {
+    if (copy_outs[i] != rr->first.value() + i) {
+      return false;
+    }
+  }
+  if (expect_result_first && rr->first != result_first_out) {
     return false;
   }
-  result_reg_out = rr->first;
+  result_first_out = rr->first;
   return true;
 }
 
@@ -143,60 +215,6 @@ struct DecodedIndexThreeInts {
   }
 }
 
-enum class FastFieldReadStatus : std::uint8_t {
-  Integer = 0,
-  Null = 1,
-  Fallback = 2,
-};
-
-[[nodiscard]] inline FastFieldReadStatus TryReadTableIntFieldFast(ByteView encoded,
-                                                                  std::uint32_t field_index,
-                                                                  bool allow_format4,
-                                                                  std::int64_t& out) noexcept {
-  const std::byte* const base = encoded.data();
-  const std::size_t len = encoded.size();
-  if (len >= 2U && field_index <= 16U) [[likely]] {
-    const auto hdr = std::to_integer<std::uint8_t>(base[0]);
-    if (hdr >= 2U && hdr < 0x80U && hdr <= len && field_index + 1U < hdr) [[likely]] {
-      std::size_t body_off = hdr;
-      bool ok = true;
-      for (std::uint32_t i = 0U; i < field_index; ++i) {
-        const auto st = std::to_integer<std::uint8_t>(base[1U + i]);
-        if (st < 10U) [[likely]] {
-          body_off += RecordSmallSerialTypeByteSize(st);
-        } else if (st >= 12U && st < 0x80U) {
-          body_off += static_cast<std::size_t>((st - 12U) >> 1U);
-        } else {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) [[likely]] {
-        const auto target_st = std::to_integer<std::uint8_t>(base[1U + field_index]);
-        if (target_st == 0U) {
-          return FastFieldReadStatus::Null;
-        }
-        if (IsRecordIntSerialType(target_st, allow_format4)) [[likely]] {
-          const std::size_t sz = RecordSmallSerialTypeByteSize(target_st);
-          if (body_off + sz <= len) [[likely]] {
-            out = DecodeRecordSignedInt(base + body_off, target_st);
-            return FastFieldReadStatus::Integer;
-          }
-        }
-      }
-    }
-  }
-  const FastRecordScalar col = TryReadInlineRecordField(encoded, field_index, allow_format4);
-  if (col.kind == FastRecordScalarKind::Null || col.kind == FastRecordScalarKind::Missing) {
-    return FastFieldReadStatus::Null;
-  }
-  if (col.kind == FastRecordScalarKind::Integer) {
-    out = col.integer_value;
-    return FastFieldReadStatus::Integer;
-  }
-  return FastFieldReadStatus::Fallback;
-}
-
 struct CompositeBounds {
   std::int64_t k0 = 0;
   std::int64_t k1 = 0;
@@ -220,42 +238,62 @@ struct CompositeBounds {
 
 bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
   const std::span<const Instruction> insns = program_->instructions();
-  if (insns.data() == nullptr || insns.size() < 34U || !program_->write_cursors().empty() ||
-      !program_->sorters().empty() || !program_->top_ns().empty() ||
-      !program_->relations().empty() || !program_->windows().empty() || aggregates_.size() != 1U ||
-      program_->result_columns().size() != 1U) {
+  const std::size_t agg_cnt = aggregates_.size();
+  if (insns.data() == nullptr || agg_cnt == 0U || agg_cnt > kMaxFastAggregates ||
+      !program_->write_cursors().empty() || !program_->sorters().empty() ||
+      !program_->top_ns().empty() || !program_->relations().empty() ||
+      !program_->windows().empty() || program_->result_columns().size() != agg_cnt) {
     return false;
   }
-  const auto* oa = std::get_if<OpenAggregateInstruction>(&insns[0]);
-  const auto* lp = std::get_if<LoadParameterInstruction>(&insns[1]);
-  const auto* jn0 = std::get_if<JumpIfInstruction>(&insns[2]);
-  const auto* lc_lo = std::get_if<LoadConstantInstruction>(&insns[3]);
-  const auto* jn1 = std::get_if<JumpIfInstruction>(&insns[4]);
-  const auto* cp0 = std::get_if<CopyInstruction>(&insns[5]);
-  const auto* af0 = std::get_if<ApplyAffinityInstruction>(&insns[6]);
-  const auto* cp1 = std::get_if<CopyInstruction>(&insns[7]);
-  const auto* af1 = std::get_if<ApplyAffinityInstruction>(&insns[8]);
-  const auto* open_idx = std::get_if<OpenReadCursorInstruction>(&insns[9]);
-  const auto* seek_idx = std::get_if<SeekIndexInstruction>(&insns[10]);
-  const auto* lc_hi = std::get_if<LoadConstantInstruction>(&insns[11]);
-  const auto* jnn_hi = std::get_if<JumpIfInstruction>(&insns[12]);
-  const auto* cp_hi = std::get_if<CopyInstruction>(&insns[15]);
-  const auto* af_hi = std::get_if<ApplyAffinityInstruction>(&insns[16]);
-  const auto* chk1 = std::get_if<CheckIndexRangeInstruction>(&insns[17]);
-  const auto* rf_rid1 = std::get_if<ReadFieldInstruction>(&insns[18]);
-  const auto* open_tbl = std::get_if<OpenReadCursorInstruction>(&insns[19]);
-  const auto* seek_tbl1 = std::get_if<SeekTableRowIdInstruction>(&insns[20]);
-  const auto* jmp_body = std::get_if<JumpInstruction>(&insns[21]);
-  const auto* chk2 = std::get_if<CheckIndexRangeInstruction>(&insns[22]);
-  const auto* rf_rid2 = std::get_if<ReadFieldInstruction>(&insns[23]);
-  const auto* seek_tbl2 = std::get_if<SeekTableRowIdInstruction>(&insns[24]);
-  if (oa == nullptr || lp == nullptr || jn0 == nullptr || lc_lo == nullptr || jn1 == nullptr ||
-      cp0 == nullptr || af0 == nullptr || cp1 == nullptr || af1 == nullptr || open_idx == nullptr ||
-      seek_idx == nullptr || lc_hi == nullptr || jnn_hi == nullptr || cp_hi == nullptr ||
-      af_hi == nullptr || chk1 == nullptr || rf_rid1 == nullptr || open_tbl == nullptr ||
-      seek_tbl1 == nullptr || seek_tbl1->without_rowid_pk_count != 0U || jmp_body == nullptr ||
-      chk2 == nullptr || rf_rid2 == nullptr || seek_tbl2 == nullptr ||
-      seek_tbl2->without_rowid_pk_count != 0U) {
+  const std::size_t base = agg_cnt;
+  if (insns.size() < base + 22U) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < agg_cnt; ++i) {
+    const auto* oa = std::get_if<OpenAggregateInstruction>(&insns[i]);
+    if (oa == nullptr || oa->aggregate.value() != i) {
+      return false;
+    }
+  }
+
+  bool k0_is_param = false;
+  ParameterId k0_param{0};
+  std::int64_t k0_const = 0;
+  RegisterId k0_reg{0};
+  if (const auto* lp = std::get_if<LoadParameterInstruction>(&insns[base]); lp != nullptr) {
+    k0_is_param = true;
+    k0_param = lp->parameter;
+    k0_reg = lp->output;
+  } else if (const auto* lc0 = std::get_if<LoadConstantInstruction>(&insns[base]); lc0 != nullptr) {
+    const auto iv = program_->constant(lc0->constant).integer_value();
+    if (!iv.has_value()) {
+      return false;
+    }
+    k0_is_param = false;
+    k0_const = *iv;
+    k0_reg = lc0->output;
+  } else {
+    return false;
+  }
+
+  const auto* jn0 = std::get_if<JumpIfInstruction>(&insns[base + 1U]);
+  const auto* lc_lo = std::get_if<LoadConstantInstruction>(&insns[base + 2U]);
+  const auto* jn1 = std::get_if<JumpIfInstruction>(&insns[base + 3U]);
+  const auto* cp0 = std::get_if<CopyInstruction>(&insns[base + 4U]);
+  const auto* af0 = std::get_if<ApplyAffinityInstruction>(&insns[base + 5U]);
+  const auto* cp1 = std::get_if<CopyInstruction>(&insns[base + 6U]);
+  const auto* af1 = std::get_if<ApplyAffinityInstruction>(&insns[base + 7U]);
+  const auto* open_idx = std::get_if<OpenReadCursorInstruction>(&insns[base + 8U]);
+  const auto* seek_idx = std::get_if<SeekIndexInstruction>(&insns[base + 9U]);
+  const auto* lc_hi = std::get_if<LoadConstantInstruction>(&insns[base + 10U]);
+  const auto* jnn_hi = std::get_if<JumpIfInstruction>(&insns[base + 11U]);
+  const auto* cp_hi = std::get_if<CopyInstruction>(&insns[base + 14U]);
+  const auto* af_hi = std::get_if<ApplyAffinityInstruction>(&insns[base + 15U]);
+  const auto* chk1 = std::get_if<CheckIndexRangeInstruction>(&insns[base + 16U]);
+  if (jn0 == nullptr || lc_lo == nullptr || jn1 == nullptr || cp0 == nullptr || af0 == nullptr ||
+      cp1 == nullptr || af1 == nullptr || open_idx == nullptr || seek_idx == nullptr ||
+      lc_hi == nullptr || jnn_hi == nullptr || cp_hi == nullptr || af_hi == nullptr ||
+      chk1 == nullptr) {
     return false;
   }
   const auto lo_val = program_->constant(lc_lo->constant).integer_value();
@@ -263,13 +301,12 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
   if (!lo_val.has_value() || !hi_val.has_value()) {
     return false;
   }
-  if (oa->aggregate.value() != 0U || jn0->condition != JumpCondition::IfNull ||
-      jn0->input != lp->output || jn1->condition != JumpCondition::IfNull ||
-      jn1->input != lc_lo->output || cp0->input != lp->output || af0->input != cp0->output ||
-      af0->output != cp0->output || !IsIntPreservingAffinity(af0->affinity) ||
-      cp1->input != lc_lo->output || cp1->output.value() != cp0->output.value() + 1U ||
-      af1->input != cp1->output || af1->output != cp1->output ||
-      !IsIntPreservingAffinity(af1->affinity)) {
+  if (jn0->condition != JumpCondition::IfNull || jn0->input != k0_reg ||
+      jn1->condition != JumpCondition::IfNull || jn1->input != lc_lo->output ||
+      cp0->input != k0_reg || af0->input != cp0->output || af0->output != cp0->output ||
+      !IsIntPreservingAffinity(af0->affinity) || cp1->input != lc_lo->output ||
+      cp1->output.value() != cp0->output.value() + 1U || af1->input != cp1->output ||
+      af1->output != cp1->output || !IsIntPreservingAffinity(af1->affinity)) {
     return false;
   }
   const ReadCursorDescriptor& idx_desc = program_->cursor(open_idx->cursor);
@@ -281,108 +318,201 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
       (seek_idx->mode != IndexSeekMode::GreaterOrEqual &&
        seek_idx->mode != IndexSeekMode::Greater) ||
       jnn_hi->condition != JumpCondition::IfNotNull || jnn_hi->input != lc_hi->output ||
-      jnn_hi->target.value() != 15U || cp_hi->input != lc_hi->output ||
+      jnn_hi->target.value() != base + 14U || cp_hi->input != lc_hi->output ||
       cp_hi->output != cp1->output || af_hi->input != cp1->output || af_hi->output != cp1->output ||
-      !IsIntPreservingAffinity(af_hi->affinity)) {
-    return false;
-  }
-  if (chk1->cursor != open_idx->cursor || chk1->first_key != cp0->output || chk1->key_count != 2U ||
-      (chk1->mode != IndexRangeEndMode::Inclusive && chk1->mode != IndexRangeEndMode::Exclusive) ||
-      chk2->cursor != open_idx->cursor || chk2->first_key != cp0->output || chk2->key_count != 2U ||
-      chk2->mode != chk1->mode || rf_rid1->cursor != open_idx->cursor ||
-      rf_rid1->missing_value_affinity.has_value() ||
-      rf_rid1->field.value() >= idx_desc.fields.size() || rf_rid2->cursor != open_idx->cursor ||
-      rf_rid2->missing_value_affinity.has_value() || rf_rid2->field != rf_rid1->field ||
-      open_tbl->cursor == open_idx->cursor ||
-      program_->cursor(open_tbl->cursor).storage != CursorStorageKind::RowIdTable ||
-      seek_tbl1->cursor != open_tbl->cursor || seek_tbl1->key != rf_rid1->output ||
-      seek_tbl2->cursor != open_tbl->cursor || seek_tbl2->key != rf_rid2->output ||
-      jmp_body->target.value() != 25U) {
-    return false;
-  }
-  const CursorFieldSource& rid_src = idx_desc.fields[rf_rid1->field.value()];
-  if (rid_src.kind != CursorFieldSourceKind::RecordField ||
-      rid_src.record_field > kMaxInlineFieldIndex ||
-      rid_src.missing_value_kind != MissingFieldValueKind::Null) {
+      !IsIntPreservingAffinity(af_hi->affinity) || chk1->cursor != open_idx->cursor ||
+      chk1->first_key != cp0->output || chk1->key_count != 2U ||
+      (chk1->mode != IndexRangeEndMode::Inclusive && chk1->mode != IndexRangeEndMode::Exclusive)) {
     return false;
   }
 
-  std::size_t pos = 25U;
-  bool has_val_col = false;
-  FastReadColumn val_col{};
-  RegisterId val_reg{0};
-  if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[pos]);
-      rf != nullptr && rf->cursor == open_tbl->cursor && !rf->missing_value_affinity.has_value()) {
-    const ReadCursorDescriptor& tdesc = program_->cursor(open_tbl->cursor);
-    if (rf->field.value() >= tdesc.fields.size()) {
-      return false;
+  std::size_t pos = base + 17U;
+  std::size_t loop_target_pc = base + 16U;
+  bool has_table_cursor = false;
+  CursorId table_cursor{0};
+  std::uint32_t index_rowid_field = 0U;
+  std::optional<std::size_t> chk2_end_target;
+
+  // Detect optional non-covering index-to-table seek prologue.
+  if (pos + 7U < insns.size()) {
+    const auto* rf_rid1 = std::get_if<ReadFieldInstruction>(&insns[pos]);
+    const auto* open_tbl = std::get_if<OpenReadCursorInstruction>(&insns[pos + 1U]);
+    const auto* seek_tbl1 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 2U]);
+    const auto* jmp_body = std::get_if<JumpInstruction>(&insns[pos + 3U]);
+    const auto* chk2 = std::get_if<CheckIndexRangeInstruction>(&insns[pos + 4U]);
+    const auto* rf_rid2 = std::get_if<ReadFieldInstruction>(&insns[pos + 5U]);
+    const auto* seek_tbl2 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 6U]);
+    if (rf_rid1 != nullptr && open_tbl != nullptr && seek_tbl1 != nullptr &&
+        seek_tbl1->without_rowid_pk_count == 0U && jmp_body != nullptr && chk2 != nullptr &&
+        rf_rid2 != nullptr && seek_tbl2 != nullptr && seek_tbl2->without_rowid_pk_count == 0U &&
+        chk2->cursor == open_idx->cursor && chk2->first_key == cp0->output &&
+        chk2->key_count == 2U && chk2->mode == chk1->mode && rf_rid1->cursor == open_idx->cursor &&
+        !rf_rid1->missing_value_affinity.has_value() &&
+        rf_rid1->field.value() < idx_desc.fields.size() && rf_rid2->cursor == open_idx->cursor &&
+        !rf_rid2->missing_value_affinity.has_value() && rf_rid2->field == rf_rid1->field &&
+        open_tbl->cursor != open_idx->cursor &&
+        program_->cursor(open_tbl->cursor).storage == CursorStorageKind::RowIdTable &&
+        seek_tbl1->cursor == open_tbl->cursor && seek_tbl1->key == rf_rid1->output &&
+        seek_tbl2->cursor == open_tbl->cursor && seek_tbl2->key == rf_rid2->output &&
+        jmp_body->target.value() == pos + 7U) {
+      const CursorFieldSource& rid_src = idx_desc.fields[rf_rid1->field.value()];
+      if (rid_src.kind != CursorFieldSourceKind::RecordField ||
+          rid_src.record_field > kMaxInlineFieldIndex ||
+          rid_src.missing_value_kind != MissingFieldValueKind::Null) {
+        return false;
+      }
+      has_table_cursor = true;
+      table_cursor = open_tbl->cursor;
+      index_rowid_field = rid_src.record_field;
+      chk2_end_target = chk2->end_target.value();
+      loop_target_pc = pos + 4U;
+      pos += 7U;
     }
-    const CursorFieldSource& tsrc = tdesc.fields[rf->field.value()];
-    if (tsrc.kind == CursorFieldSourceKind::RowId) {
-      val_col = FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
-      val_reg = rf->output;
-      has_val_col = true;
+  }
+
+  struct ReadValInfo {
+    RegisterId reg{0};
+    bool from_index = false;
+    bool real_affinity = false;
+    FastReadColumn col{};
+  };
+  std::array<ReadValInfo, kMaxFastAggregates> reads{};
+  std::uint8_t read_count = 0U;
+  std::array<CompositeAggTerm, kMaxFastAggregates> terms{};
+  std::array<bool, kMaxFastAggregates> agg_seen{};
+  std::uint8_t seen_count = 0U;
+
+  while (pos < insns.size()) {
+    if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[pos]);
+        rf != nullptr && !rf->missing_value_affinity.has_value()) {
+      const bool from_index = (rf->cursor == open_idx->cursor);
+      const bool from_table = has_table_cursor && (rf->cursor == table_cursor);
+      if (!from_index && !from_table) {
+        return false;
+      }
+      const ReadCursorDescriptor& cdesc = program_->cursor(rf->cursor);
+      if (rf->field.value() >= cdesc.fields.size() || read_count >= kMaxFastAggregates) {
+        return false;
+      }
+      const CursorFieldSource& csrc = cdesc.fields[rf->field.value()];
+      FastReadColumn col{};
+      if (csrc.kind == CursorFieldSourceKind::RowId && from_table) {
+        col = FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
+      } else if (csrc.kind == CursorFieldSourceKind::RecordField &&
+                 csrc.record_field <= kMaxInlineFieldIndex &&
+                 csrc.missing_value_kind == MissingFieldValueKind::Null) {
+        col = FastReadColumn{.kind = FastReadSourceKind::RecordField,
+                             .record_field = csrc.record_field};
+      } else {
+        return false;
+      }
+      reads[read_count++] = ReadValInfo{
+          .reg = rf->output,
+          .from_index = from_index,
+          .real_affinity = false,
+          .col = col,
+      };
       ++pos;
-    } else if (tsrc.kind == CursorFieldSourceKind::RecordField &&
-               tsrc.record_field <= kMaxInlineFieldIndex &&
-               tsrc.missing_value_kind == MissingFieldValueKind::Null) {
-      val_col = FastReadColumn{.kind = FastReadSourceKind::RecordField,
-                               .record_field = tsrc.record_field};
-      val_reg = rf->output;
-      has_val_col = true;
+      continue;
+    }
+    if (const auto* ra = std::get_if<RealAffinityInstruction>(&insns[pos]);
+        ra != nullptr && ra->input == ra->output) {
+      bool matched = false;
+      for (std::uint8_t i = read_count; i > 0U; --i) {
+        if (reads[i - 1U].reg == ra->input) {
+          reads[i - 1U].real_affinity = true;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        return false;
+      }
       ++pos;
-    } else {
-      return false;
+      continue;
     }
-  }
-  if (pos + 2U >= insns.size()) {
-    return false;
-  }
-  const auto* sa = std::get_if<StepAggregateInstruction>(&insns[pos]);
-  const auto* nxt = std::get_if<NextInstruction>(&insns[pos + 1U]);
-  if (sa == nullptr || nxt == nullptr || sa->aggregate.value() != 0U ||
-      sa->effect_output.has_value() || nxt->cursor != open_idx->cursor ||
-      nxt->next_target.value() != 22U) {
-    return false;
-  }
-  const AggregateDescriptor& adesc = program_->aggregate(AggregateId{0});
-  const BuiltinAggregateKind bkind = aggregates_[0].function->builtin_kind();
-  if (!IsFastBuiltinAggregate(bkind) || adesc.argument_count > 1U) {
-    return false;
-  }
-  if (adesc.argument_count == 1U) {
-    if (!has_val_col || sa->first_argument != val_reg) {
-      return false;
+    if (const auto* sa = std::get_if<StepAggregateInstruction>(&insns[pos]); sa != nullptr) {
+      const std::uint32_t aidx = sa->aggregate.value();
+      if (aidx >= agg_cnt || agg_seen[aidx] || sa->effect_output.has_value()) {
+        return false;
+      }
+      const AggregateDescriptor& adesc = program_->aggregate(sa->aggregate);
+      const BuiltinAggregateKind bkind = aggregates_[aidx].function->builtin_kind();
+      if (!IsFastBuiltinAggregate(bkind) || adesc.argument_count > 1U) {
+        return false;
+      }
+      CompositeAggTerm term{};
+      term.kind = bkind;
+      term.has_arg = (adesc.argument_count == 1U);
+      if (term.has_arg) {
+        bool found = false;
+        for (std::uint8_t i = read_count; i > 0U; --i) {
+          const ReadValInfo& rv = reads[i - 1U];
+          if (rv.reg == sa->first_argument) {
+            term.arg_from_index = rv.from_index;
+            term.real_affinity = rv.real_affinity;
+            term.val_col = rv.col;
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return false;
+        }
+      } else if (bkind != BuiltinAggregateKind::Count) {
+        return false;
+      }
+      terms[aidx] = term;
+      agg_seen[aidx] = true;
+      ++seen_count;
+      ++pos;
+      continue;
     }
-  } else if (bkind != BuiltinAggregateKind::Count) {
+    break;
+  }
+
+  if (seen_count != agg_cnt || pos >= insns.size()) {
+    return false;
+  }
+  const auto* nxt = std::get_if<NextInstruction>(&insns[pos]);
+  if (nxt == nullptr || nxt->cursor != open_idx->cursor ||
+      nxt->next_target.value() != loop_target_pc) {
     return false;
   }
 
-  RegisterId res_reg{0};
-  if (!EndsWithAggFinalizeResult(insns, pos + 2U, res_reg, false) ||
-      !EndsWithAggFinalizeResult(insns, jn0->target.value(), res_reg, true) ||
-      !EndsWithAggFinalizeResult(insns, jn1->target.value(), res_reg, true) ||
-      !EndsWithAggFinalizeResult(insns, seek_idx->missing_target.value(), res_reg, true) ||
-      !EndsWithAggFinalizeResult(insns, chk1->end_target.value(), res_reg, true) ||
-      !EndsWithAggFinalizeResult(insns, chk2->end_target.value(), res_reg, true)) {
+  const auto agg_count_u8 = static_cast<std::uint8_t>(agg_cnt);
+  RegisterId res_first{0};
+  if (!EndsWithMultiAggFinalizeResult(insns, pos + 1U, res_first, agg_count_u8, false) ||
+      !EndsWithMultiAggFinalizeResult(insns, jn0->target.value(), res_first, agg_count_u8, true) ||
+      !EndsWithMultiAggFinalizeResult(insns, jn1->target.value(), res_first, agg_count_u8, true) ||
+      !EndsWithMultiAggFinalizeResult(insns, seek_idx->missing_target.value(), res_first,
+                                      agg_count_u8, true) ||
+      !EndsWithMultiAggFinalizeResult(insns, chk1->end_target.value(), res_first, agg_count_u8,
+                                      true)) {
+    return false;
+  }
+  if (chk2_end_target.has_value() &&
+      !EndsWithMultiAggFinalizeResult(insns, *chk2_end_target, res_first, agg_count_u8, true)) {
     return false;
   }
 
   PeekCompositeIndexRangeAggPlan plan{};
   plan.index_cursor = open_idx->cursor;
-  plan.table_cursor = open_tbl->cursor;
-  plan.param = lp->parameter;
+  plan.has_table_cursor = has_table_cursor;
+  plan.table_cursor = table_cursor;
+  plan.k0_is_param = k0_is_param;
+  plan.param = k0_param;
+  plan.k0_const = k0_const;
   plan.lo_const = *lo_val;
   plan.hi_const = *hi_val;
   plan.seek_mode = seek_idx->mode;
   plan.range_mode = chk1->mode;
   plan.desc0 = idx_desc.index_columns[0].order == BytecodeSortOrder::Descending;
   plan.desc1 = idx_desc.index_columns[1].order == BytecodeSortOrder::Descending;
-  plan.index_rowid_field = rid_src.record_field;
-  plan.agg_kind = bkind;
-  plan.has_agg_arg = (adesc.argument_count == 1U);
-  plan.val_col = val_col;
-  plan.result_reg = res_reg;
+  plan.index_rowid_field = index_rowid_field;
+  plan.agg_count = agg_count_u8;
+  plan.aggs = terms;
+  plan.result_first = res_first;
 
   fast_kernels_.kind = FastKernelKind::PeekCompositeIndexRangeAgg;
   fast_kernels_.entry_pc = 0U;
@@ -400,67 +530,73 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
   const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
   const PeekCompositeIndexRangeAggPlan& plan = fast_kernels_.composite_range_agg;
 
-  struct CompositeAggState {
-    std::int64_t count = 0;
-    std::int64_t value = 0;
-    double real_sum = 0.0;
-    bool has_value = false;
-  };
-  const auto publish_result = [&](const CompositeAggState& agg,
-                                  std::uint64_t insn_cost) noexcept -> bool {
-    SqlValue& dst = registers_[plan.result_reg.value()];
-    switch (plan.agg_kind) {
-      case BuiltinAggregateKind::Count:
-        SqlValueAccess::SetInteger(dst, agg.count);
-        break;
-      case BuiltinAggregateKind::Total:
-        SqlValueAccess::SetReal(dst, agg.real_sum);
-        break;
-      case BuiltinAggregateKind::Sum:
-        if (agg.count > 0) {
-          SqlValueAccess::SetInteger(dst, agg.value);
-        } else {
-          SqlValueAccess::SetNull(dst);
-        }
-        break;
-      case BuiltinAggregateKind::Average:
-        if (agg.count > 0) {
-          SqlValueAccess::SetReal(dst, agg.real_sum / static_cast<double>(agg.count));
-        } else {
-          SqlValueAccess::SetNull(dst);
-        }
-        break;
-      case BuiltinAggregateKind::Minimum:
-      case BuiltinAggregateKind::Maximum:
-        if (agg.has_value) {
-          SqlValueAccess::SetInteger(dst, agg.value);
-        } else {
-          SqlValueAccess::SetNull(dst);
-        }
-        break;
-      default:
-        return false;
+  std::array<FastNumericAggAccum, kMaxFastAggregates> aggs{};
+
+  const auto publish_result = [&](std::uint64_t insn_cost) noexcept -> bool {
+    const std::uint32_t first = plan.result_first.value();
+    for (std::uint8_t a = 0U; a < plan.agg_count; ++a) {
+      SqlValue& dst = registers_[first + a];
+      const FastNumericAggAccum& agg = aggs[a];
+      switch (plan.aggs[a].kind) {
+        case BuiltinAggregateKind::Count:
+          SqlValueAccess::SetInteger(dst, agg.count);
+          break;
+        case BuiltinAggregateKind::Total:
+          SqlValueAccess::SetReal(dst, FinalizeKbnReal(agg));
+          break;
+        case BuiltinAggregateKind::Sum:
+          if (agg.count == 0) {
+            SqlValueAccess::SetNull(dst);
+          } else if (agg.is_real) {
+            SqlValueAccess::SetReal(dst, FinalizeKbnReal(agg));
+          } else {
+            SqlValueAccess::SetInteger(dst, agg.int_val);
+          }
+          break;
+        case BuiltinAggregateKind::Average:
+          if (agg.count > 0) {
+            SqlValueAccess::SetReal(dst, FinalizeKbnReal(agg) / static_cast<double>(agg.count));
+          } else {
+            SqlValueAccess::SetNull(dst);
+          }
+          break;
+        case BuiltinAggregateKind::Minimum:
+        case BuiltinAggregateKind::Maximum:
+          if (!agg.has_value) {
+            SqlValueAccess::SetNull(dst);
+          } else if (agg.is_real) {
+            SqlValueAccess::SetReal(dst, agg.real_val);
+          } else {
+            SqlValueAccess::SetInteger(dst, agg.int_val);
+          }
+          break;
+        default:
+          return false;
+      }
     }
     executed_instruction_count_ += insn_cost;
-    row_first_ = plan.result_reg.value();
-    row_count_ = 1U;
+    row_first_ = first;
+    row_count_ = plan.agg_count;
     fast_stream_.kind = FastStreamKind::SingleRowDone;
-    fast_stream_.single_row_first = plan.result_reg.value();
-    fast_stream_.single_row_count = 1U;
+    fast_stream_.single_row_first = first;
+    fast_stream_.single_row_count = plan.agg_count;
     execution_dirty_ = false;
     state_ = VmState::Row;
     step_out = VmStep::Row;
     return true;
   };
 
-  const SqlValue& param = parameters_[plan.param.value()];
-  if (param.type() == SqlValueType::Null) {
-    return publish_result(CompositeAggState{}, 8U);
+  std::int64_t target_k0 = plan.k0_const;
+  if (plan.k0_is_param) {
+    const SqlValue& param = parameters_[plan.param.value()];
+    if (param.type() == SqlValueType::Null) {
+      return publish_result(8U);
+    }
+    if (param.type() != SqlValueType::Integer) {
+      return false;
+    }
+    target_k0 = SqlValueAccess::Integer(param);
   }
-  if (param.type() != SqlValueType::Integer) {
-    return false;
-  }
-  const std::int64_t target_k0 = SqlValueAccess::Integer(param);
 
   const CompositeBounds lo_bounds{
       .k0 = target_k0,
@@ -480,7 +616,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
     const int lh_cmp = CompareTwoInts(target_k0, plan.lo_const, hi_bounds);
     if (lh_cmp > 0 || (lh_cmp == 0 && (plan.seek_mode == IndexSeekMode::Greater ||
                                        plan.range_mode == IndexRangeEndMode::Exclusive))) {
-      return publish_result(CompositeAggState{}, 12U);
+      return publish_result(12U);
     }
   }
 
@@ -491,13 +627,24 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
     return false;
   }
   if (idx_root.cell_count() == 0U) {
-    return idx_root.is_leaf() ? publish_result(CompositeAggState{}, 12U) : false;
+    return idx_root.is_leaf() ? publish_result(12U) : false;
   }
 
-  const PageNumber tbl_root_pg{program_->cursor(plan.table_cursor).root_page.value()};
+  bool needs_table_lookup = false;
+  for (std::uint8_t a = 0U; a < plan.agg_count; ++a) {
+    if (plan.aggs[a].has_arg && !plan.aggs[a].arg_from_index) {
+      needs_table_lookup = true;
+      break;
+    }
+  }
+
   BtreePageView tbl_root = BtreePageView::FromCachedHeader(
-      {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::LeafTable), 0U);
-  if (plan.has_agg_arg) {
+      {}, PageNumber{1U}, geom, static_cast<std::uint64_t>(BtreePageType::LeafTable), 0U);
+  if (needs_table_lookup) {
+    if (!plan.has_table_cursor) {
+      return false;
+    }
+    const PageNumber tbl_root_pg{program_->cursor(plan.table_cursor).root_page.value()};
     if (!TryPeekCachedView(*pager_, tbl_root_pg, geom, tbl_root) || !tbl_root.is_table()) {
       return false;
     }
@@ -547,86 +694,82 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
     cur = child_view;
   }
 
-  CompositeAggState agg{};
   std::uint64_t rows_matched = 0U;
 
   const auto step_cell = [&](ByteView idx_payload, bool& ended) noexcept -> bool {
-    DecodedIndexThreeInts d{};
-    if (!TryDecodeIndexThreeInts(idx_payload, plan.index_rowid_field, allow_format4, d)) {
-      return false;
+    std::int64_t k0 = 0;
+    std::int64_t k1 = 0;
+    std::int64_t rid = 0;
+    if (needs_table_lookup) {
+      DecodedIndexThreeInts d{};
+      if (!TryDecodeIndexThreeInts(idx_payload, plan.index_rowid_field, allow_format4, d)) {
+        return false;
+      }
+      k0 = d.k0;
+      k1 = d.k1;
+      rid = d.rid;
+    } else {
+      DecodedIndexTwoInts d{};
+      if (!TryDecodeIndexTwoIntKeys(idx_payload, allow_format4, d)) {
+        return false;
+      }
+      k0 = d.k0;
+      k1 = d.k1;
     }
-    if (plan.seek_mode == IndexSeekMode::Greater && CompareTwoInts(d.k0, d.k1, lo_bounds) <= 0) {
+    if (plan.seek_mode == IndexSeekMode::Greater && CompareTwoInts(k0, k1, lo_bounds) <= 0) {
       return true;
     }
-    const int hi_cmp = CompareTwoInts(d.k0, d.k1, hi_bounds);
+    const int hi_cmp = CompareTwoInts(k0, k1, hi_bounds);
     if (plan.range_mode == IndexRangeEndMode::Inclusive ? (hi_cmp > 0) : (hi_cmp >= 0)) {
       ended = true;
       return true;
     }
     ++rows_matched;
-    if (!plan.has_agg_arg) {
-      if (agg.count == std::numeric_limits<std::int64_t>::max()) {
-        return false;
-      }
-      ++agg.count;
-      return true;
-    }
+
     ByteView tbl_payload{};
-    if (!PeekTableRowidDirect(*pager_, geom, tbl_root, d.rid, tbl_payload)) {
-      return false;
-    }
-    std::int64_t iv = 0;
-    if (plan.val_col.kind == FastReadSourceKind::RowId) {
-      iv = d.rid;
-    } else {
-      const FastFieldReadStatus fst =
-          TryReadTableIntFieldFast(tbl_payload, plan.val_col.record_field, allow_format4, iv);
-      if (fst == FastFieldReadStatus::Null) {
-        return true;
-      }
-      if (fst != FastFieldReadStatus::Integer) {
+    if (needs_table_lookup) {
+      if (!PeekTableRowidDirect(*pager_, geom, tbl_root, rid, tbl_payload)) {
         return false;
       }
     }
-    switch (plan.agg_kind) {
-      case BuiltinAggregateKind::Count:
-        if (agg.count == std::numeric_limits<std::int64_t>::max()) {
+
+    for (std::uint8_t a = 0U; a < plan.agg_count; ++a) {
+      const CompositeAggTerm& term = plan.aggs[a];
+      if (!term.has_arg) {
+        if (aggs[a].count == std::numeric_limits<std::int64_t>::max()) {
           return false;
         }
-        ++agg.count;
-        return true;
-      case BuiltinAggregateKind::Sum:
-        if ((iv > 0 && agg.value > std::numeric_limits<std::int64_t>::max() - iv) ||
-            (iv < 0 && agg.value < std::numeric_limits<std::int64_t>::min() - iv) ||
-            agg.count == std::numeric_limits<std::int64_t>::max()) {
-          return false;
+        ++aggs[a].count;
+        continue;
+      }
+      FastFieldReadStatus fst = FastFieldReadStatus::Fallback;
+      std::int64_t iv = 0;
+      double rv = 0.0;
+      if (term.arg_from_index) {
+        if (term.val_col.kind == FastReadSourceKind::RecordField &&
+            term.val_col.record_field == 0U) {
+          iv = k0;
+          fst = FastFieldReadStatus::Integer;
+        } else if (term.val_col.kind == FastReadSourceKind::RecordField &&
+                   term.val_col.record_field == 1U) {
+          iv = k1;
+          fst = FastFieldReadStatus::Integer;
+        } else {
+          fst = TryReadNumericFieldFast(idx_payload, term.val_col.record_field, allow_format4, iv,
+                                        rv);
         }
-        agg.value += iv;
-        ++agg.count;
-        return true;
-      case BuiltinAggregateKind::Total:
-      case BuiltinAggregateKind::Average:
-        if (agg.count == std::numeric_limits<std::int64_t>::max()) {
-          return false;
-        }
-        agg.real_sum += static_cast<double>(iv);
-        ++agg.count;
-        return true;
-      case BuiltinAggregateKind::Minimum:
-        if (!agg.has_value || iv < agg.value) {
-          agg.value = iv;
-          agg.has_value = true;
-        }
-        return true;
-      case BuiltinAggregateKind::Maximum:
-        if (!agg.has_value || iv > agg.value) {
-          agg.value = iv;
-          agg.has_value = true;
-        }
-        return true;
-      default:
+      } else if (term.val_col.kind == FastReadSourceKind::RowId) {
+        iv = rid;
+        fst = FastFieldReadStatus::Integer;
+      } else {
+        fst =
+            TryReadNumericFieldFast(tbl_payload, term.val_col.record_field, allow_format4, iv, rv);
+      }
+      if (!StepFastNumericAggTerm(term, aggs[a], fst, iv, rv)) {
         return false;
+      }
     }
+    return true;
   };
 
   // In-order B-tree range scan across leaves & interior separators with zero cursor allocations.
@@ -645,7 +788,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
         return false;
       }
       if (ended) {
-        return publish_result(agg, rows_matched * 6U + 16U);
+        return publish_result(rows_matched * (4U + plan.agg_count * 2U) + 16U);
       }
     }
     // Exhausted leaf -> pop up to parent interior separator cell, then descend to next leaf.
@@ -666,7 +809,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
           return false;
         }
         if (ended) {
-          return publish_result(agg, rows_matched * 6U + 16U);
+          return publish_result(rows_matched * (4U + plan.agg_count * 2U) + 16U);
         }
         ++parent.index;
         PageNumber next_child{};
@@ -703,7 +846,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
       --depth;
     }
     if (!moved) {
-      return publish_result(agg, rows_matched * 6U + 16U);
+      return publish_result(rows_matched * (4U + plan.agg_count * 2U) + 16U);
     }
   }
 }
