@@ -188,6 +188,7 @@ set(
     src/syntax/lexer.cpp
     src/syntax/parser.cpp
     src/syntax/parser_ddl.cpp
+    src/syntax/parser_select.cpp
     src/syntax/parser_statements.cpp
 )
 set(
@@ -229,6 +230,7 @@ set(
     src/temporary_storage/ephemeral_relation.cpp
     src/temporary_storage/ephemeral_relation_scan.cpp
     src/temporary_storage/record_sorter.cpp
+    src/temporary_storage/record_sorter_pma.cpp
     src/temporary_storage/temporary_storage.cpp
     src/transaction/transaction_coordinator.cpp
 )
@@ -293,6 +295,7 @@ set(
     src/vm/vm_cursor_mutation.cpp
     src/vm/vm_group_kernels.cpp
     src/vm/vm_join_filter_kernels.cpp
+    src/vm/vm_point_analysis.cpp
     src/vm/vm_point_kernels.cpp
     src/vm/vm_scan_kernels.cpp
     src/vm/vm_step.cpp
@@ -310,13 +313,16 @@ set(
     src/session/write_session_alter_rewrite.cpp
     src/session/write_session_attached.cpp
     src/session/write_session_drop_ctas.cpp
+    src/session/write_session_blob_serialize.cpp
     src/session/write_session_ext.cpp
     src/session/write_session_fk.cpp
     src/session/write_session_explain.cpp
+    src/session/write_session_integrity.cpp
     src/session/write_session_metadata.cpp
     src/session/write_session_pragma.cpp
     src/session/write_session_pragma_vtab.cpp
     src/session/write_session_optimize.cpp
+    src/session/write_session_trigger_storage.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_prepare.cpp
     src/session/write_session_triggers_steps.cpp
@@ -402,6 +408,7 @@ modern_sqlite_add_layer_library(
   SOURCES ${MODERN_SQLITE_SYNTAX_SOURCES}
   PUBLIC_DEPS modern_sqlite::base
 )
+modern_sqlite_set_stack_frame_limit(modern_sqlite_syntax 4096 8192)
 modern_sqlite_add_layer_library(
   modern_sqlite_pager
   ALIAS modern_sqlite::pager
@@ -450,6 +457,7 @@ modern_sqlite_add_layer_library(
     modern_sqlite::pager
     modern_sqlite::storage
 )
+modern_sqlite_set_stack_frame_limit(modern_sqlite_planner 8192 32768)
 modern_sqlite_add_layer_library(
   modern_sqlite_lowering
   ALIAS modern_sqlite::lowering
@@ -460,6 +468,7 @@ modern_sqlite_add_layer_library(
     modern_sqlite::bytecode
     modern_sqlite::planner
 )
+modern_sqlite_set_stack_frame_limit(modern_sqlite_lowering 10240 24576)
 modern_sqlite_add_layer_library(
   modern_sqlite_vm
   ALIAS modern_sqlite::vm
@@ -1520,6 +1529,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/bind_sources.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_views_triggers.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_window.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/binder_types_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bound_select.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/constant_expression.hpp"
   "${PROJECT_SOURCE_DIR}/src/binder/expression_comparison.cpp"
@@ -1557,6 +1567,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/native_truth.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_streaming_templates.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/aggregate_compound_validation.cpp"
@@ -1616,14 +1627,17 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_rewrite.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_attached.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_attached.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_ddl_helpers.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_ddl_steps.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_blob_serialize.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_ext.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_ext.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_state.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_explain.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_explain.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_integrity.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma_av.hpp"
@@ -1633,6 +1647,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_optimize.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_fk.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_metadata.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_trigger_storage.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_internal.hpp"
@@ -1678,12 +1693,15 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/syntax/parser.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser_ddl.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/syntax/parser_select.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser_statements.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/bounded_top_n.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation_scan.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/record_sorter.cpp"
+  "${PROJECT_SOURCE_DIR}/src/temporary_storage/record_sorter_pma.cpp"
+  "${PROJECT_SOURCE_DIR}/src/temporary_storage/record_sorter_pma.hpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/temporary_storage.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/temporary_storage_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/token_text.hpp"
@@ -1696,6 +1714,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_cursor_mutation.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_group_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_join_filter_kernels.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_point_analysis.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_point_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_step.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"

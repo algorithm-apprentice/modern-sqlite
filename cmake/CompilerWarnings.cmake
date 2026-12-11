@@ -29,3 +29,20 @@ function(modern_sqlite_set_project_warnings target scope)
 
   target_compile_options("${target}" "${scope}" ${warnings})
 endfunction()
+
+function(modern_sqlite_set_stack_frame_limit target release_bytes debug_bytes)
+  if(
+    MSVC
+    OR MODERN_SQLITE_ENABLE_ASAN
+    OR MODERN_SQLITE_ENABLE_UBSAN
+    OR MODERN_SQLITE_ENABLE_TSAN
+  )
+    return()
+  endif()
+  target_compile_options(
+    "${target}"
+    PRIVATE
+      "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-Wframe-larger-than=${release_bytes}>"
+      "$<$<NOT:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>>:-Wframe-larger-than=${debug_bytes}>"
+  )
+endfunction()
