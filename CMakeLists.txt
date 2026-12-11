@@ -597,6 +597,60 @@ if(MODERN_SQLITE_BUILD_FUZZERS)
     tests/fuzz/write_database_image_fuzzer_main.cpp
   )
 
+  add_executable(
+    modern_sqlite_wal_frame_fuzz
+    tests/fuzz/wal_frame_fuzz.cpp
+    tests/fuzz/wal_frame_fuzzer_main.cpp
+  )
+
+  add_executable(
+    modern_sqlite_jsonb_fuzz
+    tests/fuzz/jsonb_fuzz.cpp
+    tests/fuzz/jsonb_fuzzer_main.cpp
+  )
+
+  add_library(
+    modern_sqlite_fuzz_c_api
+    STATIC
+      src/api/sqlite3_c_api.cpp
+      src/api/sqlite3_c_api_ext.cpp
+      src/api/sqlite3_c_api_loadext.cpp
+      src/api/sqlite3_c_api_metadata.cpp
+      src/api/sqlite3_c_api_stmt.cpp
+      src/api/sqlite3_c_api_util.cpp
+      src/api/sqlite3_c_api_vfs.cpp
+      src/api/sqlite3_c_api_vtab.cpp
+  )
+  target_include_directories(
+    modern_sqlite_fuzz_c_api
+    PUBLIC
+      "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+      "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/modern_sqlite/api>"
+  )
+  target_link_libraries(
+    modern_sqlite_fuzz_c_api
+    PUBLIC
+      modern_sqlite_project_options
+    PRIVATE
+      modern_sqlite_fuzz_engine
+      ${CMAKE_DL_LIBS}
+      modern_sqlite_project_warnings
+  )
+  target_compile_options(modern_sqlite_fuzz_c_api PRIVATE -fsanitize=fuzzer-no-link)
+  modern_sqlite_enable_sanitizers(modern_sqlite_fuzz_c_api)
+  modern_sqlite_enable_clang_tidy(modern_sqlite_fuzz_c_api)
+
+  add_executable(
+    modern_sqlite_fts5_deserialize_fuzz
+    tests/fuzz/fts5_deserialize_fuzz.cpp
+    tests/fuzz/fts5_deserialize_fuzzer_main.cpp
+  )
+  target_link_libraries(
+    modern_sqlite_fts5_deserialize_fuzz
+    PRIVATE
+      modern_sqlite_fuzz_c_api
+  )
+
   foreach(
     fuzz_target
     IN ITEMS
@@ -604,6 +658,9 @@ if(MODERN_SQLITE_BUILD_FUZZERS)
       modern_sqlite_read_database_fuzz
       modern_sqlite_write_sql_fuzz
       modern_sqlite_write_database_fuzz
+      modern_sqlite_wal_frame_fuzz
+      modern_sqlite_jsonb_fuzz
+      modern_sqlite_fts5_deserialize_fuzz
   )
     target_link_libraries(
       "${fuzz_target}"
@@ -1772,6 +1829,16 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_fuzz.hpp"
   "${PROJECT_SOURCE_DIR}/tests/support/private_database.hpp"
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_fuzz_smoke_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/fuzz/binary_formats_fuzz.hpp"
+  "${PROJECT_SOURCE_DIR}/tests/fuzz/wal_frame_fuzz.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/fuzz/wal_frame_fuzzer_main.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/fuzz/jsonb_fuzz.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/fuzz/jsonb_fuzzer_main.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/fuzz/fts5_deserialize_fuzz.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/fuzz/fts5_deserialize_fuzzer_main.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/fuzz/binary_formats_fuzz_smoke_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/runtime/jsonb_fts5_oom_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_mvcc_vacuum_oom_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_database_image_fuzz.cpp"
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_database_image_fuzzer_main.cpp"
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_sql_fuzz.cpp"

@@ -678,6 +678,89 @@ set_tests_properties(
 )
 
 add_executable(
+  modern_sqlite_binary_formats_fuzz_smoke_test
+  fuzz/wal_frame_fuzz.cpp
+  fuzz/jsonb_fuzz.cpp
+  fuzz/fts5_deserialize_fuzz.cpp
+  fuzz/binary_formats_fuzz_smoke_test.cpp
+)
+target_link_libraries(
+  modern_sqlite_binary_formats_fuzz_smoke_test
+  PRIVATE
+    modern_sqlite::c_api
+    modern_sqlite::modern_sqlite
+)
+modern_sqlite_set_project_warnings(modern_sqlite_binary_formats_fuzz_smoke_test PRIVATE)
+modern_sqlite_enable_clang_tidy(modern_sqlite_binary_formats_fuzz_smoke_test)
+add_test(
+  NAME fuzz.binary_formats_smoke
+  COMMAND modern_sqlite_binary_formats_fuzz_smoke_test
+)
+set_tests_properties(
+  fuzz.binary_formats_smoke
+  PROPERTIES
+    LABELS fuzz
+    TIMEOUT 60
+    ${_modern_sqlite_sanitizer_serial_properties}
+)
+
+add_executable(
+  modern_sqlite_jsonb_fts5_oom_test
+  unit/runtime/jsonb_fts5_oom_test.cpp
+)
+target_include_directories(
+  modern_sqlite_jsonb_fts5_oom_test
+  PRIVATE
+    "${PROJECT_SOURCE_DIR}"
+)
+target_link_libraries(
+  modern_sqlite_jsonb_fts5_oom_test
+  PRIVATE
+    modern_sqlite::modern_sqlite
+)
+modern_sqlite_set_project_warnings(modern_sqlite_jsonb_fts5_oom_test PRIVATE)
+modern_sqlite_enable_clang_tidy(modern_sqlite_jsonb_fts5_oom_test)
+add_test(
+  NAME runtime.jsonb_fts5_oom
+  COMMAND modern_sqlite_jsonb_fts5_oom_test
+)
+set_tests_properties(
+  runtime.jsonb_fts5_oom
+  PROPERTIES
+    LABELS unit
+    TIMEOUT 60
+    ${_modern_sqlite_sanitizer_serial_properties}
+)
+
+add_executable(
+  modern_sqlite_wal_mvcc_vacuum_oom_test
+  unit/session/wal_mvcc_vacuum_oom_test.cpp
+)
+target_include_directories(
+  modern_sqlite_wal_mvcc_vacuum_oom_test
+  PRIVATE
+    "${PROJECT_SOURCE_DIR}"
+)
+target_link_libraries(
+  modern_sqlite_wal_mvcc_vacuum_oom_test
+  PRIVATE
+    modern_sqlite::modern_sqlite
+)
+modern_sqlite_set_project_warnings(modern_sqlite_wal_mvcc_vacuum_oom_test PRIVATE)
+modern_sqlite_enable_clang_tidy(modern_sqlite_wal_mvcc_vacuum_oom_test)
+add_test(
+  NAME session.wal_mvcc_vacuum_oom
+  COMMAND modern_sqlite_wal_mvcc_vacuum_oom_test
+)
+set_tests_properties(
+  session.wal_mvcc_vacuum_oom
+  PROPERTIES
+    LABELS unit
+    TIMEOUT 120
+    ${_modern_sqlite_sanitizer_serial_properties}
+)
+
+add_executable(
   modern_sqlite_bytecode_allocation_test
   unit/bytecode/program_allocation_test.cpp
 )
