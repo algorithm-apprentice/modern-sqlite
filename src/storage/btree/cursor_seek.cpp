@@ -495,6 +495,9 @@ Result<bool> CursorCore::SeekIndexValues(std::span<const SqlValue> key, BtreeSee
 
   const EqualPrefixResult prefix_result = PrefixResultFor(mode);
   const std::span<const IndexColumnOrder> columns = IndexColumns();
+  if (columns.empty()) {
+    return FailMovement(Misuse("index cursor has no comparison metadata"));
+  }
   const bool fast_int_key = key.size() == 1U && key[0].type() == SqlValueType::Integer &&
                             (columns[0].direction() == IndexSortDirection::Ascending ||
                              columns[0].direction() == IndexSortDirection::Descending);
@@ -578,6 +581,9 @@ Result<std::weak_ordering> CursorCore::CompareCurrentValues(std::span<const SqlV
     const BtreePageView& page = *page_view_;
     const std::size_t current_index = CurrentFrame().index;
     const auto columns = IndexColumns();
+    if (columns.empty()) {
+      return std::unexpected(Misuse("index cursor has no comparison metadata"));
+    }
     if (key.size() == 1U && key[0].type() == SqlValueType::Integer &&
         (columns[0].direction() == IndexSortDirection::Ascending ||
          columns[0].direction() == IndexSortDirection::Descending)) {
@@ -836,6 +842,10 @@ Result<bool> IndexBtreeCursor::Seek(std::span<const SqlValue> key, BtreeSeekMode
   if (impl_ == nullptr) {
     return std::unexpected(MovedFromCursor());
   }
+  if (!impl_->core.has_index_info()) {
+    impl_->core.ClearPosition();
+    return std::unexpected(Misuse("index cursor is closed"));
+  }
   if (key.empty()) {
     impl_->core.ClearPosition();
     return std::unexpected(Misuse("index seek key must not be empty"));
@@ -851,6 +861,10 @@ Result<BtreeSeekLocalResult> IndexBtreeCursor::SeekWithLocal(std::span<const Sql
                                                              BtreeSeekMode mode) {
   if (impl_ == nullptr) {
     return std::unexpected(MovedFromCursor());
+  }
+  if (!impl_->core.has_index_info()) {
+    impl_->core.ClearPosition();
+    return std::unexpected(Misuse("index cursor is closed"));
   }
   if (key.empty()) {
     impl_->core.ClearPosition();
@@ -872,6 +886,9 @@ Result<std::weak_ordering> IndexBtreeCursor::CompareCurrent(std::span<const SqlV
   if (impl_ == nullptr) {
     return std::unexpected(MovedFromCursor());
   }
+  if (!impl_->core.has_index_info()) {
+    return std::unexpected(Misuse("index cursor is closed"));
+  }
   if (key.empty()) {
     return std::unexpected(Misuse("index comparison key must not be empty"));
   }
@@ -885,6 +902,9 @@ Result<std::weak_ordering> IndexBtreeCursor::CompareCurrentRecordPrefix(
     const RecordView& key, std::size_t key_field_count) {
   if (impl_ == nullptr) {
     return std::unexpected(MovedFromCursor());
+  }
+  if (!impl_->core.has_index_info()) {
+    return std::unexpected(Misuse("index cursor is closed"));
   }
   if (key_field_count == 0U || key_field_count > key.field_count() ||
       key_field_count > impl_->core.IndexColumns().size()) {

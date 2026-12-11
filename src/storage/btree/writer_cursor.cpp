@@ -969,10 +969,11 @@ Result<bool> WritableCursor::InsertIndexRecord(ByteView record, BtreeInsertMode 
   if (table_) {
     return std::unexpected(Misuse("encoded index insertion requires an index B-tree cursor"));
   }
-  const auto columns = IndexColumns();
-  if (columns.empty()) {
+  if (!comparison_info_.has_value() || comparison_info_->columns().empty()) {
     return std::unexpected(Misuse("encoded index insertion requires comparison metadata"));
   }
+  const IndexComparisonInfo& info = *comparison_info_;
+  const auto columns = info.columns();
   auto record_view = RecordView::Parse(record, record_options_);
   if (!record_view.has_value()) {
     return std::unexpected(std::move(record_view.error()));
@@ -980,7 +981,6 @@ Result<bool> WritableCursor::InsertIndexRecord(ByteView record, BtreeInsertMode 
   if (record_view->field_count() < columns.size()) {
     return std::unexpected(Misuse("encoded index record has fewer fields than its comparison key"));
   }
-  const IndexComparisonInfo& info = IndexInfo();
   if (std::min(record_view->field_count(), info.key_field_count() + 1U) > info.all_field_count()) {
     return std::unexpected(Misuse("encoded index record exceeds its native restore metadata"));
   }

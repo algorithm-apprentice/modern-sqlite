@@ -1472,6 +1472,36 @@ TEST_F(BtreePrefixComparisonTest, DoesNotCopyUncomparedOverflowCoveringFields) {
   }
 }
 
+TEST_F(BtreePrefixComparisonTest, ClosedIndexCursorReturnsMisuseInsteadOfTerminating) {
+  const std::array fields{SqlValue::Integer(7), SqlValue::Text("payload")};
+  const PageNumber root = CreateIndex(fields);
+  IndexBtreeCursor cursor = TakeValue(modern_sqlite::test::OpenIndexCursor(
+      *database_, root, columns_,
+      modern_sqlite::IndexKeyShape{.key_field_count = columns_.size(),
+                                   .all_field_count = std::max(fields.size(), columns_.size())}));
+  const std::array key{SqlValue::Integer(7)};
+  const ByteBuffer encoded = TakeValue(EncodeRecord(key));
+  const auto key_record = TakeValue(RecordView::Parse(encoded.view()));
+
+  cursor.Close();
+
+  const auto seek_res = cursor.Seek(key, BtreeSeekMode::Equal);
+  ASSERT_FALSE(seek_res.has_value());
+  EXPECT_EQ(seek_res.error().code(), ErrorCode::Misuse);
+
+  const auto seek_local_res = cursor.SeekWithLocal(key, BtreeSeekMode::Equal);
+  ASSERT_FALSE(seek_local_res.has_value());
+  EXPECT_EQ(seek_local_res.error().code(), ErrorCode::Misuse);
+
+  const auto cmp_res = cursor.CompareCurrent(key);
+  ASSERT_FALSE(cmp_res.has_value());
+  EXPECT_EQ(cmp_res.error().code(), ErrorCode::Misuse);
+
+  const auto cmp_prefix_res = cursor.CompareCurrentRecordPrefix(key_record, 1U);
+  ASSERT_FALSE(cmp_prefix_res.has_value());
+  EXPECT_EQ(cmp_prefix_res.error().code(), ErrorCode::Misuse);
+}
+
 TEST_F(BtreePrefixComparisonTest, BorrowsPrefixWithoutCopyingUnrequestedOverflowFields) {
   const std::array fields{
       SqlValue::Integer(7),

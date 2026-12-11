@@ -127,24 +127,15 @@ struct ByteRange {
 [[nodiscard]] StorageText CoerceSchemaText(const RecordFieldView& field) {
   if (field.type() == SqlValueType::Text) {
     const std::optional<Utf8View> text = field.text_value();
-    if (!text.has_value()) {
-      std::terminate();
-    }
-    return CopyText(*text);
+    return text.has_value() ? CopyText(*text) : StorageText{};
   }
   if (field.type() == SqlValueType::Blob) {
     const std::optional<ByteView> blob = field.blob_value();
-    if (!blob.has_value()) {
-      std::terminate();
-    }
-    return CopyBytes(*blob);
+    return blob.has_value() ? CopyBytes(*blob) : StorageText{};
   }
   const SqlValue text = CastValue(field.ToOwned(), CastTarget::Text);
   const std::optional<Utf8View> value = text.text_value();
-  if (!value.has_value()) {
-    std::terminate();
-  }
-  return CopyText(*value);
+  return value.has_value() ? CopyText(*value) : StorageText{};
 }
 
 [[nodiscard]] std::optional<std::uint32_t> CoerceSchemaRoot(const RecordFieldView& field) {
@@ -154,7 +145,7 @@ struct ByteRange {
   const SqlValue text = CastValue(field.ToOwned(), CastTarget::Text);
   const std::optional<Utf8View> value = text.text_value();
   if (!value.has_value()) {
-    std::terminate();
+    return std::nullopt;
   }
   const std::string_view bytes = value->bytes();
   if (bytes.empty()) {
@@ -181,24 +172,15 @@ struct ByteRange {
   }
   if (field.type() == SqlValueType::Text) {
     const std::optional<Utf8View> text = field.text_value();
-    if (!text.has_value()) {
-      std::terminate();
-    }
-    return ByteCount{text->size_bytes()};
+    return text.has_value() ? ByteCount{text->size_bytes()} : ByteCount{0};
   }
   if (field.type() == SqlValueType::Blob) {
     const std::optional<ByteView> blob = field.blob_value();
-    if (!blob.has_value()) {
-      std::terminate();
-    }
-    return ByteCount{blob->size()};
+    return blob.has_value() ? ByteCount{blob->size()} : ByteCount{0};
   }
   const SqlValue text = CastValue(field.ToOwned(), CastTarget::Text);
   const std::optional<Utf8View> value = text.text_value();
-  if (!value.has_value()) {
-    std::terminate();
-  }
-  return ByteCount{value->size_bytes()};
+  return value.has_value() ? ByteCount{value->size_bytes()} : ByteCount{0};
 }
 
 [[nodiscard]] bool TextEquals(const StorageText& text, std::string_view expected) noexcept {

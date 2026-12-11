@@ -10,6 +10,7 @@ upstream Python sqlite3 (SQLite 3.54.x) `PRAGMA integrity_check` and durable rec
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -17,6 +18,19 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+
+def parse_version_tuple(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in raw.split(".")]
+    if not parts or any(not part.isdigit() for part in parts):
+        raise ValueError(f"invalid version string: {raw!r}")
+    return tuple(int(part) for part in parts)
+
+
+def child_subprocess_env() -> dict[str, str]:
+    # Strip LD_PRELOAD so preloading a pinned libsqlite3.so for the Python oracle
+    # never leaks into the Modern SQLite worker child process.
+    return {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
 
 
 def hard_kill(proc: subprocess.Popen[bytes]) -> None:
@@ -110,6 +124,7 @@ def run_wal_kill_case(worker: Path, tmp: Path, mode: str, label: str) -> None:
     db_path = tmp / f"{label}.db"
     init_db_upstream(db_path, "WAL")
     all_receipts: list[Path] = []
+    child_env = child_subprocess_env()
     for wave in range(2):
         procs: list[subprocess.Popen[bytes]] = []
         ckpt: subprocess.Popen[bytes] | None = None
@@ -125,12 +140,14 @@ def run_wal_kill_case(worker: Path, tmp: Path, mode: str, label: str) -> None:
                 readies.append(flag)
                 procs.append(
                     subprocess.Popen(
-                        [str(worker), mode, str(db_path), str(wid), str(rf), str(flag), "2000"]
+                        [str(worker), mode, str(db_path), str(wid), str(rf), str(flag), "2000"],
+                        env=child_env,
                     )
                 )
             ckpt_flag = tmp / f"{label}_ckpt_{wave}.flag"
             ckpt = subprocess.Popen(
-                [str(worker), "wal_checkpoint", str(db_path), "99", "-", str(ckpt_flag), "400"]
+                [str(worker), "wal_checkpoint", str(db_path), "99", "-", str(ckpt_flag), "400"],
+                env=child_env,
             )
             for flag in readies:
                 wait_for_file(flag)
@@ -158,8 +175,10 @@ def run_rollback_kill_case(worker: Path, tmp: Path, mode_sql: str, worker_mode: 
     db_path = tmp / f"rb_{mode_sql.lower()}.db"
     init_db_upstream(db_path, mode_sql)
     flag = tmp / f"rb_{mode_sql.lower()}_ready.flag"
+    child_env = child_subprocess_env()
     proc = subprocess.Popen(
-        [str(worker), worker_mode, str(db_path), "1", "-", str(flag), "1"]
+        [str(worker), worker_mode, str(db_path), "1", "-", str(flag), "1"],
+        env=child_env,
     )
     try:
         wait_for_file(flag)
@@ -182,11 +201,29 @@ def run_rollback_kill_case(worker: Path, tmp: Path, mode_sql: str, worker_mode: 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--worker", required=True, help="Path to modern_sqlite_crash_worker binary")
+    parser.add_argument(
+        "--min-sqlite-version",
+        default=None,
+        help="Minimum required Python sqlite3 oracle version (e.g. 3.54.0)",
+    )
     args = parser.parse_args()
     worker = Path(args.worker).resolve()
     if not worker.exists():
         print(f"ERROR: worker not found: {worker}", file=sys.stderr)
         return 1
+    if args.min_sqlite_version is not None:
+        try:
+            min_ver = parse_version_tuple(args.min_sqlite_version)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if sqlite3.sqlite_version_info < min_ver:
+            print(
+                f"ERROR: Python sqlite3 oracle version {sqlite3.sqlite_version} is older than "
+                f"required {args.min_sqlite_version}",
+                file=sys.stderr,
+            )
+            return 2
 
     tmp = Path(tempfile.mkdtemp(prefix="modern_sqlite_crash_interop_"))
     try:

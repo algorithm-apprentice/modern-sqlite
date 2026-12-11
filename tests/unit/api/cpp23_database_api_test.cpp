@@ -532,6 +532,58 @@ TEST(Cpp23DatabaseApiTest, EdgeCasesReturningCommitErrorsQueryMoveUdfExceptionsA
     EXPECT_EQ(**it2, 2);
     ++it2;
     EXPECT_EQ(it2, q2.end());
+
+    // 5. Dereferencing / incrementing default-constructed, end, or moved-from iterators returns
+    //    ErrorCode::Misuse cleanly instead of calling std::terminate(), and keeps prior error
+    //    messages alive across subsequent invalid dereferences on the same thread.
+    QueryRange<std::int64_t>::Iterator default_it{};
+    EXPECT_EQ(default_it, q2.end());
+    ++default_it;
+    const auto& default_res = *default_it;
+    ASSERT_FALSE(default_res.has_value());
+    EXPECT_EQ(default_res.error().code(), ErrorCode::Misuse);
+    const std::string_view kept_msg = default_res.error().message();
+
+    const auto& end_res = *it2;
+    ASSERT_FALSE(end_res.has_value());
+    EXPECT_EQ(end_res.error().code(), ErrorCode::Misuse);
+    EXPECT_EQ(kept_msg, "query iterator is not dereferenceable");
+
+    // Even if a caller moves out of `*default_it`, the next invalid deref restores
+    // ErrorCode::Misuse.
+    const Result<std::int64_t> stolen = std::move(*default_it);
+    ASSERT_FALSE(stolen.has_value());
+    const auto& restored_res = *default_it;
+    ASSERT_FALSE(restored_res.has_value());
+    EXPECT_EQ(restored_res.error().code(), ErrorCode::Misuse);
+
+    const auto moved_it = q1->begin();
+    EXPECT_EQ(moved_it, q1->end());
+    const auto& moved_res = *moved_it;
+    ASSERT_FALSE(moved_res.has_value());
+    EXPECT_EQ(moved_res.error().code(), ErrorCode::Misuse);
+  }
+
+  // 6. Accessing a released or moved-from PooledConnection returns ErrorCode::Misuse instead of
+  //    terminating.
+  {
+    auto pool = ConnectionPool::Create(":memory:", {.min_connections = 1U, .max_connections = 1U});
+    ASSERT_TRUE(pool.has_value());
+    auto conn = pool->Acquire();
+    ASSERT_TRUE(conn.has_value());
+    auto moved_conn = std::move(*conn);
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+    EXPECT_FALSE(conn->valid());
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+    const Status moved_st = (*conn)->Execute("SELECT 1;");
+    ASSERT_FALSE(moved_st.has_value());
+    EXPECT_EQ(moved_st.error().code(), ErrorCode::Misuse);
+
+    moved_conn.Release();
+    EXPECT_FALSE(moved_conn.valid());
+    const Status st = moved_conn->Execute("SELECT 1;");
+    ASSERT_FALSE(st.has_value());
+    EXPECT_EQ(st.error().code(), ErrorCode::Misuse);
   }
 }
 
