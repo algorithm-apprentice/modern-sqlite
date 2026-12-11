@@ -67,9 +67,9 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   return vm_detail::TryDecodeReadSource(program, cursor, ins, out_reg, kMaxInlineFieldIndex);
 }
 
-[[nodiscard]] bool TryAnalyzeGlobalScanAggregate(const BytecodeProgram& program,
-                                                 std::span<const RuntimeAggregate> aggregates,
-                                                 VmFastKernelPlan& out) noexcept {
+[[nodiscard, maybe_unused]] bool TryAnalyzeGlobalScanAggregate(
+    const BytecodeProgram& program, std::span<const RuntimeAggregate> aggregates,
+    VmFastKernelPlan& out) noexcept {
   const std::span<const Instruction> insns = program.instructions();
   for (std::size_t next_idx = 0U; next_idx < insns.size(); ++next_idx) {
     const auto* next = std::get_if<NextInstruction>(&insns[next_idx]);
@@ -163,8 +163,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   return false;
 }
 
-[[nodiscard]] bool TryAnalyzeScanTopNReject(const BytecodeProgram& program,
-                                            VmFastKernelPlan& out) noexcept {
+[[nodiscard, maybe_unused]] bool TryAnalyzeScanTopNReject(const BytecodeProgram& program,
+                                                          VmFastKernelPlan& out) noexcept {
   const std::span<const Instruction> insns = program.instructions();
   for (std::size_t next_idx = 0U; next_idx < insns.size(); ++next_idx) {
     const auto* next = std::get_if<NextInstruction>(&insns[next_idx]);
@@ -249,8 +249,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   return false;
 }
 
-[[nodiscard]] bool TryAnalyzeSortedIntDistinct(const BytecodeProgram& program,
-                                               VmFastKernelPlan& out) noexcept {
+[[nodiscard, maybe_unused]] bool TryAnalyzeSortedIntDistinct(const BytecodeProgram& program,
+                                                             VmFastKernelPlan& out) noexcept {
   const std::span<const Instruction> insns = program.instructions();
   if (insns.size() < 12U || program.result_columns().size() != 1U || !program.sorters().empty() ||
       !program.top_ns().empty() || !program.aggregates().empty() || !program.coroutines().empty()) {
@@ -315,9 +315,9 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   return false;
 }
 
-[[nodiscard]] bool TryAnalyzeHashGroupBy(const BytecodeProgram& program,
-                                         std::span<const RuntimeAggregate> aggregates,
-                                         VmFastKernelPlan& out) noexcept {
+[[nodiscard, maybe_unused]] bool TryAnalyzeHashGroupBy(const BytecodeProgram& program,
+                                                       std::span<const RuntimeAggregate> aggregates,
+                                                       VmFastKernelPlan& out) noexcept {
   const std::span<const Instruction> insns = program.instructions();
   if (program.sorters().size() != 1U || program.aggregates().empty() ||
       program.aggregates().size() > kMaxFastAggregates || program.cursors().size() != 1U ||
@@ -730,8 +730,8 @@ constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
   return true;
 }
 
-[[nodiscard]] bool TryAnalyzeIntUnion(const BytecodeProgram& program,
-                                      VmFastKernelPlan& out) noexcept {
+[[nodiscard, maybe_unused]] bool TryAnalyzeIntUnion(const BytecodeProgram& program,
+                                                    VmFastKernelPlan& out) noexcept {
   const std::span<const Instruction> insns = program.instructions();
   if (program.result_columns().size() != 1U || program.coroutines().size() != 2U ||
       !program.aggregates().empty() || !program.top_ns().empty() || !program.relations().empty() ||
@@ -969,34 +969,33 @@ template <typename CursorT>
 
 void Vm::Impl::AnalyzeFastKernels() noexcept {
   fast_kernels_ = {};
-  if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION != 0) {
-    return;
+  if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+    if (program_->uses_extra_databases()) {
+      return;
+    }
+    if (TryAnalyzeWriteKernels()) {
+      return;
+    }
+    if (TryAnalyzePointAndJoinKernels()) {
+      return;
+    }
+    if (TryAnalyzeIntUnion(*program_, fast_kernels_)) {
+      return;
+    }
+    if (TryAnalyzeHashGroupBy(*program_, aggregates_, fast_kernels_)) {
+      return;
+    }
+    if (TryAnalyzeSortedIntDistinct(*program_, fast_kernels_)) {
+      return;
+    }
+    if (TryAnalyzeScanTopNReject(*program_, fast_kernels_)) {
+      return;
+    }
+    if (TryAnalyzeGlobalScanAggregate(*program_, aggregates_, fast_kernels_)) {
+      return;
+    }
+    (void)TryAnalyzeJoinFilterWindowKernels();
   }
-  if (program_->uses_extra_databases()) {
-    return;
-  }
-  if (TryAnalyzeWriteKernels()) {
-    return;
-  }
-  if (TryAnalyzePointAndJoinKernels()) {
-    return;
-  }
-  if (TryAnalyzeIntUnion(*program_, fast_kernels_)) {
-    return;
-  }
-  if (TryAnalyzeHashGroupBy(*program_, aggregates_, fast_kernels_)) {
-    return;
-  }
-  if (TryAnalyzeSortedIntDistinct(*program_, fast_kernels_)) {
-    return;
-  }
-  if (TryAnalyzeScanTopNReject(*program_, fast_kernels_)) {
-    return;
-  }
-  if (TryAnalyzeGlobalScanAggregate(*program_, aggregates_, fast_kernels_)) {
-    return;
-  }
-  (void)TryAnalyzeJoinFilterWindowKernels();
 }
 
 Result<std::optional<VmStep>> Vm::Impl::TryStepFastStream() {

@@ -20,6 +20,7 @@ function(modern_sqlite_enable_sanitizers target)
   endif()
   if(MODERN_SQLITE_ENABLE_TSAN)
     list(APPEND sanitizers thread)
+    target_compile_definitions("${target}" PRIVATE MODERN_SQLITE_TSAN_ENABLED=1)
   endif()
 
   if(sanitizers)

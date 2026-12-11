@@ -1501,7 +1501,15 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
 }
 
 void PosixFile::DoSharedMemoryBarrier() noexcept {
+#if defined(MODERN_SQLITE_TSAN_ENABLED)
+  // ThreadSanitizer does not model std::atomic_thread_fence (GCC -Wtsan); a
+  // seq_cst RMW on a shared atomic word establishes both the hardware barrier
+  // and a TSan happens-before edge.
+  static std::atomic<std::uint32_t> tsan_barrier{0U};
+  static_cast<void>(tsan_barrier.fetch_add(0U, std::memory_order_seq_cst));
+#else
   std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
 }
 
 Status PosixFile::ReleaseSharedMemoryLocksLocked(SharedMemoryState& state) {
