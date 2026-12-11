@@ -769,6 +769,155 @@ bool StatementBinder::RowIdAvailable(const SourceState& source) const noexcept {
          (source.table.has_value() && !catalog_->table(*source.table).without_rowid);
 }
 
+BindExpected<void> StatementBinder::RecordSourceNameMatch(
+    const SourceState& source, BoundSourceColumnId column, std::string_view name, SourceSpan span,
+    const std::optional<SourceQualification>& qualification,
+    std::span<const BoundTableSource> table_sources,
+    std::optional<BoundSourceColumnId>& matched_column,
+    std::optional<BoundExpressionId>& matched_value) {
+  if (!qualification.has_value() && impl_->source_columns[column.value()].merged_into.has_value()) {
+    return {};
+  }
+  if (matched_column.has_value()) {
+    if (impl_->source_columns[matched_column->value()].source == source.id ||
+        JoinedColumnRepresentative(*matched_column) != JoinedColumnRepresentative(column)) {
+      std::string resolved_name;
+      if (qualification.has_value()) {
+        if (qualification->schema.has_value()) {
+          resolved_name.append(*qualification->schema).push_back('.');
+        }
+        resolved_name.append(qualification->name).push_back('.');
+      }
+      resolved_name.append(name);
+      return std::unexpected(SchemaLookupError(BindErrorCode::AmbiguousColumn, span,
+                                               "ambiguous column name: " + resolved_name));
+    }
+    const auto owner = std::ranges::find(table_sources, source.id, &BoundTableSource::id);
+    if (owner != table_sources.end()) {
+      if (owner->join == SourceJoinKind::Right) {
+        matched_column = column;
+        matched_value.reset();
+      } else if (owner->join == SourceJoinKind::Full) {
+        auto left =
+            matched_value.has_value()
+                ? BindExpected<BoundExpressionId>{*matched_value}
+                : BindColumn(*matched_column, span, ExpressionFlagSource::ExplicitProperties);
+        if (!left.has_value()) {
+          return std::unexpected(std::move(left.error()));
+        }
+        auto right = BindColumn(column, span, ExpressionFlagSource::ExplicitProperties);
+        if (!right.has_value()) {
+          return std::unexpected(std::move(right.error()));
+        }
+        auto merged = AppendJoinedCoalesce(*left, *right, span, ExpressionFlagSource::Syntax);
+        if (!merged.has_value()) {
+          return std::unexpected(std::move(merged.error()));
+        }
+        matched_value = *merged;
+        matched_column = column;
+      }
+    }
+    return {};
+  }
+  matched_column = column;
+  return {};
+}
+
+BindExpected<void> StatementBinder::ResolveParenthesizedSourceName(
+    const SourceState& source, std::string_view name, SourceSpan span,
+    const std::optional<SourceQualification>& qualification,
+    std::span<const BoundTableSource> table_sources,
+    std::optional<BoundSourceColumnId>& matched_column,
+    std::optional<BoundExpressionId>& matched_value) {
+  if (qualification.has_value() && qualification->schema.has_value() &&
+      !(qualification->subquery_only && *qualification->schema == "*") &&
+      !catalog_->FindSchemaDatabaseIndex(*qualification->schema).has_value()) {
+    return {};
+  }
+  if (qualification.has_value()) {
+    const std::string_view qual_name = qualification->name;
+    const bool wildcard_subquery_alias = qualification->subquery_only &&
+                                         qualification->schema.has_value() &&
+                                         *qualification->schema == "*";
+    bool any_inner_match = false;
+    if (!qualification->subquery_only) {
+      for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {
+        const std::size_t abs_idx = source.source_column_begin + col_idx;
+        if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
+          continue;
+        }
+        const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
+                                                      ? source.column_visibility[col_idx]
+                                                      : ParenthesizedColumnVisibility::Both;
+        if (vis == ParenthesizedColumnVisibility::UnqualifiedOnly ||
+            col_idx >= source.column_qualifiers.size() ||
+            source.column_qualifiers[col_idx].empty() ||
+            !NamesEqual(source.column_qualifiers[col_idx], qual_name)) {
+          continue;
+        }
+        if (qualification->schema.has_value()) {
+          const std::string_view col_schema = col_idx < source.column_schemas.size()
+                                                  ? std::string_view{source.column_schemas[col_idx]}
+                                                  : std::string_view{};
+          if (col_schema.empty() || !NamesEqual(col_schema, *qualification->schema)) {
+            continue;
+          }
+        }
+        any_inner_match = true;
+        const BoundSourceColumnId col_id{static_cast<std::uint32_t>(abs_idx)};
+        if (auto ok = RecordSourceNameMatch(source, col_id, name, span, qualification,
+                                            table_sources, matched_column, matched_value);
+            !ok.has_value()) {
+          return ok;
+        }
+      }
+    }
+    if (const std::optional<std::string>& alias = source.alias;
+        !any_inner_match && (!qualification->schema.has_value() || wildcard_subquery_alias) &&
+        alias.has_value() && NamesEqual(*alias, qual_name)) {
+      for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {
+        const std::size_t abs_idx = source.source_column_begin + col_idx;
+        if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
+          continue;
+        }
+        const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
+                                                      ? source.column_visibility[col_idx]
+                                                      : ParenthesizedColumnVisibility::Both;
+        if (vis == ParenthesizedColumnVisibility::QualifiedOnly) {
+          continue;
+        }
+        const BoundSourceColumnId col_id{static_cast<std::uint32_t>(abs_idx)};
+        if (auto ok = RecordSourceNameMatch(source, col_id, name, span, qualification,
+                                            table_sources, matched_column, matched_value);
+            !ok.has_value()) {
+          return ok;
+        }
+        break;
+      }
+    }
+    return {};
+  }
+  for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {
+    const std::size_t abs_idx = source.source_column_begin + col_idx;
+    if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
+      continue;
+    }
+    const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
+                                                  ? source.column_visibility[col_idx]
+                                                  : ParenthesizedColumnVisibility::Both;
+    if (vis == ParenthesizedColumnVisibility::QualifiedOnly) {
+      continue;
+    }
+    const BoundSourceColumnId col_id{static_cast<std::uint32_t>(abs_idx)};
+    if (auto ok = RecordSourceNameMatch(source, col_id, name, span, qualification, table_sources,
+                                        matched_column, matched_value);
+        !ok.has_value()) {
+      return ok;
+    }
+  }
+  return {};
+}
+
 BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceName(
     std::string_view name, SourceSpan span, std::optional<SourceQualification> qualification,
     std::span<const SourceState> sources, std::span<const BoundTableSource> table_sources) {
@@ -789,129 +938,12 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
     return SchemaLookupError(BindErrorCode::AmbiguousColumn, span,
                              "ambiguous column name: " + resolved_name);
   };
-  const auto record_matched = [&](const SourceState& source,
-                                  BoundSourceColumnId column) -> BindExpected<void> {
-    if (!qualification.has_value() &&
-        impl_->source_columns[column.value()].merged_into.has_value()) {
-      return {};
-    }
-    if (matched_column.has_value()) {
-      if (impl_->source_columns[matched_column->value()].source == source.id ||
-          JoinedColumnRepresentative(*matched_column) != JoinedColumnRepresentative(column)) {
-        return std::unexpected(ambiguous());
-      }
-      const auto owner = std::ranges::find(table_sources, source.id, &BoundTableSource::id);
-      if (owner != table_sources.end()) {
-        if (owner->join == SourceJoinKind::Right) {
-          matched_column = column;
-          matched_value.reset();
-        } else if (owner->join == SourceJoinKind::Full) {
-          auto left =
-              matched_value.has_value()
-                  ? BindExpected<BoundExpressionId>{*matched_value}
-                  : BindColumn(*matched_column, span, ExpressionFlagSource::ExplicitProperties);
-          if (!left.has_value()) {
-            return std::unexpected(std::move(left.error()));
-          }
-          auto right = BindColumn(column, span, ExpressionFlagSource::ExplicitProperties);
-          if (!right.has_value()) {
-            return std::unexpected(std::move(right.error()));
-          }
-          auto merged = AppendJoinedCoalesce(*left, *right, span, ExpressionFlagSource::Syntax);
-          if (!merged.has_value()) {
-            return std::unexpected(std::move(merged.error()));
-          }
-          matched_value = *merged;
-          matched_column = column;
-        }
-      }
-      return {};
-    }
-    matched_column = column;
-    return {};
-  };
   for (const SourceState& source : sources) {
     if (!source.column_qualifiers.empty()) {
-      if (qualification.has_value() && qualification->schema.has_value() &&
-          !(qualification->subquery_only && *qualification->schema == "*") &&
-          !catalog_->FindSchemaDatabaseIndex(*qualification->schema).has_value()) {
-        continue;
-      }
-      if (qualification.has_value()) {
-        const std::string_view qual_name = qualification->name;
-        const bool wildcard_subquery_alias = qualification->subquery_only &&
-                                             qualification->schema.has_value() &&
-                                             *qualification->schema == "*";
-        bool any_inner_match = false;
-        if (!qualification->subquery_only) {
-          for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {
-            const std::size_t abs_idx = source.source_column_begin + col_idx;
-            if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
-              continue;
-            }
-            const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
-                                                          ? source.column_visibility[col_idx]
-                                                          : ParenthesizedColumnVisibility::Both;
-            if (vis == ParenthesizedColumnVisibility::UnqualifiedOnly ||
-                col_idx >= source.column_qualifiers.size() ||
-                source.column_qualifiers[col_idx].empty() ||
-                !NamesEqual(source.column_qualifiers[col_idx], qual_name)) {
-              continue;
-            }
-            if (qualification->schema.has_value()) {
-              const std::string_view col_schema =
-                  col_idx < source.column_schemas.size()
-                      ? std::string_view{source.column_schemas[col_idx]}
-                      : std::string_view{};
-              if (col_schema.empty() || !NamesEqual(col_schema, *qualification->schema)) {
-                continue;
-              }
-            }
-            any_inner_match = true;
-            const BoundSourceColumnId col_id{static_cast<std::uint32_t>(abs_idx)};
-            if (auto ok = record_matched(source, col_id); !ok.has_value()) {
-              return std::unexpected(std::move(ok.error()));
-            }
-          }
-        }
-        if (const std::optional<std::string>& alias = source.alias;
-            !any_inner_match && (!qualification->schema.has_value() || wildcard_subquery_alias) &&
-            alias.has_value() && NamesEqual(*alias, qual_name)) {
-          for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {
-            const std::size_t abs_idx = source.source_column_begin + col_idx;
-            if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
-              continue;
-            }
-            const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
-                                                          ? source.column_visibility[col_idx]
-                                                          : ParenthesizedColumnVisibility::Both;
-            if (vis == ParenthesizedColumnVisibility::QualifiedOnly) {
-              continue;
-            }
-            const BoundSourceColumnId col_id{static_cast<std::uint32_t>(abs_idx)};
-            if (auto ok = record_matched(source, col_id); !ok.has_value()) {
-              return std::unexpected(std::move(ok.error()));
-            }
-            break;
-          }
-        }
-      } else {
-        for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {
-          const std::size_t abs_idx = source.source_column_begin + col_idx;
-          if (!NamesEqual(impl_->source_columns[abs_idx].name, name)) {
-            continue;
-          }
-          const ParenthesizedColumnVisibility vis = col_idx < source.column_visibility.size()
-                                                        ? source.column_visibility[col_idx]
-                                                        : ParenthesizedColumnVisibility::Both;
-          if (vis == ParenthesizedColumnVisibility::QualifiedOnly) {
-            continue;
-          }
-          const BoundSourceColumnId col_id{static_cast<std::uint32_t>(abs_idx)};
-          if (auto ok = record_matched(source, col_id); !ok.has_value()) {
-            return std::unexpected(std::move(ok.error()));
-          }
-        }
+      if (auto ok = ResolveParenthesizedSourceName(source, name, span, qualification, table_sources,
+                                                   matched_column, matched_value);
+          !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
       }
       continue;
     }
@@ -920,7 +952,9 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
     }
     if (const auto column = FindSourceColumn(source, name, impl_->source_columns);
         column.has_value()) {
-      if (auto ok = record_matched(source, *column); !ok.has_value()) {
+      if (auto ok = RecordSourceNameMatch(source, *column, name, span, qualification, table_sources,
+                                          matched_column, matched_value);
+          !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
     }

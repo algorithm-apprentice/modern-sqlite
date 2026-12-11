@@ -1818,6 +1818,9 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<TableSourceDefinition> NoSuchTable(SourceSpan span) const;
 
+  [[nodiscard]] BindExpected<void> BindParenthesizedJoinResults(const SelectCore& select,
+                                                                const PreparedSelectCore& prepared);
+
   [[nodiscard]] BindExpected<void> BindResults(const SelectCore& select,
                                                const PreparedSelectCore& prepared);
 
@@ -2279,6 +2282,20 @@ class StatementBinder final {
       std::span<const BoundSourceColumn> columns) const noexcept;
 
   [[nodiscard]] bool RowIdAvailable(const SourceState& source) const noexcept;
+
+  [[nodiscard]] BindExpected<void> RecordSourceNameMatch(
+      const SourceState& source, BoundSourceColumnId column, std::string_view name, SourceSpan span,
+      const std::optional<SourceQualification>& qualification,
+      std::span<const BoundTableSource> table_sources,
+      std::optional<BoundSourceColumnId>& matched_column,
+      std::optional<BoundExpressionId>& matched_value);
+
+  [[nodiscard]] BindExpected<void> ResolveParenthesizedSourceName(
+      const SourceState& source, std::string_view name, SourceSpan span,
+      const std::optional<SourceQualification>& qualification,
+      std::span<const BoundTableSource> table_sources,
+      std::optional<BoundSourceColumnId>& matched_column,
+      std::optional<BoundExpressionId>& matched_value);
 
   [[nodiscard]] BindExpected<std::optional<BoundExpressionId>> ResolveSourceName(
       std::string_view name, SourceSpan span, std::optional<SourceQualification> qualification,

@@ -1724,38 +1724,43 @@ BindExpected<TableSourceDefinition> StatementBinder::NoSuchTable(SourceSpan span
                                            "no such table: " + std::string{SpanText(span)}));
 }
 
+BindExpected<void> StatementBinder::BindParenthesizedJoinResults(
+    const SelectCore& select, const PreparedSelectCore& prepared) {
+  if (ordinary_names_ != nullptr && ordinary_names_->error.has_value()) {
+    ordinary_names_->aborted = true;
+    return std::unexpected(*ordinary_names_->error);
+  }
+  for (const PreparedParenthesizedColumn& entry : prepared.parenthesized_columns) {
+    const BoundSourceColumnId col_id =
+        BoundPreparedColumn(PreparedColumnPosition{.source = entry.owner, .column = entry.column});
+    if (entry.visibility == ParenthesizedColumnVisibility::QualifiedOnly) {
+      auto bound = BindColumn(col_id, select.span, ExpressionFlagSource::ExplicitProperties);
+      if (!bound.has_value()) {
+        return std::unexpected(std::move(bound.error()));
+      }
+      BoundResultColumn output{
+          .expression = *bound,
+          .affinity = Properties(*bound).affinity,
+      };
+      PopulateImplicitResultMetadata(*bound, select.span, output, entry.name);
+      impl_->result_columns.push_back(std::move(output));
+      impl_->result_definitions.push_back(
+          ResultDefinition{.value_checked = true, .has_native_name = true});
+      continue;
+    }
+    if (auto expanded =
+            BindWildcardColumn(entry.owner, col_id, select.span, std::nullopt, select.from);
+        !expanded.has_value()) {
+      return expanded;
+    }
+  }
+  return {};
+}
+
 BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
                                                 const PreparedSelectCore& prepared) {
   if (prepared.is_parenthesized_join) {
-    if (ordinary_names_ != nullptr && ordinary_names_->error.has_value()) {
-      ordinary_names_->aborted = true;
-      return std::unexpected(*ordinary_names_->error);
-    }
-    for (const PreparedParenthesizedColumn& entry : prepared.parenthesized_columns) {
-      const BoundSourceColumnId col_id = BoundPreparedColumn(
-          PreparedColumnPosition{.source = entry.owner, .column = entry.column});
-      if (entry.visibility == ParenthesizedColumnVisibility::QualifiedOnly) {
-        auto bound = BindColumn(col_id, select.span, ExpressionFlagSource::ExplicitProperties);
-        if (!bound.has_value()) {
-          return std::unexpected(std::move(bound.error()));
-        }
-        BoundResultColumn output{
-            .expression = *bound,
-            .affinity = Properties(*bound).affinity,
-        };
-        PopulateImplicitResultMetadata(*bound, select.span, output, entry.name);
-        impl_->result_columns.push_back(std::move(output));
-        impl_->result_definitions.push_back(
-            ResultDefinition{.value_checked = true, .has_native_name = true});
-        continue;
-      }
-      if (auto expanded =
-              BindWildcardColumn(entry.owner, col_id, select.span, std::nullopt, select.from);
-          !expanded.has_value()) {
-        return expanded;
-      }
-    }
-    return {};
+    return BindParenthesizedJoinResults(select, prepared);
   }
   std::size_t wildcard_index = 0;
   for (std::size_t index = 0; index < select.result_columns.size(); ++index) {
