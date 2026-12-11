@@ -95,6 +95,14 @@
       }
     },
     {
+      "name": "coverage",
+      "displayName": "Clang Source-Based Coverage (llvm-cov)",
+      "inherits": "dev-debug",
+      "cacheVariables": {
+        "MODERN_SQLITE_ENABLE_COVERAGE": "ON"
+      }
+    },
+    {
       "name": "fuzz",
       "displayName": "Clang libFuzzer with ASan and UBSan",
       "inherits": "asan-ubsan",
@@ -135,6 +143,16 @@
     {
       "name": "instrumentation",
       "configurePreset": "instrumentation"
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage",
+      "targets": [
+        "modern_sqlite_unit_tests",
+        "modern_sqlite_c_api_tests",
+        "modern_sqlite_c_api_c11_smoke_test",
+        "modern_sqlite_binary_formats_fuzz_smoke_test"
+      ]
     },
     {
       "name": "fuzz",

@@ -112,6 +112,7 @@ target_link_libraries(
     GTest::gtest_main
 )
 modern_sqlite_set_project_warnings(modern_sqlite_unit_tests PRIVATE)
+modern_sqlite_enable_coverage(modern_sqlite_unit_tests)
 modern_sqlite_enable_clang_tidy(modern_sqlite_unit_tests)
 
 include(GoogleTest)
@@ -1792,7 +1793,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
       C_STANDARD_REQUIRED ON
       C_EXTENSIONS OFF
   )
-  if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
+  if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN OR MODERN_SQLITE_ENABLE_COVERAGE)
     set_target_properties(modern_sqlite_c_api_shared_test PROPERTIES LINKER_LANGUAGE CXX)
   endif()
   if(MSVC)
@@ -2848,6 +2849,20 @@ set_tests_properties(
   PROPERTIES
     LABELS cli
     TIMEOUT 10
+)
+
+add_test(
+  NAME tools.report_coverage
+  COMMAND
+    "${Python3_EXECUTABLE}" -m unittest
+    "tests/tools/report_coverage_test.py"
+)
+set_tests_properties(
+  tools.report_coverage
+  PROPERTIES
+    LABELS tools
+    TIMEOUT 15
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
 )
 
 set(_modern_sqlite_cli_shell_timeout 15)
