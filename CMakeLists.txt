@@ -138,6 +138,7 @@ target_link_libraries(
 set_target_properties(
   modern_sqlite_instrumentation
   PROPERTIES
+    EXPORT_NAME instrumentation
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
@@ -1213,6 +1214,7 @@ target_link_libraries(
 set_target_properties(
   modern_sqlite_c_api
   PROPERTIES
+    EXPORT_NAME c_api
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
@@ -1264,6 +1266,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
   set_target_properties(
     modern_sqlite_c_api_shared
     PROPERTIES
+      EXPORT_NAME c_api_shared
       OUTPUT_NAME "${_modern_sqlite_shared_c_api_name}"
       VERSION 3.54.0
       SOVERSION 0
@@ -1332,7 +1335,7 @@ if(MODERN_SQLITE_ENABLE_INSTRUMENTATION)
   target_link_libraries(
     modern_sqlite_base
     PRIVATE
-      "$<BUILD_INTERFACE:modern_sqlite::instrumentation>"
+      modern_sqlite::instrumentation
   )
 endif()
 
@@ -1349,6 +1352,9 @@ if(MODERN_SQLITE_INSTALL)
       modern_sqlite_inspect
       modern_sqlite_read_trace
   )
+  if(MODERN_SQLITE_ENABLE_INSTRUMENTATION)
+    list(APPEND _modern_sqlite_install_targets modern_sqlite_instrumentation)
+  endif()
   if(MODERN_SQLITE_BUILD_SHARED_C_API)
     list(APPEND _modern_sqlite_install_targets modern_sqlite_c_api_shared)
   endif()
@@ -1391,6 +1397,30 @@ if(MODERN_SQLITE_INSTALL)
     set(MODERN_SQLITE_PC_LIB_NAME "${_modern_sqlite_shared_c_api_name}")
   else()
     set(MODERN_SQLITE_PC_LIB_NAME modern_sqlite_c_api)
+  endif()
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+    set(MODERN_SQLITE_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+    set(MODERN_SQLITE_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+  else()
+    file(
+      RELATIVE_PATH _modern_sqlite_pc_prefix_rel
+      "${PROJECT_BINARY_DIR}/_modern_sqlite_pc_anchor/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+      "${PROJECT_BINARY_DIR}/_modern_sqlite_pc_anchor"
+    )
+    string(REGEX REPLACE "/$" "" _modern_sqlite_pc_prefix_rel "${_modern_sqlite_pc_prefix_rel}")
+    if(NOT _modern_sqlite_pc_prefix_rel MATCHES "^\\.\\.(/\\.\\.)*$")
+      message(
+        FATAL_ERROR
+        "Failed to compute relocatable pkg-config prefix from CMAKE_INSTALL_LIBDIR='${CMAKE_INSTALL_LIBDIR}' (got '${_modern_sqlite_pc_prefix_rel}')"
+      )
+    endif()
+    set(MODERN_SQLITE_PC_PREFIX "\${pcfiledir}/${_modern_sqlite_pc_prefix_rel}")
+    set(MODERN_SQLITE_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+  endif()
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    set(MODERN_SQLITE_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+  else()
+    set(MODERN_SQLITE_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
   endif()
   configure_file(
     "${PROJECT_SOURCE_DIR}/cmake/modern-sqlite.pc.in"
@@ -1839,6 +1869,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/fuzz/binary_formats_fuzz_smoke_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/jsonb_fts5_oom_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_mvcc_vacuum_oom_test.cpp"
+  "${PROJECT_SOURCE_DIR}/examples/cpp23_embedded_quickstart.cpp"
+  "${PROJECT_SOURCE_DIR}/examples/c11_embedded_quickstart.c"
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_database_image_fuzz.cpp"
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_database_image_fuzzer_main.cpp"
   "${PROJECT_SOURCE_DIR}/tests/fuzz/write_sql_fuzz.cpp"

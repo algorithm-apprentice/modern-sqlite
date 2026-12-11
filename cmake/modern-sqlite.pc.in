@@ -1,7 +1,7 @@
-prefix=@CMAKE_INSTALL_PREFIX@
+prefix=@MODERN_SQLITE_PC_PREFIX@
 exec_prefix=${prefix}
-libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
-includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+libdir=@MODERN_SQLITE_PC_LIBDIR@
+includedir=@MODERN_SQLITE_PC_INCLUDEDIR@
 
 Name: modern-sqlite
 Description: Ground-up C++23 SQLite 3.54-compatible database engine

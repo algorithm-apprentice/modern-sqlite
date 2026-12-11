@@ -255,6 +255,11 @@ jobs:
         run: >-
           ctest --test-dir build\windows-msvc-debug --output-on-failure --no-tests=error
           -R '^tools\.(verification|ci_workflow_policy|native_python_startup_(samples|protocol|exit|ownership))$'
+      - name: Verify install-tree external consumers and standalone headers
+        run: >-
+          python tools\verify_install_consumer.py
+          --build-dir build\windows-msvc-debug
+          --skip-pkg-config
       - name: Check the native Windows backend with clang-tidy
         run: |
           $clangTidy = Join-Path $env:VSINSTALLDIR 'VC\Tools\Llvm\x64\bin\clang-tidy.exe'
@@ -310,7 +315,7 @@ jobs:
         if: >-
           (github.event_name == 'push' || matrix.run_on_pr) &&
           runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build
+        run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build pkg-config
       - name: Install Ninja on macOS
         if: >-
           (github.event_name == 'push' || matrix.run_on_pr) &&
@@ -335,6 +340,21 @@ jobs:
       - name: Test
         if: github.event_name == 'push' || matrix.run_on_pr
         run: ctest --preset "${{ matrix.preset }}" --parallel ${{ runner.os == 'Linux' && 4 || 3 }}
+      - name: Verify install-tree external consumers and standalone headers
+        if: >-
+          (github.event_name == 'push' || matrix.run_on_pr) &&
+          matrix.preset == 'release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            python3 tools/verify_install_consumer.py \
+              --build-dir "build/${{ matrix.preset }}" \
+              --require-pkg-config
+          else
+            python3 tools/verify_install_consumer.py \
+              --build-dir "build/${{ matrix.preset }}"
+          fi
       - name: Report compiler cache
         if: github.event_name == 'push' || matrix.run_on_pr
         run: ccache --show-stats
