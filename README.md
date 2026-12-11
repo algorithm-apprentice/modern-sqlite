@@ -1,16 +1,18 @@
 # Modern SQLite
 
 Modern SQLite is a clean-room, **strict standard C++23** reimplementation of
-SQLite (`v1.6.0`). It delivers bidirectional
+SQLite (`v1.7.0`). It delivers bidirectional
 **SQLite 3.54.x** on-disk file, rollback-journal, and WAL compatibility on top
 of a build-time-enforced **12-layer acyclic CMake architecture** with explicit
 ownership, typed `Result`/`Status` error handling, and *Parse, don't validate*
 invariants enforced across compiler and VM boundaries.
 
 All **52/52** V1.0 roadmap DAG nodes, all post-V1.0 **Stage A / B / C / D / E / F**
-milestones (`v1.1.0`, `v1.2.0`, `v1.3.0`, `v1.4.0`, `v1.5.0`), the `v1.2.1`
-hardening pass, and the `v1.6.0` production hardening and ecosystem expansion
-milestone are complete.
+milestones (`v1.1.0`–`v1.5.0`), the `v1.2.1` hardening pass, the `v1.6.0`
+production hardening & ecosystem release, and the `v1.7.0` multi-writer WAL MVCC,
+crash-recovery fuzzing, end-to-end performance dominance (**`0.66×–0.75×` geomean,
+14/16 wins vs SQLite 3.54.0**), and zero-copy C++23 embedded API milestone are
+complete.
 
 ## Capabilities
 
@@ -188,23 +190,32 @@ cmake --install build/release --prefix /usr/local
 modern-sqlite -box :memory: "SELECT 'hello' AS greeting, 40 + 2 AS answer;"
 ```
 
-### Minimal C++23 Example (`v1.6.0`)
+### Minimal C++23 Example (`v1.7.0` — `<modern_sqlite/database.hpp>`)
 
 ```cpp
-#include "modern_sqlite/session/write_session.hpp"
+#include <modern_sqlite/database.hpp>
+#include <cmath>
 
-auto session = modern_sqlite::WriteSession::Open(":memory:");
-if (session.has_value()) {
-  auto prepared = session->Prepare(modern_sqlite::Utf8View{"SELECT 40 + 2;"});
-  if (prepared.has_value() && prepared->statement.has_value()) {
-    auto step = prepared->statement->Step();
-    if (step.has_value() && *step == modern_sqlite::WriteStep::Row) {
-      auto answer = prepared->statement->row()[0].integer_value();  // std::optional<std::int64_t>{42}
+auto db = modern_sqlite::Database::OpenInMemory({.foreign_keys = true});
+if (db.has_value()) {
+  (void)db->Execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, score REAL);");
+  (void)db->Execute("INSERT INTO items VALUES (?1, ?2, ?3);", 1, "neon", 42.5);
+  (void)db->CreateFunction("hypot2", [](double a, double b) { return std::hypot(a, b); });
+
+  if (auto query = db->Query<std::int64_t, std::string_view, double>(
+          "SELECT id, name, hypot2(score, 1.0) FROM items ORDER BY id;")) {
+    for (auto&& row : *query) {
+      if (row.has_value()) {
+        const auto& [id, name, metric] = *row;  // name is zero-copy std::string_view
+      }
     }
-    [[maybe_unused]] auto done = prepared->statement->Finalize();
   }
 }
 ```
+
+For multi-core WAL workloads, `<modern_sqlite/database.hpp>` also ships RAII
+`Transaction` / `Savepoint`, `db.WithConcurrentRetry(retries, fn)` over
+`BEGIN CONCURRENT` optimistic page-level MVCC, and thread-safe `ConnectionPool`.
 
 ### Minimal C11 Example (`modern_sqlite::c_api`)
 

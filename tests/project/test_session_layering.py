@@ -40,12 +40,16 @@ class SessionLayeringTest(unittest.TestCase):
 
     def test_lower_layers_do_not_depend_on_session(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
+        top_level_api_headers = {
+            (root / "include/modern_sqlite/database.hpp").resolve(),
+            (root / "include/modern_sqlite/connection_pool.hpp").resolve(),
+        }
         roots = (root / "include/modern_sqlite", root / "src")
         for source_root in roots:
             for path in source_root.rglob("*"):
                 if path.suffix not in {".hpp", ".cpp"}:
                     continue
-                if "session" in path.parts or "api" in path.parts:
+                if "session" in path.parts or "api" in path.parts or path.resolve() in top_level_api_headers:
                     continue
                 text = path.read_text(encoding="utf-8")
                 self.assertNotIn("modern_sqlite/session/", text, str(path))
@@ -65,6 +69,8 @@ class SessionLayeringTest(unittest.TestCase):
             )
             forbidden_prefixes = (
                 "modern_sqlite/api/",
+                "modern_sqlite/database.hpp",
+                "modern_sqlite/connection_pool.hpp",
                 "modern_sqlite/compatibility/",
                 "modern_sqlite/diagnostics/",
                 "modern_sqlite/performance/",

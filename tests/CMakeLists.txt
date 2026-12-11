@@ -21,6 +21,7 @@ FetchContent_MakeAvailable(googletest)
 add_executable(
   modern_sqlite_unit_tests
   bootstrap/toolchain_test.cpp
+  unit/api/cpp23_database_api_test.cpp
   unit/base/bytes_test.cpp
   unit/base/coding_test.cpp
   unit/base/compiler_continuation_test.cpp
