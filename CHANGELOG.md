@@ -4,6 +4,64 @@ All notable changes to Modern SQLite are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-11
+
+First-principles multi-writer MVCC concurrency, adversarial corrupt-image &
+OS hard-kill crash-recovery verification, end-to-end real-workload C API
+performance leadership over pinned SQLite 3.54.0, and a first-class zero-copy
+C++23 embedded API (`<modern_sqlite/database.hpp>`) + `ConnectionPool` (#444–#447).
+
+### WAL `BEGIN CONCURRENT` Page-Level Optimistic Multi-Writer MVCC (#444)
+- Implemented contextual `BEGIN CONCURRENT [TRANSACTION]` (ADR-0282) allowing
+  multiple WAL connections to execute concurrent write transactions in parallel
+  against pinned `READ_LOCK(1..4)` snapshots.
+- Added per-transaction `PageBitvec` read-set and write-set tracking, lazy
+  copy-on-write in-memory savepoints for concurrent writers, and commit-time
+  `-shm` `aPgno[]` SSI conflict validation returning `SQLITE_BUSY_SNAPSHOT (517)`
+  on overlapping read/write pages without corrupting state.
+- Demonstrated **2.82×–2.99×** 4T/8T OLTP multi-writer throughput scaling and
+  verified live bidirectional `-wal` interoperability with upstream SQLite 3.54.1.
+
+### Corrupt-Image / FTS5 / JSONB Fuzzer & Real OS Multi-Process Crash Recovery (#445)
+- Added `corrupt_image_fuzz_test` covering 6 populated DB/WAL/SHM/hot-journal/
+  FTS5/pointer-map/`WITHOUT ROWID` seeds under structural corruption mutations,
+  direct FTS5 shadow-table corruption, 2,500-level JSON/JSONB nesting fuzzing,
+  and corrupt `sqlite_stat1` records.
+- Added cross-platform OS multi-process `TerminateProcess`/`SIGKILL` hard-kill
+  crash-recovery tests (`crash_recovery_worker`, `multiprocess_crash_recovery_test`)
+  and `tools/verify_crash_recovery_interop.py` (5/5 passing against upstream
+  SQLite 3.54.1).
+
+### Real-Workload C API Performance Dominance vs Pinned SQLite 3.54.0 (#446)
+- Reduced 16-workload real-world C API geomean latency from **`1.331×`** down to
+  **`0.662×–0.750×`** (**25–34% faster than pinned SQLite 3.54.0 overall**,
+  winning **14/16** workloads with zero workloads above `1.43×`):
+  - Zero-DOM single-pass RFC-8259 streaming `json_extract` / `->>` with full-
+    document validation and JSON5 fallback (**4.18×** faster `json1_extract_agg_3k`, `0.78×`).
+  - Mixed `INTEGER`+`REAL` bottom-up bulk index builder with freelist reuse
+    (**4.73×** faster `create_index_20k`, `0.71×`).
+  - Zero-pin `PeekOrderedIndexGroupBy` & `PeekIndexNestedLoopJoinGroupBy` kernels
+    with exact SQLite 3.54 Kahan-Babushka-Neumaier summation (`groupby_text_20k`
+    **4.9×** -> `0.50×`, `groupby_int_20k` -> `0.73×`, `join_agg_20k` **4.0×** -> `0.70×`).
+  - Multi-aggregate covering/non-covering `PeekCompositeIndexRangeAgg`
+    (`composite_idx_range_50x` **4.1×** -> `0.47×`).
+  - `OP_RealAffinity`-aware `PeekTablePointLookup` (`0.87×`), cache-hit zero-pin
+    multi-row `PeekIndexPointLookup` (`0.86×`), direct `?param`/constant
+    `FastTablePointUpdate` (`0.93×`), multi-key/REAL adaptive `ScanTopNReject`,
+    and batched `RunIncrementalVacuumPages` + `InteriorTable` ptrmap pruning.
+
+### First-Class Zero-Copy C++23 Public API, `ConnectionPool` & `v1.7.0` Release (#447)
+- Shipped `<modern_sqlite/database.hpp>` and `<modern_sqlite/connection_pool.hpp>`
+  (ADR-0283): `Result<Database>`, zero-copy `std::ranges::input_range` streaming
+  `Query<Cols...>` with compile-time `SqlOwningReadable` lifetime safety for
+  materializing queries, reusable `Statement` with named parameters, RAII
+  `Transaction` / `Savepoint`, `WithTransaction` / `WithConcurrentRetry` (automatic
+  `BEGIN CONCURRENT` retry), type-safe C++23 lambda scalar UDFs (`CreateFunction`),
+  and thread-safe WAL `ConnectionPool` with automatic dirty-transaction rollback
+  and out-of-order destruction safety.
+- Bumped project version to `1.7.0`, updated documentation, and validated
+  cross-platform packaging.
+
 ## [1.6.0] - 2026-12-10
 
 Production hardening, durability, dynamic extension loading, automated storage

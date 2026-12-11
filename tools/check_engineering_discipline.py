@@ -137,6 +137,11 @@ def resolve_include_target(source_path: Path, inc: str) -> tuple[str | None, str
 def classify_layer(rel_posix: str) -> str | None:
     if rel_posix == "include/modern_sqlite/temporary_storage/options.hpp":
         return "base"
+    if rel_posix in (
+        "include/modern_sqlite/database.hpp",
+        "include/modern_sqlite/connection_pool.hpp",
+    ):
+        return "api"
     parts = rel_posix.split("/")
     if parts[:2] == ["include", "modern_sqlite"]:
         sub = parts[2:]

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
   modern_sqlite
-  VERSION 1.6.0
+  VERSION 1.7.0
   DESCRIPTION "A ground-up C++23 reimplementation of SQLite"
   LANGUAGES CXX
 )
@@ -1354,6 +1354,8 @@ if(MODERN_SQLITE_BUILD_TESTS)
 endif()
 
 modern_sqlite_add_format_targets(
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/connection_pool.hpp"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/database.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/api/sqlite3.h"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/api/sqlite3ext.h"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/base/bytes.hpp"
@@ -1737,6 +1739,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_metadata_vfs_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_smoke_test.c"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/api/cpp23_database_api_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/explain_and_pragma_tvf_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/temp_table_and_attach_test.cpp"
