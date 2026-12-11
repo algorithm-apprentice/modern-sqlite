@@ -406,6 +406,7 @@ template <typename Consume>
     Label loop;
     std::optional<Label> adv_pos{};
     Label adv_unpos;
+    Label done_reset;
   };
   std::optional<StreamingInScan> in_scan;
   std::uint32_t index_end_key_count = 0;
@@ -441,6 +442,10 @@ template <typename Consume>
       }
     }
     if (in_source != nullptr) {
+      if (null_scan.has_value()) {
+        return std::unexpected(InternalFailure(
+            "streaming index IN scan cannot combine with two-pass NULL or LIKE fallback scan"));
+      }
       if (!core.in_relation.has_value() || !read_registers_->in_key_register.has_value()) {
         return std::unexpected(InternalFailure("streaming index IN scan resources are incomplete"));
       }
@@ -454,7 +459,8 @@ template <typename Consume>
         adv_pos = *lbl;
       }
       auto adv_unpos = CreateLabel();
-      if (!loop_lbl.has_value() || !adv_unpos.has_value()) {
+      auto done_reset = CreateLabel();
+      if (!loop_lbl.has_value() || !adv_unpos.has_value() || !done_reset.has_value()) {
         return std::unexpected(InternalFailure("unable to create streaming index IN labels"));
       }
       in_scan = StreamingInScan{
@@ -463,6 +469,7 @@ template <typename Consume>
           .loop = *loop_lbl,
           .adv_pos = adv_pos,
           .adv_unpos = *adv_unpos,
+          .done_reset = *done_reset,
       };
       if (auto populated = EmitPopulateInKeyRelation(in_scan->relation, in_scan->key_reg,
                                                      *in_source, false, true);
@@ -470,7 +477,7 @@ template <typename Consume>
         return populated;
       }
       auto rewound_in = ConvertProgramResult(
-          AssumeValue(builder_).EmitRewindRelation(in_scan->relation, unpositioned_completion),
+          AssumeValue(builder_).EmitRewindRelation(in_scan->relation, in_scan->done_reset),
           "unable to rewind streaming index IN relation");
       if (!rewound_in.has_value()) {
         return std::unexpected(std::move(rewound_in.error()));
@@ -711,6 +718,15 @@ template <typename Consume>
         "unable to advance streaming index IN relation");
     if (!next_in.has_value()) {
       return std::unexpected(std::move(next_in.error()));
+    }
+    if (auto bound = BindLabel(in_scan->done_reset); !bound.has_value()) {
+      return bound;
+    }
+    // Reset in_relation back to Writing state so Exhausted edges from RewindRelation/NextRelation
+    // match the Writing edge from NULL-rejecting start key expressions at unpositioned_completion.
+    if (auto reset = Append(ResetRelationInstruction{.relation = in_scan->relation});
+        !reset.has_value()) {
+      return reset;
     }
     if (auto jumped = EmitJump(unpositioned_completion); !jumped.has_value()) {
       return jumped;

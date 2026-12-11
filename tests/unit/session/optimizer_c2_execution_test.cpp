@@ -655,5 +655,135 @@ TEST(OptimizerC2ExecutionTest, V170FastKernelsComprehensiveCorrectnessAndEdgeCas
   }
 }
 
+TEST(OptimizerC2ExecutionTest, StreamingIndexInScanWithRangeBoundsInCompoundAndDistinct) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE tab2("
+          "  pk INTEGER PRIMARY KEY, col0 INTEGER, col1 FLOAT, col2 TEXT, "
+          "  col3 INTEGER, col4 FLOAT, col5 TEXT);"
+          "CREATE UNIQUE INDEX idx_tab2_desc ON tab2 (col3 DESC, col4 DESC);"
+          "INSERT INTO tab2 VALUES "
+          "  (1, 10, 1.0, 'a', 0, 10.0, 'x'),"
+          "  (2, 20, 2.0, 'b', 47, 50.0, 'y'),"
+          "  (3, 30, 3.0, 'c', 74, 60.0, 'z'),"
+          "  (4, 40, 5.0, 'd', 0, 20.0, 'w'),"
+          "  (5, 50, 1.5, 'e', 99, NULL, 'v'),"
+          "  (6, 60, 2.5, 'f', NULL, 15.0, 'u');");
+
+  // Regression for official sqllogictest index/view/10/slt_good_1.test:23531 & 23541:
+  // streaming index IN-scan with NULL-rejecting range start keys must reset in_relation
+  // to Writing state before jumping to unpositioned_completion.
+  const auto check_matches_scan = [&](std::string_view indexed_sql, std::string_view scan_sql) {
+    EXPECT_EQ(QueryIntCol(db, indexed_sql), QueryIntCol(db, scan_sql)) << indexed_sql;
+  };
+
+  check_matches_scan(
+      "SELECT pk FROM tab2 "
+      "WHERE col3 IN (99,74,47,0,63) AND col3 < 45 AND (col4 <= 51.87) AND col1 < 4.42 "
+      "UNION ALL "
+      "SELECT pk FROM tab2 "
+      "WHERE NOT (col3 IN (99,74,47,0,63) AND col3 < 45 AND (col4 <= 51.87) AND col1 < 4.42) "
+      "ORDER BY pk;",
+      "SELECT pk FROM tab2 "
+      "WHERE +col3 IN (99,74,47,0,63) AND +col3 < 45 AND (+col4 <= 51.87) AND +col1 < 4.42 "
+      "UNION ALL "
+      "SELECT pk FROM tab2 "
+      "WHERE NOT (+col3 IN (99,74,47,0,63) AND +col3 < 45 AND (+col4 <= 51.87) AND +col1 < 4.42) "
+      "ORDER BY pk;");
+
+  check_matches_scan(
+      "SELECT pk FROM tab2 "
+      "WHERE col3 IN (99,74,47,0,63) AND col3 < 45 AND (col4 <= 51.87) AND col1 < 4.42 "
+      "UNION "
+      "SELECT pk FROM tab2 "
+      "WHERE NOT (col3 IN (99,74,47,0,63) AND col3 < 45 AND (col4 <= 51.87) AND col1 < 4.42) "
+      "ORDER BY pk;",
+      "SELECT pk FROM tab2 "
+      "WHERE +col3 IN (99,74,47,0,63) AND +col3 < 45 AND (+col4 <= 51.87) AND +col1 < 4.42 "
+      "UNION "
+      "SELECT pk FROM tab2 "
+      "WHERE NOT (+col3 IN (99,74,47,0,63) AND +col3 < 45 AND (+col4 <= 51.87) AND +col1 < 4.42) "
+      "ORDER BY pk;");
+
+  // Verify the optimizer actually selects idx_tab2_desc (preventing silent full-scan fallback).
+  {
+    auto eqp = db.Prepare(
+        Utf8View{"EXPLAIN QUERY PLAN "
+                 "SELECT pk FROM tab2 "
+                 "WHERE col3 IN (99,74,47,0,63) AND col3 < 45 AND (col4 <= 51.87) AND col1 < 4.42 "
+                 "UNION ALL "
+                 "SELECT pk FROM tab2 "
+                 "WHERE NOT (col3 IN (99,74,47,0,63) AND col3 < 45 AND (col4 <= 51.87) AND "
+                 "col1 < 4.42);"});
+    if (!eqp.has_value() || !eqp->statement.has_value()) {
+      FAIL() << "failed to prepare EXPLAIN QUERY PLAN";
+      return;
+    }
+    WriteStatement& eqp_stmt = *eqp->statement;
+    bool saw_idx_tab2_desc = false;
+    while (true) {
+      const auto step = eqp_stmt.Step();
+      ASSERT_TRUE(step.has_value());
+      if (*step != WriteStep::Row) {
+        break;
+      }
+      const auto detail = eqp_stmt.row()[3].text_value();
+      if (detail.has_value() && detail->bytes().find("idx_tab2_desc") != std::string_view::npos) {
+        saw_idx_tab2_desc = true;
+      }
+    }
+    ASSERT_TRUE(eqp_stmt.Finalize().has_value());
+    EXPECT_TRUE(saw_idx_tab2_desc);
+  }
+
+  // NULL start key, genuinely empty 2-element IN relation (single-element IN(NULL) folds to =NULL),
+  // DISTINCT, global aggregate, and LIMIT early-exit (positioned_completion / limit_completion).
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT pk FROM tab2 WHERE col3 IN (0,47) AND col4 <= NULL "
+                        "UNION ALL SELECT 99;"),
+            (std::vector<std::int64_t>{99}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT pk FROM tab2 WHERE col3 IN (NULL, NULL) AND col4 <= 51.87 "
+                        "UNION ALL SELECT 99;"),
+            (std::vector<std::int64_t>{99}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT DISTINCT pk FROM tab2 "
+                        "WHERE col3 IN (99,74,47,0,63) AND col4 <= 51.87 LIMIT 1;")
+                .size(),
+            1U);
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT pk FROM tab2 "
+                        "WHERE col3 IN (99,74,47,0,63) AND col4 <= 51.87 "
+                        "UNION ALL SELECT 99 LIMIT 1;")
+                .size(),
+            1U);
+  check_matches_scan(
+      "SELECT DISTINCT pk FROM tab2 WHERE col3 IN (99,74,47,0,63) AND col4 <= 51.87 "
+      "ORDER BY pk;",
+      "SELECT DISTINCT pk FROM tab2 WHERE +col3 IN (99,74,47,0,63) AND +col4 <= "
+      "51.87 ORDER BY pk;");
+  check_matches_scan("SELECT COUNT(*) FROM tab2 WHERE col3 IN (99,74,47,0,63) AND col4 <= 51.87;",
+                     "SELECT COUNT(*) FROM tab2 WHERE +col3 IN (99,74,47,0,63) AND +col4 <= "
+                     "51.87;");
+
+  // Also cover ASC composite index with both start & end range bounds (including NULL end bound).
+  ExecSql(db,
+          "DROP INDEX idx_tab2_desc;"
+          "CREATE INDEX idx_tab2_asc ON tab2 (col3 ASC, col4 ASC);");
+  check_matches_scan(
+      "SELECT pk FROM tab2 WHERE col3 IN (0,47,74) AND col4 >= 10.0 AND col4 <= 50.0 "
+      "UNION ALL SELECT 99 ORDER BY 1;",
+      "SELECT pk FROM tab2 WHERE +col3 IN (0,47,74) AND +col4 >= 10.0 AND +col4 <= 50.0 "
+      "UNION ALL SELECT 99 ORDER BY 1;");
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "SELECT pk FROM tab2 WHERE col3 IN (0,47,74) AND col4 >= 10.0 AND col4 <= NULL "
+                  "UNION ALL SELECT 99;"),
+      (std::vector<std::int64_t>{99}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite
