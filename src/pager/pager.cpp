@@ -766,10 +766,8 @@ Result<bool> Pager::ReadOverflowDirect(PageNumber page_number,
   if (!read->complete()) {
     constexpr int kSqliteIoShortRead = 522;
     auto error = Error::FromSqliteCode(kSqliteIoShortRead, "direct overflow read was incomplete");
-    if (!error.has_value()) {
-      std::terminate();
-    }
-    return std::unexpected(std::move(*error));
+    return std::unexpected(error.has_value() ? std::move(*error)
+                                             : Error::Io("direct overflow read was incomplete"));
   }
   return true;
 } catch (const std::bad_alloc&) {

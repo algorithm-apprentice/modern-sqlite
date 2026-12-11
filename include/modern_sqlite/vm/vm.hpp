@@ -117,8 +117,8 @@ class VmExecutionContext final {
  private:
   friend class Vm;
 
-  BtreeDatabase* database_;
-  Pager* pager_;
+  BtreeDatabase* database_ = nullptr;
+  Pager* pager_ = nullptr;
   std::optional<std::uint64_t> catalog_generation_;
   TransactionWriter* writer_ = nullptr;
   const TemporaryStorageFactory* temporary_storage_ = nullptr;

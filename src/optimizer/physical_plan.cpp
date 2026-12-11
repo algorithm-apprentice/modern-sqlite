@@ -1542,7 +1542,7 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
 [[nodiscard]] std::string ExplainPhysicalQueryNodes(const PhysicalQueryView& plan) {
   const std::span<const PhysicalNode> nodes = plan.nodes();
   if (nodes.empty()) {
-    std::terminate();
+    return {};
   }
   if (const auto* recursive = std::get_if<PhysicalRecursiveNode>(&nodes.front().payload);
       recursive != nullptr) {
@@ -1832,7 +1832,7 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
 
 [[nodiscard]] std::string ExplainPhysicalQuery(const PhysicalQueryView& plan) {
   if (!plan.valid()) {
-    std::terminate();
+    return {};
   }
   std::string explain = ExplainPhysicalQueryNodes(plan);
   const auto cores = plan.logical_plan().bound_select().query_cores();
@@ -1867,6 +1867,9 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
 }  // namespace
 
 std::string ExplainPhysicalPlan(const PhysicalPlan& plan) {
+  if (!plan.valid()) {
+    return {};
+  }
   std::string explain = ExplainPhysicalQuery(PhysicalQueryView{plan});
   const BoundSelect& bound = plan.logical_plan().bound_select();
   for (std::size_t index = 1; index < bound.query_count(); ++index) {
@@ -1919,6 +1922,9 @@ std::string ExplainPhysicalPlan(const PhysicalPlan& plan) {
 }
 
 std::vector<ExplainQueryPlanRow> ExplainQueryPlanRows(const PhysicalPlan& plan) {
+  if (!plan.valid()) {
+    return {};
+  }
   std::vector<ExplainQueryPlanRow> rows;
   std::int64_t next_id = 1;
   const auto emit_lines = [&](std::string_view text, std::int64_t parent_id) {

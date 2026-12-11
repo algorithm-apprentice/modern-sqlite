@@ -118,7 +118,7 @@ class CoordinatorState final {
       case TerminalPhase::None:
         return std::nullopt;
     }
-    std::terminate();
+    return std::nullopt;
   }
 
   [[nodiscard]] std::size_t savepoint_count() const noexcept { return savepoints_.size(); }
@@ -199,12 +199,12 @@ class CoordinatorState final {
 
   void SetInterruptFlag(const std::atomic<bool>* flag) noexcept { pager_->SetInterruptFlag(flag); }
 
-  [[nodiscard]] BtreeDatabase& WriterDatabase(std::uint64_t token) noexcept {
+  [[nodiscard]] BtreeDatabase* TryWriterDatabase(std::uint64_t token) noexcept {
     const ActiveStatement* const active = FindStatement(token);
     if (active == nullptr || active->options.access != StatementAccess::Write) {
-      std::terminate();
+      return nullptr;
     }
-    return *database_;
+    return database_.get();
   }
 
   [[nodiscard]] Status WriterRandomBytes(std::uint64_t token, MutableByteView output) {
@@ -1933,7 +1933,9 @@ Result<std::uint32_t> TransactionWriter::RunIncrementalVacuum(std::uint32_t max_
       token_, transaction_detail::CoordinatorState::HeaderFieldValue{max_pages});
 }
 
-BtreeDatabase& TransactionWriter::database() noexcept { return state_->WriterDatabase(token_); }
+BtreeDatabase* TransactionWriter::TryDatabase() noexcept {
+  return state_ != nullptr ? state_->TryWriterDatabase(token_) : nullptr;
+}
 
 Status TransactionWriter::RandomBytes(MutableByteView output) {
   return state_->WriterRandomBytes(token_, output);

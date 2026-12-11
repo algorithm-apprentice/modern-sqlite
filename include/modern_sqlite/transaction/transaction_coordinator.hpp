@@ -117,7 +117,7 @@ class TransactionWriter final {
   TransactionWriter(transaction_detail::CoordinatorState& state, std::uint64_t token) noexcept
       : state_(&state), token_(token) {}
 
-  [[nodiscard]] BtreeDatabase& database() noexcept;
+  [[nodiscard]] BtreeDatabase* TryDatabase() noexcept;
   [[nodiscard]] Status RandomBytes(MutableByteView output);
 
   transaction_detail::CoordinatorState* state_;

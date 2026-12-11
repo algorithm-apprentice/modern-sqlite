@@ -109,22 +109,6 @@ struct IsResult : std::false_type {};
 template <typename T>
 struct IsResult<Result<T>> : std::true_type {};
 
-template <typename T>
-[[nodiscard]] inline T& UnwrapChecked(std::optional<T>& opt) noexcept {
-  if (!opt.has_value()) {
-    std::terminate();
-  }
-  return *opt;
-}
-
-template <typename T>
-[[nodiscard]] inline const T& UnwrapChecked(const std::optional<T>& opt) noexcept {
-  if (!opt.has_value()) {
-    std::terminate();
-  }
-  return *opt;
-}
-
 template <typename... Cols>
 struct RowTypeHelper {
   using Type = std::tuple<Cols...>;
@@ -623,7 +607,9 @@ class RowView final {
     if (first_error.has_value()) {
       return std::unexpected(std::move(*first_error));
     }
-    return std::tuple<Cols...>{std::move(detail::UnwrapChecked(std::get<Is>(decoded)))...};
+    // Every std::optional in `decoded` is guaranteed engaged when `first_error` is empty.
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    return std::tuple<Cols...>{std::move(*std::get<Is>(decoded))...};
   }
 
   std::span<const SqlValue> values_{};
@@ -650,15 +636,32 @@ class QueryRange final {
     Iterator& operator=(Iterator&&) noexcept = default;
 
     [[nodiscard]] Result<RowValue>& operator*() const noexcept {
-      return detail::UnwrapChecked(range_->current_);
+      if (range_ == nullptr || range_->done_ || !range_->current_.has_value()) {
+        static constexpr std::string_view kInvalidMessage = "query iterator is not dereferenceable";
+        thread_local Result<RowValue> invalid{std::unexpected(Error::Misuse(kInvalidMessage))};
+        if (invalid.has_value() || invalid.error().code() != ErrorCode::Misuse ||
+            invalid.error().message() != kInvalidMessage) {
+          invalid = std::unexpected(Error::Misuse(kInvalidMessage));
+        }
+        return invalid;
+      }
+      // Guarded above by `!range_->current_.has_value()`.
+      // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+      return *range_->current_;
     }
 
     Iterator& operator++() {
-      range_->Advance();
+      if (range_ != nullptr) {
+        range_->Advance();
+      }
       return *this;
     }
 
-    void operator++(int) { range_->Advance(); }
+    void operator++(int) {
+      if (range_ != nullptr) {
+        range_->Advance();
+      }
+    }
 
     [[nodiscard]] bool operator==(std::default_sentinel_t) const noexcept {
       return range_ == nullptr || range_->done_;
@@ -1385,7 +1388,9 @@ class Database final {
       if (decode_error.has_value()) {
         return std::unexpected(std::move(*decode_error));
       }
-      return invoke_and_box(std::move(detail::UnwrapChecked(std::get<Is>(decoded)))...);
+      // Every std::optional in `decoded` is guaranteed engaged when `decode_error` is empty.
+      // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+      return invoke_and_box(std::move(*std::get<Is>(decoded))...);
     }
   }
 

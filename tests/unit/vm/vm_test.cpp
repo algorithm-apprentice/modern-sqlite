@@ -6630,6 +6630,82 @@ TEST_F(VmTest, CleansUpCursorsBeforeRethrowingForeignExceptions) {
   RequireStatus(pager_->EndRead());
 }
 
+TEST_F(VmTest, TryStepFastCapturesForeignExceptionsWithoutTerminating) {
+  const std::array<ScalarFunction, 1> functions{
+      ScalarFunction{"throwing", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, ThrowingFunction},
+  };
+  const FunctionRegistry registry{functions};
+  const std::array<const Collation*, 1> collations{&BinaryCollation()};
+  const BytecodeProgram program =
+      BuildProgram(*pager_, 1, 0, {}, {"throwing", "BINARY"},
+                   {
+                       TableDescriptor({}),
+                   },
+                   {},
+                   {
+                       OpenReadCursorInstruction{.cursor = Cursor(0)},
+                       RewindInstruction{.cursor = Cursor(0), .empty_target = Address(5)},
+                       CallScalarInstruction{
+                           .function = Symbol(0),
+                           .collation = Symbol(1),
+                           .first_argument = Reg(0),
+                           .argument_count = 0,
+                           .output = Reg(0),
+                       },
+                       CloseCursorInstruction{.cursor = Cursor(0)},
+                       HaltInstruction{},
+                       CloseCursorInstruction{.cursor = Cursor(0)},
+                       HaltInstruction{},
+                   });
+  Vm vm = CreateAttachedVm(program, *database_, kCatalogGeneration,
+                           VmEnvironment{registry, collations});
+
+  VmStep step = VmStep::Done;
+  EXPECT_FALSE(vm.TryStepFast(step));
+  EXPECT_EQ(vm.state(), VmState::Error);
+  ASSERT_TRUE(vm.has_pending_fast_error());
+  const auto err = vm.TakePendingFastError();
+  EXPECT_EQ(err.code(), ErrorCode::Generic);
+  EXPECT_NE(err.message().find("expected scalar callback failure"), std::string_view::npos);
+
+  // Also verify non-std::exception throws are caught cleanly as ErrorCode::Internal.
+  const auto throw_int_fn = [](const ScalarFunctionContext&,
+                               std::span<const SqlValue>) -> Result<SqlValue> { throw 42; };
+  const std::array<ScalarFunction, 1> int_functions{
+      ScalarFunction{"throwing", FunctionArity::Exact(0), FunctionDeterminism::Deterministic,
+                     FunctionCollationUse::None, throw_int_fn},
+  };
+  const FunctionRegistry int_registry{int_functions};
+  Vm int_vm = CreateAttachedVm(program, *database_, kCatalogGeneration,
+                               VmEnvironment{int_registry, collations});
+  EXPECT_FALSE(int_vm.TryStepFast(step));
+  EXPECT_EQ(int_vm.state(), VmState::Error);
+  ASSERT_TRUE(int_vm.has_pending_fast_error());
+  EXPECT_EQ(int_vm.TakePendingFastError().code(), ErrorCode::Internal);
+  RequireStatus(pager_->EndRead());
+}
+
+TEST_F(VmTest, RejectsStaleTransactionWriterContextWithoutTerminating) {
+  test::WritePagerFixedVfs vfs{false};
+  TransactionCoordinator coordinator = OpenWriteCoordinator(vfs);
+  TransactionStatement statement = TakeValue(
+      coordinator.BeginStatement(TransactionStatementOptions{.access = StatementAccess::Write}));
+  TransactionWriter* const stale_writer = statement.writer();
+  ASSERT_NE(stale_writer, nullptr);
+  RequireStatus(stale_writer->InitializeDatabase());
+  RequireStatus(statement.Succeed());
+
+  // Constructing VmExecutionContext from a stale TransactionWriter must NOT terminate;
+  // attaching it to a VM must cleanly return ErrorCode::Misuse.
+  const VmExecutionContext stale_context{*stale_writer, std::nullopt};
+  const BytecodeProgram program = BuildProgram(*pager_, 1, 0, {}, {}, {}, {}, {HaltInstruction{}});
+  Vm vm = TakeValue(Vm::Create(program, VmEnvironment::Core()));
+  const Status attached = vm.AttachExecutionContext(stale_context);
+  ASSERT_FALSE(attached.has_value());
+  EXPECT_EQ(attached.error().code(), ErrorCode::Misuse);
+}
+
 TEST_F(VmTest, EnforcesValueLimitsAtCreationBindingAndExecution) {
   std::vector<SqlValue> constant;
   constant.push_back(SqlValue::Text("abcd"));

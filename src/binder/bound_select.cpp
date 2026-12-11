@@ -1109,7 +1109,7 @@ std::span<const BoundAnalyzeTable> BoundAnalyze::tables() const noexcept {
 
 const BoundSelect* BoundStatementQueryOwner(const BoundStatement& statement) noexcept {
   if (statement.valueless_by_exception()) {
-    std::terminate();
+    return nullptr;
   }
   if (const auto* select = std::get_if<BoundSelect>(&statement); select != nullptr) {
     return select;

@@ -37,25 +37,22 @@ class PooledConnection final {
   PooledConnection& operator=(const PooledConnection&) = delete;
 
   PooledConnection(PooledConnection&& other) noexcept
-      : state_(std::move(other.state_)), db_(std::move(other.db_)) {
-    other.db_.reset();
-  }
+      : state_(std::move(other.state_)), db_(std::move(other.db_)) {}
 
   PooledConnection& operator=(PooledConnection&& other) noexcept {
     if (this != &other) {
       Release();
       state_ = std::move(other.state_);
       db_ = std::move(other.db_);
-      other.db_.reset();
     }
     return *this;
   }
 
   ~PooledConnection() { Release(); }
 
-  [[nodiscard]] bool valid() const noexcept { return db_.has_value() && db_->valid(); }
-  [[nodiscard]] Database& database() noexcept { return detail::UnwrapChecked(db_); }
-  [[nodiscard]] const Database& database() const noexcept { return detail::UnwrapChecked(db_); }
+  [[nodiscard]] bool valid() const noexcept { return state_ != nullptr && db_.valid(); }
+  [[nodiscard]] Database& database() noexcept { return db_; }
+  [[nodiscard]] const Database& database() const noexcept { return db_; }
   [[nodiscard]] Database& operator*() noexcept { return database(); }
   [[nodiscard]] const Database& operator*() const noexcept { return database(); }
   [[nodiscard]] Database* operator->() noexcept { return &database(); }
@@ -72,7 +69,7 @@ class PooledConnection final {
       : state_(std::move(state)), db_(std::move(db)) {}
 
   std::shared_ptr<PoolState> state_{};
-  std::optional<Database> db_{};
+  Database db_;
 };
 
 struct PooledConnection::PoolState final {
@@ -98,15 +95,12 @@ struct PooledConnection::PoolState final {
     }
   }
 
-  void ReturnOrDiscard(std::optional<Database> db) noexcept {
-    if (!db.has_value()) {
-      return;
-    }
-    bool reusable = db->valid() && !db->session().is_interrupted();
-    if (reusable && !db->autocommit()) {
+  void ReturnOrDiscard(Database db) noexcept {
+    bool reusable = db.valid() && !db.session().is_interrupted();
+    if (reusable && !db.autocommit()) {
       try {
-        const Status rb = db->Execute("ROLLBACK;");
-        reusable = rb.has_value() && db->autocommit() && !db->session().is_interrupted();
+        const Status rb = db.Execute("ROLLBACK;");
+        reusable = rb.has_value() && db.autocommit() && !db.session().is_interrupted();
       } catch (...) {
         reusable = false;
       }
@@ -117,15 +111,15 @@ struct PooledConnection::PoolState final {
         const std::scoped_lock lock{mutex};
         if (reusable && !closed) {
           try {
-            idle.push_back(std::move(*db));
+            idle.push_back(std::move(db));
           } catch (...) {
-            discarded = std::move(db);
+            discarded.emplace(std::move(db));
             if (open_connections > 0U) {
               --open_connections;
             }
           }
         } else {
-          discarded = std::move(db);
+          discarded.emplace(std::move(db));
           if (open_connections > 0U) {
             --open_connections;
           }
@@ -141,10 +135,9 @@ struct PooledConnection::PoolState final {
 };
 
 inline void PooledConnection::Release() noexcept {
-  if (state_ != nullptr && db_.has_value()) {
+  if (state_ != nullptr) {
     state_->ReturnOrDiscard(std::move(db_));
   }
-  db_.reset();
   state_.reset();
 }
 
@@ -284,7 +277,10 @@ class ConnectionPool final {
       acquired.emplace(std::move(*opened));
     }
 
-    return PooledConnection{state_, std::move(detail::UnwrapChecked(acquired))};
+    if (!acquired.has_value()) {
+      return std::unexpected(Error::Internal("failed to acquire pooled connection"));
+    }
+    return PooledConnection{state_, std::move(*acquired)};
   }
 
   [[nodiscard]] std::size_t max_connections() const noexcept {

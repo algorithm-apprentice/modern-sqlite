@@ -445,18 +445,12 @@ class WritableCursor final : public CursorState {
   [[nodiscard]] std::size_t current_owner_slot() const noexcept;
   [[nodiscard]] bool table() const noexcept { return table_; }
   [[nodiscard]] std::span<const IndexColumnOrder> IndexColumns() const noexcept {
-    return IndexInfo().columns();
+    return comparison_info_.has_value() ? comparison_info_->columns()
+                                        : std::span<const IndexColumnOrder>{};
   }
   [[nodiscard]] RecordCodecOptions record_options() const noexcept { return record_options_; }
 
  private:
-  [[nodiscard]] const IndexComparisonInfo& IndexInfo() const noexcept {
-    if (!comparison_info_.has_value()) {
-      std::terminate();
-    }
-    return *comparison_info_;
-  }
-
   [[nodiscard]] static Result<WritableCursor> OpenWith(
       BtreeDatabase& database, MutationPageOwner& owner, PageNumber root_page, bool table,
       BtreePageGeometry geometry, std::optional<IndexComparisonInfo> comparison_info,

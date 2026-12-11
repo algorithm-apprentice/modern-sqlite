@@ -922,8 +922,12 @@ VmExecutionContext::VmExecutionContext(BtreeDatabase& database,
 VmExecutionContext::VmExecutionContext(TransactionWriter& writer,
                                        std::optional<std::uint64_t> catalog_generation,
                                        const std::atomic<bool>* interrupt_flag) noexcept
-    : VmExecutionContext(writer.database(), catalog_generation, interrupt_flag) {
-  writer_ = &writer;
+    : catalog_generation_(catalog_generation), interrupt_flag_(interrupt_flag) {
+  if (BtreeDatabase* const db = writer.TryDatabase(); db != nullptr) {
+    database_ = db;
+    pager_ = &db->pager();
+    writer_ = &writer;
+  }
 }
 
 VmExecutionContext::VmExecutionContext(TransactionWriter& writer,
@@ -997,8 +1001,10 @@ bool Vm::TryStepFast(VmStep& out) noexcept {
   } catch (const std::length_error&) {
     impl_->FailForExceptionWithOom();
     return false;
+  } catch (const std::exception& ex) {
+    return impl_->FailFast(Error::Generic(ex.what()));
   } catch (...) {
-    std::terminate();
+    return impl_->FailFast(Error::Internal("unexpected exception during VM step"));
   }
 }
 

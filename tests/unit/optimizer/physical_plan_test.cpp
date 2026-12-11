@@ -1578,6 +1578,18 @@ TEST(PhysicalPlan, TerminatesBeforeReadingInvalidBorrowedQueryMetadata) {
   }
 }
 
+TEST(PhysicalPlan, ExplainPhysicalPlanReturnsEmptyForMovedFromPlanWithoutTerminating) {
+  auto plan = OptimizeOrThrow("SELECT 1", TestCatalog());
+  const auto retained = std::move(plan);
+  ASSERT_TRUE(retained.valid());
+  // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+  ASSERT_FALSE(plan.valid());
+  // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+  EXPECT_TRUE(ExplainPhysicalPlan(plan).empty());
+  // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+  EXPECT_TRUE(ExplainQueryPlanRows(plan).empty());
+}
+
 TEST(PhysicalMutationPlan, PreservesNativeClauseAndPassContextForSharedQueryPlanning) {
   struct Case {
     std::string_view sql;

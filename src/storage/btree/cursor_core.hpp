@@ -123,10 +123,7 @@ class CursorCore final : public CursorState {
   [[nodiscard]] bool valid() const noexcept { return state_ == BtreeCursorPhase::Valid; }
 
   [[nodiscard]] std::span<const IndexColumnOrder> IndexColumns() const noexcept {
-    if (!index_info_.has_value()) {
-      std::terminate();
-    }
-    return index_info_->columns();
+    return index_info_.has_value() ? index_info_->columns() : std::span<const IndexColumnOrder>{};
   }
 
   [[nodiscard]] RecordCodecOptions record_options() const noexcept { return record_options_; }

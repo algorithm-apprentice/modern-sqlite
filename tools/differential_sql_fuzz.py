@@ -13,12 +13,26 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import pathlib
 import random
 import sqlite3
 import subprocess
 import sys
 import tempfile
+
+
+def parse_version_tuple(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in raw.split(".")]
+    if not parts or any(not part.isdigit() for part in parts):
+        raise ValueError(f"invalid version string: {raw!r}")
+    return tuple(int(part) for part in parts)
+
+
+def child_subprocess_env() -> dict[str, str]:
+    # Strip LD_PRELOAD so preloading a pinned libsqlite3.so for the Python oracle
+    # never leaks into the Modern SQLite runner child process.
+    return {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
 
 
 def sql_lit(val: object) -> str:
@@ -82,6 +96,7 @@ def run_oracle_and_diff(
             text=True,
             timeout=120,
             check=False,
+            env=child_subprocess_env(),
         )
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -355,11 +370,30 @@ def main() -> int:
     parser.add_argument("--runner", required=True, type=pathlib.Path)
     parser.add_argument("--seeds", type=int, default=3, help="Number of random seeds per suite")
     parser.add_argument("--queries-per-seed", type=int, default=300)
+    parser.add_argument(
+        "--min-sqlite-version",
+        default=None,
+        help="Minimum required Python sqlite3 oracle version (e.g. 3.54.0)",
+    )
     args = parser.parse_args()
 
     if not args.runner.is_file():
         print(f"error: runner not found: {args.runner}", file=sys.stderr)
         return 2
+
+    if args.min_sqlite_version is not None:
+        try:
+            min_ver = parse_version_tuple(args.min_sqlite_version)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if sqlite3.sqlite_version_info < min_ver:
+            print(
+                f"error: Python sqlite3 oracle version {sqlite3.sqlite_version} is older than "
+                f"required {args.min_sqlite_version}",
+                file=sys.stderr,
+            )
+            return 2
 
     print(f"Differential fuzz oracle: SQLite {sqlite3.sqlite_version}")
     all_ok = True

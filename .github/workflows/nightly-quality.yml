@@ -109,9 +109,54 @@ jobs:
         with:
           path: .sqllogictest-corpus
           key: sqllogictest-official-corpus-v1
-      - name: Install Ninja and ccache
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .cache/sqlite-build/sqlite3.c
+            .cache/sqlite-build/sqlite3.h
+          key: pinned-sqlite-dotcache-${{ runner.os }}-${{ runner.arch }}-cb547ab3e931c7766e24834af5ef6c4578863e3d
+      - name: Check out pinned SQLite 3.54.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: sqlite/sqlite
+          ref: cb547ab3e931c7766e24834af5ef6c4578863e3d
+          path: .cache/sqlite-source
+      - name: Install Ninja, ccache, and Tcl
         shell: bash
-        run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build
+        run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build tcl
+      - name: Build pinned SQLite 3.54.0 shared oracle library
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(cat .cache/sqlite-source/VERSION)" = "3.54.0"
+          test "$(cat .cache/sqlite-source/manifest.uuid)" = \
+            "65ec11f05a9ee5b23495427ece76c0550a8ffc28980a8a0c72d556ba0d2290e2"
+          mkdir -p .cache/sqlite-build
+          cd .cache/sqlite-build
+          if [ ! -f sqlite3.c ] || [ ! -f sqlite3.h ]; then
+            ../sqlite-source/configure
+            make sqlite3.c -j4
+          fi
+          printf '%s  %s\n' \
+            '4cee66a6b5eecaf9a016fd62bdc64be75a1f5ab1c34c5881a539fdca639fada6' \
+            'sqlite3.c' | shasum -a 256 -c -
+          printf '%s  %s\n' \
+            'ab12aaa090d3921ba8fd2c8c198ae1e8cafce79fd9897a5b89830fab1f6ecef5' \
+            'sqlite3.h' | shasum -a 256 -c -
+          cc -O2 -shared -fPIC -Wl,-soname,libsqlite3.so.0 \
+            -DSQLITE_ENABLE_COLUMN_METADATA \
+            -DSQLITE_ENABLE_FTS3 \
+            -DSQLITE_ENABLE_FTS3_PARENTHESIS \
+            -DSQLITE_ENABLE_FTS4 \
+            -DSQLITE_ENABLE_FTS5 \
+            -DSQLITE_ENABLE_RTREE \
+            -DSQLITE_ENABLE_MATH_FUNCTIONS \
+            -DSQLITE_ENABLE_DBSTAT_VTAB \
+            -DSQLITE_ENABLE_UNLOCK_NOTIFY \
+            -DSQLITE_ENABLE_JSON1 \
+            -o libsqlite3.so sqlite3.c -lpthread -ldl -lm
+          LD_PRELOAD="$PWD/libsqlite3.so" python3 -c \
+            "import sqlite3; con = sqlite3.connect(':memory:'); v = con.execute('SELECT sqlite_version()').fetchone()[0]; print('Pinned Python sqlite3 oracle:', sqlite3.sqlite_version, 'query:', v); assert sqlite3.sqlite_version == '3.54.0' and v == '3.54.0', (sqlite3.sqlite_version, v)"
       - name: Configure and build release runners
         shell: bash
         run: |
@@ -125,15 +170,19 @@ jobs:
       - name: Run SIGKILL crash-recovery interop suite
         shell: bash
         run: >-
+          LD_PRELOAD="$GITHUB_WORKSPACE/.cache/sqlite-build/libsqlite3.so"
           python3 tools/verify_crash_recovery_interop.py
           --worker ./build/release/tests/modern_sqlite_crash_worker
+          --min-sqlite-version 3.54.0
       - name: Run live SQLite differential SQL fuzzer
         shell: bash
         run: >-
+          LD_PRELOAD="$GITHUB_WORKSPACE/.cache/sqlite-build/libsqlite3.so"
           python3 tools/differential_sql_fuzz.py
           --runner ./build/release/tests/modern_sqlite_sqllogictest_runner
           --seeds 12
           --queries-per-seed 80
+          --min-sqlite-version 3.54.0
       - name: Run 622-file official SQLite sqllogictest corpus
         shell: bash
         run: >-
@@ -233,6 +282,7 @@ jobs:
           cmake --build --preset coverage --parallel 4 --target \
             modern_sqlite_unit_tests \
             modern_sqlite_c_api_tests \
+            modern_sqlite_c_api_oom_test \
             modern_sqlite_posix_tests \
             modern_sqlite_c_api_c11_smoke_test \
             modern_sqlite_binary_formats_fuzz_smoke_test
@@ -243,6 +293,7 @@ jobs:
           python3 tools/report_coverage.py \
             --binary ./build/coverage/tests/modern_sqlite_unit_tests \
             --binary ./build/coverage/tests/modern_sqlite_c_api_tests \
+            --binary ./build/coverage/tests/modern_sqlite_c_api_oom_test \
             --binary ./build/coverage/tests/modern_sqlite_posix_tests \
             --binary ./build/coverage/tests/modern_sqlite_c_api_c11_smoke_test \
             --binary ./build/coverage/tests/modern_sqlite_binary_formats_fuzz_smoke_test \
@@ -280,7 +331,7 @@ jobs:
           path: |
             .cache/sqlite-build/sqlite3.c
             .cache/sqlite-build/sqlite3.h
-          key: pinned-sqlite-${{ runner.os }}-${{ runner.arch }}-cb547ab3e931c7766e24834af5ef6c4578863e3d
+          key: pinned-sqlite-dotcache-${{ runner.os }}-${{ runner.arch }}-cb547ab3e931c7766e24834af5ef6c4578863e3d
       - name: Check out pinned SQLite 3.54.0
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
