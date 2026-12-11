@@ -58,7 +58,7 @@ struct FastJsonPathStep {
         return false;
       }
       steps[step_count++] = FastJsonPathStep{
-          .key = path.substr(start, pos - start),
+          .key = std::string_view{path.data() + start, pos - start},
           .array_index = 0U,
           .is_object_key = true,
       };
