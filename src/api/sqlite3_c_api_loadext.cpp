@@ -483,33 +483,64 @@ int InvokeAutoExtensions(sqlite3* db) noexcept {
   if (db == nullptr) {
     return SQLITE_MISUSE;
   }
+  const DbLockGuard lock{db};
+  struct OpenPinGuard final {
+    sqlite3* target = nullptr;
+    explicit OpenPinGuard(sqlite3* d) noexcept : target(d) {
+      if (target != nullptr) {
+        ++target->active_exec_depth;
+      }
+    }
+    ~OpenPinGuard() noexcept {
+      if (target != nullptr && target->active_exec_depth > 0U) {
+        --target->active_exec_depth;
+      }
+    }
+    OpenPinGuard(const OpenPinGuard&) = delete;
+    OpenPinGuard& operator=(const OpenPinGuard&) = delete;
+  };
+  const OpenPinGuard pin{db};
   std::vector<void (*)()> entries;
   try {
-    const std::scoped_lock lock{g_auto_ext_mutex};
+    const std::scoped_lock ext_lock{g_auto_ext_mutex};
     entries = g_auto_extensions;
   } catch (...) {
     db->SetError(SQLITE_NOMEM, "out of memory");
     return SQLITE_NOMEM;
   }
-  for (void (*const raw_fn)() : entries) {
-    if (raw_fn == nullptr) {
-      continue;
-    }
-    const auto init_fn = reinterpret_cast<sqlite3_loadext_entry>(raw_fn);
-    char* ext_err = nullptr;
-    const int rc = init_fn(db, &ext_err, &kSqlite3ApiRoutines);
-    if (rc != SQLITE_OK && rc != SQLITE_OK_LOAD_PERMANENTLY) {
-      if (ext_err != nullptr) {
-        db->SetError(rc, ext_err);
-        sqlite3_free(ext_err);
-      } else {
-        db->SetError(rc, "automatic extension loading failed");
+  try {
+    for (void (*const raw_fn)() : entries) {
+      if (raw_fn == nullptr) {
+        continue;
       }
-      return rc;
+      const auto init_fn = reinterpret_cast<sqlite3_loadext_entry>(raw_fn);
+      char* ext_err = nullptr;
+      const int rc = init_fn(db, &ext_err, &kSqlite3ApiRoutines);
+      if (rc != SQLITE_OK && rc != SQLITE_OK_LOAD_PERMANENTLY) {
+        if (ext_err != nullptr) {
+          if (!db->zombie.load(std::memory_order_acquire)) {
+            db->SetError(rc, ext_err);
+          }
+          sqlite3_free(ext_err);
+        } else if (!db->zombie.load(std::memory_order_acquire)) {
+          db->SetError(rc, "automatic extension loading failed");
+        }
+        return rc;
+      }
+      if (ext_err != nullptr) {
+        sqlite3_free(ext_err);
+      }
     }
-    if (ext_err != nullptr) {
-      sqlite3_free(ext_err);
+  } catch (const std::bad_alloc&) {
+    if (!db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
     }
+    return SQLITE_NOMEM;
+  } catch (...) {
+    if (!db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_INTERNAL, "internal error");
+    }
+    return SQLITE_INTERNAL;
   }
   return SQLITE_OK;
 }
@@ -526,7 +557,7 @@ int sqlite3_load_extension(sqlite3* db, const char* zFile, const char* zProc, ch
   if (pzErrMsg != nullptr) {
     *pzErrMsg = nullptr;
   }
-  const DbLockGuard lock{db};
+  const PinnedDbLockGuard lock{db};
   if (!IsUsableDb(db)) {
     return SQLITE_MISUSE;
   }
@@ -690,6 +721,18 @@ int sqlite3_load_extension(sqlite3* db, const char* zFile, const char* zProc, ch
       *pzErrMsg = DuplicateToSqliteMalloc("out of memory");
     }
     return SQLITE_NOMEM;
+  } catch (const std::length_error&) {
+    db->SetError(SQLITE_NOMEM, "out of memory");
+    if (pzErrMsg != nullptr) {
+      *pzErrMsg = DuplicateToSqliteMalloc("out of memory");
+    }
+    return SQLITE_NOMEM;
+  } catch (...) {
+    db->SetError(SQLITE_INTERNAL, "internal error");
+    if (pzErrMsg != nullptr) {
+      *pzErrMsg = DuplicateToSqliteMalloc("internal error");
+    }
+    return SQLITE_INTERNAL;
   }
 }
 
@@ -914,15 +957,38 @@ int sqlite3_bind_pointer(sqlite3_stmt* stmt, int idx, void* ptr, const char* zPT
   if (ptr == nullptr) {
     return sqlite3_bind_null(stmt, idx);
   }
+  sqlite3* const db = stmt != nullptr ? stmt->db : nullptr;
+  const PinnedDbLockGuard lock{db};
+  bool destroy_owned = false;
   try {
     sqlite3_value tmp;
     tmp.value = SqlValue::Pointer(ptr, zPType, xDestroy);
+    destroy_owned = true;
     return sqlite3_bind_value(stmt, idx, &tmp);
   } catch (const std::bad_alloc&) {
-    if (xDestroy != nullptr) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    if (!destroy_owned && xDestroy != nullptr) {
       xDestroy(ptr);
     }
     return SQLITE_NOMEM;
+  } catch (const std::length_error&) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    if (!destroy_owned && xDestroy != nullptr) {
+      xDestroy(ptr);
+    }
+    return SQLITE_NOMEM;
+  } catch (...) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
+      db->SetError(SQLITE_INTERNAL, "internal error");
+    }
+    if (!destroy_owned && xDestroy != nullptr) {
+      xDestroy(ptr);
+    }
+    return SQLITE_INTERNAL;
   }
 }
 
@@ -1070,7 +1136,7 @@ void* sqlite3_get_clientdata(sqlite3* db, const char* zName) {
 }
 
 int sqlite3_set_clientdata(sqlite3* db, const char* zName, void* pData, void (*xDestroy)(void*)) {
-  const DbLockGuard lock{db};
+  const PinnedDbLockGuard lock{db};
   if (!IsUsableDb(db) || zName == nullptr) {
     if (pData != nullptr && xDestroy != nullptr) {
       xDestroy(pData);
@@ -1105,7 +1171,20 @@ int sqlite3_set_clientdata(sqlite3* db, const char* zName, void* pData, void (*x
       if (xDestroy != nullptr) {
         xDestroy(pData);
       }
+      db->SetError(SQLITE_NOMEM, "out of memory");
       return SQLITE_NOMEM;
+    } catch (const std::length_error&) {
+      if (xDestroy != nullptr) {
+        xDestroy(pData);
+      }
+      db->SetError(SQLITE_NOMEM, "out of memory");
+      return SQLITE_NOMEM;
+    } catch (...) {
+      if (xDestroy != nullptr) {
+        xDestroy(pData);
+      }
+      db->SetError(SQLITE_INTERNAL, "internal error");
+      return SQLITE_INTERNAL;
     }
   }
   return SQLITE_OK;

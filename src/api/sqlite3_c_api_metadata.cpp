@@ -34,7 +34,7 @@ struct UriRegistry {
   std::unordered_map<const char*, RegisteredUriEntry> entries{};
 };
 
-[[nodiscard]] UriRegistry& GlobalUriRegistry() noexcept {
+[[nodiscard]] UriRegistry& GlobalUriRegistry() {
   static UriRegistry reg;
   return reg;
 }
@@ -267,9 +267,13 @@ void UnregisterUriFilename(const char* ptr) noexcept {
   if (ptr == nullptr) {
     return;
   }
-  auto& reg = GlobalUriRegistry();
-  const std::scoped_lock lock{reg.mutex};
-  reg.entries.erase(ptr);
+  try {
+    auto& reg = GlobalUriRegistry();
+    const std::scoped_lock lock{reg.mutex};
+    reg.entries.erase(ptr);
+  } catch (...) {
+    return;
+  }
 }
 
 }  // namespace modern_sqlite::c_api_detail
@@ -322,46 +326,53 @@ int sqlite3_table_column_metadata(sqlite3* db, const char* zDbName, const char* 
   if (pPrimaryKey != nullptr) *pPrimaryKey = 0;
   if (pAutoinc != nullptr) *pAutoinc = 0;
 
-  const DbLockGuard lock{db};
-  auto* const session = GetUsableSession(db);
-  if (session == nullptr || zTableName == nullptr) {
-    if (db != nullptr) {
-      db->SetError(SQLITE_MISUSE, "invalid arguments to sqlite3_table_column_metadata");
+  const PinnedDbLockGuard lock{db};
+  return RunCAbiRc(db, [&]() -> int {
+    auto* const session = GetUsableSession(db);
+    if (session == nullptr || zTableName == nullptr) {
+      if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
+        db->SetError(SQLITE_MISUSE, "invalid arguments to sqlite3_table_column_metadata");
+      }
+      return SQLITE_MISUSE;
     }
-    return SQLITE_MISUSE;
-  }
 
-  const std::optional<std::string_view> schema =
-      zDbName != nullptr ? std::optional<std::string_view>{zDbName} : std::nullopt;
-  const std::optional<std::string_view> col =
-      zColumnName != nullptr ? std::optional<std::string_view>{zColumnName} : std::nullopt;
-  auto meta = session->TableColumnMetadata(schema, zTableName, col);
-  if (!meta.has_value()) {
-    const int rc = MapErrorCode(meta.error().code());
-    db->SetError(rc, meta.error().message());
-    return rc;
-  }
+    const std::optional<std::string_view> schema =
+        zDbName != nullptr ? std::optional<std::string_view>{zDbName} : std::nullopt;
+    const std::optional<std::string_view> col =
+        zColumnName != nullptr ? std::optional<std::string_view>{zColumnName} : std::nullopt;
+    auto meta = session->TableColumnMetadata(schema, zTableName, col);
+    if (!meta.has_value()) {
+      const int rc = MapErrorCode(meta.error().code());
+      db->SetError(rc, meta.error().message());
+      return rc;
+    }
 
-  try {
-    if (pzDataType != nullptr) {
-      *pzDataType = meta->declared_type.has_value()
-                        ? InternTableMetaString(*db, *meta->declared_type)
-                        : nullptr;
+    try {
+      if (pzDataType != nullptr) {
+        *pzDataType = meta->declared_type.has_value()
+                          ? InternTableMetaString(*db, *meta->declared_type)
+                          : nullptr;
+      }
+      if (pzCollSeq != nullptr) {
+        *pzCollSeq = InternTableMetaString(*db, meta->collation);
+      }
+    } catch (const std::bad_alloc&) {
+      if (pzDataType != nullptr) *pzDataType = nullptr;
+      if (pzCollSeq != nullptr) *pzCollSeq = nullptr;
+      db->SetError(SQLITE_NOMEM, "out of memory");
+      return SQLITE_NOMEM;
+    } catch (const std::length_error&) {
+      if (pzDataType != nullptr) *pzDataType = nullptr;
+      if (pzCollSeq != nullptr) *pzCollSeq = nullptr;
+      db->SetError(SQLITE_NOMEM, "out of memory");
+      return SQLITE_NOMEM;
     }
-    if (pzCollSeq != nullptr) {
-      *pzCollSeq = InternTableMetaString(*db, meta->collation);
-    }
-  } catch (const std::bad_alloc&) {
-    if (pzDataType != nullptr) *pzDataType = nullptr;
-    if (pzCollSeq != nullptr) *pzCollSeq = nullptr;
-    db->SetError(SQLITE_NOMEM, "out of memory");
-    return SQLITE_NOMEM;
-  }
-  if (pNotNull != nullptr) *pNotNull = meta->not_null ? 1 : 0;
-  if (pPrimaryKey != nullptr) *pPrimaryKey = meta->primary_key ? 1 : 0;
-  if (pAutoinc != nullptr) *pAutoinc = meta->autoincrement ? 1 : 0;
-  db->SetOk();
-  return SQLITE_OK;
+    if (pNotNull != nullptr) *pNotNull = meta->not_null ? 1 : 0;
+    if (pPrimaryKey != nullptr) *pPrimaryKey = meta->primary_key ? 1 : 0;
+    if (pAutoinc != nullptr) *pAutoinc = meta->autoincrement ? 1 : 0;
+    db->SetOk();
+    return SQLITE_OK;
+  });
 }
 
 // ============================================================================
@@ -525,18 +536,20 @@ const char* sqlite3_db_name(sqlite3* db, int N) {
 }
 
 int sqlite3_db_cacheflush(sqlite3* db) {
-  const DbLockGuard lock{db};
-  auto* const session = GetUsableSession(db);
-  if (session == nullptr) {
-    return SQLITE_MISUSE;
-  }
-  const auto st = session->FlushCache("main");
-  if (!st.has_value()) {
-    const int rc = MapErrorCode(st.error().code());
-    db->SetError(rc, st.error().message());
-    return rc;
-  }
-  return SQLITE_OK;
+  const PinnedDbLockGuard lock{db};
+  return RunCAbiRc(db, [&]() -> int {
+    auto* const session = GetUsableSession(db);
+    if (session == nullptr) {
+      return SQLITE_MISUSE;
+    }
+    const auto st = session->FlushCache("main");
+    if (!st.has_value()) {
+      const int rc = MapErrorCode(st.error().code());
+      db->SetError(rc, st.error().message());
+      return rc;
+    }
+    return SQLITE_OK;
+  });
 }
 
 int sqlite3_db_release_memory(sqlite3* db) {
@@ -578,96 +591,107 @@ int sqlite3_system_errno(sqlite3* db) {  // NOLINT(misc-const-correctness)
 void sqlite3_randomness(int N, void* P) { FillRandomBytes(N, P); }
 
 int sqlite3_file_control(sqlite3* db, const char* zDbName, int op, void* pArg) {
-  const DbLockGuard lock{db};
-  const auto* const session = GetUsableSession(db);
-  if (session == nullptr) {
-    return SQLITE_MISUSE;
-  }
-  const std::string_view schema =
-      zDbName != nullptr ? std::string_view{zDbName} : std::string_view{"main"};
-  if (schema.empty() || !session->HasSchema(schema)) {
-    return SQLITE_ERROR;
-  }
-  const bool is_main = AsciiCaseInsensitiveEqual(schema, "main");
-  if (op == SQLITE_FCNTL_FILE_POINTER) {
-    if (pArg == nullptr) {
+  const PinnedDbLockGuard lock{db};
+  return RunCAbiRc(db, [&]() -> int {
+    const auto* const session = GetUsableSession(db);
+    if (session == nullptr) {
       return SQLITE_MISUSE;
     }
-    if (is_main && db->custom_main_file != nullptr) {
-      const std::scoped_lock f_lock{db->custom_main_file->mutex};
-      *static_cast<sqlite3_file**>(pArg) = db->custom_main_file->file;
-      return db->custom_main_file->file != nullptr ? SQLITE_OK : SQLITE_ERROR;
+    const std::string_view schema =
+        zDbName != nullptr ? std::string_view{zDbName} : std::string_view{"main"};
+    if (schema.empty() || !session->HasSchema(schema)) {
+      return SQLITE_ERROR;
     }
-    *static_cast<sqlite3_file**>(pArg) = nullptr;
-    return SQLITE_OK;
-  }
-  if (op == SQLITE_FCNTL_VFS_POINTER) {
-    if (pArg == nullptr) {
-      return SQLITE_MISUSE;
-    }
-    *static_cast<sqlite3_vfs**>(pArg) =
-        db->active_vfs != nullptr ? db->active_vfs : BuiltinDefaultVfs();
-    return SQLITE_OK;
-  }
-  if (op == SQLITE_FCNTL_DATA_VERSION) {
-    if (pArg == nullptr) {
-      return SQLITE_MISUSE;
-    }
-    const auto snap = session->DatabaseStatus(schema);
-    *static_cast<std::uint32_t*>(pArg) = static_cast<std::uint32_t>(snap.data_version);
-    return SQLITE_OK;
-  }
-
-  // Forward all remaining opcodes (including VFSNAME, LOCKSTATE, HAS_MOVED, and custom opcodes)
-  // to the active custom VFS's xFileControl first, matching SQLite 3.54.0 dispatch semantics.
-  if (is_main && db->custom_main_file != nullptr) {
-    const std::scoped_lock f_lock{db->custom_main_file->mutex};
-    sqlite3_file* const f = db->custom_main_file->file;
-    if (f != nullptr && f->pMethods != nullptr && f->pMethods->xFileControl != nullptr) {
-      if (op == SQLITE_FCNTL_VFSNAME && pArg != nullptr) {
-        *static_cast<char**>(pArg) = nullptr;
-      }
-      const int vfs_rc = f->pMethods->xFileControl(f, op, pArg);
-      if (vfs_rc != SQLITE_NOTFOUND) {
-        return vfs_rc;
-      }
-    }
-  }
-
-  switch (op) {
-    case SQLITE_FCNTL_VFSNAME: {
+    const bool is_main = AsciiCaseInsensitiveEqual(schema, "main");
+    if (op == SQLITE_FCNTL_FILE_POINTER) {
       if (pArg == nullptr) {
         return SQLITE_MISUSE;
       }
-      const char* const name = !db->vfs_name.empty() ? db->vfs_name.c_str() : "default";
-      *static_cast<char**>(pArg) = sqlite3_mprintf("%s", name);
-      return *static_cast<char**>(pArg) != nullptr ? SQLITE_OK : SQLITE_NOMEM;
+      if (is_main && db->custom_main_file != nullptr) {
+        const std::scoped_lock f_lock{db->custom_main_file->mutex};
+        *static_cast<sqlite3_file**>(pArg) = db->custom_main_file->file;
+        return db->custom_main_file->file != nullptr ? SQLITE_OK : SQLITE_ERROR;
+      }
+      *static_cast<sqlite3_file**>(pArg) = nullptr;
+      return SQLITE_OK;
     }
-    case SQLITE_FCNTL_LOCKSTATE: {
+    if (op == SQLITE_FCNTL_VFS_POINTER) {
+      if (pArg == nullptr) {
+        return SQLITE_MISUSE;
+      }
+      *static_cast<sqlite3_vfs**>(pArg) =
+          db->active_vfs != nullptr ? db->active_vfs : BuiltinDefaultVfs();
+      return SQLITE_OK;
+    }
+    if (op == SQLITE_FCNTL_DATA_VERSION) {
       if (pArg == nullptr) {
         return SQLITE_MISUSE;
       }
       const auto snap = session->DatabaseStatus(schema);
-      *static_cast<int*>(pArg) = MapLockStateToSqlite(snap.lock_state);
+      *static_cast<std::uint32_t*>(pArg) = static_cast<std::uint32_t>(snap.data_version);
       return SQLITE_OK;
     }
-    case SQLITE_FCNTL_HAS_MOVED: {
-      if (pArg == nullptr) {
-        return SQLITE_MISUSE;
+
+    // Forward all remaining opcodes (including VFSNAME, LOCKSTATE, HAS_MOVED, and custom opcodes)
+    // to the active custom VFS's xFileControl first, matching SQLite 3.54.0 dispatch semantics.
+    // Snapshot file pointer and callback before releasing custom_main_file->mutex so re-entrant
+    // sqlite3_file_control calls from inside xFileControl cannot self-deadlock.
+    if (is_main && db->custom_main_file != nullptr) {
+      sqlite3_file* f = nullptr;
+      int (*x_file_control)(sqlite3_file*, int, void*) = nullptr;
+      {
+        const std::scoped_lock f_lock{db->custom_main_file->mutex};
+        f = db->custom_main_file->file;
+        if (f != nullptr && f->pMethods != nullptr) {
+          x_file_control = f->pMethods->xFileControl;
+        }
       }
-      *static_cast<int*>(pArg) = 0;
-      return SQLITE_OK;
+      if (f != nullptr && x_file_control != nullptr) {
+        if (op == SQLITE_FCNTL_VFSNAME && pArg != nullptr) {
+          *static_cast<char**>(pArg) = nullptr;
+        }
+        const int vfs_rc = x_file_control(f, op, pArg);
+        if (vfs_rc != SQLITE_NOTFOUND) {
+          return vfs_rc;
+        }
+      }
     }
-    case SQLITE_FCNTL_SIZE_HINT:
-    case SQLITE_FCNTL_CHUNK_SIZE:
-    case SQLITE_FCNTL_PERSIST_WAL:
-    case SQLITE_FCNTL_POWERSAFE_OVERWRITE:
-    case SQLITE_FCNTL_SYNC:
-    case SQLITE_FCNTL_COMMIT_PHASETWO:
-      return SQLITE_OK;
-    default:
-      return SQLITE_NOTFOUND;
-  }
+
+    switch (op) {
+      case SQLITE_FCNTL_VFSNAME: {
+        if (pArg == nullptr) {
+          return SQLITE_MISUSE;
+        }
+        const char* const name = !db->vfs_name.empty() ? db->vfs_name.c_str() : "default";
+        *static_cast<char**>(pArg) = sqlite3_mprintf("%s", name);
+        return *static_cast<char**>(pArg) != nullptr ? SQLITE_OK : SQLITE_NOMEM;
+      }
+      case SQLITE_FCNTL_LOCKSTATE: {
+        if (pArg == nullptr) {
+          return SQLITE_MISUSE;
+        }
+        const auto snap = session->DatabaseStatus(schema);
+        *static_cast<int*>(pArg) = MapLockStateToSqlite(snap.lock_state);
+        return SQLITE_OK;
+      }
+      case SQLITE_FCNTL_HAS_MOVED: {
+        if (pArg == nullptr) {
+          return SQLITE_MISUSE;
+        }
+        *static_cast<int*>(pArg) = 0;
+        return SQLITE_OK;
+      }
+      case SQLITE_FCNTL_SIZE_HINT:
+      case SQLITE_FCNTL_CHUNK_SIZE:
+      case SQLITE_FCNTL_PERSIST_WAL:
+      case SQLITE_FCNTL_POWERSAFE_OVERWRITE:
+      case SQLITE_FCNTL_SYNC:
+      case SQLITE_FCNTL_COMMIT_PHASETWO:
+        return SQLITE_OK;
+      default:
+        return SQLITE_NOTFOUND;
+    }
+  });
 }
 
 const char* sqlite3_normalized_sql(sqlite3_stmt* pStmt) {
@@ -713,7 +737,7 @@ const char* sqlite3_uri_parameter(sqlite3_filename zFilename, const char* zParam
     return nullptr;
   }
   std::size_t total_len = 0U;
-  {
+  try {
     auto& reg = GlobalUriRegistry();
     const std::scoped_lock lock{reg.mutex};
     const auto it = reg.entries.find(zFilename);
@@ -721,6 +745,8 @@ const char* sqlite3_uri_parameter(sqlite3_filename zFilename, const char* zParam
       return nullptr;
     }
     total_len = it->second.encoded_size;
+  } catch (...) {
+    return nullptr;
   }
   const std::size_t base_len = std::strlen(zFilename);
   std::size_t pos = base_len + 1U;
@@ -813,7 +839,7 @@ const char* sqlite3_uri_key(sqlite3_filename zFilename, int N) {
     return nullptr;
   }
   std::size_t total_len = 0U;
-  {
+  try {
     auto& reg = GlobalUriRegistry();
     const std::scoped_lock lock{reg.mutex};
     const auto it = reg.entries.find(zFilename);
@@ -821,6 +847,8 @@ const char* sqlite3_uri_key(sqlite3_filename zFilename, int N) {
       return nullptr;
     }
     total_len = it->second.encoded_size;
+  } catch (...) {
+    return nullptr;
   }
   const std::size_t base_len = std::strlen(zFilename);
   std::size_t pos = base_len + 1U;
@@ -848,11 +876,15 @@ const char* sqlite3_filename_database(sqlite3_filename zFilename) {
   if (zFilename[0] == '\0') {
     return "";
   }
-  auto& reg = GlobalUriRegistry();
-  const std::scoped_lock lock{reg.mutex};
-  const auto it = reg.entries.find(zFilename);
-  if (it != reg.entries.end() && !it->second.database_path.empty()) {
-    return it->second.database_path.c_str();
+  try {
+    auto& reg = GlobalUriRegistry();
+    const std::scoped_lock lock{reg.mutex};
+    const auto it = reg.entries.find(zFilename);
+    if (it != reg.entries.end() && !it->second.database_path.empty()) {
+      return it->second.database_path.c_str();
+    }
+  } catch (...) {
+    return zFilename;
   }
   return zFilename;
 }
@@ -864,13 +896,17 @@ const char* sqlite3_filename_journal(sqlite3_filename zFilename) {
   if (zFilename[0] == '\0') {
     return "";
   }
-  auto& reg = GlobalUriRegistry();
-  const std::scoped_lock lock{reg.mutex};
-  const auto it = reg.entries.find(zFilename);
-  if (it == reg.entries.end() || it->second.journal_path.empty()) {
+  try {
+    auto& reg = GlobalUriRegistry();
+    const std::scoped_lock lock{reg.mutex};
+    const auto it = reg.entries.find(zFilename);
+    if (it == reg.entries.end() || it->second.journal_path.empty()) {
+      return nullptr;
+    }
+    return it->second.journal_path.c_str();
+  } catch (...) {
     return nullptr;
   }
-  return it->second.journal_path.c_str();
 }
 
 const char* sqlite3_filename_wal(sqlite3_filename zFilename) {
@@ -880,13 +916,17 @@ const char* sqlite3_filename_wal(sqlite3_filename zFilename) {
   if (zFilename[0] == '\0') {
     return "";
   }
-  auto& reg = GlobalUriRegistry();
-  const std::scoped_lock lock{reg.mutex};
-  const auto it = reg.entries.find(zFilename);
-  if (it == reg.entries.end() || it->second.wal_path.empty()) {
+  try {
+    auto& reg = GlobalUriRegistry();
+    const std::scoped_lock lock{reg.mutex};
+    const auto it = reg.entries.find(zFilename);
+    if (it == reg.entries.end() || it->second.wal_path.empty()) {
+      return nullptr;
+    }
+    return it->second.wal_path.c_str();
+  } catch (...) {
     return nullptr;
   }
-  return it->second.wal_path.c_str();
 }
 
 }  // extern "C"

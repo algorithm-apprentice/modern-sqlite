@@ -1622,33 +1622,37 @@ Status PosixFile::DoUnmapSharedMemory(SharedMemoryUnmapMode mode) {
   {
     InodeState& inode = *descriptor_.state();
     const std::scoped_lock inode_guard{inode.mutex};
-    SharedMemoryState& state = *state_holder;
-    const std::scoped_lock state_guard{state.mutex};
-    if (mode == SharedMemoryUnmapMode::Delete) {
-      state.delete_requested = true;
-    }
-    auto released = ReleaseSharedMemoryLocksLocked(state);
-    if (!released.has_value()) {
-      return released;
-    }
-    if (state.connections == 0) {
-      return std::unexpected(IoError("shared-memory connection accounting underflow"));
-    }
-    --state.connections;
-    if (state.connections == 0) {
-      state.mappings.clear();
-      if (state.delete_requested && ::unlink(state.path.c_str()) != 0 && errno != ENOENT) {
-        result =
-            std::unexpected(SystemError(ErrorCode::Io, "unlink shared memory", state.path, errno));
+    {
+      SharedMemoryState& state = *state_holder;
+      const std::scoped_lock state_guard{state.mutex};
+      if (mode == SharedMemoryUnmapMode::Delete) {
+        state.delete_requested = true;
       }
-      // Close the -shm FD while holding inode.mutex so a concurrent attachment cannot open the
-      // same inode and have its fcntl advisory locks wiped by a delayed close() after unlock.
-      CloseNoRetry(std::exchange(state.descriptor, -1));
-      inode.shared_memory.reset();
+      auto released = ReleaseSharedMemoryLocksLocked(state);
+      if (!released.has_value()) {
+        return released;
+      }
+      if (state.connections == 0) {
+        return std::unexpected(IoError("shared-memory connection accounting underflow"));
+      }
+      --state.connections;
+      if (state.connections == 0) {
+        state.mappings.clear();
+        if (state.delete_requested && ::unlink(state.path.c_str()) != 0 && errno != ENOENT) {
+          result = std::unexpected(
+              SystemError(ErrorCode::Io, "unlink shared memory", state.path, errno));
+        }
+        // Close the -shm FD while holding inode.mutex so a concurrent attachment cannot open the
+        // same inode and have its fcntl advisory locks wiped by a delayed close() after unlock.
+        CloseNoRetry(std::exchange(state.descriptor, -1));
+        inode.shared_memory.reset();
+      }
     }
+    // Release shared_ptr handles after unlocking state.mutex while still holding inode.mutex so
+    // ~SharedMemoryState() is strictly serialized with the final unmap (no cross-thread TSan race).
+    shared_memory_.reset();
+    state_holder.reset();
   }
-  shared_memory_.reset();
-  state_holder.reset();
   return result;
 }
 
@@ -1664,23 +1668,25 @@ void PosixFile::BestEffortUnmapSharedMemory() noexcept {
   {
     InodeState& inode = *descriptor_.state();
     const std::scoped_lock inode_guard{inode.mutex};
-    SharedMemoryState& state = *state_holder;
-    const std::scoped_lock state_guard{state.mutex};
-    BestEffortReleaseSharedMemoryLocksLocked(state);
-    if (state.connections > 0) {
-      --state.connections;
-    }
-    if (state.connections == 0) {
-      state.mappings.clear();
-      if (state.delete_requested) {
-        static_cast<void>(::unlink(state.path.c_str()));
+    {
+      SharedMemoryState& state = *state_holder;
+      const std::scoped_lock state_guard{state.mutex};
+      BestEffortReleaseSharedMemoryLocksLocked(state);
+      if (state.connections > 0) {
+        --state.connections;
       }
-      CloseNoRetry(std::exchange(state.descriptor, -1));
-      inode.shared_memory.reset();
+      if (state.connections == 0) {
+        state.mappings.clear();
+        if (state.delete_requested) {
+          static_cast<void>(::unlink(state.path.c_str()));
+        }
+        CloseNoRetry(std::exchange(state.descriptor, -1));
+        inode.shared_memory.reset();
+      }
     }
+    shared_memory_.reset();
+    state_holder.reset();
   }
-  shared_memory_.reset();
-  state_holder.reset();
 }
 
 [[nodiscard]] Result<OpenedFile> OpenNamedFile(std::string_view path, FileOpenOptions options) {

@@ -362,7 +362,15 @@ Result<bool> Pager::WaitBusy(std::uint32_t prior_invocations) {
   if (!busy_handler_) {
     return false;
   }
-  const bool retry = busy_handler_(prior_invocations);
+  // Copy locally so a re-entrant SetBusyHandler/SetBusyTimeout change inside the callback
+  // cannot destroy the active std::function target while it is executing.
+  BusyHandler handler;
+  try {
+    handler = busy_handler_;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+  const bool retry = handler(prior_invocations);
   if (IsInterrupted()) {
     return std::unexpected(Interrupted("database operation was interrupted"));
   }

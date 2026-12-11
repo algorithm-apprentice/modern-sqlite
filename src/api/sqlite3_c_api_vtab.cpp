@@ -591,6 +591,14 @@ class CVtabModuleAdapter final : public VirtualTableModule {
     const int rc = fn(owner_->db, owner_->client_data, static_cast<int>(c_argv.size()),
                       c_argv.data(), &raw_vtab, &z_err);
     const SqliteFreeGuard err_guard{z_err};
+    // Per SQLite's virtual-table contract, a failing xCreate/xConnect owns and frees any
+    // sqlite3_vtab it allocated; only arm VtabReleaseGuard AFTER SQLITE_OK + non-null vtab.
+    if (rc != SQLITE_OK || raw_vtab == nullptr) {
+      const int err_rc = (rc == SQLITE_OK) ? SQLITE_ERROR : rc;
+      return std::unexpected(Error::Create(
+          ReverseErrorCode(err_rc),
+          z_err != nullptr ? std::string{z_err} : std::string{sqlite3_errstr(err_rc)}));
+    }
     struct VtabReleaseGuard final {
       const sqlite3_module* mod = nullptr;
       sqlite3_vtab* vtab = nullptr;
@@ -607,13 +615,6 @@ class CVtabModuleAdapter final : public VirtualTableModule {
     };
     VtabReleaseGuard vtab_guard{
         .mod = &owner_->callbacks, .vtab = raw_vtab, .is_create_call = is_create};
-
-    if (rc != SQLITE_OK || raw_vtab == nullptr) {
-      const int err_rc = (rc == SQLITE_OK) ? SQLITE_ERROR : rc;
-      return std::unexpected(Error::Create(
-          ReverseErrorCode(err_rc),
-          z_err != nullptr ? std::string{z_err} : std::string{sqlite3_errstr(err_rc)}));
-    }
     // Zero base fields just as SQLite does so modules using uninitialized sqlite3_malloc are safe.
     raw_vtab->pModule = &owner_->callbacks;
     raw_vtab->nRef = 0;
@@ -650,13 +651,13 @@ int sqlite3_create_module(sqlite3* db, const char* zName, const sqlite3_module* 
 
 int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_module* p,
                              void* pClientData, void (*xDestroy)(void*)) {
-  const DbLockGuard lock{db};
+  const PinnedDbLockGuard lock{db};
   bool destroy_owned = false;
   const auto fail = [&](int rc, std::string_view msg) -> int {
     if (!destroy_owned && xDestroy != nullptr) {
       xDestroy(pClientData);
     }
-    if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
+    if (db != nullptr && !db->destroying && !db->zombie.load(std::memory_order_acquire)) {
       db->SetError(rc, msg);
     }
     return rc;
@@ -702,11 +703,15 @@ int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_modul
     return SQLITE_OK;
   } catch (const std::bad_alloc&) {
     return fail(SQLITE_NOMEM, "out of memory");
+  } catch (const std::length_error&) {
+    return fail(SQLITE_NOMEM, "out of memory");
+  } catch (...) {
+    return fail(SQLITE_INTERNAL, "internal error");
   }
 }
 
 int sqlite3_drop_modules(sqlite3* db, const char** azKeep) {  // NOLINT(misc-const-correctness)
-  const DbLockGuard lock{db};
+  const PinnedDbLockGuard lock{db};
   auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return SQLITE_MISUSE;
@@ -729,6 +734,12 @@ int sqlite3_drop_modules(sqlite3* db, const char** azKeep) {  // NOLINT(misc-con
   } catch (const std::bad_alloc&) {
     db->SetError(SQLITE_NOMEM, "out of memory");
     return SQLITE_NOMEM;
+  } catch (const std::length_error&) {
+    db->SetError(SQLITE_NOMEM, "out of memory");
+    return SQLITE_NOMEM;
+  } catch (...) {
+    db->SetError(SQLITE_INTERNAL, "internal error");
+    return SQLITE_INTERNAL;
   }
 }
 

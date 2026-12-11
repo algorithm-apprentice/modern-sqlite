@@ -376,18 +376,19 @@ bool WriteSession::SetForeignKeys(bool enabled) noexcept {
 
 void WriteSession::SetBusyHandler(BusyHandler handler) {
   if (valid()) {
-    state_->busy_timeout_ms = 0;
-    state_->custom_busy_handler = handler;
+    BusyHandler stored_copy = handler;
     state_->coordinator.SetBusyHandler(std::move(handler));
+    state_->custom_busy_handler = std::move(stored_copy);
+    state_->busy_timeout_ms = 0;
   }
 }
 
 void WriteSession::SetBusyTimeout(std::chrono::milliseconds timeout) {
   if (valid()) {
     const std::int64_t ms = timeout.count() < 0 ? 0 : timeout.count();
-    state_->busy_timeout_ms = ms;
-    state_->custom_busy_handler = {};
     state_->coordinator.SetBusyTimeout(std::chrono::milliseconds{ms});
+    state_->custom_busy_handler = {};
+    state_->busy_timeout_ms = ms;
   }
 }
 

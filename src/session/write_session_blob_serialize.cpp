@@ -8,6 +8,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -294,8 +295,18 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
       new_vfs->SetMainDatabaseMaxBytes(max_bytes);
     }
 
-    // Swap out coordinator and temporary storage before replacing VFS so old handles close first.
+    // Prepare all potentially allocating coordinator settings BEFORE swapping live session state
+    // so an OOM here never leaves the database partially replaced with stale metadata/generations.
     const std::uint32_t prev_auto_checkpoint = state_->coordinator.wal_auto_checkpoint();
+    if (state_->custom_busy_handler) {
+      new_coord->SetBusyHandler(state_->custom_busy_handler);
+    } else if (state_->busy_timeout_ms > 0) {
+      new_coord->SetBusyTimeout(std::chrono::milliseconds{state_->busy_timeout_ms});
+    }
+    new_coord->SetWalAutoCheckpoint(prev_auto_checkpoint);
+
+    // Commit point: swap out coordinator and temporary storage before replacing VFS so old
+    // handles close first. All operations below return Status or are noexcept (no C++ exceptions).
     state_->prepared_cache.Clear();
     [[maybe_unused]] const Status cleaned = state_->CleanupPreparation();
     [[maybe_unused]] const Status cleared_vtabs =
@@ -309,12 +320,6 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
     state_->database = db_identity;
     state_->pager = &db_identity->pager();
     state_->coordinator.SetInterruptFlag(&state_->interrupted);
-    if (state_->custom_busy_handler) {
-      state_->coordinator.SetBusyHandler(state_->custom_busy_handler);
-    } else if (state_->busy_timeout_ms > 0) {
-      state_->coordinator.SetBusyTimeout(std::chrono::milliseconds{state_->busy_timeout_ms});
-    }
-    state_->coordinator.SetWalAutoCheckpoint(prev_auto_checkpoint);
     state_->in_memory = true;
     state_->read_only = read_only;
     state_->display_path.clear();
@@ -325,6 +330,8 @@ Status WriteSession::DeserializeDatabase(std::string_view schema, ByteView image
     ++state_->blob_invalidation_generation;
     return {};
   } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
     return std::unexpected(Error::OutOfMemory());
   }
 }

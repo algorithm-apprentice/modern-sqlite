@@ -35,11 +35,15 @@ constexpr double kMsPerDay = 86'400'000.0;
   return primary != SQLITE_OK ? primary : fallback_rc;
 }
 
-[[nodiscard]] Error ErrorFromVfsRc(int rc, std::string_view context) {
-  if (auto mapped = Error::FromSqliteCode(rc, std::string{context}); mapped.has_value()) {
-    return std::move(*mapped);
+[[nodiscard]] Error ErrorFromVfsRc(int rc, std::string_view context) noexcept {
+  try {
+    if (auto mapped = Error::FromSqliteCode(rc, std::string{context}); mapped.has_value()) {
+      return std::move(*mapped);
+    }
+    return Error::Create(ReverseErrorCode(rc), std::string{context});
+  } catch (...) {
+    return Error::OutOfMemory();
   }
-  return Error::Create(ReverseErrorCode(rc), std::string{context});
 }
 
 [[nodiscard]] int ToSqliteLock(DatabaseLock lock) noexcept {
@@ -161,13 +165,13 @@ struct BuiltinFileTable {
     return it != files.end() ? it->second : std::shared_ptr<File>{};
   }
 
-  void Erase(std::uint64_t id) noexcept {
+  void Erase(std::uint64_t id) {
     const std::scoped_lock lock{mutex};
     files.erase(id);
   }
 };
 
-[[nodiscard]] BuiltinFileTable& GlobalBuiltinFiles() noexcept {
+[[nodiscard]] BuiltinFileTable& GlobalBuiltinFiles() {
   static BuiltinFileTable table;
   return table;
 }
@@ -177,7 +181,7 @@ struct BuiltinFileTable {
   return vfs;
 }
 
-[[nodiscard]] std::shared_ptr<File> LookupBuiltinFile(const sqlite3_file* pFile) noexcept {
+[[nodiscard]] std::shared_ptr<File> LookupBuiltinFile(const sqlite3_file* pFile) {
   if (pFile == nullptr) {
     return {};
   }
@@ -1128,8 +1132,8 @@ class CAbiVfsAdapter final : public Vfs {
   }
 
  protected:
-  Result<OpenedFile> DoOpen(std::optional<std::string_view> path,
-                            FileOpenOptions options) override {
+  Result<OpenedFile> DoOpen(std::optional<std::string_view> path, FileOpenOptions options) override
+      try {
     if (vfs_ == nullptr || vfs_->xOpen == nullptr) {
       return std::unexpected(Error::CannotOpen("custom VFS has no xOpen"));
     }
@@ -1238,9 +1242,15 @@ class CAbiVfsAdapter final : public Vfs {
         .file = std::move(adapter),
         .access = actual_access,
     };
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (...) {
+    return std::unexpected(Error::Internal("custom VFS xOpen exception"));
   }
 
-  Status DoDelete(std::string_view path, DirectorySync directory_sync) override {
+  Status DoDelete(std::string_view path, DirectorySync directory_sync) override try {
     if (vfs_ == nullptr || vfs_->xDelete == nullptr) {
       return std::unexpected(Error::Io("custom VFS has no xDelete"));
     }
@@ -1251,9 +1261,15 @@ class CAbiVfsAdapter final : public Vfs {
       return {};
     }
     return std::unexpected(ErrorFromVfsRc(rc, "custom VFS xDelete failed"));
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (...) {
+    return std::unexpected(Error::Internal("custom VFS xDelete exception"));
   }
 
-  Result<bool> DoAccess(std::string_view path, FileAccessQuery query) override {
+  Result<bool> DoAccess(std::string_view path, FileAccessQuery query) override try {
     if (vfs_ == nullptr || vfs_->xAccess == nullptr) {
       return std::unexpected(Error::Io("custom VFS has no xAccess"));
     }
@@ -1270,13 +1286,21 @@ class CAbiVfsAdapter final : public Vfs {
       return std::unexpected(ErrorFromVfsRc(rc, "custom VFS xAccess failed"));
     }
     return res != 0;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (...) {
+    return std::unexpected(Error::Internal("custom VFS xAccess exception"));
   }
 
-  Result<std::string> DoFullPath(std::string_view path) override {
+  Result<std::string> DoFullPath(std::string_view path) override try {
     if (vfs_ == nullptr || vfs_->xFullPathname == nullptr) {
       return std::string{path};
     }
-    const std::size_t buf_len = static_cast<std::size_t>(std::max(vfs_->mxPathname, 512)) + 1U;
+    constexpr int kMaxFullPathBuffer = 65536;
+    const int clamped_mx = std::clamp(vfs_->mxPathname, 512, kMaxFullPathBuffer);
+    const auto buf_len = static_cast<std::size_t>(clamped_mx) + 1U;
     std::string out(buf_len, '\0');
     const std::string in{path};
     const int rc = vfs_->xFullPathname(vfs_, in.c_str(), static_cast<int>(buf_len), out.data());
@@ -1288,9 +1312,15 @@ class CAbiVfsAdapter final : public Vfs {
       out.resize(nul);
     }
     return out;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (...) {
+    return std::unexpected(Error::Internal("custom VFS xFullPathname exception"));
   }
 
-  Result<ByteCount> DoRandomBytes(MutableByteView output) override {
+  Result<ByteCount> DoRandomBytes(MutableByteView output) override try {
     if (output.empty()) {
       return ByteCount{0U};
     }
@@ -1315,9 +1345,15 @@ class CAbiVfsAdapter final : public Vfs {
       offset += static_cast<std::size_t>(chunk);
     }
     return ByteCount{total_got};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (...) {
+    return std::unexpected(Error::Internal("custom VFS xRandomness exception"));
   }
 
-  Result<std::chrono::microseconds> DoSleepFor(std::chrono::microseconds duration) override {
+  Result<std::chrono::microseconds> DoSleepFor(std::chrono::microseconds duration) override try {
     if (duration.count() <= 0) {
       return std::chrono::microseconds{0};
     }
@@ -1328,9 +1364,15 @@ class CAbiVfsAdapter final : public Vfs {
         duration.count(), static_cast<std::int64_t>((std::numeric_limits<int>::max)())));
     const int slept = vfs_->xSleep(vfs_, us);
     return std::chrono::microseconds{slept >= 0 ? slept : us};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (...) {
+    return std::unexpected(Error::Internal("custom VFS xSleep exception"));
   }
 
-  Result<WallClockTime> DoCurrentTime() override {
+  Result<WallClockTime> DoCurrentTime() override try {
     if (vfs_ != nullptr && vfs_->iVersion >= 2 && vfs_->xCurrentTimeInt64 != nullptr) {
       sqlite3_int64 julian_ms = 0;
       const int rc = vfs_->xCurrentTimeInt64(vfs_, &julian_ms);
@@ -1348,10 +1390,19 @@ class CAbiVfsAdapter final : public Vfs {
       }
     }
     return GlobalNativeVfs().CurrentTime();
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (...) {
+    return std::unexpected(Error::Internal("custom VFS xCurrentTime exception"));
   }
 
   [[nodiscard]] ByteCount DoMaximumPathLength() const noexcept override {
-    const int mx = (vfs_ != nullptr && vfs_->mxPathname > 0) ? vfs_->mxPathname : 512;
+    constexpr int kMaxAllowedPath = 65536;
+    const int mx = (vfs_ != nullptr && vfs_->mxPathname > 0)
+                       ? std::min(vfs_->mxPathname, kMaxAllowedPath)
+                       : 512;
     return ByteCount{static_cast<std::size_t>(mx)};
   }
 
@@ -1367,7 +1418,7 @@ class CAbiVfsAdapter final : public Vfs {
 
 }  // namespace
 
-sqlite3_vfs* BuiltinDefaultVfs() noexcept {
+sqlite3_vfs* BuiltinDefaultVfs() {
   const std::scoped_lock lock{g_vfs_mutex};
   EnsureBuiltinVfsRegisteredLocked();
   return &g_builtin_vfs;
@@ -1407,13 +1458,33 @@ void FillRandomBytes(int n, void* out) noexcept {
   if (n <= 0 || out == nullptr) {
     return;
   }
-  sqlite3_vfs* const dflt = sqlite3_vfs_find(nullptr);
-  if (dflt != nullptr && dflt->xRandomness != nullptr) {
-    [[maybe_unused]] const int got = dflt->xRandomness(dflt, n, static_cast<char*>(out));
-    return;
+  const auto fill_fallback = [n, out]() noexcept {
+    static std::atomic<std::uint64_t> fallback_counter{0x9E3779B97F4A7C15ULL};
+    std::uint64_t state = fallback_counter.fetch_add(1U, std::memory_order_relaxed) ^
+                          reinterpret_cast<std::uintptr_t>(out);
+    auto* const bytes = static_cast<unsigned char*>(out);
+    for (int i = 0; i < n; ++i) {
+      state += 0x9E3779B97F4A7C15ULL;
+      std::uint64_t z = state;
+      z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+      bytes[i] = static_cast<unsigned char>((z ^ (z >> 31U)) & 0xFFU);
+    }
+  };
+  try {
+    sqlite3_vfs* const dflt = sqlite3_vfs_find(nullptr);
+    if (dflt != nullptr && dflt->xRandomness != nullptr) {
+      [[maybe_unused]] const int got = dflt->xRandomness(dflt, n, static_cast<char*>(out));
+      return;
+    }
+    const auto st = GlobalNativeVfs().RandomBytes(
+        MutableByteView{static_cast<std::byte*>(out), static_cast<std::size_t>(n)});
+    if (!st.has_value()) {
+      fill_fallback();
+    }
+  } catch (...) {
+    fill_fallback();
   }
-  [[maybe_unused]] const auto st = GlobalNativeVfs().RandomBytes(
-      MutableByteView{static_cast<std::byte*>(out), static_cast<std::size_t>(n)});
 }
 
 }  // namespace modern_sqlite::c_api_detail
@@ -1423,17 +1494,21 @@ using namespace modern_sqlite::c_api_detail;
 extern "C" {
 
 sqlite3_vfs* sqlite3_vfs_find(const char* zVfsName) {
-  const std::scoped_lock lock{g_vfs_mutex};
-  EnsureBuiltinVfsRegisteredLocked();
-  if (zVfsName == nullptr) {
-    return g_vfs_head;
-  }
-  for (sqlite3_vfs* cur = g_vfs_head; cur != nullptr; cur = cur->pNext) {
-    if (cur->zName != nullptr && std::strcmp(cur->zName, zVfsName) == 0) {
-      return cur;
+  try {
+    const std::scoped_lock lock{g_vfs_mutex};
+    EnsureBuiltinVfsRegisteredLocked();
+    if (zVfsName == nullptr) {
+      return g_vfs_head;
     }
+    for (sqlite3_vfs* cur = g_vfs_head; cur != nullptr; cur = cur->pNext) {
+      if (cur->zName != nullptr && std::strcmp(cur->zName, zVfsName) == 0) {
+        return cur;
+      }
+    }
+    return nullptr;
+  } catch (...) {
+    return nullptr;
   }
-  return nullptr;
 }
 
 int sqlite3_vfs_register(sqlite3_vfs* pVfs, int makeDflt) {
@@ -1441,27 +1516,35 @@ int sqlite3_vfs_register(sqlite3_vfs* pVfs, int makeDflt) {
       std::cmp_less(pVfs->szOsFile, sizeof(sqlite3_file)) || pVfs->xOpen == nullptr) {
     return SQLITE_MISUSE;
   }
-  const std::scoped_lock lock{g_vfs_mutex};
-  EnsureBuiltinVfsRegisteredLocked();
-  UnlinkVfsLocked(pVfs);
-  if (makeDflt != 0 || g_vfs_head == nullptr) {
-    pVfs->pNext = g_vfs_head;
-    g_vfs_head = pVfs;
-  } else {
-    pVfs->pNext = g_vfs_head->pNext;
-    g_vfs_head->pNext = pVfs;
+  try {
+    const std::scoped_lock lock{g_vfs_mutex};
+    EnsureBuiltinVfsRegisteredLocked();
+    UnlinkVfsLocked(pVfs);
+    if (makeDflt != 0 || g_vfs_head == nullptr) {
+      pVfs->pNext = g_vfs_head;
+      g_vfs_head = pVfs;
+    } else {
+      pVfs->pNext = g_vfs_head->pNext;
+      g_vfs_head->pNext = pVfs;
+    }
+    return SQLITE_OK;
+  } catch (...) {
+    return SQLITE_INTERNAL;
   }
-  return SQLITE_OK;
 }
 
 int sqlite3_vfs_unregister(sqlite3_vfs* pVfs) {
   if (pVfs == nullptr) {
     return SQLITE_OK;
   }
-  const std::scoped_lock lock{g_vfs_mutex};
-  EnsureBuiltinVfsRegisteredLocked();
-  UnlinkVfsLocked(pVfs);
-  return SQLITE_OK;
+  try {
+    const std::scoped_lock lock{g_vfs_mutex};
+    EnsureBuiltinVfsRegisteredLocked();
+    UnlinkVfsLocked(pVfs);
+    return SQLITE_OK;
+  } catch (...) {
+    return SQLITE_INTERNAL;
+  }
 }
 
 }  // extern "C"
