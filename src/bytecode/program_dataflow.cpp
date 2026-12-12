@@ -157,6 +157,14 @@ void ProgramAnalyzer::SetHashGroupState(HashGroupId hash_group, CapabilityState 
   state[hash_group_offset + hash_group.value()] = static_cast<std::uint64_t>(value);
 }
 
+CapabilityState ProgramAnalyzer::HashJoinState(HashJoinId hash_join) const noexcept {
+  return static_cast<CapabilityState>(state[hash_join_offset + hash_join.value()]);
+}
+
+void ProgramAnalyzer::SetHashJoinState(HashJoinId hash_join, CapabilityState value) noexcept {
+  state[hash_join_offset + hash_join.value()] = static_cast<std::uint64_t>(value);
+}
+
 CapabilityState ProgramAnalyzer::RelationState(RelationId relation) const noexcept {
   return static_cast<CapabilityState>(state[relation_offset + relation.value()]);
 }
@@ -221,10 +229,17 @@ ProgramResult<void> ProgramAnalyzer::RequireCursorInputs(std::size_t producer) {
             ErrorAt(ProgramErrorCode::AnalysisWorkLimitExceeded, instruction_index));
       }
       const auto bit = static_cast<std::size_t>(std::countr_zero(required));
-      if (auto checked =
-              RequirePositioned(CursorId{static_cast<std::uint32_t>(word * kBitsPerWord + bit)});
-          !checked) {
-        return checked;
+      const std::size_t idx = word * kBitsPerWord + bit;
+      if (idx < input.cursors.size()) {
+        if (auto checked = RequirePositioned(CursorId{static_cast<std::uint32_t>(idx)}); !checked) {
+          return checked;
+        }
+      } else {
+        if (auto checked = RequireHashJoinPositioned(
+                HashJoinId{static_cast<std::uint32_t>(idx - input.cursors.size())});
+            !checked) {
+          return checked;
+        }
       }
       required &= required - 1U;
     }
@@ -320,6 +335,46 @@ ProgramResult<void> ProgramAnalyzer::RequireHashGroupPositioned(HashGroupId hash
   if (HashGroupState(hash_group) != CapabilityState::Positioned) {
     return std::unexpected(
         ErrorAt(ProgramErrorCode::CapabilityNotPositioned, instruction_index, hash_group.value()));
+  }
+  return {};
+}
+ProgramResult<void> ProgramAnalyzer::RequireHashJoinOpen(HashJoinId hash_join) const {
+  if (HashJoinState(hash_join) == CapabilityState::Closed) {
+    return std::unexpected(
+        ErrorAt(ProgramErrorCode::CapabilityNotOpen, instruction_index, hash_join.value()));
+  }
+  return {};
+}
+ProgramResult<void> ProgramAnalyzer::RequireHashJoinWriting(HashJoinId hash_join) const {
+  if (HashJoinState(hash_join) != CapabilityState::Writing) {
+    return std::unexpected(
+        ErrorAt(ProgramErrorCode::CapabilityNotWriting, instruction_index, hash_join.value()));
+  }
+  return {};
+}
+ProgramResult<void> ProgramAnalyzer::RequireHashJoinLookupReady(HashJoinId hash_join) const {
+  if (HashJoinState(hash_join) != CapabilityState::LookupReady) {
+    return std::unexpected(
+        ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index, hash_join.value()));
+  }
+  return {};
+}
+ProgramResult<void> ProgramAnalyzer::RequireHashJoinPositioned(HashJoinId hash_join) {
+  if (active_scope != main_scope && cursor_input_words != 0U) {
+    const std::size_t owner_idx =
+        input.coroutines.size() + input.cursors.size() + input.write_cursors.size() +
+        input.sorters.size() + input.top_ns.size() + input.hash_groups.size() + hash_join.value();
+    const auto owner = subroutines.coroutine_ownership[owner_idx];
+    if (owner.has_value() && *owner != active_scope) {
+      SetBit(std::span<std::uint64_t>{subroutines.positioned_cursor_inputs}.subspan(
+                 static_cast<std::size_t>(active_scope) * cursor_input_words, cursor_input_words),
+             input.cursors.size() + hash_join.value(), true);
+      return {};
+    }
+  }
+  if (HashJoinState(hash_join) != CapabilityState::Positioned) {
+    return std::unexpected(
+        ErrorAt(ProgramErrorCode::CapabilityNotPositioned, instruction_index, hash_join.value()));
   }
   return {};
 }
@@ -632,6 +687,100 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
                                      operation.hash_group.value()));
     }
     SetHashGroupState(operation.hash_group, CapabilityState::Closed);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, OpenHashJoinInstruction>) {
+    if (HashJoinState(operation.hash_join) != CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyOpen, instruction_index,
+                                     operation.hash_join.value()));
+    }
+    SetHashJoinState(operation.hash_join, CapabilityState::Writing);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, CheckHashJoinInstruction>) {
+    if (auto result = RequireHashJoinOpen(operation.hash_join); !result) {
+      return result;
+    }
+    const CapabilityState readiness = HashJoinState(operation.hash_join);
+    if (!IsLookupReadinessState(readiness)) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index,
+                                     operation.hash_join.value()));
+    }
+    if (readiness != CapabilityState::Writing) {
+      SetHashJoinState(operation.hash_join, CapabilityState::LookupReady);
+      if (auto result = MergeState(operation.ready_target.value(), state); !result) {
+        return result;
+      }
+      if (auto result = MergeState(operation.empty_target.value(), state); !result) {
+        return result;
+      }
+    }
+    if (readiness != CapabilityState::LookupReady) {
+      SetHashJoinState(operation.hash_join, CapabilityState::Writing);
+      return Fallthrough();
+    }
+    return {};
+  } else if constexpr (std::is_same_v<Operation, BuildHashJoinInstruction>) {
+    if (auto result = RequireHashJoinWriting(operation.hash_join); !result) {
+      return result;
+    }
+    if (auto result = RequireRange(operation.first_value, operation.value_count); !result) {
+      return result;
+    }
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, SealHashJoinInstruction>) {
+    if (auto result = RequireHashJoinWriting(operation.hash_join); !result) {
+      return result;
+    }
+    SetHashJoinState(operation.hash_join, CapabilityState::LookupReady);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, ProbeHashJoinInstruction>) {
+    if (auto result = RequireHashJoinLookupReady(operation.hash_join); !result) {
+      return result;
+    }
+    if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
+      return result;
+    }
+    if (auto result = MergeState(operation.missing_target.value(), state); !result) {
+      return result;
+    }
+    SetHashJoinState(operation.hash_join, CapabilityState::Positioned);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, NextHashJoinInstruction>) {
+    if (HashJoinState(operation.hash_join) != CapabilityState::Positioned) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityNotPositioned, instruction_index,
+                                     operation.hash_join.value()));
+    }
+    if (auto result = MergeState(operation.next_target.value(), state); !result) {
+      return result;
+    }
+    SetHashJoinState(operation.hash_join, CapabilityState::LookupReady);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, ReadHashJoinFieldInstruction>) {
+    if (auto result = RequireHashJoinPositioned(operation.hash_join); !result) {
+      return result;
+    }
+    InitializeRegister(operation.output);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, NullHashJoinInstruction>) {
+    if (operation.enabled) {
+      if (auto result = RequireHashJoinLookupReady(operation.hash_join); !result) {
+        return result;
+      }
+      SetHashJoinState(operation.hash_join, CapabilityState::Positioned);
+      return Fallthrough();
+    }
+    const CapabilityState cur = HashJoinState(operation.hash_join);
+    if (cur != CapabilityState::LookupReady && cur != CapabilityState::Positioned) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index,
+                                     operation.hash_join.value()));
+    }
+    SetHashJoinState(operation.hash_join, CapabilityState::LookupReady);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, CloseHashJoinInstruction>) {
+    if (HashJoinState(operation.hash_join) == CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyClosed, instruction_index,
+                                     operation.hash_join.value()));
+    }
+    SetHashJoinState(operation.hash_join, CapabilityState::Closed);
     return Fallthrough();
   } else {
     static_assert(std::is_same_v<Operation, void>);

@@ -115,6 +115,16 @@ constexpr std::uint64_t kBlobHashTag = 0x4444444444444444ULL;
   return bytes;
 }
 
+template <typename T>
+void ReserveGeometric(std::vector<T>& vec, std::size_t needed) {
+  if (vec.capacity() < needed) {
+    const std::size_t cap = vec.capacity();
+    const std::size_t doubled =
+        cap <= (std::numeric_limits<std::size_t>::max() / 2U) ? (cap * 2U) : needed;
+    vec.reserve(std::max({needed, doubled, std::size_t{64U}}));
+  }
+}
+
 [[nodiscard]] Status DecodeRecordFieldInto(const RecordFieldView& field,
                                            std::size_t max_value_bytes, SqlValue& dst) noexcept {
   dst.set_subtype(0U);
@@ -378,13 +388,14 @@ Status RuntimeHashGroup::Step(std::span<const SqlValue> values,
 
     const std::size_t new_group = group_count_;
     const std::size_t agg_count = config_->aggregates.size();
-    // Pre-reserve and construct all group data before committing so OOM cannot leave partial state.
-    group_keys_.reserve((new_group + 1U) * config_->key_count);
+    // Pre-reserve geometrically and construct all group data before committing so OOM cannot leave
+    // partial state.
+    ReserveGeometric(group_keys_, (new_group + 1U) * config_->key_count);
     if (config_->rep_count > 0U) {
-      group_reps_.reserve((new_group + 1U) * config_->rep_count);
+      ReserveGeometric(group_reps_, (new_group + 1U) * config_->rep_count);
     }
     if (agg_count > 0U) {
-      agg_states_.reserve((new_group + 1U) * agg_count);
+      ReserveGeometric(agg_states_, (new_group + 1U) * agg_count);
     }
     std::size_t added_bytes = sizeof(Bucket) * 2U;
     std::vector<SqlValue> cloned_keys;

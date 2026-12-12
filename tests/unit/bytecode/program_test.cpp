@@ -2287,6 +2287,11 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
       .aggregate_has_filter = {std::uint8_t{0U}},
       .step_value_count = 1,
   });
+  input.hash_joins.push_back(HashJoinDescriptor{
+      .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+      .key_reject_null = {std::uint8_t{1U}},
+      .payload_field_count = 0,
+  });
   input.instructions.reserve(4U + caller_body.size() + body.size());
   input.instructions.push_back(LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)});
   input.instructions.insert(input.instructions.end(), caller_body.begin(), caller_body.end());
@@ -2304,7 +2309,7 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
 }
 
 TEST(BytecodeProgramTest, AppliesPrivateOwnershipAndClosedReturnToEveryTemporaryCapability) {
-  const std::array<std::vector<Instruction>, 5> bodies{
+  const std::array<std::vector<Instruction>, 6> bodies{
       std::vector<Instruction>{OpenSorterInstruction{.sorter = Sorter(0)},
                                CloseSorterInstruction{.sorter = Sorter(0)}},
       std::vector<Instruction>{OpenTopNInstruction{.top_n = TopN(0), .bound = Reg(0)},
@@ -2317,6 +2322,8 @@ TEST(BytecodeProgramTest, AppliesPrivateOwnershipAndClosedReturnToEveryTemporary
           CloseAggregateInstruction{.aggregate = Aggregate(0)}},
       std::vector<Instruction>{OpenHashGroupInstruction{.hash_group = HashGroupId{0}},
                                CloseHashGroupInstruction{.hash_group = HashGroupId{0}}},
+      std::vector<Instruction>{OpenHashJoinInstruction{.hash_join = HashJoinId{0}},
+                               CloseHashJoinInstruction{.hash_join = HashJoinId{0}}},
   };
   for (const auto& body : bodies) {
     SCOPED_TRACE(InstructionKindName(InstructionKindOf(body.front())));
@@ -6360,6 +6367,231 @@ TEST(BytecodeProgramTest, VerifiesHashGroupLifecycleAndRejectsMalformedPrograms)
   const auto built = std::move(builder).Build({IntegerResultColumn("k"), IntegerResultColumn("c")});
   ASSERT_TRUE(built.has_value());
   EXPECT_EQ(1U, built->hash_groups().size());
+}
+
+TEST(BytecodeProgramTest, VerifiesHashJoinLifecycleAndRejectsMalformedPrograms) {
+  const auto make_valid = []() {
+    ProgramInput input;
+    input.register_count = 4;
+    input.constants.push_back(SqlValue::Integer(10));
+    input.constants.push_back(SqlValue::Integer(99));
+    input.symbols = {"BINARY"};
+    input.hash_joins.push_back(HashJoinDescriptor{
+        .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+        .key_reject_null = {std::uint8_t{1U}},
+        .payload_field_count = 1,
+    });
+    input.result_columns = {IntegerResultColumn("k"), IntegerResultColumn("p")};
+    input.instructions = {
+        OpenHashJoinInstruction{.hash_join = HashJoinId{0}},
+        CheckHashJoinInstruction{
+            .hash_join = HashJoinId{0}, .ready_target = Address(7), .empty_target = Address(12)},
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
+        BuildHashJoinInstruction{
+            .hash_join = HashJoinId{0}, .first_value = Reg(0), .value_count = 2},
+        SealHashJoinInstruction{.hash_join = HashJoinId{0}},
+        JumpInstruction{.target = Address(1)},
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(2)},
+        ProbeHashJoinInstruction{.hash_join = HashJoinId{0},
+                                 .first_key = Reg(2),
+                                 .key_count = 1,
+                                 .missing_target = Address(12)},
+        ReadHashJoinFieldInstruction{.hash_join = HashJoinId{0}, .field = 1, .output = Reg(3)},
+        ResultRowInstruction{.first = Reg(2), .count = 2},
+        NextHashJoinInstruction{.hash_join = HashJoinId{0}, .next_target = Address(9)},
+        CloseHashJoinInstruction{.hash_join = HashJoinId{0}},
+        HaltInstruction{},
+    };
+    return input;
+  };
+
+  const auto valid = BytecodeProgram::Create(make_valid());
+  ASSERT_TRUE(valid.has_value());
+  EXPECT_EQ(1U, valid->hash_joins().size());
+  EXPECT_EQ(2U, valid->hash_join(HashJoinId{0}).total_field_count());
+  EXPECT_EQ("open_hash_join", InstructionKindName(InstructionKindOf(valid->instructions()[0])));
+  EXPECT_EQ("check_hash_join", InstructionKindName(InstructionKindOf(valid->instructions()[1])));
+  EXPECT_EQ("build_hash_join", InstructionKindName(InstructionKindOf(valid->instructions()[4])));
+  EXPECT_EQ("seal_hash_join", InstructionKindName(InstructionKindOf(valid->instructions()[5])));
+  EXPECT_EQ("probe_hash_join", InstructionKindName(InstructionKindOf(valid->instructions()[8])));
+  EXPECT_EQ("read_hash_join_field",
+            InstructionKindName(InstructionKindOf(valid->instructions()[9])));
+  EXPECT_EQ("next_hash_join", InstructionKindName(InstructionKindOf(valid->instructions()[11])));
+  EXPECT_EQ("close_hash_join", InstructionKindName(InstructionKindOf(valid->instructions()[12])));
+
+  auto empty_keys = make_valid();
+  empty_keys.hash_joins[0].key_columns.clear();
+  EXPECT_EQ(ProgramErrorCode::InvalidHashJoinDescriptor, VerifyError(empty_keys));
+
+  auto bad_reject_len = make_valid();
+  bad_reject_len.hash_joins[0].key_reject_null.clear();
+  EXPECT_EQ(ProgramErrorCode::InvalidHashJoinDescriptor, VerifyError(bad_reject_len));
+
+  auto bad_reject_val = make_valid();
+  bad_reject_val.hash_joins[0].key_reject_null[0] = 2U;
+  EXPECT_EQ(ProgramErrorCode::InvalidHashJoinDescriptor, VerifyError(bad_reject_val));
+
+  auto bad_build_count = make_valid();
+  std::get<BuildHashJoinInstruction>(bad_build_count.instructions[4]).value_count = 1;
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(bad_build_count));
+
+  auto bad_probe_count = make_valid();
+  std::get<ProbeHashJoinInstruction>(bad_probe_count.instructions[8]).key_count = 2;
+  EXPECT_EQ(ProgramErrorCode::InvalidRegisterRange, VerifyError(bad_probe_count));
+
+  auto field_oob = make_valid();
+  std::get<ReadHashJoinFieldInstruction>(field_oob.instructions[9]).field = 2;
+  EXPECT_EQ(ProgramErrorCode::InvalidField, VerifyError(field_oob));
+
+  auto double_open = make_valid();
+  double_open.instructions.insert(double_open.instructions.begin() + 1,
+                                  OpenHashJoinInstruction{.hash_join = HashJoinId{0}});
+  std::get<CheckHashJoinInstruction>(double_open.instructions[2]).ready_target = Address(8);
+  std::get<CheckHashJoinInstruction>(double_open.instructions[2]).empty_target = Address(13);
+  std::get<JumpInstruction>(double_open.instructions[7]).target = Address(2);
+  std::get<ProbeHashJoinInstruction>(double_open.instructions[9]).missing_target = Address(13);
+  std::get<NextHashJoinInstruction>(double_open.instructions[12]).next_target = Address(10);
+  EXPECT_EQ(ProgramErrorCode::CapabilityAlreadyOpen, VerifyError(double_open));
+
+  auto close_twice = make_valid();
+  close_twice.instructions.insert(close_twice.instructions.begin() + 13,
+                                  CloseHashJoinInstruction{.hash_join = HashJoinId{0}});
+  EXPECT_EQ(ProgramErrorCode::CapabilityAlreadyClosed, VerifyError(close_twice));
+
+  // Verify ProgramBuilder helpers & BranchRequiresLabel enforcement.
+  auto created = ProgramBuilder::Create({}, Resources(4));
+  ASSERT_TRUE(created.has_value());
+  ProgramBuilder builder = std::move(*created);
+  const auto bin = builder.AddSymbol("BINARY");
+  const auto c0 = builder.AddConstant(SqlValue::Integer(1));
+  ASSERT_TRUE(bin.has_value() && c0.has_value());
+  const auto hj = builder.AddHashJoin(HashJoinDescriptor{
+      .key_columns = {OrderingColumnMetadata{.collation = *bin}},
+      .key_reject_null = {std::uint8_t{1U}},
+      .payload_field_count = 0,
+  });
+  ASSERT_TRUE(hj.has_value());
+  EXPECT_EQ(ProgramErrorCode::BranchRequiresLabel,
+            builder
+                .Append(CheckHashJoinInstruction{
+                    .hash_join = *hj, .ready_target = Address(0), .empty_target = Address(0)})
+                .error()
+                .code);
+  EXPECT_EQ(
+      ProgramErrorCode::BranchRequiresLabel,
+      builder
+          .Append(ProbeHashJoinInstruction{
+              .hash_join = *hj, .first_key = Reg(0), .key_count = 1, .missing_target = Address(0)})
+          .error()
+          .code);
+  EXPECT_EQ(ProgramErrorCode::BranchRequiresLabel,
+            builder.Append(NextHashJoinInstruction{.hash_join = *hj, .next_target = Address(0)})
+                .error()
+                .code);
+
+  const auto check = builder.CreateLabel();
+  const auto ready = builder.CreateLabel();
+  const auto row = builder.CreateLabel();
+  const auto done = builder.CreateLabel();
+  ASSERT_TRUE(check.has_value() && ready.has_value() && row.has_value() && done.has_value());
+  ASSERT_TRUE(builder.Append(OpenHashJoinInstruction{.hash_join = *hj}).has_value());
+  ASSERT_TRUE(builder.BindLabel(*check).has_value());
+  ASSERT_TRUE(builder.EmitCheckHashJoin(*hj, *ready, *done).has_value());
+  ASSERT_TRUE(
+      builder.Append(LoadConstantInstruction{.constant = *c0, .output = Reg(0)}).has_value());
+  ASSERT_TRUE(builder
+                  .Append(BuildHashJoinInstruction{
+                      .hash_join = *hj, .first_value = Reg(0), .value_count = 1})
+                  .has_value());
+  ASSERT_TRUE(builder.Append(SealHashJoinInstruction{.hash_join = *hj}).has_value());
+  ASSERT_TRUE(builder.EmitJump(*check).has_value());
+  ASSERT_TRUE(builder.BindLabel(*ready).has_value());
+  ASSERT_TRUE(
+      builder.Append(LoadConstantInstruction{.constant = *c0, .output = Reg(1)}).has_value());
+  ASSERT_TRUE(builder.EmitProbeHashJoin(*hj, Reg(1), 1, *done).has_value());
+  ASSERT_TRUE(builder.BindLabel(*row).has_value());
+  ASSERT_TRUE(
+      builder.Append(ReadHashJoinFieldInstruction{.hash_join = *hj, .field = 0, .output = Reg(2)})
+          .has_value());
+  ASSERT_TRUE(builder.Append(ResultRowInstruction{.first = Reg(2), .count = 1}).has_value());
+  ASSERT_TRUE(builder.EmitNextHashJoin(*hj, *row).has_value());
+  ASSERT_TRUE(builder.BindLabel(*done).has_value());
+  ASSERT_TRUE(
+      builder.Append(NullHashJoinInstruction{.hash_join = *hj, .enabled = true}).has_value());
+  ASSERT_TRUE(
+      builder.Append(ReadHashJoinFieldInstruction{.hash_join = *hj, .field = 0, .output = Reg(3)})
+          .has_value());
+  ASSERT_TRUE(
+      builder.Append(NullHashJoinInstruction{.hash_join = *hj, .enabled = false}).has_value());
+  ASSERT_TRUE(builder.Append(CloseHashJoinInstruction{.hash_join = *hj}).has_value());
+  ASSERT_TRUE(builder.Append(HaltInstruction{}).has_value());
+  const auto built_hj = std::move(builder).Build({IntegerResultColumn("k")});
+  ASSERT_TRUE(built_hj.has_value());
+  EXPECT_EQ(1U, built_hj->hash_joins().size());
+}
+
+TEST(BytecodeProgramTest, VerifiesCrossCoroutineReadHashJoinFieldCapture) {
+  const auto make_capture = []() {
+    ProgramInput input;
+    input.register_count = 4;
+    input.constants.push_back(SqlValue::Integer(7));
+    input.symbols = {"BINARY"};
+    input.hash_joins.push_back(HashJoinDescriptor{
+        .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+        .key_reject_null = {std::uint8_t{1U}},
+        .payload_field_count = 0,
+    });
+    input.result_columns = {IntegerResultColumn("k")};
+    input.coroutines.push_back(CoroutineDescriptor{
+        .entry = Address(15),
+        .end = Address(18),
+        .first_output = Reg(3),
+        .output_count = 1,
+        .kind = CoroutineKind::Read,
+    });
+    input.instructions = {
+        OpenHashJoinInstruction{.hash_join = HashJoinId{0}},
+        CheckHashJoinInstruction{
+            .hash_join = HashJoinId{0}, .ready_target = Address(6), .empty_target = Address(13)},
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        BuildHashJoinInstruction{
+            .hash_join = HashJoinId{0}, .first_value = Reg(0), .value_count = 1},
+        SealHashJoinInstruction{.hash_join = HashJoinId{0}},
+        JumpInstruction{.target = Address(1)},
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(1)},
+        ProbeHashJoinInstruction{.hash_join = HashJoinId{0},
+                                 .first_key = Reg(1),
+                                 .key_count = 1,
+                                 .missing_target = Address(13)},
+        InitCoroutineInstruction{.coroutine = CoroutineId{0}},
+        ResumeCoroutineInstruction{.coroutine = CoroutineId{0}, .exhausted_target = Address(12)},
+        ResultRowInstruction{.first = Reg(3), .count = 1},
+        JumpInstruction{.target = Address(9)},
+        NextHashJoinInstruction{.hash_join = HashJoinId{0}, .next_target = Address(8)},
+        CloseHashJoinInstruction{.hash_join = HashJoinId{0}},
+        HaltInstruction{},
+        // Coroutine 0 body (reads outer HashJoinId{0} via ReadHashJoinField):
+        ReadHashJoinFieldInstruction{.hash_join = HashJoinId{0}, .field = 0, .output = Reg(3)},
+        YieldCoroutineInstruction{.coroutine = CoroutineId{0}},
+        EndCoroutineInstruction{.coroutine = CoroutineId{0}},
+    };
+    return input;
+  };
+
+  // Valid: HashJoinId{0} is Positioned at ResumeCoroutine.
+  EXPECT_TRUE(VerifyProgram(make_capture()).has_value());
+
+  // Rejected: ResumeCoroutine reached when HashJoinId{0} is NOT Positioned (missing_target = 8).
+  auto unpositioned = make_capture();
+  std::get<ProbeHashJoinInstruction>(unpositioned.instructions[7]).missing_target = Address(8);
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(unpositioned));
+
+  // Rejected: Coroutine attempts to mutate outer HashJoinId{0} via NextHashJoin.
+  auto cross_mutate = make_capture();
+  cross_mutate.instructions[16] =
+      NextHashJoinInstruction{.hash_join = HashJoinId{0}, .next_target = Address(15)};
+  EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, VerifyError(cross_mutate));
 }
 
 }  // namespace

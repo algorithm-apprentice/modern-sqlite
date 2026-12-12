@@ -340,6 +340,117 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseHashGroupInstruction&
   slot.reset();
   return std::nullopt;
 }
+DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenHashJoinInstruction& operation) {
+  std::optional<vm_detail::RuntimeHashJoin>& slot = hash_joins_[operation.hash_join.value()];
+  assert(!slot.has_value());
+  std::size_t budget_bytes = 0U;
+  bool file_spill = false;
+  if (temporary_storage_ != nullptr) {
+    budget_bytes = temporary_storage_->sorter_memory_threshold().value();
+    file_spill = temporary_storage_->file_spill_enabled();
+  }
+  slot.emplace(hash_join_configs_[operation.hash_join.value()], record_options_,
+               vm_detail::RuntimeHashJoinOptions{
+                   .max_value_bytes = limits_.maximum_value_bytes,
+                   .memory_budget_bytes = budget_bytes,
+                   .file_spill_enabled = file_spill,
+               });
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckHashJoinInstruction& operation) {
+  const vm_detail::RuntimeHashJoin& runtime =
+      VerifiedOpen(hash_joins_[operation.hash_join.value()]);
+  if (runtime.is_sealed()) {
+    program_counter_ =
+        runtime.is_empty() ? operation.empty_target.value() : operation.ready_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildHashJoinInstruction& operation) {
+  vm_detail::RuntimeHashJoin& runtime = VerifiedOpen(hash_joins_[operation.hash_join.value()]);
+  const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
+                                                                    operation.value_count);
+  auto built = runtime.Build(values, [this]() { return EnsureStatementTemporaryStorage(); });
+  if (!built.has_value()) {
+    return std::unexpected(std::move(built.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const SealHashJoinInstruction& operation) {
+  vm_detail::RuntimeHashJoin& runtime = VerifiedOpen(hash_joins_[operation.hash_join.value()]);
+  auto sealed = runtime.Seal([this]() { return EnsureStatementTemporaryStorage(); });
+  if (!sealed.has_value()) {
+    return std::unexpected(std::move(sealed.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ProbeHashJoinInstruction& operation) {
+  vm_detail::RuntimeHashJoin& runtime = VerifiedOpen(hash_joins_[operation.hash_join.value()]);
+  const auto keys = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
+                                                                  operation.key_count);
+  bool found = false;
+  if (operation.key_count == 1U && runtime.TryProbeFastInt(keys[0], found)) {
+    if (!found) {
+      program_counter_ = operation.missing_target.value();
+    }
+    return std::nullopt;
+  }
+  auto probed = runtime.Probe(keys);
+  if (!probed.has_value()) {
+    return std::unexpected(std::move(probed.error()));
+  }
+  if (!*probed) {
+    program_counter_ = operation.missing_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const NextHashJoinInstruction& operation) {
+  vm_detail::RuntimeHashJoin& runtime = VerifiedOpen(hash_joins_[operation.hash_join.value()]);
+  bool found = false;
+  if (runtime.TryNextFastInt(found)) {
+    if (found) {
+      program_counter_ = operation.next_target.value();
+    }
+    return std::nullopt;
+  }
+  auto advanced = runtime.Next();
+  if (!advanced.has_value()) {
+    return std::unexpected(std::move(advanced.error()));
+  }
+  if (*advanced) {
+    program_counter_ = operation.next_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadHashJoinFieldInstruction& operation) {
+  const vm_detail::RuntimeHashJoin& runtime =
+      VerifiedOpen(hash_joins_[operation.hash_join.value()]);
+  const SqlValue* value = runtime.TryCurrentFieldFast(operation.field);
+  if (value == nullptr) {
+    SqlValueAccess::SetNull(registers_[operation.output.value()]);
+    return std::nullopt;
+  }
+  if (ValueByteSize(*value) > limits_.maximum_value_bytes) {
+    return std::unexpected(
+        VmError(ErrorCode::TooLarge, "hash-join field exceeds the VM value limit"));
+  }
+  auto copied = SqlValueAccess::Copy(registers_[operation.output.value()], *value);
+  if (!copied.has_value()) {
+    return std::unexpected(std::move(copied.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const NullHashJoinInstruction& operation) {
+  vm_detail::RuntimeHashJoin& runtime = VerifiedOpen(hash_joins_[operation.hash_join.value()]);
+  runtime.SetNullRow(operation.enabled);
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseHashJoinInstruction& operation) {
+  std::optional<vm_detail::RuntimeHashJoin>& slot = hash_joins_[operation.hash_join.value()];
+  VerifiedOpen(slot).Close();
+  slot.reset();
+  return std::nullopt;
+}
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenRelationInstruction& operation) {
   std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
   assert(!runtime.has_value());
@@ -1072,6 +1183,13 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
       }
     }
   }
+  if (!hash_joins_.empty()) {
+    for (std::size_t index = 0; index < hash_joins_.size(); ++index) {
+      if (selected(HashJoinId{static_cast<std::uint32_t>(index)})) {
+        hash_joins_[index].reset();
+      }
+    }
+  }
   if (!relations_.empty()) {
     for (std::size_t index = 0; index < relations_.size(); ++index) {
       const RelationId id{static_cast<std::uint32_t>(index)};
@@ -1695,6 +1813,46 @@ Status Vm::Impl::Initialize() {
           .has_filter = has_filter,
       });
     }
+  }
+  for (std::size_t index = 0; index < program_->hash_joins().size(); ++index) {
+    const HashJoinDescriptor& desc = program_->hash_joins()[index];
+    vm_detail::ResolvedHashJoinConfig& cfg = hash_join_configs_[index];
+    cfg.key_columns.clear();
+    cfg.key_columns.reserve(desc.key_columns.size());
+    cfg.all_keys_builtin_collation = true;
+    cfg.any_reject_null = false;
+    for (std::size_t col_i = 0; col_i < desc.key_columns.size(); ++col_i) {
+      const OrderingColumnMetadata& col = desc.key_columns[col_i];
+      auto coll = ResolveCollation(col.collation);
+      if (!coll.has_value()) {
+        return std::unexpected(std::move(coll.error()));
+      }
+      vm_detail::HashJoinCollationKind kind = vm_detail::HashJoinCollationKind::Custom;
+      if (*coll == &BinaryCollation()) {
+        kind = vm_detail::HashJoinCollationKind::Binary;
+      } else if (*coll == &NoCaseCollation()) {
+        kind = vm_detail::HashJoinCollationKind::NoCase;
+      } else if (*coll == &RTrimCollation()) {
+        kind = vm_detail::HashJoinCollationKind::RTrim;
+      } else {
+        cfg.all_keys_builtin_collation = false;
+      }
+      const bool reject_null = desc.key_reject_null[col_i] != 0U;
+      if (reject_null) {
+        cfg.any_reject_null = true;
+      }
+      cfg.key_columns.push_back(vm_detail::ResolvedHashJoinKeyColumn{
+          .collation = *coll,
+          .kind = kind,
+          .order = col.order,
+          .null_placement = col.null_placement,
+          .reject_null = reject_null,
+      });
+    }
+    cfg.key_count = static_cast<std::uint32_t>(desc.key_columns.size());
+    cfg.total_field_count = static_cast<std::uint32_t>(desc.total_field_count());
+    cfg.single_binary_key =
+        cfg.key_count == 1U && cfg.key_columns[0].kind == vm_detail::HashJoinCollationKind::Binary;
   }
   for (std::size_t index = 0; index < program_->windows().size(); ++index) {
     const WindowDescriptor& win_desc = program_->windows()[index];

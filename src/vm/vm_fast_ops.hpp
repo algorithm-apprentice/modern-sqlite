@@ -218,6 +218,7 @@ enum class FastOpCode : std::uint8_t {
   LoadParameter,
   Copy,
   RealAffinity,
+  ApplyAffinity,
   ReadField,
   ReadRowId,
   Next,
@@ -225,6 +226,12 @@ enum class FastOpCode : std::uint8_t {
   CallColumnScalar,
   StepAggregate,
   StepHashGroup,
+  CheckHashJoin,
+  BuildHashJoin,
+  ProbeHashJoin,
+  NextHashJoin,
+  ReadHashJoinField,
+  NullHashJoin,
   AddSteps,
   ResultRow,
   Halt,
@@ -232,6 +239,8 @@ enum class FastOpCode : std::uint8_t {
 };
 
 inline constexpr std::uint8_t kFastOpFlagBackward = 0x01U;
+inline constexpr std::uint8_t kFastOpFlagHashJoinPure = 0x02U;
+inline constexpr std::uint8_t kFastOpFlagCheckHashJoinEmptyBack = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagBinaryNonNumericCmp = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagCmpJumpBinaryNonNumeric = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagCmpJumpOnMatch = 0x04U;

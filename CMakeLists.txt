@@ -302,6 +302,7 @@ set(
     src/vm/vm_fast_ops_build.cpp
     src/vm/vm_fast_ops_exec.cpp
     src/vm/vm_hash_group.cpp
+    src/vm/vm_hash_join.cpp
     src/vm/vm_group_kernels.cpp
     src/vm/vm_join_filter_kernels.cpp
     src/vm/vm_point_analysis.cpp
@@ -1730,6 +1731,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_exec.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_group.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_group.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_join.hpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_join.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_group_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_join_filter_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_point_analysis.cpp"

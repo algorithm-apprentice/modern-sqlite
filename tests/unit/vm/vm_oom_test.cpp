@@ -1205,6 +1205,118 @@ int main() try {
     }
   }
 
+  // First-class HashJoin full-lifecycle allocation-countdown OOM sweep (Build x2 with text
+  // keys/payloads, Seal, Probe, ReadHashJoinField, NextHashJoin, Close, and Reset recovery).
+  ProgramInput hash_join_input;
+  hash_join_input.schema_version = input.schema_version;
+  hash_join_input.register_count = 5;
+  hash_join_input.constants.push_back(SqlValue::Text(std::string(200, 'k')));
+  hash_join_input.constants.push_back(SqlValue::Text(std::string(150, 'p')));
+  hash_join_input.constants.push_back(SqlValue::Text(std::string(150, 'q')));
+  hash_join_input.symbols = {"BINARY"};
+  hash_join_input.hash_joins.push_back(HashJoinDescriptor{
+      .key_columns =
+          {
+              OrderingColumnMetadata{
+                  .collation = SymbolId(0),
+                  .order = BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
+              },
+          },
+      .key_reject_null = {std::uint8_t{1U}},
+      .payload_field_count = 1,
+  });
+  hash_join_input.result_columns = {
+      ResultColumnMetadata{.name = "k", .declared_type = {}, .affinity = TypeAffinity::Text},
+      ResultColumnMetadata{.name = "p", .declared_type = {}, .affinity = TypeAffinity::Text},
+  };
+  hash_join_input.instructions = {
+      OpenHashJoinInstruction{.hash_join = HashJoinId(0)},
+      CheckHashJoinInstruction{
+          .hash_join = HashJoinId(0),
+          .ready_target = InstructionAddress(10),
+          .empty_target = InstructionAddress(16),
+      },
+      LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
+      LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(1)},
+      BuildHashJoinInstruction{
+          .hash_join = HashJoinId(0), .first_value = RegisterId(0), .value_count = 2},
+      LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
+      LoadConstantInstruction{.constant = ConstantId(2), .output = RegisterId(1)},
+      BuildHashJoinInstruction{
+          .hash_join = HashJoinId(0), .first_value = RegisterId(0), .value_count = 2},
+      SealHashJoinInstruction{.hash_join = HashJoinId(0)},
+      JumpInstruction{.target = InstructionAddress(1)},
+      LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(2)},
+      ProbeHashJoinInstruction{
+          .hash_join = HashJoinId(0),
+          .first_key = RegisterId(2),
+          .key_count = 1,
+          .missing_target = InstructionAddress(16),
+      },
+      ReadHashJoinFieldInstruction{.hash_join = HashJoinId(0), .field = 0, .output = RegisterId(3)},
+      ReadHashJoinFieldInstruction{.hash_join = HashJoinId(0), .field = 1, .output = RegisterId(4)},
+      ResultRowInstruction{.first = RegisterId(3), .count = 2},
+      NextHashJoinInstruction{.hash_join = HashJoinId(0), .next_target = InstructionAddress(12)},
+      CloseHashJoinInstruction{.hash_join = HashJoinId(0)},
+      HaltInstruction{},
+  };
+  auto hash_join_program = BytecodeProgram::Create(hash_join_input);
+  if (!hash_join_program.has_value() || !SweepVmCreation(*hash_join_program)) {
+    return 1;
+  }
+  const auto run_hash_join_attempt =
+      [&](std::optional<std::size_t> fail_at) -> std::optional<std::size_t> {
+    auto hj_vm = Vm::Create(*hash_join_program, VmEnvironment::Core());
+    if (!hj_vm.has_value() ||
+        !hj_vm->AttachExecutionContext(VmExecutionContext{**opened, 17, sorter_factory})
+             .has_value()) {
+      return std::nullopt;
+    }
+    allocation_index = 0;
+    failing_allocation = fail_at;
+    std::size_t row_count = 0;
+    while (true) {
+      const auto step = hj_vm->Step();
+      if (!step.has_value()) {
+        failing_allocation.reset();
+        if (!fail_at.has_value() || step.error().code() != ErrorCode::OutOfMemory ||
+            hj_vm->state() != VmState::Error || !hj_vm->Reset().has_value() ||
+            !hj_vm->AttachExecutionContext(VmExecutionContext{**opened, 17, sorter_factory})
+                 .has_value()) {
+          return std::nullopt;
+        }
+        const auto r1 = hj_vm->Step();
+        const auto r2 = hj_vm->Step();
+        const auto done = hj_vm->Step();
+        if (!r1.has_value() || *r1 != VmStep::Row || !r2.has_value() || *r2 != VmStep::Row ||
+            !done.has_value() || *done != VmStep::Done) {
+          return std::nullopt;
+        }
+        return allocation_index;
+      }
+      if (*step == VmStep::Row) {
+        ++row_count;
+      } else {
+        break;
+      }
+    }
+    failing_allocation.reset();
+    if (fail_at.has_value() || row_count != 2U) {
+      return std::nullopt;
+    }
+    return allocation_index;
+  };
+  const std::optional<std::size_t> hj_allocs = run_hash_join_attempt(std::nullopt);
+  if (!hj_allocs.has_value() || *hj_allocs == 0U || *hj_allocs > 256U) {
+    return 1;
+  }
+  for (std::size_t failure = 0; failure < *hj_allocs; ++failure) {
+    if (!run_hash_join_attempt(failure).has_value()) {
+      return 1;
+    }
+  }
+
   ProgramInput relation_input;
   relation_input.schema_version = input.schema_version;
   relation_input.register_count = 2;

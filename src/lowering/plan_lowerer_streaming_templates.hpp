@@ -107,10 +107,9 @@ template <typename RowConsumer>
     }
   }
   for (const JoinedSourcePlan& source : core.joined_sources) {
-    if (!source.cursor.has_value()) {
+    if (!source.cursor.has_value() && !source.hash_join.has_value()) {
       return std::unexpected(InternalFailure("joined source has no cursor descriptor"));
     }
-    const CursorId cursor = *source.cursor;
     if (source.index_null_pass.has_value()) {
       auto zero = EnsureZeroConstant();
       if (!zero.has_value()) {
@@ -123,7 +122,8 @@ template <typename RowConsumer>
       }
     }
     if (source.access_key_first.has_value() &&
-        (source.automatic_relation.has_value() || !replays.empty() ||
+        (source.automatic_relation.has_value() || source.hash_join.has_value() ||
+         !replays.empty() ||
          (source.join != nullptr && SourceJoinPreservesLeft(source.join->join)))) {
       const RegisterId first = AssumeValue(source.access_key_first);
       auto null = EnsureNullConstant();
@@ -160,6 +160,12 @@ template <typename RowConsumer>
         return opened;
       }
     }
+    if (source.hash_join.has_value()) {
+      if (auto opened = Append(OpenHashJoinInstruction{.hash_join = *source.hash_join});
+          !opened.has_value()) {
+        return opened;
+      }
+    }
     if (source.in_relation.has_value()) {
       if (source.in_key_register.has_value()) {
         auto null = EnsureNullConstant();
@@ -178,8 +184,11 @@ template <typename RowConsumer>
         return opened;
       }
     }
-    if (auto opened = Append(OpenReadCursorInstruction{.cursor = cursor}); !opened.has_value()) {
-      return opened;
+    if (source.cursor.has_value()) {
+      if (auto opened = Append(OpenReadCursorInstruction{.cursor = *source.cursor});
+          !opened.has_value()) {
+        return opened;
+      }
     }
     if (source.table_cursor.has_value()) {
       if (auto opened =

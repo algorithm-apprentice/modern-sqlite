@@ -364,6 +364,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RelationId> in_relation{};
     std::optional<RegisterId> in_key_register{};
     std::optional<RelationId> automatic_relation{};
+    std::optional<HashJoinId> hash_join{};
     std::optional<CursorId> construction_cursor{};
     std::optional<RegisterId> construction_record_first{};
     const PhysicalNestedLoopJoinNode* join = nullptr;
@@ -404,8 +405,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   };
 
   struct SourceCursorBinding {
-    CursorId cursor;
+    CursorId cursor{0};
     std::optional<CursorFieldId> rowid_field{};
+    std::optional<HashJoinId> hash_join{};
   };
 
   struct AggregateLeafRegister {
@@ -859,6 +861,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> PublishSourceCursor(BoundSourceId source, CursorId cursor,
                                                          std::optional<CursorFieldId> rowid_field);
+  [[nodiscard]] LoweringResult<void> PublishSourceHashJoin(
+      BoundSourceId source, HashJoinId hash_join, std::optional<CursorFieldId> rowid_field);
+  [[nodiscard]] bool CanUseHashJoinMode(const PhysicalAutomaticIndexNode& automatic) const;
 
   [[nodiscard]] LoweringResult<SourceCursorBinding> SourceCursor(BoundSourceId source) const;
 

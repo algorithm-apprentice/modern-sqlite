@@ -1549,7 +1549,6 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
     case FastKernelKind::FastUnfilteredTableDelete:
       return TryRunUnfilteredTableDelete(step_instruction_count);
     case FastKernelKind::FastFilteredScanAgg:
-    case FastKernelKind::FastHashJoinAgg:
     case FastKernelKind::FastWindowQuery:
       return TryRunJoinFilterWindowKernel(step_instruction_count);
     case FastKernelKind::FastTablePointInsert:

@@ -951,6 +951,9 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
   if (!binding.has_value()) {
     return std::unexpected(std::move(binding.error()));
   }
+  if (binding->hash_join.has_value()) {
+    return std::optional<DirectColumnSource>{};
+  }
   return std::optional<DirectColumnSource>{DirectColumnSource{
       .cursor = binding->cursor,
       .field = AssumeValue(source_cursor_fields_[column.column.value()]),
@@ -1011,6 +1014,28 @@ LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& c
     }
     return {};
   }
+  if (bound_select_ != nullptr && column.column.value() < source_cursor_fields_.size() &&
+      source_cursor_fields_[column.column.value()].has_value() &&
+      column.column.value() < source_field_real_affinity_.size()) {
+    auto binding = SourceCursor(bound_select_->source_columns()[column.column.value()].source);
+    if (!binding.has_value()) {
+      return std::unexpected(std::move(binding.error()));
+    }
+    if (binding->hash_join.has_value()) {
+      if (auto read = Append(ReadHashJoinFieldInstruction{
+              .hash_join = *binding->hash_join,
+              .field = AssumeValue(source_cursor_fields_[column.column.value()]).value(),
+              .output = destination,
+          });
+          !read.has_value()) {
+        return read;
+      }
+      if (source_field_real_affinity_[column.column.value()]) {
+        return Append(RealAffinityInstruction{.input = destination, .output = destination});
+      }
+      return {};
+    }
+  }
   auto direct = FindDirectColumnSource(column);
   if (!direct.has_value()) {
     return std::unexpected(std::move(direct.error()));
@@ -1027,6 +1052,16 @@ LoweringResult<void> PlanLowerer::EmitCursorRowIdValue(BoundSourceId source,
   auto binding = SourceCursor(source);
   if (!binding.has_value()) {
     return std::unexpected(std::move(binding.error()));
+  }
+  if (binding->hash_join.has_value()) {
+    if (!binding->rowid_field.has_value()) {
+      return std::unexpected(InternalFailure("hash-join source has no rowid field"));
+    }
+    return Append(ReadHashJoinFieldInstruction{
+        .hash_join = *binding->hash_join,
+        .field = binding->rowid_field->value(),
+        .output = destination,
+    });
   }
   if (binding->rowid_field.has_value()) {
     return Append(ReadFieldInstruction{

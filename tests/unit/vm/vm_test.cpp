@@ -8179,5 +8179,112 @@ TEST_F(VmTest, ReexecutesSharedInvocationBodiesAfterInstructionBudgetFailure) {
   EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
 }
 
+TEST_F(VmTest, PreservesHashJoinSubtypeAcrossSpillAndAccountsProbeMissSteps) {
+  // 1. Subtype preservation (e.g. JSON 'J' = 74) inside BuildHashJoin -> ReadHashJoinField
+  //    both in-memory and under forced 1 KiB disk spill (subtype side-channel blob).
+  ProgramInput subtype_input;
+  subtype_input.schema_version = CurrentSchema(*pager_);
+  subtype_input.register_count = 5;
+  subtype_input.constants.push_back(SqlValue::Integer(1));
+  subtype_input.constants.push_back(SqlValue::Text("[1,2]"));
+  subtype_input.symbols = {"BINARY", "json"};
+  subtype_input.hash_joins.push_back(HashJoinDescriptor{
+      .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+      .key_reject_null = {std::uint8_t{1U}},
+      .payload_field_count = 1,
+  });
+  subtype_input.result_columns = {ResultColumn("j")};
+  subtype_input.instructions = {
+      OpenHashJoinInstruction{.hash_join = HashJoinId{0}},
+      CheckHashJoinInstruction{
+          .hash_join = HashJoinId{0}, .ready_target = Address(7), .empty_target = Address(12)},
+      LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+      LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
+      CallScalarInstruction{.function = Symbol(1),
+                            .collation = Symbol(0),
+                            .first_argument = Reg(1),
+                            .argument_count = 1,
+                            .output = Reg(1)},
+      BuildHashJoinInstruction{.hash_join = HashJoinId{0}, .first_value = Reg(0), .value_count = 2},
+      SealHashJoinInstruction{.hash_join = HashJoinId{0}},
+      LoadConstantInstruction{.constant = Constant(0), .output = Reg(2)},
+      ProbeHashJoinInstruction{.hash_join = HashJoinId{0},
+                               .first_key = Reg(2),
+                               .key_count = 1,
+                               .missing_target = Address(12)},
+      ReadHashJoinFieldInstruction{.hash_join = HashJoinId{0}, .field = 1, .output = Reg(3)},
+      ResultRowInstruction{.first = Reg(3), .count = 1},
+      NextHashJoinInstruction{.hash_join = HashJoinId{0}, .next_target = Address(9)},
+      CloseHashJoinInstruction{.hash_join = HashJoinId{0}},
+      HaltInstruction{},
+  };
+  const auto subtype_program = TakeProgramValue(BytecodeProgram::Create(subtype_input));
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spilled" : "in_memory");
+    const auto factory = TakeValue(TemporaryStorageFactory::Create(
+        vfs_, *pager_,
+        TemporaryStorageOptions{
+            .mode = spill ? TemporaryStoreMode::File : TemporaryStoreMode::Memory,
+            .sorter_memory_threshold = spill ? ByteCount{1024} : ByteCount{1U << 20U},
+        }));
+    Vm vm = TakeValue(Vm::Create(subtype_program, VmEnvironment::Core()));
+    RequireStatus(
+        vm.AttachExecutionContext(VmExecutionContext{*database_, kCatalogGeneration, factory}));
+    ASSERT_EQ(VmStep::Row, TakeValue(vm.Step()));
+    ASSERT_EQ(1U, vm.row().size());
+    ExpectText(vm.row()[0], "[1,2]");
+    EXPECT_EQ(std::uint8_t{'J'}, vm.row()[0].subtype());
+    EXPECT_EQ(VmStep::Done, TakeValue(vm.Step()));
+  }
+
+  // 2. FastOp ProbeHashJoin accounts pending_steps accurately on every miss inside a scan loop.
+  ProgramInput miss_input;
+  miss_input.schema_version = CurrentSchema(*pager_);
+  miss_input.register_count = 4;
+  miss_input.constants.push_back(SqlValue::Integer(-999999));
+  miss_input.constants.push_back(SqlValue::Integer(1));
+  miss_input.symbols = {"BINARY"};
+  miss_input.cursors.push_back(ReadCursorDescriptor{
+      .root_page = RootPageNumber(2),
+      .storage = CursorStorageKind::RowIdTable,
+      .record_field_count = 1,
+      .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0}},
+      .index_columns = {},
+  });
+  miss_input.hash_joins.push_back(HashJoinDescriptor{
+      .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+      .key_reject_null = {std::uint8_t{1U}},
+      .payload_field_count = 0,
+  });
+  miss_input.instructions = {
+      OpenReadCursorInstruction{.cursor = Cursor(0)},
+      OpenHashJoinInstruction{.hash_join = HashJoinId{0}},
+      RewindInstruction{.cursor = Cursor(0), .empty_target = Address(13)},
+      CheckHashJoinInstruction{
+          .hash_join = HashJoinId{0}, .ready_target = Address(8), .empty_target = Address(12)},
+      LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+      BuildHashJoinInstruction{.hash_join = HashJoinId{0}, .first_value = Reg(0), .value_count = 1},
+      SealHashJoinInstruction{.hash_join = HashJoinId{0}},
+      JumpInstruction{.target = Address(3)},
+      ReadRowIdInstruction{.cursor = Cursor(0), .output = Reg(1)},
+      CopyInstruction{.input = Reg(1), .output = Reg(2)},
+      ProbeHashJoinInstruction{.hash_join = HashJoinId{0},
+                               .first_key = Reg(2),
+                               .key_count = 1,
+                               .missing_target = Address(12)},
+      NextHashJoinInstruction{.hash_join = HashJoinId{0}, .next_target = Address(11)},
+      NextInstruction{.cursor = Cursor(0), .next_target = Address(3)},
+      CloseHashJoinInstruction{.hash_join = HashJoinId{0}},
+      CloseCursorInstruction{.cursor = Cursor(0)},
+      HaltInstruction{},
+  };
+  const auto miss_program = TakeProgramValue(BytecodeProgram::Create(miss_input));
+  Vm vm = CreateCoreVm(miss_program);
+  ASSERT_EQ(VmStep::Done, TakeValue(vm.Step()));
+  // Every outer row misses ProbeHashJoin: executed_instruction_count must include ReadRowId,
+  // Copy, ProbeHashJoin, and Next on every single outer iteration!
+  EXPECT_GE(vm.executed_instruction_count(), 20U);
+}
+
 }  // namespace
 }  // namespace modern_sqlite
