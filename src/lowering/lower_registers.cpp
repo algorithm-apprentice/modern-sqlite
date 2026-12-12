@@ -485,15 +485,29 @@ bool PlanLowerer::HasAggregateRepresentativeController() const {
 }
 
 bool PlanLowerer::ExpressionIsHashGroupSafe(BoundExpressionId root) const {
-  std::vector<BoundExpressionId> stack;
-  stack.push_back(root);
-  while (!stack.empty()) {
-    const BoundExpressionId cur = stack.back();
-    stack.pop_back();
-    if (cur.value() >= expressions_.size()) {
+  std::array<std::uint32_t, 64> inline_stack{};
+  std::size_t inline_size = 0U;
+  std::vector<std::uint32_t> overflow_stack;
+  const auto push = [&](BoundExpressionId id) {
+    if (overflow_stack.empty() && inline_size < inline_stack.size()) {
+      inline_stack[inline_size++] = id.value();
+    } else {
+      overflow_stack.push_back(id.value());
+    }
+  };
+  push(root);
+  while (inline_size > 0U || !overflow_stack.empty()) {
+    std::uint32_t cur_value = 0U;
+    if (!overflow_stack.empty()) {
+      cur_value = overflow_stack.back();
+      overflow_stack.pop_back();
+    } else {
+      cur_value = inline_stack[--inline_size];
+    }
+    if (cur_value >= expressions_.size()) {
       return false;
     }
-    const BoundExpression& expr = expressions_[cur.value()];
+    const BoundExpression& expr = expressions_[cur_value];
     if (expr.properties.has_subquery_flag || expr.properties.contains_window) {
       return false;
     }
@@ -526,7 +540,7 @@ bool PlanLowerer::ExpressionIsHashGroupSafe(BoundExpressionId root) const {
       if (!child.has_value()) {
         break;
       }
-      stack.push_back(*child);
+      push(*child);
     }
   }
   return true;
@@ -566,11 +580,6 @@ bool PlanLowerer::CanUseHashGroupMode() const {
       return false;
     }
   }
-  for (const BoundExpressionId rep : aggregate_program_->representative_leaves) {
-    if (!ExpressionIsHashGroupSafe(rep)) {
-      return false;
-    }
-  }
   for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
     const BoundAggregateInvocation& inv = aggregate_invocations_[inv_id.value()];
     if (inv.distinct || !inv.order_by.empty()) {
@@ -597,6 +606,14 @@ bool PlanLowerer::CanUseHashGroupMode() const {
     if (!known_builtin_agg) {
       return false;
     }
+  }
+  for (const BoundExpressionId rep : aggregate_program_->representative_leaves) {
+    if (!ExpressionIsHashGroupSafe(rep)) {
+      return false;
+    }
+  }
+  for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
+    const BoundAggregateInvocation& inv = aggregate_invocations_[inv_id.value()];
     if (inv.filter.has_value() && !ExpressionIsHashGroupSafe(*inv.filter)) {
       return false;
     }
