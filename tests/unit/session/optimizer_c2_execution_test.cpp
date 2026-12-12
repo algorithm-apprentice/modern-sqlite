@@ -1268,5 +1268,108 @@ TEST(OptimizerC2ExecutionTest, VmCompareJumpRealAggAndColumnCacheSemantics) {
             (std::vector<std::int64_t>{200, 300, 100}));
 }
 
+TEST(OptimizerC2ExecutionTest, VmLeafBatchMultiPageOverflowInterleavedAndIndex) {
+  auto db_res = WriteSession::Open(":memory:");
+  ASSERT_TRUE(db_res.has_value());
+  WriteSession& db = *db_res;
+
+  // 1. Multi-page table (>600 rows spanning multiple 4KB leaf pages) + interleaved 5KB overflow
+  // cells to stress BtreeLeafBatch page crossing, overflow fallback, and CommitLeafIndex.
+  ExecSql(db,
+          "CREATE TABLE lb(id INTEGER PRIMARY KEY, a INT, b INT, pad TEXT);"
+          "CREATE INDEX idx_lb_ab ON lb(a, b);");
+  ExecSql(db, "BEGIN;");
+  const std::string big_pad(5000U, 'Z');
+  std::int64_t expected_expr_sum = 0;
+  std::int64_t expected_idx_sum = 0;
+  std::int64_t expected_len_sum = 0;
+  {
+    auto prep = db.Prepare(Utf8View{"INSERT INTO lb VALUES (?1, ?2, ?3, ?4);"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& ins = *prep->statement;
+    for (int i = 1; i <= 700; ++i) {
+      const std::int64_t a = i;
+      const std::int64_t b = (i * 7) % 101;
+      const bool overflow = (i % 97) == 0;
+      const std::string pad = overflow ? big_pad : ("s" + std::to_string(i));
+      ASSERT_TRUE(ins.BindInt64(1U, i).has_value());
+      ASSERT_TRUE(ins.BindInt64(2U, a).has_value());
+      ASSERT_TRUE(ins.BindInt64(3U, b).has_value());
+      ASSERT_TRUE(ins.Bind(4U, SqlValue::Text(pad)).has_value());
+      const auto st = ins.Step();
+      ASSERT_TRUE(st.has_value() && *st == WriteStep::Done);
+      ASSERT_TRUE(ins.Reset().has_value());
+      expected_expr_sum += (a + b) * 3 - (a % 7);
+      expected_idx_sum += (a * 2 + b) - (b % 5);
+      expected_len_sum += static_cast<std::int64_t>(pad.size());
+    }
+    ASSERT_TRUE(ins.Finalize().has_value());
+  }
+  ExecSql(db, "COMMIT;");
+
+  // Multi-page table leaf-batch expression scan crossing normal & overflow cells.
+  EXPECT_EQ(QueryIntCol(db, "SELECT SUM((a + b) * 3 - (a % 7)) FROM lb;"),
+            (std::vector<std::int64_t>{expected_expr_sum}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT SUM(LENGTH(pad)) FROM lb;"),
+            (std::vector<std::int64_t>{expected_len_sum}));
+  // Multi-page index leaf-batch scan with expression.
+  EXPECT_EQ(QueryIntCol(db, "SELECT SUM((a * 2 + b) - (b % 5)) FROM lb WHERE a >= 1;"),
+            (std::vector<std::int64_t>{expected_idx_sum}));
+
+  // 2. Interleaved active statement mutation while outer scan is suspended on ResultRow:
+  // Filter to (id % 5) = 0 so every Step() executes Next 5 times, activating BtreeLeafBatch with
+  // active_batch.dirty == true at ResultRow; ActiveLeafBatchGuard must commit the exact
+  // current_index before returning Row so ParkPosition() resumes without skipping/duplicating rows.
+  {
+    auto prep = db.Prepare(
+        Utf8View{"SELECT id, a + b FROM lb WHERE id <= 300 AND (id % 5) = 0 ORDER BY id;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& scan = *prep->statement;
+    std::int64_t seen = 0;
+    std::int64_t last_id = 0;
+    while (true) {
+      const auto step = scan.Step();
+      ASSERT_TRUE(step.has_value());
+      if (*step == WriteStep::Done) {
+        break;
+      }
+      const std::int64_t cur_id = *scan.row()[0].integer_value();
+      ++seen;
+      EXPECT_EQ(cur_id, seen * 5);
+      last_id = cur_id;
+      if (seen == 30) {
+        // Mutate lb while outer scan is suspended at id=150 (triggering ParkPosition()).
+        ExecSql(db, "DELETE FROM lb WHERE id = 650;");
+        ExecSql(db, "INSERT INTO lb VALUES (701, 701, 1, 'new');");
+      }
+    }
+    EXPECT_EQ(seen, 60);
+    EXPECT_EQ(last_id, 300);
+    ASSERT_TRUE(scan.Finalize().has_value());
+  }
+
+  // 3. Built-in NOCASE fallback, index overflow cells, and 2-cursor scan exercising cross-cursor
+  // active_batch switching & flushing.
+  ExecSql(db, "CREATE INDEX idx_lb_pad ON lb(pad);");
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM lb WHERE pad >= 'Z';"),
+            (std::vector<std::int64_t>{700}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM lb "
+                        "WHERE (pad = 'S10' COLLATE NOCASE) OR (a % 50 = 0 AND b >= 0);"),
+            (std::vector<std::int64_t>{14}));
+  std::int64_t expected_cross_cnt = 0;
+  for (int xi = 1; xi <= 40; ++xi) {
+    for (int yi = 1; yi <= 40; ++yi) {
+      if (((xi + ((yi * 7) % 101)) % 3) == 0) {
+        ++expected_cross_cnt;
+      }
+    }
+  }
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM lb x, lb y "
+                        "WHERE x.id <= 40 AND y.id <= 40 AND ((x.a + y.b) % 3) = 0;"),
+            (std::vector<std::int64_t>{expected_cross_cnt}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

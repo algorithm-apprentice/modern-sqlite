@@ -10,6 +10,7 @@
 #include <utility>
 #include <variant>
 
+#include "modern_sqlite/storage/btree/page.hpp"
 #include "vm_fast_ops.hpp"
 #include "vm_internal.hpp"
 
@@ -67,6 +68,40 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
   const FastOp* pc = ops + orig_to_fast[program_counter_];
   std::uint64_t step_instruction_count = 0U;
 
+  constexpr std::uint32_t kNoActiveCursor = std::numeric_limits<std::uint32_t>::max();
+  struct ActiveLeafBatch {
+    std::uint32_t cursor_id = kNoActiveCursor;
+    BtreeLeafBatch batch{};
+    bool is_table = false;
+    bool dirty = false;
+  };
+  ActiveLeafBatch active_batch{};
+  std::uint32_t last_next_cursor = kNoActiveCursor;
+
+  const auto flush_active_batch = [&]() noexcept {
+    if (active_batch.cursor_id != kNoActiveCursor) {
+      if (active_batch.dirty) {
+        RuntimeCursor& crt = cursors_[active_batch.cursor_id];
+        if (active_batch.is_table) {
+          if (auto* tbl = std::get_if<TableBtreeCursor>(&crt.storage); tbl != nullptr) {
+            tbl->CommitLeafIndex(active_batch.batch.current_index);
+          }
+        } else {
+          if (auto* idx = std::get_if<IndexBtreeCursor>(&crt.storage); idx != nullptr) {
+            idx->CommitLeafIndex(active_batch.batch.current_index);
+          }
+        }
+        active_batch.dirty = false;
+      }
+      active_batch.cursor_id = kNoActiveCursor;
+    }
+  };
+  struct ActiveLeafBatchGuard {
+    decltype(flush_active_batch)& flush;
+    ~ActiveLeafBatchGuard() noexcept { flush(); }
+  };
+  const ActiveLeafBatchGuard active_batch_guard{flush_active_batch};
+
   const auto flush_counters = [&]() noexcept {
     if (step_instruction_count != 0U) {
       constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
@@ -94,6 +129,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
     return true;
   };
   const auto fallback_binary = [&](const FastOp& op) -> bool {
+    flush_active_batch();
     BinaryInstruction patched = std::get<BinaryInstruction>(orig_insns[op.orig_pc]);
     patched.left = RegisterId{op.a};
     patched.right = RegisterId{op.b};
@@ -105,6 +141,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
     return true;
   };
   const auto fallback_unary = [&](const FastOp& op) -> bool {
+    flush_active_batch();
     UnaryInstruction patched = std::get<UnaryInstruction>(orig_insns[op.orig_pc]);
     patched.input = RegisterId{op.a};
     patched.output = RegisterId{op.c};
@@ -115,6 +152,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
     return true;
   };
   const auto fallback_compare = [&](const FastOp& op) -> bool {
+    flush_active_batch();
     CompareInstruction patched = std::get<CompareInstruction>(orig_insns[op.orig_pc]);
     patched.left = RegisterId{op.a};
     patched.right = RegisterId{op.b};
@@ -252,6 +290,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                                                : std::strong_ordering::equal;
       taken = (EvaluateOrdering(ord, Cmp) == jump_on_match);
     } else {
+      flush_active_batch();
       CompareInstruction patched = std::get<CompareInstruction>(orig_insns[op.orig_pc]);
       patched.left = RegisterId{op.a};
       patched.right = RegisterId{op.b};
@@ -809,6 +848,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           }
           continue;
         }
+        flush_active_batch();
         const CopyInstruction patched{.input = RegisterId{op.a}, .output = RegisterId{op.c}};
         DispatchResult res = Execute(op.orig_pc, patched);
         if (!res.has_value()) {
@@ -843,6 +883,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             ValueByteSize(src) <= limits_.maximum_value_bytes) {
           continue;
         }
+        flush_active_batch();
         const RealAffinityInstruction patched{.input = RegisterId{op.a},
                                               .output = RegisterId{op.c}};
         DispatchResult res = Execute(op.orig_pc, patched);
@@ -858,6 +899,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           if ((op.flags & kFastOpFlagReadFieldRecord) != 0U) {
             bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
             if (!ready) {
+              if (active_batch.cursor_id == op.a) {
+                flush_active_batch();
+              }
               if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
                 ByteView local{};
                 std::int64_t rid = 0;
@@ -956,6 +1000,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
               SqlValueAccess::SetInteger(regs[op.c], rt.fast_rowid);
               continue;
             }
+            if (active_batch.cursor_id == op.a) {
+              flush_active_batch();
+            }
             if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
               ByteView local{};
               std::int64_t rid = 0;
@@ -974,6 +1021,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             }
           }
         }
+        flush_active_batch();
         DispatchResult res =
             Execute(op.orig_pc, std::get<ReadFieldInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
@@ -997,6 +1045,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             SqlValueAccess::SetInteger(regs[op.c], rt.fast_rowid);
             continue;
           }
+          if (active_batch.cursor_id == op.a) {
+            flush_active_batch();
+          }
           if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
             ByteView local{};
             std::int64_t rid = 0;
@@ -1014,6 +1065,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             }
           }
         }
+        flush_active_batch();
         DispatchResult res =
             Execute(op.orig_pc, std::get<ReadRowIdInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
@@ -1025,16 +1077,90 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
       case FastOpCode::Next: {
         step_instruction_count += op.b;
         RuntimeCursor& rt = cursors_[op.a];
-        if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+        if (active_batch.cursor_id == op.a) {
+          const std::size_t next_idx = active_batch.batch.current_index + 1U;
+          if (next_idx < active_batch.batch.cell_count) {
+            if (active_batch.is_table) {
+              ByteView local{};
+              std::int64_t rid = 0;
+              if (active_batch.batch.page->TryDecodeLeafLocalCell(next_idx, local, &rid)) {
+                active_batch.batch.current_index = next_idx;
+                active_batch.dirty = true;
+                if (rt.column_cache_status != 0U) {
+                  rt.columns.Invalidate();
+                  rt.column_cache_status = 0U;
+                }
+                rt.row_bytes = local;
+                rt.fast_row_counter = fast_row_epoch_;
+                rt.fast_rowid = rid;
+                rt.has_fast_local_row = true;
+                rt.has_fast_rowid = true;
+                rt.fast_columns_ready = false;
+                if (!check_backward_interrupt(op)) {
+                  return false;
+                }
+                pc = ops + op.d;
+                continue;
+              }
+            } else {
+              ByteView local{};
+              if (active_batch.batch.page->TryDecodeLeafLocalCell(next_idx, local, nullptr)) {
+                active_batch.batch.current_index = next_idx;
+                active_batch.dirty = true;
+                if (rt.column_cache_status != 0U) {
+                  rt.columns.Invalidate();
+                  rt.column_cache_status = 0U;
+                }
+                rt.row_bytes = local;
+                rt.fast_row_counter = fast_row_epoch_;
+                rt.has_fast_local_row = true;
+                rt.has_fast_rowid = false;
+                rt.fast_columns_ready = false;
+                if (!check_backward_interrupt(op)) {
+                  return false;
+                }
+                pc = ops + op.d;
+                continue;
+              }
+            }
+          }
+          flush_active_batch();
+        } else if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+          if (active_batch.cursor_id != kNoActiveCursor) {
+            flush_active_batch();
+          }
+          const bool borrow_batch = (last_next_cursor == op.a);
+          last_next_cursor = op.a;
           if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
             ByteView local{};
             std::int64_t rid = 0;
-            if (tbl->TryNextLeafLocal(local, &rid)) {
-              if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+            bool advanced = false;
+            if (borrow_batch) {
+              BtreeLeafBatch batch{};
+              if (tbl->TryBorrowLeafBatch(batch)) {
+                const std::size_t next_idx = batch.current_index + 1U;
+                if (next_idx < batch.cell_count &&
+                    batch.page->TryDecodeLeafLocalCell(next_idx, local, &rid)) {
+                  active_batch.cursor_id = op.a;
+                  active_batch.batch = BtreeLeafBatch{
+                      .page = batch.page,
+                      .current_index = next_idx,
+                      .cell_count = batch.cell_count,
+                  };
+                  active_batch.is_table = true;
+                  active_batch.dirty = true;
+                  advanced = true;
+                }
+              }
+            } else {
+              advanced = tbl->TryNextLeafLocal(local, &rid);
+            }
+            if (advanced) {
+              if (rt.column_cache_status != 0U) {
                 rt.columns.Invalidate();
+                rt.column_cache_status = 0U;
               }
               rt.row_bytes = local;
-              rt.column_cache_status = 0;
               rt.fast_row_counter = fast_row_epoch_;
               rt.fast_rowid = rid;
               rt.has_fast_local_row = true;
@@ -1048,12 +1174,33 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             }
           } else if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
             ByteView local{};
-            if (idx->TryNextLeafLocal(local)) {
-              if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+            bool advanced = false;
+            if (borrow_batch) {
+              BtreeLeafBatch batch{};
+              if (idx->TryBorrowLeafBatch(batch)) {
+                const std::size_t next_idx = batch.current_index + 1U;
+                if (next_idx < batch.cell_count &&
+                    batch.page->TryDecodeLeafLocalCell(next_idx, local, nullptr)) {
+                  active_batch.cursor_id = op.a;
+                  active_batch.batch = BtreeLeafBatch{
+                      .page = batch.page,
+                      .current_index = next_idx,
+                      .cell_count = batch.cell_count,
+                  };
+                  active_batch.is_table = false;
+                  active_batch.dirty = true;
+                  advanced = true;
+                }
+              }
+            } else {
+              advanced = idx->TryNextLeafLocal(local);
+            }
+            if (advanced) {
+              if (rt.column_cache_status != 0U) {
                 rt.columns.Invalidate();
+                rt.column_cache_status = 0U;
               }
               rt.row_bytes = local;
-              rt.column_cache_status = 0;
               rt.fast_row_counter = fast_row_epoch_;
               rt.has_fast_local_row = true;
               rt.has_fast_rowid = false;
@@ -1066,6 +1213,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             }
           }
         }
+        flush_active_batch();
         program_counter_ = op.orig_pc + 1U;
         DispatchResult res = Execute(op.orig_pc, std::get<NextInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
@@ -1086,6 +1234,9 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
           bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
           if (!ready) {
+            if (active_batch.cursor_id == op.a) {
+              flush_active_batch();
+            }
             if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
               ByteView local{};
               std::int64_t rid = 0;
@@ -1205,6 +1356,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
             }
           }
         }
+        flush_active_batch();
         DispatchResult res =
             Execute(op.orig_pc, std::get<CallColumnScalarInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
@@ -1380,6 +1532,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
           MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Step);
           continue;
         }
+        flush_active_batch();
         DispatchResult res =
             Execute(op.orig_pc, std::get<StepAggregateInstruction>(orig_insns[op.orig_pc]));
         if (!res.has_value()) {
@@ -1413,6 +1566,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         step_out = VmStep::Done;
         return true;
       case FastOpCode::FallbackOrig: {
+        flush_active_batch();
         step_instruction_count += op.a;
         program_counter_ = op.orig_pc + 1U;
         DispatchResult res = Dispatch(op.orig_pc, orig_insns[op.orig_pc]);

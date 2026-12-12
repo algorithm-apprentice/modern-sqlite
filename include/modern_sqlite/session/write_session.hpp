@@ -63,7 +63,8 @@ class WriteStatement final {
   [[nodiscard]] bool TryBindTextFast(std::size_t parameter_index, std::string_view text) noexcept;
   [[nodiscard]] Status ClearBindings();
   [[nodiscard]] Result<WriteStep> Step();
-  [[nodiscard]] bool TryStepFast(WriteStep& out) noexcept;
+  [[nodiscard]] bool TryStepFast(WriteStep& out,
+                                 std::span<const SqlValue>* row_out = nullptr) noexcept;
   [[nodiscard]] Status Reset();
   [[nodiscard]] bool TryResetFast() noexcept;
   [[nodiscard]] Status Finalize();

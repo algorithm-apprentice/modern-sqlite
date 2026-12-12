@@ -1513,8 +1513,8 @@ Status WriteStatement::ClearBindings() {
   }
 }
 
-bool WriteStatement::TryStepFast(WriteStep& out) noexcept {
-  return impl_ != nullptr && session_detail::TryStepFastImpl(*impl_, out);
+bool WriteStatement::TryStepFast(WriteStep& out, std::span<const SqlValue>* row_out) noexcept {
+  return impl_ != nullptr && session_detail::TryStepFastImpl(*impl_, out, row_out);
 }
 
 Result<WriteStep> WriteStatement::Step() {

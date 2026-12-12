@@ -990,12 +990,18 @@ Result<VmStep> Vm::Step() {
   }
 }
 
-bool Vm::TryStepFast(VmStep& out) noexcept {
+bool Vm::TryStepFast(VmStep& out, std::span<const SqlValue>* row_out) noexcept {
   if (impl_ == nullptr) {
     return false;
   }
   try {
-    return impl_->StepFast(out);
+    if (!impl_->StepFast(out)) {
+      return false;
+    }
+    if (out == VmStep::Row && row_out != nullptr) {
+      *row_out = impl_->row();
+    }
+    return true;
   } catch (const std::bad_alloc&) {
     impl_->FailForExceptionWithOom();
     return false;
