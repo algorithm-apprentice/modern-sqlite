@@ -808,13 +808,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CompareInstruction& operat
   return SetRegister(operation.output, comparison);
 }
 Result<const ResolvedCall*> Vm::Impl::ResolvedScalarCall(std::uint32_t address) const {
-  const auto iterator =
-      std::ranges::lower_bound(resolved_calls_, address, {}, &ResolvedCall::address);
-  if (iterator == resolved_calls_.end() || iterator->address != address) {
-    return std::unexpected(
-        VmError(ErrorCode::Internal, "resolved scalar function call is missing"));
+  if (address < resolved_call_slots_.size()) {
+    const std::uint32_t slot = resolved_call_slots_[address];
+    if (slot != vm_detail::kNoResolvedCallSlot) {
+      return &resolved_calls_[slot];
+    }
   }
-  return &*iterator;
+  return std::unexpected(VmError(ErrorCode::Internal, "resolved scalar function call is missing"));
 }
 DispatchResult Vm::Impl::InvokeScalar(const ResolvedCall& call, std::span<const SqlValue> arguments,
                                       RegisterId output) {

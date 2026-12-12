@@ -698,8 +698,27 @@ struct SubstrSliceArgs {
     return SqlValue::Blob(ByteBuffer::CopyOf(bytes.subspan(begin, end - begin)));
   }
 
-  const std::string owned = TextRepresentation(arguments[0]);
-  const std::string_view text = TruncateAtNul(owned);
+  const AggregateTextRepresentation borrowed = AggregateText(arguments[0]);
+  const std::string_view text = TruncateAtNul(borrowed.bytes());
+  if (start >= 1 && (!length.has_value() || *length >= 0)) {
+    const auto skip = static_cast<std::uint64_t>(start - 1);
+    if (skip >= text.size()) {
+      return SqlValue::Text(std::string{});
+    }
+    std::size_t offset = 0;
+    for (std::uint64_t i = 0; i < skip && offset < text.size(); ++i) {
+      offset = AdvanceUtf8Character(text, offset);
+    }
+    const std::size_t begin_byte = offset;
+    if (!length.has_value()) {
+      return SqlValue::Text(std::string{text.substr(begin_byte)});
+    }
+    const auto take = static_cast<std::uint64_t>(*length);
+    for (std::uint64_t i = 0; i < take && offset < text.size(); ++i) {
+      offset = AdvanceUtf8Character(text, offset);
+    }
+    return SqlValue::Text(std::string{text.substr(begin_byte, offset - begin_byte)});
+  }
   const std::size_t char_count = CountSqliteUtf8Characters(text);
   const auto [begin_char, end_char] = ComputeSubstrSlice(
       SubstrSliceArgs{.total_units = char_count, .start = start, .length = length});
@@ -724,12 +743,16 @@ struct SubstrSliceArgs {
       return SqlValue{};
     }
   }
-  const std::string input = TextRepresentation(arguments[0]);
-  const std::string owned_chars =
-      arguments.size() == 2U ? TextRepresentation(arguments[1]) : std::string{" "};
-  const std::string_view chars = TruncateAtNul(owned_chars);
-  if (input.empty() || chars.empty()) {
-    return SqlValue::Text(input);
+  const AggregateTextRepresentation borrowed_input = AggregateText(arguments[0]);
+  const std::string_view view = borrowed_input.bytes();
+  std::optional<AggregateTextRepresentation> borrowed_chars;
+  std::string_view chars = " ";
+  if (arguments.size() == 2U) {
+    borrowed_chars.emplace(AggregateText(arguments[1]));
+    chars = TruncateAtNul(borrowed_chars->bytes());
+  }
+  if (view.empty() || chars.empty()) {
+    return SqlValue::Text(std::string{view});
   }
 
   std::vector<std::string_view> trim_units;
@@ -744,7 +767,6 @@ struct SubstrSliceArgs {
         trim_units, [unit](std::string_view candidate) noexcept { return candidate == unit; });
   };
 
-  const std::string_view view{input};
   std::size_t begin_byte = 0;
   if (trim_left) {
     while (begin_byte < view.size()) {
@@ -845,8 +867,10 @@ struct SubstrSliceArgs {
     return SqlValue::Integer(static_cast<std::int64_t>(found) + 1);
   }
 
-  const std::string haystack = TextRepresentation(arguments[0]);
-  const std::string needle = TextRepresentation(arguments[1]);
+  const AggregateTextRepresentation borrowed_haystack = AggregateText(arguments[0]);
+  const AggregateTextRepresentation borrowed_needle = AggregateText(arguments[1]);
+  const std::string_view haystack = borrowed_haystack.bytes();
+  const std::string_view needle = borrowed_needle.bytes();
   if (needle.empty()) {
     return SqlValue::Integer(1);
   }
@@ -854,7 +878,7 @@ struct SubstrSliceArgs {
   std::size_t offset = 0;
   while (offset < haystack.size()) {
     const std::size_t found = haystack.find(needle, offset);
-    if (found == std::string::npos) {
+    if (found == std::string_view::npos) {
       return SqlValue::Integer(0);
     }
     while (offset < found) {
@@ -916,7 +940,8 @@ struct SubstrSliceArgs {
     }
     return SqlValue::Text(EncodeUpperHex(AsStringView(bytes)));
   }
-  const std::string text = TextRepresentation(value);
+  const AggregateTextRepresentation borrowed = AggregateText(value);
+  const std::string_view text = borrowed.bytes();
   if (text.size() > kDefaultMaximumScalarBytes / 2U) {
     return std::unexpected(Error::Create(ErrorCode::TooLarge, "string or blob too big"));
   }
@@ -1957,6 +1982,43 @@ ColumnArgumentUse ScalarFunction::column_argument_use() const noexcept {
     return ColumnArgumentUse::BlobLength;
   }
   return ColumnArgumentUse::FullValue;
+}
+
+bool ScalarFunction::is_library_builtin() const noexcept {
+  if (!is_builtin_ || callback_ == nullptr || custom_callback_ != nullptr) {
+    return false;
+  }
+  return std::ranges::any_of(kCoreFunctions, [this](const ScalarFunction& core) noexcept {
+    return core.callback_ == callback_;
+  });
+}
+
+BuiltinScalarKind ScalarFunction::builtin_kind() const noexcept {
+  if (!is_builtin_ || callback_ == nullptr || custom_callback_ != nullptr) {
+    return BuiltinScalarKind::Other;
+  }
+  if (callback_ == LengthFunction) {
+    return BuiltinScalarKind::Length;
+  }
+  if (callback_ == OctetLengthFunction) {
+    return BuiltinScalarKind::OctetLength;
+  }
+  if (callback_ == TypeofFunction) {
+    return BuiltinScalarKind::Typeof;
+  }
+  if (callback_ == SubstrFunction) {
+    return BuiltinScalarKind::Substr;
+  }
+  if (callback_ == InstrFunction) {
+    return BuiltinScalarKind::Instr;
+  }
+  if (callback_ == AbsFunction) {
+    return BuiltinScalarKind::Abs;
+  }
+  if (callback_ == math_string::SqrtFunction) {
+    return BuiltinScalarKind::Sqrt;
+  }
+  return BuiltinScalarKind::Other;
 }
 
 Result<std::optional<SqlValue>> ScalarFunction::InvokeColumnMetadata(SqlValueType type,

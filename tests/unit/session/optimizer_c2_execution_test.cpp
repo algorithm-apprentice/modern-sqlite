@@ -903,5 +903,129 @@ TEST(OptimizerC2ExecutionTest, VmHotExpressionDispatchSemantics) {
             }));
 }
 
+TEST(OptimizerC2ExecutionTest, VmScalarFastDispatchSemantics) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE sc_t("
+          "  id INTEGER PRIMARY KEY, s TEXT, b BLOB, r REAL, i INTEGER);"
+          "INSERT INTO sc_t VALUES "
+          "  (1, 'cat_005', X'010203', 4.0, -42),"
+          "  (2, 'αβγ_5', X'', 9.0, 0),"
+          "  (3, 'ab' || char(0) || 'cd', X'0000', -1.0, 7),"
+          "  (4, NULL, NULL, NULL, NULL);");
+
+  const auto query_text = [&](std::string_view sql) -> std::vector<std::string> {
+    std::vector<std::string> rows;
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return rows;
+    }
+    WriteStatement& st = *prep->statement;
+    while (true) {
+      auto step = st.Step();
+      EXPECT_TRUE(step.has_value()) << sql;
+      if (!step.has_value() || *step != WriteStep::Row) {
+        break;
+      }
+      std::string line;
+      for (std::size_t c = 0; c < st.row().size(); ++c) {
+        if (c > 0) {
+          line += "|";
+        }
+        const SqlValue& v = st.row()[c];
+        switch (v.type()) {
+          case SqlValueType::Null:
+            line += "NULL";
+            break;
+          case SqlValueType::Integer:
+            line += "I:" + std::to_string(*v.integer_value());
+            break;
+          case SqlValueType::Real: {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "R:%.12g", *v.real_value());
+            line += buf;
+            break;
+          }
+          case SqlValueType::Text:
+            line += "T:" + std::string(v.text_value()->bytes());
+            break;
+          case SqlValueType::Blob:
+            line += "B";
+            break;
+        }
+      }
+      rows.push_back(std::move(line));
+    }
+    EXPECT_TRUE(st.Finalize().has_value());
+    return rows;
+  };
+
+  // CallColumnScalar (length, octet_length, typeof) with UTF-8, embedded NUL, BLOB, NULL, REAL.
+  EXPECT_EQ(query_text("SELECT id, length(s), octet_length(s), length(b), typeof(r), typeof(s) "
+                       "FROM sc_t ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|I:7|I:7|I:3|T:real|T:text",
+                "I:2|I:5|I:8|I:0|T:real|T:text",
+                "I:3|I:2|I:5|I:2|T:real|T:text",
+                "I:4|NULL|NULL|NULL|T:null|T:null",
+            }));
+
+  // CallScalar (substr 2-arg/3-arg, positive & negative, UTF-8, NUL, instr, abs, sqrt, round,
+  // trim, hex) across multi-row scan.
+  EXPECT_EQ(query_text("SELECT id, substr(s, 1, 3), substr(s, 2), substr(s, -2, 2), "
+                       "instr(s, '5'), instr(s, ''), abs(i), sqrt(r), round(r / 3.0, 2) "
+                       "FROM sc_t ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|T:cat|T:at_005|T:05|I:7|I:1|I:42|R:2|R:1.33",
+                "I:2|T:αβγ|T:βγ_5|T:_5|I:5|I:1|I:0|R:3|R:3",
+                "I:3|T:ab|T:b|T:ab|I:0|I:1|I:7|NULL|R:-0.33",
+                "I:4|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL",
+            }));
+
+  // abs(INT64_MIN) must still raise integer overflow error.
+  {
+    auto prep = db.Prepare(Utf8View{"SELECT abs(-9223372036854775808);"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    auto step = prep->statement->Step();
+    EXPECT_FALSE(step.has_value());
+    [[maybe_unused]] const Status fin = prep->statement->Finalize();
+  }
+
+  // Zero-copy trim & hex on Text/Blob/Integer.
+  EXPECT_EQ(query_text("SELECT trim('  αβ  '), trim('xxcatxx', 'x'), hex('AB'), hex(b) "
+                       "FROM sc_t WHERE id = 1;"),
+            (std::vector<std::string>{"T:αβ|T:cat|T:4142|T:010203"}));
+
+  // Sign-bit preservation for abs(-0.0) and sqrt(-0.0) (verified via atan2; use -1.0 * 0.0 since
+  // SQLite record storage normalizes stored 0.0 to integer serial type 8), integer sqrt, +Inf,
+  // ALTER TABLE ADD COLUMN DEFAULT (FastRecordScalarKind::Missing), LEFT JOIN NULL row, and
+  // substr/instr embedded NUL & INT64_MAX bounds.
+  ExecSql(db,
+          "ALTER TABLE sc_t ADD COLUMN extra TEXT DEFAULT 'defval';"
+          "CREATE TABLE neg_zero(id INTEGER PRIMARY KEY, r REAL, i INTEGER);"
+          "INSERT INTO neg_zero VALUES (1, 0.0, 9), (2, 1e308 * 1e308, -4);");
+  EXPECT_EQ(query_text("SELECT id, atan2(abs(-1.0 * r), -1.0) < 0, "
+                       "atan2(sqrt(-1.0 * r), -1.0) < 0, sqrt(i), sqrt(r) "
+                       "FROM neg_zero ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|I:1|I:1|R:3|R:0",
+                "I:2|I:0|NULL|NULL|R:inf",
+            }));
+  EXPECT_EQ(query_text("SELECT id, length(extra), octet_length(extra), typeof(extra) "
+                       "FROM sc_t WHERE id = 1;"),
+            (std::vector<std::string>{"I:1|I:6|I:6|T:text"}));
+  EXPECT_EQ(query_text("SELECT a.id, length(b.s), typeof(b.s) "
+                       "FROM neg_zero a LEFT JOIN sc_t b ON b.id = a.id + 99 ORDER BY a.id;"),
+            (std::vector<std::string>{"I:1|NULL|T:null", "I:2|NULL|T:null"}));
+  EXPECT_EQ(query_text("SELECT substr(s, 9223372036854775807, 5), substr(s, 1, 0), "
+                       "substr(s, 1, 9223372036854775807), instr(s, 'cd'), instr(s, char(0)) "
+                       "FROM sc_t WHERE id = 3;"),
+            (std::vector<std::string>{"T:|T:|T:ab|I:4|I:3"}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

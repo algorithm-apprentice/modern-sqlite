@@ -1,5 +1,8 @@
+#include <bit>
+#include <cmath>
 #include <compare>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 #include "vm_internal.hpp"
@@ -61,6 +64,98 @@ using vm_detail::VmError;
     default:
       return false;
   }
+}
+
+[[nodiscard]] std::size_t CountSqliteUtf8Chars(std::string_view text) noexcept {
+  std::size_t offset = 0;
+  std::size_t count = 0;
+  while (offset < text.size()) {
+    const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+    if (first == 0U) {
+      break;
+    }
+    ++offset;
+    ++count;
+    if (first >= 0x80U) {
+      while (offset < text.size()) {
+        const auto cont = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+        if ((cont & 0xc0U) != 0x80U) {
+          break;
+        }
+        ++offset;
+      }
+    }
+  }
+  return count;
+}
+
+[[nodiscard]] std::size_t AdvanceSqliteUtf8Char(std::string_view text,
+                                                std::size_t offset) noexcept {
+  if (offset >= text.size()) {
+    return text.size();
+  }
+  const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+  ++offset;
+  if (first >= 0x80U) {
+    while (offset < text.size()) {
+      const auto cont = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+      if ((cont & 0xc0U) != 0x80U) {
+        break;
+      }
+      ++offset;
+    }
+  }
+  return offset;
+}
+
+[[nodiscard]] std::string_view SliceSqliteSubstrPositive(
+    std::string_view raw, std::int64_t start, std::optional<std::int64_t> length) noexcept {
+  if (const std::size_t nul = raw.find('\0'); nul != std::string_view::npos) {
+    raw.remove_suffix(raw.size() - nul);
+  }
+  const auto skip = static_cast<std::uint64_t>(start - 1);
+  if (skip >= raw.size()) {
+    return {};
+  }
+  std::size_t offset = 0;
+  for (std::uint64_t i = 0; i < skip && offset < raw.size(); ++i) {
+    offset = AdvanceSqliteUtf8Char(raw, offset);
+  }
+  const std::size_t begin_byte = offset;
+  if (begin_byte >= raw.size()) {
+    return {};
+  }
+  if (!length.has_value()) {
+    return std::string_view{raw.data() + begin_byte, raw.size() - begin_byte};
+  }
+  const auto take = static_cast<std::uint64_t>(*length);
+  for (std::uint64_t i = 0; i < take && offset < raw.size(); ++i) {
+    offset = AdvanceSqliteUtf8Char(raw, offset);
+  }
+  return std::string_view{raw.data() + begin_byte, offset - begin_byte};
+}
+
+[[nodiscard]] std::int64_t FindSqliteInstrText(std::string_view haystack,
+                                               std::string_view needle) noexcept {
+  if (needle.empty()) {
+    return 1;
+  }
+  std::int64_t char_index = 1;
+  std::size_t offset = 0;
+  while (offset < haystack.size()) {
+    const std::size_t found = haystack.find(needle, offset);
+    if (found == std::string_view::npos) {
+      return 0;
+    }
+    while (offset < found) {
+      offset = AdvanceSqliteUtf8Char(haystack, offset);
+      ++char_index;
+    }
+    if (offset == found) {
+      return char_index;
+    }
+  }
+  return 0;
 }
 }  // namespace
 
@@ -223,6 +318,14 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       std::is_same_v<std::variant_alternative_t<
                          static_cast<std::size_t>(InstructionKind::RealAffinity), Instruction>,
                      RealAffinityInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::CallScalar), Instruction>,
+                     CallScalarInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::CallColumnScalar), Instruction>,
+                     CallColumnScalarInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::OpenRead),
                                                 Instruction>,
@@ -1126,6 +1229,328 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               rt.has_fast_rowid = false;
               rt.fast_columns_ready = false;
               pc = instructions + op.next_target.value();
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      case InstructionKind::CallColumnScalar: {
+        const auto& op = std::get<CallColumnScalarInstruction>(instruction);
+        const auto addr = static_cast<std::uint32_t>(pc - instructions) - 1U;
+        if (addr < resolved_call_slots_.size()) {
+          const std::uint32_t slot = resolved_call_slots_[addr];
+          if (slot != vm_detail::kNoResolvedCallSlot) {
+            const vm_detail::ResolvedCall& call = resolved_calls_[slot];
+            if (call.is_pure_builtin && (call.builtin_kind == BuiltinScalarKind::Length ||
+                                         call.builtin_kind == BuiltinScalarKind::OctetLength ||
+                                         call.builtin_kind == BuiltinScalarKind::Typeof)) {
+              RuntimeCursor& rt = cursors_[op.cursor.value()];
+              if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+                const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
+                const CursorFieldSource& src = desc.fields[op.field.value()];
+                if (src.kind == CursorFieldSourceKind::RecordField) {
+                  bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
+                  if (!ready) {
+                    if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage);
+                        tbl != nullptr) {
+                      ByteView local{};
+                      std::int64_t rid = 0;
+                      if (tbl->TryBorrowLocalPayload(local, &rid)) {
+                        if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+                          rt.columns.Invalidate();
+                        }
+                        rt.row_bytes = local;
+                        rt.fast_rowid = rid;
+                        rt.column_cache_status = 0;
+                        rt.fast_row_counter = fast_row_epoch_;
+                        rt.has_fast_local_row = true;
+                        rt.has_fast_rowid = true;
+                        rt.fast_columns_ready = false;
+                        ready = true;
+                      }
+                    } else if (const auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage);
+                               idx != nullptr) {
+                      ByteView local{};
+                      if (idx->TryBorrowLocalPayload(local)) {
+                        if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+                          rt.columns.Invalidate();
+                        }
+                        rt.row_bytes = local;
+                        rt.column_cache_status = 0;
+                        rt.fast_row_counter = fast_row_epoch_;
+                        rt.has_fast_local_row = true;
+                        rt.has_fast_rowid = false;
+                        rt.fast_columns_ready = false;
+                        ready = true;
+                      }
+                    }
+                  }
+                  if (ready) {
+                    const bool already_reset =
+                        rt.fast_columns_ready || (rt.column_cache_status == column_cache_counter_);
+                    const bool use_inline = !already_reset && src.record_field <= 3U;
+                    const FastRecordScalar col =
+                        use_inline
+                            ? TryReadInlineRecordField(rt.row_bytes, src.record_field,
+                                                       allow_format4_ints)
+                            : rt.columns.TryReadLocalScalar(rt.row_bytes, src.record_field,
+                                                            already_reset, allow_format4_ints);
+                    if (col.kind != FastRecordScalarKind::Fallback &&
+                        col.kind != FastRecordScalarKind::Missing) {
+                      if (!use_inline) {
+                        rt.fast_columns_ready = true;
+                      }
+                      if (call.builtin_kind == BuiltinScalarKind::Length) {
+                        if (col.kind == FastRecordScalarKind::Null) {
+                          SqlValueAccess::SetNull(regs[op.argument.value()]);
+                          SqlValueAccess::SetNull(regs[op.output.value()]);
+                          continue;
+                        }
+                        if (col.kind == FastRecordScalarKind::Text &&
+                            col.bytes_value.size() <= limits_.maximum_value_bytes) {
+                          const std::size_t nchars =
+                              CountSqliteUtf8Chars(AsStringView(col.bytes_value));
+                          SqlValueAccess::SetNull(regs[op.argument.value()]);
+                          SqlValueAccess::SetInteger(regs[op.output.value()],
+                                                     static_cast<std::int64_t>(nchars));
+                          continue;
+                        }
+                        if (col.kind == FastRecordScalarKind::Blob &&
+                            col.bytes_value.size() <= limits_.maximum_value_bytes) {
+                          SqlValueAccess::SetNull(regs[op.argument.value()]);
+                          SqlValueAccess::SetInteger(
+                              regs[op.output.value()],
+                              static_cast<std::int64_t>(col.bytes_value.size()));
+                          continue;
+                        }
+                      } else if (call.builtin_kind == BuiltinScalarKind::OctetLength) {
+                        if (col.kind == FastRecordScalarKind::Null) {
+                          SqlValueAccess::SetNull(regs[op.argument.value()]);
+                          SqlValueAccess::SetNull(regs[op.output.value()]);
+                          continue;
+                        }
+                        if ((col.kind == FastRecordScalarKind::Text ||
+                             col.kind == FastRecordScalarKind::Blob) &&
+                            col.bytes_value.size() <= limits_.maximum_value_bytes) {
+                          SqlValueAccess::SetNull(regs[op.argument.value()]);
+                          SqlValueAccess::SetInteger(
+                              regs[op.output.value()],
+                              static_cast<std::int64_t>(col.bytes_value.size()));
+                          continue;
+                        }
+                      } else if (call.builtin_kind == BuiltinScalarKind::Typeof) {
+                        if ((col.kind != FastRecordScalarKind::Text &&
+                             col.kind != FastRecordScalarKind::Blob) ||
+                            col.bytes_value.size() <= limits_.maximum_value_bytes) {
+                          std::string_view type_name;
+                          switch (col.kind) {
+                            case FastRecordScalarKind::Null:
+                              type_name = "null";
+                              break;
+                            case FastRecordScalarKind::Integer:
+                              type_name = op.real_affinity ? "real" : "integer";
+                              break;
+                            case FastRecordScalarKind::Real:
+                              type_name = "real";
+                              break;
+                            case FastRecordScalarKind::Text:
+                              type_name = "text";
+                              break;
+                            case FastRecordScalarKind::Blob:
+                              type_name = "blob";
+                              break;
+                            case FastRecordScalarKind::Missing:
+                            case FastRecordScalarKind::Fallback:
+                              break;
+                          }
+                          if (type_name.size() <= limits_.maximum_value_bytes) {
+                            SqlValueAccess::SetNull(regs[op.argument.value()]);
+                            auto copied = SqlValueAccess::CopyText(regs[op.output.value()],
+                                                                   Utf8View{type_name});
+                            if (!copied.has_value()) {
+                              return fail_step(std::move(copied.error()));
+                            }
+                            continue;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        break;
+      }
+      case InstructionKind::CallScalar: {
+        const auto& op = std::get<CallScalarInstruction>(instruction);
+        const auto addr = static_cast<std::uint32_t>(pc - instructions) - 1U;
+        if (addr < resolved_call_slots_.size()) {
+          const std::uint32_t slot = resolved_call_slots_[addr];
+          if (slot != vm_detail::kNoResolvedCallSlot) {
+            const vm_detail::ResolvedCall& call = resolved_calls_[slot];
+            if (call.is_pure_builtin) {
+              const std::uint32_t arg_base = op.first_argument.value();
+              const std::uint32_t arg_count = op.argument_count;
+              switch (call.builtin_kind) {
+                case BuiltinScalarKind::Abs:
+                  if (arg_count == 1U) {
+                    const SqlValue& a0 = regs[arg_base];
+                    const SqlValueType t0 = a0.type();
+                    if (t0 == SqlValueType::Null) {
+                      SqlValueAccess::SetNull(regs[op.output.value()]);
+                      continue;
+                    }
+                    if (t0 == SqlValueType::Integer) {
+                      const std::int64_t v = SqlValueAccess::Integer(a0);
+                      if (v != std::numeric_limits<std::int64_t>::min()) {
+                        SqlValueAccess::SetInteger(regs[op.output.value()], v < 0 ? -v : v);
+                        continue;
+                      }
+                    } else if (t0 == SqlValueType::Real) {
+                      const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(a0));
+                      constexpr std::uint64_t kMagnitudeMask = 0x7fffffffffffffffULL;
+                      const std::uint64_t mag = bits & kMagnitudeMask;
+                      const auto abs_val = std::bit_cast<double>(mag != 0ULL ? mag : bits);
+                      SqlValueAccess::SetReal(regs[op.output.value()], abs_val);
+                      continue;
+                    }
+                  }
+                  break;
+                case BuiltinScalarKind::Sqrt:
+                  if (arg_count == 1U) {
+                    const SqlValue& a0 = regs[arg_base];
+                    const SqlValueType t0 = a0.type();
+                    if (t0 == SqlValueType::Null) {
+                      SqlValueAccess::SetNull(regs[op.output.value()]);
+                      continue;
+                    }
+                    if (t0 == SqlValueType::Real || t0 == SqlValueType::Integer) {
+                      const double d = t0 == SqlValueType::Real
+                                           ? SqlValueAccess::Real(a0)
+                                           : static_cast<double>(SqlValueAccess::Integer(a0));
+                      if (d < 0.0) {
+                        SqlValueAccess::SetNull(regs[op.output.value()]);
+                      } else {
+                        SqlValueAccess::SetReal(regs[op.output.value()], std::sqrt(d));
+                      }
+                      continue;
+                    }
+                  }
+                  break;
+                case BuiltinScalarKind::Length:
+                  if (arg_count == 1U) {
+                    const SqlValue& a0 = regs[arg_base];
+                    const SqlValueType t0 = a0.type();
+                    if (t0 == SqlValueType::Null) {
+                      SqlValueAccess::SetNull(regs[op.output.value()]);
+                      continue;
+                    }
+                    if (t0 == SqlValueType::Text) {
+                      const std::size_t nchars =
+                          CountSqliteUtf8Chars(SqlValueAccess::Text(a0).bytes());
+                      SqlValueAccess::SetInteger(regs[op.output.value()],
+                                                 static_cast<std::int64_t>(nchars));
+                      continue;
+                    }
+                    if (t0 == SqlValueType::Blob) {
+                      const std::size_t nbytes = SqlValueAccess::Blob(a0).size();
+                      SqlValueAccess::SetInteger(regs[op.output.value()],
+                                                 static_cast<std::int64_t>(nbytes));
+                      continue;
+                    }
+                  }
+                  break;
+                case BuiltinScalarKind::OctetLength:
+                  if (arg_count == 1U) {
+                    const SqlValue& a0 = regs[arg_base];
+                    const SqlValueType t0 = a0.type();
+                    if (t0 == SqlValueType::Null) {
+                      SqlValueAccess::SetNull(regs[op.output.value()]);
+                      continue;
+                    }
+                    if (t0 == SqlValueType::Text) {
+                      const std::size_t nbytes = SqlValueAccess::Text(a0).bytes().size();
+                      SqlValueAccess::SetInteger(regs[op.output.value()],
+                                                 static_cast<std::int64_t>(nbytes));
+                      continue;
+                    }
+                    if (t0 == SqlValueType::Blob) {
+                      const std::size_t nbytes = SqlValueAccess::Blob(a0).size();
+                      SqlValueAccess::SetInteger(regs[op.output.value()],
+                                                 static_cast<std::int64_t>(nbytes));
+                      continue;
+                    }
+                  }
+                  break;
+                case BuiltinScalarKind::Substr:
+                  if ((arg_count == 2U || arg_count == 3U) &&
+                      (op.output.value() < arg_base || op.output.value() >= arg_base + arg_count)) {
+                    const SqlValue& a0 = regs[arg_base];
+                    const SqlValue& a1 = regs[arg_base + 1U];
+                    const bool has_len = arg_count == 3U;
+                    if (a0.type() == SqlValueType::Null || a1.type() == SqlValueType::Null ||
+                        (has_len && regs[arg_base + 2U].type() == SqlValueType::Null)) {
+                      SqlValueAccess::SetNull(regs[op.output.value()]);
+                      continue;
+                    }
+                    if (a0.type() == SqlValueType::Text && a1.type() == SqlValueType::Integer &&
+                        (!has_len || regs[arg_base + 2U].type() == SqlValueType::Integer)) {
+                      const std::int64_t start = SqlValueAccess::Integer(a1);
+                      const std::optional<std::int64_t> len =
+                          has_len ? std::optional<std::int64_t>{SqlValueAccess::Integer(
+                                        regs[arg_base + 2U])}
+                                  : std::nullopt;
+                      if (start >= 1 && (!len.has_value() || *len >= 0)) {
+                        const std::string_view slice =
+                            SliceSqliteSubstrPositive(SqlValueAccess::Text(a0).bytes(), start, len);
+                        if (slice.size() <= limits_.maximum_value_bytes) {
+                          auto copied =
+                              SqlValueAccess::CopyText(regs[op.output.value()], Utf8View{slice});
+                          if (!copied.has_value()) {
+                            return fail_step(std::move(copied.error()));
+                          }
+                          continue;
+                        }
+                      }
+                    }
+                  }
+                  break;
+                case BuiltinScalarKind::Instr:
+                  if (arg_count == 2U) {
+                    const SqlValue& a0 = regs[arg_base];
+                    const SqlValue& a1 = regs[arg_base + 1U];
+                    if (a0.type() == SqlValueType::Null || a1.type() == SqlValueType::Null) {
+                      SqlValueAccess::SetNull(regs[op.output.value()]);
+                      continue;
+                    }
+                    if (a0.type() == SqlValueType::Text && a1.type() == SqlValueType::Text) {
+                      const std::int64_t found = FindSqliteInstrText(
+                          SqlValueAccess::Text(a0).bytes(), SqlValueAccess::Text(a1).bytes());
+                      SqlValueAccess::SetInteger(regs[op.output.value()], found);
+                      continue;
+                    }
+                  }
+                  break;
+                case BuiltinScalarKind::Typeof:
+                case BuiltinScalarKind::Other:
+                  break;
+              }
+              const std::span<const SqlValue> args =
+                  arg_count == 0U ? std::span<const SqlValue>{}
+                                  : std::span<const SqlValue>{regs + arg_base, arg_count};
+              const ScalarFunctionContext context(*call.collation,
+                                                  ByteCount{limits_.maximum_value_bytes});
+              auto value = call.function->Invoke(context, args);
+              if (!value.has_value()) {
+                return fail_step(std::move(value.error()));
+              }
+              auto stored = SetRegister(op.output, std::move(*value));
+              if (!stored.has_value()) {
+                return fail_step(std::move(stored.error()));
+              }
               continue;
             }
           }
