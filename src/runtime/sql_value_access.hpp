@@ -2,6 +2,7 @@
 #define MODERN_SQLITE_RUNTIME_SQL_VALUE_ACCESS_HPP_
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -140,6 +141,31 @@ class SqlValueAccess {
   [[nodiscard]] static bool IsStaticBorrow(const SqlValue& value) noexcept {
     return (value.flags_ & SqlValue::kFlagStaticBorrow) != 0U;
   }
+  [[nodiscard]] static bool IsEphemeralBorrow(const SqlValue& value) noexcept {
+    return (value.flags_ & SqlValue::kFlagEphemeralBorrow) != 0U;
+  }
+  // Ephemeral borrow valid strictly within the current cursor row / straight-line FastOp epoch.
+  // Unlike kFlagStaticBorrow, SqlValueAccess::Copy() always deep-copies kFlagEphemeralBorrow.
+  static void BorrowEphemeralText(SqlValue& destination, std::string_view source) noexcept {
+    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+      destination.ReleaseNonRetainedStorage();
+    }
+    destination.data_.text = source.data();
+    destination.size_ = source.size();
+    destination.type_ = SqlValueType::Text;
+    destination.flags_ = SqlValue::kFlagEphemeralBorrow;
+    destination.subtype_ = 0U;
+  }
+  static void BorrowEphemeralBlob(SqlValue& destination, ByteView source) noexcept {
+    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+      destination.ReleaseNonRetainedStorage();
+    }
+    destination.data_.blob = source.data();
+    destination.size_ = source.size();
+    destination.type_ = SqlValueType::Blob;
+    destination.flags_ = SqlValue::kFlagEphemeralBorrow;
+    destination.subtype_ = 0U;
+  }
   [[nodiscard]] static Result<MutableByteView> PrepareBytes(SqlValue& value,
                                                             ByteCount size) noexcept;
   static void CommitBytes(SqlValue& value, ByteCount size, SqlValueType type) noexcept;
@@ -148,6 +174,7 @@ class SqlValueAccess {
 
   // The source's byte owner must remain immutable and stable until the borrow ends.
   static void BorrowStable(SqlValue& destination, const SqlValue& source) noexcept {
+    assert(!IsEphemeralBorrow(source));
     if (&destination == &source) {
       return;
     }

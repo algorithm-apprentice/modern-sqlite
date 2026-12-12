@@ -574,6 +574,64 @@ TEST(SqlValue, StableBlobBorrowsPreserveLogicalBytesAndUnusedInternalStorage) {
   ExpectBlob(clone, bytes);
 }
 
+TEST(SqlValue, EphemeralBorrowsDeepCopyRejectNulCstrAndReleasePriorStorage) {
+  const std::string backing = "ephemeral_slice_payload_longer_than_sso";
+  const std::string_view slice(backing.data() + 10U, 5U);  // "slice" (not NUL-terminated!)
+
+  // 1. Over prior Retained storage: preserves retained capacity, clears subtype, rejects c_str().
+  SqlValue reg;
+  ASSERT_TRUE(SqlValueAccess::CopyText(reg, Utf8View{std::string(128, 'r')}).has_value());
+  reg.set_subtype(77U);
+  const std::size_t retained_cap = reg.owned_capacity_bytes();
+  SqlValueAccess::BorrowEphemeralText(reg, slice);
+  EXPECT_TRUE(SqlValueAccess::IsEphemeralBorrow(reg));
+  EXPECT_FALSE(SqlValueAccess::IsStaticBorrow(reg));
+  EXPECT_EQ(0U, reg.subtype());
+  EXPECT_EQ(nullptr, reg.nul_terminated_text_c_str());
+  EXPECT_EQ(slice.data(), reg.text_value()->data());
+  EXPECT_EQ(retained_cap, reg.owned_capacity_bytes());
+
+  // 2. Copy() to distinct destination ALWAYS deep-copies ephemeral text.
+  SqlValue copied;
+  ASSERT_TRUE(SqlValueAccess::Copy(copied, reg).has_value());
+  EXPECT_FALSE(SqlValueAccess::IsEphemeralBorrow(copied));
+  EXPECT_FALSE(SqlValueAccess::IsStaticBorrow(copied));
+  EXPECT_NE(slice.data(), copied.text_value()->data());
+  ExpectText(copied, "slice");
+  EXPECT_NE(nullptr, copied.nul_terminated_text_c_str());
+
+  // 3. Self-Copy(reg, reg) materializes ephemeral borrow into owned storage cleanly.
+  ASSERT_TRUE(SqlValueAccess::Copy(reg, reg).has_value());
+  EXPECT_FALSE(SqlValueAccess::IsEphemeralBorrow(reg));
+  EXPECT_NE(slice.data(), reg.text_value()->data());
+  ExpectText(reg, "slice");
+
+  // 4. Over prior String, ByteBuffer, and Pointer storage: releases cleanly without leaks.
+  bool pointer_destroyed = false;
+  SqlValue from_string = TextValue(std::string(128, 's'));
+  SqlValueAccess::BorrowEphemeralText(from_string, slice);
+  EXPECT_EQ(0U, from_string.owned_capacity_bytes());
+  EXPECT_EQ(nullptr, from_string.nul_terminated_text_c_str());
+
+  SqlValue from_blob = BlobValue(std::string(128, 'b'));
+  SqlValueAccess::BorrowEphemeralBlob(from_blob, AsBytes(slice));
+  EXPECT_TRUE(SqlValueAccess::IsEphemeralBorrow(from_blob));
+  EXPECT_EQ(0U, from_blob.owned_capacity_bytes());
+  EXPECT_EQ(AsBytes(slice).data(), from_blob.blob_value()->data());
+  SqlValue copied_blob;
+  ASSERT_TRUE(SqlValueAccess::Copy(copied_blob, from_blob).has_value());
+  EXPECT_FALSE(SqlValueAccess::IsEphemeralBorrow(copied_blob));
+  EXPECT_NE(AsBytes(slice).data(), copied_blob.blob_value()->data());
+  ExpectBlob(copied_blob, "slice");
+
+  SqlValue from_ptr =
+      SqlValue::Pointer(&pointer_destroyed, "flag", [](void* p) { *static_cast<bool*>(p) = true; });
+  SqlValueAccess::BorrowEphemeralText(from_ptr, slice);
+  EXPECT_TRUE(pointer_destroyed);
+  EXPECT_FALSE(from_ptr.has_pointer());
+  ExpectText(from_ptr, "slice");
+}
+
 TEST(SqlValue, NonstaticCopiesOwnBytesAndSelfCopiesPreserveStorage) {
   for (const bool blob : {false, true}) {
     const std::string bytes(256, 'x');

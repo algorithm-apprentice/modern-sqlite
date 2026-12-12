@@ -22,14 +22,17 @@ using vm_detail::IsPureValueInstruction;
 using vm_detail::kFastOpFlagBackward;
 using vm_detail::kFastOpFlagBinaryNonNumericCmp;
 using vm_detail::kFastOpFlagCallColUseCache;
+using vm_detail::kFastOpFlagCallScalarBorrow;
 using vm_detail::kFastOpFlagCmpJumpBinaryNonNumeric;
 using vm_detail::kFastOpFlagCmpJumpOnMatch;
 using vm_detail::kFastOpFlagCmpJumpOnNull;
+using vm_detail::kFastOpFlagReadFieldBorrow;
 using vm_detail::kFastOpFlagReadFieldRealAffinity;
 using vm_detail::kFastOpFlagReadFieldRecord;
 using vm_detail::kFastOpFlagReadFieldRowId;
 using vm_detail::kFastOpFlagReadFieldUseCache;
 using vm_detail::kNoResolvedCallSlot;
+using vm_detail::ResolvedCall;
 
 constexpr std::uint32_t kNoPc = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint16_t kMaxFastId = 65534U;
@@ -165,12 +168,18 @@ struct RegisterAnalysis {
   std::vector<std::uint32_t> min_read_bb;
   std::vector<std::uint32_t> max_read_bb;
   std::vector<std::uint8_t> disqualified_cse;
+  std::vector<std::uint8_t> disqualified_borrow;
 };
 
 // Exhaustively record every register write and read across all Instruction variants so that
-// constant hoisting (write_count == 1) and basic-block ReadField CSE are provably sound.
+// constant hoisting (write_count == 1), basic-block ReadField CSE, and ephemeral cursor-row
+// borrowing are provably sound.
 void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instruction& ins,
-                                 InstructionLocation loc, RegisterAnalysis& out) {
+                                 InstructionLocation loc,
+                                 std::span<const std::uint32_t> resolved_call_slots,
+                                 std::span<const ResolvedCall> resolved_calls,
+                                 std::span<const Collation* const> resolved_collations,
+                                 RegisterAnalysis& out) {
   const std::uint32_t pc = loc.pc;
   const std::uint32_t bb = loc.bb;
   const auto note_write = [&](RegisterId reg) noexcept {
@@ -197,11 +206,26 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
       }
     }
   };
-  const auto disqualify = [&](RegisterId reg) noexcept {
+  const auto disqualify_cse_only = [&](RegisterId reg) noexcept {
     const std::uint32_t r = reg.value();
     if (r < out.disqualified_cse.size()) {
       out.disqualified_cse[r] = 1U;
     }
+  };
+  const auto disqualify_cse_only_range = [&](RegisterId first, std::uint32_t count) noexcept {
+    for (std::uint32_t i = 0U; i < count; ++i) {
+      disqualify_cse_only(RegisterId{first.value() + i});
+    }
+  };
+  const auto disqualify_borrow = [&](RegisterId reg) noexcept {
+    const std::uint32_t r = reg.value();
+    if (r < out.disqualified_borrow.size()) {
+      out.disqualified_borrow[r] = 1U;
+    }
+  };
+  const auto disqualify = [&](RegisterId reg) noexcept {
+    disqualify_cse_only(reg);
+    disqualify_borrow(reg);
   };
   const auto disqualify_range = [&](RegisterId first, std::uint32_t count) noexcept {
     for (std::uint32_t i = 0U; i < count; ++i) {
@@ -251,6 +275,12 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
         } else if constexpr (std::is_same_v<Op, CompareInstruction>) {
           note_native_read(op.left);
           note_native_read(op.right);
+          const std::uint32_t coll_idx = op.collation.value();
+          if (coll_idx >= resolved_collations.size() ||
+              !IsBuiltinCollationPtr(resolved_collations[coll_idx])) {
+            disqualify_borrow(op.left);
+            disqualify_borrow(op.right);
+          }
           note_write(op.output);
         } else if constexpr (std::is_same_v<Op, JumpIfInstruction>) {
           note_native_read(op.input);
@@ -270,7 +300,15 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
           disqualify_range(op.first_value, op.value_count);
           note_write(op.output);
         } else if constexpr (std::is_same_v<Op, CallScalarInstruction>) {
-          disqualify_range(op.first_argument, op.argument_count);
+          const bool pure_fast_call = pc < resolved_call_slots.size() &&
+                                      op.argument_count <= kMaxFastId &&
+                                      resolved_call_slots[pc] != kNoResolvedCallSlot &&
+                                      resolved_calls[resolved_call_slots[pc]].is_pure_builtin;
+          if (pure_fast_call) {
+            disqualify_cse_only_range(op.first_argument, op.argument_count);
+          } else {
+            disqualify_range(op.first_argument, op.argument_count);
+          }
           note_write(op.output);
         } else if constexpr (std::is_same_v<Op, CallColumnScalarInstruction>) {
           note_write(op.argument);
@@ -594,11 +632,22 @@ void Vm::Impl::BuildFastOps() {
       .min_read_bb = std::vector<std::uint32_t>(nregs, std::numeric_limits<std::uint32_t>::max()),
       .max_read_bb = std::vector<std::uint32_t>(nregs, 0U),
       .disqualified_cse = std::vector<std::uint8_t>(nregs, 0U),
+      .disqualified_borrow = std::vector<std::uint8_t>(nregs, 0U),
   };
+  for (const CoroutineDescriptor& coro : program_->coroutines()) {
+    for (std::uint32_t i = 0U; i < coro.output_count; ++i) {
+      const std::uint32_t r = coro.first_output.value() + i;
+      if (r < nregs) {
+        reg_info.disqualified_cse[r] = 1U;
+        reg_info.disqualified_borrow[r] = 1U;
+      }
+    }
+  }
   std::vector<std::uint32_t> cursor_record_reads(program_->cursors().size(), 0U);
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
-    AnalyzeInstructionRegisters(*program_, insns[pc],
-                                InstructionLocation{.pc = pc, .bb = bb_of[pc]}, reg_info);
+    AnalyzeInstructionRegisters(
+        *program_, insns[pc], InstructionLocation{.pc = pc, .bb = bb_of[pc]}, resolved_call_slots_,
+        resolved_calls_, resolved_collations_, reg_info);
     if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[pc]); rf != nullptr) {
       const ReadCursorDescriptor& desc = program_->cursor(rf->cursor);
       if (desc.fields[rf->field.value()].kind == CursorFieldSourceKind::RecordField) {
@@ -713,6 +762,9 @@ void Vm::Impl::BuildFastOps() {
           if (const auto prev = LookupFieldCache(real_field_cache, cur_id, field_desc_id);
               prev.has_value() && can_cse_dup(out_r, 2U, bb_of[pc])) {
             reg_alias[out_r] = *prev;
+            if (reg_info.disqualified_borrow[out_r] != 0U) {
+              reg_info.disqualified_borrow[*prev] = 1U;
+            }
             pending_steps += 2U;
             fast_ops_.orig_to_fast_pc[pc + 1U] = static_cast<std::uint32_t>(fast_ops_.ops.size());
             ++pc;
@@ -750,6 +802,9 @@ void Vm::Impl::BuildFastOps() {
         if (const auto prev = LookupFieldCache(raw_field_cache, cur_id, field_desc_id);
             prev.has_value() && can_cse_dup(out_r, 1U, bb_of[pc])) {
           reg_alias[out_r] = *prev;
+          if (reg_info.disqualified_borrow[out_r] != 0U) {
+            reg_info.disqualified_borrow[*prev] = 1U;
+          }
           ++pending_steps;
           if (pending_steps >= kStepFlushThreshold) {
             flush_pending_steps(pc);
@@ -1197,6 +1252,272 @@ void Vm::Impl::BuildFastOps() {
       }
       default:
         break;
+    }
+  }
+  // Post-pass: mark single-epoch non-escaping ReadField and Substr FastOps for zero-copy
+  // ephemeral borrowing (kFlagEphemeralBorrow) directly into the pinned cursor leaf page.
+  const std::size_t nf = fast_ops_.ops.size();
+  if (nf > 0U && nregs > 0U) {
+    std::vector<std::uint8_t> fast_leaders(nf, 0U);
+    fast_leaders[0] = 1U;
+    // Propagate all original basic-block leaders (including jump targets of FallbackOrig
+    // instructions such as SeekRowId, SeekIndex, Once, Previous, Rewind, CheckIndexRange, etc.).
+    for (std::size_t orig_pc = 0U; orig_pc < n; ++orig_pc) {
+      if (is_leader[orig_pc] != 0U) {
+        const std::uint32_t target_fpc = fast_ops_.orig_to_fast_pc[orig_pc];
+        if (target_fpc < nf) {
+          fast_leaders[target_fpc] = 1U;
+        }
+      }
+    }
+    for (std::uint32_t fpc = 0U; fpc < nf; ++fpc) {
+      const FastOp& fop = fast_ops_.ops[fpc];
+      switch (fop.op) {
+        case FastOpCode::Jump:
+        case FastOpCode::JumpIfTrue:
+        case FastOpCode::JumpIfFalse:
+        case FastOpCode::JumpIfTrueOrNull:
+        case FastOpCode::JumpIfFalseOrNull:
+        case FastOpCode::JumpIfNull:
+        case FastOpCode::JumpIfNotNull:
+        case FastOpCode::JumpIfCmpEq:
+        case FastOpCode::JumpIfCmpNe:
+        case FastOpCode::JumpIfCmpLt:
+        case FastOpCode::JumpIfCmpLe:
+        case FastOpCode::JumpIfCmpGt:
+        case FastOpCode::JumpIfCmpGe:
+        case FastOpCode::JumpIfCmpIs:
+        case FastOpCode::JumpIfCmpIsNot:
+        case FastOpCode::Next:
+          if (fop.d < nf) {
+            fast_leaders[fop.d] = 1U;
+          }
+          if (static_cast<std::size_t>(fpc) + 1U < nf) {
+            fast_leaders[fpc + 1U] = 1U;
+          }
+          break;
+        case FastOpCode::ResultRow:
+        case FastOpCode::Halt:
+        case FastOpCode::FallbackOrig:
+          if (static_cast<std::size_t>(fpc) + 1U < nf) {
+            fast_leaders[fpc + 1U] = 1U;
+          }
+          break;
+        default:
+          break;
+      }
+    }
+
+    std::vector<std::uint32_t> fast_epoch(nf, 0U);
+    std::uint32_t cur_epoch = 0U;
+    for (std::uint32_t fpc = 0U; fpc < nf; ++fpc) {
+      const FastOp& fop = fast_ops_.ops[fpc];
+      if (fast_leaders[fpc] != 0U) {
+        ++cur_epoch;
+      }
+      bool barrier = false;
+      switch (fop.op) {
+        case FastOpCode::Next:
+        case FastOpCode::StepAggregate:
+        case FastOpCode::ResultRow:
+        case FastOpCode::Halt:
+        case FastOpCode::FallbackOrig:
+          barrier = true;
+          break;
+        case FastOpCode::CmpEq:
+        case FastOpCode::CmpNe:
+        case FastOpCode::CmpLt:
+        case FastOpCode::CmpLe:
+        case FastOpCode::CmpGt:
+        case FastOpCode::CmpGe:
+        case FastOpCode::CmpIs:
+        case FastOpCode::CmpIsNot:
+        case FastOpCode::JumpIfCmpEq:
+        case FastOpCode::JumpIfCmpNe:
+        case FastOpCode::JumpIfCmpLt:
+        case FastOpCode::JumpIfCmpLe:
+        case FastOpCode::JumpIfCmpGt:
+        case FastOpCode::JumpIfCmpGe:
+        case FastOpCode::JumpIfCmpIs:
+        case FastOpCode::JumpIfCmpIsNot: {
+          const auto& orig_cmp = std::get<CompareInstruction>(insns[fop.orig_pc]);
+          const std::uint32_t coll_idx = orig_cmp.collation.value();
+          barrier = coll_idx >= resolved_collations_.size() ||
+                    !IsBuiltinCollationPtr(resolved_collations_[coll_idx]);
+          break;
+        }
+        default:
+          break;
+      }
+      if (barrier) {
+        ++cur_epoch;
+        fast_epoch[fpc] = cur_epoch;
+        ++cur_epoch;
+      } else {
+        fast_epoch[fpc] = cur_epoch;
+      }
+    }
+
+    constexpr std::uint32_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> fast_write_count(nregs, 0U);
+    std::vector<std::uint32_t> fast_def_pc(nregs, kNoPc);
+    std::vector<std::uint32_t> fast_def_epoch(nregs, 0U);
+    std::vector<std::uint32_t> fast_read_count(nregs, 0U);
+    std::vector<std::uint32_t> fast_min_read_pc(nregs, kMaxU32);
+    std::vector<std::uint32_t> fast_min_read_epoch(nregs, kMaxU32);
+    std::vector<std::uint32_t> fast_max_read_epoch(nregs, 0U);
+
+    const auto note_fast_write = [&](std::uint32_t r, std::uint32_t fpc) noexcept {
+      if (r < nregs) {
+        ++fast_write_count[r];
+        fast_def_pc[r] = fpc;
+        fast_def_epoch[r] = fast_epoch[fpc];
+      }
+    };
+    const auto note_fast_read = [&](std::uint32_t r, std::uint32_t fpc) noexcept {
+      if (r < nregs) {
+        ++fast_read_count[r];
+        if (fpc < fast_min_read_pc[r]) {
+          fast_min_read_pc[r] = fpc;
+        }
+        const std::uint32_t ep = fast_epoch[fpc];
+        if (ep < fast_min_read_epoch[r]) {
+          fast_min_read_epoch[r] = ep;
+        }
+        if (ep > fast_max_read_epoch[r]) {
+          fast_max_read_epoch[r] = ep;
+        }
+      }
+    };
+
+    for (std::uint32_t fpc = 0U; fpc < nf; ++fpc) {
+      const FastOp& fop = fast_ops_.ops[fpc];
+      switch (fop.op) {
+        case FastOpCode::Add:
+        case FastOpCode::Subtract:
+        case FastOpCode::Multiply:
+        case FastOpCode::Divide:
+        case FastOpCode::Remainder:
+        case FastOpCode::BitwiseAnd:
+        case FastOpCode::BitwiseOr:
+        case FastOpCode::ShiftLeft:
+        case FastOpCode::ShiftRight:
+        case FastOpCode::LogicalAnd:
+        case FastOpCode::LogicalOr:
+        case FastOpCode::CmpEq:
+        case FastOpCode::CmpNe:
+        case FastOpCode::CmpLt:
+        case FastOpCode::CmpLe:
+        case FastOpCode::CmpGt:
+        case FastOpCode::CmpGe:
+        case FastOpCode::CmpIs:
+        case FastOpCode::CmpIsNot:
+          note_fast_read(fop.a, fpc);
+          note_fast_read(fop.b, fpc);
+          note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::Negate:
+        case FastOpCode::BitwiseNot:
+        case FastOpCode::LogicalNot:
+        case FastOpCode::Copy:
+        case FastOpCode::RealAffinity:
+          note_fast_read(fop.a, fpc);
+          note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::JumpIfCmpEq:
+        case FastOpCode::JumpIfCmpNe:
+        case FastOpCode::JumpIfCmpLt:
+        case FastOpCode::JumpIfCmpLe:
+        case FastOpCode::JumpIfCmpGt:
+        case FastOpCode::JumpIfCmpGe:
+        case FastOpCode::JumpIfCmpIs:
+        case FastOpCode::JumpIfCmpIsNot:
+          note_fast_read(fop.a, fpc);
+          note_fast_read(fop.b, fpc);
+          break;
+        case FastOpCode::JumpIfTrue:
+        case FastOpCode::JumpIfFalse:
+        case FastOpCode::JumpIfTrueOrNull:
+        case FastOpCode::JumpIfFalseOrNull:
+        case FastOpCode::JumpIfNull:
+        case FastOpCode::JumpIfNotNull:
+          note_fast_read(fop.a, fpc);
+          break;
+        case FastOpCode::LoadConstant:
+        case FastOpCode::LoadParameter:
+        case FastOpCode::ReadField:
+        case FastOpCode::ReadRowId:
+          note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::CallScalar:
+          for (std::uint32_t i = 0U; i < fop.b; ++i) {
+            note_fast_read(static_cast<std::uint32_t>(fop.a) + i, fpc);
+          }
+          note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::CallColumnScalar:
+          note_fast_write(fop.d, fpc);
+          note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::StepAggregate:
+          for (std::uint32_t i = 0U; i < fop.c; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
+            note_fast_read(r, fpc);
+            if (r < nregs) {
+              reg_info.disqualified_borrow[r] = 1U;
+            }
+          }
+          break;
+        case FastOpCode::ResultRow:
+          for (std::uint32_t i = 0U; i < fop.b; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.a) + i;
+            note_fast_read(r, fpc);
+            if (r < nregs) {
+              reg_info.disqualified_borrow[r] = 1U;
+            }
+          }
+          break;
+        case FastOpCode::Jump:
+        case FastOpCode::Next:
+        case FastOpCode::AddSteps:
+        case FastOpCode::Halt:
+        case FastOpCode::FallbackOrig:
+          break;
+      }
+    }
+
+    const auto can_borrow_reg = [&](std::uint32_t r, std::uint32_t fpc) noexcept -> bool {
+      return r < nregs && reg_info.disqualified_borrow[r] == 0U && reg_info.write_count[r] == 1U &&
+             fast_write_count[r] == 1U && fast_def_pc[r] == fpc && fast_read_count[r] > 0U &&
+             fast_min_read_pc[r] > fpc && fast_min_read_epoch[r] == fast_epoch[fpc] &&
+             fast_max_read_epoch[r] == fast_epoch[fpc];
+    };
+
+    std::vector<std::uint8_t> is_ephemeral_reg(nregs, 0U);
+    for (std::uint32_t fpc = 0U; fpc < nf; ++fpc) {
+      FastOp& fop = fast_ops_.ops[fpc];
+      if (fop.op == FastOpCode::ReadField) {
+        if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc)) {
+          fop.flags |= kFastOpFlagReadFieldBorrow;
+          is_ephemeral_reg[fop.c] = 1U;
+        }
+      } else if (fop.op == FastOpCode::CallScalar) {
+        const auto bkind = static_cast<BuiltinScalarKind>(fop.flags & 0x7FU);
+        if (bkind == BuiltinScalarKind::Substr && (fop.b == 2U || fop.b == 3U) &&
+            (fop.c < fop.a || fop.c >= static_cast<std::uint32_t>(fop.a) + fop.b) &&
+            can_borrow_reg(fop.c, fpc)) {
+          const std::uint32_t src = fop.a;
+          const bool src_immutable_after = src < nregs && reg_info.write_count[src] <= 1U &&
+                                           fast_write_count[src] <= 1U &&
+                                           (fast_write_count[src] == 0U || fast_def_pc[src] < fpc);
+          const bool src_alive_in_epoch = src < nregs && (is_ephemeral_reg[src] == 0U ||
+                                                          fast_def_epoch[src] == fast_epoch[fpc]);
+          if (src_immutable_after && src_alive_in_epoch) {
+            fop.flags |= kFastOpFlagCallScalarBorrow;
+            is_ephemeral_reg[fop.c] = 1U;
+          }
+        }
+      }
     }
   }
 }

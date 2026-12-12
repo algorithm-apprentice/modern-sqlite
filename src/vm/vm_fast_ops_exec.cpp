@@ -32,9 +32,11 @@ using vm_detail::IsPureValueInstruction;
 using vm_detail::kFastOpFlagBackward;
 using vm_detail::kFastOpFlagBinaryNonNumericCmp;
 using vm_detail::kFastOpFlagCallColUseCache;
+using vm_detail::kFastOpFlagCallScalarBorrow;
 using vm_detail::kFastOpFlagCmpJumpBinaryNonNumeric;
 using vm_detail::kFastOpFlagCmpJumpOnMatch;
 using vm_detail::kFastOpFlagCmpJumpOnNull;
+using vm_detail::kFastOpFlagReadFieldBorrow;
 using vm_detail::kFastOpFlagReadFieldRealAffinity;
 using vm_detail::kFastOpFlagReadFieldRecord;
 using vm_detail::kFastOpFlagReadFieldRowId;
@@ -974,10 +976,14 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                   rt.fast_columns_ready = true;
                 }
                 if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                  auto copied =
-                      SqlValueAccess::CopyText(regs[op.c], Utf8View{AsStringView(col.bytes_value)});
-                  if (!copied.has_value()) {
-                    return fail_step(op.orig_pc, std::move(copied.error()));
+                  if ((op.flags & kFastOpFlagReadFieldBorrow) != 0U) {
+                    SqlValueAccess::BorrowEphemeralText(regs[op.c], AsStringView(col.bytes_value));
+                  } else {
+                    auto copied = SqlValueAccess::CopyText(regs[op.c],
+                                                           Utf8View{AsStringView(col.bytes_value)});
+                    if (!copied.has_value()) {
+                      return fail_step(op.orig_pc, std::move(copied.error()));
+                    }
                   }
                   continue;
                 }
@@ -987,9 +993,13 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                   rt.fast_columns_ready = true;
                 }
                 if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                  auto copied = SqlValueAccess::CopyBlob(regs[op.c], col.bytes_value);
-                  if (!copied.has_value()) {
-                    return fail_step(op.orig_pc, std::move(copied.error()));
+                  if ((op.flags & kFastOpFlagReadFieldBorrow) != 0U) {
+                    SqlValueAccess::BorrowEphemeralBlob(regs[op.c], col.bytes_value);
+                  } else {
+                    auto copied = SqlValueAccess::CopyBlob(regs[op.c], col.bytes_value);
+                    if (!copied.has_value()) {
+                      return fail_step(op.orig_pc, std::move(copied.error()));
+                    }
                   }
                   continue;
                 }
@@ -1367,7 +1377,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
       }
       case FastOpCode::CallScalar: {
         const ResolvedCall& call = resolved_calls_[op.d];
-        const auto bkind = static_cast<BuiltinScalarKind>(op.flags);
+        const auto bkind = static_cast<BuiltinScalarKind>(op.flags & 0x7FU);
         const std::uint32_t arg_base = op.a;
         const std::uint32_t arg_count = op.b;
         switch (bkind) {
@@ -1478,9 +1488,13 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
                   const std::string_view slice =
                       SliceSqliteSubstrPositive(SqlValueAccess::Text(a0).bytes(), start, len);
                   if (slice.size() <= limits_.maximum_value_bytes) {
-                    auto copied = SqlValueAccess::CopyText(regs[op.c], Utf8View{slice});
-                    if (!copied.has_value()) {
-                      return fail_step(op.orig_pc, std::move(copied.error()));
+                    if ((op.flags & kFastOpFlagCallScalarBorrow) != 0U) {
+                      SqlValueAccess::BorrowEphemeralText(regs[op.c], slice);
+                    } else {
+                      auto copied = SqlValueAccess::CopyText(regs[op.c], Utf8View{slice});
+                      if (!copied.has_value()) {
+                        return fail_step(op.orig_pc, std::move(copied.error()));
+                      }
                     }
                     continue;
                   }
