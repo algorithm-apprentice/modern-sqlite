@@ -299,7 +299,8 @@ set(
     src/vm/vm_capabilities.cpp
     src/vm/vm_composite_kernels.cpp
     src/vm/vm_cursor_mutation.cpp
-    src/vm/vm_fast_ops.cpp
+    src/vm/vm_fast_ops_build.cpp
+    src/vm/vm_fast_ops_exec.cpp
     src/vm/vm_group_kernels.cpp
     src/vm/vm_join_filter_kernels.cpp
     src/vm/vm_point_analysis.cpp
@@ -1723,8 +1724,9 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_capabilities.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_composite_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_cursor_mutation.cpp"
-  "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops.hpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_build.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_fast_ops_exec.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_group_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_join_filter_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_point_analysis.cpp"

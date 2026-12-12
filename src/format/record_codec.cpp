@@ -802,9 +802,14 @@ Status RecordColumnLayout::Prepare(std::size_t field_count) noexcept try {
   if (field_count > kMaximumRecordFieldCount) {
     return std::unexpected(Misuse("column layout field count exceeds the structural limit"));
   }
-  if (fields_.size() != field_count) {
-    fields_.resize(field_count);
+  if (field_count > kInlineFieldCapacity) {
+    if (overflow_fields_.size() != field_count) {
+      overflow_fields_.resize(field_count);
+    }
+  } else if (!overflow_fields_.empty()) {
+    overflow_fields_.clear();
   }
+  prepared_count_ = field_count;
   Invalidate();
   return {};
 } catch (const std::bad_alloc&) {
@@ -836,9 +841,11 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
   if (!ready_) {
     return std::unexpected(Misuse("column layout requires a record"));
   }
-  if (index >= fields_.size()) {
+  if (index >= prepared_count_) {
     return std::unexpected(MakeError(ErrorCode::OutOfRange, "column field index is out of range"));
   }
+  Entry* const entries =
+      prepared_count_ <= kInlineFieldCapacity ? inline_fields_.data() : overflow_fields_.data();
   if (needs_header(index)) {
     if (header.size() < header_size_) {
       return std::unexpected(Corruption("column record header is truncated"));
@@ -855,7 +862,7 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
         return std::unexpected(Corruption("column serial type exceeds maximum record size"));
       }
       const auto code = static_cast<std::uint32_t>(decoded->value);
-      fields_[parsed] = Entry{.serial_type = code, .offset = static_cast<std::uint32_t>(offset)};
+      entries[parsed] = Entry{.serial_type = code, .offset = static_cast<std::uint32_t>(offset)};
       offset += SerialTypePayloadSize(code);
       position += decoded->bytes_consumed.value();
       ++parsed;
@@ -870,7 +877,7 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
   if (parsed_fields_ <= index) {
     return std::optional<RecordColumnField>{};
   }
-  const Entry& entry = fields_[index];
+  const Entry& entry = entries[index];
   return std::optional{RecordColumnField{
       .serial_type = entry.serial_type,
       .offset = ByteOffset{entry.offset},

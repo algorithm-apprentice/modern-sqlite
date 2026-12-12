@@ -1159,5 +1159,114 @@ TEST(OptimizerC2ExecutionTest, VmFastOpLicmCseAndFallbackSemantics) {
   }
 }
 
+TEST(OptimizerC2ExecutionTest, VmCompareJumpRealAggAndColumnCacheSemantics) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  // 1. Real KBN SUM/TOTAL/AVG fast path: int->real, real->int, real->text materialization, >2^53
+  // KBN cancellation compensation, +Inf/-Inf/NaN, NULL, empty table, and integer overflow.
+  // Use BLOB (NONE) affinity so '1.5' is stored verbatim as TEXT and forces fast_.approximate
+  // materialization into NumericAggregateState.
+  ExecSql(db,
+          "CREATE TABLE agg_mix(id INTEGER PRIMARY KEY, v BLOB);"
+          "INSERT INTO agg_mix VALUES "
+          "  (1, 9007199254740992), (2, 1), (3, 0.5), (4, -9007199254740992), "
+          "  (5, NULL), (6, '1.5');");
+  auto query_one_row = [&](std::string_view sql) -> std::string {
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return {};
+    }
+    WriteStatement& st = *prep->statement;
+    auto step = st.Step();
+    EXPECT_TRUE(step.has_value() && *step == WriteStep::Row) << sql;
+    std::string line;
+    for (std::size_t c = 0; c < st.row().size(); ++c) {
+      if (c > 0) line += "|";
+      const SqlValue& v = st.row()[c];
+      switch (v.type()) {
+        case SqlValueType::Null:
+          line += "NULL";
+          break;
+        case SqlValueType::Integer:
+          line += "I:" + std::to_string(*v.integer_value());
+          break;
+        case SqlValueType::Real: {
+          char buf[64];
+          std::snprintf(buf, sizeof(buf), "R:%.17g", *v.real_value());
+          line += buf;
+          break;
+        }
+        case SqlValueType::Text:
+          line += "T:" + std::string(v.text_value()->bytes());
+          break;
+        case SqlValueType::Blob:
+          line += "B";
+          break;
+      }
+    }
+    EXPECT_EQ(*st.Step(), WriteStep::Done);
+    EXPECT_TRUE(st.Finalize().has_value());
+    return line;
+  };
+  // Pure real + int->real + real->int without text fallback (ids 1..5): KBN preserves exact 1.5!
+  EXPECT_EQ(query_one_row("SELECT SUM(v), TOTAL(v), AVG(v) FROM agg_mix WHERE id <= 5;"),
+            "R:1.5|R:1.5|R:0.375");
+  // Confirm id=6 is genuinely stored as TEXT, then verify materialization from fast_.approximate.
+  EXPECT_EQ(query_one_row("SELECT typeof(v) FROM agg_mix WHERE id = 6;"), "T:text");
+  EXPECT_EQ(query_one_row("SELECT SUM(v), TOTAL(v) FROM agg_mix;"), "R:3|R:3");
+  // Empty set semantics.
+  EXPECT_EQ(query_one_row("SELECT SUM(v), TOTAL(v), AVG(v) FROM agg_mix WHERE id < 0;"),
+            "NULL|R:0|NULL");
+  // +Inf / -Inf / (+Inf + -Inf -> NULL) on fast_.approximate path.
+  ExecSql(db,
+          "CREATE TABLE inf_t(id INTEGER PRIMARY KEY, v REAL);"
+          "INSERT INTO inf_t VALUES (1, 1e308 * 1e308), (2, -1e308 * 1e308);");
+  EXPECT_EQ(query_one_row("SELECT SUM(v) FROM inf_t WHERE id = 1;"), "R:inf");
+  EXPECT_EQ(query_one_row("SELECT SUM(v), TOTAL(v) FROM inf_t;"), "NULL|NULL");
+  // Integer SUM overflow must fail with integer overflow, while TOTAL/AVG succeed as REAL.
+  ExecSql(db, "CREATE TABLE ovf(v INTEGER); INSERT INTO ovf VALUES (9223372036854775807), (1);");
+  EXPECT_EQ(query_one_row("SELECT TOTAL(v + 0) > 9e18, AVG(v + 0) > 4e18 FROM ovf;"), "I:1|I:1");
+  {
+    auto prep = db.Prepare(Utf8View{"SELECT SUM(v + 0) FROM ovf;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    auto step = prep->statement->Step();
+    EXPECT_FALSE(step.has_value());
+    [[maybe_unused]] const Status fin = prep->statement->Finalize();
+  }
+
+  // 2. RecordColumnLayout > 16 columns (overflow_fields_ path) + <= 16 columns (inline_fields_).
+  ExecSql(db,
+          "CREATE TABLE wide20(id INTEGER PRIMARY KEY, "
+          "  c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, "
+          "  c9 INT, c10 INT, c11 INT, c12 INT, c13 INT, c14 INT, c15 INT, "
+          "  c16 INT, c17 INT, c18 INT, c19 INT, c20 INT);"
+          "INSERT INTO wide20 VALUES "
+          "  (1, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20),"
+          "  (2, 2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40);");
+  EXPECT_EQ(query_one_row("SELECT SUM(c1 + c10 + c17 + c20) FROM wide20;"), "I:144");
+
+  // 3. Fused Compare+JumpIf (WHERE/AND/OR/CASE WHEN, IS/IS NOT NULL, NOCASE cold fallback,
+  // 64-bit integer vs 53-bit double precision boundary).
+  ExecSql(db,
+          "CREATE TABLE cj(id INTEGER PRIMARY KEY, a INT, r REAL, t TEXT);"
+          "INSERT INTO cj VALUES "
+          "  (1, 9007199254740993, 9007199254740992.0, 'Alpha'),"
+          "  (2, 10, 20.5, 'beta'),"
+          "  (3, NULL, NULL, 'ALPHA');");
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT id FROM cj WHERE a > r OR t = 'alpha' COLLATE NOCASE ORDER BY id;"),
+      (std::vector<std::int64_t>{1, 3}));
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT id FROM cj WHERE a IS NULL OR (a = 10 AND r > 20.0) ORDER BY id;"),
+      (std::vector<std::int64_t>{2, 3}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT CASE WHEN a IS NULL THEN 100 WHEN a > r THEN 200 ELSE 300 END "
+                        "FROM cj ORDER BY id;"),
+            (std::vector<std::int64_t>{200, 300, 100}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

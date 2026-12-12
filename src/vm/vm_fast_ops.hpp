@@ -9,8 +9,15 @@
 #include <vector>
 
 #include "modern_sqlite/bytecode/program.hpp"
+#include "modern_sqlite/runtime/collation.hpp"
+#include "modern_sqlite/runtime/function_registry.hpp"
 
 namespace modern_sqlite::vm_detail {
+
+[[nodiscard]] inline bool IsBuiltinCollationPtr(const Collation* collation) noexcept {
+  return collation == &BinaryCollation() || collation == &NoCaseCollation() ||
+         collation == &RTrimCollation();
+}
 
 [[nodiscard]] constexpr bool EvaluateOrdering(std::strong_ordering ordering,
                                               SqlComparison comparison) noexcept {
@@ -172,6 +179,14 @@ enum class FastOpCode : std::uint8_t {
   CmpGe,
   CmpIs,
   CmpIsNot,
+  JumpIfCmpEq,
+  JumpIfCmpNe,
+  JumpIfCmpLt,
+  JumpIfCmpLe,
+  JumpIfCmpGt,
+  JumpIfCmpGe,
+  JumpIfCmpIs,
+  JumpIfCmpIsNot,
   Jump,
   JumpIfTrue,
   JumpIfFalse,
@@ -197,9 +212,16 @@ enum class FastOpCode : std::uint8_t {
 
 inline constexpr std::uint8_t kFastOpFlagBackward = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagBinaryNonNumericCmp = 0x01U;
+inline constexpr std::uint8_t kFastOpFlagCmpJumpBinaryNonNumeric = 0x02U;
+inline constexpr std::uint8_t kFastOpFlagCmpJumpOnMatch = 0x04U;
+inline constexpr std::uint8_t kFastOpFlagCmpJumpOnNull = 0x08U;
 inline constexpr std::uint8_t kFastOpFlagReadFieldRecord = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagReadFieldRowId = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagReadFieldRealAffinity = 0x04U;
+inline constexpr std::uint8_t kFastOpFlagReadFieldUseCache = 0x08U;
+inline constexpr std::uint8_t kFastOpFlagCallColUseCache = 0x80U;
+static_assert((static_cast<std::uint32_t>(BuiltinScalarKind::Sqrt) << 1U) <
+              kFastOpFlagCallColUseCache);
 
 struct FastOp {
   FastOpCode op = FastOpCode::Halt;

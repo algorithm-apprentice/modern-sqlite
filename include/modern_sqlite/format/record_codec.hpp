@@ -382,11 +382,38 @@ class RecordColumnLayout final {
   RecordColumnLayout() = default;
   RecordColumnLayout(const RecordColumnLayout&) = delete;
   RecordColumnLayout& operator=(const RecordColumnLayout&) = delete;
-  RecordColumnLayout(RecordColumnLayout&&) noexcept = default;
-  RecordColumnLayout& operator=(RecordColumnLayout&&) noexcept = default;
+  RecordColumnLayout(RecordColumnLayout&& other) noexcept
+      : inline_fields_(other.inline_fields_),
+        overflow_fields_(std::move(other.overflow_fields_)),
+        prepared_count_(other.prepared_count_),
+        payload_size_(other.payload_size_),
+        header_size_(other.header_size_),
+        header_offset_(other.header_offset_),
+        data_offset_(other.data_offset_),
+        parsed_fields_(other.parsed_fields_),
+        ready_(other.ready_) {
+    other.prepared_count_ = 0U;
+    other.Invalidate();
+  }
+  RecordColumnLayout& operator=(RecordColumnLayout&& other) noexcept {
+    if (this != &other) {
+      inline_fields_ = other.inline_fields_;
+      overflow_fields_ = std::move(other.overflow_fields_);
+      prepared_count_ = other.prepared_count_;
+      payload_size_ = other.payload_size_;
+      header_size_ = other.header_size_;
+      header_offset_ = other.header_offset_;
+      data_offset_ = other.data_offset_;
+      parsed_fields_ = other.parsed_fields_;
+      ready_ = other.ready_;
+      other.prepared_count_ = 0U;
+      other.Invalidate();
+    }
+    return *this;
+  }
 
   [[nodiscard]] Status Prepare(std::size_t field_count) noexcept;
-  [[nodiscard]] std::size_t prepared_field_count() const noexcept { return fields_.size(); }
+  [[nodiscard]] std::size_t prepared_field_count() const noexcept { return prepared_count_; }
   void Invalidate() noexcept {
     payload_size_ = 0;
     header_size_ = 0;
@@ -429,12 +456,14 @@ class RecordColumnLayout final {
     } else if (!ready_) {
       return {};
     }
-    if (index >= fields_.size()) {
+    if (index >= prepared_count_) {
       if (!already_reset) {
         Invalidate();
       }
       return {};
     }
+    Entry* const entries =
+        prepared_count_ <= kInlineFieldCapacity ? inline_fields_.data() : overflow_fields_.data();
     if (parsed_fields_ <= index && header_offset_ < header_size_) {
       std::uint32_t pos = header_offset_;
       std::uint32_t parsed = parsed_fields_;
@@ -450,7 +479,7 @@ class RecordColumnLayout final {
         }
         const std::uint32_t sz = st >= 12U ? static_cast<std::uint32_t>((st - 12U) >> 1U)
                                            : RecordSmallSerialTypeByteSize(st);
-        fields_[parsed] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
+        entries[parsed] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
         offset += sz;
         ++pos;
         ++parsed;
@@ -468,7 +497,7 @@ class RecordColumnLayout final {
     if (parsed_fields_ <= index) {
       return FastRecordScalar{.kind = FastRecordScalarKind::Missing};
     }
-    const Entry& e = fields_[index];
+    const Entry& e = entries[index];
     const std::uint32_t st = e.serial_type;
     if (st == 0U) {
       return FastRecordScalar{.kind = FastRecordScalarKind::Null};
@@ -497,12 +526,16 @@ class RecordColumnLayout final {
   }
 
  private:
+  static constexpr std::size_t kInlineFieldCapacity = 16U;
+
   struct Entry {
     std::uint32_t serial_type = 0;
     std::uint32_t offset = 0;
   };
 
-  std::vector<Entry> fields_;
+  std::array<Entry, kInlineFieldCapacity> inline_fields_{};
+  std::vector<Entry> overflow_fields_;
+  std::size_t prepared_count_ = 0;
   std::uint32_t payload_size_ = 0;
   std::uint32_t header_size_ = 0;
   std::uint32_t header_offset_ = 0;

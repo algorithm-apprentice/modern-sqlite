@@ -1508,6 +1508,9 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
           } else if constexpr (std::is_same_v<State, NumericAggregateState>) {
             auto& num = std::get<NumericAggregateState>(impl->payload);
             num.integer_sum = state.fast_.value;
+            num.real_sum = state.fast_.real_sum;
+            num.error = state.fast_.real_error;
+            num.approximate = state.fast_.approximate;
             num.count = state.fast_.count;
           } else if constexpr (std::is_same_v<State, MinMaxAggregateState>) {
             if (state.fast_.has_value) {
@@ -1639,17 +1642,38 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
             result = SqlValue::Integer(state.fast_.count);
             break;
           case Kind::Sum:
-            result = state.fast_.count == 0 ? SqlValue{} : SqlValue::Integer(state.fast_.value);
+            if (state.fast_.count == 0) {
+              result = SqlValue{};
+            } else if (state.fast_.approximate) {
+              const double sum_val = std::isfinite(state.fast_.real_error)
+                                         ? state.fast_.real_sum + state.fast_.real_error
+                                         : state.fast_.real_sum;
+              result = SqlValue::Real(sum_val);
+            } else {
+              result = SqlValue::Integer(state.fast_.value);
+            }
             break;
-          case Kind::Total:
-            result = SqlValue::Real(
-                state.fast_.count == 0 ? 0.0 : static_cast<double>(state.fast_.value));
+          case Kind::Total: {
+            const double total_val = state.fast_.count == 0 ? 0.0
+                                     : state.fast_.approximate
+                                         ? (std::isfinite(state.fast_.real_error)
+                                                ? state.fast_.real_sum + state.fast_.real_error
+                                                : state.fast_.real_sum)
+                                         : static_cast<double>(state.fast_.value);
+            result = SqlValue::Real(total_val);
             break;
+          }
           case Kind::Average:
-            result = state.fast_.count == 0
-                         ? SqlValue{}
-                         : SqlValue::Real(static_cast<double>(state.fast_.value) /
-                                          static_cast<double>(state.fast_.count));
+            if (state.fast_.count == 0) {
+              result = SqlValue{};
+            } else {
+              const double total_val = state.fast_.approximate
+                                           ? (std::isfinite(state.fast_.real_error)
+                                                  ? state.fast_.real_sum + state.fast_.real_error
+                                                  : state.fast_.real_sum)
+                                           : static_cast<double>(state.fast_.value);
+              result = SqlValue::Real(total_val / static_cast<double>(state.fast_.count));
+            }
             break;
           case Kind::Minimum:
           case Kind::Maximum:
@@ -1841,14 +1865,36 @@ Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
           case Kind::Count:
             return SqlValue::Integer(state.fast_.count);
           case Kind::Sum:
-            return state.fast_.count == 0 ? SqlValue{} : SqlValue::Integer(state.fast_.value);
-          case Kind::Total:
-            return SqlValue::Real(state.fast_.count == 0 ? 0.0
-                                                         : static_cast<double>(state.fast_.value));
-          case Kind::Average:
-            return state.fast_.count == 0 ? SqlValue{}
-                                          : SqlValue::Real(static_cast<double>(state.fast_.value) /
-                                                           static_cast<double>(state.fast_.count));
+            if (state.fast_.count == 0) {
+              return SqlValue{};
+            }
+            if (state.fast_.approximate) {
+              const double sum_val = std::isfinite(state.fast_.real_error)
+                                         ? state.fast_.real_sum + state.fast_.real_error
+                                         : state.fast_.real_sum;
+              return SqlValue::Real(sum_val);
+            }
+            return SqlValue::Integer(state.fast_.value);
+          case Kind::Total: {
+            const double total_val = state.fast_.count == 0 ? 0.0
+                                     : state.fast_.approximate
+                                         ? (std::isfinite(state.fast_.real_error)
+                                                ? state.fast_.real_sum + state.fast_.real_error
+                                                : state.fast_.real_sum)
+                                         : static_cast<double>(state.fast_.value);
+            return SqlValue::Real(total_val);
+          }
+          case Kind::Average: {
+            if (state.fast_.count == 0) {
+              return SqlValue{};
+            }
+            const double total_val = state.fast_.approximate
+                                         ? (std::isfinite(state.fast_.real_error)
+                                                ? state.fast_.real_sum + state.fast_.real_error
+                                                : state.fast_.real_sum)
+                                         : static_cast<double>(state.fast_.value);
+            return SqlValue::Real(total_val / static_cast<double>(state.fast_.count));
+          }
           case Kind::Minimum:
           case Kind::Maximum:
             return state.fast_.has_value ? SqlValue::Integer(state.fast_.value) : SqlValue{};
