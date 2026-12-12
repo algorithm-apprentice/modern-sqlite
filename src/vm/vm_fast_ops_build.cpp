@@ -23,9 +23,11 @@ using vm_detail::kFastOpFlagBackward;
 using vm_detail::kFastOpFlagBinaryNonNumericCmp;
 using vm_detail::kFastOpFlagCallColUseCache;
 using vm_detail::kFastOpFlagCallScalarBorrow;
+using vm_detail::kFastOpFlagCheckHashJoinEmptyBack;
 using vm_detail::kFastOpFlagCmpJumpBinaryNonNumeric;
 using vm_detail::kFastOpFlagCmpJumpOnMatch;
 using vm_detail::kFastOpFlagCmpJumpOnNull;
+using vm_detail::kFastOpFlagHashJoinPure;
 using vm_detail::kFastOpFlagReadFieldBorrow;
 using vm_detail::kFastOpFlagReadFieldRealAffinity;
 using vm_detail::kFastOpFlagReadFieldRecord;
@@ -99,6 +101,7 @@ void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t
                              std::is_same_v<Op, NextSorterInstruction> ||
                              std::is_same_v<Op, NextTopNInstruction> ||
                              std::is_same_v<Op, NextHashGroupInstruction> ||
+                             std::is_same_v<Op, NextHashJoinInstruction> ||
                              std::is_same_v<Op, NextRelationInstruction> ||
                              std::is_same_v<Op, NextRelationPrefixInstruction>) {
           mark(op.next_target);
@@ -108,6 +111,7 @@ void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t
           mark_next();
         } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction> ||
                              std::is_same_v<Op, SeekIndexInstruction> ||
+                             std::is_same_v<Op, ProbeHashJoinInstruction> ||
                              std::is_same_v<Op, SeekRelationPrefixInstruction>) {
           mark(op.missing_target);
           mark_next();
@@ -123,7 +127,8 @@ void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t
         } else if constexpr (std::is_same_v<Op, ContainsRelationInstruction>) {
           mark(op.found_target);
           mark_next();
-        } else if constexpr (std::is_same_v<Op, CheckRelationLookupInstruction>) {
+        } else if constexpr (std::is_same_v<Op, CheckRelationLookupInstruction> ||
+                             std::is_same_v<Op, CheckHashJoinInstruction>) {
           mark(op.ready_target);
           mark(op.empty_target);
           mark_next();
@@ -182,6 +187,7 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
                                  std::span<const ResolvedCall> resolved_calls,
                                  std::span<const Collation* const> resolved_collations,
                                  std::span<const vm_detail::ResolvedHashGroupConfig> hash_groups,
+                                 std::span<const vm_detail::ResolvedHashJoinConfig> hash_joins,
                                  RegisterAnalysis& out) {
   const std::uint32_t pc = loc.pc;
   const std::uint32_t bb = loc.bb;
@@ -254,6 +260,7 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
                              std::is_same_v<Op, ReadSorterFieldInstruction> ||
                              std::is_same_v<Op, ReadTopNFieldInstruction> ||
                              std::is_same_v<Op, ReadHashGroupFieldInstruction> ||
+                             std::is_same_v<Op, ReadHashJoinFieldInstruction> ||
                              std::is_same_v<Op, ReadRelationFieldInstruction> ||
                              std::is_same_v<Op, FinalizeAggregateInstruction> ||
                              std::is_same_v<Op, CreateTableRootInstruction> ||
@@ -342,6 +349,26 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
             disqualify_cse_only_range(op.first_value, op.value_count);
           } else {
             disqualify_range(op.first_value, op.value_count);
+          }
+        } else if constexpr (std::is_same_v<Op, BuildHashJoinInstruction>) {
+          const std::uint32_t hj_id = op.hash_join.value();
+          const bool pure_hj = hj_id < hash_joins.size() && op.first_value.value() <= kMaxFastId &&
+                               op.value_count <= kMaxFastId && hj_id <= kMaxFastId &&
+                               hash_joins[hj_id].all_keys_builtin_collation;
+          if (pure_hj) {
+            disqualify_cse_only_range(op.first_value, op.value_count);
+          } else {
+            disqualify_range(op.first_value, op.value_count);
+          }
+        } else if constexpr (std::is_same_v<Op, ProbeHashJoinInstruction>) {
+          const std::uint32_t hj_id = op.hash_join.value();
+          const bool pure_hj = hj_id < hash_joins.size() && op.first_key.value() <= kMaxFastId &&
+                               op.key_count <= kMaxFastId && hj_id <= kMaxFastId &&
+                               hash_joins[hj_id].all_keys_builtin_collation;
+          if (pure_hj) {
+            disqualify_cse_only_range(op.first_key, op.key_count);
+          } else {
+            disqualify_range(op.first_key, op.key_count);
           }
         } else if constexpr (std::is_same_v<Op, InsertSorterInstruction> ||
                              std::is_same_v<Op, InsertTopNInstruction> ||
@@ -480,6 +507,12 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
                              std::is_same_v<Op, RewindHashGroupInstruction> ||
                              std::is_same_v<Op, NextHashGroupInstruction> ||
                              std::is_same_v<Op, CloseHashGroupInstruction> ||
+                             std::is_same_v<Op, OpenHashJoinInstruction> ||
+                             std::is_same_v<Op, CheckHashJoinInstruction> ||
+                             std::is_same_v<Op, SealHashJoinInstruction> ||
+                             std::is_same_v<Op, NextHashJoinInstruction> ||
+                             std::is_same_v<Op, NullHashJoinInstruction> ||
+                             std::is_same_v<Op, CloseHashJoinInstruction> ||
                              std::is_same_v<Op, OpenRelationInstruction> ||
                              std::is_same_v<Op, RewindRelationInstruction> ||
                              std::is_same_v<Op, NextRelationInstruction> ||
@@ -673,7 +706,7 @@ void Vm::Impl::BuildFastOps() {
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
     AnalyzeInstructionRegisters(
         *program_, insns[pc], InstructionLocation{.pc = pc, .bb = bb_of[pc]}, resolved_call_slots_,
-        resolved_calls_, resolved_collations_, hash_group_configs_, reg_info);
+        resolved_calls_, resolved_collations_, hash_group_configs_, hash_join_configs_, reg_info);
     if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[pc]); rf != nullptr) {
       const ReadCursorDescriptor& desc = program_->cursor(rf->cursor);
       if (desc.fields[rf->field.value()].kind == CursorFieldSourceKind::RecordField) {
@@ -1226,6 +1259,152 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
+    } else if (const auto* aff = std::get_if<ApplyAffinityInstruction>(&ins); aff != nullptr) {
+      if (aff->input.value() <= kMaxFastId && aff->output.value() <= kMaxFastId) {
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::ApplyAffinity,
+            .flags = static_cast<std::uint8_t>(aff->affinity),
+            .a = static_cast<std::uint16_t>(aff->input.value()),
+            .b = 0U,
+            .c = static_cast<std::uint16_t>(aff->output.value()),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
+        }
+        continue;
+      }
+    } else if (const auto* chj = std::get_if<CheckHashJoinInstruction>(&ins); chj != nullptr) {
+      if (chj->hash_join.value() <= kMaxFastId && chj->ready_target.value() <= kMaxFastId) {
+        ++pending_steps;
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::CheckHashJoin,
+            .flags = 0U,
+            .a = static_cast<std::uint16_t>(chj->hash_join.value()),
+            .b = static_cast<std::uint16_t>(chj->ready_target.value()),
+            .c = pending_steps,
+            .d = chj->empty_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* bhj = std::get_if<BuildHashJoinInstruction>(&ins); bhj != nullptr) {
+      if (bhj->hash_join.value() <= kMaxFastId && bhj->first_value.value() <= kMaxFastId &&
+          bhj->value_count <= kMaxFastId) {
+        const bool pure_hj = hash_join_configs_[bhj->hash_join.value()].all_keys_builtin_collation;
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::BuildHashJoin,
+            .flags = pure_hj ? kFastOpFlagHashJoinPure : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(bhj->hash_join.value()),
+            .b = static_cast<std::uint16_t>(bhj->first_value.value()),
+            .c = static_cast<std::uint16_t>(bhj->value_count),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        if (!pure_hj) {
+          raw_field_cache.clear();
+          real_field_cache.clear();
+        }
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
+        }
+        continue;
+      }
+    } else if (const auto* phj = std::get_if<ProbeHashJoinInstruction>(&ins); phj != nullptr) {
+      if (phj->hash_join.value() <= kMaxFastId && phj->first_key.value() <= kMaxFastId &&
+          phj->key_count <= kMaxFastId) {
+        const bool pure_hj = hash_join_configs_[phj->hash_join.value()].all_keys_builtin_collation;
+        // Flush pending steps (including this probe) BEFORE emitting the branch so miss jumps
+        // never drop step counts.
+        ++pending_steps;
+        flush_pending_steps(pc);
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::ProbeHashJoin,
+            .flags = pure_hj ? kFastOpFlagHashJoinPure : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(phj->hash_join.value()),
+            .b = static_cast<std::uint16_t>(phj->first_key.value()),
+            .c = static_cast<std::uint16_t>(phj->key_count),
+            .d = phj->missing_target.value(),
+            .orig_pc = pc,
+        });
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* nhj = std::get_if<NextHashJoinInstruction>(&ins); nhj != nullptr) {
+      if (nhj->hash_join.value() <= kMaxFastId) {
+        const bool pure_hj = hash_join_configs_[nhj->hash_join.value()].all_keys_builtin_collation;
+        ++pending_steps;
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::NextHashJoin,
+            .flags = pure_hj ? kFastOpFlagHashJoinPure : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(nhj->hash_join.value()),
+            .b = pending_steps,
+            .c = 0U,
+            .d = nhj->next_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* rhj = std::get_if<ReadHashJoinFieldInstruction>(&ins); rhj != nullptr) {
+      if (rhj->hash_join.value() <= kMaxFastId && rhj->field <= kMaxFastId &&
+          rhj->output.value() <= kMaxFastId) {
+        std::uint8_t flags = 0U;
+        bool fused_real = false;
+        if (pc + 1U < n && is_leader[pc + 1U] == 0U) {
+          if (const auto* real_aff_ins = std::get_if<RealAffinityInstruction>(&insns[pc + 1U]);
+              real_aff_ins != nullptr && real_aff_ins->input == rhj->output &&
+              real_aff_ins->output == rhj->output) {
+            flags |= kFastOpFlagReadFieldRealAffinity;
+            fused_real = true;
+          }
+        }
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::ReadHashJoinField,
+            .flags = flags,
+            .a = static_cast<std::uint16_t>(rhj->hash_join.value()),
+            .b = static_cast<std::uint16_t>(rhj->field),
+            .c = static_cast<std::uint16_t>(rhj->output.value()),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        ++pending_steps;
+        if (fused_real) {
+          fast_ops_.orig_to_fast_pc[pc + 1U] = static_cast<std::uint32_t>(fast_ops_.ops.size());
+          ++pending_steps;
+          ++pc;
+        }
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
+        }
+        continue;
+      }
+    } else if (const auto* nl = std::get_if<NullHashJoinInstruction>(&ins); nl != nullptr) {
+      if (nl->hash_join.value() <= kMaxFastId) {
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::NullHashJoin,
+            .flags = nl->enabled ? std::uint8_t{1U} : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(nl->hash_join.value()),
+            .b = 0U,
+            .c = 0U,
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
+        }
+        continue;
+      }
     } else if (const auto* row = std::get_if<ResultRowInstruction>(&ins); row != nullptr) {
       if (row->count <= kMaxFastId) {
         ++pending_steps;
@@ -1300,11 +1479,35 @@ void Vm::Impl::BuildFastOps() {
       case FastOpCode::JumpIfCmpGe:
       case FastOpCode::JumpIfCmpIs:
       case FastOpCode::JumpIfCmpIsNot:
-      case FastOpCode::Next: {
+      case FastOpCode::Next:
+      case FastOpCode::ProbeHashJoin:
+      case FastOpCode::NextHashJoin: {
         const std::uint32_t target = fast_ops_.orig_to_fast_pc[fop.d];
         fop.d = target;
         if (target <= fpc) {
           fop.flags |= kFastOpFlagBackward;
+        }
+        break;
+      }
+      case FastOpCode::CheckHashJoin: {
+        const std::uint32_t ready_target = fast_ops_.orig_to_fast_pc[fop.b];
+        const std::uint32_t empty_target = fast_ops_.orig_to_fast_pc[fop.d];
+        if (ready_target > kMaxFastId) {
+          fop.op = FastOpCode::FallbackOrig;
+          fop.flags = 0U;
+          fop.a = fop.c;
+          fop.b = 0U;
+          fop.c = 0U;
+          fop.d = 0U;
+        } else {
+          fop.b = static_cast<std::uint16_t>(ready_target);
+          fop.d = empty_target;
+          if (ready_target <= fpc) {
+            fop.flags |= kFastOpFlagBackward;
+          }
+          if (empty_target <= fpc) {
+            fop.flags |= kFastOpFlagCheckHashJoinEmptyBack;
+          }
         }
         break;
       }
@@ -1347,6 +1550,19 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::JumpIfCmpIs:
         case FastOpCode::JumpIfCmpIsNot:
         case FastOpCode::Next:
+        case FastOpCode::ProbeHashJoin:
+        case FastOpCode::NextHashJoin:
+          if (fop.d < nf) {
+            fast_leaders[fop.d] = 1U;
+          }
+          if (static_cast<std::size_t>(fpc) + 1U < nf) {
+            fast_leaders[fpc + 1U] = 1U;
+          }
+          break;
+        case FastOpCode::CheckHashJoin:
+          if (fop.b < nf) {
+            fast_leaders[fop.b] = 1U;
+          }
           if (fop.d < nf) {
             fast_leaders[fop.d] = 1U;
           }
@@ -1376,6 +1592,9 @@ void Vm::Impl::BuildFastOps() {
       bool barrier = false;
       switch (fop.op) {
         case FastOpCode::Next:
+        case FastOpCode::ProbeHashJoin:
+        case FastOpCode::NextHashJoin:
+        case FastOpCode::NullHashJoin:
         case FastOpCode::StepAggregate:
         case FastOpCode::ResultRow:
         case FastOpCode::Halt:
@@ -1384,6 +1603,9 @@ void Vm::Impl::BuildFastOps() {
           break;
         case FastOpCode::StepHashGroup:
           barrier = (fop.flags == 0U);
+          break;
+        case FastOpCode::BuildHashJoin:
+          barrier = ((fop.flags & kFastOpFlagHashJoinPure) == 0U);
           break;
         case FastOpCode::CmpEq:
         case FastOpCode::CmpNe:
@@ -1485,6 +1707,13 @@ void Vm::Impl::BuildFastOps() {
           note_fast_read(fop.a, fpc);
           note_fast_write(fop.c, fpc);
           break;
+        case FastOpCode::ApplyAffinity:
+          note_fast_read(fop.a, fpc);
+          if (fop.a < nregs) {
+            reg_info.disqualified_borrow[fop.a] = 1U;
+          }
+          note_fast_write(fop.c, fpc);
+          break;
         case FastOpCode::JumpIfCmpEq:
         case FastOpCode::JumpIfCmpNe:
         case FastOpCode::JumpIfCmpLt:
@@ -1508,6 +1737,7 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::LoadParameter:
         case FastOpCode::ReadField:
         case FastOpCode::ReadRowId:
+        case FastOpCode::ReadHashJoinField:
           note_fast_write(fop.c, fpc);
           break;
         case FastOpCode::CallScalar:
@@ -1537,6 +1767,20 @@ void Vm::Impl::BuildFastOps() {
               reg_info.disqualified_borrow[r] = 1U;
             }
           }
+          break;
+        case FastOpCode::BuildHashJoin:
+        case FastOpCode::ProbeHashJoin:
+          for (std::uint32_t i = 0U; i < fop.c; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
+            note_fast_read(r, fpc);
+            if ((fop.flags & kFastOpFlagHashJoinPure) == 0U && r < nregs) {
+              reg_info.disqualified_borrow[r] = 1U;
+            }
+          }
+          break;
+        case FastOpCode::CheckHashJoin:
+        case FastOpCode::NextHashJoin:
+        case FastOpCode::NullHashJoin:
           break;
         case FastOpCode::ResultRow:
           for (std::uint32_t i = 0U; i < fop.b; ++i) {
@@ -1568,6 +1812,11 @@ void Vm::Impl::BuildFastOps() {
       FastOp& fop = fast_ops_.ops[fpc];
       if (fop.op == FastOpCode::ReadField) {
         if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc)) {
+          fop.flags |= kFastOpFlagReadFieldBorrow;
+          is_ephemeral_reg[fop.c] = 1U;
+        }
+      } else if (fop.op == FastOpCode::ReadHashJoinField) {
+        if (can_borrow_reg(fop.c, fpc)) {
           fop.flags |= kFastOpFlagReadFieldBorrow;
           is_ephemeral_reg[fop.c] = 1U;
         }

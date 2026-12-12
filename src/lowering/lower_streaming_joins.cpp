@@ -337,6 +337,9 @@ LoweringResult<void> PlanLowerer::EmitRightJoinKey(const StreamingCorePlan& core
 }
 
 LoweringResult<void> PlanLowerer::EmitJoinedNullRow(const JoinedSourcePlan& source, bool enabled) {
+  if (source.hash_join.has_value()) {
+    return Append(NullHashJoinInstruction{.hash_join = *source.hash_join, .enabled = enabled});
+  }
   if (auto driver = Append(NullRowInstruction{
           .cursor = AssumeValue(source.cursor),
           .enabled = enabled,
@@ -353,7 +356,7 @@ LoweringResult<void> PlanLowerer::EmitJoinedNullRow(const JoinedSourcePlan& sour
 LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
     const JoinedSourcePlan& source, const PhysicalAutomaticIndexNode& automatic) {
   if (!source.construction_cursor.has_value() || !source.construction_record_first.has_value() ||
-      !source.automatic_relation.has_value()) {
+      (!source.automatic_relation.has_value() && !source.hash_join.has_value())) {
     return std::unexpected(
         InternalFailure("automatic index construction resources are incomplete"));
   }
@@ -429,12 +432,23 @@ LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
       !rowid.has_value()) {
     return rowid;
   }
-  auto inserted = ConvertProgramResult(
-      AssumeValue(builder_).EmitInsertRelation(*source.automatic_relation, first, field + 1U,
-                                               RelationInsertMode::KeepExisting, *advance),
-      "unable to insert automatic covering record");
-  if (!inserted.has_value()) {
-    return std::unexpected(std::move(inserted.error()));
+  if (source.hash_join.has_value()) {
+    if (auto built = Append(BuildHashJoinInstruction{
+            .hash_join = *source.hash_join,
+            .first_value = first,
+            .value_count = field + 1U,
+        });
+        !built.has_value()) {
+      return built;
+    }
+  } else {
+    auto inserted = ConvertProgramResult(
+        AssumeValue(builder_).EmitInsertRelation(*source.automatic_relation, first, field + 1U,
+                                                 RelationInsertMode::KeepExisting, *advance),
+        "unable to insert automatic covering record");
+    if (!inserted.has_value()) {
+      return std::unexpected(std::move(inserted.error()));
+    }
   }
   if (auto bound = BindLabel(*advance); !bound.has_value()) {
     return bound;
@@ -450,6 +464,9 @@ LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
   if (auto closed = Append(CloseCursorInstruction{.cursor = cursor}); !closed.has_value()) {
     return closed;
   }
+  if (source.hash_join.has_value()) {
+    return Append(SealHashJoinInstruction{.hash_join = *source.hash_join});
+  }
   return Append(SealRelationInstruction{.relation = *source.automatic_relation});
 }
 
@@ -459,7 +476,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
                                                  std::optional<TopNId> ordered_top_n,
                                                  std::optional<JoinedLoopFrame>& opened) {
   const JoinedSourcePlan& source = core.joined_sources[depth];
-  if (source.access == nullptr || !source.cursor.has_value()) {
+  if (source.access == nullptr || (!source.cursor.has_value() && !source.hash_join.has_value())) {
     return std::unexpected(InternalFailure("joined loop has no source cursor"));
   }
   const auto* lookup = std::get_if<PhysicalRowIdLookupNode>(&source.access->payload);
@@ -592,7 +609,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
     }
     advance = *label;
   }
-  const CursorId cursor = *source.cursor;
+  const CursorId cursor = source.cursor.value_or(CursorId{0});
   std::uint32_t end_key_count = 0;
   std::optional<Label> in_loop;
   std::optional<Label> in_advance;
@@ -682,8 +699,8 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       }
     }
   } else if (automatic != nullptr) {
-    if (!source.automatic_relation.has_value() || !source.access_key_first.has_value() ||
-        source.access_key_capacity == 0U) {
+    if ((!source.automatic_relation.has_value() && !source.hash_join.has_value()) ||
+        !source.access_key_first.has_value() || source.access_key_capacity == 0U) {
       return std::unexpected(InternalFailure("automatic lookup resources are incomplete"));
     }
     auto check = CreateLabel();
@@ -697,9 +714,13 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
     if (auto bound = BindLabel(*check); !bound.has_value()) {
       return bound;
     }
-    auto checked = ConvertProgramResult(
-        AssumeValue(builder_).EmitCheckRelationLookup(*source.automatic_relation, *ready, *done),
-        "unable to check automatic lookup readiness");
+    auto checked = source.hash_join.has_value()
+                       ? ConvertProgramResult(AssumeValue(builder_).EmitCheckHashJoin(
+                                                  *source.hash_join, *ready, *done),
+                                              "unable to check automatic hash-join readiness")
+                       : ConvertProgramResult(AssumeValue(builder_).EmitCheckRelationLookup(
+                                                  *source.automatic_relation, *ready, *done),
+                                              "unable to check automatic lookup readiness");
     if (!checked.has_value()) {
       return std::unexpected(std::move(checked.error()));
     }
@@ -720,9 +741,14 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
     if (!count.has_value()) {
       return std::unexpected(std::move(count.error()));
     }
-    auto sought = ConvertProgramResult(AssumeValue(builder_).EmitSeekRelationPrefix(
-                                           cursor, *source.access_key_first, *count, *done),
-                                       "unable to position automatic lookup");
+    auto sought =
+        source.hash_join.has_value()
+            ? ConvertProgramResult(AssumeValue(builder_).EmitProbeHashJoin(
+                                       *source.hash_join, *source.access_key_first, *count, *done),
+                                   "unable to probe automatic hash-join")
+            : ConvertProgramResult(AssumeValue(builder_).EmitSeekRelationPrefix(
+                                       cursor, *source.access_key_first, *count, *done),
+                                   "unable to position automatic lookup");
     if (!sought.has_value()) {
       return std::unexpected(std::move(sought.error()));
     }
@@ -1003,7 +1029,7 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
   const auto& ordered_rejected = loop.ordered_rejected;
   const auto& positioned_end = loop.positioned_end;
   const auto& null_scan = loop.null_scan;
-  const CursorId cursor = AssumeValue(source.cursor);
+  const CursorId cursor = source.cursor.value_or(CursorId{0});
   if (advance.has_value()) {
     if (auto bound = BindLabel(*advance); !bound.has_value()) {
       return bound;
@@ -1049,10 +1075,14 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
         return finished;
       }
     } else if (automatic != nullptr) {
-      auto next = ConvertProgramResult(
-          AssumeValue(builder_).EmitNextRelationPrefix(cursor, AssumeValue(source.access_key_first),
-                                                       source.access_key_capacity, *row),
-          "unable to advance automatic lookup prefix");
+      auto next = source.hash_join.has_value()
+                      ? ConvertProgramResult(
+                            AssumeValue(builder_).EmitNextHashJoin(*source.hash_join, *row),
+                            "unable to advance automatic hash-join")
+                      : ConvertProgramResult(AssumeValue(builder_).EmitNextRelationPrefix(
+                                                 cursor, AssumeValue(source.access_key_first),
+                                                 source.access_key_capacity, *row),
+                                             "unable to advance automatic lookup prefix");
       if (!next.has_value()) {
         return std::unexpected(std::move(next.error()));
       }
@@ -1081,15 +1111,7 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
     if (auto bound = BindLabel(*ordered_rejected); !bound.has_value()) {
       return bound;
     }
-    if (source.table_cursor.has_value()) {
-      if (auto cleared =
-              Append(NullRowInstruction{.cursor = *source.table_cursor, .enabled = false});
-          !cleared.has_value()) {
-        return cleared;
-      }
-    }
-    if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
-        !cleared.has_value()) {
+    if (auto cleared = EmitJoinedNullRow(source, false); !cleared.has_value()) {
       return cleared;
     }
     if (loop.in_done_reset.has_value()) {
@@ -1287,9 +1309,11 @@ LoweringResult<void> PlanLowerer::EmitJoinedSourceClose(const StreamingCorePlan&
         return closed;
       }
     }
-    if (auto closed = Append(CloseCursorInstruction{.cursor = AssumeValue(source.cursor)});
-        !closed.has_value()) {
-      return closed;
+    if (source.cursor.has_value()) {
+      if (auto closed = Append(CloseCursorInstruction{.cursor = *source.cursor});
+          !closed.has_value()) {
+        return closed;
+      }
     }
     if (source.in_relation.has_value()) {
       if (auto closed = Append(CloseRelationInstruction{.relation = *source.in_relation});
@@ -1299,6 +1323,12 @@ LoweringResult<void> PlanLowerer::EmitJoinedSourceClose(const StreamingCorePlan&
     }
     if (source.automatic_relation.has_value()) {
       if (auto closed = Append(CloseRelationInstruction{.relation = *source.automatic_relation});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
+    if (source.hash_join.has_value()) {
+      if (auto closed = Append(CloseHashJoinInstruction{.hash_join = *source.hash_join});
           !closed.has_value()) {
         return closed;
       }

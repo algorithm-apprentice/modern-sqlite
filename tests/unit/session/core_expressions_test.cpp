@@ -2672,5 +2672,216 @@ TEST(CoreExpressionsTest, HashGroupAggregateSemanticsAndHybridSpillMerge) {
   EXPECT_EQ(SqlValueType::Null, filter_sc[1][2].type());
 }
 
+TEST(CoreExpressionsTest, HashJoinSemanticsDuplicatesLeftJoinSubtypesAndSpill) {
+  const auto text_bytes = [](const SqlValue& value) -> std::string_view {
+    const auto text = value.text_value();
+    return text.has_value() ? text->bytes() : std::string_view{};
+  };
+
+  // Run the exact same suite in BOTH in-memory mode (:memory:) AND forced 4 KiB File spill!
+  for (const bool force_spill : {false, true}) {
+    SCOPED_TRACE(force_spill ? "spilled" : "in_memory");
+    const TempDatabase run_db("hj_spilled");
+    WriteSessionOptions opts;
+    opts.temporary_storage = TemporaryStorageOptions{
+        .mode = force_spill ? TemporaryStoreMode::File : TemporaryStoreMode::Memory,
+        .sorter_memory_threshold = force_spill ? ByteCount{4096} : ByteCount{16U << 20U},
+    };
+    auto session = Must(
+        WriteSession::Open(force_spill ? run_db.path().string() : std::string{":memory:"}, opts));
+
+    // 1. Empty build / empty outer + INNER vs LEFT JOIN.
+    Exec(session, "CREATE TABLE l_e(id INT, k INT);");
+    Exec(session, "CREATE TABLE r_e(id INT, k INT, v INT);");
+    Exec(session, "INSERT INTO l_e VALUES (1, 10), (2, 20);");
+    EXPECT_TRUE(Query(session, "SELECT l.id, r.v FROM l_e l JOIN r_e r ON l.k = r.k;").empty());
+    const auto left_empty =
+        Query(session, "SELECT l.id, r.v FROM l_e l LEFT JOIN r_e r ON l.k = r.k ORDER BY l.id;");
+    ASSERT_EQ(2U, left_empty.size());
+    EXPECT_EQ(SqlValueType::Null, left_empty[0][1].type());
+    EXPECT_EQ(SqlValueType::Null, left_empty[1][1].type());
+    EXPECT_TRUE(Query(session, "SELECT r.id, l.id FROM r_e r JOIN l_e l ON r.k = l.k;").empty());
+
+    // 2. Numeric equivalence (1 = 1.0, 0 = -0.0, INT64_MIN, INT64_MAX != 9223372036854775808.0)
+    //    on BOTH int-only build table (FastIntSlot) AND mixed int/real build table!
+    Exec(session, "CREATE TABLE n_int(id INT, k);");
+    Exec(session, "CREATE TABLE n_probe(id INT, k);");
+    Exec(session,
+         "INSERT INTO n_int VALUES "
+         "(1, -9223372036854775808), (2, 0), (3, 1), (4, 9223372036854775807);");
+    Exec(session,
+         "INSERT INTO n_probe VALUES "
+         "(10, -9223372036854775808.0), (20, -0.0), (30, 1.0), "
+         "(40, 9223372036854775808.0), (50, NULL);");
+    // Pin n_int as the inner build table via LEFT JOIN so FastIntSlot int-only probing is
+    // strictly exercised for 1.0/-0.0/INT64_MIN/INT64_MAX/NULL!
+    const auto num_int_join = Query(
+        session, "SELECT p.id, b.id FROM n_probe p LEFT JOIN n_int b ON b.k = p.k ORDER BY p.id;");
+    ASSERT_EQ(5U, num_int_join.size());
+    EXPECT_EQ(10, num_int_join[0][0].integer_value());
+    EXPECT_EQ(1, num_int_join[0][1].integer_value());
+    EXPECT_EQ(20, num_int_join[1][0].integer_value());
+    EXPECT_EQ(2, num_int_join[1][1].integer_value());
+    EXPECT_EQ(30, num_int_join[2][0].integer_value());
+    EXPECT_EQ(3, num_int_join[2][1].integer_value());
+    EXPECT_EQ(40, num_int_join[3][0].integer_value());
+    EXPECT_EQ(SqlValueType::Null, num_int_join[3][1].type());
+    EXPECT_EQ(50, num_int_join[4][0].integer_value());
+    EXPECT_EQ(SqlValueType::Null, num_int_join[4][1].type());
+
+    // Mixed int/real/NULL build table: '=' rejects NULL, 'IS' matches NULL IS NULL!
+    Exec(session, "CREATE TABLE n_mix(id INT, k);");
+    Exec(session, "INSERT INTO n_mix VALUES (1, 1.0), (2, -0.0), (3, NULL);");
+    const auto mix_eq =
+        Query(session, "SELECT p.id, b.id FROM n_probe p JOIN n_mix b ON p.k = b.k ORDER BY p.id;");
+    ASSERT_EQ(2U, mix_eq.size());
+    EXPECT_EQ(20, mix_eq[0][0].integer_value());
+    EXPECT_EQ(30, mix_eq[1][0].integer_value());
+    const auto mix_is = Query(
+        session, "SELECT p.id, b.id FROM n_probe p JOIN n_mix b ON p.k IS b.k ORDER BY p.id;");
+    ASSERT_EQ(3U, mix_is.size());
+    EXPECT_EQ(50, mix_is[2][0].integer_value());
+    EXPECT_EQ(3, mix_is[2][1].integer_value());
+
+    // 3. NOCASE with embedded NULs + RTRIM + duplicates in build scan order + JSON subtype across
+    //    150 padded rows (exceeds 4 KiB budget when force_spill == true!).
+    Exec(session, "CREATE TABLE j_build(seq INT, k TEXT, v TEXT);");
+    Exec(session, "CREATE TABLE j_outer(id INT, k TEXT);");
+    Exec(session, "BEGIN;");
+    {
+      auto ins = Must(session.Prepare(Utf8View{"INSERT INTO j_build VALUES(?1, ?2, ?3);"}));
+      ASSERT_TRUE(ins.statement.has_value());
+      const std::string nul_a = std::string("a") + '\0' + std::string(40, 'x');
+      const std::string nul_short = std::string("a") + '\0';
+      // Two duplicate build rows for embedded-NUL key to test exact build-order duplicate chain!
+      ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(1)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Text(nul_a)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(3, SqlValue::Text("[1]")).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+      ASSERT_TRUE(ins.statement->Reset().has_value());
+      ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(2)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Text(nul_a)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(3, SqlValue::Text("[2]")).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+      ASSERT_TRUE(ins.statement->Reset().has_value());
+      ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(3)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Text(nul_short)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(3, SqlValue::Text("[3]")).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+      ASSERT_TRUE(ins.statement->Reset().has_value());
+      for (int i = 0; i < 150; ++i) {
+        const std::string k = "key_" + std::to_string(1000 + i) + "_" + std::string(36, 'p');
+        ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(100 + i)).has_value());
+        ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Text(k)).has_value());
+        ASSERT_TRUE(
+            ins.statement->Bind(3, SqlValue::Text("[" + std::to_string(i) + "]")).has_value());
+        ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+        ASSERT_TRUE(ins.statement->Reset().has_value());
+      }
+      ASSERT_TRUE(ins.statement->Finalize().has_value());
+    }
+    {
+      auto ins = Must(session.Prepare(Utf8View{"INSERT INTO j_outer VALUES(?1, ?2);"}));
+      ASSERT_TRUE(ins.statement.has_value());
+      const std::string nul_probe = std::string("A") + '\0' + std::string(40, 'y');
+      ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(1)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Text(nul_probe)).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+      ASSERT_TRUE(ins.statement->Reset().has_value());
+      const std::string last_k = "KEY_1149_" + std::string(36, 'P');
+      ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(2)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Text(last_k)).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+      ASSERT_TRUE(ins.statement->Reset().has_value());
+      ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(3)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Text("no_match")).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+      ASSERT_TRUE(ins.statement->Finalize().has_value());
+    }
+    Exec(session, "COMMIT;");
+
+    const auto nc_join = Query(session,
+                               "SELECT o.id, b.seq, json_array(json(b.v)) "
+                               "FROM j_outer o LEFT JOIN j_build b ON b.k = o.k COLLATE NOCASE;");
+    ASSERT_EQ(4U, nc_join.size());
+    EXPECT_EQ(1, nc_join[0][0].integer_value());
+    EXPECT_EQ(1, nc_join[0][1].integer_value());
+    EXPECT_EQ("[[1]]", text_bytes(nc_join[0][2]));
+    EXPECT_EQ(1, nc_join[1][0].integer_value());
+    EXPECT_EQ(2, nc_join[1][1].integer_value());
+    EXPECT_EQ("[[2]]", text_bytes(nc_join[1][2]));
+    EXPECT_EQ(2, nc_join[2][0].integer_value());
+    EXPECT_EQ(249, nc_join[2][1].integer_value());
+    EXPECT_EQ("[[149]]", text_bytes(nc_join[2][2]));
+    EXPECT_EQ(3, nc_join[3][0].integer_value());
+    EXPECT_EQ(SqlValueType::Null, nc_join[3][1].type());
+    EXPECT_EQ("[null]", text_bytes(nc_join[3][2]));
+
+    // 4. RTRIM + multi-key + 3-way JOIN + HashGroup + EXPLAIN verification.
+    Exec(session, "CREATE TABLE rt_a(k1 TEXT, k2 INT, v INT);");
+    Exec(session, "CREATE TABLE rt_b(k1 TEXT, k2 INT, grp INT, w INT);");
+    Exec(session, "CREATE TABLE rt_c(grp INT, z INT);");
+    Exec(session, "INSERT INTO rt_a VALUES ('ab  ', 1, 10), ('ab', 1, 20), ('cd', 2, 30);");
+    Exec(session, "INSERT INTO rt_b VALUES ('ab', 1, 7, 5), ('cd   ', 2, 8, 9);");
+    Exec(session, "INSERT INTO rt_c VALUES (7, 100), (8, 200);");
+    const auto three_way =
+        Query(session,
+              "SELECT b.grp, count(*), sum(a.v + b.w + c.z) "
+              "FROM rt_a a JOIN rt_b b ON b.k1 = a.k1 COLLATE RTRIM AND b.k2 = a.k2 "
+              "JOIN rt_c c ON c.grp = b.grp GROUP BY b.grp ORDER BY b.grp;");
+    ASSERT_EQ(2U, three_way.size());
+    EXPECT_EQ(7, three_way[0][0].integer_value());
+    EXPECT_EQ(2, three_way[0][1].integer_value());
+    EXPECT_EQ(240, three_way[0][2].integer_value());
+    EXPECT_EQ(8, three_way[1][0].integer_value());
+    EXPECT_EQ(1, three_way[1][1].integer_value());
+    EXPECT_EQ(239, three_way[1][2].integer_value());
+
+    const auto explain = Query(
+        session, "EXPLAIN SELECT a.v, b.w FROM rt_a a JOIN rt_b b ON b.k1 = a.k1 AND b.k2 = a.k2;");
+    bool saw_open_hj = false;
+    bool saw_probe_hj = false;
+    for (const auto& r : explain) {
+      if (r.size() >= 2U && r[1].type() == SqlValueType::Text) {
+        if (text_bytes(r[1]) == "open_hash_join") {
+          saw_open_hj = true;
+        } else if (text_bytes(r[1]) == "probe_hash_join") {
+          saw_probe_hj = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_open_hj);
+    EXPECT_TRUE(saw_probe_hj);
+
+    // 5. Correlated native UNION scalar & EXISTS subqueries referencing outer HashJoin column
+    //    and rowid (cross-coroutine ReadHashJoinField capture).
+    const auto corr_union =
+        Query(session,
+              "SELECT a.v, b.grp, "
+              "(SELECT c.z FROM rt_c c WHERE c.grp = b.grp "
+              " UNION "
+              " SELECT b.rowid FROM rt_c c WHERE c.grp = b.grp "
+              " ORDER BY 1 LIMIT 1), "
+              "EXISTS(SELECT 1 FROM rt_c c WHERE c.grp = b.grp "
+              "       UNION "
+              "       SELECT 1 FROM rt_c d WHERE d.grp = b.grp) "
+              "FROM rt_a a CROSS JOIN rt_b b ON b.k1 = a.k1 COLLATE RTRIM AND b.k2 = a.k2 "
+              "ORDER BY a.v;");
+    ASSERT_EQ(3U, corr_union.size());
+    EXPECT_EQ(10, corr_union[0][0].integer_value());
+    EXPECT_EQ(7, corr_union[0][1].integer_value());
+    EXPECT_EQ(1, corr_union[0][2].integer_value());  // min(100, b.rowid=1)
+    EXPECT_EQ(1, corr_union[0][3].integer_value());
+    EXPECT_EQ(20, corr_union[1][0].integer_value());
+    EXPECT_EQ(7, corr_union[1][1].integer_value());
+    EXPECT_EQ(1, corr_union[1][2].integer_value());
+    EXPECT_EQ(1, corr_union[1][3].integer_value());
+    EXPECT_EQ(30, corr_union[2][0].integer_value());
+    EXPECT_EQ(8, corr_union[2][1].integer_value());
+    EXPECT_EQ(2, corr_union[2][2].integer_value());  // min(200, b.rowid=2)
+    EXPECT_EQ(1, corr_union[2][3].integer_value());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

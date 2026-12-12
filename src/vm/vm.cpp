@@ -41,6 +41,8 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
       top_ns_(program.top_ns().size()),
       hash_group_configs_(program.hash_groups().size()),
       hash_groups_(program.hash_groups().size()),
+      hash_join_configs_(program.hash_joins().size()),
+      hash_joins_(program.hash_joins().size()),
       relations_(program.relations().size()),
       relation_subtypes_(program.relations().size()),
       aggregates_(program.aggregates().size()),

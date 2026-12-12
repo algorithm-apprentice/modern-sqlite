@@ -122,6 +122,18 @@ class InstructionChecker final {
     return ownership.has_value() ? CheckOwner(ownership->hash_groups, id, instruction)
                                  : ProgramResult<void>{};
   }
+  [[nodiscard]] ProgramResult<void> CheckHashJoin(
+      HashJoinId id, std::size_t instruction,
+      CursorOperandAccess access = CursorOperandAccess::Exclusive) {
+    if (id.value() >= input.hash_joins.size()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashJoin, instruction, id.value()));
+    }
+    if (ownership.has_value() &&
+        (access == CursorOperandAccess::Exclusive || input.coroutines.empty())) {
+      return CheckOwner(ownership->hash_joins, id, instruction);
+    }
+    return {};
+  }
 
   [[nodiscard]] ProgramResult<void> CheckRelation(RelationId id, std::size_t instruction) {
     if (id.value() >= input.relations.size()) {
@@ -1203,6 +1215,59 @@ class InstructionChecker final {
       return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, NextHashGroupInstruction>) {
       if (auto result = CheckHashGroup(operation.hash_group, index); !result) {
+        return result;
+      }
+      return CheckTarget(operation.next_target, index);
+    } else if constexpr (std::is_same_v<Operation, OpenHashJoinInstruction> ||
+                         std::is_same_v<Operation, SealHashJoinInstruction> ||
+                         std::is_same_v<Operation, NullHashJoinInstruction> ||
+                         std::is_same_v<Operation, CloseHashJoinInstruction>) {
+      return CheckHashJoin(operation.hash_join, index);
+    } else if constexpr (std::is_same_v<Operation, CheckHashJoinInstruction>) {
+      if (auto result = CheckHashJoin(operation.hash_join, index); !result) {
+        return result;
+      }
+      if (auto result = CheckTarget(operation.ready_target, index); !result) {
+        return result;
+      }
+      return CheckTarget(operation.empty_target, index);
+    } else if constexpr (std::is_same_v<Operation, BuildHashJoinInstruction>) {
+      if (auto result = CheckHashJoin(operation.hash_join, index); !result) {
+        return result;
+      }
+      const HashJoinDescriptor& descriptor = input.hash_joins[operation.hash_join.value()];
+      if (operation.value_count != descriptor.total_field_count()) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.value_count));
+      }
+      return CheckRange(operation.first_value, operation.value_count,
+                        InstructionAddress(static_cast<std::uint32_t>(index)));
+    } else if constexpr (std::is_same_v<Operation, ProbeHashJoinInstruction>) {
+      if (auto result = CheckHashJoin(operation.hash_join, index); !result) {
+        return result;
+      }
+      const HashJoinDescriptor& descriptor = input.hash_joins[operation.hash_join.value()];
+      if (operation.key_count != descriptor.key_columns.size()) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.key_count));
+      }
+      if (auto result = CheckRange(operation.first_key, operation.key_count,
+                                   InstructionAddress(static_cast<std::uint32_t>(index)));
+          !result) {
+        return result;
+      }
+      return CheckTarget(operation.missing_target, index);
+    } else if constexpr (std::is_same_v<Operation, ReadHashJoinFieldInstruction>) {
+      if (auto result = CheckHashJoin(operation.hash_join, index, CursorOperandAccess::ReadOnly);
+          !result) {
+        return result;
+      }
+      if (operation.field >= input.hash_joins[operation.hash_join.value()].total_field_count()) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidField, index, operation.field));
+      }
+      return CheckRegister(operation.output, index);
+    } else if constexpr (std::is_same_v<Operation, NextHashJoinInstruction>) {
+      if (auto result = CheckHashJoin(operation.hash_join, index); !result) {
         return result;
       }
       return CheckTarget(operation.next_target, index);

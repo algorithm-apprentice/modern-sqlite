@@ -42,6 +42,7 @@
 #include "modern_sqlite/vm/vm.hpp"
 #include "vm_fast_ops.hpp"
 #include "vm_hash_group.hpp"
+#include "vm_hash_join.hpp"
 #include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
@@ -1018,6 +1019,33 @@ struct Vm::Impl {
                                                   const CloseHashGroupInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenHashJoinInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CheckHashJoinInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const BuildHashJoinInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const SealHashJoinInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ProbeHashJoinInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const NextHashJoinInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ReadHashJoinFieldInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const NullHashJoinInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CloseHashJoinInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
                                                   const OpenRelationInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
@@ -1265,6 +1293,8 @@ struct Vm::Impl {
   std::vector<std::optional<BoundedTopN>> top_ns_;
   std::vector<vm_detail::ResolvedHashGroupConfig> hash_group_configs_;
   std::vector<std::optional<vm_detail::RuntimeHashGroup>> hash_groups_;
+  std::vector<vm_detail::ResolvedHashJoinConfig> hash_join_configs_;
+  std::vector<std::optional<vm_detail::RuntimeHashJoin>> hash_joins_;
   struct WindowRelationSubtypeState {
     bool track = false;
     std::uint32_t field_count = 0U;

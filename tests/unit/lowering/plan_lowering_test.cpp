@@ -1301,9 +1301,12 @@ class ReadLoweringAggregateIntegration : public ::testing::Test {
         sql, catalog_, binding,
         OptimizerOptions{.allow_file_backed_automatic_indexes = temporary_->file_spill_enabled()});
     if (temporary_->file_spill_enabled()) {
-      EXPECT_TRUE(std::ranges::any_of(program.relations(), [](const auto& relation) {
-        return relation.relation_purpose == RelationPurpose::Lookup;
-      })) << sql;
+      const bool uses_auto_lookup =
+          !program.hash_joins().empty() ||
+          std::ranges::any_of(program.relations(), [](const auto& relation) {
+            return relation.relation_purpose == RelationPurpose::Lookup;
+          });
+      EXPECT_TRUE(uses_auto_lookup) << sql;
     }
     return Execute(program, environment, parameters);
   }
@@ -6777,19 +6780,19 @@ TEST(ReadLowering, BuildsCanonicalLookupAndRetainedProbeForEachAutomaticJoinedSo
   auto lowered = LowerPlan(physical);
   ASSERT_TRUE(lowered.has_value());
   const BytecodeProgram& program = *lowered;
-  ASSERT_EQ(2U, program.relations().size());
-  ASSERT_EQ(5U, program.cursors().size());
+  ASSERT_TRUE(program.relations().empty());
+  ASSERT_EQ(2U, program.hash_joins().size());
+  ASSERT_EQ(3U, program.cursors().size());
   const auto kinds = InstructionKinds(program);
-  for (const InstructionKind kind :
-       {InstructionKind::CheckRelationLookup, InstructionKind::SealRelation,
-        InstructionKind::SeekRelationPrefix, InstructionKind::NextRelationPrefix}) {
+  for (const InstructionKind kind : {InstructionKind::CheckHashJoin, InstructionKind::BuildHashJoin,
+                                     InstructionKind::SealHashJoin, InstructionKind::ProbeHashJoin,
+                                     InstructionKind::NextHashJoin}) {
     EXPECT_EQ(2, std::ranges::count(kinds, kind));
   }
-  std::vector<const SeekRelationPrefixInstruction*> probes;
+  std::vector<const ProbeHashJoinInstruction*> probes;
   for (const Instruction& instruction : program.instructions()) {
-    if (const auto* seek = std::get_if<SeekRelationPrefixInstruction>(&instruction);
-        seek != nullptr) {
-      probes.push_back(seek);
+    if (const auto* probe = std::get_if<ProbeHashJoinInstruction>(&instruction); probe != nullptr) {
+      probes.push_back(probe);
     }
     if (const auto* rowid = std::get_if<ReadRowIdInstruction>(&instruction); rowid != nullptr) {
       EXPECT_EQ(CursorStorageKind::RowIdTable, program.cursor(rowid->cursor).storage);
@@ -6798,28 +6801,18 @@ TEST(ReadLowering, BuildsCanonicalLookupAndRetainedProbeForEachAutomaticJoinedSo
 
   ASSERT_EQ(2U, probes.size());
   EXPECT_LE(probes[0]->first_key.value() + probes[0]->key_count, probes[1]->first_key.value());
-  for (const SeekRelationPrefixInstruction* probe : probes) {
+  for (const ProbeHashJoinInstruction* probe : probes) {
     EXPECT_EQ(1U, probe->key_count);
-    const ReadCursorDescriptor& view = program.cursor(probe->cursor);
-    EXPECT_EQ(CursorStorageKind::EphemeralIndex, view.storage);
-    EXPECT_EQ(RootPageNumber(0), view.root_page);
-    ASSERT_TRUE(view.relation.has_value());
-    EXPECT_EQ(probe->cursor, program.relation_borrower(*view.relation));
-    const OrderingRecordDescriptor& owner = program.relation(*view.relation);
-    EXPECT_EQ(RelationPurpose::Lookup, owner.relation_purpose);
-    EXPECT_EQ(3U, owner.field_count);
-    EXPECT_EQ(owner.field_count, owner.key_field_count);
-    EXPECT_EQ(owner.field_count, owner.key_columns.size());
-    EXPECT_TRUE(view.index_columns.empty());
+    const HashJoinDescriptor& desc = program.hash_join(probe->hash_join);
+    EXPECT_EQ(1U, desc.key_columns.size());
+    EXPECT_EQ(1U, desc.key_reject_null.size());
+    EXPECT_EQ(3U, desc.total_field_count());
     const auto next =
         std::ranges::find_if(program.instructions(), [&](const Instruction& instruction) {
-          const auto* operation = std::get_if<NextRelationPrefixInstruction>(&instruction);
-          return operation != nullptr && operation->cursor == probe->cursor;
+          const auto* operation = std::get_if<NextHashJoinInstruction>(&instruction);
+          return operation != nullptr && operation->hash_join == probe->hash_join;
         });
     ASSERT_NE(program.instructions().end(), next);
-    const auto& advance = std::get<NextRelationPrefixInstruction>(*next);
-    EXPECT_EQ(probe->first_key, advance.first_key);
-    EXPECT_EQ(probe->key_count, advance.key_count);
   }
 }
 
@@ -6841,7 +6834,7 @@ TEST(ReadLowering, PreservesLiveOuterAutomaticRecordsWithOneSharedCachePage) {
       "WHERE a.id<=3 ORDER BY a.id",
       catalog, BindEnvironment::Core(),
       OptimizerOptions{.allow_file_backed_automatic_indexes = factory.file_spill_enabled()});
-  ASSERT_EQ(2U, program.relations().size());
+  ASSERT_EQ(2U, program.hash_joins().size());
   const auto rows = ExecuteRows(program, *pager_database, catalog->version().generation,
                                 VmEnvironment::Core(), &factory);
   ASSERT_EQ(3U, rows.size());
@@ -6874,8 +6867,8 @@ TEST(ReadLowering, CompilesSixtyFourDeclaredSourcesWithBoundedAutomaticAdmission
   ASSERT_GT(automatic, 0U);
   const auto lowered = LowerPlan(physical);
   ASSERT_TRUE(lowered.has_value());
-  EXPECT_EQ(automatic, lowered->relations().size());
-  EXPECT_EQ(64U + automatic, lowered->cursors().size());
+  EXPECT_EQ(automatic, lowered->hash_joins().size());
+  EXPECT_EQ(64U, lowered->cursors().size());
 }
 
 TEST(ReadLowering, KeepsNestedJoinedIndexPrefixesInDisjointRegisterBlocks) {
@@ -12637,6 +12630,36 @@ TEST(PlanLowering, SelectsHashGroupModeWhenEligibleAndFallsBackOtherwise) {
     EXPECT_TRUE(prog.hash_groups().empty());
     EXPECT_FALSE(prog.sorters().empty());
   }
+}
+
+TEST(PlanLowering, SelectsHashJoinModeWhenEligibleAndFallsBackOtherwise) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+  const OptimizerOptions auto_opts{.allow_file_backed_automatic_indexes = true};
+
+  // Eligible forward built-in collation joins (BINARY, NOCASE, RTRIM, LEFT JOIN, IS) -> HashJoin.
+  for (const std::string_view sql : {
+           "SELECT a.id, b.id FROM items a JOIN items b ON b.name = a.name",
+           "SELECT a.id, b.id FROM items a LEFT JOIN items b ON b.name = a.name COLLATE NOCASE",
+           "SELECT a.id, b.id FROM items a JOIN items b ON b.name = a.name COLLATE RTRIM",
+           "SELECT a.id, b.id FROM items a JOIN items b ON b.name IS a.name",
+       }) {
+    SCOPED_TRACE(sql);
+    const BytecodeProgram prog = LowerOrThrow(sql, catalog, BindEnvironment::Core(), auto_opts);
+    EXPECT_EQ(1U, prog.hash_joins().size());
+    EXPECT_TRUE(prog.relations().empty());
+  }
+
+  // Reverse automatic scan (PRAGMA reverse_unordered_selects) falls back to Lookup relation.
+  const BytecodeProgram reversed =
+      LowerOrThrow("SELECT a.id, b.id FROM items a JOIN items b ON b.name = a.name", catalog,
+                   BindEnvironment::Core(),
+                   OptimizerOptions{
+                       .allow_file_backed_automatic_indexes = true,
+                       .reverse_unordered_selects = true,
+                   });
+  EXPECT_TRUE(reversed.hash_joins().empty());
+  EXPECT_EQ(1U, reversed.relations().size());
+  EXPECT_EQ(RelationPurpose::Lookup, reversed.relation(RelationId{0}).relation_purpose);
 }
 
 }  // namespace

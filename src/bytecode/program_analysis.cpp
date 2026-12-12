@@ -99,6 +99,15 @@ enum class SubroutineVisitState : std::uint8_t {
     case InstructionKind::ReadHashGroupField:
     case InstructionKind::NextHashGroup:
     case InstructionKind::CloseHashGroup:
+    case InstructionKind::OpenHashJoin:
+    case InstructionKind::CheckHashJoin:
+    case InstructionKind::BuildHashJoin:
+    case InstructionKind::SealHashJoin:
+    case InstructionKind::ProbeHashJoin:
+    case InstructionKind::NextHashJoin:
+    case InstructionKind::ReadHashJoinField:
+    case InstructionKind::NullHashJoin:
+    case InstructionKind::CloseHashJoin:
     case InstructionKind::OpenRelation:
     case InstructionKind::InsertRelation:
     case InstructionKind::ContainsRelation:
@@ -187,8 +196,8 @@ ProgramResult<SubroutineAnalysis> AnalyzeSubroutineGraph(const ProgramInput& inp
   if (needs_resource_ownership) {
     for (const std::size_t size :
          {input.cursors.size(), input.write_cursors.size(), input.sorters.size(),
-          input.top_ns.size(), input.hash_groups.size(), input.relations.size(),
-          input.aggregates.size()}) {
+          input.top_ns.size(), input.hash_groups.size(), input.hash_joins.size(),
+          input.relations.size(), input.aggregates.size()}) {
       if (!CheckedAdd(size, &resource_owner_count)) {
         return std::unexpected(MakeProgramError(ProgramErrorCode::AnalysisLimitExceeded));
       }
@@ -196,8 +205,13 @@ ProgramResult<SubroutineAnalysis> AnalyzeSubroutineGraph(const ProgramInput& inp
   }
   const auto main = static_cast<std::uint32_t>(count);
   std::size_t summary_words = 0;
+  std::size_t positioned_input_count = 0U;
+  if (!CheckedAdd(input.cursors.size(), &positioned_input_count) ||
+      !CheckedAdd(input.hash_joins.size(), &positioned_input_count)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::AnalysisLimitExceeded));
+  }
   const std::size_t cursor_input_words =
-      input.coroutines.empty() ? 0U : CeilingDivide(input.cursors.size(), kBitsPerWord);
+      input.coroutines.empty() ? 0U : CeilingDivide(positioned_input_count, kBitsPerWord);
   std::size_t cursor_summary_words = 0;
   std::size_t effect_words = 0;
   const std::size_t coroutine_words = CeilingDivide(input.coroutines.size(), kBitsPerWord);
@@ -345,6 +359,7 @@ ProgramResult<SubroutineAnalysis> AnalyzeSubroutineGraph(const ProgramInput& inp
         .sorters = take(input.sorters.size()),
         .top_ns = take(input.top_ns.size()),
         .hash_groups = take(input.hash_groups.size()),
+        .hash_joins = take(input.hash_joins.size()),
         .relations = take(input.relations.size()),
         .aggregates = take(input.aggregates.size()),
     };
@@ -547,11 +562,12 @@ ProgramResult<void> ProgramAnalyzer::Initialize() {
   rowid_list_state_index = storage_cursor_count;
   cursor_words = CeilingDivide(state_cursor_count, kCursorsPerWord);
   capability_count = input.sorters.size() + input.top_ns.size() + input.hash_groups.size() +
-                     input.relations.size() + input.aggregates.size();
+                     input.hash_joins.size() + input.relations.size() + input.aggregates.size();
   capability_offset = register_words + cursor_words;
   top_n_offset = capability_offset + input.sorters.size();
   hash_group_offset = top_n_offset + input.top_ns.size();
-  relation_offset = hash_group_offset + input.hash_groups.size();
+  hash_join_offset = hash_group_offset + input.hash_groups.size();
+  relation_offset = hash_join_offset + input.hash_joins.size();
   aggregate_offset = relation_offset + input.relations.size();
   coroutine_offset = aggregate_offset + input.aggregates.size();
   invalidation_offset = coroutine_offset + input.coroutines.size();
@@ -750,7 +766,9 @@ ProgramResult<void> ProgramAnalyzer::DiscoverEntryConstants() {
     SetBit(entry_initializers, constant.output.value(), true);
   }
   cursor_input_words =
-      input.coroutines.empty() ? 0U : CeilingDivide(input.cursors.size(), kBitsPerWord);
+      input.coroutines.empty()
+          ? 0U
+          : CeilingDivide(input.cursors.size() + input.hash_joins.size(), kBitsPerWord);
   active_scope = main_scope;
   has_private_regions = PrivateRegionCount(input) != 0U;
   scope_count = has_private_regions ? subroutines.order.size() : 1U;
@@ -804,6 +822,15 @@ ProgramResult<void> ProgramAnalyzer::MergeState(std::size_t target,
     for (std::size_t capability = 0; capability < capability_count; ++capability) {
       const std::size_t index = capability_offset + capability;
       if (current[index] != incoming[index]) {
+        if (index >= hash_join_offset && index < relation_offset &&
+            IsLookupReadinessState(static_cast<CapabilityState>(current[index])) &&
+            IsLookupReadinessState(static_cast<CapabilityState>(incoming[index]))) {
+          if (current[index] != static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady)) {
+            current[index] = static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady);
+            changed = true;
+          }
+          continue;
+        }
         if (index >= relation_offset && index < aggregate_offset &&
             input.relations[index - relation_offset].relation_purpose == RelationPurpose::Lookup &&
             IsLookupReadinessState(static_cast<CapabilityState>(current[index])) &&

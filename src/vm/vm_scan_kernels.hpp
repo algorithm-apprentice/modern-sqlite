@@ -34,7 +34,6 @@ enum class FastKernelKind : std::uint8_t {
   FastTablePointUpdate = 11,
   FastBulkIntIndexBuild = 12,
   FastFilteredScanAgg = 13,
-  FastHashJoinAgg = 14,
   FastWindowQuery = 15,
   PeekCompositeIndexRangeAgg = 16,
   FastUnfilteredTableDelete = 17,
@@ -264,23 +263,6 @@ struct FastFilteredScanAggPlan {
   std::array<FastGlobalAggOp, kMaxFastAggregates> aggs{};
 };
 
-struct FastHashJoinAggPlan {
-  CursorId outer_cursor{0};
-  CursorId build_cursor{0};
-  CursorId view_cursor{0};
-  RelationId relation{0};
-  std::uint32_t check_pc = 0;
-  std::uint32_t outer_next_pc = 0;
-  FastReadColumn build_key_col{};
-  bool has_build_payload_col = false;
-  FastReadColumn build_payload_col{};
-  std::uint32_t build_payload_view_field = 0;
-  FastReadColumn outer_key_col{};
-  TypeAffinity key_affinity = TypeAffinity::None;
-  std::uint8_t agg_count = 0;
-  std::array<JoinAggTerm, kMaxFastAggregates> aggs{};
-};
-
 struct FastWindowQueryPlan {
   CursorId table_cursor{0};
   RelationId input_relation{0};
@@ -396,7 +378,6 @@ struct VmFastKernelPlan {
   FastTablePointUpdatePlan fast_table_update{};
   FastBulkIntIndexBuildPlan bulk_int_index{};
   FastFilteredScanAggPlan filtered_scan_agg{};
-  FastHashJoinAggPlan hash_join_agg{};
   FastWindowQueryPlan window_query{};
   PeekCompositeIndexRangeAggPlan composite_range_agg{};
   FastUnfilteredTableDeletePlan unfiltered_delete{};

@@ -233,6 +233,33 @@ namespace {
         } else if constexpr (std::is_same_v<T, NextHashGroupInstruction>) {
           p1 = static_cast<std::int64_t>(ins.hash_group.value());
           p2 = static_cast<std::int64_t>(ins.next_target.value());
+        } else if constexpr (std::is_same_v<T, OpenHashJoinInstruction> ||
+                             std::is_same_v<T, SealHashJoinInstruction> ||
+                             std::is_same_v<T, CloseHashJoinInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_join.value());
+        } else if constexpr (std::is_same_v<T, CheckHashJoinInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_join.value());
+          p2 = static_cast<std::int64_t>(ins.ready_target.value());
+          p3 = static_cast<std::int64_t>(ins.empty_target.value());
+        } else if constexpr (std::is_same_v<T, BuildHashJoinInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_join.value());
+          p2 = static_cast<std::int64_t>(ins.first_value.value());
+          p3 = static_cast<std::int64_t>(ins.value_count);
+        } else if constexpr (std::is_same_v<T, ProbeHashJoinInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_join.value());
+          p2 = static_cast<std::int64_t>(ins.missing_target.value());
+          p3 = static_cast<std::int64_t>(ins.first_key.value());
+          p5 = static_cast<std::int64_t>(ins.key_count);
+        } else if constexpr (std::is_same_v<T, NextHashJoinInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_join.value());
+          p2 = static_cast<std::int64_t>(ins.next_target.value());
+        } else if constexpr (std::is_same_v<T, ReadHashJoinFieldInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_join.value());
+          p2 = static_cast<std::int64_t>(ins.field);
+          p3 = static_cast<std::int64_t>(ins.output.value());
+        } else if constexpr (std::is_same_v<T, NullHashJoinInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_join.value());
+          p2 = ins.enabled ? 1 : 0;
         }
       },
       inst);

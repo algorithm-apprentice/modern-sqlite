@@ -39,6 +39,7 @@ struct WriteCursorIdTag;
 struct SorterIdTag;
 struct TopNIdTag;
 struct HashGroupIdTag;
+struct HashJoinIdTag;
 struct RelationIdTag;
 struct RecordComparisonIdTag;
 struct AggregateIdTag;
@@ -60,6 +61,7 @@ using WriteCursorId = BytecodeId<WriteCursorIdTag>;
 using SorterId = BytecodeId<SorterIdTag>;
 using TopNId = BytecodeId<TopNIdTag>;
 using HashGroupId = BytecodeId<HashGroupIdTag>;
+using HashJoinId = BytecodeId<HashJoinIdTag>;
 using RelationId = BytecodeId<RelationIdTag>;
 using RecordComparisonId = BytecodeId<RecordComparisonIdTag>;
 using AggregateId = BytecodeId<AggregateIdTag>;
@@ -275,6 +277,16 @@ struct HashGroupDescriptor {
 
   [[nodiscard]] std::size_t output_field_count() const noexcept {
     return key_columns.size() + static_cast<std::size_t>(representative_count) + aggregates.size();
+  }
+};
+
+struct HashJoinDescriptor {
+  std::vector<OrderingColumnMetadata> key_columns{};
+  std::vector<std::uint8_t> key_reject_null{};
+  std::uint32_t payload_field_count = 0;
+
+  [[nodiscard]] std::size_t total_field_count() const noexcept {
+    return key_columns.size() + static_cast<std::size_t>(payload_field_count);
   }
 };
 
@@ -1015,6 +1027,53 @@ struct CloseHashGroupInstruction {
   HashGroupId hash_group;
 };
 
+struct OpenHashJoinInstruction {
+  HashJoinId hash_join;
+};
+
+struct CheckHashJoinInstruction {
+  HashJoinId hash_join;
+  InstructionAddress ready_target;
+  InstructionAddress empty_target;
+};
+
+struct BuildHashJoinInstruction {
+  HashJoinId hash_join;
+  RegisterId first_value;
+  std::uint32_t value_count;
+};
+
+struct SealHashJoinInstruction {
+  HashJoinId hash_join;
+};
+
+struct ProbeHashJoinInstruction {
+  HashJoinId hash_join;
+  RegisterId first_key;
+  std::uint32_t key_count;
+  InstructionAddress missing_target;
+};
+
+struct NextHashJoinInstruction {
+  HashJoinId hash_join;
+  InstructionAddress next_target;
+};
+
+struct ReadHashJoinFieldInstruction {
+  HashJoinId hash_join;
+  std::uint32_t field;
+  RegisterId output;
+};
+
+struct NullHashJoinInstruction {
+  HashJoinId hash_join;
+  bool enabled = true;
+};
+
+struct CloseHashJoinInstruction {
+  HashJoinId hash_join;
+};
+
 struct OpenRelationInstruction {
   RelationId relation;
 };
@@ -1201,7 +1260,10 @@ using Instruction = std::variant<
     UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction, RaiseInstruction,
     StrictTypeCheckInstruction, FilterVirtualCursorInstruction, OpenHashGroupInstruction,
     StepHashGroupInstruction, RewindHashGroupInstruction, ReadHashGroupFieldInstruction,
-    NextHashGroupInstruction, CloseHashGroupInstruction>;
+    NextHashGroupInstruction, CloseHashGroupInstruction, OpenHashJoinInstruction,
+    CheckHashJoinInstruction, BuildHashJoinInstruction, SealHashJoinInstruction,
+    ProbeHashJoinInstruction, NextHashJoinInstruction, ReadHashJoinFieldInstruction,
+    NullHashJoinInstruction, CloseHashJoinInstruction>;
 
 static_assert(sizeof(FindUniqueIndexConflictInstruction) <= 24);
 static_assert(sizeof(RaiseInstruction) <= 24);
@@ -1334,6 +1396,15 @@ enum class InstructionKind : std::uint8_t {
   ReadHashGroupField,
   NextHashGroup,
   CloseHashGroup,
+  OpenHashJoin,
+  CheckHashJoin,
+  BuildHashJoin,
+  SealHashJoin,
+  ProbeHashJoin,
+  NextHashJoin,
+  ReadHashJoinField,
+  NullHashJoin,
+  CloseHashJoin,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
@@ -1357,6 +1428,7 @@ struct ProgramInput {
   std::vector<OrderingRecordDescriptor> sorters;
   std::vector<OrderingRecordDescriptor> top_ns;
   std::vector<HashGroupDescriptor> hash_groups;
+  std::vector<HashJoinDescriptor> hash_joins;
   std::vector<OrderingRecordDescriptor> relations;
   std::vector<RecordComparisonDescriptor> record_comparisons;
   std::vector<ResultColumnMetadata> result_columns;
@@ -1375,6 +1447,7 @@ struct ProgramLimits {
   std::size_t maximum_sorters = 100'000;
   std::size_t maximum_top_ns = 100'000;
   std::size_t maximum_hash_groups = 100'000;
+  std::size_t maximum_hash_joins = 100'000;
   std::size_t maximum_relations = 100'000;
   std::size_t maximum_record_comparisons = 100'000;
   std::size_t maximum_parameters = 32'766;
@@ -1466,6 +1539,9 @@ enum class ProgramErrorCode : std::uint8_t {
   HashGroupLimitExceeded,
   InvalidHashGroup,
   InvalidHashGroupDescriptor,
+  HashJoinLimitExceeded,
+  InvalidHashJoin,
+  InvalidHashJoinDescriptor,
 };
 
 struct ProgramError {
@@ -1639,6 +1715,9 @@ class BytecodeProgram final {
   [[nodiscard]] std::span<const HashGroupDescriptor> hash_groups() const noexcept {
     return input_.hash_groups;
   }
+  [[nodiscard]] std::span<const HashJoinDescriptor> hash_joins() const noexcept {
+    return input_.hash_joins;
+  }
   [[nodiscard]] std::span<const OrderingRecordDescriptor> relations() const noexcept {
     return input_.relations;
   }
@@ -1677,6 +1756,7 @@ class BytecodeProgram final {
   [[nodiscard]] const OrderingRecordDescriptor& sorter(SorterId id) const noexcept;
   [[nodiscard]] const OrderingRecordDescriptor& top_n(TopNId id) const noexcept;
   [[nodiscard]] const HashGroupDescriptor& hash_group(HashGroupId id) const noexcept;
+  [[nodiscard]] const HashJoinDescriptor& hash_join(HashJoinId id) const noexcept;
   [[nodiscard]] const OrderingRecordDescriptor& relation(RelationId id) const noexcept;
   [[nodiscard]] std::optional<CursorId> relation_borrower(RelationId id) const noexcept {
     return relation_borrowers_.empty() ? std::nullopt : relation_borrowers_[id.value()];
@@ -1695,6 +1775,7 @@ class BytecodeProgram final {
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(SorterId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(TopNId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(HashGroupId id) const noexcept;
+  [[nodiscard]] std::optional<CoroutineId> coroutine_owner(HashJoinId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(RelationId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(AggregateId id) const noexcept;
 
@@ -1750,6 +1831,7 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<SorterId> AddSorter(OrderingRecordDescriptor sorter);
   [[nodiscard]] ProgramResult<TopNId> AddTopN(OrderingRecordDescriptor top_n);
   [[nodiscard]] ProgramResult<HashGroupId> AddHashGroup(HashGroupDescriptor hash_group);
+  [[nodiscard]] ProgramResult<HashJoinId> AddHashJoin(HashJoinDescriptor hash_join);
   [[nodiscard]] ProgramResult<RelationId> AddRelation(OrderingRecordDescriptor relation);
   [[nodiscard]] ProgramResult<RecordComparisonId> AddRecordComparison(
       RecordComparisonDescriptor comparison);
@@ -1804,6 +1886,15 @@ class ProgramBuilder final {
                                                                       Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitNextHashGroup(HashGroupId hash_group,
                                                                     Label next_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitCheckHashJoin(HashJoinId hash_join,
+                                                                    Label ready_target,
+                                                                    Label empty_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitProbeHashJoin(HashJoinId hash_join,
+                                                                    RegisterId first_key,
+                                                                    std::uint32_t key_count,
+                                                                    Label missing_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitNextHashJoin(HashJoinId hash_join,
+                                                                   Label next_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitInsertRelation(RelationId relation,
                                                                      RegisterId first_value,
                                                                      std::uint32_t value_count,
@@ -1927,6 +2018,21 @@ class ProgramBuilder final {
   struct PendingNextHashGroup {
     HashGroupId hash_group;
     Label target;
+  };
+  struct PendingCheckHashJoin {
+    HashJoinId hash_join;
+    Label ready_target;
+    Label empty_target;
+  };
+  struct PendingProbeHashJoin {
+    HashJoinId hash_join;
+    RegisterId first_key;
+    std::uint32_t key_count;
+    Label missing_target;
+  };
+  struct PendingNextHashJoin {
+    HashJoinId hash_join;
+    Label next_target;
   };
   struct PendingInsertRelation {
     RelationId relation;
@@ -2056,9 +2162,10 @@ class ProgramBuilder final {
       Instruction, PendingRewind, PendingFilterVirtualCursor, PendingNext, PendingLast,
       PendingPrevious, PendingRewindRowIdList, PendingNextRowIdList, PendingRewindSorter,
       PendingNextSorter, PendingCheckTopN, PendingRewindTopN, PendingNextTopN,
-      PendingRewindHashGroup, PendingNextHashGroup, PendingInsertRelation, PendingContainsRelation,
-      PendingRewindRelation, PendingNextRelation, PendingPopRelation, PendingSeekRowId,
-      PendingSeekIndex, PendingCheckIndexRange, PendingDeleteCurrentTable, PendingCheckRowIdExists,
+      PendingRewindHashGroup, PendingNextHashGroup, PendingCheckHashJoin, PendingProbeHashJoin,
+      PendingNextHashJoin, PendingInsertRelation, PendingContainsRelation, PendingRewindRelation,
+      PendingNextRelation, PendingPopRelation, PendingSeekRowId, PendingSeekIndex,
+      PendingCheckIndexRange, PendingDeleteCurrentTable, PendingCheckRowIdExists,
       PendingFindUniqueIndexConflict, PendingJump, PendingJumpIf, PendingCheckRelationLookup,
       PendingSeekRelationPrefix, PendingNextRelationPrefix, PendingResumeCoroutine,
       PendingCheckRelationMembership, PendingProbeRelationMembership, PendingOnce>;

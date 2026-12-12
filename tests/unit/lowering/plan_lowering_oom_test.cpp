@@ -389,10 +389,11 @@ struct CaseWork {
   }
   if (require_lookup &&
       (!baseline.has_value() ||
-       !std::ranges::any_of(
-           baseline->relations(), [](const modern_sqlite::OrderingRecordDescriptor& relation) {
-             return relation.relation_purpose == modern_sqlite::RelationPurpose::Lookup;
-           }))) {
+       (baseline->hash_joins().empty() &&
+        !std::ranges::any_of(
+            baseline->relations(), [](const modern_sqlite::OrderingRecordDescriptor& relation) {
+              return relation.relation_purpose == modern_sqlite::RelationPurpose::Lookup;
+            })))) {
     std::fprintf(stderr, "lowering OOM required lookup relation was not published\n");
     return false;
   }

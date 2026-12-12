@@ -894,6 +894,61 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         continue;
       }
+      case FastOpCode::ApplyAffinity: {
+        const auto affinity = static_cast<TypeAffinity>(op.flags);
+        const SqlValue& src = regs[op.a];
+        const SqlValueType t = src.type();
+        const std::uint8_t st = src.subtype();
+        if (t == SqlValueType::Null && !src.has_pointer()) {
+          SqlValueAccess::SetNull(regs[op.c]);
+          regs[op.c].set_subtype(st);
+          continue;
+        }
+        if (t == SqlValueType::Integer) {
+          if (affinity == TypeAffinity::Real) {
+            SqlValueAccess::SetReal(regs[op.c], static_cast<double>(SqlValueAccess::Integer(src)));
+            continue;
+          }
+          if (affinity != TypeAffinity::Text) {
+            SqlValueAccess::SetInteger(regs[op.c], SqlValueAccess::Integer(src));
+            regs[op.c].set_subtype(st);
+            continue;
+          }
+        } else if (t == SqlValueType::Real) {
+          if (affinity == TypeAffinity::None || affinity == TypeAffinity::Blob ||
+              affinity == TypeAffinity::Real) {
+            SqlValueAccess::SetReal(regs[op.c], SqlValueAccess::Real(src));
+            regs[op.c].set_subtype(st);
+            continue;
+          }
+        } else if ((t == SqlValueType::Text &&
+                    (affinity == TypeAffinity::None || affinity == TypeAffinity::Blob ||
+                     affinity == TypeAffinity::Text)) ||
+                   t == SqlValueType::Blob) {
+          if (ValueByteSize(src) <= limits_.maximum_value_bytes) {
+            if (op.a != op.c) {
+              auto copied = SqlValueAccess::Copy(regs[op.c], src);
+              if (!copied.has_value()) {
+                return fail_step(op.orig_pc, std::move(copied.error()));
+              }
+            }
+            continue;
+          }
+        }
+        try {
+          SqlValue converted = modern_sqlite::ApplyAffinity(src.Clone(), affinity);
+          if (ValueByteSize(converted) > limits_.maximum_value_bytes) {
+            return fail_step(op.orig_pc,
+                             VmError(ErrorCode::TooLarge, "value exceeds the configured VM limit"));
+          }
+          regs[op.c] = std::move(converted);
+        } catch (const std::bad_alloc&) {
+          return fail_step(op.orig_pc, Error::OutOfMemory());
+        } catch (const std::length_error&) {
+          return fail_step(op.orig_pc, Error::OutOfMemory());
+        }
+        continue;
+      }
       case FastOpCode::ReadField: {
         RuntimeCursor& rt = cursors_[op.a];
         const bool real_aff = (op.flags & kFastOpFlagReadFieldRealAffinity) != 0U;
@@ -1581,6 +1636,168 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         }
         fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
         SyncExternalCursorInvalidation();
+        continue;
+      }
+      case FastOpCode::CheckHashJoin: {
+        step_instruction_count += op.c;
+        const vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+        if (rt.is_sealed()) {
+          if (rt.is_empty()) {
+            if ((op.flags & vm_detail::kFastOpFlagCheckHashJoinEmptyBack) != 0U) {
+              FastOp back_op = op;
+              back_op.flags = vm_detail::kFastOpFlagBackward;
+              if (!check_backward_interrupt(back_op)) {
+                return false;
+              }
+            }
+            pc = ops + op.d;
+          } else {
+            if ((op.flags & vm_detail::kFastOpFlagBackward) != 0U &&
+                !check_backward_interrupt(op)) {
+              return false;
+            }
+            pc = ops + op.b;
+          }
+        }
+        continue;
+      }
+      case FastOpCode::BuildHashJoin: {
+        vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+        const std::span<const SqlValue> vals =
+            op.c == 0U ? std::span<const SqlValue>{} : std::span<const SqlValue>{regs + op.b, op.c};
+        const bool pure_hj = (op.flags & vm_detail::kFastOpFlagHashJoinPure) != 0U;
+        if (!pure_hj) {
+          flush_active_batch();
+        }
+        auto built = rt.Build(vals, [this]() { return EnsureStatementTemporaryStorage(); });
+        if (!built.has_value()) {
+          return fail_step(op.orig_pc, std::move(built.error()));
+        }
+        if (!pure_hj) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        continue;
+      }
+      case FastOpCode::ProbeHashJoin: {
+        vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+        const std::span<const SqlValue> keys =
+            op.c == 0U ? std::span<const SqlValue>{} : std::span<const SqlValue>{regs + op.b, op.c};
+        const bool pure_hj = (op.flags & vm_detail::kFastOpFlagHashJoinPure) != 0U;
+        bool found = false;
+        if (pure_hj && op.c == 1U && rt.TryProbeFastInt(keys[0], found)) {
+          if (!found) {
+            if ((op.flags & vm_detail::kFastOpFlagBackward) != 0U &&
+                !check_backward_interrupt(op)) {
+              return false;
+            }
+            pc = ops + op.d;
+          }
+          continue;
+        }
+        if (!pure_hj) {
+          flush_active_batch();
+        }
+        auto probed = rt.Probe(keys);
+        if (!probed.has_value()) {
+          return fail_step(op.orig_pc, std::move(probed.error()));
+        }
+        if (!pure_hj) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        if (!*probed) {
+          if ((op.flags & vm_detail::kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::NextHashJoin: {
+        step_instruction_count += op.b;
+        vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+        const bool pure_hj = (op.flags & vm_detail::kFastOpFlagHashJoinPure) != 0U;
+        bool found = false;
+        if (pure_hj && rt.TryNextFastInt(found)) {
+          if (found) {
+            if ((op.flags & vm_detail::kFastOpFlagBackward) != 0U &&
+                !check_backward_interrupt(op)) {
+              return false;
+            }
+            pc = ops + op.d;
+          }
+          continue;
+        }
+        if (!pure_hj) {
+          flush_active_batch();
+        }
+        auto advanced = rt.Next();
+        if (!advanced.has_value()) {
+          return fail_step(op.orig_pc, std::move(advanced.error()));
+        }
+        if (!pure_hj) {
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          SyncExternalCursorInvalidation();
+        }
+        if (*advanced) {
+          if ((op.flags & vm_detail::kFastOpFlagBackward) != 0U && !check_backward_interrupt(op)) {
+            return false;
+          }
+          pc = ops + op.d;
+        }
+        continue;
+      }
+      case FastOpCode::ReadHashJoinField: {
+        const vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+        const SqlValue* val = rt.TryCurrentFieldFast(op.b);
+        if (val == nullptr) {
+          SqlValueAccess::SetNull(regs[op.c]);
+          continue;
+        }
+        const SqlValueType vt = val->type();
+        if (vt == SqlValueType::Integer) {
+          if ((op.flags & vm_detail::kFastOpFlagReadFieldRealAffinity) != 0U) {
+            SqlValueAccess::SetReal(regs[op.c], static_cast<double>(SqlValueAccess::Integer(*val)));
+          } else {
+            SqlValueAccess::SetInteger(regs[op.c], SqlValueAccess::Integer(*val));
+            regs[op.c].set_subtype(val->subtype());
+          }
+          continue;
+        }
+        if (vt == SqlValueType::Real) {
+          SqlValueAccess::SetReal(regs[op.c], SqlValueAccess::Real(*val));
+          regs[op.c].set_subtype(val->subtype());
+          continue;
+        }
+        if (vt == SqlValueType::Null && !val->has_pointer()) {
+          SqlValueAccess::SetNull(regs[op.c]);
+          regs[op.c].set_subtype(val->subtype());
+          continue;
+        }
+        if (ValueByteSize(*val) > limits_.maximum_value_bytes) {
+          return fail_step(op.orig_pc, VmError(ErrorCode::TooLarge,
+                                               "hash-join field exceeds the VM value limit"));
+        }
+        if ((op.flags & vm_detail::kFastOpFlagReadFieldBorrow) != 0U && val->subtype() == 0U) {
+          if (vt == SqlValueType::Text) {
+            SqlValueAccess::BorrowEphemeralText(regs[op.c], SqlValueAccess::Text(*val).bytes());
+            continue;
+          }
+          if (vt == SqlValueType::Blob) {
+            SqlValueAccess::BorrowEphemeralBlob(regs[op.c], SqlValueAccess::Blob(*val));
+            continue;
+          }
+        }
+        auto copied = SqlValueAccess::Copy(regs[op.c], *val);
+        if (!copied.has_value()) {
+          return fail_step(op.orig_pc, std::move(copied.error()));
+        }
+        continue;
+      }
+      case FastOpCode::NullHashJoin: {
+        vm_detail::RuntimeHashJoin& rt = vm_detail::VerifiedOpen(hash_joins_[op.a]);
+        rt.SetNullRow(op.flags != 0U);
         continue;
       }
       case FastOpCode::AddSteps:

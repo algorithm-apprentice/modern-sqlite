@@ -88,6 +88,18 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
     }
   }
 
+  if (!AddArrayBytes<HashJoinDescriptor>(ElementCount(input.hash_joins, measure), &total) ||
+      total > limits.maximum_owned_bytes) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+  }
+  for (const auto& hj : input.hash_joins) {
+    if (!AddArrayBytes<OrderingColumnMetadata>(ElementCount(hj.key_columns, measure), &total) ||
+        !AddArrayBytes<std::uint8_t>(ElementCount(hj.key_reject_null, measure), &total) ||
+        total > limits.maximum_owned_bytes) {
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+    }
+  }
+
   if (!AddArrayBytes<OrderingRecordDescriptor>(ElementCount(input.relations, measure), &total) ||
       total > limits.maximum_owned_bytes) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
@@ -294,6 +306,17 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
     });
   }
 
+  clone.hash_joins.reserve(input.hash_joins.size());
+  for (const auto& hj : input.hash_joins) {
+    clone.hash_joins.push_back(HashJoinDescriptor{
+        .key_columns =
+            std::vector<OrderingColumnMetadata>(hj.key_columns.begin(), hj.key_columns.end()),
+        .key_reject_null =
+            std::vector<std::uint8_t>(hj.key_reject_null.begin(), hj.key_reject_null.end()),
+        .payload_field_count = hj.payload_field_count,
+    });
+  }
+
   clone.relations.reserve(input.relations.size());
   for (const auto& relation : input.relations) {
     clone.relations.push_back(OrderingRecordDescriptor{
@@ -374,6 +397,10 @@ ProgramResult<void> CheckCounts(const ProgramInput& input, const ProgramLimits& 
   if (input.hash_groups.size() > limits.maximum_hash_groups ||
       input.hash_groups.size() > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::HashGroupLimitExceeded));
+  }
+  if (input.hash_joins.size() > limits.maximum_hash_joins ||
+      input.hash_joins.size() > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::HashJoinLimitExceeded));
   }
   if (input.relations.size() > limits.maximum_relations ||
       input.relations.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -766,6 +793,30 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
         expected_step != static_cast<std::size_t>(hg.step_value_count)) {
       return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroupDescriptor,
                                      ProgramError::kNoInstruction, hg_index));
+    }
+  }
+  for (std::size_t hj_index = 0; hj_index < input.hash_joins.size(); ++hj_index) {
+    const HashJoinDescriptor& hj = input.hash_joins[hj_index];
+    if (hj.key_columns.empty() ||
+        hj.key_columns.size() > std::numeric_limits<std::uint32_t>::max() ||
+        hj.key_reject_null.size() != hj.key_columns.size()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashJoinDescriptor,
+                                     ProgramError::kNoInstruction, hj_index));
+    }
+    for (const std::uint8_t reject_null : hj.key_reject_null) {
+      if (reject_null > 1U) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashJoinDescriptor,
+                                       ProgramError::kNoInstruction, hj_index));
+      }
+    }
+    if (auto checked = check_ordering_columns(hj.key_columns, hj_index); !checked) {
+      return checked;
+    }
+    std::size_t total_fields = hj.key_columns.size();
+    if (!CheckedAdd(static_cast<std::size_t>(hj.payload_field_count), &total_fields) ||
+        total_fields > std::numeric_limits<std::uint32_t>::max()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashJoinDescriptor,
+                                     ProgramError::kNoInstruction, hj_index));
     }
   }
   for (std::size_t relation_index = 0; relation_index < input.relations.size(); ++relation_index) {

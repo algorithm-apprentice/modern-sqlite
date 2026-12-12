@@ -72,6 +72,15 @@ using bytecode_detail::ReserveBuilderAppend;
   return result;
 }
 
+[[nodiscard]] std::size_t HashJoinOwnedBytes(const HashJoinDescriptor& descriptor) noexcept {
+  std::size_t result = sizeof(HashJoinDescriptor);
+  if (!AddArrayBytes<OrderingColumnMetadata>(descriptor.key_columns.size(), &result) ||
+      !AddArrayBytes<std::uint8_t>(descriptor.key_reject_null.size(), &result)) {
+    return std::numeric_limits<std::size_t>::max();
+  }
+  return result;
+}
+
 [[nodiscard]] std::size_t RecordComparisonOwnedBytes(
     const RecordComparisonDescriptor& descriptor) noexcept {
   std::size_t result = sizeof(RecordComparisonDescriptor);
@@ -338,6 +347,24 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
       return "next_hash_group";
     case InstructionKind::CloseHashGroup:
       return "close_hash_group";
+    case InstructionKind::OpenHashJoin:
+      return "open_hash_join";
+    case InstructionKind::CheckHashJoin:
+      return "check_hash_join";
+    case InstructionKind::BuildHashJoin:
+      return "build_hash_join";
+    case InstructionKind::SealHashJoin:
+      return "seal_hash_join";
+    case InstructionKind::ProbeHashJoin:
+      return "probe_hash_join";
+    case InstructionKind::NextHashJoin:
+      return "next_hash_join";
+    case InstructionKind::ReadHashJoinField:
+      return "read_hash_join_field";
+    case InstructionKind::NullHashJoin:
+      return "null_hash_join";
+    case InstructionKind::CloseHashJoin:
+      return "close_hash_join";
     case InstructionKind::CheckRelationLookup:
       return "check_relation_lookup";
     case InstructionKind::CheckRelationMembership:
@@ -375,6 +402,7 @@ ErrorCode ProgramError::base_error_code() const noexcept {
     case ProgramErrorCode::AnalysisWorkLimitExceeded:
     case ProgramErrorCode::AggregateLimitExceeded:
     case ProgramErrorCode::HashGroupLimitExceeded:
+    case ProgramErrorCode::HashJoinLimitExceeded:
       return ErrorCode::TooLarge;
     case ProgramErrorCode::EmptyProgram:
     case ProgramErrorCode::InvalidRootPage:
@@ -436,6 +464,8 @@ ErrorCode ProgramError::base_error_code() const noexcept {
     case ProgramErrorCode::InvalidOnceSite:
     case ProgramErrorCode::InvalidHashGroup:
     case ProgramErrorCode::InvalidHashGroupDescriptor:
+    case ProgramErrorCode::InvalidHashJoin:
+    case ProgramErrorCode::InvalidHashJoinDescriptor:
       return ErrorCode::Misuse;
   }
   return ErrorCode::Internal;
@@ -570,6 +600,10 @@ const HashGroupDescriptor& BytecodeProgram::hash_group(HashGroupId id) const noe
   return input_.hash_groups[id.value()];
 }
 
+const HashJoinDescriptor& BytecodeProgram::hash_join(HashJoinId id) const noexcept {
+  return input_.hash_joins[id.value()];
+}
+
 const OrderingRecordDescriptor& BytecodeProgram::relation(RelationId id) const noexcept {
   return input_.relations[id.value()];
 }
@@ -643,17 +677,24 @@ std::optional<CoroutineId> BytecodeProgram::coroutine_owner(HashGroupId id) cons
                             input_.top_ns.size() + id.value());
 }
 
-std::optional<CoroutineId> BytecodeProgram::coroutine_owner(RelationId id) const noexcept {
+std::optional<CoroutineId> BytecodeProgram::coroutine_owner(HashJoinId id) const noexcept {
   return coroutine_owner_at(input_.coroutines.size() + input_.cursors.size() +
                             input_.write_cursors.size() + input_.sorters.size() +
                             input_.top_ns.size() + input_.hash_groups.size() + id.value());
+}
+
+std::optional<CoroutineId> BytecodeProgram::coroutine_owner(RelationId id) const noexcept {
+  return coroutine_owner_at(input_.coroutines.size() + input_.cursors.size() +
+                            input_.write_cursors.size() + input_.sorters.size() +
+                            input_.top_ns.size() + input_.hash_groups.size() +
+                            input_.hash_joins.size() + id.value());
 }
 
 std::optional<CoroutineId> BytecodeProgram::coroutine_owner(AggregateId id) const noexcept {
   return coroutine_owner_at(input_.coroutines.size() + input_.cursors.size() +
                             input_.write_cursors.size() + input_.sorters.size() +
                             input_.top_ns.size() + input_.hash_groups.size() +
-                            input_.relations.size() + id.value());
+                            input_.hash_joins.size() + input_.relations.size() + id.value());
 }
 
 ProgramBuilder::ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
@@ -923,6 +964,31 @@ ProgramResult<HashGroupId> ProgramBuilder::AddHashGroup(HashGroupDescriptor hash
     throw;
   }
   return HashGroupId(static_cast<std::uint32_t>(input_.hash_groups.size() - 1U));
+}
+
+ProgramResult<HashJoinId> ProgramBuilder::AddHashJoin(HashJoinDescriptor hash_join) {
+  if (auto usable = CheckUsable(); !usable) {
+    return std::unexpected(usable.error());
+  }
+  if (input_.hash_joins.size() >= limits_.maximum_hash_joins ||
+      input_.hash_joins.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::HashJoinLimitExceeded));
+  }
+  const std::size_t bytes = HashJoinOwnedBytes(hash_join);
+  if (bytes == std::numeric_limits<std::size_t>::max()) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+  }
+  if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
+    return std::unexpected(reserved.error());
+  }
+  try {
+    ReserveBuilderAppend(input_.hash_joins);
+    input_.hash_joins.push_back(std::move(hash_join));
+  } catch (...) {
+    owned_bytes_ -= bytes;
+    throw;
+  }
+  return HashJoinId(static_cast<std::uint32_t>(input_.hash_joins.size() - 1U));
 }
 
 ProgramResult<RelationId> ProgramBuilder::AddRelation(OrderingRecordDescriptor relation) {
@@ -1278,6 +1344,11 @@ ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction
     case InstructionKind::CheckTopN:
     case InstructionKind::RewindTopN:
     case InstructionKind::NextTopN:
+    case InstructionKind::RewindHashGroup:
+    case InstructionKind::NextHashGroup:
+    case InstructionKind::CheckHashJoin:
+    case InstructionKind::ProbeHashJoin:
+    case InstructionKind::NextHashJoin:
     case InstructionKind::InsertRelation:
     case InstructionKind::ContainsRelation:
     case InstructionKind::RewindRelation:
@@ -1425,6 +1496,45 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitNextHashGroup(HashGroupId 
     return std::unexpected(checked.error());
   }
   return AppendPending(PendingNextHashGroup{.hash_group = hash_group, .target = next_target});
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckHashJoin(HashJoinId hash_join,
+                                                                    Label ready_target,
+                                                                    Label empty_target) {
+  if (auto checked = CheckLabel(ready_target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckLabel(empty_target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return AppendPending(PendingCheckHashJoin{
+      .hash_join = hash_join,
+      .ready_target = ready_target,
+      .empty_target = empty_target,
+  });
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::EmitProbeHashJoin(HashJoinId hash_join,
+                                                                    RegisterId first_key,
+                                                                    std::uint32_t key_count,
+                                                                    Label missing_target) {
+  if (auto checked = CheckLabel(missing_target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return AppendPending(PendingProbeHashJoin{
+      .hash_join = hash_join,
+      .first_key = first_key,
+      .key_count = key_count,
+      .missing_target = missing_target,
+  });
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::EmitNextHashJoin(HashJoinId hash_join,
+                                                                   Label next_target) {
+  if (auto checked = CheckLabel(next_target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return AppendPending(PendingNextHashJoin{.hash_join = hash_join, .next_target = next_target});
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitInsertRelation(RelationId relation,
@@ -1806,6 +1916,24 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
             return NextHashGroupInstruction{
                 .hash_group = operation.hash_group,
                 .next_target = target(operation.target),
+            };
+          } else if constexpr (std::is_same_v<Operation, PendingCheckHashJoin>) {
+            return CheckHashJoinInstruction{
+                .hash_join = operation.hash_join,
+                .ready_target = target(operation.ready_target),
+                .empty_target = target(operation.empty_target),
+            };
+          } else if constexpr (std::is_same_v<Operation, PendingProbeHashJoin>) {
+            return ProbeHashJoinInstruction{
+                .hash_join = operation.hash_join,
+                .first_key = operation.first_key,
+                .key_count = operation.key_count,
+                .missing_target = target(operation.missing_target),
+            };
+          } else if constexpr (std::is_same_v<Operation, PendingNextHashJoin>) {
+            return NextHashJoinInstruction{
+                .hash_join = operation.hash_join,
+                .next_target = target(operation.next_target),
             };
           } else if constexpr (std::is_same_v<Operation, PendingInsertRelation>) {
             return InsertRelationInstruction{
