@@ -122,14 +122,17 @@ using vm_detail::VmError;
     offset = AdvanceSqliteUtf8Char(raw, offset);
   }
   const std::size_t begin_byte = offset;
+  if (begin_byte >= raw.size()) {
+    return {};
+  }
   if (!length.has_value()) {
-    return raw.substr(begin_byte);
+    return std::string_view{raw.data() + begin_byte, raw.size() - begin_byte};
   }
   const auto take = static_cast<std::uint64_t>(*length);
   for (std::uint64_t i = 0; i < take && offset < raw.size(); ++i) {
     offset = AdvanceSqliteUtf8Char(raw, offset);
   }
-  return raw.substr(begin_byte, offset - begin_byte);
+  return std::string_view{raw.data() + begin_byte, offset - begin_byte};
 }
 
 [[nodiscard]] std::int64_t FindSqliteInstrText(std::string_view haystack,
