@@ -481,6 +481,15 @@ sqlite3_int64 ConfigureHardHeapLimit64(sqlite3_int64 limit) noexcept {
 using namespace modern_sqlite;
 using namespace modern_sqlite::c_api_detail;
 
+bool sqlite3_mutex::EnterContended() noexcept {
+  try {
+    native.lock();
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 extern "C" {
 
 const char* sqlite3_libversion(void) { return SQLITE_VERSION; }

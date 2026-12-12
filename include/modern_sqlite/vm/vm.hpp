@@ -155,7 +155,8 @@ class Vm final {
   [[nodiscard]] Status DetachExecutionContext();
   [[nodiscard]] bool TryDetachExecutionContextFast() noexcept;
   [[nodiscard]] Result<VmStep> Step();
-  [[nodiscard]] bool TryStepFast(VmStep& out) noexcept;
+  [[nodiscard]] bool TryStepFast(VmStep& out,
+                                 std::span<const SqlValue>* row_out = nullptr) noexcept;
   [[nodiscard]] bool has_pending_fast_error() const noexcept;
   [[nodiscard]] Error TakePendingFastError();
   [[nodiscard]] Status Reset();

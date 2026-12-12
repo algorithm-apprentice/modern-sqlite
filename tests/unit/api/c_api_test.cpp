@@ -2409,4 +2409,155 @@ TEST(CApiTest, ValueSubtypePropagationAndCapiContracts) {
   ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
 }
 
+TEST(Sqlite3CApiTest, CachedRowPointerAndContendedMutexSemantics) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TABLE r(id INTEGER PRIMARY KEY, i INT, f REAL, t TEXT, n INT, "
+                         "               b BLOB);"
+                         "INSERT INTO r VALUES (1, 12345, 2.5, '42', NULL, X'616263'), "
+                         "                     (2, -7, 3.75, '3.5', 99, X'');",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  // 1. Cached row fast path, slow coercion paths, out-of-bounds, DONE & Reset invalidation.
+  sqlite3_stmt* st = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT i, f, t, n, b FROM r ORDER BY id;", -1, &st, nullptr),
+            SQLITE_OK);
+  // Before first step: no active row.
+  EXPECT_EQ(sqlite3_data_count(st), 0);
+  EXPECT_EQ(sqlite3_column_type(st, 0), SQLITE_NULL);
+  EXPECT_EQ(sqlite3_column_int64(st, 0), 0);
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(st, 1), 0.0);
+  EXPECT_EQ(sqlite3_column_bytes(st, 2), 0);
+  EXPECT_EQ(sqlite3_column_text(st, 2), nullptr);
+
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_data_count(st), 5);
+  // Fast paths on native types (including BLOB bytes fast path + BLOB->text slow path).
+  EXPECT_EQ(sqlite3_column_type(st, 0), SQLITE_INTEGER);
+  EXPECT_EQ(sqlite3_column_int64(st, 0), 12345);
+  EXPECT_EQ(sqlite3_column_type(st, 1), SQLITE_FLOAT);
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(st, 1), 2.5);
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(st, 0), 12345.0);
+  EXPECT_EQ(sqlite3_column_type(st, 2), SQLITE_TEXT);
+  EXPECT_EQ(sqlite3_column_bytes(st, 2), 2);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 2)), "42");
+  EXPECT_EQ(sqlite3_column_type(st, 3), SQLITE_NULL);
+  EXPECT_EQ(sqlite3_column_int64(st, 3), 0);
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(st, 3), 0.0);
+  EXPECT_EQ(sqlite3_column_bytes(st, 3), 0);
+  EXPECT_EQ(sqlite3_column_text(st, 3), nullptr);
+  EXPECT_EQ(sqlite3_column_type(st, 4), SQLITE_BLOB);
+  EXPECT_EQ(sqlite3_column_bytes(st, 4), 3);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 4)), "abc");
+  // Slow coercion paths (ColumnInt64Slow / ColumnDoubleSlow / ColumnBytesSlow / ColumnTextSlow).
+  EXPECT_EQ(sqlite3_column_int64(st, 2), 42);
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(st, 2), 42.0);
+  EXPECT_EQ(sqlite3_column_bytes(st, 0), 5);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 0)), "12345");
+  // Out-of-bounds indices.
+  EXPECT_EQ(sqlite3_column_type(st, -1), SQLITE_NULL);
+  EXPECT_EQ(sqlite3_column_type(st, 5), SQLITE_NULL);
+  EXPECT_EQ(sqlite3_column_int64(st, 5), 0);
+  EXPECT_EQ(sqlite3_column_text(st, 5), nullptr);
+
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int64(st, 0), -7);
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(st, 2), 3.5);
+  EXPECT_EQ(sqlite3_column_int64(st, 3), 99);
+
+  ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+  // After DONE, cached row must be cleared.
+  EXPECT_EQ(sqlite3_data_count(st), 0);
+  EXPECT_EQ(sqlite3_column_type(st, 0), SQLITE_NULL);
+  EXPECT_EQ(sqlite3_column_int64(st, 0), 0);
+  EXPECT_EQ(sqlite3_column_text(st, 2), nullptr);
+
+  // Re-step after Reset and verify mid-row Reset clears cached row.
+  ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_data_count(st), 5);
+  EXPECT_EQ(sqlite3_column_int64(st, 0), 12345);
+  ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+  EXPECT_EQ(sqlite3_data_count(st), 0);
+  EXPECT_EQ(sqlite3_column_type(st, 0), SQLITE_NULL);
+  EXPECT_EQ(sqlite3_column_int64(st, 0), 0);
+
+  // 2. Non-VM rows (PRAGMA / EXPLAIN) via cached row pointer.
+  {
+    sqlite3_stmt* ps = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "PRAGMA table_info(r);", -1, &ps, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(ps), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_data_count(ps), 6);
+    EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(ps, 1)), "id");
+    ASSERT_EQ(sqlite3_finalize(ps), SQLITE_OK);
+  }
+
+  // 3. Trace callback reading columns via cached row pointer during StepSlow, plus deferred
+  // finalize during SQLITE_TRACE_ROW clearing cached row cleanly.
+  std::vector<std::int64_t> traced_ids;
+  ASSERT_EQ(sqlite3_trace_v2(
+                db, SQLITE_TRACE_ROW,
+                [](unsigned mask, void* ctx, void* p, void*) -> int {
+                  if ((mask & SQLITE_TRACE_ROW) != 0U) {
+                    auto* ids = static_cast<std::vector<std::int64_t>*>(ctx);
+                    auto* s = static_cast<sqlite3_stmt*>(p);
+                    ids->push_back(sqlite3_column_int64(s, 0));
+                  }
+                  return 0;
+                },
+                &traced_ids),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+  EXPECT_EQ(traced_ids, (std::vector<std::int64_t>{12345, -7}));
+  ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+  ASSERT_EQ(sqlite3_trace_v2(
+                db, SQLITE_TRACE_ROW,
+                [](unsigned mask, void*, void* p, void*) -> int {
+                  if ((mask & SQLITE_TRACE_ROW) != 0U) {
+                    (void)sqlite3_finalize(static_cast<sqlite3_stmt*>(p));
+                  }
+                  return 0;
+                },
+                nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(sqlite3_step(st), SQLITE_MISUSE);
+  ASSERT_EQ(sqlite3_trace_v2(db, 0U, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+
+  // 4. Contended sqlite3_mutex::EnterContended() + cross-thread held/notheld + unbalanced leave.
+  sqlite3_mutex* mtx = sqlite3_mutex_alloc(SQLITE_MUTEX_RECURSIVE);
+  ASSERT_NE(mtx, nullptr);
+  sqlite3_mutex_leave(mtx);  // Unbalanced leave on unheld mutex must be a safe no-op.
+  sqlite3_mutex_enter(mtx);
+  EXPECT_EQ(sqlite3_mutex_held(mtx), 1);
+  std::atomic<bool> worker_waiting{false};
+  std::atomic<bool> worker_acquired{false};
+  std::atomic<int> worker_saw_held_before{1};
+  std::atomic<int> worker_saw_held_after{0};
+  std::thread waiter([&]() {
+    worker_saw_held_before.store(sqlite3_mutex_held(mtx), std::memory_order_release);
+    worker_waiting.store(true, std::memory_order_release);
+    sqlite3_mutex_enter(mtx);  // Blocks in EnterContended() until main thread releases.
+    worker_saw_held_after.store(sqlite3_mutex_held(mtx), std::memory_order_release);
+    worker_acquired.store(true, std::memory_order_release);
+    sqlite3_mutex_leave(mtx);
+  });
+  while (!worker_waiting.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_FALSE(worker_acquired.load(std::memory_order_acquire));
+  sqlite3_mutex_leave(mtx);
+  waiter.join();
+  EXPECT_EQ(worker_saw_held_before.load(std::memory_order_acquire), 0);
+  EXPECT_EQ(worker_saw_held_after.load(std::memory_order_acquire), 1);
+  EXPECT_TRUE(worker_acquired.load(std::memory_order_acquire));
+  EXPECT_EQ(sqlite3_mutex_held(mtx), 0);
+  sqlite3_mutex_free(mtx);
+}
+
 }  // namespace

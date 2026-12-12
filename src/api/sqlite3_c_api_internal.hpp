@@ -2,6 +2,7 @@
 #define MODERN_SQLITE_SRC_API_SQLITE3_C_API_INTERNAL_HPP_
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -36,7 +37,7 @@ struct CAbiMainFileSlot {
 struct sqlite3_mutex final {
   std::recursive_mutex native{};
   std::atomic<std::uint64_t> owner_tag{0U};
-  std::atomic<std::uint32_t> depth{0U};
+  std::uint32_t depth = 0U;
   bool recursive = true;
   bool is_static = false;
 
@@ -54,13 +55,15 @@ struct sqlite3_mutex final {
     return kTag;
   }
 
+  [[nodiscard]] bool EnterContended() noexcept;
+
   [[nodiscard]] bool Enter() noexcept {
-    try {
-      native.lock();
-    } catch (...) {
-      return false;
+    if (!native.try_lock()) [[unlikely]] {
+      if (!EnterContended()) {
+        return false;
+      }
     }
-    if (depth.fetch_add(1U, std::memory_order_relaxed) == 0U) {
+    if (depth++ == 0U) {
       owner_tag.store(CurrentThreadTag(), std::memory_order_release);
     }
     return true;
@@ -68,32 +71,37 @@ struct sqlite3_mutex final {
 
   [[nodiscard]] bool TryEnter() noexcept {
     const std::uint64_t self = CurrentThreadTag();
-    if (!recursive && depth.load(std::memory_order_acquire) > 0U &&
-        owner_tag.load(std::memory_order_acquire) == self) {
+    if (!recursive && owner_tag.load(std::memory_order_acquire) == self) {
       return false;
     }
     if (!native.try_lock()) {
       return false;
     }
-    if (depth.fetch_add(1U, std::memory_order_relaxed) == 0U) {
+    if (depth++ == 0U) {
       owner_tag.store(self, std::memory_order_release);
     }
     return true;
+  }
+
+  // Precondition: current thread holds `native` (`depth >= 1U`) and no user callback could have
+  // performed an unbalanced `sqlite3_mutex_leave()` on this mutex.
+  void LeaveHeld() noexcept {
+    assert(depth > 0U);
+    if (--depth == 0U) {
+      owner_tag.store(0U, std::memory_order_release);
+    }
+    native.unlock();
   }
 
   void Leave() noexcept {
     if (!HeldByCurrentThread()) {
       return;
     }
-    if (depth.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
-      owner_tag.store(0U, std::memory_order_release);
-    }
-    native.unlock();
+    LeaveHeld();
   }
 
   [[nodiscard]] bool HeldByCurrentThread() const noexcept {
-    return depth.load(std::memory_order_acquire) > 0U &&
-           owner_tag.load(std::memory_order_acquire) == CurrentThreadTag();
+    return owner_tag.load(std::memory_order_acquire) == CurrentThreadTag();
   }
 };
 
@@ -167,6 +175,8 @@ struct sqlite3_stmt final {
   std::string normalized_sql_cache{};
   std::vector<std::optional<std::string>> param_names{};
   std::vector<sqlite3_value> column_values{};
+  const modern_sqlite::SqlValue* cached_row_data = nullptr;
+  std::size_t cached_row_size = 0U;
   std::uint64_t cached_metadata_version = 0U;
   std::uint64_t stat_run_count = 0U;
   std::uint64_t stat_vm_steps = 0U;
@@ -186,6 +196,18 @@ struct sqlite3_stmt final {
   bool finalized_during_step = false;
   bool finalizing = false;
   std::int64_t trace_start_ns = 0;
+
+  void SetCachedRow(std::span<const modern_sqlite::SqlValue> row) noexcept {
+    has_row = true;
+    cached_row_data = row.data();
+    cached_row_size = row.size();
+  }
+
+  void ClearCachedRow() noexcept {
+    has_row = false;
+    cached_row_data = nullptr;
+    cached_row_size = 0U;
+  }
 
   void ResetForPool() noexcept {
     db = nullptr;
@@ -251,7 +273,7 @@ struct sqlite3_stmt final {
     stat_vm_steps = 0U;
     stat_reprepare_baseline = 0U;
     last_rc = SQLITE_OK;
-    has_row = false;
+    ClearCachedRow();
     stepped_since_reset = false;
     column_values_populated = false;
     pending_clear_bindings = false;
@@ -477,6 +499,32 @@ class DbLockGuard final {
   bool locked_ = false;
 };
 
+// Fast lock guard strictly for read-only, guaranteed callback-free C API getters (e.g.
+// sqlite3_column_* / sqlite3_data_count) where no user callback can unlock `db->mutex`.
+class CallbackFreeDbLockGuard final {
+ public:
+  explicit CallbackFreeDbLockGuard(const sqlite3_stmt* stmt) noexcept
+      : mutex_(stmt != nullptr && stmt->db != nullptr ? stmt->db->mutex.get() : nullptr) {
+    if (mutex_ != nullptr) {
+      locked_ = mutex_->Enter();
+    }
+  }
+  CallbackFreeDbLockGuard(const CallbackFreeDbLockGuard&) = delete;
+  CallbackFreeDbLockGuard& operator=(const CallbackFreeDbLockGuard&) = delete;
+  CallbackFreeDbLockGuard(CallbackFreeDbLockGuard&&) = delete;
+  CallbackFreeDbLockGuard& operator=(CallbackFreeDbLockGuard&&) = delete;
+
+  ~CallbackFreeDbLockGuard() noexcept {
+    if (locked_ && mutex_ != nullptr) {
+      mutex_->LeaveHeld();
+    }
+  }
+
+ private:
+  sqlite3_mutex* mutex_ = nullptr;
+  bool locked_ = false;
+};
+
 [[nodiscard]] int GlobalThreadingMode() noexcept;
 [[nodiscard]] bool DefaultUriEnabled() noexcept;
 void MarkLibraryInitialized() noexcept;
@@ -591,9 +639,11 @@ class PinnedDbLockGuard final {
       if (db_->active_exec_depth > 0U) {
         --db_->active_exec_depth;
       }
-      should_delete = ShouldDestroyZombieDb(db_);
-      if (should_delete) {
-        db_->destroying = true;
+      if (db_->zombie.load(std::memory_order_acquire)) [[unlikely]] {
+        should_delete = ShouldDestroyZombieDb(db_);
+        if (should_delete) {
+          db_->destroying = true;
+        }
       }
     }
     if (locked_ && mutex_ != nullptr) {

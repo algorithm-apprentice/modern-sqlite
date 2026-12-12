@@ -1572,7 +1572,8 @@ template <typename Statement>
 }
 
 template <typename Statement>
-[[nodiscard]] bool TryStepFastImpl(Statement& stmt, WriteStep& out) noexcept {
+[[nodiscard]] bool TryStepFastImpl(Statement& stmt, WriteStep& out,
+                                   std::span<const SqlValue>* row_out = nullptr) noexcept {
   using State = decltype(stmt.lifecycle);
   if (!stmt.fast_step_eligible || stmt.deferred_done_after_fast_step ||
       stmt.pending_deferred_fk.has_value() || stmt.pending_deferred_imm_fk.has_value() ||
@@ -1586,7 +1587,7 @@ template <typename Statement>
   const BytecodeProgram& program = *stmt.execution->program;
   if (stmt.lifecycle == State::Row) {
     VmStep vm_step = VmStep::Done;
-    if (!stmt.execution->vm.TryStepFast(vm_step)) {
+    if (!stmt.execution->vm.TryStepFast(vm_step, row_out)) {
       return false;
     }
     if (vm_step == VmStep::Row) {
@@ -1684,7 +1685,7 @@ template <typename Statement>
     return false;
   }
   VmStep vm_step = VmStep::Done;
-  if (!stmt.execution->vm.TryStepFast(vm_step)) {
+  if (!stmt.execution->vm.TryStepFast(vm_step, row_out)) {
     return false;
   }
   if (vm_step == VmStep::Row) {
