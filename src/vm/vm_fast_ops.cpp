@@ -8,7 +8,6 @@
 #include <limits>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -532,7 +531,7 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
 
 }  // namespace
 
-void Vm::Impl::BuildFastOps() noexcept {
+void Vm::Impl::BuildFastOps() {
   fast_ops_.ops.clear();
   fast_ops_.orig_to_fast_pc.clear();
   fast_ops_.hoisted_constants.clear();
@@ -564,159 +563,135 @@ void Vm::Impl::BuildFastOps() noexcept {
     return;
   }
 
-  try {
-    const std::size_t n = insns.size();
-    const std::size_t nregs = program_->register_count();
+  const std::size_t n = insns.size();
+  const std::size_t nregs = program_->register_count();
 
-    std::vector<std::uint8_t> is_leader(n, 0U);
-    is_leader[0] = 1U;
-    for (std::uint32_t pc = 0U; pc < n; ++pc) {
-      MarkBasicBlockLeaders(insns[pc], pc, n, is_leader);
+  std::vector<std::uint8_t> is_leader(n, 0U);
+  is_leader[0] = 1U;
+  for (std::uint32_t pc = 0U; pc < n; ++pc) {
+    MarkBasicBlockLeaders(insns[pc], pc, n, is_leader);
+  }
+
+  std::vector<std::uint32_t> bb_of(n, 0U);
+  std::uint32_t current_bb = 0U;
+  for (std::size_t pc = 0U; pc < n; ++pc) {
+    if (pc > 0U && is_leader[pc] != 0U) {
+      ++current_bb;
     }
+    bb_of[pc] = current_bb;
+  }
 
-    std::vector<std::uint32_t> bb_of(n, 0U);
-    std::uint32_t current_bb = 0U;
-    for (std::size_t pc = 0U; pc < n; ++pc) {
-      if (pc > 0U && is_leader[pc] != 0U) {
-        ++current_bb;
-      }
-      bb_of[pc] = current_bb;
+  RegisterAnalysis reg_info{
+      .write_count = std::vector<std::uint32_t>(nregs, 0U),
+      .sole_const_pc = std::vector<std::uint32_t>(nregs, kNoPc),
+      .def_bb = std::vector<std::uint32_t>(nregs, 0U),
+      .min_read_bb = std::vector<std::uint32_t>(nregs, std::numeric_limits<std::uint32_t>::max()),
+      .max_read_bb = std::vector<std::uint32_t>(nregs, 0U),
+      .disqualified_cse = std::vector<std::uint8_t>(nregs, 0U),
+  };
+  for (std::uint32_t pc = 0U; pc < n; ++pc) {
+    AnalyzeInstructionRegisters(*program_, insns[pc],
+                                InstructionLocation{.pc = pc, .bb = bb_of[pc]}, reg_info);
+  }
+
+  // Identify loop-invariant constants: single-write registers written solely by LoadConstant.
+  std::vector<std::uint8_t> elided_const_pc(n, 0U);
+  for (std::size_t r = 0U; r < nregs; ++r) {
+    if (reg_info.write_count[r] == 1U && reg_info.sole_const_pc[r] != kNoPc) {
+      const std::uint32_t cpc = reg_info.sole_const_pc[r];
+      const auto& lc = std::get<LoadConstantInstruction>(insns[cpc]);
+      fast_ops_.hoisted_constants.push_back(HoistedConstant{
+          .reg = static_cast<std::uint16_t>(r),
+          .constant = static_cast<std::uint16_t>(lc.constant.value()),
+      });
+      elided_const_pc[cpc] = 1U;
     }
+  }
 
-    RegisterAnalysis reg_info{
-        .write_count = std::vector<std::uint32_t>(nregs, 0U),
-        .sole_const_pc = std::vector<std::uint32_t>(nregs, kNoPc),
-        .def_bb = std::vector<std::uint32_t>(nregs, 0U),
-        .min_read_bb = std::vector<std::uint32_t>(nregs, std::numeric_limits<std::uint32_t>::max()),
-        .max_read_bb = std::vector<std::uint32_t>(nregs, 0U),
-        .disqualified_cse = std::vector<std::uint8_t>(nregs, 0U),
-    };
-    for (std::uint32_t pc = 0U; pc < n; ++pc) {
-      AnalyzeInstructionRegisters(*program_, insns[pc],
-                                  InstructionLocation{.pc = pc, .bb = bb_of[pc]}, reg_info);
+  std::vector<std::uint16_t> reg_alias(nregs);
+  for (std::size_t r = 0U; r < nregs; ++r) {
+    reg_alias[r] = static_cast<std::uint16_t>(r);
+  }
+  const auto resolve_reg = [&](RegisterId reg) noexcept -> std::uint16_t {
+    return reg_alias[reg.value()];
+  };
+
+  const auto can_cse_dup = [&](std::uint32_t reg, std::uint32_t expected_writes,
+                               std::uint32_t bb) noexcept -> bool {
+    return reg_info.write_count[reg] == expected_writes && reg_info.disqualified_cse[reg] == 0U &&
+           reg_info.def_bb[reg] == bb &&
+           (reg_info.min_read_bb[reg] > reg_info.max_read_bb[reg] ||
+            (reg_info.min_read_bb[reg] == bb && reg_info.max_read_bb[reg] == bb));
+  };
+
+  fast_ops_.orig_to_fast_pc.assign(n + 1U, 0U);
+  fast_ops_.ops.reserve(n);
+
+  std::vector<FieldKey> raw_field_cache;
+  std::vector<FieldKey> real_field_cache;
+  std::uint16_t pending_steps = 0U;
+
+  const auto flush_pending_steps = [&](std::uint32_t orig_pc_anchor) {
+    if (pending_steps > 0U) {
+      fast_ops_.ops.push_back(FastOp{
+          .op = FastOpCode::AddSteps,
+          .flags = 0U,
+          .a = pending_steps,
+          .b = 0U,
+          .c = 0U,
+          .d = 0U,
+          .orig_pc = orig_pc_anchor,
+      });
+      pending_steps = 0U;
     }
+  };
 
-    // Identify loop-invariant constants: single-write registers written solely by LoadConstant.
-    std::vector<std::uint8_t> elided_const_pc(n, 0U);
-    for (std::size_t r = 0U; r < nregs; ++r) {
-      if (reg_info.write_count[r] == 1U && reg_info.sole_const_pc[r] != kNoPc) {
-        const std::uint32_t cpc = reg_info.sole_const_pc[r];
-        const auto& lc = std::get<LoadConstantInstruction>(insns[cpc]);
-        fast_ops_.hoisted_constants.push_back(HoistedConstant{
-            .reg = static_cast<std::uint16_t>(r),
-            .constant = static_cast<std::uint16_t>(lc.constant.value()),
-        });
-        elided_const_pc[cpc] = 1U;
-      }
+  for (std::uint32_t pc = 0U; pc < n; ++pc) {
+    if (pc > 0U && is_leader[pc] != 0U) {
+      flush_pending_steps(pc);
+      raw_field_cache.clear();
+      real_field_cache.clear();
     }
+    fast_ops_.orig_to_fast_pc[pc] = static_cast<std::uint32_t>(fast_ops_.ops.size());
 
-    std::vector<std::uint16_t> reg_alias(nregs);
-    for (std::size_t r = 0U; r < nregs; ++r) {
-      reg_alias[r] = static_cast<std::uint16_t>(r);
-    }
-    const auto resolve_reg = [&](RegisterId reg) noexcept -> std::uint16_t {
-      return reg_alias[reg.value()];
-    };
-
-    const auto can_cse_dup = [&](std::uint32_t reg, std::uint32_t expected_writes,
-                                 std::uint32_t bb) noexcept -> bool {
-      return reg_info.write_count[reg] == expected_writes && reg_info.disqualified_cse[reg] == 0U &&
-             reg_info.def_bb[reg] == bb &&
-             (reg_info.min_read_bb[reg] > reg_info.max_read_bb[reg] ||
-              (reg_info.min_read_bb[reg] == bb && reg_info.max_read_bb[reg] == bb));
-    };
-
-    fast_ops_.orig_to_fast_pc.assign(n + 1U, 0U);
-    fast_ops_.ops.reserve(n);
-
-    std::vector<FieldKey> raw_field_cache;
-    std::vector<FieldKey> real_field_cache;
-    std::uint16_t pending_steps = 0U;
-
-    const auto flush_pending_steps = [&](std::uint32_t orig_pc_anchor) {
-      if (pending_steps > 0U) {
-        fast_ops_.ops.push_back(FastOp{
-            .op = FastOpCode::AddSteps,
-            .flags = 0U,
-            .a = pending_steps,
-            .b = 0U,
-            .c = 0U,
-            .d = 0U,
-            .orig_pc = orig_pc_anchor,
-        });
-        pending_steps = 0U;
-      }
-    };
-
-    for (std::uint32_t pc = 0U; pc < n; ++pc) {
-      if (pc > 0U && is_leader[pc] != 0U) {
+    if (elided_const_pc[pc] != 0U) {
+      ++pending_steps;
+      if (pending_steps >= kStepFlushThreshold) {
         flush_pending_steps(pc);
-        raw_field_cache.clear();
-        real_field_cache.clear();
       }
-      fast_ops_.orig_to_fast_pc[pc] = static_cast<std::uint32_t>(fast_ops_.ops.size());
+      continue;
+    }
 
-      if (elided_const_pc[pc] != 0U) {
-        ++pending_steps;
-        if (pending_steps >= kStepFlushThreshold) {
-          flush_pending_steps(pc);
-        }
-        continue;
-      }
+    const Instruction& ins = insns[pc];
+    const auto kind = static_cast<InstructionKind>(ins.index());
 
-      const Instruction& ins = insns[pc];
-      const auto kind = static_cast<InstructionKind>(ins.index());
+    // ReadField (+ optional in-place RealAffinity fusion & intra-BB local CSE).
+    if (const auto* rf = std::get_if<ReadFieldInstruction>(&ins); rf != nullptr) {
+      const ReadCursorDescriptor& desc = program_->cursor(rf->cursor);
+      const CursorFieldSource& src = desc.fields[rf->field.value()];
+      const bool non_vtab =
+          desc.storage == CursorStorageKind::RowIdTable || desc.storage == CursorStorageKind::Index;
+      const bool is_record_field = non_vtab && src.kind == CursorFieldSourceKind::RecordField &&
+                                   src.record_field <= kMaxFastId &&
+                                   !rf->missing_value_affinity.has_value();
+      const bool is_rowid_field =
+          desc.storage == CursorStorageKind::RowIdTable && src.kind == CursorFieldSourceKind::RowId;
 
-      // ReadField (+ optional in-place RealAffinity fusion & intra-BB local CSE).
-      if (const auto* rf = std::get_if<ReadFieldInstruction>(&ins); rf != nullptr) {
-        const ReadCursorDescriptor& desc = program_->cursor(rf->cursor);
-        const CursorFieldSource& src = desc.fields[rf->field.value()];
-        const bool non_vtab = desc.storage == CursorStorageKind::RowIdTable ||
-                              desc.storage == CursorStorageKind::Index;
-        const bool is_record_field = non_vtab && src.kind == CursorFieldSourceKind::RecordField &&
-                                     src.record_field <= kMaxFastId &&
-                                     !rf->missing_value_affinity.has_value();
-        const bool is_rowid_field = desc.storage == CursorStorageKind::RowIdTable &&
-                                    src.kind == CursorFieldSourceKind::RowId;
+      if (is_record_field) {
+        const auto cur_id = static_cast<std::uint16_t>(rf->cursor.value());
+        const std::uint32_t field_desc_id = rf->field.value();
+        const auto fld_id = static_cast<std::uint16_t>(src.record_field);
+        const std::uint32_t out_r = rf->output.value();
+        const bool fused_real =
+            (static_cast<std::size_t>(pc) + 1U < n) && is_leader[pc + 1U] == 0U &&
+            std::holds_alternative<RealAffinityInstruction>(insns[pc + 1U]) &&
+            std::get<RealAffinityInstruction>(insns[pc + 1U]).input == rf->output &&
+            std::get<RealAffinityInstruction>(insns[pc + 1U]).output == rf->output;
 
-        if (is_record_field) {
-          const auto cur_id = static_cast<std::uint16_t>(rf->cursor.value());
-          const std::uint32_t field_desc_id = rf->field.value();
-          const auto fld_id = static_cast<std::uint16_t>(src.record_field);
-          const std::uint32_t out_r = rf->output.value();
-          const bool fused_real =
-              (static_cast<std::size_t>(pc) + 1U < n) && is_leader[pc + 1U] == 0U &&
-              std::holds_alternative<RealAffinityInstruction>(insns[pc + 1U]) &&
-              std::get<RealAffinityInstruction>(insns[pc + 1U]).input == rf->output &&
-              std::get<RealAffinityInstruction>(insns[pc + 1U]).output == rf->output;
-
-          if (fused_real) {
-            if (const auto prev = LookupFieldCache(real_field_cache, cur_id, field_desc_id);
-                prev.has_value() && can_cse_dup(out_r, 2U, bb_of[pc])) {
-              reg_alias[out_r] = *prev;
-              pending_steps += 2U;
-              fast_ops_.orig_to_fast_pc[pc + 1U] = static_cast<std::uint32_t>(fast_ops_.ops.size());
-              ++pc;
-              if (pending_steps >= kStepFlushThreshold) {
-                flush_pending_steps(pc);
-              }
-              continue;
-            }
-            fast_ops_.ops.push_back(FastOp{
-                .op = FastOpCode::ReadField,
-                .flags = static_cast<std::uint8_t>(kFastOpFlagReadFieldRecord |
-                                                   kFastOpFlagReadFieldRealAffinity),
-                .a = cur_id,
-                .b = fld_id,
-                .c = static_cast<std::uint16_t>(out_r),
-                .d = 0U,
-                .orig_pc = pc,
-            });
-            if (reg_info.write_count[out_r] == 2U) {
-              real_field_cache.push_back(FieldKey{.cursor = cur_id,
-                                                  .field = field_desc_id,
-                                                  .reg = static_cast<std::uint16_t>(out_r)});
-            }
+        if (fused_real) {
+          if (const auto prev = LookupFieldCache(real_field_cache, cur_id, field_desc_id);
+              prev.has_value() && can_cse_dup(out_r, 2U, bb_of[pc])) {
+            reg_alias[out_r] = *prev;
             pending_steps += 2U;
             fast_ops_.orig_to_fast_pc[pc + 1U] = static_cast<std::uint32_t>(fast_ops_.ops.size());
             ++pc;
@@ -725,126 +700,65 @@ void Vm::Impl::BuildFastOps() noexcept {
             }
             continue;
           }
-
-          if (const auto prev = LookupFieldCache(raw_field_cache, cur_id, field_desc_id);
-              prev.has_value() && can_cse_dup(out_r, 1U, bb_of[pc])) {
-            reg_alias[out_r] = *prev;
-            ++pending_steps;
-            if (pending_steps >= kStepFlushThreshold) {
-              flush_pending_steps(pc);
-            }
-            continue;
-          }
           fast_ops_.ops.push_back(FastOp{
               .op = FastOpCode::ReadField,
-              .flags = kFastOpFlagReadFieldRecord,
+              .flags = static_cast<std::uint8_t>(kFastOpFlagReadFieldRecord |
+                                                 kFastOpFlagReadFieldRealAffinity),
               .a = cur_id,
               .b = fld_id,
               .c = static_cast<std::uint16_t>(out_r),
               .d = 0U,
               .orig_pc = pc,
           });
-          if (reg_info.write_count[out_r] == 1U) {
-            raw_field_cache.push_back(FieldKey{.cursor = cur_id,
-                                               .field = field_desc_id,
-                                               .reg = static_cast<std::uint16_t>(out_r)});
+          if (reg_info.write_count[out_r] == 2U) {
+            real_field_cache.push_back(FieldKey{.cursor = cur_id,
+                                                .field = field_desc_id,
+                                                .reg = static_cast<std::uint16_t>(out_r)});
           }
+          pending_steps += 2U;
+          fast_ops_.orig_to_fast_pc[pc + 1U] = static_cast<std::uint32_t>(fast_ops_.ops.size());
+          ++pc;
+          if (pending_steps >= kStepFlushThreshold) {
+            flush_pending_steps(pc);
+          }
+          continue;
+        }
+
+        if (const auto prev = LookupFieldCache(raw_field_cache, cur_id, field_desc_id);
+            prev.has_value() && can_cse_dup(out_r, 1U, bb_of[pc])) {
+          reg_alias[out_r] = *prev;
           ++pending_steps;
           if (pending_steps >= kStepFlushThreshold) {
             flush_pending_steps(pc);
           }
           continue;
         }
-        if (is_rowid_field) {
-          fast_ops_.ops.push_back(FastOp{
-              .op = FastOpCode::ReadField,
-              .flags = kFastOpFlagReadFieldRowId,
-              .a = static_cast<std::uint16_t>(rf->cursor.value()),
-              .b = 0U,
-              .c = static_cast<std::uint16_t>(rf->output.value()),
-              .d = 0U,
-              .orig_pc = pc,
-          });
-          ++pending_steps;
-          if (pending_steps >= kStepFlushThreshold) {
-            flush_pending_steps(pc);
-          }
-          continue;
-        }
-        // Virtual table / missing_value_affinity ReadField -> FallbackOrig.
-        ++pending_steps;
         fast_ops_.ops.push_back(FastOp{
-            .op = FastOpCode::FallbackOrig,
-            .flags = 0U,
-            .a = pending_steps,
-            .b = 0U,
-            .c = 0U,
+            .op = FastOpCode::ReadField,
+            .flags = kFastOpFlagReadFieldRecord,
+            .a = cur_id,
+            .b = fld_id,
+            .c = static_cast<std::uint16_t>(out_r),
             .d = 0U,
             .orig_pc = pc,
         });
-        pending_steps = 0U;
-        if (desc.storage == CursorStorageKind::VirtualTable) {
-          raw_field_cache.clear();
-          real_field_cache.clear();
+        if (reg_info.write_count[out_r] == 1U) {
+          raw_field_cache.push_back(FieldKey{
+              .cursor = cur_id, .field = field_desc_id, .reg = static_cast<std::uint16_t>(out_r)});
+        }
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
         }
         continue;
       }
-
-      if (const auto* rr = std::get_if<ReadRowIdInstruction>(&ins); rr != nullptr) {
-        const ReadCursorDescriptor& desc = program_->cursor(rr->cursor);
-        if (desc.storage == CursorStorageKind::RowIdTable) {
-          fast_ops_.ops.push_back(FastOp{
-              .op = FastOpCode::ReadRowId,
-              .flags = 0U,
-              .a = static_cast<std::uint16_t>(rr->cursor.value()),
-              .b = 0U,
-              .c = static_cast<std::uint16_t>(rr->output.value()),
-              .d = 0U,
-              .orig_pc = pc,
-          });
-          ++pending_steps;
-          if (pending_steps >= kStepFlushThreshold) {
-            flush_pending_steps(pc);
-          }
-          continue;
-        }
-      } else if (const auto* bin = std::get_if<BinaryInstruction>(&ins); bin != nullptr) {
-        const FastOpCode fop = MapBinaryOp(bin->operation);
-        if (fop != FastOpCode::FallbackOrig) {
-          fast_ops_.ops.push_back(FastOp{
-              .op = fop,
-              .flags = 0U,
-              .a = resolve_reg(bin->left),
-              .b = resolve_reg(bin->right),
-              .c = static_cast<std::uint16_t>(bin->output.value()),
-              .d = 0U,
-              .orig_pc = pc,
-          });
-          ++pending_steps;
-          if (pending_steps >= kStepFlushThreshold) {
-            flush_pending_steps(pc);
-          }
-          continue;
-        }
-      } else if (const auto* un = std::get_if<UnaryInstruction>(&ins); un != nullptr) {
-        FastOpCode fop = FastOpCode::Negate;
-        switch (un->operation) {
-          case UnaryOperation::Negate:
-            fop = FastOpCode::Negate;
-            break;
-          case UnaryOperation::BitwiseNot:
-            fop = FastOpCode::BitwiseNot;
-            break;
-          case UnaryOperation::LogicalNot:
-            fop = FastOpCode::LogicalNot;
-            break;
-        }
+      if (is_rowid_field) {
         fast_ops_.ops.push_back(FastOp{
-            .op = fop,
-            .flags = 0U,
-            .a = resolve_reg(un->input),
+            .op = FastOpCode::ReadField,
+            .flags = kFastOpFlagReadFieldRowId,
+            .a = static_cast<std::uint16_t>(rf->cursor.value()),
             .b = 0U,
-            .c = static_cast<std::uint16_t>(un->output.value()),
+            .c = static_cast<std::uint16_t>(rf->output.value()),
             .d = 0U,
             .orig_pc = pc,
         });
@@ -852,242 +766,9 @@ void Vm::Impl::BuildFastOps() noexcept {
         if (pending_steps >= kStepFlushThreshold) {
           flush_pending_steps(pc);
         }
-        continue;
-      } else if (const auto* cmp = std::get_if<CompareInstruction>(&ins); cmp != nullptr) {
-        const bool binary_non_numeric =
-            (cmp->affinity == TypeAffinity::None || cmp->affinity == TypeAffinity::Blob ||
-             cmp->affinity == TypeAffinity::Text) &&
-            resolved_collations_[cmp->collation.value()] == &BinaryCollation();
-        fast_ops_.ops.push_back(FastOp{
-            .op = MapCompareOp(cmp->comparison),
-            .flags = binary_non_numeric ? kFastOpFlagBinaryNonNumericCmp : std::uint8_t{0U},
-            .a = resolve_reg(cmp->left),
-            .b = resolve_reg(cmp->right),
-            .c = static_cast<std::uint16_t>(cmp->output.value()),
-            .d = 0U,
-            .orig_pc = pc,
-        });
-        if (!IsBuiltinCollationPtr(resolved_collations_[cmp->collation.value()])) {
-          raw_field_cache.clear();
-          real_field_cache.clear();
-        }
-        ++pending_steps;
-        if (pending_steps >= kStepFlushThreshold) {
-          flush_pending_steps(pc);
-        }
-        continue;
-      } else if (const auto* jmp = std::get_if<JumpInstruction>(&ins); jmp != nullptr) {
-        ++pending_steps;
-        fast_ops_.ops.push_back(FastOp{
-            .op = FastOpCode::Jump,
-            .flags = 0U,
-            .a = pending_steps,
-            .b = 0U,
-            .c = 0U,
-            .d = jmp->target.value(),
-            .orig_pc = pc,
-        });
-        pending_steps = 0U;
-        continue;
-      } else if (const auto* jif = std::get_if<JumpIfInstruction>(&ins); jif != nullptr) {
-        ++pending_steps;
-        fast_ops_.ops.push_back(FastOp{
-            .op = MapJumpIfOp(jif->condition),
-            .flags = 0U,
-            .a = resolve_reg(jif->input),
-            .b = pending_steps,
-            .c = 0U,
-            .d = jif->target.value(),
-            .orig_pc = pc,
-        });
-        pending_steps = 0U;
-        continue;
-      } else if (const auto* lc = std::get_if<LoadConstantInstruction>(&ins); lc != nullptr) {
-        fast_ops_.ops.push_back(FastOp{
-            .op = FastOpCode::LoadConstant,
-            .flags = 0U,
-            .a = static_cast<std::uint16_t>(lc->constant.value()),
-            .b = 0U,
-            .c = static_cast<std::uint16_t>(lc->output.value()),
-            .d = 0U,
-            .orig_pc = pc,
-        });
-        ++pending_steps;
-        if (pending_steps >= kStepFlushThreshold) {
-          flush_pending_steps(pc);
-        }
-        continue;
-      } else if (const auto* lp = std::get_if<LoadParameterInstruction>(&ins); lp != nullptr) {
-        fast_ops_.ops.push_back(FastOp{
-            .op = FastOpCode::LoadParameter,
-            .flags = 0U,
-            .a = static_cast<std::uint16_t>(lp->parameter.value()),
-            .b = 0U,
-            .c = static_cast<std::uint16_t>(lp->output.value()),
-            .d = 0U,
-            .orig_pc = pc,
-        });
-        ++pending_steps;
-        if (pending_steps >= kStepFlushThreshold) {
-          flush_pending_steps(pc);
-        }
-        continue;
-      } else if (const auto* cp = std::get_if<CopyInstruction>(&ins); cp != nullptr) {
-        fast_ops_.ops.push_back(FastOp{
-            .op = FastOpCode::Copy,
-            .flags = 0U,
-            .a = resolve_reg(cp->input),
-            .b = 0U,
-            .c = static_cast<std::uint16_t>(cp->output.value()),
-            .d = 0U,
-            .orig_pc = pc,
-        });
-        ++pending_steps;
-        if (pending_steps >= kStepFlushThreshold) {
-          flush_pending_steps(pc);
-        }
-        continue;
-      } else if (const auto* ra = std::get_if<RealAffinityInstruction>(&ins); ra != nullptr) {
-        fast_ops_.ops.push_back(FastOp{
-            .op = FastOpCode::RealAffinity,
-            .flags = 0U,
-            .a = resolve_reg(ra->input),
-            .b = 0U,
-            .c = static_cast<std::uint16_t>(ra->output.value()),
-            .d = 0U,
-            .orig_pc = pc,
-        });
-        ++pending_steps;
-        if (pending_steps >= kStepFlushThreshold) {
-          flush_pending_steps(pc);
-        }
-        continue;
-      } else if (const auto* nxt = std::get_if<NextInstruction>(&ins); nxt != nullptr) {
-        const ReadCursorDescriptor& desc = program_->cursor(nxt->cursor);
-        if (desc.storage == CursorStorageKind::RowIdTable ||
-            desc.storage == CursorStorageKind::Index) {
-          ++pending_steps;
-          fast_ops_.ops.push_back(FastOp{
-              .op = FastOpCode::Next,
-              .flags = 0U,
-              .a = static_cast<std::uint16_t>(nxt->cursor.value()),
-              .b = pending_steps,
-              .c = 0U,
-              .d = nxt->next_target.value(),
-              .orig_pc = pc,
-          });
-          pending_steps = 0U;
-          raw_field_cache.clear();
-          real_field_cache.clear();
-          continue;
-        }
-      } else if (const auto* cs = std::get_if<CallScalarInstruction>(&ins); cs != nullptr) {
-        if (pc < resolved_call_slots_.size() && cs->argument_count <= kMaxFastId) {
-          const std::uint32_t slot = resolved_call_slots_[pc];
-          if (slot != kNoResolvedCallSlot && resolved_calls_[slot].is_pure_builtin) {
-            fast_ops_.ops.push_back(FastOp{
-                .op = FastOpCode::CallScalar,
-                .flags = static_cast<std::uint8_t>(resolved_calls_[slot].builtin_kind),
-                .a = static_cast<std::uint16_t>(cs->first_argument.value()),
-                .b = static_cast<std::uint16_t>(cs->argument_count),
-                .c = static_cast<std::uint16_t>(cs->output.value()),
-                .d = slot,
-                .orig_pc = pc,
-            });
-            ++pending_steps;
-            if (pending_steps >= kStepFlushThreshold) {
-              flush_pending_steps(pc);
-            }
-            continue;
-          }
-        }
-      } else if (const auto* ccs = std::get_if<CallColumnScalarInstruction>(&ins); ccs != nullptr) {
-        if (pc < resolved_call_slots_.size()) {
-          const std::uint32_t slot = resolved_call_slots_[pc];
-          if (slot != kNoResolvedCallSlot && resolved_calls_[slot].is_pure_builtin) {
-            const BuiltinScalarKind bkind = resolved_calls_[slot].builtin_kind;
-            const ReadCursorDescriptor& desc = program_->cursor(ccs->cursor);
-            const CursorFieldSource& src = desc.fields[ccs->field.value()];
-            if ((bkind == BuiltinScalarKind::Length || bkind == BuiltinScalarKind::OctetLength ||
-                 bkind == BuiltinScalarKind::Typeof) &&
-                (desc.storage == CursorStorageKind::RowIdTable ||
-                 desc.storage == CursorStorageKind::Index) &&
-                src.kind == CursorFieldSourceKind::RecordField && src.record_field <= kMaxFastId) {
-              const auto flags = static_cast<std::uint8_t>(
-                  (static_cast<std::uint32_t>(bkind) << 1U) | (ccs->real_affinity ? 1U : 0U));
-              fast_ops_.ops.push_back(FastOp{
-                  .op = FastOpCode::CallColumnScalar,
-                  .flags = flags,
-                  .a = static_cast<std::uint16_t>(ccs->cursor.value()),
-                  .b = static_cast<std::uint16_t>(src.record_field),
-                  .c = static_cast<std::uint16_t>(ccs->output.value()),
-                  .d = ccs->argument.value(),
-                  .orig_pc = pc,
-              });
-              ++pending_steps;
-              if (pending_steps >= kStepFlushThreshold) {
-                flush_pending_steps(pc);
-              }
-              continue;
-            }
-          }
-        }
-      } else if (const auto* sa = std::get_if<StepAggregateInstruction>(&ins); sa != nullptr) {
-        const AggregateDescriptor& desc = program_->aggregate(sa->aggregate);
-        if (!sa->effect_output.has_value() && desc.argument_count <= kMaxFastId) {
-          fast_ops_.ops.push_back(FastOp{
-              .op = FastOpCode::StepAggregate,
-              .flags = 0U,
-              .a = static_cast<std::uint16_t>(sa->aggregate.value()),
-              .b = static_cast<std::uint16_t>(sa->first_argument.value()),
-              .c = static_cast<std::uint16_t>(desc.argument_count),
-              .d = 0U,
-              .orig_pc = pc,
-          });
-          // A custom aggregate could re-entrantly mutate cursors; conservatively clear CSE cache.
-          raw_field_cache.clear();
-          real_field_cache.clear();
-          ++pending_steps;
-          if (pending_steps >= kStepFlushThreshold) {
-            flush_pending_steps(pc);
-          }
-          continue;
-        }
-      } else if (const auto* row = std::get_if<ResultRowInstruction>(&ins); row != nullptr) {
-        if (row->count <= kMaxFastId) {
-          ++pending_steps;
-          fast_ops_.ops.push_back(FastOp{
-              .op = FastOpCode::ResultRow,
-              .flags = 0U,
-              .a = static_cast<std::uint16_t>(row->first.value()),
-              .b = static_cast<std::uint16_t>(row->count),
-              .c = pending_steps,
-              .d = 0U,
-              .orig_pc = pc,
-          });
-          pending_steps = 0U;
-          raw_field_cache.clear();
-          real_field_cache.clear();
-          continue;
-        }
-      } else if (std::holds_alternative<HaltInstruction>(ins)) {
-        ++pending_steps;
-        fast_ops_.ops.push_back(FastOp{
-            .op = FastOpCode::Halt,
-            .flags = 0U,
-            .a = pending_steps,
-            .b = 0U,
-            .c = 0U,
-            .d = 0U,
-            .orig_pc = pc,
-        });
-        pending_steps = 0U;
-        raw_field_cache.clear();
-        real_field_cache.clear();
         continue;
       }
-
-      // Fallback to original instruction dispatch.
+      // Virtual table / missing_value_affinity ReadField -> FallbackOrig.
       ++pending_steps;
       fast_ops_.ops.push_back(FastOp{
           .op = FastOpCode::FallbackOrig,
@@ -1099,50 +780,353 @@ void Vm::Impl::BuildFastOps() noexcept {
           .orig_pc = pc,
       });
       pending_steps = 0U;
-      if (!IsPureValueInstruction(kind)) {
+      if (desc.storage == CursorStorageKind::VirtualTable) {
         raw_field_cache.clear();
         real_field_cache.clear();
       }
+      continue;
     }
 
-    flush_pending_steps(static_cast<std::uint32_t>(n));
-    fast_ops_.orig_to_fast_pc[n] = static_cast<std::uint32_t>(fast_ops_.ops.size());
-
-    // Patch jump targets from original PCs to compacted FastOp PCs and mark backward edges.
-    for (std::uint32_t fpc = 0U; fpc < fast_ops_.ops.size(); ++fpc) {
-      FastOp& fop = fast_ops_.ops[fpc];
-      switch (fop.op) {
-        case FastOpCode::Jump:
-        case FastOpCode::JumpIfTrue:
-        case FastOpCode::JumpIfFalse:
-        case FastOpCode::JumpIfTrueOrNull:
-        case FastOpCode::JumpIfFalseOrNull:
-        case FastOpCode::JumpIfNull:
-        case FastOpCode::JumpIfNotNull:
-        case FastOpCode::Next: {
-          const std::uint32_t target = fast_ops_.orig_to_fast_pc[fop.d];
-          fop.d = target;
-          if (target <= fpc) {
-            fop.flags |= kFastOpFlagBackward;
-          }
-          break;
+    if (const auto* rr = std::get_if<ReadRowIdInstruction>(&ins); rr != nullptr) {
+      const ReadCursorDescriptor& desc = program_->cursor(rr->cursor);
+      if (desc.storage == CursorStorageKind::RowIdTable) {
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::ReadRowId,
+            .flags = 0U,
+            .a = static_cast<std::uint16_t>(rr->cursor.value()),
+            .b = 0U,
+            .c = static_cast<std::uint16_t>(rr->output.value()),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
         }
-        default:
+        continue;
+      }
+    } else if (const auto* bin = std::get_if<BinaryInstruction>(&ins); bin != nullptr) {
+      const FastOpCode fop = MapBinaryOp(bin->operation);
+      if (fop != FastOpCode::FallbackOrig) {
+        fast_ops_.ops.push_back(FastOp{
+            .op = fop,
+            .flags = 0U,
+            .a = resolve_reg(bin->left),
+            .b = resolve_reg(bin->right),
+            .c = static_cast<std::uint16_t>(bin->output.value()),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
+        }
+        continue;
+      }
+    } else if (const auto* un = std::get_if<UnaryInstruction>(&ins); un != nullptr) {
+      FastOpCode fop = FastOpCode::Negate;
+      switch (un->operation) {
+        case UnaryOperation::Negate:
+          fop = FastOpCode::Negate;
+          break;
+        case UnaryOperation::BitwiseNot:
+          fop = FastOpCode::BitwiseNot;
+          break;
+        case UnaryOperation::LogicalNot:
+          fop = FastOpCode::LogicalNot;
           break;
       }
+      fast_ops_.ops.push_back(FastOp{
+          .op = fop,
+          .flags = 0U,
+          .a = resolve_reg(un->input),
+          .b = 0U,
+          .c = static_cast<std::uint16_t>(un->output.value()),
+          .d = 0U,
+          .orig_pc = pc,
+      });
+      ++pending_steps;
+      if (pending_steps >= kStepFlushThreshold) {
+        flush_pending_steps(pc);
+      }
+      continue;
+    } else if (const auto* cmp = std::get_if<CompareInstruction>(&ins); cmp != nullptr) {
+      const bool binary_non_numeric =
+          (cmp->affinity == TypeAffinity::None || cmp->affinity == TypeAffinity::Blob ||
+           cmp->affinity == TypeAffinity::Text) &&
+          resolved_collations_[cmp->collation.value()] == &BinaryCollation();
+      fast_ops_.ops.push_back(FastOp{
+          .op = MapCompareOp(cmp->comparison),
+          .flags = binary_non_numeric ? kFastOpFlagBinaryNonNumericCmp : std::uint8_t{0U},
+          .a = resolve_reg(cmp->left),
+          .b = resolve_reg(cmp->right),
+          .c = static_cast<std::uint16_t>(cmp->output.value()),
+          .d = 0U,
+          .orig_pc = pc,
+      });
+      if (!IsBuiltinCollationPtr(resolved_collations_[cmp->collation.value()])) {
+        raw_field_cache.clear();
+        real_field_cache.clear();
+      }
+      ++pending_steps;
+      if (pending_steps >= kStepFlushThreshold) {
+        flush_pending_steps(pc);
+      }
+      continue;
+    } else if (const auto* jmp = std::get_if<JumpInstruction>(&ins); jmp != nullptr) {
+      ++pending_steps;
+      fast_ops_.ops.push_back(FastOp{
+          .op = FastOpCode::Jump,
+          .flags = 0U,
+          .a = pending_steps,
+          .b = 0U,
+          .c = 0U,
+          .d = jmp->target.value(),
+          .orig_pc = pc,
+      });
+      pending_steps = 0U;
+      continue;
+    } else if (const auto* jif = std::get_if<JumpIfInstruction>(&ins); jif != nullptr) {
+      ++pending_steps;
+      fast_ops_.ops.push_back(FastOp{
+          .op = MapJumpIfOp(jif->condition),
+          .flags = 0U,
+          .a = resolve_reg(jif->input),
+          .b = pending_steps,
+          .c = 0U,
+          .d = jif->target.value(),
+          .orig_pc = pc,
+      });
+      pending_steps = 0U;
+      continue;
+    } else if (const auto* lc = std::get_if<LoadConstantInstruction>(&ins); lc != nullptr) {
+      fast_ops_.ops.push_back(FastOp{
+          .op = FastOpCode::LoadConstant,
+          .flags = 0U,
+          .a = static_cast<std::uint16_t>(lc->constant.value()),
+          .b = 0U,
+          .c = static_cast<std::uint16_t>(lc->output.value()),
+          .d = 0U,
+          .orig_pc = pc,
+      });
+      ++pending_steps;
+      if (pending_steps >= kStepFlushThreshold) {
+        flush_pending_steps(pc);
+      }
+      continue;
+    } else if (const auto* lp = std::get_if<LoadParameterInstruction>(&ins); lp != nullptr) {
+      fast_ops_.ops.push_back(FastOp{
+          .op = FastOpCode::LoadParameter,
+          .flags = 0U,
+          .a = static_cast<std::uint16_t>(lp->parameter.value()),
+          .b = 0U,
+          .c = static_cast<std::uint16_t>(lp->output.value()),
+          .d = 0U,
+          .orig_pc = pc,
+      });
+      ++pending_steps;
+      if (pending_steps >= kStepFlushThreshold) {
+        flush_pending_steps(pc);
+      }
+      continue;
+    } else if (const auto* cp = std::get_if<CopyInstruction>(&ins); cp != nullptr) {
+      fast_ops_.ops.push_back(FastOp{
+          .op = FastOpCode::Copy,
+          .flags = 0U,
+          .a = resolve_reg(cp->input),
+          .b = 0U,
+          .c = static_cast<std::uint16_t>(cp->output.value()),
+          .d = 0U,
+          .orig_pc = pc,
+      });
+      ++pending_steps;
+      if (pending_steps >= kStepFlushThreshold) {
+        flush_pending_steps(pc);
+      }
+      continue;
+    } else if (const auto* ra = std::get_if<RealAffinityInstruction>(&ins); ra != nullptr) {
+      fast_ops_.ops.push_back(FastOp{
+          .op = FastOpCode::RealAffinity,
+          .flags = 0U,
+          .a = resolve_reg(ra->input),
+          .b = 0U,
+          .c = static_cast<std::uint16_t>(ra->output.value()),
+          .d = 0U,
+          .orig_pc = pc,
+      });
+      ++pending_steps;
+      if (pending_steps >= kStepFlushThreshold) {
+        flush_pending_steps(pc);
+      }
+      continue;
+    } else if (const auto* nxt = std::get_if<NextInstruction>(&ins); nxt != nullptr) {
+      const ReadCursorDescriptor& desc = program_->cursor(nxt->cursor);
+      if (desc.storage == CursorStorageKind::RowIdTable ||
+          desc.storage == CursorStorageKind::Index) {
+        ++pending_steps;
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::Next,
+            .flags = 0U,
+            .a = static_cast<std::uint16_t>(nxt->cursor.value()),
+            .b = pending_steps,
+            .c = 0U,
+            .d = nxt->next_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* cs = std::get_if<CallScalarInstruction>(&ins); cs != nullptr) {
+      if (pc < resolved_call_slots_.size() && cs->argument_count <= kMaxFastId) {
+        const std::uint32_t slot = resolved_call_slots_[pc];
+        if (slot != kNoResolvedCallSlot && resolved_calls_[slot].is_pure_builtin) {
+          fast_ops_.ops.push_back(FastOp{
+              .op = FastOpCode::CallScalar,
+              .flags = static_cast<std::uint8_t>(resolved_calls_[slot].builtin_kind),
+              .a = static_cast<std::uint16_t>(cs->first_argument.value()),
+              .b = static_cast<std::uint16_t>(cs->argument_count),
+              .c = static_cast<std::uint16_t>(cs->output.value()),
+              .d = slot,
+              .orig_pc = pc,
+          });
+          ++pending_steps;
+          if (pending_steps >= kStepFlushThreshold) {
+            flush_pending_steps(pc);
+          }
+          continue;
+        }
+      }
+    } else if (const auto* ccs = std::get_if<CallColumnScalarInstruction>(&ins); ccs != nullptr) {
+      if (pc < resolved_call_slots_.size()) {
+        const std::uint32_t slot = resolved_call_slots_[pc];
+        if (slot != kNoResolvedCallSlot && resolved_calls_[slot].is_pure_builtin) {
+          const BuiltinScalarKind bkind = resolved_calls_[slot].builtin_kind;
+          const ReadCursorDescriptor& desc = program_->cursor(ccs->cursor);
+          const CursorFieldSource& src = desc.fields[ccs->field.value()];
+          if ((bkind == BuiltinScalarKind::Length || bkind == BuiltinScalarKind::OctetLength ||
+               bkind == BuiltinScalarKind::Typeof) &&
+              (desc.storage == CursorStorageKind::RowIdTable ||
+               desc.storage == CursorStorageKind::Index) &&
+              src.kind == CursorFieldSourceKind::RecordField && src.record_field <= kMaxFastId) {
+            const auto flags = static_cast<std::uint8_t>((static_cast<std::uint32_t>(bkind) << 1U) |
+                                                         (ccs->real_affinity ? 1U : 0U));
+            fast_ops_.ops.push_back(FastOp{
+                .op = FastOpCode::CallColumnScalar,
+                .flags = flags,
+                .a = static_cast<std::uint16_t>(ccs->cursor.value()),
+                .b = static_cast<std::uint16_t>(src.record_field),
+                .c = static_cast<std::uint16_t>(ccs->output.value()),
+                .d = ccs->argument.value(),
+                .orig_pc = pc,
+            });
+            ++pending_steps;
+            if (pending_steps >= kStepFlushThreshold) {
+              flush_pending_steps(pc);
+            }
+            continue;
+          }
+        }
+      }
+    } else if (const auto* sa = std::get_if<StepAggregateInstruction>(&ins); sa != nullptr) {
+      const AggregateDescriptor& desc = program_->aggregate(sa->aggregate);
+      if (!sa->effect_output.has_value() && desc.argument_count <= kMaxFastId) {
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::StepAggregate,
+            .flags = 0U,
+            .a = static_cast<std::uint16_t>(sa->aggregate.value()),
+            .b = static_cast<std::uint16_t>(sa->first_argument.value()),
+            .c = static_cast<std::uint16_t>(desc.argument_count),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        // A custom aggregate could re-entrantly mutate cursors; conservatively clear CSE cache.
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
+        }
+        continue;
+      }
+    } else if (const auto* row = std::get_if<ResultRowInstruction>(&ins); row != nullptr) {
+      if (row->count <= kMaxFastId) {
+        ++pending_steps;
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::ResultRow,
+            .flags = 0U,
+            .a = static_cast<std::uint16_t>(row->first.value()),
+            .b = static_cast<std::uint16_t>(row->count),
+            .c = pending_steps,
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (std::holds_alternative<HaltInstruction>(ins)) {
+      ++pending_steps;
+      fast_ops_.ops.push_back(FastOp{
+          .op = FastOpCode::Halt,
+          .flags = 0U,
+          .a = pending_steps,
+          .b = 0U,
+          .c = 0U,
+          .d = 0U,
+          .orig_pc = pc,
+      });
+      pending_steps = 0U;
+      raw_field_cache.clear();
+      real_field_cache.clear();
+      continue;
     }
-  } catch (const std::bad_alloc&) {
-    fast_ops_.ops.clear();
-    fast_ops_.orig_to_fast_pc.clear();
-    fast_ops_.hoisted_constants.clear();
-  } catch (const std::length_error&) {
-    fast_ops_.ops.clear();
-    fast_ops_.orig_to_fast_pc.clear();
-    fast_ops_.hoisted_constants.clear();
-  } catch (const std::bad_variant_access&) {
-    fast_ops_.ops.clear();
-    fast_ops_.orig_to_fast_pc.clear();
-    fast_ops_.hoisted_constants.clear();
+
+    // Fallback to original instruction dispatch.
+    ++pending_steps;
+    fast_ops_.ops.push_back(FastOp{
+        .op = FastOpCode::FallbackOrig,
+        .flags = 0U,
+        .a = pending_steps,
+        .b = 0U,
+        .c = 0U,
+        .d = 0U,
+        .orig_pc = pc,
+    });
+    pending_steps = 0U;
+    if (!IsPureValueInstruction(kind)) {
+      raw_field_cache.clear();
+      real_field_cache.clear();
+    }
+  }
+
+  flush_pending_steps(static_cast<std::uint32_t>(n));
+  fast_ops_.orig_to_fast_pc[n] = static_cast<std::uint32_t>(fast_ops_.ops.size());
+
+  // Patch jump targets from original PCs to compacted FastOp PCs and mark backward edges.
+  for (std::uint32_t fpc = 0U; fpc < fast_ops_.ops.size(); ++fpc) {
+    FastOp& fop = fast_ops_.ops[fpc];
+    switch (fop.op) {
+      case FastOpCode::Jump:
+      case FastOpCode::JumpIfTrue:
+      case FastOpCode::JumpIfFalse:
+      case FastOpCode::JumpIfTrueOrNull:
+      case FastOpCode::JumpIfFalseOrNull:
+      case FastOpCode::JumpIfNull:
+      case FastOpCode::JumpIfNotNull:
+      case FastOpCode::Next: {
+        const std::uint32_t target = fast_ops_.orig_to_fast_pc[fop.d];
+        fop.d = target;
+        if (target <= fpc) {
+          fop.flags |= kFastOpFlagBackward;
+        }
+        break;
+      }
+      default:
+        break;
+    }
   }
 }
 
@@ -1180,7 +1164,7 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
     flush_counters();
     return FailFast(std::move(error));
   };
-  const auto check_backward_interrupt = [&](const FastOp& op) noexcept -> bool {
+  const auto check_backward_interrupt = [&](const FastOp& op) -> bool {
     if ((op.flags & kFastOpFlagBackward) != 0U && interrupt_flag_ != nullptr &&
         interrupt_flag_->load(std::memory_order_relaxed)) [[unlikely]] {
       program_counter_ = op.orig_pc;

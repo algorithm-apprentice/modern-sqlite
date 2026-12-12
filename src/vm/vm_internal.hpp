@@ -1188,7 +1188,7 @@ struct Vm::Impl {
   };
 
   void AnalyzeFastKernels() noexcept;
-  void BuildFastOps() noexcept;
+  void BuildFastOps();
   [[nodiscard]] bool TryRunFastOps(VmStep& step_out);
   [[nodiscard]] bool TryAnalyzePointAndJoinKernels() noexcept;
   [[nodiscard]] bool TryAnalyzePeekCompositeIndexRangeAgg() noexcept;
