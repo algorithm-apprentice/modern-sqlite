@@ -751,11 +751,59 @@ int main() try {
     return 1;
   }
 
+  // Inline Real KBN SUM executes with zero heap allocations.
+  ProgramInput real_aggregate_input;
+  real_aggregate_input.schema_version = input.schema_version;
+  real_aggregate_input.register_count = 1;
+  real_aggregate_input.symbols = {"sum", "BINARY"};
+  real_aggregate_input.constants.push_back(SqlValue::Real(1.5));
+  real_aggregate_input.result_columns.push_back(ResultColumnMetadata{
+      .name = "total", .declared_type = std::nullopt, .affinity = TypeAffinity::Real});
+  real_aggregate_input.aggregates.push_back(AggregateDescriptor{
+      .function = SymbolId(0),
+      .collation = SymbolId(1),
+      .argument_count = 1,
+  });
+  real_aggregate_input.instructions = {
+      OpenAggregateInstruction{.aggregate = AggregateId(0)},
+      LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
+      StepAggregateInstruction{
+          .aggregate = AggregateId(0),
+          .first_argument = RegisterId(0),
+      },
+      FinalizeAggregateInstruction{.aggregate = AggregateId(0), .output = RegisterId(0)},
+      CloseAggregateInstruction{.aggregate = AggregateId(0)},
+      ResultRowInstruction{.first = RegisterId(0), .count = 1},
+      HaltInstruction{},
+  };
+  auto real_aggregate_program = BytecodeProgram::Create(real_aggregate_input);
+  if (!real_aggregate_program.has_value()) {
+    return 1;
+  }
+  auto real_aggregate_vm = Vm::Create(*real_aggregate_program, VmEnvironment::Core());
+  if (!real_aggregate_vm.has_value() ||
+      !real_aggregate_vm->AttachExecutionContext(VmExecutionContext{**opened, 17}).has_value()) {
+    return 1;
+  }
+  fail_allocations = true;
+  const auto real_aggregate_row = real_aggregate_vm->Step();
+  const bool real_aggregate_ok =
+      real_aggregate_row.has_value() && *real_aggregate_row == VmStep::Row &&
+      real_aggregate_vm->row().size() == 1U && real_aggregate_vm->row()[0].real_value() == 1.5;
+  const auto real_aggregate_done =
+      real_aggregate_ok ? real_aggregate_vm->Step() : real_aggregate_row;
+  fail_allocations = false;
+  if (!real_aggregate_ok || !real_aggregate_done.has_value() ||
+      *real_aggregate_done != VmStep::Done) {
+    return 1;
+  }
+
+  // Heap-backed NumericAggregateState materialization (e.g. SUM on TEXT) still propagates OOM.
   ProgramInput aggregate_input;
   aggregate_input.schema_version = input.schema_version;
   aggregate_input.register_count = 1;
   aggregate_input.symbols = {"sum", "BINARY"};
-  aggregate_input.constants.push_back(SqlValue::Real(1.5));
+  aggregate_input.constants.push_back(SqlValue::Text("1.5"));
   aggregate_input.aggregates.push_back(AggregateDescriptor{
       .function = SymbolId(0),
       .collation = SymbolId(1),
