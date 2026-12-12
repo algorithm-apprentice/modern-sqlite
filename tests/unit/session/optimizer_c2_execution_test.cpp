@@ -1371,5 +1371,166 @@ TEST(OptimizerC2ExecutionTest, VmLeafBatchMultiPageOverflowInterleavedAndIndex) 
             (std::vector<std::int64_t>{expected_cross_cnt}));
 }
 
+TEST(OptimizerC2ExecutionTest, VmEphemeralTextAndBlobBorrowSemantics) {
+  auto db_res = WriteSession::Open(":memory:");
+  ASSERT_TRUE(db_res.has_value());
+  WriteSession& db = *db_res;
+
+  ExecSql(db, "CREATE TABLE eb(id INTEGER PRIMARY KEY, a INT, tag TEXT, bin BLOB);");
+  ExecSql(db, "BEGIN;");
+  const std::string big_text(5000U, 'm');
+  std::int64_t expected_len_instr = 0;
+  std::int64_t expected_chained = 0;
+  {
+    auto prep = db.Prepare(Utf8View{"INSERT INTO eb VALUES (?1, ?2, ?3, ?4);"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& ins = *prep->statement;
+    for (int i = 1; i <= 500; ++i) {
+      const bool overflow = (i % 100) == 0;
+      const std::string tag = overflow ? ("ovf_" + big_text) : ("alpha_item_" + std::to_string(i));
+      ByteBuffer blob(ByteCount{6U});
+      for (std::size_t k = 0U; k < 6U; ++k) {
+        blob.mutable_view()[k] = static_cast<std::byte>((i + static_cast<int>(k)) & 0xFF);
+      }
+      ASSERT_TRUE(ins.BindInt64(1U, i).has_value());
+      ASSERT_TRUE(ins.BindInt64(2U, i).has_value());
+      ASSERT_TRUE(ins.Bind(3U, SqlValue::Text(tag)).has_value());
+      ASSERT_TRUE(ins.Bind(4U, SqlValue::Blob(std::move(blob))).has_value());
+      const auto st = ins.Step();
+      ASSERT_TRUE(st.has_value() && *st == WriteStep::Done);
+      ASSERT_TRUE(ins.Reset().has_value());
+      expected_len_instr += 6 + (overflow ? 4 : 6);
+      expected_chained += 4;
+    }
+    ASSERT_TRUE(ins.Finalize().has_value());
+  }
+  ExecSql(db, "COMMIT;");
+
+  // 1. Zero-copy ReadField + Substr + Length + Instr across normal and 5KB overflow rows.
+  EXPECT_EQ(QueryIntCol(db, "SELECT SUM(LENGTH(SUBSTR(tag, 2, 6)) + INSTR(tag, '_')) FROM eb;"),
+            (std::vector<std::int64_t>{expected_len_instr}));
+  // Chained Substr(Substr(tag, ...)) zero-copy borrow.
+  EXPECT_EQ(QueryIntCol(db, "SELECT SUM(LENGTH(SUBSTR(SUBSTR(tag, 2, 10), 2, 4))) FROM eb;"),
+            (std::vector<std::int64_t>{expected_chained}));
+  // Pure builtin non-inlined scalar functions consuming ephemeral borrowed TEXT + WHERE comparison.
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM eb "
+                        "WHERE LOWER(SUBSTR(tag, 1, 5)) = 'alpha' AND tag > 'a';"),
+            (std::vector<std::int64_t>{495}));
+  // Ephemeral BLOB ReadField borrow consumed by LENGTH / OCTET_LENGTH / Compare.
+  EXPECT_EQ(
+      QueryIntCol(db, "SELECT SUM(LENGTH(bin) + OCTET_LENGTH(bin)) FROM eb WHERE bin >= X'00';"),
+      (std::vector<std::int64_t>{6000}));
+
+  // 2. Escape safety: CASE WHEN Copy deep-copies kFlagEphemeralBorrow to ResultRow across Next,
+  // and CTE/coroutine output registers never hold dangling borrows.
+  {
+    auto prep = db.Prepare(
+        Utf8View{"SELECT id, CASE WHEN a > 0 THEN SUBSTR(tag, 1, 5) ELSE 'none' END, tag "
+                 "FROM eb WHERE id IN (1, 100, 500) ORDER BY id;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    ASSERT_EQ(*st.Step(), WriteStep::Row);
+    EXPECT_EQ(*st.row()[0].integer_value(), 1);
+    EXPECT_EQ(st.row()[1].text_value()->bytes(), "alpha");
+    EXPECT_EQ(st.row()[2].text_value()->bytes(), "alpha_item_1");
+    ASSERT_EQ(*st.Step(), WriteStep::Row);
+    EXPECT_EQ(*st.row()[0].integer_value(), 100);
+    EXPECT_EQ(st.row()[1].text_value()->bytes(), "ovf_m");
+    EXPECT_EQ(st.row()[2].text_value()->bytes().size(), 5004U);
+    ASSERT_EQ(*st.Step(), WriteStep::Row);
+    EXPECT_EQ(*st.row()[0].integer_value(), 500);
+    EXPECT_EQ(st.row()[1].text_value()->bytes(), "ovf_m");
+    ASSERT_EQ(*st.Step(), WriteStep::Done);
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH c(s) AS (SELECT SUBSTR(tag, 1, 5) FROM eb) "
+                        "SELECT COUNT(*) FROM c WHERE s = 'alpha';"),
+            (std::vector<std::int64_t>{495}));
+
+  // 3. Single-pass SliceSqliteSubstrPositive NUL-termination, edge cases & malformed UTF-8 parity.
+  auto query_text = [&](std::string_view sql) -> std::string {
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return {};
+    }
+    WriteStatement& st = *prep->statement;
+    auto step = st.Step();
+    EXPECT_TRUE(step.has_value() && *step == WriteStep::Row) << sql;
+    std::string out{st.row()[0].text_value()->bytes()};
+    EXPECT_EQ(*st.Step(), WriteStep::Done);
+    EXPECT_TRUE(st.Finalize().has_value());
+    return out;
+  };
+  ExecSql(db, "CREATE TABLE utf(id INTEGER PRIMARY KEY, s TEXT);");
+  {
+    auto prep = db.Prepare(Utf8View{"INSERT INTO utf VALUES (?1, ?2);"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& ins = *prep->statement;
+    const std::string with_nul("ab\0cde", 6U);
+    const std::string leading_nul("\0xyz", 4U);
+    const std::string utf8_str = "h\xC3\xA9llo\xF0\x9F\x8C\x8Dworld";
+    const std::string malformed_utf8 =
+        "a\x80\xC3"
+        "z";
+    const std::array<std::pair<int, std::string>, 5> rows{{
+        {1, with_nul},
+        {2, utf8_str},
+        {3, ""},
+        {4, leading_nul},
+        {5, malformed_utf8},
+    }};
+    for (const auto& [id, val] : rows) {
+      ASSERT_TRUE(ins.BindInt64(1U, id).has_value());
+      ASSERT_TRUE(ins.Bind(2U, SqlValue::Text(val)).has_value());
+      ASSERT_EQ(*ins.Step(), WriteStep::Done);
+      ASSERT_TRUE(ins.Reset().has_value());
+    }
+    ASSERT_TRUE(ins.Finalize().has_value());
+  }
+  // Exact returned substrings: NUL before/at/inside slice, empty string, start=1, len=0, UTF-8,
+  // and malformed UTF-8 (orphan continuation 0x80 & truncated 2-byte lead 0xC3).
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 2, 10) FROM utf WHERE id = 1;"), "b");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 3, 2) FROM utf WHERE id = 1;"), "");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 3) FROM utf WHERE id = 1;"), "");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 2) FROM utf WHERE id = 1;"), "b");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 1, 0) FROM utf WHERE id = 2;"), "");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 2, 5) FROM utf WHERE id = 2;"),
+            "\xC3\xA9llo\xF0\x9F\x8C\x8D");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 6) FROM utf WHERE id = 2;"), "\xF0\x9F\x8C\x8Dworld");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 1, 5) FROM utf WHERE id = 3;"), "");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 1, 3) FROM utf WHERE id = 4;"), "");
+  EXPECT_EQ(query_text("SELECT SUBSTR(s, 2, 2) FROM utf WHERE id = 5;"), "\x80\xC3");
+
+  // 4. Regression for FallbackOrig branch targets (SeekRowId miss in LEFT JOIN, Previous DESC
+  // scan, Once-gated subquery, MIN/MAX/GROUP_CONCAT, ORDER BY sorter, || concat) under a tiny
+  // page cache so any stale ephemeral borrow after page unpin/eviction is reliably caught.
+  ExecSql(db, "PRAGMA cache_size = 4;");
+  ExecSql(db,
+          "CREATE TABLE lk(id INTEGER PRIMARY KEY, fk INT);"
+          "INSERT INTO lk SELECT id, CASE WHEN (id % 3) = 0 THEN 999999 ELSE id END FROM eb;");
+  // LEFT JOIN with SeekRowId misses (every 3rd row skips ReadField on right table).
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT SUM(COALESCE(LENGTH(SUBSTR(eb.tag, 2, 6)), 0)) "
+                        "FROM lk LEFT JOIN eb ON eb.id = lk.fk;"),
+            (std::vector<std::int64_t>{2004}));
+  // Reverse scan (PreviousInstruction via FallbackOrig) + SUBSTR/LENGTH/INSTR.
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT SUM(LENGTH(SUBSTR(tag, 2, 6)) + INSTR(tag, '_')) "
+                        "FROM eb ORDER BY id DESC;"),
+            (std::vector<std::int64_t>{expected_len_instr}));
+  // Once-gated scalar subquery + MIN/MAX/concat/sorter escape safety.
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM eb "
+                        "WHERE LENGTH(SUBSTR(tag, 1, 5) || '_x') = 7 "
+                        "  AND a > (SELECT 0);"),
+            (std::vector<std::int64_t>{500}));
+  EXPECT_EQ(query_text("SELECT MIN(SUBSTR(tag, 1, 5)) FROM eb;"), "alpha");
+  EXPECT_EQ(query_text("SELECT MAX(SUBSTR(tag, 1, 5)) FROM eb;"), "ovf_m");
+  EXPECT_EQ(query_text("SELECT SUBSTR(tag, 1, 5) FROM eb ORDER BY tag DESC LIMIT 1;"), "ovf_m");
+}
+
 }  // namespace
 }  // namespace modern_sqlite

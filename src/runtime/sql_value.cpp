@@ -123,7 +123,7 @@ void SqlValueAccess::ShareColumnBytes(SqlValue& value, std::shared_ptr<const Byt
 }
 
 Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexcept {
-  if (&destination == &source) {
+  if (&destination == &source && !IsEphemeralBorrow(source)) {
     return {};
   }
   if (IsStaticBorrow(source)) {

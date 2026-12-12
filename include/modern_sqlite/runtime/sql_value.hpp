@@ -178,7 +178,7 @@ class SqlValue {
     if (size_ == 0U) {
       return "";
     }
-    if ((flags_ & kFlagStaticBorrow) == 0U &&
+    if ((flags_ & (kFlagStaticBorrow | kFlagEphemeralBorrow)) == 0U &&
         (storage_kind_ == StorageKind::String || storage_kind_ == StorageKind::Retained ||
          storage_kind_ == StorageKind::Shared)) {
       return data_.text;
@@ -202,6 +202,7 @@ class SqlValue {
   friend class SqlValueAccess;
 
   static constexpr std::uint8_t kFlagStaticBorrow = 0x01U;
+  static constexpr std::uint8_t kFlagEphemeralBorrow = 0x02U;
   static constexpr std::uint8_t kFlagNeedsRelease = 0x04U;
 
   enum class StorageKind : std::uint8_t {

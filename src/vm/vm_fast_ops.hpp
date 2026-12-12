@@ -4,6 +4,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -108,29 +109,48 @@ namespace modern_sqlite::vm_detail {
 
 [[nodiscard]] inline std::string_view SliceSqliteSubstrPositive(
     std::string_view raw, std::int64_t start, std::optional<std::int64_t> length) noexcept {
-  if (const std::size_t nul = raw.find('\0'); nul != std::string_view::npos) {
-    raw.remove_suffix(raw.size() - nul);
-  }
   const auto skip = static_cast<std::uint64_t>(start - 1);
-  if (skip >= raw.size()) {
+  const std::size_t n = raw.size();
+  if (skip >= n) {
     return {};
   }
+  const char* const p = raw.data();
   std::size_t offset = 0;
-  for (std::uint64_t i = 0; i < skip && offset < raw.size(); ++i) {
-    offset = AdvanceSqliteUtf8Char(raw, offset);
+  for (std::uint64_t i = 0; i < skip; ++i) {
+    if (offset >= n || p[offset] == '\0') {
+      return {};
+    }
+    const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(p[offset]));
+    ++offset;
+    if (first >= 0x80U) [[unlikely]] {
+      while (offset < n &&
+             (static_cast<std::uint8_t>(static_cast<unsigned char>(p[offset])) & 0xc0U) == 0x80U) {
+        ++offset;
+      }
+    }
+  }
+  if (offset >= n || p[offset] == '\0') {
+    return {};
   }
   const std::size_t begin_byte = offset;
-  if (begin_byte >= raw.size()) {
-    return {};
-  }
   if (!length.has_value()) {
-    return std::string_view{raw.data() + begin_byte, raw.size() - begin_byte};
+    const void* const nul = std::memchr(p + begin_byte, '\0', n - begin_byte);
+    const std::size_t end_byte =
+        nul != nullptr ? static_cast<std::size_t>(static_cast<const char*>(nul) - p) : n;
+    return std::string_view{p + begin_byte, end_byte - begin_byte};
   }
   const auto take = static_cast<std::uint64_t>(*length);
-  for (std::uint64_t i = 0; i < take && offset < raw.size(); ++i) {
-    offset = AdvanceSqliteUtf8Char(raw, offset);
+  for (std::uint64_t i = 0; i < take && offset < n && p[offset] != '\0'; ++i) {
+    const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(p[offset]));
+    ++offset;
+    if (first >= 0x80U) [[unlikely]] {
+      while (offset < n &&
+             (static_cast<std::uint8_t>(static_cast<unsigned char>(p[offset])) & 0xc0U) == 0x80U) {
+        ++offset;
+      }
+    }
   }
-  return std::string_view{raw.data() + begin_byte, offset - begin_byte};
+  return std::string_view{p + begin_byte, offset - begin_byte};
 }
 
 [[nodiscard]] inline std::int64_t FindSqliteInstrText(std::string_view haystack,
@@ -219,7 +239,10 @@ inline constexpr std::uint8_t kFastOpFlagReadFieldRecord = 0x01U;
 inline constexpr std::uint8_t kFastOpFlagReadFieldRowId = 0x02U;
 inline constexpr std::uint8_t kFastOpFlagReadFieldRealAffinity = 0x04U;
 inline constexpr std::uint8_t kFastOpFlagReadFieldUseCache = 0x08U;
+inline constexpr std::uint8_t kFastOpFlagReadFieldBorrow = 0x10U;
+inline constexpr std::uint8_t kFastOpFlagCallScalarBorrow = 0x80U;
 inline constexpr std::uint8_t kFastOpFlagCallColUseCache = 0x80U;
+static_assert(static_cast<std::uint32_t>(BuiltinScalarKind::Sqrt) < kFastOpFlagCallScalarBorrow);
 static_assert((static_cast<std::uint32_t>(BuiltinScalarKind::Sqrt) << 1U) <
               kFastOpFlagCallColUseCache);
 
