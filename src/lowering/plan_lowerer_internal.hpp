@@ -319,8 +319,20 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitRecursiveMaterialization(PlanLowerer& parent,
                                                                   RelationId output_relation);
 
+  struct HashJoinBuildTarget {
+    PlanLowerer* parent = nullptr;
+    const PhysicalAutomaticIndexNode* automatic = nullptr;
+    HashJoinId hash_join{0};
+    RegisterId record_first{0};
+    std::size_t source_column_begin = 0;
+    std::size_t source_column_count = 0;
+  };
+
   [[nodiscard]] LoweringResult<void> EmitMaterializedQuery(PlanLowerer& parent,
                                                            RelationId relation);
+
+  [[nodiscard]] LoweringResult<void> EmitHashJoinBuildQuery(PlanLowerer& parent,
+                                                            HashJoinBuildTarget target);
 
   [[nodiscard]] LoweringResult<void> EmitMembershipQuery(PlanLowerer& parent, RelationId relation,
                                                          TypeAffinity affinity);
@@ -365,6 +377,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> in_key_register{};
     std::optional<RelationId> automatic_relation{};
     std::optional<HashJoinId> hash_join{};
+    std::optional<BoundQueryId> hash_join_subquery{};
     std::optional<CursorId> construction_cursor{};
     std::optional<RegisterId> construction_record_first{};
     const PhysicalNestedLoopJoinNode* join = nullptr;
@@ -1889,6 +1902,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<Label> subquery_completion_;
   std::optional<MembershipTarget> membership_target_;
   std::optional<RelationId> materialized_target_;
+  std::optional<HashJoinBuildTarget> hash_join_build_target_;
   std::optional<RecursiveQueueTarget> queue_target_;
   std::optional<RelationId> recursive_working_relation_;
   std::optional<RecursiveRegisters> recursive_registers_;

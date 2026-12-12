@@ -293,6 +293,108 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
           }
           return {};
         }
+        if (hash_join_build_target_.has_value()) {
+          const HashJoinBuildTarget target = *hash_join_build_target_;
+          if (target.parent == nullptr || target.automatic == nullptr ||
+              row->count != target.source_column_count) {
+            return std::unexpected(InternalFailure("direct hash-join build target is invalid"));
+          }
+          std::optional<Label> skip;
+          if (!target.automatic->construction_predicates.empty()) {
+            auto skip_label = CreateLabel();
+            if (!skip_label.has_value()) {
+              return std::unexpected(std::move(skip_label.error()));
+            }
+            skip = *skip_label;
+            struct RestoreSnapshots {
+              std::vector<RegisterId>& slot;
+              std::vector<RegisterId> previous;
+              ~RestoreSnapshots() { slot = std::move(previous); }
+            };
+            std::vector<RegisterId> prev_snapshots = std::exchange(
+                target.parent->source_snapshot_registers_,
+                std::vector<RegisterId>(target.parent->bound_select_->source_columns().size(),
+                                        RegisterId{0}));
+            const RestoreSnapshots restore{
+                .slot = target.parent->source_snapshot_registers_,
+                .previous = std::move(prev_snapshots),
+            };
+            for (std::size_t i = 0; i < target.source_column_count; ++i) {
+              target.parent->source_snapshot_registers_[target.source_column_begin + i] =
+                  RegisterId{row->first.value() + static_cast<std::uint32_t>(i)};
+            }
+            for (const BoundExpressionId predicate : target.automatic->construction_predicates) {
+              if (auto emitted = target.parent->EmitAggregatePredicate(
+                      predicate, *skip, lowering_internal::AggregateExpressionSource::AccessRow);
+                  !emitted.has_value()) {
+                return emitted;
+              }
+            }
+          }
+          std::uint32_t dst_slot = 0;
+          const auto copy_field = [&](ColumnId col,
+                                      TypeAffinity build_affinity) -> LoweringResult<void> {
+            const RegisterId src{row->first.value() + static_cast<std::uint32_t>(col.value)};
+            const RegisterId dst{target.record_first.value() + dst_slot++};
+            if (auto copied = ConvertProgramResult(
+                    AssumeValue(builder_).Append(CopyInstruction{.input = src, .output = dst}),
+                    "unable to copy direct hash-join build field");
+                !copied.has_value()) {
+              return std::unexpected(std::move(copied.error()));
+            }
+            const std::size_t source_index = target.source_column_begin + col.value;
+            if (source_index < target.parent->source_field_real_affinity_.size() &&
+                target.parent->source_field_real_affinity_[source_index]) {
+              if (auto real = ConvertProgramResult(
+                      AssumeValue(builder_).Append(
+                          RealAffinityInstruction{.input = dst, .output = dst}),
+                      "unable to apply real affinity to direct hash-join build field");
+                  !real.has_value()) {
+                return std::unexpected(std::move(real.error()));
+              }
+            }
+            if (build_affinity != TypeAffinity::None && build_affinity != TypeAffinity::Blob) {
+              const TypeAffinity key_affinity =
+                  build_affinity == TypeAffinity::Real ? TypeAffinity::Numeric : build_affinity;
+              if (auto aff = ConvertProgramResult(
+                      AssumeValue(builder_).Append(ApplyAffinityInstruction{
+                          .input = dst,
+                          .affinity = key_affinity,
+                          .output = dst,
+                      }),
+                      "unable to apply build key affinity to direct hash-join field");
+                  !aff.has_value()) {
+                return std::unexpected(std::move(aff.error()));
+              }
+            }
+            return {};
+          };
+          for (const PhysicalIndexEquality& equality : target.automatic->equalities) {
+            if (auto copied = copy_field(equality.column, equality.build_key_affinity);
+                !copied.has_value()) {
+              return copied;
+            }
+          }
+          for (const ColumnId col : target.automatic->covering_columns) {
+            if (auto copied = copy_field(col, TypeAffinity::None); !copied.has_value()) {
+              return copied;
+            }
+          }
+          if (auto built =
+                  ConvertProgramResult(AssumeValue(builder_).Append(BuildHashJoinInstruction{
+                                           .hash_join = target.hash_join,
+                                           .first_value = target.record_first,
+                                           .value_count = dst_slot,
+                                       }),
+                                       "unable to emit direct hash-join build row");
+              !built.has_value()) {
+            return std::unexpected(std::move(built.error()));
+          }
+          if (skip.has_value()) {
+            return BindLabel(*skip);
+          }
+          return {};
+        }
         if (!materialized_target_.has_value()) {
           return std::unexpected(
               InternalFailure("materialized result destination has no target relation"));

@@ -195,6 +195,7 @@ struct PhysicalIndexEquality {
   SortOrder order = SortOrder::Ascending;
   bool reject_null = true;
   TypeAffinity probe_affinity = TypeAffinity::None;
+  TypeAffinity build_key_affinity = TypeAffinity::None;
   std::optional<PhysicalInKeySource> in_source{};
 
   auto operator<=>(const PhysicalIndexEquality&) const noexcept = default;
@@ -240,8 +241,10 @@ struct PhysicalIndexScanNode {
 struct PhysicalAutomaticIndexNode {
   std::size_t core_index = 0;
   BoundSourceId source{0};
-  TableId table{};
+  BoundSourceKind source_kind = BoundSourceKind::CatalogTable;
+  std::optional<TableId> table{};
   RootPageId table_root_page{};
+  std::optional<BoundQueryId> subquery{};
   std::vector<PhysicalIndexEquality> equalities{};
   std::vector<ColumnId> covering_columns{};
   std::vector<BoundExpressionId> construction_predicates{};

@@ -1362,9 +1362,11 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
         if (automatic->equalities.empty()) {
           return std::unexpected(InternalFailure("automatic index prefix metadata is invalid"));
         }
+        const std::size_t extra_rowid =
+            automatic->source_kind == BoundSourceKind::CatalogTable ? 1U : 0U;
         auto keys = AllocateRegisters(automatic->equalities.size());
         auto record = AllocateRegisters(automatic->equalities.size() +
-                                        automatic->covering_columns.size() + 1U);
+                                        automatic->covering_columns.size() + extra_rowid);
         if (!keys.has_value()) {
           return std::unexpected(std::move(keys.error()));
         }

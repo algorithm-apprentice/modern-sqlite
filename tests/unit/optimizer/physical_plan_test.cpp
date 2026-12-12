@@ -1471,7 +1471,7 @@ TEST(PhysicalPlan, SelectsAutomaticCoveringEqualityWithCompleteSourceMetadata) {
   ASSERT_NE(nullptr, automatic);
   EXPECT_EQ(0U, automatic->core_index);
   EXPECT_EQ(BoundSourceId{1}, automatic->source);
-  EXPECT_EQ(TableId{0}, automatic->table);
+  EXPECT_EQ(std::optional{TableId{0}}, automatic->table);
   EXPECT_EQ(RootPageId{2}, automatic->table_root_page);
   EXPECT_EQ(PhysicalScanDirection::Forward, automatic->direction);
   ASSERT_EQ(1U, automatic->equalities.size());

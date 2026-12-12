@@ -377,7 +377,9 @@ class NativeNonNullRowProof final {
 
 void MarkRequiredSourceValues(
     const BoundQueryView& bound_select, BoundSourceId source_id, BoundExpressionId id,
-    std::vector<bool>* columns, bool* rowid, const CatalogIndex* covering_index = nullptr,
+    std::vector<bool>* columns, bool* rowid,
+    std::optional<std::size_t> source_column_begin = std::nullopt,
+    const CatalogIndex* covering_index = nullptr,
     std::vector<PhysicalCoveringIndexExpression>* covering_expressions = nullptr) {
   auto visitor = [&](const BoundSourceLeafIdentity& identity, std::optional<BoundExpressionId>) {
     if (identity.source != source_id) {
@@ -385,6 +387,13 @@ void MarkRequiredSourceValues(
     }
     if (!identity.column.has_value()) {
       *rowid = true;
+    } else if (source_column_begin.has_value()) {
+      if (identity.column->value() >= *source_column_begin) {
+        const std::size_t local_col = identity.column->value() - *source_column_begin;
+        if (local_col < columns->size()) {
+          (*columns)[local_col] = true;
+        }
+      }
     } else {
       const auto column = bound_select.source_columns()[identity.column->value()].catalog_column;
       if (column.has_value() && column->value < columns->size()) {
@@ -937,6 +946,16 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
     }
     return std::max<std::uint64_t>(total, 1U);
   }
+  if (q.window != nullptr) {
+    total = EstimateSubqueryRowsDepth(owner, q.window->input_query, depth + 1U);
+    if (q.limit.has_value()) {
+      if (const auto lim = BoundExpressionIntegerLiteralValue(owner.expressions(), q.limit->limit);
+          lim.has_value() && *lim >= 0) {
+        total = std::min(total, static_cast<std::uint64_t>(*lim));
+      }
+    }
+    return std::max<std::uint64_t>(total, 1U);
+  }
   const auto all_cores = owner.query_cores();
   const auto cores = all_cores.subspan(q.core_begin, q.core_count);
   for (const BoundQueryCore& core : cores) {
@@ -964,6 +983,15 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
                           kDefaultEstimatedRows);
         }
         arm_rows = prod;
+        if (select->where.has_value()) {
+          arm_rows = std::max<std::uint64_t>(1U, arm_rows / 4U);
+        }
+        if (select->aggregate.has_value() && !select->aggregate->group_by.empty()) {
+          arm_rows = std::max<std::uint64_t>(1U, arm_rows / 8U);
+        }
+        if (select->quantifier == SelectQuantifier::Distinct) {
+          arm_rows = std::max<std::uint64_t>(1U, arm_rows / 2U);
+        }
       }
     }
     total = std::min(SaturatingAdd(total, arm_rows), kDefaultEstimatedRows);
@@ -1550,16 +1578,17 @@ SqlComparison ReverseComparison(SqlComparison comparison) noexcept {
 namespace {
 
 [[nodiscard]] RequiredSourceValues DiscoverRequiredSourceValuesImpl(
-    const BoundQueryView& bound_select, BoundSourceId source_id, const CatalogTable& table,
-    std::span<const ReadPredicateTerm> predicates, const std::vector<bool>& selected_terms,
-    const BoundSelectCore* select_core, const CatalogIndex* covering_index,
+    const BoundQueryView& bound_select, BoundSourceId source_id, std::size_t column_count,
+    std::optional<std::size_t> source_column_begin, std::span<const ReadPredicateTerm> predicates,
+    const std::vector<bool>& selected_terms, const BoundSelectCore* select_core,
+    const CatalogIndex* covering_index,
     std::vector<PhysicalCoveringIndexExpression>* covering_expressions) {
-  RequiredSourceValues required{.columns = std::vector<bool>(table.columns.size(), false)};
+  RequiredSourceValues required{.columns = std::vector<bool>(column_count, false)};
   std::vector<bool>& required_columns = required.columns;
   bool& required_rowid = required.rowid;
   const auto mark = [&](BoundExpressionId expr) {
     MarkRequiredSourceValues(bound_select, source_id, expr, &required_columns, &required_rowid,
-                             covering_index, covering_expressions);
+                             source_column_begin, covering_index, covering_expressions);
   };
   const bool joined = select_core != nullptr && select_core->table_sources.size() > 1U;
   for (std::size_t index_value = 0; index_value < predicates.size(); ++index_value) {
@@ -1631,8 +1660,19 @@ RequiredSourceValues DiscoverRequiredSourceValues(const BoundQueryView& bound_se
                                                   std::span<const ReadPredicateTerm> predicates,
                                                   const std::vector<bool>& selected_terms,
                                                   const BoundSelectCore* select_core) {
-  return DiscoverRequiredSourceValuesImpl(bound_select, source_id, table, predicates,
-                                          selected_terms, select_core, nullptr, nullptr);
+  return DiscoverRequiredSourceValuesImpl(bound_select, source_id, table.columns.size(),
+                                          std::nullopt, predicates, selected_terms, select_core,
+                                          nullptr, nullptr);
+}
+
+RequiredSourceValues DiscoverRequiredSubqueryValues(const BoundQueryView& bound_select,
+                                                    const BoundTableSource& source,
+                                                    std::span<const ReadPredicateTerm> predicates,
+                                                    const std::vector<bool>& selected_terms,
+                                                    const BoundSelectCore* select_core) {
+  return DiscoverRequiredSourceValuesImpl(bound_select, source.id, source.source_column_count,
+                                          source.source_column_begin, predicates, selected_terms,
+                                          select_core, nullptr, nullptr);
 }
 
 bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id,
@@ -1650,8 +1690,8 @@ bool IsCoveringIndex(const BoundQueryView& bound_select, BoundSourceId source_id
       });
   std::vector<PhysicalCoveringIndexExpression> matched_exprs;
   const RequiredSourceValues required = DiscoverRequiredSourceValuesImpl(
-      bound_select, source_id, table, predicates, selected_terms, select_core,
-      has_expr_term ? &index : nullptr, has_expr_term ? &matched_exprs : nullptr);
+      bound_select, source_id, table.columns.size(), std::nullopt, predicates, selected_terms,
+      select_core, has_expr_term ? &index : nullptr, has_expr_term ? &matched_exprs : nullptr);
   std::vector<bool> covered_columns(table.columns.size(), false);
   bool covered_rowid = false;
   for (const CatalogIndexTerm& term : index.terms) {

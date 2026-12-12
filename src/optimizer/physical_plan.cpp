@@ -1644,10 +1644,8 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
         append_line(line);
       } else if (const auto* automatic = std::get_if<PhysicalAutomaticIndexNode>(&node.payload);
                  automatic != nullptr) {
-        const CatalogTable& table =
-            plan.logical_plan().bound_select().catalog()->table(automatic->table);
         std::string line = "CORE " + std::to_string(automatic->core_index) + " SEARCH ";
-        AppendExplainIdentifier(table.name, &line);
+        AppendExplainIdentifier(SourceName(plan, automatic->source_kind, automatic->table), &line);
         line.append(" SOURCE ").append(std::to_string(automatic->source.value()));
         line.append(automatic->construction_predicates.empty()
                         ? " USING AUTOMATIC COVERING INDEX"
