@@ -484,6 +484,164 @@ bool PlanLowerer::HasAggregateRepresentativeController() const {
       });
 }
 
+bool PlanLowerer::ExpressionIsHashGroupSafe(BoundExpressionId root) const {
+  std::array<std::uint32_t, 64> inline_stack{};
+  std::size_t inline_size = 0U;
+  std::vector<std::uint32_t> overflow_stack;
+  const auto push = [&](BoundExpressionId id) {
+    if (overflow_stack.empty() && inline_size < inline_stack.size()) {
+      inline_stack[inline_size++] = id.value();
+    } else {
+      overflow_stack.push_back(id.value());
+    }
+  };
+  push(root);
+  while (inline_size > 0U || !overflow_stack.empty()) {
+    std::uint32_t cur_value = 0U;
+    if (!overflow_stack.empty()) {
+      cur_value = overflow_stack.back();
+      overflow_stack.pop_back();
+    } else {
+      cur_value = inline_stack[--inline_size];
+    }
+    if (cur_value >= expressions_.size()) {
+      return false;
+    }
+    const BoundExpression& expr = expressions_[cur_value];
+    if (expr.properties.has_subquery_flag || expr.properties.contains_window) {
+      return false;
+    }
+    const bool ok = std::visit(
+        [&](const auto& payload) -> bool {
+          using Payload = std::decay_t<decltype(payload)>;
+          if constexpr (std::is_same_v<Payload, BoundSubqueryExpression> ||
+                        std::is_same_v<Payload, BoundRaiseExpression> ||
+                        std::is_same_v<Payload, BoundWindowCallExpression> ||
+                        std::is_same_v<Payload, BoundAggregateCallExpression>) {
+            return false;
+          } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
+            return !payload.query.has_value();
+          } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression>) {
+            if (payload.function.value() >= functions_.size()) {
+              return false;
+            }
+            const BoundScalarFunction& fn = functions_[payload.function.value()];
+            return fn.is_builtin && fn.deterministic;
+          } else {
+            return true;
+          }
+        },
+        expr.payload);
+    if (!ok) {
+      return false;
+    }
+    for (std::size_t child_idx = 0U;; ++child_idx) {
+      const auto child = binder_detail::OrdinaryExpressionChild(expr, child_idx);
+      if (!child.has_value()) {
+        break;
+      }
+      push(*child);
+    }
+  }
+  return true;
+}
+
+bool PlanLowerer::CanUseHashGroupMode() const {
+  if (aggregate_ == nullptr || aggregate_->strategy != PhysicalAggregateStrategy::SortedGroup ||
+      aggregate_program_ == nullptr || aggregate_program_->group_by.empty()) {
+    return false;
+  }
+  if (!aggregate_program_->representative_leaves.empty() &&
+      HasAggregateRepresentativeController()) {
+    return false;
+  }
+  // When output can short-circuit after fewer than all groups (EXISTS, scalar subquery, or LIMIT
+  // without a non-streaming outer ORDER BY that forces full materialization), fall back to
+  // SortedGroupMode so eager scan-time evaluation never raises errors (such as SUM overflow,
+  // JSON BLOB rejection, or TooLarge) on later groups that SQLite 3.54.0 never reaches.
+  const bool single_row_destination =
+      bound_select_ != nullptr &&
+      (bound_select_->query().destination == BoundQueryDestination::Exists ||
+       bound_select_->query().destination == BoundQueryDestination::Scalar);
+  const bool has_limit = limit_ != nullptr || read_registers_->limit_input.has_value() ||
+                         (bound_select_ != nullptr && bound_select_->limit() != nullptr);
+  const bool outer_order_forces_full_drain =
+      !streaming_aggregate_query_ && HasOrdering() && !single_row_destination;
+  if (single_row_destination || (has_limit && !outer_order_forces_full_drain)) {
+    return false;
+  }
+  for (const BoundGroupingTerm& term : aggregate_program_->group_by) {
+    if (term.collation.value() >= collations_.size()) {
+      return false;
+    }
+    const std::string_view cname = collations_[term.collation.value()].name;
+    if (!EqualAsciiCaseInsensitive(cname, "BINARY") &&
+        !EqualAsciiCaseInsensitive(cname, "NOCASE") && !EqualAsciiCaseInsensitive(cname, "RTRIM")) {
+      return false;
+    }
+  }
+  for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
+    const BoundAggregateInvocation& inv = aggregate_invocations_[inv_id.value()];
+    if (inv.distinct || !inv.order_by.empty()) {
+      return false;
+    }
+    if (inv.function.value() >= aggregate_functions_.size()) {
+      return false;
+    }
+    const BoundAggregateFunction& agg_fn = aggregate_functions_[inv.function.value()];
+    if (!agg_fn.is_builtin) {
+      return false;
+    }
+    const std::string_view fname = agg_fn.name;
+    const bool known_builtin_agg =
+        EqualAsciiCaseInsensitive(fname, "count") || EqualAsciiCaseInsensitive(fname, "sum") ||
+        EqualAsciiCaseInsensitive(fname, "total") || EqualAsciiCaseInsensitive(fname, "avg") ||
+        EqualAsciiCaseInsensitive(fname, "min") || EqualAsciiCaseInsensitive(fname, "max") ||
+        EqualAsciiCaseInsensitive(fname, "group_concat") ||
+        EqualAsciiCaseInsensitive(fname, "string_agg") ||
+        EqualAsciiCaseInsensitive(fname, "json_group_array") ||
+        EqualAsciiCaseInsensitive(fname, "json_group_object") ||
+        EqualAsciiCaseInsensitive(fname, "jsonb_group_array") ||
+        EqualAsciiCaseInsensitive(fname, "jsonb_group_object");
+    if (!known_builtin_agg) {
+      return false;
+    }
+  }
+  for (const BoundExpressionId rep : aggregate_program_->representative_leaves) {
+    if (!ExpressionIsHashGroupSafe(rep)) {
+      return false;
+    }
+  }
+  for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
+    const BoundAggregateInvocation& inv = aggregate_invocations_[inv_id.value()];
+    if (inv.filter.has_value() && !ExpressionIsHashGroupSafe(*inv.filter)) {
+      return false;
+    }
+    for (const BoundExpressionId arg : inv.arguments) {
+      if (!ExpressionIsHashGroupSafe(arg)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::size_t PlanLowerer::HashGroupStepValueCount() const noexcept {
+  if (aggregate_program_ == nullptr) {
+    return 0U;
+  }
+  std::size_t count =
+      aggregate_program_->group_by.size() + aggregate_program_->representative_leaves.size();
+  for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
+    const BoundAggregateInvocation& inv = aggregate_invocations_[inv_id.value()];
+    if (inv.filter.has_value()) {
+      ++count;
+    }
+    count += inv.arguments.size();
+  }
+  return count;
+}
+
 LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
   if (aggregate_program_ == nullptr) {
     return std::unexpected(InternalFailure("aggregate modifier program is unavailable"));
@@ -819,6 +977,14 @@ LoweringResult<void> PlanLowerer::AllocateGroupedRepresentativeRegisters() {
 
 LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
   if (aggregate_->strategy != PhysicalAggregateStrategy::SortedGroup) {
+    return {};
+  }
+  if (CanUseHashGroupMode()) {
+    auto step_record = AllocateRegisters(HashGroupStepValueCount());
+    if (!step_record.has_value()) {
+      return std::unexpected(std::move(step_record.error()));
+    }
+    read_registers_->grouped_sorter_record_first = *step_record;
     return {};
   }
   if (auto retained = BuildGroupedRetainedLeaves(); !retained.has_value()) {
@@ -1695,9 +1861,10 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
       maximum_grouped_retained =
           std::max(maximum_grouped_retained, core.grouped_retained_leaves.size());
       if (core.aggregate->strategy == PhysicalAggregateStrategy::SortedGroup) {
-        maximum_grouped_sorter_fields =
-            std::max(maximum_grouped_sorter_fields,
-                     program.group_by.size() + core.grouped_retained_leaves.size());
+        const std::size_t fields =
+            CanUseHashGroupMode() ? HashGroupStepValueCount()
+                                  : (program.group_by.size() + core.grouped_retained_leaves.size());
+        maximum_grouped_sorter_fields = std::max(maximum_grouped_sorter_fields, fields);
       }
       has_grouped_controller = has_grouped_controller || (!program.representative_leaves.empty() &&
                                                           HasAggregateRepresentativeController());

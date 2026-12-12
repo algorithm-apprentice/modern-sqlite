@@ -172,6 +172,7 @@ struct BoundAggregateFunction {
   std::string name{};
   bool deterministic = false;
   bool uses_collation = false;
+  bool is_builtin = true;
   BoundAggregateExtremumKind extremum = BoundAggregateExtremumKind::None;
 };
 

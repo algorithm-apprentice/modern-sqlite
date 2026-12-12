@@ -1954,11 +1954,13 @@ BindExpected<BoundFunctionId> StatementBinder::InternFunction(const ScalarFuncti
 BindExpected<BoundAggregateFunctionId> StatementBinder::InternAggregateFunction(
     const AggregateFunction& function, SourceSpan span) {
   const BoundAggregateExtremumKind extremum = function.extremum_kind();
+  const bool is_builtin = !function.is_custom();
   for (std::size_t index = 0; index < impl_->aggregate_functions.size(); ++index) {
     const BoundAggregateFunction& existing = impl_->aggregate_functions[index];
     if (NamesEqual(existing.name, function.name()) &&
         existing.deterministic == function.is_deterministic() &&
-        existing.uses_collation == function.uses_collation() && existing.extremum == extremum) {
+        existing.uses_collation == function.uses_collation() && existing.is_builtin == is_builtin &&
+        existing.extremum == extremum) {
       return BoundAggregateFunctionId{static_cast<std::uint32_t>(index)};
     }
   }
@@ -1971,6 +1973,7 @@ BindExpected<BoundAggregateFunctionId> StatementBinder::InternAggregateFunction(
       .name = std::string{function.name()},
       .deterministic = function.is_deterministic(),
       .uses_collation = function.uses_collation(),
+      .is_builtin = is_builtin,
       .extremum = extremum,
   });
   return id;

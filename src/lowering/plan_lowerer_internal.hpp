@@ -440,6 +440,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> in_key_register{};
     std::optional<RelationId> relation{};
     std::optional<SorterId> group_sorter{};
+    std::optional<HashGroupId> group_hash_group{};
     std::span<const BoundExpressionId> global_representative_leaves{};
     std::vector<BoundExpressionId> grouped_retained_leaves{};
     bool global_filtered_controller_defaults = false;
@@ -565,6 +566,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<CursorId> index_cursor;
     std::optional<SorterId> sorter;
     std::optional<SorterId> grouped_sorter;
+    std::optional<HashGroupId> grouped_hash_group;
+    std::vector<RegisterId> grouped_hash_agg_outputs;
     std::optional<TopNId> top_n;
     std::optional<OrderBlockRegisters> order_block_registers;
     std::optional<RecordComparisonId> order_prefix_comparison;
@@ -687,6 +690,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       std::vector<AggregateLeafRegister>& mapping);
 
   [[nodiscard]] bool HasAggregateRepresentativeController() const;
+  [[nodiscard]] bool ExpressionIsHashGroupSafe(BoundExpressionId root) const;
+  [[nodiscard]] bool CanUseHashGroupMode() const;
+  [[nodiscard]] std::size_t HashGroupStepValueCount() const noexcept;
 
   [[nodiscard]] LoweringResult<void> BuildAggregateModifierRegisterLayout();
 
@@ -1363,6 +1369,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> EmitGroupedEarlyStopCompletion(
       bool source_row_active) override;
+  [[nodiscard]] LoweringResult<void> EmitHashGroupAggregateInputs(
+      RegisterId first_aggregate_input) override;
 
   [[nodiscard]] LoweringResult<void> EmitDistinctGuards(std::optional<Label> completion);
 

@@ -25,7 +25,14 @@ struct SortedGroupMode {
   RegisterId record_first{0};
 };
 
-using GroupedAggregateMode = std::variant<OrderedGroupMode, SortedGroupMode>;
+struct HashGroupMode {
+  HashGroupId hash_group{0};
+  RegisterId step_first{0};
+  std::uint32_t step_value_count = 0;
+  std::span<const RegisterId> aggregate_output_registers{};
+};
+
+using GroupedAggregateMode = std::variant<OrderedGroupMode, SortedGroupMode, HashGroupMode>;
 
 struct GroupedRepresentativeController {
   RegisterId effect_register{0};
@@ -49,6 +56,8 @@ class GroupedAggregateServices : public AggregateModifierServices {
   [[nodiscard]] virtual LoweringResult<void> EmitGroupedOutputCompletion() = 0;
   [[nodiscard]] virtual LoweringResult<void> EmitGroupedEarlyStopCompletion(
       bool source_row_active) = 0;
+  [[nodiscard]] virtual LoweringResult<void> EmitHashGroupAggregateInputs(
+      RegisterId first_aggregate_input) = 0;
 };
 
 struct GroupedAggregateInput {

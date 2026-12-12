@@ -1065,6 +1065,146 @@ int main() try {
     return 1;
   }
 
+  // First-class HashGroup full-lifecycle allocation-countdown OOM sweep (GrowTable, group_keys,
+  // cloned keys/reps, agg states, Rewind, ReadHashGroupField, Next, and Reset recovery).
+  ProgramInput hash_group_input;
+  hash_group_input.schema_version = input.schema_version;
+  hash_group_input.register_count = 6;
+  hash_group_input.constants.push_back(SqlValue::Text(std::string(256, 'g')));
+  hash_group_input.constants.push_back(SqlValue::Text(std::string(128, 'r')));
+  hash_group_input.constants.push_back(SqlValue::Integer(42));
+  hash_group_input.constants.push_back(SqlValue::Text(std::string(256, 'h')));
+  hash_group_input.constants.push_back(SqlValue::Text(std::string(128, 's')));
+  hash_group_input.constants.push_back(SqlValue::Integer(9));
+  hash_group_input.symbols = {"BINARY", "sum"};
+  hash_group_input.hash_groups.push_back(HashGroupDescriptor{
+      .key_columns =
+          {
+              OrderingColumnMetadata{
+                  .collation = SymbolId(0),
+                  .order = BytecodeSortOrder::Ascending,
+                  .null_placement = BytecodeNullPlacement::First,
+              },
+          },
+      .representative_count = 1,
+      .aggregates =
+          {
+              AggregateDescriptor{
+                  .function = SymbolId(1),
+                  .collation = SymbolId(0),
+                  .argument_count = 1,
+              },
+          },
+      .aggregate_has_filter = {std::uint8_t{0U}},
+      .step_value_count = 3,
+  });
+  hash_group_input.result_columns = {
+      ResultColumnMetadata{.name = "k", .declared_type = {}, .affinity = TypeAffinity::Text},
+      ResultColumnMetadata{.name = "r", .declared_type = {}, .affinity = TypeAffinity::Text},
+      ResultColumnMetadata{.name = "s", .declared_type = {}, .affinity = TypeAffinity::Integer},
+  };
+  hash_group_input.instructions = {
+      OpenHashGroupInstruction{.hash_group = HashGroupId(0)},
+      LoadConstantInstruction{.constant = ConstantId(0), .output = RegisterId(0)},
+      LoadConstantInstruction{.constant = ConstantId(1), .output = RegisterId(1)},
+      LoadConstantInstruction{.constant = ConstantId(2), .output = RegisterId(2)},
+      StepHashGroupInstruction{
+          .hash_group = HashGroupId(0),
+          .first_value = RegisterId(0),
+          .value_count = 3,
+      },
+      LoadConstantInstruction{.constant = ConstantId(3), .output = RegisterId(0)},
+      LoadConstantInstruction{.constant = ConstantId(4), .output = RegisterId(1)},
+      LoadConstantInstruction{.constant = ConstantId(5), .output = RegisterId(2)},
+      StepHashGroupInstruction{
+          .hash_group = HashGroupId(0),
+          .first_value = RegisterId(0),
+          .value_count = 3,
+      },
+      RewindHashGroupInstruction{
+          .hash_group = HashGroupId(0),
+          .empty_target = InstructionAddress(15),
+      },
+      ReadHashGroupFieldInstruction{
+          .hash_group = HashGroupId(0),
+          .field = 0,
+          .output = RegisterId(3),
+      },
+      ReadHashGroupFieldInstruction{
+          .hash_group = HashGroupId(0),
+          .field = 1,
+          .output = RegisterId(4),
+      },
+      ReadHashGroupFieldInstruction{
+          .hash_group = HashGroupId(0),
+          .field = 2,
+          .output = RegisterId(5),
+      },
+      ResultRowInstruction{.first = RegisterId(3), .count = 3},
+      NextHashGroupInstruction{
+          .hash_group = HashGroupId(0),
+          .next_target = InstructionAddress(10),
+      },
+      CloseHashGroupInstruction{.hash_group = HashGroupId(0)},
+      HaltInstruction{},
+  };
+  auto hash_group_program = BytecodeProgram::Create(hash_group_input);
+  if (!hash_group_program.has_value() || !SweepVmCreation(*hash_group_program)) {
+    return 1;
+  }
+  const auto run_hash_group_attempt =
+      [&](std::optional<std::size_t> fail_at) -> std::optional<std::size_t> {
+    auto hg_vm = Vm::Create(*hash_group_program, VmEnvironment::Core());
+    if (!hg_vm.has_value() ||
+        !hg_vm->AttachExecutionContext(VmExecutionContext{**opened, 17, sorter_factory})
+             .has_value()) {
+      return std::nullopt;
+    }
+    allocation_index = 0;
+    failing_allocation = fail_at;
+    std::size_t row_count = 0;
+    while (true) {
+      const auto step = hg_vm->Step();
+      if (!step.has_value()) {
+        failing_allocation.reset();
+        if (!fail_at.has_value() || step.error().code() != ErrorCode::OutOfMemory ||
+            hg_vm->state() != VmState::Error || !hg_vm->Reset().has_value() ||
+            !hg_vm->AttachExecutionContext(VmExecutionContext{**opened, 17, sorter_factory})
+                 .has_value()) {
+          return std::nullopt;
+        }
+        // Verify clean recovery after OOM + Reset().
+        const auto r1 = hg_vm->Step();
+        const auto r2 = hg_vm->Step();
+        const auto done = hg_vm->Step();
+        if (!r1.has_value() || *r1 != VmStep::Row || !r2.has_value() || *r2 != VmStep::Row ||
+            !done.has_value() || *done != VmStep::Done) {
+          return std::nullopt;
+        }
+        return allocation_index;
+      }
+      if (*step == VmStep::Row) {
+        ++row_count;
+      } else {
+        break;
+      }
+    }
+    failing_allocation.reset();
+    if (fail_at.has_value() || row_count != 2U) {
+      return std::nullopt;
+    }
+    return allocation_index;
+  };
+  const std::optional<std::size_t> hg_allocs = run_hash_group_attempt(std::nullopt);
+  if (!hg_allocs.has_value() || *hg_allocs == 0U || *hg_allocs > 256U) {
+    return 1;
+  }
+  for (std::size_t failure = 0; failure < *hg_allocs; ++failure) {
+    if (!run_hash_group_attempt(failure).has_value()) {
+      return 1;
+    }
+  }
+
   ProgramInput relation_input;
   relation_input.schema_version = input.schema_version;
   relation_input.register_count = 2;

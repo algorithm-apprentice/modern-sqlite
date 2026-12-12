@@ -268,6 +268,78 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseTopNInstruction& oper
   slot.reset();
   return std::nullopt;
 }
+DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenHashGroupInstruction& operation) {
+  std::optional<vm_detail::RuntimeHashGroup>& slot = hash_groups_[operation.hash_group.value()];
+  assert(!slot.has_value());
+  std::size_t budget_bytes = 0U;
+  bool file_spill = false;
+  if (temporary_storage_ != nullptr) {
+    budget_bytes = temporary_storage_->sorter_memory_threshold().value();
+    file_spill = temporary_storage_->file_spill_enabled();
+  }
+  slot.emplace(hash_group_configs_[operation.hash_group.value()], record_options_,
+               vm_detail::RuntimeHashGroupOptions{
+                   .max_value_bytes = limits_.maximum_value_bytes,
+                   .memory_budget_bytes = budget_bytes,
+                   .file_spill_enabled = file_spill,
+               });
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const StepHashGroupInstruction& operation) {
+  vm_detail::RuntimeHashGroup& runtime = VerifiedOpen(hash_groups_[operation.hash_group.value()]);
+  const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
+                                                                    operation.value_count);
+  Status stepped;
+  if (!runtime.TryStepFastIntHit(values, stepped)) {
+    stepped = runtime.Step(values, [this]() { return EnsureStatementTemporaryStorage(); });
+  }
+  if (!stepped.has_value()) {
+    return std::unexpected(std::move(stepped.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindHashGroupInstruction& operation) {
+  vm_detail::RuntimeHashGroup& runtime = VerifiedOpen(hash_groups_[operation.hash_group.value()]);
+  auto rewound = runtime.Rewind();
+  if (!rewound.has_value()) {
+    return std::unexpected(std::move(rewound.error()));
+  }
+  if (!*rewound) {
+    program_counter_ = operation.empty_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadHashGroupFieldInstruction& operation) {
+  const vm_detail::RuntimeHashGroup& runtime =
+      VerifiedOpen(hash_groups_[operation.hash_group.value()]);
+  const SqlValue& value = runtime.field(operation.field);
+  if (ValueByteSize(value) > limits_.maximum_value_bytes) {
+    return std::unexpected(
+        VmError(ErrorCode::TooLarge, "hash-group field exceeds the VM value limit"));
+  }
+  auto copied = SqlValueAccess::Copy(registers_[operation.output.value()], value);
+  if (!copied.has_value()) {
+    return std::unexpected(std::move(copied.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const NextHashGroupInstruction& operation) {
+  vm_detail::RuntimeHashGroup& runtime = VerifiedOpen(hash_groups_[operation.hash_group.value()]);
+  auto advanced = runtime.Next();
+  if (!advanced.has_value()) {
+    return std::unexpected(std::move(advanced.error()));
+  }
+  if (*advanced) {
+    program_counter_ = operation.next_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseHashGroupInstruction& operation) {
+  std::optional<vm_detail::RuntimeHashGroup>& slot = hash_groups_[operation.hash_group.value()];
+  VerifiedOpen(slot).Close();
+  slot.reset();
+  return std::nullopt;
+}
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenRelationInstruction& operation) {
   std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
   assert(!runtime.has_value());
@@ -993,6 +1065,13 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
       }
     }
   }
+  if (!hash_groups_.empty()) {
+    for (std::size_t index = 0; index < hash_groups_.size(); ++index) {
+      if (selected(HashGroupId{static_cast<std::uint32_t>(index)})) {
+        hash_groups_[index].reset();
+      }
+    }
+  }
   if (!relations_.empty()) {
     for (std::size_t index = 0; index < relations_.size(); ++index) {
       const RelationId id{static_cast<std::uint32_t>(index)};
@@ -1548,6 +1627,74 @@ Status Vm::Impl::Initialize() {
     }
     aggregates_[index].function = *function;
     aggregates_[index].collation = *collation;
+  }
+  for (std::size_t index = 0; index < program_->hash_groups().size(); ++index) {
+    const HashGroupDescriptor& desc = program_->hash_groups()[index];
+    vm_detail::ResolvedHashGroupConfig& cfg = hash_group_configs_[index];
+    cfg.key_columns.clear();
+    cfg.key_columns.reserve(desc.key_columns.size());
+    for (const OrderingColumnMetadata& col : desc.key_columns) {
+      auto coll = ResolveCollation(col.collation);
+      if (!coll.has_value()) {
+        return std::unexpected(std::move(coll.error()));
+      }
+      vm_detail::HashGroupCollationKind kind = vm_detail::HashGroupCollationKind::Custom;
+      if (*coll == &BinaryCollation()) {
+        kind = vm_detail::HashGroupCollationKind::Binary;
+      } else if (*coll == &NoCaseCollation()) {
+        kind = vm_detail::HashGroupCollationKind::NoCase;
+      } else if (*coll == &RTrimCollation()) {
+        kind = vm_detail::HashGroupCollationKind::RTrim;
+      }
+      cfg.key_columns.push_back(vm_detail::ResolvedHashGroupKeyColumn{
+          .collation = *coll,
+          .kind = kind,
+          .order = col.order,
+          .null_placement = col.null_placement,
+      });
+    }
+    cfg.key_count = static_cast<std::uint32_t>(desc.key_columns.size());
+    cfg.rep_count = desc.representative_count;
+    cfg.step_value_count = desc.step_value_count;
+    cfg.output_field_count = static_cast<std::uint32_t>(desc.output_field_count());
+    cfg.single_binary_key =
+        cfg.key_count == 1U && cfg.key_columns[0].kind == vm_detail::HashGroupCollationKind::Binary;
+    cfg.all_aggregates_pure_builtin = true;
+    cfg.aggregates.clear();
+    cfg.aggregates.reserve(desc.aggregates.size());
+    std::uint32_t offset = cfg.key_count + cfg.rep_count;
+    for (std::size_t agg_i = 0; agg_i < desc.aggregates.size(); ++agg_i) {
+      const AggregateDescriptor& adesc = desc.aggregates[agg_i];
+      auto function =
+          functions_->ResolveAggregate(program_->symbol(adesc.function), adesc.argument_count);
+      if (!function.has_value()) {
+        return std::unexpected(std::move(function.error()));
+      }
+      auto collation = ResolveCollation(adesc.collation);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      const bool has_filter = desc.aggregate_has_filter[agg_i] != 0U;
+      const std::uint32_t filter_off = offset;
+      if (has_filter) {
+        ++offset;
+      }
+      const std::uint32_t arg_off = offset;
+      offset += adesc.argument_count;
+      if ((*function)->builtin_kind() == BuiltinAggregateKind::Other ||
+          (*collation != &BinaryCollation() && *collation != &NoCaseCollation() &&
+           *collation != &RTrimCollation())) {
+        cfg.all_aggregates_pure_builtin = false;
+      }
+      cfg.aggregates.push_back(vm_detail::ResolvedHashGroupAggregate{
+          .function = *function,
+          .collation = *collation,
+          .arg_count = adesc.argument_count,
+          .arg_offset = arg_off,
+          .filter_offset = filter_off,
+          .has_filter = has_filter,
+      });
+    }
   }
   for (std::size_t index = 0; index < program_->windows().size(); ++index) {
     const WindowDescriptor& win_desc = program_->windows()[index];

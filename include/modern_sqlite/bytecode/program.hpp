@@ -38,6 +38,7 @@ struct CursorIdTag;
 struct WriteCursorIdTag;
 struct SorterIdTag;
 struct TopNIdTag;
+struct HashGroupIdTag;
 struct RelationIdTag;
 struct RecordComparisonIdTag;
 struct AggregateIdTag;
@@ -58,6 +59,7 @@ using CursorId = BytecodeId<CursorIdTag>;
 using WriteCursorId = BytecodeId<WriteCursorIdTag>;
 using SorterId = BytecodeId<SorterIdTag>;
 using TopNId = BytecodeId<TopNIdTag>;
+using HashGroupId = BytecodeId<HashGroupIdTag>;
 using RelationId = BytecodeId<RelationIdTag>;
 using RecordComparisonId = BytecodeId<RecordComparisonIdTag>;
 using AggregateId = BytecodeId<AggregateIdTag>;
@@ -262,6 +264,18 @@ struct AggregateDescriptor {
   std::uint32_t argument_count = 0;
 
   constexpr auto operator<=>(const AggregateDescriptor&) const noexcept = default;
+};
+
+struct HashGroupDescriptor {
+  std::vector<OrderingColumnMetadata> key_columns{};
+  std::uint32_t representative_count = 0;
+  std::vector<AggregateDescriptor> aggregates{};
+  std::vector<std::uint8_t> aggregate_has_filter{};
+  std::uint32_t step_value_count = 0;
+
+  [[nodiscard]] std::size_t output_field_count() const noexcept {
+    return key_columns.size() + static_cast<std::size_t>(representative_count) + aggregates.size();
+  }
 };
 
 enum class BytecodeWindowFunctionKind : std::uint8_t {
@@ -971,6 +985,36 @@ struct CloseTopNInstruction {
   TopNId top_n;
 };
 
+struct OpenHashGroupInstruction {
+  HashGroupId hash_group;
+};
+
+struct StepHashGroupInstruction {
+  HashGroupId hash_group;
+  RegisterId first_value;
+  std::uint32_t value_count;
+};
+
+struct RewindHashGroupInstruction {
+  HashGroupId hash_group;
+  InstructionAddress empty_target;
+};
+
+struct ReadHashGroupFieldInstruction {
+  HashGroupId hash_group;
+  std::uint32_t field;
+  RegisterId output;
+};
+
+struct NextHashGroupInstruction {
+  HashGroupId hash_group;
+  InstructionAddress next_target;
+};
+
+struct CloseHashGroupInstruction {
+  HashGroupId hash_group;
+};
+
 struct OpenRelationInstruction {
   RelationId relation;
 };
@@ -1155,7 +1199,9 @@ using Instruction = std::variant<
     HaltConstraintInstruction, CheckRowIdExistsInstruction, FindUniqueIndexConflictInstruction,
     DeleteConflictingRowInstruction, LoadAutoIncrementInstruction,
     UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction, RaiseInstruction,
-    StrictTypeCheckInstruction, FilterVirtualCursorInstruction>;
+    StrictTypeCheckInstruction, FilterVirtualCursorInstruction, OpenHashGroupInstruction,
+    StepHashGroupInstruction, RewindHashGroupInstruction, ReadHashGroupFieldInstruction,
+    NextHashGroupInstruction, CloseHashGroupInstruction>;
 
 static_assert(sizeof(FindUniqueIndexConflictInstruction) <= 24);
 static_assert(sizeof(RaiseInstruction) <= 24);
@@ -1282,6 +1328,12 @@ enum class InstructionKind : std::uint8_t {
   Raise,
   StrictTypeCheck,
   FilterVirtualCursor,
+  OpenHashGroup,
+  StepHashGroup,
+  RewindHashGroup,
+  ReadHashGroupField,
+  NextHashGroup,
+  CloseHashGroup,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
@@ -1304,6 +1356,7 @@ struct ProgramInput {
   std::vector<WriteCursorDescriptor> write_cursors;
   std::vector<OrderingRecordDescriptor> sorters;
   std::vector<OrderingRecordDescriptor> top_ns;
+  std::vector<HashGroupDescriptor> hash_groups;
   std::vector<OrderingRecordDescriptor> relations;
   std::vector<RecordComparisonDescriptor> record_comparisons;
   std::vector<ResultColumnMetadata> result_columns;
@@ -1321,6 +1374,7 @@ struct ProgramLimits {
   std::size_t maximum_cursors = 100'000;
   std::size_t maximum_sorters = 100'000;
   std::size_t maximum_top_ns = 100'000;
+  std::size_t maximum_hash_groups = 100'000;
   std::size_t maximum_relations = 100'000;
   std::size_t maximum_record_comparisons = 100'000;
   std::size_t maximum_parameters = 32'766;
@@ -1409,6 +1463,9 @@ enum class ProgramErrorCode : std::uint8_t {
   CoroutineStateConflict,
   CoroutineRegisterConflict,
   InvalidOnceSite,
+  HashGroupLimitExceeded,
+  InvalidHashGroup,
+  InvalidHashGroupDescriptor,
 };
 
 struct ProgramError {
@@ -1579,6 +1636,9 @@ class BytecodeProgram final {
   [[nodiscard]] std::span<const OrderingRecordDescriptor> top_ns() const noexcept {
     return input_.top_ns;
   }
+  [[nodiscard]] std::span<const HashGroupDescriptor> hash_groups() const noexcept {
+    return input_.hash_groups;
+  }
   [[nodiscard]] std::span<const OrderingRecordDescriptor> relations() const noexcept {
     return input_.relations;
   }
@@ -1616,6 +1676,7 @@ class BytecodeProgram final {
   [[nodiscard]] const WriteCursorDescriptor& write_cursor(WriteCursorId id) const noexcept;
   [[nodiscard]] const OrderingRecordDescriptor& sorter(SorterId id) const noexcept;
   [[nodiscard]] const OrderingRecordDescriptor& top_n(TopNId id) const noexcept;
+  [[nodiscard]] const HashGroupDescriptor& hash_group(HashGroupId id) const noexcept;
   [[nodiscard]] const OrderingRecordDescriptor& relation(RelationId id) const noexcept;
   [[nodiscard]] std::optional<CursorId> relation_borrower(RelationId id) const noexcept {
     return relation_borrowers_.empty() ? std::nullopt : relation_borrowers_[id.value()];
@@ -1633,6 +1694,7 @@ class BytecodeProgram final {
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(CursorId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(SorterId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(TopNId id) const noexcept;
+  [[nodiscard]] std::optional<CoroutineId> coroutine_owner(HashGroupId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(RelationId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(AggregateId id) const noexcept;
 
@@ -1687,6 +1749,7 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<WriteCursorId> AddWriteCursor(WriteCursorDescriptor cursor);
   [[nodiscard]] ProgramResult<SorterId> AddSorter(OrderingRecordDescriptor sorter);
   [[nodiscard]] ProgramResult<TopNId> AddTopN(OrderingRecordDescriptor top_n);
+  [[nodiscard]] ProgramResult<HashGroupId> AddHashGroup(HashGroupDescriptor hash_group);
   [[nodiscard]] ProgramResult<RelationId> AddRelation(OrderingRecordDescriptor relation);
   [[nodiscard]] ProgramResult<RecordComparisonId> AddRecordComparison(
       RecordComparisonDescriptor comparison);
@@ -1737,6 +1800,10 @@ class ProgramBuilder final {
                                                                 Label rejected_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitRewindTopN(TopNId top_n, Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitNextTopN(TopNId top_n, Label next_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitRewindHashGroup(HashGroupId hash_group,
+                                                                      Label empty_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitNextHashGroup(HashGroupId hash_group,
+                                                                    Label next_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitInsertRelation(RelationId relation,
                                                                      RegisterId first_value,
                                                                      std::uint32_t value_count,
@@ -1851,6 +1918,14 @@ class ProgramBuilder final {
   };
   struct PendingNextTopN {
     TopNId top_n;
+    Label target;
+  };
+  struct PendingRewindHashGroup {
+    HashGroupId hash_group;
+    Label target;
+  };
+  struct PendingNextHashGroup {
+    HashGroupId hash_group;
     Label target;
   };
   struct PendingInsertRelation {
@@ -1977,17 +2052,16 @@ class ProgramBuilder final {
     CoroutineKind kind;
   };
 
-  using PendingInstruction =
-      std::variant<Instruction, PendingRewind, PendingFilterVirtualCursor, PendingNext, PendingLast,
-                   PendingPrevious, PendingRewindRowIdList, PendingNextRowIdList,
-                   PendingRewindSorter, PendingNextSorter, PendingCheckTopN, PendingRewindTopN,
-                   PendingNextTopN, PendingInsertRelation, PendingContainsRelation,
-                   PendingRewindRelation, PendingNextRelation, PendingPopRelation, PendingSeekRowId,
-                   PendingSeekIndex, PendingCheckIndexRange, PendingDeleteCurrentTable,
-                   PendingCheckRowIdExists, PendingFindUniqueIndexConflict, PendingJump,
-                   PendingJumpIf, PendingCheckRelationLookup, PendingSeekRelationPrefix,
-                   PendingNextRelationPrefix, PendingResumeCoroutine,
-                   PendingCheckRelationMembership, PendingProbeRelationMembership, PendingOnce>;
+  using PendingInstruction = std::variant<
+      Instruction, PendingRewind, PendingFilterVirtualCursor, PendingNext, PendingLast,
+      PendingPrevious, PendingRewindRowIdList, PendingNextRowIdList, PendingRewindSorter,
+      PendingNextSorter, PendingCheckTopN, PendingRewindTopN, PendingNextTopN,
+      PendingRewindHashGroup, PendingNextHashGroup, PendingInsertRelation, PendingContainsRelation,
+      PendingRewindRelation, PendingNextRelation, PendingPopRelation, PendingSeekRowId,
+      PendingSeekIndex, PendingCheckIndexRange, PendingDeleteCurrentTable, PendingCheckRowIdExists,
+      PendingFindUniqueIndexConflict, PendingJump, PendingJumpIf, PendingCheckRelationLookup,
+      PendingSeekRelationPrefix, PendingNextRelationPrefix, PendingResumeCoroutine,
+      PendingCheckRelationMembership, PendingProbeRelationMembership, PendingOnce>;
 
   ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
                  ProgramResourceCounts resources, ProgramLimits limits) noexcept;

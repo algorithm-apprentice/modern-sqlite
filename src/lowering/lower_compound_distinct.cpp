@@ -2010,6 +2010,14 @@ LoweringResult<void> PlanLowerer::PrepareGroupedAggregateConstants() {
     }
     grouped_representative_replace_constant_ = *replacement;
   }
+  read_registers_->grouped_hash_agg_outputs.clear();
+  if (read_registers_->grouped_hash_group.has_value() && aggregate_program_ != nullptr) {
+    read_registers_->grouped_hash_agg_outputs.reserve(aggregate_program_->invocations.size());
+    for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
+      read_registers_->grouped_hash_agg_outputs.push_back(
+          AssumeValue(aggregate_result_registers_[inv_id.value()]));
+    }
+  }
   return {};
 }
 
@@ -2022,12 +2030,22 @@ lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput(
          one_constant_.has_value() && binary_symbol_.has_value());
   lowering_internal::GroupedAggregateMode mode = lowering_internal::OrderedGroupMode{};
   if (aggregate_->strategy == PhysicalAggregateStrategy::SortedGroup) {
-    assert(read_registers_->grouped_sorter.has_value() &&
-           read_registers_->grouped_sorter_record_first.has_value());
-    mode = lowering_internal::SortedGroupMode{
-        .sorter = AssumeValue(read_registers_->grouped_sorter),
-        .record_first = AssumeValue(read_registers_->grouped_sorter_record_first),
-    };
+    if (read_registers_->grouped_hash_group.has_value()) {
+      assert(read_registers_->grouped_sorter_record_first.has_value());
+      mode = lowering_internal::HashGroupMode{
+          .hash_group = AssumeValue(read_registers_->grouped_hash_group),
+          .step_first = AssumeValue(read_registers_->grouped_sorter_record_first),
+          .step_value_count = static_cast<std::uint32_t>(HashGroupStepValueCount()),
+          .aggregate_output_registers = read_registers_->grouped_hash_agg_outputs,
+      };
+    } else {
+      assert(read_registers_->grouped_sorter.has_value() &&
+             read_registers_->grouped_sorter_record_first.has_value());
+      mode = lowering_internal::SortedGroupMode{
+          .sorter = AssumeValue(read_registers_->grouped_sorter),
+          .record_first = AssumeValue(read_registers_->grouped_sorter_record_first),
+      };
+    }
   } else {
     assert(aggregate_->strategy == PhysicalAggregateStrategy::OrderedGroup);
   }

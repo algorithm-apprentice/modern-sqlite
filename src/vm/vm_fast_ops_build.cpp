@@ -88,6 +88,7 @@ void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t
                              std::is_same_v<Op, RewindRowIdListInstruction> ||
                              std::is_same_v<Op, RewindSorterInstruction> ||
                              std::is_same_v<Op, RewindTopNInstruction> ||
+                             std::is_same_v<Op, RewindHashGroupInstruction> ||
                              std::is_same_v<Op, RewindRelationInstruction> ||
                              std::is_same_v<Op, PopRelationInstruction> ||
                              std::is_same_v<Op, FilterVirtualCursorInstruction>) {
@@ -97,6 +98,7 @@ void MarkBasicBlockLeaders(const Instruction& ins, std::uint32_t pc, std::size_t
                              std::is_same_v<Op, NextRowIdListInstruction> ||
                              std::is_same_v<Op, NextSorterInstruction> ||
                              std::is_same_v<Op, NextTopNInstruction> ||
+                             std::is_same_v<Op, NextHashGroupInstruction> ||
                              std::is_same_v<Op, NextRelationInstruction> ||
                              std::is_same_v<Op, NextRelationPrefixInstruction>) {
           mark(op.next_target);
@@ -179,6 +181,7 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
                                  std::span<const std::uint32_t> resolved_call_slots,
                                  std::span<const ResolvedCall> resolved_calls,
                                  std::span<const Collation* const> resolved_collations,
+                                 std::span<const vm_detail::ResolvedHashGroupConfig> hash_groups,
                                  RegisterAnalysis& out) {
   const std::uint32_t pc = loc.pc;
   const std::uint32_t bb = loc.bb;
@@ -250,6 +253,7 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
                              std::is_same_v<Op, NextRowIdListInstruction> ||
                              std::is_same_v<Op, ReadSorterFieldInstruction> ||
                              std::is_same_v<Op, ReadTopNFieldInstruction> ||
+                             std::is_same_v<Op, ReadHashGroupFieldInstruction> ||
                              std::is_same_v<Op, ReadRelationFieldInstruction> ||
                              std::is_same_v<Op, FinalizeAggregateInstruction> ||
                              std::is_same_v<Op, CreateTableRootInstruction> ||
@@ -320,6 +324,24 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
           disqualify_range(op.first_argument, desc.argument_count);
           if (op.effect_output.has_value()) {
             note_write(*op.effect_output);
+          }
+        } else if constexpr (std::is_same_v<Op, StepHashGroupInstruction>) {
+          const std::uint32_t hg_id = op.hash_group.value();
+          bool pure_hg = hg_id < hash_groups.size() && op.first_value.value() <= kMaxFastId &&
+                         op.value_count <= kMaxFastId && hg_id <= kMaxFastId &&
+                         hash_groups[hg_id].all_aggregates_pure_builtin;
+          if (pure_hg) {
+            for (const auto& kc : hash_groups[hg_id].key_columns) {
+              if (kc.kind == vm_detail::HashGroupCollationKind::Custom) {
+                pure_hg = false;
+                break;
+              }
+            }
+          }
+          if (pure_hg) {
+            disqualify_cse_only_range(op.first_value, op.value_count);
+          } else {
+            disqualify_range(op.first_value, op.value_count);
           }
         } else if constexpr (std::is_same_v<Op, InsertSorterInstruction> ||
                              std::is_same_v<Op, InsertTopNInstruction> ||
@@ -454,6 +476,10 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
                              std::is_same_v<Op, RewindTopNInstruction> ||
                              std::is_same_v<Op, NextTopNInstruction> ||
                              std::is_same_v<Op, CloseTopNInstruction> ||
+                             std::is_same_v<Op, OpenHashGroupInstruction> ||
+                             std::is_same_v<Op, RewindHashGroupInstruction> ||
+                             std::is_same_v<Op, NextHashGroupInstruction> ||
+                             std::is_same_v<Op, CloseHashGroupInstruction> ||
                              std::is_same_v<Op, OpenRelationInstruction> ||
                              std::is_same_v<Op, RewindRelationInstruction> ||
                              std::is_same_v<Op, NextRelationInstruction> ||
@@ -647,7 +673,7 @@ void Vm::Impl::BuildFastOps() {
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
     AnalyzeInstructionRegisters(
         *program_, insns[pc], InstructionLocation{.pc = pc, .bb = bb_of[pc]}, resolved_call_slots_,
-        resolved_calls_, resolved_collations_, reg_info);
+        resolved_calls_, resolved_collations_, hash_group_configs_, reg_info);
     if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[pc]); rf != nullptr) {
       const ReadCursorDescriptor& desc = program_->cursor(rf->cursor);
       if (desc.fields[rf->field.value()].kind == CursorFieldSourceKind::RecordField) {
@@ -1168,6 +1194,38 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
+    } else if (const auto* shg = std::get_if<StepHashGroupInstruction>(&ins); shg != nullptr) {
+      if (shg->hash_group.value() <= kMaxFastId && shg->first_value.value() <= kMaxFastId &&
+          shg->value_count <= kMaxFastId) {
+        const auto& cfg = hash_group_configs_[shg->hash_group.value()];
+        bool pure_hg = cfg.all_aggregates_pure_builtin;
+        if (pure_hg) {
+          for (const auto& kc : cfg.key_columns) {
+            if (kc.kind == vm_detail::HashGroupCollationKind::Custom) {
+              pure_hg = false;
+              break;
+            }
+          }
+        }
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::StepHashGroup,
+            .flags = pure_hg ? std::uint8_t{1U} : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(shg->hash_group.value()),
+            .b = static_cast<std::uint16_t>(shg->first_value.value()),
+            .c = static_cast<std::uint16_t>(shg->value_count),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        if (!pure_hg) {
+          raw_field_cache.clear();
+          real_field_cache.clear();
+        }
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
+        }
+        continue;
+      }
     } else if (const auto* row = std::get_if<ResultRowInstruction>(&ins); row != nullptr) {
       if (row->count <= kMaxFastId) {
         ++pending_steps;
@@ -1324,6 +1382,9 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::FallbackOrig:
           barrier = true;
           break;
+        case FastOpCode::StepHashGroup:
+          barrier = (fop.flags == 0U);
+          break;
         case FastOpCode::CmpEq:
         case FastOpCode::CmpNe:
         case FastOpCode::CmpLt:
@@ -1464,6 +1525,15 @@ void Vm::Impl::BuildFastOps() {
             const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
             note_fast_read(r, fpc);
             if (r < nregs) {
+              reg_info.disqualified_borrow[r] = 1U;
+            }
+          }
+          break;
+        case FastOpCode::StepHashGroup:
+          for (std::uint32_t i = 0U; i < fop.c; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
+            note_fast_read(r, fpc);
+            if (fop.flags == 0U && r < nregs) {
               reg_info.disqualified_borrow[r] = 1U;
             }
           }

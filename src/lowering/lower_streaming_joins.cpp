@@ -35,6 +35,7 @@ void PlanLowerer::SetStreamingAggregateCoreBasics(const StreamingCorePlan& core)
   aggregate_ = core.aggregate;
   having_ = core.having;
   read_registers_->grouped_sorter = core.group_sorter;
+  read_registers_->grouped_hash_group = core.group_hash_group;
   global_aggregate_query_ = aggregate_program_ != nullptr && aggregate_program_->group_by.empty();
   grouped_aggregate_query_ = aggregate_program_ != nullptr && !aggregate_program_->group_by.empty();
   global_representative_query_ =
@@ -129,6 +130,7 @@ void PlanLowerer::ClearStreamingAggregateContext() noexcept {
   read_registers_->index_cursor.reset();
   read_registers_->distinct_relation.reset();
   read_registers_->grouped_sorter.reset();
+  read_registers_->grouped_hash_group.reset();
   global_aggregate_query_ = false;
   global_representative_query_ = false;
   grouped_aggregate_query_ = false;

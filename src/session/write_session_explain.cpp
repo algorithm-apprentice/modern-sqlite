@@ -216,6 +216,23 @@ namespace {
         } else if constexpr (std::is_same_v<T, OnceInstruction>) {
           p1 = static_cast<std::int64_t>(ins.site.value());
           p2 = static_cast<std::int64_t>(ins.already_seen_target.value());
+        } else if constexpr (std::is_same_v<T, OpenHashGroupInstruction> ||
+                             std::is_same_v<T, CloseHashGroupInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_group.value());
+        } else if constexpr (std::is_same_v<T, StepHashGroupInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_group.value());
+          p2 = static_cast<std::int64_t>(ins.first_value.value());
+          p3 = static_cast<std::int64_t>(ins.value_count);
+        } else if constexpr (std::is_same_v<T, RewindHashGroupInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_group.value());
+          p2 = static_cast<std::int64_t>(ins.empty_target.value());
+        } else if constexpr (std::is_same_v<T, ReadHashGroupFieldInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_group.value());
+          p2 = static_cast<std::int64_t>(ins.field);
+          p3 = static_cast<std::int64_t>(ins.output.value());
+        } else if constexpr (std::is_same_v<T, NextHashGroupInstruction>) {
+          p1 = static_cast<std::int64_t>(ins.hash_group.value());
+          p2 = static_cast<std::int64_t>(ins.next_target.value());
         }
       },
       inst);

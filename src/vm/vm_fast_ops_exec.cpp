@@ -1556,6 +1556,33 @@ bool Vm::Impl::TryRunFastOps(VmStep& step_out) {
         SyncExternalCursorInvalidation();
         continue;
       }
+      case FastOpCode::StepHashGroup: {
+        vm_detail::RuntimeHashGroup& rt = vm_detail::VerifiedOpen(hash_groups_[op.a]);
+        const std::span<const SqlValue> vals =
+            op.c == 0U ? std::span<const SqlValue>{} : std::span<const SqlValue>{regs + op.b, op.c};
+        Status stepped;
+        if (op.flags != 0U) {
+          if (rt.TryStepFastIntHit(vals, stepped)) {
+            if (!stepped.has_value()) {
+              return fail_step(op.orig_pc, std::move(stepped.error()));
+            }
+            continue;
+          }
+          stepped = rt.Step(vals, [this]() { return EnsureStatementTemporaryStorage(); });
+          if (!stepped.has_value()) {
+            return fail_step(op.orig_pc, std::move(stepped.error()));
+          }
+          continue;
+        }
+        flush_active_batch();
+        stepped = rt.Step(vals, [this]() { return EnsureStatementTemporaryStorage(); });
+        if (!stepped.has_value()) {
+          return fail_step(op.orig_pc, std::move(stepped.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        SyncExternalCursorInvalidation();
+        continue;
+      }
       case FastOpCode::AddSteps:
         step_instruction_count += op.a;
         continue;

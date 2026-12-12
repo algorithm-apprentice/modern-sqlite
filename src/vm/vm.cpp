@@ -39,6 +39,8 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
       write_cursors_(program.write_cursors().size()),
       sorters_(program.sorters().size()),
       top_ns_(program.top_ns().size()),
+      hash_group_configs_(program.hash_groups().size()),
+      hash_groups_(program.hash_groups().size()),
       relations_(program.relations().size()),
       relation_subtypes_(program.relations().size()),
       aggregates_(program.aggregates().size()),

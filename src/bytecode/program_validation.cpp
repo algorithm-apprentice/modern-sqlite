@@ -115,6 +115,14 @@ class InstructionChecker final {
                                  : ProgramResult<void>{};
   }
 
+  [[nodiscard]] ProgramResult<void> CheckHashGroup(HashGroupId id, std::size_t instruction) {
+    if (id.value() >= input.hash_groups.size()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroup, instruction, id.value()));
+    }
+    return ownership.has_value() ? CheckOwner(ownership->hash_groups, id, instruction)
+                                 : ProgramResult<void>{};
+  }
+
   [[nodiscard]] ProgramResult<void> CheckRelation(RelationId id, std::size_t instruction) {
     if (id.value() >= input.relations.size()) {
       return std::unexpected(ErrorAt(ProgramErrorCode::InvalidRelation, instruction, id.value()));
@@ -1166,6 +1174,38 @@ class InstructionChecker final {
                                                   : std::expected<void, ProgramError>{};
     } else if constexpr (std::is_same_v<Operation, CloseTopNInstruction>) {
       return CheckTopN(operation.top_n, index);
+    } else if constexpr (std::is_same_v<Operation, OpenHashGroupInstruction> ||
+                         std::is_same_v<Operation, CloseHashGroupInstruction>) {
+      return CheckHashGroup(operation.hash_group, index);
+    } else if constexpr (std::is_same_v<Operation, StepHashGroupInstruction>) {
+      if (auto result = CheckHashGroup(operation.hash_group, index); !result) {
+        return result;
+      }
+      const HashGroupDescriptor& descriptor = input.hash_groups[operation.hash_group.value()];
+      if (operation.value_count != descriptor.step_value_count) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::InvalidRegisterRange, index, operation.value_count));
+      }
+      return CheckRange(operation.first_value, operation.value_count,
+                        InstructionAddress(static_cast<std::uint32_t>(index)));
+    } else if constexpr (std::is_same_v<Operation, RewindHashGroupInstruction>) {
+      if (auto result = CheckHashGroup(operation.hash_group, index); !result) {
+        return result;
+      }
+      return CheckTarget(operation.empty_target, index);
+    } else if constexpr (std::is_same_v<Operation, ReadHashGroupFieldInstruction>) {
+      if (auto result = CheckHashGroup(operation.hash_group, index); !result) {
+        return result;
+      }
+      if (operation.field >= input.hash_groups[operation.hash_group.value()].output_field_count()) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidField, index, operation.field));
+      }
+      return CheckRegister(operation.output, index);
+    } else if constexpr (std::is_same_v<Operation, NextHashGroupInstruction>) {
+      if (auto result = CheckHashGroup(operation.hash_group, index); !result) {
+        return result;
+      }
+      return CheckTarget(operation.next_target, index);
     } else {
       static_assert(std::is_same_v<Operation, void>);
     }

@@ -93,6 +93,12 @@ enum class SubroutineVisitState : std::uint8_t {
     case InstructionKind::NextTopN:
     case InstructionKind::ResetTopN:
     case InstructionKind::CloseTopN:
+    case InstructionKind::OpenHashGroup:
+    case InstructionKind::StepHashGroup:
+    case InstructionKind::RewindHashGroup:
+    case InstructionKind::ReadHashGroupField:
+    case InstructionKind::NextHashGroup:
+    case InstructionKind::CloseHashGroup:
     case InstructionKind::OpenRelation:
     case InstructionKind::InsertRelation:
     case InstructionKind::ContainsRelation:
@@ -181,7 +187,8 @@ ProgramResult<SubroutineAnalysis> AnalyzeSubroutineGraph(const ProgramInput& inp
   if (needs_resource_ownership) {
     for (const std::size_t size :
          {input.cursors.size(), input.write_cursors.size(), input.sorters.size(),
-          input.top_ns.size(), input.relations.size(), input.aggregates.size()}) {
+          input.top_ns.size(), input.hash_groups.size(), input.relations.size(),
+          input.aggregates.size()}) {
       if (!CheckedAdd(size, &resource_owner_count)) {
         return std::unexpected(MakeProgramError(ProgramErrorCode::AnalysisLimitExceeded));
       }
@@ -337,6 +344,7 @@ ProgramResult<SubroutineAnalysis> AnalyzeSubroutineGraph(const ProgramInput& inp
         .write_cursors = take(input.write_cursors.size()),
         .sorters = take(input.sorters.size()),
         .top_ns = take(input.top_ns.size()),
+        .hash_groups = take(input.hash_groups.size()),
         .relations = take(input.relations.size()),
         .aggregates = take(input.aggregates.size()),
     };
@@ -538,11 +546,12 @@ ProgramResult<void> ProgramAnalyzer::Initialize() {
   state_cursor_count = storage_cursor_count + (has_rowid_list ? 1U : 0U);
   rowid_list_state_index = storage_cursor_count;
   cursor_words = CeilingDivide(state_cursor_count, kCursorsPerWord);
-  capability_count =
-      input.sorters.size() + input.top_ns.size() + input.relations.size() + input.aggregates.size();
+  capability_count = input.sorters.size() + input.top_ns.size() + input.hash_groups.size() +
+                     input.relations.size() + input.aggregates.size();
   capability_offset = register_words + cursor_words;
   top_n_offset = capability_offset + input.sorters.size();
-  relation_offset = top_n_offset + input.top_ns.size();
+  hash_group_offset = top_n_offset + input.top_ns.size();
+  relation_offset = hash_group_offset + input.hash_groups.size();
   aggregate_offset = relation_offset + input.relations.size();
   coroutine_offset = aggregate_offset + input.aggregates.size();
   invalidation_offset = coroutine_offset + input.coroutines.size();

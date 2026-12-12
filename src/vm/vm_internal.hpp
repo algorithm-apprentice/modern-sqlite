@@ -41,6 +41,7 @@
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 #include "vm_fast_ops.hpp"
+#include "vm_hash_group.hpp"
 #include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
@@ -999,6 +1000,24 @@ struct Vm::Impl {
                                                   const CloseTopNInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenHashGroupInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const StepHashGroupInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const RewindHashGroupInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ReadHashGroupFieldInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const NextHashGroupInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CloseHashGroupInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
                                                   const OpenRelationInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
@@ -1244,6 +1263,8 @@ struct Vm::Impl {
   std::optional<StatementTemporaryStorage> statement_temporary_storage_;
   std::vector<std::optional<RecordSorter>> sorters_;
   std::vector<std::optional<BoundedTopN>> top_ns_;
+  std::vector<vm_detail::ResolvedHashGroupConfig> hash_group_configs_;
+  std::vector<std::optional<vm_detail::RuntimeHashGroup>> hash_groups_;
   struct WindowRelationSubtypeState {
     bool track = false;
     std::uint32_t field_count = 0U;

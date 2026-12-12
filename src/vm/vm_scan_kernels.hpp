@@ -24,7 +24,6 @@ enum class FastKernelKind : std::uint8_t {
   None = 0,
   GlobalScanAggregate = 1,
   ScanTopNReject = 2,
-  HashGroupBy = 3,
   SortedIntDistinct = 4,
   IntUnion = 5,
   PeekTablePointLookup = 6,
@@ -86,36 +85,6 @@ struct ScanTopNRejectPlan {
   bool has_copy = false;
   bool has_real_affinity = false;
   std::uint8_t reject_insns = 3U;
-};
-
-enum class FastGroupOutputSource : std::uint8_t {
-  GroupKey = 0,
-  Aggregate = 1,
-};
-
-struct FastGroupOutputTerm {
-  FastGroupOutputSource source = FastGroupOutputSource::GroupKey;
-  std::uint8_t agg_slot = 0;
-};
-
-struct HashGroupByPlan {
-  CursorId cursor{0};
-  SorterId sorter{0};
-  std::uint32_t loop_pc = 0;
-  std::uint32_t next_pc = 0;
-  std::uint32_t halt_pc = 0;
-  FastReadColumn key_source{};
-  bool has_key_binary = false;
-  BinaryOperation key_binary_op = BinaryOperation::BitwiseAnd;
-  std::int64_t key_binary_const = 0;
-  bool key_descending = false;
-  std::uint8_t read_col_count = 0;
-  std::array<FastReadColumn, kMaxFastReadCols> read_cols{};
-  std::uint8_t agg_count = 0;
-  std::array<FastGlobalAggOp, kMaxFastAggregates> aggs{};
-  RegisterId result_first{0};
-  std::uint8_t output_count = 0;
-  std::array<FastGroupOutputTerm, kMaxFastGroupOutputs> outputs{};
 };
 
 struct SortedIntDistinctPlan {
@@ -417,7 +386,6 @@ struct VmFastKernelPlan {
   std::uint32_t entry_pc = kNoFastPc;
   GlobalScanAggregatePlan global_agg{};
   ScanTopNRejectPlan top_n{};
-  HashGroupByPlan hash_group{};
   SortedIntDistinctPlan distinct{};
   IntUnionPlan int_union{};
   PeekTablePointLookupPlan peek_table_point{};

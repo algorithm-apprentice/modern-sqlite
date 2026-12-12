@@ -2345,5 +2345,332 @@ TEST(CoreExpressionsTest, MultiArmWithRecursiveCtesMatchSqlite) {
       ") SELECT * FROM t");
 }
 
+TEST(CoreExpressionsTest, HashGroupAggregateSemanticsAndHybridSpillMerge) {
+  const TempDatabase db("hash_group_spill");
+  // Force a tight 4 KiB temporary spill budget in File mode to exercise hybrid in-memory + disk
+  // RecordSorter 2-way ordered merge.
+  WriteSessionOptions opts;
+  opts.temporary_storage = TemporaryStorageOptions{
+      .mode = TemporaryStoreMode::File,
+      .sorter_memory_threshold = ByteCount{4096},
+  };
+  auto session = Must(WriteSession::Open(db.path().string(), opts));
+  const auto text_bytes = [](const SqlValue& value) -> std::string_view {
+    const auto text = value.text_value();
+    return text.has_value() ? text->bytes() : std::string_view{};
+  };
+
+  // 1. Empty table produces zero groups.
+  Exec(session, "CREATE TABLE empty_t(k INT, v INT);");
+  EXPECT_TRUE(Query(session, "SELECT k, count(*), sum(v) FROM empty_t GROUP BY k;").empty());
+
+  // 2. Numeric equivalence (1 == 1.0, 0 == -0.0, INT64_MIN == -9223372036854775808.0,
+  //    INT64_MAX != 9223372036854775808.0) and NULL grouping.
+  Exec(session, "CREATE TABLE num_g(k, v INT);");
+  Exec(session,
+       "INSERT INTO num_g VALUES "
+       "(NULL, 1), (NULL, 2), "
+       "(-9223372036854775808, 10), (-9223372036854775808.0, 20), "
+       "(0, 3), (-0.0, 4), "
+       "(1, 5), (1.0, 6), "
+       "(9223372036854774784, 7), (9223372036854774784.0, 8), "
+       "(9223372036854775807, 9), (9223372036854775808.0, 11);");
+  const auto num_rows =
+      Query(session, "SELECT k, count(*), sum(v) FROM num_g GROUP BY k ORDER BY k;");
+  ASSERT_EQ(7U, num_rows.size());
+  EXPECT_EQ(SqlValueType::Null, num_rows[0][0].type());
+  EXPECT_EQ(2, num_rows[0][1].integer_value());
+  EXPECT_EQ(3, num_rows[0][2].integer_value());
+  EXPECT_EQ(2, num_rows[1][1].integer_value());
+  EXPECT_EQ(30, num_rows[1][2].integer_value());
+  EXPECT_EQ(2, num_rows[2][1].integer_value());
+  EXPECT_EQ(7, num_rows[2][2].integer_value());
+  EXPECT_EQ(2, num_rows[3][1].integer_value());
+  EXPECT_EQ(11, num_rows[3][2].integer_value());
+  EXPECT_EQ(2, num_rows[4][1].integer_value());
+  EXPECT_EQ(15, num_rows[4][2].integer_value());
+  // INT64_MAX and 9223372036854775808.0 MUST remain two distinct groups!
+  EXPECT_EQ(std::numeric_limits<std::int64_t>::max(), num_rows[5][0].integer_value());
+  EXPECT_EQ(1, num_rows[5][1].integer_value());
+  EXPECT_EQ(9, num_rows[5][2].integer_value());
+  EXPECT_EQ(SqlValueType::Real, num_rows[6][0].type());
+  EXPECT_EQ(1, num_rows[6][1].integer_value());
+  EXPECT_EQ(11, num_rows[6][2].integer_value());
+
+  // 3. NOCASE, RTRIM, FILTER, HAVING, DESC, NULLS LAST, bare-column representative, EXPLAIN.
+  Exec(session, "CREATE TABLE txt_g(k TEXT, r TEXT, v INT);");
+  Exec(session,
+       "INSERT INTO txt_g VALUES "
+       "('Alpha', 'first_a', 10), ('alpha', 'second_a', 20), "
+       "('beta  ', 'first_b', 30), ('beta', 'second_b', 40), "
+       "(NULL, 'null_rep', 5);");
+  const auto nocase_rows =
+      Query(session,
+            "SELECT lower(k), r, count(*), sum(v) FILTER (WHERE v >= 20) "
+            "FROM txt_g GROUP BY k COLLATE NOCASE ORDER BY k COLLATE NOCASE DESC NULLS LAST;");
+  ASSERT_EQ(4U, nocase_rows.size());
+  EXPECT_EQ("beta  ", text_bytes(nocase_rows[0][0]));
+  EXPECT_EQ(30, nocase_rows[0][3].integer_value());
+  EXPECT_EQ("beta", text_bytes(nocase_rows[1][0]));
+  EXPECT_EQ(40, nocase_rows[1][3].integer_value());
+  EXPECT_EQ("alpha", text_bytes(nocase_rows[2][0]));
+  EXPECT_EQ("first_a", text_bytes(nocase_rows[2][1]));
+  EXPECT_EQ(2, nocase_rows[2][2].integer_value());
+  EXPECT_EQ(20, nocase_rows[2][3].integer_value());
+  EXPECT_EQ(SqlValueType::Null, nocase_rows[3][0].type());
+  EXPECT_EQ("null_rep", text_bytes(nocase_rows[3][1]));
+  EXPECT_EQ(SqlValueType::Null, nocase_rows[3][3].type());
+
+  const auto rtrim_rows =
+      Query(session,
+            "SELECT count(*), sum(v) FROM txt_g WHERE k IS NOT NULL GROUP BY k COLLATE RTRIM "
+            "HAVING sum(v) > 25 ORDER BY k COLLATE RTRIM ASC;");
+  ASSERT_EQ(1U, rtrim_rows.size());
+  EXPECT_EQ(2, rtrim_rows[0][0].integer_value());
+  EXPECT_EQ(70, rtrim_rows[0][1].integer_value());
+
+  const auto explain_rows =
+      Query(session, "EXPLAIN SELECT k, count(*), sum(v) FROM txt_g GROUP BY k;");
+  bool saw_open_hash_group = false;
+  for (const auto& r : explain_rows) {
+    if (r.size() >= 2U && r[1].type() == SqlValueType::Text &&
+        text_bytes(r[1]) == "open_hash_group") {
+      saw_open_hash_group = true;
+    }
+  }
+  EXPECT_TRUE(saw_open_hash_group);
+
+  // 4. SUM integer overflow error propagation inside HashGroup.
+  Exec(session, "CREATE TABLE ovf_g(k INT, v INT);");
+  Exec(session, "INSERT INTO ovf_g VALUES (1, 9223372036854775807), (1, 1);");
+  auto ovf_prep = Must(session.Prepare(Utf8View{"SELECT k, sum(v) FROM ovf_g GROUP BY k;"}));
+  ASSERT_TRUE(ovf_prep.statement.has_value());
+  const auto ovf_step = ovf_prep.statement->Step();
+  EXPECT_FALSE(ovf_step.has_value());
+  (void)ovf_prep.statement->Finalize();
+
+  // 5. Hybrid spill + 2-way ordered merge test:
+  //    Insert 400 distinct groups (with padded text keys exceeding 4 KiB budget so later groups
+  //    spill to disk RecordSorter) and then insert a SECOND pass of all 400 groups (so post-spill
+  //    hits still update in-memory groups AND post-spill misses accumulate in the spill sorter!).
+  Exec(session, "CREATE TABLE spill_g(k1 TEXT, k2 INT, rep TEXT, v INT);");
+  Exec(session, "BEGIN;");
+  {
+    auto ins = Must(session.Prepare(Utf8View{"INSERT INTO spill_g VALUES(?1, ?2, ?3, ?4);"}));
+    ASSERT_TRUE(ins.statement.has_value());
+    for (int pass = 0; pass < 2; ++pass) {
+      for (int i = 0; i < 400; ++i) {
+        // Interleave reversed evens and forward odds so in-memory & spilled keys interleave in
+        // sorted order across all 400 distinct groups {0..399}!
+        const int g = (i % 2 == 0) ? (398 - i) : i;
+        const std::string key = "grp_" + std::to_string(1000 + g) + "_" + std::string(32, 'x');
+        const std::string rep = "rep_" + std::to_string(g) + "_p" + std::to_string(pass);
+        ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Text(key)).has_value());
+        ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Integer(g % 7)).has_value());
+        ASSERT_TRUE(ins.statement->Bind(3, SqlValue::Text(rep)).has_value());
+        ASSERT_TRUE(
+            ins.statement->Bind(4, SqlValue::Integer(pass == 0 ? g : (g * 2 + 1))).has_value());
+        ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+        ASSERT_TRUE(ins.statement->Reset().has_value());
+      }
+    }
+    ASSERT_TRUE(ins.statement->Finalize().has_value());
+  }
+  Exec(session, "COMMIT;");
+
+  const auto spill_rows = Query(session,
+                                "SELECT k1, k2, rep, count(*), sum(v), min(v), max(v) "
+                                "FROM spill_g GROUP BY k1, k2 ORDER BY k1 ASC, k2 ASC;");
+  ASSERT_EQ(400U, spill_rows.size());
+  for (int g = 0; g < 400; ++g) {
+    const std::string expected_key = "grp_" + std::to_string(1000 + g) + "_" + std::string(32, 'x');
+    EXPECT_EQ(expected_key, text_bytes(spill_rows[static_cast<std::size_t>(g)][0]));
+    EXPECT_EQ(g % 7, spill_rows[static_cast<std::size_t>(g)][1].integer_value());
+    const std::string_view rep = text_bytes(spill_rows[static_cast<std::size_t>(g)][2]);
+    EXPECT_TRUE(rep == ("rep_" + std::to_string(g) + "_p0") ||
+                rep == ("rep_" + std::to_string(g) + "_p1"));
+    EXPECT_EQ(2, spill_rows[static_cast<std::size_t>(g)][3].integer_value());
+    EXPECT_EQ(static_cast<std::int64_t>(g) * 3 + 1,
+              spill_rows[static_cast<std::size_t>(g)][4].integer_value());
+    EXPECT_EQ(g, spill_rows[static_cast<std::size_t>(g)][5].integer_value());
+    EXPECT_EQ(g * 2 + 1, spill_rows[static_cast<std::size_t>(g)][6].integer_value());
+  }
+
+  // 6. Reverse numeric key insertion order (Real 1.0 inserted before Integer 1) merges cleanly.
+  Exec(session, "CREATE TABLE rev_num(k, v INT);");
+  Exec(session, "INSERT INTO rev_num VALUES (1.0, 10), (1, 20), (-0.0, 3), (0, 7);");
+  const auto rev_rows =
+      Query(session, "SELECT count(*), sum(v) FROM rev_num GROUP BY k ORDER BY k;");
+  ASSERT_EQ(2U, rev_rows.size());
+  EXPECT_EQ(2, rev_rows[0][0].integer_value());
+  EXPECT_EQ(10, rev_rows[0][1].integer_value());
+  EXPECT_EQ(2, rev_rows[1][0].integer_value());
+  EXPECT_EQ(30, rev_rows[1][1].integer_value());
+
+  // 7. NOCASE with embedded NUL bytes matches SQLite sqlite3StrNICmp (in-memory AND spilled).
+  Exec(session, "CREATE TABLE nul_nc(k TEXT, v INT);");
+  Exec(session,
+       "INSERT INTO nul_nc VALUES "
+       "(char(97, 0, 120), 10), (char(65, 0, 121), 20), (char(97, 0), 5);");
+  const auto nul_mem =
+      Query(session,
+            "SELECT octet_length(k), count(*), sum(v) FROM nul_nc GROUP BY k COLLATE NOCASE "
+            "ORDER BY k COLLATE NOCASE;");
+  ASSERT_EQ(2U, nul_mem.size());
+  EXPECT_EQ(2, nul_mem[0][0].integer_value());
+  EXPECT_EQ(1, nul_mem[0][1].integer_value());
+  EXPECT_EQ(5, nul_mem[0][2].integer_value());
+  EXPECT_EQ(3, nul_mem[1][0].integer_value());
+  EXPECT_EQ(2, nul_mem[1][1].integer_value());
+  EXPECT_EQ(30, nul_mem[1][2].integer_value());
+
+  // Force spill past 4 KiB then insert embedded-NUL NOCASE equivalents across the spill boundary!
+  Exec(session, "CREATE TABLE nul_spill(k TEXT, v INT);");
+  Exec(session, "BEGIN;");
+  {
+    auto ins = Must(session.Prepare(Utf8View{"INSERT INTO nul_spill VALUES(?1, ?2);"}));
+    ASSERT_TRUE(ins.statement.has_value());
+    const std::string k_mem_x = std::string("a") + '\0' + std::string(40, 'x');
+    const std::string k_mem_y = std::string("A") + '\0' + std::string(40, 'y');
+    ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Text(k_mem_x)).has_value());
+    ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Integer(100)).has_value());
+    ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+    ASSERT_TRUE(ins.statement->Reset().has_value());
+    for (int i = 0; i < 120; ++i) {
+      const std::string pad = "z_" + std::to_string(1000 + i) + "_" + std::string(40, 'p');
+      ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Text(pad)).has_value());
+      ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Integer(1)).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+      ASSERT_TRUE(ins.statement->Reset().has_value());
+    }
+    // Insert equivalent NOCASE embedded-NUL key AFTER spill triggered: must hit in-memory group!
+    ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Text(k_mem_y)).has_value());
+    ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Integer(200)).has_value());
+    ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+    ASSERT_TRUE(ins.statement->Reset().has_value());
+    // Also insert a spilled pair of embedded-NUL NOCASE equivalents!
+    const std::string k_sp_x = std::string("b") + '\0' + std::string(40, 'x');
+    const std::string k_sp_y = std::string("B") + '\0' + std::string(40, 'y');
+    ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Text(k_sp_x)).has_value());
+    ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Integer(7)).has_value());
+    ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+    ASSERT_TRUE(ins.statement->Reset().has_value());
+    ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Text(k_sp_y)).has_value());
+    ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Integer(8)).has_value());
+    ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+    ASSERT_TRUE(ins.statement->Finalize().has_value());
+  }
+  Exec(session, "COMMIT;");
+  const auto nul_sp = Query(session,
+                            "SELECT count(*), sum(v) FROM nul_spill GROUP BY k COLLATE NOCASE "
+                            "ORDER BY k COLLATE NOCASE;");
+  ASSERT_EQ(122U, nul_sp.size());
+  EXPECT_EQ(2, nul_sp[0][0].integer_value());
+  EXPECT_EQ(300, nul_sp[0][1].integer_value());
+  EXPECT_EQ(2, nul_sp[1][0].integer_value());
+  EXPECT_EQ(15, nul_sp[1][1].integer_value());
+
+  // 8. Subtype preservation under hybrid spill for JSON / JSONB aggregates & JSON group keys.
+  Exec(session, "CREATE TABLE json_spill(k TEXT, v TEXT);");
+  Exec(session, "BEGIN;");
+  {
+    auto ins = Must(session.Prepare(Utf8View{"INSERT INTO json_spill VALUES(?1, ?2);"}));
+    ASSERT_TRUE(ins.statement.has_value());
+    for (int i = 0; i < 150; ++i) {
+      const std::string key = "jk_" + std::to_string(1000 + i) + "_" + std::string(36, 'j');
+      ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Text(key)).has_value());
+      ASSERT_TRUE(
+          ins.statement->Bind(2, SqlValue::Text("[" + std::to_string(i) + "]")).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+      ASSERT_TRUE(ins.statement->Reset().has_value());
+    }
+    ASSERT_TRUE(ins.statement->Finalize().has_value());
+  }
+  Exec(session, "COMMIT;");
+  const auto json_sp =
+      Query(session,
+            "SELECT k, json_group_array(json(v)), json_group_object('a', json(v)), "
+            "json(jsonb_group_array(jsonb(v))) FROM json_spill GROUP BY k ORDER BY k;");
+  ASSERT_EQ(150U, json_sp.size());
+  // Check both early (in-memory) and late (spilled to RecordSorter) groups preserve JSON subtype!
+  EXPECT_EQ("[[0]]", text_bytes(json_sp[0][1]));
+  EXPECT_EQ("{\"a\":[0]}", text_bytes(json_sp[0][2]));
+  EXPECT_EQ("[[0]]", text_bytes(json_sp[0][3]));
+  EXPECT_EQ("[[149]]", text_bytes(json_sp[149][1]));
+  EXPECT_EQ("{\"a\":[149]}", text_bytes(json_sp[149][2]));
+  EXPECT_EQ("[[149]]", text_bytes(json_sp[149][3]));
+
+  // 9. LIMIT 1 early-stop error deferral matches SQLite 3.54.0 (SUM overflow & JSON BLOB on grp 2).
+  Exec(session, "CREATE TABLE lim_err(k INT, v);");
+  Exec(session, "INSERT INTO lim_err VALUES (1, 10), (2, 9223372036854775807), (2, 1);");
+  const auto lim_sum = Query(session, "SELECT k, sum(v) FROM lim_err GROUP BY k LIMIT 1;");
+  ASSERT_EQ(1U, lim_sum.size());
+  EXPECT_EQ(1, lim_sum[0][0].integer_value());
+  EXPECT_EQ(10, lim_sum[0][1].integer_value());
+
+  Exec(session, "CREATE TABLE lim_blob(k INT, v);");
+  Exec(session, "INSERT INTO lim_blob VALUES (1, 10), (2, X'01');");
+  const auto lim_json =
+      Query(session, "SELECT k, json_group_array(v) FROM lim_blob GROUP BY k LIMIT 1;");
+  ASSERT_EQ(1U, lim_json.size());
+  EXPECT_EQ(1, lim_json[0][0].integer_value());
+  EXPECT_EQ("[10]", text_bytes(lim_json[0][1]));
+
+  // 10. Streaming compound (mixing HashGroup + SortedGroup), joined GROUP BY, and ORDER BY LIMIT
+  // ?1.
+  const auto comp_rows = Query(session,
+                               "SELECT k, sum(v) FROM rev_num GROUP BY k "
+                               "UNION ALL "
+                               "SELECT k, count(DISTINCT v) FROM rev_num GROUP BY k;");
+  ASSERT_EQ(4U, comp_rows.size());
+  EXPECT_EQ(10, comp_rows[0][1].integer_value());
+  EXPECT_EQ(30, comp_rows[1][1].integer_value());
+  EXPECT_EQ(2, comp_rows[2][1].integer_value());
+  EXPECT_EQ(2, comp_rows[3][1].integer_value());
+
+  Exec(session, "CREATE TABLE j_left(id INT, grp INT);");
+  Exec(session, "CREATE TABLE j_right(id INT, val INT);");
+  Exec(session, "INSERT INTO j_left VALUES (1, 10), (2, 10), (3, 20);");
+  Exec(session, "INSERT INTO j_right VALUES (1, 5), (2, 7), (3, 9);");
+  const auto join_grp = Query(session,
+                              "SELECT l.grp, sum(r.val) FROM j_left l JOIN j_right r "
+                              "ON l.id = r.id GROUP BY l.grp ORDER BY sum(r.val) DESC;");
+  ASSERT_EQ(2U, join_grp.size());
+  EXPECT_EQ(10, join_grp[0][0].integer_value());
+  EXPECT_EQ(12, join_grp[0][1].integer_value());
+  EXPECT_EQ(20, join_grp[1][0].integer_value());
+  EXPECT_EQ(9, join_grp[1][1].integer_value());
+
+  // Runtime LIMIT ?1 with outer ORDER BY sum(val) DESC: ?1 = 0 emits 0 rows, ?1 = 1 emits top row.
+  auto dyn_lim = Must(session.Prepare(
+      Utf8View{"SELECT l.grp, sum(r.val) FROM j_left l JOIN j_right r ON l.id = r.id "
+               "GROUP BY l.grp ORDER BY sum(r.val) DESC LIMIT ?1;"}));
+  ASSERT_TRUE(dyn_lim.statement.has_value());
+  ASSERT_TRUE(dyn_lim.statement->Bind(1, SqlValue::Integer(0)).has_value());
+  EXPECT_EQ(WriteStep::Done, Must(dyn_lim.statement->Step()));
+  ASSERT_TRUE(dyn_lim.statement->Reset().has_value());
+  ASSERT_TRUE(dyn_lim.statement->Bind(1, SqlValue::Integer(1)).has_value());
+  EXPECT_EQ(WriteStep::Row, Must(dyn_lim.statement->Step()));
+  EXPECT_EQ(10, dyn_lim.statement->row()[0].integer_value());
+  EXPECT_EQ(12, dyn_lim.statement->row()[1].integer_value());
+  EXPECT_EQ(WriteStep::Done, Must(dyn_lim.statement->Step()));
+  ASSERT_TRUE(dyn_lim.statement->Finalize().has_value());
+
+  // 11. Short-circuit FILTER predicates (OR/AND) and skipped FILTER-guarded arguments in HashGroup.
+  const auto filter_sc =
+      Query(session,
+            "SELECT grp, "
+            "count(*) FILTER (WHERE id > 0 OR abs(id - id - 9223372036854775807 - 1)), "
+            "sum(abs(id - id - 9223372036854775807 - 1)) FILTER (WHERE id < 0) "
+            "FROM j_left GROUP BY grp ORDER BY grp;");
+  ASSERT_EQ(2U, filter_sc.size());
+  EXPECT_EQ(10, filter_sc[0][0].integer_value());
+  EXPECT_EQ(2, filter_sc[0][1].integer_value());
+  EXPECT_EQ(SqlValueType::Null, filter_sc[0][2].type());
+  EXPECT_EQ(20, filter_sc[1][0].integer_value());
+  EXPECT_EQ(1, filter_sc[1][1].integer_value());
+  EXPECT_EQ(SqlValueType::Null, filter_sc[1][2].type());
+}
+
 }  // namespace
 }  // namespace modern_sqlite
