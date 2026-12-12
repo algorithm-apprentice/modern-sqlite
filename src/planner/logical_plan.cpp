@@ -696,6 +696,10 @@ class LogicalPlanBuilder final {
       return std::unexpected{
           PlanError(LogicalPlanErrorCode::InvalidInput, "bound select is invalid")};
     }
+    if (auto rewritten = bound_select.RewriteSubqueries(); !rewritten.has_value()) {
+      return std::unexpected{
+          PlanError(LogicalPlanErrorCode::InternalInvariant, rewritten.error().detail)};
+    }
     auto impl = std::make_unique<LogicalPlan::Impl>(std::move(bound_select));
     const std::size_t count = impl->bound_select.query_count();
     impl->nested_queries.resize(count - 1U);
@@ -703,6 +707,9 @@ class LogicalPlanBuilder final {
       const BoundQueryId id{static_cast<std::uint32_t>(index)};
       LogicalQueryPlan& query = index == 0U ? impl->root_query : impl->nested_queries[index - 1U];
       query.query = id;
+      if (index > 0U && impl->bound_select.query(id).elided) {
+        continue;
+      }
       if (auto built = BuildQuery(BoundQueryView{impl->bound_select, id}, &query);
           !built.has_value()) {
         return std::unexpected(std::move(built.error()));
@@ -1345,6 +1352,9 @@ class LogicalStatementPlanBuilder final {
       for (std::size_t index = 0; index < impl->nested_queries.size(); ++index) {
         LogicalQueryPlan& query = impl->nested_queries[index];
         query.query = BoundQueryId{static_cast<std::uint32_t>(index + 1U)};
+        if (owner->query(query.query).elided) {
+          continue;
+        }
         if (auto built =
                 LogicalPlanBuilder::BuildQuery(BoundQueryView{*owner, query.query}, &query);
             !built.has_value()) {

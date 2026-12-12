@@ -31,6 +31,7 @@ class VirtualTableRegistry;
 enum class ColumnArgumentUse : std::uint8_t;
 namespace binder_detail {
 class StatementBinder;
+struct SubqueryRewriter;
 }  // namespace binder_detail
 
 template <typename Tag>
@@ -114,6 +115,12 @@ struct BoundVirtualArgument {
   BoundExpressionId expression{0};
 };
 
+enum class BoundSubqueryRewritePolicy : std::uint8_t {
+  Default,
+  Materialized,
+  NotMaterialized,
+};
+
 struct BoundTableSource {
   BoundSourceId id{0};
   BoundSourceKind kind = BoundSourceKind::CatalogTable;
@@ -132,6 +139,8 @@ struct BoundTableSource {
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
   std::optional<BoundExpressionId> on{};
+  BoundSubqueryRewritePolicy subquery_rewrite_policy = BoundSubqueryRewritePolicy::Default;
+  std::uint32_t cte_group_id = 0U;
 };
 
 struct BoundSourceColumn {
@@ -907,6 +916,7 @@ struct BoundQuery {
   std::unique_ptr<BoundRecursiveQuery> recursive{};
   std::unique_ptr<BoundWindowQuery> window{};
   bool references_outer_trigger_row = false;
+  bool elided = false;
 };
 
 [[nodiscard]] bool BoundExpressionContainsQuery(
@@ -1066,6 +1076,7 @@ class BoundSelect final {
       const noexcept;
   [[nodiscard]] const BoundExpression& expression(BoundExpressionId id) const noexcept;
   void MaskColumnExpressionToNull(BoundExpressionId id) noexcept;
+  [[nodiscard]] std::expected<void, BindError> RewriteSubqueries();
   [[nodiscard]] const BoundQuery& root_query() const noexcept;
   [[nodiscard]] const BoundQuery& query(BoundQueryId id) const noexcept;
   [[nodiscard]] std::size_t query_count() const noexcept;
@@ -1079,6 +1090,7 @@ class BoundSelect final {
 
  private:
   friend class binder_detail::StatementBinder;
+  friend struct binder_detail::SubqueryRewriter;
   friend std::expected<bool, BindError> NativeBoundExpressionsEquivalent(
       const BoundSelect& owner, BoundExpressionId left_id, BoundExpressionId right_id);
   friend std::expected<bool, BindError> NativeBoundExpressionMatchesInteger(

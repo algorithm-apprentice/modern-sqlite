@@ -249,6 +249,7 @@ set(
   MODERN_SQLITE_PLANNER_SOURCES
     src/binder/bind_construction.cpp
     src/binder/bind_cte.cpp
+    src/binder/rewrite_subqueries.cpp
     src/binder/bind_create_ddl.cpp
     src/binder/bind_ddl_dml.cpp
     src/binder/bind_drop_ctas_vtab.cpp
@@ -1531,6 +1532,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/base/result.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_construction.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_cte.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/rewrite_subqueries.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_create_ddl.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ddl_dml.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_drop_ctas_vtab.cpp"

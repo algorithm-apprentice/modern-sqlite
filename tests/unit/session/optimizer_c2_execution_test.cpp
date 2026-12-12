@@ -1823,5 +1823,348 @@ TEST(OptimizerC2ExecutionTest, SubqueryAutomaticHashJoinDirectBuildAndParity) {
       (std::vector<std::int64_t>{2}));
 }
 
+TEST(OptimizerC2ExecutionTest, SubqueryFlatteningAndPredicatePushdownParity) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  auto query_text_col = [&](std::string_view sql, std::size_t col = 0) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return out;
+    }
+    WriteStatement& st = *prep->statement;
+    while (true) {
+      auto step = st.Step();
+      EXPECT_TRUE(step.has_value()) << sql << " -> " << step.error().message();
+      if (!step.has_value() || *step == WriteStep::Done) {
+        break;
+      }
+      const SqlValue& v = st.row()[col];
+      if (v.type() == SqlValueType::Null) {
+        out.emplace_back("<NULL>");
+      } else if (v.type() == SqlValueType::Integer) {
+        out.push_back(std::to_string(*v.integer_value()));
+      } else if (v.type() == SqlValueType::Real) {
+        out.push_back(std::to_string(*v.real_value()));
+      } else if (v.type() == SqlValueType::Text) {
+        out.emplace_back(v.text_value()->bytes());
+      } else {
+        out.emplace_back("<BLOB>");
+      }
+    }
+    EXPECT_TRUE(st.Finalize().has_value());
+    return out;
+  };
+
+  auto eqp_details = [&](std::string_view sql) -> std::vector<std::string> {
+    return query_text_col("EXPLAIN QUERY PLAN " + std::string{sql}, 3);
+  };
+  auto plan_contains = [&](std::string_view sql, std::string_view needle) -> bool {
+    for (const std::string& d : eqp_details(sql)) {
+      if (d.find(needle) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  ExecSql(db,
+          "CREATE TABLE customers(id INTEGER PRIMARY KEY, tier INT, name TEXT);"
+          "CREATE TABLE orders(id INTEGER PRIMARY KEY, cust_id INT, region INT, amt INT, ts INT);"
+          "CREATE TABLE empty_t(id INTEGER PRIMARY KEY, v INT);"
+          "CREATE INDEX idx_orders_reg_ts ON orders(region, ts);"
+          "CREATE INDEX idx_cust_tier ON customers(tier);"
+          "INSERT INTO customers VALUES (1, 1, 'Alice'), (2, 2, 'Bob'), (3, 1, 'Carol'), "
+          "  (4, 2, 'Dave');"
+          "INSERT INTO orders VALUES "
+          "  (10, 1, 1, 100, 50), (11, 1, 2, 250, 30), (12, 2, 2, 5, 40), "
+          "  (13, 3, 2, 300, 90), (14, 3, 1, 40, 10);"
+          "CREATE VIEW v_orders AS SELECT id, cust_id, region, amt, ts FROM orders WHERE amt > 10;"
+          "CREATE VIEW v_orders_2 AS SELECT id, region, amt, ts FROM v_orders WHERE id >= 11;"
+          "CREATE VIEW v_vip AS SELECT id, name FROM customers WHERE tier = 1;"
+          "CREATE VIEW v_vip_tag AS SELECT id, COALESCE(name, 'x') AS nm, 99 AS tag "
+          "  FROM customers WHERE tier = 1;"
+          "CREATE VIEW v_ord_cust AS "
+          "  SELECT o.id, o.region, o.amt, c.name FROM orders o JOIN customers c ON o.cust_id = "
+          "c.id;");
+
+  // 1. Simple & nested view flattening: zero MATERIALIZE, uses idx_orders_reg_ts + input order.
+  constexpr std::string_view kViewTopN =
+      "SELECT id FROM v_orders WHERE region = 2 ORDER BY ts DESC LIMIT 2;";
+  EXPECT_FALSE(plan_contains(kViewTopN, "MATERIALIZE"));
+  EXPECT_TRUE(plan_contains(kViewTopN, "idx_orders_reg_ts"));
+  EXPECT_TRUE(plan_contains(kViewTopN, "USING INPUT ORDER"));
+  EXPECT_EQ(QueryIntCol(db, kViewTopN), (std::vector<std::int64_t>{13, 11}));
+
+  constexpr std::string_view kNestedView =
+      "SELECT id FROM v_orders_2 WHERE region = 2 ORDER BY ts;";
+  EXPECT_FALSE(plan_contains(kNestedView, "MATERIALIZE"));
+  EXPECT_EQ(QueryIntCol(db, kNestedView), (std::vector<std::int64_t>{11, 13}));
+
+  // 2. Multi-table view flattened into outer query -> PK seek on orders.id, zero MATERIALIZE.
+  constexpr std::string_view kMultiView = "SELECT name FROM v_ord_cust WHERE id = 13;";
+  EXPECT_FALSE(plan_contains(kMultiView, "MATERIALIZE"));
+  EXPECT_TRUE(plan_contains(kMultiView, "INTEGER PRIMARY KEY"));
+  EXPECT_EQ(query_text_col(kMultiView), (std::vector<std::string>{"Carol"}));
+
+  // 3. INNER JOIN & LEFT JOIN view flattening + non-NULL-propagating LEFT JOIN barrier.
+  constexpr std::string_view kInnerViewJoin =
+      "SELECT o.id || ':' || v.name FROM orders o JOIN v_vip v ON o.cust_id = v.id "
+      "WHERE o.region = 2 ORDER BY o.id;";
+  EXPECT_FALSE(plan_contains(kInnerViewJoin, "MATERIALIZE"));
+  EXPECT_EQ(query_text_col(kInnerViewJoin), (std::vector<std::string>{"11:Alice", "13:Carol"}));
+
+  // LEFT JOIN direct-column view flattens (moving inner WHERE tier=1 into ON, preserving order
+  // 12!).
+  constexpr std::string_view kLeftViewJoin =
+      "SELECT o.id || ':' || COALESCE(v.name, '-') FROM orders o LEFT JOIN v_vip v "
+      "ON o.cust_id = v.id WHERE o.region = 2 ORDER BY o.id;";
+  EXPECT_FALSE(plan_contains(kLeftViewJoin, "MATERIALIZE"));
+  EXPECT_EQ(query_text_col(kLeftViewJoin),
+            (std::vector<std::string>{"11:Alice", "12:-", "13:Carol"}));
+
+  // LEFT JOIN view projecting literal `99` / COALESCE MUST NOT flatten (unmatched row -> NULL!).
+  EXPECT_EQ(
+      query_text_col("SELECT o.id || ':' || COALESCE(v.nm, 'NULL') || ':' || COALESCE(v.tag, -1) "
+                     "FROM orders o LEFT JOIN v_vip_tag v ON o.cust_id = v.id "
+                     "WHERE o.region = 2 ORDER BY o.id;"),
+      (std::vector<std::string>{"11:Alice:99", "12:NULL:-1", "13:Carol:99"}));
+
+  // 4. CTE policies: MATERIALIZED barrier, NOT MATERIALIZED multi-ref, single-ref vs multi-ref.
+  constexpr std::string_view kMatCte =
+      "WITH c AS MATERIALIZED (SELECT id, amt FROM orders WHERE region = 2) "
+      "SELECT id FROM c WHERE amt > 100 ORDER BY id;";
+  EXPECT_TRUE(plan_contains(kMatCte, "MATERIALIZE"));
+  EXPECT_EQ(QueryIntCol(db, kMatCte), (std::vector<std::int64_t>{11, 13}));
+
+  constexpr std::string_view kNotMatMultiRef =
+      "WITH c AS NOT MATERIALIZED (SELECT id, amt FROM orders WHERE region = 2) "
+      "SELECT a.id FROM c a JOIN c b ON a.id = b.id WHERE a.amt > 100 ORDER BY a.id;";
+  EXPECT_FALSE(plan_contains(kNotMatMultiRef, "MATERIALIZE"));
+  EXPECT_EQ(QueryIntCol(db, kNotMatMultiRef), (std::vector<std::int64_t>{11, 13}));
+
+  constexpr std::string_view kDefaultSingleRef =
+      "WITH c AS (SELECT id, amt FROM orders WHERE region = 2) "
+      "SELECT id FROM c WHERE amt > 100 ORDER BY id;";
+  EXPECT_FALSE(plan_contains(kDefaultSingleRef, "MATERIALIZE"));
+  EXPECT_EQ(QueryIntCol(db, kDefaultSingleRef), (std::vector<std::int64_t>{11, 13}));
+
+  constexpr std::string_view kDefaultMultiRef =
+      "WITH c AS (SELECT id, amt FROM orders WHERE region = 2) "
+      "SELECT a.id FROM c a JOIN c b ON a.id = b.id WHERE a.amt > 100 ORDER BY a.id;";
+  EXPECT_TRUE(plan_contains(kDefaultMultiRef, "MATERIALIZE"));
+  EXPECT_EQ(QueryIntCol(db, kDefaultMultiRef), (std::vector<std::int64_t>{11, 13}));
+
+  // Non-deterministic random() in derived table MUST NOT be duplicated across two reads!
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM (SELECT id, random() AS r FROM customers) s "
+                        "WHERE s.r = s.r;"),
+            (std::vector<std::int64_t>{4}));
+
+  // 5. Outer WHERE pushdown into GROUP BY CTE: binary key -> inner WHERE (index!), agg -> HAVING.
+  constexpr std::string_view kGroupPushdown =
+      "WITH g AS (SELECT region, cust_id, SUM(amt) AS total FROM orders GROUP BY region, cust_id) "
+      "SELECT cust_id || ':' || total FROM g WHERE region = 2 AND total > 100 ORDER BY cust_id;";
+  EXPECT_TRUE(plan_contains(kGroupPushdown, "idx_orders_reg_ts"));
+  EXPECT_TRUE(plan_contains(kGroupPushdown, "HAVING"));
+  EXPECT_EQ(query_text_col(kGroupPushdown), (std::vector<std::string>{"1:250", "3:300"}));
+
+  // Non-grouped bare column in GROUP BY CTE MUST go to HAVING, not WHERE (must not alter SUM!).
+  EXPECT_EQ(query_text_col("WITH g AS ("
+                           "  SELECT cust_id, MAX(amt) AS mx, region, SUM(amt) AS s "
+                           "  FROM orders GROUP BY cust_id"
+                           ") "
+                           "SELECT cust_id || ':' || s FROM g WHERE region = 2 ORDER BY cust_id;"),
+            (std::vector<std::string>{"1:350", "2:5", "3:340"}));
+
+  // Ungrouped aggregate on empty table: outer WHERE n = 0 MUST NOT push to inner WHERE!
+  EXPECT_EQ(QueryIntCol(db, "SELECT n FROM (SELECT COUNT(*) AS n FROM empty_t) s WHERE s.n = 0;"),
+            (std::vector<std::int64_t>{0}));
+
+  // NOCASE GROUP BY + outer BINARY filter: MUST NOT drop 'Alice' before COUNT(*)!
+  ExecSql(db,
+          "CREATE TABLE mix_case(id INTEGER PRIMARY KEY, k TEXT);"
+          "INSERT INTO mix_case VALUES (1, 'alice'), (2, 'Alice');");
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "WITH g AS (SELECT k, COUNT(*) AS c FROM mix_case GROUP BY k COLLATE NOCASE) "
+                  "SELECT c FROM g WHERE k = 'alice' COLLATE BINARY;"),
+      (std::vector<std::int64_t>{2}));
+
+  // GROUP BY expression (affinity None) holding 1 and 1.0 + outer TEXT comparison affinity or
+  // typeof(): MUST NOT split 1 vs 1.0 before grouping!
+  ExecSql(db,
+          "CREATE TABLE mix_num(id INTEGER PRIMARY KEY, k);"
+          "INSERT INTO mix_num VALUES (1, 1), (2, 1.0);");
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH g AS (SELECT k + 0 AS k, COUNT(*) AS c FROM mix_num GROUP BY k + 0) "
+                        "SELECT c FROM g WHERE k = CAST('1' AS TEXT);"),
+            (std::vector<std::int64_t>{2}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH g AS (SELECT k, COUNT(*) AS c FROM mix_num GROUP BY k) "
+                        "SELECT c FROM g WHERE typeof(k) = 'integer';"),
+            (std::vector<std::int64_t>{2}));
+
+  // 6. UNION ALL multi-arm pushdown -> PK seek on BOTH arms; LIMIT & EXCEPT barriers respected.
+  constexpr std::string_view kUnionAllPushdown =
+      "SELECT id FROM ("
+      "  SELECT id, amt FROM orders WHERE amt < 50 "
+      "  UNION ALL "
+      "  SELECT id, amt FROM orders WHERE amt > 200"
+      ") u WHERE u.id = 13;";
+  int pk_count = 0;
+  for (const std::string& d : eqp_details(kUnionAllPushdown)) {
+    if (d.find("INTEGER PRIMARY KEY") != std::string::npos) {
+      ++pk_count;
+    }
+  }
+  EXPECT_EQ(pk_count, 2);
+  EXPECT_EQ(QueryIntCol(db, kUnionAllPushdown), (std::vector<std::int64_t>{13}));
+
+  // LIMIT barrier: MUST NOT push outer WHERE past inner LIMIT!
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT COUNT(*) FROM (SELECT id, region FROM orders ORDER BY id LIMIT 2) "
+                        "s WHERE s.region = 2;"),
+            (std::vector<std::int64_t>{1}));
+
+  // 7. LEFT JOIN anti-join (WHERE sub.k IS NULL) + LEFT JOIN ON pushdown + RIGHT/FULL join safety.
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH g AS (SELECT cust_id, SUM(amt) AS s FROM orders GROUP BY cust_id) "
+                        "SELECT c.id FROM customers c LEFT JOIN g ON c.id = g.cust_id "
+                        "WHERE g.cust_id IS NULL ORDER BY c.id;"),
+            (std::vector<std::int64_t>{4}));
+  EXPECT_EQ(query_text_col("WITH g AS (SELECT cust_id, SUM(amt) AS s FROM orders GROUP BY cust_id) "
+                           "SELECT c.id || ':' || COALESCE(g.s, -1) FROM customers c "
+                           "LEFT JOIN g ON c.id = g.cust_id AND g.s > 200 ORDER BY c.id;"),
+            (std::vector<std::string>{"1:350", "2:-1", "3:340", "4:-1"}));
+  EXPECT_EQ(query_text_col("WITH g AS (SELECT cust_id, SUM(amt) AS s FROM orders GROUP BY cust_id) "
+                           "SELECT COALESCE(c.id, -1) || ':' || g.cust_id FROM customers c "
+                           "RIGHT JOIN g ON c.id = g.cust_id AND g.s > 200 ORDER BY g.cust_id;"),
+            (std::vector<std::string>{"1:1", "-1:2", "3:3"}));
+
+  // 8. Outer GROUP BY over flattened view with computed expression (source_leaves expansion).
+  EXPECT_EQ(query_text_col("WITH v AS (SELECT region + 10 AS r10, amt * 2 AS a2 FROM orders) "
+                           "SELECT r10 || ':' || SUM(a2) FROM v GROUP BY r10 ORDER BY r10;"),
+            (std::vector<std::string>{"11:280", "12:1110"}));
+
+  // 9. DISTINCT derived table: safe BINARY pushdown + NOCASE DISTINCT safety.
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT cust_id FROM (SELECT DISTINCT cust_id, region FROM orders) d "
+                        "WHERE d.region = 1 ORDER BY cust_id;"),
+            (std::vector<std::int64_t>{1, 3}));
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "SELECT COUNT(*) FROM (SELECT DISTINCT k COLLATE NOCASE AS k FROM mix_case) d "
+                  "WHERE d.k = 'alice' COLLATE BINARY;"),
+      (std::vector<std::int64_t>{1}));
+
+  // 10. Adversarial regressions (P0-1 through P0-7):
+  // P0-1: Duplicate BoundSourceLeafIdentity in flattened outer GROUP BY / global aggregate.
+  ExecSql(db,
+          "CREATE TABLE dup_a(a INT, b INT);"
+          "INSERT INTO dup_a VALUES (1, 10), (2, 20);");
+  EXPECT_EQ(query_text_col("WITH v AS (SELECT a AS x, a + 1 AS y FROM dup_a) "
+                           "SELECT x || ':' || y || ':' || SUM(y) FROM v GROUP BY x ORDER BY x;"),
+            (std::vector<std::string>{"1:2:2", "2:3:3"}));
+  EXPECT_EQ(query_text_col("SELECT x || ':' || COUNT(*) FROM (SELECT a + a AS x FROM dup_a);"),
+            (std::vector<std::string>{"2:2"}));
+  EXPECT_EQ(query_text_col("SELECT rid || ':' || id || ':' || COUNT(*) "
+                           "FROM (SELECT rowid AS rid, id FROM customers WHERE id = 1);"),
+            (std::vector<std::string>{"1:1:1"}));
+
+  // P0-2: Mixed-affinity UNION ALL with indexed arms MUST NOT coerce probe affinity via pushdown!
+  ExecSql(db,
+          "CREATE TABLE ua_int(k INT); CREATE INDEX idx_ua_int ON ua_int(k);"
+          "CREATE TABLE ua_txt(k TEXT); CREATE INDEX idx_ua_txt ON ua_txt(k);"
+          "INSERT INTO ua_int VALUES (1); INSERT INTO ua_txt VALUES ('1');");
+  EXPECT_EQ(query_text_col("SELECT k || ':' || typeof(k) FROM ("
+                           "  SELECT k FROM ua_int UNION ALL SELECT k FROM ua_txt"
+                           ") u WHERE u.k = 1;"),
+            (std::vector<std::string>{"1:integer"}));
+  EXPECT_EQ(query_text_col("SELECT k || ':' || typeof(k) FROM ("
+                           "  SELECT k FROM ua_txt UNION ALL SELECT k FROM ua_int"
+                           ") u WHERE u.k = '1';"),
+            (std::vector<std::string>{"1:text"}));
+
+  // P0-3: Flattened COLLATE NOCASE projection must propagate has_explicit_collation to outer join.
+  ExecSql(db,
+          "CREATE TABLE c_t1(a TEXT COLLATE BINARY); CREATE INDEX idx_c_t1 ON c_t1(a);"
+          "CREATE TABLE c_t2(a TEXT COLLATE BINARY);"
+          "INSERT INTO c_t1 VALUES ('a'); INSERT INTO c_t2 VALUES ('A');");
+  EXPECT_EQ(query_text_col("SELECT v.x || ':' || c_t2.a "
+                           "FROM (SELECT a COLLATE NOCASE AS x FROM c_t1) v "
+                           "JOIN c_t2 ON v.x = c_t2.a WHERE c_t2.a = 'A';"),
+            (std::vector<std::string>{"a:A"}));
+
+  // P0-4: Flattening into UNION arm must not lose explicit BINARY collation on a || '' projection.
+  ExecSql(db,
+          "CREATE TABLE u_bin(a TEXT COLLATE BINARY); INSERT INTO u_bin VALUES ('a');"
+          "CREATE TABLE u_nc(a TEXT COLLATE NOCASE); INSERT INTO u_nc VALUES ('A');");
+  EXPECT_EQ(query_text_col("SELECT x FROM (SELECT a || '' AS x FROM u_bin) v "
+                           "UNION SELECT a FROM u_nc ORDER BY 1;"),
+            (std::vector<std::string>{"A", "a"}));
+
+  // P0-5: GROUP BY 1 containing correlated subquery or random() must NOT push into inner WHERE.
+  EXPECT_EQ(query_text_col("WITH g AS (SELECT (SELECT dup_a.a) AS k, COUNT(*) AS c "
+                           "           FROM dup_a GROUP BY 1) "
+                           "SELECT k || ':' || c FROM g WHERE k = 1;"),
+            (std::vector<std::string>{"1:1"}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH g AS (SELECT random() AS r, COUNT(*) AS c FROM dup_a GROUP BY 1) "
+                        "SELECT COUNT(*) FROM g WHERE r = r;"),
+            (std::vector<std::int64_t>{2}));
+
+  // P0-6: Deep valid expression (> 128 depth) over view/CTE declines rewrite cleanly (no error!).
+  std::string deep_expr = "id";
+  for (int i = 0; i < 150; ++i) {
+    deep_expr = "(" + deep_expr + " + 0)";
+  }
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH v AS (SELECT id FROM customers) "
+                        "SELECT id FROM v WHERE " +
+                            deep_expr + " = 2;"),
+            (std::vector<std::int64_t>{2}));
+
+  // P0-7: Unreferenced projected scalar subquery in derived table must not orphan child query.
+  constexpr std::string_view kUnusedSubqSql =
+      "SELECT s.id FROM ("
+      "  SELECT id, (SELECT COUNT(*) FROM customers) AS unused_cnt FROM orders WHERE id = 10"
+      ") s;";
+  EXPECT_TRUE(plan_contains(kUnusedSubqSql, "MATERIALIZE"));
+  EXPECT_EQ(QueryIntCol(db, kUnusedSubqSql), (std::vector<std::int64_t>{10}));
+
+  // Residual P0-A: Mixed-collation UNION ALL must not push predicate into arm with different
+  // collation (would let TermIsEquivalence derive a false BINARY seek on idx_uc_k1).
+  ExecSql(db,
+          "CREATE TABLE uc1(k1 TEXT COLLATE NOCASE, k2 TEXT COLLATE BINARY);"
+          "CREATE TABLE uc2(k1 TEXT COLLATE BINARY, k2 TEXT COLLATE BINARY);"
+          "CREATE INDEX idx_uc2_k1 ON uc2(k1);"
+          "INSERT INTO uc2 VALUES ('a', 'A');");
+  EXPECT_EQ(query_text_col("SELECT k1 || ':' || k2 FROM ("
+                           "  SELECT k1, k2 FROM uc1 UNION ALL SELECT k1, k2 FROM uc2"
+                           ") u WHERE u.k1 = u.k2 AND u.k2 = 'A';"),
+            (std::vector<std::string>{"a:A"}));
+
+  // Residual P0-B: Depth-64 conjunct over depth-64 arm expression in UNION ALL pushdown succeeds.
+  std::string d64_inner = "id";
+  std::string d64_outer = "u.x";
+  for (int i = 0; i < 63; ++i) {
+    d64_inner = "(" + d64_inner + " + 0)";
+    d64_outer = "(" + d64_outer + " + 0)";
+  }
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "SELECT u.x FROM ("
+                  "  SELECT " +
+                      d64_inner + " AS x FROM orders WHERE id = 10 UNION ALL SELECT " + d64_inner +
+                      " AS x FROM orders WHERE id = 11"
+                      ") u WHERE " +
+                      d64_outer + " = 10;"),
+      (std::vector<std::int64_t>{10}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

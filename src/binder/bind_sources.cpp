@@ -1350,11 +1350,19 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         }
         *columns = cte.explicit_columns;
       }
+      const BoundSubqueryRewritePolicy rewrite_policy =
+          cte.materialization == CteMaterialization::Materialized
+              ? BoundSubqueryRewritePolicy::Materialized
+              : (cte.materialization == CteMaterialization::NotMaterialized
+                     ? BoundSubqueryRewritePolicy::NotMaterialized
+                     : BoundSubqueryRewritePolicy::Default);
       return TableSourceDefinition{
           .kind = BoundSourceKind::Subquery,
           .table = std::nullopt,
           .subquery = cte.query,
           .cte = cte_ref,
+          .subquery_rewrite_policy = rewrite_policy,
+          .cte_group_id = cte.cte_group_id,
           .name = InternSourceString(cte.name),
           .alias = std::move(alias),
           .subquery_columns = std::move(*columns),
@@ -1544,6 +1552,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .indexed_by = indexed_by,
       .source_column_begin = column_begin,
       .source_column_count = column_count,
+      .subquery_rewrite_policy = definition.subquery_rewrite_policy,
+      .cte_group_id = definition.cte_group_id,
   });
   impl_->source_columns.reserve(column_begin + column_count);
   if (vtab_source) {

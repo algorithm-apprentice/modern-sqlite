@@ -274,12 +274,16 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
   statement_.subqueries.resize(nested_count);
   bool snapshot = false;
   for (std::size_t index = 0; index < nested_count; ++index) {
+    const BoundQueryId id{static_cast<std::uint32_t>(index + 1U)};
+    if (owner->query(id).elided) {
+      children.push_back(nullptr);
+      continue;
+    }
     auto registers = AllocateRegisters(1);
     if (!registers.has_value()) {
       return std::unexpected(std::move(registers.error()));
     }
     statement_.subqueries[index].result = *registers;
-    const BoundQueryId id{static_cast<std::uint32_t>(index + 1U)};
     const PhysicalQueryView query =
         read_owner_ != nullptr
             ? PhysicalQueryView{*read_owner_, id}
@@ -484,7 +488,9 @@ LoweringResult<std::optional<PlanLowerer::EntryConstantLabels>>
 PlanLowerer::BeginInvocationValueInitialization() {
   statement_.has_function_once_candidates =
       std::ranges::any_of(expressions_, IsReachedFunctionRoot);
-  if (statement_.subqueries.empty() && !statement_.has_function_once_candidates) {
+  const bool has_active_subqueries = std::ranges::any_of(
+      statement_.query_frames, [](const auto& frame) noexcept { return frame != nullptr; });
+  if (!has_active_subqueries && !statement_.has_function_once_candidates) {
     return std::optional<EntryConstantLabels>{};
   }
   auto null = EnsureNullConstant();
@@ -520,7 +526,11 @@ LoweringResult<void> PlanLowerer::EmitInvocationValueInitialization(
   if (!null.has_value()) {
     return std::unexpected(std::move(null.error()));
   }
-  for (const SubqueryCallBinding& call : statement_.subqueries) {
+  for (std::size_t idx = 0U; idx < statement_.subqueries.size(); ++idx) {
+    if (idx < statement_.query_frames.size() && statement_.query_frames[idx] == nullptr) {
+      continue;
+    }
+    const SubqueryCallBinding& call = statement_.subqueries[idx];
     if (auto initialized =
             Append(LoadConstantInstruction{.constant = *null, .output = call.result});
         !initialized.has_value()) {
@@ -574,6 +584,9 @@ LoweringResult<void> PlanLowerer::EmitReadSubroutine() {
 
 LoweringResult<void> PlanLowerer::EmitSubqueryBodies() {
   for (const auto& child : statement_.query_frames) {
+    if (child == nullptr) {
+      continue;
+    }
     if (auto emitted = child->EmitReadSubroutine(); !emitted.has_value()) {
       return emitted;
     }
