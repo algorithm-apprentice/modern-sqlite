@@ -4761,9 +4761,14 @@ TEST_F(VmTest, RetainsFieldStorageAcrossScalarAndNullRegisterStores) {
   constants.emplace_back();
   const BytecodeProgram program = BuildProgram(
       *pager_, 1, 0, std::move(constants), {},
-      {TableDescriptor({
-          CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = 1},
-      })},
+      {ReadCursorDescriptor{
+          .root_page = RootPageNumber(1),
+          .storage = CursorStorageKind::RowIdTable,
+          .record_field_count = 5,
+          .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
+                                       .record_field = 4}},
+          .index_columns = {},
+      }},
       {ResultColumn()},
       {
           OpenReadCursorInstruction{.cursor = Cursor(0)},

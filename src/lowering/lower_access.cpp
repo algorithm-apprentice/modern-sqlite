@@ -255,7 +255,8 @@ LoweringResult<std::uint32_t> PlanLowerer::EmitIndexKeyBlock(
   }
   if (range_bound.expression != nullptr) {
     if (range_bound.expression->synthetic_text_key.has_value()) {
-      auto constant = AddConstant(SqlValue::Text(*range_bound.expression->synthetic_text_key));
+      auto constant =
+          AddConstant(SqlValue::Text(Utf8View{*range_bound.expression->synthetic_text_key}));
       if (!constant.has_value()) {
         return std::unexpected(std::move(constant.error()));
       }
@@ -348,7 +349,8 @@ LoweringResult<void> PlanLowerer::EmitIndexNullScanStart(const PhysicalIndexScan
     if (!sought.has_value()) {
       return std::unexpected(std::move(sought.error()));
     }
-    auto upper_const = AddConstant(SqlValue::Text(*index.range->upper->synthetic_text_key));
+    auto upper_const =
+        AddConstant(SqlValue::Text(Utf8View{*index.range->upper->synthetic_text_key}));
     if (!upper_const.has_value()) {
       return std::unexpected(std::move(upper_const.error()));
     }

@@ -634,19 +634,19 @@ LoweringResult<void> PlanLowerer::EmitSchemaRecord(std::string_view type_name,
       table_name.empty() || (canonical_sql.has_value() && canonical_sql->empty())) {
     return std::unexpected(InternalFailure("schema record metadata is incomplete"));
   }
-  auto type = AddConstant(SqlValue::Text(std::string{type_name}));
+  auto type = AddConstant(SqlValue::Text(Utf8View{type_name}));
   if (!type.has_value()) {
     return std::unexpected(std::move(type.error()));
   }
-  auto name = AddConstant(SqlValue::Text(std::string{object_name}));
+  auto name = AddConstant(SqlValue::Text(Utf8View{object_name}));
   if (!name.has_value()) {
     return std::unexpected(std::move(name.error()));
   }
-  auto table = AddConstant(SqlValue::Text(std::string{table_name}));
+  auto table = AddConstant(SqlValue::Text(Utf8View{table_name}));
   if (!table.has_value()) {
     return std::unexpected(std::move(table.error()));
   }
-  auto sql = canonical_sql.has_value() ? AddConstant(SqlValue::Text(std::string{*canonical_sql}))
+  auto sql = canonical_sql.has_value() ? AddConstant(SqlValue::Text(Utf8View{*canonical_sql}))
                                        : AddConstant(SqlValue{});
   if (!sql.has_value()) {
     return std::unexpected(std::move(sql.error()));
@@ -1077,12 +1077,12 @@ LoweringResult<void> PlanLowerer::EmitStat1Record(std::string_view table_name,
   if (!stat1_write_cursor_.has_value() || table_name.empty()) {
     return std::unexpected(InternalFailure("sqlite_stat1 record metadata is incomplete"));
   }
-  auto table = AddConstant(SqlValue::Text(std::string{table_name}));
+  auto table = AddConstant(SqlValue::Text(Utf8View{table_name}));
   if (!table.has_value()) {
     return std::unexpected(std::move(table.error()));
   }
   LoweringResult<ConstantId> index = index_name.has_value()
-                                         ? AddConstant(SqlValue::Text(std::string{*index_name}))
+                                         ? AddConstant(SqlValue::Text(Utf8View{*index_name}))
                                          : EnsureNullConstant();
   if (!index.has_value()) {
     return std::unexpected(std::move(index.error()));
@@ -1170,7 +1170,7 @@ LoweringResult<void> PlanLowerer::EmitAnalyze(const PhysicalAnalyzeMutation& ana
   Stat1ClearScope clear_scope = Stat1ClearScope::Database;
   std::optional<RegisterId> clear_name;
   if (bound_analyze_->scope() != BoundAnalyzeScope::Database) {
-    auto name = AddConstant(SqlValue::Text(std::string{bound_analyze_->scope_name()}));
+    auto name = AddConstant(SqlValue::Text(Utf8View{bound_analyze_->scope_name()}));
     if (!name.has_value()) {
       return std::unexpected(std::move(name.error()));
     }

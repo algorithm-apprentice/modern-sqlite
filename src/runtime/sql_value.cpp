@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -56,36 +57,41 @@ Status SqlValueAccess::CopyBlob(SqlValue& value, ByteView source) noexcept {
 
 Result<MutableByteView> SqlValueAccess::PrepareBytes(SqlValue& value, ByteCount size) noexcept {
   SetNull(value);
+  if (size.value() > std::numeric_limits<std::uint32_t>::max() - kTerminatorBytes.value()) {
+    return std::unexpected(
+        Error::Create(ErrorCode::TooLarge, "retained byte length exceeds the size limit"));
+  }
   if (value.storage_kind_ == SqlValue::StorageKind::Retained) {
-    return RetainStorage(value.storage_.bytes, size, kTerminatorBytes, std::nullopt);
+    return RetainStorage(value.storage_.scalar.owner.bytes, size, kTerminatorBytes, std::nullopt);
   }
   ByteBuffer replacement;
   auto retained = RetainStorage(replacement, size, kTerminatorBytes, std::nullopt);
   if (!retained.has_value()) {
     return std::unexpected(std::move(retained.error()));
   }
-  std::construct_at(&value.storage_.bytes, std::move(replacement));
+  value.storage_.scalar.owner.bytes = std::move(replacement);
   value.storage_kind_ = SqlValue::StorageKind::Retained;
-  return value.storage_.bytes.mutable_view().first(size.value());
+  return value.storage_.scalar.owner.bytes.mutable_view().first(size.value());
 }
 
 void SqlValueAccess::CommitBytes(SqlValue& value, ByteCount size, SqlValueType type) noexcept {
   if (value.storage_kind_ != SqlValue::StorageKind::Retained ||
-      value.storage_.bytes.size().value() < size.value() ||
-      value.storage_.bytes.size().value() - size.value() < kTerminatorBytes.value()) {
+      size.value() > std::numeric_limits<std::uint32_t>::max() ||
+      value.storage_.scalar.owner.bytes.size().value() < size.value() ||
+      value.storage_.scalar.owner.bytes.size().value() - size.value() < kTerminatorBytes.value()) {
     std::terminate();
   }
-  const ByteView bytes = value.storage_.bytes.view().first(size.value());
+  const ByteView bytes = value.storage_.scalar.owner.bytes.view().first(size.value());
   if (type == SqlValueType::Text) {
     const std::string_view sv = AsStringView(bytes);
-    value.data_.text = sv.data();
-    value.size_ = sv.size();
+    value.storage_.scalar.data.text = sv.data();
+    value.size_ = static_cast<std::uint32_t>(sv.size());
     value.type_ = SqlValueType::Text;
     value.flags_ = 0U;
     value.subtype_ = 0U;
   } else if (type == SqlValueType::Blob) {
-    value.data_.blob = bytes.data();
-    value.size_ = bytes.size();
+    value.storage_.scalar.data.blob = bytes.data();
+    value.size_ = static_cast<std::uint32_t>(bytes.size());
     value.type_ = SqlValueType::Blob;
     value.flags_ = 0U;
     value.subtype_ = 0U;
@@ -94,32 +100,32 @@ void SqlValueAccess::CommitBytes(SqlValue& value, ByteCount size, SqlValueType t
   }
 }
 
-void SqlValueAccess::ShareColumnBytes(SqlValue& value, std::shared_ptr<const ByteBuffer> storage,
-                                      ByteCount size, SqlValueType type) noexcept {
-  if (storage == nullptr || size.value() > storage->size().value()) {
+void SqlValueAccess::ShareColumnBytes(SqlValue& value, SharedByteBuffer storage, ByteCount size,
+                                      SqlValueType type) noexcept {
+  if (!storage || size.value() > storage.size().value() ||
+      size.value() > std::numeric_limits<std::uint32_t>::max()) {
     std::terminate();
   }
-  if (storage->size().value() - size.value() < kSharedColumnTerminatorBytes.value()) {
+  if (storage.size().value() - size.value() < kSharedColumnTerminatorBytes.value()) {
     std::terminate();
   }
-  const ByteView bytes = storage->view().first(size.value());
+  if (type != SqlValueType::Text && type != SqlValueType::Blob) {
+    std::terminate();
+  }
+  const ByteView bytes = storage.view().first(size.value());
   Release(value);
-  std::construct_at(&value.storage_.shared, std::move(storage));
+  std::destroy_at(&value.storage_.scalar.owner.bytes);
+  std::construct_at(&value.storage_.scalar.owner.shared, std::move(storage));
   value.storage_kind_ = SqlValue::StorageKind::Shared;
   if (type == SqlValueType::Text) {
-    const std::string_view sv = AsStringView(bytes);
-    value.data_.text = sv.data();
-    value.size_ = sv.size();
-    value.type_ = SqlValueType::Text;
-    value.flags_ = SqlValue::kFlagNeedsRelease;
-  } else if (type == SqlValueType::Blob) {
-    value.data_.blob = bytes.data();
-    value.size_ = bytes.size();
-    value.type_ = SqlValueType::Blob;
-    value.flags_ = SqlValue::kFlagNeedsRelease;
+    value.storage_.scalar.data.text = AsStringView(bytes).data();
   } else {
-    std::terminate();
+    value.storage_.scalar.data.blob = bytes.data();
   }
+  value.size_ = static_cast<std::uint32_t>(size.value());
+  value.type_ = type;
+  value.flags_ = SqlValue::kFlagNeedsRelease;
+  value.subtype_ = 0U;
 }
 
 Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexcept {
@@ -133,13 +139,15 @@ Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexc
   const std::uint8_t st = source.subtype();
   switch (source.type()) {
     case SqlValueType::Null:
-      SetNull(destination);
       if (source.storage_kind_ == SqlValue::StorageKind::Pointer &&
           source.storage_.pointer != nullptr) {
-        destination.ReleaseNonRetainedStorage();
+        Release(destination);
+        std::destroy_at(&destination.storage_.scalar);
         std::construct_at(&destination.storage_.pointer, source.storage_.pointer);
         destination.storage_kind_ = SqlValue::StorageKind::Pointer;
         destination.flags_ = SqlValue::kFlagNeedsRelease;
+      } else {
+        SetNull(destination);
       }
       destination.set_subtype(st);
       return {};
@@ -170,53 +178,102 @@ Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexc
 }
 
 Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueType type) noexcept {
-  if (value.storage_kind_ == SqlValue::StorageKind::Retained &&
-      source.size() <= std::numeric_limits<std::size_t>::max() - kTerminatorBytes.value() &&
-      value.storage_.bytes.size().value() >= source.size() + kTerminatorBytes.value()) {
-    const MutableByteView dst = value.storage_.bytes.mutable_view();
-    if (!source.empty()) {
-      std::memmove(dst.data(), source.data(), source.size());
+  if (value.storage_kind_ == SqlValue::StorageKind::Retained) {
+    if (source.size() > std::numeric_limits<std::uint32_t>::max() - kTerminatorBytes.value()) {
+      return std::unexpected(
+          Error::Create(ErrorCode::TooLarge, "retained byte length exceeds the size limit"));
     }
-    dst[source.size()] = std::byte{0};
-    dst[source.size() + 1U] = std::byte{0};
-    const ByteView view = value.storage_.bytes.view().first(source.size());
+    if (value.storage_.scalar.owner.bytes.size().value() >=
+        source.size() + kTerminatorBytes.value()) {
+      const MutableByteView dst = value.storage_.scalar.owner.bytes.mutable_view();
+      if (!source.empty()) {
+        std::memmove(dst.data(), source.data(), source.size());
+      }
+      dst[source.size()] = std::byte{0};
+      dst[source.size() + 1U] = std::byte{0};
+      const ByteView view = value.storage_.scalar.owner.bytes.view().first(source.size());
+      if (type == SqlValueType::Text) {
+        const std::string_view sv = AsStringView(view);
+        value.storage_.scalar.data.text = sv.data();
+        value.size_ = static_cast<std::uint32_t>(sv.size());
+        value.type_ = SqlValueType::Text;
+      } else {
+        value.storage_.scalar.data.blob = view.data();
+        value.size_ = static_cast<std::uint32_t>(view.size());
+        value.type_ = SqlValueType::Blob;
+      }
+      value.flags_ = 0U;
+      value.subtype_ = 0U;
+      return {};
+    }
+    auto copied = RetainBytes(value.storage_.scalar.owner.bytes, source, kTerminatorBytes);
+    if (!copied.has_value()) {
+      return std::unexpected(std::move(copied.error()));
+    }
+    const ByteView view = value.storage_.scalar.owner.bytes.view().first(source.size());
     if (type == SqlValueType::Text) {
       const std::string_view sv = AsStringView(view);
-      value.data_.text = sv.data();
-      value.size_ = sv.size();
+      value.storage_.scalar.data.text = sv.data();
+      value.size_ = static_cast<std::uint32_t>(sv.size());
       value.type_ = SqlValueType::Text;
     } else {
-      value.data_.blob = view.data();
-      value.size_ = view.size();
+      value.storage_.scalar.data.blob = view.data();
+      value.size_ = static_cast<std::uint32_t>(view.size());
       value.type_ = SqlValueType::Blob;
     }
     value.flags_ = 0U;
     value.subtype_ = 0U;
     return {};
   }
-  const bool is_retained = value.storage_kind_ == SqlValue::StorageKind::Retained;
+
+  if (source.size() <= SqlValue::kInlineCapacity) {
+    // Stage into a small stack buffer first so aliased self-copies (e.g. CopyBlob(v, suffix(v)))
+    // remain valid while old storage is released.
+    std::array<char, SqlValue::kInlineCapacity + 1U> staged{};
+    if (!source.empty()) {
+      std::memcpy(staged.data(), source.data(), source.size());
+    }
+    staged[source.size()] = '\0';
+    if (value.storage_kind_ == SqlValue::StorageKind::Inline) {
+      value.storage_.inline_bytes = staged;
+    } else {
+      if (value.storage_kind_ != SqlValue::StorageKind::None) {
+        value.ReleaseAllStorage();
+      }
+      std::destroy_at(&value.storage_.scalar);
+      std::construct_at(&value.storage_.inline_bytes, staged);
+      value.storage_kind_ = SqlValue::StorageKind::Inline;
+    }
+    value.size_ = static_cast<std::uint32_t>(source.size());
+    value.type_ = type;
+    value.flags_ = SqlValue::kFlagNeedsRelease;
+    value.subtype_ = 0U;
+    return {};
+  }
+
+  if (source.size() > std::numeric_limits<std::uint32_t>::max() - kTerminatorBytes.value()) {
+    return std::unexpected(
+        Error::Create(ErrorCode::TooLarge, "retained byte length exceeds the size limit"));
+  }
   ByteBuffer replacement;
-  ByteBuffer& buffer = is_retained ? value.storage_.bytes : replacement;
-  auto copied = RetainBytes(buffer, source, kTerminatorBytes);
+  auto copied = RetainBytes(replacement, source, kTerminatorBytes);
   if (!copied.has_value()) {
     return std::unexpected(std::move(copied.error()));
   }
-  if (!is_retained) {
-    if (value.storage_kind_ != SqlValue::StorageKind::None) {
-      value.DestroyStorage();
-    }
-    std::construct_at(&value.storage_.bytes, std::move(replacement));
-    value.storage_kind_ = SqlValue::StorageKind::Retained;
+  if (value.storage_kind_ != SqlValue::StorageKind::None) {
+    value.ReleaseAllStorage();
   }
-  const ByteView view = value.storage_.bytes.view().first(source.size());
+  value.storage_.scalar.owner.bytes = std::move(replacement);
+  value.storage_kind_ = SqlValue::StorageKind::Retained;
+  const ByteView view = value.storage_.scalar.owner.bytes.view().first(source.size());
   if (type == SqlValueType::Text) {
     const std::string_view sv = AsStringView(view);
-    value.data_.text = sv.data();
-    value.size_ = sv.size();
+    value.storage_.scalar.data.text = sv.data();
+    value.size_ = static_cast<std::uint32_t>(sv.size());
     value.type_ = SqlValueType::Text;
   } else {
-    value.data_.blob = view.data();
-    value.size_ = view.size();
+    value.storage_.scalar.data.blob = view.data();
+    value.size_ = static_cast<std::uint32_t>(view.size());
     value.type_ = SqlValueType::Blob;
   }
   value.flags_ = 0U;
@@ -583,16 +640,14 @@ std::strong_ordering CompareSqlReals(double left, double right) noexcept {
 void SqlValue::DestroyStorage() noexcept {
   switch (storage_kind_) {
     case StorageKind::None:
+    case StorageKind::Inline:
       break;
-    case StorageKind::String:
-      std::destroy_at(&storage_.text);
-      break;
-    case StorageKind::ByteBuffer:
     case StorageKind::Retained:
-      std::destroy_at(&storage_.bytes);
+    case StorageKind::ByteBuffer:
+      std::destroy_at(&storage_.scalar.owner.bytes);
       break;
     case StorageKind::Shared:
-      std::destroy_at(&storage_.shared);
+      std::destroy_at(&storage_.scalar.owner.shared);
       break;
     case StorageKind::Pointer:
       std::destroy_at(&storage_.pointer);
@@ -601,36 +656,85 @@ void SqlValue::DestroyStorage() noexcept {
 }
 
 void SqlValue::ReleaseNonRetainedStorage() noexcept {
-  if (storage_kind_ != StorageKind::None) {
-    DestroyStorage();
-    storage_kind_ = StorageKind::None;
+  switch (storage_kind_) {
+    case StorageKind::None:
+    case StorageKind::Retained:
+      return;
+    case StorageKind::Inline:
+      std::destroy_at(&storage_.inline_bytes);
+      std::construct_at(&storage_.scalar);
+      storage_kind_ = StorageKind::None;
+      return;
+    case StorageKind::ByteBuffer:
+      storage_.scalar.owner.bytes = ByteBuffer{};
+      storage_kind_ = StorageKind::None;
+      return;
+    case StorageKind::Shared:
+      std::destroy_at(&storage_.scalar.owner.shared);
+      std::construct_at(&storage_.scalar.owner.bytes);
+      storage_kind_ = StorageKind::None;
+      return;
+    case StorageKind::Pointer:
+      std::destroy_at(&storage_.pointer);
+      std::construct_at(&storage_.scalar);
+      storage_kind_ = StorageKind::None;
+      return;
+  }
+}
+
+void SqlValue::ReleaseAllStorage() noexcept {
+  switch (storage_kind_) {
+    case StorageKind::None:
+      return;
+    case StorageKind::Inline:
+      std::destroy_at(&storage_.inline_bytes);
+      std::construct_at(&storage_.scalar);
+      storage_kind_ = StorageKind::None;
+      return;
+    case StorageKind::Retained:
+    case StorageKind::ByteBuffer:
+      storage_.scalar.owner.bytes = ByteBuffer{};
+      storage_kind_ = StorageKind::None;
+      return;
+    case StorageKind::Shared:
+      std::destroy_at(&storage_.scalar.owner.shared);
+      std::construct_at(&storage_.scalar.owner.bytes);
+      storage_kind_ = StorageKind::None;
+      return;
+    case StorageKind::Pointer:
+      std::destroy_at(&storage_.pointer);
+      std::construct_at(&storage_.scalar);
+      storage_kind_ = StorageKind::None;
+      return;
   }
 }
 
 void SqlValue::MoveStorageFrom(SqlValue& other) noexcept {
   switch (other.storage_kind_) {
     case StorageKind::None:
+    case StorageKind::Inline:
       break;
-    case StorageKind::String:
-      std::construct_at(&storage_.text, std::move(other.storage_.text));
-      std::destroy_at(&other.storage_.text);
-      data_.text = storage_.text.data();
-      size_ = storage_.text.size();
-      break;
-    case StorageKind::ByteBuffer:
     case StorageKind::Retained:
-      std::construct_at(&storage_.bytes, std::move(other.storage_.bytes));
-      std::destroy_at(&other.storage_.bytes);
+    case StorageKind::ByteBuffer:
+      storage_.scalar.data = other.storage_.scalar.data;
+      storage_.scalar.owner.bytes = std::move(other.storage_.scalar.owner.bytes);
       break;
     case StorageKind::Shared:
-      std::construct_at(&storage_.shared, std::move(other.storage_.shared));
-      std::destroy_at(&other.storage_.shared);
+      storage_.scalar.data = other.storage_.scalar.data;
+      std::destroy_at(&storage_.scalar.owner.bytes);
+      std::construct_at(&storage_.scalar.owner.shared,
+                        std::move(other.storage_.scalar.owner.shared));
+      std::destroy_at(&other.storage_.scalar.owner.shared);
+      std::construct_at(&other.storage_.scalar.owner.bytes);
       break;
     case StorageKind::Pointer:
+      std::destroy_at(&storage_.scalar);
       std::construct_at(&storage_.pointer, std::move(other.storage_.pointer));
       std::destroy_at(&other.storage_.pointer);
+      std::construct_at(&other.storage_.scalar);
       break;
   }
+  other.size_ = 0U;
   other.type_ = SqlValueType::Null;
   other.flags_ = 0U;
   other.storage_kind_ = StorageKind::None;
@@ -638,22 +742,89 @@ void SqlValue::MoveStorageFrom(SqlValue& other) noexcept {
 }
 
 SqlValue SqlValue::Text(std::string value) {
+  if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
+    throw std::length_error("SqlValue text exceeds 4 GiB limit");
+  }
   SqlValue result;
-  std::construct_at(&result.storage_.text, std::move(value));
-  result.data_.text = result.storage_.text.data();
-  result.size_ = result.storage_.text.size();
+  const std::size_t sso_cap = std::string{}.capacity();
+  if (value.size() <= kInlineCapacity && value.capacity() <= sso_cap) {
+    std::destroy_at(&result.storage_.scalar);
+    std::construct_at(&result.storage_.inline_bytes);
+    if (!value.empty()) {
+      std::memcpy(result.storage_.inline_bytes.data(), value.data(), value.size());
+    }
+    result.storage_.inline_bytes[value.size()] = '\0';
+    result.size_ = static_cast<std::uint32_t>(value.size());
+    result.type_ = SqlValueType::Text;
+    result.flags_ = kFlagNeedsRelease;
+    result.storage_kind_ = StorageKind::Inline;
+    return result;
+  }
+  const std::size_t cap = std::max(value.capacity(), value.size());
+  if (cap > std::numeric_limits<std::size_t>::max() - 1U) {
+    throw std::length_error("SqlValue text capacity overflow");
+  }
+  ByteBuffer owned{ByteCount{cap + 1U}};
+  if (!value.empty()) {
+    std::memcpy(owned.mutable_view().data(), value.data(), value.size());
+  }
+  result.storage_.scalar.owner.bytes = std::move(owned);
+  result.storage_.scalar.data.text = AsStringView(result.storage_.scalar.owner.bytes.view()).data();
+  result.size_ = static_cast<std::uint32_t>(value.size());
   result.type_ = SqlValueType::Text;
   result.flags_ = kFlagNeedsRelease;
-  result.storage_kind_ = StorageKind::String;
+  result.storage_kind_ = StorageKind::ByteBuffer;
+  return result;
+}
+
+SqlValue SqlValue::Text(Utf8View value) {
+  const std::string_view bytes = value.bytes();
+  if (bytes.size() > std::numeric_limits<std::uint32_t>::max()) {
+    throw std::length_error("SqlValue text exceeds 4 GiB limit");
+  }
+  SqlValue result;
+  if (bytes.size() <= kInlineCapacity) {
+    std::destroy_at(&result.storage_.scalar);
+    std::construct_at(&result.storage_.inline_bytes);
+    if (!bytes.empty()) {
+      std::memcpy(result.storage_.inline_bytes.data(), bytes.data(), bytes.size());
+    }
+    result.storage_.inline_bytes[bytes.size()] = '\0';
+    result.size_ = static_cast<std::uint32_t>(bytes.size());
+    result.type_ = SqlValueType::Text;
+    result.flags_ = kFlagNeedsRelease;
+    result.storage_kind_ = StorageKind::Inline;
+    return result;
+  }
+  if (bytes.size() > std::numeric_limits<std::size_t>::max() - 1U) {
+    throw std::length_error("SqlValue text capacity overflow");
+  }
+  ByteBuffer owned{ByteCount{bytes.size() + 1U}};
+  std::memcpy(owned.mutable_view().data(), bytes.data(), bytes.size());
+  result.storage_.scalar.owner.bytes = std::move(owned);
+  result.storage_.scalar.data.text = AsStringView(result.storage_.scalar.owner.bytes.view()).data();
+  result.size_ = static_cast<std::uint32_t>(bytes.size());
+  result.type_ = SqlValueType::Text;
+  result.flags_ = kFlagNeedsRelease;
+  result.storage_kind_ = StorageKind::ByteBuffer;
   return result;
 }
 
 SqlValue SqlValue::Blob(ByteBuffer value) noexcept {
+  if (value.size().value() > std::numeric_limits<std::uint32_t>::max()) {
+    std::terminate();
+  }
   SqlValue result;
-  std::construct_at(&result.storage_.bytes, std::move(value));
-  const ByteView view = result.storage_.bytes.view();
-  result.data_.blob = view.data();
-  result.size_ = view.size();
+  if (value.empty()) {
+    result.storage_.scalar.data.blob = nullptr;
+    result.size_ = 0U;
+    result.type_ = SqlValueType::Blob;
+    return result;
+  }
+  result.storage_.scalar.owner.bytes = std::move(value);
+  const ByteView view = result.storage_.scalar.owner.bytes.view();
+  result.storage_.scalar.data.blob = view.data();
+  result.size_ = static_cast<std::uint32_t>(view.size());
   result.type_ = SqlValueType::Blob;
   result.flags_ = kFlagNeedsRelease;
   result.storage_kind_ = StorageKind::ByteBuffer;
@@ -669,6 +840,7 @@ SqlValue SqlValue::Pointer(void* ptr, const char* type_name, void (*destructor)(
   payload->ptr = ptr;
   payload->type_name = type_name;
   payload->destructor = destructor;
+  std::destroy_at(&result.storage_.scalar);
   std::construct_at(&result.storage_.pointer, std::move(payload));
   result.type_ = SqlValueType::Null;
   result.flags_ = kFlagNeedsRelease;
@@ -690,6 +862,7 @@ SqlValue SqlValue::Clone() const {
   switch (type()) {
     case SqlValueType::Null:
       if (storage_kind_ == StorageKind::Pointer && storage_.pointer != nullptr) {
+        std::destroy_at(&result.storage_.scalar);
         std::construct_at(&result.storage_.pointer, storage_.pointer);
         result.flags_ = kFlagNeedsRelease;
         result.storage_kind_ = StorageKind::Pointer;
@@ -701,12 +874,53 @@ SqlValue SqlValue::Clone() const {
     case SqlValueType::Real:
       result = Real(SqlValueAccess::Real(*this));
       break;
-    case SqlValueType::Text:
-      result = Text(std::string{SqlValueAccess::Text(*this).bytes()});
+    case SqlValueType::Text: {
+      const std::string_view bytes = SqlValueAccess::Text(*this).bytes();
+      if (bytes.size() <= kInlineCapacity) {
+        std::destroy_at(&result.storage_.scalar);
+        std::construct_at(&result.storage_.inline_bytes);
+        if (!bytes.empty()) {
+          std::memcpy(result.storage_.inline_bytes.data(), bytes.data(), bytes.size());
+        }
+        result.storage_.inline_bytes[bytes.size()] = '\0';
+        result.size_ = static_cast<std::uint32_t>(bytes.size());
+        result.type_ = SqlValueType::Text;
+        result.flags_ = kFlagNeedsRelease;
+        result.storage_kind_ = StorageKind::Inline;
+      } else {
+        if (bytes.size() > std::numeric_limits<std::size_t>::max() - 1U) {
+          throw std::length_error("SqlValue text capacity overflow");
+        }
+        ByteBuffer owned{ByteCount{bytes.size() + 1U}};
+        std::memcpy(owned.mutable_view().data(), bytes.data(), bytes.size());
+        result.storage_.scalar.owner.bytes = std::move(owned);
+        result.storage_.scalar.data.text =
+            AsStringView(result.storage_.scalar.owner.bytes.view()).data();
+        result.size_ = static_cast<std::uint32_t>(bytes.size());
+        result.type_ = SqlValueType::Text;
+        result.flags_ = kFlagNeedsRelease;
+        result.storage_kind_ = StorageKind::ByteBuffer;
+      }
       break;
-    case SqlValueType::Blob:
-      result = Blob(ByteBuffer::CopyOf(SqlValueAccess::Blob(*this)));
+    }
+    case SqlValueType::Blob: {
+      const ByteView bytes = SqlValueAccess::Blob(*this);
+      if (bytes.size() <= kInlineCapacity) {
+        std::destroy_at(&result.storage_.scalar);
+        std::construct_at(&result.storage_.inline_bytes);
+        if (!bytes.empty()) {
+          std::memcpy(result.storage_.inline_bytes.data(), bytes.data(), bytes.size());
+        }
+        result.storage_.inline_bytes[bytes.size()] = '\0';
+        result.size_ = static_cast<std::uint32_t>(bytes.size());
+        result.type_ = SqlValueType::Blob;
+        result.flags_ = kFlagNeedsRelease;
+        result.storage_kind_ = StorageKind::Inline;
+      } else {
+        result = Blob(ByteBuffer::CopyOf(bytes));
+      }
       break;
+    }
   }
   if (subtype_ != 0U) {
     result.set_subtype(subtype_);
@@ -717,14 +931,13 @@ SqlValue SqlValue::Clone() const {
 std::size_t SqlValue::owned_capacity_bytes() const noexcept {
   switch (storage_kind_) {
     case StorageKind::None:
+    case StorageKind::Inline:
       return 0U;
-    case StorageKind::String:
-      return storage_.text.capacity();
-    case StorageKind::ByteBuffer:
     case StorageKind::Retained:
-      return storage_.bytes.capacity().value();
+    case StorageKind::ByteBuffer:
+      return storage_.scalar.owner.bytes.capacity().value();
     case StorageKind::Shared:
-      return storage_.shared->capacity().value();
+      return storage_.scalar.owner.shared.capacity().value();
     case StorageKind::Pointer:
       return sizeof(PointerPayload);
   }

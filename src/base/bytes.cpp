@@ -1,13 +1,47 @@
 #include "modern_sqlite/base/bytes.hpp"
 
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
 namespace modern_sqlite {
 
-ByteBuffer::ByteBuffer(ByteCount size) : storage_(size.value(), std::byte{0}) {}
+ByteBuffer::ByteBuffer(ByteCount size) {
+  const std::size_t count = size.value();
+  if (count == 0U) {
+    return;
+  }
+  if (count > std::numeric_limits<std::size_t>::max() - kHeaderBytes) {
+    throw std::length_error("ByteBuffer size overflow");
+  }
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  auto raw = std::make_unique<std::byte[]>(kHeaderBytes + count);
+  std::memcpy(raw.get(), &count, sizeof(count));
+  storage_ = std::move(raw);
+}
 
 ByteBuffer ByteBuffer::CopyOf(ByteView value) {
-  return ByteBuffer{std::vector<std::byte>(value.begin(), value.end())};
+  const std::size_t count = value.size();
+  if (count == 0U) {
+    return ByteBuffer{};
+  }
+  if (count > std::numeric_limits<std::size_t>::max() - kHeaderBytes) {
+    throw std::length_error("ByteBuffer size overflow");
+  }
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  auto raw = std::make_unique_for_overwrite<std::byte[]>(kHeaderBytes + count);
+  std::memcpy(raw.get(), &count, sizeof(count));
+  std::memcpy(raw.get() + kHeaderBytes, value.data(), count);
+  return ByteBuffer{std::move(raw)};
 }
 
 ByteBuffer ByteBuffer::Clone() const { return CopyOf(view()); }
+
+SharedByteBuffer SharedByteBuffer::FromBuffer(ByteBuffer buffer) {
+  auto block = std::make_unique<ControlBlock>(std::move(buffer));
+  return SharedByteBuffer{std::unique_ptr<ControlBlock, Deleter>{block.release()}};
+}
 
 }  // namespace modern_sqlite

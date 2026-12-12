@@ -274,7 +274,7 @@ LoweringResult<void> PlanLowerer::AddAutoIncrementDescriptor(const BoundMutation
     return std::unexpected(std::move(cursor.error()));
   }
   sequence_write_cursor_ = *cursor;
-  auto name_const = AddConstant(SqlValue::Text(std::string{target.table_name}));
+  auto name_const = AddConstant(SqlValue::Text(Utf8View{target.table_name}));
   if (!name_const.has_value()) {
     return std::unexpected(std::move(name_const.error()));
   }
@@ -366,7 +366,7 @@ LoweringResult<void> PlanLowerer::EmitConstraintFailure(ConflictAction action,
       return marked;
     }
   }
-  auto msg_const = AddConstant(SqlValue::Text(std::string{message}));
+  auto msg_const = AddConstant(SqlValue::Text(Utf8View{message}));
   if (!msg_const.has_value()) {
     return std::unexpected(std::move(msg_const.error()));
   }

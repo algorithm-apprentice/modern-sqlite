@@ -763,7 +763,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             rt.has_fast_local_row = false;
             rt.has_fast_rowid = false;
             rt.fast_columns_ready = false;
-            if (rt.column_cache.bytes != nullptr) {
+            if (rt.column_cache.bytes) {
               rt.column_cache.bytes.reset();
             }
             if (!rt.reusable_table_cursor->TryReopenFast(*database_,
@@ -794,7 +794,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             rt.has_fast_local_row = false;
             rt.has_fast_rowid = false;
             rt.fast_columns_ready = false;
-            if (rt.column_cache.bytes != nullptr) {
+            if (rt.column_cache.bytes) {
               rt.column_cache.bytes.reset();
             }
             if (!rt.reusable_index_cursor->TryReopenFast(*database_,

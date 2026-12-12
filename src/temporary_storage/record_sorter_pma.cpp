@@ -380,6 +380,9 @@ Status PmaMergeCursor::ReadBuffered(PmaReader& reader, MutableByteView destinati
   while (!destination.empty()) {
     if (reader.buffer_position == reader.buffer_limit) {
       const std::size_t page_size = reader.buffer.size().value();
+      if (page_size == 0U) {
+        return std::unexpected(Error::Create(ErrorCode::Internal, "PMA read buffer is empty"));
+      }
       const auto page_remaining = page_size - static_cast<std::size_t>(reader.offset % page_size);
       const auto amount = static_cast<std::size_t>(
           std::min<std::uint64_t>(page_remaining, reader.end - reader.offset));
