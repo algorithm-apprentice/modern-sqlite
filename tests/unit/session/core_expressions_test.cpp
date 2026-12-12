@@ -2655,6 +2655,21 @@ TEST(CoreExpressionsTest, HashGroupAggregateSemanticsAndHybridSpillMerge) {
   EXPECT_EQ(12, dyn_lim.statement->row()[1].integer_value());
   EXPECT_EQ(WriteStep::Done, Must(dyn_lim.statement->Step()));
   ASSERT_TRUE(dyn_lim.statement->Finalize().has_value());
+
+  // 11. Short-circuit FILTER predicates (OR/AND) and skipped FILTER-guarded arguments in HashGroup.
+  const auto filter_sc =
+      Query(session,
+            "SELECT grp, "
+            "count(*) FILTER (WHERE id > 0 OR abs(id - id - 9223372036854775807 - 1)), "
+            "sum(abs(id - id - 9223372036854775807 - 1)) FILTER (WHERE id < 0) "
+            "FROM j_left GROUP BY grp ORDER BY grp;");
+  ASSERT_EQ(2U, filter_sc.size());
+  EXPECT_EQ(10, filter_sc[0][0].integer_value());
+  EXPECT_EQ(2, filter_sc[0][1].integer_value());
+  EXPECT_EQ(SqlValueType::Null, filter_sc[0][2].type());
+  EXPECT_EQ(20, filter_sc[1][0].integer_value());
+  EXPECT_EQ(1, filter_sc[1][1].integer_value());
+  EXPECT_EQ(SqlValueType::Null, filter_sc[1][2].type());
 }
 
 }  // namespace

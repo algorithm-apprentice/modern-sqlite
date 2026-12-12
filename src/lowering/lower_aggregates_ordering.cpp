@@ -734,13 +734,60 @@ LoweringResult<void> PlanLowerer::EmitHashGroupAggregateInputs(RegisterId first_
   for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
     const BoundAggregateInvocation& inv = aggregate_invocations_[inv_id.value()];
     if (inv.filter.has_value()) {
-      if (auto emitted =
-              EmitAggregateExpression(*inv.filter, RegisterId{reg_index},
-                                      lowering_internal::AggregateExpressionSource::AccessRow);
-          !emitted.has_value()) {
-        return emitted;
+      if (!zero_constant_.has_value() || !one_constant_.has_value()) {
+        return std::unexpected(InternalFailure("hash-group filter constants are unavailable"));
       }
-      ++reg_index;
+      auto filter_false = CreateLabel();
+      auto filter_done = CreateLabel();
+      if (!filter_false.has_value()) {
+        return std::unexpected(std::move(filter_false.error()));
+      }
+      if (!filter_done.has_value()) {
+        return std::unexpected(std::move(filter_done.error()));
+      }
+      // Use conditional predicate lowering so OR/AND short-circuiting matches SQLite and
+      // aggregate arguments are skipped whenever FILTER evaluates to false/NULL.
+      if (auto predicated = EmitAggregatePredicate(
+              *inv.filter, *filter_false, lowering_internal::AggregateExpressionSource::AccessRow);
+          !predicated.has_value()) {
+        return predicated;
+      }
+      const std::uint32_t filter_reg = reg_index;
+      if (auto loaded = Append(LoadConstantInstruction{
+              .constant = *one_constant_,
+              .output = RegisterId{filter_reg},
+          });
+          !loaded.has_value()) {
+        return loaded;
+      }
+      for (std::size_t i = 0U; i < inv.arguments.size(); ++i) {
+        if (auto emitted = EmitAggregateExpression(
+                inv.arguments[i], RegisterId{filter_reg + 1U + static_cast<std::uint32_t>(i)},
+                lowering_internal::AggregateExpressionSource::AccessRow);
+            !emitted.has_value()) {
+          return emitted;
+        }
+      }
+      if (auto jumped = EmitJump(*filter_done); !jumped.has_value()) {
+        return jumped;
+      }
+      if (auto bound = BindLabel(*filter_false); !bound.has_value()) {
+        return bound;
+      }
+      for (std::size_t i = 0U; i <= inv.arguments.size(); ++i) {
+        if (auto loaded = Append(LoadConstantInstruction{
+                .constant = *zero_constant_,
+                .output = RegisterId{filter_reg + static_cast<std::uint32_t>(i)},
+            });
+            !loaded.has_value()) {
+          return loaded;
+        }
+      }
+      if (auto bound = BindLabel(*filter_done); !bound.has_value()) {
+        return bound;
+      }
+      reg_index += 1U + static_cast<std::uint32_t>(inv.arguments.size());
+      continue;
     }
     for (const BoundExpressionId arg : inv.arguments) {
       if (auto emitted = EmitAggregateExpression(
