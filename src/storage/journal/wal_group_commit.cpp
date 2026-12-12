@@ -84,7 +84,7 @@ void RecordOtherWrittenPage(WalConcurrentCommitValidation& validation, PageNumbe
   if (validation.other_written_pages.size() < kMaxTrackedOtherPages) {
     try {
       validation.other_written_pages.push_back(page);
-    } catch (const std::bad_alloc&) {
+    } catch (...) {
       validation.other_written_pages_overflow = true;
       validation.other_written_pages.clear();
     }
