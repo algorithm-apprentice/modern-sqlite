@@ -5670,7 +5670,8 @@ TEST(PlanLowering, LowersGroupedAggregateModifiers) {
   const BytecodeProgram filtered =
       LowerOrThrow("SELECT name,count() FILTER (WHERE id>1) FROM items GROUP BY name", catalog);
   EXPECT_TRUE(filtered.relations().empty());
-  EXPECT_EQ(1U, filtered.sorters().size());
+  EXPECT_TRUE(filtered.sorters().empty());
+  EXPECT_EQ(1U, filtered.hash_groups().size());
 
   const BytecodeProgram ordered =
       LowerOrThrow("SELECT name,group_concat(id ORDER BY id) FROM items GROUP BY name", catalog);
@@ -12595,6 +12596,47 @@ TEST(PlanLowering, NonCoveringMultiColumnIndexCursorRegistersSingleRowIdField) {
     }
   }
   EXPECT_TRUE(found_index_cursor);
+}
+
+TEST(PlanLowering, SelectsHashGroupModeWhenEligibleAndFallsBackOtherwise) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+
+  // Eligible expression, multi-column, NOCASE, RTRIM, and FILTER queries lower to HashGroup
+  // without any sorter.
+  for (const std::string_view sql : {
+           "SELECT name, count(*), sum(id) FROM items GROUP BY name",
+           "SELECT name COLLATE NOCASE, count(*) FROM items GROUP BY name COLLATE NOCASE",
+           "SELECT name COLLATE RTRIM, sum(id) FROM items GROUP BY name COLLATE RTRIM",
+           "SELECT (id % 3), name, count(*) FILTER (WHERE id > 1) FROM items "
+           "GROUP BY (id % 3), name",
+       }) {
+    SCOPED_TRACE(sql);
+    const BytecodeProgram prog = LowerOrThrow(sql, catalog);
+    EXPECT_EQ(1U, prog.hash_groups().size());
+    EXPECT_TRUE(prog.sorters().empty());
+  }
+
+  // Non-streaming outer ORDER BY + LIMIT forces full group materialization, so HashGroup stays
+  // enabled (alongside the outer ordering capability).
+  const BytecodeProgram ordered_limit = LowerOrThrow(
+      "SELECT name, sum(id) FROM items GROUP BY name ORDER BY sum(id) DESC LIMIT 1", catalog);
+  EXPECT_EQ(1U, ordered_limit.hash_groups().size());
+
+  // Ineligible queries cleanly fall back to SortedGroup (DISTINCT, ORDER BY inside agg,
+  // bare-column MIN/MAX representative controller, LIMIT without outer ORDER BY, EXISTS/scalar).
+  for (const std::string_view sql : {
+           "SELECT name, count(DISTINCT id) FROM items GROUP BY name",
+           "SELECT name, group_concat(id ORDER BY id) FROM items GROUP BY name",
+           "SELECT name, id, min(id) FROM items GROUP BY name",
+           "SELECT name, sum(id) FROM items GROUP BY name LIMIT 1",
+           "SELECT name, sum(id) FROM items GROUP BY name ORDER BY name LIMIT 1",
+           "SELECT EXISTS(SELECT name, sum(id) FROM items GROUP BY name)",
+       }) {
+    SCOPED_TRACE(sql);
+    const BytecodeProgram prog = LowerOrThrow(sql, catalog);
+    EXPECT_TRUE(prog.hash_groups().empty());
+    EXPECT_FALSE(prog.sorters().empty());
+  }
 }
 
 }  // namespace

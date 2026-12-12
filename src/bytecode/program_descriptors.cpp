@@ -75,6 +75,19 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
     }
   }
 
+  if (!AddArrayBytes<HashGroupDescriptor>(ElementCount(input.hash_groups, measure), &total) ||
+      total > limits.maximum_owned_bytes) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+  }
+  for (const auto& hg : input.hash_groups) {
+    if (!AddArrayBytes<OrderingColumnMetadata>(ElementCount(hg.key_columns, measure), &total) ||
+        !AddArrayBytes<AggregateDescriptor>(ElementCount(hg.aggregates, measure), &total) ||
+        !AddArrayBytes<std::uint8_t>(ElementCount(hg.aggregate_has_filter, measure), &total) ||
+        total > limits.maximum_owned_bytes) {
+      return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+    }
+  }
+
   if (!AddArrayBytes<OrderingRecordDescriptor>(ElementCount(input.relations, measure), &total) ||
       total > limits.maximum_owned_bytes) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
@@ -268,6 +281,19 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
     });
   }
 
+  clone.hash_groups.reserve(input.hash_groups.size());
+  for (const auto& hg : input.hash_groups) {
+    clone.hash_groups.push_back(HashGroupDescriptor{
+        .key_columns =
+            std::vector<OrderingColumnMetadata>(hg.key_columns.begin(), hg.key_columns.end()),
+        .representative_count = hg.representative_count,
+        .aggregates = std::vector<AggregateDescriptor>(hg.aggregates.begin(), hg.aggregates.end()),
+        .aggregate_has_filter = std::vector<std::uint8_t>(hg.aggregate_has_filter.begin(),
+                                                          hg.aggregate_has_filter.end()),
+        .step_value_count = hg.step_value_count,
+    });
+  }
+
   clone.relations.reserve(input.relations.size());
   for (const auto& relation : input.relations) {
     clone.relations.push_back(OrderingRecordDescriptor{
@@ -344,6 +370,10 @@ ProgramResult<void> CheckCounts(const ProgramInput& input, const ProgramLimits& 
   if (input.top_ns.size() > limits.maximum_top_ns ||
       input.top_ns.size() > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::TopNLimitExceeded));
+  }
+  if (input.hash_groups.size() > limits.maximum_hash_groups ||
+      input.hash_groups.size() > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::HashGroupLimitExceeded));
   }
   if (input.relations.size() > limits.maximum_relations ||
       input.relations.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -694,6 +724,48 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
     if (auto checked = check_ordering_descriptor(input.top_ns[top_n_index], top_n_index);
         !checked) {
       return checked;
+    }
+  }
+  for (std::size_t hg_index = 0; hg_index < input.hash_groups.size(); ++hg_index) {
+    const HashGroupDescriptor& hg = input.hash_groups[hg_index];
+    if (hg.key_columns.empty() ||
+        hg.key_columns.size() > std::numeric_limits<std::uint32_t>::max() ||
+        hg.aggregates.size() > std::numeric_limits<std::uint32_t>::max() ||
+        hg.aggregate_has_filter.size() != hg.aggregates.size()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroupDescriptor,
+                                     ProgramError::kNoInstruction, hg_index));
+    }
+    if (auto checked = check_ordering_columns(hg.key_columns, hg_index); !checked) {
+      return checked;
+    }
+    std::size_t expected_step = hg.key_columns.size();
+    if (!CheckedAdd(static_cast<std::size_t>(hg.representative_count), &expected_step)) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroupDescriptor,
+                                     ProgramError::kNoInstruction, hg_index));
+    }
+    for (std::size_t agg_i = 0; agg_i < hg.aggregates.size(); ++agg_i) {
+      const AggregateDescriptor& agg = hg.aggregates[agg_i];
+      if (agg.function.value() >= input.symbols.size() ||
+          agg.collation.value() >= input.symbols.size()) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroupDescriptor,
+                                       ProgramError::kNoInstruction, hg_index));
+      }
+      if (hg.aggregate_has_filter[agg_i] != 0U && !CheckedAdd(std::size_t{1U}, &expected_step)) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroupDescriptor,
+                                       ProgramError::kNoInstruction, hg_index));
+      }
+      if (!CheckedAdd(static_cast<std::size_t>(agg.argument_count), &expected_step)) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroupDescriptor,
+                                       ProgramError::kNoInstruction, hg_index));
+      }
+    }
+    std::size_t expected_outputs = hg.key_columns.size();
+    if (!CheckedAdd(static_cast<std::size_t>(hg.representative_count), &expected_outputs) ||
+        !CheckedAdd(hg.aggregates.size(), &expected_outputs) ||
+        expected_outputs > std::numeric_limits<std::uint32_t>::max() ||
+        expected_step != static_cast<std::size_t>(hg.step_value_count)) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidHashGroupDescriptor,
+                                     ProgramError::kNoInstruction, hg_index));
     }
   }
   for (std::size_t relation_index = 0; relation_index < input.relations.size(); ++relation_index) {

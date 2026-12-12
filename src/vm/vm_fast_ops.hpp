@@ -224,6 +224,7 @@ enum class FastOpCode : std::uint8_t {
   CallScalar,
   CallColumnScalar,
   StepAggregate,
+  StepHashGroup,
   AddSteps,
   ResultRow,
   Halt,

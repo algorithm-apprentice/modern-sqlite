@@ -2279,6 +2279,14 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
   input.relations.push_back(OrderingDescriptor());
   input.aggregates.push_back(
       AggregateDescriptor{.function = Symbol(1), .collation = Symbol(0), .argument_count = 0});
+  input.hash_groups.push_back(HashGroupDescriptor{
+      .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+      .representative_count = 0,
+      .aggregates = {AggregateDescriptor{
+          .function = Symbol(1), .collation = Symbol(0), .argument_count = 0}},
+      .aggregate_has_filter = {std::uint8_t{0U}},
+      .step_value_count = 1,
+  });
   input.instructions.reserve(4U + caller_body.size() + body.size());
   input.instructions.push_back(LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)});
   input.instructions.insert(input.instructions.end(), caller_body.begin(), caller_body.end());
@@ -2296,7 +2304,7 @@ TEST(BytecodeProgramTest, MergesPhysicalAndPublishedNullRowsWithoutWeakeningUnpo
 }
 
 TEST(BytecodeProgramTest, AppliesPrivateOwnershipAndClosedReturnToEveryTemporaryCapability) {
-  const std::array<std::vector<Instruction>, 4> bodies{
+  const std::array<std::vector<Instruction>, 5> bodies{
       std::vector<Instruction>{OpenSorterInstruction{.sorter = Sorter(0)},
                                CloseSorterInstruction{.sorter = Sorter(0)}},
       std::vector<Instruction>{OpenTopNInstruction{.top_n = TopN(0), .bound = Reg(0)},
@@ -2307,6 +2315,8 @@ TEST(BytecodeProgramTest, AppliesPrivateOwnershipAndClosedReturnToEveryTemporary
           OpenAggregateInstruction{.aggregate = Aggregate(0)},
           FinalizeAggregateInstruction{.aggregate = Aggregate(0), .output = Reg(0)},
           CloseAggregateInstruction{.aggregate = Aggregate(0)}},
+      std::vector<Instruction>{OpenHashGroupInstruction{.hash_group = HashGroupId{0}},
+                               CloseHashGroupInstruction{.hash_group = HashGroupId{0}}},
   };
   for (const auto& body : bodies) {
     SCOPED_TRACE(InstructionKindName(InstructionKindOf(body.front())));
@@ -6215,6 +6225,141 @@ TEST(BytecodeProgramTest, MoveCreateMatchesCopyCreateAndNormalizesSnapshotRequir
   const auto rejected = BytecodeProgram::Create(std::move(invalid));
   ASSERT_FALSE(rejected.has_value());
   EXPECT_EQ(ProgramErrorCode::EmptyProgram, rejected.error().code);
+}
+
+TEST(BytecodeProgramTest, VerifiesHashGroupLifecycleAndRejectsMalformedPrograms) {
+  const auto make_valid = []() {
+    ProgramInput input;
+    input.register_count = 4;
+    input.constants.push_back(SqlValue::Integer(10));
+    input.constants.push_back(SqlValue::Integer(1));
+    input.constants.push_back(SqlValue::Integer(5));
+    input.symbols = {"BINARY", "sum"};
+    input.hash_groups.push_back(HashGroupDescriptor{
+        .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+        .representative_count = 0,
+        .aggregates = {AggregateDescriptor{
+            .function = Symbol(1),
+            .collation = Symbol(0),
+            .argument_count = 1,
+        }},
+        .aggregate_has_filter = {std::uint8_t{1U}},
+        .step_value_count = 3,
+    });
+    input.result_columns = {IntegerResultColumn("k"), IntegerResultColumn("s")};
+    input.instructions = {
+        OpenHashGroupInstruction{.hash_group = HashGroupId{0}},
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
+        LoadConstantInstruction{.constant = Constant(2), .output = Reg(2)},
+        StepHashGroupInstruction{
+            .hash_group = HashGroupId{0}, .first_value = Reg(0), .value_count = 3},
+        RewindHashGroupInstruction{.hash_group = HashGroupId{0}, .empty_target = Address(10)},
+        ReadHashGroupFieldInstruction{.hash_group = HashGroupId{0}, .field = 0, .output = Reg(2)},
+        ReadHashGroupFieldInstruction{.hash_group = HashGroupId{0}, .field = 1, .output = Reg(3)},
+        ResultRowInstruction{.first = Reg(2), .count = 2},
+        NextHashGroupInstruction{.hash_group = HashGroupId{0}, .next_target = Address(6)},
+        CloseHashGroupInstruction{.hash_group = HashGroupId{0}},
+        HaltInstruction{},
+    };
+    return input;
+  };
+
+  const auto valid = BytecodeProgram::Create(make_valid());
+  ASSERT_TRUE(valid.has_value());
+  EXPECT_EQ(1U, valid->hash_groups().size());
+  EXPECT_EQ(3U, valid->hash_group(HashGroupId{0}).step_value_count);
+  EXPECT_EQ("open_hash_group", InstructionKindName(InstructionKindOf(valid->instructions()[0])));
+  EXPECT_EQ("step_hash_group", InstructionKindName(InstructionKindOf(valid->instructions()[4])));
+  EXPECT_EQ("rewind_hash_group", InstructionKindName(InstructionKindOf(valid->instructions()[5])));
+  EXPECT_EQ("read_hash_group_field",
+            InstructionKindName(InstructionKindOf(valid->instructions()[6])));
+  EXPECT_EQ("next_hash_group", InstructionKindName(InstructionKindOf(valid->instructions()[9])));
+  EXPECT_EQ("close_hash_group", InstructionKindName(InstructionKindOf(valid->instructions()[10])));
+
+  auto empty_keys = make_valid();
+  empty_keys.hash_groups[0].key_columns.clear();
+  EXPECT_EQ(ProgramErrorCode::InvalidHashGroupDescriptor, VerifyError(empty_keys));
+
+  auto bad_step_count = make_valid();
+  bad_step_count.hash_groups[0].step_value_count = 2;
+  EXPECT_EQ(ProgramErrorCode::InvalidHashGroupDescriptor, VerifyError(bad_step_count));
+
+  auto bad_filter_len = make_valid();
+  bad_filter_len.hash_groups[0].aggregate_has_filter.clear();
+  EXPECT_EQ(ProgramErrorCode::InvalidHashGroupDescriptor, VerifyError(bad_filter_len));
+
+  auto step_before_open = make_valid();
+  step_before_open.instructions[0] =
+      LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)};
+  EXPECT_EQ(ProgramErrorCode::CapabilityNotWriting, VerifyError(step_before_open));
+
+  auto double_open = make_valid();
+  double_open.instructions.insert(double_open.instructions.begin() + 1,
+                                  OpenHashGroupInstruction{.hash_group = HashGroupId{0}});
+  std::get<RewindHashGroupInstruction>(double_open.instructions[6]).empty_target = Address(11);
+  std::get<NextHashGroupInstruction>(double_open.instructions[10]).next_target = Address(7);
+  EXPECT_EQ(ProgramErrorCode::CapabilityAlreadyOpen, VerifyError(double_open));
+
+  auto field_oob = make_valid();
+  std::get<ReadHashGroupFieldInstruction>(field_oob.instructions[7]).field = 2;
+  EXPECT_EQ(ProgramErrorCode::InvalidField, VerifyError(field_oob));
+
+  auto state_conflict = make_valid();
+  std::get<RewindHashGroupInstruction>(state_conflict.instructions[5]).empty_target = Address(6);
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, VerifyError(state_conflict));
+
+  auto close_when_closed = make_valid();
+  close_when_closed.instructions.insert(close_when_closed.instructions.begin() + 11,
+                                        CloseHashGroupInstruction{.hash_group = HashGroupId{0}});
+  EXPECT_EQ(ProgramErrorCode::CapabilityAlreadyClosed, VerifyError(close_when_closed));
+
+  // Also test ProgramBuilder hash-group helpers.
+  auto created = ProgramBuilder::Create({}, Resources(4));
+  ASSERT_TRUE(created.has_value());
+  ProgramBuilder builder = std::move(*created);
+  const auto bin = builder.AddSymbol("BINARY");
+  const auto cnt = builder.AddSymbol("count");
+  const auto c0 = builder.AddConstant(SqlValue::Integer(1));
+  ASSERT_TRUE(bin.has_value() && cnt.has_value() && c0.has_value());
+  const auto hg = builder.AddHashGroup(HashGroupDescriptor{
+      .key_columns = {OrderingColumnMetadata{.collation = *bin}},
+      .representative_count = 0,
+      .aggregates = {AggregateDescriptor{
+          .function = *cnt,
+          .collation = *bin,
+          .argument_count = 0,
+      }},
+      .aggregate_has_filter = {std::uint8_t{0U}},
+      .step_value_count = 1,
+  });
+  ASSERT_TRUE(hg.has_value());
+  const auto empty_label = builder.CreateLabel();
+  const auto row_label = builder.CreateLabel();
+  ASSERT_TRUE(empty_label.has_value() && row_label.has_value());
+  ASSERT_TRUE(builder.Append(OpenHashGroupInstruction{.hash_group = *hg}).has_value());
+  ASSERT_TRUE(
+      builder.Append(LoadConstantInstruction{.constant = *c0, .output = Reg(0)}).has_value());
+  ASSERT_TRUE(builder
+                  .Append(StepHashGroupInstruction{
+                      .hash_group = *hg, .first_value = Reg(0), .value_count = 1})
+                  .has_value());
+  ASSERT_TRUE(builder.EmitRewindHashGroup(*hg, *empty_label).has_value());
+  ASSERT_TRUE(builder.BindLabel(*row_label).has_value());
+  ASSERT_TRUE(
+      builder.Append(ReadHashGroupFieldInstruction{.hash_group = *hg, .field = 0, .output = Reg(1)})
+          .has_value());
+  ASSERT_TRUE(
+      builder.Append(ReadHashGroupFieldInstruction{.hash_group = *hg, .field = 1, .output = Reg(2)})
+          .has_value());
+  ASSERT_TRUE(builder.Append(ResultRowInstruction{.first = Reg(1), .count = 2}).has_value());
+  ASSERT_TRUE(builder.EmitNextHashGroup(*hg, *row_label).has_value());
+  ASSERT_TRUE(builder.BindLabel(*empty_label).has_value());
+  ASSERT_TRUE(builder.Append(CloseHashGroupInstruction{.hash_group = *hg}).has_value());
+  ASSERT_TRUE(builder.Append(HaltInstruction{}).has_value());
+  const auto built = std::move(builder).Build({IntegerResultColumn("k"), IntegerResultColumn("c")});
+  ASSERT_TRUE(built.has_value());
+  EXPECT_EQ(1U, built->hash_groups().size());
 }
 
 }  // namespace

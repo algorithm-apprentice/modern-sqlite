@@ -61,6 +61,9 @@ LoweringResult<void> PlanLowerer::AddGlobalAggregateDescriptors() {
       aggregate_descriptors_.size() != aggregate_invocations_.size()) {
     return std::unexpected(InternalFailure("global aggregate descriptors are unavailable"));
   }
+  if (CanUseHashGroupMode()) {
+    return {};
+  }
   if (aggregate_ != nullptr && aggregate_->strategy == PhysicalAggregateStrategy::IndexedMinMax &&
       aggregate_->min_max.has_value() &&
       aggregate_->min_max->null_strategy ==
@@ -246,6 +249,72 @@ LoweringResult<void> PlanLowerer::AddGroupedAggregateDescriptors() {
     return std::unexpected(InternalFailure("grouped aggregate descriptors are unavailable"));
   }
   if (aggregate_->strategy == PhysicalAggregateStrategy::SortedGroup) {
+    if (CanUseHashGroupMode()) {
+      const std::size_t step_count = HashGroupStepValueCount();
+      if (step_count > std::numeric_limits<std::uint32_t>::max() ||
+          aggregate_program_->group_by.size() > std::numeric_limits<std::uint32_t>::max() ||
+          aggregate_program_->representative_leaves.size() >
+              std::numeric_limits<std::uint32_t>::max()) {
+        return std::unexpected(
+            ProgramFailure(ProgramError{.code = ProgramErrorCode::OwnedBytesLimitExceeded},
+                           "hash-group descriptor exceeds bytecode field identities"));
+      }
+      HashGroupDescriptor descriptor{
+          .key_columns = {},
+          .representative_count =
+              static_cast<std::uint32_t>(aggregate_program_->representative_leaves.size()),
+          .aggregates = {},
+          .aggregate_has_filter = {},
+          .step_value_count = static_cast<std::uint32_t>(step_count),
+      };
+      descriptor.key_columns.reserve(aggregate_program_->group_by.size());
+      for (std::size_t index = 0; index < aggregate_program_->group_by.size(); ++index) {
+        const BoundGroupingTerm& term = aggregate_program_->group_by[index];
+        if (term.collation.value() >= collation_symbols_.size()) {
+          return std::unexpected(InternalFailure("hash-group key collation is unavailable"));
+        }
+        const auto delivered = std::ranges::find_if(
+            aggregate_->grouping_order, [index](const PhysicalGroupingOrderTerm& candidate) {
+              return candidate.group_term_index == index;
+            });
+        if (delivered == aggregate_->grouping_order.end()) {
+          return std::unexpected(InternalFailure("hash-group delivery metadata is incomplete"));
+        }
+        descriptor.key_columns.push_back(OrderingColumnMetadata{
+            .collation = collation_symbols_[term.collation.value()],
+            .order = delivered->order == SortOrder::Descending ? BytecodeSortOrder::Descending
+                                                               : BytecodeSortOrder::Ascending,
+            .null_placement = delivered->null_placement,
+        });
+      }
+      descriptor.aggregates.reserve(aggregate_program_->invocations.size());
+      descriptor.aggregate_has_filter.reserve(aggregate_program_->invocations.size());
+      for (const BoundAggregateInvocationId invocation_id : aggregate_program_->invocations) {
+        const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
+        if (invocation.function.value() >= aggregate_function_symbols_.size() ||
+            invocation.collation.value() >= collation_symbols_.size() ||
+            invocation.arguments.size() > std::numeric_limits<std::uint32_t>::max()) {
+          return std::unexpected(InternalFailure("hash-group aggregate descriptor is invalid"));
+        }
+        descriptor.aggregates.push_back(AggregateDescriptor{
+            .function = aggregate_function_symbols_[invocation.function.value()],
+            .collation = collation_symbols_[invocation.collation.value()],
+            .argument_count = static_cast<std::uint32_t>(invocation.arguments.size()),
+        });
+        descriptor.aggregate_has_filter.push_back(invocation.filter.has_value() ? std::uint8_t{1U}
+                                                                                : std::uint8_t{0U});
+      }
+      auto added = ConvertProgramResult(AssumeValue(builder_).AddHashGroup(std::move(descriptor)),
+                                        "unable to add grouped hash-group descriptor");
+      if (!added.has_value()) {
+        return std::unexpected(std::move(added.error()));
+      }
+      read_registers_->grouped_hash_group = *added;
+      if (HasOrdering()) {
+        return AddOrderingDescriptors();
+      }
+      return {};
+    }
     const std::size_t field_count =
         aggregate_program_->group_by.size() + grouped_retained_leaves_.size();
     if (field_count > std::numeric_limits<std::uint32_t>::max() ||
@@ -838,6 +907,7 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
           return grouped;
         }
         core.group_sorter = read_registers_->grouped_sorter;
+        core.group_hash_group = read_registers_->grouped_hash_group;
       }
       return {};
     }();

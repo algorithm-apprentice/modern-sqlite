@@ -149,6 +149,14 @@ void ProgramAnalyzer::SetTopNState(TopNId top_n, CapabilityState value) noexcept
   state[top_n_offset + top_n.value()] = static_cast<std::uint64_t>(value);
 }
 
+CapabilityState ProgramAnalyzer::HashGroupState(HashGroupId hash_group) const noexcept {
+  return static_cast<CapabilityState>(state[hash_group_offset + hash_group.value()]);
+}
+
+void ProgramAnalyzer::SetHashGroupState(HashGroupId hash_group, CapabilityState value) noexcept {
+  state[hash_group_offset + hash_group.value()] = static_cast<std::uint64_t>(value);
+}
+
 CapabilityState ProgramAnalyzer::RelationState(RelationId relation) const noexcept {
   return static_cast<CapabilityState>(state[relation_offset + relation.value()]);
 }
@@ -296,6 +304,22 @@ ProgramResult<void> ProgramAnalyzer::RequireTopNPositioned(TopNId top_n) const {
   if (TopNState(top_n) != CapabilityState::Positioned) {
     return std::unexpected(
         ErrorAt(ProgramErrorCode::CapabilityNotPositioned, instruction_index, top_n.value()));
+  }
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::RequireHashGroupWriting(HashGroupId hash_group) const {
+  if (HashGroupState(hash_group) != CapabilityState::Writing) {
+    return std::unexpected(
+        ErrorAt(ProgramErrorCode::CapabilityNotWriting, instruction_index, hash_group.value()));
+  }
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::RequireHashGroupPositioned(HashGroupId hash_group) const {
+  if (HashGroupState(hash_group) != CapabilityState::Positioned) {
+    return std::unexpected(
+        ErrorAt(ProgramErrorCode::CapabilityNotPositioned, instruction_index, hash_group.value()));
   }
   return {};
 }
@@ -561,6 +585,53 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
                                      operation.top_n.value()));
     }
     SetTopNState(operation.top_n, CapabilityState::Closed);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, OpenHashGroupInstruction>) {
+    if (HashGroupState(operation.hash_group) != CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyOpen, instruction_index,
+                                     operation.hash_group.value()));
+    }
+    SetHashGroupState(operation.hash_group, CapabilityState::Writing);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, StepHashGroupInstruction>) {
+    if (auto result = RequireHashGroupWriting(operation.hash_group); !result) {
+      return result;
+    }
+    if (auto result = RequireRange(operation.first_value, operation.value_count); !result) {
+      return result;
+    }
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, RewindHashGroupInstruction>) {
+    if (auto result = RequireHashGroupWriting(operation.hash_group); !result) {
+      return result;
+    }
+    SetHashGroupState(operation.hash_group, CapabilityState::Positioned);
+    if (auto result = Fallthrough(); !result) {
+      return result;
+    }
+    SetHashGroupState(operation.hash_group, CapabilityState::Exhausted);
+    return MergeState(operation.empty_target.value(), state);
+  } else if constexpr (std::is_same_v<Operation, ReadHashGroupFieldInstruction>) {
+    if (auto result = RequireHashGroupPositioned(operation.hash_group); !result) {
+      return result;
+    }
+    InitializeRegister(operation.output);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, NextHashGroupInstruction>) {
+    if (auto result = RequireHashGroupPositioned(operation.hash_group); !result) {
+      return result;
+    }
+    if (auto result = MergeState(operation.next_target.value(), state); !result) {
+      return result;
+    }
+    SetHashGroupState(operation.hash_group, CapabilityState::Exhausted);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, CloseHashGroupInstruction>) {
+    if (HashGroupState(operation.hash_group) == CapabilityState::Closed) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CapabilityAlreadyClosed, instruction_index,
+                                     operation.hash_group.value()));
+    }
+    SetHashGroupState(operation.hash_group, CapabilityState::Closed);
     return Fallthrough();
   } else {
     static_assert(std::is_same_v<Operation, void>);

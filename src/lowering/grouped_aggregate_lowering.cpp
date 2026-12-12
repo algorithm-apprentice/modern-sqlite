@@ -22,6 +22,9 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
   }
 
   [[nodiscard]] LoweringResult<void> Initialize() {
+    if (const auto* hash = std::get_if<HashGroupMode>(&input_.mode); hash != nullptr) {
+      return Append(OpenHashGroupInstruction{.hash_group = hash->hash_group});
+    }
     if (auto loaded = Append(LoadConstantInstruction{
             .constant = input_.zero_constant,
             .output = input_.has_group_register,
@@ -66,6 +69,9 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
   }
 
   [[nodiscard]] LoweringResult<void> EmitRow() {
+    if (const auto* hash = std::get_if<HashGroupMode>(&input_.mode); hash != nullptr) {
+      return StepHashRow(*hash);
+    }
     if (const auto* sorted = std::get_if<SortedGroupMode>(&input_.mode); sorted != nullptr) {
       return InsertSortedRow(*sorted);
     }
@@ -77,6 +83,9 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
   }
 
   [[nodiscard]] LoweringResult<void> Complete() {
+    if (const auto* hash = std::get_if<HashGroupMode>(&input_.mode); hash != nullptr) {
+      return DrainHashGroups(*hash);
+    }
     if (const auto* sorted = std::get_if<SortedGroupMode>(&input_.mode); sorted != nullptr) {
       return DrainSortedRows(*sorted);
     }
@@ -312,6 +321,175 @@ class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
       return started;
     }
     return BindLabel(*done);
+  }
+
+  [[nodiscard]] LoweringResult<void> StepHashRow(const HashGroupMode& hash) {
+    if (auto keys = EmitGroupKeys(AggregateExpressionSource::AccessRow, hash.step_first);
+        !keys.has_value()) {
+      return keys;
+    }
+    const auto key_count = static_cast<std::uint32_t>(input_.program.group_by.size());
+    for (std::size_t index = 0; index < input_.program.representative_leaves.size(); ++index) {
+      if (auto emitted = services_.EmitAggregateExpression(
+              input_.program.representative_leaves[index],
+              RegisterId{hash.step_first.value() + key_count + static_cast<std::uint32_t>(index)},
+              AggregateExpressionSource::AccessRow);
+          !emitted.has_value()) {
+        return emitted;
+      }
+    }
+    const RegisterId first_agg_input{
+        hash.step_first.value() + key_count +
+        static_cast<std::uint32_t>(input_.program.representative_leaves.size())};
+    if (auto aggs = services_.EmitHashGroupAggregateInputs(first_agg_input); !aggs.has_value()) {
+      return aggs;
+    }
+    return Append(StepHashGroupInstruction{
+        .hash_group = hash.hash_group,
+        .first_value = hash.step_first,
+        .value_count = hash.step_value_count,
+    });
+  }
+
+  [[nodiscard]] LoweringResult<void> DrainHashGroups(const HashGroupMode& hash) {
+    auto empty = CreateLabel();
+    auto row = CreateLabel();
+    if (!empty.has_value()) {
+      return std::unexpected(std::move(empty.error()));
+    }
+    if (!row.has_value()) {
+      return std::unexpected(std::move(row.error()));
+    }
+    std::optional<Label> next;
+    if (OutputMayContinue()) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      next = *label;
+    }
+    std::optional<Label> stopped;
+    if (input_.may_stop_early) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      stopped = *label;
+    }
+    auto rewound = ConvertProgramResult(input_.builder.EmitRewindHashGroup(hash.hash_group, *empty),
+                                        "unable to emit hash-group rewind");
+    if (!rewound.has_value()) {
+      return std::unexpected(std::move(rewound.error()));
+    }
+    if (auto bound = BindLabel(*row); !bound.has_value()) {
+      return bound;
+    }
+    const auto key_count = static_cast<std::uint32_t>(input_.program.group_by.size());
+    for (std::uint32_t i = 0U; i < key_count; ++i) {
+      if (auto read = Append(ReadHashGroupFieldInstruction{
+              .hash_group = hash.hash_group,
+              .field = i,
+              .output = PreviousGroup(i),
+          });
+          !read.has_value()) {
+        return read;
+      }
+    }
+    const auto rep_count = static_cast<std::uint32_t>(input_.representative_registers.size());
+    for (std::uint32_t i = 0U; i < rep_count; ++i) {
+      if (auto read = Append(ReadHashGroupFieldInstruction{
+              .hash_group = hash.hash_group,
+              .field = key_count + i,
+              .output = input_.representative_registers[i],
+          });
+          !read.has_value()) {
+        return read;
+      }
+    }
+    const auto agg_count = static_cast<std::uint32_t>(hash.aggregate_output_registers.size());
+    for (std::uint32_t i = 0U; i < agg_count; ++i) {
+      if (auto read = Append(ReadHashGroupFieldInstruction{
+              .hash_group = hash.hash_group,
+              .field = key_count + rep_count + i,
+              .output = hash.aggregate_output_registers[i],
+          });
+          !read.has_value()) {
+        return read;
+      }
+    }
+    if (next.has_value()) {
+      const Label skipped_target = *next;
+      const Label stopped_target = stopped.value_or(skipped_target);
+      if (auto emitted = services_.EmitCompletedGroupedAggregate(GroupedCompletionTargets{
+              .skipped = skipped_target,
+              .stopped = stopped_target,
+          });
+          !emitted.has_value()) {
+        return emitted;
+      }
+      if (auto bound = BindLabel(*next); !bound.has_value()) {
+        return bound;
+      }
+      auto advanced = ConvertProgramResult(input_.builder.EmitNextHashGroup(hash.hash_group, *row),
+                                           "unable to emit hash-group advance");
+      if (!advanced.has_value()) {
+        return std::unexpected(std::move(advanced.error()));
+      }
+      if (auto bound = BindLabel(*empty); !bound.has_value()) {
+        return bound;
+      }
+      if (auto closed = Append(CloseHashGroupInstruction{.hash_group = hash.hash_group});
+          !closed.has_value()) {
+        return closed;
+      }
+      if (auto completed = services_.EmitGroupedOutputCompletion(); !completed.has_value()) {
+        return completed;
+      }
+      if (stopped.has_value()) {
+        if (auto bound = BindLabel(*stopped); !bound.has_value()) {
+          return bound;
+        }
+        if (auto closed = Append(CloseHashGroupInstruction{.hash_group = hash.hash_group});
+            !closed.has_value()) {
+          return closed;
+        }
+        return services_.EmitGroupedEarlyStopCompletion(false);
+      }
+      return {};
+    }
+    // OutputMayContinue() is false (stops_after_output && !having); stopped is always allocated.
+    if (!stopped.has_value()) {
+      return std::unexpected(PlanLoweringError{
+          .code = PlanLoweringErrorCode::InternalInvariant,
+          .detail = "hash-group early-stop label is unavailable",
+      });
+    }
+    const Label stop_label = *stopped;
+    if (auto emitted = services_.EmitCompletedGroupedAggregate(GroupedCompletionTargets{
+            .skipped = stop_label,
+            .stopped = stop_label,
+        });
+        !emitted.has_value()) {
+      return emitted;
+    }
+    if (auto bound = BindLabel(stop_label); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = Append(CloseHashGroupInstruction{.hash_group = hash.hash_group});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto early = services_.EmitGroupedEarlyStopCompletion(false); !early.has_value()) {
+      return early;
+    }
+    if (auto bound = BindLabel(*empty); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = Append(CloseHashGroupInstruction{.hash_group = hash.hash_group});
+        !closed.has_value()) {
+      return closed;
+    }
+    return services_.EmitGroupedOutputCompletion();
   }
 
   [[nodiscard]] LoweringResult<void> InsertSortedRow(const SortedGroupMode& sorted) {

@@ -452,6 +452,7 @@ struct InstructionOwnership {
   std::span<std::optional<std::uint32_t>> write_cursors;
   std::span<std::optional<std::uint32_t>> sorters;
   std::span<std::optional<std::uint32_t>> top_ns;
+  std::span<std::optional<std::uint32_t>> hash_groups;
   std::span<std::optional<std::uint32_t>> relations;
   std::span<std::optional<std::uint32_t>> aggregates;
 };
@@ -554,15 +555,18 @@ inline constexpr std::uint64_t kCoroutineEnded = 4U;
 
 template <typename T>
 inline constexpr bool kIsBaseSorterOrTopNOp =
-    std::is_same_v<T, CheckTopNInstruction> || std::is_same_v<T, CloseSorterInstruction> ||
-    std::is_same_v<T, CloseTopNInstruction> || std::is_same_v<T, InsertEncodedSorterInstruction> ||
+    std::is_same_v<T, CheckTopNInstruction> || std::is_same_v<T, CloseHashGroupInstruction> ||
+    std::is_same_v<T, CloseSorterInstruction> || std::is_same_v<T, CloseTopNInstruction> ||
+    std::is_same_v<T, InsertEncodedSorterInstruction> ||
     std::is_same_v<T, InsertEncodedTopNInstruction> || std::is_same_v<T, InsertSorterInstruction> ||
-    std::is_same_v<T, InsertTopNInstruction> || std::is_same_v<T, NextSorterInstruction> ||
-    std::is_same_v<T, NextTopNInstruction> || std::is_same_v<T, OpenSorterInstruction> ||
-    std::is_same_v<T, OpenTopNInstruction> || std::is_same_v<T, ReadSorterFieldInstruction> ||
-    std::is_same_v<T, ReadTopNFieldInstruction> || std::is_same_v<T, ResetSorterInstruction> ||
-    std::is_same_v<T, ResetTopNInstruction> || std::is_same_v<T, RewindSorterInstruction> ||
-    std::is_same_v<T, RewindTopNInstruction>;
+    std::is_same_v<T, InsertTopNInstruction> || std::is_same_v<T, NextHashGroupInstruction> ||
+    std::is_same_v<T, NextSorterInstruction> || std::is_same_v<T, NextTopNInstruction> ||
+    std::is_same_v<T, OpenHashGroupInstruction> || std::is_same_v<T, OpenSorterInstruction> ||
+    std::is_same_v<T, OpenTopNInstruction> || std::is_same_v<T, ReadHashGroupFieldInstruction> ||
+    std::is_same_v<T, ReadSorterFieldInstruction> || std::is_same_v<T, ReadTopNFieldInstruction> ||
+    std::is_same_v<T, ResetSorterInstruction> || std::is_same_v<T, ResetTopNInstruction> ||
+    std::is_same_v<T, RewindHashGroupInstruction> || std::is_same_v<T, RewindSorterInstruction> ||
+    std::is_same_v<T, RewindTopNInstruction> || std::is_same_v<T, StepHashGroupInstruction>;
 
 template <typename T>
 inline constexpr bool kIsRelationOrAggregateOp =
@@ -729,6 +733,8 @@ class ProgramAnalyzer final {
   void SetSorterState(SorterId sorter, CapabilityState value) noexcept;
   [[nodiscard]] CapabilityState TopNState(TopNId top_n) const noexcept;
   void SetTopNState(TopNId top_n, CapabilityState value) noexcept;
+  [[nodiscard]] CapabilityState HashGroupState(HashGroupId hash_group) const noexcept;
+  void SetHashGroupState(HashGroupId hash_group, CapabilityState value) noexcept;
   [[nodiscard]] CapabilityState RelationState(RelationId relation) const noexcept;
   void SetRelationState(RelationId relation, CapabilityState value) noexcept;
   [[nodiscard]] AggregateCapabilityState AggregateState(AggregateId aggregate) const noexcept;
@@ -746,6 +752,8 @@ class ProgramAnalyzer final {
   [[nodiscard]] ProgramResult<void> RequireTopNOpen(TopNId top_n) const;
   [[nodiscard]] ProgramResult<void> RequireTopNWriting(TopNId top_n) const;
   [[nodiscard]] ProgramResult<void> RequireTopNPositioned(TopNId top_n) const;
+  [[nodiscard]] ProgramResult<void> RequireHashGroupWriting(HashGroupId hash_group) const;
+  [[nodiscard]] ProgramResult<void> RequireHashGroupPositioned(HashGroupId hash_group) const;
   [[nodiscard]] ProgramResult<void> RequireRelationOpen(RelationId relation) const;
   [[nodiscard]] ProgramResult<void> RequireRelationWriting(RelationId relation) const;
   [[nodiscard]] ProgramResult<void> RequireRelationPositioned(RelationId relation) const;
@@ -780,6 +788,7 @@ class ProgramAnalyzer final {
   std::size_t capability_count = 0;
   std::size_t capability_offset = 0;
   std::size_t top_n_offset = 0;
+  std::size_t hash_group_offset = 0;
   std::size_t relation_offset = 0;
   std::size_t aggregate_offset = 0;
   std::size_t coroutine_offset = 0;

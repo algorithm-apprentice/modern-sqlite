@@ -726,6 +726,34 @@ LoweringResult<void> PlanLowerer::EmitGroupedEarlyStopCompletion(bool source_row
   return Append(HaltInstruction{});
 }
 
+LoweringResult<void> PlanLowerer::EmitHashGroupAggregateInputs(RegisterId first_aggregate_input) {
+  if (aggregate_program_ == nullptr) {
+    return std::unexpected(InternalFailure("hash-group aggregate program is unavailable"));
+  }
+  std::uint32_t reg_index = first_aggregate_input.value();
+  for (const BoundAggregateInvocationId inv_id : aggregate_program_->invocations) {
+    const BoundAggregateInvocation& inv = aggregate_invocations_[inv_id.value()];
+    if (inv.filter.has_value()) {
+      if (auto emitted =
+              EmitAggregateExpression(*inv.filter, RegisterId{reg_index},
+                                      lowering_internal::AggregateExpressionSource::AccessRow);
+          !emitted.has_value()) {
+        return emitted;
+      }
+      ++reg_index;
+    }
+    for (const BoundExpressionId arg : inv.arguments) {
+      if (auto emitted = EmitAggregateExpression(
+              arg, RegisterId{reg_index}, lowering_internal::AggregateExpressionSource::AccessRow);
+          !emitted.has_value()) {
+        return emitted;
+      }
+      ++reg_index;
+    }
+  }
+  return {};
+}
+
 LoweringResult<void> PlanLowerer::EmitDistinctGuards(std::optional<Label> completion) {
   if (filter_ == nullptr || filter_->guards.empty()) {
     return {};
