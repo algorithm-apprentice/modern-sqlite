@@ -1,8 +1,13 @@
+#include <compare>
+#include <limits>
+#include <string_view>
+
 #include "vm_internal.hpp"
 
 namespace modern_sqlite {
 namespace {
 using vm_detail::BitwiseAnd;
+using vm_detail::BitwiseNot;
 using vm_detail::BitwiseOr;
 using vm_detail::DispatchResult;
 using vm_detail::RuntimeAggregate;
@@ -12,6 +17,51 @@ using vm_detail::ShiftInteger;
 using vm_detail::TruthValue;
 using vm_detail::ValueByteSize;
 using vm_detail::VmError;
+
+[[nodiscard]] constexpr bool EvaluateOrdering(std::strong_ordering ordering,
+                                              SqlComparison comparison) noexcept {
+  switch (comparison) {
+    case SqlComparison::Equal:
+    case SqlComparison::Is:
+      return ordering == std::strong_ordering::equal;
+    case SqlComparison::NotEqual:
+    case SqlComparison::IsNot:
+      return ordering != std::strong_ordering::equal;
+    case SqlComparison::Less:
+      return ordering == std::strong_ordering::less;
+    case SqlComparison::LessEqual:
+      return ordering != std::strong_ordering::greater;
+    case SqlComparison::Greater:
+      return ordering == std::strong_ordering::greater;
+    case SqlComparison::GreaterEqual:
+      return ordering != std::strong_ordering::less;
+  }
+  return false;
+}
+
+// Instructions that strictly operate on registers/epochs without touching cursors, mutating
+// pages, or invoking foreign callbacks (UDFs, collations, or virtual table methods).
+[[nodiscard]] constexpr bool IsPureValueInstruction(InstructionKind kind) noexcept {
+  switch (kind) {
+    case InstructionKind::LoadConstant:
+    case InstructionKind::LoadParameter:
+    case InstructionKind::Copy:
+    case InstructionKind::Move:
+    case InstructionKind::Unary:
+    case InstructionKind::Binary:
+    case InstructionKind::ApplyAffinity:
+    case InstructionKind::MustBeInteger:
+    case InstructionKind::RealAffinity:
+    case InstructionKind::RealStorageAffinity:
+    case InstructionKind::Cast:
+    case InstructionKind::EncodeRecord:
+    case InstructionKind::CurrentTime:
+    case InstructionKind::Once:
+      return true;
+    default:
+      return false;
+  }
+}
 }  // namespace
 
 Result<VmStep> Vm::Impl::Step() {
@@ -162,9 +212,17 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Copy), Instruction>,
           CopyInstruction>);
   static_assert(
+      std::is_same_v<
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Unary), Instruction>,
+          UnaryInstruction>);
+  static_assert(
       std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Binary),
                                                 Instruction>,
                      BinaryInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::RealAffinity), Instruction>,
+                     RealAffinityInstruction>);
   static_assert(
       std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::OpenRead),
                                                 Instruction>,
@@ -415,7 +473,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         const auto& op = std::get<CompareInstruction>(instruction);
         const SqlValue& lhs = regs[op.left.value()];
         const SqlValue& rhs = regs[op.right.value()];
-        if (lhs.type() == SqlValueType::Integer && rhs.type() == SqlValueType::Integer) {
+        const SqlValueType lt = lhs.type();
+        const SqlValueType rt = rhs.type();
+        if (lt == SqlValueType::Integer && rt == SqlValueType::Integer) {
           const std::int64_t lv = SqlValueAccess::Integer(lhs);
           const std::int64_t rv = SqlValueAccess::Integer(rhs);
           bool res = false;
@@ -444,47 +504,274 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           SqlValueAccess::SetInteger(regs[op.output.value()], res ? 1 : 0);
           continue;
         }
+        if (lt == SqlValueType::Real && rt == SqlValueType::Real) {
+          const double lv = SqlValueAccess::Real(lhs);
+          const double rv = SqlValueAccess::Real(rhs);
+          bool res = false;
+          switch (op.comparison) {
+            case SqlComparison::Equal:
+            case SqlComparison::Is:
+              res = (lv == rv);
+              break;
+            case SqlComparison::NotEqual:
+            case SqlComparison::IsNot:
+              res = (lv != rv);
+              break;
+            case SqlComparison::Less:
+              res = (lv < rv);
+              break;
+            case SqlComparison::LessEqual:
+              res = (lv <= rv);
+              break;
+            case SqlComparison::Greater:
+              res = (lv > rv);
+              break;
+            case SqlComparison::GreaterEqual:
+              res = (lv >= rv);
+              break;
+          }
+          SqlValueAccess::SetInteger(regs[op.output.value()], res ? 1 : 0);
+          continue;
+        }
+        if (lt == SqlValueType::Integer && rt == SqlValueType::Real) {
+          const std::strong_ordering ord =
+              CompareSqlIntegerAndReal(SqlValueAccess::Integer(lhs), SqlValueAccess::Real(rhs));
+          SqlValueAccess::SetInteger(regs[op.output.value()],
+                                     EvaluateOrdering(ord, op.comparison) ? 1 : 0);
+          continue;
+        }
+        if (lt == SqlValueType::Real && rt == SqlValueType::Integer) {
+          const std::strong_ordering ord =
+              CompareSqlRealAndInteger(SqlValueAccess::Real(lhs), SqlValueAccess::Integer(rhs));
+          SqlValueAccess::SetInteger(regs[op.output.value()],
+                                     EvaluateOrdering(ord, op.comparison) ? 1 : 0);
+          continue;
+        }
+        if (lt == SqlValueType::Null || rt == SqlValueType::Null) {
+          if (op.comparison == SqlComparison::Is) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], lt == rt ? 1 : 0);
+          } else if (op.comparison == SqlComparison::IsNot) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], lt != rt ? 1 : 0);
+          } else {
+            SqlValueAccess::SetNull(regs[op.output.value()]);
+          }
+          continue;
+        }
+        if (lt == SqlValueType::Text && rt == SqlValueType::Text &&
+            (op.affinity == TypeAffinity::None || op.affinity == TypeAffinity::Blob ||
+             op.affinity == TypeAffinity::Text) &&
+            resolved_collations_[op.collation.value()] == &BinaryCollation()) {
+          const std::string_view lv = SqlValueAccess::Text(lhs).bytes();
+          const std::string_view rv = SqlValueAccess::Text(rhs).bytes();
+          const int cmp = lv.compare(rv);
+          const std::strong_ordering ord = cmp < 0   ? std::strong_ordering::less
+                                           : cmp > 0 ? std::strong_ordering::greater
+                                                     : std::strong_ordering::equal;
+          SqlValueAccess::SetInteger(regs[op.output.value()],
+                                     EvaluateOrdering(ord, op.comparison) ? 1 : 0);
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::Unary: {
+        const auto& op = std::get<UnaryInstruction>(instruction);
+        const SqlValue& src = regs[op.input.value()];
+        const SqlValueType st = src.type();
+        if (st == SqlValueType::Null) {
+          SqlValueAccess::SetNull(regs[op.output.value()]);
+          continue;
+        }
+        switch (op.operation) {
+          case UnaryOperation::Negate:
+            if (st == SqlValueType::Integer) {
+              const std::int64_t v = SqlValueAccess::Integer(src);
+              if (v == std::numeric_limits<std::int64_t>::min()) {
+                SqlValueAccess::SetReal(regs[op.output.value()], -static_cast<double>(v));
+              } else {
+                SqlValueAccess::SetInteger(regs[op.output.value()], -v);
+              }
+              continue;
+            }
+            if (st == SqlValueType::Real) {
+              SqlValueAccess::SetReal(regs[op.output.value()], -SqlValueAccess::Real(src));
+              continue;
+            }
+            break;
+          case UnaryOperation::BitwiseNot:
+            if (st == SqlValueType::Integer) {
+              SqlValueAccess::SetInteger(regs[op.output.value()],
+                                         BitwiseNot(SqlValueAccess::Integer(src)));
+              continue;
+            }
+            break;
+          case UnaryOperation::LogicalNot:
+            if (st == SqlValueType::Integer) {
+              SqlValueAccess::SetInteger(regs[op.output.value()],
+                                         SqlValueAccess::Integer(src) == 0 ? 1 : 0);
+              continue;
+            }
+            if (st == SqlValueType::Real) {
+              SqlValueAccess::SetInteger(regs[op.output.value()],
+                                         SqlValueAccess::Real(src) == 0.0 ? 1 : 0);
+              continue;
+            }
+            break;
+        }
+        break;
+      }
+      case InstructionKind::RealAffinity: {
+        const auto& op = std::get<RealAffinityInstruction>(instruction);
+        const SqlValue& src = regs[op.input.value()];
+        const SqlValueType st = src.type();
+        if (st == SqlValueType::Integer) {
+          SqlValueAccess::SetReal(regs[op.output.value()],
+                                  static_cast<double>(SqlValueAccess::Integer(src)));
+          continue;
+        }
+        if (st == SqlValueType::Real) {
+          if (op.input != op.output) {
+            const std::uint8_t subtype = src.subtype();
+            SqlValueAccess::SetReal(regs[op.output.value()], SqlValueAccess::Real(src));
+            regs[op.output.value()].set_subtype(subtype);
+          }
+          continue;
+        }
+        if (st == SqlValueType::Null && !src.has_pointer()) {
+          if (op.input != op.output) {
+            const std::uint8_t subtype = src.subtype();
+            SqlValueAccess::SetNull(regs[op.output.value()]);
+            regs[op.output.value()].set_subtype(subtype);
+          }
+          continue;
+        }
+        if (op.input == op.output && (st == SqlValueType::Text || st == SqlValueType::Blob) &&
+            ValueByteSize(src) <= limits_.maximum_value_bytes) {
+          continue;
+        }
         break;
       }
       case InstructionKind::Binary: {
         const auto& op = std::get<BinaryInstruction>(instruction);
         const SqlValue& lhs = regs[op.left.value()];
         const SqlValue& rhs = regs[op.right.value()];
-        if (lhs.type() == SqlValueType::Integer && rhs.type() == SqlValueType::Integer) {
+        const SqlValueType lt = lhs.type();
+        const SqlValueType rt = rhs.type();
+        if (lt == SqlValueType::Integer && rt == SqlValueType::Integer) {
           const std::int64_t lv = SqlValueAccess::Integer(lhs);
           const std::int64_t rv = SqlValueAccess::Integer(rhs);
-          if (op.operation == BinaryOperation::Add) {
-            if (const auto r = CheckedAdd(lv, rv); r.has_value()) {
-              SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+          switch (op.operation) {
+            case BinaryOperation::Add:
+              if (const auto r = CheckedAdd(lv, rv); r.has_value()) {
+                SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+              } else {
+                SqlValueAccess::SetReal(regs[op.output.value()],
+                                        static_cast<double>(lv) + static_cast<double>(rv));
+              }
               continue;
-            }
-          } else if (op.operation == BinaryOperation::Subtract) {
-            if (const auto r = CheckedSubtract(lv, rv); r.has_value()) {
-              SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+            case BinaryOperation::Subtract:
+              if (const auto r = CheckedSubtract(lv, rv); r.has_value()) {
+                SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+              } else {
+                SqlValueAccess::SetReal(regs[op.output.value()],
+                                        static_cast<double>(lv) - static_cast<double>(rv));
+              }
               continue;
-            }
-          } else if (op.operation == BinaryOperation::Multiply) {
-            if (const auto r = CheckedMultiply(lv, rv); r.has_value()) {
-              SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+            case BinaryOperation::Multiply:
+              if (const auto r = CheckedMultiply(lv, rv); r.has_value()) {
+                SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+              } else {
+                SqlValueAccess::SetReal(regs[op.output.value()],
+                                        static_cast<double>(lv) * static_cast<double>(rv));
+              }
               continue;
-            }
-          } else if (op.operation == BinaryOperation::BitwiseAnd) {
-            SqlValueAccess::SetInteger(regs[op.output.value()], BitwiseAnd(lv, rv));
-            continue;
-          } else if (op.operation == BinaryOperation::BitwiseOr) {
-            SqlValueAccess::SetInteger(regs[op.output.value()], BitwiseOr(lv, rv));
-            continue;
-          } else if (op.operation == BinaryOperation::ShiftLeft) {
-            SqlValueAccess::SetInteger(
-                regs[op.output.value()],
-                ShiftInteger(ShiftArguments{.value = lv, .count = rv}, true));
-            continue;
-          } else if (op.operation == BinaryOperation::ShiftRight) {
-            SqlValueAccess::SetInteger(
-                regs[op.output.value()],
-                ShiftInteger(ShiftArguments{.value = lv, .count = rv}, false));
-            continue;
+            case BinaryOperation::Divide:
+              if (rv == 0) {
+                SqlValueAccess::SetNull(regs[op.output.value()]);
+              } else if (lv == std::numeric_limits<std::int64_t>::min() && rv == -1) {
+                SqlValueAccess::SetReal(regs[op.output.value()],
+                                        static_cast<double>(lv) / static_cast<double>(rv));
+              } else {
+                SqlValueAccess::SetInteger(regs[op.output.value()], lv / rv);
+              }
+              continue;
+            case BinaryOperation::Remainder:
+              if (rv == 0) {
+                SqlValueAccess::SetNull(regs[op.output.value()]);
+              } else {
+                const std::int64_t rem =
+                    (lv == std::numeric_limits<std::int64_t>::min() && rv == -1) ? 0 : (lv % rv);
+                SqlValueAccess::SetInteger(regs[op.output.value()], rem);
+              }
+              continue;
+            case BinaryOperation::BitwiseAnd:
+              SqlValueAccess::SetInteger(regs[op.output.value()], BitwiseAnd(lv, rv));
+              continue;
+            case BinaryOperation::BitwiseOr:
+              SqlValueAccess::SetInteger(regs[op.output.value()], BitwiseOr(lv, rv));
+              continue;
+            case BinaryOperation::ShiftLeft:
+              SqlValueAccess::SetInteger(
+                  regs[op.output.value()],
+                  ShiftInteger(ShiftArguments{.value = lv, .count = rv}, true));
+              continue;
+            case BinaryOperation::ShiftRight:
+              SqlValueAccess::SetInteger(
+                  regs[op.output.value()],
+                  ShiftInteger(ShiftArguments{.value = lv, .count = rv}, false));
+              continue;
+            case BinaryOperation::LogicalAnd:
+              SqlValueAccess::SetInteger(regs[op.output.value()], (lv != 0 && rv != 0) ? 1 : 0);
+              continue;
+            case BinaryOperation::LogicalOr:
+              SqlValueAccess::SetInteger(regs[op.output.value()], (lv != 0 || rv != 0) ? 1 : 0);
+              continue;
+            case BinaryOperation::Concatenate:
+              break;
           }
+        } else if ((lt == SqlValueType::Real || lt == SqlValueType::Integer) &&
+                   (rt == SqlValueType::Real || rt == SqlValueType::Integer)) {
+          const double lv = (lt == SqlValueType::Real)
+                                ? SqlValueAccess::Real(lhs)
+                                : static_cast<double>(SqlValueAccess::Integer(lhs));
+          const double rv = (rt == SqlValueType::Real)
+                                ? SqlValueAccess::Real(rhs)
+                                : static_cast<double>(SqlValueAccess::Integer(rhs));
+          switch (op.operation) {
+            case BinaryOperation::Add:
+              SqlValueAccess::SetReal(regs[op.output.value()], lv + rv);
+              continue;
+            case BinaryOperation::Subtract:
+              SqlValueAccess::SetReal(regs[op.output.value()], lv - rv);
+              continue;
+            case BinaryOperation::Multiply:
+              SqlValueAccess::SetReal(regs[op.output.value()], lv * rv);
+              continue;
+            case BinaryOperation::Divide:
+              if (rv == 0.0) {
+                SqlValueAccess::SetNull(regs[op.output.value()]);
+              } else {
+                SqlValueAccess::SetReal(regs[op.output.value()], lv / rv);
+              }
+              continue;
+            case BinaryOperation::LogicalAnd:
+              SqlValueAccess::SetInteger(regs[op.output.value()], (lv != 0.0 && rv != 0.0) ? 1 : 0);
+              continue;
+            case BinaryOperation::LogicalOr:
+              SqlValueAccess::SetInteger(regs[op.output.value()], (lv != 0.0 || rv != 0.0) ? 1 : 0);
+              continue;
+            case BinaryOperation::Remainder:
+            case BinaryOperation::Concatenate:
+            case BinaryOperation::BitwiseAnd:
+            case BinaryOperation::BitwiseOr:
+            case BinaryOperation::ShiftLeft:
+            case BinaryOperation::ShiftRight:
+              break;
+          }
+        } else if ((lt == SqlValueType::Null || rt == SqlValueType::Null) &&
+                   op.operation != BinaryOperation::LogicalAnd &&
+                   op.operation != BinaryOperation::LogicalOr) {
+          SqlValueAccess::SetNull(regs[op.output.value()]);
+          continue;
         }
         break;
       }
@@ -1479,10 +1766,12 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     if (!result.has_value()) {
       return fail_step(std::move(result.error()));
     }
-    if (kind != InstructionKind::ReadField && kind != InstructionKind::ReadRowId) {
-      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+    if (!IsPureValueInstruction(kind)) {
+      if (kind != InstructionKind::ReadField && kind != InstructionKind::ReadRowId) {
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+      }
+      SyncExternalCursorInvalidation();
     }
-    SyncExternalCursorInvalidation();
     if (result->has_value()) {
       flush_counters();
       step_out = **result;

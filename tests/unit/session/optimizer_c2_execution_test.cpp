@@ -785,5 +785,123 @@ TEST(OptimizerC2ExecutionTest, StreamingIndexInScanWithRangeBoundsInCompoundAndD
       (std::vector<std::int64_t>{99}));
 }
 
+TEST(OptimizerC2ExecutionTest, VmHotExpressionDispatchSemantics) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE expr_t("
+          "  id INTEGER PRIMARY KEY, i1 INTEGER, i2 INTEGER, r1 REAL, r2 REAL, "
+          "  t1 TEXT, t2 TEXT, num_col NUMERIC);"
+          "INSERT INTO expr_t VALUES "
+          "  (1, 9223372036854775807, 1, 1.5, 2.5, 'abc', 'abd', '010'),"
+          "  (2, -9223372036854775808, -1, 1e308, 0.0, 'ABC', 'abc', '10'),"
+          "  (3, 9007199254740993, 0, 9007199254740992.0, -0.0, 'same', 'same', '20'),"
+          "  (4, NULL, 7, NULL, 3.0, NULL, 'z', NULL);");
+
+  const auto query_text = [&](std::string_view sql) -> std::vector<std::string> {
+    std::vector<std::string> rows;
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return rows;
+    }
+    WriteStatement& st = *prep->statement;
+    while (true) {
+      auto step = st.Step();
+      EXPECT_TRUE(step.has_value()) << sql;
+      if (!step.has_value() || *step != WriteStep::Row) {
+        break;
+      }
+      std::string line;
+      for (std::size_t c = 0; c < st.row().size(); ++c) {
+        if (c > 0) {
+          line += "|";
+        }
+        const SqlValue& v = st.row()[c];
+        switch (v.type()) {
+          case SqlValueType::Null:
+            line += "NULL";
+            break;
+          case SqlValueType::Integer:
+            line += "I:" + std::to_string(*v.integer_value());
+            break;
+          case SqlValueType::Real: {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "R:%.12g", *v.real_value());
+            line += buf;
+            break;
+          }
+          case SqlValueType::Text:
+            line += "T:" + std::string(v.text_value()->bytes());
+            break;
+          case SqlValueType::Blob:
+            line += "B";
+            break;
+        }
+      }
+      rows.push_back(std::move(line));
+    }
+    EXPECT_TRUE(st.Finalize().has_value());
+    return rows;
+  };
+
+  // Integer overflow (+, -, *, /, %), div-by-zero, and unary negation of INT64_MIN.
+  EXPECT_EQ(query_text("SELECT id, typeof(i1 + i2), typeof(i1 - (-i2)), typeof(i1 * 2), "
+                       "typeof(i1 * i2), typeof(i1 / i2), i1 % i2, typeof(-i1) "
+                       "FROM expr_t ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|T:real|T:real|T:real|T:integer|T:integer|I:0|T:integer",
+                "I:2|T:real|T:real|T:real|T:real|T:real|I:0|T:real",
+                "I:3|T:integer|T:integer|T:integer|T:integer|T:null|NULL|T:integer",
+                "I:4|T:null|T:null|T:null|T:null|T:null|NULL|T:null",
+            }));
+
+  // Real arithmetic, +0.0/-0.0 division -> NULL, Inf - Inf (NaN) -> NULL, mixed Int/Real,
+  // and repeated ReadField + RealAffinity within the same row (verifying fast_row_epoch_).
+  EXPECT_EQ(query_text("SELECT id, (r1 + r2) * (r1 - r2), r1 / r2, (r1 * r1) - (r1 * r1), "
+                       "typeof(r1 + i2) FROM expr_t ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|R:-4|R:0.6|R:0|T:real",
+                "I:2|R:inf|NULL|NULL|T:real",
+                "I:3|R:8.11296384146e+31|NULL|R:0|T:real",
+                "I:4|NULL|NULL|NULL|T:null",
+            }));
+
+  // 64-bit integer vs 53-bit double exact comparison, NULL IS/IS NOT/=, and Text BINARY (incl.
+  // unsigned bytes >= 0x80 and embedded NUL) vs NOCASE vs TEXT/NUMERIC affinity comparisons.
+  EXPECT_EQ(query_text("SELECT id, i1 > r1, r1 < i1, i1 IS NULL, i1 IS NOT NULL, i1 = NULL, "
+                       "t1 < t2, t1 = t2 COLLATE NOCASE, num_col = '10' FROM expr_t ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|I:1|I:1|I:0|I:1|NULL|I:1|I:0|I:1",
+                "I:2|I:0|I:0|I:0|I:1|NULL|I:1|I:1|I:1",
+                "I:3|I:1|I:1|I:0|I:1|NULL|I:0|I:1|I:0",
+                "I:4|NULL|NULL|I:1|I:0|NULL|NULL|NULL|NULL",
+            }));
+  ExecSql(db,
+          "CREATE TABLE txt_cmp(id INTEGER PRIMARY KEY, t TEXT, a BLOB);"
+          "INSERT INTO txt_cmp VALUES "
+          "  (1, '10', '010'),"
+          "  (2, char(127), char(128)),"
+          "  (3, 'a' || char(0) || 'b', 'a' || char(0) || 'c');");
+  EXPECT_EQ(query_text("SELECT id, t = 10, t < a, t = a COLLATE BINARY FROM txt_cmp ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|I:1|I:0|I:0",
+                "I:2|I:0|I:1|I:0",
+                "I:3|I:0|I:1|I:0",
+            }));
+
+  // Unary BitwiseNot / LogicalNot and LogicalAnd / LogicalOr 3-valued truth semantics.
+  EXPECT_EQ(query_text("SELECT id, ~i2, NOT i2, NOT r2, (i2 AND NULL), (i2 OR NULL), "
+                       "(r2 AND i2), (r2 OR i2) FROM expr_t ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|I:-2|I:0|I:0|NULL|I:1|I:1|I:1",
+                "I:2|I:0|I:0|I:1|NULL|I:1|I:0|I:1",
+                "I:3|I:-1|I:1|I:1|I:0|NULL|I:0|I:0",
+                "I:4|I:-8|I:0|I:0|NULL|I:1|I:1|I:1",
+            }));
+}
+
 }  // namespace
 }  // namespace modern_sqlite
