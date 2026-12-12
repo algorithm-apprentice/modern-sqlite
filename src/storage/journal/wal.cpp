@@ -264,6 +264,7 @@ void Wal::Detach() noexcept {
                          SharedMemoryLockMode::Shared);
       read_lock_ = -1;
     }
+    ReleaseGroupCommitQueue();
     shm_regions_.clear();
     heap_shm_regions_.clear();
     heap_wal_fingerprint_.reset();
@@ -275,6 +276,7 @@ void Wal::Detach() noexcept {
       [[maybe_unused]] const auto unlocked = db_file_.Unlock(DatabaseLock::None);
     }
   } catch (...) {
+    ReleaseGroupCommitQueue();
     shm_regions_.clear();
     heap_shm_regions_.clear();
     heap_wal_fingerprint_.reset();
@@ -334,6 +336,7 @@ Status Wal::EnterHeapShmMode() {
       return locked;
     }
   }
+  ReleaseGroupCommitQueue();
   [[maybe_unused]] const auto unmapped = db_file_.UnmapSharedMemory(SharedMemoryUnmapMode::Keep);
   heap_shm_mode_ = true;
   return {};
@@ -2273,6 +2276,7 @@ Status Wal::Close(bool sync_on_close, SyncMode sync_mode) {
   }
 
   wal_file_.reset();
+  ReleaseGroupCommitQueue();
   shm_regions_.clear();
   heap_shm_regions_.clear();
   heap_wal_fingerprint_.reset();

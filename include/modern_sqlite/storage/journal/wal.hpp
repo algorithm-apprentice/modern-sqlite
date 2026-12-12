@@ -35,6 +35,33 @@ struct WalConcurrentCommitValidation {
   std::vector<PageNumber> other_written_pages{};
 };
 
+struct WalGroupCommitStats {
+  std::uint64_t batches_committed = 0;
+  std::uint64_t transactions_committed = 0;
+  std::uint64_t syncs_performed = 0;
+  std::uint64_t max_batch_size = 0;
+};
+
+struct WalConcurrentGroupCommitRequest {
+  std::span<const WalFrameWrite> frames;
+  const PageBitvec* touched_pages = nullptr;
+  bool read_page1 = false;
+  bool dirty_page1 = false;
+  bool image_size_changed = false;
+  std::uint32_t snapshot_page_count = 0;
+  std::uint32_t current_page_count = 0;
+  std::optional<SyncMode> sync_mode = std::nullopt;
+  const BusyHandler* busy_handler = nullptr;
+  const std::atomic<bool>* interrupt_flag = nullptr;
+};
+
+struct WalConcurrentGroupCommitResult {
+  bool committed = false;
+  bool fallback_solo = false;
+  WalConcurrentCommitValidation validation{};
+  std::uint32_t commit_page_count = 0;
+};
+
 struct WalSavepoint {
   std::uint32_t max_frame = 0;
   std::uint32_t page_count = 0;
@@ -75,6 +102,9 @@ class Wal final {
   [[nodiscard]] Result<WalConcurrentCommitValidation> BeginConcurrentCommit(
       const PageBitvec* touched_pages, bool read_page1, bool dirty_page1, bool image_size_changed,
       std::uint32_t snapshot_page_count);
+  [[nodiscard]] Result<WalConcurrentGroupCommitResult> CommitConcurrentGrouped(
+      const WalConcurrentGroupCommitRequest& request);
+  [[nodiscard]] WalGroupCommitStats group_commit_stats() const noexcept;
   [[nodiscard]] Status AbortConcurrentCommit();
   [[nodiscard]] Status UndoConcurrentCommit();
   [[nodiscard]] Status EndWriteTransaction();
@@ -194,6 +224,10 @@ class Wal final {
   void CacheHeaderWords() noexcept;
   [[nodiscard]] bool LiveHeaderMatchesCached(std::size_t copy_index) const noexcept;
 
+  struct GroupCommitQueue;
+  [[nodiscard]] std::shared_ptr<GroupCommitQueue> EnsureGroupCommitQueue();
+  void ReleaseGroupCommitQueue() noexcept;
+
   Vfs& vfs_;
   File& db_file_;
   std::string wal_path_;
@@ -215,6 +249,8 @@ class Wal final {
   std::vector<ByteBuffer> heap_shm_regions_;
   std::vector<MutableByteView> shm_regions_;
   ByteBuffer frame_write_scratch_;
+  std::shared_ptr<GroupCommitQueue> group_commit_queue_;
+  std::uintptr_t group_commit_key_ = 0U;
 };
 
 }  // namespace modern_sqlite

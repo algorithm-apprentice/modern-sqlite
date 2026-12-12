@@ -746,6 +746,170 @@ Status Pager::CommitWalConcurrent() try {
   const PageBitvec* const touched =
       concurrent_touched_pages_.has_value() ? &*concurrent_touched_pages_ : nullptr;
 
+  const bool group_eligible = !wal_->heap_shm_mode() && !dirty_page1 && !image_size_changed_ &&
+                              current_header_.has_value() &&
+                              current_header_->write_version() == 2U &&
+                              current_header_->read_version() == 2U &&
+                              current_header_->header_page_count() == current_page_count_;
+  if (group_eligible) {
+    constexpr std::size_t kSmallCommitPages = 16U;
+    std::array<std::optional<PageCache::Pin>, kSmallCommitPages> small_pins{};
+    std::size_t small_count = 0U;
+    std::vector<PageCache::Pin> large_pins;
+
+    while (const auto candidate = cache_->writeback_candidate()) {
+      std::optional<PageCache::Pin> fast_pin =
+          cache_->TryLookupExclusiveFast(candidate->page_number);
+      if (!fast_pin.has_value()) {
+        auto pin = cache_->LookupExclusive(candidate->page_number);
+        if (!pin.has_value()) {
+          return std::unexpected(std::move(pin.error()));
+        }
+        if (!pin->has_value()) {
+          return std::unexpected(Internal("dirty WAL commit page is absent from cache"));
+        }
+        fast_pin = std::move(*pin);
+      }
+      if (large_pins.empty() && small_count < kSmallCommitPages) {
+        small_pins[small_count++].emplace(std::move(*fast_pin));
+      } else {
+        if (large_pins.empty()) {
+          large_pins.reserve(std::max<std::size_t>(cache_->dirty_page_count(), kSmallCommitPages));
+          for (std::size_t i = 0U; i < small_count; ++i) {
+            large_pins.push_back(std::move(*small_pins[i]));
+            small_pins[i].reset();
+          }
+          small_count = 0U;
+        }
+        large_pins.push_back(std::move(*fast_pin));
+      }
+    }
+
+    const std::size_t collected = large_pins.empty() ? small_count : large_pins.size();
+    if (cache_->dirty_page_count() > collected) {
+      return std::unexpected(Busy("dirty pages remain pinned during WAL commit"));
+    }
+
+    if (collected > 0U) {
+      std::array<WalFrameWrite, kSmallCommitPages> small_frames{};
+      std::vector<WalFrameWrite> large_frames;
+      std::span<const WalFrameWrite> frame_span;
+      if (large_pins.empty()) {
+        for (std::size_t i = 0U; i < small_count; ++i) {
+          small_frames[i] = WalFrameWrite{
+              .page_number = (*small_pins[i])->page_number(),
+              .bytes = (*small_pins[i])->bytes(),
+          };
+        }
+        if (small_count > 1U) {
+          std::sort(small_frames.begin(),
+                    small_frames.begin() + static_cast<std::ptrdiff_t>(small_count),
+                    [](const WalFrameWrite& lhs, const WalFrameWrite& rhs) noexcept {
+                      return lhs.page_number < rhs.page_number;
+                    });
+        }
+        frame_span = std::span<const WalFrameWrite>{small_frames.data(), small_count};
+      } else {
+        std::ranges::sort(large_pins, [](const PageCache::Pin& lhs, const PageCache::Pin& rhs) {
+          return lhs->page_number() < rhs->page_number();
+        });
+        large_frames.reserve(large_pins.size());
+        for (const PageCache::Pin& pin : large_pins) {
+          large_frames.push_back(WalFrameWrite{
+              .page_number = pin->page_number(),
+              .bytes = pin->bytes(),
+          });
+        }
+        frame_span = large_frames;
+      }
+
+      const WalConcurrentGroupCommitRequest req{
+          .frames = frame_span,
+          .touched_pages = touched,
+          .read_page1 = concurrent_read_page1_,
+          .dirty_page1 = false,
+          .image_size_changed = false,
+          .snapshot_page_count = transaction_start_page_count_,
+          .current_page_count = current_page_count_,
+          .sync_mode = WalCommitSyncMode(),
+          .busy_handler = busy_handler_ ? &busy_handler_ : nullptr,
+          .interrupt_flag = interrupt_flag_,
+      };
+      auto grouped = wal_->CommitConcurrentGrouped(req);
+      if (!grouped.has_value()) {
+        return std::unexpected(std::move(grouped.error()));
+      }
+      if (grouped->committed) {
+        if (large_pins.empty()) {
+          for (std::size_t i = 0U; i < small_count; ++i) {
+            if ((*small_pins[i])->dirty()) {
+              auto clean = small_pins[i]->MarkClean();
+              if (!clean.has_value()) {
+                return EnterError(std::move(clean.error()));
+              }
+            }
+            small_pins[i].reset();
+          }
+        } else {
+          for (PageCache::Pin& pin : large_pins) {
+            if (pin->dirty()) {
+              auto clean = pin.MarkClean();
+              if (!clean.has_value()) {
+                return EnterError(std::move(clean.error()));
+              }
+            }
+          }
+          large_pins.clear();
+        }
+
+        write_attempt_sealed_ = true;
+        AdvanceWriteTransactionGeneration();
+        wal_savepoints_.clear();
+        concurrent_savepoints_.clear();
+        if (wal_auto_checkpoint_frames_ > 0U && wal_->max_frame() >= wal_auto_checkpoint_frames_) {
+          wal_needs_auto_checkpoint_ = true;
+        } else if (!wal_main_db_nonempty_) {
+          const auto db_size = file_->Size();
+          if (db_size.has_value()) {
+            if (db_size->value() == 0U) {
+              wal_needs_auto_checkpoint_ = true;
+            } else {
+              wal_main_db_nonempty_ = true;
+            }
+          }
+        }
+        const WalConcurrentCommitValidation& validation = grouped->validation;
+        if (validation.other_committed) {
+          bool discard_fallback = validation.other_written_pages_overflow;
+          if (!discard_fallback) {
+            for (const PageNumber pg : validation.other_written_pages) {
+              if (const Status disc = cache_->Discard(pg); !disc.has_value()) {
+                discard_fallback = true;
+                break;
+              }
+            }
+          }
+          if (discard_fallback) {
+            static_cast<void>(cache_->ReclaimClean());
+          }
+          ++data_version_;
+          current_page_count_ = grouped->commit_page_count;
+        }
+        if (current_header_.has_value()) {
+          last_change_token_ = current_header_->change_token_;
+          wal_cached_header_ = current_header_;
+          wal_cached_page_count_ = current_page_count_;
+          wal_snapshot_valid_ = true;
+        }
+        ResetWriteState();
+        DisarmConcurrentTransaction();
+        state_ = PagerState::Reader;
+        return {};
+      }
+      // grouped->fallback_solo == true: drop pins and fall through to solo commit path.
+    }
+  }
+
   std::uint32_t busy_attempts = 0U;
   std::uint32_t spin_attempts = 0U;
   constexpr std::uint32_t kMaxLockYieldSpins = 32U;
