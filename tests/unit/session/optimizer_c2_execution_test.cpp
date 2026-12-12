@@ -1532,5 +1532,296 @@ TEST(OptimizerC2ExecutionTest, VmEphemeralTextAndBlobBorrowSemantics) {
   EXPECT_EQ(query_text("SELECT SUBSTR(tag, 1, 5) FROM eb ORDER BY tag DESC LIMIT 1;"), "ovf_m");
 }
 
+TEST(OptimizerC2ExecutionTest, SubqueryAutomaticHashJoinDirectBuildAndParity) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  auto query_text_col = [&](std::string_view sql, std::size_t col = 0) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return out;
+    }
+    WriteStatement& st = *prep->statement;
+    while (true) {
+      auto step = st.Step();
+      EXPECT_TRUE(step.has_value()) << sql << " -> " << step.error().message();
+      if (!step.has_value() || *step == WriteStep::Done) {
+        break;
+      }
+      const SqlValue& v = st.row()[col];
+      if (v.type() == SqlValueType::Null) {
+        out.emplace_back("<NULL>");
+      } else if (v.type() == SqlValueType::Integer) {
+        out.push_back(std::to_string(*v.integer_value()));
+      } else if (v.type() == SqlValueType::Real) {
+        out.push_back(std::to_string(*v.real_value()));
+      } else if (v.type() == SqlValueType::Text) {
+        out.emplace_back(v.text_value()->bytes());
+      } else {
+        out.emplace_back("<BLOB>");
+      }
+    }
+    EXPECT_TRUE(st.Finalize().has_value());
+    return out;
+  };
+
+  auto has_automatic_subquery_plan = [&](std::string_view sql) -> bool {
+    const std::string eqp = "EXPLAIN QUERY PLAN " + std::string{sql};
+    for (const std::string& detail : query_text_col(eqp, 3)) {
+      if (detail.find("SUBQUERY") != std::string::npos &&
+          detail.find("USING AUTOMATIC") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  ExecSql(db,
+          "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT, grp INT);"
+          "CREATE TABLE orders(id INTEGER PRIMARY KEY, cust_id INT, grp INT, amt INT, flag INT);"
+          "CREATE TABLE empty_tbl(id INTEGER PRIMARY KEY);"
+          "INSERT INTO customers VALUES (1, 'Alice', 1), (2, 'Bob', 1), (3, 'Carol', 2), "
+          "  (4, 'Dave', 2), (5, NULL, 3);"
+          "INSERT INTO orders VALUES "
+          "  (10, 1, 1, 100, 1), (11, 1, 1, 50, 0), (12, 2, 1, 200, 1), "
+          "  (13, 3, 2, 300, 1), (14, 3, 2, 40, 1), (15, NULL, 3, 77, 1);");
+
+  // 1. LEFT JOIN to grouped CTE fires AutomaticIndex (HashJoin) on SUBQUERY & handles NULLs.
+  constexpr std::string_view kLeftGroupedSql =
+      "WITH totals AS (SELECT cust_id, SUM(amt) AS s, COUNT(*) AS n FROM orders GROUP BY cust_id) "
+      "SELECT c.id || ':' || COALESCE(t.s, -1) || ':' || COALESCE(t.n, 0) "
+      "FROM customers c LEFT JOIN totals t ON c.id = t.cust_id ORDER BY c.id;";
+  EXPECT_TRUE(has_automatic_subquery_plan(kLeftGroupedSql));
+  EXPECT_EQ(query_text_col(kLeftGroupedSql),
+            (std::vector<std::string>{"1:150:2", "2:200:1", "3:340:2", "4:-1:0", "5:-1:0"}));
+
+  // 2. Empty build CTE (LEFT JOIN preserves all left rows; INNER JOIN returns empty) & empty probe.
+  EXPECT_EQ(
+      query_text_col(
+          "WITH empty_cte AS (SELECT cust_id, SUM(amt) AS s FROM orders WHERE amt < 0 GROUP BY "
+          "cust_id) "
+          "SELECT c.id || ':' || COALESCE(e.s, -1) FROM customers c "
+          "LEFT JOIN empty_cte e ON c.id = e.cust_id ORDER BY c.id;"),
+      (std::vector<std::string>{"1:-1", "2:-1", "3:-1", "4:-1", "5:-1"}));
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "WITH totals AS (SELECT cust_id, SUM(amt) AS s FROM orders GROUP BY cust_id) "
+                  "SELECT COUNT(*) FROM empty_tbl e JOIN totals t ON e.id = t.cust_id;"),
+      (std::vector<std::int64_t>{0}));
+
+  // 3. CTE x CTE equi-join + MATERIALIZED CTE + duplicate build keys + multi-key + IS NULL match.
+  constexpr std::string_view kCteJoinCteSql =
+      "WITH a AS (SELECT cust_id, SUM(amt) AS s FROM orders GROUP BY cust_id), "
+      "     b AS (SELECT cust_id, COUNT(*) AS c FROM orders WHERE flag = 1 GROUP BY cust_id) "
+      "SELECT a.cust_id || ':' || a.s || ':' || b.c "
+      "FROM a JOIN b ON a.cust_id = b.cust_id ORDER BY a.cust_id;";
+  EXPECT_TRUE(has_automatic_subquery_plan(kCteJoinCteSql));
+  EXPECT_EQ(query_text_col(kCteJoinCteSql),
+            (std::vector<std::string>{"1:150:1", "2:200:1", "3:340:2"}));
+
+  // Duplicate keys in build CTE MUST NOT be deduplicated!
+  EXPECT_EQ(
+      query_text_col("WITH dup AS MATERIALIZED (SELECT cust_id, amt FROM orders) "
+                     "SELECT c.id || ':' || d.amt FROM customers c JOIN dup d ON c.id = d.cust_id "
+                     "ORDER BY c.id, d.amt;"),
+      (std::vector<std::string>{"1:50", "1:100", "2:200", "3:40", "3:300"}));
+
+  // Multi-column join key + IS NULL matching.
+  EXPECT_EQ(query_text_col("WITH sub AS MATERIALIZED (SELECT cust_id, grp, amt FROM orders) "
+                           "SELECT c.id || ':' || COALESCE(s.amt, -1) "
+                           "FROM customers c JOIN sub s ON c.grp = s.grp AND c.id IS s.cust_id "
+                           "ORDER BY c.id, s.amt;"),
+            (std::vector<std::string>{"1:50", "1:100", "2:200", "3:40", "3:300"}));
+  EXPECT_EQ(QueryIntCol(
+                db,
+                "WITH lhs AS MATERIALIZED (SELECT cust_id AS k FROM orders WHERE cust_id IS NULL),"
+                "     rhs AS MATERIALIZED (SELECT cust_id AS k, amt FROM orders) "
+                "SELECT SUM(rhs.amt) FROM lhs JOIN rhs ON lhs.k IS rhs.k;"),
+            (std::vector<std::int64_t>{77}));
+
+  // 4. Mixed affinity + typeof() preservation (build_key_affinity != None keeps uncoerced
+  // payload!).
+  constexpr std::string_view kMixedNumSql =
+      "WITH s AS MATERIALIZED ("
+      "  SELECT CASE WHEN id = 10 THEN '01' ELSE CAST(cust_id AS TEXT) END AS sid, amt AS v "
+      "  FROM orders WHERE id IN (10, 12)"
+      ") "
+      "SELECT c.id || ':' || COALESCE(s.sid, '<NULL>') || ':' || typeof(s.sid) || ':' || "
+      "       COALESCE(s.v, -1) "
+      "FROM customers c LEFT JOIN s ON c.id = s.sid WHERE c.id <= 3 ORDER BY c.id;";
+  EXPECT_TRUE(has_automatic_subquery_plan(kMixedNumSql));
+  EXPECT_EQ(query_text_col(kMixedNumSql),
+            (std::vector<std::string>{"1:01:text:100", "2:2:text:200", "3:<NULL>:null:-1"}));
+
+  // TEXT catalog column = untyped subquery expression (preserves typeof = 'integer' in payload!).
+  ExecSql(db,
+          "CREATE TABLE tcodes(code TEXT, label TEXT);"
+          "INSERT INTO tcodes VALUES ('1', 'one'), ('2', 'two');");
+  constexpr std::string_view kTextEqNoneSql =
+      "WITH nums AS MATERIALIZED (SELECT cust_id + 0 AS k FROM orders WHERE id IN (10, 12)) "
+      "SELECT t.code || ':' || n.k || ':' || typeof(n.k) "
+      "FROM tcodes t LEFT JOIN nums n ON t.code = n.k ORDER BY t.code;";
+  EXPECT_TRUE(has_automatic_subquery_plan(kTextEqNoneSql));
+  EXPECT_EQ(query_text_col(kTextEqNoneSql),
+            (std::vector<std::string>{"1:1:integer", "2:2:integer"}));
+
+  // Ambiguous TEXT=NONE edge case: UNION ALL mixing TEXT column + abs(1) joined to 1.0 (untyped).
+  // SQLite compares 1 == 1.0 as numeric -> TRUE (must NOT falsely coerce to '1' != '1.0'!).
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "WITH a AS MATERIALIZED (SELECT 1.0 AS v), "
+                  "     b AS MATERIALIZED (SELECT code AS x FROM tcodes UNION ALL SELECT abs(1)) "
+                  "SELECT COUNT(*) FROM a LEFT JOIN b ON a.v = b.x WHERE b.x IS NOT NULL;"),
+      (std::vector<std::int64_t>{1}));
+
+  // 5. Build-side construction_predicates (outer WHERE / LEFT ON + outer GROUP BY).
+  EXPECT_EQ(query_text_col("WITH sub AS MATERIALIZED (SELECT cust_id, amt, flag FROM orders) "
+                           "SELECT c.grp || ':' || SUM(sub.amt) "
+                           "FROM customers c JOIN sub ON c.id = sub.cust_id "
+                           "WHERE sub.flag = 1 GROUP BY c.grp ORDER BY c.grp;"),
+            (std::vector<std::string>{"1:300", "2:340"}));
+  EXPECT_EQ(query_text_col("WITH sub AS MATERIALIZED (SELECT cust_id, amt, flag FROM orders) "
+                           "SELECT c.id || ':' || COALESCE(sub.amt, -1) "
+                           "FROM customers c LEFT JOIN sub ON c.id = sub.cust_id AND sub.flag = 1 "
+                           "WHERE c.id <= 4 ORDER BY c.id, sub.amt;"),
+            (std::vector<std::string>{"1:100", "2:200", "3:40", "3:300", "4:-1"}));
+
+  // 6. Compound subquery (UNION / UNION ALL), UNION ALL of two CTE joins, VALUES CTE, LIMIT 0/K.
+  EXPECT_EQ(query_text_col(
+                "WITH u AS ("
+                "  SELECT 1 AS k, 'a' AS tag UNION ALL SELECT 1 AS k, 'b' AS tag "
+                "  UNION ALL SELECT 3 AS k, 'c' AS tag"
+                ") "
+                "SELECT c.id || ':' || COALESCE(u.tag, '-') "
+                "FROM customers c LEFT JOIN u ON c.id = u.k WHERE c.id <= 3 ORDER BY c.id, u.tag;"),
+            (std::vector<std::string>{"1:a", "1:b", "2:-", "3:c"}));
+
+  EXPECT_EQ(
+      query_text_col(
+          "WITH c1 AS (SELECT cust_id, SUM(amt) AS s FROM orders WHERE flag = 1 GROUP BY cust_id), "
+          "     c2 AS (SELECT cust_id, SUM(amt) AS s FROM orders WHERE flag = 0 GROUP BY cust_id) "
+          "SELECT c.id || ':' || c1.s FROM customers c JOIN c1 ON c.id = c1.cust_id "
+          "UNION ALL "
+          "SELECT c.id || ':' || c2.s FROM customers c JOIN c2 ON c.id = c2.cust_id "
+          "ORDER BY 1;"),
+      (std::vector<std::string>{"1:100", "1:50", "2:200", "3:340"}));
+
+  EXPECT_EQ(query_text_col(
+                "WITH v(k, lbl) AS (VALUES (1, 'x'), (1, 'y'), (4, 'z')) "
+                "SELECT c.id || ':' || COALESCE(v.lbl, '-') "
+                "FROM customers c LEFT JOIN v ON c.id = v.k WHERE c.id <= 4 ORDER BY c.id, v.lbl;"),
+            (std::vector<std::string>{"1:x", "1:y", "2:-", "3:-", "4:z"}));
+
+  // LIMIT 0 and LIMIT 2 inside build subquery (exercises early subquery_completion_ +
+  // SealHashJoin).
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH lim0 AS (SELECT cust_id, amt FROM orders LIMIT 0) "
+                        "SELECT COUNT(*) FROM customers c LEFT JOIN lim0 ON c.id = lim0.cust_id "
+                        "WHERE lim0.amt IS NULL;"),
+            (std::vector<std::int64_t>{5}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH lim2 AS (SELECT cust_id, amt FROM orders ORDER BY id LIMIT 2) "
+                        "SELECT SUM(lim2.amt) FROM customers c JOIN lim2 ON c.id = lim2.cust_id;"),
+            (std::vector<std::int64_t>{150}));
+
+  // 7. Window-function subquery & Recursive CTE as HashJoin build side (EphemeralTable fallback).
+  constexpr std::string_view kWindowBuildSql =
+      "WITH ranked AS ("
+      "  SELECT cust_id, amt, ROW_NUMBER() OVER (PARTITION BY cust_id ORDER BY amt DESC) AS rn "
+      "  FROM orders WHERE cust_id IS NOT NULL"
+      ") "
+      "SELECT c.id || ':' || COALESCE(r.amt, -1) "
+      "FROM customers c LEFT JOIN ranked r ON c.id = r.cust_id AND r.rn = 1 "
+      "WHERE c.id <= 4 ORDER BY c.id;";
+  EXPECT_TRUE(has_automatic_subquery_plan(kWindowBuildSql));
+  EXPECT_EQ(query_text_col(kWindowBuildSql),
+            (std::vector<std::string>{"1:100", "2:200", "3:300", "4:-1"}));
+
+  constexpr std::string_view kRecursiveBuildSql =
+      "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3) "
+      "SELECT c.id || ':' || COALESCE(s.n, -1) "
+      "FROM customers c LEFT JOIN seq s ON c.id = s.n WHERE c.id <= 4 ORDER BY c.id;";
+  EXPECT_TRUE(has_automatic_subquery_plan(kRecursiveBuildSql));
+  EXPECT_EQ(query_text_col(kRecursiveBuildSql),
+            (std::vector<std::string>{"1:1", "2:2", "3:3", "4:-1"}));
+
+  // 8. Correlated subquery inside outer scalar subquery (repeated Open/Build/Probe/Close per row).
+  EXPECT_EQ(query_text_col(
+                "SELECT g.grp || ':' || ("
+                "  SELECT COALESCE(SUM(sub.s), 0) FROM customers c "
+                "  LEFT JOIN (SELECT cust_id, SUM(amt) AS s FROM orders WHERE orders.grp = g.grp "
+                "             GROUP BY cust_id) sub ON c.id = sub.cust_id "
+                "  WHERE c.grp = g.grp"
+                ") FROM (SELECT 1 AS grp UNION ALL SELECT 2 UNION ALL SELECT 3) g ORDER BY g.grp;"),
+            (std::vector<std::string>{"1:350", "2:340", "3:0"}));
+
+  // 9. NOCASE collation + zero-payload COUNT(*) / EXISTS + custom collation graceful fallback.
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "WITH names AS MATERIALIZED (SELECT 'alice' AS n UNION ALL SELECT 'BOB' AS n) "
+                  "SELECT COUNT(*) FROM customers c LEFT JOIN names "
+                  "ON c.name = names.n COLLATE NOCASE WHERE names.n IS NOT NULL;"),
+      (std::vector<std::int64_t>{2}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "WITH s AS (SELECT cust_id FROM orders GROUP BY cust_id) "
+                        "SELECT EXISTS(SELECT 1 FROM customers c JOIN s ON c.id = s.cust_id);"),
+            (std::vector<std::int64_t>{1}));
+
+  class RevCaseCollation final : public Collation {
+   public:
+    [[nodiscard]] std::string_view name() const noexcept override { return "REVCASE"; }
+    [[nodiscard]] std::weak_ordering Compare(Utf8View lhs, Utf8View rhs) const noexcept override {
+      const std::string_view a = lhs.bytes();
+      const std::string_view b = rhs.bytes();
+      const std::size_t n = std::min(a.size(), b.size());
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto ca = static_cast<unsigned char>(a[i]);
+        const auto cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la =
+            (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32U) : ca;
+        const unsigned char lb =
+            (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32U) : cb;
+        if (la != lb) {
+          return la < lb ? std::weak_ordering::less : std::weak_ordering::greater;
+        }
+      }
+      if (a.size() != b.size()) {
+        return a.size() < b.size() ? std::weak_ordering::less : std::weak_ordering::greater;
+      }
+      return std::weak_ordering::equivalent;
+    }
+  };
+  ASSERT_TRUE(db.RegisterCollation(std::make_shared<RevCaseCollation>()).has_value());
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "WITH names AS MATERIALIZED (SELECT 'alice' AS n UNION ALL SELECT 'BOB' AS n) "
+                  "SELECT COUNT(*) FROM customers c LEFT JOIN names "
+                  "ON c.name = names.n COLLATE REVCASE WHERE names.n IS NOT NULL;"),
+      (std::vector<std::int64_t>{2}));
+
+  // 10. UNION (distinct) / INTERSECT / EXCEPT build subqueries (NativeCompound coroutines) + RTRIM.
+  EXPECT_EQ(query_text_col("WITH u AS (SELECT cust_id AS k FROM orders WHERE flag = 1 "
+                           "           UNION SELECT cust_id AS k FROM orders WHERE flag = 0) "
+                           "SELECT c.id FROM customers c JOIN u ON c.id = u.k ORDER BY c.id;"),
+            (std::vector<std::string>{"1", "2", "3"}));
+  EXPECT_EQ(query_text_col("WITH u AS (SELECT cust_id AS k FROM orders WHERE flag = 1 "
+                           "           INTERSECT SELECT cust_id AS k FROM orders WHERE flag = 0) "
+                           "SELECT c.id FROM customers c JOIN u ON c.id = u.k ORDER BY c.id;"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(query_text_col("WITH u AS (SELECT cust_id AS k FROM orders WHERE flag = 1 "
+                           "           EXCEPT SELECT cust_id AS k FROM orders WHERE flag = 0) "
+                           "SELECT c.id FROM customers c JOIN u ON c.id = u.k ORDER BY c.id;"),
+            (std::vector<std::string>{"2", "3"}));
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "WITH names AS MATERIALIZED (SELECT 'Alice   ' AS n UNION ALL SELECT 'Bob  ') "
+                  "SELECT COUNT(*) FROM customers c JOIN names "
+                  "ON c.name = names.n COLLATE RTRIM;"),
+      (std::vector<std::int64_t>{2}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

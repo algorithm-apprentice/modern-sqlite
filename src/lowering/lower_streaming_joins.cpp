@@ -353,8 +353,379 @@ LoweringResult<void> PlanLowerer::EmitJoinedNullRow(const JoinedSourcePlan& sour
   return {};
 }
 
+bool PlanLowerer::CanUseHashJoinMode(const PhysicalAutomaticIndexNode& automatic) const {
+  if (automatic.direction != PhysicalScanDirection::Forward || automatic.equalities.empty()) {
+    return false;
+  }
+  for (const PhysicalIndexEquality& equality : automatic.equalities) {
+    if (equality.in_source.has_value()) {
+      return false;
+    }
+    if (!EqualAsciiCaseInsensitive(equality.collation_name, "BINARY") &&
+        !EqualAsciiCaseInsensitive(equality.collation_name, "NOCASE") &&
+        !EqualAsciiCaseInsensitive(equality.collation_name, "RTRIM")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
+    JoinedSourcePlan& source, const PhysicalAutomaticIndexNode& automatic) {
+  if (automatic.source_kind == BoundSourceKind::Subquery) {
+    if (!automatic.subquery.has_value() || !CanUseHashJoinMode(automatic) ||
+        automatic.equalities.empty() || active_source_column_count_ == 0U ||
+        active_source_column_begin_ > bound_select_->source_columns().size() ||
+        active_source_column_count_ >
+            bound_select_->source_columns().size() - active_source_column_begin_) {
+      return std::unexpected(InternalFailure("subquery automatic hash-join shape is invalid"));
+    }
+    const std::size_t field_count = automatic.equalities.size() + automatic.covering_columns.size();
+    if (field_count > std::numeric_limits<std::uint32_t>::max()) {
+      return std::unexpected(InternalFailure("subquery automatic hash-join exceeds field limit"));
+    }
+    const auto active_columns = bound_select_->source_columns().subspan(
+        active_source_column_begin_, active_source_column_count_);
+    HashJoinDescriptor hj{
+        .key_columns = {},
+        .key_reject_null = {},
+        .payload_field_count = static_cast<std::uint32_t>(automatic.covering_columns.size()),
+    };
+    hj.key_columns.reserve(automatic.equalities.size());
+    hj.key_reject_null.reserve(automatic.equalities.size());
+    for (const PhysicalIndexEquality& equality : automatic.equalities) {
+      if (equality.column.value >= active_source_column_count_) {
+        return std::unexpected(InternalFailure("subquery automatic key column out of bounds"));
+      }
+      auto collation = SymbolForName(equality.collation_name);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      hj.key_columns.push_back(OrderingColumnMetadata{
+          .collation = *collation,
+          .order = BytecodeSortOrder::Ascending,
+          .null_placement = BytecodeNullPlacement::First,
+      });
+      hj.key_reject_null.push_back(equality.reject_null ? std::uint8_t{1U} : std::uint8_t{0U});
+    }
+    std::vector<std::optional<std::uint32_t>> field_by_column(active_source_column_count_);
+    for (std::size_t p = 0; p < automatic.covering_columns.size(); ++p) {
+      const ColumnId col = automatic.covering_columns[p];
+      if (col.value >= active_source_column_count_) {
+        return std::unexpected(InternalFailure("subquery automatic covering column out of bounds"));
+      }
+      if (!field_by_column[col.value].has_value()) {
+        field_by_column[col.value] = static_cast<std::uint32_t>(automatic.equalities.size() + p);
+      }
+    }
+    for (std::size_t k = 0; k < automatic.equalities.size(); ++k) {
+      const PhysicalIndexEquality& equality = automatic.equalities[k];
+      if (equality.build_key_affinity == TypeAffinity::None &&
+          !field_by_column[equality.column.value].has_value()) {
+        field_by_column[equality.column.value] = static_cast<std::uint32_t>(k);
+      }
+    }
+    for (std::size_t c = 0; c < active_source_column_count_; ++c) {
+      const std::size_t source_index = active_source_column_begin_ + c;
+      const auto field = field_by_column[c];
+      source_cursor_fields_[source_index] =
+          field.has_value() ? std::optional{CursorFieldId{*field}} : std::nullopt;
+      source_field_real_affinity_[source_index] = active_columns[c].affinity == TypeAffinity::Real;
+    }
+    auto added_hj = ConvertProgramResult(AssumeValue(builder_).AddHashJoin(std::move(hj)),
+                                         "unable to add subquery automatic hash-join descriptor");
+    if (!added_hj.has_value()) {
+      return std::unexpected(std::move(added_hj.error()));
+    }
+    if (automatic.subquery->value() == 0U ||
+        automatic.subquery->value() >= bound_select_->owner().query_count()) {
+      return std::unexpected(InternalFailure("subquery automatic hash-join query id out of range"));
+    }
+    const BoundQuery& subq = bound_select_->owner().query(*automatic.subquery);
+    if (subq.recursive == nullptr && subq.window == nullptr) {
+      // Direct-to-HashJoin streaming build: zero intermediate EphemeralTable!
+      source.hash_join = *added_hj;
+      source.hash_join_subquery = *automatic.subquery;
+      source.construction_cursor.reset();
+      source.cursor.reset();
+      return PublishSourceHashJoin(automatic.source, *added_hj, std::nullopt);
+    }
+    // Window / recursive subqueries materialize into an EphemeralTable scanned into BuildHashJoin.
+    auto binary = EnsureBinarySymbol();
+    if (!binary.has_value()) {
+      return std::unexpected(std::move(binary.error()));
+    }
+    OrderingRecordDescriptor relation_desc{
+        .field_count = static_cast<std::uint32_t>(active_source_column_count_),
+        .key_field_count = 1U,
+        .key_columns = {OrderingColumnMetadata{.collation = *binary}},
+        .relation_purpose = RelationPurpose::Materialized,
+    };
+    auto mat_rel =
+        ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_desc)),
+                             "unable to add subquery hash-join materialization relation");
+    if (!mat_rel.has_value()) {
+      return std::unexpected(std::move(mat_rel.error()));
+    }
+    ReadCursorDescriptor construction{
+        .root_page = RootPageNumber(0),
+        .storage = CursorStorageKind::EphemeralTable,
+        .record_field_count = static_cast<std::uint32_t>(active_source_column_count_ + 1U),
+        .fields = {},
+        .index_columns = {},
+        .relation = *mat_rel,
+    };
+    construction.fields.reserve(field_count);
+    for (const PhysicalIndexEquality& equality : automatic.equalities) {
+      construction.fields.push_back(CursorFieldSource{
+          .kind = CursorFieldSourceKind::RecordField,
+          .record_field = static_cast<std::uint32_t>(equality.column.value + 1U),
+      });
+    }
+    for (const ColumnId col : automatic.covering_columns) {
+      construction.fields.push_back(CursorFieldSource{
+          .kind = CursorFieldSourceKind::RecordField,
+          .record_field = static_cast<std::uint32_t>(col.value + 1U),
+      });
+    }
+    auto build_cursor =
+        ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(construction)),
+                             "unable to add subquery hash-join construction cursor");
+    if (!build_cursor.has_value()) {
+      return std::unexpected(std::move(build_cursor.error()));
+    }
+    materialized_cursors_.push_back(MaterializedCursorBinding{
+        .cursor = *build_cursor,
+        .relation = *mat_rel,
+        .query = *automatic.subquery,
+    });
+    source.hash_join = *added_hj;
+    source.hash_join_subquery.reset();
+    source.construction_cursor = *build_cursor;
+    source.cursor.reset();
+    return PublishSourceHashJoin(automatic.source, *added_hj, std::nullopt);
+  }
+  const CatalogSnapshot& catalog = *bound_select_->catalog();
+  if (!automatic.table.has_value() || automatic.table->value >= catalog.tables().size()) {
+    return std::unexpected(InternalFailure("automatic index table is invalid"));
+  }
+  const CatalogTable& table = catalog.table(*automatic.table);
+  const std::size_t field_count =
+      automatic.equalities.size() + automatic.covering_columns.size() + 1U;
+  if (table.without_rowid || table.root_page != automatic.table_root_page ||
+      automatic.equalities.empty() ||
+      table.columns.size() > std::numeric_limits<std::uint32_t>::max() ||
+      field_count > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(InternalFailure("automatic index record shape is invalid"));
+  }
+  if (CanUseHashJoinMode(automatic)) {
+    ReadCursorDescriptor construction{
+        .root_page = RootPageNumber(table.root_page.value),
+        .storage = CursorStorageKind::RowIdTable,
+        .record_field_count = table.stored_column_count,
+        .fields = {},
+        .index_columns = {},
+        .database_index = table.database_index,
+    };
+    HashJoinDescriptor hj{
+        .key_columns = {},
+        .key_reject_null = {},
+        .payload_field_count = static_cast<std::uint32_t>(automatic.covering_columns.size() + 1U),
+    };
+    construction.fields.reserve(field_count);
+    hj.key_columns.reserve(automatic.equalities.size());
+    hj.key_reject_null.reserve(automatic.equalities.size());
+    std::vector<std::optional<std::uint32_t>> field_by_column(table.columns.size());
+    const auto add_build_column = [&](ColumnId column) -> LoweringResult<void> {
+      auto field = CatalogFieldSource(table, column);
+      if (!field.has_value()) {
+        return std::unexpected(std::move(field.error()));
+      }
+      const auto position = static_cast<std::uint32_t>(construction.fields.size());
+      construction.fields.push_back(*field);
+      if (!field_by_column[column.value].has_value()) {
+        field_by_column[column.value] = position;
+      }
+      return {};
+    };
+    for (const PhysicalIndexEquality& equality : automatic.equalities) {
+      auto collation = SymbolForName(equality.collation_name);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      if (auto added = add_build_column(equality.column); !added.has_value()) {
+        return added;
+      }
+      hj.key_columns.push_back(OrderingColumnMetadata{
+          .collation = *collation,
+          .order = BytecodeSortOrder::Ascending,
+          .null_placement = BytecodeNullPlacement::First,
+      });
+      hj.key_reject_null.push_back(equality.reject_null ? std::uint8_t{1U} : std::uint8_t{0U});
+    }
+    for (const ColumnId column : automatic.covering_columns) {
+      if (auto added = add_build_column(column); !added.has_value()) {
+        return added;
+      }
+    }
+    const CursorFieldId rowid_field{static_cast<std::uint32_t>(field_count - 1U)};
+    construction.fields.push_back(
+        CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
+    auto added_hj = ConvertProgramResult(AssumeValue(builder_).AddHashJoin(std::move(hj)),
+                                         "unable to add automatic hash-join descriptor");
+    if (!added_hj.has_value()) {
+      return std::unexpected(std::move(added_hj.error()));
+    }
+    auto build_cursor =
+        ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(construction)),
+                             "unable to add automatic hash-join construction cursor");
+    if (!build_cursor.has_value()) {
+      return std::unexpected(std::move(build_cursor.error()));
+    }
+    source.hash_join = *added_hj;
+    source.construction_cursor = *build_cursor;
+    source.cursor.reset();
+    if (auto mapped =
+            MapCoveringSourceFields(automatic.source, table, field_by_column, rowid_field);
+        !mapped.has_value()) {
+      return mapped;
+    }
+    return PublishSourceHashJoin(automatic.source, *added_hj, rowid_field);
+  }
+  ReadCursorDescriptor construction{
+      .root_page = RootPageNumber(table.root_page.value),
+      .storage = CursorStorageKind::RowIdTable,
+      .record_field_count = table.stored_column_count,
+      .fields = {},
+      .index_columns = {},
+      .database_index = table.database_index,
+  };
+  OrderingRecordDescriptor relation{
+      .field_count = static_cast<std::uint32_t>(field_count),
+      .key_field_count = static_cast<std::uint32_t>(field_count),
+      .key_columns = {},
+      .relation_purpose = RelationPurpose::Lookup,
+  };
+  ReadCursorDescriptor view{
+      .root_page = RootPageNumber(0),
+      .storage = CursorStorageKind::EphemeralIndex,
+      .record_field_count = static_cast<std::uint32_t>(field_count),
+      .fields = {},
+      .index_columns = {},
+  };
+  construction.fields.reserve(field_count);
+  relation.key_columns.reserve(field_count);
+  view.fields.reserve(field_count);
+  std::vector<std::optional<std::uint32_t>> field_by_column(table.columns.size());
+  const BytecodeSortOrder tail_order = automatic.direction == PhysicalScanDirection::Reverse
+                                           ? BytecodeSortOrder::Descending
+                                           : BytecodeSortOrder::Ascending;
+  const BytecodeNullPlacement tail_nulls = automatic.direction == PhysicalScanDirection::Reverse
+                                               ? BytecodeNullPlacement::Last
+                                               : BytecodeNullPlacement::First;
+  const auto add_column = [&](ColumnId column, SymbolId collation, BytecodeSortOrder order,
+                              BytecodeNullPlacement null_placement) -> LoweringResult<void> {
+    auto field = CatalogFieldSource(table, column);
+    if (!field.has_value()) {
+      return std::unexpected(std::move(field.error()));
+    }
+    const auto position = static_cast<std::uint32_t>(construction.fields.size());
+    construction.fields.push_back(*field);
+    view.fields.push_back(
+        CursorFieldSource{.kind = CursorFieldSourceKind::RecordField, .record_field = position});
+    relation.key_columns.push_back(OrderingColumnMetadata{
+        .collation = collation,
+        .order = order,
+        .null_placement = null_placement,
+    });
+    if (!field_by_column[column.value].has_value()) {
+      field_by_column[column.value] = position;
+    }
+    return {};
+  };
+  for (const PhysicalIndexEquality& equality : automatic.equalities) {
+    auto collation = SymbolForName(equality.collation_name);
+    if (!collation.has_value()) {
+      return std::unexpected(std::move(collation.error()));
+    }
+    if (auto added = add_column(equality.column, *collation, BytecodeSortOrder::Ascending,
+                                BytecodeNullPlacement::First);
+        !added.has_value()) {
+      return added;
+    }
+  }
+  auto binary = SymbolForName("BINARY");
+  if (!binary.has_value()) {
+    return std::unexpected(std::move(binary.error()));
+  }
+  for (const ColumnId column : automatic.covering_columns) {
+    if (auto added = add_column(column, *binary, tail_order, tail_nulls); !added.has_value()) {
+      return added;
+    }
+  }
+  const CursorFieldId rowid_field{static_cast<std::uint32_t>(field_count - 1U)};
+  construction.fields.push_back(
+      CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0});
+  view.fields.push_back(CursorFieldSource{.kind = CursorFieldSourceKind::RecordField,
+                                          .record_field = rowid_field.value()});
+  relation.key_columns.push_back(OrderingColumnMetadata{
+      .collation = *binary,
+      .order = tail_order,
+      .null_placement = tail_nulls,
+  });
+  auto owner = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation)),
+                                    "unable to add automatic lookup relation");
+  if (!owner.has_value()) {
+    return std::unexpected(std::move(owner.error()));
+  }
+  view.relation = *owner;
+  auto build_cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(construction)),
+                                           "unable to add automatic index construction cursor");
+  if (!build_cursor.has_value()) {
+    return std::unexpected(std::move(build_cursor.error()));
+  }
+  auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(view)),
+                                     "unable to add automatic index view");
+  if (!cursor.has_value()) {
+    return std::unexpected(std::move(cursor.error()));
+  }
+  source.automatic_relation = *owner;
+  source.construction_cursor = *build_cursor;
+  source.cursor = *cursor;
+  if (auto mapped = MapCoveringSourceFields(automatic.source, table, field_by_column, rowid_field);
+      !mapped.has_value()) {
+    return mapped;
+  }
+  return PublishSourceCursor(automatic.source, *cursor, rowid_field);
+}
+
 LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
     const JoinedSourcePlan& source, const PhysicalAutomaticIndexNode& automatic) {
+  if (source.hash_join_subquery.has_value()) {
+    if (!source.hash_join.has_value() || !source.construction_record_first.has_value() ||
+        source.declaration == nullptr) {
+      return std::unexpected(
+          InternalFailure("direct subquery hash-join build resources are incomplete"));
+    }
+    const BoundQueryId subq = *source.hash_join_subquery;
+    if (subq.value() == 0U || subq.value() > statement_.query_frames.size()) {
+      return std::unexpected(InternalFailure("direct subquery hash-join has invalid query frame"));
+    }
+    const HashJoinBuildTarget target{
+        .parent = this,
+        .automatic = &automatic,
+        .hash_join = *source.hash_join,
+        .record_first = *source.construction_record_first,
+        .source_column_begin = source.declaration->source_column_begin,
+        .source_column_count = source.declaration->source_column_count,
+    };
+    if (auto populated =
+            statement_.query_frames[subq.value() - 1U]->EmitHashJoinBuildQuery(*this, target);
+        !populated.has_value()) {
+      return populated;
+    }
+    return Append(SealHashJoinInstruction{.hash_join = *source.hash_join});
+  }
   if (!source.construction_cursor.has_value() || !source.construction_record_first.has_value() ||
       (!source.automatic_relation.has_value() && !source.hash_join.has_value())) {
     return std::unexpected(
@@ -409,43 +780,68 @@ LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
       return filtered;
     }
   }
-  const CatalogTable& table = bound_select_->catalog()->table(automatic.table);
+  const bool is_subquery = automatic.source_kind == BoundSourceKind::Subquery;
+  const CatalogTable* const table =
+      !is_subquery ? &bound_select_->catalog()->table(AssumeValue(automatic.table)) : nullptr;
+  const std::size_t col_begin =
+      source.declaration != nullptr ? source.declaration->source_column_begin : 0U;
   std::uint32_t field = 0;
-  const auto emit_column = [&](ColumnId column) -> LoweringResult<void> {
+  const auto emit_column = [&](ColumnId column,
+                               TypeAffinity build_affinity) -> LoweringResult<void> {
     const std::uint32_t position = field++;
-    return EmitCursorFieldValue(cursor, CursorFieldId{position},
-                                RegisterId{first.value() + position},
-                                table.columns[column.value].affinity == TypeAffinity::Real);
+    const RegisterId dst{first.value() + position};
+    const bool real_affinity =
+        table != nullptr ? (table->columns[column.value].affinity == TypeAffinity::Real)
+                         : (col_begin + column.value < source_field_real_affinity_.size() &&
+                            source_field_real_affinity_[col_begin + column.value]);
+    if (auto read = EmitCursorFieldValue(cursor, CursorFieldId{position}, dst, real_affinity);
+        !read.has_value()) {
+      return read;
+    }
+    if (build_affinity != TypeAffinity::None && build_affinity != TypeAffinity::Blob) {
+      const TypeAffinity key_affinity =
+          build_affinity == TypeAffinity::Real ? TypeAffinity::Numeric : build_affinity;
+      return Append(ApplyAffinityInstruction{
+          .input = dst,
+          .affinity = key_affinity,
+          .output = dst,
+      });
+    }
+    return {};
   };
   for (const PhysicalIndexEquality& equality : automatic.equalities) {
-    if (auto read = emit_column(equality.column); !read.has_value()) {
+    if (auto read = emit_column(equality.column, equality.build_key_affinity); !read.has_value()) {
       return read;
     }
   }
   for (const ColumnId column : automatic.covering_columns) {
-    if (auto read = emit_column(column); !read.has_value()) {
+    if (auto read = emit_column(column, TypeAffinity::None); !read.has_value()) {
       return read;
     }
   }
-  if (auto rowid =
-          EmitCursorFieldValue(cursor, CursorFieldId{field}, RegisterId{first.value() + field});
-      !rowid.has_value()) {
-    return rowid;
+  std::uint32_t build_value_count = field;
+  if (!is_subquery) {
+    if (auto rowid =
+            EmitCursorFieldValue(cursor, CursorFieldId{field}, RegisterId{first.value() + field});
+        !rowid.has_value()) {
+      return rowid;
+    }
+    build_value_count = field + 1U;
   }
   if (source.hash_join.has_value()) {
     if (auto built = Append(BuildHashJoinInstruction{
             .hash_join = *source.hash_join,
             .first_value = first,
-            .value_count = field + 1U,
+            .value_count = build_value_count,
         });
         !built.has_value()) {
       return built;
     }
   } else {
-    auto inserted = ConvertProgramResult(
-        AssumeValue(builder_).EmitInsertRelation(*source.automatic_relation, first, field + 1U,
-                                                 RelationInsertMode::KeepExisting, *advance),
-        "unable to insert automatic covering record");
+    auto inserted = ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
+                                             *source.automatic_relation, first, build_value_count,
+                                             RelationInsertMode::KeepExisting, *advance),
+                                         "unable to insert automatic covering record");
     if (!inserted.has_value()) {
       return std::unexpected(std::move(inserted.error()));
     }

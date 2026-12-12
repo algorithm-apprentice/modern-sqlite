@@ -857,6 +857,11 @@ struct RequiredSourceValues {
     std::span<const ReadPredicateTerm> predicates, const std::vector<bool>& selected_terms,
     const BoundSelectCore* select_core);
 
+[[nodiscard]] RequiredSourceValues DiscoverRequiredSubqueryValues(
+    const BoundQueryView& bound_select, const BoundTableSource& source,
+    std::span<const ReadPredicateTerm> predicates, const std::vector<bool>& selected_terms,
+    const BoundSelectCore* select_core);
+
 [[nodiscard]] bool IsCoveringIndex(
     const BoundQueryView& bound_select, BoundSourceId source_id, const CatalogTable& table,
     const CatalogIndex& index, std::span<const ReadPredicateTerm> predicates,

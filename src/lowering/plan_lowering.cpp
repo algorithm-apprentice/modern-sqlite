@@ -1169,6 +1169,45 @@ LoweringResult<void> PlanLowerer::EmitMaterializedQuery(PlanLowerer& parent, Rel
   return EmitNestedQueryBody();
 }
 
+LoweringResult<void> PlanLowerer::EmitHashJoinBuildQuery(PlanLowerer& parent,
+                                                         HashJoinBuildTarget target) {
+  if (bound_select_ == nullptr ||
+      bound_select_->query().destination != BoundQueryDestination::Materialized) {
+    return std::unexpected(InternalFailure("hash-join build query has an invalid destination"));
+  }
+  if (bound_select_->query().recursive != nullptr || bound_select_->query().window != nullptr) {
+    return std::unexpected(
+        InternalFailure("recursive or window query cannot use direct hash-join build"));
+  }
+  if (!bound_select_->query().captures.empty()) {
+    if (parent.bound_select_ == nullptr ||
+        bound_select_->query().parent != parent.bound_select_->query().id) {
+      return std::unexpected(
+          InternalFailure("correlated derived query has an invalid lexical parent"));
+    }
+    const auto binding = parent.CurrentReadEmissionBinding();
+    if (native_compound_root_.has_value() && lexical_parent_.has_value() &&
+        *lexical_parent_ != binding) {
+      return std::unexpected(
+          InternalFailure("native query is reused across different lexical read bindings"));
+    }
+    lexical_parent_ = binding;
+  }
+  if (auto descriptors = AddReadDescriptors(); !descriptors.has_value()) {
+    return descriptors;
+  }
+  struct RestoreHashJoinBuildTarget {
+    std::optional<HashJoinBuildTarget>& slot;
+    std::optional<HashJoinBuildTarget> previous;
+    ~RestoreHashJoinBuildTarget() { slot = previous; }
+  };
+  const RestoreHashJoinBuildTarget restore{
+      .slot = hash_join_build_target_,
+      .previous = std::exchange(hash_join_build_target_, target),
+  };
+  return EmitNestedQueryBody();
+}
+
 LoweringResult<void> PlanLowerer::EmitMembershipQuery(PlanLowerer& parent, RelationId relation,
                                                       TypeAffinity affinity) {
   if (bound_select_ == nullptr ||

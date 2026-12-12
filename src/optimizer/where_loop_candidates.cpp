@@ -3,6 +3,156 @@
 
 namespace modern_sqlite::optimizer_detail {
 
+namespace {
+
+[[nodiscard]] bool IsBuiltinHashJoinCollation(std::string_view name) noexcept {
+  return EqualAsciiCaseInsensitive(name, "BINARY") || EqualAsciiCaseInsensitive(name, "NOCASE") ||
+         EqualAsciiCaseInsensitive(name, "RTRIM");
+}
+
+[[nodiscard]] constexpr bool IsNumericAffinity(TypeAffinity affinity) noexcept {
+  return affinity == TypeAffinity::Numeric || affinity == TypeAffinity::Integer ||
+         affinity == TypeAffinity::Real;
+}
+
+[[nodiscard]] BoundExpressionId UnwrapTransparentExpression(const BoundQueryView& bound,
+                                                            BoundExpressionId expr) noexcept {
+  for (std::size_t depth = 0; depth < 16U && expr.value() < bound.expressions().size(); ++depth) {
+    const auto& payload = bound.expression(expr).payload;
+    if (const auto* collate = std::get_if<BoundCollateExpression>(&payload); collate != nullptr) {
+      expr = collate->operand;
+      continue;
+    }
+    if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
+        alias != nullptr) {
+      expr = alias->target;
+      continue;
+    }
+    break;
+  }
+  return expr;
+}
+
+[[nodiscard]] bool IsProvablyNonNumericExpression(const BoundQueryView& bound,
+                                                  BoundExpressionId expr) noexcept {
+  expr = UnwrapTransparentExpression(bound, expr);
+  if (expr.value() >= bound.expressions().size()) {
+    return false;
+  }
+  const auto& payload = bound.expression(expr).payload;
+  if (const auto* lit = std::get_if<BoundLiteralExpression>(&payload); lit != nullptr) {
+    const SqlValueType type = lit->value.type();
+    return type == SqlValueType::Text || type == SqlValueType::Blob || type == SqlValueType::Null;
+  }
+  if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
+    return cast->target == CastTarget::Text || cast->target == CastTarget::Blob;
+  }
+  if (const auto* col = std::get_if<BoundColumnExpression>(&payload); col != nullptr) {
+    if (col->column.value() < bound.source_columns().size()) {
+      const BoundSourceColumn& sc = bound.source_columns()[col->column.value()];
+      return sc.catalog_column.has_value() && sc.affinity == TypeAffinity::Text;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] const BoundSelectCore* SingleSimpleSubqueryCore(const BoundQueryView& bound,
+                                                              BoundQueryId subquery_id) noexcept {
+  if (subquery_id.value() >= bound.owner().query_count()) {
+    return nullptr;
+  }
+  const BoundQuery& q = bound.owner().query(subquery_id);
+  if (q.recursive != nullptr || q.window != nullptr || q.core_count != 1U ||
+      !q.compound_operators.empty() || q.core_begin >= bound.owner().query_cores().size()) {
+    return nullptr;
+  }
+  return std::get_if<BoundSelectCore>(&bound.owner().query_cores()[q.core_begin]);
+}
+
+[[nodiscard]] bool IsProvablyStoredNumericSubqueryColumn(const BoundQueryView& bound,
+                                                         BoundQueryId subquery_id,
+                                                         ColumnId col) noexcept {
+  const BoundSelectCore* core = SingleSimpleSubqueryCore(bound, subquery_id);
+  if (core == nullptr || col.value >= core->result_columns.size()) {
+    return false;
+  }
+  const BoundExpressionId expr =
+      UnwrapTransparentExpression(bound, core->result_columns[col.value].expression);
+  if (expr.value() >= bound.expressions().size()) {
+    return false;
+  }
+  const auto& payload = bound.expression(expr).payload;
+  if (std::holds_alternative<BoundRowIdExpression>(payload)) {
+    return true;
+  }
+  if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
+    return cast->target == CastTarget::Integer || cast->target == CastTarget::Real ||
+           cast->target == CastTarget::Numeric;
+  }
+  if (const auto* bound_col = std::get_if<BoundColumnExpression>(&payload); bound_col != nullptr) {
+    if (bound_col->column.value() < bound.source_columns().size()) {
+      const BoundSourceColumn& sc = bound.source_columns()[bound_col->column.value()];
+      return sc.catalog_column.has_value() && IsNumericAffinity(sc.affinity);
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool IsProvablyNonNumericSubqueryColumn(const BoundQueryView& bound,
+                                                      BoundQueryId subquery_id,
+                                                      ColumnId col) noexcept {
+  const BoundSelectCore* core = SingleSimpleSubqueryCore(bound, subquery_id);
+  if (core == nullptr || col.value >= core->result_columns.size()) {
+    return false;
+  }
+  return IsProvablyNonNumericExpression(bound, core->result_columns[col.value].expression);
+}
+
+struct AutomaticSubqueryAffinities {
+  TypeAffinity build_key = TypeAffinity::None;
+  TypeAffinity probe = TypeAffinity::None;
+};
+
+[[nodiscard]] std::optional<AutomaticSubqueryAffinities> ResolveAutomaticSubqueryAffinities(
+    const BoundQueryView& bound, const BoundTableSource& decl, ColumnId col,
+    const BoundComparisonExpression& comparison, BoundExpressionId probe_key) noexcept {
+  if (comparison.affinity == TypeAffinity::None || comparison.affinity == TypeAffinity::Blob) {
+    return AutomaticSubqueryAffinities{
+        .build_key = TypeAffinity::None,
+        .probe = TypeAffinity::None,
+    };
+  }
+  if (IsNumericAffinity(comparison.affinity)) {
+    const TypeAffinity build = decl.subquery.has_value() && IsProvablyStoredNumericSubqueryColumn(
+                                                                bound, *decl.subquery, col)
+                                   ? TypeAffinity::None
+                                   : TypeAffinity::Numeric;
+    return AutomaticSubqueryAffinities{
+        .build_key = build,
+        .probe = TypeAffinity::Numeric,
+    };
+  }
+  if (comparison.affinity == TypeAffinity::Text) {
+    if (IsProvablyNonNumericExpression(bound, probe_key)) {
+      return AutomaticSubqueryAffinities{
+          .build_key = TypeAffinity::Text,
+          .probe = TypeAffinity::None,
+      };
+    }
+    if (decl.subquery.has_value() &&
+        IsProvablyNonNumericSubqueryColumn(bound, *decl.subquery, col)) {
+      return AutomaticSubqueryAffinities{
+          .build_key = TypeAffinity::None,
+          .probe = TypeAffinity::Text,
+      };
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 template <typename Visitor>
 bool WhereLoopBuilder::VisitIndexes(TableId table, Visitor&& visitor) {
   const auto indexes = bound_.catalog()->table_indexes(table);
@@ -302,8 +452,19 @@ PhysicalIndexEquality WhereLoopBuilder::Equality(const CatalogIndexTerm& column,
                                                  const SourceInfo& source,
                                                  const Match& match) const {
   const auto* id = std::get_if<ColumnId>(&column.target);
-  const CatalogTable& table = bound_.catalog()->table(AssumePresent(source.table));
-  const TypeAffinity affinity = IndexTermAffinity(*bound_.catalog(), table, column);
+  TypeAffinity affinity = TypeAffinity::None;
+  if (source.table.has_value()) {
+    const CatalogTable& table = bound_.catalog()->table(*source.table);
+    affinity = IndexTermAffinity(*bound_.catalog(), table, column);
+  } else if (id != nullptr) {
+    const auto pos = SourcePosition(core_.table_sources, source.id);
+    if (pos.has_value()) {
+      const BoundTableSource& decl = core_.table_sources[*pos];
+      if (id->value < decl.source_column_count) {
+        affinity = bound_.source_columns()[decl.source_column_begin + id->value].affinity;
+      }
+    }
+  }
   return PhysicalIndexEquality{
       .column = id != nullptr ? *id : ColumnId{},
       .is_expression = id == nullptr,
@@ -874,12 +1035,14 @@ bool WhereLoopBuilder::GoodAutomaticColumn(const SourceInfo& source, ColumnId co
 template <typename Visitor>
 bool WhereLoopBuilder::VisitAutomaticDrivers(std::size_t position, const SourceInfo& source,
                                              SourceMask ready, Visitor&& visitor) const {
-  const auto& table = bound_.catalog()->table(AssumePresent(source.table));
+  const BoundTableSource& decl = core_.table_sources[position];
+  const CatalogTable* const table =
+      source.table.has_value() ? &bound_.catalog()->table(*source.table) : nullptr;
   return VisitComparisons([&](std::size_t term_index, bool commuted) {
     const auto& term = terms_[term_index];
     const auto column = commuted ? term.right_column : term.left_column;
     if (!column.has_value() || column->source_position != position || !column->column.has_value() ||
-        table.rowid_alias == column->column ||
+        (table != nullptr && table->rowid_alias == column->column) ||
         !ConstraintCompatibleWithSource(core_, position,
                                         plan_.JoinKinds(core_.table_sources.size()), term)) {
       return true;
@@ -887,11 +1050,24 @@ bool WhereLoopBuilder::VisitAutomaticDrivers(std::size_t position, const SourceI
     auto match = ComparisonMatch(term_index, commuted);
     if (!match.has_value() || match->constraint.kind != IndexConstraintKind::Equality ||
         (match->prerequisites & ~ready) != 0U ||
-        (!match->constraint.reject_null && IsNullLiteral(bound_, match->constraint.key)) ||
-        !IndexAffinityMatches(term.comparison->affinity,
-                              table.columns[column->column->value].affinity) ||
-        !GoodAutomaticColumn(source, *column->column)) {
+        (!match->constraint.reject_null && IsNullLiteral(bound_, match->constraint.key))) {
       return true;
+    }
+    if (table != nullptr) {
+      if (!IndexAffinityMatches(term.comparison->affinity,
+                                table->columns[column->column->value].affinity) ||
+          !GoodAutomaticColumn(source, *column->column)) {
+        return true;
+      }
+    } else {
+      const std::string_view coll_name =
+          bound_.collations()[term.comparison->collation.value()].name;
+      if (!IsBuiltinHashJoinCollation(coll_name) ||
+          !ResolveAutomaticSubqueryAffinities(bound_, decl, *column->column, *term.comparison,
+                                              match->constraint.key)
+               .has_value()) {
+        return true;
+      }
     }
     return visitor(*column->column, *match);
   });
@@ -900,8 +1076,11 @@ bool WhereLoopBuilder::VisitAutomaticDrivers(std::size_t position, const SourceI
 bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& source,
                                     SourceMask prerequisites) {
   const BoundTableSource& decl = core_.table_sources[position];
+  const bool eligible_catalog = source.table.has_value() && source.rowid_eligible;
+  const bool eligible_subquery =
+      source.source_kind == BoundSourceKind::Subquery && source.subquery.has_value();
   if (!options_.allow_file_backed_automatic_indexes || core_.table_sources.size() < 2U ||
-      !source.table.has_value() || !source.rowid_eligible || decl.not_indexed ||
+      (!eligible_catalog && !eligible_subquery) || decl.not_indexed ||
       decl.indexed_by.has_value() ||
       std::ranges::any_of(plan_.JoinKinds(core_.table_sources.size()), SourceJoinPreservesRight)) {
     return true;
@@ -916,28 +1095,45 @@ bool WhereLoopBuilder::AddAutomatic(std::size_t position, const SourceInfo& sour
         };
         PhysicalIndexEquality equality = Equality(key, source, match);
         equality.collation_name = bound_.collations()[comparison.collation.value()].name;
+        if (eligible_subquery) {
+          const auto aff = ResolveAutomaticSubqueryAffinities(bound_, decl, column, comparison,
+                                                              match.constraint.key);
+          if (!aff.has_value()) {
+            return true;
+          }
+          equality.build_key_affinity = aff->build_key;
+          equality.probe_affinity = aff->probe;
+        }
         AutomaticCandidatePlan automatic{
             .node =
                 PhysicalAutomaticIndexNode{
                     .core_index = core_index_,
                     .source = source.id,
-                    .table = *source.table,
+                    .source_kind = source.source_kind,
+                    .table = source.table,
                     .table_root_page = source.root_page,
+                    .subquery = source.subquery,
                     .equalities = {equality},
                 },
             .selected_terms = std::vector<bool>(terms_.size(), false),
         };
         automatic.selected_terms[match.term] = true;
         const LogEst rows = ToLogEst(source.estimated_rows);
+        const LogEst setup_cost =
+            eligible_subquery
+                ? std::max<LogEst>(0, rows + 5)
+                : std::max<LogEst>(0, LogEstLogarithm(rows) + rows + kAutomaticIndexSetupBias);
+        const LogEst run_cost = eligible_subquery
+                                    ? kAutomaticIndexOutput
+                                    : AddLogEst(LogEstLogarithm(rows), kAutomaticIndexOutput);
         ReadAccessCandidate loop{
             .published =
                 AccessPathCandidate{
                     .kind = PhysicalAccessKind::AutomaticIndex,
                     .cost =
                         AccessPathCost{
-                            .setup_log_est = std::max<LogEst>(
-                                0, LogEstLogarithm(rows) + rows + kAutomaticIndexSetupBias),
-                            .run_log_est = AddLogEst(LogEstLogarithm(rows), kAutomaticIndexOutput),
+                            .setup_log_est = setup_cost,
+                            .run_log_est = run_cost,
                             .output_log_est = kAutomaticIndexOutput,
                         },
                     .covering = true,
@@ -1468,7 +1664,9 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
                                                                         SourceMask ready) {
   auto& automatic = std::get<AutomaticCandidatePlan>(loop.payload);
   const auto& source = core_.table_sources[loop.source_position];
-  const auto& table = bound_.catalog()->table(AssumePresent(source.table));
+  const bool is_subquery = source.kind == BoundSourceKind::Subquery;
+  const CatalogTable* const table =
+      !is_subquery ? &bound_.catalog()->table(AssumePresent(source.table)) : nullptr;
   const SourceInfo information = ResolveTableSource(bound_, source);
   automatic.node.equalities.clear();
   std::ranges::fill(automatic.selected_terms, false);
@@ -1492,6 +1690,15 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
         };
         PhysicalIndexEquality equality = Equality(key, information, match);
         equality.collation_name = bound_.collations()[comparison.collation.value()].name;
+        if (is_subquery) {
+          const auto aff = ResolveAutomaticSubqueryAffinities(bound_, source, column, comparison,
+                                                              match.constraint.key);
+          if (!aff.has_value()) {
+            return true;
+          }
+          equality.build_key_affinity = aff->build_key;
+          equality.probe_affinity = aff->probe;
+        }
         automatic.node.equalities.push_back(equality);
         automatic.selected_terms[match.term] = true;
         indexed_columns |= bit;
@@ -1500,24 +1707,44 @@ std::expected<void, OptimizerError> WhereLoopBuilder::CompleteAutomatic(ReadAcce
   if (automatic.node.equalities.empty()) {
     return std::unexpected(InvariantFailure("selected automatic loop has no available key"));
   }
-  auto required = DiscoverRequiredSourceValues(bound_, source.id, table, terms_, {}, &core_);
-  for (const auto& equality : automatic.node.equalities) {
-    if (!equality.is_expression && equality.column.value < kTopColumn) {
-      required.columns[equality.column.value] = false;
+  if (is_subquery) {
+    auto required = DiscoverRequiredSubqueryValues(bound_, source, terms_, {}, &core_);
+    for (const auto& equality : automatic.node.equalities) {
+      if (!equality.is_expression && equality.build_key_affinity == TypeAffinity::None &&
+          equality.column.value < required.columns.size()) {
+        required.columns[equality.column.value] = false;
+      }
     }
-  }
-  const bool wide_columns = std::ranges::any_of(required.columns | std::views::drop(kTopColumn),
-                                                [](bool used) { return used; });
-  for (std::size_t column = 0; column < required.columns.size(); ++column) {
-    if ((required.columns[column] || (wide_columns && column >= kTopColumn)) &&
-        table.rowid_alias != ColumnId{column}) {
-      automatic.node.covering_columns.push_back(ColumnId{column});
+    for (std::size_t column = 0; column < required.columns.size(); ++column) {
+      if (required.columns[column]) {
+        automatic.node.covering_columns.push_back(ColumnId{column});
+      }
     }
-  }
-  if (automatic.node.equalities.size() + automatic.node.covering_columns.size() + 1U >
-      kMaximumRecordFieldCount) {
-    return std::unexpected(OptimizerFailure(OptimizerErrorCode::UnsupportedFeature,
-                                            "automatic index exceeds record field limit"));
+    if (automatic.node.equalities.size() + automatic.node.covering_columns.size() >
+        kMaximumRecordFieldCount) {
+      return std::unexpected(OptimizerFailure(OptimizerErrorCode::UnsupportedFeature,
+                                              "automatic index exceeds record field limit"));
+    }
+  } else {
+    auto required = DiscoverRequiredSourceValues(bound_, source.id, *table, terms_, {}, &core_);
+    for (const auto& equality : automatic.node.equalities) {
+      if (!equality.is_expression && equality.column.value < kTopColumn) {
+        required.columns[equality.column.value] = false;
+      }
+    }
+    const bool wide_columns = std::ranges::any_of(required.columns | std::views::drop(kTopColumn),
+                                                  [](bool used) { return used; });
+    for (std::size_t column = 0; column < required.columns.size(); ++column) {
+      if ((required.columns[column] || (wide_columns && column >= kTopColumn)) &&
+          table->rowid_alias != ColumnId{column}) {
+        automatic.node.covering_columns.push_back(ColumnId{column});
+      }
+    }
+    if (automatic.node.equalities.size() + automatic.node.covering_columns.size() + 1U >
+        kMaximumRecordFieldCount) {
+      return std::unexpected(OptimizerFailure(OptimizerErrorCode::UnsupportedFeature,
+                                              "automatic index exceeds record field limit"));
+    }
   }
   loop.published.equality_term_count = static_cast<std::uint32_t>(automatic.node.equalities.size());
   return {};
