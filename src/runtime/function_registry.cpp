@@ -1691,10 +1691,9 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
         empty.set_subtype(kJsonSqlValueSubtype);
         result = std::move(empty);
       } else if (kind_ == Kind::JsonbGroupArray || kind_ == Kind::JsonbGroupObject) {
-        ByteBuffer empty_buf{ByteCount{1U}};
-        empty_buf.mutable_view()[0] =
-            std::byte{kind_ == Kind::JsonbGroupObject ? json1::kJsonbObject : json1::kJsonbArray};
-        result = SqlValue::Blob(std::move(empty_buf));
+        const std::array<std::byte, 1> header{
+            std::byte{kind_ == Kind::JsonbGroupObject ? json1::kJsonbObject : json1::kJsonbArray}};
+        result = SqlValue::Blob(ByteBuffer::CopyOf(header));
       } else if (kind_ == Kind::Custom && custom_hooks_.finalize != nullptr) {
         std::optional<ByteBuffer> empty_storage;
         result = custom_hooks_.finalize(empty_storage, custom_hooks_.user_data);
@@ -1912,10 +1911,9 @@ Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
         return json1::MakeJsonTextValue(kind_ == Kind::JsonGroupObject ? "{}" : "[]");
       }
       if (kind_ == Kind::JsonbGroupArray || kind_ == Kind::JsonbGroupObject) {
-        ByteBuffer empty_buf{ByteCount{1U}};
-        empty_buf.mutable_view()[0] =
-            std::byte{kind_ == Kind::JsonbGroupObject ? json1::kJsonbObject : json1::kJsonbArray};
-        return SqlValue::Blob(std::move(empty_buf));
+        const std::array<std::byte, 1> header{
+            std::byte{kind_ == Kind::JsonbGroupObject ? json1::kJsonbObject : json1::kJsonbArray}};
+        return SqlValue::Blob(ByteBuffer::CopyOf(header));
       }
       if (kind_ == Kind::Custom && custom_hooks_.value != nullptr) {
         state.impl_ = std::make_unique<AggregateState::Impl>();

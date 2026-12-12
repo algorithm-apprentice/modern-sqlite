@@ -389,13 +389,35 @@ struct DecimalDecode {
   return result;
 }
 
-void AppendExponent(std::string& output, int exponent) {
-  output.push_back('e');
+struct FixedRealWriter {
+  std::span<char, 64> out;
+  std::size_t pos = 0U;
+
+  void Push(char ch) noexcept {
+    if (pos < out.size()) {
+      out[pos++] = ch;
+    }
+  }
+  void Append(std::string_view sv) noexcept {
+    for (const char ch : sv) {
+      Push(ch);
+    }
+  }
+  void AppendZeros(std::size_t count) noexcept {
+    for (std::size_t i = 0U; i < count; ++i) {
+      Push('0');
+    }
+  }
+  [[nodiscard]] std::string_view view() const noexcept { return std::string_view{out.data(), pos}; }
+};
+
+void AppendExponent(FixedRealWriter& output, int exponent) noexcept {
+  output.Push('e');
   if (exponent < 0) {
-    output.push_back('-');
+    output.Push('-');
     exponent = -exponent;
   } else {
-    output.push_back('+');
+    output.Push('+');
   }
 
   std::array<char, 4> buffer{};
@@ -405,9 +427,9 @@ void AppendExponent(std::string& output, int exponent) {
   }
   const auto digit_count = static_cast<std::size_t>(converted.ptr - buffer.data());
   if (digit_count == 1U) {
-    output.push_back('0');
+    output.Push('0');
   }
-  output.append(buffer.data(), digit_count);
+  output.Append(std::string_view{buffer.data(), digit_count});
 }
 
 }  // namespace
@@ -549,50 +571,56 @@ double RoundSqliteReal(SqliteRoundArgs args) noexcept {
   return negative ? -rounded : rounded;
 }
 
-std::string FormatSqliteReal(double value) {
+std::string_view FormatSqliteRealToBuffer(double value, std::span<char, 64> out) noexcept {
+  FixedRealWriter output{.out = out};
   if (std::isnan(value)) {
-    return "NaN";
+    output.Append("NaN");
+    return output.view();
   }
   if (std::isinf(value)) {
-    return std::signbit(value) ? "-Inf" : "Inf";
+    output.Append(std::signbit(value) ? "-Inf" : "Inf");
+    return output.view();
   }
 
   const DecimalDecode decoded = DecodeReal(value);
   const std::string_view digits = decoded.digits();
-  std::string output;
-  output.reserve(32);
   if (decoded.negative) {
-    output.push_back('-');
+    output.Push('-');
   }
 
   const int exponent = decoded.decimal_point - 1;
   if (exponent < -4 || exponent > 16) {
-    output.push_back(digits.front());
-    output.push_back('.');
+    output.Push(digits.front());
+    output.Push('.');
     if (digits.size() == 1U) {
-      output.push_back('0');
+      output.Push('0');
     } else {
-      output.append(digits.substr(1));
+      output.Append(digits.substr(1));
     }
     AppendExponent(output, exponent);
-    return output;
+    return output.view();
   }
 
   if (decoded.decimal_point <= 0) {
-    output.append("0.");
-    output.append(static_cast<std::size_t>(-decoded.decimal_point), '0');
-    output.append(digits);
+    output.Append("0.");
+    output.AppendZeros(static_cast<std::size_t>(-decoded.decimal_point));
+    output.Append(digits);
   } else if (decoded.decimal_point >= decoded.digit_count) {
-    output.append(digits);
-    output.append(static_cast<std::size_t>(decoded.decimal_point - decoded.digit_count), '0');
-    output.append(".0");
+    output.Append(digits);
+    output.AppendZeros(static_cast<std::size_t>(decoded.decimal_point - decoded.digit_count));
+    output.Append(".0");
   } else {
     const auto decimal_offset = static_cast<std::size_t>(decoded.decimal_point);
-    output.append(digits.substr(0, decimal_offset));
-    output.push_back('.');
-    output.append(digits.substr(decimal_offset));
+    output.Append(digits.substr(0, decimal_offset));
+    output.Push('.');
+    output.Append(digits.substr(decimal_offset));
   }
-  return output;
+  return output.view();
+}
+
+std::string FormatSqliteReal(double value) {
+  std::array<char, 64> buffer{};
+  return std::string{FormatSqliteRealToBuffer(value, buffer)};
 }
 
 }  // namespace modern_sqlite::internal

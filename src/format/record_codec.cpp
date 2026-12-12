@@ -718,7 +718,7 @@ SqlValue RecordFieldView::ToOwned() const {
     case SqlValueType::Real:
       return SqlValue::Real(Required(real_value()));
     case SqlValueType::Text:
-      return SqlValue::Text(std::string{Required(text_value()).bytes()});
+      return SqlValue::Text(Required(text_value()));
     case SqlValueType::Blob:
       return SqlValue::Blob(ByteBuffer::CopyOf(Required(blob_value())));
   }

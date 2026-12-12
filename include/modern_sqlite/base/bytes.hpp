@@ -88,6 +88,8 @@ enum class ByteError {
 
 class ByteBuffer {
  public:
+  static constexpr std::size_t kAllocationHeaderBytes = sizeof(std::size_t);
+
   constexpr ByteBuffer() noexcept = default;
   explicit ByteBuffer(ByteCount size);
 
@@ -120,7 +122,7 @@ class ByteBuffer {
   }
 
  private:
-  static constexpr std::size_t kHeaderBytes = sizeof(std::size_t);
+  static constexpr std::size_t kHeaderBytes = kAllocationHeaderBytes;
 
   [[nodiscard]] std::size_t byte_size() const noexcept {
     if (storage_ == nullptr) {

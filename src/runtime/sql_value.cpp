@@ -55,7 +55,7 @@ Status SqlValueAccess::CopyBlob(SqlValue& value, ByteView source) noexcept {
   return CopyByteValue(value, source, SqlValueType::Blob);
 }
 
-Result<MutableByteView> SqlValueAccess::PrepareBytes(SqlValue& value, ByteCount size) noexcept {
+Result<MutableByteView> SqlValueAccess::PrepareBytes(SqlValue& value, ByteCount size) noexcept try {
   SetNull(value);
   if (size.value() > std::numeric_limits<std::uint32_t>::max() - kTerminatorBytes.value()) {
     return std::unexpected(
@@ -72,6 +72,10 @@ Result<MutableByteView> SqlValueAccess::PrepareBytes(SqlValue& value, ByteCount 
   value.storage_.scalar.owner.bytes = std::move(replacement);
   value.storage_kind_ = SqlValue::StorageKind::Retained;
   return value.storage_.scalar.owner.bytes.mutable_view().first(size.value());
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
+  return std::unexpected(Error::OutOfMemory());
 }
 
 void SqlValueAccess::CommitBytes(SqlValue& value, ByteCount size, SqlValueType type) noexcept {
@@ -177,7 +181,8 @@ Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexc
   std::terminate();
 }
 
-Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueType type) noexcept {
+Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueType type) noexcept
+    try {
   if (value.storage_kind_ == SqlValue::StorageKind::Retained) {
     if (source.size() > std::numeric_limits<std::uint32_t>::max() - kTerminatorBytes.value()) {
       return std::unexpected(
@@ -279,6 +284,10 @@ Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueT
   value.flags_ = 0U;
   value.subtype_ = 0U;
   return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
+  return std::unexpected(Error::OutOfMemory());
 }
 
 namespace {
@@ -521,22 +530,20 @@ enum class NumericTextConversion : std::uint8_t {
   return SqlValue::Real(real);
 }
 
-[[nodiscard]] std::string FormatInteger(std::int64_t value) {
-  std::array<char, 32> buffer{};
-  const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
-  if (result.ec != std::errc{}) {
-    std::terminate();
-  }
-  return {buffer.data(), result.ptr};
-}
-
-[[nodiscard]] std::string FormatReal(double value) { return internal::FormatSqliteReal(value); }
-
-[[nodiscard]] std::string FormatNumericValue(const SqlValue& value) {
+[[nodiscard]] SqlValue FormatNumericSqlValue(const SqlValue& value) {
   if (value.type() == SqlValueType::Integer) {
-    return FormatInteger(SqlValueAccess::Integer(value));
+    std::array<char, 32> buffer{};
+    const auto result =
+        std::to_chars(buffer.data(), buffer.data() + buffer.size(), SqlValueAccess::Integer(value));
+    if (result.ec != std::errc{}) {
+      std::terminate();
+    }
+    return SqlValue::Text(Utf8View{
+        std::string_view{buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data())}});
   }
-  return FormatReal(SqlValueAccess::Real(value));
+  std::array<char, 64> buffer{};
+  return SqlValue::Text(
+      Utf8View{internal::FormatSqliteRealToBuffer(SqlValueAccess::Real(value), buffer)});
 }
 
 [[nodiscard]] std::strong_ordering CompareIntegers(std::int64_t left, std::int64_t right) noexcept {
@@ -952,7 +959,7 @@ SqlValue ApplyAffinity(SqlValue value, TypeAffinity affinity) {
 
   if (affinity == TypeAffinity::Text) {
     if (value.type() == SqlValueType::Integer || value.type() == SqlValueType::Real) {
-      return SqlValue::Text(FormatNumericValue(value));
+      return FormatNumericSqlValue(value);
     }
     return value;
   }
@@ -1031,9 +1038,9 @@ SqlValue CastValue(SqlValue value, CastTarget target) {
       return value;
     }
     if (value.type() == SqlValueType::Blob) {
-      return SqlValue::Text(std::string{AsStringView(SqlValueAccess::Blob(value))});
+      return SqlValue::Text(Utf8View{AsStringView(SqlValueAccess::Blob(value))});
     }
-    return SqlValue::Text(FormatNumericValue(value));
+    return FormatNumericSqlValue(value);
   }
   if (target == CastTarget::Blob) {
     if (value.type() == SqlValueType::Blob) {
