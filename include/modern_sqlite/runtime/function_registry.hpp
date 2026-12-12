@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_RUNTIME_FUNCTION_REGISTRY_HPP_
 #define MODERN_SQLITE_RUNTIME_FUNCTION_REGISTRY_HPP_
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -204,8 +205,11 @@ class AggregateState final {
   struct FastAccum {
     std::int64_t count = 0;
     std::int64_t value = 0;
+    double real_sum = 0.0;
+    double real_error = 0.0;
     bool active = false;
     bool has_value = false;
+    bool approximate = false;
   };
 
   explicit AggregateState(const AggregateFunction& function) noexcept;
@@ -282,7 +286,8 @@ class AggregateFunction final {
   }
   [[nodiscard]] bool TryReadFastAccum(const AggregateState& state,
                                       FastAggregateAccum& out) const noexcept {
-    if (state.function_ != this || state.finalized_ || state.impl_ != nullptr) {
+    if (state.function_ != this || state.finalized_ || state.impl_ != nullptr ||
+        state.fast_.approximate) {
       return false;
     }
     out = FastAggregateAccum{
@@ -295,7 +300,8 @@ class AggregateFunction final {
   }
   [[nodiscard]] bool TryCommitFastAccum(AggregateState& state,
                                         FastAggregateAccum accum) const noexcept {
-    if (state.function_ != this || state.finalized_ || state.impl_ != nullptr) {
+    if (state.function_ != this || state.finalized_ || state.impl_ != nullptr ||
+        state.fast_.approximate) {
       return false;
     }
     state.fast_.count = accum.count;
@@ -336,21 +342,78 @@ class AggregateFunction final {
           effect_out = AggregateStepEffect::NoRepresentativePreference;
           return true;
         }
-        const auto rhs_opt = arg.integer_value();
-        if (!rhs_opt.has_value() || state.fast_.count == std::numeric_limits<std::int64_t>::max()) {
+        if (state.fast_.count == std::numeric_limits<std::int64_t>::max()) {
           return false;
         }
-        const std::int64_t rhs = *rhs_opt;
-        const std::int64_t lhs = state.fast_.value;
-        if ((rhs > 0 && lhs > std::numeric_limits<std::int64_t>::max() - rhs) ||
-            (rhs < 0 && lhs < std::numeric_limits<std::int64_t>::min() - rhs)) {
+        const auto kbn_step = [&](double rhs) noexcept {
+          const double sum = state.fast_.real_sum;
+          const double next = sum + rhs;
+          if (std::fabs(sum) > std::fabs(rhs)) {
+            state.fast_.real_error += (sum - next) + rhs;
+          } else {
+            state.fast_.real_error += (rhs - next) + sum;
+          }
+          state.fast_.real_sum = next;
+        };
+        const auto kbn_step_int64 = [&](std::int64_t rhs) noexcept {
+          constexpr std::int64_t kExactDoubleLimit = INT64_C(4503599627370496);
+          if (rhs <= -kExactDoubleLimit || rhs >= kExactDoubleLimit) {
+            const std::int64_t small = rhs % INT64_C(16384);
+            kbn_step(static_cast<double>(rhs - small));
+            kbn_step(static_cast<double>(small));
+            return;
+          }
+          kbn_step(static_cast<double>(rhs));
+        };
+        if (!state.fast_.approximate) {
+          if (const auto rhs_opt = arg.integer_value(); rhs_opt.has_value()) {
+            const std::int64_t rhs = *rhs_opt;
+            const std::int64_t lhs = state.fast_.value;
+            if ((rhs > 0 && lhs > std::numeric_limits<std::int64_t>::max() - rhs) ||
+                (rhs < 0 && lhs < std::numeric_limits<std::int64_t>::min() - rhs)) {
+              return false;
+            }
+            state.fast_.active = true;
+            ++state.fast_.count;
+            state.fast_.value = lhs + rhs;
+            effect_out = AggregateStepEffect::NoRepresentativePreference;
+            return true;
+          }
+          if (const auto rhs_opt = arg.real_value(); rhs_opt.has_value()) {
+            constexpr std::int64_t kExactDoubleLimit = INT64_C(4503599627370496);
+            const std::int64_t prev = state.fast_.value;
+            if (prev <= -kExactDoubleLimit || prev >= kExactDoubleLimit) {
+              const std::int64_t small = prev % INT64_C(16384);
+              state.fast_.real_sum = static_cast<double>(prev - small);
+              state.fast_.real_error = static_cast<double>(small);
+            } else {
+              state.fast_.real_sum = static_cast<double>(prev);
+              state.fast_.real_error = 0.0;
+            }
+            state.fast_.approximate = true;
+            state.fast_.active = true;
+            ++state.fast_.count;
+            kbn_step(*rhs_opt);
+            effect_out = AggregateStepEffect::NoRepresentativePreference;
+            return true;
+          }
           return false;
         }
-        state.fast_.active = true;
-        ++state.fast_.count;
-        state.fast_.value = lhs + rhs;
-        effect_out = AggregateStepEffect::NoRepresentativePreference;
-        return true;
+        if (const auto rhs_opt = arg.real_value(); rhs_opt.has_value()) {
+          state.fast_.active = true;
+          ++state.fast_.count;
+          kbn_step(*rhs_opt);
+          effect_out = AggregateStepEffect::NoRepresentativePreference;
+          return true;
+        }
+        if (const auto rhs_opt = arg.integer_value(); rhs_opt.has_value()) {
+          state.fast_.active = true;
+          ++state.fast_.count;
+          kbn_step_int64(*rhs_opt);
+          effect_out = AggregateStepEffect::NoRepresentativePreference;
+          return true;
+        }
+        return false;
       }
       case Kind::Minimum:
       case Kind::Maximum: {

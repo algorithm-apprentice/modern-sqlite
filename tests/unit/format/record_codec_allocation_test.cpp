@@ -203,14 +203,35 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
   bool correct = true;
   {
     RecordColumnLayout layout;
+    // <= 16 columns use the inline buffer with zero heap allocations.
+    allocation_index.store(0, std::memory_order_relaxed);
     fail_allocations.store(true, std::memory_order_relaxed);
-    const auto rejected = layout.Prepare(2);
+    const auto inline_small = layout.Prepare(2);
+    const auto inline_max = layout.Prepare(16);
+    const std::size_t inline_allocs = allocation_index.load(std::memory_order_relaxed);
+    const auto overflow_rejected = layout.Prepare(17);
     fail_allocations.store(false, std::memory_order_relaxed);
-    if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
-        !layout.Prepare(2).has_value()) {
+    if (!inline_small.has_value() || !inline_max.has_value() || inline_allocs != 0U ||
+        overflow_rejected.has_value() ||
+        overflow_rejected.error().code() != ErrorCode::OutOfMemory ||
+        layout.prepared_field_count() != 16U || !layout.Prepare(17).has_value() ||
+        layout.prepared_field_count() != 17U) {
+      return false;
+    }
+    // Verify moved-from >16-field layout resets prepared_field_count() to 0 safely (no null deref).
+    RecordColumnLayout moved_to{std::move(layout)};
+    if (moved_to.prepared_field_count() != 17U || layout.prepared_field_count() != 0U) {
       return false;
     }
     constexpr std::array record{std::byte{2}, std::byte{1}, std::byte{42}};
+    if (layout.TryReadLocalScalar(record, 0U, false).kind != FastRecordScalarKind::Fallback) {
+      return false;
+    }
+    layout = std::move(moved_to);
+    if (layout.prepared_field_count() != 17U || moved_to.prepared_field_count() != 0U ||
+        !layout.Prepare(2).has_value()) {
+      return false;
+    }
     allocation_index.store(0, std::memory_order_relaxed);
     fail_allocations.store(true, std::memory_order_relaxed);
     const auto prepared = layout.Prepare(2);
