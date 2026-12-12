@@ -1,0 +1,229 @@
+#ifndef MODERN_SQLITE_SRC_VM_VM_FAST_OPS_HPP_
+#define MODERN_SQLITE_SRC_VM_VM_FAST_OPS_HPP_
+
+#include <compare>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+#include "modern_sqlite/bytecode/program.hpp"
+
+namespace modern_sqlite::vm_detail {
+
+[[nodiscard]] constexpr bool EvaluateOrdering(std::strong_ordering ordering,
+                                              SqlComparison comparison) noexcept {
+  switch (comparison) {
+    case SqlComparison::Equal:
+    case SqlComparison::Is:
+      return ordering == std::strong_ordering::equal;
+    case SqlComparison::NotEqual:
+    case SqlComparison::IsNot:
+      return ordering != std::strong_ordering::equal;
+    case SqlComparison::Less:
+      return ordering == std::strong_ordering::less;
+    case SqlComparison::LessEqual:
+      return ordering != std::strong_ordering::greater;
+    case SqlComparison::Greater:
+      return ordering == std::strong_ordering::greater;
+    case SqlComparison::GreaterEqual:
+      return ordering != std::strong_ordering::less;
+  }
+  return false;
+}
+
+// Instructions that strictly operate on registers/epochs without touching cursors, mutating
+// pages, or invoking foreign callbacks (UDFs, collations, or virtual table methods).
+[[nodiscard]] constexpr bool IsPureValueInstruction(InstructionKind kind) noexcept {
+  switch (kind) {
+    case InstructionKind::LoadConstant:
+    case InstructionKind::LoadParameter:
+    case InstructionKind::Copy:
+    case InstructionKind::Move:
+    case InstructionKind::Unary:
+    case InstructionKind::Binary:
+    case InstructionKind::ApplyAffinity:
+    case InstructionKind::MustBeInteger:
+    case InstructionKind::RealAffinity:
+    case InstructionKind::RealStorageAffinity:
+    case InstructionKind::Cast:
+    case InstructionKind::EncodeRecord:
+    case InstructionKind::CurrentTime:
+    case InstructionKind::Once:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] inline std::size_t CountSqliteUtf8Chars(std::string_view text) noexcept {
+  std::size_t offset = 0;
+  std::size_t count = 0;
+  while (offset < text.size()) {
+    const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+    if (first == 0U) {
+      break;
+    }
+    ++offset;
+    ++count;
+    if (first >= 0x80U) {
+      while (offset < text.size()) {
+        const auto cont = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+        if ((cont & 0xc0U) != 0x80U) {
+          break;
+        }
+        ++offset;
+      }
+    }
+  }
+  return count;
+}
+
+[[nodiscard]] inline std::size_t AdvanceSqliteUtf8Char(std::string_view text,
+                                                       std::size_t offset) noexcept {
+  if (offset >= text.size()) {
+    return text.size();
+  }
+  const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+  ++offset;
+  if (first >= 0x80U) {
+    while (offset < text.size()) {
+      const auto cont = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+      if ((cont & 0xc0U) != 0x80U) {
+        break;
+      }
+      ++offset;
+    }
+  }
+  return offset;
+}
+
+[[nodiscard]] inline std::string_view SliceSqliteSubstrPositive(
+    std::string_view raw, std::int64_t start, std::optional<std::int64_t> length) noexcept {
+  if (const std::size_t nul = raw.find('\0'); nul != std::string_view::npos) {
+    raw.remove_suffix(raw.size() - nul);
+  }
+  const auto skip = static_cast<std::uint64_t>(start - 1);
+  if (skip >= raw.size()) {
+    return {};
+  }
+  std::size_t offset = 0;
+  for (std::uint64_t i = 0; i < skip && offset < raw.size(); ++i) {
+    offset = AdvanceSqliteUtf8Char(raw, offset);
+  }
+  const std::size_t begin_byte = offset;
+  if (begin_byte >= raw.size()) {
+    return {};
+  }
+  if (!length.has_value()) {
+    return std::string_view{raw.data() + begin_byte, raw.size() - begin_byte};
+  }
+  const auto take = static_cast<std::uint64_t>(*length);
+  for (std::uint64_t i = 0; i < take && offset < raw.size(); ++i) {
+    offset = AdvanceSqliteUtf8Char(raw, offset);
+  }
+  return std::string_view{raw.data() + begin_byte, offset - begin_byte};
+}
+
+[[nodiscard]] inline std::int64_t FindSqliteInstrText(std::string_view haystack,
+                                                      std::string_view needle) noexcept {
+  if (needle.empty()) {
+    return 1;
+  }
+  std::int64_t char_index = 1;
+  std::size_t offset = 0;
+  while (offset < haystack.size()) {
+    const std::size_t found = haystack.find(needle, offset);
+    if (found == std::string_view::npos) {
+      return 0;
+    }
+    while (offset < found) {
+      offset = AdvanceSqliteUtf8Char(haystack, offset);
+      ++char_index;
+    }
+    if (offset == found) {
+      return char_index;
+    }
+  }
+  return 0;
+}
+
+enum class FastOpCode : std::uint8_t {
+  Add = 0,
+  Subtract,
+  Multiply,
+  Divide,
+  Remainder,
+  BitwiseAnd,
+  BitwiseOr,
+  ShiftLeft,
+  ShiftRight,
+  LogicalAnd,
+  LogicalOr,
+  Negate,
+  BitwiseNot,
+  LogicalNot,
+  CmpEq,
+  CmpNe,
+  CmpLt,
+  CmpLe,
+  CmpGt,
+  CmpGe,
+  CmpIs,
+  CmpIsNot,
+  Jump,
+  JumpIfTrue,
+  JumpIfFalse,
+  JumpIfTrueOrNull,
+  JumpIfFalseOrNull,
+  JumpIfNull,
+  JumpIfNotNull,
+  LoadConstant,
+  LoadParameter,
+  Copy,
+  RealAffinity,
+  ReadField,
+  ReadRowId,
+  Next,
+  CallScalar,
+  CallColumnScalar,
+  StepAggregate,
+  AddSteps,
+  ResultRow,
+  Halt,
+  FallbackOrig,
+};
+
+inline constexpr std::uint8_t kFastOpFlagBackward = 0x01U;
+inline constexpr std::uint8_t kFastOpFlagBinaryNonNumericCmp = 0x01U;
+inline constexpr std::uint8_t kFastOpFlagReadFieldRecord = 0x01U;
+inline constexpr std::uint8_t kFastOpFlagReadFieldRowId = 0x02U;
+inline constexpr std::uint8_t kFastOpFlagReadFieldRealAffinity = 0x04U;
+
+struct FastOp {
+  FastOpCode op = FastOpCode::Halt;
+  std::uint8_t flags = 0;
+  std::uint16_t a = 0;
+  std::uint16_t b = 0;
+  std::uint16_t c = 0;
+  std::uint32_t d = 0;
+  std::uint32_t orig_pc = 0;
+};
+
+static_assert(sizeof(FastOp) == 16U);
+
+struct HoistedConstant {
+  std::uint16_t reg = 0;
+  std::uint16_t constant = 0;
+};
+
+struct VmFastOpProgram {
+  std::vector<FastOp> ops;
+  std::vector<std::uint32_t> orig_to_fast_pc;
+  std::vector<HoistedConstant> hoisted_constants;
+};
+
+}  // namespace modern_sqlite::vm_detail
+
+#endif  // MODERN_SQLITE_SRC_VM_VM_FAST_OPS_HPP_

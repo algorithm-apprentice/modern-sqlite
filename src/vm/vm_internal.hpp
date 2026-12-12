@@ -40,6 +40,7 @@
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
+#include "vm_fast_ops.hpp"
 #include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
@@ -1187,6 +1188,8 @@ struct Vm::Impl {
   };
 
   void AnalyzeFastKernels() noexcept;
+  void BuildFastOps() noexcept;
+  [[nodiscard]] bool TryRunFastOps(VmStep& step_out);
   [[nodiscard]] bool TryAnalyzePointAndJoinKernels() noexcept;
   [[nodiscard]] bool TryAnalyzePeekCompositeIndexRangeAgg() noexcept;
   [[nodiscard]] bool TryAnalyzePeekOrderedIndexGroupBy() noexcept;
@@ -1314,6 +1317,8 @@ struct Vm::Impl {
   std::vector<const Collation*> resolved_collations_;
   std::vector<vm_detail::ResolvedCall> resolved_calls_;
   std::vector<std::uint32_t> resolved_call_slots_;
+  vm_detail::VmFastOpProgram fast_ops_;
+  bool fast_ops_constants_loaded_ = false;
   RecordCodecOptions record_options_;
   VmState state_ = VmState::Ready;
   VmFailureAction failure_action_ = VmFailureAction::Abort;
