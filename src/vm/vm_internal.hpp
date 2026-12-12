@@ -352,10 +352,14 @@ struct RowIdSeekTarget {
   return value;
 }
 
+inline constexpr std::uint32_t kNoResolvedCallSlot = std::numeric_limits<std::uint32_t>::max();
+
 struct ResolvedCall {
   std::uint32_t address = 0;
   const ScalarFunction* function = nullptr;
   const Collation* collation = nullptr;
+  BuiltinScalarKind builtin_kind = BuiltinScalarKind::Other;
+  bool is_pure_builtin = false;
 };
 
 struct ColumnFunctionConsumer {
@@ -1309,6 +1313,7 @@ struct Vm::Impl {
   std::vector<std::uint32_t> once_epochs_;
   std::vector<const Collation*> resolved_collations_;
   std::vector<vm_detail::ResolvedCall> resolved_calls_;
+  std::vector<std::uint32_t> resolved_call_slots_;
   RecordCodecOptions record_options_;
   VmState state_ = VmState::Ready;
   VmFailureAction failure_action_ = VmFailureAction::Abort;

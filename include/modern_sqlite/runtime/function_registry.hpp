@@ -68,6 +68,17 @@ enum class ColumnArgumentUse : std::uint8_t {
   BlobLength,
 };
 
+enum class BuiltinScalarKind : std::uint8_t {
+  Other = 0,
+  Length,
+  OctetLength,
+  Typeof,
+  Substr,
+  Instr,
+  Abs,
+  Sqrt,
+};
+
 static_assert(ColumnArgumentUse{} == ColumnArgumentUse::FullValue);
 
 class ScalarFunctionContext final {
@@ -121,7 +132,9 @@ class ScalarFunction final {
     return collation_use_ == FunctionCollationUse::Required;
   }
   [[nodiscard]] constexpr bool is_builtin() const noexcept { return is_builtin_; }
+  [[nodiscard]] bool is_library_builtin() const noexcept;
   [[nodiscard]] ColumnArgumentUse column_argument_use() const noexcept;
+  [[nodiscard]] BuiltinScalarKind builtin_kind() const noexcept;
 
   [[nodiscard]] Result<SqlValue> Invoke(const ScalarFunctionContext& context,
                                         std::span<const SqlValue> arguments) const;

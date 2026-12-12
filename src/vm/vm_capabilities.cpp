@@ -1613,11 +1613,24 @@ Status Vm::Impl::Initialize() {
     if (!collation.has_value()) {
       return std::unexpected(std::move(collation.error()));
     }
+    const bool is_builtin_collation = *collation == &BinaryCollation() ||
+                                      *collation == &NoCaseCollation() ||
+                                      *collation == &RTrimCollation();
+    const bool is_pure_builtin = (*function)->is_library_builtin() &&
+                                 (!(*function)->uses_collation() || is_builtin_collation);
     resolved_calls_.push_back(vm_detail::ResolvedCall{
         .address = static_cast<std::uint32_t>(index),
         .function = *function,
         .collation = *collation,
+        .builtin_kind = (*function)->builtin_kind(),
+        .is_pure_builtin = is_pure_builtin,
     });
+  }
+  if (!resolved_calls_.empty()) {
+    resolved_call_slots_.assign(instructions.size(), vm_detail::kNoResolvedCallSlot);
+    for (std::uint32_t slot = 0U; slot < resolved_calls_.size(); ++slot) {
+      resolved_call_slots_[resolved_calls_[slot].address] = slot;
+    }
   }
   functions_ = nullptr;
   available_collations_ = {};
