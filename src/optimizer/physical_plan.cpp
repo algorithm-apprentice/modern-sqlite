@@ -112,6 +112,9 @@ class PhysicalPlanBuilder final {
       const BoundQueryId id{static_cast<std::uint32_t>(index)};
       PhysicalQueryPlan& query = index == 0U ? impl->root_query : impl->nested_queries[index - 1U];
       query.query = id;
+      if (index > 0U && impl->logical_plan.bound_select().query(id).elided) {
+        return {};
+      }
       // Unemitted binding-only owners retain the native initial context.
       const LogEst outer_loops =
           invocation_estimates.empty() ? 0 : invocation_estimates[index].value_or(0);
@@ -1246,6 +1249,9 @@ class PhysicalStatementPlanBuilder final {
       const BoundQueryId id{static_cast<std::uint32_t>(query_index)};
       PhysicalQueryPlan& query = impl.nested_queries[query_index - 1U];
       query.query = id;
+      if (owner->query(id).elided) {
+        return {};
+      }
       return PhysicalPlanBuilder::BuildQuery(
           LogicalQueryView{*owner, impl.logical_plan.query_plan(id)}, &query, impl.options,
           invocations[id.value()].value_or(0), invocations);
@@ -1872,6 +1878,9 @@ std::string ExplainPhysicalPlan(const PhysicalPlan& plan) {
   const BoundSelect& bound = plan.logical_plan().bound_select();
   for (std::size_t index = 1; index < bound.query_count(); ++index) {
     const BoundQueryId id{static_cast<std::uint32_t>(index)};
+    if (bound.query(id).elided) {
+      continue;
+    }
     const BoundQueryDestination dest = bound.query(id).destination;
     explain.append(dest == BoundQueryDestination::Exists         ? "\nEXISTS SUBQUERY "
                    : dest == BoundQueryDestination::Membership   ? "\nIN SUBQUERY "
@@ -1950,6 +1959,9 @@ std::vector<ExplainQueryPlanRow> ExplainQueryPlanRows(const PhysicalPlan& plan) 
   const BoundSelect& bound = plan.logical_plan().bound_select();
   for (std::size_t index = 1U; index < bound.query_count(); ++index) {
     const BoundQueryId qid{static_cast<std::uint32_t>(index)};
+    if (bound.query(qid).elided) {
+      continue;
+    }
     const BoundQueryDestination dest = bound.query(qid).destination;
     std::string header = dest == BoundQueryDestination::Exists         ? "EXISTS SUBQUERY "
                          : dest == BoundQueryDestination::Membership   ? "IN SUBQUERY "
@@ -2044,6 +2056,9 @@ std::vector<ExplainQueryPlanRow> ExplainMutationQueryPlanRows(
       owner != nullptr && owner->query_count() > 1U) {
     for (std::size_t idx = 1U; idx < owner->query_count(); ++idx) {
       const BoundQueryId qid{static_cast<std::uint32_t>(idx)};
+      if (owner->query(qid).elided) {
+        continue;
+      }
       const PhysicalQueryView view{
           LogicalQueryView{*owner, mutation.logical_plan().query_plan(qid)},
           mutation.query_plan(qid), mutation.options()};

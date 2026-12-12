@@ -110,6 +110,8 @@ BindExpected<std::size_t> StatementBinder::PushCteScope(const WithClause& with) 
         .scope_id = scope_id,
         .recursive_arm_count = recursive_analysis->recursive_arm_count,
         .has_multi_recursive_ref_arm = recursive_analysis->has_multi_ref_arm,
+        .materialization = cte.materialization,
+        .cte_group_id = next_cte_group_id_++,
     });
   }
   cte_scopes_.push_back(std::move(scope));

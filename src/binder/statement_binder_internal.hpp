@@ -1665,6 +1665,7 @@ class StatementBinder final {
   PreparedQuerySources root_source_preparation_;
   std::vector<PreparedQuerySources> query_source_preparations_;
   std::vector<ActiveCteScope> cte_scopes_;
+  std::uint32_t next_cte_group_id_ = 1U;
   std::optional<std::size_t> active_cte_scope_;
   std::vector<SelectQueryId> expanding_ctes_;
   std::vector<PreparedQueryCteState> prep_cte_stack_;

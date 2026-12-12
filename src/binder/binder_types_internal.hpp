@@ -183,6 +183,8 @@ struct ActiveCteEntry {
   std::size_t scope_id = 0;
   std::size_t recursive_arm_count = 0;
   bool has_multi_recursive_ref_arm = false;
+  CteMaterialization materialization = CteMaterialization::Default;
+  std::uint32_t cte_group_id = 0U;
 };
 
 struct ActiveCteScope {
@@ -212,6 +214,8 @@ struct TableSourceDefinition {
   std::optional<SelectQueryId> subquery{};
   std::optional<CteRef> cte{};
   std::optional<ViewId> view{};
+  BoundSubqueryRewritePolicy subquery_rewrite_policy = BoundSubqueryRewritePolicy::Default;
+  std::uint32_t cte_group_id = 0U;
   std::optional<std::uint16_t> schema_table_db_index{};
   std::optional<VirtualTableId> virtual_table{};
   std::string virtual_module_name{};
