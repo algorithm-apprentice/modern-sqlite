@@ -35,9 +35,11 @@ std::atomic<std::size_t> cell_allocations = 0;
 std::optional<std::size_t> failing_allocation;
 
 [[nodiscard]] std::size_t RecordAllocation(std::size_t size) noexcept {
-  if (size == modern_sqlite::test::kWritePagerPageSize) {
+  constexpr std::size_t kPageBytes = modern_sqlite::test::kWritePagerPageSize;
+  constexpr std::size_t kBufferHeader = modern_sqlite::ByteBuffer::kAllocationHeaderBytes;
+  if (size == kPageBytes || size == kPageBytes + kBufferHeader) {
     reconstruction_allocations.fetch_add(1, std::memory_order_relaxed);
-  } else if (size == modern_sqlite::test::kWritePagerPageSize + 4U) {
+  } else if (size == kPageBytes + 4U || size == kPageBytes + 4U + kBufferHeader) {
     cell_allocations.fetch_add(1, std::memory_order_relaxed);
   }
   return allocation_index.fetch_add(1, std::memory_order_relaxed);

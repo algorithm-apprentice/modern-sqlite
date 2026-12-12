@@ -66,8 +66,24 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
     SqlValue moved{std::move(source)};
     SqlValue destination = SqlValue::Integer(1);
     destination = std::move(moved);
-    correct = source.type() == SqlValueType::Null && moved.type() == SqlValueType::Null &&
-              destination.text_value()->bytes() == "inline" &&
+    SqlValue copy_text;
+    SqlValue copy_blob;
+    constexpr std::string_view max_inline{"0123456789abcde", 15};
+    const SqlValue view_inline = SqlValue::Text(Utf8View{max_inline});
+    const SqlValue view_empty = SqlValue::Text(Utf8View{});
+    const bool inline_copies_ok =
+        view_inline.text_value()->bytes() == max_inline && view_empty.text_value()->empty() &&
+        SqlValueAccess::CopyText(copy_text, Utf8View{max_inline}).has_value() &&
+        SqlValueAccess::CopyBlob(copy_blob, AsBytes(max_inline)).has_value() &&
+        copy_text.text_value()->bytes() == max_inline &&
+        AsStringView(*copy_blob.blob_value()) == max_inline &&
+        copy_text.Clone().text_value()->bytes() == max_inline &&
+        AsStringView(*copy_blob.Clone().blob_value()) == max_inline &&
+        SqlValueAccess::CopyText(copy_text, Utf8View{copy_text.text_value()->bytes().substr(1)})
+            .has_value() &&
+        copy_text.text_value()->bytes() == max_inline.substr(1);
+    correct = inline_copies_ok && source.type() == SqlValueType::Null &&
+              moved.type() == SqlValueType::Null && destination.text_value()->bytes() == "inline" &&
               clone.text_value()->bytes() == "inline" &&
               destination.text_value()->data() != clone.text_value()->data();
     fail_allocations.store(false, std::memory_order_relaxed);
@@ -207,21 +223,44 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
 
 [[nodiscard]] bool CheckRetainedGrowFailure() {
   using namespace modern_sqlite;
+  const std::string initial(32, 's');
   const std::string text(512, 't');
+  // 1. Retained -> Retained grow OOM (initial > 15B so storage_kind_ == Retained).
   SqlValue value;
-  if (!SqlValueAccess::CopyText(value, Utf8View{"short"}).has_value()) {
+  if (!SqlValueAccess::CopyText(value, Utf8View{initial}).has_value()) {
     return false;
   }
   const auto* address = value.text_value()->data();
   const std::size_t capacity = value.owned_capacity_bytes();
+  if (capacity == 0U) {
+    return false;
+  }
   const std::size_t live_before = live_allocations.load(std::memory_order_relaxed);
   fail_allocations.store(true, std::memory_order_relaxed);
   const auto rejected = SqlValueAccess::CopyText(value, Utf8View{text});
   fail_allocations.store(false, std::memory_order_relaxed);
-  return !rejected.has_value() && rejected.error().code() == ErrorCode::OutOfMemory &&
-         value.text_value()->bytes() == "short" && value.text_value()->data() == address &&
-         value.owned_capacity_bytes() == capacity &&
-         live_before == live_allocations.load(std::memory_order_relaxed);
+  if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
+      value.text_value()->bytes() != initial || value.text_value()->data() != address ||
+      value.owned_capacity_bytes() != capacity ||
+      live_before != live_allocations.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  // 2. Inline -> Retained grow OOM (initial <= 15B so storage_kind_ == Inline).
+  SqlValue inline_val;
+  if (!SqlValueAccess::CopyText(inline_val, Utf8View{"short"}).has_value() ||
+      inline_val.owned_capacity_bytes() != 0U) {
+    return false;
+  }
+  const auto* inline_addr = inline_val.text_value()->data();
+  const std::size_t inline_live = live_allocations.load(std::memory_order_relaxed);
+  fail_allocations.store(true, std::memory_order_relaxed);
+  const auto inline_rejected = SqlValueAccess::CopyText(inline_val, Utf8View{text});
+  fail_allocations.store(false, std::memory_order_relaxed);
+  return !inline_rejected.has_value() && inline_rejected.error().code() == ErrorCode::OutOfMemory &&
+         inline_val.text_value()->bytes() == "short" &&
+         inline_val.text_value()->data() == inline_addr &&
+         inline_val.owned_capacity_bytes() == 0U &&
+         inline_live == live_allocations.load(std::memory_order_relaxed);
 }
 
 [[nodiscard]] bool CheckStaticBorrowCopies() {
@@ -267,18 +306,22 @@ void Deallocate(void* memory, bool aligned = false) noexcept {
 
 [[nodiscard]] bool CheckOwnedCopies() {
   using namespace modern_sqlite;
+  const std::string initial(32, 'o');
   const std::string text(512, 't');
   const SqlValue source = SqlValue::Text(text);
   SqlValue destination;
-  if (!SqlValueAccess::CopyText(destination, Utf8View{"old"}).has_value()) {
+  if (!SqlValueAccess::CopyText(destination, Utf8View{initial}).has_value()) {
     return false;
   }
   const std::size_t capacity = destination.owned_capacity_bytes();
+  if (capacity == 0U) {
+    return false;
+  }
   fail_allocations.store(true, std::memory_order_relaxed);
   const auto rejected = SqlValueAccess::Copy(destination, source);
   fail_allocations.store(false, std::memory_order_relaxed);
   if (rejected.has_value() || rejected.error().code() != ErrorCode::OutOfMemory ||
-      destination.text_value()->bytes() != "old" ||
+      destination.text_value()->bytes() != initial ||
       destination.owned_capacity_bytes() != capacity || source.text_value()->bytes() != text) {
     return false;
   }

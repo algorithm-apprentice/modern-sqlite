@@ -390,7 +390,7 @@ struct RuntimeWindow {
 };
 
 struct RuntimeColumnCache {
-  std::shared_ptr<const ByteBuffer> bytes;
+  SharedByteBuffer bytes;
   FileOffset payload_offset{};
   std::uint32_t column = 0;
   std::uint32_t row_cache_counter = 0;

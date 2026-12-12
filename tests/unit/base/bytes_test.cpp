@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,6 +22,8 @@ static_assert(sizeof(ByteOffset) == sizeof(std::size_t));
 static_assert(sizeof(ByteCount) == sizeof(std::size_t));
 static_assert(!std::copy_constructible<ByteBuffer>);
 static_assert(std::movable<ByteBuffer>);
+static_assert(sizeof(ByteBuffer) == sizeof(void*));
+static_assert(sizeof(SharedByteBuffer) == sizeof(void*));
 
 TEST(Bytes, CreatesEmptyTextView) {
   const ByteView bytes = AsBytes(std::string_view{});
@@ -107,11 +110,20 @@ TEST(ByteBuffer, AllocatesZeroInitializedStorage) {
 
 TEST(ByteBuffer, DefaultConstructionIsEmpty) {
   ByteBuffer buffer;
+  ByteBuffer zero{ByteCount{0}};
+  ByteBuffer copied_empty = ByteBuffer::CopyOf(ByteView{});
 
   EXPECT_TRUE(buffer.empty());
   EXPECT_EQ(0U, buffer.size().value());
+  EXPECT_EQ(nullptr, buffer.data());
   EXPECT_TRUE(buffer.view().empty());
   EXPECT_TRUE(buffer.mutable_view().empty());
+  EXPECT_TRUE(zero.empty());
+  EXPECT_EQ(nullptr, zero.data());
+  EXPECT_TRUE(copied_empty.empty());
+  EXPECT_EQ(nullptr, copied_empty.data());
+  EXPECT_THROW((void)ByteBuffer{ByteCount{std::numeric_limits<std::size_t>::max()}},
+               std::length_error);
 }
 
 TEST(ByteBuffer, CopyAndCloneAreExplicitAndIndependent) {
@@ -132,6 +144,67 @@ TEST(ByteBuffer, MovesOwnedStorage) {
 
   EXPECT_EQ(original_data, moved.view().data());
   EXPECT_EQ("abc", AsStringView(moved.view()));
+}
+
+TEST(SharedByteBuffer, SharesImmutableStorageAndTracksUseCount) {
+  SharedByteBuffer empty;
+  EXPECT_FALSE(static_cast<bool>(empty));
+  EXPECT_TRUE(empty.empty());
+  EXPECT_EQ(0U, empty.use_count());
+
+  SharedByteBuffer from_empty = SharedByteBuffer::FromBuffer(ByteBuffer{});
+  EXPECT_TRUE(static_cast<bool>(from_empty));
+  EXPECT_TRUE(from_empty.empty());
+  EXPECT_EQ(0U, from_empty.size().value());
+  EXPECT_EQ(1U, from_empty.use_count());
+
+  SharedByteBuffer shared = SharedByteBuffer::FromBuffer(ByteBuffer::CopyOf(AsBytes("shared")));
+  EXPECT_TRUE(static_cast<bool>(shared));
+  EXPECT_EQ(1U, shared.use_count());
+  EXPECT_EQ(6U, shared.size().value());
+  EXPECT_EQ("shared", AsStringView(shared.view()));
+
+  SharedByteBuffer copy = shared;
+  EXPECT_EQ(2U, shared.use_count());
+  EXPECT_EQ(shared.view().data(), copy.view().data());
+
+  // Copy assignment: self, same control block, cross control block, and empty overwrite.
+  SharedByteBuffer& copy_alias = copy;
+  copy = copy_alias;
+  EXPECT_EQ(2U, shared.use_count());
+  copy = shared;
+  EXPECT_EQ(2U, shared.use_count());
+  EXPECT_EQ(shared.view().data(), copy.view().data());
+
+  SharedByteBuffer other = SharedByteBuffer::FromBuffer(ByteBuffer::CopyOf(AsBytes("other_buf")));
+  EXPECT_EQ(1U, other.use_count());
+  copy = other;
+  EXPECT_EQ(1U, shared.use_count());
+  EXPECT_EQ(2U, other.use_count());
+  EXPECT_EQ("other_buf", AsStringView(copy.view()));
+
+  copy = empty;
+  EXPECT_FALSE(static_cast<bool>(copy));
+  EXPECT_EQ(1U, other.use_count());
+
+  // Move construction and move assignment (including self-move).
+  SharedByteBuffer moved = std::move(other);
+  EXPECT_EQ(0U, other.use_count());
+  EXPECT_EQ(1U, moved.use_count());
+  EXPECT_EQ("other_buf", AsStringView(moved.view()));
+
+  SharedByteBuffer& moved_alias = moved;
+  moved = std::move(moved_alias);
+  EXPECT_EQ(1U, moved.use_count());
+  EXPECT_EQ("other_buf", AsStringView(moved.view()));
+
+  moved = std::move(shared);
+  EXPECT_EQ(0U, shared.use_count());
+  EXPECT_EQ(1U, moved.use_count());
+  EXPECT_EQ("shared", AsStringView(moved.view()));
+
+  moved.reset();
+  EXPECT_EQ(0U, moved.use_count());
 }
 
 TEST(CopyBytes, SupportsForwardOverlap) {

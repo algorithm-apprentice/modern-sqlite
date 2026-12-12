@@ -32,31 +32,25 @@ class SqlValueAccess {
     if (value.type_ != SqlValueType::Integer) {
       std::terminate();
     }
-    return value.data_.integer;
+    return value.storage_.scalar.data.integer;
   }
   [[nodiscard]] static double Real(const SqlValue& value) noexcept {
     if (value.type_ != SqlValueType::Real) {
       std::terminate();
     }
-    return value.data_.real;
+    return value.storage_.scalar.data.real;
   }
   [[nodiscard]] static Utf8View Text(const SqlValue& value) noexcept {
     if (value.type_ != SqlValueType::Text) {
       std::terminate();
     }
-    if (value.size_ == 0U && value.data_.text == nullptr) {
-      return Utf8View{};
-    }
-    return Utf8View{std::string_view{value.data_.text, value.size_}};
+    return Utf8View{std::string_view{value.text_data(), value.size_}};
   }
   [[nodiscard]] static ByteView Blob(const SqlValue& value) noexcept {
     if (value.type_ != SqlValueType::Blob) {
       std::terminate();
     }
-    if (value.size_ == 0U && value.data_.blob == nullptr) {
-      return ByteView{};
-    }
-    return ByteView{value.data_.blob, value.size_};
+    return ByteView{value.blob_data(), value.size_};
   }
   [[nodiscard]] static double RealNumber(const SqlValue& value) noexcept;
   // Borrows the input or conversion scratch until either is changed or destroyed.
@@ -83,7 +77,7 @@ class SqlValueAccess {
   static void Subtract(SqlValue& output, const SqlValue& left, const SqlValue& right);
 
   static void SetNull(SqlValue& value) noexcept {
-    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) [[unlikely]] {
       value.ReleaseNonRetainedStorage();
     }
     value.type_ = SqlValueType::Null;
@@ -91,22 +85,22 @@ class SqlValueAccess {
     value.subtype_ = 0U;
   }
   static void SetInteger(SqlValue& value, std::int64_t integer) noexcept {
-    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) [[unlikely]] {
       value.ReleaseNonRetainedStorage();
     }
-    value.data_.integer = integer;
+    value.storage_.scalar.data.integer = integer;
     value.type_ = SqlValueType::Integer;
     value.flags_ = 0U;
     value.subtype_ = 0U;
   }
   static void SetReal(SqlValue& value, double real) noexcept {
-    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) [[unlikely]] {
       value.ReleaseNonRetainedStorage();
     }
     value.flags_ = 0U;
     value.subtype_ = 0U;
     if (!std::isnan(real)) {
-      value.data_.real = real;
+      value.storage_.scalar.data.real = real;
       value.type_ = SqlValueType::Real;
     } else {
       value.type_ = SqlValueType::Null;
@@ -114,14 +108,15 @@ class SqlValueAccess {
   }
   static void Release(SqlValue& value) noexcept {
     if (value.storage_kind_ != SqlValue::StorageKind::None) {
-      value.DestroyStorage();
-      value.storage_kind_ = SqlValue::StorageKind::None;
+      value.ReleaseAllStorage();
     }
+    value.size_ = 0U;
     value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
     value.subtype_ = 0U;
   }
   static void ClearForReuse(SqlValue& value, std::size_t max_retained_bytes = 256U) noexcept {
+    value.size_ = 0U;
     value.type_ = SqlValueType::Null;
     value.flags_ = 0U;
     value.subtype_ = 0U;
@@ -129,11 +124,10 @@ class SqlValueAccess {
       return;
     }
     if (value.storage_kind_ == SqlValue::StorageKind::Retained &&
-        value.storage_.bytes.size().value() <= max_retained_bytes) {
+        value.storage_.scalar.owner.bytes.size().value() <= max_retained_bytes) {
       return;
     }
-    value.DestroyStorage();
-    value.storage_kind_ = SqlValue::StorageKind::None;
+    value.ReleaseAllStorage();
   }
   [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept;
   [[nodiscard]] static Status CopyBlob(SqlValue& value, ByteView source) noexcept;
@@ -147,21 +141,27 @@ class SqlValueAccess {
   // Ephemeral borrow valid strictly within the current cursor row / straight-line FastOp epoch.
   // Unlike kFlagStaticBorrow, SqlValueAccess::Copy() always deep-copies kFlagEphemeralBorrow.
   static void BorrowEphemeralText(SqlValue& destination, std::string_view source) noexcept {
-    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+    if (source.size() > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
+      std::terminate();
+    }
+    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) [[unlikely]] {
       destination.ReleaseNonRetainedStorage();
     }
-    destination.data_.text = source.data();
-    destination.size_ = source.size();
+    destination.storage_.scalar.data.text = source.data();
+    destination.size_ = static_cast<std::uint32_t>(source.size());
     destination.type_ = SqlValueType::Text;
     destination.flags_ = SqlValue::kFlagEphemeralBorrow;
     destination.subtype_ = 0U;
   }
   static void BorrowEphemeralBlob(SqlValue& destination, ByteView source) noexcept {
-    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+    if (source.size() > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
+      std::terminate();
+    }
+    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) [[unlikely]] {
       destination.ReleaseNonRetainedStorage();
     }
-    destination.data_.blob = source.data();
-    destination.size_ = source.size();
+    destination.storage_.scalar.data.blob = source.data();
+    destination.size_ = static_cast<std::uint32_t>(source.size());
     destination.type_ = SqlValueType::Blob;
     destination.flags_ = SqlValue::kFlagEphemeralBorrow;
     destination.subtype_ = 0U;
@@ -169,8 +169,8 @@ class SqlValueAccess {
   [[nodiscard]] static Result<MutableByteView> PrepareBytes(SqlValue& value,
                                                             ByteCount size) noexcept;
   static void CommitBytes(SqlValue& value, ByteCount size, SqlValueType type) noexcept;
-  static void ShareColumnBytes(SqlValue& value, std::shared_ptr<const ByteBuffer> storage,
-                               ByteCount size, SqlValueType type) noexcept;
+  static void ShareColumnBytes(SqlValue& value, SharedByteBuffer storage, ByteCount size,
+                               SqlValueType type) noexcept;
 
   // The source's byte owner must remain immutable and stable until the borrow ends.
   static void BorrowStable(SqlValue& destination, const SqlValue& source) noexcept {
@@ -181,31 +181,33 @@ class SqlValueAccess {
     const std::uint8_t st = source.subtype_;
     switch (source.type_) {
       case SqlValueType::Null:
-        SetNull(destination);
         if (source.storage_kind_ == SqlValue::StorageKind::Pointer &&
             source.storage_.pointer != nullptr) {
-          destination.ReleaseNonRetainedStorage();
+          Release(destination);
+          std::destroy_at(&destination.storage_.scalar);
           std::construct_at(&destination.storage_.pointer, source.storage_.pointer);
           destination.storage_kind_ = SqlValue::StorageKind::Pointer;
           destination.flags_ = SqlValue::kFlagNeedsRelease;
+        } else {
+          SetNull(destination);
         }
         destination.subtype_ = st;
         return;
       case SqlValueType::Integer:
-        SetInteger(destination, source.data_.integer);
+        SetInteger(destination, source.storage_.scalar.data.integer);
         destination.subtype_ = st;
         return;
       case SqlValueType::Real:
-        SetReal(destination, source.data_.real);
+        SetReal(destination, source.storage_.scalar.data.real);
         destination.subtype_ = st;
         return;
       case SqlValueType::Text: {
-        const char* const text_ptr = source.data_.text;
-        const std::size_t text_size = source.size_;
-        if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+        const char* const text_ptr = source.text_data();
+        const std::uint32_t text_size = source.size_;
+        if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) [[unlikely]] {
           destination.ReleaseNonRetainedStorage();
         }
-        destination.data_.text = text_ptr;
+        destination.storage_.scalar.data.text = text_ptr;
         destination.size_ = text_size;
         destination.type_ = SqlValueType::Text;
         destination.flags_ = SqlValue::kFlagStaticBorrow;
@@ -213,12 +215,12 @@ class SqlValueAccess {
         return;
       }
       case SqlValueType::Blob: {
-        const std::byte* const blob_ptr = source.data_.blob;
-        const std::size_t blob_size = source.size_;
-        if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+        const std::byte* const blob_ptr = source.blob_data();
+        const std::uint32_t blob_size = source.size_;
+        if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) [[unlikely]] {
           destination.ReleaseNonRetainedStorage();
         }
-        destination.data_.blob = blob_ptr;
+        destination.storage_.scalar.data.blob = blob_ptr;
         destination.size_ = blob_size;
         destination.type_ = SqlValueType::Blob;
         destination.flags_ = SqlValue::kFlagStaticBorrow;
@@ -232,11 +234,14 @@ class SqlValueAccess {
   static void BorrowStable(SqlValue& destination, const SqlValue&& source) = delete;
   // An independent owner must keep the source bytes immutable until the borrow ends.
   static void BorrowStableBlob(SqlValue& destination, ByteView source) noexcept {
-    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+    if (source.size() > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
+      std::terminate();
+    }
+    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) [[unlikely]] {
       destination.ReleaseNonRetainedStorage();
     }
-    destination.data_.blob = source.data();
-    destination.size_ = source.size();
+    destination.storage_.scalar.data.blob = source.data();
+    destination.size_ = static_cast<std::uint32_t>(source.size());
     destination.type_ = SqlValueType::Blob;
     destination.flags_ = SqlValue::kFlagStaticBorrow;
     destination.subtype_ = 0U;

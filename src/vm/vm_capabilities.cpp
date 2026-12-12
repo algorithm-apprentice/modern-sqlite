@@ -1002,27 +1002,28 @@ Result<bool> Vm::Impl::ReadSharedRecordField(RuntimeCursor& runtime, std::uint32
     return std::unexpected(std::move(offset.error()));
   }
   RuntimeColumnCache& cache = runtime.column_cache;
-  if (cache.bytes == nullptr || cache.column != field_index ||
+  if (!cache.bytes || cache.column != field_index ||
       cache.row_cache_counter != column_cache_counter_ ||
       cache.table_write_counter != column_write_counter_ || cache.payload_offset != *offset) {
     cache.bytes.reset();
     const std::size_t size = field.size.value();
     const std::size_t trailing = SqlValueAccess::kSharedColumnTerminatorBytes.value();
-    if (size > std::numeric_limits<std::size_t>::max() - trailing) {
+    if (size > std::numeric_limits<std::uint32_t>::max() ||
+        size > std::numeric_limits<std::size_t>::max() - trailing) {
       return std::unexpected(
           VmError(ErrorCode::TooLarge, "shared column length exceeds the size limit"));
     }
-    auto bytes = std::make_shared<ByteBuffer>(ByteCount{size + trailing});
-    auto read = ReadRecordPayload(runtime, field.offset, bytes->mutable_view().first(size));
+    ByteBuffer bytes{ByteCount{size + trailing}};
+    auto read = ReadRecordPayload(runtime, field.offset, bytes.mutable_view().first(size));
     if (!read.has_value()) {
       return std::unexpected(std::move(read.error()));
     }
-    std::ranges::fill(bytes->mutable_view().subspan(size, trailing), std::byte{});
+    std::ranges::fill(bytes.mutable_view().subspan(size, trailing), std::byte{});
     cache.column = field_index;
     cache.row_cache_counter = column_cache_counter_;
     cache.table_write_counter = column_write_counter_;
     cache.payload_offset = *offset;
-    cache.bytes = std::move(bytes);
+    cache.bytes = SharedByteBuffer::FromBuffer(std::move(bytes));
   }
   SqlValueAccess::ShareColumnBytes(
       registers_[output.value()], cache.bytes, field.size,
@@ -1142,7 +1143,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
     RuntimeCursor& cursor = cursors_[index];
     if (std::holds_alternative<std::monostate>(cursor.storage) &&
         cursor.row_state == RuntimeCursor::RowState::Ordinary && !cursor.has_fast_local_row &&
-        !cursor.has_fast_rowid && cursor.column_cache.bytes == nullptr) {
+        !cursor.has_fast_rowid && !cursor.column_cache.bytes) {
       continue;
     }
     cursor.ClearRecordCache();

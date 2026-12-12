@@ -383,22 +383,24 @@ TEST(SqlValue, PreparesColumnStorageWithoutPublishingPartialBytes) {
 TEST(SqlValue, SharedColumnOwnersRemainImmutableAndCloneIndependently) {
   constexpr std::string_view text{"shared\0column", 13};
   for (const bool blob : {false, true}) {
-    auto storage = std::make_shared<ByteBuffer>(
-        ByteCount{text.size() + SqlValueAccess::kSharedColumnTerminatorBytes.value()});
-    ASSERT_TRUE(CopyBytes(storage->mutable_view(), AsBytes(text)).has_value());
-    std::weak_ptr<const ByteBuffer> lifetime = storage;
+    ByteBuffer raw{ByteCount{text.size() + SqlValueAccess::kSharedColumnTerminatorBytes.value()}};
+    ASSERT_TRUE(CopyBytes(raw.mutable_view(), AsBytes(text)).has_value());
+    SharedByteBuffer storage = SharedByteBuffer::FromBuffer(std::move(raw));
+    EXPECT_EQ(1U, storage.use_count());
     const auto type = blob ? SqlValueType::Blob : SqlValueType::Text;
     SqlValue first;
     SqlValue second;
     SqlValueAccess::ShareColumnBytes(first, storage, ByteCount{text.size()}, type);
     SqlValueAccess::ShareColumnBytes(second, storage, ByteCount{text.size()}, type);
-    storage.reset();
-    EXPECT_FALSE(lifetime.expired());
+    EXPECT_EQ(3U, storage.use_count());
     const ByteView original = blob ? *first.blob_value() : AsBytes(first.text_value()->bytes());
     const ByteView shared = blob ? *second.blob_value() : AsBytes(second.text_value()->bytes());
     EXPECT_EQ(original.data(), shared.data());
     EXPECT_EQ(text, AsStringView(original));
     EXPECT_FALSE(SqlValueAccess::IsStaticBorrow(first));
+    if (!blob) {
+      EXPECT_EQ(AsStringView(original).data(), first.nul_terminated_text_c_str());
+    }
     SqlValue clone = first.Clone();
     SqlValue copied;
     ASSERT_TRUE(SqlValueAccess::Copy(copied, first).has_value());
@@ -410,11 +412,14 @@ TEST(SqlValue, SharedColumnOwnersRemainImmutableAndCloneIndependently) {
     EXPECT_NE(original.data(), copy.data());
     SqlValue moved{std::move(first)};
     ExpectNull(first);
+    EXPECT_EQ(3U, storage.use_count());
     SqlValueAccess::SetInteger(moved, 7);
-    EXPECT_FALSE(lifetime.expired());
+    EXPECT_EQ(2U, storage.use_count());
     EXPECT_EQ(text, AsStringView(shared));
     SqlValueAccess::Release(second);
-    EXPECT_TRUE(lifetime.expired());
+    EXPECT_EQ(1U, storage.use_count());
+    storage.reset();
+    EXPECT_EQ(0U, storage.use_count());
     EXPECT_EQ(text, AsStringView(cloned));
     EXPECT_EQ(text, AsStringView(copy));
   }
@@ -471,11 +476,12 @@ TEST(SqlValue, PrivateCopiesPreserveAliasedExternalAndInternalBytes) {
 }
 
 TEST(SqlValue, ReusableStorageMovesAndPublicClonesOwnIndependentLogicalBytes) {
-  constexpr std::string_view bytes{"a\0b", 3};
+  constexpr std::string_view bytes{"reusable\0payload_exceeding_sso", 30};
   SqlValue source;
   ASSERT_TRUE(SqlValueAccess::CopyText(source, Utf8View{bytes}).has_value());
   const auto* address = source.text_value()->data();
   const std::size_t capacity = source.owned_capacity_bytes();
+  EXPECT_GE(capacity, bytes.size() + 2U);
   SqlValue clone = source.Clone();
   EXPECT_NE(address, clone.text_value()->data());
 
@@ -488,6 +494,209 @@ TEST(SqlValue, ReusableStorageMovesAndPublicClonesOwnIndependentLogicalBytes) {
   SqlValueAccess::SetNull(moved);
   EXPECT_EQ(capacity, moved.owned_capacity_bytes());
   ExpectText(clone, bytes);
+}
+
+TEST(SqlValue, CompactInlineSmallStorageHandlesBoundariesMovesAndNulTermination) {
+  static_assert(sizeof(SqlValue) == 24U);
+  constexpr std::string_view max_inline{"1234567\0abcdefg", 15};
+  constexpr std::string_view min_heap{"1234567890123456", 16};
+
+  SqlValue inline_text;
+  ASSERT_TRUE(SqlValueAccess::CopyText(inline_text, Utf8View{max_inline}).has_value());
+  EXPECT_EQ(0U, inline_text.owned_capacity_bytes());
+  ExpectText(inline_text, max_inline);
+  ASSERT_NE(nullptr, inline_text.nul_terminated_text_c_str());
+  EXPECT_EQ('\0', inline_text.nul_terminated_text_c_str()[15]);
+
+  SqlValue moved_text{std::move(inline_text)};
+  ExpectNull(inline_text);
+  ExpectText(moved_text, max_inline);
+  EXPECT_EQ(0U, moved_text.owned_capacity_bytes());
+
+  SqlValue inline_blob;
+  ASSERT_TRUE(SqlValueAccess::CopyBlob(inline_blob, AsBytes(max_inline)).has_value());
+  EXPECT_EQ(0U, inline_blob.owned_capacity_bytes());
+  ExpectBlob(inline_blob, max_inline);
+  SqlValue cloned_blob = inline_blob.Clone();
+  EXPECT_EQ(0U, cloned_blob.owned_capacity_bytes());
+  ExpectBlob(cloned_blob, max_inline);
+  EXPECT_NE(inline_blob.blob_value()->data(), cloned_blob.blob_value()->data());
+
+  SqlValue heap_text;
+  ASSERT_TRUE(SqlValueAccess::CopyText(heap_text, Utf8View{min_heap}).has_value());
+  EXPECT_GE(heap_text.owned_capacity_bytes(), min_heap.size() + 2U);
+  ExpectText(heap_text, min_heap);
+  ASSERT_NE(nullptr, heap_text.nul_terminated_text_c_str());
+  EXPECT_EQ('\0', heap_text.nul_terminated_text_c_str()[16]);
+
+  // Direct SqlValue::Text(Utf8View) factory at 0B, 15B (inline), and 16B (heap).
+  const SqlValue view_empty = SqlValue::Text(Utf8View{});
+  ExpectText(view_empty, "");
+  EXPECT_EQ(0U, view_empty.owned_capacity_bytes());
+  ASSERT_NE(nullptr, view_empty.nul_terminated_text_c_str());
+  EXPECT_EQ('\0', view_empty.nul_terminated_text_c_str()[0]);
+
+  const SqlValue view_inline = SqlValue::Text(Utf8View{max_inline});
+  ExpectText(view_inline, max_inline);
+  EXPECT_EQ(0U, view_inline.owned_capacity_bytes());
+  ASSERT_NE(nullptr, view_inline.nul_terminated_text_c_str());
+  EXPECT_EQ('\0', view_inline.nul_terminated_text_c_str()[15]);
+
+  const SqlValue view_heap = SqlValue::Text(Utf8View{min_heap});
+  ExpectText(view_heap, min_heap);
+  EXPECT_GE(view_heap.owned_capacity_bytes(), min_heap.size() + 1U);
+  ASSERT_NE(nullptr, view_heap.nul_terminated_text_c_str());
+  EXPECT_EQ('\0', view_heap.nul_terminated_text_c_str()[16]);
+}
+
+TEST(SqlValue, CoversFullMoveMatrixAliasedShrinkClearForReuseAndEphemeralSelfCopy) {
+  int live_pointers = 0;
+  auto make_state = [&](int kind) -> SqlValue {
+    switch (kind) {
+      case 0:  // None (Integer)
+        return SqlValue::Integer(42);
+      case 1:  // Inline
+        return SqlValue::Text(Utf8View{"inline_text"});
+      case 2: {  // Retained
+        SqlValue v;
+        EXPECT_TRUE(SqlValueAccess::CopyText(v, Utf8View{std::string(40, 'r')}).has_value());
+        return v;
+      }
+      case 3:  // ByteBuffer
+        return SqlValue::Text(Utf8View{std::string(40, 'b')});
+      case 4: {  // Shared
+        const std::string payload(40, 's');
+        ByteBuffer raw{
+            ByteCount{payload.size() + SqlValueAccess::kSharedColumnTerminatorBytes.value()}};
+        EXPECT_TRUE(CopyBytes(raw.mutable_view(), AsBytes(payload)).has_value());
+        SqlValue v;
+        SqlValueAccess::ShareColumnBytes(v, SharedByteBuffer::FromBuffer(std::move(raw)),
+                                         ByteCount{payload.size()}, SqlValueType::Text);
+        return v;
+      }
+      case 5: {  // Pointer
+        ++live_pointers;
+        return SqlValue::Pointer(&live_pointers, "cnt", [](void* p) { --(*static_cast<int*>(p)); });
+      }
+      default:
+        return SqlValue{};
+    }
+  };
+  auto check_state = [](const SqlValue& v, int kind) {
+    switch (kind) {
+      case 0:
+        ExpectInteger(v, 42);
+        break;
+      case 1:
+        ExpectText(v, "inline_text");
+        break;
+      case 2:
+        ExpectText(v, std::string(40, 'r'));
+        break;
+      case 3:
+        ExpectText(v, std::string(40, 'b'));
+        break;
+      case 4:
+        ExpectText(v, std::string(40, 's'));
+        break;
+      case 5:
+        EXPECT_TRUE(v.has_pointer());
+        EXPECT_NE(nullptr, v.pointer_value("cnt"));
+        break;
+      default:
+        break;
+    }
+  };
+
+  // Full 6x6 move-assignment transition matrix + self-move on every StorageKind.
+  for (int dst_kind = 0; dst_kind < 6; ++dst_kind) {
+    {
+      SqlValue self = make_state(dst_kind);
+      SqlValue& alias = self;
+      self = std::move(alias);
+      check_state(self, dst_kind);
+    }
+    for (int src_kind = 0; src_kind < 6; ++src_kind) {
+      SqlValue dst = make_state(dst_kind);
+      SqlValue src = make_state(src_kind);
+      dst = std::move(src);
+      ExpectNull(src);
+      EXPECT_FALSE(src.has_pointer());
+      EXPECT_EQ(0U, src.owned_capacity_bytes());
+      check_state(dst, src_kind);
+    }
+  }
+  EXPECT_EQ(0, live_pointers);
+
+  // Aliased shrink from heap ByteBuffer & Shared down to Inline (<= 15B) exercises stack staging.
+  {
+    SqlValue heap_v = SqlValue::Text(Utf8View{"0123456789abcdef_tail"});
+    ASSERT_GT(heap_v.owned_capacity_bytes(), 0U);
+    const Utf8View short_slice{heap_v.text_value()->bytes().substr(10, 8)};  // "abcdef_t"
+    ASSERT_TRUE(SqlValueAccess::CopyText(heap_v, short_slice).has_value());
+    ExpectText(heap_v, "abcdef_t");
+    EXPECT_EQ(0U, heap_v.owned_capacity_bytes());
+  }
+  {
+    const std::string payload = "shared_payload_0123456789";
+    ByteBuffer raw{
+        ByteCount{payload.size() + SqlValueAccess::kSharedColumnTerminatorBytes.value()}};
+    ASSERT_TRUE(CopyBytes(raw.mutable_view(), AsBytes(payload)).has_value());
+    SharedByteBuffer shared = SharedByteBuffer::FromBuffer(std::move(raw));
+    SqlValue shared_v;
+    SqlValueAccess::ShareColumnBytes(shared_v, shared, ByteCount{payload.size()},
+                                     SqlValueType::Text);
+    EXPECT_EQ(2U, shared.use_count());
+    const ByteView short_blob = AsBytes(shared_v.text_value()->bytes().substr(7, 7));  // "payload"
+    ASSERT_TRUE(SqlValueAccess::CopyBlob(shared_v, short_blob).has_value());
+    ExpectBlob(shared_v, "payload");
+    EXPECT_EQ(1U, shared.use_count());
+    EXPECT_EQ(0U, shared_v.owned_capacity_bytes());
+  }
+
+  // ClearForReuse across every StorageKind (retains small Retained <= 256B, releases all others).
+  {
+    SqlValue small_ret;
+    ASSERT_TRUE(SqlValueAccess::CopyText(small_ret, Utf8View{std::string(64, 'a')}).has_value());
+    const std::size_t cap = small_ret.owned_capacity_bytes();
+    ASSERT_GT(cap, 0U);
+    SqlValueAccess::ClearForReuse(small_ret, 256U);
+    ExpectNull(small_ret);
+    EXPECT_EQ(cap, small_ret.owned_capacity_bytes());
+
+    SqlValue big_ret;
+    ASSERT_TRUE(SqlValueAccess::CopyText(big_ret, Utf8View{std::string(512, 'a')}).has_value());
+    SqlValueAccess::ClearForReuse(big_ret, 256U);
+    ExpectNull(big_ret);
+    EXPECT_EQ(0U, big_ret.owned_capacity_bytes());
+
+    for (const int kind : {0, 1, 3, 4, 5}) {
+      SqlValue v = make_state(kind);
+      SqlValueAccess::ClearForReuse(v, 256U);
+      ExpectNull(v);
+      EXPECT_FALSE(v.has_pointer());
+      EXPECT_EQ(0U, v.owned_capacity_bytes());
+    }
+    EXPECT_EQ(0, live_pointers);
+  }
+
+  // Ephemeral self-copy on StorageKind::None (both <= 15B inline and > 15B heap).
+  {
+    const std::string backing = "0123456789abcdefghijklmnopqrstuvwxyz";
+    SqlValue short_eph;
+    SqlValueAccess::BorrowEphemeralText(short_eph, std::string_view{backing}.substr(0, 10));
+    ASSERT_TRUE(SqlValueAccess::Copy(short_eph, short_eph).has_value());
+    EXPECT_FALSE(SqlValueAccess::IsEphemeralBorrow(short_eph));
+    ExpectText(short_eph, "0123456789");
+    EXPECT_EQ(0U, short_eph.owned_capacity_bytes());
+
+    SqlValue long_eph;
+    SqlValueAccess::BorrowEphemeralText(long_eph, backing);
+    ASSERT_TRUE(SqlValueAccess::Copy(long_eph, long_eph).has_value());
+    EXPECT_FALSE(SqlValueAccess::IsEphemeralBorrow(long_eph));
+    ExpectText(long_eph, backing);
+    EXPECT_GT(long_eph.owned_capacity_bytes(), backing.size());
+  }
 }
 
 TEST(SqlValue, CanonicalRetentionCopiesBeforeAliasedGrowAndKeepsLogicalLength) {
