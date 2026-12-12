@@ -403,6 +403,12 @@ struct FixedRealWriter {
       Push(ch);
     }
   }
+  void AppendSlice(std::string_view sv, std::size_t offset, std::size_t count) noexcept {
+    const std::size_t end = offset + count;
+    for (std::size_t i = offset; i < end && i < sv.size(); ++i) {
+      Push(sv[i]);
+    }
+  }
   void AppendZeros(std::size_t count) noexcept {
     for (std::size_t i = 0U; i < count; ++i) {
       Push('0');
@@ -595,7 +601,7 @@ std::string_view FormatSqliteRealToBuffer(double value, std::span<char, 64> out)
     if (digits.size() == 1U) {
       output.Push('0');
     } else {
-      output.Append(digits.substr(1));
+      output.AppendSlice(digits, 1U, digits.size() - 1U);
     }
     AppendExponent(output, exponent);
     return output.view();
@@ -611,9 +617,9 @@ std::string_view FormatSqliteRealToBuffer(double value, std::span<char, 64> out)
     output.Append(".0");
   } else {
     const auto decimal_offset = static_cast<std::size_t>(decoded.decimal_point);
-    output.Append(digits.substr(0, decimal_offset));
+    output.AppendSlice(digits, 0U, decimal_offset);
     output.Push('.');
-    output.Append(digits.substr(decimal_offset));
+    output.AppendSlice(digits, decimal_offset, digits.size() - decimal_offset);
   }
   return output.view();
 }
