@@ -207,6 +207,7 @@ set(
     src/storage/journal/journal.cpp
     src/storage/journal/rollback_journal.cpp
     src/storage/journal/wal.cpp
+    src/storage/journal/wal_group_commit.cpp
     src/storage/journal/wal_format.cpp
     src/storage/page_bitvec.cpp
 )
@@ -1697,6 +1698,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/storage/journal/journal.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/journal/rollback_journal.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/journal/wal.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/journal/wal_group_commit.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/journal/wal_format.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/page_bitvec.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/ast.cpp"
