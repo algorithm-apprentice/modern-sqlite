@@ -279,16 +279,30 @@ void EnsureRowValuesImpl(sqlite3_stmt& stmt) {
   });
 }
 
-[[nodiscard]] int ColumnBytesSlow(sqlite3_stmt& stmt, std::size_t col) noexcept {
+[[nodiscard]] bool TryEnsureRowValuesNoexcept(sqlite3_stmt& stmt) noexcept {
   try {
     EnsureRowValuesImpl(stmt);
+    return true;
   } catch (const std::bad_alloc&) {
     if (stmt.db != nullptr) {
       stmt.db->SetError(SQLITE_NOMEM, "out of memory");
     }
-    return 0;
+    return false;
+  } catch (const std::length_error&) {
+    if (stmt.db != nullptr) {
+      stmt.db->SetError(SQLITE_NOMEM, "out of memory");
+    }
+    return false;
+  } catch (...) {
+    if (stmt.db != nullptr) {
+      stmt.db->SetError(SQLITE_ERROR, "unexpected error materializing column value");
+    }
+    return false;
   }
-  if (col >= stmt.column_values.size()) {
+}
+
+[[nodiscard]] int ColumnBytesSlow(sqlite3_stmt& stmt, std::size_t col) noexcept {
+  if (!TryEnsureRowValuesNoexcept(stmt) || col >= stmt.column_values.size()) {
     return 0;
   }
   const sqlite3_value& val = stmt.column_values[col];
@@ -302,45 +316,21 @@ void EnsureRowValuesImpl(sqlite3_stmt& stmt) {
 }
 
 [[nodiscard]] sqlite3_int64 ColumnInt64Slow(sqlite3_stmt& stmt, std::size_t col) noexcept {
-  try {
-    EnsureRowValuesImpl(stmt);
-  } catch (const std::bad_alloc&) {
-    if (stmt.db != nullptr) {
-      stmt.db->SetError(SQLITE_NOMEM, "out of memory");
-    }
-    return 0;
-  }
-  if (col >= stmt.column_values.size()) {
+  if (!TryEnsureRowValuesNoexcept(stmt) || col >= stmt.column_values.size()) {
     return 0;
   }
   return ValueAsInt64(stmt.column_values[col]);
 }
 
 [[nodiscard]] double ColumnDoubleSlow(sqlite3_stmt& stmt, std::size_t col) noexcept {
-  try {
-    EnsureRowValuesImpl(stmt);
-  } catch (const std::bad_alloc&) {
-    if (stmt.db != nullptr) {
-      stmt.db->SetError(SQLITE_NOMEM, "out of memory");
-    }
-    return 0.0;
-  }
-  if (col >= stmt.column_values.size()) {
+  if (!TryEnsureRowValuesNoexcept(stmt) || col >= stmt.column_values.size()) {
     return 0.0;
   }
   return ValueAsDouble(stmt.column_values[col]);
 }
 
 [[nodiscard]] const unsigned char* ColumnTextSlow(sqlite3_stmt& stmt, std::size_t col) noexcept {
-  try {
-    EnsureRowValuesImpl(stmt);
-  } catch (const std::bad_alloc&) {
-    if (stmt.db != nullptr) {
-      stmt.db->SetError(SQLITE_NOMEM, "out of memory");
-    }
-    return nullptr;
-  }
-  if (col >= stmt.column_values.size()) {
+  if (!TryEnsureRowValuesNoexcept(stmt) || col >= stmt.column_values.size()) {
     return nullptr;
   }
   const sqlite3_value& val = stmt.column_values[col];
