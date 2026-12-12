@@ -1017,6 +1017,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
   }
 }
 void Vm::Impl::ClearExecution() noexcept {
+  fast_ops_constants_loaded_ = false;
   if (!execution_dirty_) {
     if (fast_stream_.kind == vm_detail::FastStreamKind::SingleRowDone) {
       const std::uint32_t first = fast_stream_.single_row_first;
@@ -1222,6 +1223,7 @@ bool Vm::Impl::TryResetFast() noexcept {
       pending_fast_error_.has_value()) {
     return false;
   }
+  fast_ops_constants_loaded_ = false;
   program_counter_ = 0;
   executed_instruction_count_ = 0;
   change_count_ = 0;
@@ -1635,6 +1637,7 @@ Status Vm::Impl::Initialize() {
   functions_ = nullptr;
   available_collations_ = {};
   AnalyzeFastKernels();
+  BuildFastOps();
   return {};
 }
 

@@ -217,6 +217,7 @@ Status Vm::Impl::Reset() {
   }
   pending_fast_error_.reset();
   if (state_ == VmState::Done && pager_ == nullptr && !execution_dirty_ && rowid_list_.empty()) {
+    fast_ops_constants_loaded_ = false;
     program_counter_ = 0;
     executed_instruction_count_ = 0;
     change_count_ = 0;

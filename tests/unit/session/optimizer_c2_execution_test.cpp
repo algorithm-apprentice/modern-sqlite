@@ -1027,5 +1027,137 @@ TEST(OptimizerC2ExecutionTest, VmScalarFastDispatchSemantics) {
             (std::vector<std::string>{"T:|T:|T:ab|I:4|I:3"}));
 }
 
+TEST(OptimizerC2ExecutionTest, VmFastOpLicmCseAndFallbackSemantics) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE fo_t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, r REAL, t TEXT);"
+          "INSERT INTO fo_t VALUES "
+          "  (1, 10, 3, 2.5, 'Alpha'),"
+          "  (2, 20, 4, 5, '42'),"
+          "  (3, 30, 0, '7.5', 'alpha'),"
+          "  (4, NULL, 5, NULL, NULL);");
+
+  const auto query_text = [&](std::string_view sql) -> std::vector<std::string> {
+    std::vector<std::string> rows;
+    auto prep = db.Prepare(Utf8View{sql});
+    EXPECT_TRUE(prep.has_value() && prep->statement.has_value()) << sql;
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return rows;
+    }
+    WriteStatement& st = *prep->statement;
+    // Execute twice across Reset() to verify hoisted constants survive statement reuse.
+    for (int run = 0; run < 2; ++run) {
+      std::vector<std::string> cur;
+      while (true) {
+        auto step = st.Step();
+        EXPECT_TRUE(step.has_value()) << sql;
+        if (!step.has_value() || *step != WriteStep::Row) {
+          break;
+        }
+        std::string line;
+        for (std::size_t c = 0; c < st.row().size(); ++c) {
+          if (c > 0) {
+            line += "|";
+          }
+          const SqlValue& v = st.row()[c];
+          switch (v.type()) {
+            case SqlValueType::Null:
+              line += "NULL";
+              break;
+            case SqlValueType::Integer:
+              line += "I:" + std::to_string(*v.integer_value());
+              break;
+            case SqlValueType::Real: {
+              char buf[64];
+              std::snprintf(buf, sizeof(buf), "R:%.12g", *v.real_value());
+              line += buf;
+              break;
+            }
+            case SqlValueType::Text:
+              line += "T:" + std::string(v.text_value()->bytes());
+              break;
+            case SqlValueType::Blob:
+              line += "B";
+              break;
+          }
+        }
+        cur.push_back(std::move(line));
+      }
+      if (run == 0) {
+        rows = std::move(cur);
+      } else {
+        EXPECT_EQ(cur, rows) << sql;
+      }
+      EXPECT_TRUE(st.Reset().has_value());
+    }
+    EXPECT_TRUE(st.Finalize().has_value());
+    return rows;
+  };
+
+  // Repeated column reads (CSE) + fused ReadField+RealAffinity + hoisted constants + cold fallback
+  // on aliased Text/NOCASE/arithmetic operands (e.g., r = '7.5' stored as TEXT in a REAL column,
+  // t = '42' added arithmetically, t = 'ALPHA' COLLATE NOCASE).
+  EXPECT_EQ(query_text("SELECT id, (a * 3 + a * 5 - a / 2) + (b * 2 + b), "
+                       "(r + r) * (r - 1.0), (t + t), (t = 'ALPHA' COLLATE NOCASE), "
+                       "(a + t) FROM fo_t ORDER BY id;"),
+            (std::vector<std::string>{
+                "I:1|I:84|R:7.5|I:0|I:1|I:10",
+                "I:2|I:162|R:40|I:84|I:0|I:62",
+                "I:3|I:225|R:97.5|I:0|I:1|I:30",
+                "I:4|NULL|NULL|NULL|NULL|NULL",
+            }));
+
+  // Repeated REAL column read + RealAffinity + aggregate across scan loop.
+  EXPECT_EQ(query_text("SELECT SUM((r * 2.0 + r) - (r / 2.0)) FROM fo_t WHERE r IS NOT NULL;"),
+            (std::vector<std::string>{"R:37.5"}));
+
+  // Verify ALTER TABLE ADD COLUMN DEFAULT (both REAL and INTEGER default on a REAL column)
+  // works cleanly with CSE + fused ReadField+RealAffinity fallback.
+  ExecSql(db,
+          "ALTER TABLE fo_t ADD COLUMN d REAL DEFAULT 1.5;"
+          "ALTER TABLE fo_t ADD COLUMN d2 REAL DEFAULT 2;");
+  EXPECT_EQ(query_text("SELECT id, (d + d) * (d + 0.5), typeof(d2), d2 + d2 FROM fo_t WHERE id <= "
+                       "2 ORDER BY id;"),
+            (std::vector<std::string>{"I:1|R:6|T:real|R:4", "I:2|R:6|T:real|R:4"}));
+
+  // Regression for switching from StepFast (with progress handler) to TryRunFastOps (handler
+  // cleared mid-statement) with a branch-conditional hoisted constant.
+  {
+    auto noop_progress = [](void*) noexcept -> int { return 0; };
+    db.SetProgressHandler(1U, noop_progress, nullptr);
+    auto prep = db.Prepare(
+        Utf8View{"SELECT id, CASE WHEN id = 2 THEN 999 ELSE a + a END FROM fo_t ORDER BY id;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    ASSERT_EQ(*st.Step(), WriteStep::Row);
+    EXPECT_EQ(*st.row()[0].integer_value(), 1);
+    EXPECT_EQ(*st.row()[1].integer_value(), 20);
+    // Disable progress handler mid-stream so Step 2 transitions into TryRunFastOps.
+    db.SetProgressHandler(0U, nullptr, nullptr);
+    ASSERT_EQ(*st.Step(), WriteStep::Row);
+    EXPECT_EQ(*st.row()[0].integer_value(), 2);
+    ASSERT_TRUE(st.row()[1].integer_value().has_value());
+    EXPECT_EQ(*st.row()[1].integer_value(), 999);
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+
+  // Regression for interrupt_flag_ responsiveness on FallbackOrig backward edges (Previous).
+  {
+    auto prep = db.Prepare(Utf8View{"SELECT id, a + a FROM fo_t ORDER BY id DESC;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    ASSERT_EQ(*st.Step(), WriteStep::Row);
+    EXPECT_EQ(*st.row()[0].integer_value(), 4);
+    db.Interrupt();
+    const auto interrupted = st.Step();
+    ASSERT_FALSE(interrupted.has_value());
+    EXPECT_EQ(interrupted.error().code(), ErrorCode::Interrupted);
+    [[maybe_unused]] const Status fin = st.Finalize();
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite
