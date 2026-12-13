@@ -366,12 +366,30 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     EXPECT_EQ(fresh.first_freeblock(), cached.first_freeblock());
     EXPECT_EQ(fresh.fragmented_free_bytes(), cached.fragmented_free_bytes());
   }
-  // Structural delete on the same page MUST invalidate the header hint.
+  // Structural delete on the same page MUST either invalidate the header hint or update it so that
+  // FromCachedHeader strictly matches a fresh BtreePageView::Parse of the mutated bytes.
+  const std::size_t cell_count_before_delete = [&]() {
+    const auto pin = Must(db->pager().ReadPage(target_leaf), "read before delete");
+    return Must(BtreePageView::Parse(pin.frame().bytes(), target_leaf, geom), "parse before")
+        .cell_count();
+  }();
   ASSERT_TRUE(Must(mono.Delete(200), "delete 200"));
   mono_model.erase(200);
   {
     const auto pin = Must(db->pager().ReadPage(target_leaf), "read after delete");
-    EXPECT_EQ(0U, pin.frame().header_hint().key);
+    const PageFrame::HeaderHint hint = pin.frame().header_hint();
+    const auto fresh = Must(BtreePageView::Parse(pin.frame().bytes(), target_leaf, geom), "fresh");
+    EXPECT_EQ(cell_count_before_delete - 1U, fresh.cell_count());
+    if (hint.key != 0U) {
+      EXPECT_EQ(expected_hint_key, hint.key);
+      const auto cached = BtreePageView::FromCachedHeader(pin.frame().bytes(), target_leaf, geom,
+                                                          hint.word0, hint.word1);
+      EXPECT_EQ(fresh.type(), cached.type());
+      EXPECT_EQ(fresh.cell_count(), cached.cell_count());
+      EXPECT_EQ(fresh.cell_content_offset(), cached.cell_content_offset());
+      EXPECT_EQ(fresh.first_freeblock(), cached.first_freeblock());
+      EXPECT_EQ(fresh.fragmented_free_bytes(), cached.fragmented_free_bytes());
+    }
   }
   // Verify all remaining monotonic rows match model.
   {

@@ -94,6 +94,9 @@ class BtreeWriteSession final {
                                                    std::span<const BulkIndexRealPair> sorted_pairs);
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
+  [[nodiscard]] bool TryOpenIndexBtreeFast(PageNumber root_page,
+                                           const IndexComparisonInfo& comparison_info,
+                                           std::optional<IndexBtreeWriter>& out) noexcept;
   [[nodiscard]] Status DropBtree(PageNumber root_page);
   [[nodiscard]] Result<std::optional<BtreeRelocatedRoot>> DropBtreeAndCompactRoot(
       PageNumber root_page);
@@ -119,6 +122,10 @@ class BtreeWriteSession final {
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtreeForEpoch(PageNumber root_page,
                                                                 IndexComparisonInfo comparison_info,
                                                                 std::uint64_t statement_epoch);
+  [[nodiscard]] bool TryOpenIndexBtreeFastForEpoch(PageNumber root_page,
+                                                   const IndexComparisonInfo& comparison_info,
+                                                   std::uint64_t statement_epoch,
+                                                   std::optional<IndexBtreeWriter>& out) noexcept;
 
   explicit BtreeWriteSession(std::shared_ptr<btree_internal::BtreeWriterCore> core) noexcept
       : core_(std::move(core)) {}
@@ -143,15 +150,19 @@ class TableBtreeWriter final {
   [[nodiscard]] bool requires_rollback() const noexcept;
 
   [[nodiscard]] Result<bool> ContainsRowId(std::int64_t rowid) const;
+  [[nodiscard]] bool TryContainsRowIdFast(std::int64_t rowid, bool& found_out) const noexcept;
   [[nodiscard]] Result<std::optional<std::int64_t>> MaxRowId() const;
   [[nodiscard]] Status Insert(std::int64_t rowid, ByteView payload,
                               BtreeInsertMode mode = BtreeInsertMode::InsertOnly);
   [[nodiscard]] bool TryInsertRightmostFast(std::int64_t rowid, ByteView payload) noexcept;
   [[nodiscard]] Result<bool> UpdateExisting(std::int64_t rowid, ByteView payload,
                                             std::optional<TableLeafHint> leaf_hint = std::nullopt);
-  [[nodiscard]] bool TryUpdateExistingInPlaceFast(std::int64_t rowid, ByteView payload,
-                                                  TableLeafHint leaf_hint) noexcept;
+  [[nodiscard]] bool TryUpdateExistingInPlaceFast(
+      std::int64_t rowid, ByteView payload,
+      std::optional<TableLeafHint> leaf_hint = std::nullopt) noexcept;
   [[nodiscard]] Result<bool> Delete(std::int64_t rowid);
+  [[nodiscard]] bool TryDeleteFast(std::int64_t rowid, bool& deleted_out,
+                                   std::optional<TableLeafHint> leaf_hint = std::nullopt) noexcept;
   [[nodiscard]] Result<TableBtreeMutationCursor> OpenMutationCursor();
   [[nodiscard]] Result<std::uint64_t> Clear();
   [[nodiscard]] Status Drop();
@@ -223,8 +234,20 @@ class IndexBtreeWriter final {
     return comparison_info_;
   }
 
+  enum class FastMutationStatus : std::uint8_t {
+    Fallback,
+    Done,
+    Duplicate,
+    NotFound,
+  };
+
   [[nodiscard]] Result<std::optional<std::int64_t>> FindPrefixRowId(std::span<const SqlValue> key);
+  [[nodiscard]] bool TryFindPrefixRowIdFast(std::span<const SqlValue> key,
+                                            std::optional<std::int64_t>& rowid_out) const noexcept;
   [[nodiscard]] Status Insert(std::span<const SqlValue> values);
+  [[nodiscard]] FastMutationStatus TryInsertFast(
+      std::span<const SqlValue> values,
+      std::optional<std::size_t> unique_key_count = std::nullopt) noexcept;
   // Encoded operations use the writer's columns as a unique comparison prefix
   // and may store additional payload fields. Do not mix them with SqlValue mutations.
   [[nodiscard]] Status InsertEncoded(ByteView record);
@@ -237,6 +260,7 @@ class IndexBtreeWriter final {
   [[nodiscard]] Result<bool> ContainsEncoded(ByteView key);
   [[nodiscard]] Status ReplaceEncoded(ByteView record);
   [[nodiscard]] Result<bool> Delete(std::span<const SqlValue> values);
+  [[nodiscard]] FastMutationStatus TryDeleteFast(std::span<const SqlValue> values) noexcept;
   [[nodiscard]] Result<bool> DeleteEncoded(ByteView record);
   [[nodiscard]] Result<bool> DeleteLast();
   [[nodiscard]] Result<std::uint64_t> Clear();

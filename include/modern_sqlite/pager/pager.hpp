@@ -326,7 +326,8 @@ class Pager final {
     if (concurrent_ok && pg != 0U && pg <= current_page_count_ && pg != cached_locking_page_ &&
         cached_locking_page_ != 0U && cache_ != nullptr &&
         (state_ == PagerState::Reader ||
-         ((state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified) &&
+         ((state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified ||
+           state_ == PagerState::WriterDatabaseModified) &&
           !write_attempt_sealed_ && !final_image_ && !write_failure_code().has_value() &&
           (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
       return cache_->TryPeekCachedFrameFast(page_number);

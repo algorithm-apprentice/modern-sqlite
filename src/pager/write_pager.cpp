@@ -545,9 +545,10 @@ Result<ReadPagePin> Pager::ReadPage(WritePagePin&& write_pin) {
 
 MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin,
                                                      bool preserve_header_hint) noexcept {
-  if (wal_concurrent_write_ || state_ != PagerState::WriterCacheModified || write_attempt_sealed_ ||
-      final_image_ || write_failure_code().has_value() || cache_ == nullptr ||
-      journal_sector_size_.value() > page_size().value() ||
+  if (wal_concurrent_write_ ||
+      (state_ != PagerState::WriterCacheModified && state_ != PagerState::WriterDatabaseModified) ||
+      write_attempt_sealed_ || final_image_ || write_failure_code().has_value() ||
+      cache_ == nullptr || journal_sector_size_.value() > page_size().value() ||
       !cache_->OwnsPinForPager(read_pin.pin_) || !read_pin.pin_.sole() ||
       !read_pin.frame().dirty() || read_pin.pin_.dont_write()) {
     return {};
@@ -576,6 +577,7 @@ MutableByteView Pager::TryBorrowUnpinnedWritableBytes(PageNumber page_number,
   const std::uint32_t pg = page_number.value();
   const bool wal_or_ephemeral = (storage_mode_ == StorageMode::Ephemeral || wal_ != nullptr);
   const bool valid_state = state_ == PagerState::WriterCacheModified ||
+                           state_ == PagerState::WriterDatabaseModified ||
                            (wal_or_ephemeral && state_ == PagerState::WriterLocked);
   if (wal_concurrent_write_ || !valid_state || write_attempt_sealed_ || final_image_ ||
       write_failure_code().has_value() || cache_ == nullptr || pg == 0U ||

@@ -660,8 +660,10 @@ std::optional<ReadPagePin> Pager::TryReadCachedPage(PageNumber page_number) noex
   if (concurrent_ok && pg != 0U && pg <= current_page_count_ && pg != cached_locking_page_ &&
       cached_locking_page_ != 0U &&
       (state_ == PagerState::Reader ||
-       (state_ == PagerState::WriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
-        !write_failure_code().has_value() && cache_ != nullptr &&
+       ((state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified ||
+         state_ == PagerState::WriterDatabaseModified) &&
+        !write_attempt_sealed_ && !final_image_ && !write_failure_code().has_value() &&
+        cache_ != nullptr &&
         (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
     if (auto hit = cache_->TryLookupFast(page_number); hit.has_value()) {
       return ReadPagePin{std::move(*hit)};
@@ -674,8 +676,10 @@ Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
   if (page_number.value() != 0U && page_number.value() <= current_page_count_ &&
       page_number.value() != cached_locking_page_ && cached_locking_page_ != 0U &&
       (state_ == PagerState::Reader ||
-       (state_ == PagerState::WriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
-        !write_failure_code().has_value() && cache_ != nullptr &&
+       ((state_ == PagerState::WriterLocked || state_ == PagerState::WriterCacheModified ||
+         state_ == PagerState::WriterDatabaseModified) &&
+        !write_attempt_sealed_ && !final_image_ && !write_failure_code().has_value() &&
+        cache_ != nullptr &&
         (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
     if (concurrent_tracking_) {
       auto recorded = RecordConcurrentTouch(page_number, false);

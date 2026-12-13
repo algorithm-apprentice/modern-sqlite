@@ -103,6 +103,9 @@ class TransactionWriter final {
                                                    std::span<const BulkIndexRealPair> sorted_pairs);
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
+  [[nodiscard]] bool TryOpenIndexBtreeFast(PageNumber root_page,
+                                           const IndexComparisonInfo& comparison_info,
+                                           std::optional<IndexBtreeWriter>& out) noexcept;
   [[nodiscard]] Status DropBtree(PageNumber root_page);
   [[nodiscard]] Result<std::optional<BtreeRelocatedRoot>> DropBtreeAndCompactRoot(
       PageNumber root_page);

@@ -167,6 +167,20 @@ struct FormattedCell {
 [[nodiscard]] Status ClearCellOverflow(MutationPageOwner& owner, BtreePageGeometry geometry,
                                        const BtreeCellView& cell);
 
+enum class CellLocatorFlags : std::uint8_t {
+  Borrowed = 0,
+  Copied = 1,
+  Staged = 2,
+};
+
+struct CellLocator {
+  std::uint32_t offset;
+  std::uint16_t size;
+  std::uint8_t source_slot;
+  std::uint8_t flags;
+};
+static_assert(sizeof(CellLocator) == 8);
+
 class BtreeWriteWorkspace final {
  public:
   // Reconstruction bytes must outlive the workspace's active use.
@@ -183,26 +197,21 @@ class BtreeWriteWorkspace final {
   [[nodiscard]] MutableByteView cell_scratch() noexcept;
   [[nodiscard]] MutableByteView rebuild_scratch() noexcept;
 
+  [[nodiscard]] std::vector<CellLocator>& balance_cells_scratch() noexcept {
+    return balance_cells_scratch_;
+  }
+  [[nodiscard]] std::optional<ByteBuffer>& balance_copied_scratch() noexcept {
+    return balance_copied_scratch_;
+  }
+
  private:
   BtreeWriteWorkspace(ByteBuffer cell_scratch, MutableByteView rebuild_scratch) noexcept;
 
   ByteBuffer cell_scratch_;
   MutableByteView rebuild_scratch_;
+  std::vector<CellLocator> balance_cells_scratch_;
+  std::optional<ByteBuffer> balance_copied_scratch_;
 };
-
-enum class CellLocatorFlags : std::uint8_t {
-  Borrowed = 0,
-  Copied = 1,
-  Staged = 2,
-};
-
-struct CellLocator {
-  std::uint32_t offset;
-  std::uint16_t size;
-  std::uint8_t source_slot;
-  std::uint8_t flags;
-};
-static_assert(sizeof(CellLocator) == 8);
 
 class CellArray;
 
@@ -305,12 +314,20 @@ class MutableBtreePage final {
 class CellArray final {
  public:
   [[nodiscard]] static Result<CellArray> Create(BtreePageGeometry geometry);
+  [[nodiscard]] static Result<CellArray> CreateFromWorkspace(BtreePageGeometry geometry,
+                                                             BtreeWriteWorkspace& workspace);
 
   CellArray(const CellArray&) = delete;
   CellArray& operator=(const CellArray&) = delete;
   CellArray(CellArray&&) noexcept = default;
   CellArray& operator=(CellArray&&) noexcept = default;
   ~CellArray() = default;
+
+  void ReturnToWorkspace(BtreeWriteWorkspace& workspace) noexcept {
+    cells_.clear();
+    workspace.balance_cells_scratch() = std::move(cells_);
+    workspace.balance_copied_scratch() = std::move(copied_cells_);
+  }
 
   [[nodiscard]] Status AppendPage(const MutableBtreePage& page);
   [[nodiscard]] Status AppendPage(ByteView page, PageNumber page_number);
@@ -419,7 +436,8 @@ class WritableCursor final : public CursorState {
   [[nodiscard]] Status InsertTable(std::int64_t rowid, ByteView payload, BtreeInsertMode mode,
                                    BtreeWriteWorkspace& workspace,
                                    PageNumber* rightmost_leaf_out = nullptr);
-  [[nodiscard]] Status ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace& workspace);
+  [[nodiscard]] Status ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace& workspace,
+                                           bool reseek_after = true);
   [[nodiscard]] Status InsertIndex(ByteView record, std::span<const SqlValue> key,
                                    BtreeInsertMode mode, std::vector<std::byte>& seek_scratch,
                                    BtreeWriteWorkspace& workspace, bool verified_encoding = false);

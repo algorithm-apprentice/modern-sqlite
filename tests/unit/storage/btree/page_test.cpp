@@ -1097,5 +1097,218 @@ TEST(BtreePage, TryBuildIndexInt64PivotsAndRangeSearchMatchFullSearch) {
   }
 }
 
+TEST(BtreePageView, SearchesTwoInt64AndTextInt64IndexCellsAcrossDirectionsAndLengths) {
+  const auto geom_res = BtreePageGeometry::Create(ByteCount{4096}, ByteCount{4096});
+  ASSERT_TRUE(geom_res.has_value());
+  const BtreePageGeometry geometry = *geom_res;
+
+  const auto push_int = [](std::vector<std::byte>& hdr, std::vector<std::byte>& body,
+                           std::int64_t v) {
+    if (v == 0) {
+      hdr.push_back(std::byte{8});
+      return;
+    }
+    if (v == 1) {
+      hdr.push_back(std::byte{9});
+      return;
+    }
+    if (v >= -128 && v <= 127) {
+      hdr.push_back(std::byte{1});
+      body.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(v)));
+      return;
+    }
+    if (v >= -32768 && v <= 32767) {
+      hdr.push_back(std::byte{2});
+      const auto u = static_cast<std::uint16_t>(v);
+      body.push_back(static_cast<std::byte>((u >> 8U) & 0xFFU));
+      body.push_back(static_cast<std::byte>(u & 0xFFU));
+      return;
+    }
+    if (v >= std::numeric_limits<std::int32_t>::min() &&
+        v <= std::numeric_limits<std::int32_t>::max()) {
+      hdr.push_back(std::byte{4});
+      const auto u = static_cast<std::uint32_t>(static_cast<std::int32_t>(v));
+      for (int s = 24; s >= 0; s -= 8) {
+        body.push_back(static_cast<std::byte>((u >> static_cast<unsigned>(s)) & 0xFFU));
+      }
+      return;
+    }
+    hdr.push_back(std::byte{6});
+    const auto u = std::bit_cast<std::uint64_t>(v);
+    for (int s = 56; s >= 0; s -= 8) {
+      body.push_back(static_cast<std::byte>((u >> static_cast<unsigned>(s)) & 0xFFU));
+    }
+  };
+
+  const auto make_two_int_cell = [&](std::int64_t a, std::int64_t b) {
+    std::vector<std::byte> hdr{std::byte{3}};
+    std::vector<std::byte> body;
+    push_int(hdr, body, a);
+    push_int(hdr, body, b);
+    std::vector<std::byte> cell;
+    cell.push_back(static_cast<std::byte>(hdr.size() + body.size()));
+    cell.insert(cell.end(), hdr.begin(), hdr.end());
+    cell.insert(cell.end(), body.begin(), body.end());
+    while (cell.size() < 4U) {
+      cell.push_back(std::byte{0});
+    }
+    return cell;
+  };
+
+  const auto make_text_int_cell = [&](std::string_view text, std::int64_t rid) {
+    std::vector<std::byte> hdr;
+    std::vector<std::byte> body;
+    const std::size_t st = 13U + (text.size() * 2U);
+    if (st < 0x80U) {
+      hdr.push_back(static_cast<std::byte>(st));
+    } else {
+      hdr.push_back(static_cast<std::byte>(0x80U | ((st >> 7U) & 0x7FU)));
+      hdr.push_back(static_cast<std::byte>(st & 0x7FU));
+    }
+    for (const char ch : text) {
+      body.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+    }
+    push_int(hdr, body, rid);
+    const std::size_t hdr_len = 1U + hdr.size();
+    const std::size_t payload_len = hdr_len + body.size();
+    std::vector<std::byte> cell;
+    cell.push_back(static_cast<std::byte>(payload_len));
+    cell.push_back(static_cast<std::byte>(hdr_len));
+    cell.insert(cell.end(), hdr.begin(), hdr.end());
+    cell.insert(cell.end(), body.begin(), body.end());
+    while (cell.size() < 4U) {
+      cell.push_back(std::byte{0});
+    }
+    return cell;
+  };
+
+  for (const bool desc0 : {false, true}) {
+    for (const bool desc1 : {false, true}) {
+      std::vector<std::pair<std::int64_t, std::int64_t>> keys{
+          {std::numeric_limits<std::int64_t>::min(), 1},
+          {-500, -10},
+          {-500, 0},
+          {-500, 1},
+          {0, 0},
+          {0, 1},
+          {0, 100000},
+          {1, -1},
+          {1, 1},
+          {42, 10},
+          {42, 20},
+          {42, 30},
+          {std::numeric_limits<std::int64_t>::max(), 9999999999LL},
+      };
+      std::ranges::sort(keys, [&](const auto& a, const auto& b) {
+        if (a.first != b.first) {
+          return desc0 ? (a.first > b.first) : (a.first < b.first);
+        }
+        return desc1 ? (a.second > b.second) : (a.second < b.second);
+      });
+      std::vector<std::vector<std::byte>> cells;
+      for (const auto& [k0, k1] : keys) {
+        cells.push_back(make_two_int_cell(k0, k1));
+      }
+      const std::vector<std::byte> page_bytes =
+          MakeBtreePage(geometry, PageNumber{4}, BtreePageType::LeafIndex, cells);
+      const auto page = BtreePageView::Parse(page_bytes, PageNumber{4}, geometry);
+      ASSERT_TRUE(page.has_value());
+
+      for (std::size_t i = 0U; i < keys.size(); ++i) {
+        BtreePageSearchResult exact{};
+        ASSERT_TRUE(page->TrySearchIndexTwoInt64(
+            IndexTwoInt64ProbeOptions{
+                .target0 = keys[i].first,
+                .target1 = keys[i].second,
+                .prefix_bias = 0,
+                .descending0 = desc0,
+                .descending1 = desc1,
+                .allow_const_ints = true,
+            },
+            exact));
+        EXPECT_EQ(0, exact.comparison);
+        EXPECT_EQ(i, exact.cell_index);
+        EXPECT_EQ(i, exact.insertion_index);
+      }
+      BtreePageSearchResult miss{};
+      ASSERT_TRUE(page->TrySearchIndexTwoInt64(
+          IndexTwoInt64ProbeOptions{
+              .target0 = 42,
+              .target1 = 15,
+              .prefix_bias = 0,
+              .descending0 = desc0,
+              .descending1 = desc1,
+              .allow_const_ints = true,
+          },
+          miss));
+      EXPECT_NE(0, miss.comparison);
+    }
+  }
+
+  for (const bool desc_text : {false, true}) {
+    for (const bool desc_int : {false, true}) {
+      std::vector<std::pair<std::string, std::int64_t>> keys{
+          {"", 0},
+          {"a", -1},
+          {"a", 1},
+          {"tag_1", 5},
+          {"tag_12", 10},
+          {"tag_123", 1},
+          {"tag_123", 2},
+          {"tag_123", 100000},
+          {"tag_124", 0},
+          {"12345678", 7},
+          {"a_very_long_index_key_exceeding_sixteen_bytes_A", 1},
+          {"a_very_long_index_key_exceeding_sixteen_bytes_B", 2},
+      };
+      std::ranges::sort(keys, [&](const auto& a, const auto& b) {
+        if (a.first != b.first) {
+          return desc_text ? (a.first > b.first) : (a.first < b.first);
+        }
+        return desc_int ? (a.second > b.second) : (a.second < b.second);
+      });
+      std::vector<std::vector<std::byte>> cells;
+      for (const auto& [txt, rid] : keys) {
+        cells.push_back(make_text_int_cell(txt, rid));
+      }
+      const std::vector<std::byte> page_bytes =
+          MakeBtreePage(geometry, PageNumber{5}, BtreePageType::LeafIndex, cells);
+      const auto page = BtreePageView::Parse(page_bytes, PageNumber{5}, geometry);
+      ASSERT_TRUE(page.has_value());
+
+      for (std::size_t i = 0U; i < keys.size(); ++i) {
+        BtreePageSearchResult exact{};
+        ASSERT_TRUE(page->TrySearchIndexTextBinary(
+            IndexTextProbeOptions{
+                .target = keys[i].first,
+                .prefix_bias = 0,
+                .descending = desc_text,
+                .allow_const_ints = true,
+                .has_second_int64 = true,
+                .target1 = keys[i].second,
+                .descending1 = desc_int,
+            },
+            exact));
+        EXPECT_EQ(0, exact.comparison);
+        EXPECT_EQ(i, exact.cell_index);
+        EXPECT_EQ(i, exact.insertion_index);
+      }
+      BtreePageSearchResult miss{};
+      ASSERT_TRUE(page->TrySearchIndexTextBinary(
+          IndexTextProbeOptions{
+              .target = "tag_123",
+              .prefix_bias = 0,
+              .descending = desc_text,
+              .allow_const_ints = true,
+              .has_second_int64 = true,
+              .target1 = 50,
+              .descending1 = desc_int,
+          },
+          miss));
+      EXPECT_NE(0, miss.comparison);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

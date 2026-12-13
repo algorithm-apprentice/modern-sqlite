@@ -903,7 +903,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               rt.has_fast_rowid = true;
               rt.fast_columns_ready = false;
               if (!write_cursors_.empty() && seek_res.leaf_page.value() != 0U &&
-                  pager_ != nullptr) {
+                  pager_ != nullptr && program_->cursor(op.cursor).database_index == 0U) {
                 last_table_root_ = PageNumber(program_->cursor(op.cursor).root_page.value());
                 last_table_leaf_ = seek_res.leaf_page;
                 last_table_cell_index_ = seek_res.cell_index;
@@ -1865,6 +1865,13 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         if (rid.type() == SqlValueType::Integer) {
           auto& runtime = write_cursors_[op.cursor.value()];
           if (runtime.table.has_value()) {
+            bool found_fast = false;
+            if (runtime.table->TryContainsRowIdFast(SqlValueAccess::Integer(rid), found_fast)) {
+              if (found_fast) {
+                return fail_step(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
+              }
+              continue;
+            }
             auto found = runtime.table->ContainsRowId(SqlValueAccess::Integer(rid));
             if (!found.has_value()) {
               return fail_step(std::move(found.error()));
@@ -1935,11 +1942,17 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       case InstructionKind::OpenWrite: {
         const auto& op = InstructionGet<OpenWriteCursorInstruction>(instruction);
         const WriteCursorDescriptor& desc = program_->write_cursor(op.cursor);
-        if (desc.database_index == 0U && writer_ != nullptr && !desc.pending_root &&
-            desc.storage == WriteCursorStorageKind::RowIdTable &&
-            writer_->TryOpenTableBtreeFast(PageNumber(desc.root_page.value()),
-                                           write_cursors_[op.cursor.value()].table)) {
-          continue;
+        auto& rt = write_cursors_[op.cursor.value()];
+        if (desc.database_index == 0U && writer_ != nullptr && !desc.pending_root) {
+          if (desc.storage == WriteCursorStorageKind::RowIdTable) {
+            if (writer_->TryOpenTableBtreeFast(PageNumber(desc.root_page.value()), rt.table)) {
+              continue;
+            }
+          } else if (rt.cached_index_info.has_value() &&
+                     writer_->TryOpenIndexBtreeFast(PageNumber(desc.root_page.value()),
+                                                    *rt.cached_index_info, rt.index)) {
+            continue;
+          }
         }
         const auto next_pc = static_cast<std::uint32_t>(pc - instructions);
         program_counter_ = next_pc;
@@ -2011,36 +2024,238 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         SyncExternalCursorInvalidation();
         continue;
       }
+      case InstructionKind::ClearRowIdList: {
+        rowid_list_.clear();
+        rowid_list_index_ = 0U;
+        rowid_list_positioned_ = false;
+        continue;
+      }
+      case InstructionKind::AppendRowIdList: {
+        const auto& op = InstructionGet<AppendRowIdListInstruction>(instruction);
+        const SqlValue& v = regs[op.input.value()];
+        if (v.type() == SqlValueType::Integer &&
+            rowid_list_.size() < limits_.maximum_value_bytes / sizeof(std::int64_t)) {
+          rowid_list_.push_back(SqlValueAccess::Integer(v));
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::RewindRowIdList: {
+        const auto& op = InstructionGet<RewindRowIdListInstruction>(instruction);
+        if (rowid_list_.empty()) {
+          pc = instructions + op.empty_target.value();
+          continue;
+        }
+        rowid_list_index_ = 0U;
+        rowid_list_positioned_ = true;
+        SqlValueAccess::SetInteger(regs[op.output.value()], rowid_list_.front());
+        continue;
+      }
+      case InstructionKind::NextRowIdList: {
+        const auto& op = InstructionGet<NextRowIdListInstruction>(instruction);
+        ++rowid_list_index_;
+        if (rowid_list_index_ >= rowid_list_.size()) {
+          rowid_list_positioned_ = false;
+          continue;
+        }
+        SqlValueAccess::SetInteger(regs[op.output.value()], rowid_list_[rowid_list_index_]);
+        pc = instructions + op.next_target.value();
+        continue;
+      }
+      case InstructionKind::CheckRowIdExists: {
+        const auto& op = InstructionGet<CheckRowIdExistsInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        const SqlValue& rid_reg = regs[op.rowid.value()];
+        if (rt.table.has_value() && rid_reg.type() == SqlValueType::Integer) {
+          const std::int64_t rid = SqlValueAccess::Integer(rid_reg);
+          if (op.ignored_rowid.has_value()) {
+            const SqlValue& ign_reg = regs[op.ignored_rowid->value()];
+            if (ign_reg.type() != SqlValueType::Integer) {
+              break;
+            }
+            if (rid == SqlValueAccess::Integer(ign_reg)) {
+              pc = instructions + op.not_found_target.value();
+              continue;
+            }
+          }
+          bool found = false;
+          if (rt.table->TryContainsRowIdFast(rid, found)) {
+            if (!found) {
+              pc = instructions + op.not_found_target.value();
+            }
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::CheckUniqueIndex: {
+        const auto& op = InstructionGet<CheckUniqueIndexInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        if (rt.index.has_value()) {
+          const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
+          if (std::ranges::any_of(
+                  key, [](const SqlValue& v) noexcept { return v.type() == SqlValueType::Null; })) {
+            continue;
+          }
+          std::optional<std::int64_t> matched;
+          if (rt.index->TryFindPrefixRowIdFast(key, matched)) {
+            if (!matched.has_value()) {
+              continue;
+            }
+            if (op.ignored_rowid.has_value()) {
+              const SqlValue& ign_reg = regs[op.ignored_rowid->value()];
+              if (ign_reg.type() != SqlValueType::Integer) {
+                break;
+              }
+              if (*matched == SqlValueAccess::Integer(ign_reg)) {
+                continue;
+              }
+            }
+            return fail_step(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
+          }
+        }
+        break;
+      }
+      case InstructionKind::FindUniqueIndexConflict: {
+        const auto& op = InstructionGet<FindUniqueIndexConflictInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        if (rt.index.has_value()) {
+          const std::uint32_t key_count = program_->write_cursor(op.cursor).key_term_count;
+          const std::span<const SqlValue> key{regs + op.first_key.value(), key_count};
+          if (std::ranges::any_of(
+                  key, [](const SqlValue& v) noexcept { return v.type() == SqlValueType::Null; })) {
+            pc = instructions + op.no_conflict_target.value();
+            continue;
+          }
+          std::optional<std::int64_t> matched;
+          if (rt.index->TryFindPrefixRowIdFast(key, matched)) {
+            if (!matched.has_value()) {
+              pc = instructions + op.no_conflict_target.value();
+              continue;
+            }
+            if (op.ignored_rowid.has_value()) {
+              const SqlValue& ign_reg = regs[op.ignored_rowid->value()];
+              if (ign_reg.type() != SqlValueType::Integer) {
+                break;
+              }
+              if (*matched == SqlValueAccess::Integer(ign_reg)) {
+                pc = instructions + op.no_conflict_target.value();
+                continue;
+              }
+            }
+            SqlValueAccess::SetInteger(regs[op.conflict_rowid_output.value()], *matched);
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::InsertIndex: {
+        const auto& op = InstructionGet<InsertIndexInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        if (rt.index.has_value()) {
+          const WriteCursorDescriptor& desc = program_->write_cursor(op.cursor);
+          const std::span<const SqlValue> values{regs + op.first_value.value(), op.value_count};
+          const std::optional<std::size_t> unique_key_count =
+              desc.unique ? std::optional<std::size_t>{desc.key_term_count} : std::nullopt;
+          const auto fast = rt.index->TryInsertFast(values, unique_key_count);
+          if (fast == IndexBtreeWriter::FastMutationStatus::Done) {
+            fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+            SyncExternalCursorInvalidation();
+            continue;
+          }
+          if (fast == IndexBtreeWriter::FastMutationStatus::Duplicate) {
+            return fail_step(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
+          }
+        }
+        break;
+      }
+      case InstructionKind::DeleteIndex: {
+        const auto& op = InstructionGet<DeleteIndexInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        if (rt.index.has_value()) {
+          const std::span<const SqlValue> values{regs + op.first_value.value(), op.value_count};
+          const auto fast = rt.index->TryDeleteFast(values);
+          if (fast == IndexBtreeWriter::FastMutationStatus::Done) {
+            fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+            SyncExternalCursorInvalidation();
+            continue;
+          }
+          if (fast == IndexBtreeWriter::FastMutationStatus::NotFound) {
+            return fail_step(VmError(ErrorCode::Corruption, "old index key does not exist"));
+          }
+        }
+        break;
+      }
+      case InstructionKind::DeleteTable: {
+        const auto& op = InstructionGet<DeleteTableInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        const SqlValue& rid_reg = regs[op.rowid.value()];
+        if (rt.table.has_value() && rid_reg.type() == SqlValueType::Integer) {
+          const std::int64_t rid = SqlValueAccess::Integer(rid_reg);
+          std::optional<TableLeafHint> leaf_hint;
+          if (has_last_table_leaf_hint_ && program_->write_cursor(op.cursor).database_index == 0U &&
+              last_table_root_ == rt.table->root_page() && last_table_rowid_ == rid &&
+              last_table_write_counter_ == column_write_counter_ && pager_ != nullptr &&
+              last_table_data_version_ == pager_->data_version()) {
+            leaf_hint = TableLeafHint{
+                .leaf_page = last_table_leaf_,
+                .cell_index = last_table_cell_index_,
+            };
+          }
+          bool deleted = false;
+          if (rt.table->TryDeleteFast(rid, deleted, leaf_hint)) {
+            if (deleted) {
+              ++column_write_counter_;
+              if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
+                return fail_step(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
+              }
+              ++change_count_;
+              if (program_->write_cursor(op.cursor).emits_update_hook) {
+                NotifyUpdateHook(9, rid);
+              }
+              fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+              SyncExternalCursorInvalidation();
+            }
+            continue;
+          }
+        }
+        break;
+      }
       case InstructionKind::UpdateTable: {
         const auto& op = InstructionGet<UpdateTableInstruction>(instruction);
         auto& rt = write_cursors_[op.cursor.value()];
         const SqlValue& old_reg = regs[op.old_rowid.value()];
         const SqlValue& new_reg = regs[op.new_rowid.value()];
         const SqlValue& rec_reg = regs[op.record.value()];
-        if (rt.table.has_value() && has_last_table_leaf_hint_ &&
-            old_reg.type() == SqlValueType::Integer && new_reg.type() == SqlValueType::Integer &&
-            rec_reg.type() == SqlValueType::Blob) {
+        if (rt.table.has_value() && old_reg.type() == SqlValueType::Integer &&
+            new_reg.type() == SqlValueType::Integer && rec_reg.type() == SqlValueType::Blob) {
           const std::int64_t old_id = SqlValueAccess::Integer(old_reg);
-          if (SqlValueAccess::Integer(new_reg) == old_id &&
-              last_table_root_ == rt.table->root_page() && last_table_rowid_ == old_id &&
-              last_table_write_counter_ == column_write_counter_ && pager_ != nullptr &&
-              last_table_data_version_ == pager_->data_version() &&
-              rt.table->TryUpdateExistingInPlaceFast(old_id, SqlValueAccess::Blob(rec_reg),
-                                                     TableLeafHint{
-                                                         .leaf_page = last_table_leaf_,
-                                                         .cell_index = last_table_cell_index_,
-                                                     })) {
-            ++column_write_counter_;
-            if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-              return fail_step(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
+          if (SqlValueAccess::Integer(new_reg) == old_id) {
+            std::optional<TableLeafHint> leaf_hint;
+            if (has_last_table_leaf_hint_ &&
+                program_->write_cursor(op.cursor).database_index == 0U &&
+                last_table_root_ == rt.table->root_page() && last_table_rowid_ == old_id &&
+                last_table_write_counter_ == column_write_counter_ && pager_ != nullptr &&
+                last_table_data_version_ == pager_->data_version()) {
+              leaf_hint = TableLeafHint{
+                  .leaf_page = last_table_leaf_,
+                  .cell_index = last_table_cell_index_,
+              };
             }
-            ++change_count_;
-            if (program_->write_cursor(op.cursor).emits_update_hook) {
-              NotifyUpdateHook(23, old_id);
+            if (rt.table->TryUpdateExistingInPlaceFast(old_id, SqlValueAccess::Blob(rec_reg),
+                                                       leaf_hint)) {
+              ++column_write_counter_;
+              if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
+                return fail_step(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
+              }
+              ++change_count_;
+              if (program_->write_cursor(op.cursor).emits_update_hook) {
+                NotifyUpdateHook(23, old_id);
+              }
+              fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+              SyncExternalCursorInvalidation();
+              continue;
             }
-            fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
-            SyncExternalCursorInvalidation();
-            continue;
           }
         }
         const auto next_pc = static_cast<std::uint32_t>(pc - instructions);

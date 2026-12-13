@@ -205,6 +205,9 @@ struct IndexTextProbeOptions {
   int prefix_bias = 0;
   bool descending = false;
   bool allow_const_ints = true;
+  bool has_second_int64 = false;
+  std::int64_t target1 = 0;
+  bool descending1 = false;
 };
 
 struct IndexTextPivotBuildResult {

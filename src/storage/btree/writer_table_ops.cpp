@@ -61,20 +61,28 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
     return false;
   }
   const BtreePageGeometry geom = *geom_opt;
-  if (payload.size() >= 0x80U || payload.size() > geom.maximum_table_leaf_local_payload().value()) {
+  if (payload.size() > geom.maximum_table_leaf_local_payload().value()) {
     return false;
   }
-  const auto u_rowid = std::bit_cast<std::uint64_t>(rowid);
-  if (u_rowid >= 0x200000U) {
+  std::array<std::byte, 9> payload_vbuf{};
+  const auto payload_vlen_res = EncodeSqliteVarint(payload.size(), MutableByteView{payload_vbuf});
+  if (!payload_vlen_res.has_value()) {
     return false;
   }
-  const std::size_t rowid_vlen = u_rowid < 0x80U ? 1U : (u_rowid < 0x4000U ? 2U : 3U);
-  const std::size_t unpadded = 1U + rowid_vlen + payload.size();
+  const std::size_t payload_vlen = payload_vlen_res->value();
+  std::array<std::byte, 9> rowid_vbuf{};
+  const auto rowid_vlen_res =
+      EncodeSqliteVarint(std::bit_cast<std::uint64_t>(rowid), MutableByteView{rowid_vbuf});
+  if (!rowid_vlen_res.has_value()) {
+    return false;
+  }
+  const std::size_t rowid_vlen = rowid_vlen_res->value();
+  const std::size_t unpadded = payload_vlen + rowid_vlen + payload.size();
   const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
 
   const PageNumber leaf_page = entry.rightmost_leaf;
   const PageFrame* const peek_frame = pager_->TryPeekCachedFrame(leaf_page);
-  if (peek_frame == nullptr || !peek_frame->dirty()) {
+  if (peek_frame == nullptr) {
     return false;
   }
   const ByteView ro = peek_frame->bytes();
@@ -84,9 +92,8 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
       ro[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::LeafTable)}) {
     return false;
   }
-  const auto first_freeblock = LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 1U, 2U).first<2U>());
   const std::size_t cell_count = LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 3U, 2U).first<2U>());
-  if (first_freeblock != 0U || cell_count == 0U) {
+  if (cell_count == 0U) {
     return false;
   }
   std::size_t content_offset = LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 5U, 2U).first<2U>());
@@ -94,8 +101,19 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
     content_offset = 65536U;
   }
   const std::size_t pointer_end = hdr + 8U + (cell_count * 2U);
-  if (content_offset < pointer_end || content_offset > usable_size ||
-      cell_size + 2U > content_offset - pointer_end) {
+  if (content_offset < pointer_end || content_offset > usable_size) {
+    return false;
+  }
+  LeafAllocPlan alloc{};
+  if (!PlanLeafAllocateSpace(ro,
+                             LeafAllocRequest{
+                                 .header_offset = hdr,
+                                 .usable_size = usable_size,
+                                 .cell_count = cell_count,
+                                 .cell_size = cell_size,
+                                 .adding_cell = true,
+                             },
+                             alloc)) {
     return false;
   }
 
@@ -106,12 +124,22 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
   }
   const std::byte* const lp = ro.data() + last_off;
   const std::size_t lavail = usable_size - last_off;
-  if (std::to_integer<std::uint8_t>(lp[0]) >= 0x80U || lavail < 2U) {
+  std::int64_t last_rowid_val = 0;
+  std::size_t lp_len = 0U;
+  if (lavail >= 2U && std::to_integer<std::uint8_t>(lp[0]) < 0x80U) {
+    lp_len = 1U;
+  } else {
+    auto pv = DecodeSqliteVarint(ByteView{lp, lavail});
+    if (!pv.has_value()) {
+      return false;
+    }
+    lp_len = pv->bytes_consumed.value();
+  }
+  if (lp_len >= lavail) {
     return false;
   }
-  const std::byte* const rp = lp + 1U;
-  const std::size_t ravail = lavail - 1U;
-  std::int64_t last_rowid_val = 0;
+  const std::byte* const rp = lp + lp_len;
+  const std::size_t ravail = lavail - lp_len;
   const auto r0 = std::to_integer<std::uint8_t>(rp[0]);
   if (r0 < 0x80U) {
     last_rowid_val = static_cast<std::int64_t>(r0);
@@ -125,30 +153,35 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
         (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1]) & 0x7FU) << 7U) |
         static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[2])));
   } else {
-    return false;
+    auto rv = DecodeSqliteVarint(ByteView{rp, ravail});
+    if (!rv.has_value()) {
+      return false;
+    }
+    last_rowid_val = std::bit_cast<std::int64_t>(rv->value);
   }
   if (last_rowid_val != entry.rightmost_max_rowid) {
     return false;
   }
 
-  const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(leaf_page);
+  const std::optional<std::size_t> cached_free =
+      TryGetCachedLeafFreeBytes(*peek_frame, leaf_page, geom);
+  const std::optional<std::size_t> updated_free =
+      (cached_free.has_value() && *cached_free >= cell_size + 2U)
+          ? std::optional<std::size_t>{*cached_free - (cell_size + 2U)}
+          : std::nullopt;
+  const MutableByteView writable =
+      pager_->TryBorrowUnpinnedWritableBytes(leaf_page, /*preserve_header_hint=*/false);
   if (writable.empty()) {
     return false;
   }
-  const std::size_t new_offset = content_offset - cell_size;
+  ApplyLeafAllocateSpace(writable, hdr, alloc);
+  const std::size_t new_offset = alloc.alloc_offset;
   std::byte* const dst = writable.data();
   std::size_t pos = new_offset;
-  dst[pos++] = static_cast<std::byte>(payload.size());
-  if (u_rowid < 0x80U) {
-    dst[pos++] = static_cast<std::byte>(u_rowid);
-  } else if (u_rowid < 0x4000U) {
-    dst[pos++] = static_cast<std::byte>(0x80U | ((u_rowid >> 7U) & 0x7FU));
-    dst[pos++] = static_cast<std::byte>(u_rowid & 0x7FU);
-  } else {
-    dst[pos++] = static_cast<std::byte>(0x80U | ((u_rowid >> 14U) & 0x7FU));
-    dst[pos++] = static_cast<std::byte>(0x80U | ((u_rowid >> 7U) & 0x7FU));
-    dst[pos++] = static_cast<std::byte>(u_rowid & 0x7FU);
-  }
+  std::memcpy(dst + pos, payload_vbuf.data(), payload_vlen);
+  pos += payload_vlen;
+  std::memcpy(dst + pos, rowid_vbuf.data(), rowid_vlen);
+  pos += rowid_vlen;
   if (!payload.empty()) {
     std::memcpy(dst + pos, payload.data(), payload.size());
   }
@@ -159,52 +192,548 @@ bool BtreeWriterCore::TryFastRightmostTableInsertBorrowOnly(PageNumber root_page
                                 static_cast<std::uint16_t>(new_offset));
   StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 3U, 2U).first<2U>(),
                                 static_cast<std::uint16_t>(cell_count + 1U));
-  StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 5U, 2U).first<2U>(),
-                                static_cast<std::uint16_t>(new_offset));
+  UpdateLeafHeaderHint(*peek_frame, leaf_page, geom, BtreePageType::LeafTable, hdr, cell_count + 1U,
+                       alloc.updated_content_offset, alloc.updated_first_freeblock,
+                       alloc.updated_fragments, updated_free);
   entry.rightmost_max_rowid = rowid;
   return true;
 }
 
-bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(PageNumber root_page, std::int64_t rowid,
-                                                           ByteView payload,
-                                                           TableLeafHint hint) noexcept {
-  if (!geometry_.has_value() || database_->HasCursors(root_page) || hint.leaf_page.value() == 0U ||
-      hint.leaf_page.value() > pager_->page_count()) {
+bool BtreeWriterCore::TryFastTableReplaceInPlaceBorrowOnly(
+    PageNumber root_page, std::int64_t rowid, ByteView payload,
+    std::optional<TableLeafHint> hint) noexcept {
+  if (!geometry_.has_value() || database_->HasCursors(root_page)) {
     return false;
   }
   const BtreePageGeometry geom = *geometry_;
-  if (hint.leaf_page == geom.locking_page() ||
-      payload.size() > geom.maximum_table_leaf_local_payload().value()) {
+  if (payload.size() > geom.maximum_table_leaf_local_payload().value()) {
     return false;
   }
-  std::optional<ReadPagePin> pin = pager_->TryReadCachedPage(hint.leaf_page);
-  if (!pin.has_value() || !pin->frame().dirty()) {
-    return false;
-  }
-  const ByteView page_bytes = pin->frame().bytes();
-  std::optional<BtreePageView> view;
-  if (!TryParseCachedPage(pin->frame(), hint.leaf_page, geom, view) || !view.has_value() ||
-      !view->is_table() || !view->is_leaf() || hint.cell_index >= view->cell_count()) {
-    return false;
-  }
+  const std::uint32_t page_count = pager_->page_count();
+  PageNumber leaf_page{};
+  std::size_t cell_index = 0U;
+  const PageFrame* leaf_frame = nullptr;
+  std::optional<BtreePageView> leaf_view;
   ByteView existing_local{};
-  std::int64_t existing_rowid = 0;
-  if (!view->TryDecodeLeafLocalCell(hint.cell_index, existing_local, &existing_rowid) ||
-      existing_rowid != rowid || existing_local.size() != payload.size()) {
+  bool found_cell = false;
+
+  if (hint.has_value() && hint->leaf_page.value() != 0U && hint->leaf_page.value() <= page_count &&
+      hint->leaf_page != geom.locking_page()) {
+    if (const PageFrame* const peek = pager_->TryPeekCachedFrame(hint->leaf_page);
+        peek != nullptr) {
+      std::optional<BtreePageView> view;
+      if (!TryParseCachedPage(*peek, hint->leaf_page, geom, view)) {
+        auto parsed = ParseCachedPage(*peek, hint->leaf_page, geom);
+        if (parsed.has_value()) {
+          view.emplace(*parsed);
+        }
+      }
+      std::int64_t existing_rowid = 0;
+      if (view.has_value() && view->is_table() && view->is_leaf() &&
+          hint->cell_index < view->cell_count() &&
+          view->TryDecodeLeafLocalCell(hint->cell_index, existing_local, &existing_rowid) &&
+          existing_rowid == rowid) {
+        leaf_page = hint->leaf_page;
+        cell_index = hint->cell_index;
+        leaf_frame = peek;
+        leaf_view = *view;
+        found_cell = true;
+      }
+    }
+  }
+
+  if (!found_cell) {
+    PageNumber cur_page = root_page;
+    for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
+      const PageFrame* const peek = pager_->TryPeekCachedFrame(cur_page);
+      if (peek == nullptr) {
+        return false;
+      }
+      std::optional<BtreePageView> view;
+      if (!TryParseCachedPage(*peek, cur_page, geom, view)) {
+        auto parsed = ParseCachedPage(*peek, cur_page, geom);
+        if (!parsed.has_value()) {
+          return false;
+        }
+        view.emplace(*parsed);
+      }
+      if (!view.has_value()) {
+        return false;
+      }
+      const BtreePageView& page_view = *view;
+      if (!page_view.is_table() || page_view.cell_count() == 0U) {
+        return false;
+      }
+      auto search = page_view.SearchRowid(rowid);
+      if (!search.has_value()) {
+        return false;
+      }
+      if (!page_view.is_leaf()) {
+        PageNumber next_page{};
+        if (!page_view.TryReadInteriorChild(search->insertion_index, next_page)) {
+          return false;
+        }
+        cur_page = next_page;
+        continue;
+      }
+      if (search->comparison != 0 ||
+          !page_view.TryDecodeLeafLocalCell(search->cell_index, existing_local)) {
+        return false;
+      }
+      leaf_page = cur_page;
+      cell_index = search->cell_index;
+      leaf_frame = peek;
+      leaf_view = page_view;
+      found_cell = true;
+      break;
+    }
+  }
+  if (!found_cell || leaf_frame == nullptr || !leaf_view.has_value()) {
     return false;
   }
-  const auto found_offset = static_cast<std::size_t>(existing_local.data() - page_bytes.data());
-  const MutableByteView fast_writable =
-      pager_->TryBorrowAlreadyWritableBytes(*pin, /*preserve_header_hint=*/true);
-  if (fast_writable.empty() || found_offset > fast_writable.size() ||
-      payload.size() > fast_writable.size() - found_offset) {
+  const ByteView page_bytes = leaf_frame->bytes();
+  if (existing_local.size() == payload.size()) {
+    const auto found_offset = static_cast<std::size_t>(existing_local.data() - page_bytes.data());
+    const MutableByteView fast_writable =
+        pager_->TryBorrowUnpinnedWritableBytes(leaf_page, /*preserve_header_hint=*/true);
+    if (fast_writable.empty() || found_offset > fast_writable.size() ||
+        payload.size() > fast_writable.size() - found_offset) {
+      return false;
+    }
+    if (!payload.empty()) {
+      std::memmove(fast_writable.data() + static_cast<std::ptrdiff_t>(found_offset), payload.data(),
+                   payload.size());
+    }
+    return true;
+  }
+
+  // Variable-size local cell replacement: free old cell into freeblock list and place new cell in
+  // the unallocated gap without pinning or allocating.
+  const std::size_t hdr = leaf_page == PageNumber{1} ? 100U : 0U;
+  const std::size_t usable_size = geom.usable_size().value();
+  const std::size_t ptr_off = hdr + 8U + (cell_index * 2U);
+  if (ptr_off + 2U > page_bytes.size()) {
     return false;
   }
-  if (!payload.empty()) {
-    std::memmove(fast_writable.data() + static_cast<std::ptrdiff_t>(found_offset), payload.data(),
-                 payload.size());
+  const std::size_t old_cell_offset =
+      LoadBigEndian<std::uint16_t>(page_bytes.subspan(ptr_off, 2U).first<2U>());
+  const std::size_t old_cell_end =
+      static_cast<std::size_t>(existing_local.data() - page_bytes.data()) + existing_local.size();
+  if (old_cell_end < old_cell_offset || old_cell_end > usable_size) {
+    return false;
   }
+  const std::size_t old_cell_size = std::max<std::size_t>(4U, old_cell_end - old_cell_offset);
+  std::array<std::byte, 9> payload_vbuf{};
+  const auto payload_vlen_res = EncodeSqliteVarint(payload.size(), MutableByteView{payload_vbuf});
+  if (!payload_vlen_res.has_value()) {
+    return false;
+  }
+  const std::size_t payload_vlen = payload_vlen_res->value();
+  std::array<std::byte, 9> rowid_vbuf{};
+  const auto rowid_vlen_res =
+      EncodeSqliteVarint(std::bit_cast<std::uint64_t>(rowid), MutableByteView{rowid_vbuf});
+  if (!rowid_vlen_res.has_value()) {
+    return false;
+  }
+  const std::size_t rowid_vlen = rowid_vlen_res->value();
+  const std::size_t unpadded = payload_vlen + rowid_vlen + payload.size();
+  const std::size_t new_cell_size = unpadded < 4U ? 4U : unpadded;
+
+  const auto write_new_cell = [&](std::byte* dst, std::size_t off) noexcept {
+    std::size_t pos = off;
+    std::memcpy(dst + pos, payload_vbuf.data(), payload_vlen);
+    pos += payload_vlen;
+    std::memcpy(dst + pos, rowid_vbuf.data(), rowid_vlen);
+    pos += rowid_vlen;
+    if (!payload.empty()) {
+      std::memcpy(dst + pos, payload.data(), payload.size());
+    }
+    if (unpadded < new_cell_size) {
+      std::memset(dst + off + unpadded, 0, new_cell_size - unpadded);
+    }
+  };
+
+  const bool is_root = (leaf_page == root_page);
+  const std::optional<std::size_t> cached_free =
+      TryGetCachedLeafFreeBytes(*leaf_frame, leaf_page, geom);
+  if (new_cell_size < old_cell_size) {
+    const std::size_t diff = old_cell_size - new_cell_size;
+    if (diff <= 3U) {
+      const std::size_t recorded_frags = std::to_integer<std::uint8_t>(page_bytes[hdr + 7U]);
+      if (recorded_frags + diff <= 60U) {
+        const std::size_t first_fb =
+            LoadBigEndian<std::uint16_t>(page_bytes.subspan(hdr + 1U, 2U).first<2U>());
+        const std::size_t cell_count =
+            LoadBigEndian<std::uint16_t>(page_bytes.subspan(hdr + 3U, 2U).first<2U>());
+        std::size_t content_offset =
+            LoadBigEndian<std::uint16_t>(page_bytes.subspan(hdr + 5U, 2U).first<2U>());
+        if (content_offset == 0U && usable_size == 65536U) {
+          content_offset = 65536U;
+        }
+        const MutableByteView writable =
+            pager_->TryBorrowUnpinnedWritableBytes(leaf_page, /*preserve_header_hint=*/false);
+        if (writable.empty()) {
+          return false;
+        }
+        write_new_cell(writable.data(), old_cell_offset);
+        writable[hdr + 7U] = static_cast<std::byte>(recorded_frags + diff);
+        const std::optional<std::size_t> updated_free =
+            cached_free.has_value() ? std::optional<std::size_t>{*cached_free + diff}
+                                    : std::nullopt;
+        UpdateLeafHeaderHint(*leaf_frame, leaf_page, geom, BtreePageType::LeafTable, hdr,
+                             cell_count, content_offset, first_fb, recorded_frags + diff,
+                             updated_free);
+        return true;
+      }
+    } else {
+      LeafFreeSpacePlan tail_plan{};
+      if (PlanLeafFreeSpace(page_bytes,
+                            LeafFreeSpaceRequest{
+                                .header_offset = hdr,
+                                .usable_size = usable_size,
+                                .cell_offset = old_cell_offset + new_cell_size,
+                                .cell_size = diff,
+                                .is_root = is_root,
+                                .removing_cell = false,
+                                .known_free_bytes = cached_free,
+                            },
+                            tail_plan)) {
+        const MutableByteView writable =
+            pager_->TryBorrowUnpinnedWritableBytes(leaf_page, /*preserve_header_hint=*/false);
+        if (writable.empty()) {
+          return false;
+        }
+        write_new_cell(writable.data(), old_cell_offset);
+        ApplyLeafFreeSpace(writable, hdr, tail_plan);
+        UpdateLeafHeaderHint(*leaf_frame, leaf_page, geom, BtreePageType::LeafTable, hdr,
+                             tail_plan.cell_count, tail_plan.updated_content_offset,
+                             tail_plan.updated_first_freeblock, tail_plan.new_fragments,
+                             tail_plan.new_free_bytes);
+        return true;
+      }
+    }
+  }
+
+  LeafFreeSpacePlan plan{};
+  if (!PlanLeafFreeSpace(page_bytes,
+                         LeafFreeSpaceRequest{
+                             .header_offset = hdr,
+                             .usable_size = usable_size,
+                             .cell_offset = old_cell_offset,
+                             .cell_size = old_cell_size,
+                             .is_root = is_root,
+                             .removing_cell = false,
+                             .known_free_bytes = cached_free,
+                         },
+                         plan)) {
+    return false;
+  }
+  const std::optional<std::size_t> final_free =
+      plan.new_free_bytes >= new_cell_size
+          ? std::optional<std::size_t>{plan.new_free_bytes - new_cell_size}
+          : std::nullopt;
+  const std::size_t pointer_end = hdr + 8U + (plan.cell_count * 2U);
+  if (plan.updated_content_offset >= pointer_end &&
+      new_cell_size <= plan.updated_content_offset - pointer_end) {
+    const MutableByteView writable =
+        pager_->TryBorrowUnpinnedWritableBytes(leaf_page, /*preserve_header_hint=*/false);
+    if (writable.empty()) {
+      return false;
+    }
+    ApplyLeafFreeSpace(writable, hdr, plan);
+    const std::size_t new_offset = plan.updated_content_offset - new_cell_size;
+    write_new_cell(writable.data(), new_offset);
+    StoreBigEndian<std::uint16_t>(writable.subspan(ptr_off, 2U).first<2U>(),
+                                  static_cast<std::uint16_t>(new_offset));
+    StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 5U, 2U).first<2U>(),
+                                  static_cast<std::uint16_t>(new_offset));
+    UpdateLeafHeaderHint(*leaf_frame, leaf_page, geom, BtreePageType::LeafTable, hdr,
+                         plan.cell_count, new_offset, plan.updated_first_freeblock,
+                         plan.new_fragments, final_free);
+    return true;
+  }
+
+  if (!plan.merges_into_content && plan.end - plan.start >= new_cell_size + 4U) {
+    LeafFreeSpacePlan shrunk = plan;
+    shrunk.end = plan.end - new_cell_size;
+    const std::size_t new_offset = shrunk.end;
+    const MutableByteView writable =
+        pager_->TryBorrowUnpinnedWritableBytes(leaf_page, /*preserve_header_hint=*/false);
+    if (writable.empty()) {
+      return false;
+    }
+    ApplyLeafFreeSpace(writable, hdr, shrunk);
+    write_new_cell(writable.data(), new_offset);
+    StoreBigEndian<std::uint16_t>(writable.subspan(ptr_off, 2U).first<2U>(),
+                                  static_cast<std::uint16_t>(new_offset));
+    UpdateLeafHeaderHint(*leaf_frame, leaf_page, geom, BtreePageType::LeafTable, hdr,
+                         shrunk.cell_count, shrunk.updated_content_offset,
+                         shrunk.updated_first_freeblock, shrunk.new_fragments, final_free);
+    return true;
+  }
+
+  LeafAllocPlan alloc{};
+  if (PlanLeafAllocateSpace(page_bytes,
+                            LeafAllocRequest{
+                                .header_offset = hdr,
+                                .usable_size = usable_size,
+                                .cell_count = plan.cell_count,
+                                .cell_size = new_cell_size,
+                                .adding_cell = false,
+                            },
+                            alloc) &&
+      alloc.from_freeblock &&
+      (alloc.source_fb_offset + alloc.source_fb_size + 3U < old_cell_offset ||
+       alloc.source_fb_offset > old_cell_offset + old_cell_size + 3U)) {
+    const bool is_tail_split = (alloc.alloc_offset != alloc.source_fb_offset);
+    const std::size_t orig_frags = std::to_integer<std::uint8_t>(page_bytes[hdr + 7U]);
+    const std::size_t extra_frags =
+        alloc.updated_fragments >= orig_frags ? (alloc.updated_fragments - orig_frags) : 0U;
+    const std::size_t combined_frags = plan.new_fragments + extra_frags;
+    const bool links_disjoint =
+        is_tail_split ||
+        (alloc.patch_offset != plan.prev_link && alloc.source_fb_offset != plan.prev_link &&
+         alloc.source_fb_offset != plan.next_link && !plan.merges_into_content &&
+         combined_frags <= 60U);
+    if (links_disjoint) {
+      const MutableByteView writable =
+          pager_->TryBorrowUnpinnedWritableBytes(leaf_page, /*preserve_header_hint=*/false);
+      if (writable.empty()) {
+        return false;
+      }
+      ApplyLeafFreeSpace(writable, hdr, plan);
+      ApplyLeafAllocateSpace(writable, hdr, alloc);
+      writable[hdr + 7U] = static_cast<std::byte>(combined_frags);
+      write_new_cell(writable.data(), alloc.alloc_offset);
+      StoreBigEndian<std::uint16_t>(writable.subspan(ptr_off, 2U).first<2U>(),
+                                    static_cast<std::uint16_t>(alloc.alloc_offset));
+      const std::size_t updated_first_fb = (!is_tail_split && alloc.patch_offset == hdr + 1U)
+                                               ? alloc.updated_first_freeblock
+                                               : plan.updated_first_freeblock;
+      UpdateLeafHeaderHint(*leaf_frame, leaf_page, geom, BtreePageType::LeafTable, hdr,
+                           plan.cell_count, plan.updated_content_offset, updated_first_fb,
+                           combined_frags, final_free);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool BtreeWriterCore::TryFastTableLeafDeleteBorrowOnly(PageNumber root_page, std::int64_t rowid,
+                                                       bool& deleted_out,
+                                                       std::optional<TableLeafHint> hint) noexcept {
+  if (!geometry_.has_value() || database_->HasCursors(root_page)) {
+    return false;
+  }
+  const BtreePageGeometry geom = *geometry_;
+  const std::uint32_t page_count = pager_->page_count();
+  PageNumber leaf_page{};
+  std::size_t cell_index = 0U;
+  const PageFrame* leaf_frame = nullptr;
+  ByteView local_payload{};
+  bool found_cell = false;
+
+  if (hint.has_value() && hint->leaf_page.value() != 0U && hint->leaf_page.value() <= page_count &&
+      hint->leaf_page != geom.locking_page()) {
+    if (const PageFrame* const peek = pager_->TryPeekCachedFrame(hint->leaf_page);
+        peek != nullptr) {
+      std::optional<BtreePageView> view;
+      if (!TryParseCachedPage(*peek, hint->leaf_page, geom, view)) {
+        auto parsed = ParseCachedPage(*peek, hint->leaf_page, geom);
+        if (parsed.has_value()) {
+          view.emplace(*parsed);
+        }
+      }
+      std::int64_t existing_rowid = 0;
+      if (view.has_value() && view->is_table() && view->is_leaf() &&
+          hint->cell_index < view->cell_count() &&
+          view->TryDecodeLeafLocalCell(hint->cell_index, local_payload, &existing_rowid) &&
+          existing_rowid == rowid) {
+        leaf_page = hint->leaf_page;
+        cell_index = hint->cell_index;
+        leaf_frame = peek;
+        found_cell = true;
+      }
+    }
+  }
+
+  if (!found_cell) {
+    PageNumber cur_page = root_page;
+    for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
+      const PageFrame* const peek = pager_->TryPeekCachedFrame(cur_page);
+      if (peek == nullptr) {
+        return false;
+      }
+      std::optional<BtreePageView> view;
+      if (!TryParseCachedPage(*peek, cur_page, geom, view)) {
+        auto parsed = ParseCachedPage(*peek, cur_page, geom);
+        if (!parsed.has_value()) {
+          return false;
+        }
+        view.emplace(*parsed);
+      }
+      if (!view.has_value()) {
+        return false;
+      }
+      const BtreePageView& page_view = *view;
+      if (!page_view.is_table()) {
+        return false;
+      }
+      if (page_view.cell_count() == 0U) {
+        if (depth == 0U && page_view.is_leaf()) {
+          deleted_out = false;
+          return true;
+        }
+        return false;
+      }
+      auto search = page_view.SearchRowid(rowid);
+      if (!search.has_value()) {
+        return false;
+      }
+      if (!page_view.is_leaf()) {
+        PageNumber next_page{};
+        if (!page_view.TryReadInteriorChild(search->insertion_index, next_page)) {
+          return false;
+        }
+        cur_page = next_page;
+        continue;
+      }
+      if (search->comparison != 0) {
+        deleted_out = false;
+        return true;
+      }
+      if (!page_view.TryDecodeLeafLocalCell(search->cell_index, local_payload)) {
+        return false;
+      }
+      leaf_page = cur_page;
+      cell_index = search->cell_index;
+      leaf_frame = peek;
+      found_cell = true;
+      break;
+    }
+  }
+  if (!found_cell || leaf_frame == nullptr) {
+    return false;
+  }
+  const ByteView ro = leaf_frame->bytes();
+  const std::size_t hdr = leaf_page == PageNumber{1} ? 100U : 0U;
+  const std::size_t usable_size = geom.usable_size().value();
+  const std::size_t ptr_off = hdr + 8U + (cell_index * 2U);
+  if (ptr_off + 2U > ro.size()) {
+    return false;
+  }
+  const std::size_t cell_offset = LoadBigEndian<std::uint16_t>(ro.subspan(ptr_off, 2U).first<2U>());
+  const std::size_t cell_end =
+      static_cast<std::size_t>(local_payload.data() - ro.data()) + local_payload.size();
+  if (cell_end < cell_offset || cell_end > usable_size) {
+    return false;
+  }
+  const std::size_t cell_size = std::max<std::size_t>(4U, cell_end - cell_offset);
+  const bool is_root = (leaf_page == root_page);
+  const std::optional<std::size_t> cached_free =
+      TryGetCachedLeafFreeBytes(*leaf_frame, leaf_page, geom);
+  LeafFreeSpacePlan plan{};
+  if (!PlanLeafFreeSpace(ro,
+                         LeafFreeSpaceRequest{
+                             .header_offset = hdr,
+                             .usable_size = usable_size,
+                             .cell_offset = cell_offset,
+                             .cell_size = cell_size,
+                             .is_root = is_root,
+                             .removing_cell = true,
+                             .known_free_bytes = cached_free,
+                         },
+                         plan)) {
+    return false;
+  }
+  const MutableByteView writable =
+      pager_->TryBorrowUnpinnedWritableBytes(leaf_page, /*preserve_header_hint=*/false);
+  if (writable.empty()) {
+    return false;
+  }
+  InvalidateRightmostHint(root_page);
+  if (plan.empties_root) {
+    std::memset(writable.data() + static_cast<std::ptrdiff_t>(hdr + 1U), 0, 4U);
+    writable[hdr + 7U] = std::byte{0};
+    StoreBigEndian<std::uint16_t>(
+        writable.subspan(hdr + 5U, 2U).first<2U>(),
+        static_cast<std::uint16_t>(usable_size == 65536U ? 0U : usable_size));
+    UpdateLeafHeaderHint(*leaf_frame, leaf_page, geom, BtreePageType::LeafTable, hdr, 0U,
+                         usable_size, 0U, 0U, usable_size - (hdr + 8U));
+  } else {
+    ApplyLeafFreeSpace(writable, hdr, plan);
+    const std::size_t new_count = plan.cell_count - 1U;
+    if (cell_index < new_count) {
+      std::memmove(writable.data() + static_cast<std::ptrdiff_t>(ptr_off),
+                   writable.data() + static_cast<std::ptrdiff_t>(ptr_off + 2U),
+                   2U * (new_count - cell_index));
+    }
+    StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 3U, 2U).first<2U>(),
+                                  static_cast<std::uint16_t>(new_count));
+    UpdateLeafHeaderHint(*leaf_frame, leaf_page, geom, BtreePageType::LeafTable, hdr, new_count,
+                         plan.updated_content_offset, plan.updated_first_freeblock,
+                         plan.new_fragments, plan.new_free_bytes);
+  }
+  deleted_out = true;
   return true;
+}
+
+bool BtreeWriterCore::TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
+                                                bool& found_out) const noexcept {
+  if (const RootEntry* const found = FindRootEntry(root_page);
+      found != nullptr && found->rightmost_leaf_valid &&
+      found->rightmost_write_generation == pager_->write_transaction_generation() &&
+      rowid > found->rightmost_max_rowid) {
+    found_out = false;
+    return true;
+  }
+  if (!geometry_.has_value()) {
+    return false;
+  }
+  const BtreePageGeometry geom = *geometry_;
+  PageNumber cur_page = root_page;
+  for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
+    const PageFrame* const peek = pager_->TryPeekCachedFrame(cur_page);
+    if (peek == nullptr) {
+      return false;
+    }
+    std::optional<BtreePageView> view;
+    if (!TryParseCachedPage(*peek, cur_page, geom, view)) {
+      auto parsed = ParseCachedPage(*peek, cur_page, geom);
+      if (!parsed.has_value()) {
+        return false;
+      }
+      view.emplace(*parsed);
+    }
+    if (!view.has_value()) {
+      return false;
+    }
+    const BtreePageView& page_view = *view;
+    if (!page_view.is_table()) {
+      return false;
+    }
+    if (page_view.cell_count() == 0U) {
+      if (depth == 0U && page_view.is_leaf()) {
+        found_out = false;
+        return true;
+      }
+      return false;
+    }
+    auto search = page_view.SearchRowid(rowid);
+    if (!search.has_value()) {
+      return false;
+    }
+    if (page_view.is_leaf()) {
+      found_out = (search->comparison == 0);
+      return true;
+    }
+    PageNumber next_page{};
+    if (!page_view.TryReadInteriorChild(search->insertion_index, next_page)) {
+      return false;
+    }
+    cur_page = next_page;
+  }
+  return false;
 }
 
 Result<bool> BtreeWriterCore::TryFastRightmostTableInsert(PageNumber root_page, std::int64_t rowid,
@@ -387,25 +916,6 @@ Result<bool> BtreeWriterCore::TryFastRightmostTableInsert(PageNumber root_page, 
                                 static_cast<std::uint16_t>(new_offset));
   entry.rightmost_max_rowid = rowid;
   return true;
-}
-
-bool BtreeWriterCore::TryParseCachedPage(const PageFrame& frame, PageNumber expected_page,
-                                         BtreePageGeometry geometry,
-                                         std::optional<BtreePageView>& out) noexcept {
-  const ByteView bytes = frame.bytes();
-  if (bytes.size() == geometry.page_size().value() && expected_page.value() != 0U &&
-      frame.page_number() == expected_page) {
-    const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
-    const PageFrame::HeaderHint& hint = frame.header_hint();
-    if (hint.key == key) {
-      MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
-          instrumentation::BtreeReadWorkMetric::PageHeaderParse);
-      out.emplace(
-          BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0, hint.word1));
-      return true;
-    }
-  }
-  return false;
 }
 
 Result<BtreePageView> BtreeWriterCore::ParseCachedPage(const PageFrame& frame,
@@ -708,11 +1218,26 @@ bool TableBtreeWriter::requires_rollback() const noexcept {
 }
 
 Result<bool> TableBtreeWriter::ContainsRowId(std::int64_t rowid) const {
+  if (core_ != nullptr &&
+      core_->ValidateRootFast(root_page_,
+                              {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
+    bool found = false;
+    if (core_->TryContainsTableRowIdFast(root_page_, rowid, found)) {
+      return found;
+    }
+  }
   if (auto valid = ValidateTableWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
       !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   return core_->ContainsTableRowId(root_page_, rowid);
+}
+
+bool TableBtreeWriter::TryContainsRowIdFast(std::int64_t rowid, bool& found_out) const noexcept {
+  return core_ != nullptr &&
+         core_->ValidateRootFast(
+             root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_}) &&
+         core_->TryContainsTableRowIdFast(root_page_, rowid, found_out);
 }
 
 Result<std::optional<std::int64_t>> TableBtreeWriter::MaxRowId() const {
@@ -771,8 +1296,8 @@ bool TableBtreeWriter::TryInsertRightmostFast(std::int64_t rowid, ByteView paylo
          core_->TryFastRightmostTableInsertBorrowOnly(root_page_, rowid, payload);
 }
 
-bool TableBtreeWriter::TryUpdateExistingInPlaceFast(std::int64_t rowid, ByteView payload,
-                                                    TableLeafHint leaf_hint) noexcept {
+bool TableBtreeWriter::TryUpdateExistingInPlaceFast(
+    std::int64_t rowid, ByteView payload, std::optional<TableLeafHint> leaf_hint) noexcept {
   return core_ != nullptr &&
          core_->ValidateRootFast(
              root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_}) &&
@@ -791,6 +1316,9 @@ Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView paylo
     if (!valid.has_value()) {
       return std::unexpected(std::move(valid.error()));
     }
+  }
+  if (core_->TryFastTableReplaceInPlaceBorrowOnly(root_page_, rowid, payload, leaf_hint)) {
+    return true;
   }
   auto fast = core_->TryFastTableReplaceInPlace(root_page_, rowid, payload, leaf_hint);
   if (!fast.has_value()) {
@@ -815,15 +1343,30 @@ Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView paylo
   if (!seek->exact) {
     return false;
   }
-  auto inserted = cursor->InsertTable(rowid, payload, btree_internal::BtreeInsertMode::Replace,
-                                      core_->workspace(), nullptr);
-  if (!inserted.has_value()) {
-    return std::unexpected(std::move(inserted.error()));
+  auto replaced = cursor->ReplaceCurrentTable(payload, core_->workspace(), /*reseek_after=*/false);
+  if (!replaced.has_value()) {
+    return std::unexpected(std::move(replaced.error()));
   }
   return true;
 }
 
+bool TableBtreeWriter::TryDeleteFast(std::int64_t rowid, bool& deleted_out,
+                                     std::optional<TableLeafHint> leaf_hint) noexcept {
+  return core_ != nullptr &&
+         core_->ValidateRootFast(
+             root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_}) &&
+         core_->TryFastTableLeafDeleteBorrowOnly(root_page_, rowid, deleted_out, leaf_hint);
+}
+
 Result<bool> TableBtreeWriter::Delete(std::int64_t rowid) {
+  if (core_ != nullptr &&
+      core_->ValidateRootFast(root_page_,
+                              {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
+    bool deleted = false;
+    if (core_->TryFastTableLeafDeleteBorrowOnly(root_page_, rowid, deleted)) {
+      return deleted;
+    }
+  }
   if (auto valid = ValidateTableWriterHandle(core_, root_page_, incarnation_, statement_epoch_);
       !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
