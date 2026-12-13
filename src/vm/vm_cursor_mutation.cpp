@@ -1,5 +1,4 @@
-#include "../format/record_codec_internal.hpp"
-#include "vm_internal.hpp"
+#include "vm_record_fast.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -135,6 +134,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenMutationCursorInstruct
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseCursorInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
+  runtime.peek_single_row_active = false;
+  runtime.peek_single_row_rowid.reset();
   runtime.ClearRecordCache();
   runtime.column_cache.bytes.reset();
   if (const auto* id = std::get_if<RelationId>(&runtime.storage); id != nullptr) {
@@ -213,6 +214,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenWriteCursorInstruction
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseWriteCursorInstruction& operation) {
   RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
+  runtime.fast_open = false;
   runtime.index_refill.reset();
   runtime.table.reset();
   runtime.index.reset();
@@ -251,8 +253,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
   }
   if (!descriptor.pending_root && !operation.autoinc_max.has_value()) {
     RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
-    if (runtime.table.has_value()) {
-      auto max_rowid = runtime.table->MaxRowId();
+    if (runtime.table.has_value() || runtime.fast_open) {
+      auto table_res = RequireTableWriter(operation.cursor);
+      if (!table_res.has_value()) {
+        return std::unexpected(std::move(table_res.error()));
+      }
+      auto max_rowid = (*table_res)->MaxRowId();
       if (!max_rowid.has_value()) {
         return std::unexpected(std::move(max_rowid.error()));
       }
@@ -356,8 +362,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRowIdExistsInstructio
     }
   }
   RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
-  if (runtime.table.has_value()) {
-    auto found = runtime.table->ContainsRowId(*rowid);
+  if (runtime.table.has_value() || runtime.fast_open) {
+    auto table_res = RequireTableWriter(operation.cursor);
+    if (!table_res.has_value()) {
+      return std::unexpected(std::move(table_res.error()));
+    }
+    auto found = (*table_res)->ContainsRowId(*rowid);
     if (!found.has_value()) {
       return std::unexpected(std::move(found.error()));
     }
@@ -387,7 +397,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRowIdExistsInstructio
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t,
                                  const FindUniqueIndexConflictInstruction& operation) {
-  IndexBtreeWriter& index = VerifiedOpen(WriteCursor(operation.cursor).index);
+  auto index_res = RequireIndexWriter(operation.cursor);
+  if (!index_res.has_value()) {
+    return std::unexpected(std::move(index_res.error()));
+  }
+  IndexBtreeWriter& index = **index_res;
   const std::uint32_t key_count = program_->write_cursor(operation.cursor).key_term_count;
   const std::span<const SqlValue> key =
       std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(), key_count);
@@ -423,7 +437,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
     return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
   const ConflictDeleteDescriptor& desc = program_->conflict_delete(operation.descriptor);
-  TableBtreeWriter& table = VerifiedOpen(WriteCursor(desc.table_cursor).table);
+  auto table_res = RequireTableWriter(desc.table_cursor);
+  if (!table_res.has_value()) {
+    return std::unexpected(std::move(table_res.error()));
+  }
+  TableBtreeWriter& table = **table_res;
   const WriteCursorDescriptor& table_desc = program_->write_cursor(desc.table_cursor);
   std::vector<SqlValue> decoded_fields;
   bool row_exists = false;
@@ -469,7 +487,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
     }
   }
   for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
-    IndexBtreeWriter& index_writer = VerifiedOpen(WriteCursor(entry.index_cursor).index);
+    auto index_res = RequireIndexWriter(entry.index_cursor);
+    if (!index_res.has_value()) {
+      return std::unexpected(std::move(index_res.error()));
+    }
+    IndexBtreeWriter& index_writer = **index_res;
     std::vector<SqlValue> key;
     key.reserve(entry.term_columns.size());
     for (const std::optional<std::uint32_t>& col : entry.term_columns) {
@@ -597,7 +619,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
   if (orig_val.type() == SqlValueType::Integer && max_val <= orig_val.integer_value().value_or(0)) {
     return std::nullopt;
   }
-  TableBtreeWriter& seq_table = VerifiedOpen(WriteCursor(operation.sequence_cursor).table);
+  auto seq_table_res = RequireTableWriter(operation.sequence_cursor);
+  if (!seq_table_res.has_value()) {
+    return std::unexpected(std::move(seq_table_res.error()));
+  }
+  TableBtreeWriter& seq_table = **seq_table_res;
   const WriteCursorDescriptor& seq_desc = program_->write_cursor(operation.sequence_cursor);
   std::int64_t target_rowid = 1;
   if (const auto existing = Register(rowid_reg).integer_value(); existing.has_value()) {
@@ -658,104 +684,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
       }
     }
     const bool allow_const_ints = record_options_.schema_format >= RecordSchemaFormat::Four;
-    std::byte* const dst = record_build_buffer_.mutable_view().data();
-    const std::size_t header_size = 1U + col_count;
-    dst[0] = static_cast<std::byte>(header_size);
-    std::size_t pos = header_size;
-    bool fast_ok = true;
-    const SqlValue* const base_regs = registers_.data() + operation.first_value.value();
-    for (std::size_t index = 0; index < col_count; ++index) {
-      const WriteColumnDescriptor& column = descriptor.columns[index];
-      if (column.is_virtual) {
-        fast_ok = false;
-        break;
-      }
-      if (column.rowid_alias) {
-        dst[1U + index] = std::byte{0};
-        continue;
-      }
-      const SqlValue& src = base_regs[index];
-      const SqlValueType src_type = src.type();
-      const bool noop_affinity =
-          !apply_affinity || src_type == SqlValueType::Null || src_type == SqlValueType::Blob ||
-          column.affinity == TypeAffinity::None || column.affinity == TypeAffinity::Blob ||
-          (src_type == SqlValueType::Integer && (column.affinity == TypeAffinity::Integer ||
-                                                 column.affinity == TypeAffinity::Numeric)) ||
-          (src_type == SqlValueType::Text && column.affinity == TypeAffinity::Text);
-      if (!noop_affinity) {
-        fast_ok = false;
-        break;
-      }
-      if (column.not_null && src_type == SqlValueType::Null) {
-        return std::unexpected(VmError(ErrorCode::Constraint, "NOT NULL constraint failed"));
-      }
-      switch (src_type) {
-        case SqlValueType::Null:
-          dst[1U + index] = std::byte{0};
-          break;
-        case SqlValueType::Integer: {
-          const std::int64_t v = SqlValueAccess::Integer(src);
-          const RecordIntSpec spec = SelectRecordIntSpec(v, allow_const_ints);
-          if (pos + spec.byte_len > kSmallBuildBuffer) {
-            fast_ok = false;
-            break;
-          }
-          dst[1U + index] = static_cast<std::byte>(spec.serial_type);
-          EncodeRecordSignedInt(dst + pos, v, spec.byte_len);
-          pos += spec.byte_len;
-          break;
-        }
-        case SqlValueType::Real: {
-          if (pos + 8U > kSmallBuildBuffer) {
-            fast_ok = false;
-            break;
-          }
-          const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(src));
-          const std::uint64_t be =
-              std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
-          dst[1U + index] = std::byte{7};
-          std::memcpy(dst + pos, &be, 8U);
-          pos += 8U;
-          break;
-        }
-        case SqlValueType::Text: {
-          const std::string_view sv = SqlValueAccess::Text(src).bytes();
-          if (sv.size() > 57U || pos + sv.size() > kSmallBuildBuffer) {
-            fast_ok = false;
-            break;
-          }
-          dst[1U + index] = static_cast<std::byte>(13U + (sv.size() * 2U));
-          if (!sv.empty()) {
-            std::memcpy(dst + pos, sv.data(), sv.size());
-            pos += sv.size();
-          }
-          break;
-        }
-        case SqlValueType::Blob: {
-          const ByteView bv = SqlValueAccess::Blob(src);
-          if (bv.size() > 57U || pos + bv.size() > kSmallBuildBuffer) {
-            fast_ok = false;
-            break;
-          }
-          dst[1U + index] = static_cast<std::byte>(12U + (bv.size() * 2U));
-          if (!bv.empty()) {
-            std::memcpy(dst + pos, bv.data(), bv.size());
-            pos += bv.size();
-          }
-          break;
-        }
-      }
-      if (!fast_ok) {
-        break;
-      }
-    }
-    if (fast_ok) {
-      if (pos > limits_.maximum_value_bytes) {
-        return std::unexpected(VmError(ErrorCode::TooLarge, "encoded record exceeds value limit"));
-      }
-      SqlValueAccess::BorrowStableBlob(registers_[operation.output.value()],
-                                       record_build_buffer_.view().first(pos));
+    const auto status = vm_detail::TryBuildSmallTableRecord(
+        descriptor, registers_.data() + operation.first_value.value(), operation.affinity_mode,
+        allow_const_ints, limits_.maximum_value_bytes, record_build_buffer_,
+        registers_[operation.output.value()]);
+    if (status == vm_detail::FastBuildRecordStatus::Built) {
       return std::nullopt;
+    }
+    if (status == vm_detail::FastBuildRecordStatus::NotNullViolation) {
+      return std::unexpected(VmError(ErrorCode::Constraint, "NOT NULL constraint failed"));
+    }
+    if (status == vm_detail::FastBuildRecordStatus::TooLarge) {
+      return std::unexpected(VmError(ErrorCode::TooLarge, "encoded record exceeds value limit"));
     }
   }
   record_build_scratch_.clear();
@@ -839,8 +779,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckInsertRowIdInstructio
     return std::unexpected(VmError(ErrorCode::Internal, "INSERT rowid is not an integer"));
   }
   RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
-  if (runtime.table.has_value()) {
-    auto found = runtime.table->ContainsRowId(*rowid);
+  if (runtime.table.has_value() || runtime.fast_open) {
+    auto table_res = RequireTableWriter(operation.cursor);
+    if (!table_res.has_value()) {
+      return std::unexpected(std::move(table_res.error()));
+    }
+    auto found = (*table_res)->ContainsRowId(*rowid);
     if (!found.has_value()) {
       return std::unexpected(std::move(found.error()));
     }
@@ -878,8 +822,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUpdateRowIdInstructio
     return std::nullopt;
   }
   RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
-  if (runtime.table.has_value()) {
-    auto found = runtime.table->ContainsRowId(*new_rowid);
+  if (runtime.table.has_value() || runtime.fast_open) {
+    auto table_res = RequireTableWriter(operation.cursor);
+    if (!table_res.has_value()) {
+      return std::unexpected(std::move(table_res.error()));
+    }
+    auto found = (*table_res)->ContainsRowId(*new_rowid);
     if (!found.has_value()) {
       return std::unexpected(std::move(found.error()));
     }
@@ -908,7 +856,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUpdateRowIdInstructio
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUniqueIndexInstruction& operation) {
-  IndexBtreeWriter& index = VerifiedOpen(WriteCursor(operation.cursor).index);
+  auto index_res = RequireIndexWriter(operation.cursor);
+  if (!index_res.has_value()) {
+    return std::unexpected(std::move(index_res.error()));
+  }
+  IndexBtreeWriter& index = **index_res;
   const std::span<const SqlValue> key = std::span<const SqlValue>{registers_}.subspan(
       operation.first_key.value(), operation.key_count);
   if (std::ranges::any_of(
@@ -935,19 +887,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUniqueIndexInstructio
   return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertIndexInstruction& operation) {
-  IndexBtreeWriter& index = VerifiedOpen(WriteCursor(operation.cursor).index);
+  auto index_res = RequireIndexWriter(operation.cursor);
+  if (!index_res.has_value()) {
+    return std::unexpected(std::move(index_res.error()));
+  }
+  IndexBtreeWriter& index = **index_res;
   const std::span<const SqlValue> values = std::span<const SqlValue>{registers_}.subspan(
       operation.first_value.value(), operation.value_count);
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
-  const std::optional<std::size_t> unique_key_count =
-      descriptor.unique ? std::optional<std::size_t>{descriptor.key_term_count} : std::nullopt;
-  const IndexBtreeWriter::FastMutationStatus fast = index.TryInsertFast(values, unique_key_count);
-  if (fast == IndexBtreeWriter::FastMutationStatus::Done) {
-    return std::nullopt;
-  }
-  if (fast == IndexBtreeWriter::FastMutationStatus::Duplicate) {
-    return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
-  }
   if (descriptor.unique) {
     const std::span<const SqlValue> key = values.first(descriptor.key_term_count);
     if (!std::ranges::any_of(
@@ -961,7 +908,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertIndexInstruction& op
       }
     }
   }
-  Status inserted = index.Insert(values);
+  Status inserted = index.InsertSlow(values);
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
   }
@@ -1224,10 +1171,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteIndexInstruction& operation) {
-  IndexBtreeWriter& index = VerifiedOpen(WriteCursor(operation.cursor).index);
+  auto index_res = RequireIndexWriter(operation.cursor);
+  if (!index_res.has_value()) {
+    return std::unexpected(std::move(index_res.error()));
+  }
+  IndexBtreeWriter& index = **index_res;
   const std::span<const SqlValue> values = std::span<const SqlValue>{registers_}.subspan(
       operation.first_value.value(), operation.value_count);
-  auto deleted = index.Delete(values);
+  auto deleted = index.DeleteSlow(values);
   if (!deleted.has_value()) {
     return std::unexpected(std::move(deleted.error()));
   }
@@ -1237,7 +1188,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteIndexInstruction& op
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTableInstruction& operation) {
-  TableBtreeWriter& table = VerifiedOpen(WriteCursor(operation.cursor).table);
+  auto table_res = RequireTableWriter(operation.cursor);
+  if (!table_res.has_value()) {
+    return std::unexpected(std::move(table_res.error()));
+  }
+  TableBtreeWriter& table = **table_res;
   const SqlValue& rowid_reg = Register(operation.rowid);
   const SqlValue& record_reg = Register(operation.record);
   std::int64_t rowid_val = 0;
@@ -1281,7 +1236,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTableInstruction& op
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteTableInstruction& operation) {
-  TableBtreeWriter& table = VerifiedOpen(WriteCursor(operation.cursor).table);
+  auto table_res = RequireTableWriter(operation.cursor);
+  if (!table_res.has_value()) {
+    return std::unexpected(std::move(table_res.error()));
+  }
+  TableBtreeWriter& table = **table_res;
   const std::optional<std::int64_t> rowid = LosslessRowId(Register(operation.rowid));
   if (!rowid.has_value()) {
     return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
@@ -1359,7 +1318,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateCurrentTableInstruct
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& operation) {
-  TableBtreeWriter& table = VerifiedOpen(WriteCursor(operation.cursor).table);
+  auto table_res = RequireTableWriter(operation.cursor);
+  if (!table_res.has_value()) {
+    return std::unexpected(std::move(table_res.error()));
+  }
+  TableBtreeWriter& table = **table_res;
   const SqlValue& old_reg = Register(operation.old_rowid);
   const SqlValue& new_reg = Register(operation.new_rowid);
   const SqlValue& rec_reg = Register(operation.record);
@@ -1519,7 +1482,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CreateIndexRootInstruction
   return SetRegister(operation.output, root_page);
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ClearStat1Instruction& operation) {
-  TableBtreeWriter& table = VerifiedOpen(WriteCursor(operation.cursor).table);
+  auto table_res = RequireTableWriter(operation.cursor);
+  if (!table_res.has_value()) {
+    return std::unexpected(std::move(table_res.error()));
+  }
+  TableBtreeWriter& table = **table_res;
   if (operation.scope == Stat1ClearScope::Database) {
     auto cleared = table.Clear();
     if (!cleared.has_value()) {
@@ -1927,9 +1894,43 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const NextRowIdListInstruction& 
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekRowIdInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
+  if (runtime.peek_single_row_active) {
+    if (auto mat = MaterializePeekSingleRowCursor(operation.cursor, std::nullopt);
+        !mat.has_value()) {
+      return std::unexpected(std::move(mat.error()));
+    }
+  }
   runtime.ClearRecordCache();
-  auto& cursor = runtime.VerifiedStorage<TableBtreeCursor>();
   const SqlValue& key_reg = Register(operation.key);
+  if (auto* mut = std::get_if<TableBtreeMutationCursor>(&runtime.storage); mut != nullptr) {
+    const RowIdSeekTarget target = ConvertRowIdSeek(key_reg, operation.mode);
+    if (target.disposition == RowIdSeekDisposition::Missing) {
+      program_counter_ = operation.missing_target.value();
+      return std::nullopt;
+    }
+    const auto position = [&]() -> Result<bool> {
+      switch (target.disposition) {
+        case RowIdSeekDisposition::Seek:
+          return mut->Seek(target.rowid, target.mode);
+        case RowIdSeekDisposition::First:
+          return mut->First();
+        case RowIdSeekDisposition::Last:
+          return mut->Seek(std::numeric_limits<std::int64_t>::max(), BtreeSeekMode::LessOrEqual);
+        case RowIdSeekDisposition::Missing:
+          break;
+      }
+      return false;
+    };
+    auto found = position();
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    if (!*found) {
+      program_counter_ = operation.missing_target.value();
+    }
+    return std::nullopt;
+  }
+  auto& cursor = runtime.VerifiedStorage<TableBtreeCursor>();
   if (operation.mode == RowIdSeekMode::Equal && key_reg.type() == SqlValueType::Integer) {
     auto found = cursor.SeekWithLocal(SqlValueAccess::Integer(key_reg), BtreeSeekMode::Equal);
     if (!found.has_value()) {
@@ -2124,6 +2125,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckIndexRangeInstruction
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& operation,
                                  ColumnFunctionConsumer* consumer) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
+  if (runtime.peek_single_row_active) {
+    const std::optional<std::int64_t> rid = runtime.peek_single_row_rowid;
+    if (auto mat = MaterializePeekSingleRowCursor(operation.cursor, rid); !mat.has_value()) {
+      return std::unexpected(std::move(mat.error()));
+    }
+  }
   auto restored = RestoreMovedCursor(runtime);
   if (!restored.has_value()) {
     return std::unexpected(std::move(restored.error()));
@@ -2216,6 +2223,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& oper
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadRowIdInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
+  if (runtime.peek_single_row_active) {
+    const std::optional<std::int64_t> rid = runtime.peek_single_row_rowid;
+    if (auto mat = MaterializePeekSingleRowCursor(operation.cursor, rid); !mat.has_value()) {
+      return std::unexpected(std::move(mat.error()));
+    }
+  }
   auto restored = RestoreMovedCursor(runtime);
   if (!restored.has_value()) {
     return std::unexpected(std::move(restored.error()));

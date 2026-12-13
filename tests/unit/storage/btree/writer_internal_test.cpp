@@ -5339,5 +5339,100 @@ TEST(WritableCursor, RejectsAnAncestorCycleWithoutAcquiringAnotherPin) {
   RequireStatus(pager->Rollback());
 }
 
+TEST(BtreeBalance, NonrootBalanceRejectsCorruptOverlappingCellPointersWithoutOob) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<Pager> pager = OpenInitialized(vfs);
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginWrite());
+  const BtreePageGeometry geometry = TakeValue(
+      BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
+  ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
+  BtreeWriteWorkspace workspace = TakeValue(
+      BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
+  ByteBuffer parent_overflow{geometry.page_size()};
+  {
+    MutationPageOwner owner{*pager};
+    const AllocatedBtreePage parent_allocation = TakeValue(AllocateBtreePage(owner, geometry));
+    const AllocatedBtreePage left_allocation = TakeValue(AllocateBtreePage(owner, geometry));
+    const AllocatedBtreePage right_allocation = TakeValue(AllocateBtreePage(owner, geometry));
+    MutableBtreePage parent = TakeValue(MutableBtreePage::Initialize(
+        owner, parent_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
+    MutableBtreePage left = TakeValue(MutableBtreePage::Initialize(
+        owner, left_allocation.owner_slot, geometry, BtreePageType::LeafTable));
+    MutableBtreePage right = TakeValue(MutableBtreePage::Initialize(
+        owner, right_allocation.owner_slot, geometry, BtreePageType::LeafTable));
+    RequireStatus(InsertTableLeafCell(left, 0U, TableLeafSpec{.rowid = 1, .payload_size = 100U}, {},
+                                      workspace));
+    RequireStatus(InsertTableLeafCell(right, 0U, TableLeafSpec{.rowid = 2, .payload_size = 10U}, {},
+                                      workspace));
+    const ByteBuffer left_divider = TableInteriorCell(left.page_number(), 1);
+    RequireStatus(parent.InsertCell(0U, left_divider.view(), left.page_number(), {}, workspace));
+    RequireStatus(parent.SetRightmostChild(right.page_number()));
+
+    // Corrupt `left` so 10 cell pointers all alias the single 100-byte cell while
+    // keeping first_freeblock == 0 and a plausible header cell_content_offset.
+    {
+      MutableByteView lb = TakeValue(owner.MutableBytes(left_allocation.owner_slot));
+      const std::uint16_t orig_ptr =
+          LoadBigEndian<std::uint16_t>(std::span<const std::byte, 2>{lb.data() + 8U, 2U});
+      Store16(lb, 3U, 10U);
+      for (std::size_t i = 0U; i < 10U; ++i) {
+        Store16(lb, 8U + i * 2U, orig_ptr);
+      }
+      TakeValue(owner.Frame(left_allocation.owner_slot)).get().SetHeaderHint({});
+    }
+    owner.Release(left_allocation.owner_slot);
+
+    const Status status = MutableBtreePage::BalanceNonroot(
+        parent, right, 1U, parent_overflow.mutable_view(), workspace, false);
+    ASSERT_FALSE(status.has_value());
+    EXPECT_EQ(ErrorCode::Corruption, status.error().code());
+  }
+  RequireStatus(pager->Rollback());
+}
+
+TEST(BtreeBalance, NonrootBalanceShallowsNonEmptyChildWithoutPlantingHintOnFreedFreelistPage) {
+  test::WritePagerFixedVfs vfs{false};
+  std::unique_ptr<Pager> pager = OpenInitialized(vfs);
+  ASSERT_NE(nullptr, pager);
+  RequireStatus(pager->BeginWrite());
+  const BtreePageGeometry geometry = TakeValue(
+      BtreePageGeometry::Create(pager->header()->page_size(), pager->header()->usable_size()));
+  ByteBuffer workspace_reconstruction_scratch{ByteCount{512}};
+  BtreeWriteWorkspace workspace = TakeValue(
+      BtreeWriteWorkspace::Create(ByteCount{512}, workspace_reconstruction_scratch.mutable_view()));
+  ByteBuffer parent_overflow{geometry.page_size()};
+  {
+    MutationPageOwner owner{*pager};
+    const AllocatedBtreePage root_allocation = TakeValue(AllocateBtreePage(owner, geometry));
+    const AllocatedBtreePage child_allocation = TakeValue(AllocateBtreePage(owner, geometry));
+    MutableBtreePage root = TakeValue(MutableBtreePage::Initialize(
+        owner, root_allocation.owner_slot, geometry, BtreePageType::InteriorTable));
+    MutableBtreePage child = TakeValue(MutableBtreePage::Initialize(
+        owner, child_allocation.owner_slot, geometry, BtreePageType::LeafTable));
+    RequireStatus(InsertTableLeafCell(child, 0U, TableLeafSpec{.rowid = 1, .payload_size = 24U}, {},
+                                      workspace));
+    RequireStatus(InsertTableLeafCell(child, 1U, TableLeafSpec{.rowid = 2, .payload_size = 24U}, {},
+                                      workspace));
+    RequireStatus(root.SetRightmostChild(child.page_number()));
+
+    RequireStatus(MutableBtreePage::BalanceNonroot(root, child, 0U, parent_overflow.mutable_view(),
+                                                   workspace, true));
+
+    // The freed child became a freelist trunk page and must NOT have a stale leaf HeaderHint.
+    const PageFrame& freed_frame = TakeValue(owner.Frame(child_allocation.owner_slot)).get();
+    EXPECT_EQ(0U, freed_frame.header_hint().key);
+    // The shallowed root is now a 2-cell LeafTable with a valid HeaderHint.
+    const PageFrame& root_frame = TakeValue(owner.Frame(root_allocation.owner_slot)).get();
+    EXPECT_EQ(BtreePageView::HeaderHintKey(root.page_number(), geometry),
+              root_frame.header_hint().key);
+    const BtreePageView root_view =
+        TakeValue(BtreePageView::Parse(root_frame.bytes(), root.page_number(), geometry));
+    EXPECT_EQ(BtreePageType::LeafTable, root_view.type());
+    EXPECT_EQ(2U, root_view.cell_count());
+  }
+  RequireStatus(pager->Rollback());
+}
+
 }  // namespace
 }  // namespace modern_sqlite::btree_internal

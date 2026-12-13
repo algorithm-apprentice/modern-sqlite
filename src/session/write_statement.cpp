@@ -1518,6 +1518,12 @@ bool WriteStatement::TryStepFast(WriteStep& out, std::span<const SqlValue>* row_
 }
 
 Result<WriteStep> WriteStatement::Step() {
+  if (impl_ != nullptr) {
+    WriteStep fast_out = WriteStep::Done;
+    if (session_detail::TryStepFastImpl(*impl_, fast_out)) {
+      return fast_out;
+    }
+  }
   try {
     if (impl_ == nullptr) {
       return std::unexpected(Misuse("cannot step a moved-from writable statement"));

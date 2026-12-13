@@ -68,7 +68,8 @@ class MutationPageOwner final {
 
   [[nodiscard]] Result<std::reference_wrapper<const PageFrame>> Frame(std::size_t slot) const;
   [[nodiscard]] Result<MutableByteView> MutableBytes(std::size_t slot);
-  [[nodiscard]] MutableByteView TryBorrowFastWritable(std::size_t slot) noexcept;
+  [[nodiscard]] MutableByteView TryBorrowFastWritable(std::size_t slot,
+                                                      bool preserve_header_hint = false) noexcept;
   [[nodiscard]] std::optional<std::size_t> Find(PageNumber page_number) const noexcept;
   [[nodiscard]] bool IsWritable(std::size_t slot) const noexcept;
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
@@ -134,6 +135,78 @@ class TemporaryOwnedPage final {
   PageNumber page_number_;
   bool temporary_;
 };
+
+inline constexpr std::uint64_t kLeafFreeBytesValidBit = std::uint64_t{1} << 17U;
+inline constexpr std::uint64_t kLeafFreeBytesMask = 0x1FFFFULL;
+
+[[nodiscard]] inline std::optional<std::size_t> TryGetCachedLeafFreeBytes(
+    const PageFrame& frame, PageNumber page_number, BtreePageGeometry geom) noexcept {
+  const PageFrame::HeaderHint& hint = frame.header_hint();
+  if (hint.key == BtreePageView::HeaderHintKey(page_number, geom) &&
+      ((hint.word1 >> 32U) & 1U) == 0U && (hint.word1 & kLeafFreeBytesValidBit) != 0U) {
+    return static_cast<std::size_t>(hint.word1 & kLeafFreeBytesMask);
+  }
+  return std::nullopt;
+}
+
+inline void UpdateLeafHeaderHintWithKey(
+    const PageFrame& frame, std::uint64_t key, BtreePageType type, std::size_t header_offset,
+    std::size_t cell_count, std::size_t content_offset, std::size_t first_freeblock,
+    std::size_t fragmented_bytes,
+    std::optional<std::size_t> known_free_bytes = std::nullopt) noexcept {
+  const std::uint64_t raw_content =
+      content_offset == 65536U ? 0U : static_cast<std::uint64_t>(content_offset);
+  const std::uint64_t word0 = static_cast<std::uint64_t>(static_cast<std::uint8_t>(type)) |
+                              (static_cast<std::uint64_t>(fragmented_bytes) << 8U) |
+                              (static_cast<std::uint64_t>(first_freeblock) << 16U) |
+                              (static_cast<std::uint64_t>(cell_count) << 32U) |
+                              (raw_content << 48U);
+  const std::uint64_t free_bits =
+      (known_free_bytes.has_value() && *known_free_bytes <= 65536U)
+          ? (kLeafFreeBytesValidBit | static_cast<std::uint64_t>(*known_free_bytes))
+          : 0U;
+  const std::uint64_t word1 = (static_cast<std::uint64_t>(header_offset + 8U) << 33U) | free_bits;
+  frame.SetHeaderHint(PageFrame::HeaderHint{
+      .key = key,
+      .word0 = word0,
+      .word1 = word1,
+  });
+}
+
+inline void UpdateLeafHeaderHint(
+    const PageFrame& frame, PageNumber page_number, BtreePageGeometry geom, BtreePageType type,
+    std::size_t header_offset, std::size_t cell_count, std::size_t content_offset,
+    std::size_t first_freeblock, std::size_t fragmented_bytes,
+    std::optional<std::size_t> known_free_bytes = std::nullopt) noexcept {
+  UpdateLeafHeaderHintWithKey(frame, BtreePageView::HeaderHintKey(page_number, geom), type,
+                              header_offset, cell_count, content_offset, first_freeblock,
+                              fragmented_bytes, known_free_bytes);
+}
+
+[[nodiscard]] inline bool TryParseFrameHeaderCached(
+    const PageFrame& frame, PageNumber expected_page, BtreePageGeometry geometry,
+    std::optional<BtreePageView>& out, std::optional<std::size_t>* cached_free_out = nullptr,
+    std::uint64_t* hint_key_out = nullptr) noexcept {
+  const ByteView bytes = frame.bytes();
+  if (bytes.size() == geometry.page_size().value() && expected_page.value() != 0U &&
+      frame.page_number() == expected_page) {
+    const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
+    if (hint_key_out != nullptr) {
+      *hint_key_out = key;
+    }
+    const PageFrame::HeaderHint& hint = frame.header_hint();
+    if (hint.key == key) {
+      if (cached_free_out != nullptr && ((hint.word1 >> 32U) & 1U) == 0U &&
+          (hint.word1 & kLeafFreeBytesValidBit) != 0U) {
+        *cached_free_out = static_cast<std::size_t>(hint.word1 & kLeafFreeBytesMask);
+      }
+      out.emplace(
+          BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0, hint.word1));
+      return true;
+    }
+  }
+  return false;
+}
 
 class BtreeWriteWorkspace;
 
@@ -203,6 +276,8 @@ class BtreeWriteWorkspace final {
   [[nodiscard]] std::optional<ByteBuffer>& balance_copied_scratch() noexcept {
     return balance_copied_scratch_;
   }
+  [[nodiscard]] Result<MutableByteView> AcquireBalanceParentOverflow(std::size_t slot,
+                                                                     ByteCount page_size);
 
  private:
   BtreeWriteWorkspace(ByteBuffer cell_scratch, MutableByteView rebuild_scratch) noexcept;
@@ -211,6 +286,7 @@ class BtreeWriteWorkspace final {
   MutableByteView rebuild_scratch_;
   std::vector<CellLocator> balance_cells_scratch_;
   std::optional<ByteBuffer> balance_copied_scratch_;
+  std::array<std::optional<ByteBuffer>, 2> balance_parent_overflow_scratch_{};
 };
 
 class CellArray;
@@ -220,6 +296,11 @@ class MutableBtreePage final {
   [[nodiscard]] static Result<MutableBtreePage> Open(MutationPageOwner& owner,
                                                      std::size_t owner_slot,
                                                      BtreePageGeometry geometry);
+  [[nodiscard]] static Result<MutableBtreePage> OpenParsed(MutationPageOwner& owner,
+                                                           std::size_t owner_slot,
+                                                           BtreePageGeometry geometry,
+                                                           const BtreePageView& view,
+                                                           std::size_t free_bytes);
   [[nodiscard]] static Result<MutableBtreePage> Initialize(MutationPageOwner& owner,
                                                            std::size_t owner_slot,
                                                            BtreePageGeometry geometry,
@@ -292,11 +373,16 @@ class MutableBtreePage final {
   [[nodiscard]] Status EditImpl(const CellArray& cells, std::size_t old_first,
                                 std::size_t new_first, std::size_t count,
                                 BtreeWriteWorkspace& workspace, bool verified_cells);
-  [[nodiscard]] Status RebuildFromSnapshot(const CellArray& cells, std::size_t first,
-                                           std::size_t count, ByteView target_copy,
-                                           bool verified_cells = false);
+  [[nodiscard]] Status RebuildFromSnapshot(
+      const CellArray& cells, std::size_t first, std::size_t count, ByteView target_copy,
+      bool verified_cells = false, std::optional<std::size_t> known_total_bytes = std::nullopt);
   [[nodiscard]] Status ValidateCellImage(ByteView cell, std::optional<PageNumber> left_child) const;
   [[nodiscard]] Result<std::optional<std::size_t>> FindFreeblock(std::size_t size);
+  [[nodiscard]] Result<std::optional<std::size_t>> FindFreeblockInBytes(MutableByteView bytes,
+                                                                        std::size_t size,
+                                                                        bool note_mutation);
+  [[nodiscard]] Status FreeSpaceInBytes(MutableByteView bytes, std::size_t offset, std::size_t size,
+                                        bool note_mutation);
 
   MutationPageOwner* owner_;
   std::size_t owner_slot_;
@@ -330,7 +416,9 @@ class CellArray final {
   }
 
   [[nodiscard]] Status AppendPage(const MutableBtreePage& page);
+  [[nodiscard]] Status AppendPage(const MutableBtreePage& page, const BtreePageView& view);
   [[nodiscard]] Status AppendPage(ByteView page, PageNumber page_number);
+  [[nodiscard]] Status AppendPage(ByteView page, PageNumber page_number, const BtreePageView& view);
   [[nodiscard]] Status AppendBorrowed(ByteView source, std::size_t offset, std::size_t size);
   [[nodiscard]] Status AppendCopied(ByteView cell);
   [[nodiscard]] Result<ByteView> Cell(std::size_t index) const;
@@ -353,6 +441,37 @@ class CellArray final {
                                      CellLocatorFlags flags);
   [[nodiscard]] Result<std::optional<std::size_t>> OffsetWithinTarget(std::size_t index,
                                                                       ByteView target) const;
+  [[nodiscard]] std::optional<std::size_t> OffsetWithinTargetVerified(
+      std::size_t index, ByteView target) const noexcept {
+    const CellLocator& loc = cells_[index];
+    if (loc.flags == static_cast<std::uint8_t>(CellLocatorFlags::Staged)) {
+      return std::nullopt;
+    }
+    const ByteView source = sources_[loc.source_slot];
+    if (source.data() == target.data() && source.size() == target.size()) {
+      return loc.offset;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] ByteView ResolveVerifiedNonTarget(std::size_t index) const noexcept {
+    const CellLocator& loc = cells_[index];
+    const ByteView source = loc.flags == static_cast<std::uint8_t>(CellLocatorFlags::Staged)
+                                ? staged_sources_[loc.source_slot]
+                                : sources_[loc.source_slot];
+    return ByteView{source.data() + loc.offset, loc.size};
+  }
+  [[nodiscard]] ByteView ResolveVerifiedForTarget(std::size_t index, ByteView target,
+                                                  ByteView target_copy) const noexcept {
+    const CellLocator& loc = cells_[index];
+    if (loc.flags == static_cast<std::uint8_t>(CellLocatorFlags::Staged)) {
+      return staged_sources_[loc.source_slot];
+    }
+    const ByteView source = sources_[loc.source_slot];
+    if (source.data() == target.data() && source.size() == target.size()) {
+      return ByteView{target_copy.data() + loc.offset, loc.size};
+    }
+    return ByteView{source.data() + loc.offset, loc.size};
+  }
   [[nodiscard]] Result<ByteView> ResolveForTarget(std::size_t index, ByteView target,
                                                   ByteView target_copy) const;
 
@@ -419,8 +538,15 @@ class WritableCursor final : public CursorState {
 
   [[nodiscard]] Status CheckActive() const;
   [[nodiscard]] Result<TableSeekResult> SeekTable(std::int64_t rowid);
+  [[nodiscard]] Result<bool> SeekTableMode(std::int64_t rowid, BtreeSeekMode mode);
   [[nodiscard]] Result<bool> FirstTable();
   [[nodiscard]] Result<bool> NextTable();
+  [[nodiscard]] bool TryBorrowCurrentTableLocalFast(ByteView& payload_out,
+                                                    std::int64_t* rowid_out) const noexcept;
+  [[nodiscard]] bool TryNextTableLocalFast(bool& has_next_out, ByteView& payload_out,
+                                           std::int64_t& rowid_out) noexcept;
+  [[nodiscard]] bool TryFastReplaceCurrentTable(ByteView payload) noexcept;
+  [[nodiscard]] bool TryFastDeleteCurrentTableAndNext(bool& has_next_out) noexcept;
   [[nodiscard]] Result<BtreeCellView> CurrentTableCell();
   [[nodiscard]] Result<FileOffset> CurrentTablePayloadOffset();
   [[nodiscard]] Status ReadTablePayload(ByteOffset offset, MutableByteView destination);

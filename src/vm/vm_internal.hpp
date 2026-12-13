@@ -504,6 +504,9 @@ struct RuntimeCursor {
   bool has_fast_rowid = false;
   bool fast_columns_ready = false;
   bool has_deferred_peek_rowid = false;
+  bool peek_single_row_eligible = false;
+  bool peek_single_row_active = false;
+  std::optional<std::int64_t> peek_single_row_rowid{};
 };
 
 struct RuntimeIndexRefill {
@@ -520,6 +523,7 @@ struct RuntimeWriteCursor {
   std::optional<IndexBtreeWriter> index;
   std::optional<RuntimeIndexRefill> index_refill;
   std::optional<IndexComparisonInfo> cached_index_info;
+  bool fast_open = false;
 };
 
 struct Stat1PreviousField {
@@ -1198,6 +1202,11 @@ struct Vm::Impl {
   void InvalidateRelationBorrower(RelationId id) noexcept;
 
   [[nodiscard]] vm_detail::RuntimeWriteCursor& WriteCursor(WriteCursorId cursor_id) noexcept;
+  void InitPeekSingleRowEligibility();
+  [[nodiscard]] Result<TableBtreeWriter*> RequireTableWriter(WriteCursorId cursor_id);
+  [[nodiscard]] Result<IndexBtreeWriter*> RequireIndexWriter(WriteCursorId cursor_id);
+  [[nodiscard]] Status MaterializePeekSingleRowCursor(CursorId cursor_id,
+                                                      std::optional<std::int64_t> seek_rowid);
 
   [[nodiscard]] static bool HasPhysicalNeighbor(const vm_detail::RuntimeCursor& runtime) noexcept;
 
@@ -1433,6 +1442,47 @@ struct Vm::Impl {
       rt.column_cache_status = 0U;
       rt.row_bytes = {};
       rt.columns.Invalidate();
+    }
+  }
+
+  void PrimeFastLocalRow(vm_detail::RuntimeCursor& rt, ByteView local,
+                         std::optional<std::int64_t> rowid) noexcept {
+    if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+      rt.columns.Invalidate();
+    }
+    rt.row_bytes = local;
+    rt.column_cache_status = 0;
+    rt.fast_row_counter = fast_row_epoch_;
+    rt.has_fast_local_row = true;
+    rt.has_fast_rowid = rowid.has_value();
+    if (rowid.has_value()) {
+      rt.fast_rowid = *rowid;
+    }
+    rt.fast_columns_ready = false;
+  }
+
+  [[nodiscard]] std::optional<TableLeafHint> TryMatchTableLeafHint(
+      PageNumber root_page, std::int64_t rowid) const noexcept {
+    if (has_last_table_leaf_hint_ && last_table_root_ == root_page && last_table_rowid_ == rowid &&
+        last_table_write_counter_ == column_write_counter_ && pager_ != nullptr &&
+        last_table_data_version_ == pager_->data_version()) {
+      return TableLeafHint{
+          .leaf_page = last_table_leaf_,
+          .cell_index = last_table_cell_index_,
+      };
+    }
+    return std::nullopt;
+  }
+
+  void RecordTableLeafHint(PageNumber root_page, TableLeafHint hint, std::int64_t rowid) noexcept {
+    if (hint.leaf_page.value() != 0U && pager_ != nullptr) {
+      last_table_root_ = root_page;
+      last_table_leaf_ = hint.leaf_page;
+      last_table_cell_index_ = hint.cell_index;
+      last_table_rowid_ = rowid;
+      last_table_write_counter_ = column_write_counter_;
+      last_table_data_version_ = pager_->data_version();
+      has_last_table_leaf_hint_ = true;
     }
   }
 

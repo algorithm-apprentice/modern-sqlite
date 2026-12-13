@@ -1201,11 +1201,18 @@ class PhysicalStatementPlanBuilder final {
         .rowid_eligible = true,
     };
     PredicateAnalysis analysis = AnalyzePredicate(bound, source, predicate);
+    const MutationAccessKind kind =
+        analysis.rowid_key.has_value()
+            ? MutationAccessKind::RowIdLookup
+            : ((analysis.rowid_lower.has_value() || analysis.rowid_upper.has_value())
+                   ? MutationAccessKind::RowIdRange
+                   : MutationAccessKind::TableScan);
     PhysicalMutationAccess access{
-        .kind = analysis.rowid_key.has_value() ? MutationAccessKind::RowIdLookup
-                                               : MutationAccessKind::TableScan,
+        .kind = kind,
         .root_page = target.root_page,
         .key = analysis.rowid_key,
+        .lower_bound = std::move(analysis.rowid_lower),
+        .upper_bound = std::move(analysis.rowid_upper),
         .guards = std::move(analysis.guards),
         .residuals = std::move(analysis.residuals),
     };
@@ -1241,13 +1248,21 @@ class PhysicalStatementPlanBuilder final {
       }
       PhysicalMutationAccess access =
           ChooseAccess(*update, update->target(), update->where_expression());
-      const bool scan = access.kind == MutationAccessKind::TableScan;
+      const bool scan = access.kind == MutationAccessKind::TableScan ||
+                        access.kind == MutationAccessKind::RowIdRange;
+      const bool has_replace =
+          update->conflict_action() == ConflictAction::Replace ||
+          (update->changes_rowid() &&
+           update->target().rowid_primary_key_conflict == ConflictAction::Replace) ||
+          std::ranges::any_of(update->target().indexes, [](const BoundIndexMaintenance& index) {
+            return index.unique && index.conflict_action == ConflictAction::Replace;
+          });
       payload = PhysicalUpdateMutation{
           .access = std::move(access),
           .atomicity = MutationAtomicity::StatementScope,
           .collect_original_rowids =
               scan &&
-              (update->changes_rowid() || !update->target().indexes.empty() ||
+              (update->changes_rowid() || has_replace ||
                (update->where_expression().has_value() &&
                 BoundExpressionContainsQuery(update->expressions(), *update->where_expression()))),
       };
@@ -1274,15 +1289,15 @@ class PhysicalStatementPlanBuilder final {
       }
       PhysicalMutationAccess access = ChooseAccess(*delete_statement, delete_statement->target(),
                                                    delete_statement->where_expression());
-      const bool scan = access.kind == MutationAccessKind::TableScan;
+      const bool scan = access.kind == MutationAccessKind::TableScan ||
+                        access.kind == MutationAccessKind::RowIdRange;
       payload = PhysicalDeleteMutation{
           .access = std::move(access),
           .atomicity = MutationAtomicity::StatementScope,
           .collect_original_rowids =
-              scan && (!delete_statement->target().indexes.empty() ||
-                       (delete_statement->where_expression().has_value() &&
-                        BoundExpressionContainsQuery(delete_statement->expressions(),
-                                                     *delete_statement->where_expression()))),
+              scan && (delete_statement->where_expression().has_value() &&
+                       BoundExpressionContainsQuery(delete_statement->expressions(),
+                                                    *delete_statement->where_expression())),
       };
     } else if (const auto* create = std::get_if<BoundCreateTable>(&statement); create != nullptr) {
       payload = PhysicalCreateTableMutation{
@@ -1336,11 +1351,13 @@ class PhysicalStatementPlanBuilder final {
       if (access.kind == MutationAccessKind::RowIdLookup) {
         return kShortcutOutput;
       }
-      return access.kind == MutationAccessKind::TableScan
-                 ? ToLogEst(owner->catalog()
-                                ->table(target.table)
-                                .statistics.estimated_rows.value_or(kDefaultEstimatedRows))
-                 : 0;
+      if (access.kind == MutationAccessKind::TableScan ||
+          access.kind == MutationAccessKind::RowIdRange) {
+        return ToLogEst(owner->catalog()
+                            ->table(target.table)
+                            .statistics.estimated_rows.value_or(kDefaultEstimatedRows));
+      }
+      return LogEst{0};
     };
     bool valid = true;
     const BoundStatement& statement = impl.logical_plan.bound_statement();
@@ -1364,10 +1381,11 @@ class PhysicalStatementPlanBuilder final {
       if (update->where_expression().has_value()) {
         valid &= record(*update->where_expression(), active);
       }
-      const LogEst assignment =
-          !physical.collect_original_rowids && physical.access.kind == MutationAccessKind::TableScan
-              ? active
-              : 0;
+      const LogEst assignment = !physical.collect_original_rowids &&
+                                        (physical.access.kind == MutationAccessKind::TableScan ||
+                                         physical.access.kind == MutationAccessKind::RowIdRange)
+                                    ? active
+                                    : 0;
       for (const BoundUpdateAssignment& value : update->assignments()) {
         if (value.effective) {
           valid &= record(value.expression, assignment);
@@ -1446,6 +1464,8 @@ std::string_view MutationAccessKindName(MutationAccessKind kind) noexcept {
       return "table_scan";
     case MutationAccessKind::RowIdLookup:
       return "rowid_lookup";
+    case MutationAccessKind::RowIdRange:
+      return "rowid_range";
   }
   return "unknown";
 }
@@ -2176,6 +2196,24 @@ std::vector<ExplainQueryPlanRow> ExplainMutationQueryPlanRows(
         AppendExplainIdentifier(table_name, &detail);
       }
       detail.append(" USING INTEGER PRIMARY KEY (rowid=?)");
+    } else if (access.kind == MutationAccessKind::RowIdRange) {
+      detail = "SEARCH ";
+      if (IsSimpleSqlIdent(table_name)) {
+        detail.append(table_name);
+      } else {
+        AppendExplainIdentifier(table_name, &detail);
+      }
+      detail.append(" USING INTEGER PRIMARY KEY (");
+      if (access.lower_bound.has_value()) {
+        detail.append(access.lower_bound->inclusive ? "rowid>=?" : "rowid>?");
+      }
+      if (access.lower_bound.has_value() && access.upper_bound.has_value()) {
+        detail.append(" AND ");
+      }
+      if (access.upper_bound.has_value()) {
+        detail.append(access.upper_bound->inclusive ? "rowid<=?" : "rowid<?");
+      }
+      detail.push_back(')');
     } else {
       detail = "SCAN ";
       if (IsSimpleSqlIdent(table_name)) {

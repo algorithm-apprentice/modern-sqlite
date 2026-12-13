@@ -63,8 +63,11 @@ struct LeafFreeSpacePlan {
   if (usable < hdr + 8U || ro.size() < usable) {
     return false;
   }
-  const auto load16 = [&](std::size_t off) noexcept -> std::size_t {
-    return LoadBigEndian<std::uint16_t>(ro.subspan(off, 2U).first<2U>());
+  const std::byte* const base = ro.data();
+  const auto load16 = [base](std::size_t off) noexcept -> std::size_t {
+    std::uint16_t raw = 0U;
+    std::memcpy(&raw, base + off, sizeof(raw));
+    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
   };
   const std::size_t first_fb = load16(hdr + 1U);
   const std::size_t cell_count = load16(hdr + 3U);
@@ -101,42 +104,80 @@ struct LeafFreeSpacePlan {
   std::size_t next_after = 0U;
   std::size_t next_after_size = 0U;
   std::size_t next_after_next = 0U;
-  bool found_insert = false;
   std::size_t total_fb_bytes = 0U;
-  std::size_t prev_seen = hdr + 1U;
-  std::size_t cur = first_fb;
-  const std::size_t max_steps = usable / 4U;
-  std::size_t steps = 0U;
-  while (cur != 0U) {
-    if (++steps > max_steps || cur <= prev_seen || cur < content_offset || cur > usable - 4U) {
-      return false;
-    }
-    const std::size_t fb_next = load16(cur);
-    const std::size_t fb_size = load16(cur + 2U);
-    if (fb_size < 4U || fb_size > usable - cur) {
-      return false;
-    }
-    if (fb_next != 0U && fb_next < cur + fb_size + 4U) {
-      return false;
-    }
-    total_fb_bytes += fb_size;
-    if (!found_insert) {
-      if (cur < req.cell_offset) {
+  const std::size_t max_fb = usable - 4U;
+  if (has_known_free) [[likely]] {
+    std::size_t cur = first_fb;
+    if (cur != 0U) {
+      if (cur < content_offset || cur > max_fb) [[unlikely]] {
+        return false;
+      }
+      while (cur < req.cell_offset) {
         prev_link = cur;
-        prev_end = cur + fb_size;
         has_prev = true;
-      } else {
+        const std::size_t fb_next = load16(cur);
+        if (fb_next == 0U) {
+          cur = 0U;
+          break;
+        }
+        if (fb_next <= cur || fb_next > max_fb) [[unlikely]] {
+          return false;
+        }
+        cur = fb_next;
+      }
+      if (has_prev) {
+        const std::size_t prev_size = load16(prev_link + 2U);
+        if (prev_size < 4U || prev_size > usable - prev_link) [[unlikely]] {
+          return false;
+        }
+        prev_end = prev_link + prev_size;
+      }
+      if (cur != 0U) {
+        const std::size_t fb_next = load16(cur);
+        const std::size_t fb_size = load16(cur + 2U);
+        if (fb_size < 4U || fb_size > usable - cur ||
+            (fb_next != 0U && (fb_next < cur + fb_size + 4U || fb_next > max_fb))) [[unlikely]] {
+          return false;
+        }
         next_after = cur;
         next_after_size = fb_size;
         next_after_next = fb_next;
-        found_insert = true;
-        if (has_known_free) {
-          break;
-        }
       }
     }
-    prev_seen = cur;
-    cur = fb_next;
+  } else {
+    bool found_insert = false;
+    std::size_t prev_seen = hdr + 1U;
+    std::size_t cur = first_fb;
+    const std::size_t max_steps = usable / 4U;
+    std::size_t steps = 0U;
+    while (cur != 0U) {
+      if (++steps > max_steps || cur <= prev_seen || cur < content_offset || cur > max_fb) {
+        return false;
+      }
+      const std::size_t fb_next = load16(cur);
+      const std::size_t fb_size = load16(cur + 2U);
+      if (fb_size < 4U || fb_size > usable - cur) {
+        return false;
+      }
+      if (fb_next != 0U && fb_next < cur + fb_size + 4U) {
+        return false;
+      }
+      total_fb_bytes += fb_size;
+      if (!found_insert) {
+        if (cur < req.cell_offset) {
+          prev_link = cur;
+          prev_end = cur + fb_size;
+          has_prev = true;
+        } else {
+          next_after = cur;
+          next_after_size = fb_size;
+          next_after_next = fb_next;
+          found_insert = true;
+        }
+      }
+      prev_seen = cur;
+      cur = fb_next;
+    }
   }
 
   if (has_prev && prev_end > req.cell_offset) {
@@ -245,8 +286,11 @@ struct LeafAllocPlan {
       req.cell_size >= usable - 8U) {
     return false;
   }
-  const auto load16 = [&](std::size_t off) noexcept -> std::size_t {
-    return LoadBigEndian<std::uint16_t>(ro.subspan(off, 2U).first<2U>());
+  const std::byte* const base = ro.data();
+  const auto load16 = [base](std::size_t off) noexcept -> std::size_t {
+    std::uint16_t raw = 0U;
+    std::memcpy(&raw, base + off, sizeof(raw));
+    return std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
   };
   const std::size_t first_fb = load16(hdr + 1U);
   std::size_t content_offset = load16(hdr + 5U);
@@ -349,43 +393,6 @@ inline void ApplyLeafAllocateSpace(MutableByteView writable, std::size_t header_
   if (plan.update_fragments) {
     writable[header_offset + 7U] = static_cast<std::byte>(plan.updated_fragments);
   }
-}
-
-constexpr std::uint64_t kLeafFreeBytesValidBit = std::uint64_t{1} << 17U;
-constexpr std::uint64_t kLeafFreeBytesMask = 0x1FFFFULL;
-
-[[nodiscard]] inline std::optional<std::size_t> TryGetCachedLeafFreeBytes(
-    const PageFrame& frame, PageNumber page_number, BtreePageGeometry geom) noexcept {
-  const PageFrame::HeaderHint& hint = frame.header_hint();
-  if (hint.key == BtreePageView::HeaderHintKey(page_number, geom) &&
-      ((hint.word1 >> 32U) & 1U) == 0U && (hint.word1 & kLeafFreeBytesValidBit) != 0U) {
-    return static_cast<std::size_t>(hint.word1 & kLeafFreeBytesMask);
-  }
-  return std::nullopt;
-}
-
-inline void UpdateLeafHeaderHint(
-    const PageFrame& frame, PageNumber page_number, BtreePageGeometry geom, BtreePageType type,
-    std::size_t header_offset, std::size_t cell_count, std::size_t content_offset,
-    std::size_t first_freeblock, std::size_t fragmented_bytes,
-    std::optional<std::size_t> known_free_bytes = std::nullopt) noexcept {
-  const std::uint64_t raw_content =
-      content_offset == 65536U ? 0U : static_cast<std::uint64_t>(content_offset);
-  const std::uint64_t word0 = static_cast<std::uint64_t>(static_cast<std::uint8_t>(type)) |
-                              (static_cast<std::uint64_t>(fragmented_bytes) << 8U) |
-                              (static_cast<std::uint64_t>(first_freeblock) << 16U) |
-                              (static_cast<std::uint64_t>(cell_count) << 32U) |
-                              (raw_content << 48U);
-  const std::uint64_t free_bits =
-      (known_free_bytes.has_value() && *known_free_bytes <= 65536U)
-          ? (kLeafFreeBytesValidBit | static_cast<std::uint64_t>(*known_free_bytes))
-          : 0U;
-  const std::uint64_t word1 = (static_cast<std::uint64_t>(header_offset + 8U) << 33U) | free_bits;
-  frame.SetHeaderHint(PageFrame::HeaderHint{
-      .key = BtreePageView::HeaderHintKey(page_number, geom),
-      .word0 = word0,
-      .word1 = word1,
-  });
 }
 
 class BtreeWriterCore final {
@@ -504,7 +511,12 @@ class BtreeWriterCore final {
       PageNumber root_page, std::int64_t rowid, bool& deleted_out,
       std::optional<TableLeafHint> hint = std::nullopt) noexcept;
   [[nodiscard]] bool TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
-                                               bool& found_out) const noexcept;
+                                               bool& found_out,
+                                               TableLeafHint* hint_out = nullptr) const noexcept;
+  [[nodiscard]] bool TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid,
+                                         std::optional<TableLeafHint> hint, bool& found_out,
+                                         ByteView& local_payload_out,
+                                         TableLeafHint* hint_out = nullptr) const noexcept;
   [[nodiscard]] IndexBtreeWriter::FastMutationStatus TryFastIndexLeafInsertBorrowOnly(
       PageNumber root_page, ByteView record, std::span<const SqlValue> values,
       const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count) noexcept;
@@ -516,18 +528,25 @@ class BtreeWriterCore final {
       std::optional<std::int64_t>& rowid_out) const noexcept;
   [[nodiscard]] Result<bool> TryFastRightmostTableInsert(PageNumber root_page, std::int64_t rowid,
                                                          ByteView payload);
-  [[nodiscard]] static inline bool TryParseCachedPage(const PageFrame& frame,
-                                                      PageNumber expected_page,
-                                                      BtreePageGeometry geometry,
-                                                      std::optional<BtreePageView>& out) noexcept {
+  [[nodiscard]] static inline bool TryParseCachedPage(
+      const PageFrame& frame, PageNumber expected_page, BtreePageGeometry geometry,
+      std::optional<BtreePageView>& out, std::optional<std::size_t>* cached_free_out = nullptr,
+      std::uint64_t* hint_key_out = nullptr) noexcept {
     const ByteView bytes = frame.bytes();
     if (bytes.size() == geometry.page_size().value() && expected_page.value() != 0U &&
         frame.page_number() == expected_page) {
       const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
+      if (hint_key_out != nullptr) {
+        *hint_key_out = key;
+      }
       const PageFrame::HeaderHint& hint = frame.header_hint();
       if (hint.key == key) {
         MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
             instrumentation::BtreeReadWorkMetric::PageHeaderParse);
+        if (cached_free_out != nullptr && ((hint.word1 >> 32U) & 1U) == 0U &&
+            (hint.word1 & kLeafFreeBytesValidBit) != 0U) {
+          *cached_free_out = static_cast<std::size_t>(hint.word1 & kLeafFreeBytesMask);
+        }
         out.emplace(BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0,
                                                     hint.word1));
         return true;
@@ -553,6 +572,9 @@ class BtreeWriterCore final {
   [[nodiscard]] Pager& pager() const noexcept { return *pager_; }
   [[nodiscard]] BtreeDatabase& database() const noexcept { return *database_; }
   [[nodiscard]] BtreeWriteWorkspace& workspace() noexcept { return workspace_; }
+  [[nodiscard]] std::array<std::byte, 256>& fast_index_record_buf() noexcept {
+    return fast_index_record_buf_;
+  }
   [[nodiscard]] RecordCodecOptions record_options() const noexcept { return record_options_; }
   [[nodiscard]] Result<WritableCursor> OpenTableCursor(MutationPageOwner& owner,
                                                        PageNumber root_page) const;
@@ -640,6 +662,7 @@ class BtreeWriterCore final {
   std::uint64_t next_statement_epoch_ = 0;
   std::uint64_t primary_statement_epoch_ = 0;
   std::vector<std::uint64_t> extra_statement_epochs_;
+  std::array<std::byte, 256> fast_index_record_buf_{};
 };
 
 class RetainedMutationCursorState {

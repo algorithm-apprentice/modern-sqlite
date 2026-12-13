@@ -142,6 +142,76 @@ Result<TableSeekResult> WritableCursor::SeekTable(std::int64_t rowid) {
   return SeekTableImpl(rowid);
 }
 
+Result<bool> WritableCursor::SeekTableMode(std::int64_t rowid, BtreeSeekMode mode) {
+  auto sought = SeekTable(rowid);
+  if (!sought.has_value()) {
+    return std::unexpected(std::move(sought.error()));
+  }
+  if (state_ != BtreeCursorPhase::Valid) {
+    return false;
+  }
+  switch (mode) {
+    case BtreeSeekMode::Equal:
+      if (sought->exact) {
+        return true;
+      }
+      InvalidatePosition();
+      return false;
+    case BtreeSeekMode::GreaterOrEqual:
+      return sought->comparison >= 0 ? Result<bool>{true} : NextTable();
+    case BtreeSeekMode::Greater:
+      return sought->comparison > 0 ? Result<bool>{true} : NextTable();
+    case BtreeSeekMode::LessOrEqual:
+      if (sought->comparison <= 0) {
+        return true;
+      }
+      if (current_index_ > 0U) {
+        SetCurrentIndex(current_index_ - 1U);
+        frames_[frame_count_ - 1U].child_index = current_index_;
+        return true;
+      }
+      break;
+    case BtreeSeekMode::Less:
+      if (sought->comparison < 0) {
+        return true;
+      }
+      if (current_index_ > 0U) {
+        SetCurrentIndex(current_index_ - 1U);
+        frames_[frame_count_ - 1U].child_index = current_index_;
+        return true;
+      }
+      break;
+  }
+  while (frame_count_ > 1U) {
+    auto moved = MoveToParent();
+    if (!moved.has_value()) {
+      EnterFault();
+      return std::unexpected(std::move(moved.error()));
+    }
+    auto parent = CurrentPage();
+    if (!parent.has_value()) {
+      EnterFault();
+      return std::unexpected(std::move(parent.error()));
+    }
+    if (current_index_ == 0U) {
+      continue;
+    }
+    auto descended = Descend(current_index_ - 1U, *parent);
+    if (!descended.has_value()) {
+      EnterFault();
+      return std::unexpected(std::move(descended.error()));
+    }
+    auto rightmost = DescendRightmost();
+    if (!rightmost.has_value()) {
+      EnterFault();
+      return std::unexpected(std::move(rightmost.error()));
+    }
+    return true;
+  }
+  InvalidatePosition();
+  return false;
+}
+
 Result<TableSeekResult> WritableCursor::SeekTableImpl(std::int64_t rowid) {
   auto reset = ResetToRoot();
   if (!reset.has_value()) {
@@ -678,7 +748,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
     return std::unexpected(Misuse("balanced page is not the cursor's writable page"));
   }
 
-  std::optional<ByteBuffer> retained_parent_overflow;
+  std::size_t overflow_slot = 0U;
   std::optional<MutableBtreePage> current;
   current.emplace(std::move(page));
   bool quick_called = false;
@@ -745,7 +815,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
                        parent.page_number_ != PageNumber{1} && parent.staged_count_ == 0U &&
                        parent.cell_count_ == child_index;
     Status balanced;
-    std::optional<ByteBuffer> next_parent_overflow;
+    bool used_parent_overflow = false;
     if (quick) {
       if (quick_called) {
         parent.ClearStagedCells();
@@ -764,18 +834,16 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
         }
       }
     } else {
-      try {
-        next_parent_overflow.emplace(geometry_.page_size());
-      } catch (const std::bad_alloc&) {
+      auto next_parent_overflow =
+          workspace.AcquireBalanceParentOverflow(overflow_slot, geometry_.page_size());
+      if (!next_parent_overflow.has_value()) {
         parent.ClearStagedCells();
-        return fail(Error::OutOfMemory());
-      } catch (const std::length_error&) {
-        parent.ClearStagedCells();
-        return fail(Error::OutOfMemory());
+        return fail(std::move(next_parent_overflow.error()));
       }
-      balanced = MutableBtreePage::BalanceNonroot(parent, *current, child_index,
-                                                  next_parent_overflow->mutable_view(), workspace,
-                                                  frame_count_ == 2U, bulk_load_);
+      used_parent_overflow = true;
+      balanced =
+          MutableBtreePage::BalanceNonroot(parent, *current, child_index, *next_parent_overflow,
+                                           workspace, frame_count_ == 2U, bulk_load_);
     }
     if (!balanced.has_value()) {
       parent.ClearStagedCells();
@@ -789,9 +857,8 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
     SetCurrentIndex(frames_[frame_count_ - 1U].child_index);
     current.emplace(std::move(parent));
 
-    if (next_parent_overflow.has_value()) {
-      retained_parent_overflow.reset();
-      retained_parent_overflow.emplace(std::move(*next_parent_overflow));
+    if (used_parent_overflow) {
+      overflow_slot ^= 1U;
     }
   }
 

@@ -878,6 +878,16 @@ Status Pager::PermutePageNumbers(std::span<const PageNumberRekey> pages) {
   if (pages.size() == 1U) {
     return {};
   }
+  bool changes_page_number = false;
+  for (std::size_t index = 0; index < pages.size(); ++index) {
+    if (current[index] != target[index]) {
+      changes_page_number = true;
+      break;
+    }
+  }
+  if (!changes_page_number) {
+    return {};
+  }
 
   for (std::size_t index = 0; index < pages.size(); ++index) {
     auto prepared = PreparePageWrite(current[index], pages[index].pin->pin_, current_page_count_);

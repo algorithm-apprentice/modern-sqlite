@@ -97,6 +97,29 @@ class TransactionWriter final {
   [[nodiscard]] bool TryInsertTableRightmostFast(PageNumber root_page, std::int64_t rowid,
                                                  ByteView payload) noexcept;
   [[nodiscard]] bool TryValidateTableWriteRootFast(PageNumber root_page) noexcept;
+  [[nodiscard]] bool TryOpenWriteRootFast(PageNumber root_page, bool is_table) noexcept;
+  [[nodiscard]] bool TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
+                                               bool& found_out,
+                                               TableLeafHint* hint_out = nullptr) noexcept;
+  [[nodiscard]] bool TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid,
+                                         std::optional<TableLeafHint> hint, bool& found_out,
+                                         ByteView& local_payload_out,
+                                         TableLeafHint* hint_out = nullptr) noexcept;
+  [[nodiscard]] bool TryUpdateTableInPlaceFast(
+      PageNumber root_page, std::int64_t rowid, ByteView payload,
+      std::optional<TableLeafHint> hint = std::nullopt) noexcept;
+  [[nodiscard]] bool TryDeleteTableFast(PageNumber root_page, std::int64_t rowid, bool& deleted_out,
+                                        std::optional<TableLeafHint> hint = std::nullopt) noexcept;
+  [[nodiscard]] IndexFastMutationStatus TryInsertIndexFast(
+      PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
+      std::optional<std::size_t> unique_key_count = std::nullopt) noexcept;
+  [[nodiscard]] IndexFastMutationStatus TryDeleteIndexFast(
+      PageNumber root_page, std::span<const SqlValue> values,
+      const IndexComparisonInfo& info) noexcept;
+  [[nodiscard]] bool TryFindIndexPrefixRowIdFast(PageNumber root_page,
+                                                 std::span<const SqlValue> key,
+                                                 const IndexComparisonInfo& info,
+                                                 std::optional<std::int64_t>& rowid_out) noexcept;
   [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
       PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs);
   [[nodiscard]] Result<bool> TryBulkBuildRealIndex(PageNumber root_page,

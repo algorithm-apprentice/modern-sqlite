@@ -1576,8 +1576,8 @@ template <typename Statement>
                                    std::span<const SqlValue>* row_out = nullptr) noexcept {
   using State = decltype(stmt.lifecycle);
   if (!stmt.fast_step_eligible || stmt.deferred_done_after_fast_step ||
-      stmt.pending_deferred_fk.has_value() || stmt.pending_deferred_imm_fk.has_value() ||
-      stmt.execution->vm.has_pending_fast_error()) {
+      stmt.active_statement.has_value() || stmt.pending_deferred_fk.has_value() ||
+      stmt.pending_deferred_imm_fk.has_value() || stmt.execution->vm.has_pending_fast_error()) {
     return false;
   }
   auto& state = *stmt.state;

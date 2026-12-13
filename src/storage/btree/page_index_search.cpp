@@ -533,6 +533,13 @@ template <bool kLeaf, bool kDesc0, bool kDesc1>
                         ByteView{rec + 3U + sz0, usable_size - (body_offset + sz0)}, st1);
           if (v1 != target.target1) {
             gr = kDesc1 ? (v1 > target.target1) : (v1 < target.target1);
+          } else if (target.prefix_bias == 0) {
+            result = BtreePageSearchResult{
+                .cell_index = mid,
+                .insertion_index = mid,
+                .comparison = 0,
+            };
+            return true;
           } else {
             gr = target.prefix_bias < 0;
           }
@@ -546,29 +553,19 @@ template <bool kLeaf, bool kDesc0, bool kDesc1>
     if (!CompareIndexTwoInt64CellFast<kLeaf, kDesc0, kDesc1>(ctx, fp, mid, target, cmp)) {
       return false;
     }
+    if (cmp == 0) {
+      result = BtreePageSearchResult{
+          .cell_index = mid,
+          .insertion_index = mid,
+          .comparison = 0,
+      };
+      return true;
+    }
     gr = cmp < 0;
     base = gr ? (mid + 1U) : base;
     len = gr ? (len - half - 1U) : half;
   }
   if (base < n) [[likely]] {
-    if (target.prefix_bias == 0) {
-      int final_cmp = 0;
-      const IndexTwoInt64Target exact_target{
-          .target0 = target.target0,
-          .target1 = target.target1,
-          .prefix_bias = 0,
-      };
-      if (!CompareIndexTwoInt64CellFast<kLeaf, kDesc0, kDesc1>(ctx, fp, base, exact_target,
-                                                               final_cmp)) {
-        return false;
-      }
-      result = BtreePageSearchResult{
-          .cell_index = base,
-          .insertion_index = base,
-          .comparison = final_cmp == 0 ? 0 : 1,
-      };
-      return true;
-    }
     result = BtreePageSearchResult{.cell_index = base, .insertion_index = base, .comparison = 1};
   } else {
     result = BtreePageSearchResult{.cell_index = n - 1U, .insertion_index = n, .comparison = -1};
@@ -887,25 +884,19 @@ template <bool kLeaf>
     if (!TryCompareIndexTextCell<kLeaf>(p, options, mid, cmp)) {
       return false;
     }
+    if (cmp == 0) {
+      result = BtreePageSearchResult{
+          .cell_index = mid,
+          .insertion_index = mid,
+          .comparison = 0,
+      };
+      return true;
+    }
     const bool go_right = cmp < 0;
     base = go_right ? (mid + 1U) : base;
     len = go_right ? (len - half - 1U) : half;
   }
-  if (base < range.hi) [[likely]] {
-    if (options.prefix_bias == 0) {
-      int final_cmp = 0;
-      if (!TryCompareIndexTextCell<kLeaf>(p, options, base, final_cmp)) {
-        return false;
-      }
-      result = BtreePageSearchResult{
-          .cell_index = base,
-          .insertion_index = base,
-          .comparison = final_cmp == 0 ? 0 : 1,
-      };
-      return true;
-    }
-    result = BtreePageSearchResult{.cell_index = base, .insertion_index = base, .comparison = 1};
-  } else if (base < p.cell_count) {
+  if (base < p.cell_count) [[likely]] {
     result = BtreePageSearchResult{.cell_index = base, .insertion_index = base, .comparison = 1};
   } else {
     result = BtreePageSearchResult{

@@ -1175,20 +1175,84 @@ class CoordinatorState final {
            writer_->TryOpenTableBtreeFastForEpoch(root_page, active->writer_epoch, out);
   }
 
+  [[nodiscard]] BtreeWriteSession* ActiveWriteSessionFast(std::uint64_t token) noexcept {
+    const ActiveStatement* const active = FindStatement(token);
+    return (active != nullptr && active->options.access == StatementAccess::Write &&
+            writer_.has_value() && !active->epoch_ended)
+               ? &*writer_
+               : nullptr;
+  }
+
   [[nodiscard]] bool TryInsertTableRightmostFast(std::uint64_t token, PageNumber root_page,
                                                  std::int64_t rowid, ByteView payload) noexcept {
-    const ActiveStatement* const active = FindStatement(token);
-    return active != nullptr && active->options.access == StatementAccess::Write &&
-           writer_.has_value() && !active->epoch_ended &&
-           writer_->TryInsertTableRightmostFast(root_page, rowid, payload);
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr && ws->TryInsertTableRightmostFast(root_page, rowid, payload);
   }
 
   [[nodiscard]] bool TryValidateTableWriteRootFast(std::uint64_t token,
                                                    PageNumber root_page) noexcept {
-    const ActiveStatement* const active = FindStatement(token);
-    return active != nullptr && active->options.access == StatementAccess::Write &&
-           writer_.has_value() && !active->epoch_ended &&
-           writer_->TryValidateTableWriteRootFast(root_page);
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr && ws->TryValidateTableWriteRootFast(root_page);
+  }
+
+  [[nodiscard]] bool TryOpenWriteRootFast(std::uint64_t token, PageNumber root_page,
+                                          bool is_table) noexcept {
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr && ws->TryOpenWriteRootFast(root_page, is_table);
+  }
+
+  [[nodiscard]] bool TryContainsTableRowIdFast(std::uint64_t token, PageNumber root_page,
+                                               std::int64_t rowid, bool& found_out,
+                                               TableLeafHint* hint_out) noexcept {
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr && ws->TryContainsTableRowIdFast(root_page, rowid, found_out, hint_out);
+  }
+
+  [[nodiscard]] bool TryPeekTableRowFast(std::uint64_t token, PageNumber root_page,
+                                         std::int64_t rowid, std::optional<TableLeafHint> hint,
+                                         bool& found_out, ByteView& local_payload_out,
+                                         TableLeafHint* hint_out) noexcept {
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr &&
+           ws->TryPeekTableRowFast(root_page, rowid, hint, found_out, local_payload_out, hint_out);
+  }
+
+  [[nodiscard]] bool TryUpdateTableInPlaceFast(std::uint64_t token, PageNumber root_page,
+                                               std::int64_t rowid, ByteView payload,
+                                               std::optional<TableLeafHint> hint) noexcept {
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr && ws->TryUpdateTableInPlaceFast(root_page, rowid, payload, hint);
+  }
+
+  [[nodiscard]] bool TryDeleteTableFast(std::uint64_t token, PageNumber root_page,
+                                        std::int64_t rowid, bool& deleted_out,
+                                        std::optional<TableLeafHint> hint) noexcept {
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr && ws->TryDeleteTableFast(root_page, rowid, deleted_out, hint);
+  }
+
+  [[nodiscard]] IndexFastMutationStatus TryInsertIndexFast(
+      std::uint64_t token, PageNumber root_page, std::span<const SqlValue> values,
+      const IndexComparisonInfo& info, std::optional<std::size_t> unique_key_count) noexcept {
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr ? ws->TryInsertIndexFast(root_page, values, info, unique_key_count)
+                         : IndexFastMutationStatus::Fallback;
+  }
+
+  [[nodiscard]] IndexFastMutationStatus TryDeleteIndexFast(
+      std::uint64_t token, PageNumber root_page, std::span<const SqlValue> values,
+      const IndexComparisonInfo& info) noexcept {
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr ? ws->TryDeleteIndexFast(root_page, values, info)
+                         : IndexFastMutationStatus::Fallback;
+  }
+
+  [[nodiscard]] bool TryFindIndexPrefixRowIdFast(std::uint64_t token, PageNumber root_page,
+                                                 std::span<const SqlValue> key,
+                                                 const IndexComparisonInfo& info,
+                                                 std::optional<std::int64_t>& rowid_out) noexcept {
+    BtreeWriteSession* const ws = ActiveWriteSessionFast(token);
+    return ws != nullptr && ws->TryFindIndexPrefixRowIdFast(root_page, key, info, rowid_out);
   }
 
   [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
@@ -1912,6 +1976,46 @@ bool TransactionWriter::TryInsertTableRightmostFast(PageNumber root_page, std::i
 
 bool TransactionWriter::TryValidateTableWriteRootFast(PageNumber root_page) noexcept {
   return state_->TryValidateTableWriteRootFast(token_, root_page);
+}
+bool TransactionWriter::TryOpenWriteRootFast(PageNumber root_page, bool is_table) noexcept {
+  return state_->TryOpenWriteRootFast(token_, root_page, is_table);
+}
+bool TransactionWriter::TryContainsTableRowIdFast(PageNumber root_page, std::int64_t rowid,
+                                                  bool& found_out,
+                                                  TableLeafHint* hint_out) noexcept {
+  return state_->TryContainsTableRowIdFast(token_, root_page, rowid, found_out, hint_out);
+}
+bool TransactionWriter::TryPeekTableRowFast(PageNumber root_page, std::int64_t rowid,
+                                            std::optional<TableLeafHint> hint, bool& found_out,
+                                            ByteView& local_payload_out,
+                                            TableLeafHint* hint_out) noexcept {
+  return state_->TryPeekTableRowFast(token_, root_page, rowid, hint, found_out, local_payload_out,
+                                     hint_out);
+}
+bool TransactionWriter::TryUpdateTableInPlaceFast(PageNumber root_page, std::int64_t rowid,
+                                                  ByteView payload,
+                                                  std::optional<TableLeafHint> hint) noexcept {
+  return state_->TryUpdateTableInPlaceFast(token_, root_page, rowid, payload, hint);
+}
+bool TransactionWriter::TryDeleteTableFast(PageNumber root_page, std::int64_t rowid,
+                                           bool& deleted_out,
+                                           std::optional<TableLeafHint> hint) noexcept {
+  return state_->TryDeleteTableFast(token_, root_page, rowid, deleted_out, hint);
+}
+IndexFastMutationStatus TransactionWriter::TryInsertIndexFast(
+    PageNumber root_page, std::span<const SqlValue> values, const IndexComparisonInfo& info,
+    std::optional<std::size_t> unique_key_count) noexcept {
+  return state_->TryInsertIndexFast(token_, root_page, values, info, unique_key_count);
+}
+IndexFastMutationStatus TransactionWriter::TryDeleteIndexFast(
+    PageNumber root_page, std::span<const SqlValue> values,
+    const IndexComparisonInfo& info) noexcept {
+  return state_->TryDeleteIndexFast(token_, root_page, values, info);
+}
+bool TransactionWriter::TryFindIndexPrefixRowIdFast(
+    PageNumber root_page, std::span<const SqlValue> key, const IndexComparisonInfo& info,
+    std::optional<std::int64_t>& rowid_out) noexcept {
+  return state_->TryFindIndexPrefixRowIdFast(token_, root_page, key, info, rowid_out);
 }
 
 Result<bool> TransactionWriter::TryBulkBuildInt64Index(

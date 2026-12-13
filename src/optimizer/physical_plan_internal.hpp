@@ -148,6 +148,8 @@ struct SourceInfo {
 
 struct PredicateAnalysis {
   std::optional<BoundExpressionId> rowid_key{};
+  std::optional<PhysicalRangeBound> rowid_lower{};
+  std::optional<PhysicalRangeBound> rowid_upper{};
   std::vector<BoundExpressionId> guards{};
   std::vector<BoundExpressionId> residuals{};
 };
@@ -852,6 +854,8 @@ template <typename Bound>
   }
 
   std::optional<std::size_t> selected_term;
+  std::optional<std::size_t> lower_term;
+  std::optional<std::size_t> upper_term;
   if (source.rowid_eligible) {
     for (std::size_t index = 0; index < terms.size(); ++index) {
       const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, terms[index]);
@@ -867,7 +871,112 @@ template <typename Bound>
         break;
       }
     }
+    if (!selected_term.has_value()) {
+      const auto is_numeric_affinity = [](TypeAffinity aff) noexcept {
+        return aff == TypeAffinity::Integer || aff == TypeAffinity::Numeric;
+      };
+      for (std::size_t index = 0; index < terms.size(); ++index) {
+        const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, terms[index]);
+        if (truth.has_value() || IsStatementGuard(bound_select, terms[index])) {
+          continue;
+        }
+        const BoundExpressionId transparent = TransparentPredicateId(bound_select, terms[index]);
+        if (!IsValidExpressionId(bound_select, transparent)) {
+          continue;
+        }
+        const auto& payload = bound_select.expression(transparent).payload;
+        if (const auto* cmp = std::get_if<BoundComparisonExpression>(&payload); cmp != nullptr) {
+          if (!is_numeric_affinity(cmp->affinity)) {
+            continue;
+          }
+          const bool left_rowid = IsRowIdReference(bound_select, source, cmp->left);
+          const bool right_rowid = IsRowIdReference(bound_select, source, cmp->right);
+          if (left_rowid == right_rowid) {
+            continue;
+          }
+          const BoundExpressionId rhs = left_rowid ? cmp->right : cmp->left;
+          if (ExpressionDependsOnSource(bound_select, rhs) ||
+              !ExpressionIsDeterministic(bound_select, rhs)) {
+            continue;
+          }
+          SqlComparison op = cmp->comparison;
+          if (right_rowid) {
+            switch (op) {
+              case SqlComparison::Less:
+                op = SqlComparison::Greater;
+                break;
+              case SqlComparison::LessEqual:
+                op = SqlComparison::GreaterEqual;
+                break;
+              case SqlComparison::Greater:
+                op = SqlComparison::Less;
+                break;
+              case SqlComparison::GreaterEqual:
+                op = SqlComparison::LessEqual;
+                break;
+              default:
+                continue;
+            }
+          }
+          if ((op == SqlComparison::Greater || op == SqlComparison::GreaterEqual) &&
+              !analysis.rowid_lower.has_value()) {
+            analysis.rowid_lower = PhysicalRangeBound{
+                .key = rhs,
+                .predicate = terms[index],
+                .conjunct_position = index,
+                .origin = PhysicalPredicateOrigin::Where,
+                .inclusive = (op == SqlComparison::GreaterEqual),
+            };
+            lower_term = index;
+            --unknown_count;
+          } else if ((op == SqlComparison::Less || op == SqlComparison::LessEqual) &&
+                     !analysis.rowid_upper.has_value()) {
+            analysis.rowid_upper = PhysicalRangeBound{
+                .key = rhs,
+                .predicate = terms[index],
+                .conjunct_position = index,
+                .origin = PhysicalPredicateOrigin::Where,
+                .inclusive = (op == SqlComparison::LessEqual),
+            };
+            upper_term = index;
+            --unknown_count;
+          }
+        } else if (const auto* between = std::get_if<BoundBetweenExpression>(&payload);
+                   between != nullptr && !between->negated && !analysis.rowid_lower.has_value() &&
+                   !analysis.rowid_upper.has_value() &&
+                   is_numeric_affinity(between->low_affinity) &&
+                   is_numeric_affinity(between->high_affinity) &&
+                   IsRowIdReference(bound_select, source, between->operand) &&
+                   !ExpressionDependsOnSource(bound_select, between->low) &&
+                   !ExpressionDependsOnSource(bound_select, between->high) &&
+                   ExpressionIsDeterministic(bound_select, between->low) &&
+                   ExpressionIsDeterministic(bound_select, between->high)) {
+          analysis.rowid_lower = PhysicalRangeBound{
+              .key = between->low,
+              .predicate = terms[index],
+              .conjunct_position = index,
+              .origin = PhysicalPredicateOrigin::Where,
+              .inclusive = true,
+          };
+          analysis.rowid_upper = PhysicalRangeBound{
+              .key = between->high,
+              .predicate = terms[index],
+              .conjunct_position = index,
+              .origin = PhysicalPredicateOrigin::Where,
+              .inclusive = true,
+          };
+          lower_term = index;
+          upper_term = index;
+          --unknown_count;
+        }
+      }
+    }
   }
+  const auto is_consumed = [&](std::size_t index) noexcept {
+    return (selected_term.has_value() && index == *selected_term) ||
+           (lower_term.has_value() && index == *lower_term) ||
+           (upper_term.has_value() && index == *upper_term);
+  };
 
   if (guard_count > 0U && unknown_count > 0U) {
     analysis.guards.reserve(guard_count);
@@ -879,7 +988,7 @@ template <typename Bound>
       }
       if (IsStatementGuard(bound_select, terms[index])) {
         analysis.guards.push_back(terms[index]);
-      } else if (!selected_term.has_value() || index != *selected_term) {
+      } else if (!is_consumed(index)) {
         terms[residual_write++] = terms[index];
       }
     }
@@ -902,8 +1011,7 @@ template <typename Bound>
     std::size_t residual_write = 0;
     for (std::size_t index = 0; index < terms.size(); ++index) {
       const std::optional<SqlTruthValue> truth = ConstantTruth(bound_select, terms[index]);
-      if ((truth.has_value() && *truth == SqlTruthValue::True) ||
-          (selected_term.has_value() && index == *selected_term)) {
+      if ((truth.has_value() && *truth == SqlTruthValue::True) || is_consumed(index)) {
         continue;
       }
       terms[residual_write++] = terms[index];

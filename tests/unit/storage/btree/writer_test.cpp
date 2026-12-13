@@ -3101,5 +3101,190 @@ TEST(BtreeWriter, ZeroPinTableAndIndexFastPathsPreserveIntegrityAcrossFreeblocks
   RequireStatus(pager.EndRead());
 }
 
+TEST(BtreeWriter, MutationCursorSeekFastReplaceDeleteAndPeekHintPreserveIntegrity) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 256U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+
+  // Populate multi-page table so Seek / TryNextLocalFast / TryReplaceCurrentFast /
+  // TryDeleteAndNextFast cross leaf boundaries and exercise both fast and slow paths.
+  for (std::int64_t id = 1; id <= 400; ++id) {
+    const std::string payload = "row_" + std::to_string(id) + "_payload_data_padding";
+    RequireStatus(table.Insert(id, AsBytes(payload)));
+  }
+
+  // Verify TryContainsTableRowIdFast leaf hint + TryPeekTableRowFast O(1) hint hit & miss.
+  bool found = false;
+  TableLeafHint hint{};
+  ASSERT_TRUE(session.TryContainsTableRowIdFast(table.root_page(), 75, found, &hint));
+  EXPECT_TRUE(found);
+  EXPECT_NE(0U, hint.leaf_page.value());
+  ByteView peeked{};
+  TableLeafHint peek_hint{};
+  ASSERT_TRUE(session.TryPeekTableRowFast(table.root_page(), 75, hint, found, peeked, &peek_hint));
+  EXPECT_TRUE(found);
+  EXPECT_EQ("row_75_payload_data_padding",
+            std::string_view(reinterpret_cast<const char*>(peeked.data()), peeked.size()));
+  ASSERT_TRUE(session.TryPeekTableRowFast(table.root_page(), 9999, std::nullopt, found, peeked));
+  EXPECT_FALSE(found);
+
+  // Exercise TableBtreeMutationCursor::Seek across all five BtreeSeekMode values.
+  {
+    TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
+    EXPECT_TRUE(TakeValue(cursor.Seek(50, BtreeSeekMode::Equal)));
+    EXPECT_EQ(50, TakeValue(cursor.rowid()));
+    EXPECT_FALSE(TakeValue(cursor.Seek(450, BtreeSeekMode::Equal)));
+    EXPECT_TRUE(TakeValue(cursor.Seek(50, BtreeSeekMode::Greater)));
+    EXPECT_EQ(51, TakeValue(cursor.rowid()));
+    EXPECT_TRUE(TakeValue(cursor.Seek(50, BtreeSeekMode::GreaterOrEqual)));
+    EXPECT_EQ(50, TakeValue(cursor.rowid()));
+    EXPECT_TRUE(TakeValue(cursor.Seek(50, BtreeSeekMode::Less)));
+    EXPECT_EQ(49, TakeValue(cursor.rowid()));
+    EXPECT_TRUE(TakeValue(cursor.Seek(50, BtreeSeekMode::LessOrEqual)));
+    EXPECT_EQ(50, TakeValue(cursor.rowid()));
+    EXPECT_FALSE(TakeValue(cursor.Seek(1, BtreeSeekMode::Less)));
+    EXPECT_FALSE(TakeValue(cursor.Seek(400, BtreeSeekMode::Greater)));
+
+    // Exercise fast local borrow, fast next, and fast same-size / shrinking / growing replace.
+    ASSERT_TRUE(TakeValue(cursor.Seek(20, BtreeSeekMode::GreaterOrEqual)));
+    std::int64_t replaced_count = 0;
+    while (true) {
+      ByteView local{};
+      std::int64_t rid = 0;
+      if (!cursor.TryBorrowLocalPayload(local, &rid)) {
+        rid = TakeValue(cursor.rowid());
+      }
+      if (rid > 220) {
+        break;
+      }
+      std::string updated;
+      if (rid % 3 == 0) {
+        updated = "upd_" + std::to_string(rid) + "_payload_data_padding";  // same-size
+      } else if (rid % 3 == 1) {
+        updated = "s_" + std::to_string(rid);  // shrinking (> 4 bytes)
+      } else {
+        updated = "grow_" + std::to_string(rid) + "_payload_extended_bytes_extra";  // growing
+      }
+      if (!cursor.TryReplaceCurrentFast(AsBytes(updated))) {
+        RequireStatus(cursor.ReplaceCurrent(AsBytes(updated)));
+      }
+      ++replaced_count;
+      bool has_next = false;
+      if (!cursor.TryNextLocalFast(has_next, local, rid)) {
+        has_next = TakeValue(cursor.Next());
+      }
+      if (!has_next) {
+        break;
+      }
+    }
+    EXPECT_EQ(201, replaced_count);
+
+    // Exercise TryDeleteAndNextFast across leaf boundaries & underflow merges (delete id > 200).
+    ASSERT_TRUE(TakeValue(cursor.Seek(200, BtreeSeekMode::Greater)));
+    std::int64_t deleted_count = 0;
+    while (true) {
+      bool has_next = false;
+      if (!cursor.TryDeleteAndNextFast(has_next)) {
+        has_next = TakeValue(cursor.DeleteAndNext());
+      }
+      ++deleted_count;
+      if (!has_next) {
+        break;
+      }
+    }
+    EXPECT_EQ(200, deleted_count);
+  }
+
+  // Verify exact surviving rows [1..200] and their updated payloads.
+  {
+    TableBtreeCursor verify = TakeValue(TableBtreeCursor::Open(*database, table.root_page()));
+    std::int64_t expected_id = 1;
+    for (bool ok = TakeValue(verify.First()); ok; ok = TakeValue(verify.Next()), ++expected_id) {
+      EXPECT_EQ(expected_id, TakeValue(verify.rowid()));
+      const ByteBuffer got = TakeValue(verify.CopyPayload());
+      const std::string_view sv(reinterpret_cast<const char*>(got.view().data()),
+                                got.view().size());
+      if (expected_id < 20) {
+        EXPECT_EQ("row_" + std::to_string(expected_id) + "_payload_data_padding", sv);
+      } else if (expected_id % 3 == 0) {
+        EXPECT_EQ("upd_" + std::to_string(expected_id) + "_payload_data_padding", sv);
+      } else if (expected_id % 3 == 1) {
+        EXPECT_EQ("s_" + std::to_string(expected_id), sv);
+      } else {
+        EXPECT_EQ("grow_" + std::to_string(expected_id) + "_payload_extended_bytes_extra", sv);
+      }
+    }
+    EXPECT_EQ(201, expected_id);
+  }
+
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.EndRead());
+}
+
+TEST(BtreeWriter, MutationCursorDeleteEmptyingRootInvalidatesMaxRowIdHint) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  auto opened = BtreeDatabase::OpenWritable(vfs, test::kWritePagerInputPath,
+                                            WritablePagerOptions{
+                                                .pager =
+                                                    PagerOptions{
+                                                        .empty_database_page_size = ByteCount{4096},
+                                                        .cache_capacity_pages = 64U,
+                                                    },
+                                                .journal =
+                                                    RollbackJournalOptions{
+                                                        .legacy_page_size = ByteCount{4096},
+                                                    },
+                                            });
+  ASSERT_TRUE(opened.has_value());
+  auto database = std::move(*opened);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  const PageNumber root_page = table.root_page();
+  RequireStatus(table.Insert(42, AsBytes("first")));
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.BeginWrite());
+  session = TakeValue(BtreeWriteSession::Open(*database));
+  table = TakeValue(session.OpenTableBtree(root_page));
+  EXPECT_EQ(std::optional<std::int64_t>{42}, TakeValue(table.MaxRowId()));
+
+  {
+    TableBtreeMutationCursor cursor = TakeValue(table.OpenMutationCursor());
+    // Interleaved Insert journals the root leaf and re-populates rightmost_leaf hint to 43
+    // while the mutation cursor is live.
+    RequireStatus(table.Insert(43, AsBytes("second")));
+    EXPECT_EQ(std::optional<std::int64_t>{43}, TakeValue(table.MaxRowId()));
+
+    // Delete the rightmost row (43) via DeleteAndNext: must invalidate the stale 43 hint
+    // and clear cursor's multiple_ flag now that no other cursor is open on root_page.
+    ASSERT_TRUE(TakeValue(cursor.Seek(43, BtreeSeekMode::Equal)));
+    EXPECT_FALSE(TakeValue(cursor.DeleteAndNext()));
+    EXPECT_EQ(std::optional<std::int64_t>{42}, TakeValue(table.MaxRowId()));
+
+    // Fast delete emptying the single-row root leaf must succeed on the fast path and
+    // leave MaxRowId() empty.
+    ASSERT_TRUE(TakeValue(cursor.Seek(42, BtreeSeekMode::Equal)));
+    bool has_next = true;
+    ASSERT_TRUE(cursor.TryDeleteAndNextFast(has_next));
+    EXPECT_FALSE(has_next);
+    EXPECT_EQ(std::nullopt, TakeValue(table.MaxRowId()));
+  }
+
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.EndRead());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

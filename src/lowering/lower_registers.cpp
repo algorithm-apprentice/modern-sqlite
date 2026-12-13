@@ -2095,6 +2095,17 @@ LoweringResult<void> PlanLowerer::BuildDeleteRegisterLayout(
       !index_key.has_value()) {
     return index_key;
   }
+  if (delete_plan.access.kind == MutationAccessKind::RowIdRange &&
+      delete_plan.access.upper_bound.has_value()) {
+    auto end_regs = AllocateRegisters(2);
+    if (!end_regs.has_value()) {
+      return std::unexpected(std::move(end_regs.error()));
+    }
+    read_registers_->rowid_range_end = lowering_internal::RowIdRangeEndRegisters{
+        .rowid = *end_regs,
+        .comparison = RegisterId{end_regs->value() + 1U},
+    };
+  }
   return FinishRegisterLayout();
 }
 
@@ -2204,6 +2215,17 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
       }
       conflict_row_first_ = *conflict_row;
     }
+  }
+  if (update.access.kind == MutationAccessKind::RowIdRange &&
+      update.access.upper_bound.has_value()) {
+    auto end_regs = AllocateRegisters(2);
+    if (!end_regs.has_value()) {
+      return std::unexpected(std::move(end_regs.error()));
+    }
+    read_registers_->rowid_range_end = lowering_internal::RowIdRangeEndRegisters{
+        .rowid = *end_regs,
+        .comparison = RegisterId{end_regs->value() + 1U},
+    };
   }
   return FinishRegisterLayout();
 }

@@ -653,5 +653,161 @@ TEST(ConstraintsAndInsertSelect, AdversarialReviewRegressions) {
   EXPECT_FALSE(TryExec(session, "CREATE TABLE m2_bad(a TEXT DEFAULT (\"hello\"))").has_value());
 }
 
+TEST(ConstraintsAndInsertSelect, OnePassIndexedRangeDmlAndUpsertPeekFallbackPreserveIntegrity) {
+  TempDatabase db{"one-pass-range-dml-and-upsert-peek"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+  Exec(session, "PRAGMA journal_mode = WAL");
+  Exec(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, k1 INT, k2 TEXT, v INT)");
+  Exec(session, "CREATE INDEX t_k1 ON t(k1)");
+  Exec(session, "CREATE INDEX t_k2 ON t(k2)");
+  Exec(session, "BEGIN");
+  auto ins = Must(session.Prepare(Utf8View{"INSERT INTO t VALUES (?, ?, ?, ?)"}));
+  for (int i = 1; i <= 400; ++i) {
+    ASSERT_TRUE(ins.statement->Reset().has_value());
+    ASSERT_TRUE(ins.statement->Bind(1, SqlValue::Integer(i)).has_value());
+    ASSERT_TRUE(ins.statement->Bind(2, SqlValue::Integer((i * 37) % 200)).has_value());
+    ASSERT_TRUE(
+        ins.statement->Bind(3, SqlValue::Text("tag_" + std::to_string(i % 40))).has_value());
+    ASSERT_TRUE(ins.statement->Bind(4, SqlValue::Integer(i * 3)).has_value());
+    ASSERT_EQ(WriteStep::Done, Must(ins.statement->Step()));
+  }
+  ASSERT_TRUE(ins.statement->Finalize().has_value());
+  Exec(session, "COMMIT");
+
+  // One-pass RowIdRange UPDATE with NULL/REAL/boundary predicates and secondary index updates.
+  Exec(session, "UPDATE t SET k1 = k1 + 1, v = v + 10 WHERE id <= NULL");
+  EXPECT_EQ((std::vector<std::string>{"400"}), QueryRows(session, "SELECT count(*) FROM t"));
+  Exec(session, "UPDATE t SET k1 = k1 + 1, v = v + 10 WHERE id <= 200");
+  Exec(session, "UPDATE t SET v = v + 1 WHERE id > 199.5 AND id < 201.5");
+  EXPECT_EQ((std::vector<std::string>{"611", "604", "606"}),
+            QueryRows(session, "SELECT v FROM t WHERE id IN (200, 201, 202) ORDER BY id"));
+
+  // UPSERT DO UPDATE exercising both peek-single-row fast path and fallback paths:
+  // (a) ALTER TABLE ADD COLUMN (physically missing field -> MaterializePeekSingleRowCursor),
+  // (b) overflow TEXT payload (> local payload -> fallback to real TableBtreeCursor).
+  Exec(session, "ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'def'");
+  const std::string big_text(5000U, 'x');
+  Exec(session, "UPDATE t SET k2 = '" + big_text + "' WHERE id = 5");
+  Exec(session, "BEGIN");
+  auto ups = Must(
+      session.Prepare(Utf8View{"INSERT INTO t(id, k1, k2, v) VALUES (?, ?, ?, ?) "
+                               "ON CONFLICT(id) DO UPDATE SET k1 = excluded.k1, v = excluded.v"}));
+  for (int i = 1; i <= 20; ++i) {
+    ASSERT_TRUE(ups.statement->Reset().has_value());
+    ASSERT_TRUE(ups.statement->Bind(1, SqlValue::Integer(i)).has_value());
+    ASSERT_TRUE(ups.statement->Bind(2, SqlValue::Integer(1000 + i)).has_value());
+    ASSERT_TRUE(ups.statement->Bind(3, SqlValue::Text("ignored")).has_value());
+    ASSERT_TRUE(ups.statement->Bind(4, SqlValue::Integer(i * 7)).has_value());
+    ASSERT_EQ(WriteStep::Done, Must(ups.statement->Step()));
+  }
+  ASSERT_TRUE(ups.statement->Finalize().has_value());
+  Exec(session, "COMMIT");
+  EXPECT_EQ((std::vector<std::string>{"5|1005|5000|35|'def'"}),
+            QueryRows(session, "SELECT id, k1, length(k2), v, extra FROM t WHERE id = 5"));
+  EXPECT_EQ((std::vector<std::string>{"10|1010|'tag_10'|70|'def'"}),
+            QueryRows(session, "SELECT id, k1, k2, v, extra FROM t WHERE id = 10"));
+
+  // One-pass RowIdRange DELETE (lower bound, upper bound, BETWEEN) + integrity_check.
+  Exec(session, "DELETE FROM t WHERE id > 300");
+  Exec(session, "DELETE FROM t WHERE id BETWEEN 101 AND 200");
+  EXPECT_EQ((std::vector<std::string>{"200"}), QueryRows(session, "SELECT count(*) FROM t"));
+  EXPECT_EQ((std::vector<std::string>{"200"}),
+            QueryRows(session, "SELECT count(*) FROM t INDEXED BY t_k1 WHERE k1 IS NOT NULL"));
+  EXPECT_EQ((std::vector<std::string>{"200"}),
+            QueryRows(session, "SELECT count(*) FROM t INDEXED BY t_k2 WHERE k2 IS NOT NULL"));
+  EXPECT_EQ((std::vector<std::string>{"'ok'"}), QueryRows(session, "PRAGMA integrity_check"));
+}
+
+TEST(ConstraintsAndInsertSelect, MultiCursorCacheEvictionAndRowIdRangeEdgeCases) {
+  TempDatabase db{"multi-cursor-eviction-and-range-edges"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+  Exec(session, "PRAGMA cache_size = 5");
+  Exec(session, "CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)");
+  Exec(session, "CREATE TABLE t2(id INTEGER PRIMARY KEY, pad TEXT)");
+  Exec(session, "CREATE TABLE dst(a TEXT, b TEXT)");
+  const std::string pad_prefix(1800U, 'p');
+  Exec(session, "BEGIN");
+  auto ins1 = Must(session.Prepare(Utf8View{"INSERT INTO t1 VALUES (?, ?)"}));
+  auto ins2 = Must(session.Prepare(Utf8View{"INSERT INTO t2 VALUES (?, ?)"}));
+  for (int i = 1; i <= 160; ++i) {
+    ASSERT_TRUE(ins1.statement->Reset().has_value());
+    ASSERT_TRUE(ins1.statement->Bind(1, SqlValue::Integer(i)).has_value());
+    ASSERT_TRUE(ins1.statement->Bind(2, SqlValue::Text("v" + std::to_string(i) + "_" + pad_prefix))
+                    .has_value());
+    ASSERT_EQ(WriteStep::Done, Must(ins1.statement->Step()));
+
+    ASSERT_TRUE(ins2.statement->Reset().has_value());
+    ASSERT_TRUE(ins2.statement->Bind(1, SqlValue::Integer(i)).has_value());
+    ASSERT_TRUE(ins2.statement->Bind(2, SqlValue::Text("q" + std::to_string(i) + "_" + pad_prefix))
+                    .has_value());
+    ASSERT_EQ(WriteStep::Done, Must(ins2.statement->Step()));
+  }
+  ASSERT_TRUE(ins1.statement->Finalize().has_value());
+  ASSERT_TRUE(ins2.statement->Finalize().has_value());
+  Exec(session, "COMMIT");
+
+  // Multi-cursor write under tiny cache_size must never suffer unpinned peek eviction UAF.
+  Exec(session,
+       "INSERT INTO dst SELECT substr(t1.val, 1, 6), substr(t2.pad, 1, 6) "
+       "FROM t1 JOIN t2 ON t2.id = t1.id WHERE t1.id = 1 AND t2.id = 1");
+  Exec(session,
+       "INSERT INTO dst SELECT substr(t1.val, 1, 6), substr(t2.pad, 1, 6) "
+       "FROM t1 JOIN t2 ON t2.id = t1.id WHERE t1.id = 150 AND t2.id = 150");
+  EXPECT_EQ((std::vector<std::string>{"'v150_p'|'q150_p'", "'v1_ppp'|'q1_ppp'"}),
+            QueryRows(session, "SELECT a, b FROM dst ORDER BY a"));
+
+  // RowIdRange edge cases: commuted bounds, TEXT/numeric-TEXT/NULL/INT64 extremes,
+  // partial/expression indexes, and UNIQUE conflict policies on one-pass UPDATE.
+  Exec(session, "CREATE TABLE r(id INTEGER PRIMARY KEY, u INT UNIQUE, s TEXT)");
+  Exec(session, "CREATE INDEX r_part ON r(s) WHERE u > 0");
+  Exec(session, "CREATE INDEX r_expr ON r(lower(s))");
+  Exec(session,
+       "INSERT INTO r VALUES (-9223372036854775808, -1, 'Min'), (10, 10, 'Ten'), "
+       "(15, 15, 'Fifteen'), (20, 20, 'Twenty'), (9223372036854775807, 99, 'Max')");
+
+  // Commuted bounds: 10 <= id AND 20 >= id
+  Exec(session, "UPDATE r SET s = s || '!' WHERE 10 <= id AND 20 >= id");
+  EXPECT_EQ((std::vector<std::string>{"'Ten!'", "'Fifteen!'", "'Twenty!'"}),
+            QueryRows(session, "SELECT s FROM r WHERE id BETWEEN 10 AND 20 ORDER BY id"));
+
+  // Numeric-TEXT BETWEEN and non-numeric TEXT / NULL bounds
+  Exec(session, "UPDATE r SET s = s || '?' WHERE id BETWEEN '10' AND '15'");
+  Exec(session, "UPDATE r SET s = 'BAD' WHERE id > 'abc'");
+  Exec(session, "UPDATE r SET s = 'BAD' WHERE id BETWEEN 10 AND NULL");
+  EXPECT_EQ((std::vector<std::string>{"'Min'", "'Ten!?'", "'Fifteen!?'", "'Twenty!'", "'Max'"}),
+            QueryRows(session, "SELECT s FROM r ORDER BY id"));
+
+  // One-pass indexed UPDATE with OR IGNORE and OR ABORT on UNIQUE collision.
+  Exec(session, "UPDATE OR IGNORE r SET u = 20 WHERE id BETWEEN 10 AND 20");
+  EXPECT_EQ((std::vector<std::string>{"10|10", "15|15", "20|20"}),
+            QueryRows(session, "SELECT id, u FROM r WHERE id BETWEEN 10 AND 20 ORDER BY id"));
+  EXPECT_FALSE(TryExec(session, "UPDATE r SET u = 20 WHERE id BETWEEN 10 AND 20").has_value());
+  EXPECT_EQ((std::vector<std::string>{"10|10", "15|15", "20|20"}),
+            QueryRows(session, "SELECT id, u FROM r WHERE id BETWEEN 10 AND 20 ORDER BY id"));
+
+  // Partial & expression index one-pass DELETE including INT64_MIN / INT64_MAX.
+  Exec(session, "DELETE FROM r WHERE id < 'abc' AND id <= -9223372036854775808");
+  Exec(session, "DELETE FROM r WHERE id >= 9223372036854775807");
+  EXPECT_EQ((std::vector<std::string>{"10", "15", "20"}),
+            QueryRows(session, "SELECT id FROM r ORDER BY id"));
+
+  // Slow Row 1 (RETURNING / autocommit) -> fast Row 2 in explicit transaction without lock leak.
+  auto ret_ins = Must(session.Prepare(Utf8View{"INSERT INTO dst VALUES (?, ?) RETURNING a"}));
+  ASSERT_TRUE(ret_ins.statement->Bind(1, SqlValue::Text("r1")).has_value());
+  ASSERT_TRUE(ret_ins.statement->Bind(2, SqlValue::Text("b1")).has_value());
+  ASSERT_EQ(WriteStep::Row, Must(ret_ins.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(ret_ins.statement->Step()));
+  Exec(session, "BEGIN");
+  ASSERT_TRUE(ret_ins.statement->Reset().has_value());
+  ASSERT_TRUE(ret_ins.statement->Bind(1, SqlValue::Text("r2")).has_value());
+  ASSERT_TRUE(ret_ins.statement->Bind(2, SqlValue::Text("b2")).has_value());
+  ASSERT_EQ(WriteStep::Row, Must(ret_ins.statement->Step()));
+  ASSERT_EQ(WriteStep::Done, Must(ret_ins.statement->Step()));
+  ASSERT_TRUE(ret_ins.statement->Finalize().has_value());
+  Exec(session, "COMMIT");
+
+  EXPECT_EQ((std::vector<std::string>{"'ok'"}), QueryRows(session, "PRAGMA integrity_check"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite
