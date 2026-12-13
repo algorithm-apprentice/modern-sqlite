@@ -768,10 +768,18 @@ class PhysicalPlanBuilder final {
             } else if constexpr (std::is_same_v<Node, LogicalScanNode>) {
               if (aggregate_plans[node.core_index].has_value() &&
                   !aggregate_plans[node.core_index]->joined) {
+#ifdef NDEBUG
                 AggregateCorePlan& aggregate = AssumePresent(aggregate_plans[node.core_index]);
                 if (aggregate.selected_access.has_value()) {
                   ReadAccessCandidate& selected =
                       aggregate.access_candidates[*aggregate.selected_access];
+#else
+                const AggregateCorePlan& aggregate =
+                    AssumePresent(aggregate_plans[node.core_index]);
+                if (aggregate.selected_access.has_value()) {
+                  const ReadAccessCandidate& selected =
+                      aggregate.access_candidates[*aggregate.selected_access];
+#endif
                   if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&selected.payload);
                       rowid != nullptr) {
                     return PhysicalRowIdLookupNode{
@@ -791,28 +799,37 @@ class PhysicalPlanBuilder final {
                         .direction = aggregate.direction,
                     };
                   }
+#ifdef NDEBUG
                   if (auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
                       range != nullptr) {
-#ifdef NDEBUG
                     PhysicalRowIdRangeNode scan = std::move(range->node);
-#else
-                    PhysicalRowIdRangeNode scan = range->node;
-#endif
                     scan.core_index = node.core_index;
                     scan.direction = aggregate.direction;
                     return scan;
                   }
                   if (auto* index = std::get_if<IndexCandidatePlan>(&selected.payload);
                       index != nullptr) {
-#ifdef NDEBUG
                     PhysicalIndexScanNode scan = std::move(index->node);
-#else
-                    PhysicalIndexScanNode scan = index->node;
-#endif
                     scan.core_index = node.core_index;
                     scan.direction = aggregate.direction;
                     return scan;
                   }
+#else
+                  if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
+                      range != nullptr) {
+                    PhysicalRowIdRangeNode scan = range->node;
+                    scan.core_index = node.core_index;
+                    scan.direction = aggregate.direction;
+                    return scan;
+                  }
+                  if (const auto* index = std::get_if<IndexCandidatePlan>(&selected.payload);
+                      index != nullptr) {
+                    PhysicalIndexScanNode scan = index->node;
+                    scan.core_index = node.core_index;
+                    scan.direction = aggregate.direction;
+                    return scan;
+                  }
+#endif
                 }
                 std::optional<PhysicalVirtualTablePlan> vtab_plan;
                 if (aggregate.selected_access.has_value()) {
