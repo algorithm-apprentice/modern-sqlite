@@ -21,6 +21,7 @@
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/printf_core.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "runtime/like_match.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -1378,6 +1379,53 @@ TEST(CoreFunctionTest, DateTimeStrftimeAndTimeDiffMatchSqliteSemantics) {
   ExpectNull(InvokeCore("strftime", std::array{SqlValue{}, TextValue("2024-01-01")}));
   ExpectNull(InvokeCore("strftime", std::array{TextValue("%Q"), TextValue("2024-01-01")}));
   ExpectNull(InvokeCore("timediff", std::array{SqlValue{}, TextValue("2024-01-01")}));
+}
+
+TEST(CoreFunctionTest, CompiledLikePatternMatchesReferenceAcrossKindsUtf8AndEmbeddedNul) {
+  const auto check = [](std::string_view pat, std::string_view tgt, bool expected,
+                        runtime_detail::CompiledLikePattern::Kind expected_kind) {
+    SCOPED_TRACE(std::string(pat) + " vs " + std::string(tgt));
+    const auto compiled = runtime_detail::CompileLikePattern(pat);
+    EXPECT_EQ(expected_kind, compiled.kind);
+    EXPECT_EQ(expected, runtime_detail::EvalCompiledLike(compiled, pat, tgt));
+    EXPECT_EQ(expected, runtime_detail::MatchLikeUtf8(runtime_detail::TruncateAtNulFast(pat),
+                                                      runtime_detail::TruncateAtNulFast(tgt)));
+  };
+
+  using K = runtime_detail::CompiledLikePattern::Kind;
+  check("%", "", true, K::MatchAll);
+  check("%%%", "anything", true, K::MatchAll);
+  check("", "", true, K::Exact);
+  check("", "x", false, K::Exact);
+  check("AbC", "abc", true, K::Exact);
+  check("AbC", "abcd", false, K::Exact);
+  check("inv_00%", "INV-00123", true, K::Prefix);
+  check("inv_00%",
+        "inv\xC3\xA9"
+        "00123",
+        true, K::Prefix);  // Multi-byte UTF-8 matched by '_'
+  check("inv_00%", "inv-01123", false, K::Prefix);
+  check("abc%", "ABCxyz", true, K::Prefix);
+  check("abc%", "ab", false, K::Prefix);
+  check("%99%", "row_0099_end", true, K::Contains);
+  check("%99%", "row_0098_end", false, K::Contains);
+  check("%AbC%", "xxaBcYy", true, K::Contains);
+  check("%AbC%", "xxabdyy", false, K::Contains);
+  check("%a_c%", "xxabcYy", true, K::Fallback);
+  check("%\xC3\xA9%", "caf\xC3\xA9!", true, K::Fallback);
+
+  // Embedded NUL truncation in both pattern and target.
+  const std::string pat_nul("abc%\0ignored", 12U);
+  const std::string tgt_nul("ab\0cdef", 7U);
+  const auto c_nul = runtime_detail::CompileLikePattern(pat_nul);
+  EXPECT_EQ(K::Prefix, c_nul.kind);
+  EXPECT_FALSE(runtime_detail::EvalCompiledLike(c_nul, pat_nul, tgt_nul));
+  EXPECT_TRUE(runtime_detail::EvalCompiledLike(c_nul, pat_nul, "ABC123"));
+
+  // Core LikeFunction exposes BuiltinScalarKind::Like.
+  const auto fn = CoreFunctionRegistry().Resolve("like", 2U);
+  ASSERT_TRUE(fn.has_value());
+  EXPECT_EQ(BuiltinScalarKind::Like, (*fn)->builtin_kind());
 }
 
 }  // namespace

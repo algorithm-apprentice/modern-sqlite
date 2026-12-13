@@ -78,6 +78,7 @@ enum class BuiltinScalarKind : std::uint8_t {
   Instr,
   Abs,
   Sqrt,
+  Like,
 };
 
 static_assert(ColumnArgumentUse{} == ColumnArgumentUse::FullValue);

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -185,6 +186,243 @@ inline constexpr std::array<std::uint8_t, 256> kAsciiLowerTable = []() constexpr
     pi = next_pi;
   }
   return pi == pattern.size();
+}
+
+struct CompiledLikePattern {
+  enum class Kind : std::uint8_t {
+    Uncompiled = 0,
+    MatchAll,
+    Exact,
+    Prefix,
+    Contains,
+    Fallback,
+  };
+
+  std::array<char, 64> raw_pat{};
+  std::array<std::uint8_t, 64> lit_lower{};
+  std::uint64_t wildcard_mask = 0U;
+  std::uint8_t raw_len = 0U;
+  std::uint8_t lit_len = 0U;
+  bool first_is_alpha = false;
+  Kind kind = Kind::Uncompiled;
+
+  [[nodiscard]] bool MatchesCacheKey(std::string_view raw) const noexcept {
+    return kind != Kind::Uncompiled && raw_len <= raw_pat.size() && raw.size() == raw_len &&
+           (raw_len == 0U || std::memcmp(raw.data(), raw_pat.data(), raw_len) == 0);
+  }
+};
+
+[[nodiscard]] inline CompiledLikePattern CompileLikePattern(std::string_view raw) noexcept {
+  CompiledLikePattern out{};
+  if (raw.size() > out.raw_pat.size()) {
+    out.raw_len = 255U;
+    out.kind = CompiledLikePattern::Kind::Fallback;
+    return out;
+  }
+  out.raw_len = static_cast<std::uint8_t>(raw.size());
+  if (!raw.empty()) {
+    std::memcpy(out.raw_pat.data(), raw.data(), raw.size());
+  }
+  const std::string_view pat = TruncateAtNulFast(raw);
+  if (pat.empty()) {
+    out.lit_len = 0U;
+    out.kind = CompiledLikePattern::Kind::Exact;
+    return out;
+  }
+  bool all_pct = true;
+  for (const char ch : pat) {
+    if (ch != '%') {
+      all_pct = false;
+      break;
+    }
+  }
+  if (all_pct) {
+    out.kind = CompiledLikePattern::Kind::MatchAll;
+    return out;
+  }
+  if (pat.front() == '%' && pat.back() == '%') {
+    std::size_t lo = 0U;
+    while (lo < pat.size() && pat[lo] == '%') {
+      ++lo;
+    }
+    std::size_t hi = pat.size();
+    while (hi > lo && pat[hi - 1U] == '%') {
+      --hi;
+    }
+    const std::size_t mlen = hi - lo;
+    if (mlen > 0U && mlen <= out.lit_lower.size()) {
+      bool ok = true;
+      for (std::size_t i = 0U; i < mlen; ++i) {
+        const auto ch = static_cast<std::uint8_t>(static_cast<unsigned char>(pat[lo + i]));
+        if (ch >= 0x80U || ch == '%' || ch == '_') {
+          ok = false;
+          break;
+        }
+        out.lit_lower[i] = kAsciiLowerTable[ch];
+      }
+      if (ok) {
+        out.lit_len = static_cast<std::uint8_t>(mlen);
+        const std::uint8_t f0 = out.lit_lower[0];
+        out.first_is_alpha = (f0 >= 'a' && f0 <= 'z');
+        out.kind = CompiledLikePattern::Kind::Contains;
+        return out;
+      }
+    }
+  }
+  if (pat.back() == '%') {
+    std::size_t plen = pat.size() - 1U;
+    while (plen > 0U && pat[plen - 1U] == '%') {
+      --plen;
+    }
+    if (plen <= out.lit_lower.size()) {
+      bool all_ascii = true;
+      std::uint64_t wmask = 0U;
+      for (std::size_t i = 0U; i < plen; ++i) {
+        const auto ch = static_cast<std::uint8_t>(static_cast<unsigned char>(pat[i]));
+        if (ch >= 0x80U || ch == '%') {
+          all_ascii = false;
+          break;
+        }
+        if (ch == '_') {
+          wmask |= (std::uint64_t{1U} << i);
+        } else {
+          out.lit_lower[i] = kAsciiLowerTable[ch];
+        }
+      }
+      if (all_ascii) {
+        out.lit_len = static_cast<std::uint8_t>(plen);
+        out.wildcard_mask = wmask;
+        out.kind = CompiledLikePattern::Kind::Prefix;
+        return out;
+      }
+    }
+  }
+  if (pat.size() <= out.lit_lower.size()) {
+    bool exact_ascii = true;
+    for (std::size_t i = 0U; i < pat.size(); ++i) {
+      const auto ch = static_cast<std::uint8_t>(static_cast<unsigned char>(pat[i]));
+      if (ch >= 0x80U || ch == '%' || ch == '_') {
+        exact_ascii = false;
+        break;
+      }
+      out.lit_lower[i] = kAsciiLowerTable[ch];
+    }
+    if (exact_ascii) {
+      out.lit_len = static_cast<std::uint8_t>(pat.size());
+      out.kind = CompiledLikePattern::Kind::Exact;
+      return out;
+    }
+  }
+  out.kind = CompiledLikePattern::Kind::Fallback;
+  return out;
+}
+
+[[nodiscard]] inline bool EvalCompiledLike(const CompiledLikePattern& cp,
+                                           std::string_view full_raw_pat,
+                                           std::string_view raw_target) noexcept {
+  switch (cp.kind) {
+    case CompiledLikePattern::Kind::MatchAll:
+      return true;
+    case CompiledLikePattern::Kind::Exact: {
+      const std::string_view txt = TruncateAtNulFast(raw_target);
+      const std::size_t n = cp.lit_len;
+      if (txt.size() != n) {
+        return false;
+      }
+      const auto* const data = reinterpret_cast<const std::uint8_t*>(txt.data());
+      for (std::size_t i = 0U; i < n; ++i) {
+        if (kAsciiLowerTable[data[i]] != cp.lit_lower[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case CompiledLikePattern::Kind::Prefix: {
+      const std::size_t plen = cp.lit_len;
+      if (raw_target.size() < plen) {
+        return false;
+      }
+      const auto* const data = reinterpret_cast<const std::uint8_t*>(raw_target.data());
+      if (cp.wildcard_mask == 0U) {
+        if (kAsciiLowerTable[data[plen - 1U]] != cp.lit_lower[plen - 1U]) {
+          return false;
+        }
+        for (std::size_t i = 0U; i + 1U < plen; ++i) {
+          if (kAsciiLowerTable[data[i]] != cp.lit_lower[i]) {
+            return false;
+          }
+        }
+        return true;
+      }
+      for (std::size_t i = 0U; i < plen; ++i) {
+        const std::uint8_t c = data[i];
+        if (((cp.wildcard_mask >> i) & 1U) != 0U) {
+          if (c == 0U) {
+            return false;
+          }
+          if (c >= 0x80U) [[unlikely]] {
+            return MatchLikeUtf8(TruncateAtNulFast(full_raw_pat), TruncateAtNulFast(raw_target));
+          }
+        } else if (kAsciiLowerTable[c] != cp.lit_lower[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case CompiledLikePattern::Kind::Contains: {
+      const std::string_view txt = TruncateAtNulFast(raw_target);
+      const std::size_t n = cp.lit_len;
+      if (txt.size() < n) {
+        return false;
+      }
+      const std::size_t limit = txt.size() - n;
+      const auto* const data = reinterpret_cast<const std::uint8_t*>(txt.data());
+      const std::uint8_t f0 = cp.lit_lower[0];
+      if (!cp.first_is_alpha) {
+        const char* cur = txt.data();
+        const char* const stop = txt.data() + limit + 1U;
+        while (cur < stop) {
+          const void* hit =
+              std::memchr(cur, static_cast<int>(f0), static_cast<std::size_t>(stop - cur));
+          if (hit == nullptr) {
+            return false;
+          }
+          const auto* const hp = static_cast<const std::uint8_t*>(hit);
+          bool eq = true;
+          for (std::size_t j = 1U; j < n; ++j) {
+            if (kAsciiLowerTable[hp[j]] != cp.lit_lower[j]) {
+              eq = false;
+              break;
+            }
+          }
+          if (eq) {
+            return true;
+          }
+          cur = static_cast<const char*>(hit) + 1;
+        }
+        return false;
+      }
+      for (std::size_t i = 0U; i <= limit; ++i) {
+        if ((data[i] | 0x20U) == f0) {
+          bool eq = true;
+          for (std::size_t j = 1U; j < n; ++j) {
+            if (kAsciiLowerTable[data[i + j]] != cp.lit_lower[j]) {
+              eq = false;
+              break;
+            }
+          }
+          if (eq) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    case CompiledLikePattern::Kind::Uncompiled:
+    case CompiledLikePattern::Kind::Fallback:
+      break;
+  }
+  return MatchLikeUtf8(TruncateAtNulFast(full_raw_pat), TruncateAtNulFast(raw_target));
 }
 
 [[nodiscard]] inline bool MatchGlobClassUtf8(std::string_view pattern, std::size_t& pi,

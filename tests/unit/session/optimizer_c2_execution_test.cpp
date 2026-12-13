@@ -2708,5 +2708,109 @@ TEST(OptimizerC2ExecutionTest, CorrelatedSubqueryDecorrelationParity) {
   EXPECT_NE(spill_sum_hit.error().message().find("integer overflow"), std::string::npos);
 }
 
+TEST(OptimizerC2ExecutionTest, UniversalFastOpsLikeTopNMembershipAndReusedOltpTierUp) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE u_items("
+          "  id INTEGER PRIMARY KEY, grp INT, amt INT, score REAL, "
+          "  c4 INT, c5 INT, c6 INT, c7 INT, note TEXT);"
+          "CREATE TABLE u_filter(k INT);"
+          "CREATE TABLE u_empty(k INT);");
+  ExecSql(db, "BEGIN;");
+  {
+    auto prep =
+        db.Prepare(Utf8View{"INSERT INTO u_items VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, ?5);"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& ins = *prep->statement;
+    for (int i = 1; i <= 200; ++i) {
+      ASSERT_TRUE(ins.BindInt64(1U, i).has_value());
+      ASSERT_TRUE(ins.BindInt64(2U, i % 10).has_value());
+      ASSERT_TRUE(ins.BindInt64(3U, (i * 37) % 97).has_value());
+      ASSERT_TRUE(
+          ins.Bind(4U, SqlValue::Real(static_cast<double>((i * 23) % 53) * 0.5)).has_value());
+      const std::string note = (i % 10 == 0) ? ("INV-00" + std::to_string(i))
+                                             : ((i % 7 == 0) ? ("pay_99_" + std::to_string(i))
+                                                             : ("item_" + std::to_string(i)));
+      ASSERT_TRUE(ins.Bind(5U, SqlValue::Text(note)).has_value());
+      ASSERT_EQ(*ins.Step(), WriteStep::Done);
+      ASSERT_TRUE(ins.Reset().has_value());
+    }
+    ASSERT_TRUE(ins.Finalize().has_value());
+  }
+  ExecSql(db, "INSERT INTO u_filter VALUES (1), (3), (5); COMMIT;");
+
+  // 1. Universal FastOp Like (col 8 inline read + compiled prefix/contains + bound param switch).
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM u_items WHERE note LIKE 'inv_00%';"),
+            (std::vector<std::int64_t>{20}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM u_items WHERE note LIKE '%99%';"),
+            (std::vector<std::int64_t>{28}));
+  {
+    auto prep = db.Prepare(Utf8View{"SELECT COUNT(*) FROM u_items WHERE note LIKE ?1;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    // Verify both distinct-length and same-length parameter rebinds (inline <=15B and retained
+    // >15B) invalidate the compiled LIKE cache accurately.
+    const std::string retained_pat1 = "inv_00" + std::string(14U, '%');
+    const std::string retained_pat2 = "pay_99" + std::string(14U, '%');
+    for (const auto& [pat, expected] :
+         std::array<std::pair<std::string_view, std::int64_t>, 6>{{{"inv_00%", 20},
+                                                                   {"pay_99%", 26},
+                                                                   {"%99%", 28},
+                                                                   {"item_1", 1},
+                                                                   {retained_pat1, 20},
+                                                                   {retained_pat2, 26}}}) {
+      ASSERT_TRUE(st.Bind(1U, SqlValue::Text(std::string(pat))).has_value());
+      ASSERT_EQ(*st.Step(), WriteStep::Row);
+      EXPECT_EQ(expected, *st.row()[0].integer_value());
+      ASSERT_EQ(*st.Step(), WriteStep::Done);
+      ASSERT_TRUE(st.Reset().has_value());
+    }
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+
+  // 2. Universal FastOp CheckTopN / InsertTopN (Int64 DESC, Real ASC, multi-key ties).
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM u_items ORDER BY amt DESC, id ASC LIMIT 5;"),
+            QueryIntCol(db, "SELECT id FROM u_items ORDER BY +amt DESC, +id ASC LIMIT 5;"));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM u_items ORDER BY score ASC, id DESC LIMIT 5;"),
+            QueryIntCol(db, "SELECT id FROM u_items ORDER BY +score ASC, +id DESC LIMIT 5;"));
+
+  // 3. Universal FastOp CheckRelationMembership / ProbeRelationMembership (normal, NULL, empty).
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM u_items WHERE grp IN (SELECT k FROM u_filter);"),
+            (std::vector<std::int64_t>{60}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM u_items WHERE grp IN (SELECT k FROM u_empty);"),
+            (std::vector<std::int64_t>{0}));
+  ExecSql(db, "INSERT INTO u_filter VALUES (NULL);");
+  EXPECT_EQ(
+      QueryIntCol(db,
+                  "SELECT SUM(CASE WHEN grp IN (SELECT k FROM u_filter) IS NULL THEN 1 ELSE 0 END) "
+                  "FROM u_items;"),
+      (std::vector<std::int64_t>{140}));
+
+  // 4. Adaptive tier-up for reused OLTP point lookups (>16 resets -> FastOp OpenRead/Seek/Close).
+  {
+    auto prep = db.Prepare(Utf8View{"SELECT amt, note FROM u_items WHERE id = ?1;"});
+    ASSERT_TRUE(prep.has_value() && prep->statement.has_value());
+    WriteStatement& st = *prep->statement;
+    for (int iter = 1; iter <= 40; ++iter) {
+      const std::int64_t target = (iter % 20 == 0) ? 9999 : iter;
+      ASSERT_TRUE(st.BindInt64(1U, target).has_value());
+      const auto step = st.Step();
+      ASSERT_TRUE(step.has_value());
+      if (target == 9999) {
+        EXPECT_EQ(*step, WriteStep::Done);
+      } else {
+        ASSERT_EQ(*step, WriteStep::Row);
+        EXPECT_EQ((target * 37) % 97, *st.row()[0].integer_value());
+        ASSERT_EQ(*st.Step(), WriteStep::Done);
+      }
+      ASSERT_TRUE(st.Reset().has_value());
+    }
+    ASSERT_TRUE(st.Finalize().has_value());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite
