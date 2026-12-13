@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
@@ -129,8 +130,63 @@ class SqlValueAccess {
     }
     value.ReleaseAllStorage();
   }
-  [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept;
-  [[nodiscard]] static Status CopyBlob(SqlValue& value, ByteView source) noexcept;
+  [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept {
+    const std::string_view sv = source.bytes();
+    if (sv.size() <= SqlValue::kInlineCapacity &&
+        (value.storage_kind_ == SqlValue::StorageKind::Inline ||
+         value.storage_kind_ == SqlValue::StorageKind::None)) [[likely]] {
+      const char* const ptr = sv.data();
+      const std::size_t len = sv.size();
+      if (value.storage_kind_ == SqlValue::StorageKind::Inline) {
+        if (len != 0U) {
+          std::memmove(value.storage_.inline_bytes.data(), ptr, len);
+        }
+        value.storage_.inline_bytes[len] = '\0';
+      } else {
+        std::destroy_at(&value.storage_.scalar);
+        std::construct_at(&value.storage_.inline_bytes);
+        if (len != 0U) {
+          std::memcpy(value.storage_.inline_bytes.data(), ptr, len);
+        }
+        value.storage_.inline_bytes[len] = '\0';
+        value.storage_kind_ = SqlValue::StorageKind::Inline;
+      }
+      value.size_ = static_cast<std::uint32_t>(len);
+      value.type_ = SqlValueType::Text;
+      value.flags_ = SqlValue::kFlagNeedsRelease;
+      value.subtype_ = 0U;
+      return {};
+    }
+    return CopyByteValue(value, AsBytes(sv), SqlValueType::Text);
+  }
+  [[nodiscard]] static Status CopyBlob(SqlValue& value, ByteView source) noexcept {
+    if (source.size() <= SqlValue::kInlineCapacity &&
+        (value.storage_kind_ == SqlValue::StorageKind::Inline ||
+         value.storage_kind_ == SqlValue::StorageKind::None)) [[likely]] {
+      const std::byte* const ptr = source.data();
+      const std::size_t len = source.size();
+      if (value.storage_kind_ == SqlValue::StorageKind::Inline) {
+        if (len != 0U) {
+          std::memmove(value.storage_.inline_bytes.data(), ptr, len);
+        }
+        value.storage_.inline_bytes[len] = '\0';
+      } else {
+        std::destroy_at(&value.storage_.scalar);
+        std::construct_at(&value.storage_.inline_bytes);
+        if (len != 0U) {
+          std::memcpy(value.storage_.inline_bytes.data(), ptr, len);
+        }
+        value.storage_.inline_bytes[len] = '\0';
+        value.storage_kind_ = SqlValue::StorageKind::Inline;
+      }
+      value.size_ = static_cast<std::uint32_t>(len);
+      value.type_ = SqlValueType::Blob;
+      value.flags_ = SqlValue::kFlagNeedsRelease;
+      value.subtype_ = 0U;
+      return {};
+    }
+    return CopyByteValue(value, source, SqlValueType::Blob);
+  }
   [[nodiscard]] static Status Copy(SqlValue& destination, const SqlValue& source) noexcept;
   [[nodiscard]] static bool IsStaticBorrow(const SqlValue& value) noexcept {
     return (value.flags_ & SqlValue::kFlagStaticBorrow) != 0U;

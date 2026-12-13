@@ -763,6 +763,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             rt.has_fast_local_row = false;
             rt.has_fast_rowid = false;
             rt.fast_columns_ready = false;
+            rt.has_deferred_peek_rowid = false;
             if (rt.column_cache.bytes) {
               rt.column_cache.bytes.reset();
             }
@@ -794,6 +795,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             rt.has_fast_local_row = false;
             rt.has_fast_rowid = false;
             rt.fast_columns_ready = false;
+            rt.has_deferred_peek_rowid = false;
             if (rt.column_cache.bytes) {
               rt.column_cache.bytes.reset();
             }

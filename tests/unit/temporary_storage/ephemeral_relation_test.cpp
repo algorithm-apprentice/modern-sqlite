@@ -1567,5 +1567,188 @@ TEST(EphemeralRelation, LookupHashPreservesCollationOrderingAndSpillsUnderBudget
   }
 }
 
+TEST(EphemeralRelation, QueueInMemoryFifoRecyclesSlabsSpillsAndResetsCleanly) {
+  const EphemeralRelationDescriptor fifo_desc{
+      .field_count = 3,
+      .key_field_count = 1,
+      .key_columns = {IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                       IndexNullPlacement::First}},
+      .purpose = EphemeralRelationPurpose::Queue,
+      .prefer_in_memory_hash = true,
+  };
+
+  // 1. In-memory enqueue/pop, empty-queue slab recycling, and Reset() reuse.
+  {
+    RelationEnvironment environment{TemporaryStoreMode::Memory};
+    EphemeralRelation queue = TakeValue(environment.storage().CreateEphemeralRelation(fifo_desc));
+    std::array<SqlValue, 2> out{SqlValue{}, SqlValue{}};
+
+    for (int round = 0; round < 3; ++round) {
+      for (std::int64_t i = 0; i < 40; ++i) {
+        const std::array<SqlValue, 2> row{SqlValue::Integer(round * 100 + i),
+                                          SqlValue::Text("node_" + std::to_string(i))};
+        RequireStatus(queue.EnqueueRow(row));
+      }
+      EXPECT_FALSE(queue.file_backed());
+      for (std::int64_t i = 0; i < 40; ++i) {
+        ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+        EXPECT_EQ(round * 100 + i, out[0].integer_value());
+        EXPECT_EQ("node_" + std::to_string(i), out[1].text_value()->bytes());
+      }
+      EXPECT_FALSE(TakeValue(queue.PopFirst(out)));
+      EXPECT_EQ(0U, queue.record_count());
+    }
+
+    const std::array<SqlValue, 2> before_reset{SqlValue::Integer(7), SqlValue::Text("tmp")};
+    RequireStatus(queue.EnqueueRow(before_reset));
+    RequireStatus(queue.Reset());
+    EXPECT_EQ(0U, queue.record_count());
+    EXPECT_FALSE(TakeValue(queue.PopFirst(out)));
+
+    const std::array<SqlValue, 2> after_reset{SqlValue::Integer(99), SqlValue::Real(3.5)};
+    RequireStatus(queue.EnqueueRow(after_reset));
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(99, out[0].integer_value());
+    EXPECT_DOUBLE_EQ(3.5, *out[1].real_value());
+  }
+
+  // 2. Mid-stream spill from in-memory FIFO queue to B-tree preserves strict FIFO order.
+  {
+    RelationEnvironment environment{TemporaryStoreMode::File, ByteCount{2048U}};
+    EphemeralRelation queue = TakeValue(environment.storage().CreateEphemeralRelation(fifo_desc));
+    for (std::int64_t i = 0; i < 5; ++i) {
+      const std::array<SqlValue, 2> row{SqlValue::Integer(i), SqlValue::Text("small")};
+      RequireStatus(queue.EnqueueRow(row));
+    }
+    EXPECT_FALSE(queue.file_backed());
+
+    std::array<SqlValue, 2> out{SqlValue{}, SqlValue{}};
+    // Pop two entries while still in memory, leaving live entries 2, 3, 4.
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(0, out[0].integer_value());
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(1, out[0].integer_value());
+
+    // Enqueue larger rows to force SpillMemoryToBtree().
+    for (std::int64_t i = 5; i < 30; ++i) {
+      const std::array<SqlValue, 2> row{SqlValue::Integer(i),
+                                        SqlValue::Text(std::string(200U, 'a'))};
+      RequireStatus(queue.EnqueueRow(row));
+    }
+    EXPECT_TRUE(queue.file_backed());
+    for (std::int64_t expected = 2; expected < 30; ++expected) {
+      ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+      EXPECT_EQ(expected, out[0].integer_value());
+    }
+    EXPECT_FALSE(TakeValue(queue.PopFirst(out)));
+  }
+
+  // 3. Priority queue (key_field_count == 2 with DESC priority + trailing ASC sequence) stays on
+  // B-tree rather than using the ascending FIFO memory backend.
+  {
+    const EphemeralRelationDescriptor prio_queue{
+        .field_count = 4,
+        .key_field_count = 2,
+        .key_columns =
+            {
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::Descending,
+                                 IndexNullPlacement::Last},
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending,
+                                 IndexNullPlacement::First},
+            },
+        .purpose = EphemeralRelationPurpose::Queue,
+        .prefer_in_memory_hash = true,
+    };
+    RelationEnvironment environment{TemporaryStoreMode::Memory};
+    EphemeralRelation queue = TakeValue(environment.storage().CreateEphemeralRelation(prio_queue));
+    const std::array<SqlValue, 3> r1{SqlValue::Integer(1), SqlValue::Integer(10),
+                                     SqlValue::Text("first")};
+    const std::array<SqlValue, 3> r2{SqlValue::Integer(5), SqlValue::Integer(20),
+                                     SqlValue::Text("second")};
+    RequireStatus(queue.EnqueueRow(r1));
+    RequireStatus(queue.EnqueueRow(r2));
+    std::array<SqlValue, 2> out{SqlValue{}, SqlValue{}};
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(20, out[0].integer_value());
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(10, out[0].integer_value());
+  }
+}
+
+TEST(EphemeralRelation, MultiColumnBinaryInsertAndContainsValuesHandlesNumericEquivalenceAndTypes) {
+  const EphemeralRelationDescriptor desc{
+      .field_count = 3,
+      .key_field_count = 2,
+      .key_columns =
+          {
+              IndexColumnOrder{BinaryCollation()},
+              IndexColumnOrder{BinaryCollation()},
+          },
+      .purpose = EphemeralRelationPurpose::Membership,
+      .prefer_in_memory_hash = true,
+  };
+
+  RelationEnvironment environment{TemporaryStoreMode::Memory};
+  EphemeralRelation rel = TakeValue(environment.storage().CreateEphemeralRelation(desc));
+
+  const std::array<SqlValue, 3> row_int{SqlValue::Integer(1), SqlValue::Text("ok"),
+                                        SqlValue::Integer(100)};
+  const std::array<SqlValue, 3> row_real_equiv{SqlValue::Real(1.0), SqlValue::Text("ok"),
+                                               SqlValue::Integer(200)};
+  const std::array<SqlValue, 3> row_case_diff{SqlValue::Integer(1), SqlValue::Text("OK"),
+                                              SqlValue::Integer(300)};
+  const std::array<SqlValue, 3> row_null{SqlValue{}, SqlValue::Text(""), SqlValue::Integer(400)};
+  const std::array<SqlValue, 3> row_blob{
+      SqlValue::Blob(ByteBuffer::CopyOf(AsBytes("ab"))),
+      SqlValue::Integer(-42),
+      SqlValue::Integer(500),
+  };
+
+  EXPECT_EQ(EphemeralInsertResult::Inserted,
+            TakeValue(rel.InsertValues(row_int, EphemeralInsertMode::KeepExisting)));
+  // Real 1.0 must match existing Integer 1 under SQLite numeric equivalence.
+  EXPECT_EQ(EphemeralInsertResult::Duplicate,
+            TakeValue(rel.InsertValues(row_real_equiv, EphemeralInsertMode::KeepExisting)));
+  EXPECT_EQ(EphemeralInsertResult::Replaced,
+            TakeValue(rel.InsertValues(row_real_equiv, EphemeralInsertMode::ReplaceExisting)));
+  // BINARY collation keeps "OK" distinct from "ok".
+  EXPECT_EQ(EphemeralInsertResult::Inserted,
+            TakeValue(rel.InsertValues(row_case_diff, EphemeralInsertMode::KeepExisting)));
+  EXPECT_EQ(EphemeralInsertResult::Inserted,
+            TakeValue(rel.InsertValues(row_null, EphemeralInsertMode::KeepExisting)));
+  EXPECT_EQ(EphemeralInsertResult::Duplicate,
+            TakeValue(rel.InsertValues(row_null, EphemeralInsertMode::KeepExisting)));
+  EXPECT_EQ(EphemeralInsertResult::Inserted,
+            TakeValue(rel.InsertValues(row_blob, EphemeralInsertMode::KeepExisting)));
+
+  const std::array<SqlValue, 2> k_int{SqlValue::Integer(1), SqlValue::Text("ok")};
+  const std::array<SqlValue, 2> k_real{SqlValue::Real(1.0), SqlValue::Text("ok")};
+  const std::array<SqlValue, 2> k_miss{SqlValue::Integer(1), SqlValue::Text("missing")};
+  const std::array<SqlValue, 2> k_null{SqlValue{}, SqlValue::Text("")};
+  const std::array<SqlValue, 2> k_blob{SqlValue::Blob(ByteBuffer::CopyOf(AsBytes("ab"))),
+                                       SqlValue::Integer(-42)};
+  EXPECT_TRUE(TakeValue(rel.ContainsValues(k_int)));
+  EXPECT_TRUE(TakeValue(rel.ContainsValues(k_real)));
+  EXPECT_FALSE(TakeValue(rel.ContainsValues(k_miss)));
+  EXPECT_TRUE(TakeValue(rel.ContainsValues(k_null)));
+  EXPECT_TRUE(TakeValue(rel.ContainsValues(k_blob)));
+
+  // Raw serial type 7 NaN encoded via InsertEncoded decodes as NULL and must match SqlValue::Null.
+  const std::array<std::byte, 14> nan_record{
+      std::byte{0x04}, std::byte{0x07}, std::byte{0x0d}, std::byte{0x09},  // hdr=4: Real, "", 1
+      std::byte{0x7f}, std::byte{0xf8}, std::byte{0x00}, std::byte{0x00},
+      std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},  // quiet NaN
+      std::byte{0x00}, std::byte{0x00},
+  };
+  const ByteView nan_bytes = ByteView{nan_record}.first(12U);
+  RelationEnvironment nan_env{TemporaryStoreMode::Memory};
+  EphemeralRelation nan_rel = TakeValue(nan_env.storage().CreateEphemeralRelation(desc));
+  EXPECT_EQ(EphemeralInsertResult::Inserted,
+            TakeValue(nan_rel.InsertEncoded(nan_bytes, EphemeralInsertMode::KeepExisting)));
+  EXPECT_TRUE(TakeValue(nan_rel.ContainsValues(k_null)));
+  EXPECT_EQ(EphemeralInsertResult::Duplicate,
+            TakeValue(nan_rel.InsertValues(row_null, EphemeralInsertMode::KeepExisting)));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

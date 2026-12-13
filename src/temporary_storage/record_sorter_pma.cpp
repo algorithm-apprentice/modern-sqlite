@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
@@ -12,6 +13,7 @@
 
 #include "modern_sqlite/base/coding.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
+#include "record_sorter_prefix.hpp"
 
 namespace modern_sqlite::temporary_storage_detail {
 
@@ -156,7 +158,7 @@ Status PmaWriter::Append(ByteView source) {
   }
   while (!source.empty()) {
     const std::size_t amount = std::min(source.size(), buffer_.size().value() - buffer_end_);
-    std::ranges::copy(source.first(amount), buffer_.mutable_view().subspan(buffer_end_).begin());
+    std::memcpy(buffer_.mutable_view().data() + buffer_end_, source.data(), amount);
     buffer_end_ += amount;
     offset_ += amount;
     source = source.subspan(amount);
@@ -279,6 +281,17 @@ const RecordView& PmaMergeCursor::current() const noexcept {
   return *reader->view;  // NOLINT(bugprone-unchecked-optional-access)
 }
 
+ByteView PmaMergeCursor::current_bytes() const noexcept {
+  if (empty()) {
+    std::terminate();
+  }
+  const std::optional<PmaReader>& reader = readers[heap[0]];
+  if (!reader.has_value() || !reader->view.has_value()) {
+    std::terminate();
+  }
+  return reader->current_bytes;
+}
+
 Result<bool> PmaMergeCursor::Next() {
   if (empty()) {
     return std::unexpected(Misuse("PMA merge cursor is exhausted"));
@@ -314,7 +327,10 @@ const PmaReader& PmaMergeCursor::Reader(std::size_t index) const noexcept {
 Result<void> PmaMergeCursor::AdvanceReader(std::size_t index) {
   PmaReader& reader = Reader(index);
   reader.view.reset();
-  ReleaseBuffer(reader.record);
+  reader.current_bytes = {};
+  if (!reader.record.empty()) {
+    ReleaseBuffer(reader.record);
+  }
   if (reader.offset == reader.end) {
     ReleaseBuffer(reader.buffer);
     reader.exhausted = true;
@@ -324,44 +340,78 @@ Result<void> PmaMergeCursor::AdvanceReader(std::size_t index) {
     return std::unexpected(Corruption("PMA reader advanced beyond its extent"));
   }
 
-  std::array<std::byte, 9> header{};
-  const std::uint64_t record_offset = reader.offset;
-  std::size_t header_size = 0;
-  while (header_size < header.size() && reader.offset < reader.end) {
-    auto read = ReadBuffered(reader, MutableByteView{header}.subspan(header_size, 1U));
-    if (!read.has_value()) {
-      return std::unexpected(std::move(read.error()));
+  bool borrowed_from_page = false;
+  if (reader.buffer_position < reader.buffer_limit) {
+    const std::size_t avail = reader.buffer_limit - reader.buffer_position;
+    const std::uint64_t extent_avail = reader.end - reader.offset;
+    const ByteView buf = reader.buffer.view();
+    const auto b0 = std::to_integer<std::uint8_t>(buf[reader.buffer_position]);
+    if ((b0 & 0x80U) == 0U) {
+      const std::size_t rec_size = b0;
+      const std::size_t total = 1U + rec_size;
+      if (total <= avail && static_cast<std::uint64_t>(total) <= extent_avail) {
+        reader.current_bytes = buf.subspan(reader.buffer_position + 1U, rec_size);
+        reader.buffer_position += total;
+        reader.offset += total;
+        borrowed_from_page = true;
+      }
+    } else if (avail >= 2U) {
+      const auto b1 = std::to_integer<std::uint8_t>(buf[reader.buffer_position + 1U]);
+      if ((b1 & 0x80U) == 0U) {
+        const std::size_t rec_size = (static_cast<std::size_t>(b0 & 0x7FU) << 7U) | b1;
+        const std::size_t total = 2U + rec_size;
+        if (total <= avail && static_cast<std::uint64_t>(total) <= extent_avail) {
+          reader.current_bytes = buf.subspan(reader.buffer_position + 2U, rec_size);
+          reader.buffer_position += total;
+          reader.offset += total;
+          borrowed_from_page = true;
+        }
+      }
     }
-    const std::byte byte = header[header_size++];
-    if ((std::to_integer<std::uint8_t>(byte) & 0x80U) == 0U) {
-      break;
+  }
+
+  if (!borrowed_from_page) {
+    std::array<std::byte, 9> header{};
+    const std::uint64_t record_offset = reader.offset;
+    std::size_t header_size = 0;
+    while (header_size < header.size() && reader.offset < reader.end) {
+      auto read = ReadBuffered(reader, MutableByteView{header}.subspan(header_size, 1U));
+      if (!read.has_value()) {
+        return std::unexpected(std::move(read.error()));
+      }
+      const std::byte byte = header[header_size++];
+      if ((std::to_integer<std::uint8_t>(byte) & 0x80U) == 0U) {
+        break;
+      }
     }
+    auto decoded = DecodeSqliteVarint(ByteView{header}.first(header_size));
+    if (!decoded.has_value()) {
+      return std::unexpected(Corruption("PMA record-size varint is malformed"));
+    }
+    const std::uint64_t size = decoded->value;
+    const std::uint64_t header_bytes = decoded->bytes_consumed.value();
+    if (header_bytes > reader.end - record_offset) {
+      return std::unexpected(Corruption("PMA record-size varint crosses its extent"));
+    }
+    const std::uint64_t payload_offset = reader.offset;
+    if (size > reader.end - payload_offset || size > std::numeric_limits<std::size_t>::max()) {
+      return std::unexpected(Corruption("PMA record payload crosses its extent"));
+    }
+    const auto allocation_size = static_cast<std::size_t>(size);
+    auto next_record = AllocatePmaBuffer(account, ByteCount{allocation_size}, use);
+    if (!next_record.has_value()) {
+      return std::unexpected(std::move(next_record.error()));
+    }
+    charged_bytes += next_record->capacity().value();
+    reader.record = std::move(*next_record);
+    auto payload_read = ReadBuffered(reader, reader.record.mutable_view());
+    if (!payload_read.has_value()) {
+      return std::unexpected(std::move(payload_read.error()));
+    }
+    reader.current_bytes = reader.record.view();
   }
-  auto decoded = DecodeSqliteVarint(ByteView{header}.first(header_size));
-  if (!decoded.has_value()) {
-    return std::unexpected(Corruption("PMA record-size varint is malformed"));
-  }
-  const std::uint64_t size = decoded->value;
-  const std::uint64_t header_bytes = decoded->bytes_consumed.value();
-  if (header_bytes > reader.end - record_offset) {
-    return std::unexpected(Corruption("PMA record-size varint crosses its extent"));
-  }
-  const std::uint64_t payload_offset = reader.offset;
-  if (size > reader.end - payload_offset || size > std::numeric_limits<std::size_t>::max()) {
-    return std::unexpected(Corruption("PMA record payload crosses its extent"));
-  }
-  const auto allocation_size = static_cast<std::size_t>(size);
-  auto next_record = AllocatePmaBuffer(account, ByteCount{allocation_size}, use);
-  if (!next_record.has_value()) {
-    return std::unexpected(std::move(next_record.error()));
-  }
-  charged_bytes += next_record->capacity().value();
-  reader.record = std::move(*next_record);
-  auto payload_read = ReadBuffered(reader, reader.record.mutable_view());
-  if (!payload_read.has_value()) {
-    return std::unexpected(std::move(payload_read.error()));
-  }
-  auto parsed = RecordView::Parse(reader.record.view(), descriptor->record_options);
+
+  auto parsed = RecordView::Parse(reader.current_bytes, descriptor->record_options);
   if (!parsed.has_value()) {
     return std::unexpected(std::move(parsed.error()));
   }
@@ -369,6 +419,21 @@ Result<void> PmaMergeCursor::AdvanceReader(std::size_t index) {
     return std::unexpected(Corruption("PMA record field count does not match the descriptor"));
   }
   reader.view = *parsed;
+  reader.key0_prefix = 0U;
+  reader.key1_prefix = 0U;
+  reader.key0_exact = false;
+  reader.key1_exact = false;
+  RecordCursor rc = reader.view->cursor();
+  if (const auto f0 = rc.Next(); f0.has_value()) {
+    reader.key0_prefix = ComputeSortablePrefix64(*f0, descriptor->key_columns[0], key0_is_binary);
+    reader.key0_exact = IsExactSortableKey(*f0);
+  }
+  if (descriptor->key_columns.size() >= 2U) {
+    if (const auto f1 = rc.Next(); f1.has_value()) {
+      reader.key1_prefix = ComputeSortablePrefix64(*f1, descriptor->key_columns[1], key1_is_binary);
+      reader.key1_exact = IsExactSortableKey(*f1);
+    }
+  }
   reader.exhausted = false;
   return {};
 }
@@ -399,8 +464,7 @@ Status PmaMergeCursor::ReadBuffered(PmaReader& reader, MutableByteView destinati
     }
     const std::size_t amount =
         std::min(destination.size(), reader.buffer_limit - reader.buffer_position);
-    std::ranges::copy(reader.buffer.view().subspan(reader.buffer_position, amount),
-                      destination.begin());
+    std::memcpy(destination.data(), reader.buffer.view().data() + reader.buffer_position, amount);
     reader.buffer_position += amount;
     reader.offset += amount;
     destination = destination.subspan(amount);
@@ -423,6 +487,20 @@ void PmaMergeCursor::ReleaseBuffer(ByteBuffer& buffer) noexcept {
 bool PmaMergeCursor::ComesBefore(std::size_t left_index, std::size_t right_index) const noexcept {
   const PmaReader& left = Reader(left_index);
   const PmaReader& right = Reader(right_index);
+  if (left.key0_prefix != right.key0_prefix) {
+    return left.key0_prefix < right.key0_prefix;
+  }
+  if (left.key0_exact && right.key0_exact) {
+    if (descriptor->key_columns.size() == 1U) {
+      return left.ordinal < right.ordinal;
+    }
+    if (left.key1_prefix != right.key1_prefix) {
+      return left.key1_prefix < right.key1_prefix;
+    }
+    if (left.key1_exact && right.key1_exact && descriptor->key_columns.size() == 2U) {
+      return left.ordinal < right.ordinal;
+    }
+  }
   if (!left.view.has_value() || !right.view.has_value()) {
     std::terminate();
   }

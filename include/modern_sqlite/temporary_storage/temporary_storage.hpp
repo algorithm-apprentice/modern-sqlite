@@ -220,6 +220,7 @@ class EphemeralRelation final {
   [[nodiscard]] Result<bool> PopFirst(std::span<SqlValue> output);
   [[nodiscard]] Result<bool> Contains(ByteView key);
   [[nodiscard]] Result<bool> Contains(std::span<const SqlValue> key);
+  [[nodiscard]] Result<bool> ContainsValues(std::span<const SqlValue> key);
   [[nodiscard]] Result<bool> HasNullKey() const;
   [[nodiscard]] Result<bool> Erase(ByteView key);
   [[nodiscard]] Status SealForLookup();

@@ -124,7 +124,12 @@ struct PmaReader {
   std::size_t buffer_position = 0;
   std::size_t buffer_limit = 0;
   ByteBuffer record;
+  ByteView current_bytes;
   std::optional<RecordView> view;
+  std::uint64_t key0_prefix = 0;
+  std::uint64_t key1_prefix = 0;
+  bool key0_exact = false;
+  bool key1_exact = false;
   bool exhausted = false;
 };
 
@@ -142,7 +147,11 @@ struct PmaMergeCursor {
         use(memory_use),
         readers(std::move(owned_readers)),
         heap(std::move(owned_heap)),
-        reader_count(input_count) {}
+        reader_count(input_count),
+        key0_is_binary(!sorter_descriptor.key_columns.empty() &&
+                       &sorter_descriptor.key_columns[0].collation() == &BinaryCollation()),
+        key1_is_binary(sorter_descriptor.key_columns.size() >= 2U &&
+                       &sorter_descriptor.key_columns[1].collation() == &BinaryCollation()) {}
   ~PmaMergeCursor();
 
   [[nodiscard]] static Result<std::unique_ptr<PmaMergeCursor>> Create(
@@ -151,6 +160,7 @@ struct PmaMergeCursor {
 
   [[nodiscard]] bool empty() const noexcept { return heap_size == 0U; }
   [[nodiscard]] const RecordView& current() const noexcept;
+  [[nodiscard]] ByteView current_bytes() const noexcept;
   [[nodiscard]] Result<bool> Next();
 
  private:
@@ -170,6 +180,8 @@ struct PmaMergeCursor {
   std::size_t reader_count = 0;
   std::size_t heap_size = 0;
   std::size_t charged_bytes = 0;
+  bool key0_is_binary = false;
+  bool key1_is_binary = false;
 };
 
 }  // namespace modern_sqlite::temporary_storage_detail

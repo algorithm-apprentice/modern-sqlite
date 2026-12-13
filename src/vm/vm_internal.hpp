@@ -435,6 +435,7 @@ struct RuntimeCursor {
     has_fast_local_row = false;
     has_fast_rowid = false;
     fast_columns_ready = false;
+    has_deferred_peek_rowid = false;
   }
 
   void ReleaseStorageToReusePool() noexcept {
@@ -461,6 +462,7 @@ struct RuntimeCursor {
   bool has_fast_local_row = false;
   bool has_fast_rowid = false;
   bool fast_columns_ready = false;
+  bool has_deferred_peek_rowid = false;
 };
 
 struct RuntimeIndexRefill {

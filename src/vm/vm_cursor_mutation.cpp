@@ -32,10 +32,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
           VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
     if (runtime.reusable_table_cursor.has_value()) {
-      auto reopened =
-          runtime.reusable_table_cursor->Reopen(*db, PageNumber(descriptor.root_page.value()));
-      if (!reopened.has_value()) {
-        return std::unexpected(std::move(reopened.error()));
+      const PageNumber root_page(descriptor.root_page.value());
+      if (!runtime.reusable_table_cursor->TryReopenFast(*db, root_page)) {
+        auto reopened = runtime.reusable_table_cursor->Reopen(*db, root_page);
+        if (!reopened.has_value()) {
+          return std::unexpected(std::move(reopened.error()));
+        }
       }
       runtime.storage = std::move(*runtime.reusable_table_cursor);
       runtime.reusable_table_cursor.reset();
@@ -75,30 +77,33 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
       return std::unexpected(
           VmError(ErrorCode::Misuse, "attached database is not available in VM context"));
     }
-    auto info = RuntimeIndexInfo(descriptor.index_columns, descriptor.index_key_field_count);
-    if (!info.has_value()) {
-      return std::unexpected(std::move(info.error()));
-    }
+    const PageNumber root_page(descriptor.root_page.value());
     if (runtime.reusable_index_cursor.has_value()) {
-      auto reopened = runtime.reusable_index_cursor->Reopen(
-          *db, PageNumber(descriptor.root_page.value()), std::move(*info));
-      if (!reopened.has_value()) {
-        return std::unexpected(std::move(reopened.error()));
+      if (!runtime.reusable_index_cursor->TryReopenFast(*db, root_page)) {
+        auto reopened = runtime.reusable_index_cursor->Reopen(*db, root_page);
+        if (!reopened.has_value()) {
+          return std::unexpected(std::move(reopened.error()));
+        }
       }
       runtime.storage = std::move(*runtime.reusable_index_cursor);
       runtime.reusable_index_cursor.reset();
     } else {
-      auto cursor =
-          IndexBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()), std::move(*info));
+      auto info = RuntimeIndexInfo(descriptor.index_columns, descriptor.index_key_field_count);
+      if (!info.has_value()) {
+        return std::unexpected(std::move(info.error()));
+      }
+      auto cursor = IndexBtreeCursor::Open(*db, root_page, std::move(*info));
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
       }
       runtime.storage = std::move(*cursor);
     }
   }
-  auto prepared = runtime.columns.Prepare(descriptor.record_field_count);
-  if (!prepared.has_value()) {
-    return std::unexpected(std::move(prepared.error()));
+  if (runtime.columns.prepared_field_count() != descriptor.record_field_count) {
+    auto prepared = runtime.columns.Prepare(descriptor.record_field_count);
+    if (!prepared.has_value()) {
+      return std::unexpected(std::move(prepared.error()));
+    }
   }
   return std::nullopt;
 }
@@ -1924,7 +1929,25 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekRowIdInstruction& oper
   RuntimeCursor& runtime = Cursor(operation.cursor);
   runtime.ClearRecordCache();
   auto& cursor = runtime.VerifiedStorage<TableBtreeCursor>();
-  const RowIdSeekTarget target = ConvertRowIdSeek(Register(operation.key), operation.mode);
+  const SqlValue& key_reg = Register(operation.key);
+  if (operation.mode == RowIdSeekMode::Equal && key_reg.type() == SqlValueType::Integer) {
+    auto found = cursor.SeekWithLocal(SqlValueAccess::Integer(key_reg), BtreeSeekMode::Equal);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    if (!found->found) {
+      program_counter_ = operation.missing_target.value();
+    } else if (found->has_local && !found->local_payload.empty()) {
+      runtime.row_bytes = found->local_payload;
+      runtime.fast_rowid = found->rowid;
+      runtime.fast_row_counter = fast_row_epoch_;
+      runtime.has_fast_local_row = true;
+      runtime.has_fast_rowid = true;
+      runtime.fast_columns_ready = false;
+    }
+    return std::nullopt;
+  }
+  const RowIdSeekTarget target = ConvertRowIdSeek(key_reg, operation.mode);
   if (target.disposition == RowIdSeekDisposition::Missing) {
     program_counter_ = operation.missing_target.value();
     return std::nullopt;
@@ -1985,13 +2008,21 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekTableRowIdInstruction&
     return std::unexpected(
         VmError(ErrorCode::Corruption, "index record contains a non-integer table rowid"));
   }
-  auto found = cursor.Seek(*rowid, BtreeSeekMode::Equal);
+  auto found = cursor.SeekWithLocal(*rowid, BtreeSeekMode::Equal);
   if (!found.has_value()) {
     return std::unexpected(std::move(found.error()));
   }
-  if (!*found) {
+  if (!found->found) {
     return std::unexpected(
         VmError(ErrorCode::Corruption, "index rowid does not resolve to a table record"));
+  }
+  if (found->has_local && !found->local_payload.empty()) {
+    runtime.row_bytes = found->local_payload;
+    runtime.fast_rowid = found->rowid;
+    runtime.fast_row_counter = fast_row_epoch_;
+    runtime.has_fast_local_row = true;
+    runtime.has_fast_rowid = true;
+    runtime.fast_columns_ready = false;
   }
   return std::nullopt;
 }
@@ -2021,12 +2052,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const SeekIndexInstruction& oper
   }
   const std::span<const SqlValue> key = std::span<const SqlValue>{registers_}.subspan(
       operation.first_key.value(), operation.key_count);
-  auto found = cursor.Seek(key, mode);
+  auto found = cursor.SeekWithLocal(key, mode);
   if (!found.has_value()) {
     return std::unexpected(std::move(found.error()));
   }
-  if (!*found) {
+  if (!found->found) {
     program_counter_ = operation.missing_target.value();
+  } else if (found->has_local) {
+    runtime.row_bytes = found->local_payload;
+    runtime.fast_row_counter = fast_row_epoch_;
+    runtime.has_fast_local_row = true;
+    runtime.has_fast_rowid = false;
+    runtime.fast_columns_ready = false;
   }
   return std::nullopt;
 }

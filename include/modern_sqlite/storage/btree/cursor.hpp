@@ -106,6 +106,9 @@ class TableBtreeCursor final {
   [[nodiscard]] Result<bool> Seek(std::int64_t rowid, BtreeSeekMode mode);
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::int64_t rowid, BtreeSeekMode mode);
   [[nodiscard]] bool TrySeekEqualLocalFast(std::int64_t rowid, BtreeSeekLocalResult& out) noexcept;
+  // Zero-pin table lookup via Pager::TryPeekCachedFrame; does not modify cursor frames.
+  [[nodiscard]] bool TryPeekEqualLocalFast(std::int64_t rowid,
+                                           BtreeSeekLocalResult& out) const noexcept;
   [[nodiscard]] bool TryCurrentLeafPosition(PageNumber& leaf_page_out,
                                             std::size_t& cell_index_out) const noexcept;
 
@@ -167,6 +170,7 @@ class IndexBtreeCursor final {
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::span<const SqlValue> key,
                                                            BtreeSeekMode mode);
   [[nodiscard]] bool TrySeekInt64GeLocalFast(std::int64_t key, BtreeSeekLocalResult& out) noexcept;
+  [[nodiscard]] bool TrySeekInt64LeLocalFast(std::int64_t key, BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] Result<std::weak_ordering> CompareCurrent(std::span<const SqlValue> key);
   // Returns the ordering of the current stored record relative to the encoded key prefix.
   [[nodiscard]] Result<std::weak_ordering> CompareCurrentRecordPrefix(const RecordView& key,

@@ -30,11 +30,18 @@ using vm_detail::kFastOpFlagCmpJumpBinaryNonNumeric;
 using vm_detail::kFastOpFlagCmpJumpOnMatch;
 using vm_detail::kFastOpFlagCmpJumpOnNull;
 using vm_detail::kFastOpFlagHashJoinPure;
+using vm_detail::kFastOpFlagIndexBin;
+using vm_detail::kFastOpFlagIndexDesc;
 using vm_detail::kFastOpFlagReadFieldBorrow;
 using vm_detail::kFastOpFlagReadFieldRealAffinity;
 using vm_detail::kFastOpFlagReadFieldRecord;
 using vm_detail::kFastOpFlagReadFieldRowId;
 using vm_detail::kFastOpFlagReadFieldUseCache;
+using vm_detail::kFastOpFlagRelPure;
+using vm_detail::kFastOpFlagRelReplace;
+using vm_detail::kFastOpFlagSeekIndexLe;
+using vm_detail::kFastOpFlagSeekPeekOnly;
+using vm_detail::kFastOpFlagSorterPure;
 using vm_detail::kNoResolvedCallSlot;
 using vm_detail::ResolvedCall;
 
@@ -454,9 +461,48 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
       } else {
         disqualify_range(op.first_key, op.key_count);
       }
-    } else if constexpr (std::is_same_v<Op, InsertSorterInstruction> ||
-                         std::is_same_v<Op, InsertTopNInstruction> ||
-                         std::is_same_v<Op, InsertRelationInstruction> ||
+    } else if constexpr (std::is_same_v<Op, InsertRelationInstruction>) {
+      const auto& rdesc = program.relation(op.relation);
+      const bool rel_mem = rdesc.relation_purpose == RelationPurpose::Membership ||
+                           rdesc.relation_purpose == RelationPurpose::ReusableMembership ||
+                           rdesc.relation_purpose == RelationPurpose::ScopedMembership;
+      bool pure_rel = rel_mem && op.relation.value() <= kMaxFastId &&
+                      op.first_value.value() <= kMaxFastId && op.value_count <= kMaxFastId;
+      if (pure_rel) {
+        for (const auto& kc : rdesc.key_columns) {
+          const std::uint32_t cidx = kc.collation.value();
+          if (cidx >= resolved_collations.size() ||
+              !IsBuiltinCollationPtr(resolved_collations[cidx])) {
+            pure_rel = false;
+            break;
+          }
+        }
+      }
+      if (pure_rel) {
+        disqualify_cse_only_range(op.first_value, op.value_count);
+      } else {
+        disqualify_range(op.first_value, op.value_count);
+      }
+    } else if constexpr (std::is_same_v<Op, InsertSorterInstruction>) {
+      const auto& sdesc = program.sorter(op.sorter);
+      bool pure_srt = op.sorter.value() <= kMaxFastId && op.first_value.value() <= kMaxFastId &&
+                      op.value_count <= kMaxFastId;
+      if (pure_srt) {
+        for (const auto& kc : sdesc.key_columns) {
+          const std::uint32_t cidx = kc.collation.value();
+          if (cidx >= resolved_collations.size() ||
+              !IsBuiltinCollationPtr(resolved_collations[cidx])) {
+            pure_srt = false;
+            break;
+          }
+        }
+      }
+      if (pure_srt) {
+        disqualify_cse_only_range(op.first_value, op.value_count);
+      } else {
+        disqualify_range(op.first_value, op.value_count);
+      }
+    } else if constexpr (std::is_same_v<Op, InsertTopNInstruction> ||
                          std::is_same_v<Op, InsertIndexInstruction> ||
                          std::is_same_v<Op, DeleteIndexInstruction>) {
       disqualify_range(op.first_value, op.value_count);
@@ -470,10 +516,28 @@ void AnalyzeInstructionRegisters(const BytecodeProgram& program, const Instructi
       if (op.residual_bound.has_value()) {
         disqualify(*op.residual_bound);
       }
+    } else if constexpr (std::is_same_v<Op, ContainsRelationInstruction>) {
+      const auto& rdesc = program.relation(op.relation);
+      bool pure_rel = op.relation.value() <= kMaxFastId && op.first_key.value() <= kMaxFastId &&
+                      op.key_count <= kMaxFastId;
+      if (pure_rel) {
+        for (const auto& kc : rdesc.key_columns) {
+          const std::uint32_t cidx = kc.collation.value();
+          if (cidx >= resolved_collations.size() ||
+              !IsBuiltinCollationPtr(resolved_collations[cidx])) {
+            pure_rel = false;
+            break;
+          }
+        }
+      }
+      if (pure_rel) {
+        disqualify_cse_only_range(op.first_key, op.key_count);
+      } else {
+        disqualify_range(op.first_key, op.key_count);
+      }
     } else if constexpr (std::is_same_v<Op, CheckTopNInstruction> ||
                          std::is_same_v<Op, SeekIndexInstruction> ||
                          std::is_same_v<Op, CheckIndexRangeInstruction> ||
-                         std::is_same_v<Op, ContainsRelationInstruction> ||
                          std::is_same_v<Op, DeleteRelationInstruction> ||
                          std::is_same_v<Op, SeekRelationPrefixInstruction> ||
                          std::is_same_v<Op, NextRelationPrefixInstruction>) {
@@ -777,6 +841,66 @@ void Vm::Impl::BuildFastOps() {
     }
   }
   SmallBuffer<std::uint32_t, 16U> cursor_record_reads(program_->cursors().size(), 0U);
+  SmallBuffer<std::uint8_t, 16U> cursor_peek_eligible(program_->cursors().size(), 0U);
+  if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+    if (program_->transaction_access() == ProgramTransactionAccess::Read &&
+        program_->write_cursors().empty()) {
+      for (std::size_t ci = 0U; ci < program_->cursors().size(); ++ci) {
+        if (program_->cursor(CursorId{static_cast<std::uint32_t>(ci)}).storage ==
+            CursorStorageKind::RowIdTable) {
+          cursor_peek_eligible[ci] = 1U;
+        }
+      }
+      for (std::uint32_t pc = 0U; pc < n; ++pc) {
+        std::visit(
+            [&](const auto& op) {
+              using Op = std::remove_cvref_t<decltype(op)>;
+              if constexpr (std::is_same_v<Op, OpenReadCursorInstruction> ||
+                            std::is_same_v<Op, CloseCursorInstruction> ||
+                            std::is_same_v<Op, NullRowInstruction>) {
+                // Compatible with peek-only table cursor.
+              } else if constexpr (std::is_same_v<Op, ReadRowIdInstruction>) {
+                if (op.cursor.value() < cursor_peek_eligible.size() &&
+                    (op.cursor.value() > kMaxFastId || op.output.value() > kMaxFastId)) {
+                  cursor_peek_eligible[op.cursor.value()] = 0U;
+                }
+              } else if constexpr (std::is_same_v<Op, ReadFieldInstruction>) {
+                if (op.cursor.value() < cursor_peek_eligible.size()) {
+                  const ReadCursorDescriptor& cdesc = program_->cursor(op.cursor);
+                  const CursorFieldSource& fsrc = cdesc.fields[op.field.value()];
+                  const bool lowered_record = fsrc.kind == CursorFieldSourceKind::RecordField &&
+                                              fsrc.record_field <= kMaxFastId &&
+                                              !op.missing_value_affinity.has_value();
+                  const bool lowered_rowid = fsrc.kind == CursorFieldSourceKind::RowId;
+                  if (op.cursor.value() > kMaxFastId || op.output.value() > kMaxFastId ||
+                      (!lowered_record && !lowered_rowid)) {
+                    cursor_peek_eligible[op.cursor.value()] = 0U;
+                  }
+                }
+              } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction>) {
+                if (op.cursor.value() < cursor_peek_eligible.size() &&
+                    (op.mode != RowIdSeekMode::Equal || op.cursor.value() > kMaxFastId ||
+                     op.key.value() > kMaxFastId)) {
+                  cursor_peek_eligible[op.cursor.value()] = 0U;
+                }
+              } else if constexpr (std::is_same_v<Op, SeekTableRowIdInstruction>) {
+                if (op.cursor.value() < cursor_peek_eligible.size() &&
+                    (op.without_rowid_pk_count != 0U || op.cursor.value() > kMaxFastId ||
+                     op.key.value() > kMaxFastId)) {
+                  cursor_peek_eligible[op.cursor.value()] = 0U;
+                }
+              } else if constexpr (requires { op.cursor; }) {
+                if constexpr (std::is_same_v<std::remove_cvref_t<decltype(op.cursor)>, CursorId>) {
+                  if (op.cursor.value() < cursor_peek_eligible.size()) {
+                    cursor_peek_eligible[op.cursor.value()] = 0U;
+                  }
+                }
+              }
+            },
+            insns[pc]);
+      }
+    }
+  }
   for (std::uint32_t pc = 0U; pc < n; ++pc) {
     AnalyzeInstructionRegisters(*program_, insns[pc],
                                 InstructionLocation{.pc = pc, .bb = insn_info[pc].bb},
@@ -1484,6 +1608,254 @@ void Vm::Impl::BuildFastOps() {
         }
         continue;
       }
+    } else if (const auto* prv = InstructionAs<PreviousInstruction>(&ins); prv != nullptr) {
+      const ReadCursorDescriptor& desc = program_->cursor(prv->cursor);
+      if (desc.storage == CursorStorageKind::RowIdTable ||
+          desc.storage == CursorStorageKind::Index) {
+        ++pending_steps;
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::Previous,
+            .flags = 0U,
+            .a = static_cast<std::uint16_t>(prv->cursor.value()),
+            .b = pending_steps,
+            .c = 0U,
+            .d = prv->previous_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* srid = InstructionAs<SeekRowIdInstruction>(&ins); srid != nullptr) {
+      if (srid->mode == RowIdSeekMode::Equal && srid->cursor.value() <= kMaxFastId &&
+          srid->key.value() <= kMaxFastId) {
+        ++pending_steps;
+        const std::uint8_t peek_flag = (srid->cursor.value() < cursor_peek_eligible.size() &&
+                                        cursor_peek_eligible[srid->cursor.value()] != 0U)
+                                           ? kFastOpFlagSeekPeekOnly
+                                           : std::uint8_t{0U};
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::SeekRowIdEqual,
+            .flags = peek_flag,
+            .a = static_cast<std::uint16_t>(srid->cursor.value()),
+            .b = static_cast<std::uint16_t>(srid->key.value()),
+            .c = pending_steps,
+            .d = srid->missing_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* strid = InstructionAs<SeekTableRowIdInstruction>(&ins);
+               strid != nullptr) {
+      if (strid->without_rowid_pk_count == 0U && strid->cursor.value() <= kMaxFastId &&
+          strid->key.value() <= kMaxFastId) {
+        ++pending_steps;
+        const std::uint8_t peek_flag = (strid->cursor.value() < cursor_peek_eligible.size() &&
+                                        cursor_peek_eligible[strid->cursor.value()] != 0U)
+                                           ? kFastOpFlagSeekPeekOnly
+                                           : std::uint8_t{0U};
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::SeekTableRowId,
+            .flags = peek_flag,
+            .a = static_cast<std::uint16_t>(strid->cursor.value()),
+            .b = static_cast<std::uint16_t>(strid->key.value()),
+            .c = pending_steps,
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* irel = InstructionAs<InsertRelationInstruction>(&ins); irel != nullptr) {
+      const auto& rdesc = program_->relation(irel->relation);
+      const bool rel_mem = rdesc.relation_purpose == RelationPurpose::Membership ||
+                           rdesc.relation_purpose == RelationPurpose::ReusableMembership ||
+                           rdesc.relation_purpose == RelationPurpose::ScopedMembership;
+      if (rel_mem && irel->relation.value() <= kMaxFastId &&
+          irel->first_value.value() <= kMaxFastId && irel->value_count <= kMaxFastId) {
+        flush_pending_steps(pc);
+        bool pure_rel = true;
+        for (const auto& kc : rdesc.key_columns) {
+          const std::uint32_t cidx = kc.collation.value();
+          if (cidx >= resolved_collations_.size() ||
+              !IsBuiltinCollationPtr(resolved_collations_[cidx])) {
+            pure_rel = false;
+            break;
+          }
+        }
+        std::uint8_t flags = pure_rel ? kFastOpFlagRelPure : std::uint8_t{0U};
+        if (irel->mode == RelationInsertMode::ReplaceExisting) {
+          flags |= kFastOpFlagRelReplace;
+        }
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::InsertRelation,
+            .flags = flags,
+            .a = static_cast<std::uint16_t>(irel->relation.value()),
+            .b = static_cast<std::uint16_t>(irel->first_value.value()),
+            .c = static_cast<std::uint16_t>(irel->value_count),
+            .d = irel->duplicate_target.value(),
+            .orig_pc = pc,
+        });
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* crel = InstructionAs<ContainsRelationInstruction>(&ins);
+               crel != nullptr) {
+      if (crel->relation.value() <= kMaxFastId && crel->first_key.value() <= kMaxFastId &&
+          crel->key_count <= kMaxFastId) {
+        flush_pending_steps(pc);
+        const auto& rdesc = program_->relation(crel->relation);
+        bool pure_rel = true;
+        for (const auto& kc : rdesc.key_columns) {
+          const std::uint32_t cidx = kc.collation.value();
+          if (cidx >= resolved_collations_.size() ||
+              !IsBuiltinCollationPtr(resolved_collations_[cidx])) {
+            pure_rel = false;
+            break;
+          }
+        }
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::ContainsRelation,
+            .flags = pure_rel ? kFastOpFlagRelPure : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(crel->relation.value()),
+            .b = static_cast<std::uint16_t>(crel->first_key.value()),
+            .c = static_cast<std::uint16_t>(crel->key_count),
+            .d = crel->found_target.value(),
+            .orig_pc = pc,
+        });
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* sidx = InstructionAs<SeekIndexInstruction>(&ins); sidx != nullptr) {
+      const bool is_ge = sidx->mode == IndexSeekMode::GreaterOrEqual;
+      const bool is_le =
+          (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) && sidx->mode == IndexSeekMode::LessOrEqual;
+      if ((is_ge || is_le) && sidx->key_count == 1U && sidx->cursor.value() <= kMaxFastId &&
+          sidx->first_key.value() <= kMaxFastId) {
+        ++pending_steps;
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::SeekIndex1,
+            .flags = is_le ? kFastOpFlagSeekIndexLe : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(sidx->cursor.value()),
+            .b = static_cast<std::uint16_t>(sidx->first_key.value()),
+            .c = pending_steps,
+            .d = sidx->missing_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* chk = InstructionAs<CheckIndexRangeInstruction>(&ins); chk != nullptr) {
+      const ReadCursorDescriptor& cdesc = program_->cursor(chk->cursor);
+      if (chk->key_count == 1U && chk->cursor.value() <= kMaxFastId &&
+          chk->first_key.value() <= kMaxFastId && !cdesc.index_columns.empty()) {
+        ++pending_steps;
+        auto flags =
+            static_cast<std::uint8_t>((static_cast<std::uint8_t>(chk->mode) & 0x03U) << 1U);
+        if (cdesc.index_columns[0].order == BytecodeSortOrder::Descending) {
+          flags |= kFastOpFlagIndexDesc;
+        }
+        const std::uint32_t cidx = cdesc.index_columns[0].collation.value();
+        if (cidx < resolved_collations_.size() &&
+            resolved_collations_[cidx] == &BinaryCollation()) {
+          flags |= kFastOpFlagIndexBin;
+        }
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::CheckIndexRange1,
+            .flags = flags,
+            .a = static_cast<std::uint16_t>(chk->cursor.value()),
+            .b = static_cast<std::uint16_t>(chk->first_key.value()),
+            .c = pending_steps,
+            .d = chk->end_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* isrt = InstructionAs<InsertSorterInstruction>(&ins); isrt != nullptr) {
+      if (isrt->sorter.value() <= kMaxFastId && isrt->first_value.value() <= kMaxFastId &&
+          isrt->value_count <= kMaxFastId) {
+        flush_pending_steps(pc);
+        const auto& sdesc = program_->sorter(isrt->sorter);
+        bool pure_srt = true;
+        for (const auto& kc : sdesc.key_columns) {
+          const std::uint32_t cidx = kc.collation.value();
+          if (cidx >= resolved_collations_.size() ||
+              !IsBuiltinCollationPtr(resolved_collations_[cidx])) {
+            pure_srt = false;
+            break;
+          }
+        }
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::InsertSorter,
+            .flags = pure_srt ? kFastOpFlagSorterPure : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(isrt->sorter.value()),
+            .b = static_cast<std::uint16_t>(isrt->first_value.value()),
+            .c = static_cast<std::uint16_t>(isrt->value_count),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
+    } else if (const auto* rsf = InstructionAs<ReadSorterFieldInstruction>(&ins); rsf != nullptr) {
+      if (rsf->sorter.value() <= kMaxFastId && rsf->field <= kMaxFastId &&
+          rsf->output.value() <= kMaxFastId) {
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::ReadSorterField,
+            .flags = 0U,
+            .a = static_cast<std::uint16_t>(rsf->sorter.value()),
+            .b = static_cast<std::uint16_t>(rsf->field),
+            .c = static_cast<std::uint16_t>(rsf->output.value()),
+            .d = 0U,
+            .orig_pc = pc,
+        });
+        ++pending_steps;
+        if (pending_steps >= kStepFlushThreshold) {
+          flush_pending_steps(pc);
+        }
+        continue;
+      }
+    } else if (const auto* nsrt = InstructionAs<NextSorterInstruction>(&ins); nsrt != nullptr) {
+      if (nsrt->sorter.value() <= kMaxFastId) {
+        ++pending_steps;
+        const auto& sdesc = program_->sorter(nsrt->sorter);
+        bool pure_srt = true;
+        for (const auto& kc : sdesc.key_columns) {
+          const std::uint32_t cidx = kc.collation.value();
+          if (cidx >= resolved_collations_.size() ||
+              !IsBuiltinCollationPtr(resolved_collations_[cidx])) {
+            pure_srt = false;
+            break;
+          }
+        }
+        fast_ops_.ops.push_back(FastOp{
+            .op = FastOpCode::NextSorter,
+            .flags = pure_srt ? kFastOpFlagSorterPure : std::uint8_t{0U},
+            .a = static_cast<std::uint16_t>(nsrt->sorter.value()),
+            .b = 0U,
+            .c = pending_steps,
+            .d = nsrt->next_target.value(),
+            .orig_pc = pc,
+        });
+        pending_steps = 0U;
+        raw_field_cache.clear();
+        real_field_cache.clear();
+        continue;
+      }
     } else if (const auto* row = InstructionAs<ResultRowInstruction>(&ins); row != nullptr) {
       if (row->count <= kMaxFastId) {
         ++pending_steps;
@@ -1559,6 +1931,13 @@ void Vm::Impl::BuildFastOps() {
       case FastOpCode::JumpIfCmpIs:
       case FastOpCode::JumpIfCmpIsNot:
       case FastOpCode::Next:
+      case FastOpCode::Previous:
+      case FastOpCode::SeekRowIdEqual:
+      case FastOpCode::SeekIndex1:
+      case FastOpCode::CheckIndexRange1:
+      case FastOpCode::InsertRelation:
+      case FastOpCode::ContainsRelation:
+      case FastOpCode::NextSorter:
       case FastOpCode::ProbeHashJoin:
       case FastOpCode::NextHashJoin: {
         const std::uint32_t target = fast_ops_.orig_to_fast_pc[fop.d];
@@ -1629,6 +2008,13 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::JumpIfCmpIs:
         case FastOpCode::JumpIfCmpIsNot:
         case FastOpCode::Next:
+        case FastOpCode::Previous:
+        case FastOpCode::SeekRowIdEqual:
+        case FastOpCode::SeekIndex1:
+        case FastOpCode::CheckIndexRange1:
+        case FastOpCode::InsertRelation:
+        case FastOpCode::ContainsRelation:
+        case FastOpCode::NextSorter:
         case FastOpCode::ProbeHashJoin:
         case FastOpCode::NextHashJoin:
           if (fop.d < nf) {
@@ -1670,6 +2056,12 @@ void Vm::Impl::BuildFastOps() {
       bool barrier = false;
       switch (fop.op) {
         case FastOpCode::Next:
+        case FastOpCode::Previous:
+        case FastOpCode::SeekRowIdEqual:
+        case FastOpCode::SeekTableRowId:
+        case FastOpCode::SeekIndex1:
+        case FastOpCode::CheckIndexRange1:
+        case FastOpCode::NextSorter:
         case FastOpCode::ProbeHashJoin:
         case FastOpCode::NextHashJoin:
         case FastOpCode::NullHashJoin:
@@ -1678,6 +2070,13 @@ void Vm::Impl::BuildFastOps() {
         case FastOpCode::Halt:
         case FastOpCode::FallbackOrig:
           barrier = true;
+          break;
+        case FastOpCode::InsertRelation:
+        case FastOpCode::ContainsRelation:
+          barrier = ((fop.flags & kFastOpFlagRelPure) == 0U);
+          break;
+        case FastOpCode::InsertSorter:
+          barrier = ((fop.flags & kFastOpFlagSorterPure) == 0U);
           break;
         case FastOpCode::StepHashGroup:
           barrier = (fop.flags == 0U);
@@ -1851,6 +2250,39 @@ void Vm::Impl::BuildFastOps() {
             }
           }
           break;
+        case FastOpCode::InsertRelation:
+        case FastOpCode::ContainsRelation:
+          for (std::uint32_t i = 0U; i < fop.c; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
+            note_fast_read(r, fpc);
+            if ((fop.flags & kFastOpFlagRelPure) == 0U && r < nregs) {
+              reg_info[r].disqualified_borrow = 1U;
+            }
+          }
+          break;
+        case FastOpCode::InsertSorter:
+          for (std::uint32_t i = 0U; i < fop.c; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(fop.b) + i;
+            note_fast_read(r, fpc);
+            if ((fop.flags & kFastOpFlagSorterPure) == 0U && r < nregs) {
+              reg_info[r].disqualified_borrow = 1U;
+            }
+          }
+          break;
+        case FastOpCode::ReadSorterField:
+          note_fast_write(fop.c, fpc);
+          break;
+        case FastOpCode::SeekRowIdEqual:
+        case FastOpCode::SeekTableRowId:
+        case FastOpCode::SeekIndex1:
+        case FastOpCode::CheckIndexRange1:
+          note_fast_read(fop.b, fpc);
+          if (fop.b < nregs) {
+            reg_info[fop.b].disqualified_borrow = 1U;
+          }
+          break;
+        case FastOpCode::NextSorter:
+        case FastOpCode::Previous:
         case FastOpCode::CheckHashJoin:
         case FastOpCode::NextHashJoin:
         case FastOpCode::NullHashJoin:
@@ -1888,7 +2320,8 @@ void Vm::Impl::BuildFastOps() {
     for (std::uint32_t fpc = 0U; fpc < nf; ++fpc) {
       FastOp& fop = fast_ops_.ops[fpc];
       if (fop.op == FastOpCode::ReadField) {
-        if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc)) {
+        if ((fop.flags & kFastOpFlagReadFieldRecord) != 0U && can_borrow_reg(fop.c, fpc) &&
+            (fop.a >= cursor_peek_eligible.size() || cursor_peek_eligible[fop.a] == 0U)) {
           fop.flags |= kFastOpFlagReadFieldBorrow;
           fast_reg[fop.c].is_ephemeral = 1U;
         }

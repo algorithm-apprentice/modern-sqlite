@@ -1763,9 +1763,15 @@ Result<RecordView> RecordSorter::current_record() const {
 
 bool RecordSorter::TryBorrowCurrentBytes(ByteView& out) const noexcept {
   if (impl_ == nullptr || impl_->state != RecordSorterState::Positioned ||
-      impl_->merge != nullptr ||
       temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
     return false;
+  }
+  if (impl_->merge != nullptr) {
+    if (impl_->merge->empty()) {
+      return false;
+    }
+    out = impl_->merge->current_bytes();
+    return true;
   }
   if (impl_->UsesBulkArena()) {
     if (impl_->bulk_current == Impl::kNoBulkOffset) {

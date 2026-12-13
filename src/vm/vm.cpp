@@ -361,6 +361,8 @@ EphemeralRelationDescriptor Vm::Impl::RuntimeRelationDescriptor(
                                descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
                                descriptor.relation_purpose == RelationPurpose::ScopedMembership ||
                                descriptor.relation_purpose == RelationPurpose::Materialized ||
+                               (descriptor.relation_purpose == RelationPurpose::Queue &&
+                                descriptor.key_field_count == 1U) ||
                                (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0 &&
                                 descriptor.relation_purpose == RelationPurpose::Lookup),
   };
