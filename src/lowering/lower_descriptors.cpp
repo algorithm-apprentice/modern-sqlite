@@ -18,18 +18,11 @@ LoweringResult<void> PlanLowerer::AddBoundConstants() {
 }
 
 LoweringResult<SymbolId> PlanLowerer::AddNamedSymbol(std::string_view name) {
-  auto symbol = ConvertProgramResult(AssumeValue(builder_).AddSymbol(std::string{name}),
-                                     "unable to add a bytecode symbol");
-  if (!symbol.has_value()) {
-    return std::unexpected(std::move(symbol.error()));
-  }
-  symbol_names_.push_back(NamedSymbol{.name = std::string{name}, .id = *symbol});
-  return *symbol;
+  return ConvertProgramResult(AssumeValue(builder_).AddSymbol(std::string{name}),
+                              "unable to add a bytecode symbol");
 }
 
 LoweringResult<void> PlanLowerer::AddBoundSymbols() {
-  symbol_names_.reserve(symbol_names_.size() + collations_.size() + functions_.size() +
-                        aggregate_functions_.size() + 1U);
   collation_symbols_.reserve(collations_.size());
   for (const BoundCollation& collation : collations_) {
     auto symbol = AddNamedSymbol(collation.name);
@@ -461,6 +454,23 @@ LoweringResult<void> PlanLowerer::AddOrderingDescriptors() {
   if (!HasOrdering()) {
     return {};
   }
+  const auto strategy = active_core_order_ != nullptr ? active_core_order_->strategy
+                        : sort_ != nullptr            ? sort_->strategy
+                                                      : advanced_order_->final_strategy;
+  if (strategy == PhysicalSortStrategy::RuntimeLimit && KnownFiniteOrderingBound().has_value()) {
+    auto top_n_descriptor = BuildOrderingDescriptor();
+    if (!top_n_descriptor.has_value()) {
+      return std::unexpected(std::move(top_n_descriptor.error()));
+    }
+    auto added_top_n =
+        ConvertProgramResult(AssumeValue(builder_).AddTopN(std::move(*top_n_descriptor)),
+                             "unable to add top-N descriptor");
+    if (!added_top_n.has_value()) {
+      return std::unexpected(std::move(added_top_n.error()));
+    }
+    read_registers_->top_n = *added_top_n;
+    return AddOrderBlockComparison();
+  }
   auto sorter_descriptor = BuildOrderingDescriptor();
   if (!sorter_descriptor.has_value()) {
     return std::unexpected(std::move(sorter_descriptor.error()));
@@ -472,9 +482,6 @@ LoweringResult<void> PlanLowerer::AddOrderingDescriptors() {
     return std::unexpected(std::move(added_sorter.error()));
   }
   read_registers_->sorter = *added_sorter;
-  const auto strategy = active_core_order_ != nullptr ? active_core_order_->strategy
-                        : sort_ != nullptr            ? sort_->strategy
-                                                      : advanced_order_->final_strategy;
   if (strategy == PhysicalSortStrategy::RuntimeLimit) {
     auto top_n_descriptor = BuildOrderingDescriptor();
     if (!top_n_descriptor.has_value()) {
@@ -784,7 +791,7 @@ LoweringResult<void> PlanLowerer::AddStreamingDescriptors() {
     source_cursor_fields_.assign(bound_select_->source_columns().size(), std::nullopt);
   }
   if (source_field_real_affinity_.size() != bound_select_->source_columns().size()) {
-    source_field_real_affinity_.assign(bound_select_->source_columns().size(), false);
+    source_field_real_affinity_.assign(bound_select_->source_columns().size(), 0U);
   }
   for (StreamingCorePlan& core : streaming_cores_) {
     if (const auto* select = std::get_if<BoundSelectCore>(core.bound); select != nullptr) {
@@ -871,7 +878,7 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
     return {};
   }
   source_cursor_fields_.assign(bound_select_->source_columns().size(), std::nullopt);
-  source_field_real_affinity_.assign(bound_select_->source_columns().size(), false);
+  source_field_real_affinity_.assign(bound_select_->source_columns().size(), 0U);
   ReadRegisterLayout* previous = read_registers_;
   for (StreamingCorePlan& core : streaming_cores_) {
     const auto* select = std::get_if<BoundSelectCore>(core.bound);
@@ -925,10 +932,11 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
 }
 
 LoweringResult<SymbolId> PlanLowerer::SymbolForName(std::string_view name) {
-  const auto found = std::ranges::find_if(
-      symbol_names_, [&](const NamedSymbol& symbol) { return NamesEqual(symbol.name, name); });
-  if (found != symbol_names_.end()) {
-    return found->id;
+  const std::span<const std::string> existing = AssumeValue(builder_).symbols();
+  for (std::size_t index = 0; index < existing.size(); ++index) {
+    if (NamesEqual(existing[index], name)) {
+      return SymbolId{static_cast<std::uint32_t>(index)};
+    }
   }
   return AddNamedSymbol(name);
 }
@@ -998,7 +1006,8 @@ LoweringResult<void> PlanLowerer::MapCoveringSourceFields(
     source_cursor_fields_[source_index] =
         field.has_value() ? std::optional{CursorFieldId{*field}} : std::nullopt;
     source_field_real_affinity_[source_index] =
-        field.has_value() && column.affinity == TypeAffinity::Real;
+        (field.has_value() && column.affinity == TypeAffinity::Real) ? std::uint8_t{1U}
+                                                                     : std::uint8_t{0U};
   }
   return {};
 }
@@ -1062,7 +1071,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
     source_cursor_fields_.assign(bound_select_->source_columns().size(), std::nullopt);
   }
   if (source_field_real_affinity_.size() != bound_select_->source_columns().size()) {
-    source_field_real_affinity_.assign(bound_select_->source_columns().size(), false);
+    source_field_real_affinity_.assign(bound_select_->source_columns().size(), 0U);
   }
   std::optional<CursorFieldId> rowid_field;
   const std::span<const BoundSourceColumn> active_columns = bound_select_->source_columns().subspan(
@@ -1118,7 +1127,10 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       descriptor.fields.reserve(index.terms.size());
     }
     descriptor.index_columns.reserve(index.terms.size());
-    std::vector<std::optional<std::uint32_t>> field_by_column(table.columns.size());
+    compiler_detail::SmallBuffer<std::optional<std::uint32_t>, 32U> field_by_column;
+    if (index_scan_->covering) {
+      field_by_column.resize(table.columns.size());
+    }
     for (std::size_t term_index = 0; term_index < index.terms.size(); ++term_index) {
       const CatalogIndexTerm& term = index.terms[term_index];
       const auto field = static_cast<std::uint32_t>(term_index);
@@ -1309,7 +1321,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
           .record_field = static_cast<std::uint32_t>(index + 1U),
       });
       source_field_real_affinity_[active_source_column_begin_ + index] =
-          active_columns[index].affinity == TypeAffinity::Real;
+          active_columns[index].affinity == TypeAffinity::Real ? std::uint8_t{1U}
+                                                               : std::uint8_t{0U};
       source_cursor_fields_[active_source_column_begin_ + index] =
           CursorFieldId{static_cast<std::uint32_t>(index)};
     }
@@ -1329,7 +1342,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
           .record_field = static_cast<std::uint32_t>(index + 1U),
       });
       source_field_real_affinity_[active_source_column_begin_ + index] =
-          active_columns[index].affinity == TypeAffinity::Real;
+          active_columns[index].affinity == TypeAffinity::Real ? std::uint8_t{1U}
+                                                               : std::uint8_t{0U};
       source_cursor_fields_[active_source_column_begin_ + index] =
           CursorFieldId{static_cast<std::uint32_t>(index)};
     }
@@ -1362,7 +1376,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
           .record_field = static_cast<std::uint32_t>(index),
       });
       source_field_real_affinity_[active_source_column_begin_ + index] =
-          active_columns[index].affinity == TypeAffinity::Real;
+          active_columns[index].affinity == TypeAffinity::Real ? std::uint8_t{1U}
+                                                               : std::uint8_t{0U};
       source_cursor_fields_[active_source_column_begin_ + index] =
           CursorFieldId{static_cast<std::uint32_t>(index)};
     }
@@ -1406,7 +1421,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
           return std::unexpected(std::move(field.error()));
         }
         descriptor.fields.push_back(*field);
-        source_field_real_affinity_[source_index] = source_column.affinity == TypeAffinity::Real;
+        source_field_real_affinity_[source_index] =
+            source_column.affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
         source_cursor_fields_[source_index] =
             CursorFieldId{static_cast<std::uint32_t>(descriptor.fields.size() - 1U)};
       }
@@ -1424,7 +1440,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       descriptor.record_field_count = static_cast<std::uint32_t>(primary.terms.size());
       descriptor.index_key_field_count = static_cast<std::uint32_t>(primary.key_term_count);
       descriptor.index_columns.reserve(primary.terms.size());
-      std::vector<std::optional<std::uint32_t>> field_by_column(table.columns.size());
+      compiler_detail::SmallBuffer<std::optional<std::uint32_t>, 32U> field_by_column;
+      field_by_column.resize(table.columns.size());
       for (std::size_t term_index = 0; term_index < primary.terms.size(); ++term_index) {
         const CatalogIndexTerm& term = primary.terms[term_index];
         const auto* column = std::get_if<ColumnId>(&term.target);
@@ -1460,7 +1477,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
               CursorFieldSource{.kind = CursorFieldSourceKind::Null, .record_field = 0});
           source_cursor_fields_[source_index] =
               CursorFieldId{static_cast<std::uint32_t>(descriptor.fields.size() - 1U)};
-          source_field_real_affinity_[source_index] = false;
+          source_field_real_affinity_[source_index] = 0U;
           continue;
         }
         if (!field_by_column[column_id.value].has_value()) {
@@ -1475,7 +1492,8 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         descriptor.fields.push_back(*field);
         source_cursor_fields_[source_index] =
             CursorFieldId{static_cast<std::uint32_t>(descriptor.fields.size() - 1U)};
-        source_field_real_affinity_[source_index] = source_column.affinity == TypeAffinity::Real;
+        source_field_real_affinity_[source_index] =
+            source_column.affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
       }
     }
   }
@@ -1591,7 +1609,7 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
       .database_index = table.database_index,
   };
   descriptor.fields.reserve(source_columns_.size());
-  source_field_real_affinity_.assign(source_columns_.size(), false);
+  source_field_real_affinity_.assign(source_columns_.size(), 0U);
   for (std::size_t index = 0; index < source_columns_.size(); ++index) {
     const BoundSourceColumn& source_column = source_columns_[index];
     if (!source_column.catalog_column.has_value() ||
@@ -1604,7 +1622,8 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
       return std::unexpected(std::move(field.error()));
     }
     descriptor.fields.push_back(*field);
-    source_field_real_affinity_[index] = source_column.affinity == TypeAffinity::Real;
+    source_field_real_affinity_[index] =
+        source_column.affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
   }
 
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),

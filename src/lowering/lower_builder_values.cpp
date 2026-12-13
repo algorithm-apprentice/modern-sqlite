@@ -1310,7 +1310,7 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
   return std::optional<DirectColumnSource>{DirectColumnSource{
       .cursor = binding->cursor,
       .field = AssumeValue(source_cursor_fields_[column.column.value()]),
-      .real_affinity = source_field_real_affinity_[column.column.value()],
+      .real_affinity = source_field_real_affinity_[column.column.value()] != 0U,
   }};
 }
 

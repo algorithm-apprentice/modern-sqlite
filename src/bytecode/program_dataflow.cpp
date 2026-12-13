@@ -65,8 +65,11 @@ ProgramResult<void> ProgramAnalyzer::RequireRange(RegisterId first, std::uint32_
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireStoppedCoroutines() const {
-  for (std::size_t coroutine = 0; coroutine < input.coroutines.size(); ++coroutine) {
-    if ((state[coroutine_offset + coroutine] & kCoroutineLive) != 0U) {
+  for (std::size_t word = 0; word < coroutine_state_words; ++word) {
+    const std::uint64_t live = state[coroutine_word_offset + word] & 0x2222222222222222ULL;
+    if (live != 0U) {
+      const std::size_t nibble = static_cast<std::size_t>(std::countr_zero(live)) / 4U;
+      const std::size_t coroutine = (word * kCoroutinesPerWord) + nibble;
       return std::unexpected(
           ErrorAt(ProgramErrorCode::CoroutineStateConflict, instruction_index, coroutine));
     }
@@ -76,24 +79,40 @@ ProgramResult<void> ProgramAnalyzer::RequireStoppedCoroutines() const {
 
 ProgramResult<void> ProgramAnalyzer::RequirePrivateResources(bool closing) const {
   if (closing) {
-    for (std::size_t cursor = 0; cursor < state_cursor_count; ++cursor) {
-      if (GetCursorState(state, register_words, cursor) != CursorState::Closed) {
-        return std::unexpected(
-            ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index, cursor));
+    for (std::size_t word = 0; word < cursor_words; ++word) {
+      if (state[register_words + word] != 0U) {
+        std::size_t cursor = word * kCursorsPerWord;
+        for (; cursor < state_cursor_count; ++cursor) {
+          if (GetCursorState(state, register_words, cursor) != CursorState::Closed) {
+            return std::unexpected(
+                ErrorAt(ProgramErrorCode::CursorStateConflict, instruction_index, cursor));
+          }
+        }
       }
     }
   }
-  for (std::size_t capability = 0; capability < capability_count; ++capability) {
-    const std::size_t index = capability_offset + capability;
-    const bool reusable = index >= relation_offset && index < aggregate_offset &&
-                          input.relations[index - relation_offset].relation_purpose ==
-                              RelationPurpose::ReusableMembership;
-    if (reusable && IsMembershipReadinessState(static_cast<CapabilityState>(state[index]))) {
+  for (std::size_t word = 0; word < capability_words; ++word) {
+    const std::uint64_t packed = state[capability_word_offset + word];
+    if (packed == 0U) {
       continue;
     }
-    if (state[index] != 0U && (closing || reusable)) {
-      return std::unexpected(
-          ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index, capability));
+    const std::size_t base_cap = word * kCapabilitiesPerWord;
+    const std::size_t limit_cap = std::min(capability_count, base_cap + kCapabilitiesPerWord);
+    for (std::size_t capability = base_cap; capability < limit_cap; ++capability) {
+      const std::uint64_t raw = (packed >> ((capability - base_cap) * 4U)) & 0xFU;
+      if (raw == 0U) {
+        continue;
+      }
+      const bool reusable = capability >= relation_base && capability < aggregate_base &&
+                            input.relations[capability - relation_base].relation_purpose ==
+                                RelationPurpose::ReusableMembership;
+      if (reusable && IsMembershipReadinessState(static_cast<CapabilityState>(raw))) {
+        continue;
+      }
+      if (closing || reusable) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::CapabilityStateConflict, instruction_index, capability));
+      }
     }
   }
   return {};
@@ -145,59 +164,94 @@ void ProgramAnalyzer::SetRowIdListState(CursorState value) noexcept {
 }
 
 CapabilityState ProgramAnalyzer::SorterState(SorterId sorter) const noexcept {
-  return static_cast<CapabilityState>(state[capability_offset + sorter.value()]);
+  return static_cast<CapabilityState>(
+      GetPackedNibble(state, capability_word_offset, sorter.value()));
 }
 
 void ProgramAnalyzer::SetSorterState(SorterId sorter, CapabilityState value) noexcept {
-  state[capability_offset + sorter.value()] = static_cast<std::uint64_t>(value);
+  SetPackedNibble(state, capability_word_offset, sorter.value(), static_cast<std::uint64_t>(value));
 }
 
 CapabilityState ProgramAnalyzer::TopNState(TopNId top_n) const noexcept {
-  return static_cast<CapabilityState>(state[top_n_offset + top_n.value()]);
+  return static_cast<CapabilityState>(
+      GetPackedNibble(state, capability_word_offset, top_n_base + top_n.value()));
 }
 
 void ProgramAnalyzer::SetTopNState(TopNId top_n, CapabilityState value) noexcept {
-  state[top_n_offset + top_n.value()] = static_cast<std::uint64_t>(value);
+  SetPackedNibble(state, capability_word_offset, top_n_base + top_n.value(),
+                  static_cast<std::uint64_t>(value));
 }
 
 CapabilityState ProgramAnalyzer::HashGroupState(HashGroupId hash_group) const noexcept {
-  return static_cast<CapabilityState>(state[hash_group_offset + hash_group.value()]);
+  return static_cast<CapabilityState>(
+      GetPackedNibble(state, capability_word_offset, hash_group_base + hash_group.value()));
 }
 
 void ProgramAnalyzer::SetHashGroupState(HashGroupId hash_group, CapabilityState value) noexcept {
-  state[hash_group_offset + hash_group.value()] = static_cast<std::uint64_t>(value);
+  SetPackedNibble(state, capability_word_offset, hash_group_base + hash_group.value(),
+                  static_cast<std::uint64_t>(value));
 }
 
 CapabilityState ProgramAnalyzer::HashJoinState(HashJoinId hash_join) const noexcept {
-  return static_cast<CapabilityState>(state[hash_join_offset + hash_join.value()]);
+  return static_cast<CapabilityState>(
+      GetPackedNibble(state, capability_word_offset, hash_join_base + hash_join.value()));
 }
 
 void ProgramAnalyzer::SetHashJoinState(HashJoinId hash_join, CapabilityState value) noexcept {
-  state[hash_join_offset + hash_join.value()] = static_cast<std::uint64_t>(value);
+  SetPackedNibble(state, capability_word_offset, hash_join_base + hash_join.value(),
+                  static_cast<std::uint64_t>(value));
 }
 
 CapabilityState ProgramAnalyzer::RelationState(RelationId relation) const noexcept {
-  return static_cast<CapabilityState>(state[relation_offset + relation.value()]);
+  return static_cast<CapabilityState>(
+      GetPackedNibble(state, capability_word_offset, relation_base + relation.value()));
 }
 
 void ProgramAnalyzer::SetRelationState(RelationId relation, CapabilityState value) noexcept {
-  state[relation_offset + relation.value()] = static_cast<std::uint64_t>(value);
+  SetPackedNibble(state, capability_word_offset, relation_base + relation.value(),
+                  static_cast<std::uint64_t>(value));
 }
 
 AggregateCapabilityState ProgramAnalyzer::AggregateState(AggregateId aggregate) const noexcept {
-  return static_cast<AggregateCapabilityState>(state[aggregate_offset + aggregate.value()]);
+  return static_cast<AggregateCapabilityState>(
+      GetPackedNibble(state, capability_word_offset, aggregate_base + aggregate.value()));
 }
 
 void ProgramAnalyzer::SetAggregateState(AggregateId aggregate,
                                         AggregateCapabilityState value) noexcept {
-  state[aggregate_offset + aggregate.value()] = static_cast<std::uint64_t>(value);
+  SetPackedNibble(state, capability_word_offset, aggregate_base + aggregate.value(),
+                  static_cast<std::uint64_t>(value));
 }
 
 ProgramResult<void> ProgramAnalyzer::Fallthrough() {
   if (instruction_index + 1 >= instruction_count) {
     return std::unexpected(ErrorAt(ProgramErrorCode::FallthroughPastEnd, instruction_index));
   }
-  return MergeState(instruction_index + 1, state, true);
+  const std::size_t target = instruction_index + 1U;
+  if (!BitIsSet(merge_targets, target)) {
+    if (!subroutines.owners.empty() && subroutines.owners[target] != active_scope) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::InvalidSubroutineControl, target));
+    }
+    const std::size_t edge_words = std::max<std::size_t>(state_words, 1U);
+    if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::AnalysisWorkLimitExceeded, target));
+    }
+    processed_edge_words += edge_words;
+    if (!BitIsSet(reachable, target)) {
+      SetBit(reachable, target, true);
+      ++reachable_count;
+    }
+    inline_next = target;
+    return {};
+  }
+  return MergeState(target, state, true);
+}
+
+ProgramResult<void> ProgramAnalyzer::FallthroughAndContinue() {
+  if (instruction_index + 1 >= instruction_count) {
+    return std::unexpected(ErrorAt(ProgramErrorCode::FallthroughPastEnd, instruction_index));
+  }
+  return MergeState(instruction_index + 1U, state, true);
 }
 
 ProgramResult<void> ProgramAnalyzer::RequireOpen(CursorId cursor) const {
@@ -510,7 +564,7 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
       SetWriteCursorStateOf(*target, CursorState::IndexAppend);
     }
     SetSorterState(operation.sorter, CapabilityState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetSorterState(operation.sorter, CapabilityState::Exhausted);
@@ -584,7 +638,7 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
       return result;
     }
     SetTopNState(operation.top_n, CapabilityState::CandidatePending);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetTopNState(operation.top_n, CapabilityState::Writing);
@@ -614,7 +668,7 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
       return result;
     }
     SetTopNState(operation.top_n, CapabilityState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetTopNState(operation.top_n, CapabilityState::Exhausted);
@@ -672,7 +726,7 @@ ProgramResult<void> ProgramAnalyzer::TransferSorterOrTopN(const Operation& opera
       return result;
     }
     SetHashGroupState(operation.hash_group, CapabilityState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetHashGroupState(operation.hash_group, CapabilityState::Exhausted);
@@ -816,7 +870,7 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     if (auto result = RequireRange(operation.first_value, operation.value_count); !result) {
       return result;
     }
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     return MergeState(operation.duplicate_target.value(), state);
@@ -827,7 +881,7 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
     if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
       return result;
     }
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     return MergeState(operation.found_target.value(), state);
@@ -844,7 +898,7 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
       return result;
     }
     SetRelationState(operation.relation, CapabilityState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetRelationState(operation.relation, CapabilityState::Exhausted);
@@ -1107,7 +1161,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
       }
     }
     SetCursorStateOf(operation.cursor, CursorState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
@@ -1125,7 +1179,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
       }
     }
     SetCursorStateOf(operation.cursor, CursorState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
@@ -1160,7 +1214,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
       }
     }
     SetCursorStateOf(operation.cursor, CursorState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
@@ -1213,7 +1267,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
         BitIsSet(state.first(register_words), operation.output.value());
     InitializeRegister(operation.output);
     SetRowIdListState(CursorState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetRegisterDefined(operation.output, output_was_initialized);
@@ -1240,7 +1294,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
@@ -1282,7 +1336,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     }
     SetCursorStateOf(operation.cursor, CursorState::Positioned);
     if constexpr (std::is_same_v<Operation, SeekRelationPrefixInstruction>) {
-      if (auto result = Fallthrough(); !result) {
+      if (auto result = FallthroughAndContinue(); !result) {
         return result;
       }
       SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
@@ -1302,7 +1356,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Positioned);
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
@@ -1314,7 +1368,7 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
       return result;
     }
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
@@ -1391,7 +1445,7 @@ ProgramResult<void> ProgramAnalyzer::TransferMutationOrSchemaOp(const Operation&
         return result;
       }
     }
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     return MergeState(operation.not_found_target.value(), state);
@@ -1526,7 +1580,7 @@ ProgramResult<void> ProgramAnalyzer::TransferMutationOrSchemaOp(const Operation&
     if (auto result = RequirePositioned(operation.cursor); !result) {
       return result;
     }
-    if (auto result = Fallthrough(); !result) {
+    if (auto result = FallthroughAndContinue(); !result) {
       return result;
     }
     SetCursorStateOf(operation.cursor, CursorState::Unpositioned);
@@ -1680,13 +1734,13 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
   } else if constexpr (std::is_same_v<Operation, InitCoroutineInstruction> ||
                        std::is_same_v<Operation, CancelCoroutineInstruction>) {
     const auto& descriptor = input.coroutines[operation.coroutine.value()];
-    const std::size_t slot = coroutine_offset + operation.coroutine.value();
     if constexpr (std::is_same_v<Operation, InitCoroutineInstruction>) {
-      if ((state[slot] & kCoroutineLive) != 0U) {
+      if ((GetPackedNibble(state, coroutine_word_offset, operation.coroutine.value()) &
+           kCoroutineLive) != 0U) {
         return std::unexpected(ErrorAt(ProgramErrorCode::CoroutineStateConflict, instruction_index,
                                        operation.coroutine.value()));
       }
-      state[slot] = kCoroutineLive;
+      SetPackedNibble(state, coroutine_word_offset, operation.coroutine.value(), kCoroutineLive);
     } else {
       for (std::uint32_t child = 0; child < input.coroutines.size(); ++child) {
         if (!ChargeAnalysisWork()) {
@@ -1697,7 +1751,7 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
                                CoroutineId{child})) {
           continue;
         }
-        state[coroutine_offset + child] = kCoroutineNotInitialized;
+        SetPackedNibble(state, coroutine_word_offset, child, kCoroutineNotInitialized);
         const auto& child_descriptor = input.coroutines[child];
         for (std::uint32_t index = 0; index < child_descriptor.output_count; ++index) {
           SetRegisterDefined(RegisterId{child_descriptor.first_output.value() + index}, false);
@@ -1709,8 +1763,8 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
     }
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, ResumeCoroutineInstruction>) {
-    const std::size_t slot = coroutine_offset + operation.coroutine.value();
-    const std::uint64_t phase = state[slot];
+    const std::uint64_t phase =
+        GetPackedNibble(state, coroutine_word_offset, operation.coroutine.value());
     if ((phase & kCoroutineNotInitialized) != 0U || phase == 0U) {
       return std::unexpected(ErrorAt(ProgramErrorCode::UninitializedCoroutine, instruction_index,
                                      operation.coroutine.value()));
@@ -1741,7 +1795,7 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
         SetRegisterDefined(RegisterId{operation.first_destination->value() + index}, false);
       }
     }
-    state[slot] = kCoroutineEnded;
+    SetPackedNibble(state, coroutine_word_offset, operation.coroutine.value(), kCoroutineEnded);
     if (auto exhausted = MergeState(operation.exhausted_target.value(), state); !exhausted) {
       return exhausted;
     }
@@ -1749,7 +1803,7 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
         !BitIsSet(subroutines.yielded, operation.coroutine.value())) {
       return {};
     }
-    state[slot] = kCoroutineLive;
+    SetPackedNibble(state, coroutine_word_offset, operation.coroutine.value(), kCoroutineLive);
     for (std::uint32_t index = 0; index < descriptor.output_count; ++index) {
       SetRegisterDefined(RegisterId{descriptor.first_output.value() + index}, true);
       if (operation.first_destination.has_value()) {
@@ -1876,35 +1930,51 @@ ProgramResult<void> ProgramAnalyzer::MergeState(std::size_t target,
             ErrorAt(ProgramErrorCode::CursorStateConflict, target, cursor_index));
       }
     }
-    for (std::size_t capability = 0; capability < capability_count; ++capability) {
-      const std::size_t index = capability_offset + capability;
-      if (current[index] != incoming[index]) {
-        if (index >= hash_join_offset && index < relation_offset &&
-            IsLookupReadinessState(static_cast<CapabilityState>(current[index])) &&
-            IsLookupReadinessState(static_cast<CapabilityState>(incoming[index]))) {
-          if (current[index] != static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady)) {
-            current[index] = static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady);
+    for (std::size_t word = 0; word < capability_words; ++word) {
+      const std::size_t index = capability_word_offset + word;
+      if (current[index] == incoming[index]) {
+        continue;
+      }
+      const std::uint64_t diff = current[index] ^ incoming[index];
+      const std::size_t base_cap = word * kCapabilitiesPerWord;
+      const std::size_t limit_cap = std::min(capability_count, base_cap + kCapabilitiesPerWord);
+      for (std::size_t capability = base_cap; capability < limit_cap; ++capability) {
+        const std::size_t shift = (capability - base_cap) * 4U;
+        if (((diff >> shift) & 0xFU) == 0U) {
+          continue;
+        }
+        const auto cur_state = static_cast<CapabilityState>((current[index] >> shift) & 0xFU);
+        const auto inc_state = static_cast<CapabilityState>((incoming[index] >> shift) & 0xFU);
+        if (capability >= hash_join_base && capability < relation_base &&
+            IsLookupReadinessState(cur_state) && IsLookupReadinessState(inc_state)) {
+          if (cur_state != CapabilityState::LookupMaybeReady) {
+            current[index] =
+                (current[index] & ~(std::uint64_t{0xFU} << shift)) |
+                (static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady) << shift);
             changed = true;
           }
           continue;
         }
-        if (index >= relation_offset && index < aggregate_offset &&
-            input.relations[index - relation_offset].relation_purpose == RelationPurpose::Lookup &&
-            IsLookupReadinessState(static_cast<CapabilityState>(current[index])) &&
-            IsLookupReadinessState(static_cast<CapabilityState>(incoming[index]))) {
-          if (current[index] != static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady)) {
-            current[index] = static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady);
+        if (capability >= relation_base && capability < aggregate_base &&
+            input.relations[capability - relation_base].relation_purpose ==
+                RelationPurpose::Lookup &&
+            IsLookupReadinessState(cur_state) && IsLookupReadinessState(inc_state)) {
+          if (cur_state != CapabilityState::LookupMaybeReady) {
+            current[index] =
+                (current[index] & ~(std::uint64_t{0xFU} << shift)) |
+                (static_cast<std::uint64_t>(CapabilityState::LookupMaybeReady) << shift);
             changed = true;
           }
           continue;
         }
-        if (index >= relation_offset && index < aggregate_offset &&
-            input.relations[index - relation_offset].relation_purpose ==
+        if (capability >= relation_base && capability < aggregate_base &&
+            input.relations[capability - relation_base].relation_purpose ==
                 RelationPurpose::ReusableMembership &&
-            IsMembershipReadinessState(static_cast<CapabilityState>(current[index])) &&
-            IsMembershipReadinessState(static_cast<CapabilityState>(incoming[index]))) {
-          if (current[index] != static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady)) {
-            current[index] = static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady);
+            IsMembershipReadinessState(cur_state) && IsMembershipReadinessState(inc_state)) {
+          if (cur_state != CapabilityState::MembershipMaybeReady) {
+            current[index] =
+                (current[index] & ~(std::uint64_t{0xFU} << shift)) |
+                (static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady) << shift);
             changed = true;
           }
           continue;
@@ -1913,8 +1983,8 @@ ProgramResult<void> ProgramAnalyzer::MergeState(std::size_t target,
             ErrorAt(ProgramErrorCode::CapabilityStateConflict, target, capability));
       }
     }
-    for (std::size_t coroutine = 0; coroutine < input.coroutines.size(); ++coroutine) {
-      const std::size_t index = coroutine_offset + coroutine;
+    for (std::size_t word = 0; word < coroutine_state_words; ++word) {
+      const std::size_t index = coroutine_word_offset + word;
       const auto merged = current[index] | incoming[index];
       if (merged != current[index]) {
         current[index] = merged;
@@ -1953,13 +2023,13 @@ ProgramResult<void> ProgramAnalyzer::EnterScope() {
   if (active_scope != main_scope) {
     for (std::size_t relation = 0; relation < input.relations.size(); ++relation) {
       if (input.relations[relation].relation_purpose == RelationPurpose::ReusableMembership) {
-        StateAt(entry)[relation_offset + relation] =
-            static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady);
+        SetPackedNibble(StateAt(entry), capability_word_offset, relation_base + relation,
+                        static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady));
       }
     }
   }
   for (std::size_t coroutine = 0; coroutine < input.coroutines.size(); ++coroutine) {
-    StateAt(entry)[coroutine_offset + coroutine] = kCoroutineNotInitialized;
+    SetPackedNibble(StateAt(entry), coroutine_word_offset, coroutine, kCoroutineNotInitialized);
   }
   ++reachable_count;
   SetBit(reachable, entry, true);
@@ -2000,8 +2070,15 @@ ProgramResult<void> ProgramAnalyzer::RunWorklist() {
     }
     state = scratch;
 
-    if (auto transferred = StepInstruction(); !transferred) {
-      return std::unexpected(transferred.error());
+    while (true) {
+      inline_next = kNoInlineNext;
+      if (auto transferred = StepInstruction(); !transferred) {
+        return std::unexpected(transferred.error());
+      }
+      if (inline_next == kNoInlineNext) {
+        break;
+      }
+      instruction_index = inline_next;
     }
     if (worklist_size == 0U) {
       if (active_scope != main_scope && !BitIsSet(subroutines.returned, active_scope)) {

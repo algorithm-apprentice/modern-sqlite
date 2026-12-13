@@ -132,5 +132,53 @@ TEST(CompilerContinuation, ReturnedFramesKeepOwnershipUntilTheirCallerReleasesTh
   EXPECT_EQ((std::array<int, 4>{2, 1, 0, 0}), released);
 }
 
+TEST(CompilerContinuation, SmallBufferHandlesInlineOverflowCopyMoveAndNonDefaultElements) {
+  struct ExplicitId {
+    std::uint32_t value;
+    constexpr explicit ExplicitId(std::uint32_t v) noexcept : value(v) {}
+    constexpr bool operator==(const ExplicitId&) const noexcept = default;
+  };
+  compiler_detail::SmallBuffer<ExplicitId, 4U> ids;
+  EXPECT_TRUE(ids.empty());
+  for (std::uint32_t i = 0; i < 4U; ++i) {
+    ids.emplace_back(i + 10U);
+  }
+  EXPECT_EQ(4U, ids.size());
+  EXPECT_EQ(4U, ids.capacity());
+  const auto inline_copy = ids;
+  EXPECT_EQ(4U, inline_copy.size());
+  EXPECT_EQ(ExplicitId{13U}, inline_copy[3]);
+
+  auto inline_moved = std::move(ids);
+  EXPECT_TRUE(ids.empty());
+  EXPECT_EQ(4U, inline_moved.size());
+  EXPECT_EQ(ExplicitId{10U}, inline_moved[0]);
+
+  // Spill beyond inline capacity into heap storage.
+  for (std::uint32_t i = 4U; i < 12U; ++i) {
+    inline_moved.push_back(ExplicitId{i + 10U});
+  }
+  EXPECT_EQ(12U, inline_moved.size());
+  EXPECT_GE(inline_moved.capacity(), 12U);
+  for (std::uint32_t i = 0; i < 12U; ++i) {
+    EXPECT_EQ(ExplicitId{i + 10U}, inline_moved[i]);
+  }
+
+  auto heap_copy = inline_moved;
+  EXPECT_EQ(12U, heap_copy.size());
+  EXPECT_EQ(ExplicitId{21U}, heap_copy[11]);
+
+  auto heap_moved = std::move(inline_moved);
+  EXPECT_TRUE(inline_moved.empty());
+  EXPECT_EQ(12U, heap_moved.size());
+  EXPECT_EQ(ExplicitId{21U}, heap_moved[11]);
+
+  const std::array<ExplicitId, 3U> src{ExplicitId{1U}, ExplicitId{2U}, ExplicitId{3U}};
+  compiler_detail::SmallBuffer<ExplicitId, 4U> assigned;
+  assigned.assign_range(src);
+  EXPECT_EQ(3U, assigned.size());
+  EXPECT_EQ(ExplicitId{2U}, assigned[1]);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -38,7 +38,6 @@ PlanLowerer::PlanLowerer(PhysicalQueryView plan, ProgramLimits limits,
       collation_symbols_(state.collation_symbols),
       function_symbols_(state.function_symbols),
       aggregate_function_symbols_(state.aggregate_function_symbols),
-      symbol_names_(state.symbol_names),
       binary_symbol_(state.binary_symbol) {
   if (!bound_select_->query_cores().empty()) {
     if (const auto* core = std::get_if<BoundSelectCore>(&bound_select_->query_cores().front());
@@ -65,7 +64,6 @@ PlanLowerer::PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
       collation_symbols_(state.collation_symbols),
       function_symbols_(state.function_symbols),
       aggregate_function_symbols_(state.aggregate_function_symbols),
-      symbol_names_(state.symbol_names),
       binary_symbol_(state.binary_symbol) {
   statement_.write_statement = true;
   if (const BoundSelect* owner = plan.logical_plan().query_owner(); owner != nullptr) {
@@ -272,24 +270,52 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
     return false;
   }
   const std::size_t nested_count = owner->query_count() - 1U;
+  bool any_active = false;
+  for (std::size_t index = 0; index < nested_count; ++index) {
+    const BoundQuery& q = owner->query(BoundQueryId{static_cast<std::uint32_t>(index + 1U)});
+    if (!q.elided && !q.decorrelation_helper) {
+      any_active = true;
+      break;
+    }
+  }
+  if (!any_active) {
+    return false;
+  }
   auto& children = statement_.query_frames;
   children.reserve(nested_count);
   statement_.subqueries.resize(nested_count);
 
   // Determine active nested queries: skip elided queries, skip correlated originals when
   // decorrelation is selected, and skip unused decorrelation helper queries.
-  std::vector<bool> active(nested_count, true);
-  std::vector<bool> active_helper(nested_count, false);
+  std::uint64_t inline_active = 0U;
+  std::uint64_t inline_helper = 0U;
+  std::vector<std::uint8_t> overflow_active;
+  std::vector<std::uint8_t> overflow_helper;
+  if (nested_count > 64U) {
+    overflow_active.assign(nested_count, 0U);
+    overflow_helper.assign(nested_count, 0U);
+  }
+  const auto set_flag = [](std::uint64_t& mask, std::vector<std::uint8_t>& overflow,
+                           std::size_t idx, bool value) noexcept {
+    if (idx < 64U) {
+      if (value) {
+        mask |= std::uint64_t{1U} << idx;
+      } else {
+        mask &= ~(std::uint64_t{1U} << idx);
+      }
+    } else {
+      overflow[idx] = value ? std::uint8_t{1U} : std::uint8_t{0U};
+    }
+  };
+  const auto get_flag = [](std::uint64_t mask, const std::vector<std::uint8_t>& overflow,
+                           std::size_t idx) noexcept -> bool {
+    return idx < 64U ? ((mask & (std::uint64_t{1U} << idx)) != 0U) : (overflow[idx] != 0U);
+  };
   std::vector<BoundQueryId> decorrelated_queries;
   for (std::size_t index = 0; index < nested_count; ++index) {
     const BoundQueryId id{static_cast<std::uint32_t>(index + 1U)};
     const BoundQuery& q = owner->query(id);
-    if (q.elided) {
-      active[index] = false;
-      continue;
-    }
-    if (q.decorrelation_helper) {
-      active[index] = false;
+    if (q.elided || q.decorrelation_helper) {
       continue;
     }
     if (q.decorrelated.has_value() && read_owner_ != nullptr &&
@@ -298,14 +324,15 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
       if (bq_id.value() == 0U || bq_id.value() > nested_count) {
         return std::unexpected(InternalFailure("decorrelated build query id is out of range"));
       }
-      active[index] = false;
-      active_helper[bq_id.value() - 1U] = true;
+      set_flag(inline_helper, overflow_helper, bq_id.value() - 1U, true);
       decorrelated_queries.push_back(id);
+      continue;
     }
+    set_flag(inline_active, overflow_active, index, true);
   }
   for (std::size_t index = 0; index < nested_count; ++index) {
-    if (active_helper[index]) {
-      active[index] = true;
+    if (get_flag(inline_helper, overflow_helper, index)) {
+      set_flag(inline_active, overflow_active, index, true);
     }
   }
 
@@ -335,7 +362,7 @@ LoweringResult<bool> PlanLowerer::PrepareSubqueryFrames() {
   bool snapshot = false;
   for (std::size_t index = 0; index < nested_count; ++index) {
     const BoundQueryId id{static_cast<std::uint32_t>(index + 1U)};
-    if (!active[index]) {
+    if (!get_flag(inline_active, overflow_active, index)) {
       children.push_back(nullptr);
       continue;
     }
@@ -456,31 +483,70 @@ LoweringResult<void> PlanLowerer::PrepareMutationQueries() {
 }
 
 LoweringResult<void> PlanLowerer::CreateStatementBuilder(CatalogVersion version) {
-  auto created = ConvertProgramResult(ProgramBuilder::Create(
-                                          SchemaVersionRequirement{
-                                              .schema_cookie = version.schema_cookie,
-                                              .generation = version.generation,
-                                          },
-                                          ProgramResourceCounts{
-                                              .registers = 0,
-                                              .parameters = parameter_count_,
-                                          },
-                                          limits_),
-                                      "unable to create bytecode builder");
+  auto created = ProgramBuilder::Create(
+      SchemaVersionRequirement{
+          .schema_cookie = version.schema_cookie,
+          .generation = version.generation,
+      },
+      ProgramResourceCounts{
+          .registers = 0,
+          .parameters = parameter_count_,
+      },
+      limits_);
   if (!created.has_value()) {
-    return std::unexpected(std::move(created.error()));
+    return std::unexpected(ProgramFailure(created.error(), "unable to create bytecode builder"));
   }
-  auto registers = ConvertProgramResult(created->AllocateRegisters(register_count_),
-                                        "unable to allocate initial bytecode registers");
-  if (!registers.has_value()) {
-    return std::unexpected(std::move(registers.error()));
+  if (auto registers = created->AllocateRegisters(register_count_); !registers.has_value()) {
+    return std::unexpected(
+        ProgramFailure(registers.error(), "unable to allocate initial bytecode registers"));
   }
   const std::size_t est_insns = std::clamp<std::size_t>(
       16U + (expressions_.size() * 5U) + (static_cast<std::size_t>(register_count_) * 3U), 16U,
       256U);
   const std::size_t est_labels = std::clamp<std::size_t>(est_insns / 5U, 4U, 48U);
-  created->HintEmissionCapacity(
-      EmissionCapacityHint{.instructions = est_insns, .labels = est_labels});
+  std::size_t est_constants = 0U;
+  for (const BoundExpression& expression : expressions_) {
+    if (std::holds_alternative<BoundLiteralExpression>(expression.payload) ||
+        std::holds_alternative<BoundLiteralTokenExpression>(expression.payload)) {
+      ++est_constants;
+    }
+  }
+  const std::size_t est_symbols =
+      collations_.size() + functions_.size() + aggregate_functions_.size();
+  std::size_t est_cursors = 0U;
+  std::size_t est_write_cursors = 0U;
+  if (bound_select_ != nullptr) {
+    est_cursors = bound_select_->table_sources().size();
+    if (index_scan_ != nullptr && !index_scan_->covering) {
+      ++est_cursors;
+    }
+    for (const StreamingCorePlan& core : streaming_cores_) {
+      for (const JoinedSourcePlan& joined : core.joined_sources) {
+        if (joined.access != nullptr) {
+          if (const auto* idx = std::get_if<PhysicalIndexScanNode>(&joined.access->payload);
+              idx != nullptr && !idx->covering) {
+            ++est_cursors;
+          }
+        }
+      }
+    }
+  } else if (bound_insert_ != nullptr) {
+    est_write_cursors = 1U + bound_insert_->target().indexes.size();
+  } else if (bound_update_ != nullptr) {
+    est_cursors = 1U;
+    est_write_cursors = 1U + bound_update_->target().indexes.size();
+  } else if (bound_delete_ != nullptr) {
+    est_cursors = 1U;
+    est_write_cursors = 1U + bound_delete_->target().indexes.size();
+  }
+  created->HintEmissionCapacity(EmissionCapacityHint{
+      .instructions = est_insns,
+      .labels = est_labels,
+      .constants = est_constants,
+      .symbols = est_symbols,
+      .cursors = est_cursors,
+      .write_cursors = est_write_cursors,
+  });
   builder_.emplace(std::move(*created));
   return {};
 }

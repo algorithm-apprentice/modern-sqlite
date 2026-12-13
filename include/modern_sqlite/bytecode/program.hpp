@@ -1,6 +1,8 @@
 #ifndef MODERN_SQLITE_BYTECODE_PROGRAM_HPP_
 #define MODERN_SQLITE_BYTECODE_PROGRAM_HPP_
 
+#include <array>
+#include <cassert>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -1920,6 +1922,11 @@ class BytecodeProgram final {
   [[nodiscard]] std::optional<CoroutineId> coroutine_owner(AggregateId id) const noexcept;
 
  private:
+  friend class ProgramBuilder;
+
+  [[nodiscard]] static ProgramResult<BytecodeProgram> CreateFromBuilder(
+      ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity);
+
   BytecodeProgram(ProgramInput input, ProgramVerificationMetrics metrics,
                   std::vector<std::optional<CursorId>> relation_borrowers,
                   std::vector<std::optional<std::uint32_t>> coroutine_ownership) noexcept
@@ -1953,6 +1960,10 @@ class Label final {
 struct EmissionCapacityHint {
   std::size_t instructions = 0;
   std::size_t labels = 0;
+  std::size_t constants = 0;
+  std::size_t symbols = 0;
+  std::size_t cursors = 0;
+  std::size_t write_cursors = 0;
 };
 
 class ProgramBuilder final {
@@ -2002,6 +2013,7 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<void> ReserveInstructionCapacity(std::size_t count);
   [[nodiscard]] ProgramResult<void> ReserveLabelCapacity(std::size_t count);
   void HintEmissionCapacity(EmissionCapacityHint hint);
+  [[nodiscard]] std::span<const std::string> symbols() const noexcept { return input_.symbols; }
 
   [[nodiscard]] ProgramResult<Label> CreateLabel();
   [[nodiscard]] ProgramResult<void> BindLabel(Label label);
@@ -2136,14 +2148,27 @@ class ProgramBuilder final {
                                                                  Label target0, Label target1,
                                                                  Label target2);
   [[nodiscard]] ProgramResult<void> ReserveOwnedBytes(std::size_t bytes) noexcept;
+  void ReserveLabelAddresses(std::size_t count);
+  void PushLabelAddress(std::size_t address);
+  void ReserveLabelPatches(std::size_t count);
+  void PushLabelPatch(LabelPatch patch);
+
+  static constexpr std::size_t kInlineLabelPatches = 24U;
+  static constexpr std::size_t kInlineLabelAddresses = 16U;
 
   std::uint64_t owner_;
   ProgramLimits limits_;
   std::size_t owned_bytes_ = 0;
   bool reserved_instruction_capacity_ = false;
   ProgramInput input_;
+  std::array<LabelPatch, kInlineLabelPatches> inline_label_patches_{};
   std::vector<LabelPatch> label_patches_;
+  std::size_t label_patch_count_ = 0U;
+  bool label_patches_on_heap_ = false;
+  std::array<std::size_t, kInlineLabelAddresses> inline_label_addresses_{};
   std::vector<std::size_t> label_addresses_;
+  std::size_t label_address_count_ = 0U;
+  bool label_addresses_on_heap_ = false;
   std::vector<PendingSubroutine> subroutine_regions_;
   std::vector<PendingCoroutine> coroutine_regions_;
 };

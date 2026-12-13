@@ -11,9 +11,11 @@ using bytecode_detail::CheckedAdd;
 using bytecode_detail::CheckedMultiply;
 using bytecode_detail::CheckExecutionMetadata;
 using bytecode_detail::CheckInstructions;
+using bytecode_detail::CheckResultColumnsTextAndMetadata;
 using bytecode_detail::CheckTextAndMetadata;
 using bytecode_detail::CloneProgramInput;
 using bytecode_detail::ComputeOwnedBytes;
+using bytecode_detail::ComputeOwnedBytesSummary;
 using bytecode_detail::CoroutineContains;
 using bytecode_detail::DynamicValueBytes;
 using bytecode_detail::ErrorAt;
@@ -25,6 +27,7 @@ using bytecode_detail::kUnboundLabel;
 using bytecode_detail::MakeProgramError;
 using bytecode_detail::NormalizeRequiresDatabaseSnapshot;
 using bytecode_detail::OwnedByteMeasure;
+using bytecode_detail::OwnedBytesSummary;
 using bytecode_detail::ProgramAnalysis;
 using bytecode_detail::ReserveBuilderAppend;
 
@@ -547,18 +550,9 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckExecutionMetadata(input); !checked) {
     return std::unexpected(checked.error());
   }
-  // RetainedCapacity >= LogicalSize for all vectors and strings; only Text/Blob constants can have
-  // LogicalSize > RetainedCapacity (inline 1-15B storage or borrowed views report 0 owned
-  // capacity).
-  auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::RetainedCapacity);
-  const bool check_logical =
-      !owned_bytes || std::ranges::any_of(input.constants, [](const SqlValue& value) noexcept {
-        return value.type() == SqlValueType::Text || value.type() == SqlValueType::Blob;
-      });
-  if (check_logical) {
-    if (auto logical = ComputeOwnedBytes(input, limits, OwnedByteMeasure::LogicalSize); !logical) {
-      return std::unexpected(logical.error());
-    }
+  const OwnedBytesSummary owned = ComputeOwnedBytesSummary(input, limits);
+  if (!owned.logical_ok) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
   if (auto checked = CheckTextAndMetadata(input); !checked) {
     return std::unexpected(checked.error());
@@ -569,12 +563,74 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, Pro
   if (auto checked = CheckInstructions(input); !checked) {
     return std::unexpected(checked.error());
   }
-  if (!owned_bytes) {
-    return std::unexpected(owned_bytes.error());
+  if (!owned.retained_ok) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
   }
 
   NormalizeRequiresDatabaseSnapshot(input);
-  auto verified = AnalyzeProgram(input, limits, *owned_bytes);
+  auto verified = AnalyzeProgram(input, limits, owned.retained);
+  if (!verified) {
+    return std::unexpected(verified.error());
+  }
+  return BytecodeProgram(std::move(input), verified->metrics,
+                         std::move(verified->relation_borrowers),
+                         std::move(verified->coroutine_ownership));
+}
+
+ProgramResult<BytecodeProgram> BytecodeProgram::CreateFromBuilder(
+    ProgramInput&& input, ProgramLimits limits, bool reserved_instruction_capacity) {
+  if (auto checked = CheckCounts(input, limits); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckExecutionMetadata(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const auto shrink_vec = []<typename T>(std::vector<T>& vec) {
+    if (vec.capacity() > vec.size()) {
+      std::vector<T> exact;
+      exact.reserve(vec.size());
+      exact.insert(exact.end(), std::make_move_iterator(vec.begin()),
+                   std::make_move_iterator(vec.end()));
+      vec = std::move(exact);
+    }
+  };
+  if (reserved_instruction_capacity || !input.coroutines.empty()) {
+    shrink_vec(input.instructions);
+    if (!input.coroutines.empty()) {
+      shrink_vec(input.constants);
+      shrink_vec(input.symbols);
+      shrink_vec(input.cursors);
+      shrink_vec(input.write_cursors);
+    }
+  }
+  OwnedBytesSummary owned = ComputeOwnedBytesSummary(input, limits);
+  if (!owned.logical_ok) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+  }
+  if (!owned.retained_ok) {
+    shrink_vec(input.instructions);
+    shrink_vec(input.constants);
+    shrink_vec(input.symbols);
+    shrink_vec(input.cursors);
+    shrink_vec(input.write_cursors);
+    owned = ComputeOwnedBytesSummary(input, limits);
+  }
+  // ProgramBuilder::AddSymbol already validated every symbol via IsValidText.
+  if (auto checked = CheckResultColumnsTextAndMetadata(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckDescriptors(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckInstructions(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (!owned.retained_ok) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::OwnedBytesLimitExceeded));
+  }
+
+  NormalizeRequiresDatabaseSnapshot(input);
+  auto verified = AnalyzeProgram(input, limits, owned.retained);
   if (!verified) {
     return std::unexpected(verified.error());
   }
@@ -723,9 +779,24 @@ ProgramBuilder::ProgramBuilder(ProgramBuilder&& other) noexcept
       reserved_instruction_capacity_(std::exchange(other.reserved_instruction_capacity_, false)),
       input_(std::move(other.input_)),
       label_patches_(std::move(other.label_patches_)),
+      label_patch_count_(std::exchange(other.label_patch_count_, 0U)),
+      label_patches_on_heap_(std::exchange(other.label_patches_on_heap_, false)),
       label_addresses_(std::move(other.label_addresses_)),
+      label_address_count_(std::exchange(other.label_address_count_, 0U)),
+      label_addresses_on_heap_(std::exchange(other.label_addresses_on_heap_, false)),
       subroutine_regions_(std::move(other.subroutine_regions_)),
-      coroutine_regions_(std::move(other.coroutine_regions_)) {}
+      coroutine_regions_(std::move(other.coroutine_regions_)) {
+  if (!label_patches_on_heap_) {
+    for (std::size_t i = 0; i < label_patch_count_; ++i) {
+      inline_label_patches_[i] = other.inline_label_patches_[i];
+    }
+  }
+  if (!label_addresses_on_heap_) {
+    for (std::size_t i = 0; i < label_address_count_; ++i) {
+      inline_label_addresses_[i] = other.inline_label_addresses_[i];
+    }
+  }
+}
 
 ProgramBuilder& ProgramBuilder::operator=(ProgramBuilder&& other) noexcept {
   if (this != &other) {
@@ -735,11 +806,87 @@ ProgramBuilder& ProgramBuilder::operator=(ProgramBuilder&& other) noexcept {
     reserved_instruction_capacity_ = std::exchange(other.reserved_instruction_capacity_, false);
     input_ = std::move(other.input_);
     label_patches_ = std::move(other.label_patches_);
+    label_patch_count_ = std::exchange(other.label_patch_count_, 0U);
+    label_patches_on_heap_ = std::exchange(other.label_patches_on_heap_, false);
+    if (!label_patches_on_heap_) {
+      for (std::size_t i = 0; i < label_patch_count_; ++i) {
+        inline_label_patches_[i] = other.inline_label_patches_[i];
+      }
+    }
     label_addresses_ = std::move(other.label_addresses_);
+    label_address_count_ = std::exchange(other.label_address_count_, 0U);
+    label_addresses_on_heap_ = std::exchange(other.label_addresses_on_heap_, false);
+    if (!label_addresses_on_heap_) {
+      for (std::size_t i = 0; i < label_address_count_; ++i) {
+        inline_label_addresses_[i] = other.inline_label_addresses_[i];
+      }
+    }
     subroutine_regions_ = std::move(other.subroutine_regions_);
     coroutine_regions_ = std::move(other.coroutine_regions_);
   }
   return *this;
+}
+
+void ProgramBuilder::ReserveLabelAddresses(std::size_t count) {
+  if (!label_addresses_on_heap_) {
+    if (count <= kInlineLabelAddresses) {
+      return;
+    }
+    label_addresses_.reserve(count);
+    label_addresses_.insert(
+        label_addresses_.end(), inline_label_addresses_.begin(),
+        inline_label_addresses_.begin() + static_cast<std::ptrdiff_t>(label_address_count_));
+    label_addresses_on_heap_ = true;
+    return;
+  }
+  if (count > label_addresses_.capacity()) {
+    label_addresses_.reserve(count);
+  }
+}
+
+void ProgramBuilder::PushLabelAddress(std::size_t address) {
+  if (!label_addresses_on_heap_ && label_address_count_ < kInlineLabelAddresses) {
+    inline_label_addresses_[label_address_count_++] = address;
+    return;
+  }
+  if (!label_addresses_on_heap_) {
+    ReserveLabelAddresses(kInlineLabelAddresses * 2U);
+  } else {
+    ReserveBuilderAppend(label_addresses_);
+  }
+  label_addresses_.push_back(address);
+  label_address_count_ = label_addresses_.size();
+}
+
+void ProgramBuilder::ReserveLabelPatches(std::size_t count) {
+  if (!label_patches_on_heap_) {
+    if (count <= kInlineLabelPatches) {
+      return;
+    }
+    label_patches_.reserve(count);
+    label_patches_.insert(
+        label_patches_.end(), inline_label_patches_.begin(),
+        inline_label_patches_.begin() + static_cast<std::ptrdiff_t>(label_patch_count_));
+    label_patches_on_heap_ = true;
+    return;
+  }
+  if (count > label_patches_.capacity()) {
+    label_patches_.reserve(count);
+  }
+}
+
+void ProgramBuilder::PushLabelPatch(LabelPatch patch) {
+  if (!label_patches_on_heap_ && label_patch_count_ < kInlineLabelPatches) {
+    inline_label_patches_[label_patch_count_++] = patch;
+    return;
+  }
+  if (!label_patches_on_heap_) {
+    ReserveLabelPatches(kInlineLabelPatches * 2U);
+  } else {
+    ReserveBuilderAppend(label_patches_);
+  }
+  label_patches_.push_back(patch);
+  label_patch_count_ = label_patches_.size();
 }
 
 ProgramResult<ProgramBuilder> ProgramBuilder::Create(SchemaVersionRequirement schema_version,
@@ -1273,7 +1420,7 @@ ProgramResult<void> ProgramBuilder::ReserveLabelCapacity(std::size_t count) {
       count > label_addresses_.max_size()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::LabelLimitExceeded));
   }
-  label_addresses_.reserve(count);
+  ReserveLabelAddresses(count);
   return {};
 }
 
@@ -1290,25 +1437,36 @@ void ProgramBuilder::HintEmissionCapacity(EmissionCapacityHint hint) {
   }
   const std::size_t label_cap = std::min({hint.labels, limits_.maximum_labels,
                                           std::size_t{std::numeric_limits<std::uint32_t>::max()}});
-  if (label_cap > label_addresses_.capacity()) {
-    label_addresses_.reserve(label_cap);
-  }
-  if (label_cap > label_patches_.capacity()) {
-    label_patches_.reserve(label_cap);
-  }
+  ReserveLabelAddresses(label_cap);
+  ReserveLabelPatches(label_cap);
+  const std::size_t reserve_budget = limits_.maximum_owned_bytes / 4U;
+  const auto reserve_exact = [&]<typename T>(std::vector<T>& vec, std::size_t requested,
+                                             std::size_t max_count) {
+    if (requested == 0U || requested <= vec.capacity()) {
+      return;
+    }
+    const std::size_t capped = std::min({requested, max_count, reserve_budget / sizeof(T),
+                                         std::size_t{std::numeric_limits<std::uint32_t>::max()}});
+    if (capped > vec.capacity()) {
+      vec.reserve(capped);
+    }
+  };
+  reserve_exact(input_.constants, hint.constants, limits_.maximum_constants);
+  reserve_exact(input_.symbols, hint.symbols, limits_.maximum_symbols);
+  reserve_exact(input_.cursors, hint.cursors, limits_.maximum_cursors);
+  reserve_exact(input_.write_cursors, hint.write_cursors, limits_.maximum_cursors);
 }
 
 ProgramResult<Label> ProgramBuilder::CreateLabel() {
   if (auto usable = CheckUsable(); !usable) {
     return std::unexpected(usable.error());
   }
-  if (label_addresses_.size() >= limits_.maximum_labels ||
-      label_addresses_.size() >= std::numeric_limits<std::uint32_t>::max()) {
+  if (label_address_count_ >= limits_.maximum_labels ||
+      label_address_count_ >= std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::LabelLimitExceeded));
   }
-  ReserveBuilderAppend(label_addresses_);
-  label_addresses_.push_back(kUnboundLabel);
-  return Label(owner_, static_cast<std::uint32_t>(label_addresses_.size() - 1));
+  PushLabelAddress(kUnboundLabel);
+  return Label(owner_, static_cast<std::uint32_t>(label_address_count_ - 1U));
 }
 
 ProgramResult<void> ProgramBuilder::CheckUsable() const noexcept {
@@ -1325,7 +1483,7 @@ ProgramResult<void> ProgramBuilder::CheckLabel(Label label) const noexcept {
   if (label.owner_ != owner_) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::ForeignLabel));
   }
-  if (label.index_ >= label_addresses_.size()) {
+  if (label.index_ >= label_address_count_) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidLabel));
   }
   return {};
@@ -1335,10 +1493,12 @@ ProgramResult<void> ProgramBuilder::BindLabel(Label label) {
   if (auto checked = CheckLabel(label); !checked) {
     return checked;
   }
-  if (label_addresses_[label.index_] != kUnboundLabel) {
+  std::size_t& slot = label_addresses_on_heap_ ? label_addresses_[label.index_]
+                                               : inline_label_addresses_[label.index_];
+  if (slot != kUnboundLabel) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::LabelAlreadyBound));
   }
-  label_addresses_[label.index_] = input_.instructions.size();
+  slot = input_.instructions.size();
   return {};
 }
 
@@ -1369,12 +1529,20 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched(Instruction inst
   if (auto checked = CheckLabel(target); !checked) {
     return std::unexpected(checked.error());
   }
-  ReserveBuilderAppend(label_patches_);
+  if (label_patch_count_ + 1U > kInlineLabelPatches) {
+    const std::size_t cap =
+        label_patches_on_heap_ ? label_patches_.capacity() : kInlineLabelPatches;
+    if (cap < label_patch_count_ + 1U) {
+      const std::size_t max_size = label_patches_.max_size();
+      const std::size_t doubled = cap > max_size / 2U ? max_size : cap * 2U;
+      ReserveLabelPatches(std::max<std::size_t>(label_patch_count_ + 1U, doubled));
+    }
+  }
   auto addr = AppendInstruction(instruction);
   if (!addr) {
     return addr;
   }
-  label_patches_.push_back(LabelPatch{
+  PushLabelPatch(LabelPatch{
       .instruction_index = addr->value(),
       .label_index = target.index_,
       .slot = 0U,
@@ -1390,17 +1558,22 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched2(Instruction ins
   if (auto checked = CheckLabel(target1); !checked) {
     return std::unexpected(checked.error());
   }
-  if (label_patches_.capacity() < label_patches_.size() + 2U) {
-    label_patches_.reserve(
-        std::max<std::size_t>(label_patches_.size() + 2U, label_patches_.capacity() * 2U));
+  if (label_patch_count_ + 2U > kInlineLabelPatches) {
+    const std::size_t cap =
+        label_patches_on_heap_ ? label_patches_.capacity() : kInlineLabelPatches;
+    if (cap < label_patch_count_ + 2U) {
+      const std::size_t max_size = label_patches_.max_size();
+      const std::size_t doubled = cap > max_size / 2U ? max_size : cap * 2U;
+      ReserveLabelPatches(std::max<std::size_t>(label_patch_count_ + 2U, doubled));
+    }
   }
   auto addr = AppendInstruction(instruction);
   if (!addr) {
     return addr;
   }
-  label_patches_.push_back(
+  PushLabelPatch(
       LabelPatch{.instruction_index = addr->value(), .label_index = target0.index_, .slot = 0U});
-  label_patches_.push_back(
+  PushLabelPatch(
       LabelPatch{.instruction_index = addr->value(), .label_index = target1.index_, .slot = 1U});
   return addr;
 }
@@ -1413,19 +1586,24 @@ ProgramResult<InstructionAddress> ProgramBuilder::AppendPatched3(Instruction ins
       return std::unexpected(checked.error());
     }
   }
-  if (label_patches_.capacity() < label_patches_.size() + 3U) {
-    label_patches_.reserve(
-        std::max<std::size_t>(label_patches_.size() + 3U, label_patches_.capacity() * 2U));
+  if (label_patch_count_ + 3U > kInlineLabelPatches) {
+    const std::size_t cap =
+        label_patches_on_heap_ ? label_patches_.capacity() : kInlineLabelPatches;
+    if (cap < label_patch_count_ + 3U) {
+      const std::size_t max_size = label_patches_.max_size();
+      const std::size_t doubled = cap > max_size / 2U ? max_size : cap * 2U;
+      ReserveLabelPatches(std::max<std::size_t>(label_patch_count_ + 3U, doubled));
+    }
   }
   auto addr = AppendInstruction(instruction);
   if (!addr) {
     return addr;
   }
-  label_patches_.push_back(
+  PushLabelPatch(
       LabelPatch{.instruction_index = addr->value(), .label_index = target0.index_, .slot = 0U});
-  label_patches_.push_back(
+  PushLabelPatch(
       LabelPatch{.instruction_index = addr->value(), .label_index = target1.index_, .slot = 1U});
-  label_patches_.push_back(
+  PushLabelPatch(
       LabelPatch{.instruction_index = addr->value(), .label_index = target2.index_, .slot = 2U});
   return addr;
 }
@@ -1840,12 +2018,16 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
     return std::unexpected(usable.error());
   }
   const std::size_t instruction_count = input_.instructions.size();
-  for (std::size_t index = 0; index < label_addresses_.size(); ++index) {
-    if (label_addresses_[index] == kUnboundLabel) {
+  const std::span<const std::size_t> label_addrs =
+      label_addresses_on_heap_
+          ? std::span<const std::size_t>{label_addresses_}
+          : std::span<const std::size_t>{inline_label_addresses_.data(), label_address_count_};
+  for (std::size_t index = 0; index < label_addrs.size(); ++index) {
+    if (label_addrs[index] == kUnboundLabel) {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::UnboundLabel, ProgramError::kNoInstruction, index));
     }
-    if (label_addresses_[index] >= instruction_count) {
+    if (label_addrs[index] >= instruction_count) {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::LabelTargetOutOfRange, ProgramError::kNoInstruction, index));
     }
@@ -1866,7 +2048,7 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
   }
 
   const auto target_addr = [&](std::uint32_t label_index) noexcept {
-    return InstructionAddress(static_cast<std::uint32_t>(label_addresses_[label_index]));
+    return InstructionAddress(static_cast<std::uint32_t>(label_addrs[label_index]));
   };
   if (!subroutine_regions_.empty()) {
     input_.subroutines.reserve(subroutine_regions_.size());
@@ -1892,7 +2074,11 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
   }
 
   // Patch only branch instructions in-place (zero instruction copies!).
-  for (const LabelPatch& patch : label_patches_) {
+  const std::span<const LabelPatch> patches =
+      label_patches_on_heap_
+          ? std::span<const LabelPatch>{label_patches_}
+          : std::span<const LabelPatch>{inline_label_patches_.data(), label_patch_count_};
+  for (const LabelPatch& patch : patches) {
     Instruction& inst = input_.instructions[patch.instruction_index];
     const InstructionAddress addr = target_addr(patch.label_index);
     switch (InstructionKindOf(inst)) {
@@ -2033,15 +2219,8 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
   }
 
   input_.result_columns = std::move(result_columns);
-  if (input_.instructions.capacity() > input_.instructions.size() &&
-      (reserved_instruction_capacity_ || !input_.coroutines.empty() ||
-       !ComputeOwnedBytes(input_, limits_, OwnedByteMeasure::RetainedCapacity).has_value())) {
-    std::vector<Instruction> exact;
-    exact.reserve(input_.instructions.size());
-    exact.insert(exact.end(), input_.instructions.begin(), input_.instructions.end());
-    input_.instructions = std::move(exact);
-  }
-  return BytecodeProgram::Create(std::move(input_), limits_);
+  return BytecodeProgram::CreateFromBuilder(std::move(input_), limits_,
+                                            reserved_instruction_capacity_);
 }
 
 }  // namespace modern_sqlite

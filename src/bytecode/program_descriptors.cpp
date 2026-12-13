@@ -198,6 +198,163 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
   return total;
 }
 
+OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
+                                           const ProgramLimits& limits) noexcept {
+  OwnedBytesSummary summary{};
+  const std::size_t max_bytes = limits.maximum_owned_bytes;
+  const auto add_pair = [&](std::size_t logical_bytes,
+                            std::size_t retained_bytes) noexcept -> bool {
+    if (summary.logical_ok &&
+        (!CheckedAdd(logical_bytes, &summary.logical) || summary.logical > max_bytes)) {
+      summary.logical_ok = false;
+    }
+    if (summary.retained_ok &&
+        (!CheckedAdd(retained_bytes, &summary.retained) || summary.retained > max_bytes)) {
+      summary.retained_ok = false;
+    }
+    return summary.logical_ok || summary.retained_ok;
+  };
+  const auto add_vec = [&]<typename T>(const std::vector<T>& values) noexcept -> bool {
+    std::size_t logical_bytes = 0;
+    std::size_t retained_bytes = 0;
+    if (summary.logical_ok &&
+        (!CheckedMultiply(values.size(), sizeof(T), &logical_bytes) ||
+         !CheckedAdd(logical_bytes, &summary.logical) || summary.logical > max_bytes)) {
+      summary.logical_ok = false;
+    }
+    if (summary.retained_ok &&
+        (!CheckedMultiply(values.capacity(), sizeof(T), &retained_bytes) ||
+         !CheckedAdd(retained_bytes, &summary.retained) || summary.retained > max_bytes)) {
+      summary.retained_ok = false;
+    }
+    return summary.logical_ok || summary.retained_ok;
+  };
+
+  if (!add_vec(input.constants)) {
+    return summary;
+  }
+  for (const auto& value : input.constants) {
+    if (!add_pair(DynamicValueBytes(value, OwnedByteMeasure::LogicalSize),
+                  value.owned_capacity_bytes())) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.symbols)) {
+    return summary;
+  }
+  for (const auto& symbol : input.symbols) {
+    if (!add_pair(symbol.size(), symbol.capacity())) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.cursors)) {
+    return summary;
+  }
+  for (const auto& cursor : input.cursors) {
+    if (!add_vec(cursor.fields) || !add_vec(cursor.index_columns)) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.write_cursors)) {
+    return summary;
+  }
+  for (const auto& cursor : input.write_cursors) {
+    if (!add_vec(cursor.columns) || !add_vec(cursor.index_columns)) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.sorters)) {
+    return summary;
+  }
+  for (const auto& sorter : input.sorters) {
+    if (!add_vec(sorter.key_columns)) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.top_ns)) {
+    return summary;
+  }
+  for (const auto& top_n : input.top_ns) {
+    if (!add_vec(top_n.key_columns)) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.hash_groups)) {
+    return summary;
+  }
+  for (const auto& hg : input.hash_groups) {
+    if (!add_vec(hg.key_columns) || !add_vec(hg.aggregates) || !add_vec(hg.aggregate_has_filter)) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.hash_joins)) {
+    return summary;
+  }
+  for (const auto& hj : input.hash_joins) {
+    if (!add_vec(hj.key_columns) || !add_vec(hj.key_reject_null)) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.relations)) {
+    return summary;
+  }
+  for (const auto& relation : input.relations) {
+    if (!add_vec(relation.key_columns)) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.record_comparisons)) {
+    return summary;
+  }
+  for (const auto& comparison : input.record_comparisons) {
+    if (!add_vec(comparison.key_columns)) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.result_columns)) {
+    return summary;
+  }
+  for (const auto& column : input.result_columns) {
+    if (!add_pair(column.name.size(), column.name.capacity())) {
+      return summary;
+    }
+    if (column.declared_type.has_value() &&
+        !add_pair(column.declared_type->size(), column.declared_type->capacity())) {
+      return summary;
+    }
+  }
+  if (!add_vec(input.instructions) || !add_vec(input.aggregates) || !add_vec(input.windows)) {
+    return summary;
+  }
+  for (const WindowDescriptor& win : input.windows) {
+    if (!add_vec(win.invocations)) {
+      return summary;
+    }
+    for (const WindowInvocationDescriptor& inv : win.invocations) {
+      if (!add_vec(inv.partition_by) || !add_vec(inv.order_by) || !add_vec(inv.argument_fields)) {
+        return summary;
+      }
+    }
+  }
+  if (!add_vec(input.conflict_deletes)) {
+    return summary;
+  }
+  for (const ConflictDeleteDescriptor& desc : input.conflict_deletes) {
+    if (!add_vec(desc.missing_column_constants) || !add_vec(desc.indexes)) {
+      return summary;
+    }
+    for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
+      if (!add_vec(entry.term_columns)) {
+        return summary;
+      }
+    }
+  }
+  if (!add_vec(input.subroutines) || !add_vec(input.coroutines)) {
+    return summary;
+  }
+  return summary;
+}
+
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept {
   input.requires_database_snapshot =
       input.requires_database_snapshot ||
@@ -985,13 +1142,7 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
   return {};
 }
 
-ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input) {
-  for (std::size_t index = 0; index < input.symbols.size(); ++index) {
-    if (!IsValidText(input.symbols[index], false)) {
-      return std::unexpected(
-          ErrorAt(ProgramErrorCode::InvalidText, ProgramError::kNoInstruction, index));
-    }
-  }
+ProgramResult<void> CheckResultColumnsTextAndMetadata(const ProgramInput& input) {
   for (std::size_t index = 0; index < input.result_columns.size(); ++index) {
     const auto& column = input.result_columns[index];
     const bool declared_type_is_valid =
@@ -1004,6 +1155,16 @@ ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input) {
     }
   }
   return {};
+}
+
+ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input) {
+  for (std::size_t index = 0; index < input.symbols.size(); ++index) {
+    if (!IsValidText(input.symbols[index], false)) {
+      return std::unexpected(
+          ErrorAt(ProgramErrorCode::InvalidText, ProgramError::kNoInstruction, index));
+    }
+  }
+  return CheckResultColumnsTextAndMetadata(input);
 }
 
 }  // namespace modern_sqlite::bytecode_detail

@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <span>
 #include <string>
@@ -96,8 +97,26 @@ Utf8DecodeResult DecodeUtf8(Utf8View value, ByteOffset offset) noexcept {
 }
 
 Utf8ValidationResult ValidateUtf8(Utf8View value) noexcept {
+  const std::string_view bytes = value.bytes();
+  const std::size_t size = bytes.size();
+  const char* const data = bytes.data();
   std::size_t offset = 0;
-  while (offset < value.size_bytes()) {
+  while (offset < size) {
+    while (offset + 8U <= size) {
+      std::uint64_t chunk = 0;
+      std::memcpy(&chunk, data + offset, sizeof(chunk));
+      if ((chunk & 0x8080808080808080ULL) != 0ULL) {
+        break;
+      }
+      offset += 8U;
+    }
+    while (offset < size &&
+           static_cast<std::uint8_t>(static_cast<unsigned char>(data[offset])) < 0x80U) {
+      ++offset;
+    }
+    if (offset >= size) {
+      break;
+    }
     const Utf8DecodeResult decoded = DecodeUtf8(value, ByteOffset{offset});
     if (!decoded.has_value()) {
       return std::unexpected(decoded.error());
@@ -108,9 +127,29 @@ Utf8ValidationResult ValidateUtf8(Utf8View value) noexcept {
 }
 
 Utf8CountResult CountUtf8CodePoints(Utf8View value) noexcept {
+  const std::string_view bytes = value.bytes();
+  const std::size_t size = bytes.size();
+  const char* const data = bytes.data();
   std::size_t offset = 0;
   std::size_t count = 0;
-  while (offset < value.size_bytes()) {
+  while (offset < size) {
+    while (offset + 8U <= size) {
+      std::uint64_t chunk = 0;
+      std::memcpy(&chunk, data + offset, sizeof(chunk));
+      if ((chunk & 0x8080808080808080ULL) != 0ULL) {
+        break;
+      }
+      offset += 8U;
+      count += 8U;
+    }
+    while (offset < size &&
+           static_cast<std::uint8_t>(static_cast<unsigned char>(data[offset])) < 0x80U) {
+      ++offset;
+      ++count;
+    }
+    if (offset >= size) {
+      break;
+    }
     const Utf8DecodeResult decoded = DecodeUtf8(value, ByteOffset{offset});
     if (!decoded.has_value()) {
       return std::unexpected(decoded.error());

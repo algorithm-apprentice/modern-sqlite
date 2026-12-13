@@ -422,7 +422,7 @@ class InstructionChecker final {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (mutation_cursor_ids[operation.cursor.value()]) {
+      if (IsMutationCursor(operation.cursor.value())) {
         return std::unexpected(
             ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index, operation.cursor.value()));
       }
@@ -1545,25 +1545,39 @@ class InstructionChecker final {
     }
   }
 
+  [[nodiscard]] bool IsMutationCursor(std::size_t cursor_index) {
+    if (!mutation_cursors_scanned) {
+      mutation_cursors_scanned = true;
+      if (input.cursors.size() > 64U) {
+        overflow_mutation_cursors.assign(input.cursors.size(), 0U);
+      }
+      for (const Instruction& instruction : input.instructions) {
+        if (const auto* mutation = InstructionAs<OpenMutationCursorInstruction>(&instruction);
+            mutation != nullptr && mutation->cursor.value() < input.cursors.size()) {
+          const std::size_t id = mutation->cursor.value();
+          if (id < 64U) {
+            inline_mutation_cursors |= std::uint64_t{1U} << id;
+          } else {
+            overflow_mutation_cursors[id] = 1U;
+          }
+        }
+      }
+    }
+    if (cursor_index < 64U) {
+      return (inline_mutation_cursors & (std::uint64_t{1U} << cursor_index)) != 0U;
+    }
+    return cursor_index < overflow_mutation_cursors.size() &&
+           overflow_mutation_cursors[cursor_index] != 0U;
+  }
+
   const ProgramInput& input;
   std::optional<InstructionOwnership> ownership;
-  std::vector<bool> mutation_cursor_ids;
+  bool mutation_cursors_scanned = false;
+  std::uint64_t inline_mutation_cursors = 0;
+  std::vector<std::uint8_t> overflow_mutation_cursors;
 };
 
 ProgramResult<void> InstructionChecker::Run() {
-  const bool has_null_rows =
-      std::ranges::any_of(input.instructions, [](const Instruction& instruction) {
-        return IsInstruction<NullRowInstruction>(instruction);
-      });
-  mutation_cursor_ids.assign(has_null_rows ? input.cursors.size() : 0U, false);
-  if (has_null_rows) {
-    for (const Instruction& instruction : input.instructions) {
-      if (const auto* mutation = InstructionAs<OpenMutationCursorInstruction>(&instruction);
-          mutation != nullptr && mutation->cursor.value() < mutation_cursor_ids.size()) {
-        mutation_cursor_ids[mutation->cursor.value()] = true;
-      }
-    }
-  }
   for (std::size_t index = 0; index < input.instructions.size(); ++index) {
     const auto checked = DispatchInstruction(input.instructions[index],
                                              [&](const auto& operation) -> ProgramResult<void> {

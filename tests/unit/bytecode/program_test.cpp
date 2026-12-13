@@ -6636,5 +6636,81 @@ TEST(BytecodeProgramTest, VerifiesCrossCoroutineReadHashJoinFieldCapture) {
   EXPECT_EQ(ProgramErrorCode::InvalidSubroutineControl, VerifyError(cross_mutate));
 }
 
+TEST(BytecodeProgramTest, VerifiesPackedCapabilitiesAcrossWordBoundariesAndLargeCursorNullRow) {
+  const auto make_twenty_sorters = []() {
+    ProgramInput input;
+    input.register_count = 1;
+    input.symbols = {"BINARY"};
+    for (std::uint32_t i = 0; i < 20U; ++i) {
+      input.sorters.push_back(OrderingRecordDescriptor{
+          .field_count = 1,
+          .key_field_count = 1,
+          .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+      });
+    }
+    return input;
+  };
+  // 20 sorters cross the 16-capability 4-bit packing word boundary.
+  ProgramInput cap_input = make_twenty_sorters();
+  for (std::uint32_t i = 0; i < 20U; ++i) {
+    cap_input.instructions.emplace_back(OpenSorterInstruction{.sorter = SorterId{i}});
+  }
+  for (std::uint32_t i = 0; i < 20U; ++i) {
+    cap_input.instructions.emplace_back(CloseSorterInstruction{.sorter = SorterId{i}});
+  }
+  cap_input.instructions.emplace_back(HaltInstruction{});
+  ASSERT_TRUE(VerifyProgram(cap_input).has_value());
+
+  // Introduce a capability state conflict specifically on sorter 17 (word 1, nibble 1).
+  ProgramInput conflict_input = make_twenty_sorters();
+  conflict_input.constants.push_back(SqlValue::Integer(1));
+  conflict_input.instructions.emplace_back(
+      LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)});
+  conflict_input.instructions.emplace_back(
+      JumpIfInstruction{.condition = JumpCondition::IfTrue, .input = Reg(0), .target = Address(3)});
+  conflict_input.instructions.emplace_back(OpenSorterInstruction{.sorter = SorterId{17}});
+  conflict_input.instructions.emplace_back(HaltInstruction{});
+  const auto conflict = VerifyProgram(conflict_input);
+  ASSERT_FALSE(conflict.has_value());
+  EXPECT_EQ(ProgramErrorCode::CapabilityStateConflict, conflict.error().code);
+  EXPECT_EQ(17U, conflict.error().detail);
+
+  // 70 cursors cross the 64-cursor inline bitmask boundary in CheckInstructions' NullRow check.
+  const auto make_seventy_cursors = []() {
+    ProgramInput input;
+    input.register_count = 1;
+    for (std::uint32_t i = 0; i < 70U; ++i) {
+      input.cursors.push_back(ReadCursorDescriptor{
+          .root_page = RootPageNumber{2U + i},
+          .storage = CursorStorageKind::RowIdTable,
+          .record_field_count = 1,
+          .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::RowId, .record_field = 0}},
+          .index_columns = {},
+      });
+    }
+    return input;
+  };
+  ProgramInput cursor_input = make_seventy_cursors();
+  cursor_input.instructions = {
+      OpenReadCursorInstruction{.cursor = CursorId{68}},
+      NullRowInstruction{.cursor = CursorId{68}, .enabled = true},
+      CloseCursorInstruction{.cursor = CursorId{68}},
+      HaltInstruction{},
+  };
+  ASSERT_TRUE(VerifyProgram(cursor_input).has_value());
+
+  ProgramInput bad_mut = make_seventy_cursors();
+  bad_mut.statement_kind = ProgramStatementKind::Delete;
+  bad_mut.transaction_access = ProgramTransactionAccess::Write;
+  bad_mut.mutation_result.publishes_changes = true;
+  bad_mut.instructions = {
+      OpenMutationCursorInstruction{.cursor = CursorId{68}},
+      NullRowInstruction{.cursor = CursorId{68}, .enabled = true},
+      CloseCursorInstruction{.cursor = CursorId{68}},
+      HaltInstruction{},
+  };
+  EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(bad_mut));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

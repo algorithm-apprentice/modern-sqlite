@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -54,11 +55,6 @@ using lowering_internal::UnsupportedFailure;
 [[nodiscard]] inline bool NamesEqual(std::string_view left, std::string_view right) noexcept {
   return CatalogNamesEqual(left, right);
 }
-
-struct NamedSymbol {
-  std::string name;
-  SymbolId id;
-};
 
 enum class ConstantFactoring : std::uint8_t { Enabled, Disabled };
 
@@ -140,19 +136,18 @@ struct StatementLoweringState {
   std::size_t next_register = 0;
   bool expression_layout_initialized = false;
   bool write_statement = false;
-  std::vector<std::optional<RegisterId>> expression_register_blocks;
+  compiler_detail::SmallBuffer<std::optional<RegisterId>, 32U> expression_register_blocks;
   ExpressionRegisterOwner expression_register_owner{};
   std::vector<PrivateExpressionRegisters> private_expression_registers;
   std::optional<ProgramBuilder> builder;
-  std::vector<std::optional<ConstantId>> literal_constants;
+  compiler_detail::SmallBuffer<std::optional<ConstantId>, 32U> literal_constants;
   std::optional<ConstantId> null_constant;
   std::optional<ConstantId> zero_constant;
   std::optional<ConstantId> one_constant;
   std::optional<ConstantId> maximum_integer_constant;
-  std::vector<SymbolId> collation_symbols;
-  std::vector<SymbolId> function_symbols;
-  std::vector<SymbolId> aggregate_function_symbols;
-  std::vector<NamedSymbol> symbol_names;
+  compiler_detail::SmallBuffer<SymbolId, 8U> collation_symbols;
+  compiler_detail::SmallBuffer<SymbolId, 8U> function_symbols;
+  compiler_detail::SmallBuffer<SymbolId, 8U> aggregate_function_symbols;
   std::optional<SymbolId> binary_symbol;
   std::vector<SubqueryCallBinding> subqueries;
   std::vector<std::unique_ptr<PlanLowerer>> query_frames;
@@ -475,7 +470,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<SorterId> group_sorter{};
     std::optional<HashGroupId> group_hash_group{};
     std::span<const BoundExpressionId> global_representative_leaves{};
-    std::vector<BoundExpressionId> grouped_retained_leaves{};
+    compiler_detail::SmallBuffer<BoundExpressionId, 8U> grouped_retained_leaves{};
     bool global_filtered_controller_defaults = false;
     std::optional<std::size_t> native_scope{};
   };
@@ -1460,6 +1455,17 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitCloseReadCursors(std::optional<CursorId> cursor,
                                                           std::optional<CursorId> index_cursor);
 
+  struct ReadExitSite {
+    std::optional<Label> label{};
+    std::optional<CursorId> cursor{};
+    std::optional<CursorId> index_cursor{};
+    std::optional<RelationId> close_relation{};
+    bool is_prelimit_closed = false;
+  };
+
+  [[nodiscard]] LoweringResult<void> EmitReadExitSites(std::span<const ReadExitSite> sites,
+                                                       bool limit_already_initialized);
+
   [[nodiscard]] LoweringResult<void> EmitReadCompletion(std::optional<CursorId> cursor = {},
                                                         std::optional<CursorId> index_cursor = {});
 
@@ -1908,6 +1914,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> EmitNativeInputBound();
 
+  [[nodiscard]] std::optional<std::int64_t> KnownFiniteOrderingBound() const noexcept;
+
   [[nodiscard]] LoweringResult<void> EmitRuntimeLimitOrderedPlan();
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregatePlan();
@@ -2005,19 +2013,19 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::size_t& next_register_;
   std::uint32_t register_count_ = 0;
   std::uint32_t parameter_count_ = 0;
-  std::vector<std::optional<RegisterId>>& expression_register_blocks_;
-  std::vector<std::optional<RegisterId>> aggregate_argument_blocks_;
-  std::vector<std::optional<RegisterId>> aggregate_result_registers_;
-  std::vector<std::optional<AggregateId>> aggregate_descriptors_;
+  compiler_detail::SmallBuffer<std::optional<RegisterId>, 32U>& expression_register_blocks_;
+  compiler_detail::SmallBuffer<std::optional<RegisterId>, 8U> aggregate_argument_blocks_;
+  compiler_detail::SmallBuffer<std::optional<RegisterId>, 8U> aggregate_result_registers_;
+  compiler_detail::SmallBuffer<std::optional<AggregateId>, 8U> aggregate_descriptors_;
   std::vector<std::optional<lowering_internal::AggregateModifierRuntime>>
       aggregate_modifier_runtimes_;
-  std::vector<BoundExpressionId> grouped_retained_leaves_;
-  std::vector<std::optional<RegisterId>> grouped_key_expression_registers_;
+  compiler_detail::SmallBuffer<BoundExpressionId, 8U> grouped_retained_leaves_;
+  compiler_detail::SmallBuffer<std::optional<RegisterId>, 8U> grouped_key_expression_registers_;
   std::vector<std::unique_ptr<GroupedOutputOnceDefinition>> grouped_output_once_definitions_;
   std::span<const BoundExpressionId> global_representative_leaves_;
 
   std::optional<ProgramBuilder>& builder_;
-  std::vector<std::optional<ConstantId>>& literal_constants_;
+  compiler_detail::SmallBuffer<std::optional<ConstantId>, 32U>& literal_constants_;
   std::optional<ConstantId>& null_constant_;
   std::optional<ConstantId>& zero_constant_;
   std::optional<ConstantId>& one_constant_;
@@ -2025,14 +2033,13 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<ConstantId> indexed_min_max_null_constant_;
   std::optional<ConstantId> grouped_representative_replace_constant_;
   std::optional<ConstantId> global_representative_replace_constant_;
-  std::vector<SymbolId>& collation_symbols_;
-  std::vector<SymbolId>& function_symbols_;
-  std::vector<SymbolId>& aggregate_function_symbols_;
-  std::vector<NamedSymbol>& symbol_names_;
+  compiler_detail::SmallBuffer<SymbolId, 8U>& collation_symbols_;
+  compiler_detail::SmallBuffer<SymbolId, 8U>& function_symbols_;
+  compiler_detail::SmallBuffer<SymbolId, 8U>& aggregate_function_symbols_;
   std::optional<SymbolId>& binary_symbol_;
-  std::vector<std::optional<CursorFieldId>> source_cursor_fields_;
-  std::vector<std::optional<SourceCursorBinding>> source_cursor_bindings_;
-  std::vector<bool> source_field_real_affinity_;
+  compiler_detail::SmallBuffer<std::optional<CursorFieldId>, 16U> source_cursor_fields_;
+  compiler_detail::SmallBuffer<std::optional<SourceCursorBinding>, 8U> source_cursor_bindings_;
+  compiler_detail::SmallBuffer<std::uint8_t, 16U> source_field_real_affinity_;
   std::vector<RegisterId> source_snapshot_registers_;
   std::optional<RegisterId> source_rowid_register_;
   struct CheckRegisterBinding {

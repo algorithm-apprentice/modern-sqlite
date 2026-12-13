@@ -136,6 +136,146 @@ enum class SubroutineVisitState : std::uint8_t {
   }
 }
 
+void MarkMergeTargets(const ProgramInput& input, std::span<std::uint64_t> merge_targets) {
+  const std::size_t count = input.instructions.size();
+  const auto mark = [&](std::size_t address) noexcept {
+    if (address < count) {
+      SetBit(merge_targets, address, true);
+    }
+  };
+  mark(0U);
+  for (std::size_t region = 0; region < PrivateRegionCount(input); ++region) {
+    mark(PrivateRegionEntry(input, region).value());
+  }
+  for (const Instruction& inst : input.instructions) {
+    switch (InstructionKindOf(inst)) {
+      case InstructionKind::Jump:
+        mark(InstructionGet<JumpInstruction>(inst).target.value());
+        break;
+      case InstructionKind::JumpIf:
+        mark(InstructionGet<JumpIfInstruction>(inst).target.value());
+        break;
+      case InstructionKind::Once:
+        mark(InstructionGet<OnceInstruction>(inst).already_seen_target.value());
+        break;
+      case InstructionKind::Rewind:
+        mark(InstructionGet<RewindInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::FilterVirtualCursor:
+        mark(InstructionGet<FilterVirtualCursorInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::Next:
+        mark(InstructionGet<NextInstruction>(inst).next_target.value());
+        break;
+      case InstructionKind::Last:
+        mark(InstructionGet<LastInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::Previous:
+        mark(InstructionGet<PreviousInstruction>(inst).previous_target.value());
+        break;
+      case InstructionKind::RewindRowIdList:
+        mark(InstructionGet<RewindRowIdListInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::NextRowIdList:
+        mark(InstructionGet<NextRowIdListInstruction>(inst).next_target.value());
+        break;
+      case InstructionKind::RewindSorter:
+        mark(InstructionGet<RewindSorterInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::NextSorter:
+        mark(InstructionGet<NextSorterInstruction>(inst).next_target.value());
+        break;
+      case InstructionKind::CheckTopN:
+        mark(InstructionGet<CheckTopNInstruction>(inst).rejected_target.value());
+        break;
+      case InstructionKind::RewindTopN:
+        mark(InstructionGet<RewindTopNInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::NextTopN:
+        mark(InstructionGet<NextTopNInstruction>(inst).next_target.value());
+        break;
+      case InstructionKind::RewindHashGroup:
+        mark(InstructionGet<RewindHashGroupInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::NextHashGroup:
+        mark(InstructionGet<NextHashGroupInstruction>(inst).next_target.value());
+        break;
+      case InstructionKind::CheckHashJoin: {
+        const auto& op = InstructionGet<CheckHashJoinInstruction>(inst);
+        mark(op.ready_target.value());
+        mark(op.empty_target.value());
+        break;
+      }
+      case InstructionKind::ProbeHashJoin:
+        mark(InstructionGet<ProbeHashJoinInstruction>(inst).missing_target.value());
+        break;
+      case InstructionKind::NextHashJoin:
+        mark(InstructionGet<NextHashJoinInstruction>(inst).next_target.value());
+        break;
+      case InstructionKind::InsertRelation:
+        mark(InstructionGet<InsertRelationInstruction>(inst).duplicate_target.value());
+        break;
+      case InstructionKind::ContainsRelation:
+        mark(InstructionGet<ContainsRelationInstruction>(inst).found_target.value());
+        break;
+      case InstructionKind::RewindRelation:
+        mark(InstructionGet<RewindRelationInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::NextRelation:
+        mark(InstructionGet<NextRelationInstruction>(inst).next_target.value());
+        break;
+      case InstructionKind::PopRelation:
+        mark(InstructionGet<PopRelationInstruction>(inst).empty_target.value());
+        break;
+      case InstructionKind::CheckRelationLookup: {
+        const auto& op = InstructionGet<CheckRelationLookupInstruction>(inst);
+        mark(op.ready_target.value());
+        mark(op.empty_target.value());
+        break;
+      }
+      case InstructionKind::CheckRelationMembership:
+        mark(InstructionGet<CheckRelationMembershipInstruction>(inst).ready_target.value());
+        break;
+      case InstructionKind::ProbeRelationMembership: {
+        const auto& op = InstructionGet<ProbeRelationMembershipInstruction>(inst);
+        mark(op.found_target.value());
+        mark(op.missing_target.value());
+        mark(op.null_target.value());
+        break;
+      }
+      case InstructionKind::SeekRelationPrefix:
+        mark(InstructionGet<SeekRelationPrefixInstruction>(inst).missing_target.value());
+        break;
+      case InstructionKind::NextRelationPrefix:
+        mark(InstructionGet<NextRelationPrefixInstruction>(inst).next_target.value());
+        break;
+      case InstructionKind::SeekRowId:
+        mark(InstructionGet<SeekRowIdInstruction>(inst).missing_target.value());
+        break;
+      case InstructionKind::SeekIndex:
+        mark(InstructionGet<SeekIndexInstruction>(inst).missing_target.value());
+        break;
+      case InstructionKind::CheckIndexRange:
+        mark(InstructionGet<CheckIndexRangeInstruction>(inst).end_target.value());
+        break;
+      case InstructionKind::DeleteCurrentTable:
+        mark(InstructionGet<DeleteCurrentTableInstruction>(inst).exhausted_target.value());
+        break;
+      case InstructionKind::CheckRowIdExists:
+        mark(InstructionGet<CheckRowIdExistsInstruction>(inst).not_found_target.value());
+        break;
+      case InstructionKind::FindUniqueIndexConflict:
+        mark(InstructionGet<FindUniqueIndexConflictInstruction>(inst).no_conflict_target.value());
+        break;
+      case InstructionKind::ResumeCoroutine:
+        mark(InstructionGet<ResumeCoroutineInstruction>(inst).exhausted_target.value());
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 }  // namespace
 
 bool CoroutineContains(const ProgramInput& input,
@@ -531,14 +671,16 @@ ProgramResult<void> ProgramAnalyzer::Initialize() {
   cursor_words = CeilingDivide(state_cursor_count, kCursorsPerWord);
   capability_count = input.sorters.size() + input.top_ns.size() + input.hash_groups.size() +
                      input.hash_joins.size() + input.relations.size() + input.aggregates.size();
-  capability_offset = register_words + cursor_words;
-  top_n_offset = capability_offset + input.sorters.size();
-  hash_group_offset = top_n_offset + input.top_ns.size();
-  hash_join_offset = hash_group_offset + input.hash_groups.size();
-  relation_offset = hash_join_offset + input.hash_joins.size();
-  aggregate_offset = relation_offset + input.relations.size();
-  coroutine_offset = aggregate_offset + input.aggregates.size();
-  invalidation_offset = coroutine_offset + input.coroutines.size();
+  capability_word_offset = register_words + cursor_words;
+  capability_words = CeilingDivide(capability_count, kCapabilitiesPerWord);
+  top_n_base = input.sorters.size();
+  hash_group_base = top_n_base + input.top_ns.size();
+  hash_join_base = hash_group_base + input.hash_groups.size();
+  relation_base = hash_join_base + input.hash_joins.size();
+  aggregate_base = relation_base + input.relations.size();
+  coroutine_word_offset = capability_word_offset + capability_words;
+  coroutine_state_words = CeilingDivide(input.coroutines.size(), kCoroutinesPerWord);
+  invalidation_offset = coroutine_word_offset + coroutine_state_words;
   invalidation_words = input.coroutines.empty() ? 0U : register_words;
   state_words = invalidation_offset;
   if (!CheckedAdd(invalidation_words, &state_words)) {
@@ -560,6 +702,7 @@ ProgramResult<void> ProgramAnalyzer::Initialize() {
   }
   analysis_words = stored_state_words;
   if (!CheckedAdd(bitset_words, &analysis_words) || !CheckedAdd(bitset_words, &analysis_words) ||
+      !CheckedAdd(bitset_words, &analysis_words) ||
       !CheckedAdd(CeilingDivide(instruction_count, 2), &analysis_words) ||
       !CheckedAdd(state_words, &analysis_words) ||
       !CheckedAdd(CeilingDivide(borrower_bytes, sizeof(std::uint64_t)), &analysis_words) ||
@@ -719,7 +862,7 @@ ProgramResult<void> ProgramAnalyzer::DiscoverEntryConstants() {
     return std::unexpected(MakeProgramError(ProgramErrorCode::AnalysisLimitExceeded));
   }
   const std::size_t total_flat_words =
-      construction_words + stored_state_words + (bitset_words * 2U) + state_words;
+      construction_words + stored_state_words + (bitset_words * 3U) + state_words;
   std::span<std::uint64_t> backing;
   if (total_flat_words <= kInlineStorageWords) {
     std::fill_n(inline_storage_.data(), total_flat_words, std::uint64_t{0});
@@ -737,8 +880,11 @@ ProgramResult<void> ProgramAnalyzer::DiscoverEntryConstants() {
   off += bitset_words;
   queued = backing.subspan(off, bitset_words);
   off += bitset_words;
+  merge_targets = backing.subspan(off, bitset_words);
+  off += bitset_words;
   scratch = backing.subspan(off, state_words);
   state = scratch;
+  MarkMergeTargets(input, merge_targets);
   if (instruction_count <= kInlineWorklistSize) {
     worklist = std::span<std::uint32_t>{inline_worklist_}.first(instruction_count);
   } else {

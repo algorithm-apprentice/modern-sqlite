@@ -426,7 +426,7 @@ LoweringResult<void> PlanLowerer::BuildGroupedRetainedLeaves() {
   if (aggregate_program_ == nullptr) {
     return std::unexpected(InternalFailure("grouped aggregate program is unavailable"));
   }
-  grouped_retained_leaves_ = aggregate_program_->source_leaves;
+  grouped_retained_leaves_.assign_range(aggregate_program_->source_leaves);
   std::vector<BoundSourceLeafIdentity> identities;
   identities.reserve(grouped_retained_leaves_.size() +
                      aggregate_program_->representative_leaves.size());

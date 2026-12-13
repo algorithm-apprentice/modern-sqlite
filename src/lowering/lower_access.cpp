@@ -556,6 +556,7 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
     }
     closed_completion = *label;
   }
+  const bool limit_already_initialized = read_registers_->limit_initialized;
   if (auto limit = EmitLimitInitialization(closed_completion); !limit.has_value()) {
     return limit;
   }
@@ -811,53 +812,34 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
       return completed;
     }
   }
-  if (auto bound = BindLabel(*unpositioned_completion); !bound.has_value()) {
-    return bound;
-  }
-  if (in_scan.has_value()) {
-    if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
-        !closed.has_value()) {
-      return closed;
-    }
-  }
-  if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-    return completed;
-  }
+  std::array<ReadExitSite, 4U> exits{};
+  std::size_t exit_count = 0U;
+  exits[exit_count++] = ReadExitSite{
+      .label = *unpositioned_completion,
+      .cursor = read_registers_->cursor,
+      .close_relation = in_scan.has_value() ? std::optional{in_scan->relation} : std::nullopt,
+  };
   if (positioned_completion.has_value()) {
-    if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (in_scan.has_value()) {
-      if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
-          !closed.has_value()) {
-        return closed;
-      }
-    }
-    if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = positioned_completion,
+        .cursor = read_registers_->cursor,
+        .close_relation = in_scan.has_value() ? std::optional{in_scan->relation} : std::nullopt,
+    };
   }
   if (in_scan.has_value()) {
-    if (auto bound = BindLabel(in_scan->empty_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
-        !closed.has_value()) {
-      return closed;
-    }
-    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = in_scan->empty_completion,
+        .close_relation = in_scan->relation,
+    };
   }
   if (closed_completion.has_value()) {
-    if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = closed_completion,
+        .is_prelimit_closed = true,
+    };
   }
-  return {};
+  return EmitReadExitSites(std::span<const ReadExitSite>{exits.data(), exit_count},
+                           limit_already_initialized);
 }
 
 LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexScanNode& index) {
@@ -899,6 +881,7 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     }
     closed_completion = *label;
   }
+  const bool limit_already_initialized = read_registers_->limit_initialized;
   if (auto limit = EmitLimitInitialization(closed_completion); !limit.has_value()) {
     return limit;
   }
@@ -1212,73 +1195,48 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
       return completed;
     }
   }
-  if (auto bound = BindLabel(*index_exhausted); !bound.has_value()) {
-    return bound;
-  }
-  if (in_scan.has_value()) {
-    if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
-        !closed.has_value()) {
-      return closed;
-    }
-  }
-  if (auto completed = EmitReadCompletion(read_registers_->cursor, read_registers_->index_cursor);
-      !completed.has_value()) {
-    return completed;
-  }
+  std::array<ReadExitSite, 6U> exits{};
+  std::size_t exit_count = 0U;
+  exits[exit_count++] = ReadExitSite{
+      .label = *index_exhausted,
+      .cursor = read_registers_->cursor,
+      .index_cursor = read_registers_->index_cursor,
+      .close_relation = in_scan.has_value() ? std::optional{in_scan->relation} : std::nullopt,
+  };
   if (first_end.has_value()) {
-    if (auto bound = BindLabel(*first_end); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(std::nullopt, read_registers_->index_cursor);
-        !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = first_end,
+        .index_cursor = read_registers_->index_cursor,
+    };
   }
   if (positioned_completion.has_value()) {
-    if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (in_scan.has_value()) {
-      if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
-          !closed.has_value()) {
-        return closed;
-      }
-    }
-    if (auto completed = EmitReadCompletion(read_registers_->cursor, read_registers_->index_cursor);
-        !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = positioned_completion,
+        .cursor = read_registers_->cursor,
+        .index_cursor = read_registers_->index_cursor,
+        .close_relation = in_scan.has_value() ? std::optional{in_scan->relation} : std::nullopt,
+    };
   }
   if (!eager_table_open) {
-    if (auto bound = BindLabel(*index_missing); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(std::nullopt, read_registers_->index_cursor);
-        !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = *index_missing,
+        .index_cursor = read_registers_->index_cursor,
+    };
   }
   if (in_scan.has_value()) {
-    if (auto bound = BindLabel(in_scan->empty_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto closed = Append(CloseRelationInstruction{.relation = in_scan->relation});
-        !closed.has_value()) {
-      return closed;
-    }
-    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = in_scan->empty_completion,
+        .close_relation = in_scan->relation,
+    };
   }
   if (closed_completion.has_value()) {
-    if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = closed_completion,
+        .is_prelimit_closed = true,
+    };
   }
-  return {};
+  return EmitReadExitSites(std::span<const ReadExitSite>{exits.data(), exit_count},
+                           limit_already_initialized);
 }
 
 LoweringResult<void> PlanLowerer::EmitVirtualTableFilter(CursorId cursor,
@@ -1333,6 +1291,7 @@ LoweringResult<void> PlanLowerer::EmitTableScan() {
     }
     closed_completion = *label;
   }
+  const bool limit_already_initialized = read_registers_->limit_initialized;
   if (auto limit = EmitLimitInitialization(closed_completion); !limit.has_value()) {
     return limit;
   }
@@ -1419,29 +1378,26 @@ LoweringResult<void> PlanLowerer::EmitTableScan() {
   if (!next.has_value()) {
     return std::unexpected(std::move(next.error()));
   }
-  if (auto bound = BindLabel(*empty); !bound.has_value()) {
-    return bound;
-  }
-  if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-    return completed;
-  }
+  std::array<ReadExitSite, 3U> exits{};
+  std::size_t exit_count = 0U;
+  exits[exit_count++] = ReadExitSite{
+      .label = *empty,
+      .cursor = read_registers_->cursor,
+  };
   if (positioned_completion.has_value()) {
-    if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = positioned_completion,
+        .cursor = read_registers_->cursor,
+    };
   }
   if (closed_completion.has_value()) {
-    if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = closed_completion,
+        .is_prelimit_closed = true,
+    };
   }
-  return {};
+  return EmitReadExitSites(std::span<const ReadExitSite>{exits.data(), exit_count},
+                           limit_already_initialized);
 }
 
 LoweringResult<RegisterId> PlanLowerer::EmitRowIdLookupKey(BoundExpressionId expression) {
@@ -1460,6 +1416,7 @@ LoweringResult<void> PlanLowerer::EmitRowIdLookup(const PhysicalRowIdLookupNode&
     }
     closed_completion = *label;
   }
+  const bool limit_already_initialized = read_registers_->limit_initialized;
   if (auto limit = EmitLimitInitialization(closed_completion); !limit.has_value()) {
     return limit;
   }
@@ -1562,44 +1519,31 @@ LoweringResult<void> PlanLowerer::EmitRowIdLookup(const PhysicalRowIdLookupNode&
     if (!next_in.has_value()) {
       return std::unexpected(std::move(next_in.error()));
     }
-    if (auto closed = Append(CloseRelationInstruction{.relation = *read_registers_->in_relation});
-        !closed.has_value()) {
-      return closed;
-    }
-    if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-      return completed;
-    }
+    std::array<ReadExitSite, 4U> exits{};
+    std::size_t exit_count = 0U;
+    exits[exit_count++] = ReadExitSite{
+        .cursor = read_registers_->cursor,
+        .close_relation = read_registers_->in_relation,
+    };
     if (positioned_completion.has_value()) {
-      if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
-        return bound;
-      }
-      if (auto closed = Append(CloseRelationInstruction{.relation = *read_registers_->in_relation});
-          !closed.has_value()) {
-        return closed;
-      }
-      if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-        return completed;
-      }
+      exits[exit_count++] = ReadExitSite{
+          .label = positioned_completion,
+          .cursor = read_registers_->cursor,
+          .close_relation = read_registers_->in_relation,
+      };
     }
-    if (auto bound = BindLabel(*in_empty); !bound.has_value()) {
-      return bound;
-    }
-    if (auto closed = Append(CloseRelationInstruction{.relation = *read_registers_->in_relation});
-        !closed.has_value()) {
-      return closed;
-    }
-    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = *in_empty,
+        .close_relation = read_registers_->in_relation,
+    };
     if (closed_completion.has_value()) {
-      if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
-        return bound;
-      }
-      if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-        return completed;
-      }
+      exits[exit_count++] = ReadExitSite{
+          .label = closed_completion,
+          .is_prelimit_closed = true,
+      };
     }
-    return {};
+    return EmitReadExitSites(std::span<const ReadExitSite>{exits.data(), exit_count},
+                             limit_already_initialized);
   }
 
   if (auto opened =
@@ -1636,27 +1580,24 @@ LoweringResult<void> PlanLowerer::EmitRowIdLookup(const PhysicalRowIdLookupNode&
   if (auto projection = EmitProjection(*positioned); !projection.has_value()) {
     return projection;
   }
-  if (auto bound = BindLabel(*positioned); !bound.has_value()) {
-    return bound;
-  }
-  if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-    return completed;
-  }
-  if (auto bound = BindLabel(*missing); !bound.has_value()) {
-    return bound;
-  }
-  if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-    return completed;
-  }
+  std::array<ReadExitSite, 3U> exits{};
+  std::size_t exit_count = 0U;
+  exits[exit_count++] = ReadExitSite{
+      .label = *positioned,
+      .cursor = read_registers_->cursor,
+  };
+  exits[exit_count++] = ReadExitSite{
+      .label = *missing,
+      .cursor = read_registers_->cursor,
+  };
   if (closed_completion.has_value()) {
-    if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = closed_completion,
+        .is_prelimit_closed = true,
+    };
   }
-  return {};
+  return EmitReadExitSites(std::span<const ReadExitSite>{exits.data(), exit_count},
+                           limit_already_initialized);
 }
 
 LoweringResult<void> PlanLowerer::EmitRowIdRange(const PhysicalRowIdRangeNode& range) {
@@ -1680,6 +1621,7 @@ LoweringResult<void> PlanLowerer::EmitRowIdRange(const PhysicalRowIdRangeNode& r
     }
     closed_completion = *label;
   }
+  const bool limit_already_initialized = read_registers_->limit_initialized;
   if (auto limit = EmitLimitInitialization(closed_completion); !limit.has_value()) {
     return limit;
   }
@@ -1795,37 +1737,32 @@ LoweringResult<void> PlanLowerer::EmitRowIdRange(const PhysicalRowIdRangeNode& r
   if (!next.has_value()) {
     return std::unexpected(std::move(next.error()));
   }
-  if (auto bound = BindLabel(*unpositioned); !bound.has_value()) {
-    return bound;
-  }
-  if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-    return completed;
-  }
+  std::array<ReadExitSite, 4U> exits{};
+  std::size_t exit_count = 0U;
+  exits[exit_count++] = ReadExitSite{
+      .label = *unpositioned,
+      .cursor = read_registers_->cursor,
+  };
   if (positioned_end.has_value()) {
-    if (auto bound = BindLabel(*positioned_end); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = positioned_end,
+        .cursor = read_registers_->cursor,
+    };
   }
   if (limit_completion.has_value()) {
-    if (auto bound = BindLabel(*limit_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(read_registers_->cursor); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = limit_completion,
+        .cursor = read_registers_->cursor,
+    };
   }
   if (closed_completion.has_value()) {
-    if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
-      return bound;
-    }
-    if (auto completed = EmitReadCompletion(); !completed.has_value()) {
-      return completed;
-    }
+    exits[exit_count++] = ReadExitSite{
+        .label = closed_completion,
+        .is_prelimit_closed = true,
+    };
   }
-  return {};
+  return EmitReadExitSites(std::span<const ReadExitSite>{exits.data(), exit_count},
+                           limit_already_initialized);
 }
 
 }  // namespace modern_sqlite::lowering_detail

@@ -430,7 +430,8 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
       const auto field = field_by_column[c];
       source_cursor_fields_[source_index] =
           field.has_value() ? std::optional{CursorFieldId{*field}} : std::nullopt;
-      source_field_real_affinity_[source_index] = active_columns[c].affinity == TypeAffinity::Real;
+      source_field_real_affinity_[source_index] =
+          active_columns[c].affinity == TypeAffinity::Real ? std::uint8_t{1U} : std::uint8_t{0U};
     }
     auto added_hj = ConvertProgramResult(AssumeValue(builder_).AddHashJoin(std::move(hj)),
                                          "unable to add subquery automatic hash-join descriptor");
@@ -793,7 +794,7 @@ LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
     const bool real_affinity =
         table != nullptr ? (table->columns[column.value].affinity == TypeAffinity::Real)
                          : (col_begin + column.value < source_field_real_affinity_.size() &&
-                            source_field_real_affinity_[col_begin + column.value]);
+                            source_field_real_affinity_[col_begin + column.value] != 0U);
     if (auto read = EmitCursorFieldValue(cursor, CursorFieldId{position}, dst, real_affinity);
         !read.has_value()) {
       return read;
