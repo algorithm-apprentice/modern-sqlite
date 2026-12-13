@@ -546,10 +546,8 @@ std::span<const std::string> BoundSelect::registered_collations() const noexcept
   if (impl_ == nullptr) {
     return {};
   }
-  if (impl_->uses_core_registered_collations) {
-    static const std::array<std::string, 3> kCoreRegisteredCollations{
-        std::string{"BINARY"}, std::string{"NOCASE"}, std::string{"RTRIM"}};
-    return kCoreRegisteredCollations;
+  if (!impl_->core_registered_collations.empty()) {
+    return impl_->core_registered_collations;
   }
   return std::span<const std::string>{impl_->registered_collations};
 }

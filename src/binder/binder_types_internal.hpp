@@ -404,7 +404,7 @@ struct BindingArenaCheckpoint {
   std::size_t source_columns;
   std::size_t aggregate_invocations;
   std::size_t registered_collations;
-  bool uses_core_registered_collations = false;
+  std::span<const std::string> core_registered_collations{};
   std::uint32_t next_source;
   std::size_t captures;
   std::size_t active_windows;
@@ -795,7 +795,7 @@ struct BoundSelect::Impl final {
   std::vector<std::optional<ExpressionId>> expression_origins;
   std::vector<BoundValuesGenerationRoot> native_values_generation_roots;
   std::vector<std::string> registered_collations;
-  bool uses_core_registered_collations = false;
+  std::span<const std::string> core_registered_collations{};
   std::vector<BoundAggregateFunction> aggregate_functions;
   std::vector<BoundAggregateInvocation> aggregate_invocations;
   std::vector<BoundQueryCore> query_cores;

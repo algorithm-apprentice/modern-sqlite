@@ -835,7 +835,7 @@ BindingArenaCheckpoint StatementBinder::SaveBindingArena() const noexcept {
       .source_columns = impl_->source_columns.size(),
       .aggregate_invocations = impl_->aggregate_invocations.size(),
       .registered_collations = impl_->registered_collations.size(),
-      .uses_core_registered_collations = impl_->uses_core_registered_collations,
+      .core_registered_collations = impl_->core_registered_collations,
       .next_source = *next_source_id_,
       .captures = ActiveQuery().captures.size(),
       .active_windows = active_windows_.size(),
@@ -874,7 +874,7 @@ void StatementBinder::RestoreBindingArena(const BindingArenaCheckpoint& checkpoi
     impl_->aggregate_invocations.pop_back();
   }
   impl_->registered_collations.resize(checkpoint.registered_collations);
-  impl_->uses_core_registered_collations = checkpoint.uses_core_registered_collations;
+  impl_->core_registered_collations = checkpoint.core_registered_collations;
   *next_source_id_ = checkpoint.next_source;
   if (!preserve_capture_dependencies) {
     ActiveQuery().captures.resize(checkpoint.captures);
@@ -1319,13 +1319,15 @@ void StatementBinder::BeginQueryCore() {
 }
 
 void StatementBinder::RetainRegisteredCollations() {
-  if (impl_->uses_core_registered_collations || !impl_->registered_collations.empty()) {
+  if (!impl_->core_registered_collations.empty() || !impl_->registered_collations.empty()) {
     return;
   }
   const auto colls = environment_.collations();
   if (colls.size() == 3U && colls[0] == &BinaryCollation() && colls[1] == &NoCaseCollation() &&
       colls[2] == &RTrimCollation()) {
-    impl_->uses_core_registered_collations = true;
+    static const std::array<std::string, 3> kCoreRegisteredCollations{
+        std::string{"BINARY"}, std::string{"NOCASE"}, std::string{"RTRIM"}};
+    impl_->core_registered_collations = kCoreRegisteredCollations;
     return;
   }
   impl_->registered_collations.reserve(colls.size());
