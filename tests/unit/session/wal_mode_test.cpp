@@ -1750,5 +1750,96 @@ TEST(WalModeTest, ReadOnlyOsShmAndReadOnlyDirectorySupportWalReads) {
 #endif
 }
 
+TEST(WalMode, MultiStatementWalAndJournalSavepointDmlFastPathsPassIntegrityCheck) {
+  for (const std::string_view jmode : {"WAL", "DELETE"}) {
+    SCOPED_TRACE(jmode);
+    const TempWalDatabase db(std::string("phase6b_dml_") + std::string(jmode));
+    WriteSession ws = Must(WriteSession::Open(db.path_string()));
+    Exec(ws, std::string("PRAGMA journal_mode = ") + std::string(jmode));
+    Exec(ws,
+         "CREATE TABLE t(id INTEGER PRIMARY KEY, k1 INTEGER, k2 TEXT, v INTEGER, u TEXT UNIQUE)");
+    Exec(ws, "CREATE INDEX idx_k1 ON t(k1)");
+    Exec(ws, "CREATE INDEX idx_k2 ON t(k2)");
+
+    Exec(ws, "BEGIN");
+    {
+      auto prep = Must(ws.Prepare(Utf8View{"INSERT INTO t VALUES(?, ?, ?, ?, ?)"}));
+      ASSERT_TRUE(prep.statement.has_value());
+      WriteStatement& st = *prep.statement;
+      for (int i = 1; i <= 1200; ++i) {
+        ASSERT_TRUE(st.Reset().has_value());
+        ASSERT_TRUE(st.Bind(1, SqlValue::Integer(i)).has_value());
+        ASSERT_TRUE(st.Bind(2, SqlValue::Integer((i * 37) % 500)).has_value());
+        ASSERT_TRUE(st.Bind(3, SqlValue::Text("tag_" + std::to_string(i % 100))).has_value());
+        ASSERT_TRUE(st.Bind(4, SqlValue::Integer(i * 3)).has_value());
+        ASSERT_TRUE(st.Bind(5, i % 15 == 0 ? SqlValue{} : SqlValue::Text("u_" + std::to_string(i)))
+                        .has_value());
+        EXPECT_EQ(WriteStep::Done, Must(st.Step()));
+      }
+      ASSERT_TRUE(st.Finalize().has_value());
+    }
+    Exec(ws, "COMMIT");
+
+    // Multi-statement transaction: DELETE -> INSERT SELECT (triggers WAL savepoint flush into
+    // WriterDatabaseModified) -> UPDATE -> UPSERT -> SAVEPOINT + ROLLBACK TO.
+    Exec(ws, "BEGIN");
+    Exec(ws, "DELETE FROM t WHERE id > 600");
+    Exec(ws,
+         "INSERT INTO t SELECT id + 600, k1, k2, v + 1, "
+         "CASE WHEN u IS NULL THEN NULL ELSE u || '_b' END FROM t WHERE id <= 600");
+    Exec(ws,
+         "UPDATE t SET k1 = k1 + 1, k2 = CASE WHEN id % 3 = 0 THEN 'short' "
+         "WHEN id % 3 = 1 THEN 'much_longer_updated_tag_value' ELSE k2 END, "
+         "v = v + 10 WHERE id <= 400");
+    Exec(ws, "SAVEPOINT sp1");
+    Exec(ws, "DELETE FROM t WHERE id <= 200");
+    Exec(ws, "UPDATE t SET k1 = k1 + 50, v = v * 2 WHERE id BETWEEN 201 AND 500");
+    EXPECT_EQ(1000, Query(ws, "SELECT count(*) FROM t")[0][0].integer_value());
+    Exec(ws, "ROLLBACK TO sp1");
+    Exec(ws, "RELEASE sp1");
+    Exec(ws, "COMMIT");
+
+    EXPECT_EQ(1200, Query(ws, "SELECT count(*) FROM t")[0][0].integer_value());
+    EXPECT_EQ(1200, Query(ws, "SELECT count(*) FROM t WHERE k1 IS NOT NULL")[0][0].integer_value());
+    const auto dup = TryExec(ws, "INSERT INTO t VALUES(9999, 1, 'x', 1, 'u_1')");
+    ASSERT_FALSE(dup.has_value());
+    EXPECT_EQ(ErrorCode::Constraint, dup.error().code());
+    const auto ic = Query(ws, "PRAGMA integrity_check");
+    ASSERT_EQ(1U, ic.size());
+    ASSERT_TRUE(ic[0][0].text_value().has_value());
+    EXPECT_EQ("ok", ic[0][0].text_value()->bytes());
+  }
+
+  // Attached-database leaf-hint isolation: mutating aux.t with EXISTS subquery reading main.t
+  // (sharing the same root page number) must never poison leaf hints across databases.
+  const TempWalDatabase main_db("phase6b_hint_main");
+  const TempWalDatabase aux_db("phase6b_hint_aux");
+  WriteSession ws = Must(WriteSession::Open(main_db.path_string()));
+  Exec(ws, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)");
+  Exec(ws, "INSERT INTO t VALUES(1, 10), (2, 20), (3, 30)");
+  Exec(ws, "ATTACH '" + aux_db.path_string() + "' AS aux");
+  Exec(ws, "CREATE TABLE aux.t(id INTEGER PRIMARY KEY, v INTEGER)");
+  Exec(ws, "CREATE INDEX aux.idx_t_v ON t(v)");
+  Exec(ws, "CREATE TABLE aux.victim(id INTEGER PRIMARY KEY, v INTEGER)");
+  Exec(ws, "INSERT INTO aux.t VALUES(1, 100), (2, 200), (3, 300)");
+  Exec(ws, "INSERT INTO aux.victim VALUES(1, 1000), (2, 2000), (3, 3000)");
+
+  Exec(ws, "DELETE FROM aux.t WHERE id = 1 AND EXISTS (SELECT 1 FROM main.t WHERE id = 1)");
+  Exec(ws, "UPDATE aux.t SET v = 222 WHERE id = 2 AND EXISTS (SELECT 1 FROM main.t WHERE id = 2)");
+
+  EXPECT_EQ(3, Query(ws, "SELECT count(*) FROM main.t")[0][0].integer_value());
+  EXPECT_EQ(3, Query(ws, "SELECT count(*) FROM aux.victim")[0][0].integer_value());
+  EXPECT_EQ(1000, Query(ws, "SELECT v FROM aux.victim WHERE id = 1")[0][0].integer_value());
+  EXPECT_EQ(2000, Query(ws, "SELECT v FROM aux.victim WHERE id = 2")[0][0].integer_value());
+  const auto aux_rows = Query(ws, "SELECT id, v FROM aux.t ORDER BY id");
+  ASSERT_EQ(2U, aux_rows.size());
+  EXPECT_EQ(2, aux_rows[0][0].integer_value());
+  EXPECT_EQ(222, aux_rows[0][1].integer_value());
+  EXPECT_EQ(3, aux_rows[1][0].integer_value());
+  EXPECT_EQ(300, aux_rows[1][1].integer_value());
+  EXPECT_EQ("ok", Query(ws, "PRAGMA main.integrity_check")[0][0].text_value()->bytes());
+  EXPECT_EQ("ok", Query(ws, "PRAGMA aux.integrity_check")[0][0].text_value()->bytes());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

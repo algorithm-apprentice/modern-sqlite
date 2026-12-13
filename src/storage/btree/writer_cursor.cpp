@@ -440,22 +440,44 @@ Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
     EnterFault();
     return std::unexpected(std::move(reset.error()));
   }
+  const auto has_default_null_placement = [](const IndexColumnOrder& col) noexcept {
+    return col.null_placement() == (col.direction() == IndexSortDirection::Descending
+                                        ? IndexNullPlacement::Last
+                                        : IndexNullPlacement::First);
+  };
   const bool fast_int_key = key.size() == 1U && key[0].type() == SqlValueType::Integer &&
+                            has_default_null_placement(columns[0]) &&
                             (columns[0].direction() == IndexSortDirection::Ascending ||
                              columns[0].direction() == IndexSortDirection::Descending);
   const bool fast_two_int_key = key.size() == 2U && key[0].type() == SqlValueType::Integer &&
                                 key[1].type() == SqlValueType::Integer &&
+                                has_default_null_placement(columns[0]) &&
+                                has_default_null_placement(columns[1]) &&
                                 (columns[0].direction() == IndexSortDirection::Ascending ||
                                  columns[0].direction() == IndexSortDirection::Descending) &&
                                 (columns[1].direction() == IndexSortDirection::Ascending ||
                                  columns[1].direction() == IndexSortDirection::Descending);
+  const bool fast_text_key =
+      (key.size() == 1U || (key.size() == 2U && key[1].type() == SqlValueType::Integer &&
+                            has_default_null_placement(columns[1]) &&
+                            (columns[1].direction() == IndexSortDirection::Ascending ||
+                             columns[1].direction() == IndexSortDirection::Descending))) &&
+      key[0].type() == SqlValueType::Text && &columns[0].collation() == &BinaryCollation() &&
+      has_default_null_placement(columns[0]) &&
+      (columns[0].direction() == IndexSortDirection::Ascending ||
+       columns[0].direction() == IndexSortDirection::Descending);
+  const auto target_text_opt = fast_text_key ? key[0].text_value() : std::optional<Utf8View>{};
+  const std::string_view target_text =
+      target_text_opt.has_value() ? target_text_opt->bytes() : std::string_view{};
   const std::int64_t target_int =
       (fast_int_key || fast_two_int_key) ? key[0].integer_value().value_or(0) : 0;
-  const std::int64_t target_int1 = fast_two_int_key ? key[1].integer_value().value_or(0) : 0;
-  const bool descending = (fast_int_key || fast_two_int_key) &&
+  const std::int64_t target_int1 = (fast_two_int_key || (fast_text_key && key.size() == 2U))
+                                       ? key[1].integer_value().value_or(0)
+                                       : 0;
+  const bool descending = (fast_int_key || fast_two_int_key || fast_text_key) &&
                           columns[0].direction() == IndexSortDirection::Descending;
-  const bool descending1 =
-      fast_two_int_key && columns[1].direction() == IndexSortDirection::Descending;
+  const bool descending1 = (fast_two_int_key || (fast_text_key && key.size() == 2U)) &&
+                           columns[1].direction() == IndexSortDirection::Descending;
   const bool allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::Four;
   while (true) {
     auto page = CurrentPage();
@@ -480,7 +502,18 @@ Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
                                                        .descending1 = descending1,
                                                        .allow_const_ints = allow_const_ints,
                                                    },
-                                                   found_pos));
+                                                   found_pos)) ||
+                          (fast_text_key && page->TrySearchIndexTextBinary(
+                                                IndexTextProbeOptions{
+                                                    .target = target_text,
+                                                    .prefix_bias = 0,
+                                                    .descending = descending,
+                                                    .allow_const_ints = allow_const_ints,
+                                                    .has_second_int64 = key.size() == 2U,
+                                                    .target1 = target_int1,
+                                                    .descending1 = descending1,
+                                                },
+                                                found_pos));
     if (!fast_hit) {
       auto search = SearchIndexCells(
           page->cell_count(), [&](std::size_t index) -> Result<std::weak_ordering> {
@@ -846,7 +879,8 @@ Status WritableCursor::InsertTable(std::int64_t rowid, ByteView payload, BtreeIn
   return inserted;
 }
 
-Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace& workspace) {
+Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace& workspace,
+                                           bool reseek_after) {
   if (!table_) {
     return std::unexpected(Misuse("current table replacement requires a table B-tree cursor"));
   }
@@ -910,6 +944,9 @@ Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace
       InsertFormattedCell(std::move(page), index, true, formatted->bytes, std::nullopt, workspace);
   if (!inserted.has_value()) {
     return inserted;
+  }
+  if (!reseek_after) {
+    return {};
   }
   auto sought = SeekTable(rowid);
   if (!sought.has_value()) {

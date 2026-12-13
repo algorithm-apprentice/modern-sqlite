@@ -185,18 +185,24 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenWriteCursorInstruction
       runtime.table = std::move(*table);
     }
   } else {
-    const std::size_t native_key_count =
-        descriptor.unique_not_null ? descriptor.key_term_count : descriptor.index_columns.size();
-    auto info = RuntimeIndexInfo(descriptor.index_columns, native_key_count);
-    if (!info.has_value()) {
-      return std::unexpected(std::move(info.error()));
+    if (!runtime.cached_index_info.has_value()) {
+      const std::size_t native_key_count =
+          descriptor.unique_not_null ? descriptor.key_term_count : descriptor.index_columns.size();
+      auto info = RuntimeIndexInfo(descriptor.index_columns, native_key_count);
+      if (!info.has_value()) {
+        return std::unexpected(std::move(info.error()));
+      }
+      runtime.cached_index_info.emplace(std::move(*info));
     }
-    auto index =
-        target_writer->OpenIndexBtree(PageNumber(descriptor.root_page.value()), std::move(*info));
-    if (!index.has_value()) {
-      return std::unexpected(std::move(index.error()));
+    if (!target_writer->TryOpenIndexBtreeFast(PageNumber(descriptor.root_page.value()),
+                                              *runtime.cached_index_info, runtime.index)) {
+      auto index = target_writer->OpenIndexBtree(PageNumber(descriptor.root_page.value()),
+                                                 *runtime.cached_index_info);
+      if (!index.has_value()) {
+        return std::unexpected(std::move(index.error()));
+      }
+      runtime.index = std::move(*index);
     }
-    runtime.index = std::move(*index);
   }
   return std::nullopt;
 }
@@ -928,6 +934,15 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertIndexInstruction& op
   const std::span<const SqlValue> values = std::span<const SqlValue>{registers_}.subspan(
       operation.first_value.value(), operation.value_count);
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
+  const std::optional<std::size_t> unique_key_count =
+      descriptor.unique ? std::optional<std::size_t>{descriptor.key_term_count} : std::nullopt;
+  const IndexBtreeWriter::FastMutationStatus fast = index.TryInsertFast(values, unique_key_count);
+  if (fast == IndexBtreeWriter::FastMutationStatus::Done) {
+    return std::nullopt;
+  }
+  if (fast == IndexBtreeWriter::FastMutationStatus::Duplicate) {
+    return std::unexpected(VmError(ErrorCode::Constraint, "UNIQUE constraint failed"));
+  }
   if (descriptor.unique) {
     const std::span<const SqlValue> key = values.first(descriptor.key_term_count);
     if (!std::ranges::any_of(
@@ -1365,9 +1380,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
 
   if (new_rowid_val == old_rowid_val) {
     std::optional<TableLeafHint> hint;
-    if (has_last_table_leaf_hint_ && last_table_root_ == table.root_page() &&
-        last_table_rowid_ == old_rowid_val && last_table_write_counter_ == column_write_counter_ &&
-        pager_ != nullptr && last_table_data_version_ == pager_->data_version()) {
+    if (has_last_table_leaf_hint_ &&
+        program_->write_cursor(operation.cursor).database_index == 0U &&
+        last_table_root_ == table.root_page() && last_table_rowid_ == old_rowid_val &&
+        last_table_write_counter_ == column_write_counter_ && pager_ != nullptr &&
+        last_table_data_version_ == pager_->data_version()) {
       const TableLeafHint leaf_hint{.leaf_page = last_table_leaf_,
                                     .cell_index = last_table_cell_index_};
       if (table.TryUpdateExistingInPlaceFast(old_rowid_val, record_val, leaf_hint)) {

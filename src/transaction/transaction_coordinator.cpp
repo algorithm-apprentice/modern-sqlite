@@ -1232,6 +1232,16 @@ class CoordinatorState final {
                                                  writer->second);
   }
 
+  [[nodiscard]] bool TryOpenIndexBtreeFast(std::uint64_t token, PageNumber root_page,
+                                           const IndexComparisonInfo& comparison_info,
+                                           std::optional<IndexBtreeWriter>& out) noexcept {
+    const ActiveStatement* const active = FindStatement(token);
+    return active != nullptr && active->options.access == StatementAccess::Write &&
+           writer_.has_value() && !active->epoch_ended &&
+           writer_->TryOpenIndexBtreeFastForEpoch(root_page, comparison_info, active->writer_epoch,
+                                                  out);
+  }
+
   [[nodiscard]] Status DropBtree(std::uint64_t token, PageNumber root_page) {
     auto writer = WriterFor(token);
     if (!writer.has_value()) {
@@ -1917,6 +1927,12 @@ Result<bool> TransactionWriter::TryBulkBuildRealIndex(
 Result<IndexBtreeWriter> TransactionWriter::OpenIndexBtree(PageNumber root_page,
                                                            IndexComparisonInfo comparison_info) {
   return state_->OpenIndexBtree(token_, root_page, std::move(comparison_info));
+}
+
+bool TransactionWriter::TryOpenIndexBtreeFast(PageNumber root_page,
+                                              const IndexComparisonInfo& comparison_info,
+                                              std::optional<IndexBtreeWriter>& out) noexcept {
+  return state_->TryOpenIndexBtreeFast(token_, root_page, comparison_info, out);
 }
 
 Status TransactionWriter::DropBtree(PageNumber root_page) {

@@ -421,10 +421,15 @@ Status MutableBtreePage::BalanceNonroot(MutableBtreePage& parent, MutableBtreePa
     }
   }
 
-  auto cells = CellArray::Create(page.geometry_);
+  auto cells = CellArray::CreateFromWorkspace(page.geometry_, workspace);
   if (!cells.has_value()) {
     return fail(std::move(cells.error()));
   }
+  const struct ReturnCellsGuard {
+    CellArray& array;
+    BtreeWriteWorkspace& ws;
+    ~ReturnCellsGuard() { array.ReturnToWorkspace(ws); }
+  } return_cells_guard{.array = *cells, .ws = workspace};
   const bool leaf_data = page.type_ == BtreePageType::LeafTable;
   const std::size_t leaf_correction = page.is_leaf() ? sizeof(std::uint32_t) : 0U;
   const std::size_t usable_space = page.geometry_.usable_size().value() - 12U + leaf_correction;
@@ -1810,6 +1815,37 @@ Result<CellArray> CellArray::Create(BtreePageGeometry geometry) {
   }
 }
 
+Result<CellArray> CellArray::CreateFromWorkspace(BtreePageGeometry geometry,
+                                                 BtreeWriteWorkspace& workspace) {
+  const std::size_t maximum_page_cells = (geometry.page_size().value() - 8U) / 6U;
+  const std::size_t unaligned_maximum = 3U * (maximum_page_cells + kStagedCellSlots);
+  const std::size_t maximum_cells = (unaligned_maximum + 3U) & ~std::size_t{3U};
+  const std::size_t scratch_bytes =
+      maximum_cells * sizeof(CellLocator) + geometry.page_size().value();
+  if (scratch_bytes > 7U * geometry.page_size().value()) {
+    return std::unexpected(Corruption("CellArray exceeds SQLite's seven-page scratch bound"));
+  }
+  try {
+    std::vector<CellLocator> cells = std::move(workspace.balance_cells_scratch());
+    cells.clear();
+    if (cells.capacity() < maximum_cells) {
+      cells.reserve(maximum_cells);
+    }
+    std::optional<ByteBuffer>& copied_slot = workspace.balance_copied_scratch();
+    if (copied_slot.has_value() && copied_slot->size() == geometry.page_size()) {
+      ByteBuffer copied = std::move(*copied_slot);
+      copied_slot.reset();
+      return CellArray{geometry, maximum_cells, std::move(cells), std::move(copied)};
+    }
+    ByteBuffer copied{geometry.page_size()};
+    return CellArray{geometry, maximum_cells, std::move(cells), std::move(copied)};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
 CellArray::CellArray(BtreePageGeometry geometry, std::size_t maximum_cells,
                      std::vector<CellLocator> cells, ByteBuffer copied_cells) noexcept
     : geometry_(geometry),
@@ -1819,6 +1855,78 @@ CellArray::CellArray(BtreePageGeometry geometry, std::size_t maximum_cells,
   sources_[0] = copied_cells_.view();
   source_count_ = 1U;
 }
+
+namespace {
+
+struct FastLeafSpanParams {
+  ByteView page;
+  std::size_t usable_size;
+  std::size_t ptr_array_offset;
+  std::size_t content_offset;
+  std::size_t max_local;
+  bool is_table;
+};
+
+struct FastLeafCellSpan {
+  std::uint32_t offset = 0;
+  std::uint16_t size = 0;
+};
+
+[[nodiscard]] inline bool TryDecodeFastLeafCellSpan(const FastLeafSpanParams& params,
+                                                    std::size_t cell_index,
+                                                    FastLeafCellSpan& out) noexcept {
+  std::uint16_t raw_off = 0U;
+  std::memcpy(&raw_off, params.page.data() + params.ptr_array_offset + (cell_index * 2U),
+              sizeof(raw_off));
+  const std::size_t offset =
+      std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+  if (offset < params.content_offset || offset > params.usable_size - 4U) [[unlikely]] {
+    return false;
+  }
+  const std::byte* const ptr = params.page.data() + offset;
+  const std::size_t avail = params.usable_size - offset;
+  std::size_t payload_size = 0U;
+  std::size_t cur = 0U;
+  const auto b0 = std::to_integer<std::uint8_t>(ptr[0]);
+  if (b0 < 0x80U) [[likely]] {
+    payload_size = b0;
+    cur = 1U;
+  } else if (avail >= 2U && std::to_integer<std::uint8_t>(ptr[1]) < 0x80U) {
+    payload_size = (static_cast<std::size_t>(b0 & 0x7FU) << 7U) |
+                   static_cast<std::size_t>(std::to_integer<std::uint8_t>(ptr[1]));
+    cur = 2U;
+  } else {
+    return false;
+  }
+  if (payload_size > params.max_local) [[unlikely]] {
+    return false;
+  }
+  if (params.is_table) {
+    if (cur >= avail) [[unlikely]] {
+      return false;
+    }
+    const auto r0 = std::to_integer<std::uint8_t>(ptr[cur]);
+    if (r0 < 0x80U) {
+      cur += 1U;
+    } else if (cur + 1U < avail && std::to_integer<std::uint8_t>(ptr[cur + 1U]) < 0x80U) {
+      cur += 2U;
+    } else if (cur + 2U < avail && std::to_integer<std::uint8_t>(ptr[cur + 2U]) < 0x80U) {
+      cur += 3U;
+    } else {
+      return false;
+    }
+  }
+  const std::size_t unpadded = cur + payload_size;
+  const std::size_t encoded_size = unpadded < 4U ? 4U : unpadded;
+  if (encoded_size > avail) [[unlikely]] {
+    return false;
+  }
+  out.offset = static_cast<std::uint32_t>(offset);
+  out.size = static_cast<std::uint16_t>(encoded_size);
+  return true;
+}
+
+}  // namespace
 
 Status CellArray::AppendPage(const MutableBtreePage& page) {
   if (page.geometry_.page_size() != geometry_.page_size() ||
@@ -1840,6 +1948,22 @@ Status CellArray::AppendPage(const MutableBtreePage& page) {
   std::size_t persisted = 0U;
   std::size_t staged = 0U;
   const std::size_t total = page.cell_count_ + page.staged_count_;
+  if (total > maximum_cells_ - cells_.size()) {
+    return std::unexpected(TooLarge("CellArray exceeded SQLite's bounded cell count"));
+  }
+  const bool is_leaf = view->is_leaf();
+  const bool is_table = view->is_table();
+  const FastLeafSpanParams fast_params{
+      .page = *bytes,
+      .usable_size = geometry_.usable_size().value(),
+      .ptr_array_offset = (page.page_number_ == PageNumber{1} ? 100U : 0U) + (is_leaf ? 8U : 12U),
+      .content_offset = view->cell_content_offset().value(),
+      .max_local = is_table ? geometry_.maximum_table_leaf_local_payload().value()
+                            : geometry_.maximum_index_local_payload().value(),
+      .is_table = is_table,
+  };
+  const std::uint8_t slot_val = *source_slot;
+  const bool can_fast_push = is_leaf && cells_.capacity() >= cells_.size() + total;
   for (std::size_t logical = 0U; logical < total; ++logical) {
     if (staged < page.staged_count_) {
       const std::optional<StagedCell>& candidate = page.staged_cells_[staged];
@@ -1861,14 +1985,24 @@ Status CellArray::AppendPage(const MutableBtreePage& page) {
     if (persisted >= page.cell_count_) {
       return std::unexpected(Corruption("staged B-tree cell indexes exceed page contents"));
     }
-    auto span = view->cell_span(persisted);
-    if (!span.has_value()) {
-      return std::unexpected(std::move(span.error()));
-    }
-    auto appended = AppendLocator(*source_slot, span->offset.value(), span->encoded_size.value(),
-                                  CellLocatorFlags::Borrowed);
-    if (!appended.has_value()) {
-      return appended;
+    FastLeafCellSpan fast_span{};
+    if (can_fast_push && TryDecodeFastLeafCellSpan(fast_params, persisted, fast_span)) [[likely]] {
+      cells_.emplace_back(CellLocator{
+          .offset = fast_span.offset,
+          .size = fast_span.size,
+          .source_slot = slot_val,
+          .flags = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed),
+      });
+    } else {
+      auto span = view->cell_span(persisted);
+      if (!span.has_value()) {
+        return std::unexpected(std::move(span.error()));
+      }
+      auto appended = AppendLocator(slot_val, span->offset.value(), span->encoded_size.value(),
+                                    CellLocatorFlags::Borrowed);
+      if (!appended.has_value()) {
+        return appended;
+      }
     }
     ++persisted;
   }
@@ -1890,12 +2024,51 @@ Status CellArray::AppendPage(ByteView page, PageNumber page_number) {
   if (!source_slot.has_value()) {
     return std::unexpected(std::move(source_slot.error()));
   }
-  for (std::size_t index = 0U; index < view->cell_count(); ++index) {
+  const std::size_t count = view->cell_count();
+  if (count > maximum_cells_ - cells_.size()) {
+    return std::unexpected(TooLarge("CellArray exceeded SQLite's bounded cell count"));
+  }
+  const std::uint8_t slot_val = *source_slot;
+  if (view->is_leaf() && cells_.capacity() >= cells_.size() + count) {
+    const bool is_table = view->is_table();
+    const FastLeafSpanParams fast_params{
+        .page = page,
+        .usable_size = geometry_.usable_size().value(),
+        .ptr_array_offset = (page_number == PageNumber{1} ? 100U : 0U) + 8U,
+        .content_offset = view->cell_content_offset().value(),
+        .max_local = is_table ? geometry_.maximum_table_leaf_local_payload().value()
+                              : geometry_.maximum_index_local_payload().value(),
+        .is_table = is_table,
+    };
+    for (std::size_t index = 0U; index < count; ++index) {
+      FastLeafCellSpan fast_span{};
+      if (TryDecodeFastLeafCellSpan(fast_params, index, fast_span)) [[likely]] {
+        cells_.emplace_back(CellLocator{
+            .offset = fast_span.offset,
+            .size = fast_span.size,
+            .source_slot = slot_val,
+            .flags = static_cast<std::uint8_t>(CellLocatorFlags::Borrowed),
+        });
+      } else {
+        auto span = view->cell_span(index);
+        if (!span.has_value()) {
+          return std::unexpected(std::move(span.error()));
+        }
+        auto appended = AppendLocator(slot_val, span->offset.value(), span->encoded_size.value(),
+                                      CellLocatorFlags::Borrowed);
+        if (!appended.has_value()) {
+          return appended;
+        }
+      }
+    }
+    return {};
+  }
+  for (std::size_t index = 0U; index < count; ++index) {
     auto span = view->cell_span(index);
     if (!span.has_value()) {
       return std::unexpected(std::move(span.error()));
     }
-    auto appended = AppendLocator(*source_slot, span->offset.value(), span->encoded_size.value(),
+    auto appended = AppendLocator(slot_val, span->offset.value(), span->encoded_size.value(),
                                   CellLocatorFlags::Borrowed);
     if (!appended.has_value()) {
       return appended;

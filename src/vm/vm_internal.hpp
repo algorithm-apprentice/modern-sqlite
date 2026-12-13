@@ -476,6 +476,7 @@ struct RuntimeWriteCursor {
   std::optional<TableBtreeWriter> table;
   std::optional<IndexBtreeWriter> index;
   std::optional<RuntimeIndexRefill> index_refill;
+  std::optional<IndexComparisonInfo> cached_index_info;
 };
 
 struct Stat1PreviousField {

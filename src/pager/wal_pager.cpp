@@ -330,22 +330,51 @@ Status Pager::SpillWalPage(PageNumber page_number, PageCache::Pin& pin) {
 
 Status Pager::FlushAllDirtyPagesToWal() {
   assert(wal_ != nullptr);
+  constexpr std::size_t kBatchSize = 64U;
   while (cache_->dirty_page_count() != 0U) {
-    const auto candidate = cache_->writeback_candidate();
-    if (!candidate.has_value()) {
-      return std::unexpected(Busy("dirty pages remain pinned during WAL flush"));
+    std::array<std::optional<PageCache::Pin>, kBatchSize> pins{};
+    std::array<WalFrameWrite, kBatchSize> frames{};
+    std::size_t count = 0U;
+    while (count < kBatchSize && cache_->dirty_page_count() > count) {
+      const auto candidate = cache_->writeback_candidate();
+      if (!candidate.has_value()) {
+        if (count == 0U) {
+          return std::unexpected(Busy("dirty pages remain pinned during WAL flush"));
+        }
+        break;
+      }
+      auto pin = cache_->LookupExclusive(candidate->page_number);
+      if (!pin.has_value()) {
+        return std::unexpected(std::move(pin.error()));
+      }
+      if (!pin->has_value()) {
+        return std::unexpected(Internal("dirty WAL candidate is absent from cache"));
+      }
+      const PageCache::Pin& slot = pins[count].emplace(std::move(**pin));
+      frames[count] = WalFrameWrite{
+          .page_number = slot->page_number(),
+          .bytes = slot->bytes(),
+      };
+      ++count;
     }
-    auto pin = cache_->LookupExclusive(candidate->page_number);
-    if (!pin.has_value()) {
-      return std::unexpected(std::move(pin.error()));
+    auto appended =
+        wal_->AppendFrames(std::span<const WalFrameWrite>{frames.data(), count}, 0U, std::nullopt);
+    if (!appended.has_value()) {
+      ReportWriteCoordinatorFailure(appended.error().code());
+      return appended;
     }
-    if (!pin->has_value()) {
-      return std::unexpected(Internal("dirty WAL candidate is absent from cache"));
+    for (std::size_t i = 0U; i < count; ++i) {
+      std::optional<PageCache::Pin>& entry = pins[i];
+      if (entry.has_value()) {
+        auto clean = entry->MarkClean();
+        if (!clean.has_value()) {
+          ReportWriteCoordinatorFailure(clean.error().code());
+          return clean;
+        }
+        entry.reset();
+      }
     }
-    auto spilled = SpillWalPage(candidate->page_number, **pin);
-    if (!spilled.has_value()) {
-      return spilled;
-    }
+    state_ = PagerState::WriterDatabaseModified;
   }
   return {};
 }

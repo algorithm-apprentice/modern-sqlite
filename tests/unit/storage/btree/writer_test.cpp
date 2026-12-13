@@ -2961,5 +2961,145 @@ TEST(BtreeWriterModel, MixedTableAndIndexOperationsMatchReferenceContainers) {
   RequireStatus(pager->Rollback());
 }
 
+TEST(BtreeWriter, ZeroPinTableAndIndexFastPathsPreserveIntegrityAcrossFreeblocksAndRootCache) {
+  test::WritePagerMemoryVfs<test::kWritePagerFileCapacity> vfs{false};
+  auto database = test::OpenWriteDatabase<BtreeDatabase>(vfs, 256U);
+  ASSERT_NE(nullptr, database);
+  Pager& pager = database->pager();
+  RequireStatus(pager.BeginRead());
+  RequireStatus(pager.BeginWrite());
+
+  BtreeWriteSession session = TakeValue(BtreeWriteSession::Open(*database));
+  RequireStatus(session.InitializeDatabase());
+
+  // Open >8 distinct index roots to exercise 8-slot root cache eviction + lookup.
+  const std::array cols{IndexColumnOrder{BinaryCollation()}, IndexColumnOrder{BinaryCollation()}};
+  const IndexComparisonInfo info = TakeValue(IndexComparisonInfo::CopyOf(cols));
+  std::vector<PageNumber> extra_roots;
+  for (int i = 0; i < 10; ++i) {
+    auto created = TakeValue(session.CreateIndexBtree(info));
+    extra_roots.push_back(created.root_page());
+  }
+  for (PageNumber root : extra_roots) {
+    std::optional<IndexBtreeWriter> fast_opened;
+    ASSERT_TRUE(session.TryOpenIndexBtreeFast(root, info, fast_opened));
+    ASSERT_TRUE(fast_opened.has_value());
+    EXPECT_EQ(root, fast_opened->root_page());
+  }
+
+  // Table zero-pin Contains / variable-size Update (shrink 1..3B, shrink >=4B, grow) / Delete.
+  TableBtreeWriter table = TakeValue(session.CreateTableBtree());
+  for (std::int64_t r = 1; r <= 60; ++r) {
+    const ByteBuffer rec =
+        TakeValue(EncodeRecord(std::array{SqlValue::Integer(r), SqlValue::Text("payload_12345")}));
+    RequireStatus(table.Insert(r, rec.view()));
+  }
+  bool exists = false;
+  ASSERT_TRUE(table.TryContainsRowIdFast(30, exists));
+  EXPECT_TRUE(exists);
+  ASSERT_TRUE(table.TryContainsRowIdFast(999, exists));
+  EXPECT_FALSE(exists);
+
+  // Shrink by 2 bytes (fragment absorption), shrink by 10 bytes (tail freeblock), grow within the
+  // coalesced freed block on the full 512B leaf, then grow beyond page capacity (fallback + split).
+  const ByteBuffer rec_shrink2 =
+      TakeValue(EncodeRecord(std::array{SqlValue::Integer(10), SqlValue::Text("payload_123")}));
+  EXPECT_TRUE(table.TryUpdateExistingInPlaceFast(10, rec_shrink2.view()));
+  const ByteBuffer rec_shrink10 =
+      TakeValue(EncodeRecord(std::array{SqlValue::Integer(11), SqlValue::Text("pay")}));
+  EXPECT_TRUE(table.TryUpdateExistingInPlaceFast(11, rec_shrink10.view()));
+  const ByteBuffer rec_regrow_in_block =
+      TakeValue(EncodeRecord(std::array{SqlValue::Integer(11), SqlValue::Text("payload_1")}));
+  EXPECT_TRUE(table.TryUpdateExistingInPlaceFast(11, rec_regrow_in_block.view()));
+  const ByteBuffer rec_grow_split = TakeValue(
+      EncodeRecord(std::array{SqlValue::Integer(11), SqlValue::Text("payload_grown_longer_text")}));
+  EXPECT_FALSE(table.TryUpdateExistingInPlaceFast(11, rec_grow_split.view()));
+  EXPECT_TRUE(TakeValue(table.UpdateExisting(11, rec_grow_split.view())));
+  const ByteBuffer rec_grow_gap = TakeValue(
+      EncodeRecord(std::array{SqlValue::Integer(55), SqlValue::Text("payload_grown_in_gap")}));
+  EXPECT_TRUE(table.TryUpdateExistingInPlaceFast(55, rec_grow_gap.view()));
+
+  bool deleted = false;
+  EXPECT_TRUE(table.TryDeleteFast(12, deleted));
+  EXPECT_TRUE(deleted);
+  EXPECT_TRUE(table.TryDeleteFast(12, deleted));
+  EXPECT_FALSE(deleted);
+
+  // Index zero-pin Insert, unique conflict check, FindPrefixRowId, Delete, and freeblock reuse.
+  IndexBtreeWriter index = TakeValue(session.CreateIndexBtree(info));
+  for (std::int64_t i = 1; i <= 400; ++i) {
+    const std::string key = "tag_" + std::to_string(i);
+    const std::array vals{SqlValue::Text(key), SqlValue::Integer(i)};
+    const auto st = index.TryInsertFast(vals, 1U);
+    if (st == IndexBtreeWriter::FastMutationStatus::Fallback) {
+      RequireStatus(index.Insert(vals));
+    } else {
+      EXPECT_EQ(IndexBtreeWriter::FastMutationStatus::Done, st);
+    }
+  }
+  // Duplicate unique prefix on interior slot must report Duplicate without inserting.
+  const std::array dup{SqlValue::Text("tag_200"), SqlValue::Integer(9999)};
+  const auto dup_st = index.TryInsertFast(dup, 1U);
+  EXPECT_TRUE(dup_st == IndexBtreeWriter::FastMutationStatus::Duplicate ||
+              dup_st == IndexBtreeWriter::FastMutationStatus::Fallback);
+  std::optional<std::int64_t> prefix_rid;
+  ASSERT_TRUE(index.TryFindPrefixRowIdFast(std::array{SqlValue::Text("tag_200")}, prefix_rid));
+  EXPECT_EQ(std::optional<std::int64_t>{200}, prefix_rid);
+
+  // Delete 150 entries to create freeblocks and reinsert to exercise PlanLeafAllocateSpace reuse.
+  for (std::int64_t i = 50; i < 200; ++i) {
+    const std::array vals{SqlValue::Text("tag_" + std::to_string(i)), SqlValue::Integer(i)};
+    const auto dst = index.TryDeleteFast(vals);
+    if (dst == IndexBtreeWriter::FastMutationStatus::Fallback) {
+      EXPECT_TRUE(TakeValue(index.Delete(vals)));
+    } else {
+      EXPECT_EQ(IndexBtreeWriter::FastMutationStatus::Done, dst);
+    }
+  }
+  for (std::int64_t i = 50; i < 200; ++i) {
+    const std::array vals{SqlValue::Text("tag_" + std::to_string(i)), SqlValue::Integer(i + 1000)};
+    const auto ist = index.TryInsertFast(vals, 1U);
+    if (ist == IndexBtreeWriter::FastMutationStatus::Fallback) {
+      RequireStatus(index.Insert(vals));
+    } else {
+      EXPECT_EQ(IndexBtreeWriter::FastMutationStatus::Done, ist);
+    }
+  }
+  ASSERT_TRUE(index.TryFindPrefixRowIdFast(std::array{SqlValue::Text("tag_100")}, prefix_rid));
+  EXPECT_EQ(std::optional<std::int64_t>{1100}, prefix_rid);
+
+  // Delete all entries from a single-page root index to verify root emptying fast path.
+  IndexBtreeWriter small_idx = TakeValue(session.CreateIndexBtree(info));
+  RequireStatus(small_idx.Insert(std::array{SqlValue::Text("only"), SqlValue::Integer(1)}));
+  EXPECT_EQ(IndexBtreeWriter::FastMutationStatus::Done,
+            small_idx.TryDeleteFast(std::array{SqlValue::Text("only"), SqlValue::Integer(1)}));
+  EXPECT_EQ(IndexBtreeWriter::FastMutationStatus::NotFound,
+            small_idx.TryDeleteFast(std::array{SqlValue::Text("only"), SqlValue::Integer(1)}));
+
+  // Non-default NULL placement (ASC NULLS LAST) must never misorder NULL vs Text keys.
+  const std::array custom_null_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::Last},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::Ascending, IndexNullPlacement::First},
+  };
+  const IndexComparisonInfo custom_null_info =
+      TakeValue(IndexComparisonInfo::CopyOf(custom_null_cols));
+  IndexBtreeWriter custom_null_idx = TakeValue(session.CreateIndexBtree(custom_null_info));
+  RequireStatus(custom_null_idx.Insert(std::array{SqlValue::Text("alpha"), SqlValue::Integer(1)}));
+  RequireStatus(custom_null_idx.Insert(std::array{SqlValue{}, SqlValue::Integer(2)}));
+  RequireStatus(custom_null_idx.Insert(std::array{SqlValue::Text("zeta"), SqlValue::Integer(3)}));
+  EXPECT_EQ(std::optional<std::int64_t>{3},
+            TakeValue(custom_null_idx.FindPrefixRowId(std::array{SqlValue::Text("zeta")})));
+  EXPECT_TRUE(
+      TakeValue(custom_null_idx.Delete(std::array{SqlValue::Text("zeta"), SqlValue::Integer(3)})));
+  EXPECT_EQ(std::optional<std::int64_t>{2},
+            TakeValue(custom_null_idx.FindPrefixRowId(std::array{SqlValue{}})));
+  EXPECT_EQ(
+      IndexBtreeWriter::FastMutationStatus::Fallback,
+      custom_null_idx.TryInsertFast(std::array{SqlValue::Text("bad"), SqlValue::Integer(9)}, 99U));
+
+  RequireStatus(pager.Commit());
+  RequireStatus(pager.EndRead());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

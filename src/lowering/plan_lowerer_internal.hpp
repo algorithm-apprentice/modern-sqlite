@@ -1547,7 +1547,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitMutationPredicates(
       std::span<const BoundExpressionId> predicates, Label rejected);
 
-  [[nodiscard]] LoweringResult<void> SnapshotMutationRow(bool close_cursor = true);
+  [[nodiscard]] LoweringResult<void> SnapshotMutationRow(
+      bool close_cursor = true, const std::vector<std::uint8_t>* required_columns = nullptr);
+  [[nodiscard]] bool TryCollectMutationExpressionColumns(std::span<const BoundExpressionId> roots,
+                                                         std::vector<std::uint8_t>& required) const;
 
   [[nodiscard]] LoweringResult<void> EmitDeletePoint();
 
