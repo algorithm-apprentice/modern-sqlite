@@ -225,6 +225,38 @@ TEST(Utf8Decode, ValidationReportsErrorsWithoutChangingRawBytes) {
   EXPECT_EQ(std::string_view{text}, view.bytes());
 }
 
+TEST(Utf8Decode, ValidateAndCountHandleSwarAsciiBoundariesAndOffsets) {
+  for (const std::size_t length : {0U, 1U, 7U, 8U, 9U, 15U, 16U, 17U, 24U, 31U, 32U, 33U, 65U}) {
+    const std::string ascii(length, 'a');
+    EXPECT_TRUE(ValidateUtf8(Utf8View{ascii}).has_value());
+    const auto count = CountUtf8CodePoints(Utf8View{ascii});
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(length, *count);
+  }
+
+  // Mixed ASCII chunks and multi-byte UTF-8 sequences crossing 8-byte boundaries.
+  const std::string mixed = std::string(9, 'x') + ByteString({0xc3, 0xa9}) + std::string(7, 'y') +
+                            ByteString({0xe2, 0x82, 0xac}) + std::string(16, 'z') +
+                            ByteString({0xf0, 0x9f, 0x98, 0x80}) + std::string(3, 'w');
+  EXPECT_TRUE(ValidateUtf8(Utf8View{mixed}).has_value());
+  const auto mixed_count = CountUtf8CodePoints(Utf8View{mixed});
+  ASSERT_TRUE(mixed_count.has_value());
+  EXPECT_EQ(38U, *mixed_count);
+
+  // Place an unexpected continuation byte at every offset 0..17 within a 24-byte ASCII buffer.
+  for (std::size_t bad_offset = 0U; bad_offset < 18U; ++bad_offset) {
+    std::string text(24, 'k');
+    text[bad_offset] = static_cast<char>(0x80U);
+    const auto validation = ValidateUtf8(Utf8View{text});
+    ASSERT_FALSE(validation.has_value());
+    EXPECT_EQ(ExpectedUtf8Error(Utf8ErrorKind::UnexpectedContinuationByte, bad_offset),
+              validation.error());
+    const auto count = CountUtf8CodePoints(Utf8View{text});
+    ASSERT_FALSE(count.has_value());
+    EXPECT_EQ(validation.error(), count.error());
+  }
+}
+
 TEST(SqliteCharacterClasses, MatchPinnedSqliteTableForEveryByte) {
   constexpr std::array<std::uint8_t, 256> kSqliteCharacterClasses{
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,

@@ -1305,6 +1305,100 @@ LoweringResult<void> PlanLowerer::EmitCloseReadCursors(std::optional<CursorId> c
   return {};
 }
 
+LoweringResult<void> PlanLowerer::EmitReadExitSites(std::span<const ReadExitSite> sites,
+                                                    bool limit_already_initialized) {
+  const auto can_share = [&](const ReadExitSite& site) noexcept -> bool {
+    return !site.is_prelimit_closed || !HasLimit() || limit_already_initialized;
+  };
+  std::size_t shareable_count = 0U;
+  std::size_t last_shareable = 0U;
+  if (grouped_aggregate_query_ || HasOrdering()) {
+    for (std::size_t index = 0; index < sites.size(); ++index) {
+      if (can_share(sites[index])) {
+        ++shareable_count;
+        last_shareable = index;
+      }
+    }
+  }
+  if (shareable_count <= 1U) {
+    for (const ReadExitSite& site : sites) {
+      if (site.label.has_value()) {
+        if (auto bound = BindLabel(*site.label); !bound.has_value()) {
+          return bound;
+        }
+      }
+      if (site.close_relation.has_value()) {
+        if (auto closed = Append(CloseRelationInstruction{.relation = *site.close_relation});
+            !closed.has_value()) {
+          return closed;
+        }
+      }
+      if (auto completed = EmitReadCompletion(site.cursor, site.index_cursor);
+          !completed.has_value()) {
+        return completed;
+      }
+    }
+    return {};
+  }
+
+  auto shared_completion = CreateLabel();
+  if (!shared_completion.has_value()) {
+    return std::unexpected(std::move(shared_completion.error()));
+  }
+  for (std::size_t index = 0; index < sites.size(); ++index) {
+    const ReadExitSite& site = sites[index];
+    if (!can_share(site)) {
+      continue;
+    }
+    if (site.label.has_value()) {
+      if (auto bound = BindLabel(*site.label); !bound.has_value()) {
+        return bound;
+      }
+    }
+    if (site.close_relation.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = *site.close_relation});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
+    if (auto closed = EmitCloseReadCursors(site.cursor, site.index_cursor); !closed.has_value()) {
+      return closed;
+    }
+    if (index != last_shareable) {
+      if (auto jumped = EmitJump(*shared_completion); !jumped.has_value()) {
+        return jumped;
+      }
+    }
+  }
+  if (auto bound = BindLabel(*shared_completion); !bound.has_value()) {
+    return bound;
+  }
+  if (auto completed = EmitReadCompletion(); !completed.has_value()) {
+    return completed;
+  }
+  for (const ReadExitSite& site : sites) {
+    if (can_share(site)) {
+      continue;
+    }
+    if (site.label.has_value()) {
+      if (auto bound = BindLabel(*site.label); !bound.has_value()) {
+        return bound;
+      }
+    }
+    if (site.close_relation.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = *site.close_relation});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
+    if (auto completed = EmitReadCompletion(site.cursor, site.index_cursor);
+        !completed.has_value()) {
+      return completed;
+    }
+  }
+  return {};
+}
+
 LoweringResult<void> PlanLowerer::EmitReadCompletion(std::optional<CursorId> cursor,
                                                      std::optional<CursorId> index_cursor) {
   if ((grouped_aggregate_query_ && read_registers_->active_aggregate_output.has_value()) ||

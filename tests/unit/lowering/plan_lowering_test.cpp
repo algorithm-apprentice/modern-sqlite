@@ -9199,6 +9199,65 @@ TEST(ReadLowering, LowersRuntimeLimitOrderByIntoTopNAndExternalFallbackBytecode)
   EXPECT_NE(std::ranges::find(kinds, InstructionKind::RewindSorter), kinds.end());
 }
 
+TEST(ReadLowering, LowersConstantPositiveLimitOrderByWithoutDeadSorterFallback) {
+  const CatalogSnapshotPtr catalog = TestCatalog();
+  const BytecodeProgram simple =
+      LowerOrThrow("SELECT id, name FROM items ORDER BY name LIMIT 5", catalog);
+  EXPECT_TRUE(simple.sorters().empty());
+  ASSERT_EQ(1U, simple.top_ns().size());
+  const std::vector<InstructionKind> simple_kinds = InstructionKinds(simple);
+  EXPECT_EQ(
+      0U, static_cast<std::size_t>(std::ranges::count(simple_kinds, InstructionKind::OpenSorter)));
+  EXPECT_EQ(1U,
+            static_cast<std::size_t>(std::ranges::count(simple_kinds, InstructionKind::OpenTopN)));
+
+  const BytecodeProgram with_offset =
+      LowerOrThrow("SELECT id, name FROM items ORDER BY name LIMIT 2 OFFSET 1", catalog);
+  EXPECT_TRUE(with_offset.sorters().empty());
+  ASSERT_EQ(1U, with_offset.top_ns().size());
+
+  // Joined single-core ORDER BY ... LIMIT <const> (active_core_order_) also avoids dead Sorter.
+  const BytecodeProgram joined = LowerOrThrow(
+      "SELECT a.id, b.name FROM items a JOIN items b ON a.id = b.id ORDER BY b.name DESC LIMIT 3",
+      catalog);
+  EXPECT_TRUE(joined.sorters().empty());
+  ASSERT_EQ(1U, joined.top_ns().size());
+
+  // Non-positive or overflowing constant limits keep the Sorter fallback path intact.
+  const BytecodeProgram negative =
+      LowerOrThrow("SELECT id, name FROM items ORDER BY name LIMIT -1", catalog);
+  EXPECT_EQ(1U, negative.sorters().size());
+  EXPECT_EQ(1U, negative.top_ns().size());
+
+  const BytecodeProgram overflowing = LowerOrThrow(
+      "SELECT id, name FROM items ORDER BY name LIMIT 9223372036854775807 OFFSET 1", catalog);
+  EXPECT_EQ(1U, overflowing.sorters().size());
+  EXPECT_EQ(1U, overflowing.top_ns().size());
+}
+
+TEST(ReadLowering, SharesReadCompletionAcrossNoncoveringIndexScanExits) {
+  const CatalogSnapshotPtr catalog = NameIndexedMutationCatalog();
+  // Noncovering index scan with GROUP BY has multiple exits (exhausted, first_end, missing,
+  // closed); sharing completion emits a single grouped drain rather than duplicating it 4x.
+  const BytecodeProgram grouped = LowerOrThrow(
+      "SELECT Name, SUM(Score), COUNT(*) FROM Items "
+      "WHERE Name >= 'a' AND Name <= 'z' GROUP BY Name HAVING COUNT(*) > 0",
+      catalog);
+  const std::vector<InstructionKind> kinds = InstructionKinds(grouped);
+  EXPECT_LE(static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::CloseAggregate)),
+            4U);
+  EXPECT_LE(static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::Halt)), 1U);
+
+  const BytecodeProgram ordered = LowerOrThrow(
+      "SELECT Name, Score FROM Items WHERE Name >= 'a' AND Name <= 'z' ORDER BY Score DESC",
+      catalog);
+  const std::vector<InstructionKind> ord_kinds = InstructionKinds(ordered);
+  EXPECT_EQ(1U,
+            static_cast<std::size_t>(std::ranges::count(ord_kinds, InstructionKind::RewindSorter)));
+  EXPECT_EQ(1U,
+            static_cast<std::size_t>(std::ranges::count(ord_kinds, InstructionKind::CloseSorter)));
+}
+
 TEST(ReadLowering, LowersExternalOrderByIntoVerifiedSorterBytecode) {
   const CatalogSnapshotPtr catalog = TestCatalog();
   const BytecodeProgram program =

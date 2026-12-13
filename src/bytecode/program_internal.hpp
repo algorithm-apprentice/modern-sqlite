@@ -28,9 +28,13 @@ namespace modern_sqlite::bytecode_detail {
 inline constexpr std::size_t kUnboundLabel = std::numeric_limits<std::size_t>::max();
 inline constexpr std::size_t kBitsPerWord = 64;
 inline constexpr std::size_t kCursorsPerWord = 32;
+inline constexpr std::size_t kCapabilitiesPerWord = 16;
+inline constexpr std::size_t kCoroutinesPerWord = 16;
+static_assert(kCapabilitiesPerWord == 16U && kCoroutinesPerWord == 16U,
+              "packed nibble helpers assume 4 bits (16 entries) per 64-bit word");
 
-template <typename T>
-void ReserveBuilderAppend(std::vector<T>& values) {
+template <typename Container>
+void ReserveBuilderAppend(Container& values) {
   if (values.size() < values.capacity()) {
     return;
   }
@@ -504,6 +508,21 @@ inline void SetCursorState(std::span<std::uint64_t> state, std::size_t register_
   state[word_index] = (state[word_index] & ~mask) | (static_cast<std::uint64_t>(value) << shift);
 }
 
+[[nodiscard]] inline std::uint64_t GetPackedNibble(std::span<const std::uint64_t> state,
+                                                   std::size_t word_offset,
+                                                   std::size_t index) noexcept {
+  const std::size_t shift = (index % kCapabilitiesPerWord) * 4U;
+  return (state[word_offset + (index / kCapabilitiesPerWord)] >> shift) & 0xFU;
+}
+
+inline void SetPackedNibble(std::span<std::uint64_t> state, std::size_t word_offset,
+                            std::size_t index, std::uint64_t value) noexcept {
+  const std::size_t shift = (index % kCapabilitiesPerWord) * 4U;
+  const std::size_t word_index = word_offset + (index / kCapabilitiesPerWord);
+  const std::uint64_t mask = std::uint64_t{0xFU} << shift;
+  state[word_index] = (state[word_index] & ~mask) | ((value & 0xFU) << shift);
+}
+
 struct SubroutineAnalysis {
   std::vector<std::uint32_t> owners;
   std::vector<std::uint32_t> order;
@@ -675,15 +694,25 @@ struct AllInstructionsClassified<std::variant<Ts...>> {
 static_assert(AllInstructionsClassified<Instruction>::value,
               "every Instruction alternative must belong to exactly one opcode trait family");
 
+struct OwnedBytesSummary {
+  std::size_t logical = 0;
+  std::size_t retained = 0;
+  bool logical_ok = true;
+  bool retained_ok = true;
+};
+
 [[nodiscard]] ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input,
                                                            const ProgramLimits& limits,
                                                            OwnedByteMeasure measure);
+[[nodiscard]] OwnedBytesSummary ComputeOwnedBytesSummary(const ProgramInput& input,
+                                                         const ProgramLimits& limits) noexcept;
 void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
 [[nodiscard]] ProgramInput CloneProgramInput(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckCounts(const ProgramInput& input,
                                               const ProgramLimits& limits);
 [[nodiscard]] ProgramResult<void> CheckExecutionMetadata(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckDescriptors(const ProgramInput& input);
+[[nodiscard]] ProgramResult<void> CheckResultColumnsTextAndMetadata(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckTextAndMetadata(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckInstructions(
     const ProgramInput& input, std::optional<InstructionOwnership> ownership = std::nullopt);
@@ -774,6 +803,7 @@ class ProgramAnalyzer final {
   [[nodiscard]] AggregateCapabilityState AggregateState(AggregateId aggregate) const noexcept;
   void SetAggregateState(AggregateId aggregate, AggregateCapabilityState value) noexcept;
   [[nodiscard]] ProgramResult<void> Fallthrough();
+  [[nodiscard]] ProgramResult<void> FallthroughAndContinue();
   [[nodiscard]] ProgramResult<void> RequireOpen(CursorId cursor) const;
   [[nodiscard]] ProgramResult<void> RequirePositioned(CursorId cursor);
   [[nodiscard]] ProgramResult<void> RequireCursorInputs(std::size_t producer);
@@ -824,13 +854,15 @@ class ProgramAnalyzer final {
   std::size_t rowid_list_state_index = 0;
   std::size_t cursor_words = 0;
   std::size_t capability_count = 0;
-  std::size_t capability_offset = 0;
-  std::size_t top_n_offset = 0;
-  std::size_t hash_group_offset = 0;
-  std::size_t hash_join_offset = 0;
-  std::size_t relation_offset = 0;
-  std::size_t aggregate_offset = 0;
-  std::size_t coroutine_offset = 0;
+  std::size_t capability_word_offset = 0;
+  std::size_t capability_words = 0;
+  std::size_t top_n_base = 0;
+  std::size_t hash_group_base = 0;
+  std::size_t hash_join_base = 0;
+  std::size_t relation_base = 0;
+  std::size_t aggregate_base = 0;
+  std::size_t coroutine_word_offset = 0;
+  std::size_t coroutine_state_words = 0;
   std::size_t invalidation_offset = 0;
   std::size_t invalidation_words = 0;
   std::size_t state_words = 0;
@@ -848,6 +880,8 @@ class ProgramAnalyzer final {
   std::size_t scope_count = 0;
   std::size_t next_scope = 0;
   std::size_t instruction_index = 0;
+  static constexpr std::size_t kNoInlineNext = std::numeric_limits<std::size_t>::max();
+  std::size_t inline_next = kNoInlineNext;
 
   static constexpr std::size_t kInlineStorageWords = 1024U;
   static constexpr std::size_t kInlineWorklistSize = 256U;
@@ -865,6 +899,7 @@ class ProgramAnalyzer final {
   std::span<std::uint64_t> states;
   std::span<std::uint64_t> reachable;
   std::span<std::uint64_t> queued;
+  std::span<std::uint64_t> merge_targets;
   std::span<std::uint64_t> scratch;
   std::span<std::uint64_t> state;
   std::span<std::uint32_t> worklist;

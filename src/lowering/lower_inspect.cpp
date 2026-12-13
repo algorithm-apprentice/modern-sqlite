@@ -93,7 +93,8 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
            core.index_scan != nullptr || core.values != nullptr || core.join != nullptr ||
            !core.joined_sources.empty();
   };
-  std::vector<std::optional<std::size_t>> node_cores(nodes.size());
+  compiler_detail::SmallBuffer<std::optional<std::size_t>, 32U> node_cores;
+  node_cores.resize(nodes.size());
   std::size_t compound_count = 0;
   for (std::size_t index = 0; index < nodes.size(); ++index) {
     const PhysicalNode& physical = nodes[index];

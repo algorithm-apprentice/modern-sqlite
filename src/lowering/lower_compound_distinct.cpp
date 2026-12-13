@@ -1768,6 +1768,53 @@ LoweringResult<void> PlanLowerer::EmitNativeInputBound() {
   return BindLabel(*ready);
 }
 
+std::optional<std::int64_t> PlanLowerer::KnownFiniteOrderingBound() const noexcept {
+  if (!HasOrdering() || !HasLimit() || limit_ == nullptr ||
+      read_registers_->limit_input.has_value() ||
+      (read_registers_->row_destination.has_value() &&
+       read_registers_->row_destination->coroutine.has_value())) {
+    return std::nullopt;
+  }
+  const auto parse_literal_int =
+      [&](BoundExpressionId expr_id) noexcept -> std::optional<std::int64_t> {
+    if (expr_id.value() >= expressions_.size()) {
+      return std::nullopt;
+    }
+    const BoundExpression& expr = expressions_[expr_id.value()];
+    if (const auto* lit = std::get_if<BoundLiteralExpression>(&expr.payload); lit != nullptr) {
+      return lit->value.integer_value();
+    }
+    if (const auto* tok = std::get_if<BoundLiteralTokenExpression>(&expr.payload);
+        tok != nullptr && tok->kind == LiteralKind::Integer && !tok->token.bytes().empty()) {
+      std::int64_t value = 0;
+      const std::string_view text = tok->token.bytes();
+      const char* const begin = text.data();
+      const char* const end = begin + text.size();
+      const auto [ptr, ec] = std::from_chars(begin, end, value);
+      if (ec == std::errc{} && ptr == end) {
+        return value;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto lim = parse_literal_int(limit_->limit);
+  if (!lim.has_value() || *lim <= 0) {
+    return std::nullopt;
+  }
+  std::int64_t effective_offset = 0;
+  if (limit_->offset.has_value()) {
+    const auto off = parse_literal_int(*limit_->offset);
+    if (!off.has_value()) {
+      return std::nullopt;
+    }
+    effective_offset = std::max<std::int64_t>(0, *off);
+  }
+  if (*lim > std::numeric_limits<std::int64_t>::max() - effective_offset) {
+    return std::nullopt;
+  }
+  return *lim + effective_offset;
+}
+
 LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
   const auto sorter = read_registers_->sorter;
   const auto top_n = read_registers_->top_n;
@@ -1777,23 +1824,61 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
       : wrapper_order_layout_ != nullptr
           ? advanced_order_->final_strategy == PhysicalSortStrategy::RuntimeLimit
           : sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::RuntimeLimit;
-  if (!runtime_limit || !HasLimit() || !sorter.has_value() || !top_n.has_value() ||
-      !read_registers_->top_n_bound_register.has_value() ||
+  const std::optional<std::int64_t> known_bound = KnownFiniteOrderingBound();
+  if (!runtime_limit || !HasLimit() || (!known_bound.has_value() && !sorter.has_value()) ||
+      !top_n.has_value() || !read_registers_->top_n_bound_register.has_value() ||
       !read_registers_->limit_register.has_value() ||
       !read_registers_->negative_limit_register.has_value()) {
     return std::unexpected(InternalFailure("runtime LIMIT ORDER BY resources are incomplete"));
   }
 
-  auto external = CreateLabel();
   auto completion = CreateLabel();
-  if (!external.has_value()) {
-    return std::unexpected(std::move(external.error()));
-  }
   if (!completion.has_value()) {
     return std::unexpected(std::move(completion.error()));
   }
   if (auto initialized = EmitLimitInitialization(*completion); !initialized.has_value()) {
     return initialized;
+  }
+  if (known_bound.has_value()) {
+    if (read_registers_->offset_register.has_value()) {
+      auto bound_const = AddConstant(SqlValue::Integer(*known_bound));
+      if (!bound_const.has_value()) {
+        return std::unexpected(std::move(bound_const.error()));
+      }
+      if (auto loaded = Append(LoadConstantInstruction{
+              .constant = *bound_const,
+              .output = AssumeValue(read_registers_->top_n_bound_register),
+          });
+          !loaded.has_value()) {
+        return loaded;
+      }
+    } else if (auto copied = Append(CopyInstruction{
+                   .input = AssumeValue(read_registers_->limit_register),
+                   .output = AssumeValue(read_registers_->top_n_bound_register),
+               });
+               !copied.has_value()) {
+      return copied;
+    }
+    read_registers_->ordering_runtime = OrderingRuntime::TopN;
+    if (auto opened = Append(OpenTopNInstruction{
+            .top_n = *top_n,
+            .bound = AssumeValue(read_registers_->top_n_bound_register),
+        });
+        !opened.has_value()) {
+      return opened;
+    }
+    if (auto emitted = EmitAccessPlan(); !emitted.has_value()) {
+      return emitted;
+    }
+    if (auto bound = BindLabel(*completion); !bound.has_value()) {
+      return bound;
+    }
+    return Append(HaltInstruction{});
+  }
+
+  auto external = CreateLabel();
+  if (!external.has_value()) {
+    return std::unexpected(std::move(external.error()));
   }
   if (auto bound = EmitFiniteLimitBound(*external); !bound.has_value()) {
     return bound;
