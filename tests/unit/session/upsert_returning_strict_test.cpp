@@ -558,5 +558,447 @@ TEST(UpsertReturningStrict, AdversarialReviewRegressions) {
   }
 }
 
+TEST(UpsertReturningStrict, NativeBytecodeUpsertEdgeCasesAndParity) {
+  TempDatabase db{"native_upsert_parity"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  // 1. DO UPDATE enforces ABORT even under statement-level OR IGNORE / OR REPLACE and
+  // column-level ON CONFLICT IGNORE / REPLACE.
+  Exec(session, "CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT UNIQUE, b INT NOT NULL DEFAULT 7)");
+  Exec(session, "INSERT INTO t1 VALUES (1, 10, 5), (2, 20, 5)");
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT OR IGNORE INTO t1 VALUES (1, 99, 5) ON CONFLICT(id) DO UPDATE SET a = "
+                    "20")
+                .error()
+                .code());
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT OR REPLACE INTO t1 VALUES (1, 99, 5) ON CONFLICT(id) DO UPDATE SET a = "
+                    "20")
+                .error()
+                .code());
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT OR IGNORE INTO t1 VALUES (1, 99, 5) ON CONFLICT(id) DO UPDATE SET b = "
+                    "NULL")
+                .error()
+                .code());
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT OR REPLACE INTO t1 VALUES (1, 99, 5) ON CONFLICT(id) DO UPDATE SET b = "
+                    "NULL")
+                .error()
+                .code());
+  EXPECT_EQ((std::vector<std::string>{"1|10|5", "2|20|5"}),
+            QueryRows(session, "SELECT id, a, b FROM t1 ORDER BY id"));
+
+  Exec(session,
+       "CREATE TABLE t2(id INTEGER PRIMARY KEY, a INT UNIQUE ON CONFLICT IGNORE, "
+       "b INT UNIQUE ON CONFLICT REPLACE, c INT NOT NULL ON CONFLICT REPLACE DEFAULT 42)");
+  Exec(session, "INSERT INTO t2 VALUES (1, 10, 100, 5), (2, 20, 200, 5)");
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT INTO t2 VALUES (1, 99, 999, 5) ON CONFLICT(id) DO UPDATE SET "
+                    "a = 20")
+                .error()
+                .code());
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT INTO t2 VALUES (1, 99, 999, 5) ON CONFLICT(id) DO UPDATE SET "
+                    "b = 200")
+                .error()
+                .code());
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT INTO t2 VALUES (1, 99, 999, 5) ON CONFLICT(id) DO UPDATE SET "
+                    "c = NULL")
+                .error()
+                .code());
+  EXPECT_EQ((std::vector<std::string>{"1|10|100|5", "2|20|200|5"}),
+            QueryRows(session, "SELECT id, a, b, c FROM t2 ORDER BY id"));
+
+  // 2. Statement-level OR REPLACE + targeted ON CONFLICT(code): targeted conflict runs DO UPDATE
+  // before untargeted OR REPLACE; when targeted misses, untargeted OR REPLACE runs normally.
+  Exec(session, "CREATE TABLE t_rep(id INTEGER PRIMARY KEY, code TEXT UNIQUE, val INT)");
+  Exec(session, "INSERT INTO t_rep VALUES (1, 'A', 10), (2, 'B', 20)");
+  Exec(session,
+       "INSERT OR REPLACE INTO t_rep VALUES (1, 'B', 99) ON CONFLICT(code) DO UPDATE SET val = "
+       "300");
+  EXPECT_EQ((std::vector<std::string>{"1|A|10", "2|B|300"}),
+            QueryRows(session, "SELECT id, code, val FROM t_rep ORDER BY id"));
+  Exec(session,
+       "INSERT OR REPLACE INTO t_rep VALUES (1, 'Z', 99) ON CONFLICT(code) DO UPDATE SET val = "
+       "300");
+  EXPECT_EQ((std::vector<std::string>{"1|Z|99", "2|B|300"}),
+            QueryRows(session, "SELECT id, code, val FROM t_rep ORDER BY id"));
+
+  // 3. Chained ON CONFLICT: constraint failure inside DO UPDATE never re-triggers a later clause.
+  Exec(session, "CREATE TABLE ch(id INTEGER PRIMARY KEY, a INT UNIQUE, b INT UNIQUE, v INT)");
+  Exec(session, "INSERT INTO ch VALUES (1, 10, 100, 1), (2, 20, 200, 2)");
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT INTO ch VALUES (1, 99, 200, 3) "
+                    "ON CONFLICT(id) DO UPDATE SET a = 20 ON CONFLICT(a) DO NOTHING")
+                .error()
+                .code());
+  EXPECT_EQ((std::vector<std::string>{"1|10|100|1", "2|20|200|2"}),
+            QueryRows(session, "SELECT id, a, b, v FROM ch ORDER BY id"));
+
+  // 4. Target table named "excluded" and alias "AS excluded" shadow the excluded pseudo-table.
+  Exec(session, "CREATE TABLE excluded(id INT PRIMARY KEY, v INT)");
+  Exec(session, "INSERT INTO excluded VALUES (1, 10)");
+  Exec(session, "INSERT INTO excluded VALUES (1, 20) ON CONFLICT(id) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|10"}), QueryRows(session, "SELECT id, v FROM excluded"));
+  Exec(session,
+       "INSERT INTO excluded VALUES (1, 30) "
+       "ON CONFLICT(id) DO UPDATE SET v = main.excluded.v + excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|20"}), QueryRows(session, "SELECT id, v FROM excluded"));
+  Exec(session, "CREATE TABLE t3(id INT PRIMARY KEY, v INT)");
+  Exec(session, "INSERT INTO t3 VALUES (1, 10)");
+  Exec(session,
+       "INSERT INTO t3 AS excluded VALUES (1, 20) ON CONFLICT(id) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|10"}), QueryRows(session, "SELECT id, v FROM t3"));
+
+  // 5. Partial unique index target WHERE with table alias + non-conflicting row outside predicate.
+  Exec(session, "CREATE TABLE t4(id INT, b INT, v INT)");
+  Exec(session, "CREATE UNIQUE INDEX t4u ON t4(id) WHERE b > 0");
+  Exec(session, "INSERT INTO t4 VALUES (1, 5, 10)");
+  Exec(session,
+       "INSERT INTO t4 AS cur VALUES (1, 5, 20) ON CONFLICT(id) WHERE cur.b > 0 DO "
+       "UPDATE SET v = cur.v + excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|5|30"}), QueryRows(session, "SELECT id, b, v FROM t4"));
+  EXPECT_FALSE(TryExec(session,
+                       "INSERT INTO t4 AS cur VALUES (1, 5, 1) ON CONFLICT(id) WHERE t4.b > 0 DO "
+                       "NOTHING")
+                   .has_value());
+  Exec(session, "INSERT INTO t4 VALUES (1, -1, 99) ON CONFLICT(id) WHERE b > 0 DO NOTHING");
+  EXPECT_EQ((std::vector<std::string>{"1|-1|99", "1|5|30"}),
+            QueryRows(session, "SELECT id, b, v FROM t4 ORDER BY b"));
+
+  // 6. last_insert_rowid() unchanged on DO UPDATE / DO NOTHING / rowid update; changes() accurate.
+  Exec(session, "CREATE TABLE t5(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INT)");
+  Exec(session, "INSERT INTO t5 VALUES (1, 'a', 10)");
+  Exec(session, "INSERT INTO t5 VALUES (2, 'b', 20)");
+  EXPECT_EQ(2, session.last_insert_rowid());
+  Exec(session, "INSERT INTO t5 VALUES (1, 'x', 99) ON CONFLICT(id) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ(1U, session.changes());
+  EXPECT_EQ(2, session.last_insert_rowid());
+  Exec(session, "INSERT INTO t5 VALUES (1, 'x', 88) ON CONFLICT(id) DO NOTHING");
+  EXPECT_EQ(0U, session.changes());
+  EXPECT_EQ(2, session.last_insert_rowid());
+  Exec(session, "INSERT INTO t5 VALUES (1, 'x', 77) ON CONFLICT(id) DO UPDATE SET v = 1 WHERE 0");
+  EXPECT_EQ(0U, session.changes());
+  EXPECT_EQ(2, session.last_insert_rowid());
+  Exec(session,
+       "INSERT INTO t5 VALUES (1, 'x', 77) ON CONFLICT(id) DO UPDATE SET id = 5, v = "
+       "excluded.v");
+  EXPECT_EQ(1U, session.changes());
+  EXPECT_EQ(2, session.last_insert_rowid());
+  EXPECT_EQ((std::vector<std::string>{"2|b|20", "5|a|77"}),
+            QueryRows(session, "SELECT id, k, v FROM t5 ORDER BY id"));
+  // Verify secondary index stayed consistent after rowid change in DO UPDATE.
+  EXPECT_EQ((std::vector<std::string>{"5|a|77"}),
+            QueryRows(session, "SELECT id, k, v FROM t5 WHERE k = 'a'"));
+  EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(session, "PRAGMA integrity_check"));
+
+  // 7. AUTOINCREMENT + UPSERT DO NOTHING & DO UPDATE reading excluded.id.
+  Exec(session, "CREATE TABLE t7(id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT UNIQUE, v INT)");
+  Exec(session, "INSERT INTO t7(k, v) VALUES ('a', 1)");
+  Exec(session, "INSERT INTO t7(k, v) VALUES ('a', 2) ON CONFLICT(k) DO NOTHING");
+  EXPECT_EQ((std::vector<std::string>{"2"}),
+            QueryRows(session, "SELECT seq FROM sqlite_sequence WHERE name = 't7'"));
+  Exec(session,
+       "INSERT INTO t7(k, v) VALUES ('a', 3) ON CONFLICT(k) DO UPDATE SET v = excluded.id");
+  EXPECT_EQ((std::vector<std::string>{"1|a|3"}), QueryRows(session, "SELECT id, k, v FROM t7"));
+  EXPECT_EQ((std::vector<std::string>{"3"}),
+            QueryRows(session, "SELECT seq FROM sqlite_sequence WHERE name = 't7'"));
+
+  // 8. Multi-row VALUES self-conflict + statement atomicity on mid-statement DO UPDATE failure.
+  Exec(session, "CREATE TABLE mrow(id INTEGER PRIMARY KEY, v INT CHECK(v < 100))");
+  Exec(session,
+       "INSERT INTO mrow VALUES (1, 10), (1, 20), (1, 30) "
+       "ON CONFLICT(id) DO UPDATE SET v = mrow.v + excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|60"}), QueryRows(session, "SELECT id, v FROM mrow"));
+  Exec(session, "BEGIN");
+  EXPECT_EQ(ErrorCode::Constraint, TryExec(session,
+                                           "INSERT INTO mrow VALUES (2, 10), (1, 50) "
+                                           "ON CONFLICT(id) DO UPDATE SET v = mrow.v + excluded.v")
+                                       .error()
+                                       .code());
+  EXPECT_EQ((std::vector<std::string>{"1|60"}),
+            QueryRows(session, "SELECT id, v FROM mrow ORDER BY id"));
+  Exec(session, "COMMIT");
+
+  // 9. Non-IPK excluded.rowid & target.rowid, REAL affinity, tuple SET, expression index, generated
+  // columns (STORED + VIRTUAL), and STRICT DO UPDATE enforcement.
+  Exec(session, "CREATE TABLE nonipk(k TEXT UNIQUE, v INT)");
+  Exec(session, "INSERT INTO nonipk VALUES ('a', 10)");
+  Exec(session,
+       "INSERT INTO nonipk VALUES ('a', 20) "
+       "ON CONFLICT(k) DO UPDATE SET v = excluded.rowid * 100 + nonipk.rowid");
+  EXPECT_EQ((std::vector<std::string>{"1|a|201"}),
+            QueryRows(session, "SELECT rowid, k, v FROM nonipk"));
+
+  Exec(session, "CREATE TABLE expr_t(id INTEGER PRIMARY KEY, code TEXT, r REAL, a INT, b INT)");
+  Exec(session, "CREATE UNIQUE INDEX expr_u ON expr_t(lower(code))");
+  Exec(session, "INSERT INTO expr_t VALUES (1, 'AbC', 3, 10, 20)");
+  Exec(session,
+       "INSERT INTO expr_t VALUES (2, 'abc', 4, 5, 6) "
+       "ON CONFLICT(lower(code)) DO UPDATE SET (a, b) = (expr_t.a + excluded.a, excluded.b), "
+       "code = typeof(excluded.r) || ':' || typeof(expr_t.r)");
+  EXPECT_EQ((std::vector<std::string>{"1|real:real|3.0|15|6"}),
+            QueryRows(session, "SELECT id, code, r, a, b FROM expr_t"));
+
+  Exec(session,
+       "CREATE TABLE gen_s(id INTEGER PRIMARY KEY, a INT, "
+       "v INT GENERATED ALWAYS AS (a * 2) VIRTUAL, "
+       "s INT GENERATED ALWAYS AS (a + 10) STORED UNIQUE) STRICT");
+  Exec(session, "INSERT INTO gen_s(id, a) VALUES (1, 5)");
+  Exec(session,
+       "INSERT INTO gen_s(id, a) VALUES (2, 5) ON CONFLICT(s) DO UPDATE SET a = excluded.v + "
+       "gen_s.v");
+  EXPECT_EQ((std::vector<std::string>{"1|20|40|30"}),
+            QueryRows(session, "SELECT id, a, v, s FROM gen_s"));
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT INTO gen_s(id, a) VALUES (1, 9) ON CONFLICT(id) DO UPDATE SET "
+                    "a = 'bad'")
+                .error()
+                .code());
+  EXPECT_EQ((std::vector<std::string>{"1|20|40|30"}),
+            QueryRows(session, "SELECT id, a, v, s FROM gen_s"));
+
+  // 10. Parameterized prepared UPSERT reused across Reset/Bind/Step + fallback paths (correlated
+  // subquery in DO UPDATE, TEMP table with TEMP AFTER UPDATE trigger).
+  Exec(session, "CREATE TABLE reuse_t(id INTEGER PRIMARY KEY, k INT, v INT)");
+  Exec(session, "CREATE INDEX reuse_k ON reuse_t(k)");
+  {
+    auto prep = Must(session.Prepare(
+        Utf8View{"INSERT INTO reuse_t VALUES (?1, ?2, ?3) "
+                 "ON CONFLICT(id) DO UPDATE SET v = reuse_t.v + ?4 WHERE excluded.v > ?5"}));
+    ASSERT_TRUE(prep.statement.has_value());
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(1)).has_value());
+      ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Integer(10)).has_value());
+      ASSERT_TRUE(prep.statement->Bind(3, SqlValue::Integer(i == 2 ? 0 : 5)).has_value());
+      ASSERT_TRUE(prep.statement->Bind(4, SqlValue::Integer(7)).has_value());
+      ASSERT_TRUE(prep.statement->Bind(5, SqlValue::Integer(1)).has_value());
+      ASSERT_EQ(WriteStep::Done, Must(prep.statement->Step()));
+      ASSERT_TRUE(prep.statement->Reset().has_value());
+    }
+    ASSERT_TRUE(prep.statement->Finalize().has_value());
+  }
+  // Iteration 0: inserts (1, 10, 5); iter 1: +7 -> 12; iter 2: excluded.v=0<=1 skip; iter 3: +7->19
+  EXPECT_EQ((std::vector<std::string>{"1|10|19"}),
+            QueryRows(session, "SELECT id, k, v FROM reuse_t"));
+
+  // Correlated subquery inside DO UPDATE still works via TriggeredMutation fallback.
+  Exec(session, "CREATE TABLE ref_t(id INT, bonus INT)");
+  Exec(session, "INSERT INTO ref_t VALUES (1, 100)");
+  Exec(session,
+       "INSERT INTO reuse_t VALUES (1, 10, 1) ON CONFLICT(id) DO UPDATE SET "
+       "v = reuse_t.v + (SELECT bonus FROM ref_t WHERE ref_t.id = excluded.id)");
+  EXPECT_EQ((std::vector<std::string>{"1|10|119"}),
+            QueryRows(session, "SELECT id, k, v FROM reuse_t"));
+
+  // TEMP table with TEMP UPDATE trigger still fires trigger on UPSERT DO UPDATE.
+  Exec(session, "CREATE TEMP TABLE tmp_u(id INTEGER PRIMARY KEY, v INT)");
+  Exec(session, "CREATE TEMP TABLE tmp_log(msg TEXT)");
+  Exec(session,
+       "CREATE TEMP TRIGGER tmp_u_au AFTER UPDATE ON tmp_u BEGIN "
+       "INSERT INTO tmp_log VALUES('u:' || OLD.v || '->' || NEW.v); END");
+  Exec(session, "INSERT INTO tmp_u VALUES (1, 10)");
+  Exec(session, "INSERT INTO tmp_u VALUES (1, 25) ON CONFLICT(id) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|25"}), QueryRows(session, "SELECT id, v FROM tmp_u"));
+  EXPECT_EQ((std::vector<std::string>{"u:10->25"}), QueryRows(session, "SELECT msg FROM tmp_log"));
+
+  // Final on-disk B-tree integrity check across all tables & indexes.
+  EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(session, "PRAGMA integrity_check"));
+}
+
+TEST(UpsertReturningStrict, NativeBytecodeUpsertReviewerParityRegressions) {
+  TempDatabase db{"native_upsert_p0_regressions"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  // P0-1: NOT NULL must fire before UPSERT conflict probes even on indexless tables.
+  Exec(session, "CREATE TABLE p01(id INTEGER PRIMARY KEY, a INT NOT NULL)");
+  Exec(session, "INSERT INTO p01 VALUES (1, 10)");
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session, "INSERT INTO p01 VALUES (1, NULL) ON CONFLICT(id) DO NOTHING")
+                .error()
+                .code());
+  EXPECT_EQ(
+      ErrorCode::Constraint,
+      TryExec(session, "INSERT INTO p01 VALUES (1, NULL) ON CONFLICT(id) DO UPDATE SET a = 20")
+          .error()
+          .code());
+  EXPECT_EQ((std::vector<std::string>{"1|10"}), QueryRows(session, "SELECT id, a FROM p01"));
+
+  // P0-2: excluded.* preserves raw storage classes on tables without indexes/CHECK/generated/STRICT
+  // and applies RealAffinity (int -> real, leaving numeric text as text) upon DO UPDATE entry.
+  Exec(session, "CREATE TABLE p02(id INTEGER PRIMARY KEY, i INT, r REAL, s TEXT, out TEXT)");
+  Exec(session, "INSERT INTO p02 VALUES (1, 0, 0.0, '', '')");
+  Exec(session,
+       "INSERT INTO p02 VALUES (1, '42', '4', 42, '') "
+       "ON CONFLICT(id) DO UPDATE SET out = "
+       "typeof(excluded.i) || ',' || typeof(excluded.r) || ',' || typeof(excluded.s)");
+  EXPECT_EQ((std::vector<std::string>{"text,text,integer"}),
+            QueryRows(session, "SELECT out FROM p02 WHERE id = 1"));
+  Exec(session,
+       "INSERT INTO p02 VALUES (1, 1, 4, 'a', '') "
+       "ON CONFLICT(id) DO UPDATE SET out = typeof(excluded.r)");
+  EXPECT_EQ((std::vector<std::string>{"real"}),
+            QueryRows(session, "SELECT out FROM p02 WHERE id = 1"));
+
+  // P0-3: Omitted COLLATE in ON CONFLICT(col) matches indexes with explicit collation.
+  Exec(session, "CREATE TABLE p03a(a TEXT, v INT)");
+  Exec(session, "CREATE UNIQUE INDEX p03a_u ON p03a(a COLLATE NOCASE)");
+  Exec(session, "INSERT INTO p03a VALUES ('a', 1)");
+  Exec(session, "INSERT INTO p03a VALUES ('A', 2) ON CONFLICT(a) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"a|2"}), QueryRows(session, "SELECT a, v FROM p03a"));
+
+  Exec(session, "CREATE TABLE p03b(a TEXT COLLATE NOCASE, v INT)");
+  Exec(session, "CREATE UNIQUE INDEX p03b_u ON p03b(a COLLATE BINARY)");
+  Exec(session, "INSERT INTO p03b VALUES ('a', 1)");
+  Exec(session, "INSERT INTO p03b VALUES ('a', 2) ON CONFLICT(a) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"a|2"}), QueryRows(session, "SELECT a, v FROM p03b"));
+
+  // P0-4: Qualified column targets, qualified expression targets, keyword-named columns in partial
+  // WHERE, and schema-qualified alias in partial WHERE.
+  Exec(session, "CREATE TABLE p04(id INTEGER PRIMARY KEY, a TEXT, v INT)");
+  Exec(session, "CREATE UNIQUE INDEX p04_u ON p04(a)");
+  Exec(session, "INSERT INTO p04 VALUES (1, 'x', 10)");
+  Exec(session,
+       "INSERT INTO p04 VALUES (2, 'x', 20) ON CONFLICT(p04.a) DO UPDATE SET v = "
+       "excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|x|20"}), QueryRows(session, "SELECT id, a, v FROM p04"));
+  Exec(session,
+       "INSERT INTO p04 VALUES (2, 'x', 30) ON CONFLICT(main.p04.a) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|x|30"}), QueryRows(session, "SELECT id, a, v FROM p04"));
+  Exec(session,
+       "INSERT INTO p04 AS cur VALUES (1, 'y', 40) ON CONFLICT(cur.id) DO UPDATE SET v = "
+       "excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|x|40"}), QueryRows(session, "SELECT id, a, v FROM p04"));
+  EXPECT_FALSE(
+      TryExec(session, "INSERT INTO p04 AS cur VALUES (2, 'x', 50) ON CONFLICT(p04.a) DO NOTHING")
+          .has_value());
+
+  Exec(session, "CREATE TABLE p04e(a TEXT, v INT)");
+  Exec(session, "CREATE UNIQUE INDEX p04e_u ON p04e(lower(a))");
+  Exec(session, "INSERT INTO p04e VALUES ('Ab', 1)");
+  Exec(session,
+       "INSERT INTO p04e VALUES ('ab', 2) ON CONFLICT(lower(p04e.a)) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"Ab|2"}), QueryRows(session, "SELECT a, v FROM p04e"));
+  Exec(session,
+       "INSERT INTO p04e AS cur VALUES ('AB', 3) "
+       "ON CONFLICT(lower(cur.a)) DO UPDATE SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"Ab|3"}), QueryRows(session, "SELECT a, v FROM p04e"));
+
+  Exec(session, "CREATE TABLE p04kw(a INT, key INT, v INT)");
+  Exec(session, "CREATE UNIQUE INDEX p04kw_u ON p04kw(a) WHERE key > 0");
+  Exec(session, "INSERT INTO p04kw VALUES (1, 5, 10)");
+  Exec(session,
+       "INSERT INTO p04kw AS cur VALUES (1, 5, 20) ON CONFLICT(a) WHERE cur.key > 0 DO UPDATE SET "
+       "v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|5|20"}),
+            QueryRows(session, "SELECT a, key, v FROM p04kw"));
+  Exec(session,
+       "INSERT INTO p04kw VALUES (1, 5, 30) ON CONFLICT(a) WHERE \"key\" > 0 DO UPDATE SET v = "
+       "excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|5|30"}),
+            QueryRows(session, "SELECT a, key, v FROM p04kw"));
+  Exec(session,
+       "INSERT INTO p04kw AS cur VALUES (1, 5, 40) ON CONFLICT(a) WHERE main.cur.key > 0 DO UPDATE "
+       "SET v = excluded.v");
+  EXPECT_EQ((std::vector<std::string>{"1|5|40"}),
+            QueryRows(session, "SELECT a, key, v FROM p04kw"));
+
+  // P0-5 & P1-1: Authorizer enforces SQLITE_READ on target.rowid (deny & ignore) and conflict
+  // target columns.
+  Exec(session, "CREATE TABLE p05(k TEXT UNIQUE, v INT)");
+  Exec(session, "INSERT INTO p05 VALUES ('a', 10)");
+  auto deny_rowid = [](void*, int action, const char* arg1, const char* arg2, const char*,
+                       const char*) -> int {
+    if (action == 20 && arg1 != nullptr && arg2 != nullptr && std::string_view{arg1} == "p05" &&
+        std::string_view{arg2} == "rowid") {
+      return 1;
+    }
+    return 0;
+  };
+  session.SetAuthorizer(deny_rowid, nullptr);
+  EXPECT_FALSE(TryExec(session,
+                       "INSERT INTO p05 VALUES ('a', 20) ON CONFLICT(k) DO UPDATE SET v = "
+                       "p05.rowid")
+                   .has_value());
+  auto ignore_rowid = [](void*, int action, const char* arg1, const char* arg2, const char*,
+                         const char*) -> int {
+    if (action == 20 && arg1 != nullptr && arg2 != nullptr && std::string_view{arg1} == "p05" &&
+        std::string_view{arg2} == "rowid") {
+      return 2;
+    }
+    return 0;
+  };
+  session.SetAuthorizer(ignore_rowid, nullptr);
+  Exec(session,
+       "INSERT INTO p05 VALUES ('a', 20) ON CONFLICT(k) DO UPDATE SET v = COALESCE(p05.rowid, -1)");
+  session.SetAuthorizer(nullptr, nullptr);
+  EXPECT_EQ((std::vector<std::string>{"a|-1"}), QueryRows(session, "SELECT k, v FROM p05"));
+
+  auto deny_k = [](void*, int action, const char* arg1, const char* arg2, const char*,
+                   const char*) -> int {
+    if (action == 20 && arg1 != nullptr && arg2 != nullptr && std::string_view{arg1} == "p05" &&
+        std::string_view{arg2} == "k") {
+      return 1;
+    }
+    return 0;
+  };
+  session.SetAuthorizer(deny_k, nullptr);
+  EXPECT_FALSE(
+      TryExec(session, "INSERT INTO p05 VALUES ('a', 99) ON CONFLICT(k) DO NOTHING").has_value());
+  session.SetAuthorizer(nullptr, nullptr);
+
+  // P0-6: TEMP DELETE triggers on untargeted REPLACE and TEMP FOREIGN KEY enforcement on UPSERT.
+  Exec(session, "PRAGMA recursive_triggers = ON");
+  Exec(session, "CREATE TEMP TABLE p06_t(id INTEGER PRIMARY KEY, k INT UNIQUE, v INT)");
+  Exec(session, "CREATE TEMP TABLE p06_log(id INT)");
+  Exec(session,
+       "CREATE TEMP TRIGGER p06_ad AFTER DELETE ON p06_t BEGIN INSERT INTO p06_log VALUES(OLD.id); "
+       "END");
+  Exec(session, "INSERT INTO p06_t VALUES (1, 10, 5)");
+  Exec(session,
+       "INSERT OR REPLACE INTO p06_t VALUES (1, 99, 6) ON CONFLICT(k) DO UPDATE SET v = 1");
+  EXPECT_EQ((std::vector<std::string>{"1"}), QueryRows(session, "SELECT id FROM p06_log"));
+
+  Exec(session, "PRAGMA foreign_keys = ON");
+  Exec(session, "CREATE TEMP TABLE p06_p(id INTEGER PRIMARY KEY)");
+  Exec(session, "CREATE TEMP TABLE p06_c(id INTEGER PRIMARY KEY, pid INT REFERENCES p06_p(id))");
+  Exec(session, "INSERT INTO p06_p VALUES (1)");
+  Exec(session, "INSERT INTO p06_c VALUES (1, 1)");
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session,
+                    "INSERT INTO p06_c VALUES (1, 999) ON CONFLICT(id) DO UPDATE SET pid = "
+                    "excluded.pid")
+                .error()
+                .code());
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session, "UPDATE p06_c SET pid = 999 WHERE id = 1").error().code());
+  EXPECT_EQ(ErrorCode::Constraint,
+            TryExec(session, "DELETE FROM p06_p WHERE id = 1").error().code());
+  EXPECT_EQ((std::vector<std::string>{"1|1"}), QueryRows(session, "SELECT id, pid FROM p06_c"));
+
+  // P0-A: CTAS with LEFT JOIN over virtual generated column preserves NULL extension.
+  Exec(session, "CREATE TABLE ctas_a(id INT)");
+  Exec(session, "INSERT INTO ctas_a VALUES (1)");
+  Exec(session,
+       "CREATE TABLE ctas_b(id INT, x INT, v INT GENERATED ALWAYS AS (COALESCE(x, 99)) VIRTUAL)");
+  Exec(session,
+       "CREATE TABLE ctas_dst AS SELECT ctas_a.id, ctas_b.v FROM ctas_a LEFT JOIN ctas_b "
+       "ON ctas_a.id = ctas_b.id");
+  EXPECT_EQ((std::vector<std::string>{"1|NULL"}), QueryRows(session, "SELECT id, v FROM ctas_dst"));
+
+  EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(session, "PRAGMA integrity_check"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

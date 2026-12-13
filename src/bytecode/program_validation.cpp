@@ -802,7 +802,8 @@ class InstructionChecker final {
       }
       return CheckRegister(operation.rowid, index);
     } else if constexpr (std::is_same_v<Operation, CheckUpdateRowIdInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::Update) {
+      if (input.statement_kind != ProgramStatementKind::Update &&
+          input.statement_kind != ProgramStatementKind::Insert) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {
@@ -964,7 +965,8 @@ class InstructionChecker final {
       }
       return CheckRegister(operation.record, index);
     } else if constexpr (std::is_same_v<Operation, UpdateTableInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::Update) {
+      if (input.statement_kind != ProgramStatementKind::Update &&
+          input.statement_kind != ProgramStatementKind::Insert) {
         return std::unexpected(ErrorAt(ProgramErrorCode::InvalidExecutionMetadata, index));
       }
       if (auto result = CheckWriteCursor(operation.cursor, index); !result) {

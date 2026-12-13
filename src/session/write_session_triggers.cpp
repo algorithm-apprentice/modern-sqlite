@@ -1004,6 +1004,46 @@ CollectParameters(const SyntaxTree& tree) {
   return std::pair{std::move(names), std::move(occurrences)};
 }
 
+[[nodiscard]] bool ExpressionContainsSubquery(const SyntaxTree& tree, ExpressionId root) {
+  std::vector<ExpressionId> pending{root};
+  while (!pending.empty()) {
+    const ExpressionId current = pending.back();
+    pending.pop_back();
+    const Expression& expr = tree.expression(current);
+    if (std::holds_alternative<SubqueryExpression>(expr.payload)) {
+      return true;
+    }
+    ForEachDirectExpressionChild(expr, [&](ExpressionId child) { pending.push_back(child); });
+  }
+  return false;
+}
+
+[[nodiscard]] bool UpsertHasSubquery(const SyntaxTree& tree, const InsertStatement& ins) {
+  for (const UpsertClause& clause : ins.upserts) {
+    if (!clause.is_do_update) {
+      continue;
+    }
+    for (const UpdateAssignment& assign : clause.update_assignments) {
+      if (!assign.tuple_expressions.empty()) {
+        for (const ExpressionId eid : assign.tuple_expressions) {
+          if (ExpressionContainsSubquery(tree, eid)) {
+            return true;
+          }
+        }
+      } else {
+        if (ExpressionContainsSubquery(tree, assign.expression)) {
+          return true;
+        }
+      }
+    }
+    if (const auto update_where = clause.update_where;
+        update_where.has_value() && ExpressionContainsSubquery(tree, *update_where)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
@@ -1011,16 +1051,23 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     bool* schema_check) {
   const bool foreign_keys = options.foreign_keys;
   bool has_upsert_or_returning = false;
+  bool forces_triggered_path = false;
+  bool has_upsert_do_update = false;
   bool has_complex_update = false;
   if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
     has_upsert_or_returning =
         !ins->upserts.empty() || !ins->returning.empty() || ins->alias.has_value();
+    has_upsert_do_update = std::ranges::any_of(
+        ins->upserts, [](const UpsertClause& clause) noexcept { return clause.is_do_update; });
+    forces_triggered_path = !ins->returning.empty() || UpsertHasSubquery(tree, *ins);
   } else if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
     has_upsert_or_returning = !upd->returning.empty();
+    forces_triggered_path = !upd->returning.empty();
     has_complex_update =
         !upd->from.empty() || trigger_internal::UpdateHasMultiColumnSubquery(tree, *upd);
   } else if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
     has_upsert_or_returning = !del->returning.empty();
+    forces_triggered_path = !del->returning.empty();
   } else {
     return std::unique_ptr<TriggeredMutation>{};
   }
@@ -1031,7 +1078,7 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
       catalog->tables(), [](const CatalogTable& tbl) { return tbl.has_virtual_columns; });
   const bool any_without_rowid_table = std::ranges::any_of(
       catalog->tables(), [](const CatalogTable& tbl) { return tbl.without_rowid; });
-  if (catalog->triggers().empty() && !foreign_keys && !has_upsert_or_returning &&
+  if (catalog->triggers().empty() && !foreign_keys && !forces_triggered_path &&
       !has_complex_update && !any_virtual_table && !any_without_rowid_table) {
     return std::unique_ptr<TriggeredMutation>{};
   }
@@ -1092,16 +1139,40 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     if (table_id.has_value()) {
       matched_table = *table_id;
       const CatalogTable& table = catalog->table(*table_id);
-      if (table.without_rowid || has_complex_update || has_upsert_or_returning) {
+      if (table.without_rowid || has_complex_update || forces_triggered_path) {
         return true;
-      }
-      if (table.database_index != kMainDatabaseIndex) {
-        return false;
       }
       if (foreign_keys && TableHasForeignKeyInvolvement(*catalog, table)) {
         return true;
       }
+      if (table.database_index == kTempDatabaseIndex) {
+        if (TableHasAnyTriggerFor(*catalog, table.name, event, false, updated_cols,
+                                  SchemaScope::Temp)) {
+          return true;
+        }
+        if (has_upsert_do_update &&
+            TableHasAnyTriggerFor(*catalog, table.name, TriggerEvent::Update, false, {},
+                                  SchemaScope::Temp)) {
+          return true;
+        }
+        if ((event == TriggerEvent::Insert || event == TriggerEvent::Update) &&
+            (conflict == ConflictAction::Replace ||
+             TableHasReplaceConstraint(*catalog, *table_id, table)) &&
+            (TableHasAnyTriggerFor(*catalog, table.name, TriggerEvent::Delete, false, {},
+                                   SchemaScope::Temp) ||
+             TableHasVirtualColumnIndex(*catalog, *table_id, table))) {
+          return true;
+        }
+        return false;
+      }
+      if (table.database_index != kMainDatabaseIndex) {
+        return false;
+      }
       if (TableHasAnyTriggerFor(*catalog, table.name, event, false, updated_cols)) {
+        return true;
+      }
+      if (has_upsert_do_update &&
+          TableHasAnyTriggerFor(*catalog, table.name, TriggerEvent::Update, false, {})) {
         return true;
       }
       if ((event == TriggerEvent::Insert || event == TriggerEvent::Update) &&

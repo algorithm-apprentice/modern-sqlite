@@ -108,6 +108,11 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<void> PublishMutationSource(
       const BoundMutationTarget& target, std::optional<SourceSpan> alias = std::nullopt);
 
+  [[nodiscard]] BindExpected<void> PublishUpsertExcludedSource(const BoundMutationTarget& target);
+
+  [[nodiscard]] BindExpected<void> BindInsertUpserts(const InsertStatement& insert,
+                                                     BoundInsert::Impl& output);
+
   [[nodiscard]] BindExpected<std::optional<BoundMutationField>> LookupMutationField(
       const BoundMutationTarget& target, SourceSpan name_span);
 

@@ -688,6 +688,11 @@ std::uint64_t BoundInsert::registration_generation() const noexcept {
 
 const BoundMutationTarget& BoundInsert::target() const noexcept { return impl_->target; }
 
+std::span<const BoundSourceColumn> BoundInsert::source_columns() const noexcept {
+  return impl_ != nullptr ? MutationQueryOwner(*impl_).source_columns()
+                          : std::span<const BoundSourceColumn>{};
+}
+
 std::span<const BoundParameter> BoundInsert::parameters() const noexcept {
   return impl_ != nullptr ? MutationQueryOwner(*impl_).parameters()
                           : std::span<const BoundParameter>{};
@@ -740,6 +745,41 @@ bool BoundInsert::default_values() const noexcept {
 
 bool BoundInsert::explicit_columns() const noexcept {
   return impl_ != nullptr && impl_->explicit_columns;
+}
+
+std::span<const BoundUpsertClause> BoundInsert::upserts() const noexcept {
+  return impl_ != nullptr ? std::span<const BoundUpsertClause>{impl_->upserts}
+                          : std::span<const BoundUpsertClause>{};
+}
+
+std::optional<BoundSourceId> BoundInsert::target_source_id() const noexcept {
+  return impl_ != nullptr ? impl_->target_source_id : std::nullopt;
+}
+
+std::size_t BoundInsert::target_source_column_begin() const noexcept {
+  return impl_ != nullptr ? impl_->target_source_column_begin : 0U;
+}
+
+std::optional<BoundSourceId> BoundInsert::excluded_source_id() const noexcept {
+  return impl_ != nullptr ? impl_->excluded_source_id : std::nullopt;
+}
+
+std::size_t BoundInsert::excluded_source_column_begin() const noexcept {
+  return impl_ != nullptr ? impl_->excluded_source_column_begin : 0U;
+}
+
+void BoundInsert::IgnoreUpsertAssignment(BoundUpsertAssignmentRef ref) noexcept {
+  if (impl_ == nullptr || ref.clause_index >= impl_->upserts.size()) {
+    return;
+  }
+  BoundUpsertClause& clause = impl_->upserts[ref.clause_index];
+  if (ref.assignment_index >= clause.assignments.size()) {
+    return;
+  }
+  clause.assignments[ref.assignment_index].effective = false;
+  clause.changes_rowid = std::ranges::any_of(
+      clause.assignments,
+      [](const BoundUpdateAssignment& a) noexcept { return a.effective && a.target.rowid; });
 }
 
 BoundUpdate::BoundUpdate(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}

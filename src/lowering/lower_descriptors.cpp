@@ -1616,6 +1616,38 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
   return {};
 }
 
+LoweringResult<void> PlanLowerer::AddUpsertReadCursorDescriptor(const BoundMutationTarget& target,
+                                                                const CatalogSnapshot& catalog) {
+  const CatalogTable& table = catalog.table(target.table);
+  if (table.without_rowid || table.root_page != target.root_page ||
+      table.columns.size() > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(InternalFailure("bound UPSERT target table shape is invalid"));
+  }
+  ReadCursorDescriptor descriptor{
+      .root_page = RootPageNumber(target.root_page.value),
+      .storage = CursorStorageKind::RowIdTable,
+      .record_field_count = table.stored_column_count,
+      .fields = {},
+      .index_columns = {},
+      .database_index = table.database_index,
+  };
+  descriptor.fields.reserve(target.columns.size());
+  for (const BoundMutationColumn& col : target.columns) {
+    auto field = CatalogFieldSource(table, col.column);
+    if (!field.has_value()) {
+      return std::unexpected(std::move(field.error()));
+    }
+    descriptor.fields.push_back(*field);
+  }
+  auto cursor = ConvertProgramResult(AssumeValue(builder_).AddCursor(std::move(descriptor)),
+                                     "unable to add UPSERT read cursor descriptor");
+  if (!cursor.has_value()) {
+    return std::unexpected(std::move(cursor.error()));
+  }
+  upsert_read_cursor_ = *cursor;
+  return {};
+}
+
 LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
     const BoundMutationTarget& target, std::vector<std::optional<ConstantId>>* default_constants) {
   if (target.columns.empty() || target.columns.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -2166,11 +2198,11 @@ std::optional<std::uint32_t> PlanLowerer::TargetColumnIndex(const BoundMutationT
   return static_cast<std::uint32_t>(std::distance(columns.begin(), found));
 }
 
-LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
-                                                     const BoundIndexMaintenance& index) {
-  const BoundMutationTarget& target = update.target();
+LoweringResult<bool> PlanLowerer::UpdateAssignmentsAffectIndex(
+    const BoundMutationTarget& target, std::span<const BoundUpdateAssignment> assignments,
+    const BoundIndexMaintenance& index) {
   const bool rowid_assigned =
-      std::ranges::any_of(update.assignments(), [](const BoundUpdateAssignment& assignment) {
+      std::ranges::any_of(assignments, [](const BoundUpdateAssignment& assignment) {
         return assignment.effective && assignment.target.rowid;
       });
   for (const BoundIndexTerm& term : index.terms) {
@@ -2196,7 +2228,7 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
           return true;
         }
         const ColumnId ref_col = target.columns[col_idx].column;
-        for (const BoundUpdateAssignment& assignment : update.assignments()) {
+        for (const BoundUpdateAssignment& assignment : assignments) {
           if (assignment.effective && assignment.target.column == ref_col) {
             return true;
           }
@@ -2217,7 +2249,7 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
     if (target.columns[*target_col_idx].generated_kind != GeneratedColumnKind::None) {
       return true;
     }
-    for (const BoundUpdateAssignment& assignment : update.assignments()) {
+    for (const BoundUpdateAssignment& assignment : assignments) {
       if (!assignment.effective || !assignment.target.column.has_value()) {
         continue;
       }
@@ -2248,7 +2280,7 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
         return true;
       }
       const ColumnId ref_col = target.columns[col_idx].column;
-      for (const BoundUpdateAssignment& assignment : update.assignments()) {
+      for (const BoundUpdateAssignment& assignment : assignments) {
         if (assignment.effective && assignment.target.column == ref_col) {
           return true;
         }
@@ -2256,6 +2288,11 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
     }
   }
   return false;
+}
+
+LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
+                                                     const BoundIndexMaintenance& index) {
+  return UpdateAssignmentsAffectIndex(update.target(), update.assignments(), index);
 }
 
 }  // namespace modern_sqlite::lowering_detail

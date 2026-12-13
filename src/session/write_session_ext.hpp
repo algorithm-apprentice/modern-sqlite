@@ -25,6 +25,9 @@ struct AuthorizeSelectOptions {
   bool skip_last_root_source_table_only_read = false;
   bool skip_root_where_expr = false;
   const char* trigger_or_view = nullptr;
+  std::optional<BoundSourceId> extra_rowid_source{};
+  std::string_view extra_rowid_table{};
+  std::string_view extra_rowid_db{};
 };
 
 [[nodiscard]] Result<AuthorizationOutcome> AuthorizeBoundStatement(

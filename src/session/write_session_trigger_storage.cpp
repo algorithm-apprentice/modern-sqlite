@@ -828,9 +828,11 @@ TriggerExecutor::ComputeReplaceConflictKeys(TableId table_id, const CatalogTable
 
   const std::optional<std::int64_t> excluded_rowid =
       excluded_key != nullptr ? std::optional<std::int64_t>{excluded_key->rowid} : std::nullopt;
+  const std::optional<SchemaScope> trigger_scope = TableTriggerScope(table);
   const bool need_replace_delete_triggers =
-      ctx_.recursive_triggers &&
-      TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::Delete, false);
+      ctx_.recursive_triggers && trigger_scope.has_value() &&
+      TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::Delete, false, {},
+                            *trigger_scope);
   const bool need_replace_fks =
       ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
   const bool need_replace_virtual_index =

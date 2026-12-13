@@ -59,11 +59,14 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
                                                 : ProgramRollbackMode::TransactionScope;
   const BoundMutationTarget& target = bound_insert_->target();
   const ConflictAction conflict = bound_insert_->conflict_action();
+  const auto upserts = bound_insert_->upserts();
+  const bool has_do_update = std::ranges::any_of(
+      upserts, [](const BoundUpsertClause& clause) noexcept { return clause.is_do_update; });
   const bool has_replace = HasAnyReplaceConflict(target, conflict, true);
   const bool multi_write =
       bound_insert_->source_query().has_value() || target.autoincrement || has_replace;
   const bool may_abort =
-      multi_write || target.strict || !target.generated_columns.empty() ||
+      multi_write || has_do_update || target.strict || !target.generated_columns.empty() ||
       EffectiveConflictAction(conflict, target.rowid_primary_key_conflict) == ConflictAction::Abort;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
@@ -91,6 +94,12 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
   if (auto indexes = AddMutationIndexWriteCursorDescriptors(bound_insert_->target());
       !indexes.has_value()) {
     return std::unexpected(std::move(indexes.error()));
+  }
+  if (has_do_update) {
+    if (auto upsert_rc = AddUpsertReadCursorDescriptor(target, *bound_insert_->catalog());
+        !upsert_rc.has_value()) {
+      return std::unexpected(std::move(upsert_rc.error()));
+    }
   }
   if (has_replace) {
     if (auto cd = AddConflictDeleteDescriptor(target); !cd.has_value()) {
