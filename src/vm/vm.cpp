@@ -52,6 +52,7 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
       once_epochs_(program.once_site_count()),
       resolved_collations_(program.symbols().size(), nullptr) {
   InitWindowSubtypeTracking();
+  InitPeekSingleRowEligibility();
 }
 Vm::Impl::~Impl() { ClearExecution(); }
 Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {

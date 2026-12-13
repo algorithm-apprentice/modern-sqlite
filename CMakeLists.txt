@@ -1735,6 +1735,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_group.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_join.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_hash_join.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_record_fast.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_step.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"

@@ -826,7 +826,9 @@ template <typename Session>
   ExecuteDone(session, "CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT NOT NULL)");
   ExecuteDone(session, "INSERT INTO t VALUES(1,'payload')");
   auto statement =
-      Prepare(session, journaled ? "UPDATE t SET v=upper(v)||?1" : "UPDATE t SET v=?1 WHERE id=99");
+      Prepare(session, journaled ? "UPDATE t SET v=upper(v)||?1"
+                                 : "UPDATE t SET v=?1 WHERE id=99 AND "
+                                   "upper(?1||'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')!=''");
   if (!statement.Bind(1, SqlValue::Text("-bound")).has_value()) {
     return false;
   }

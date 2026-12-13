@@ -628,6 +628,7 @@ TEST(PhysicalPlanApi, ExposesStableKindsErrorsAndOwnership) {
             PhysicalAccessKindName(static_cast<PhysicalAccessKind>(255)));  // NOLINT
   EXPECT_EQ("empty", MutationAccessKindName(MutationAccessKind::Empty));
   EXPECT_EQ("rowid_lookup", MutationAccessKindName(MutationAccessKind::RowIdLookup));
+  EXPECT_EQ("rowid_range", MutationAccessKindName(MutationAccessKind::RowIdRange));
   EXPECT_EQ("unknown",
             MutationAccessKindName(static_cast<MutationAccessKind>(255)));  // NOLINT
   EXPECT_EQ("statement", MutationAtomicityName(MutationAtomicity::StatementScope));
@@ -3471,7 +3472,25 @@ TEST(PhysicalMutationPlan, CollectsIndexedTableScansBeforeMutation) {
   const auto& scan_update = std::get<PhysicalUpdateMutation>(
       std::get<PhysicalMutationPlan>(scan_update_statement).payload());
   EXPECT_EQ(MutationAccessKind::TableScan, scan_update.access.kind);
-  EXPECT_TRUE(scan_update.collect_original_rowids);
+  EXPECT_FALSE(scan_update.collect_original_rowids);
+
+  PhysicalStatementPlan replace_update_statement =
+      OptimizeStatementOrThrow("UPDATE OR REPLACE Items SET Value=Value+1 WHERE Name>=?1", catalog);
+  const auto& replace_update = std::get<PhysicalUpdateMutation>(
+      std::get<PhysicalMutationPlan>(replace_update_statement).payload());
+  EXPECT_EQ(MutationAccessKind::TableScan, replace_update.access.kind);
+  EXPECT_TRUE(replace_update.collect_original_rowids);
+
+  PhysicalStatementPlan range_update_statement =
+      OptimizeStatementOrThrow("UPDATE Items SET Value=Value+1 WHERE id<=?1", catalog);
+  const auto& range_update = std::get<PhysicalUpdateMutation>(
+      std::get<PhysicalMutationPlan>(range_update_statement).payload());
+  EXPECT_EQ(MutationAccessKind::RowIdRange, range_update.access.kind);
+  EXPECT_FALSE(range_update.access.lower_bound.has_value());
+  ASSERT_TRUE(range_update.access.upper_bound.has_value());
+  EXPECT_TRUE(range_update.access.upper_bound->inclusive);
+  EXPECT_TRUE(range_update.access.residuals.empty());
+  EXPECT_FALSE(range_update.collect_original_rowids);
 
   PhysicalStatementPlan exact_delete_statement =
       OptimizeStatementOrThrow("DELETE FROM Items WHERE id=?1", catalog);
@@ -3485,7 +3504,42 @@ TEST(PhysicalMutationPlan, CollectsIndexedTableScansBeforeMutation) {
   const auto& scan_delete = std::get<PhysicalDeleteMutation>(
       std::get<PhysicalMutationPlan>(scan_delete_statement).payload());
   EXPECT_EQ(MutationAccessKind::TableScan, scan_delete.access.kind);
-  EXPECT_TRUE(scan_delete.collect_original_rowids);
+  EXPECT_FALSE(scan_delete.collect_original_rowids);
+
+  PhysicalStatementPlan range_delete_statement =
+      OptimizeStatementOrThrow("DELETE FROM Items WHERE id>?1 AND id<=?2", catalog);
+  const auto& range_delete = std::get<PhysicalDeleteMutation>(
+      std::get<PhysicalMutationPlan>(range_delete_statement).payload());
+  EXPECT_EQ(MutationAccessKind::RowIdRange, range_delete.access.kind);
+  ASSERT_TRUE(range_delete.access.lower_bound.has_value());
+  EXPECT_FALSE(range_delete.access.lower_bound->inclusive);
+  ASSERT_TRUE(range_delete.access.upper_bound.has_value());
+  EXPECT_TRUE(range_delete.access.upper_bound->inclusive);
+  EXPECT_TRUE(range_delete.access.residuals.empty());
+  EXPECT_FALSE(range_delete.collect_original_rowids);
+  const auto range_eqp =
+      ExplainMutationQueryPlanRows(std::get<PhysicalMutationPlan>(range_delete_statement));
+  ASSERT_EQ(1U, range_eqp.size());
+  EXPECT_EQ("SEARCH Items USING INTEGER PRIMARY KEY (rowid>? AND rowid<=?)", range_eqp[0].detail);
+
+  // BETWEEN pushes down both inclusive bounds; non-deterministic RHS stays a TableScan residual.
+  PhysicalStatementPlan between_delete_statement =
+      OptimizeStatementOrThrow("DELETE FROM Items WHERE id BETWEEN ?1 AND ?2", catalog);
+  const auto& between_delete = std::get<PhysicalDeleteMutation>(
+      std::get<PhysicalMutationPlan>(between_delete_statement).payload());
+  EXPECT_EQ(MutationAccessKind::RowIdRange, between_delete.access.kind);
+  ASSERT_TRUE(between_delete.access.lower_bound.has_value());
+  ASSERT_TRUE(between_delete.access.upper_bound.has_value());
+  EXPECT_TRUE(between_delete.access.lower_bound->inclusive);
+  EXPECT_TRUE(between_delete.access.upper_bound->inclusive);
+  EXPECT_TRUE(between_delete.access.residuals.empty());
+
+  PhysicalStatementPlan nondet_update_statement =
+      OptimizeStatementOrThrow("UPDATE Items SET Value=1 WHERE id<=random()", catalog);
+  const auto& nondet_update = std::get<PhysicalUpdateMutation>(
+      std::get<PhysicalMutationPlan>(nondet_update_statement).payload());
+  EXPECT_EQ(MutationAccessKind::TableScan, nondet_update.access.kind);
+  EXPECT_EQ(1U, nondet_update.access.residuals.size());
 }
 
 TEST(PhysicalMutationPlan, PreservesGuardsResidualsAndEmptyPredicates) {

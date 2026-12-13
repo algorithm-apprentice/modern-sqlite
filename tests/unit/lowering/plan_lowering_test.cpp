@@ -10544,16 +10544,20 @@ TEST(IndexedMutationLowering, CollectsScanRowidsAndRollsBackPartialIndexWork) {
   const BytecodeProgram stable_scan =
       LowerMutationOrThrow("UPDATE Items SET Score=Score+10 WHERE Score>=9", catalog);
   const std::vector<InstructionKind> update_kinds = InstructionKinds(stable_scan);
-  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::ClearRowIdList), update_kinds.end());
-  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::AppendRowIdList), update_kinds.end());
-  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::UpdateTable), update_kinds.end());
-  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::OpenMutation), update_kinds.end());
-  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::UpdateCurrentTable),
+  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::ClearRowIdList), update_kinds.end());
+  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::AppendRowIdList), update_kinds.end());
+  EXPECT_EQ(std::ranges::find(update_kinds, InstructionKind::UpdateTable), update_kinds.end());
+  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::OpenMutation), update_kinds.end());
+  EXPECT_NE(std::ranges::find(update_kinds, InstructionKind::UpdateCurrentTable),
             update_kinds.end());
   EXPECT_EQ(3U, TakeValue(ExecuteMutationProgram(stable_scan, vfs)).changes);
 
   const BytecodeProgram moving_scan =
       LowerMutationOrThrow("UPDATE Items SET id=id+10 WHERE Score>=20", catalog);
+  const std::vector<InstructionKind> moving_kinds = InstructionKinds(moving_scan);
+  EXPECT_NE(std::ranges::find(moving_kinds, InstructionKind::ClearRowIdList), moving_kinds.end());
+  EXPECT_NE(std::ranges::find(moving_kinds, InstructionKind::AppendRowIdList), moving_kinds.end());
+  EXPECT_NE(std::ranges::find(moving_kinds, InstructionKind::UpdateTable), moving_kinds.end());
   EXPECT_EQ(2U, TakeValue(ExecuteMutationProgram(moving_scan, vfs)).changes);
   table_rows = ReadMutationRows(vfs);
   ASSERT_EQ(5U, table_rows.size());
@@ -10592,11 +10596,11 @@ TEST(IndexedMutationLowering, CollectsScanRowidsAndRollsBackPartialIndexWork) {
   const BytecodeProgram delete_scan =
       LowerMutationOrThrow("DELETE FROM Items WHERE Score>=20", catalog);
   const std::vector<InstructionKind> delete_kinds = InstructionKinds(delete_scan);
-  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::ClearRowIdList), delete_kinds.end());
-  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::AppendRowIdList), delete_kinds.end());
-  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::DeleteTable), delete_kinds.end());
-  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::OpenMutation), delete_kinds.end());
-  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::DeleteCurrentTable),
+  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::ClearRowIdList), delete_kinds.end());
+  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::AppendRowIdList), delete_kinds.end());
+  EXPECT_EQ(std::ranges::find(delete_kinds, InstructionKind::DeleteTable), delete_kinds.end());
+  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::OpenMutation), delete_kinds.end());
+  EXPECT_NE(std::ranges::find(delete_kinds, InstructionKind::DeleteCurrentTable),
             delete_kinds.end());
   EXPECT_EQ(2U, TakeValue(ExecuteMutationProgram(delete_scan, vfs)).changes);
 

@@ -652,6 +652,7 @@ enum class MutationAccessKind : std::uint8_t {
   Empty,
   TableScan,
   RowIdLookup,
+  RowIdRange,
 };
 
 [[nodiscard]] std::string_view MutationAccessKindName(MutationAccessKind kind) noexcept;
@@ -667,6 +668,8 @@ struct PhysicalMutationAccess {
   MutationAccessKind kind = MutationAccessKind::TableScan;
   RootPageId root_page{};
   std::optional<BoundExpressionId> key{};
+  std::optional<PhysicalRangeBound> lower_bound{};
+  std::optional<PhysicalRangeBound> upper_bound{};
   std::vector<BoundExpressionId> guards{};
   std::vector<BoundExpressionId> residuals{};
 };

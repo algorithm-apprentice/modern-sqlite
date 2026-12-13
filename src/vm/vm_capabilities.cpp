@@ -64,12 +64,16 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindSorterInstruction& o
   RecordSorter& runtime = VerifiedOpen(sorters_[operation.sorter.value()]);
   const auto target = program_->sorter(operation.sorter).index_refill_cursor;
   if (target.has_value()) {
+    auto index_writer = RequireIndexWriter(*target);
+    if (!index_writer.has_value()) {
+      return std::unexpected(std::move(index_writer.error()));
+    }
     RuntimeWriteCursor& index = WriteCursor(*target);
-    if (!index.index.has_value() || index.index_refill.has_value()) {
+    if (index.index_refill.has_value()) {
       return std::unexpected(
           VmError(ErrorCode::Misuse, "index refill requires an unused index writer"));
     }
-    auto cursor = index.index->OpenAppendCursor();
+    auto cursor = (*index_writer)->OpenAppendCursor();
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
     }
@@ -884,6 +888,133 @@ void Vm::Impl::InvalidateRelationBorrower(RelationId id) noexcept {
     Cursor(*borrower).ClearRecordCache();
   }
 }
+void Vm::Impl::InitPeekSingleRowEligibility() {
+  if (program_->transaction_access() != ProgramTransactionAccess::Write || cursors_.size() != 1U ||
+      write_cursors_.empty()) {
+    return;
+  }
+  const ReadCursorDescriptor& desc = program_->cursor(CursorId{0U});
+  if (desc.database_index != 0U || desc.storage != CursorStorageKind::RowIdTable) {
+    return;
+  }
+  cursors_[0].peek_single_row_eligible = true;
+  for (const Instruction& ins : program_->instructions()) {
+    std::visit(
+        [&](const auto& op) {
+          using Op = std::remove_cvref_t<decltype(op)>;
+          if constexpr (std::is_same_v<Op, OpenReadCursorInstruction> ||
+                        std::is_same_v<Op, CloseCursorInstruction> ||
+                        std::is_same_v<Op, ReadRowIdInstruction> ||
+                        std::is_same_v<Op, ReadFieldInstruction>) {
+            // Eligible for unpinned single-row peek.
+          } else if constexpr (std::is_same_v<Op, SeekRowIdInstruction>) {
+            if (op.mode != RowIdSeekMode::Equal && op.cursor.value() < cursors_.size()) {
+              cursors_[op.cursor.value()].peek_single_row_eligible = false;
+            }
+          } else if constexpr (requires { op.cursor; }) {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(op.cursor)>, CursorId>) {
+              if (op.cursor.value() < cursors_.size()) {
+                cursors_[op.cursor.value()].peek_single_row_eligible = false;
+              }
+            }
+          }
+        },
+        ins);
+  }
+}
+
+Result<TableBtreeWriter*> Vm::Impl::RequireTableWriter(WriteCursorId cursor_id) {
+  RuntimeWriteCursor& runtime = WriteCursor(cursor_id);
+  if (runtime.table.has_value()) {
+    return &*runtime.table;
+  }
+  if (!runtime.fast_open) {
+    return std::unexpected(VmError(ErrorCode::Misuse, "table write cursor is not open"));
+  }
+  const WriteCursorDescriptor& desc = program_->write_cursor(cursor_id);
+  TransactionWriter* const target_writer = WriterFor(desc.database_index);
+  if (target_writer == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::Misuse, "write cursor requires a transaction writer"));
+  }
+  const PageNumber root_page(desc.root_page.value());
+  if (!target_writer->TryOpenTableBtreeFast(root_page, runtime.table)) {
+    auto opened = target_writer->OpenTableBtree(root_page);
+    if (!opened.has_value()) {
+      return std::unexpected(std::move(opened.error()));
+    }
+    runtime.table = std::move(*opened);
+  }
+  if (!runtime.table.has_value()) {
+    return std::unexpected(
+        VmError(ErrorCode::Internal, "table write cursor failed to materialize"));
+  }
+  return &*runtime.table;
+}
+
+Result<IndexBtreeWriter*> Vm::Impl::RequireIndexWriter(WriteCursorId cursor_id) {
+  RuntimeWriteCursor& runtime = WriteCursor(cursor_id);
+  if (runtime.index.has_value()) {
+    return &*runtime.index;
+  }
+  if (!runtime.fast_open) {
+    return std::unexpected(VmError(ErrorCode::Misuse, "index write cursor is not open"));
+  }
+  const WriteCursorDescriptor& desc = program_->write_cursor(cursor_id);
+  TransactionWriter* const target_writer = WriterFor(desc.database_index);
+  if (target_writer == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::Misuse, "write cursor requires a transaction writer"));
+  }
+  if (!runtime.cached_index_info.has_value()) {
+    const std::size_t native_key_count =
+        desc.unique_not_null ? desc.key_term_count : desc.index_columns.size();
+    auto info = RuntimeIndexInfo(desc.index_columns, native_key_count);
+    if (!info.has_value()) {
+      return std::unexpected(std::move(info.error()));
+    }
+    runtime.cached_index_info.emplace(std::move(*info));
+  }
+  const PageNumber root_page(desc.root_page.value());
+  if (!target_writer->TryOpenIndexBtreeFast(root_page, *runtime.cached_index_info, runtime.index)) {
+    auto opened = target_writer->OpenIndexBtree(root_page, *runtime.cached_index_info);
+    if (!opened.has_value()) {
+      return std::unexpected(std::move(opened.error()));
+    }
+    runtime.index = std::move(*opened);
+  }
+  if (!runtime.index.has_value()) {
+    return std::unexpected(
+        VmError(ErrorCode::Internal, "index write cursor failed to materialize"));
+  }
+  return &*runtime.index;
+}
+
+Status Vm::Impl::MaterializePeekSingleRowCursor(CursorId cursor_id,
+                                                std::optional<std::int64_t> seek_rowid) {
+  RuntimeCursor& rt = Cursor(cursor_id);
+  if (!rt.peek_single_row_active) {
+    return {};
+  }
+  rt.peek_single_row_active = false;
+  rt.peek_single_row_rowid.reset();
+  auto opened = Execute(0U, OpenReadCursorInstruction{.cursor = cursor_id});
+  if (!opened.has_value()) {
+    return std::unexpected(std::move(opened.error()));
+  }
+  if (seek_rowid.has_value()) {
+    auto& tbl = rt.VerifiedStorage<TableBtreeCursor>();
+    auto sought = tbl.Seek(*seek_rowid, BtreeSeekMode::Equal);
+    if (!sought.has_value()) {
+      return std::unexpected(std::move(sought.error()));
+    }
+    if (!*sought) {
+      rt.row_state = RuntimeCursor::RowState::DeletedNull;
+    }
+  }
+  return {};
+}
+
 RuntimeWriteCursor& Vm::Impl::WriteCursor(WriteCursorId cursor_id) noexcept {
   return write_cursors_[cursor_id.value()];
 }
@@ -1181,15 +1312,18 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
     RuntimeCursor& cursor = cursors_[index];
     if (std::holds_alternative<std::monostate>(cursor.storage) &&
         cursor.row_state == RuntimeCursor::RowState::Ordinary && !cursor.has_fast_local_row &&
-        !cursor.has_fast_rowid && !cursor.column_cache.bytes) {
+        !cursor.has_fast_rowid && !cursor.column_cache.bytes && !cursor.peek_single_row_active) {
       continue;
     }
     cursor.ClearRecordCache();
+    cursor.peek_single_row_active = false;
+    cursor.peek_single_row_rowid.reset();
     cursor.column_cache.bytes.reset();
     cursor.ReleaseStorageToReusePool();
   }
   if (!scope.has_value() && !write_cursors_.empty()) {
     for (RuntimeWriteCursor& cursor : write_cursors_) {
+      cursor.fast_open = false;
       if (cursor.index_refill.has_value()) {
         cursor.index_refill.reset();
       }
